@@ -2197,10 +2197,13 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * The ids models config declares for `providerId` at its configured endpoint: a declaration with
-	 * no `baseUrl` of its own, or one whose `baseUrl` is that endpoint. A listed row with one of these
-	 * ids, under either spelling, is offered whatever the gateway rules say (`offeredGatewayRows`), as
-	 * at 7cdd7604; a declaration of an id the endpoint does not list adds nothing.
+	 * Every spelling of the ids models config declares for `providerId` at its configured endpoint:
+	 * a declaration with no `baseUrl` of its own, or one whose `baseUrl` is that endpoint, under its
+	 * own id and, for one under the provider's own prefix (`openai/…`), under the bare id discovery
+	 * gives that listing (`bareListingId`). A gateway may list a model both ways, and discovery keeps
+	 * one row for the two. A listed row under one of these spellings, by its id or the listed id it
+	 * is sent as, is offered whatever the gateway rules say (`offeredGatewayRows`), as at 7cdd7604;
+	 * a declaration of an id the endpoint does not list adds nothing.
 	 */
 	#declaredAtEndpoint(providerId: string): ReadonlySet<string> {
 		const endpoint = this.#providerOverrides.get(providerId)?.baseUrl;
@@ -2212,6 +2215,8 @@ export class ModelRegistry {
 				(endpoint !== undefined && endpointAddress(overlay.baseUrl) === endpointAddress(endpoint))
 			) {
 				declared.add(overlay.id);
+				const bare = bareListingId(providerId, overlay.id);
+				if (bare !== undefined) declared.add(bare);
 			}
 		}
 		return declared;
@@ -2410,8 +2415,8 @@ export class ModelRegistry {
 		}
 		const listedRowRule = GATEWAY_LISTED_ROW_RULES[providerId];
 		const declared = listedRowRule ? this.#declaredAtEndpoint(providerId) : undefined;
-		// The id the gateway lists a row under, where discovery mapped it to a bare id.
-		const listedWire = new Set<string>();
+		// Every spelling the gateway lists a kept row under: its id, and the listed id it is sent as.
+		const listedSpellings = new Set<string>();
 		for (const row of listed) {
 			if (row.provider !== providerId) continue;
 			const wire = row.requestModelId ?? row.id;
@@ -2419,7 +2424,8 @@ export class ModelRegistry {
 				continue;
 			}
 			ids.add(row.id);
-			listedWire.add(wire);
+			listedSpellings.add(row.id);
+			listedSpellings.add(wire);
 		}
 		for (const row of this.#runtimeModelOverlays) if (row.provider === providerId) ids.add(row.id);
 		const endpoint = this.#providerOverrides.get(providerId)?.baseUrl;
@@ -2430,7 +2436,10 @@ export class ModelRegistry {
 				row.baseUrl.length > 0 &&
 				endpoint !== undefined &&
 				endpointAddress(row.baseUrl) !== endpointAddress(endpoint);
-			if (elsewhere || listedWire.has(row.id)) ids.add(row.id);
+			const bare = bareListingId(providerId, row.id);
+			if (elsewhere || listedSpellings.has(row.id) || (bare !== undefined && listedSpellings.has(bare))) {
+				ids.add(row.id);
+			}
 		}
 		return ids;
 	}
