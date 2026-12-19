@@ -7,14 +7,17 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { selectorCandidates } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	resolveCliModel,
+	resolveConfiguredModelPatterns,
 	resolveModelScope,
 	type ScopedModel,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -39,23 +42,28 @@ import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { MODEL_FALLBACK_NOTICE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	getRetryFallbackRole,
 	installRetryFallbackRole,
+	type RetryFallbackRole,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { postmortem, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { withoutAmbientCredentials } from "./helpers/ambient-credentials";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 const RUNTIME = "runtime-provider/runtime-model";
@@ -665,6 +673,2966 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			modelPattern: "openai/gpt-4o-mini",
 		});
 		expect(session.configWarnings.filter(warning => warning.includes("discovered-only-model"))).toEqual([]);
+	});
+
+	test("a provider-qualified pattern its usable provider lacks does not start on another provider's flat id", async () => {
+		// `openai` has a key but no `<x>`; a bundled provider with no key lists the
+		// flat id `openai/<x>`. Starting there would answer a request for openai from
+		// a provider the user did not name and cannot use, so the pattern is not found.
+		const flat = getBundledModels("kilo").find(
+			model => model.id.startsWith("openai/") && !getBundledModel("openai", model.id.slice(7) as never),
+		);
+		if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+		// Only `openai` may be usable: a keyed provider that carries the same flat id
+		// (an `OPENROUTER_API_KEY` in the developer's shell) is a legitimate match.
+		await withoutAmbientCredentials(async () => {
+			const authStorage = createInMemoryAuthStorage();
+			authStoragesToClose.push(authStorage);
+			authStorage.keys.setRuntime("openai", "openai-key");
+			const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), {
+				fetch: async () => new Response("", { status: 404 }),
+			});
+			expect([...new Set(modelRegistry.getAvailable().map(model => model.provider))]).toEqual(["openai"]);
+
+			const { session, modelFallbackMessage } = await createAgentSession({
+				cwd: tempDir,
+				agentDir: tempDir,
+				authStorage,
+				modelRegistry,
+				settings: Settings.isolated({}),
+				sessionManager: SessionManager.inMemory(),
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				rules: [],
+				preloadedCustomToolPaths: [],
+				toolNames: ["read"],
+				modelPattern: flat.id,
+			});
+
+			try {
+				expect([session.model?.provider, modelFallbackMessage]).toEqual([
+					undefined,
+					expect.stringContaining(`"${flat.id}" not found (`),
+				]);
+				expect(modelFallbackMessage).toMatch(
+					/matched, but \S+ has no credentials; add them, then select it by that name\)/,
+				);
+			} finally {
+				await session.dispose();
+			}
+		});
+	});
+
+	describe("a deferred pattern's provider swap", () => {
+		const flat = getBundledModels("kilo").find(
+			model => model.id.startsWith("openai/") && !getBundledModel("openai", model.id.slice(7) as never),
+		);
+		if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+		const bare = flat.id.slice("openai/".length);
+		/** A real registry with `openai` keyed (unless `keyOpenai` is false) and `modelsYml` written. */
+		const registryWith = (authStorage: AuthStorage, options: { modelsYml?: string; keyOpenai?: boolean }) => {
+			if (options.keyOpenai !== false) authStorage.keys.setRuntime("openai", "openai-key");
+			const modelsPath = path.join(tempDir, "models.yml");
+			if (options.modelsYml) fs.writeFileSync(modelsPath, options.modelsYml);
+			else fs.rmSync(modelsPath, { force: true });
+			return new ModelRegistry(authStorage, modelsPath, { fetch: async () => new Response("", { status: 404 }) });
+		};
+		/** The provider a session started for `modelPattern` lands on. */
+		const startOn = (
+			adjust: (registry: ModelRegistry) => void,
+			modelPattern = flat.id,
+			options: { modelsYml?: string; keyOpenai?: boolean; settings?: Parameters<typeof Settings.isolated>[0] } = {},
+		) =>
+			withoutAmbientCredentials(async () => {
+				const authStorage = createInMemoryAuthStorage();
+				authStoragesToClose.push(authStorage);
+				const modelRegistry = registryWith(authStorage, options);
+				adjust(modelRegistry);
+				const { session } = await createAgentSession({
+					cwd: tempDir,
+					agentDir: tempDir,
+					authStorage,
+					modelRegistry,
+					settings: Settings.isolated(options.settings ?? {}),
+					sessionManager: SessionManager.inMemory(),
+					disableExtensionDiscovery: true,
+					extensions: [],
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableMCP: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					rules: [],
+					preloadedCustomToolPaths: [],
+					toolNames: ["read"],
+					modelPattern,
+				});
+				try {
+					return session.model?.provider;
+				} finally {
+					await session.dispose();
+					vi.restoreAllMocks();
+				}
+			});
+		/** The provider a `@review` role set to `selector` resolves to through `resolveCliModel`. */
+		const roleOn = (selector: string, options: { modelsYml?: string; keyOpenai?: boolean }) =>
+			withoutAmbientCredentials(() => {
+				const authStorage = createInMemoryAuthStorage();
+				authStoragesToClose.push(authStorage);
+				const modelRegistry = registryWith(authStorage, options);
+				return resolveCliModel({
+					cliModel: "@review",
+					modelRegistry,
+					settings: Settings.isolated({ modelRoles: { review: selector } }),
+				}).model?.provider;
+			});
+		// Named, not written into the YAML text below: the public leak check takes a quoted key there for a credential.
+		const CUSTOM_PROVIDER_PLACEHOLDER = "custom-key";
+		const customProvider = (name: string, models: string) =>
+			[
+				"providers:",
+				`  ${name}:`,
+				"    api: openai-completions",
+				"    baseUrl: http://127.0.0.1:1/v1",
+				`    apiKey: ${JSON.stringify(CUSTOM_PROVIDER_PLACEHOLDER)}`,
+				models,
+			].join("\n");
+		const oneModelYml =
+			"    models:\n      - id: gateway-only\n        name: Gateway Only\n        contextWindow: 128000\n        maxTokens: 4096";
+		const emptyRosterYml = "    discovery:\n      type: openai-models-list";
+		const dropOpenai = (registry: ModelRegistry) => {
+			const listed = registry.getAvailable.bind(registry);
+			const all = registry.getAll.bind(registry);
+			vi.spyOn(registry, "getAvailable").mockImplementation(kind =>
+				listed(kind).filter(model => model.provider !== "openai"),
+			);
+			vi.spyOn(registry, "getAll").mockImplementation(kind =>
+				all(kind).filter(model => model.provider !== "openai"),
+			);
+		};
+
+		test("is refused while the named provider's endpoint lists nothing yet", async () => {
+			// `openai` has a key whether it keeps catalog rows or drops out of the catalog.
+			const listsNothing = await startOn(registry => {
+				const listed = registry.getAvailable.bind(registry);
+				vi.spyOn(registry, "getAvailable").mockImplementation(kind =>
+					listed(kind).filter(model => model.provider !== "openai"),
+				);
+			});
+			expect([listsNothing, await startOn(dropOpenai)]).toEqual([undefined, undefined]);
+		});
+
+		test("is refused when the named provider is typed in another case", async () => {
+			expect(await startOn(dropOpenai, `OpenAI/${bare}`)).toBeUndefined();
+		});
+
+		test("is no swap when the aggregator borrows credentials through an env alias", async () => {
+			const aggregatorAliasKeyed = await startOn(registry => {
+				const own = registry.hasConfiguredProviderAuth.bind(registry);
+				vi.spyOn(registry, "hasConfiguredProviderAuth").mockImplementation(
+					provider => provider !== "openai" || own(provider),
+				);
+			});
+			expect(getBundledModel(aggregatorAliasKeyed as never, flat.id as never)?.id).toBe(flat.id);
+		});
+
+		test("counts a keyed models.yml provider with models, typed in either case", async () => {
+			const modelsYml = customProvider("OpenAI", oneModelYml);
+			expect([
+				await startOn(() => {}, `OpenAI/${bare}`, { modelsYml, keyOpenai: false }),
+				await startOn(() => {}, `openai/${bare}`, { modelsYml, keyOpenai: false }),
+			]).toEqual([undefined, undefined]);
+		});
+
+		test("counts a keyed models.yml provider whose endpoint lists nothing, typed in either case", async () => {
+			const modelsYml = customProvider("OpenAI", emptyRosterYml);
+			expect([
+				await startOn(() => {}, `OpenAI/${bare}`, { modelsYml, keyOpenai: false }),
+				await startOn(() => {}, `openai/${bare}`, { modelsYml, keyOpenai: false }),
+			]).toEqual([undefined, undefined]);
+		});
+
+		test("judges the matched provider by its exact id, on the SDK and on a role", async () => {
+			// A keyed models.yml `OpenRouter` is not the bundled unkeyed `openrouter`: its key
+			// neither unlocks the bundled copy nor makes `OpenRouter/<id>` name it.
+			const modelsYml = customProvider("OpenRouter", oneModelYml);
+			expect([
+				await startOn(() => {}, flat.id, { modelsYml }),
+				await startOn(() => {}, `OpenRouter/${flat.id}`, { modelsYml }),
+				await roleOn(flat.id, { modelsYml }),
+				await roleOn(`OpenRouter/${flat.id}`, { modelsYml }),
+			]).toEqual([undefined, undefined, undefined, undefined]);
+		});
+
+		// A refusal must not break the fallback chain of the model the user asked for. The session starts on the
+		// chain, and says it did.
+		describe("reads the requested model's own fallback chain", () => {
+			/** A keyed `openai` chat model the chain can serve from, which is not the refused copy. */
+			const keyedEntry = getBundledModels("openai").find(
+				model => model.id.startsWith("gpt-") && !/[:@]/.test(model.id) && model.id !== bare,
+			);
+			if (!keyedEntry) throw new Error("Expected a second bundled openai chat model");
+			const entrySelector = `openai/${keyedEntry.id}`;
+			/** A session started for `modelPattern` with `chain` configured for the refused selector, given to `body`. */
+			const onChain = <T>(
+				chain: string[],
+				body: (context: {
+					session: AgentSession;
+					modelRegistry: ModelRegistry;
+					message: string | undefined;
+				}) => Promise<T> | T,
+				modelPattern = flat.id,
+			) =>
+				withoutAmbientCredentials(async () => {
+					const authStorage = createInMemoryAuthStorage();
+					authStoragesToClose.push(authStorage);
+					const modelRegistry = registryWith(authStorage, {});
+					const { session, modelFallbackMessage } = await createAgentSession({
+						cwd: tempDir,
+						agentDir: tempDir,
+						authStorage,
+						modelRegistry,
+						settings: Settings.isolated({ "retry.fallbackChains": { [flat.id]: chain } }),
+						sessionManager: SessionManager.inMemory(),
+						disableExtensionDiscovery: true,
+						extensions: [],
+						skills: [],
+						contextFiles: [],
+						promptTemplates: [],
+						slashCommands: [],
+						enableMCP: false,
+						enableLsp: false,
+						skipPythonPreflight: true,
+						rules: [],
+						preloadedCustomToolPaths: [],
+						toolNames: ["read"],
+						modelPattern,
+					});
+					try {
+						return await body({ session, modelRegistry, message: modelFallbackMessage });
+					} finally {
+						await session.dispose();
+						vi.restoreAllMocks();
+					}
+				});
+			const startWithChain = (chain: string[], modelPattern = flat.id) =>
+				onChain(
+					chain,
+					({ session, message }) => ({
+						started: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+						message,
+					}),
+					modelPattern,
+				);
+
+			test("starts on the first usable entry and says the refused model was not started", async () => {
+				// `openai` is keyed and lists its other models but not this id, so only the unkeyed kilo copy matches.
+				const { started, message } = await startWithChain([entrySelector]);
+				expect(started).toBe(entrySelector);
+				expect(message).toContain(`Model "${flat.id}" not started`);
+				expect(message).toContain("served by its retry.fallbackChains entry");
+			});
+
+			test("still refuses where the chain is empty", async () => {
+				const { started, message } = await startWithChain([]);
+				expect([started, message]).toEqual([undefined, expect.stringContaining(`"${flat.id}" not found (`)]);
+			});
+
+			test("still refuses where every entry is unusable", async () => {
+				const { started, message } = await startWithChain(["openai/gpt-planted-unserved-9", flat.id]);
+				expect([started, message]).toEqual([undefined, expect.stringContaining(`"${flat.id}" not found (`)]);
+			});
+
+			/** A chat model of `anthropic`, which has no credentials here. */
+			const unkeyedEntry = `anthropic/${getBundledModels("anthropic").find(model => model.id.startsWith("claude-"))?.id}`;
+
+			test("passes over an entry without credentials to the first that has them", async () => {
+				const { started, message } = await startWithChain([unkeyedEntry, entrySelector]);
+				expect(started).toBe(entrySelector);
+				expect(message).toContain(`Model "${flat.id}" not started`);
+			});
+
+			test("still refuses where no entry has credentials", async () => {
+				const { started, message } = await startWithChain([unkeyedEntry]);
+				expect([started, message]).toEqual([undefined, expect.stringContaining(`"${flat.id}" not found (`)]);
+			});
+
+			// The served entry is the selector's fallback, not the model the person asked for: the session's recovery
+			// marks it (`servingModel.isFallback`), announces it once as `retry_fallback_applied`, and asks for the
+			// selector again before each prompt.
+			test("marks the served entry as a fallback and announces it on the first run only", async () => {
+				const outcome = await onChain([entrySelector], async ({ session }) => {
+					const applied: Array<{ from: string; to: string; role: string }> = [];
+					session.subscribe(event => {
+						if (event.type === "retry_fallback_applied") {
+							applied.push({ from: event.from, to: event.to, role: event.role });
+						}
+					});
+					const before = session.servingModel?.isFallback;
+					const first = await promptModels(session, "first");
+					const second = await promptModels(session, "second");
+					return {
+						before,
+						after: session.servingModel?.isFallback,
+						first,
+						second,
+						applied,
+						recorded: session.sessionManager.getLastModelChange()?.fallbackOf?.selector,
+					};
+				});
+				expect(outcome).toEqual({
+					before: true,
+					after: true,
+					first: [entrySelector],
+					second: [entrySelector],
+					applied: [{ from: flat.id, to: entrySelector, role: flat.id }],
+					recorded: flat.id,
+				});
+			});
+
+			test("serves the requested selector again once its provider lists the model", async () => {
+				const outcome = await onChain([entrySelector], async ({ session, modelRegistry }) => {
+					const notices: string[] = [];
+					session.subscribe(event => {
+						if (event.type === "notice" && event.source === "model-router") notices.push(event.message);
+					});
+					const onFallback = await promptModels(session, "first");
+					// `openai` now lists the id the selector names.
+					const listed = { ...keyedEntry, id: bare, name: bare } as Model;
+					const all = modelRegistry.getAll.bind(modelRegistry);
+					const available = modelRegistry.getAvailable.bind(modelRegistry);
+					vi.spyOn(modelRegistry, "getAll").mockImplementation(kind => [...all(kind), listed]);
+					vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [...available(kind), listed]);
+					const restored = await promptModels(session, "second");
+					return { onFallback, restored, isFallback: session.servingModel?.isFallback, notices };
+				});
+				expect(outcome).toEqual({
+					onFallback: [entrySelector],
+					restored: [flat.id],
+					isFallback: false,
+					notices: [expect.stringContaining(`Model "${flat.id}" is available again`)],
+				});
+			});
+
+			/** A session started for `@review`, the role set to `role` with `chain` as its own chain, given to `body`. */
+			const onRole = <T>(
+				role: string,
+				chain: string[],
+				body: (context: {
+					session: AgentSession;
+					modelRegistry: ModelRegistry;
+					message: string | undefined;
+				}) => Promise<T> | T,
+			) =>
+				withoutAmbientCredentials(async () => {
+					const authStorage = createInMemoryAuthStorage();
+					authStoragesToClose.push(authStorage);
+					const modelRegistry = registryWith(authStorage, {});
+					const { session, modelFallbackMessage } = await createAgentSession({
+						cwd: tempDir,
+						agentDir: tempDir,
+						authStorage,
+						modelRegistry,
+						settings: Settings.isolated({
+							modelRoles: { review: role },
+							"retry.fallbackChains": { review: chain },
+						}),
+						sessionManager: SessionManager.inMemory(),
+						disableExtensionDiscovery: true,
+						extensions: [],
+						skills: [],
+						contextFiles: [],
+						promptTemplates: [],
+						slashCommands: [],
+						enableMCP: false,
+						enableLsp: false,
+						skipPythonPreflight: true,
+						rules: [],
+						preloadedCustomToolPaths: [],
+						toolNames: ["read"],
+						modelPattern: "@review",
+					});
+					try {
+						return await body({ session, modelRegistry, message: modelFallbackMessage });
+					} finally {
+						await session.dispose();
+						vi.restoreAllMocks();
+					}
+				});
+
+			// A role with its own chain keeps serving that chain when its model is refused: the chain serves as the role
+			// selector's fallback, like every other path.
+			test("a role whose model is refused serves its chain as the role selector's fallback", async () => {
+				const outcome = await onRole(flat.id, [entrySelector], async ({ session, message }) => {
+					const applied: Array<{ from: string; to: string; role: string }> = [];
+					session.subscribe(event => {
+						if (event.type === "retry_fallback_applied") {
+							applied.push({ from: event.from, to: event.to, role: event.role });
+						}
+					});
+					const started = session.model ? `${session.model.provider}/${session.model.id}` : undefined;
+					const isFallback = session.servingModel?.isFallback;
+					const first = await promptModels(session, "first");
+					const second = await promptModels(session, "second");
+					return {
+						started,
+						message,
+						isFallback,
+						recorded: session.sessionManager.getLastModelChange()?.fallbackOf?.selector,
+						first,
+						second,
+						applied,
+					};
+				});
+				expect(outcome).toEqual({
+					started: entrySelector,
+					message: expect.stringContaining('Model "@review" not started ('),
+					isFallback: true,
+					recorded: "@review",
+					first: [entrySelector],
+					second: [entrySelector],
+					applied: [{ from: "@review", to: entrySelector, role: "review" }],
+				});
+			});
+
+			test("a refused role returns to its model once its provider lists it", async () => {
+				const outcome = await onRole(flat.id, [entrySelector], async ({ session, modelRegistry }) => {
+					const onFallback = await promptModels(session, "first");
+					const listed = { ...keyedEntry, id: bare, name: bare } as Model;
+					const all = modelRegistry.getAll.bind(modelRegistry);
+					const available = modelRegistry.getAvailable.bind(modelRegistry);
+					vi.spyOn(modelRegistry, "getAll").mockImplementation(kind => [...all(kind), listed]);
+					vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [...available(kind), listed]);
+					const restored = await promptModels(session, "second");
+					return { onFallback, restored, isFallback: session.servingModel?.isFallback };
+				});
+				expect(outcome).toEqual({ onFallback: [entrySelector], restored: [flat.id], isFallback: false });
+			});
+
+			test("a role whose model is not refused keeps its chain as its own candidates, unmarked", async () => {
+				// The control: the role's model is one the catalog lacks, no other provider's copy.
+				const outcome = await onRole("openai/gpt-planted-unserved-9", [entrySelector], ({ session, message }) => ({
+					started: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+					message,
+					isFallback: session.servingModel?.isFallback,
+				}));
+				expect(outcome).toEqual({ started: entrySelector, message: undefined, isFallback: false });
+			});
+
+			// A selector whose model has no credentials, and is no other provider's copy: `anthropic/<id>` with
+			// `anthropic` unkeyed. Its own chain names a keyed `openai` model, and the session runs on another keyed one.
+			describe("a model without credentials", () => {
+				const [startModel, chainModel] = getBundledModels("openai").filter(
+					model => model.id.startsWith("gpt-") && !/[:@]/.test(model.id) && model.id !== bare,
+				);
+				const claude = getBundledModels("anthropic").find(model => model.id.startsWith("claude-"));
+				if (!startModel || !chainModel || !claude) throw new Error("Expected bundled openai and anthropic models");
+				const keyless = `anthropic/${claude.id}`;
+				const chainEntry = `openai/${chainModel.id}`;
+				const startSelector = `openai/${startModel.id}`;
+				/** A session started for `modelPattern`, `chain` configured for the keyless selector, given to `body`. */
+				const onKeyless = <T>(
+					chain: string[],
+					body: (session: AgentSession, settings: Settings) => Promise<T> | T,
+					options: { modelPattern?: string; settings?: Record<string, unknown> } = {},
+				) =>
+					withoutAmbientCredentials(async () => {
+						const authStorage = createInMemoryAuthStorage();
+						authStoragesToClose.push(authStorage);
+						const modelRegistry = registryWith(authStorage, {});
+						const settings = Settings.isolated({
+							"retry.fallbackChains": { [keyless]: chain },
+							...options.settings,
+						});
+						const { session } = await createAgentSession({
+							cwd: tempDir,
+							agentDir: tempDir,
+							authStorage,
+							modelRegistry,
+							settings,
+							sessionManager: SessionManager.inMemory(),
+							disableExtensionDiscovery: true,
+							extensions: [],
+							skills: [],
+							contextFiles: [],
+							promptTemplates: [],
+							slashCommands: [],
+							enableMCP: false,
+							enableLsp: false,
+							skipPythonPreflight: true,
+							rules: [],
+							preloadedCustomToolPaths: [],
+							toolNames: ["read"],
+							modelPattern: options.modelPattern ?? startSelector,
+						});
+						try {
+							return await body(session, settings);
+						} finally {
+							await session.dispose();
+							vi.restoreAllMocks();
+						}
+					});
+				/** Runs `command` at a session started on `startSelector`; reports the model, the armed target and the output. */
+				const typed = (command: string, chain: string[]) =>
+					onKeyless(chain, async (session, settings) => {
+						const output: string[] = [];
+						await executeAcpBuiltinSlashCommand(command, {
+							session,
+							sessionManager: session.sessionManager,
+							settings,
+							cwd: tempDir,
+							output: (text: string) => {
+								output.push(text);
+							},
+							refreshCommands: () => {},
+							reloadPlugins: async () => {},
+						});
+						const prewalk = session.getPrewalkState()?.target;
+						return {
+							model: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+							prewalk: prewalk ? `${prewalk.provider}/${prewalk.id}` : undefined,
+							isFallback: session.servingModel?.isFallback,
+							output,
+						};
+					});
+				const notice = `Model "${keyless}" not started (${keyless} has no credentials); served by its retry.fallbackChains entry`;
+
+				test("`/model` serves the selector's chain entry, marked", async () => {
+					const { model, isFallback, output } = await typed(`/model ${keyless}`, [chainEntry]);
+					expect({ model, isFallback, output }).toEqual({
+						model: chainEntry,
+						isFallback: true,
+						output: [notice, `Model set to ${chainEntry}.`],
+					});
+				});
+
+				test("`/switch` serves the selector's chain entry, marked", async () => {
+					const { model, isFallback, output } = await typed(`/switch ${keyless}`, [chainEntry]);
+					expect({ model, isFallback, output }).toEqual({
+						model: chainEntry,
+						isFallback: true,
+						output: [notice, `Session-only model: ${chainEntry}.`],
+					});
+				});
+
+				test("`/prewalk` arms the selector's chain entry", async () => {
+					const { prewalk, output } = await typed(`/prewalk ${keyless}`, [chainEntry]);
+					expect(prewalk).toBe(chainEntry);
+					expect(output[0]).toBe(notice);
+				});
+
+				test("a configured prewalk target arms the selector's chain entry", async () => {
+					const armed = await onKeyless(
+						[chainEntry],
+						async session => {
+							await session.newSession();
+							const target = session.getPrewalkState()?.target;
+							return target ? `${target.provider}/${target.id}` : undefined;
+						},
+						{ settings: { "prewalk.into": keyless, "prewalk.enabled": true } },
+					);
+					expect(armed).toBe(chainEntry);
+				});
+
+				test("`/model` keeps No API key where the chain is empty", async () => {
+					// The control: nothing to serve, so the refusal stands and the session keeps its model.
+					const { model, output } = await typed(`/model ${keyless}`, []);
+					expect(model).toBe(startSelector);
+					expect(output.join("\n")).toContain(`No API key for ${keyless}`);
+				});
+
+				test("startup passes over the model to its chain entry and marks it a fallback", async () => {
+					const outcome = await onKeyless(
+						[chainEntry],
+						async session => {
+							const applied: Array<{ from: string; to: string }> = [];
+							session.subscribe(event => {
+								if (event.type === "retry_fallback_applied") applied.push({ from: event.from, to: event.to });
+							});
+							const requests = await promptModels(session, "first");
+							return { requests, isFallback: session.servingModel?.isFallback, applied };
+						},
+						{ modelPattern: keyless },
+					);
+					expect(outcome).toEqual({
+						requests: [chainEntry],
+						isFallback: true,
+						applied: [{ from: expect.stringContaining(keyless), to: chainEntry }],
+					});
+				});
+			});
+
+			// `--prewalk-into` and `prewalk.into` at launch reach `resolvePrewalkTarget` (main.ts, and sdk.ts for a
+			// target deferred until extensions load), not the session's own resolution, so they read the target's
+			// chain there too. `openai` is keyed and lists its other models; the chain's entry is a keyed `anthropic`
+			// model, and the session starts on another one.
+			describe("a prewalk target at launch", () => {
+				const [startModel, chainModel] = getBundledModels("anthropic").filter(model =>
+					model.id.startsWith("claude-"),
+				);
+				if (!startModel || !chainModel) throw new Error("Expected two bundled anthropic chat models");
+				const chainEntry = `anthropic/${chainModel.id}`;
+				const startSelector = `anthropic/${startModel.id}`;
+				/**
+				 * The prewalk target a session armed under `settingsValues`, its prewalk warnings, and the selector its
+				 * fallback asks for again (`Prewalk.fallbackOf.selector`).
+				 */
+				const launchWith = (
+					settingsValues: Record<string, unknown>,
+					start: (context: {
+						modelRegistry: ModelRegistry;
+						settings: Settings;
+					}) => Promise<Partial<Parameters<typeof createAgentSession>[0]>>,
+				) =>
+					withoutAmbientCredentials(async () => {
+						const authStorage = createInMemoryAuthStorage();
+						authStoragesToClose.push(authStorage);
+						const modelRegistry = registryWith(authStorage, {});
+						authStorage.keys.setRuntime("anthropic", "anthropic-key");
+						const settings = Settings.isolated(settingsValues);
+						const warnings: string[] = [];
+						const { session } = await createAgentSession({
+							...(await start({ modelRegistry, settings })),
+							cwd: tempDir,
+							agentDir: tempDir,
+							authStorage,
+							modelRegistry,
+							settings,
+							sessionManager: SessionManager.inMemory(),
+							onPrewalkWarning: warning => warnings.push(warning),
+							disableExtensionDiscovery: true,
+							extensions: [],
+							skills: [],
+							contextFiles: [],
+							promptTemplates: [],
+							slashCommands: [],
+							enableMCP: false,
+							enableLsp: false,
+							skipPythonPreflight: true,
+							rules: [],
+							preloadedCustomToolPaths: [],
+							toolNames: ["read"],
+						});
+						try {
+							const state = session.getPrewalkState();
+							const target = state?.target;
+							return {
+								armed: target ? `${target.provider}/${target.id}` : undefined,
+								warnings,
+								asksAgainFor: state?.fallbackOf?.selector,
+							};
+						} finally {
+							await session.dispose();
+							vi.restoreAllMocks();
+						}
+					});
+				/** {@link launchWith}, with `chain` configured for the refused selector. */
+				const launch = (chain: string[], start: Parameters<typeof launchWith>[1]) =>
+					launchWith({ "retry.fallbackChains": { [flat.id]: chain } }, start);
+				const deferred = async () => ({
+					modelPattern: startSelector,
+					deferredPrewalk: { target: flat.id, patterns: [flat.id] },
+				});
+				const cli = async ({ modelRegistry, settings }: { modelRegistry: ModelRegistry; settings: Settings }) =>
+					buildCliSessionOptions(
+						parseArgs(["--model", startSelector, "--prewalk-into", flat.id]),
+						[],
+						SessionManager.inMemory(),
+						modelRegistry,
+						settings,
+					);
+
+				test("a deferred target arms the chain's entry and says the refused model was not started", async () => {
+					const { armed, warnings } = await launch([chainEntry], deferred);
+					expect(armed).toBe(chainEntry);
+					expect(warnings).toEqual([expect.stringContaining(`Model "${flat.id}" not started`)]);
+				});
+
+				test("`--prewalk-into` arms the chain's entry", async () => {
+					const { armed } = await launch([chainEntry], cli);
+					expect(armed).toBe(chainEntry);
+				});
+
+				test("a deferred target still arms nothing where the chain is empty", async () => {
+					const { armed, warnings } = await launch([], deferred);
+					expect(armed).toBeUndefined();
+					expect(warnings).toEqual([expect.stringContaining(`prewalk disabled — Model "${flat.id}" not found`)]);
+				});
+
+				/** The plan-yolo hand-off `buildSessionOptions` gives `--plan-yolo --plan-yolo-into <refused selector>`. */
+				const planYoloInto = (chain: string[]) =>
+					withoutAmbientCredentials(async () => {
+						const authStorage = createInMemoryAuthStorage();
+						authStoragesToClose.push(authStorage);
+						const modelRegistry = registryWith(authStorage, {});
+						authStorage.keys.setRuntime("anthropic", "anthropic-key");
+						try {
+							const options = await buildCliSessionOptions(
+								parseArgs(["--model", startSelector, "--plan-yolo", "--plan-yolo-into", flat.id]),
+								[],
+								SessionManager.inMemory(),
+								modelRegistry,
+								Settings.isolated({ "retry.fallbackChains": { [flat.id]: chain } }),
+							);
+							const target = options.planYolo?.target;
+							return {
+								target: target ? `${target.provider}/${target.id}` : undefined,
+								fallbackOf: options.planYolo?.fallbackOf?.selector,
+							};
+						} catch (error) {
+							return { error: error instanceof Error ? error.message : String(error) };
+						}
+					});
+
+				test("`--plan-yolo-into` hands off to the chain's entry, as the selector's fallback", async () => {
+					expect(await planYoloInto([chainEntry])).toEqual({ target: chainEntry, fallbackOf: flat.id });
+				});
+
+				test("`--plan-yolo-into` still refuses where the chain is empty", async () => {
+					expect(await planYoloInto([])).toEqual({
+						error: expect.stringContaining(`Model "${flat.id}" not found`),
+					});
+				});
+
+				/**
+				 * The target `--model <startSelector> --prewalk-into <target>` arms, where `role` names the refused selector
+				 * and its chain names `chainEntry`: `--model` rewrites the session's `default`, so a `default` target must
+				 * be read as the launch read it. Reports the armed target and the selector the session asks for again.
+				 */
+				const launchRoleTarget = (target: string, role: string) =>
+					launchWith(
+						{ modelRoles: { [role]: flat.id }, "retry.fallbackChains": { [role]: [chainEntry] } },
+						async ({ modelRegistry, settings }) =>
+							buildCliSessionOptions(
+								parseArgs(["--model", startSelector, "--prewalk-into", target]),
+								[],
+								SessionManager.inMemory(),
+								modelRegistry,
+								settings,
+							),
+					).then(({ armed, asksAgainFor }) => ({ armed, asksAgainFor }));
+
+				for (const target of ["@default", "default"]) {
+					test(`\`--prewalk-into ${target}\` with \`--model\` arms the default role's chain entry`, async () => {
+						expect(await launchRoleTarget(target, "default")).toEqual({
+							armed: chainEntry,
+							asksAgainFor: flat.id,
+						});
+					});
+				}
+
+				test("`--prewalk-into @review` arms the review role's chain entry", async () => {
+					// The control: `--model` leaves `review` as it was, so the role reads the same either way.
+					expect(await launchRoleTarget("@review", "review")).toEqual({
+						armed: chainEntry,
+						asksAgainFor: "@review",
+					});
+				});
+
+				test("a deferred `@default` target arms the default role's chain entry as the launch read it", async () => {
+					const { armed, asksAgainFor } = await launchWith(
+						{ modelRoles: { default: startSelector }, "retry.fallbackChains": { default: [chainEntry] } },
+						async ({ settings }) => ({
+							modelPattern: startSelector,
+							deferredPrewalk: {
+								target: "@default",
+								patterns: [flat.id],
+								roleLookup: {
+									getModelRole: (role: string) => (role === "default" ? flat.id : settings.getModelRole(role)),
+								},
+							},
+						}),
+					);
+					expect({ armed, asksAgainFor }).toEqual({ armed: chainEntry, asksAgainFor: flat.id });
+				});
+
+				// A role that names the default role (`review = @default`) reads `default` as the launch read it too, and
+				// the session asks again for that, not for `@review`, which the settings `--model` rewrote now expand to
+				// `--model`'s model.
+				test("`--prewalk-into @review`, where review names `@default`, arms and asks again for the default role as the launch read it", async () => {
+					const { armed, asksAgainFor } = await launchWith(
+						{
+							modelRoles: { review: "@default", default: flat.id },
+							"retry.fallbackChains": { review: [chainEntry] },
+						},
+						async ({ modelRegistry, settings }) =>
+							buildCliSessionOptions(
+								parseArgs(["--model", startSelector, "--prewalk-into", "@review"]),
+								[],
+								SessionManager.inMemory(),
+								modelRegistry,
+								settings,
+							),
+					);
+					expect({ armed, asksAgainFor }).toEqual({ armed: chainEntry, asksAgainFor: flat.id });
+				});
+
+				// A role whose model is on a disabled provider keeps the refusal a typed role target keeps: its chain is
+				// not walked, and the warning names the disabled provider.
+				describe("a role target on a disabled provider", () => {
+					const google = getBundledModels("google").find(model => model.id.startsWith("gemini-"));
+					if (!google) throw new Error("Expected a bundled google gemini model");
+					/** What `--model <startSelector> --prewalk-into <target>` arms, and its launch warnings. */
+					const launchDisabled = (target: string, role: string, disabledProviders: string[]) => {
+						const launchWarnings: string[] = [];
+						return launchWith(
+							{
+								modelRoles: { [role]: `google/${google.id}` },
+								"retry.fallbackChains": { [role]: [chainEntry] },
+								disabledProviders,
+							},
+							async ({ modelRegistry, settings }) =>
+								buildCliSessionOptions(
+									parseArgs(["--model", startSelector, "--prewalk-into", target]),
+									[],
+									SessionManager.inMemory(),
+									modelRegistry,
+									settings,
+									warning => launchWarnings.push(warning),
+								),
+						).then(({ armed }) => ({ armed, warnings: launchWarnings }));
+					};
+
+					for (const [target, role] of [
+						["@default", "default"],
+						["default", "default"],
+						["@review", "review"],
+					]) {
+						test(`\`--prewalk-into ${target}\` keeps prewalk disabled`, async () => {
+							expect(await launchDisabled(target, role, ["google"])).toEqual({
+								armed: undefined,
+								warnings: ['prewalk disabled — provider "google" is disabled'],
+							});
+						});
+					}
+
+					test("`--prewalk-into @review` serves the chain where nothing is disabled", async () => {
+						// The control: the role's google model has no credentials, so with google enabled the chain serves.
+						const { armed } = await launchDisabled("@review", "review", []);
+						expect(armed).toBe(chainEntry);
+					});
+				});
+
+				// A `default` role that is a list, captured at launch: its chain serves while none of its models can, and
+				// the session returns to the list's first model once it can, asked for as a list, not as one selector.
+				describe("a captured role list", () => {
+					const listValue = "anthropic/claude-sonnet-4-5,anthropic/review-original-absent-42";
+					const openaiStart = getBundledModels("openai").find(
+						model => model.id.startsWith("gpt-") && model.id !== "gpt-4" && !/[:@]/.test(model.id),
+					);
+					if (!openaiStart) throw new Error("Expected a bundled openai chat model");
+					const startOpenai = `openai/${openaiStart.id}`;
+					/**
+					 * `--model <openai> --prewalk-into <target>`, `default` the list, its chain `[openai/gpt-4]`, anthropic
+					 * without credentials: one prompt that writes a file (the handoff), then anthropic gets credentials, then
+					 * one more prompt. Reports each prompt's requests and the second answer's attribution.
+					 */
+					const handOffThenCredentials = (target: string, defaultValue = listValue) =>
+						withoutAmbientCredentials(async () => {
+							const authStorage = createInMemoryAuthStorage();
+							authStoragesToClose.push(authStorage);
+							const modelRegistry = registryWith(authStorage, {});
+							const settings = Settings.isolated({
+								modelRoles: { default: defaultValue },
+								"retry.fallbackChains": { default: ["openai/gpt-4"] },
+							});
+							const options = await buildCliSessionOptions(
+								parseArgs(["--model", startOpenai, "--prewalk-into", target]),
+								[],
+								SessionManager.inMemory(tempDir),
+								modelRegistry,
+								settings,
+								() => {},
+							);
+							const { session } = await createAgentSession({
+								...options,
+								cwd: tempDir,
+								agentDir: tempDir,
+								authStorage,
+								modelRegistry,
+								settings,
+								// The session's working directory is `tempDir`, so the write below lands there, not in the package.
+								sessionManager: SessionManager.inMemory(tempDir),
+								disableExtensionDiscovery: true,
+								extensions: [],
+								skills: [],
+								contextFiles: [],
+								promptTemplates: [],
+								slashCommands: [],
+								enableMCP: false,
+								enableLsp: false,
+								skipPythonPreflight: true,
+								rules: [],
+								preloadedCustomToolPaths: [],
+								toolNames: ["read", "write"],
+							});
+							try {
+								if (!schedulerClockMocked) {
+									mockSchedulerWaitWithClock();
+									schedulerClockMocked = true;
+								}
+								const requests: string[] = [];
+								let wrote = false;
+								const mock = createMockModel();
+								session.agent.streamFn = (model, context, streamOptions) => {
+									requests.push(`${model.provider}/${model.id}`);
+									mock.push(
+										wrote
+											? { content: ["done"] }
+											: {
+													content: [
+														{
+															type: "toolCall",
+															id: "write-1",
+															name: "write",
+															arguments: { path: path.join(tempDir, "notes.txt"), content: "notes\n" },
+														},
+													],
+													stopReason: "toolUse",
+												},
+									);
+									wrote = true;
+									return mock.stream(model, context, streamOptions);
+								};
+								await session.prompt("Write the notes");
+								await session.waitForIdle();
+								const first = requests.splice(0);
+								authStorage.keys.setRuntime("anthropic", "anthropic-key");
+								await session.prompt("Continue");
+								await session.waitForIdle();
+								return { first, second: requests.splice(0), isFallback: session.servingModel?.isFallback };
+							} finally {
+								await session.dispose();
+								vi.restoreAllMocks();
+							}
+						});
+
+					for (const target of ["@default", "default"]) {
+						test(`\`--prewalk-into ${target}\` returns to the list's first model once it has credentials`, async () => {
+							expect(await handOffThenCredentials(target)).toEqual({
+								first: [startOpenai, "openai/gpt-4"],
+								second: ["anthropic/claude-sonnet-4-5"],
+								isFallback: false,
+							});
+						});
+					}
+
+					test("`--prewalk-into @default` naming one model returns to it once it has credentials", async () => {
+						// The control: a `default` of one model, saved and asked for as one selector, returned before too.
+						expect(await handOffThenCredentials("@default", "anthropic/claude-sonnet-4-5")).toEqual({
+							first: [startOpenai, "openai/gpt-4"],
+							second: ["anthropic/claude-sonnet-4-5"],
+							isFallback: false,
+						});
+					});
+				});
+			});
+
+			// `--model <refused selector>:<level>` (`omp -p` takes the same path): the generic not-found result carries no
+			// refused copy, and the colon used to stop the launch before the chain was read. A valid suffix keeps its
+			// level through the deferred selection; an invalid one is no level, so it serves no chain.
+			describe("a refused selector with a thinking suffix at launch", () => {
+				const [chainModel] = getBundledModels("anthropic").filter(model => model.id.startsWith("claude-"));
+				if (!chainModel) throw new Error("Expected a bundled anthropic chat model");
+				const chainEntry = `anthropic/${chainModel.id}`;
+				/** The model and thinking level `--model <model>` starts on, or the launch's exit codes and error output. */
+				const cliStart = (model: string, provider?: string) =>
+					withoutAmbientCredentials(async () => {
+						const authStorage = createInMemoryAuthStorage();
+						authStoragesToClose.push(authStorage);
+						const modelRegistry = registryWith(authStorage, {});
+						authStorage.keys.setRuntime("anthropic", "anthropic-key");
+						const settings = Settings.isolated({ "retry.fallbackChains": { [flat.id]: [chainEntry] } });
+						const exits: number[] = [];
+						const errors: string[] = [];
+						vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
+							exits.push(code ?? 0);
+							throw new Error(`launch exited with ${code}`);
+						});
+						vi.spyOn(process.stderr, "write").mockImplementation(((text: string | Uint8Array) => {
+							errors.push(String(text));
+							return true;
+						}) as typeof process.stderr.write);
+						try {
+							const options = await buildCliSessionOptions(
+								parseArgs([...(provider ? ["--provider", provider] : []), "--model", model]),
+								[],
+								SessionManager.inMemory(),
+								modelRegistry,
+								settings,
+							);
+							vi.restoreAllMocks();
+							const { session } = await createAgentSession({
+								...options,
+								cwd: tempDir,
+								agentDir: tempDir,
+								authStorage,
+								modelRegistry,
+								settings,
+								sessionManager: SessionManager.inMemory(),
+								disableExtensionDiscovery: true,
+								extensions: [],
+								skills: [],
+								contextFiles: [],
+								promptTemplates: [],
+								slashCommands: [],
+								enableMCP: false,
+								enableLsp: false,
+								skipPythonPreflight: true,
+								rules: [],
+								preloadedCustomToolPaths: [],
+								toolNames: ["read"],
+							});
+							try {
+								return {
+									started: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+									thinking: String(session.configuredThinkingLevel()),
+									isFallback: session.servingModel?.isFallback,
+								};
+							} finally {
+								await session.dispose();
+							}
+						} catch {
+							return { exits, error: errors.join("") };
+						} finally {
+							vi.restoreAllMocks();
+						}
+					});
+
+				for (const level of ["high", "auto"] as const) {
+					test(`\`--model <selector>:${level}\` starts on the chain's entry at that level`, async () => {
+						expect(await cliStart(`${flat.id}:${level}`)).toEqual({
+							started: chainEntry,
+							thinking: level,
+							isFallback: true,
+						});
+					});
+				}
+
+				test("`--model <selector>:<invalid level>` serves no chain", async () => {
+					// The control: an invalid thinking suffix is no level, so the refused copy's chain does not serve it.
+					// The launch defers it as an id with a colon, as every `--model` whose colon names no thinking level
+					// is deferred (an extension may register that id), and the session starts on no model.
+					const outcome = await cliStart(`${flat.id}:bogus`);
+					expect(outcome).toEqual({ started: undefined, thinking: "high", isFallback: undefined });
+				});
+
+				// `--provider openai` with a model that already names `openai/`: the selector is `openai/<id>`, never
+				// `openai/openai/<id>`, for the refused-copy check as for the deferral.
+				for (const level of ["high", "auto"] as const) {
+					test(`\`--provider openai --model <selector>:${level}\` starts on the chain's entry at that level`, async () => {
+						expect(await cliStart(`${flat.id}:${level}`, "openai")).toEqual({
+							started: chainEntry,
+							thinking: level,
+							isFallback: true,
+						});
+					});
+				}
+
+				test("`--provider openai --model <id>:high` without the prefix starts on the chain's entry", async () => {
+					// The control: the unprefixed id already worked.
+					expect(await cliStart(`${flat.id.slice("openai/".length)}:high`, "openai")).toEqual({
+						started: chainEntry,
+						thinking: "high",
+						isFallback: true,
+					});
+				});
+			});
+
+			// A launch prewalk target and a typed `/prewalk` decide a target the same way, by construction: both resolve
+			// it through `resolvePrewalkSelector` (a list entry by entry, each through `resolveTypedModelSelector`), the
+			// launch with the role as the launch read it. Each case goes through the launch (live, and deferred until
+			// extensions load) and through `/prewalk` at a session; every pair must agree on the armed model and the kind
+			// of message, and give the case's expected outcome. `openai` is keyed and lists its other models; the chain
+			// names keyed openai/gpt-4-turbo; the launch passes `--model openai/gpt-4`, which rewrites `default`.
+			describe("a role target decided the same at launch and typed", () => {
+				const gemini = getBundledModels("google").find(model => model.id.startsWith("gemini-"));
+				if (!gemini) throw new Error("Expected a bundled google gemini model");
+				const chainEntry = "openai/gpt-4-turbo";
+				const start = "openai/gpt-4";
+				const keyed = "anthropic/claude-fable-5";
+				const keyless = `google/${gemini.id}`;
+				if (!getBundledModel("cursor", "default" as never))
+					throw new Error("Expected a bundled cursor/default model");
+				if (!getBundledModels("kilo").some(model => model.id === keyed))
+					throw new Error(`Expected kilo to list ${keyed}`);
+				interface RoleShape {
+					name: string;
+					value: string;
+					disabledProviders: string[];
+					keys: string[];
+					/**
+					 * What every path must give: the chain's entry with its notice, or nothing with "provider disabled". A
+					 * refused copy is a match the chain serves, as a model without credentials is; "provider disabled"
+					 * is only for a role whose matches are all on disabled providers.
+					 */
+					expected: "chain served" | "provider disabled";
+				}
+				const shapes: RoleShape[] = [
+					{
+						name: "absent id on a disabled provider",
+						value: "google/absent-model-xyz-42",
+						disabledProviders: ["google"],
+						keys: [],
+						expected: "chain served",
+					},
+					{
+						name: "disabled match, enabled uncredentialed copy",
+						value: "claude-fable-5-1",
+						disabledProviders: ["anthropic"],
+						keys: [],
+						expected: "chain served",
+					},
+					{
+						name: "keyed model on a disabled provider",
+						value: keyed,
+						disabledProviders: ["anthropic"],
+						keys: ["anthropic"],
+						expected: "provider disabled",
+					},
+					{
+						name: "keyless model on an enabled provider",
+						value: keyless,
+						disabledProviders: [],
+						keys: [],
+						expected: "chain served",
+					},
+					{
+						name: "mixed: disabled keyed, then keyless",
+						value: `${keyed},${keyless}`,
+						disabledProviders: ["anthropic"],
+						keys: ["anthropic"],
+						expected: "chain served",
+					},
+					{
+						name: "mixed: keyless, then disabled keyed",
+						value: `${keyless},${keyed}`,
+						disabledProviders: ["anthropic"],
+						keys: ["anthropic"],
+						expected: "chain served",
+					},
+					{
+						name: "mixed: refused copy, then disabled keyed",
+						value: `${flat.id},${keyed}`,
+						disabledProviders: ["anthropic"],
+						keys: ["anthropic"],
+						expected: "chain served",
+					},
+					{
+						name: "mixed: disabled keyed, then refused copy",
+						value: `${keyed},${flat.id}`,
+						disabledProviders: ["anthropic"],
+						keys: ["anthropic"],
+						expected: "chain served",
+					},
+					// With cursor keyed, `cursor/default` is a model with credentials whose id is the bare word `default`:
+					// a bare `default` target still names the role, as the launch reads it.
+					{
+						name: "a credentialed model whose id is the bare role name",
+						value: keyless,
+						disabledProviders: [],
+						keys: ["cursor"],
+						expected: "chain served",
+					},
+					// Aggregators (kilo, openrouter, vercel-ai-gateway) list `anthropic/claude-fable-5` too, but a provider-qualified
+					// pattern is locked to its provider: their rows are no refused copy, so the role's only match is on the
+					// disabled provider.
+					{
+						name: "a model its disabled provider and aggregators list, no key",
+						value: keyed,
+						disabledProviders: ["anthropic"],
+						keys: [],
+						expected: "provider disabled",
+					},
+				];
+				const spellings = [
+					{ target: "@default", role: "default" },
+					{ target: "default", role: "default" },
+					{ target: "@review", role: "review" },
+				];
+				type Path = "launch" | "deferred" | "typed";
+				/** The kind of message a prewalk outcome gave. */
+				const kindOf = (messages: string[]): string => {
+					const text = messages.join("\n").toLowerCase();
+					if (text.includes("served by its retry.fallbackchains entry")) return "chain served";
+					if (text.includes("is disabled")) return "provider disabled";
+					if (text.includes("no api key")) return "no API key";
+					if (text.includes("not found")) return "not found";
+					return "none";
+				};
+				const sessionOptions = {
+					cwd: tempDir,
+					agentDir: tempDir,
+					disableExtensionDiscovery: true,
+					extensions: [],
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableMCP: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					rules: [],
+					preloadedCustomToolPaths: [],
+					toolNames: ["read"],
+				};
+				/** A prewalk target, the settings it is decided under, and what every path must give. */
+				interface PrewalkCase {
+					/** The row's first column. */
+					name: string;
+					target: string;
+					/** `modelRoles` as the launch reads them, before `--model` rewrites `default`. */
+					roles: Record<string, string>;
+					chains: Record<string, string[]>;
+					disabledProviders: string[];
+					keys: string[];
+					/** What every prewalk path must arm and the kind of message it must give, as `<armed>, <kind>`. */
+					expected: string;
+					/**
+					 * The target is a role alias, which `--model <target>` and the stdio gateway serve too: `--model`'s first
+					 * request, and the gateway's first candidate with credentials, must be `expected`'s model (`none`: the
+					 * launch stops, the gateway has no candidate).
+					 */
+					aliasPaths?: boolean;
+					/** After the prewalk handoff, `provider` gains credentials, and the next request must go to `model`. */
+					returnsTo?: { provider: string; model: string };
+					/**
+					 * `--model <target>` once each `failing` model answers 429, and again once each answers 503: its
+					 * requests, in order, must be `requests` (the order a literal `provider/id` role with the same chains
+					 * walks).
+					 */
+					failover?: { failing: string[]; requests: string[] };
+					/**
+					 * The target names `runtime-provider`, which only `providerExtension` registers: every path loads it, and
+					 * the launch (`buildCliSessionOptions`, main.ts) must defer the target until extensions load and resolve
+					 * it through main.ts' own `deferredPrewalk`.
+					 */
+					extension?: boolean;
+					/**
+					 * The armed target's thinking level and the selector the session asks for again before each prompt
+					 * (`fallbackOf.selector`), as `<level>, asks again for <selector>`: `typed` for `/prewalk`, `launch` for
+					 * the launch and the deferred launch, where it differs (else `typed` on every path, which must agree).
+					 */
+					detail?: { typed: string; launch?: string };
+					/** Further settings for every path (`modelProviderOrder`, ...). */
+					settings?: Record<string, unknown>;
+				}
+				/** The two runtime failures a failover row runs, as a provider's error reads. */
+				const runtimeFailures = [
+					{ status: 429, error: "429 rate_limit_error: rate limit exceeded" },
+					{ status: 503, error: "overloaded_error: provider returned error 503" },
+				] as const;
+				/** A case's credentials and settings; `rewriteDefault` reads `default` as `--model openai/gpt-4` rewrote it. */
+				const caseSetup = (prewalkCase: PrewalkCase, rewriteDefault: boolean) => {
+					const authStorage = createInMemoryAuthStorage();
+					authStoragesToClose.push(authStorage);
+					const modelRegistry = registryWith(authStorage, {});
+					for (const provider of prewalkCase.keys) authStorage.keys.setRuntime(provider, `${provider}-key`);
+					const roles = { ...prewalkCase.roles };
+					if (rewriteDefault && roles.default !== undefined) roles.default = start;
+					const settings = Settings.isolated({
+						modelRoles: roles,
+						"retry.fallbackChains": prewalkCase.chains,
+						disabledProviders: prewalkCase.disabledProviders,
+						...(prewalkCase.failover
+							? { "retry.enabled": true, "retry.baseDelayMs": 1, "retry.maxRetries": 1 }
+							: {}),
+						...prewalkCase.settings,
+					});
+					return { authStorage, modelRegistry, settings };
+				};
+				/**
+				 * One prompt that writes a file (the prewalk handoff to the armed target), then `provider` gains
+				 * credentials: the model the next prompt asks.
+				 */
+				const handOffThenCredentials = async (
+					session: AgentSession,
+					authStorage: AuthStorage,
+					provider: string,
+				) => {
+					if (!schedulerClockMocked) {
+						mockSchedulerWaitWithClock();
+						schedulerClockMocked = true;
+					}
+					const requests: string[] = [];
+					let wrote = false;
+					const mock = createMockModel();
+					session.agent.streamFn = (model, context, streamOptions) => {
+						requests.push(`${model.provider}/${model.id}`);
+						mock.push(
+							wrote
+								? { content: ["done"] }
+								: {
+										content: [
+											{
+												type: "toolCall",
+												id: "write-1",
+												name: "write",
+												arguments: { path: path.join(tempDir, "notes.txt"), content: "notes\n" },
+											},
+										],
+										stopReason: "toolUse",
+									},
+						);
+						wrote = true;
+						return mock.stream(model, context, streamOptions);
+					};
+					await session.prompt("Write the notes");
+					await session.waitForIdle();
+					requests.length = 0;
+					authStorage.keys.setRuntime(provider, `${provider}-key`);
+					await session.prompt("Continue");
+					await session.waitForIdle();
+					return requests[0] ?? "none";
+				};
+				/**
+				 * What `path` arms for a case's target and the kind of message it gave; with `returnsTo`, the model the
+				 * session asks after the handoff once that provider has credentials; for the launch, whether main.ts deferred
+				 * the target until extensions load.
+				 */
+				const decide = (prewalkCase: PrewalkCase, path: Path) =>
+					withoutAmbientCredentials(async () => {
+						// The deferred launch runs after `--model` rewrote `default`.
+						const { authStorage, modelRegistry, settings } = caseSetup(prewalkCase, path === "deferred");
+						const messages: string[] = [];
+						let options: Partial<Parameters<typeof createAgentSession>[0]>;
+						if (path === "launch") {
+							options = await buildCliSessionOptions(
+								parseArgs(["--model", start, "--prewalk-into", prewalkCase.target]),
+								[],
+								SessionManager.inMemory(tempDir),
+								modelRegistry,
+								settings,
+								warning => messages.push(warning),
+							);
+						} else if (path === "deferred") {
+							// What main.ts hands the deferred launch: the target's patterns, and the roles as the launch read
+							// them (`default` before `--model` rewrote it, every other role live).
+							const roleLookup = {
+								getModelRole: (name: string) =>
+									name === "default" ? prewalkCase.roles.default : settings.getModelRole(name),
+							};
+							const { target } = prewalkCase;
+							const targetSelector = target === "default" ? (prewalkCase.roles.default ?? target) : target;
+							const configured = resolveConfiguredModelPatterns(targetSelector, roleLookup);
+							options = {
+								modelPattern: start,
+								deferredPrewalk: {
+									target,
+									patterns: configured.length > 0 ? configured : [targetSelector],
+									roleLookup,
+								},
+							};
+						} else {
+							options = { modelPattern: start };
+						}
+						const { session } = await createAgentSession({
+							...options,
+							...sessionOptions,
+							extensions: prewalkCase.extension ? [providerExtension] : [],
+							toolNames: prewalkCase.returnsTo ? ["read", "write"] : ["read"],
+							authStorage,
+							modelRegistry,
+							settings,
+							sessionManager: SessionManager.inMemory(tempDir),
+							onPrewalkWarning: warning => messages.push(warning),
+						});
+						try {
+							if (path === "typed") {
+								await executeAcpBuiltinSlashCommand(`/prewalk ${prewalkCase.target}`, {
+									session,
+									sessionManager: session.sessionManager,
+									settings,
+									cwd: tempDir,
+									output: (text: string) => {
+										messages.push(text);
+									},
+									refreshCommands: () => {},
+									reloadPlugins: async () => {},
+								});
+							}
+							const state = session.getPrewalkState();
+							const target = state?.target;
+							const outcome = `${target ? `${target.provider}/${target.id}` : "none"}, ${kindOf(messages)}`;
+							const detail = `${state?.thinkingLevel ?? "no level"}, asks again for ${state?.fallbackOf?.selector ?? "nothing"}`;
+							const returned = prewalkCase.returnsTo
+								? await handOffThenCredentials(session, authStorage, prewalkCase.returnsTo.provider)
+								: undefined;
+							return { outcome, detail, returned, deferredByMain: options.deferredPrewalk !== undefined };
+						} finally {
+							await session.dispose();
+							vi.restoreAllMocks();
+						}
+					});
+				/**
+				 * The model `--model <target>`'s first request goes to (`none` where the launch stops); with `failure`, every
+				 * request of the prompt, in order, while each `failing` model answers with `failure`.
+				 */
+				const servedAtLaunch = (prewalkCase: PrewalkCase, failure?: { failing: string[]; error: string }) =>
+					withoutAmbientCredentials(async () => {
+						const { authStorage, modelRegistry, settings } = caseSetup(prewalkCase, false);
+						vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
+							throw new Error(`launch exited with ${code}`);
+						});
+						vi.spyOn(process.stderr, "write").mockImplementation((() => true) as typeof process.stderr.write);
+						let options: Partial<Parameters<typeof createAgentSession>[0]>;
+						try {
+							options = await buildCliSessionOptions(
+								parseArgs(["--model", prewalkCase.target]),
+								[],
+								SessionManager.inMemory(tempDir),
+								modelRegistry,
+								settings,
+							);
+						} catch {
+							return "none";
+						} finally {
+							vi.restoreAllMocks();
+						}
+						const { session } = await createAgentSession({
+							...options,
+							...sessionOptions,
+							authStorage,
+							modelRegistry,
+							settings,
+							sessionManager: SessionManager.inMemory(tempDir),
+						});
+						if (failure && !schedulerClockMocked) {
+							mockSchedulerWaitWithClock();
+							schedulerClockMocked = true;
+						}
+						const requests: string[] = [];
+						try {
+							const mock = createMockModel();
+							session.agent.streamFn = (model, context, streamOptions) => {
+								const requested = `${model.provider}/${model.id}`;
+								requests.push(requested);
+								mock.push(
+									failure?.failing.includes(requested) ? { throw: failure.error } : { content: ["ok"] },
+								);
+								return mock.stream(model, context, streamOptions);
+							};
+							await session.prompt("hi");
+							await session.waitForIdle();
+							return failure ? requests.join(" → ") : (requests[0] ?? "no request");
+						} catch (error) {
+							const reason = `error: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`;
+							return failure ? [...requests, reason].join(" → ") : reason;
+						} finally {
+							await session.dispose();
+						}
+					});
+				/** The stdio gateway's first candidate with credentials for a case's target; `none` where it has none. */
+				const gatewayServes = (prewalkCase: PrewalkCase) =>
+					withoutAmbientCredentials(async () => {
+						const { modelRegistry, settings } = caseSetup(prewalkCase, false);
+						const served = selectorCandidates(prewalkCase.target, settings, modelRegistry).find(model =>
+							modelRegistry.hasConfiguredAuth(model),
+						);
+						return served ? `${served.provider}/${served.id}` : "none";
+					});
+				/**
+				 * Runs each case through the launch, the deferred launch and `/prewalk` (and, for a role alias, `--model`
+				 * and the stdio gateway), prints the table, and fails on a path that disagrees with `/prewalk` or on any
+				 * outcome other than the case's expected one.
+				 */
+				const expectSameOnEveryPath = async (cases: PrewalkCase[]) => {
+					const rows: string[] = [];
+					const disagreements: string[] = [];
+					const unexpected: string[] = [];
+					/** `typed` undefined: a path with no `/prewalk` counterpart, held to `expected` only. */
+					const check = (
+						label: string,
+						path: string,
+						outcome: string,
+						typed: string | undefined,
+						expected: string,
+					) => {
+						rows.push(`| ${label.replaceAll(" / ", " | ")} | ${path} | ${outcome} | ${typed ?? "—"} |`);
+						if (typed !== undefined && outcome !== typed) disagreements.push(`${label} / ${path}`);
+						if (outcome !== expected) unexpected.push(`${label} / ${path}: ${outcome}`);
+					};
+					for (const prewalkCase of cases) {
+						const label = `${prewalkCase.name} / ${prewalkCase.target}`;
+						const typed = await decide(prewalkCase, "typed");
+						if (typed.outcome !== prewalkCase.expected) unexpected.push(`${label} / typed: ${typed.outcome}`);
+						const returnsTo = prewalkCase.returnsTo?.model;
+						if (returnsTo && typed.returned !== returnsTo) {
+							unexpected.push(`${label} / typed, after credentials: ${typed.returned}`);
+						}
+						const { detail } = prewalkCase;
+						if (detail && typed.detail !== detail.typed) {
+							unexpected.push(`${label} / typed, detail: ${typed.detail}`);
+						}
+						for (const path of ["launch", "deferred"] as const) {
+							const launched = await decide(prewalkCase, path);
+							check(label, path, launched.outcome, typed.outcome, prewalkCase.expected);
+							if (detail) {
+								const sameAsTyped = detail.launch === undefined;
+								check(
+									label,
+									`${path}, detail`,
+									launched.detail,
+									sameAsTyped ? typed.detail : undefined,
+									detail.launch ?? detail.typed,
+								);
+							}
+							if (path === "launch" && prewalkCase.extension) {
+								check(
+									label,
+									"launch, main.ts deferred it",
+									launched.deferredByMain ? "deferred" : "resolved at once",
+									undefined,
+									"deferred",
+								);
+							}
+							if (returnsTo) {
+								check(
+									label,
+									`${path}, after credentials`,
+									launched.returned ?? "none",
+									typed.returned ?? "none",
+									returnsTo,
+								);
+							}
+						}
+						if (prewalkCase.aliasPaths) {
+							const [typedModel = "none"] = typed.outcome.split(", ");
+							const [expectedModel = "none"] = prewalkCase.expected.split(", ");
+							check(label, "--model", await servedAtLaunch(prewalkCase), typedModel, expectedModel);
+							check(label, "gateway", await gatewayServes(prewalkCase), typedModel, expectedModel);
+						}
+						if (prewalkCase.failover) {
+							const { failing, requests } = prewalkCase.failover;
+							for (const { status, error } of runtimeFailures) {
+								const walked = await servedAtLaunch(prewalkCase, { failing, error });
+								check(label, `--model, after ${status}`, walked, undefined, requests.join(" → "));
+							}
+						}
+					}
+					console.log(
+						["| Shape | Target | Path | Outcome | Typed /prewalk |", "|---|---|---|---|---|", ...rows].join("\n"),
+					);
+					expect({ disagreements, unexpected }).toEqual({ disagreements: [], unexpected: [] });
+				};
+
+				// Every role shape the reviews have used, each through every path that serves it: the launch prewalk (at
+				// once and deferred), a typed `/prewalk`, and, for a role alias, `--model <role>`'s first request and the
+				// stdio gateway's first candidate with credentials. A list target is read entry by entry, in the order a
+				// role with the same value is. Bare spellings (`default`, `review`) do not go through `--model` and the
+				// gateway: there a model whose id is the bare word comes first, the order `--model` documents (with cursor
+				// keyed, `--model default` starts on `cursor/default`).
+				test("every target shape the reviews have used gives its expected outcome on every path", async () => {
+					const keyedOpenai = "openai/gpt-4o";
+					/** A model only `providerExtension` registers. */
+					const runtimeModel = "runtime-provider/runtime-model";
+					/** The `default` chain's entry in the failover rows of settings A and B. */
+					const defaultChainEntry = "anthropic/claude-sonnet-4-5";
+					const row = (
+						fields: Pick<PrewalkCase, "name" | "target" | "expected"> & Partial<PrewalkCase>,
+					): PrewalkCase => ({ roles: {}, chains: {}, disabledProviders: [], keys: [], ...fields });
+					const capturedList = "anthropic/claude-sonnet-4-5,anthropic/review-original-absent-42";
+					await expectSameOnEveryPath([
+						...shapes.flatMap(shape =>
+							spellings.map(spelling =>
+								row({
+									name: shape.name,
+									target: spelling.target,
+									roles: { [spelling.role]: shape.value },
+									chains: { [spelling.role]: [chainEntry] },
+									disabledProviders: shape.disabledProviders,
+									keys: shape.keys,
+									expected:
+										shape.expected === "chain served"
+											? `${chainEntry}, chain served`
+											: "none, provider disabled",
+									aliasPaths: spelling.target.startsWith("@"),
+								}),
+							),
+						),
+						row({
+							name: "list: both keyed",
+							target: `${keyedOpenai},${chainEntry}`,
+							expected: `${keyedOpenai}, none`,
+						}),
+						row({
+							name: "list: disabled keyed, then keyed",
+							target: `${keyed},${keyedOpenai}`,
+							disabledProviders: ["anthropic"],
+							keys: ["anthropic"],
+							expected: `${keyedOpenai}, none`,
+						}),
+						row({
+							name: "list: keyless, then keyed",
+							target: `${keyless},${keyedOpenai}`,
+							expected: `${keyedOpenai}, none`,
+						}),
+						row({
+							name: "list: keyless with a chain, then keyed",
+							target: `${keyless},${keyedOpenai}`,
+							chains: { [keyless]: [chainEntry] },
+							expected: `${keyedOpenai}, none`,
+						}),
+						row({
+							name: "list: refused copy with a chain, then keyless",
+							target: `${flat.id},${keyless}`,
+							chains: { [flat.id]: [chainEntry] },
+							expected: `${chainEntry}, chain served`,
+						}),
+						row({
+							name: "list: nothing serves",
+							target: `${keyless},openai/absent-model-xyz-42`,
+							expected: "none, no API key",
+						}),
+						row({
+							name: "nested: review names @default, a keyed model",
+							target: "@review",
+							roles: { review: "@default", default: keyedOpenai },
+							expected: `${keyedOpenai}, none`,
+							aliasPaths: true,
+						}),
+						row({
+							name: "nested: review names @default, a model without credentials",
+							target: "@review",
+							roles: { review: "@default", default: keyless },
+							chains: { review: [chainEntry] },
+							expected: `${chainEntry}, chain served`,
+							aliasPaths: true,
+						}),
+						row({
+							name: "inherited: smol unset, default a keyed model",
+							target: "@smol",
+							roles: { default: keyedOpenai },
+							expected: `${keyedOpenai}, none`,
+							aliasPaths: true,
+						}),
+						row({
+							name: "inherited: smol unset, default a model without credentials",
+							target: "@smol",
+							roles: { default: keyless },
+							chains: { smol: [chainEntry] },
+							expected: `${chainEntry}, chain served`,
+							aliasPaths: true,
+						}),
+						...["@default", "default"].map(target =>
+							row({
+								name: "a captured role list whose first model gains credentials later",
+								target,
+								roles: { default: capturedList },
+								chains: { default: [chainEntry] },
+								expected: `${chainEntry}, chain served`,
+								aliasPaths: target === "@default",
+								returnsTo: { provider: "anthropic", model: "anthropic/claude-sonnet-4-5" },
+							}),
+						),
+						// A runtime failure (429, 503) of a role's model that has credentials: the role's own chain, then the
+						// model's, as a literal `provider/id` role walks them (the last row, the control), also where the role
+						// names the model by an alias, by a bare id, or by inheritance.
+						...(
+							[
+								[
+									"failover: review names @default, a keyed model",
+									"@review",
+									{ review: "@default", default: keyedOpenai },
+								],
+								["failover: review names a keyed model by bare id", "@review", { review: "gpt-4o" }],
+								["failover: smol unset, default a keyed model", "@smol", { default: keyedOpenai }],
+								[
+									"failover: review names a keyed model as provider/id (control)",
+									"@review",
+									{ review: keyedOpenai },
+								],
+							] as const
+						).map(([name, target, roles]) =>
+							row({
+								name,
+								target,
+								roles: { ...roles },
+								chains: { [target.slice(1)]: [keyed], [keyedOpenai]: [chainEntry] },
+								keys: ["anthropic"],
+								expected: `${keyedOpenai}, none`,
+								aliasPaths: true,
+								failover: { failing: [keyedOpenai, keyed], requests: [keyedOpenai, keyed, chainEntry] },
+							}),
+						),
+						// The session role's own `retry.fallbackChains` key governs, however `modelRoles` spells the role: with
+						// no key of its own the role takes the `default` chain (setting A), and its own empty list stops the
+						// walk (setting B), for the literal `provider/id` role (the control) and for the alias, bare-id and
+						// inherited ones alike. `default` is openai/gpt-4o with the chain [anthropic/claude-sonnet-4-5], and
+						// openai/gpt-4o has no chain of its own.
+						...(["A: no key of its own", "B: its own key, empty"] as const).flatMap(setting =>
+							(
+								[
+									["literal (control)", "@review", { review: keyedOpenai, default: keyedOpenai }],
+									["alias", "@review", { review: "@default", default: keyedOpenai }],
+									["bare id", "@review", { review: "gpt-4o", default: keyedOpenai }],
+									["inherited", "@smol", { default: keyedOpenai }],
+								] as const
+							).map(([spelling, target, roles]) =>
+								row({
+									name: `failover, ${setting}: ${spelling}`,
+									target,
+									roles: { ...roles },
+									chains: {
+										default: [defaultChainEntry],
+										...(setting.startsWith("B") ? { [target.slice(1)]: [] } : {}),
+									},
+									keys: ["anthropic"],
+									expected: `${keyedOpenai}, none`,
+									aliasPaths: true,
+									failover: {
+										failing: [keyedOpenai],
+										requests: setting.startsWith("A")
+											? [keyedOpenai, defaultChainEntry]
+											: [keyedOpenai, keyedOpenai],
+									},
+								}),
+							),
+						),
+						// Several keyed providers serve the bare id the role names (openai, azure, github-copilot), and the
+						// provider order puts azure first: the session role is the model startup started, azure/gpt-4o, so a
+						// runtime failure of it walks the `default` chain, not another provider's gpt-4o first.
+						row({
+							name: "failover: review names a bare id several keyed providers serve",
+							target: "@review",
+							roles: { review: "gpt-4o" },
+							chains: { default: [defaultChainEntry] },
+							keys: ["anthropic", "azure", "github-copilot"],
+							settings: { modelProviderOrder: ["azure", "openai", "github-copilot"] },
+							expected: "azure/gpt-4o, none",
+							aliasPaths: true,
+							failover: { failing: ["azure/gpt-4o"], requests: ["azure/gpt-4o", defaultChainEntry] },
+						}),
+						// A target an extension's provider serves, through the real launch: main.ts defers it until extensions
+						// load and resolves it with its own `deferredPrewalk` (the deferred column builds that by hand). With
+						// `--model openai/gpt-4` rewriting `default`, a bare `default` and a role naming `@default` must still
+						// read `default` as the launch read it.
+						row({
+							name: "extension: review names the extension's model",
+							target: "@review",
+							roles: { review: runtimeModel },
+							expected: `${runtimeModel}, none`,
+							extension: true,
+						}),
+						row({
+							name: "extension: default names the extension's model",
+							target: "default",
+							roles: { default: runtimeModel },
+							expected: `${runtimeModel}, none`,
+							extension: true,
+						}),
+						row({
+							name: "extension: review names @default, the extension's model",
+							target: "@review",
+							roles: { review: "@default", default: runtimeModel },
+							expected: `${runtimeModel}, none`,
+							extension: true,
+						}),
+						row({
+							name: "extension: list, the extension's model, then keyed",
+							target: `${runtimeModel},${keyedOpenai}`,
+							expected: `${runtimeModel}, none`,
+							extension: true,
+						}),
+						// A role alias with a thinking suffix arms its chain's entry at that level, and the session asks again
+						// for the alias as given, suffix included; also where the role names `@default`, which `--model`
+						// rewrote.
+						row({
+							name: "suffix: review a model without credentials",
+							target: "@review:high",
+							roles: { review: keyless },
+							chains: { review: [chainEntry] },
+							expected: `${chainEntry}, chain served`,
+							detail: { typed: "high, asks again for @review:high" },
+						}),
+						row({
+							name: "suffix: review names @default, a model without credentials",
+							target: "@review:high",
+							roles: { review: "@default", default: keyless },
+							chains: { review: [chainEntry] },
+							expected: `${chainEntry}, chain served`,
+							// A launch asks again for the role's patterns as it read them: the settings `--model` rewrote now
+							// expand `@review:high` to `openai/gpt-4:high`. `/prewalk` at a session whose settings nothing
+							// rewrote asks again for the alias, which expands to the same patterns there.
+							detail: {
+								typed: "high, asks again for @review:high",
+								launch: `high, asks again for ${keyless}:high`,
+							},
+						}),
+						// A list that holds a role name reads that entry as the role, as the launch read it: its model when it
+						// has credentials, else the next entry with credentials, before any chain.
+						row({
+							name: "list: a role name whose model is keyed, then keyed",
+							target: `default,${keyedOpenai}`,
+							roles: { default: keyed },
+							keys: ["anthropic"],
+							expected: `${keyed}, none`,
+						}),
+						row({
+							name: "list: a role name whose model has no credentials, then keyed",
+							target: `default,${keyedOpenai}`,
+							roles: { default: keyless },
+							chains: { default: [chainEntry] },
+							expected: `${keyedOpenai}, none`,
+						}),
+						// With cursor keyed, `cursor/default` is a model with credentials whose id is the bare word `default`:
+						// the list's `default` entry is still the role, so its model without credentials yields to the next
+						// entry, not to `cursor/default`.
+						row({
+							name: "list: a role name whose model has no credentials, then keyed, a model with that id keyed",
+							target: `default,${keyedOpenai}`,
+							roles: { default: keyless },
+							chains: { default: [chainEntry] },
+							keys: ["cursor"],
+							expected: `${keyedOpenai}, none`,
+						}),
+						// A captured list for a role other than `default`.
+						...["@review", "review"].map(target =>
+							row({
+								name: "a captured review list whose first model gains credentials later",
+								target,
+								roles: { review: capturedList },
+								chains: { review: [chainEntry] },
+								expected: `${chainEntry}, chain served`,
+								aliasPaths: target === "@review",
+								returnsTo: { provider: "anthropic", model: "anthropic/claude-sonnet-4-5" },
+							}),
+						),
+					]);
+				}, 1_800_000);
+			});
+
+			/**
+			 * A session started on `model` through `createAgentSession({ model })`, recorded under `modelRole` where given,
+			 * else under the implicit `default`; with `launch`, started instead by the real `--model <launch>` launch
+			 * (main.ts), which must start on `model`. Only `keys` have credentials. `model` answers 503 and every other
+			 * model answers: the role the session records and every request of one prompt.
+			 */
+			const walkAfter503 = (setup: {
+				keys: string[];
+				roles: Record<string, string>;
+				chains: Record<string, string[]>;
+				model: string;
+				modelRole?: string;
+				launch?: string;
+			}) =>
+				withoutAmbientCredentials(async () => {
+					const authStorage = createInMemoryAuthStorage();
+					authStoragesToClose.push(authStorage);
+					const modelRegistry = registryWith(authStorage, { keyOpenai: false });
+					for (const provider of setup.keys) authStorage.keys.setRuntime(provider, `${provider}-key`);
+					const settings = Settings.isolated({
+						modelRoles: setup.roles,
+						"retry.fallbackChains": setup.chains,
+						"retry.enabled": true,
+						"retry.baseDelayMs": 1,
+						"retry.maxRetries": 1,
+					});
+					const sessionManager = SessionManager.inMemory(tempDir);
+					const slash = setup.model.indexOf("/");
+					const start = setup.launch
+						? await buildCliSessionOptions(
+								parseArgs(["--model", setup.launch]),
+								[],
+								sessionManager,
+								modelRegistry,
+								settings,
+							)
+						: {
+								model: modelRegistry.find(setup.model.slice(0, slash), setup.model.slice(slash + 1)),
+								modelRole: setup.modelRole,
+							};
+					const { session } = await createAgentSession({
+						...start,
+						cwd: tempDir,
+						agentDir: tempDir,
+						authStorage,
+						modelRegistry,
+						settings,
+						sessionManager,
+						disableExtensionDiscovery: true,
+						extensions: [],
+						skills: [],
+						contextFiles: [],
+						promptTemplates: [],
+						slashCommands: [],
+						enableMCP: false,
+						enableLsp: false,
+						skipPythonPreflight: true,
+						rules: [],
+						preloadedCustomToolPaths: [],
+						toolNames: ["read"],
+					});
+					try {
+						if (!schedulerClockMocked) {
+							mockSchedulerWaitWithClock();
+							schedulerClockMocked = true;
+						}
+						const requests: string[] = [];
+						const mock = createMockModel();
+						session.agent.streamFn = (model, context, streamOptions) => {
+							const requested = `${model.provider}/${model.id}`;
+							requests.push(requested);
+							mock.push(
+								requested === setup.model
+									? { throw: "overloaded_error: provider returned error 503" }
+									: { content: ["ok"] },
+							);
+							return mock.stream(model, context, streamOptions);
+						};
+						await session.prompt("hi");
+						await session.waitForIdle();
+						return { role: session.sessionManager.getLastModelChangeRole({ skipEphemeral: true }), requests };
+					} finally {
+						await session.dispose();
+					}
+				});
+			const sonnet = "anthropic/claude-sonnet-4-5";
+			const gemini = "google/gemini-2.5-flash";
+			const everyProvider = ["openai", "anthropic", "google", "github-copilot", "azure"];
+
+			// A model chosen apart from the session's role (`createAgentSession({ model })`, recorded under the implicit
+			// `default`) is read as `default`'s only where `default` resolves to that model as startup resolves it. Else
+			// `default` stays as written, and the walk takes the chain the current model's own role keys.
+			describe("a model chosen apart from its role", () => {
+				// `default` names another model by an alias: the `default` chain is read from the current model, and its
+				// later entries stay after it. If the alias is read as the model it names (openai/gpt-4o), the walk finds
+				// the current model at the chain's end and loses openai/gpt-4-turbo.
+				test("keeps the default chain's entries where default names another model by an alias", async () => {
+					expect(
+						await walkAfter503({
+							keys: ["openai", "anthropic"],
+							roles: { default: "@seed", seed: "openai/gpt-4o" },
+							chains: { default: ["openai/gpt-4-turbo", sonnet] },
+							model: sonnet,
+						}),
+					).toEqual({ role: "default", requests: [sonnet, "openai/gpt-4-turbo"] });
+				});
+
+				// `default` matches the chosen model only loosely: a bare id that another keyed provider serves first
+				// (`gpt-4o` resolves to openai/gpt-4o, the session runs github-copilot/gpt-4o), or a substring (`gpt-4`
+				// resolves to openai/gpt-4, the session runs openai/gpt-4o). `default` did not supply the model, so the
+				// role naming it literally (`alt`) keys the walk. If `default` is read as the chosen model (one
+				// candidate, `parseModelPattern`), its role hint takes the `default` chain instead.
+				test.each([
+					{
+						name: "a bare id another provider serves first",
+						model: "github-copilot/gpt-4o",
+						roles: { default: "gpt-4o", alt: "github-copilot/gpt-4o" },
+					},
+					{
+						name: "a substring of the chosen id",
+						model: "openai/gpt-4o",
+						roles: { default: "gpt-4", alt: "openai/gpt-4o" },
+					},
+				])("keeps the walk of the role naming the model where default is $name", async ({ model, roles }) => {
+					expect(
+						await walkAfter503({
+							keys: everyProvider,
+							roles,
+							chains: { default: [sonnet], alt: [gemini] },
+							model,
+						}),
+					).toEqual({ role: "default", requests: [model, gemini] });
+				});
+			});
+
+			// A role whose value is a list reads as the model it supplied, whatever the list's first entry: a first entry
+			// that names a provider (`openai/gpt-4.1`) is not the whole role. The literal role (`review = <that model>`) is
+			// the control, and the list must walk as it does. If `openai/gpt-4.1,claude-sonnet-4-5` is parsed as one
+			// model, `openai` with the id `gpt-4.1,claude-sonnet-4-5`, it goes first in the role's chain, the walk finds
+			// the session's Sonnet at the chain's end, and Gemini is skipped.
+			describe("a role list whose first entry names a provider", () => {
+				test.each([
+					{ name: "the literal role (control)", review: sonnet },
+					{ name: "a list whose first entry has no credentials", review: "openai/gpt-4.1,claude-sonnet-4-5" },
+				])("walks the role's chain from the model it supplied: $name", async ({ review }) => {
+					expect(
+						await walkAfter503({
+							keys: ["anthropic", "google"],
+							roles: { default: sonnet, review },
+							chains: { review: [gemini, sonnet] },
+							model: sonnet,
+							modelRole: "review",
+						}),
+					).toEqual({ role: "review", requests: [sonnet, gemini] });
+				});
+
+				// The same through `--model @review`, where the list's first entry has credentials and starts the session,
+				// and for one model with a stray trailing comma (`anthropic/claude-sonnet-4-5,`), which startup reads as that
+				// model: the role's own chain, and with no key of its own the `default` chain under its name. If the
+				// comma value is returned raw, it reads as the id `claude-sonnet-4-5,`, and the walk asks Sonnet again.
+				const ownChain: Record<string, string[]> = { review: [gemini, sonnet] };
+				const defaultChain: Record<string, string[]> = { default: ["openai/gpt-4-turbo", sonnet] };
+				test.each([
+					{ name: "the literal role (control)", review: sonnet, chains: ownChain, next: gemini },
+					{
+						name: "a list whose first entry starts the session",
+						review: `${sonnet},gpt-4o`,
+						chains: ownChain,
+						next: gemini,
+					},
+					{ name: "one model and a trailing comma", review: `${sonnet},`, chains: ownChain, next: gemini },
+					{
+						name: "the literal role with no key of its own (control)",
+						review: sonnet,
+						chains: defaultChain,
+						next: "openai/gpt-4-turbo",
+					},
+					{
+						name: "one model and a trailing comma, with no key of its own",
+						review: `${sonnet},`,
+						chains: defaultChain,
+						next: "openai/gpt-4-turbo",
+					},
+				])("walks the role's chain at launch: $name", async ({ review, chains, next }) => {
+					expect(
+						await walkAfter503({
+							keys: ["openai", "anthropic", "google"],
+							roles: { default: "openai/gpt-4o", review },
+							chains,
+							model: sonnet,
+							launch: "@review",
+						}),
+					).toEqual({ role: "review", requests: [sonnet, next] });
+				});
+			});
+
+			// `--model <role>` at launch (main.ts) and `omp auth-gateway stdio` (`selectorCandidates`) read a role through
+			// `resolveCliModel`, as the prewalk paths above do: a role that lists a refused copy beside a keyed model on a
+			// disabled provider, in either order, serves its chain, and only a role whose every match is on a disabled
+			// provider stops with "provider disabled". `openai` and `anthropic` are keyed, anthropic is disabled, and the
+			// role's chain names openai/gpt-4-turbo.
+			describe("a role beside a disabled provider, at launch and in the stdio gateway", () => {
+				const chainEntry = "openai/gpt-4-turbo";
+				const keyed = "anthropic/claude-fable-5";
+				const shapes = [
+					{ name: "keyed model on a disabled provider", value: keyed, servesChain: false },
+					{ name: "refused copy, then disabled keyed", value: `${flat.id},${keyed}`, servesChain: true },
+					{ name: "disabled keyed, then refused copy", value: `${keyed},${flat.id}`, servesChain: true },
+				];
+				/** `value` is the review role's value, or the roles as a whole; the chain is `chainKey`'s. */
+				const setup = (value: string | Record<string, string>, chainKey = "review") => {
+					const authStorage = createInMemoryAuthStorage();
+					authStoragesToClose.push(authStorage);
+					const modelRegistry = registryWith(authStorage, {});
+					authStorage.keys.setRuntime("anthropic", "anthropic-key");
+					const settings = Settings.isolated({
+						modelRoles: typeof value === "string" ? { review: value } : value,
+						"retry.fallbackChains": { [chainKey]: [chainEntry] },
+						disabledProviders: ["anthropic"],
+					});
+					return { authStorage, modelRegistry, settings };
+				};
+				/**
+				 * The model `--model <target>` starts on and whether it serves as a fallback (with `request`: the model its
+				 * first request goes to), or the launch's exit codes and error output.
+				 */
+				const launch = (
+					value: string | Record<string, string>,
+					target: string,
+					{ request = false, chainKey = "review" }: { request?: boolean; chainKey?: string } = {},
+				) =>
+					withoutAmbientCredentials(async () => {
+						const { authStorage, modelRegistry, settings } = setup(value, chainKey);
+						const exits: number[] = [];
+						const errors: string[] = [];
+						vi.spyOn(postmortem, "exitAfterCleanup").mockImplementation(async code => {
+							exits.push(code ?? 0);
+							throw new Error(`launch exited with ${code}`);
+						});
+						vi.spyOn(process.stderr, "write").mockImplementation(((text: string | Uint8Array) => {
+							errors.push(String(text));
+							return true;
+						}) as typeof process.stderr.write);
+						try {
+							const options = await buildCliSessionOptions(
+								parseArgs(["--model", target]),
+								[],
+								SessionManager.inMemory(tempDir),
+								modelRegistry,
+								settings,
+							);
+							vi.restoreAllMocks();
+							const { session } = await createAgentSession({
+								...options,
+								cwd: tempDir,
+								agentDir: tempDir,
+								authStorage,
+								modelRegistry,
+								settings,
+								sessionManager: SessionManager.inMemory(tempDir),
+								disableExtensionDiscovery: true,
+								extensions: [],
+								skills: [],
+								contextFiles: [],
+								promptTemplates: [],
+								slashCommands: [],
+								enableMCP: false,
+								enableLsp: false,
+								skipPythonPreflight: true,
+								rules: [],
+								preloadedCustomToolPaths: [],
+								toolNames: ["read"],
+							});
+							try {
+								if (request) {
+									const requests: string[] = [];
+									const mock = createMockModel();
+									session.agent.streamFn = (model, context, streamOptions) => {
+										requests.push(`${model.provider}/${model.id}`);
+										mock.push({ content: ["ok"] });
+										return mock.stream(model, context, streamOptions);
+									};
+									await session.prompt("hi");
+									await session.waitForIdle();
+									return { firstRequest: requests[0] };
+								}
+								return {
+									started: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+									isFallback: session.servingModel?.isFallback,
+								};
+							} finally {
+								await session.dispose();
+							}
+						} catch {
+							return { exits, error: errors.join("") };
+						} finally {
+							vi.restoreAllMocks();
+						}
+					});
+
+				for (const shape of shapes) {
+					for (const target of ["@review", "review"]) {
+						test(`\`--model ${target}\`, ${shape.name}: ${shape.servesChain ? "starts on the chain's entry" : "stops with provider disabled"}`, async () => {
+							expect(await launch(shape.value, target)).toEqual(
+								shape.servesChain
+									? { started: chainEntry, isFallback: true }
+									: { exits: [1], error: expect.stringContaining('Provider "anthropic" is disabled') },
+							);
+						});
+					}
+					test(`the stdio gateway's candidates for \`@review\`, ${shape.name}: ${shape.servesChain ? "the chain's entry" : "none"}`, () =>
+						withoutAmbientCredentials(async () => {
+							const { modelRegistry, settings } = setup(shape.value);
+							const candidates = selectorCandidates("@review", settings, modelRegistry);
+							expect(candidates.map(model => `${model.provider}/${model.id}`)).toEqual(
+								shape.servesChain ? [chainEntry] : [],
+							);
+						}));
+				}
+
+				// A model on a provider the settings disable is no runtime route and no gateway candidate, as a typed
+				// selector reads it (`resolveUnservedSelectorChain`). If this regresses, `--model @review` sends the
+				// first role's request to anthropic/claude-fable-5, and the gateway lists that model among its
+				// candidates for both.
+				const gemini = getBundledModels("google").find(model => model.id.startsWith("gemini-"));
+				if (!gemini) throw new Error("Expected a bundled google gemini model");
+				const keyless = `google/${gemini.id}`;
+				for (const [name, value] of [
+					["a model without credentials, then disabled keyed", `${keyless},${keyed}`],
+					["disabled keyed, then a model without credentials", `${keyed},${keyless}`],
+				] as const) {
+					test(`\`--model @review\`, ${name}: the first request goes to the chain's entry, not the disabled provider`, async () => {
+						expect(await launch(value, "@review", { request: true })).toEqual({ firstRequest: chainEntry });
+					});
+					test(`the stdio gateway's candidates for \`@review\`, ${name}: none on the disabled provider`, () =>
+						withoutAmbientCredentials(async () => {
+							const { modelRegistry, settings } = setup(value);
+							const candidates = selectorCandidates("@review", settings, modelRegistry);
+							expect(candidates.map(model => `${model.provider}/${model.id}`)).toEqual([keyless, chainEntry]);
+						}));
+				}
+
+				// A `--model` role whose model has no credentials walks its own chain, as `@default` does, also where the
+				// role's value names that model only through an alias, by inheritance, or by a bare id. If this
+				// regresses, the role's chain has no model to start from (`getRetryFallbackPrimarySelector`) and the
+				// request fails with "No API key".
+				for (const [name, roles, target, chainKey] of [
+					[
+						"review names a bare id whose only enabled copy has no key",
+						{ review: "claude-fable-5-1" },
+						"@review",
+						"review",
+					],
+					[
+						"review names @default, a model without credentials",
+						{ review: "@default", default: keyless },
+						"@review",
+						"review",
+					],
+					["an unset smol inherits default, a model without credentials", { default: keyless }, "@smol", "smol"],
+				] as const) {
+					test(`\`--model ${target}\`, ${name}: the first request goes to the role's chain entry`, async () => {
+						expect(await launch({ ...roles }, target, { request: true, chainKey })).toEqual({
+							firstRequest: chainEntry,
+						});
+					});
+				}
+			});
+
+			// A selector a person types at a live session reads the same chain: `/model`, `/switch` and a
+			// prewalk target all resolve through `resolveTypedModelSelector`. `openai` is keyed and lists
+			// nothing, as above, so only the unkeyed aggregator copy matches the selector; the chain's entry
+			// is a keyed `anthropic` model, and the session starts on another one.
+			describe("typed at a live session", () => {
+				const claude = getBundledModels("anthropic").filter(model => model.id.startsWith("claude-"));
+				const [startModel, chainModel] = claude;
+				if (!startModel || !chainModel) throw new Error("Expected two bundled anthropic chat models");
+				const chainEntry = `anthropic/${chainModel.id}`;
+				const startSelector = `anthropic/${startModel.id}`;
+				/**
+				 * A session started on `startOn` (default `startSelector`), with `chain` configured for the refused
+				 * selector. `openai` lists nothing unless `openaiListsOthers`: then it lists its other bundled models, but
+				 * not the selector's id.
+				 */
+				const withSession = <T>(
+					chain: string[],
+					extraSettings: Record<string, unknown>,
+					body: (context: { session: AgentSession; settings: Settings }) => Promise<T> | T,
+					options: { openaiListsOthers?: boolean; startOn?: string } = {},
+				) =>
+					withoutAmbientCredentials(async () => {
+						const authStorage = createInMemoryAuthStorage();
+						authStoragesToClose.push(authStorage);
+						const modelRegistry = registryWith(authStorage, {});
+						authStorage.keys.setRuntime("anthropic", "anthropic-key");
+						if (!options.openaiListsOthers) dropOpenai(modelRegistry);
+						const settings = Settings.isolated({
+							"retry.fallbackChains": { [flat.id]: chain },
+							...extraSettings,
+						});
+						const sessionManager = SessionManager.inMemory();
+						const { session } = await createAgentSession({
+							cwd: tempDir,
+							agentDir: tempDir,
+							authStorage,
+							modelRegistry,
+							settings,
+							sessionManager,
+							disableExtensionDiscovery: true,
+							extensions: [],
+							skills: [],
+							contextFiles: [],
+							promptTemplates: [],
+							slashCommands: [],
+							enableMCP: false,
+							enableLsp: false,
+							skipPythonPreflight: true,
+							rules: [],
+							preloadedCustomToolPaths: [],
+							toolNames: ["read"],
+							modelPattern: options.startOn ?? startSelector,
+						});
+						try {
+							return await body({ session, settings });
+						} finally {
+							await session.dispose();
+							vi.restoreAllMocks();
+						}
+					});
+				/** Runs `command` at that session, and reports the model, the armed prewalk target and the output. */
+				const runTyped = (
+					command: string,
+					chain: string[],
+					options: { openaiListsOthers?: boolean; settings?: Record<string, unknown> } = {},
+				) =>
+					withSession(
+						chain,
+						options.settings ?? {},
+						async ({ session, settings }) => {
+							const output: string[] = [];
+							await executeAcpBuiltinSlashCommand(command, {
+								session,
+								sessionManager: session.sessionManager,
+								settings,
+								cwd: tempDir,
+								output: (text: string) => {
+									output.push(text);
+								},
+								refreshCommands: () => {},
+								reloadPlugins: async () => {},
+							});
+							const prewalk = session.getPrewalkState()?.target;
+							return {
+								model: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+								prewalk: prewalk ? `${prewalk.provider}/${prewalk.id}` : undefined,
+								output,
+							};
+						},
+						options,
+					);
+
+				test("`/model` serves the chain and says the refused model was not started", async () => {
+					const { model, output } = await runTyped(`/model ${flat.id}`, [chainEntry]);
+					expect(model).toBe(chainEntry);
+					expect(output[0]).toContain(`Model "${flat.id}" not started`);
+					expect(output[0]).toContain("served by its retry.fallbackChains entry");
+					expect(output[1]).toBe(`Model set to ${chainEntry}.`);
+				});
+
+				test("`/switch` serves the chain for the session only", async () => {
+					const { model, output } = await runTyped(`/switch ${flat.id}`, [chainEntry]);
+					expect(model).toBe(chainEntry);
+					expect(output[0]).toContain(`Model "${flat.id}" not started`);
+					expect(output[1]).toBe(`Session-only model: ${chainEntry}.`);
+				});
+
+				/** Runs `command`, then one prompt, and reports how the session marks and announces the model it serves. */
+				const servedAfter = (command: string) =>
+					withSession([chainEntry], {}, async ({ session, settings }) => {
+						const applied: Array<{ from: string; to: string; role: string }> = [];
+						session.subscribe(event => {
+							if (event.type === "retry_fallback_applied") {
+								applied.push({ from: event.from, to: event.to, role: event.role });
+							}
+						});
+						await executeAcpBuiltinSlashCommand(command, {
+							session,
+							sessionManager: session.sessionManager,
+							settings,
+							cwd: tempDir,
+							output: () => {},
+							refreshCommands: () => {},
+							reloadPlugins: async () => {},
+						});
+						const isFallback = session.servingModel?.isFallback;
+						const requests = await promptModels(session);
+						return { isFallback, requests, applied };
+					});
+
+				for (const verb of ["/model", "/switch"]) {
+					test(`\`${verb}\` serves the chain's entry as the selector's fallback`, async () => {
+						expect(await servedAfter(`${verb} ${flat.id}`)).toEqual({
+							isFallback: true,
+							requests: [chainEntry],
+							applied: [{ from: flat.id, to: chainEntry, role: flat.id }],
+						});
+					});
+				}
+
+				test("`/model` to a model the catalog holds is no fallback", async () => {
+					// The control: the same session, a selector that names its model outright.
+					expect(await servedAfter(`/model ${chainEntry}`)).toEqual({
+						isFallback: false,
+						requests: [chainEntry],
+						applied: [],
+					});
+				});
+
+				// A failure of the entry serving the selector moves on to the selector's next usable entry, as when
+				// startup served the chain: the chain belongs to the selector, not only to the entry serving it.
+				describe("a failing first entry", () => {
+					const secondModel = claude[2];
+					if (!secondModel) throw new Error("Expected a third bundled anthropic chat model");
+					const secondEntry = `anthropic/${secondModel.id}`;
+					/** Runs `command`, then one prompt whose requests to `chainEntry` fail with `error`; reports the models asked. */
+					const failoverAfter = (command: string, error: string) =>
+						withSession(
+							[chainEntry, secondEntry],
+							{ "retry.enabled": true, "retry.baseDelayMs": 1, "retry.maxRetries": 1 },
+							async ({ session, settings }) => {
+								await executeAcpBuiltinSlashCommand(command, {
+									session,
+									sessionManager: session.sessionManager,
+									settings,
+									cwd: tempDir,
+									output: () => {},
+									refreshCommands: () => {},
+									reloadPlugins: async () => {},
+								});
+								if (!schedulerClockMocked) {
+									mockSchedulerWaitWithClock();
+									schedulerClockMocked = true;
+								}
+								const requests: string[] = [];
+								const mock = createMockModel();
+								session.agent.streamFn = (model, context, streamOptions) => {
+									const selector = `${model.provider}/${model.id}`;
+									requests.push(selector);
+									mock.push(selector === chainEntry ? { throw: error } : { content: ["ok"] });
+									return mock.stream(model, context, streamOptions);
+								};
+								try {
+									await session.prompt("Work");
+									await session.waitForIdle();
+								} catch {}
+								return { requests, answered: session.messages.at(-1)?.role === "assistant" };
+							},
+						);
+
+					for (const verb of ["/model", "/switch"]) {
+						for (const [kind, error] of [
+							["a usage limit", "429 usage_limit_reached"],
+							["a 503", "overloaded_error: provider returned error 503"],
+						]) {
+							test(`\`${verb}\`: ${kind} on the served entry moves on to the selector's next entry`, async () => {
+								const { requests } = await failoverAfter(`${verb} ${flat.id}`, error);
+								expect(requests[0]).toBe(chainEntry);
+								expect(requests).toContain(secondEntry);
+								expect(requests.at(-1)).toBe(secondEntry);
+							});
+						}
+					}
+
+					test("a model named outright keeps its own chain only", async () => {
+						// The control: `/model <entry>` is no selector's fallback, so the selector's chain does not follow it.
+						const { requests } = await failoverAfter(
+							`/model ${chainEntry}`,
+							"overloaded_error: provider returned error 503",
+						);
+						expect(requests[0]).toBe(chainEntry);
+						expect(requests).not.toContain(secondEntry);
+					});
+				});
+
+				/**
+				 * Runs `command`, then one prompt held open while the person selects `startSelector`; reports how the answer
+				 * the held run gave is attributed, and the fallback events.
+				 */
+				const modelChangedMidRun = (command: string) =>
+					withSession([chainEntry], {}, async ({ session, settings }) => {
+						await executeAcpBuiltinSlashCommand(command, {
+							session,
+							sessionManager: session.sessionManager,
+							settings,
+							cwd: tempDir,
+							output: () => {},
+							refreshCommands: () => {},
+							reloadPlugins: async () => {},
+						});
+						const events: string[] = [];
+						session.subscribe(event => {
+							if (event.type === "retry_fallback_applied" || event.type === "retry_fallback_succeeded") {
+								events.push(event.type);
+							}
+						});
+						const started = Promise.withResolvers<void>();
+						const release = Promise.withResolvers<void>();
+						const mock = createMockModel({
+							handler: async () => {
+								started.resolve();
+								await release.promise;
+								return { content: ["answered on the entry"] };
+							},
+						});
+						session.agent.streamFn = mock.stream;
+						const start = session.model;
+						const pending = session.prompt("Work");
+						try {
+							await started.promise;
+							await session.setModel(startModel);
+						} finally {
+							release.resolve();
+						}
+						await pending;
+						await session.waitForIdle();
+						return {
+							servedOn: session.servingModel?.modelIdentity,
+							isFallback: session.servingModel?.isFallback,
+							start: start ? `${start.provider}/${start.id}` : undefined,
+							events,
+						};
+					});
+
+				test("a change of model while a selector's fallback answers keeps that answer the fallback's", async () => {
+					const outcome = await modelChangedMidRun(`/model ${flat.id}`);
+					expect(outcome).toEqual({
+						servedOn: chainEntry,
+						isFallback: true,
+						start: chainEntry,
+						events: ["retry_fallback_applied", "retry_fallback_succeeded"],
+					});
+				});
+
+				test("a change of model while a named model answers leaves that answer no fallback's", async () => {
+					// The control: the same held run on a model named outright.
+					const outcome = await modelChangedMidRun(`/model ${chainEntry}`);
+					expect(outcome).toEqual({ servedOn: chainEntry, isFallback: false, start: chainEntry, events: [] });
+				});
+
+				/** The model-facing fallback notices two prompts after `command` leave on the branch, `retry.fallbackNotice` on. */
+				const fallbackNoticesAfter = (command: string) =>
+					withSession([chainEntry], { "retry.fallbackNotice": true }, async ({ session, settings }) => {
+						await executeAcpBuiltinSlashCommand(command, {
+							session,
+							sessionManager: session.sessionManager,
+							settings,
+							cwd: tempDir,
+							output: () => {},
+							refreshCommands: () => {},
+							reloadPlugins: async () => {},
+						});
+						await promptModels(session, "first");
+						await promptModels(session, "second");
+						return session.sessionManager
+							.getBranch()
+							.filter(
+								entry => entry.type === "custom_message" && entry.customType === MODEL_FALLBACK_NOTICE_TYPE,
+							)
+							.map(entry => (entry.type === "custom_message" ? entry.details : undefined));
+					});
+
+				test("with `retry.fallbackNotice` on, the model is told it answers for the selector", async () => {
+					// `to` is the served selector with the session's thinking level (`<entry>:high`).
+					expect(await fallbackNoticesAfter(`/model ${flat.id}`)).toEqual([
+						{ from: flat.id, to: expect.stringMatching(new RegExp(`^${chainEntry}(:|$)`)) },
+					]);
+				});
+
+				test("with `retry.fallbackNotice` on, a model named outright gets no fallback notice", async () => {
+					// The control: `/model` to a model named outright is no move a fallback caused.
+					expect(await fallbackNoticesAfter(`/model ${chainEntry}`)).toEqual([]);
+				});
+
+				/**
+				 * `/model <command target>`, the prompts `before` (each answered, or failed with a 400), a resume of the
+				 * transcript, `/model <afterResume>` where given, two more prompts, `retry.fallbackNotice` on: the
+				 * model-facing notices on the branch, and the `retry_fallback_applied` and `retry_fallback_succeeded`
+				 * events before and after the resume.
+				 */
+				const acrossResume = (
+					commandTarget: string,
+					options: { before?: Array<"ok" | "fail">; afterResume?: string } = {},
+				) =>
+					withoutAmbientCredentials(async () => {
+						const authStorage = createInMemoryAuthStorage();
+						authStoragesToClose.push(authStorage);
+						const modelRegistry = registryWith(authStorage, {});
+						authStorage.keys.setRuntime("anthropic", "anthropic-key");
+						dropOpenai(modelRegistry);
+						const settings = Settings.isolated({
+							"retry.fallbackChains": { [flat.id]: [chainEntry] },
+							"retry.fallbackNotice": true,
+						});
+						const storage = new FileSessionStorage();
+						const sessionDir = path.join(tempDir, `resume-${Snowflake.next()}`);
+						const base = {
+							cwd: tempDir,
+							agentDir: tempDir,
+							authStorage,
+							modelRegistry,
+							settings,
+							disableExtensionDiscovery: true,
+							extensions: [],
+							skills: [],
+							contextFiles: [],
+							promptTemplates: [],
+							slashCommands: [],
+							enableMCP: false,
+							enableLsp: false,
+							skipPythonPreflight: true,
+							rules: [],
+							preloadedCustomToolPaths: [],
+							toolNames: ["read"],
+						};
+						const eventsIn = (session: AgentSession) => {
+							const events = { applied: 0, succeeded: 0 };
+							session.subscribe(event => {
+								if (event.type === "retry_fallback_applied") events.applied++;
+								if (event.type === "retry_fallback_succeeded") events.succeeded++;
+							});
+							return events;
+						};
+						const runCommand = (session: AgentSession, target: string) =>
+							executeAcpBuiltinSlashCommand(`/model ${target}`, {
+								session,
+								sessionManager: session.sessionManager,
+								settings,
+								cwd: tempDir,
+								output: () => {},
+								refreshCommands: () => {},
+								reloadPlugins: async () => {},
+							});
+						/** One prompt whose every request fails with a 400. */
+						const failedPrompt = async (session: AgentSession) => {
+							const mock = createMockModel({
+								handler: () => ({ throw: "400 invalid_request_error: the request was malformed" }),
+							});
+							session.agent.streamFn = mock.stream;
+							try {
+								await session.prompt("fails");
+								await session.waitForIdle();
+							} catch {}
+						};
+						const manager = SessionManager.create(tempDir, sessionDir, storage, { suppressBreadcrumb: true });
+						const first = (
+							await createAgentSession({ ...base, sessionManager: manager, modelPattern: startSelector })
+						).session;
+						let file: string | undefined;
+						const before = eventsIn(first);
+						try {
+							await runCommand(first, commandTarget);
+							for (const [index, outcome] of (options.before ?? ["ok", "ok"]).entries()) {
+								if (outcome === "fail") await failedPrompt(first);
+								else await promptModels(first, `before ${index}`);
+							}
+							await manager.flush();
+							file = manager.getSessionFile();
+						} finally {
+							await first.dispose();
+						}
+						if (!file) throw new Error("Expected a session file to resume");
+						const reopened = await SessionManager.open(file, path.join(sessionDir, "resumed"), storage, {
+							throwIfMissing: true,
+							suppressBreadcrumb: true,
+						});
+						const resumed = (await createAgentSession({ ...base, sessionManager: reopened })).session;
+						const after = eventsIn(resumed);
+						try {
+							if (options.afterResume) await runCommand(resumed, options.afterResume);
+							const requests = [
+								...(await promptModels(resumed, "third")),
+								...(await promptModels(resumed, "fourth")),
+							];
+							return {
+								notices: reopened
+									.getBranch()
+									.filter(
+										entry =>
+											entry.type === "custom_message" && entry.customType === MODEL_FALLBACK_NOTICE_TYPE,
+									).length,
+								before,
+								after,
+								requests,
+								isFallback: resumed.servingModel?.isFallback,
+							};
+						} finally {
+							await resumed.dispose();
+							vi.restoreAllMocks();
+						}
+					});
+
+				test("a resumed session announces a selector's fallback no second time", async () => {
+					// Two answered prompts delivered the notice and the success before the resume.
+					expect(await acrossResume(flat.id)).toEqual({
+						notices: 1,
+						before: { applied: 1, succeeded: 1 },
+						after: { applied: 0, succeeded: 0 },
+						requests: [chainEntry, chainEntry],
+						isFallback: true,
+					});
+				});
+
+				test("a resumed session after a failed first fallback request announces and reports success then", async () => {
+					// The 400 left only an error reply: nothing was served, and no notice reached the transcript.
+					expect(await acrossResume(flat.id, { before: ["fail"] })).toEqual({
+						notices: 1,
+						before: { applied: 1, succeeded: 0 },
+						after: { applied: 1, succeeded: 1 },
+						requests: [chainEntry, chainEntry],
+						isFallback: true,
+					});
+				});
+
+				test("a resumed session delivers a notice the session had only queued", async () => {
+					// One answered prompt served the fallback, but its notice waited for a next request that never came.
+					expect(await acrossResume(flat.id, { before: ["ok"] })).toEqual({
+						notices: 1,
+						before: { applied: 1, succeeded: 1 },
+						after: { applied: 0, succeeded: 0 },
+						requests: [chainEntry, chainEntry],
+						isFallback: true,
+					});
+				});
+
+				test("a resumed session announces a new fallback the person chose after the resume", async () => {
+					// The control: `/model <selector>` again records a new change, which is announced in full.
+					expect(await acrossResume(flat.id, { afterResume: flat.id })).toEqual({
+						notices: 2,
+						before: { applied: 1, succeeded: 1 },
+						after: { applied: 1, succeeded: 1 },
+						requests: [chainEntry, chainEntry],
+						isFallback: true,
+					});
+				});
+
+				test("a resumed session on a model named outright announces nothing", async () => {
+					// The control: no selector fallback, so no notice and no event on either side of the resume.
+					expect(await acrossResume(chainEntry)).toEqual({
+						notices: 0,
+						before: { applied: 0, succeeded: 0 },
+						after: { applied: 0, succeeded: 0 },
+						requests: [chainEntry, chainEntry],
+						isFallback: false,
+					});
+				});
+
+				test("a prewalk target arms the chain's entry", async () => {
+					const { prewalk, output } = await runTyped(`/prewalk ${flat.id}`, [chainEntry]);
+					expect(prewalk).toBe(chainEntry);
+					expect(output[0]).toContain(`Model "${flat.id}" not started`);
+					expect(output[1]).toContain(`Prewalk on: switching to ${chainEntry}`);
+				});
+
+				test("a configured prewalk target arms the chain's entry", async () => {
+					// `prewalk.into` reaches the session's own resolution, not the slash command's; a fresh main
+					// session arms it (`resetForNewSession`).
+					const armed = await withSession(
+						[chainEntry],
+						{ "prewalk.into": flat.id, "prewalk.enabled": true },
+						async ({ session }) => {
+							await session.newSession();
+							const target = session.getPrewalkState()?.target;
+							return target ? `${target.provider}/${target.id}` : undefined;
+						},
+					);
+					expect(armed).toBe(chainEntry);
+				});
+
+				/** The `prewalk` notices a fresh main session shows for `prewalk.into: <refused selector>`. */
+				const configuredPrewalkNotices = (startOn: string) =>
+					withSession(
+						[chainEntry],
+						{ "prewalk.into": flat.id, "prewalk.enabled": true },
+						async ({ session }) => {
+							const notices: string[] = [];
+							session.subscribe(event => {
+								if (event.type === "notice" && event.source === "prewalk") notices.push(event.message);
+							});
+							await session.newSession();
+							const target = session.getPrewalkState()?.target;
+							return { armed: target ? `${target.provider}/${target.id}` : undefined, notices };
+						},
+						{ startOn },
+					);
+
+				test("a configured prewalk target says the refused model was not started once it arms", async () => {
+					const { armed, notices } = await configuredPrewalkNotices(startSelector);
+					expect(armed).toBe(chainEntry);
+					expect(notices).toEqual([expect.stringContaining(`Model "${flat.id}" not started`)]);
+				});
+
+				test("a configured prewalk target the session already runs on arms nothing and shows no chain notice", async () => {
+					// The resolution's notice is the caller's to show after its no-op check: a target the session already
+					// runs on is no handoff, and only says so.
+					const { armed, notices } = await configuredPrewalkNotices(chainEntry);
+					expect(armed).toBeUndefined();
+					expect(notices).toEqual([expect.stringContaining("already matches the active model")]);
+				});
+
+				test("`/prewalk` to the model the session runs on shows no chain notice", async () => {
+					const output = await withSession(
+						[chainEntry],
+						{},
+						async ({ session, settings }) => {
+							const lines: string[] = [];
+							await executeAcpBuiltinSlashCommand(`/prewalk ${flat.id}`, {
+								session,
+								sessionManager: session.sessionManager,
+								settings,
+								cwd: tempDir,
+								output: (text: string) => {
+									lines.push(text);
+								},
+								refreshCommands: () => {},
+								reloadPlugins: async () => {},
+							});
+							return lines;
+						},
+						{ startOn: chainEntry },
+					);
+					expect(output.some(line => line.includes("not started"))).toBe(false);
+				});
+
+				test("`/model` still refuses where the chain is empty", async () => {
+					// The control: with nothing to serve, the refusal stands and the session keeps its model.
+					const { model, output } = await runTyped(`/model ${flat.id}`, []);
+					expect(model).toBe(startSelector);
+					expect(output[0]).toContain(`Unknown model: ${flat.id}`);
+				});
+
+				// The same selector where keyed `openai` lists its other models but not this id: `resolveCliModel` finds
+				// no `openai` model and no refused match, and startup refuses the same kilo copy and serves the chain, so
+				// the three typed paths ask startup's question and serve it too.
+				describe("where the keyed provider lists other models", () => {
+					const listsOthers = { openaiListsOthers: true };
+
+					test("`/model` serves the chain", async () => {
+						const { model, output } = await runTyped(`/model ${flat.id}`, [chainEntry], listsOthers);
+						expect(model).toBe(chainEntry);
+						expect(output[0]).toContain(`Model "${flat.id}" not started`);
+						expect(output[1]).toBe(`Model set to ${chainEntry}.`);
+					});
+
+					test("`/switch` serves the chain", async () => {
+						const { model, output } = await runTyped(`/switch ${flat.id}`, [chainEntry], listsOthers);
+						expect(model).toBe(chainEntry);
+						expect(output[0]).toContain(`Model "${flat.id}" not started`);
+						expect(output[1]).toBe(`Session-only model: ${chainEntry}.`);
+					});
+
+					test("`/prewalk` arms the chain's entry", async () => {
+						const { prewalk, output } = await runTyped(`/prewalk ${flat.id}`, [chainEntry], listsOthers);
+						expect(prewalk).toBe(chainEntry);
+						expect(output[0]).toContain(`Model "${flat.id}" not started`);
+					});
+
+					test("`/model` still refuses where the chain is empty", async () => {
+						const { model, output } = await runTyped(`/model ${flat.id}`, [], listsOthers);
+						expect(model).toBe(startSelector);
+						expect(output[0]).toContain(`Unknown model: ${flat.id}`);
+					});
+				});
+
+				// A role alias whose model is the refused copy, and whose own chain holds a keyed entry: startup serves
+				// the role's chain (`a role with its own chain still serves it, unchanged`), so the typed alias reads that
+				// chain too, by the role's key, not by the typed text's.
+				describe("as a role alias", () => {
+					const roleSettings = {
+						settings: {
+							modelRoles: { review: flat.id },
+							"retry.fallbackChains": { review: [chainEntry] },
+						},
+					};
+
+					test("`/model @review` serves the role's chain", async () => {
+						const { model, output } = await runTyped("/model @review", [], roleSettings);
+						expect(model).toBe(chainEntry);
+						expect(output[0]).toContain('Model "@review" not started');
+						expect(output[1]).toBe(`Model set to ${chainEntry}.`);
+					});
+
+					test("`/switch @review` serves the role's chain", async () => {
+						const { model, output } = await runTyped("/switch @review", [], roleSettings);
+						expect(model).toBe(chainEntry);
+						expect(output[0]).toContain('Model "@review" not started');
+						expect(output[1]).toBe(`Session-only model: ${chainEntry}.`);
+					});
+
+					test("`/prewalk @review` arms the role's chain entry", async () => {
+						const { prewalk, output } = await runTyped("/prewalk @review", [], roleSettings);
+						expect(prewalk).toBe(chainEntry);
+						expect(output[0]).toContain('Model "@review" not started');
+					});
+
+					test("`/model @review` still refuses where the role's chain is empty", async () => {
+						const { model, output } = await runTyped("/model @review", [], {
+							settings: { modelRoles: { review: flat.id }, "retry.fallbackChains": { review: [] } },
+						});
+						expect(model).toBe(startSelector);
+						expect(output[0]).toContain("Unknown model: @review");
+					});
+				});
+			});
+		});
+	});
+
+	test("asks every registered spelling of a typed provider name for credentials", () => {
+		// Two discovery providers that differ only in case, each with an empty roster;
+		// only `GW` holds a key. Registration order must not decide the answer.
+		const keyed = (order: string[]) => {
+			const authStorage = createInMemoryAuthStorage();
+			authStoragesToClose.push(authStorage);
+			authStorage.keys.setRuntime("GW", "gw-key");
+			const modelsPath = path.join(tempDir, "models.yml");
+			fs.writeFileSync(
+				modelsPath,
+				[
+					"providers:",
+					...order.flatMap(name => [
+						`  ${name}:`,
+						"    api: openai-completions",
+						"    baseUrl: http://127.0.0.1:1/v1",
+						"    discovery:",
+						"      type: openai-models-list",
+					]),
+				].join("\n"),
+			);
+			const modelRegistry = new ModelRegistry(authStorage, modelsPath, {
+				fetch: async () => new Response("", { status: 404 }),
+			});
+			return [
+				modelRegistry.hasConfiguredProviderAuth("gw"),
+				...["gw", "GW", "Gw"].map(name => modelRegistry.hasConfiguredProviderNameAuth(name)),
+			];
+		};
+		// The same with two extension providers registered at runtime.
+		const runtimeKeyed = (order: string[]) => {
+			const authStorage = createInMemoryAuthStorage();
+			authStoragesToClose.push(authStorage);
+			authStorage.keys.setRuntime("GW", "gw-key");
+			const modelsPath = path.join(tempDir, "models.yml");
+			fs.rmSync(modelsPath, { force: true });
+			const modelRegistry = new ModelRegistry(authStorage, modelsPath, {
+				fetch: async () => new Response("", { status: 404 }),
+			});
+			for (const name of order) {
+				modelRegistry.registerProvider(name, {
+					baseUrl: "http://127.0.0.1:1/v1",
+					api: "openai-completions",
+					fetchDynamicModels: async () => [],
+				});
+			}
+			return [
+				modelRegistry.hasConfiguredProviderAuth("gw"),
+				...["gw", "GW", "Gw"].map(name => modelRegistry.hasConfiguredProviderNameAuth(name)),
+			];
+		};
+		expect([
+			keyed(["gw", "GW"]),
+			keyed(["GW", "gw"]),
+			runtimeKeyed(["gw", "GW"]),
+			runtimeKeyed(["GW", "gw"]),
+		]).toEqual([
+			[false, true, true, true],
+			[false, true, true, true],
+			[false, true, true, true],
+			[false, true, true, true],
+		]);
+	});
+
+	test("a subagent's retry chain leaves out a later pattern its usable provider lacks", async () => {
+		const flat = getBundledModels("kilo").find(
+			model => model.id.startsWith("openai/") && !getBundledModel("openai", model.id.slice(7) as never),
+		);
+		if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+		await withoutAmbientCredentials(async () => {
+			const authStorage = createInMemoryAuthStorage();
+			authStoragesToClose.push(authStorage);
+			authStorage.keys.setRuntime("openai", "openai-key");
+			const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), {
+				fetch: async () => new Response("", { status: 404 }),
+			});
+			const settings = Settings.isolated({});
+			const { session } = await createAgentSession({
+				cwd: tempDir,
+				agentDir: tempDir,
+				authStorage,
+				modelRegistry,
+				settings,
+				sessionManager: SessionManager.inMemory(),
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				rules: [],
+				preloadedCustomToolPaths: [],
+				toolNames: ["read"],
+				modelPattern: ["anthropic/claude-sonnet-4-5", flat.id],
+				modelPatternFallbackRole: "subagent:probe",
+			});
+			try {
+				expect(session.model?.provider).toBe("anthropic");
+				expect(cfgRetryFallbackChains.get(settings)["subagent:probe"] ?? []).toEqual([]);
+			} finally {
+				await session.dispose();
+			}
+		});
 	});
 
 	test("rehydrates credential-scoped caches after credentials change", async () => {
