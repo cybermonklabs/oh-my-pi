@@ -31,6 +31,23 @@ export const DAEMON_IDLE_GRACE_ENV = "OMP_DAEMON_IDLE_GRACE_MS";
  */
 export const DAEMON_BROKER_CONNECT_TIMEOUT_MS = 10_000;
 
+/**
+ * How long a broker process may take, from its own start, to listen. One that has not listened by
+ * then serves nobody, and while it holds the scope lease every later broker exits on it, so it exits
+ * on its own ({@link DAEMON_BROKER_STARTUP_EXIT_CODE}); the client that started it kills nothing.
+ * At least {@link DAEMON_BROKER_CONNECT_TIMEOUT_MS}.
+ */
+export const DAEMON_BROKER_STARTUP_TIMEOUT_MS = 60_000;
+/** The broker reads its startup bound here; the client that starts it always sets it. */
+export const DAEMON_BROKER_STARTUP_TIMEOUT_ENV = "OMP_DAEMON_BROKER_STARTUP_TIMEOUT_MS";
+/** The exit code of a broker that did not listen within its startup bound (EX_TEMPFAIL). */
+export const DAEMON_BROKER_STARTUP_EXIT_CODE = 75;
+/**
+ * Past the startup bound, how long the kernel waits (POSIX `alarm`) before it ends a broker whose
+ * event loop never ran the bound's timer: one wedged in a synchronous call.
+ */
+export const DAEMON_BROKER_STARTUP_KERNEL_GRACE_MS = 5_000;
+
 /** Time for a disconnected browser consumer to reconnect and retake its leases. */
 export const DAEMON_RESUME_LEASE_GRACE_MS = 15_000;
 

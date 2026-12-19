@@ -1,3 +1,4 @@
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -13,8 +14,12 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { brokerEnvFromParent, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { canonicalProjectDir, daemonBrokerEndpoint, daemonRuntimeDir } from "./paths";
+import { readLiveDaemonBrokerPid } from "./presence";
 import {
 	DAEMON_BROKER_CONNECT_TIMEOUT_MS,
+	DAEMON_BROKER_STARTUP_KERNEL_GRACE_MS,
+	DAEMON_BROKER_STARTUP_TIMEOUT_ENV,
+	DAEMON_BROKER_STARTUP_TIMEOUT_MS,
 	DAEMON_BROKER_WORKER_ARG,
 	DAEMON_IDLE_GRACE_ENV,
 	DAEMON_PROJECT_DIR_ENV,
@@ -44,6 +49,25 @@ const FIRST_ANSWER_MS = 1_000;
 const RECONNECT_MIN_MS = 50;
 const RECONNECT_MAX_MS = 2_000;
 const TOKEN_FILE = "broker.token";
+/**
+ * Past the startup bound of a broker this client started, how long it still waits for that broker
+ * to answer or exit: the broker ends itself at its bound, counted from its own start (before
+ * `Bun.spawn` returns here), or at the kernel alarm after it. The client kills nothing.
+ */
+const STARTUP_WAIT_GRACE_MS = DAEMON_BROKER_STARTUP_KERNEL_GRACE_MS + 2_000;
+/**
+ * Each broker a client starts writes its stdout and stderr to a scope file of its own,
+ * `broker-start.<id>.stderr`, so a crash is reported with that broker's output alone.
+ */
+const BROKER_OUTPUT_PREFIX = "broker-start.";
+const BROKER_OUTPUT_SUFFIX = ".stderr";
+/**
+ * A start removes the output files older than this that it can: their connect ended long ago. (A
+ * broker that still holds one open keeps it where the platform refuses to remove an open file.)
+ */
+const BROKER_OUTPUT_STALE_MS = 10 * 60_000;
+/** The most of a broker's output an error quotes. */
+const BROKER_OUTPUT_TAIL_BYTES = 2048;
 /** Delay before replaying a completion its sink failed to handle, without dropping browser leases. */
 const COMPLETION_RETRY_MS = 2_000;
 /**
@@ -63,12 +87,89 @@ interface PendingRequest {
 	removeAbort?: () => void;
 }
 
+/** A broker process a connect started. */
+interface StartedBroker {
+	readonly pid: number;
+	/** `performance.now()` when `Bun.spawn` returned it. */
+	readonly startedAt: number;
+	/** The file its stdout and stderr go to, when one could be opened. */
+	readonly outputPath: string | undefined;
+	/** Settles once it has exited and {@link exit} is set. */
+	readonly ended: Promise<void>;
+	/** How it ended, once it has exited. */
+	exit?: { code: number | null; signal: NodeJS.Signals | null };
+}
+
+function describeExit(exit: NonNullable<StartedBroker["exit"]>): string {
+	return exit.signal !== null ? `was killed by ${exit.signal}` : `exited with code ${exit.code}`;
+}
+
+/** What `broker` wrote to its output file, for an error that reports it: at most its last 2 KiB. */
+function brokerOutput(broker: StartedBroker): string {
+	if (broker.outputPath === undefined) return "Its output was not captured.";
+	let text: string;
+	try {
+		const file = fsSync.openSync(broker.outputPath, "r");
+		try {
+			const size = fsSync.fstatSync(file).size;
+			const from = Math.max(0, size - BROKER_OUTPUT_TAIL_BYTES);
+			const buffer = Buffer.alloc(size - from);
+			fsSync.readSync(file, buffer, 0, buffer.length, from);
+			text = buffer.toString("utf8").trim();
+		} finally {
+			fsSync.closeSync(file);
+		}
+	} catch (error) {
+		return `Its output (${broker.outputPath}) could not be read: ${toError(error).message}.`;
+	}
+	return text ? `Its output: ${text}` : "It wrote no output.";
+}
+
+/**
+ * Remove a started broker's output file once its connect is over. One that still runs keeps writing
+ * to the removed file on Linux and macOS; Windows refuses to remove a file a process holds open, and
+ * a later start removes it once it is stale.
+ */
+function removeBrokerOutput(broker: StartedBroker): void {
+	if (broker.outputPath === undefined) return;
+	try {
+		fsSync.rmSync(broker.outputPath, { force: true });
+	} catch (error) {
+		logger.debug("Daemon broker output file kept", { path: broker.outputPath, error: toError(error).message });
+	}
+}
+
+/** Remove the scope's broker output files older than {@link BROKER_OUTPUT_STALE_MS} that can be removed. */
+function removeStaleBrokerOutputs(runtimeDir: string): void {
+	let names: string[];
+	try {
+		names = fsSync.readdirSync(runtimeDir);
+	} catch {
+		return;
+	}
+	const staleBefore = Date.now() - BROKER_OUTPUT_STALE_MS;
+	for (const name of names) {
+		if (!name.startsWith(BROKER_OUTPUT_PREFIX) || !name.endsWith(BROKER_OUTPUT_SUFFIX)) continue;
+		const file = path.join(runtimeDir, name);
+		try {
+			if (fsSync.statSync(file).mtimeMs < staleBefore) fsSync.rmSync(file, { force: true });
+		} catch {
+			// Removed meanwhile, or held open where that blocks removal: the next start tries again.
+		}
+	}
+}
+
 /** Broker location and lifecycle overrides used by smoke tests and isolated consumers. */
 export interface DaemonBrokerClientOptions {
 	/** Runtime directory override; defaults to the project-scoped config path. */
 	runtimeDir?: string;
 	/** Last-client shutdown grace override in milliseconds. */
 	idleGraceMs?: number;
+	/**
+	 * The startup bound of a broker this client starts (at least the 10 s connect window); tests
+	 * shorten it. The broker enforces it on itself.
+	 */
+	startupTimeoutMs?: number;
 }
 
 export interface DaemonCompletionUnregisterOptions {
@@ -147,6 +248,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 	#token: string;
 	readonly #seenCompletionIds = new Set<string>();
 	readonly #idleGraceMs: number | undefined;
+	readonly #startupTimeoutMs: number;
 	readonly #pending = new Map<string, PendingRequest>();
 	/** Opens whose caller gave up; their eventual successful answer still needs its lease returned. */
 	readonly #abandonedOpens = new Map<string, DaemonOperation>();
@@ -175,6 +277,14 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		this.#endpoint = daemonBrokerEndpoint(runtimeDir);
 		this.#token = token;
 		this.#idleGraceMs = options.idleGraceMs;
+		const startupTimeoutMs = options.startupTimeoutMs ?? DAEMON_BROKER_STARTUP_TIMEOUT_MS;
+		// A broker must not end itself while a client may still wait for it inside its connect window.
+		if (!(startupTimeoutMs >= DAEMON_BROKER_CONNECT_TIMEOUT_MS)) {
+			throw new RangeError(
+				`Daemon broker startupTimeoutMs must be at least the ${DAEMON_BROKER_CONNECT_TIMEOUT_MS} ms connect window, got ${startupTimeoutMs}`,
+			);
+		}
+		this.#startupTimeoutMs = startupTimeoutMs;
 	}
 
 	async request(operation: DaemonOperation, signal?: AbortSignal): Promise<DaemonRpcResult> {
@@ -400,14 +510,17 @@ class SocketDaemonClient implements DaemonBrokerClient {
 			return false;
 		};
 		/**
-		 * Adopt an answered candidate, or give up once `ms` pass or `ended` settles. The wait ends on
-		 * its timer: a timer can fire slightly before the clock reaches its time, so a wait cut to the
-		 * window's end can end just before it (the callers' deadline checks account for that).
+		 * Adopt an answered candidate, or give up once `ms` pass, `ended` settles, or the broker this
+		 * connect started (alive when the wait began) exits: its exit decides what comes next. The wait
+		 * ends on its timer: a timer can fire slightly before the clock reaches its time, so a wait cut
+		 * to the window's end can end just before it (the callers' deadline checks account for that).
 		 */
 		const adoptNext = async (ms: number, ended?: Promise<void>): Promise<boolean> => {
 			const deadlineAt = performance.now() + Math.max(0, ms);
+			const watched = broker?.exit === undefined ? broker : undefined;
 			for (;;) {
 				if (adoptAnswered()) return true;
+				if (watched?.exit) return false;
 				const left = deadlineAt - performance.now();
 				if (left <= 0) return false;
 				const elapsed = Promise.withResolvers<boolean>();
@@ -415,80 +528,130 @@ class SocketDaemonClient implements DaemonBrokerClient {
 				try {
 					const waits = [changed.promise.then(() => false), elapsed.promise];
 					if (ended) waits.push(ended.then(() => true));
+					if (watched) waits.push(watched.ended.then(() => true));
 					if (await this.#untilClosed(Promise.race(waits))) return adoptAnswered();
 				} finally {
 					clearTimeout(timer);
 				}
 			}
 		};
-		let spawnedAt: number | undefined;
+		// The broker this connect started last, and every one it started (their output files go when
+		// the connect ends). The connect waits for the last past its window while it lives (a loaded
+		// machine can slow a cold start past 10 s), starts no other beside it, and fails at once, with
+		// its exit status and output, when it dies before anything answers. It kills none: a broker
+		// ends itself at its startup bound, and one this client got no answer from may serve others.
+		let broker: StartedBroker | undefined;
+		const starts: StartedBroker[] = [];
+		const waitUntil = (): number =>
+			broker && broker.exit === undefined
+				? Math.max(deadline, broker.startedAt + this.#startupTimeoutMs + STARTUP_WAIT_GRACE_MS)
+				: deadline;
+		const brokerExited = (): void => {
+			// A broker that exits with code 0 before listening lost the scope lease to another broker (one
+			// shutting down, or another client's); the next start may take it.
+			if (broker?.exit && (broker.exit.code !== 0 || broker.exit.signal !== null)) {
+				throw new Error(
+					`Failed to start daemon broker at ${this.#endpoint}: the broker it started, pid ${broker.pid}, ` +
+						`${describeExit(broker.exit)} before it listened. ${brokerOutput(broker)} Scope: ${this.#runtimeDir}.`,
+				);
+			}
+		};
 		let answerMs = FIRST_ANSWER_MS;
 		let lastError: Error | undefined;
 		try {
-			for (;;) {
-				if (performance.now() >= deadline) break;
-				this.#throwIfClosed();
-				let dialled: IpcConnection | undefined;
-				let ended: Promise<void> | undefined;
-				try {
-					dialled = await this.#untilClosed(
-						IpcConnection.connect(this.#endpoint, { framing: "lines", timeoutMs: 250 }),
-						late => late.destroy(),
-					);
-					const socket = dialled;
-					// Owned from here: the close check before the greeting and every exit's cleanup
-					// both see it.
-					candidates.add(socket);
+			try {
+				for (;;) {
+					// An answer is read before a crash, the deadline or a start decide anything.
+					if (adoptAnswered()) return;
+					brokerExited();
+					if (performance.now() >= waitUntil()) break;
 					this.#throwIfClosed();
-					ended = this.#greet(socket, () => {
-						candidates.delete(socket);
-						notify();
-					}).then(
-						() => {
-							answered.push(socket);
+					let dialled: IpcConnection | undefined;
+					let ended: Promise<void> | undefined;
+					try {
+						dialled = await this.#untilClosed(
+							IpcConnection.connect(this.#endpoint, { framing: "lines", timeoutMs: 250 }),
+							late => late.destroy(),
+						);
+						const socket = dialled;
+						// Owned from here: the close check before the greeting and every exit's cleanup
+						// both see it.
+						candidates.add(socket);
+						this.#throwIfClosed();
+						ended = this.#greet(socket, () => {
+							candidates.delete(socket);
 							notify();
-						},
-						(error: unknown) => {
-							if (error instanceof DaemonBrokerRejectedError) refused = error;
-							else lastError = toError(error);
-							notify();
-						},
-					);
-				} catch (error) {
-					if (this.#closed) throw error;
-					lastError = toError(error);
+						}).then(
+							() => {
+								answered.push(socket);
+								notify();
+							},
+							(error: unknown) => {
+								if (error instanceof DaemonBrokerRejectedError) refused = error;
+								else lastError = toError(error);
+								notify();
+							},
+						);
+					} catch (error) {
+						if (this.#closed) throw error;
+						lastError = toError(error);
+					}
+					if (dialled) {
+						// An answer on any open candidate, this candidate's end, or this attempt's share of the
+						// window; then dial again beside the candidates still open.
+						if (await adoptNext(Math.min(answerMs, waitUntil() - performance.now()), ended)) return;
+						if (candidates.has(dialled)) answerMs *= 2;
+					}
+					// An answer that arrived while this pass dialled is read before anything else, also after a
+					// failed dial: a broker is started only while nothing has answered.
+					if (adoptAnswered()) return;
+					const now = performance.now();
+					brokerExited();
+					if (now >= waitUntil()) break;
+					this.#throwIfClosed();
+					// Start a broker when none listens, and again while nothing answers once the one started
+					// has exited: it lost the scope lease to a broker that was shutting down. Multiple clients
+					// may race to spawn; the broker's process-owned lease selects one winner before any
+					// candidate touches the socket. Only while a dial can still follow the wait after the
+					// start, and never beside a broker this connect started that still lives.
+					const due =
+						broker === undefined ? !dialled : broker.exit !== undefined && now - broker.startedAt >= RESPAWN_MS;
+					if (due && deadline - now > CONNECT_RETRY_MS) {
+						broker = this.#spawnBroker(notify);
+						starts.push(broker);
+					}
+					if (await adoptNext(Math.min(CONNECT_RETRY_MS, waitUntil() - performance.now()))) return;
 				}
-				if (dialled) {
-					// An answer on any open candidate, this candidate's end, or this attempt's share of the
-					// window; then dial again beside the candidates still open.
-					if (await adoptNext(Math.min(answerMs, deadline - performance.now()), ended)) return;
-					if (candidates.has(dialled)) answerMs *= 2;
-				}
-				// An answer that arrived while this pass dialled is read before anything else, also after a
-				// failed dial: a broker is started only while nothing has answered.
-				if (adoptAnswered()) return;
-				const now = performance.now();
-				if (now >= deadline) break;
-				this.#throwIfClosed();
-				// Start a broker when none listens, and again while nothing answers: the one started may
-				// have lost the scope lease to a broker that was shutting down. Multiple clients may race
-				// to spawn; the broker's process-owned lease selects one winner before any candidate
-				// touches the socket. Only while a dial can still follow the wait after the start.
-				const due = spawnedAt === undefined ? !dialled : now - spawnedAt >= RESPAWN_MS;
-				if (due && deadline - now > CONNECT_RETRY_MS) {
-					this.#spawnBroker();
-					spawnedAt = now;
-				}
-				if (await adoptNext(Math.min(CONNECT_RETRY_MS, deadline - performance.now()))) return;
+			} finally {
+				for (const socket of candidates) socket.destroy();
 			}
+			if (broker && broker.exit === undefined) {
+				// It may serve other clients, or still be starting: it ends itself at its startup bound if it
+				// has not listened by then. This client stops waiting for it.
+				throw new Error(
+					`Failed to start daemon broker at ${this.#endpoint}: the broker it started, pid ${broker.pid}, ` +
+						`still runs and gave this client no answer within ` +
+						`${Math.round((this.#startupTimeoutMs + STARTUP_WAIT_GRACE_MS) / 1000)}s of its start. ` +
+						`A broker that has not listened ${Math.round(this.#startupTimeoutMs / 1000)}s after its start exits on its own. ` +
+						`Scope: ${this.#runtimeDir}.`,
+				);
+			}
+			// Nothing this connect started is still starting. Name what the last one did, and the broker that
+			// holds the scope lease, if one lives: a broker that exits with code 0 before it listens found
+			// the lease held.
+			const holder = await readLiveDaemonBrokerPid(this.#runtimeDir).catch(() => undefined);
+			const outcome = broker?.exit
+				? ` The broker it started last, pid ${broker.pid}, ${describeExit(broker.exit)} before it listened.`
+				: "";
+			const lease = holder === undefined ? "" : ` Broker pid ${holder} holds the scope lease.`;
+			throw new Error(
+				`Failed to start daemon broker at ${this.#endpoint} after ${DAEMON_BROKER_CONNECT_TIMEOUT_MS / 1000}s: ` +
+					`${lastError?.message ?? "socket unavailable"}.${outcome}${lease} Scope: ${this.#runtimeDir}. ` +
+					"Run `omp --smoke-test` to verify broker startup, or `omp ps` to inspect supervised processes.",
+			);
 		} finally {
-			for (const socket of candidates) socket.destroy();
+			for (const start of starts) removeBrokerOutput(start);
 		}
-		throw new Error(
-			`Failed to start daemon broker at ${this.#endpoint} after ${DAEMON_BROKER_CONNECT_TIMEOUT_MS / 1000}s: ` +
-				`${lastError?.message ?? "socket unavailable"}. Scope: ${this.#runtimeDir}. ` +
-				"Run `omp --smoke-test` to verify broker startup, or `omp ps` to inspect supervised processes.",
-		);
 	}
 
 	#throwIfClosed(): void {
@@ -518,22 +681,62 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		return promise;
 	}
 
-	#spawnBroker(): void {
+	/**
+	 * Start a broker process for this scope, with this client's startup bound. Its stdout and stderr
+	 * go to an output file of its own, so a broker that dies before it listens is reported with what
+	 * it wrote and nothing another broker wrote; `onExit` runs once it exits.
+	 */
+	#spawnBroker(onExit: () => void): StartedBroker {
 		const spawn = resolveWorkerSpawnCmd(DAEMON_BROKER_WORKER_ARG);
 		const overlay: Record<string, string> = {
 			[DAEMON_PROJECT_DIR_ENV]: this.projectDir,
 			[DAEMON_RUNTIME_DIR_ENV]: this.#runtimeDir,
+			[DAEMON_BROKER_STARTUP_TIMEOUT_ENV]: String(this.#startupTimeoutMs),
 		};
 		if (this.#idleGraceMs !== undefined) overlay[DAEMON_IDLE_GRACE_ENV] = String(this.#idleGraceMs);
-		const child = Bun.spawn(spawn.cmd, {
-			cwd: spawn.cwd,
-			env: brokerEnvFromParent(overlay),
-			stdin: "ignore",
-			stdout: "ignore",
-			stderr: "ignore",
-			...BROKER_SPAWN_OPTIONS,
-		});
+		removeStaleBrokerOutputs(this.#runtimeDir);
+		const outputPath = path.join(
+			this.#runtimeDir,
+			`${BROKER_OUTPUT_PREFIX}${crypto.randomUUID()}${BROKER_OUTPUT_SUFFIX}`,
+		);
+		let output: number | undefined;
+		try {
+			output = fsSync.openSync(outputPath, "wx", 0o600);
+		} catch (error) {
+			logger.debug("Daemon broker output file unavailable", { error: toError(error).message });
+		}
+		let child: Bun.Subprocess;
+		try {
+			child = Bun.spawn(spawn.cmd, {
+				cwd: spawn.cwd,
+				env: brokerEnvFromParent(overlay),
+				stdin: "ignore",
+				stdout: output ?? "ignore",
+				stderr: output ?? "ignore",
+				...BROKER_SPAWN_OPTIONS,
+			});
+		} catch (error) {
+			if (output !== undefined) {
+				fsSync.closeSync(output);
+				output = undefined;
+				fsSync.rmSync(outputPath, { force: true });
+			}
+			throw error;
+		} finally {
+			if (output !== undefined) fsSync.closeSync(output);
+		}
 		child.unref();
+		const exited = child.exited.then(() => {
+			started.exit = { code: child.exitCode, signal: child.signalCode };
+			onExit();
+		});
+		const started: StartedBroker = {
+			pid: child.pid,
+			startedAt: performance.now(),
+			outputPath: output === undefined ? undefined : outputPath,
+			ended: exited,
+		};
+		return started;
 	}
 
 	/**

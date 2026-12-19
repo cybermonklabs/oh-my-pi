@@ -75,6 +75,54 @@ function stall(ms: number): void {
 	}
 }
 
+/**
+ * What a mocked broker start returns: a broker process that has already exited with code 0, as one
+ * that lost the scope lease does. The client waits for no broker of its own, and starts the next
+ * one on its usual schedule.
+ */
+function exitedBroker(): Bun.Subprocess {
+	return {
+		pid: 0,
+		exited: Promise.resolve(0),
+		exitCode: 0,
+		signalCode: null,
+		unref() {},
+		kill() {},
+	} as unknown as Bun.Subprocess;
+}
+
+/** What a mocked broker start returns for a broker that never exits while the test runs. */
+function liveBroker(): Bun.Subprocess {
+	return {
+		pid: 0,
+		exited: new Promise<number>(() => {}),
+		exitCode: null,
+		signalCode: null,
+		unref() {},
+		kill() {},
+	} as unknown as Bun.Subprocess;
+}
+
+/** A mocked broker start whose process lives until the test makes it exit with `code`. */
+function crashableBroker(): { child: Bun.Subprocess; exit(code: number): void } {
+	const exited = Promise.withResolvers<number>();
+	const child = {
+		pid: 0,
+		exited: exited.promise,
+		exitCode: null as number | null,
+		signalCode: null,
+		unref() {},
+		kill() {},
+	};
+	return {
+		child: child as unknown as Bun.Subprocess,
+		exit(code) {
+			child.exitCode = code;
+			exited.resolve(code);
+		},
+	};
+}
+
 describe("daemon broker client dialling", () => {
 	const restores: (() => void)[] = [];
 	afterEach(() => {
@@ -360,7 +408,7 @@ describe("daemon broker client dialling", () => {
 			restores.push(() => dialSpy.mockRestore());
 			const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
 				watched.spawns++;
-				return { unref() {} };
+				return exitedBroker();
 			}) as unknown as typeof Bun.spawn);
 			restores.push(() => spawnSpy.mockRestore());
 			return watched;
@@ -567,7 +615,7 @@ describe("daemon broker client dialling", () => {
 		restores.push(() => dialSpy.mockRestore());
 		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
 			spawns.push(performance.now());
-			return { unref() {} };
+			return exitedBroker();
 		}) as unknown as typeof Bun.spawn);
 		restores.push(() => spawnSpy.mockRestore());
 		const setTimer = globalThis.setTimeout;
@@ -640,7 +688,7 @@ describe("daemon broker client dialling", () => {
 		restores.push(() => dialSpy.mockRestore());
 		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
 			spawns.push(performance.now());
-			return { unref() {} };
+			return exitedBroker();
 		}) as unknown as typeof Bun.spawn);
 		restores.push(() => spawnSpy.mockRestore());
 		try {
@@ -787,7 +835,7 @@ describe("daemon broker client dialling", () => {
 			return connection;
 		});
 		restores.push(() => dialSpy.mockRestore());
-		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => ({ unref() {} })) as unknown as typeof Bun.spawn);
+		const spawnSpy = spyOn(Bun, "spawn").mockImplementation(exitedBroker as unknown as typeof Bun.spawn);
 		restores.push(() => spawnSpy.mockRestore());
 		try {
 			const result = await client.request({ op: "ping" }).then(
@@ -848,7 +896,7 @@ describe("daemon broker client dialling", () => {
 			return connection;
 		});
 		restores.push(() => dialSpy.mockRestore());
-		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => ({ unref() {} })) as unknown as typeof Bun.spawn);
+		const spawnSpy = spyOn(Bun, "spawn").mockImplementation(exitedBroker as unknown as typeof Bun.spawn);
 		restores.push(() => spawnSpy.mockRestore());
 		let deathsBeforeTake = 0;
 		try {
@@ -942,11 +990,10 @@ describe("daemon broker client dialling", () => {
 		}
 	}, 30_000);
 
-	// The stall policy at the deadline, on a clock the test controls: a stall can carry the client past
-	// its window after a broker start. The client then dials nothing more and fails, naming the broker
-	// it could not reach. (Such a broker, never reached, exits at its own first-client window; the start
-	// is mocked here, so this test does not check that, nor a lease freed in the window's last 50 ms.)
-	it("dials nothing more after a start that a stall carried past its window, and fails naming the broker", async () => {
+	// At the deadline, on a clock the test controls: a stall carries the client past its window after a
+	// broker start, and the broker it started has already exited (as one that found the scope lease
+	// held does). The client then dials nothing more and fails, naming the broker it could not reach.
+	it("dials nothing more after a start that a stall carried past its window once that broker has exited", async () => {
 		using tempDir = TempDir.createSync("@omp-launch-dial-start-stall-");
 		const projectDir = path.join(tempDir.path(), "project");
 		const runtimeDir = path.join(tempDir.path(), "runtime");
@@ -967,7 +1014,7 @@ describe("daemon broker client dialling", () => {
 		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
 			events.push("start");
 			offset += 10_100;
-			return { unref() {} };
+			return exitedBroker();
 		}) as unknown as typeof Bun.spawn);
 		restores.push(() => spawnSpy.mockRestore());
 		try {
@@ -977,6 +1024,171 @@ describe("daemon broker client dialling", () => {
 			expect(events).toEqual(["dial", "start"]);
 		} finally {
 			client.close();
+		}
+	}, 30_000);
+
+	// The stall of ts-ca's relay row, on a clock the test controls: the client stalls with the broker
+	// it started, wakes past its window, and that broker still lives. The client dials again: it waits
+	// for the broker it started while that process lives.
+	it("dials again after a start that a stall carried past its window while that broker lives", async () => {
+		using tempDir = TempDir.createSync("@omp-launch-dial-start-stall-live-");
+		const projectDir = path.join(tempDir.path(), "project");
+		const runtimeDir = path.join(tempDir.path(), "runtime");
+		await fs.mkdir(projectDir);
+		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: IDLE_GRACE_MS });
+		const clock = performance.now.bind(performance);
+		let offset = 0;
+		const clockSpy = spyOn(performance, "now").mockImplementation(() => clock() + offset);
+		restores.push(() => clockSpy.mockRestore());
+		const events: string[] = [];
+		const dialAfterStart = Promise.withResolvers<void>();
+		const connect = IpcConnection.connect.bind(IpcConnection);
+		const dialSpy = spyOn(IpcConnection, "connect").mockImplementation((target, options) => {
+			events.push("dial");
+			if (events.includes("start")) dialAfterStart.resolve();
+			return connect(target, options);
+		});
+		restores.push(() => dialSpy.mockRestore());
+		// The start stalls the client past its 10 s window; the broker it started never exits.
+		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
+			events.push("start");
+			offset += 10_100;
+			return liveBroker();
+		}) as unknown as typeof Bun.spawn);
+		restores.push(() => spawnSpy.mockRestore());
+		try {
+			const result = client.request({ op: "ping" }).then(() => "answered", failureMessage);
+			const dialled = await Promise.race([dialAfterStart.promise.then(() => true), result.then(() => false)]);
+			expect(dialled, "the client failed without dialling the broker it started").toBeTrue();
+			expect(events.slice(0, 3)).toEqual(["dial", "start", "dial"]);
+			client.close();
+			expect(await result).toBe("Daemon broker client is closed");
+		} finally {
+			client.close();
+		}
+	}, 30_000);
+
+	// The broker the client started answers and then dies, both before the client looks again: it
+	// takes the answered connection, not the crash. The answer and the exit are delivered together at
+	// each microtask depth after the client's wait between dials ends, so they land in every gap.
+	it("takes a connection that answered in the same turn the broker it started crashed", async () => {
+		for (let depth = 0; depth <= 8; depth++) {
+			using tempDir = TempDir.createSync("@omp-launch-dial-answer-crash-");
+			const projectDir = path.join(tempDir.path(), "project");
+			const runtimeDir = path.join(tempDir.path(), "runtime");
+			await fs.mkdir(projectDir);
+			const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: IDLE_GRACE_MS });
+			const endpoint = daemonBrokerEndpoint(runtimeDir);
+			// A listener that holds the client's ping unanswered until the test answers it itself.
+			let answering = false;
+			let pingLine: string | undefined;
+			const fake = await IpcServer.listen(endpoint, { framing: "lines" }, connection => {
+				connection.start(
+					line => {
+						if (answering) answerPing(connection, line, projectDir);
+						else pingLine ??= line;
+					},
+					() => {},
+				);
+			});
+			// The first dial finds nothing, so the client starts a broker; the next reaches the listener,
+			// and the test keeps that connection's line handler to deliver the answer through.
+			const connect = IpcConnection.connect.bind(IpcConnection);
+			let dials = 0;
+			let deliver: ((line: string) => void) | undefined;
+			const dialSpy = spyOn(IpcConnection, "connect").mockImplementation(async (target, options) => {
+				if (++dials === 1) throw new Error(`connect ${target}: No such file or directory (os error 2)`);
+				const connection = await connect(target, options);
+				const start = connection.start.bind(connection);
+				connection.start = (onLine, onClose) => {
+					deliver = onLine;
+					return start(onLine, onClose);
+				};
+				return connection;
+			});
+			const crash = crashableBroker();
+			const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => crash.child) as unknown as typeof Bun.spawn);
+			// Once the ping is held, the client's answer wait runs out and its next wait between dials
+			// (50 ms) ends; the answer and the crash arrive together `depth` microtasks later.
+			const setTimer = globalThis.setTimeout;
+			let injected = false;
+			const timerSpy = spyOn(globalThis, "setTimeout").mockImplementation(((
+				callback: (...args: unknown[]) => void,
+				ms?: number,
+				...args: unknown[]
+			) => {
+				if (injected || pingLine === undefined || typeof ms !== "number" || ms > 50) {
+					return setTimer(callback, ms, ...args);
+				}
+				injected = true;
+				return setTimer(() => {
+					callback(...args);
+					atMicrotaskDepth(depth, () => {
+						const request: unknown = JSON.parse(pingLine!);
+						const id = isRecord(request) && typeof request.id === "string" ? request.id : "unknown";
+						answering = true;
+						deliver!(JSON.stringify({ id, ok: true, result: { op: "ping", projectDir } }));
+						crash.exit(1);
+					});
+				}, ms);
+			}) as typeof setTimeout);
+			try {
+				const result = await client.request({ op: "ping" }).then(answer => answer.op, failureMessage);
+				expect(injected, "the staging never held a ping").toBeTrue();
+				expect(result, `answer and crash delivered at microtask depth ${depth}`).toBe("ping");
+			} finally {
+				timerSpy.mockRestore();
+				spawnSpy.mockRestore();
+				dialSpy.mockRestore();
+				client.close();
+				await fake.close();
+			}
+		}
+	}, 60_000);
+
+	// The broker the client started crashes while a connection the client dialled stays open and
+	// unanswered: the crash ends the client's wait for an answer, and the client reports it at once.
+	it("reports a crash of the broker it started at once while a connection is open and unanswered", async () => {
+		using tempDir = TempDir.createSync("@omp-launch-dial-crash-open-");
+		const projectDir = path.join(tempDir.path(), "project");
+		const runtimeDir = path.join(tempDir.path(), "runtime");
+		await fs.mkdir(projectDir);
+		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: IDLE_GRACE_MS });
+		const endpoint = daemonBrokerEndpoint(runtimeDir);
+		const crash = crashableBroker();
+		let crashedAt: number | undefined;
+		let pings = 0;
+		// A listener that never answers. The client's third connection waits 4 s for an answer; the
+		// broker crashes as that connection's ping arrives.
+		const fake = await IpcServer.listen(endpoint, { framing: "lines" }, connection => {
+			connection.start(
+				() => {
+					if (++pings !== 3) return;
+					crashedAt = performance.now();
+					crash.exit(1);
+				},
+				() => {},
+			);
+		});
+		const connect = IpcConnection.connect.bind(IpcConnection);
+		let dials = 0;
+		const dialSpy = spyOn(IpcConnection, "connect").mockImplementation((target, options) => {
+			if (++dials === 1)
+				return Promise.reject(new Error(`connect ${target}: No such file or directory (os error 2)`));
+			return connect(target, options);
+		});
+		restores.push(() => dialSpy.mockRestore());
+		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => crash.child) as unknown as typeof Bun.spawn);
+		restores.push(() => spawnSpy.mockRestore());
+		try {
+			const result = await client.request({ op: "ping" }).then(answer => answer.op, failureMessage);
+			expect(crashedAt, "the staging never crashed the broker").toBeDefined();
+			expect(result).toContain("exited with code 1 before it listened");
+			const reportedAfter = performance.now() - crashedAt!;
+			expect(reportedAfter, "the client went on waiting for an answer after its broker crashed").toBeLessThan(1_500);
+		} finally {
+			client.close();
+			await fake.close();
 		}
 	}, 30_000);
 
@@ -1032,7 +1244,7 @@ describe("daemon broker client dialling", () => {
 			return connection;
 		});
 		restores.push(() => dialSpy.mockRestore());
-		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => ({ unref() {} })) as unknown as typeof Bun.spawn);
+		const spawnSpy = spyOn(Bun, "spawn").mockImplementation(exitedBroker as unknown as typeof Bun.spawn);
 		restores.push(() => spawnSpy.mockRestore());
 		try {
 			const outcome = client.request({ op: "ping" }).then(answer => answer.op, failureMessage);

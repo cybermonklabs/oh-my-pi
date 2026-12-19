@@ -250,12 +250,18 @@ describe("daemon broker and client after a backward step of the wall clock", () 
 		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const realSpawn = Bun.spawn;
 		let stepped: { undo(): void } | undefined;
+		let stepping = false;
 		// What the client spawns as its broker binds no socket, so the client waits for one until
-		// its 10 s timeout; the wall clock steps back 60 s while it waits.
+		// its 10 s timeout; the wall clock steps back 60 s, once, while it waits. (A step at every
+		// start stacked one Date.now spy on another, each calling the next, and left all but the
+		// last in place.)
 		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
-			setTimeout(() => {
-				stepped = stepTheWallClock(-60_000);
-			}, 200);
+			if (!stepping) {
+				stepping = true;
+				setTimeout(() => {
+					stepped = stepTheWallClock(-60_000);
+				}, 200);
+			}
 			return realSpawn(["true"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
 		}) as unknown as typeof Bun.spawn);
 		try {
