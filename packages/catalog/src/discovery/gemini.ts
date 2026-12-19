@@ -3,6 +3,7 @@ import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { revisionAtLeast } from "../compat/revision";
 import { classifyModel } from "../compat/taxonomy";
 import { getBundledModels } from "../models";
+import { withEndpointDescription } from "../provider-models/advertised-reasoning";
 import { toModelSpec } from "../provider-models/bundled-references";
 import {
 	type FetchImpl,
@@ -12,6 +13,7 @@ import {
 	STANDARD_SAMPLING_PARAMETERS,
 } from "../types";
 import { discoveryFetch } from "../utils";
+import { ListingRoster } from "./own-prefix";
 
 const GOOGLE_GENERATIVE_AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_PAGE_SIZE = 100;
@@ -41,6 +43,12 @@ const geminiModelListItemSchema = type({
 	"inputTokenLimit?": resilientNumber,
 	"outputTokenLimit?": resilientNumber,
 	"topK?": resilientNumber,
+	// A gateway's description of the row (`withEndpointDescription`), read only at a redirected endpoint.
+	"architecture?": "unknown",
+	"input_modalities?": "unknown",
+	"supported_parameters?": "unknown",
+	"supports_reasoning?": "unknown",
+	"reasoning?": "unknown",
 });
 
 type GeminiModelListItem = typeof geminiModelListItemSchema.infer;
@@ -78,6 +86,8 @@ export interface GeminiDiscoveryOptions {
 	signal?: AbortSignal;
 	/** Optional fetch implementation override for tests. */
 	fetch?: FetchImpl;
+	/** The endpoint is a gateway's, so its description of each row outranks the catalog's. */
+	redirected?: boolean;
 }
 
 /**
@@ -101,7 +111,7 @@ export async function fetchGeminiModels(
 	const bundledById = new Map(
 		getBundledModels("google").map(model => [model.id, toModelSpec(model as Model<"google-generative-ai">)]),
 	);
-	const modelsById = new Map<string, ModelSpec<"google-generative-ai">>();
+	const roster = new ListingRoster<"google-generative-ai">("google", "last", options.redirected === true, baseUrl);
 	const seenTokens = new Set<string>();
 	let nextPageToken: string | undefined;
 
@@ -135,10 +145,12 @@ export async function fetchGeminiModels(
 		}
 
 		for (const item of parsed.models) {
-			const model = normalizeModel(item, baseUrl, bundledById);
-			if (model) {
-				modelsById.set(model.id, model);
-			}
+			const listedId = normalizeModelId(item.name);
+			if (!listedId) continue;
+			roster.add(listedId, (id, _listedId, unnamedName) => {
+				const model = normalizeModel(item, id, baseUrl, bundledById, options.redirected === true, unnamedName);
+				return model && options.redirected ? withEndpointDescription(item, model) : model;
+			});
 		}
 
 		const token = normalizePageToken(parsed.nextPageToken);
@@ -152,7 +164,7 @@ export async function fetchGeminiModels(
 		nextPageToken = token;
 	}
 
-	return Array.from(modelsById.values()).sort((left, right) => left.id.localeCompare(right.id));
+	return roster.rows().sort((left, right) => left.id.localeCompare(right.id));
 }
 
 function buildModelsUrl(baseUrl: string, pageSize: number, pageToken?: string): URL {
@@ -192,21 +204,24 @@ function normalizePageToken(value: unknown): string | undefined {
 
 function normalizeModel(
 	item: GeminiModelListItem,
+	id: string,
 	baseUrl: string,
 	bundledById: Map<string, ModelSpec<"google-generative-ai">>,
+	redirected: boolean,
+	unnamedName: string | undefined,
 ): ModelSpec<"google-generative-ai"> | null {
-	const id = normalizeModelId(item.name);
-	if (!id) {
-		return null;
-	}
-	if (!supportsTextGeneration(item.supportedGenerationMethods)) {
+	// A redirected endpoint's list is its roster of every kind: a listed catalog
+	// model stays with the catalog's kind and runner even when it does not
+	// generate content (a judge). An unknown id that does not is dropped, since
+	// nothing names the runner that would serve it.
+	if (!supportsTextGeneration(item.supportedGenerationMethods) && !(redirected && bundledById.has(id))) {
 		return null;
 	}
 
 	const reference = bundledById.get(id);
 	const contextWindow = normalizePositiveInt(item.inputTokenLimit, reference?.contextWindow ?? null);
 	const maxTokens = normalizePositiveInt(item.outputTokenLimit, reference?.maxTokens ?? null);
-	const name = normalizeModelName(item.displayName, reference?.name ?? id);
+	const name = normalizeModelName(item.displayName, reference?.name ?? unnamedName ?? id);
 	// The ListModels contract disallows a top-k override when the model has no topK default.
 	const compat = {
 		...reference?.compat,

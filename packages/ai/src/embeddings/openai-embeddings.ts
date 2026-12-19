@@ -6,6 +6,7 @@ import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
+import { requestBaseUrl } from "../utils/request-base-url";
 import type { EmbeddingRequest, EmbeddingResult } from "./types";
 
 export interface EmbeddingOptions {
@@ -93,8 +94,9 @@ export async function embedOpenAI(
 ): Promise<EmbeddingResult> {
 	model = withOpenAIVendorBaseUrl(model);
 	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(model));
+	const url = `${requestBaseUrl(model)}/embeddings`;
 	const body = {
-		model: model.id,
+		model: model.requestModelId ?? model.id,
 		input: request.input,
 		encoding_format: request.encodingFormat,
 		...(request.dimensions !== undefined && { dimensions: request.dimensions }),
@@ -103,7 +105,7 @@ export async function embedOpenAI(
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/embeddings`, {
+			const attempt = await fetchImpl(url, {
 				method: "POST",
 				headers: { Authorization: `Bearer ${key}`, Accept: "application/json", "Content-Type": "application/json" },
 				body: JSON.stringify(body),

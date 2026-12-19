@@ -270,6 +270,7 @@ export interface ModelPatch {
  *   transport metadata must not be re-merged (see `#mergeCustomModelSteps`).
  */
 type ModelTransportPolicy = "merge" | "replace";
+
 export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: ModelTransportPolicy): Model<Api> {
 	const result = { ...base };
 	if (patch.name !== undefined) result.name = patch.name;
@@ -277,6 +278,15 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.kind !== undefined) {
 		result.kind = patch.kind;
 		result.kindConfig = patch.kind;
+	}
+	// A configured capability that enables reasoning (`reasoning: true`, or `thinking` without
+	// `reasoning`) replaces discovery's verdict that the endpoint lists none of the row's effort
+	// routes. A `trustExplicitThinkingOnly` that the provider config or the catalog set is not
+	// that verdict: it stays in the merged compat.
+	const enablesReasoning = patch.reasoning === true || (patch.reasoning === undefined && patch.thinking !== undefined);
+	if (base.effortsUnlisted && enablesReasoning) {
+		delete result.effortsUnlisted;
+		result.reasoning = true;
 	}
 	if (patch.reasoning !== undefined) {
 		result.reasoning = patch.reasoning;
@@ -296,6 +306,18 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	}
 	if (patch.contextWindow !== undefined) result.contextWindow = patch.contextWindow;
 	if (patch.maxTokens !== undefined) result.maxTokens = patch.maxTokens;
+	if (result.endpointDescription) {
+		// A configured limit, input or reasoning outranks what the endpoint said, on later rebuilds too.
+		const { contextWindow, maxTokens, input, reasoning } = result.endpointDescription;
+		const described = {
+			...(patch.contextWindow === undefined && contextWindow !== undefined && { contextWindow }),
+			...(patch.maxTokens === undefined && maxTokens !== undefined && { maxTokens }),
+			...(patch.input === undefined && input !== undefined && { input }),
+			...(patch.reasoning === undefined && patch.thinking === undefined && reasoning !== undefined && { reasoning }),
+		};
+		if (Object.keys(described).length > 0) result.endpointDescription = described;
+		else delete result.endpointDescription;
+	}
 	if (patch.omitMaxOutputTokens !== undefined) result.omitMaxOutputTokens = patch.omitMaxOutputTokens;
 	if (patch.preferWebsockets !== undefined) result.preferWebsockets = patch.preferWebsockets;
 	if (patch.contextPromotionTarget !== undefined) result.contextPromotionTarget = patch.contextPromotionTarget;
@@ -356,9 +378,13 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		built.thinking = prefixBinding ? { prefixBinding, ...patch.thinking } : patch.thinking;
 	}
 	// Capacity already includes registry policy and runtime metadata; rebuilding
-	// compat must not replace it with the catalog's baseline limits.
+	// compat must not replace it with the catalog's baseline limits. An output cap
+	// past the window cannot be served: a narrower window caps it, and a wider one
+	// gives back the output the endpoint listed.
 	built.contextWindow = result.contextWindow;
-	built.maxTokens = result.maxTokens;
+	const output = patch.maxTokens ?? result.endpointDescription?.maxTokens ?? result.maxTokens;
+	built.maxTokens =
+		output !== null && result.contextWindow !== null && output > result.contextWindow ? result.contextWindow : output;
 	// Explicit input and cost patches outrank catalog corrections.
 	if (patch.input !== undefined) built.input = patch.input;
 	// Patches never change model identity. Preserve already-resolved pricing,
