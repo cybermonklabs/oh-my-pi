@@ -251,7 +251,8 @@ function storedOutcome(manager: SessionManager): unknown {
  * text, so the replies those states hold are compared as the entries themselves are, and without the bits of its id
  * filter, which hash the ids each run minted ({@link withMintedIdsNamed} names those in text, not in bits). Only
  * {@link reopenedOutcome} takes it, and it checks the filter's membership in place of the bits. `core.usage`'s packed
- * origins are replaced by the ids they decode to, sorted, for the same reason; origins that do not decode throw.
+ * origin buckets are each replaced by the ids they decode to, sorted, for the same reason; origins that do not decode
+ * throw.
  */
 function withRecordStatesDecoded(entry: SessionEntry): unknown {
 	const plain = JSON.parse(JSON.stringify(entry));
@@ -261,10 +262,12 @@ function withRecordStatesDecoded(entry: SessionEntry): unknown {
 		Object.keys(reducers.states).map(id => [id, decodeReducerState(reducers, id)]),
 	);
 	const usage = plain.resume.reducers.states[usageReducer.id];
-	const origins = unpackOrigins(usage.origins);
-	if (!origins) throw new Error(`${usageReducer.id}: the origins of compaction ${entry.id}'s record do not decode`);
-	usage.origins = Object.keys(origins).sort();
-	for (const filter of plain.resume.ids?.filters ?? []) delete filter.bits;
+	for (const bucket of ["older", "newer"]) {
+		const origins = unpackOrigins(usage.origins[bucket]);
+		if (!origins) throw new Error(`${usageReducer.id}: the origins of compaction ${entry.id}'s record do not decode`);
+		usage.origins[bucket] = Object.keys(origins).sort();
+	}
+	if (plain.resume.ids) delete plain.resume.ids.bits;
 	return plain;
 }
 

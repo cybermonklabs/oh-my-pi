@@ -1,13 +1,23 @@
 import { Snowflake } from "@oh-my-pi/pi-utils";
 import { type CompactionEntry, CURRENT_SESSION_VERSION, type FileEntry, type SessionHeader } from "./session-entries";
 
-/** Generate a unique short ID (8 hex chars, collision-checked) */
+/** Draws of an 8-hex-digit id {@link generateId} makes before it takes a longer one. */
+export const SHORT_ID_DRAWS = 100;
+
+/**
+ * A new entry id: 8 lowercase hex digits drawn at random, the first that `byId` does not hold, in at most
+ * {@link SHORT_ID_DRAWS} draws; after that a Snowflake, 16 hex digits. `byId` may hold nearly every 8-digit id (a
+ * resume record's id set is a Bloom filter that reads most ids as held past half a million entries), so the Snowflake
+ * is taken unchecked: no 8-digit id equals it, it differs from each Snowflake this process minted by its sequence
+ * number, and from each an earlier process minted by its millisecond (unless the clock ran back to that millisecond),
+ * so minting ends with an id no entry has.
+ */
 export function generateId(byId: { has(id: string): boolean }): string {
-	for (let i = 0; i < 100; i++) {
+	for (let i = 0; i < SHORT_ID_DRAWS; i++) {
 		const id = crypto.randomUUID().slice(-8);
 		if (!byId.has(id)) return id;
 	}
-	return Snowflake.next(); // fallback to full snowflake id
+	return Snowflake.next();
 }
 
 /** A compaction as a v1 file holds it: the entry it keeps from is named by file index. */

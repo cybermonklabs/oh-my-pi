@@ -157,7 +157,11 @@ import {
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
 import type { InputOrigin } from "../session/agent-session-types";
-import type { AgentViewSession, AgentViewSessionManager } from "../session/agent-session-handle";
+import {
+	type AgentViewSession,
+	type AgentViewSessionManager,
+	isLocalAgentSession,
+} from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
@@ -169,6 +173,7 @@ import type { ResolveContext } from "../internal-urls/index";
 import { modelMentionChipLabel, shiftImageMarkers } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
 import { formatQueueShorthand } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import { isTranscriptEntry, type SessionContext } from "../session/session-context";
+import { SessionHistoryNotLoadedError } from "../session/session-history-error";
 import type { SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import type { RefreshSkillsOptions } from "../session/session-tools";
@@ -220,12 +225,15 @@ import {
 } from "@oh-my-pi/pi-tui/render/render-utils";
 import { setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
-import { GOAL_COMPLETED_CUSTOM_TYPE, TODO_HUD_STATE_CUSTOM_TYPE } from "../session/session-entries";
+import { GOAL_COMPLETED_CUSTOM_TYPE, type SessionEntry, TODO_HUD_STATE_CUSTOM_TYPE } from "../session/session-entries";
 import {
 	createTodoHudStateData,
 	getTodoHudVisibility,
 	nextActionableTask,
 	type TodoHudStateEntryData,
+	type TodoHudVisibility,
+	todoReducer,
+	todoSnapshotIdentityReader,
 } from "../tools/todo";
 import {
 	formatPhaseDisplayName,
@@ -717,6 +725,29 @@ export function shouldEnterPlanModeOnStartup(
 		cfgPlanDefaultOnStartup.get(sessionSettings) &&
 		cfgPlanEnabled.get(sessionSettings)
 	);
+}
+
+/**
+ * `owner`'s session manager while it holds the session from its newest compaction's cut on, the entries before the cut
+ * unread: `getBranch()` meets the cut's fence there, so a read answers from a reducer's stored state, or reads those
+ * entries first.
+ */
+function partialSessionManager(owner: AgentViewSession): SessionManager | undefined {
+	return owner.sessionManager.isHistoryLoaded?.() === false && isLocalAgentSession(owner)
+		? owner.sessionManager
+		: undefined;
+}
+
+/** {@link createTodoHudStateData} for `owner`'s branch. */
+function todoHudStateData(
+	owner: AgentViewSession,
+	phases: readonly TodoPhase[],
+	visibility: TodoHudVisibility,
+): TodoHudStateEntryData | undefined {
+	const manager = partialSessionManager(owner);
+	if (!manager) return createTodoHudStateData(owner.sessionManager.getBranch(), phases, visibility);
+	const snapshot = manager.readReducer(todoSnapshotIdentityReader, phases);
+	return snapshot && { ...snapshot, visibility };
 }
 
 /** Options for creating an InteractiveMode instance (for future API use) */
@@ -4668,10 +4699,31 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.composer.cancelLinkHints();
 		if (this.#linkBrowser || !extensionLinksRouted()) return false;
 		const view = this.viewSession;
+		const manager = partialSessionManager(view);
+		if (!manager) return this.#showLinkBrowser(view, view.sessionManager.getBranch());
+		// The browser lists the whole branch: the entries before the newest compaction's cut are read first, a load
+		// counted by the reason the branch walk refuses with.
+		manager
+			.withHistory(() => manager.getBranch())
+			.then(
+				branch => {
+					if (this.viewSession !== view || this.#linkBrowser || !extensionLinksRouted()) return;
+					if (!this.#showLinkBrowser(view, branch)) this.showStatus("No extension links in the transcript");
+				},
+				(error: unknown) =>
+					this.showError(
+						`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
+					),
+			);
+		return true;
+	}
+
+	/** Open the link browser over `branch` of `view`'s session; false, opening nothing, where it draws no extension link. */
+	#showLinkBrowser(view: AgentViewSession, branch: SessionEntry[]): boolean {
 		const renderers = view.extensionRunner?.getAssistantTextRenderers() ?? [];
 		const columns = this.ui.terminal.columns;
 		const key = `${extensionLinksVersion()}\0${columns}`;
-		const entries: TranscriptEntryLike[] = view.sessionManager.getBranch().filter(isTranscriptEntry);
+		const entries: TranscriptEntryLike[] = branch.filter(isTranscriptEntry);
 		const committed = entries.length;
 		const sessionId = view.sessionManager.getSessionId();
 		const miss = this.#linkBrowserMiss;
@@ -5317,7 +5369,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const owner = this.#todoPhasesOwner ?? this.session;
 		owner.commitTodoPhases(next);
 		this.todoPhases = next;
-		this.#syncTodoHudState(owner);
+		void this.#syncTodoHudState(owner);
 		this.#renderTodoList();
 		this.ui.requestRender();
 	}
@@ -5330,10 +5382,34 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	#syncTodoHudState(owner: AgentViewSession): void {
+	/**
+	 * Show or hide the HUD by the choice persisted for the held phases, and arm the auto-clear of a settled list. Where
+	 * the read of that choice reaches past the to-do reducer's bound, the entries before the newest compaction's cut are
+	 * read first, a load counted by the read's reason, and the HUD is synced again: the returned promise settles then.
+	 */
+	#syncTodoHudState(owner: AgentViewSession): Promise<void> | undefined {
 		this.#cancelTodoAutoClearTimer();
 		const phases = this.todoPhases;
-		const persisted = getTodoHudVisibility(owner.sessionManager.getBranch(), phases);
+		const manager = partialSessionManager(owner);
+		let persisted: TodoHudVisibility | undefined;
+		try {
+			persisted = manager
+				? manager.readReducer(todoReducer, phases).hud
+				: getTodoHudVisibility(owner.sessionManager.getBranch(), phases);
+		} catch (error) {
+			if (!manager || !(error instanceof SessionHistoryNotLoadedError)) throw error;
+			const generation = this.#todoAutoClearGeneration;
+			return manager.loadHistory(error.message).then(
+				() => {
+					if (generation !== this.#todoAutoClearGeneration || this.#todoPhasesOwner !== owner) return;
+					void this.#syncTodoHudState(owner);
+					this.#renderTodoList();
+					this.ui.requestRender();
+				},
+				(loadError: unknown) =>
+					logger.warn("Failed to read the session's older entries for the TODO HUD", { error: loadError }),
+			);
+		}
 		this.#todoHudHidden = persisted === "dismissed";
 		if (persisted || phases.length === 0) return;
 		const tasks = phases.flatMap(phase => phase.tasks);
@@ -5354,8 +5430,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#todoAutoClearTimer = undefined;
 			await owner.settleInFlightMessagePersistence();
 			if (!isCurrent()) return;
-			const data = createTodoHudStateData(owner.sessionManager.getBranch(), this.todoPhases, "dismissed");
-			if (!data) return;
+			const partial = partialSessionManager(owner);
+			const read = () => todoHudStateData(owner, this.todoPhases, "dismissed");
+			const data = partial ? await partial.withHistory(read) : read();
+			if (!data || !isCurrent()) return;
 			owner.sessionManager.appendCustomEntry(TODO_HUD_STATE_CUSTOM_TYPE, data);
 			await owner.sessionManager.flush();
 			if (!isCurrent()) return;
@@ -5441,7 +5519,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (this.#observerUiSyncNeedsTodoReconcile) {
 				this.#observerUiSyncNeedsTodoReconcile = false;
 				this.#reconcileTodosWithSubagents();
-				this.#syncTodoHudState(this.#todoPhasesOwner ?? this.session);
+				void this.#syncTodoHudState(this.#todoPhasesOwner ?? this.session);
 			}
 			// Progress-only ticks (10 Hz while subagents run) cannot change the
 			// todo phases or their persisted visibility — re-syncing would also
@@ -5741,7 +5819,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #loadTodoList(source: AgentViewSession = this.session): Promise<void> {
 		this.todoPhases = source.getTodoPhases();
 		this.#todoPhasesOwner = source;
-		this.#syncTodoHudState(source);
+		await this.#syncTodoHudState(source);
 		this.#renderTodoList();
 	}
 
@@ -10145,7 +10223,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			const appendReveal = (data: TodoHudStateEntryData): void => {
 				owner.sessionManager.appendCustomEntry(TODO_HUD_STATE_CUSTOM_TYPE, data);
 			};
-			const data = createTodoHudStateData(owner.sessionManager.getBranch(), this.todoPhases, "revealed");
+			let data: TodoHudStateEntryData | undefined;
+			try {
+				data = todoHudStateData(owner, this.todoPhases, "revealed");
+			} catch (error) {
+				// A read past the to-do reducer's bound: the read after the settle below reads the older entries first.
+				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			}
 			if (data) {
 				try {
 					appendReveal(data);
@@ -10157,23 +10241,20 @@ export class InteractiveMode implements InteractiveModeContext {
 				const snapshotKey = JSON.stringify(this.todoPhases);
 				const sessionId = owner.sessionManager.getSessionId();
 				const sessionFile = owner.sessionManager.getSessionFile();
+				const isCurrent = (): boolean =>
+					generation === this.#todoAutoClearGeneration &&
+					this.#todoPhasesOwner === owner &&
+					owner.sessionManager.getSessionId() === sessionId &&
+					owner.sessionManager.getSessionFile() === sessionFile &&
+					JSON.stringify(this.todoPhases) === snapshotKey;
 				void owner
 					.settleInFlightMessagePersistence()
-					.then(() => {
-						if (
-							generation !== this.#todoAutoClearGeneration ||
-							this.#todoPhasesOwner !== owner ||
-							owner.sessionManager.getSessionId() !== sessionId ||
-							owner.sessionManager.getSessionFile() !== sessionFile ||
-							JSON.stringify(this.todoPhases) !== snapshotKey
-						)
-							return;
-						const settledData = createTodoHudStateData(
-							owner.sessionManager.getBranch(),
-							this.todoPhases,
-							"revealed",
-						);
-						if (settledData) appendReveal(settledData);
+					.then(async () => {
+						if (!isCurrent()) return;
+						const partial = partialSessionManager(owner);
+						const read = () => todoHudStateData(owner, this.todoPhases, "revealed");
+						const settledData = partial ? await partial.withHistory(read) : read();
+						if (settledData && isCurrent()) appendReveal(settledData);
 					})
 					.catch(error => logger.warn("Failed to persist TODO HUD reveal", { error }));
 			}
@@ -10194,7 +10275,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			];
 		}
 		this.#todoPhasesOwner = this.viewSession;
-		this.#syncTodoHudState(this.viewSession);
+		void this.#syncTodoHudState(this.viewSession);
 		this.#renderTodoList();
 		this.ui.requestRender();
 	}

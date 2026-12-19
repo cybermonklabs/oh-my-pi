@@ -264,6 +264,9 @@ export interface ResumeLeftOut {
  */
 export const RESUME_RECORD_VERSION = 3;
 
+/** Bytes of a record's id set filter ({@link ResumeIdSet}): 32 KiB, 262,144 bits. */
+export const RESUME_ID_SET_BYTES = 32 * 1024;
+
 /**
  * The state a resume derives from the entries before a compaction's cut (the first entry its
  * context keeps), so that a resume can read the session header and the entries from the cut on
@@ -314,21 +317,16 @@ export interface ResumeCarriedEntry {
 }
 
 /**
- * A scalable Bloom filter of entry ids: a list of filters, the first for 1024 ids and each later one for twice as
- * many as the one before, each `bitsPerId` bits per id it can hold. An id it holds always reads as held; another
- * reads as held in a full filter at about 0.8%, so a new id that reads as held is minted again. An id sets
- * `hashes` bit positions in each filter it is added to (`resume-record.ts` gives the hash).
+ * A Bloom filter of the id of every entry in a record's scope: {@link RESUME_ID_SET_BYTES} of bits, of which each id
+ * sets 2 (`resume-record.ts` gives the hash). Its size never changes, so
+ * a record built on another adds the ids between the two cuts to the other's bits, and holds the same bits as one built
+ * from every entry. An id it holds always reads as held; another reads as held at about `(1 - e^(-2n/262144))^2` for
+ * `n` ids, near 1 past half a million, so minting draws a bounded number of times against it (`generateId`).
  */
 export interface ResumeIdSet {
-	hashes: number;
-	bitsPerId: number;
-	filters: ResumeIdFilter[];
-}
-
-/** One filter of a {@link ResumeIdSet}: the ids it can hold, the ids added to it, and its bits in base64. */
-export interface ResumeIdFilter {
-	capacity: number;
+	/** The ids added: one for each entry in the scope. */
 	count: number;
+	/** The filter's bytes, compressed with zstd, in base64. */
 	bits: string;
 }
 

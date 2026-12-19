@@ -248,14 +248,106 @@ const SEARCH_TOOLS: Record<string, true> = { grep: true, glob: true, find: true,
 const TARGET_FIELDS = ["file_path", "path", "notebook_path", "url", "name", "id"];
 const MAX_TARGET_CHARS = 100;
 
+/** What {@link extractAppendRecords} reads of one tool call, before the join with the call's newest result. */
+export interface AppendCallPart {
+	id: string;
+	name: string;
+	/** The targets its arguments name: what its action names where its result names no file. */
+	targets: string[];
+}
+
+/** What {@link extractAppendRecords} reads of one tool result: the files it names, for each tool that reads them. */
+export interface AppendResultPart {
+	kind: "result";
+	callId: string;
+	write: string[];
+	edit: string[];
+	astEdit: string[];
+}
+
+/** What {@link extractAppendRecords} reads of one entry, before the join of calls and results; undefined for others. */
+export type AppendEntryPart =
+	| { kind: "user"; entryId: string; userTurn: boolean; messages: HindsightMessage[] }
+	| {
+			kind: "assistant";
+			entryId: string;
+			timestamp: HindsightMessage["timestamp"];
+			text: HindsightMessage | undefined;
+			calls: AppendCallPart[];
+	  }
+	| AppendResultPart;
+
+/**
+ * The parts a reader that keeps an entry without its body computed from the entry's body, by the options it read them
+ * under ({@link rememberAppendEntryPart}).
+ */
+const rememberedParts = new WeakMap<object, { options: AppendExtractOptions; part: AppendEntryPart | undefined }>();
+
+/**
+ * Keep `part`, the {@link appendEntryPart} of an entry's whole body under `options`, for `entry`, a copy of that entry
+ * without the body: {@link extractAppendRecords} then reads `entry` as it reads the whole one.
+ */
+export function rememberAppendEntryPart(
+	entry: SessionEntry,
+	options: AppendExtractOptions,
+	part: AppendEntryPart | undefined,
+): void {
+	rememberedParts.set(entry, { options, part });
+}
+
+/** What {@link extractAppendRecords} reads of `entry` under `options`. */
+export function appendEntryPart(entry: SessionEntry, options: AppendExtractOptions): AppendEntryPart | undefined {
+	const remembered = rememberedParts.get(entry);
+	if (remembered) {
+		const kept = remembered.options;
+		if (
+			kept.cwd !== options.cwd ||
+			kept.editMode !== options.editMode ||
+			kept.excludePatterns.length !== options.excludePatterns.length ||
+			kept.excludePatterns.some((pattern, index) => pattern !== options.excludePatterns[index])
+		) {
+			throw new Error("An entry kept without its body was read under other append options");
+		}
+		return remembered.part;
+	}
+	if (entry.type !== "message") return undefined;
+	const msg = entry.message;
+	if (msg.role === "user") {
+		const text = extractUserText(msg);
+		const content = cutExcludedText(text, options.excludePatterns);
+		return {
+			kind: "user",
+			entryId: entry.id,
+			userTurn: hasSubstantiveContent(text),
+			messages: hasSubstantiveContent(content) ? [{ role: "user", content, timestamp: entry.timestamp }] : [],
+		};
+	}
+	if (msg.role === "assistant") {
+		const content = cutExcludedText(extractAssistantText(msg), options.excludePatterns);
+		const calls: AppendCallPart[] = [];
+		for (const block of msg.content) {
+			if (block.type === "toolCall") calls.push(callPart(block, options));
+		}
+		return {
+			kind: "assistant",
+			entryId: entry.id,
+			timestamp: entry.timestamp,
+			text: hasSubstantiveContent(content) ? { role: "assistant", content, timestamp: entry.timestamp } : undefined,
+			calls,
+		};
+	}
+	if (msg.role === "toolResult") return resultPart(msg, options);
+	return undefined;
+}
+
 /**
  * The `user` and `assistant` message entries of `entries` from index `from` on, each read once
  * in order. A user message gives its text; an assistant message its text parts joined as one
  * `assistant` turn, then one `action` turn for each tool call, in block order, so an entry with
  * tool calls and no text still gives its actions. A tool result's text is never read: only the
- * structured paths of its `details` name what a call changed, from the results at index
- * `resultsFrom` on. Every text is cut with `excludePatterns`; a message left with nothing is left
- * out, and its entry still counts.
+ * structured paths of its `details` name what a call changed, from the newest result of each call
+ * at index `resultsFrom` on. Every text is cut with `excludePatterns`; a message left with nothing
+ * is left out, and its entry still counts.
  */
 export function extractAppendRecords(
 	entries: readonly SessionEntry[],
@@ -263,78 +355,52 @@ export function extractAppendRecords(
 	options: AppendExtractOptions,
 	resultsFrom: number = from,
 ): AppendEntryRecord[] {
-	const results = new Map<string, ToolResultMessage>();
+	const results = new Map<string, AppendResultPart>();
+	// Only a tool result gives a result part: no other body before `from` is read.
 	for (let index = resultsFrom; index < entries.length; index++) {
-		const entry = entries[index];
-		if (entry.type === "message" && entry.message.role === "toolResult") {
-			results.set(entry.message.toolCallId, entry.message);
-		}
+		const entry = entries[index]!;
+		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+		const part = appendEntryPart(entry, options);
+		if (part?.kind === "result") results.set(part.callId, part);
 	}
 	const records: AppendEntryRecord[] = [];
 	for (let index = from; index < entries.length; index++) {
-		const entry = entries[index];
-		if (entry.type !== "message") continue;
-		const msg = entry.message;
-		if (msg.role === "user") {
-			const text = extractUserText(msg);
-			const content = cutExcludedText(text, options.excludePatterns);
-			records.push({
-				entryId: entry.id,
-				index,
-				userTurn: hasSubstantiveContent(text),
-				messages: hasSubstantiveContent(content) ? [{ role: "user", content, timestamp: entry.timestamp }] : [],
-				files: [],
-			});
-		} else if (msg.role === "assistant") {
-			const messages: HindsightMessage[] = [];
+		const part = appendEntryPart(entries[index]!, options);
+		if (part?.kind === "user") {
+			records.push({ entryId: part.entryId, index, userTurn: part.userTurn, messages: part.messages, files: [] });
+		} else if (part?.kind === "assistant") {
+			const messages: HindsightMessage[] = part.text ? [part.text] : [];
 			const files: string[] = [];
-			const content = cutExcludedText(extractAssistantText(msg), options.excludePatterns);
-			if (hasSubstantiveContent(content)) messages.push({ role: "assistant", content, timestamp: entry.timestamp });
-			for (const block of msg.content) {
-				if (block.type !== "toolCall") continue;
-				const action = describeToolCall(block, results.get(block.id), options);
-				messages.push({ role: "action", content: action.text, timestamp: entry.timestamp });
+			for (const call of part.calls) {
+				const action = describeAppendCall(call, results.get(call.id), options);
+				messages.push({ role: "action", content: action.text, timestamp: part.timestamp });
 				files.push(...action.files);
 			}
-			records.push({ entryId: entry.id, index, userTurn: false, messages, files });
+			records.push({ entryId: part.entryId, index, userTurn: false, messages, files });
 		}
 	}
 	return records;
 }
 
-/** `<tool> <targets>` for one tool call, and the files it changed or read. */
-function describeToolCall(
-	call: ToolCall,
-	result: ToolResultMessage | undefined,
-	options: AppendExtractOptions,
-): { text: string; files: string[] } {
+/** What a call's arguments name, read as {@link describeAppendCall} reads them. */
+function callPart(call: ToolCall, options: AppendExtractOptions): AppendCallPart {
 	const args: Record<string, unknown> = isRecord(call.arguments) ? call.arguments : {};
-	const details = isRecord(result?.details) ? result.details : {};
 	const relative = (target: string) => relativeTo(options.cwd, target);
 	let targets: string[];
-	let files: string[] = [];
 	switch (call.name) {
-		case "write": {
-			files = !details.touchesNoFiles ? stringsOf([details.resolvedPath]).map(relative) : [];
-			targets = files.length > 0 ? files : stringsOf([args.path]).map(relative);
+		case "write":
+			targets = stringsOf([args.path]).map(relative);
 			break;
-		}
-		case "edit": {
-			files = editedFiles(details).map(relative);
-			targets = files.length > 0 ? files : editArgumentPaths(options.editMode, args).map(relative);
+		case "edit":
+			targets = editArgumentPaths(options.editMode, args).map(relative);
 			break;
-		}
-		case "ast_edit": {
-			files = details.applied === true && Array.isArray(details.files) ? stringsOf(details.files).map(relative) : [];
-			targets = files.length > 0 ? files : Array.isArray(args.paths) ? stringsOf(args.paths).map(relative) : [];
+		case "ast_edit":
+			targets = Array.isArray(args.paths) ? stringsOf(args.paths).map(relative) : [];
 			break;
-		}
-		case "read": {
+		case "read":
 			targets = typeof args.path === "string" ? [relative(splitPathAndSel(args.path).path)] : [];
-			files = targets;
 			break;
-		}
-		default: {
+		default:
 			if (SEARCH_TOOLS[call.name] === true || "pattern" in args || "query" in args) {
 				const pattern = stringsOf([args.pattern, args.pat, args.query]).slice(0, 1);
 				targets = [...pattern, ...stringsOf([args.path]).map(relative)];
@@ -344,7 +410,41 @@ function describeToolCall(
 				const target = stringsOf(TARGET_FIELDS.map(field => args[field]))[0];
 				targets = target === undefined ? [] : [relative(target.split("\n")[0].slice(0, MAX_TARGET_CHARS))];
 			}
-		}
+	}
+	return { id: call.id, name: call.name, targets };
+}
+
+/** The files a result's `details` name, for each tool whose call reads them. */
+function resultPart(result: ToolResultMessage, options: AppendExtractOptions): AppendResultPart {
+	const details = isRecord(result.details) ? result.details : {};
+	const relative = (target: string) => relativeTo(options.cwd, target);
+	return {
+		kind: "result",
+		callId: result.toolCallId,
+		write: !details.touchesNoFiles ? stringsOf([details.resolvedPath]).map(relative) : [],
+		edit: editedFiles(details).map(relative),
+		astEdit: details.applied === true && Array.isArray(details.files) ? stringsOf(details.files).map(relative) : [],
+	};
+}
+
+/** `<tool> <targets>` for one tool call, and the files it changed or read. */
+function describeAppendCall(
+	call: AppendCallPart,
+	result: AppendResultPart | undefined,
+	options: AppendExtractOptions,
+): { text: string; files: string[] } {
+	let files: string[] = [];
+	let targets = call.targets;
+	switch (call.name) {
+		case "write":
+		case "edit":
+		case "ast_edit":
+			files = (call.name === "write" ? result?.write : call.name === "edit" ? result?.edit : result?.astEdit) ?? [];
+			if (files.length > 0) targets = files;
+			break;
+		case "read":
+			files = targets;
+			break;
 	}
 	const rendered = cutExcludedText([...new Set(targets)].join(", "), options.excludePatterns);
 	const named = [...new Set(files)].filter(

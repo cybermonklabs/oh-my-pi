@@ -3381,6 +3381,8 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	readonly acquireSessionClaim: SessionStorage["acquireSessionClaim"];
 	/** {@link SessionStorage.sessionClaimLost}, set as {@link claimSession} is. */
 	readonly sessionClaimLost: SessionStorage["sessionClaimLost"];
+	/** {@link SessionStorage.sessionClaimConfirmed}, set as {@link claimSession} is. */
+	readonly sessionClaimConfirmed: SessionStorage["sessionClaimConfirmed"];
 	/** {@link SessionStorage.sessionClaimHolder}, set as {@link claimSession} is. */
 	readonly sessionClaimHolder: SessionStorage["sessionClaimHolder"];
 	/** {@link SessionStorage.retargetWriterClaim}, set as {@link claimSession} is. */
@@ -3445,6 +3447,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			return withWriterSlot(free, releaser(claim, file, options?.onLost));
 		};
 		this.sessionClaimLost = sessionId => backend.claimLost(sessionId);
+		this.sessionClaimConfirmed = (sessionId, file) => backend.claimConfirmed(sessionLeaseId(file) ?? sessionId);
 		this.sessionClaimHolder = sessionId => backend.claimHolder(sessionId);
 		this.retargetWriterClaim = (sessionId, file) => {
 			const slot = writers.get(sessionId);
@@ -4536,6 +4539,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** Whether this store's claim on the lease `leaseId` (see {@link sessionLeaseId}) is lost to another holder. */
 	claimLost(leaseId: string): boolean {
 		return this.#leases.get(leaseId)?.state === "lost";
+	}
+
+	/**
+	 * Whether this store's claim on the lease `leaseId` is confirmed held now: a claim of it is not released yet, its
+	 * claim statement answered that it holds the lease, and the last heartbeat the database answered still proves it
+	 * ({@link LeaseClaim.validUntil}).
+	 */
+	claimConfirmed(leaseId: string): boolean {
+		const claim = this.#leases.get(leaseId);
+		return claim !== undefined && claim.refs > 0 && claim.state === "held" && performance.now() <= claim.validUntil;
 	}
 
 	/** The process that holds `sessionId`'s lease now, as its row names it. */

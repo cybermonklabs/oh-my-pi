@@ -596,7 +596,6 @@ import {
 	type PromptCacheChange,
 	type PromptCacheEntry,
 	promptTokensOf,
-	requestedModelId,
 	resolvePromptCacheTier,
 	sendsNonDefaultToolChoice,
 } from "./cache-warmer";
@@ -7378,11 +7377,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// null entry id) so an immediate `rewind` still finds an active
 					// checkpoint; locate the toolResult's own entry by identity since the
 					// transient reminder entry follows it (last-entry would branch-cut the
-					// reminder instead of leaving it on the active path).
-					const entries = this.sessionManager.getEntries();
+					// reminder instead of leaving it on the active path). This process
+					// appended that entry at the leaf, and the turn only appends after it,
+					// so the branch as far back as this manager holds it holds the entry,
+					// also of a session read from its newest compaction on.
+					const branch = this.sessionManager.getLoadedBranch();
 					let checkpointEntryId: string | null = null;
-					for (let i = entries.length - 1; i >= 0; i--) {
-						const entry = entries[i];
+					for (let i = branch.length - 1; i >= 0; i--) {
+						const entry = branch[i];
 						if (entry.type === "message" && entry.message === event.message) {
 							checkpointEntryId = entry.id;
 							break;
@@ -9409,7 +9411,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		promptDigest ??= this.#tools.pendingTranscriptPromptDigest;
 		const { reply } = observed;
 		// A server-side fallback retags the reply with the served model; the cache entry is the requested one's.
-		const model = this.#modelRegistry.find(reply.provider, requestedModelId(reply));
+		const model = this.#modelRegistry.find(reply.provider, reply.requestedModel);
 		if (!model) return undefined;
 		const retention = cfgProvidersCacheRetention.get(this.settings);
 		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
@@ -11595,21 +11597,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Persist the snapshot a rebuild appended to `messages`, if any; see {@link replaceMessagesFromSessionContext}. */
 	#persistRebuiltEvalStateContext(messages: AgentMessage[]): void {
+		const tail = this.#rebuiltEvalStateContext(messages);
+		if (!tail) return;
+		this.#unpersistedEvalStateContexts.delete(tail);
+		const persisted = this.#persistedEvalStateContext(tail);
+		if (persisted) this.sessionManager.branch(persisted.id);
+		else this.#appendEvalStateContextEntry(tail);
+	}
+
+	/** The snapshot a rebuild appended to `messages` that no session entry records yet. */
+	#rebuiltEvalStateContext(messages: AgentMessage[]): CustomMessage | undefined {
 		const tail = messages.at(-1);
-		if (!tail || !isEvalStateContext(tail) || !this.#unpersistedEvalStateContexts.delete(tail)) return;
+		return tail && isEvalStateContext(tail) && this.#unpersistedEvalStateContexts.has(tail) ? tail : undefined;
+	}
+
+	/** The entry an earlier visit persisted `snapshot` as under the leaf, if any. */
+	#persistedEvalStateContext(snapshot: CustomMessage): SessionEntry | undefined {
 		const leafId = this.sessionManager.getLeafId();
-		const persisted = leafId
+		return leafId
 			? this.sessionManager
 					.getChildren(leafId)
 					.find(
 						entry =>
 							entry.type === "custom_message" &&
-							entry.customType === tail.customType &&
-							entry.content === tail.content,
+							entry.customType === snapshot.customType &&
+							entry.content === snapshot.content,
 					)
 			: undefined;
-		if (persisted) this.sessionManager.branch(persisted.id);
-		else this.#appendEvalStateContextEntry(tail);
 	}
 
 	/** Persist the snapshot at the tail where this process sends it, without rebuilding the prefix. */
@@ -20349,7 +20363,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (switchingToDifferentSession) {
 				await this.#memory.resetContextForNewTranscript();
 			}
-			// The switch has committed: a rolled-back one must not write the target's journal.
+			// The switch has committed: a rolled-back one must not write the target's journal. An earlier copy of a
+			// rebuilt snapshot is a child of the leaf, which a session read from its newest compaction on lists only once
+			// the entries before the cut are read.
+			const rebuilt = this.#rebuiltEvalStateContext(this.agent.state.messages);
+			if (rebuilt) await this.sessionManager.withHistory(() => this.#persistedEvalStateContext(rebuilt));
 			this.#persistRebuiltEvalStateContext(this.agent.state.messages);
 			// Even a reload of the same file loaded new entries in place of the ones the cache indexed.
 			this.#maintenance.clearPrefixToolCalls();

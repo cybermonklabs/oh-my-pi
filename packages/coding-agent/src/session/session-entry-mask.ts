@@ -133,8 +133,7 @@ type PositionName =
 	| "btwImage"
 	| "resumeRecord"
 	| "resumeCarried"
-	| "resumeIds"
-	| "resumeIdFilter";
+	| "resumeIds";
 
 /**
  * What the masker keeps in a plain object at one position, each field by the shape it declares.
@@ -261,10 +260,8 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	},
 	/** KR15: a resume record's copy of an entry. */
 	resumeCarried: { objects: { entry: "entry" } },
-	/** KR15: a resume record's id set. */
-	resumeIds: { elements: { filters: "resumeIdFilter" } },
-	/** KR15: a filter of a resume record's id set, whose bits a mask must not change. */
-	resumeIdFilter: { strings: ["bits"] },
+	/** KR15: a resume record's id set, whose bits a mask must not change. */
+	resumeIds: { strings: ["bits"] },
 	/** KR8, KR9: the slots of `compaction.preserveData` that replay provider state; any other slot is masked. */
 	preserveData: {
 		objects: {

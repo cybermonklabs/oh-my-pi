@@ -702,7 +702,7 @@ function comparable(record: ResumeRecord | undefined) {
 	if (!record) return undefined;
 	return {
 		entryCount: record.entryCount,
-		idCount: record.ids?.filters.reduce((total, filter) => total + filter.count, 0),
+		idCount: record.ids?.count,
 		carried: record.carried.map(carried => `${carried.entry.id}:${carried.entry.type}:${carried.onPath}`),
 		states: Object.fromEntries(
 			Object.keys(record.reducers.states).map(id => [id, decodeReducerState(record.reducers, id)]),

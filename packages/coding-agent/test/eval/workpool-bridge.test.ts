@@ -393,7 +393,7 @@ describe("workpool model validation", () => {
 					},
 					flush: async () => {},
 					// Every record is appended as entry "entry", so the live transcript holds the pool's spawn records.
-					getEntries: () => [{ id: "entry" }],
+					getEntry: (id: string) => (id === "entry" ? { id } : undefined),
 				},
 			} as unknown as ToolSession;
 			await runEvalWorkpool({ op: "create", name: "stopped", agent: "scout" }, { session });
@@ -436,7 +436,7 @@ describe("workpool model validation", () => {
 				},
 				flush: async () => {},
 				// Every record is appended as entry "entry", so the live transcript holds the pool's spawn records.
-				getEntries: () => [{ id: "entry" }],
+				getEntry: (id: string) => (id === "entry" ? { id } : undefined),
 			},
 		} as unknown as ToolSession;
 		await runEvalWorkpool({ op: "create", name: "fresh", agent: "scout" }, { session });

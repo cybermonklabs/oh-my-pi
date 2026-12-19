@@ -2501,13 +2501,16 @@ interface RecallPromptFixture {
 
 const RESTORE_RECALL_SCOPE = "test.prompt-restore.recall";
 
-/** Two followed recalls force real bound trimming; the stored last block may be old, absent or still kept. */
+/**
+ * Followed recalls force real trimming: the step of a recall two after the stored last block's moves it out of the kept
+ * texts. The stored last block may be old, absent or still kept.
+ */
 async function seedRecallPrompt(dir: TempDir, placement: RecallPromptPlacement): Promise<RecallPromptFixture> {
 	let lastBlock = "";
 	const recalls = (manager: SessionManager, text: string) => {
 		lastBlock = text;
 		const texts = {
-			trimmed: [text, "the newer recall replaces the stored prompt's recall"],
+			trimmed: [text, "a newer recall a turn followed", "the newest recall replaces the stored prompt's recall"],
 			unrecorded: ["an older recall unrelated to the prompt", "a newer recall unrelated to the prompt"],
 			kept: ["an older recall unrelated to the prompt", text],
 		};
@@ -2800,7 +2803,11 @@ async function seedTailRecallPrompt(dir: TempDir) {
 	try {
 		const lastBlock = opened.session.systemPrompt.at(-1);
 		if (lastBlock === undefined) throw new Error("Expected the build's last block");
-		for (const text of [lastBlock, "the newer recall replaces the prompt's recall"]) {
+		for (const text of [
+			lastBlock,
+			"a newer recall a turn followed",
+			"the newest recall replaces the prompt's recall",
+		]) {
 			persistRecall(manager, RESTORE_RECALL_SCOPE, { text, memories: [] });
 			manager.appendMessage(user("a turn followed this recall"));
 			manager.appendMessage(assistant("the recall's turn completed", "anthropic"));

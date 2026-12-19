@@ -8,6 +8,7 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "../async/job-manager";
 import { plainTurnAbortReason, turnAbortKind } from "../session/exit-diagnostics";
 import type { CustomMessage } from "../session/messages";
+import { SessionHistoryNotLoadedError } from "../session/session-history-error";
 import { SessionManager } from "../session/session-manager";
 import type { ToolSession } from "../tools";
 import { isIrcEnabled } from "../irc/messaging";
@@ -306,7 +307,10 @@ export class WorkPool {
 	 * - the live session, through its manager, when its transcript holds one of the pool's spawn
 	 *   records: the session the pool was made in (also after `/move` or `/worktree` renamed its
 	 *   file), or a copy that kept them (a whole-session `/fork`, a fork, a branch or a `/btw` branch
-	 *   from a point after one of them, the move to a new file when another process holds the old one);
+	 *   from a point after one of them, the move to a new file when another process holds the old one).
+	 *   It is asked by entry id, so a session read from its newest compaction on (a `/resume` of a long
+	 *   one) answers from that compaction's resume record, and reads the entries before the cut only for
+	 *   an id the record may hold;
 	 * - by id, every session the live manager left since the pool was made (a `/resume` points the
 	 *   manager at the resumed file before it cancels the session's jobs; a fork, a branch, `/btw` or a
 	 *   move leaves the session it copied, and a branch from a user message that is the session's first
@@ -321,36 +325,76 @@ export class WorkPool {
 		const records = agentIds.map(agentId => ({ customType: TASK_LAUNCH_DISCARDED_CUSTOM_TYPE, data: { agentId } }));
 		const live = this.session.sessionManager;
 		const liveId = live?.getSessionId?.();
-		if (live?.getEntries().some(entry => this.#spawnEntryIds.has(entry.id))) {
-			for (const record of records) live.appendCustomEntry(record.customType, record.data);
+		const liveFile = this.session.getSessionFile();
+		const holding = [...this.#spawnEntryIds];
+		const writes: Promise<void>[] = [];
+		if (live) {
+			// Newest first: a spawn record after the cut answers before an older one fences.
+			const holdsSpawnRecord = (): boolean => holding.findLast(id => live.getEntry(id) !== undefined) !== undefined;
+			const appendToLive = (): void => {
+				for (const record of records) live.appendCustomEntry(record.customType, record.data);
+			};
+			try {
+				if (holdsSpawnRecord()) appendToLive();
+			} catch (error) {
+				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+				writes.push(
+					live.loadHistory().then(
+						async () => {
+							// A switch while the entries loaded left the session: it is written as a session left.
+							if (live.getSessionId?.() === liveId) {
+								if (holdsSpawnRecord()) appendToLive();
+							} else if (liveId && liveFile) {
+								await this.#discardIn(liveId, liveFile, records, holding);
+							}
+						},
+						(loadError: unknown) => {
+							logger.warn("workpool: could not record its stopped workers' discards", {
+								pool: this.name,
+								sessionId: liveId,
+								sessionFile: liveFile,
+								error: loadError instanceof Error ? loadError.message : String(loadError),
+							});
+						},
+					),
+				);
+			}
 		}
 		const others = (live?.getLeftSessions?.(this.#leftSessionsMark) ?? []).filter(left => left.id !== liveId);
-		if (others.length === 0) return;
-		const holding = [...this.#spawnEntryIds];
-		const writes = others.map(async ({ id: sessionId, file: sessionFile }) => {
-			try {
-				const outcome = live?.appendCustomEntriesToSession
-					? await live.appendCustomEntriesToSession(sessionId, sessionFile, records, { holding })
-					: await SessionManager.appendCustomEntriesToFile(sessionId, sessionFile, records, undefined, {
-							holding,
-						});
-				if (outcome === "refused") {
-					logger.warn("workpool: could not record its stopped workers' discards", {
-						pool: this.name,
-						sessionId,
-						sessionFile,
-					});
-				}
-			} catch (error) {
+		for (const { id, file } of others) writes.push(this.#discardIn(id, file, records, holding));
+		if (writes.length > 0) this.#discardsWritten = Promise.all(writes).then(() => {});
+	}
+
+	/**
+	 * Write `records` into the session `sessionId` at `sessionFile`, which the live manager does not write now, when its
+	 * transcript holds one of the entries `holding` names; a write that cannot happen is logged.
+	 */
+	async #discardIn(
+		sessionId: string,
+		sessionFile: string,
+		records: ReadonlyArray<{ customType: string; data: unknown }>,
+		holding: readonly string[],
+	): Promise<void> {
+		const live = this.session.sessionManager;
+		try {
+			const outcome = live?.appendCustomEntriesToSession
+				? await live.appendCustomEntriesToSession(sessionId, sessionFile, records, { holding })
+				: await SessionManager.appendCustomEntriesToFile(sessionId, sessionFile, records, undefined, { holding });
+			if (outcome === "refused") {
 				logger.warn("workpool: could not record its stopped workers' discards", {
 					pool: this.name,
 					sessionId,
 					sessionFile,
-					error: error instanceof Error ? error.message : String(error),
 				});
 			}
-		});
-		this.#discardsWritten = Promise.all(writes).then(() => {});
+		} catch (error) {
+			logger.warn("workpool: could not record its stopped workers' discards", {
+				pool: this.name,
+				sessionId,
+				sessionFile,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 
 	async #waitForDrain(): Promise<void> {

@@ -360,7 +360,10 @@ export interface ToolSession {
 	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs, and
 	 * the storage its subagents' transcripts are written to (`getStorage`).
 	 */
-	sessionManager?: Pick<SessionManager, "appendCustomEntry" | "ensureOnDisk" | "flush" | "getBranch" | "getEntries"> &
+	sessionManager?: Pick<
+		SessionManager,
+		"appendCustomEntry" | "ensureOnDisk" | "flush" | "getBranch" | "getEntries" | "getEntry" | "loadHistory"
+	> &
 		Partial<
 			Pick<
 				SessionManager,

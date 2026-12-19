@@ -461,9 +461,12 @@ describe("Hindsight and record composition", () => {
 		const c = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
 		const v = view(s, c);
 		const retain = { everyNTurns: 1, overlapTurns: 1 };
-		const resumed = readFromRecord(s, c, memoryTranscriptReducer, { scope: "bank", retain });
-		expect(resumed.retained?.entryId).toBe(retainedEntryId(v.all, "bank"));
-		expect(resumed.retainWindow?.messages.map(m => m.content)).toEqual(
+		// A record cannot tell an entry the file never held from one a bound dropped: the newest marker leaves the
+		// scope's position unknown, and the read answers from every entry, as a full read does.
+		const resumed = resumeRead(s, c, memoryTranscriptReducer, { scope: "bank", retain });
+		expect(resumed.fenced).toBe(true);
+		expect(resumed.answer.retained?.entryId).toBe(retainedEntryId(v.all, "bank"));
+		expect(resumed.answer.retainWindow?.messages.map(m => m.content)).toEqual(
 			nextRetainWindow(v.all, "bank", retain)?.messages.map(m => m.content),
 		);
 	});
@@ -487,14 +490,16 @@ describe("Hindsight and record composition", () => {
 		const c3 = s.getEntry(s.appendCompaction("three", undefined, k3, 100)) as CompactionEntry;
 		expect(carriedIds(c3.resume)).toEqual(carriedIds(builtAnew(s, c3)));
 		const v = view(s, c3.id);
-		// On the previous record the recall state could not tell whose the hidden recall is, so the third record is built
-		// from every entry: it knows the scope, and the read answers from it.
+		// The old recall's text is still held when the hidden recall repeats it (texts leave only at a recall step), so the
+		// hidden recall resolves to its scope and the read answers from the record.
 		const recall = resumeRead(s, c3.id, recallReducer, { scope: "scope-a", texts: [] });
 		expect(recall).toEqual({ answer: expect.anything(), fenced: false });
 		expect(recall.answer.conversation).toEqual(findConversationRecall(v.path, () => "scope-a"));
-		expect(readFromRecord(s, c3.id, memoryTranscriptReducer, { scope: "bank" }).retained?.entryId).toBe(
-			retainedEntryId(v.all, "bank"),
-		);
+		// The marker names turn one, which newer messages had displaced when it came: its scope's position is unknown,
+		// and the read answers from every entry.
+		const retained = resumeRead(s, c3.id, memoryTranscriptReducer, { scope: "bank" });
+		expect(retained.fenced).toBe(true);
+		expect(retained.answer.retained?.entryId).toBe(retainedEntryId(v.all, "bank"));
 		expect(resumedReaderDifferences(s, c3.id).differences).toEqual([]);
 	});
 });

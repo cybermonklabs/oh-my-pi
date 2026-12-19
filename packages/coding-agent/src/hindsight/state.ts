@@ -762,7 +762,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		const generation = this.#retentionGeneration;
 		try {
 			const read = sessionManager.readReducer(memoryTranscriptReducer, {
-				residentTail: { from: this.#retainedEntries?.lastOrder },
+				residentTail: { from: this.#retainedEntries?.lastOrder, id: this.#retainedEntries?.lastId },
 			});
 			if (!forced && read.userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns) return undefined;
 			const { entries, from } = read.residentTail!;
@@ -1237,7 +1237,6 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 						scope,
 						gate: { lastUserTurn: this.lastRetainedTurn, everyNTurns: this.config.retainEveryNTurns, forced },
 						documentId,
-						documentText: true,
 						append: { everyNTurns: this.config.retainEveryNTurns, options: extract },
 					},
 					ownership.bodies,
@@ -1427,6 +1426,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				scope,
 				documentId,
 				documentText: true,
+				documentEntities: true,
 				documentRequest: {
 					replace: data.replace,
 					parts: data.parts,
@@ -1483,6 +1483,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			replaceNext,
 			refused: outcome === "refused",
 			...(outcome === "refused" && data.firstEntryCodes ? { firstEntryCodes: data.firstEntryCodes } : {}),
+			...(request.documentClaim !== undefined && {
+				entities: (outcome === "refused" ? request.documentPriorEntities : request.documentEntities) ?? [],
+				entityClaims: request.documentClaim,
+			}),
 		});
 		return outcome;
 	}
@@ -1860,16 +1864,19 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		}
 		if (this.#skipRecallAfterFailure()) return undefined;
 
-		let history: HindsightMessage[];
-		try {
-			history = (
-				await readMemoryTranscript(this.session.sessionManager, {
-					recallTurns: this.config.recallContextTurns,
-				})
-			).recallMessages!;
-		} catch (error) {
-			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			return this.#recallHistoryUnavailable(error);
+		// A query of one turn or less is the newest prompt alone (`composeRecallQuery`): no history to read.
+		let history: HindsightMessage[] = [];
+		if (this.config.recallContextTurns > 1) {
+			try {
+				history = (
+					await readMemoryTranscript(this.session.sessionManager, {
+						recallTurns: this.config.recallContextTurns,
+					})
+				).recallMessages!;
+			} catch (error) {
+				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+				return this.#recallHistoryUnavailable(error);
+			}
 		}
 		const queryMessages = [...history, { role: "user" as const, content: latestPrompt }];
 		const query = composeRecallQuery(latestPrompt, queryMessages, this.config.recallContextTurns);

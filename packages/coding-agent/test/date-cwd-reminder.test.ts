@@ -11,15 +11,21 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import {
 	createSessionDateCwdReminderJournal,
+	DATE_CWD_REMINDER_CUSTOM_TYPE,
 	DateCwdReminderInjector,
 	type DateCwdReminderJournal,
 	type DateCwdReminderPlacement,
+	dateCwdPlacementsReducer,
 	isDateCwdReminderControl,
 	renderDateCwdReminder,
+	selectDateCwdConversation,
 } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
+import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { formatLocalCalendarDate } from "@oh-my-pi/pi-tui/chrome/local-date";
 import { normalizePromptPath } from "@oh-my-pi/pi-coding-agent/utils/prompt-path";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -650,9 +656,9 @@ describe("date-cwd-reminder", () => {
 				const placements: DateCwdReminderPlacement[] = [];
 				let loads = 0;
 				const journal: DateCwdReminderJournal = {
-					load: () => {
+					load: query => {
 						loads++;
-						return placements;
+						return selectDateCwdConversation(placements, query);
 					},
 					record: placement => {
 						placements.push(placement);
@@ -909,7 +915,7 @@ describe("date-cwd-reminder", () => {
 				};
 				let current = "one";
 				const journal: DateCwdReminderJournal = {
-					load: () => forks[current]!,
+					load: query => selectDateCwdConversation(forks[current]!, query),
 					record: placement => {
 						forks[current]!.push(placement);
 					},
@@ -996,6 +1002,78 @@ describe("date-cwd-reminder", () => {
 
 				expect(wireOf(reloaded).slice(0, 3)).toEqual(wireOf(sentElsewhere));
 				expect(reloaded.messages[4]?.content).toBe("third");
+			});
+
+			it("reads a conversation a resume record dropped from the whole session, with the reminders it was sent with", async () => {
+				using tempDir = TempDir.createSync("@pi-date-cwd-dropped-");
+				// Entries before the cut: a resume reads a session of this size from its newest cut on.
+				const padding = "test.date-cwd-padding";
+				registerCarryRule(padding, "none");
+				const writer = SessionManager.create(tempDir.path(), tempDir.path(), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				const first: Message = { role: "user", content: "first", timestamp: 1 };
+				const reply = createAssistantMessage("a");
+				writer.appendMessage(first);
+				new DateCwdReminderInjector(createSessionDateCwdReminderJournal(writer)).transform(
+					{ systemPrompt: ["system"], messages: [first] },
+					"2026-08-14",
+					"/work",
+				);
+				writer.appendMessage(reply);
+				// Nine conversations placed in after it: the record keeps the newest eight, so it drops this one.
+				for (let n = 0; n < 9; n++) {
+					const conversation = `user:${100 + n}:`;
+					writer.appendCustomEntry(DATE_CWD_REMINDER_CUSTOM_TYPE, {
+						conversation,
+						turn: conversation,
+						reminder: renderDateCwdReminder("2026-08-15", "/work"),
+						placement: "prefix",
+						firstTurn: `other ${n}`,
+					} satisfies DateCwdReminderPlacement);
+				}
+				for (let n = 0; n < 4; n++) writer.appendCustomEntry(padding, { value: "x".repeat(400_000) });
+				writer.appendCompaction(
+					"summary",
+					undefined,
+					writer.appendMessage({ role: "user", content: "kept", timestamp: 5 }),
+					100,
+				);
+				await writer.flush();
+				const file = writer.getSessionFile()!;
+				await writer.close();
+
+				const context: Context = {
+					systemPrompt: ["system"],
+					messages: [first, reply, { role: "user", content: "next", timestamp: 9 }],
+				};
+				// Two managers read one file: neither journals what it places.
+				const send = (manager: SessionManager) =>
+					new DateCwdReminderInjector({
+						...createSessionDateCwdReminderJournal(manager),
+						record: () => {},
+					}).transform(context, "2026-08-16", "/work");
+				const full = await SessionManager.open(file, tempDir.path(), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				const partial = await SessionManager.open(file, tempDir.path(), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				try {
+					await full.loadHistory();
+					expect(partial.isHistoryLoaded()).toBe(false);
+					expect(() => partial.readReducer(dateCwdPlacementsReducer, { root: "user:1:", digest: "" })).toThrow(
+						SessionHistoryNotLoadedError,
+					);
+					// As the provider transform reads it: the lookup throws, the history loads, and the transform runs again.
+					const resumed = await partial.withHistory(() => send(partial));
+					expect(partial.isHistoryLoaded()).toBe(true);
+					expect(resumed.messages[0]?.content).toBe(`${renderDateCwdReminder("2026-08-14", "/work")}\n\nfirst`);
+					expect(resumed).toEqual(send(full));
+				} finally {
+					await partial.close();
+					await full.close();
+				}
 			});
 
 			it("starts the history after /clear afresh even when its first turn repeats an earlier one", () => {

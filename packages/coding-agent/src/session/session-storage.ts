@@ -857,6 +857,20 @@ export interface SessionStorage {
 	 */
 	sessionClaimLost?(sessionId: string): boolean;
 	/**
+	 * Whether this process holds, as the storage has confirmed it, the claim
+	 * {@link claimSession} took on `sessionId` at `sessionPath`: file storage
+	 * holds the session's OS lock (not the release `claimSession` gives where
+	 * the lock cannot be taken); SQL storage's claim statement has answered
+	 * that it holds the lease, and the last heartbeat the database answered is
+	 * recent enough to prove it still does (a claim that is pending, lapsed or
+	 * lost is not confirmed). While it is, no other omp process writes the
+	 * session, so a reader may answer from stored bytes it read and proved
+	 * earlier in the same operation instead of reading them again. False for a
+	 * session this process does not claim. A storage without it confirms no
+	 * claim.
+	 */
+	sessionClaimConfirmed?(sessionId: string, sessionPath: string): boolean;
+	/**
 	 * The process that holds `sessionId`'s claim now, as its lease row names
 	 * it, or `undefined` when none does or it cannot be read. Only SQL storage
 	 * implements it: a launcher-named session that must stop says who holds it.
@@ -2579,6 +2593,11 @@ export class FileSessionStorage implements SessionStorage {
 	retargetWriterClaim(sessionId: string, sessionPath: string): void {
 		const held = sessionLeases.get(sessionId);
 		if (held && held.writers > 0) held.writerPath = sessionPath;
+	}
+
+	/** The session's OS lock is this process's while a claim of it holds the lease entry: one it could not take holds none. */
+	sessionClaimConfirmed(sessionId: string): boolean {
+		return sessionLeases.has(sessionId);
 	}
 
 	/**

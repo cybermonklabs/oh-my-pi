@@ -13,7 +13,7 @@ import {
 	type TaskEffort,
 } from "@oh-my-pi/pi-tui/thinking";
 import { DEFAULT_PEER_ROSTER_LIMIT, LIST_STATUS_ORDER } from "@oh-my-pi/pi-tui/tools/irc";
-import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import type { ModelRegistry } from "../config/model-registry";
 import type { OverlayLayers, Settings } from "../config/settings";
@@ -29,7 +29,6 @@ import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import { cfgWorkspaceAdditionalDirectories } from "../session/context-settings";
-import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
@@ -42,6 +41,7 @@ import {
 	replayRevivedAgentStart,
 	type SubagentRunOptions,
 } from "./executor";
+import { ircRosterBlockKey, type RecordedIrcBlocks, readIrcRosters, recordIrcRoster } from "./irc-roster-records";
 import { assertPerCallModelApproved, type PerCallModelGrants } from "./model-approval";
 import type { PreparedSeanceSession } from "./seance";
 import { seanceIsolationOptions } from "./seance-policy";
@@ -138,74 +138,31 @@ export interface SubagentPromptInputs {
 	/**
 	 * Peer roster each prompt block the live session rendered shows, keyed by that block. Made by each build: a warm
 	 * revive's starts from the rosters its transcript records for the blocks of the base it holds
-	 * ({@link IRC_ROSTER_ENTRY}), so a parked subagent keeps none.
+	 * (`IRC_ROSTER_ENTRY` records), so a parked subagent keeps none.
 	 */
 	ircRenders: Map<string, IrcPeerRosterData>;
 	/**
-	 * {@link ircRosterBlockKey} of every block the transcript holds an {@link IRC_ROSTER_ENTRY} for; absent where no
+	 * Which blocks the transcript holds an `IRC_ROSTER_ENTRY` record for, by {@link ircRosterBlockKey}; absent where no
 	 * warm revive can read the transcript back (a one-shot run, a seance consult, a cold revive), whose transcript
 	 * records no roster.
 	 */
-	ircRecorded?: Set<string>;
+	ircRecorded?: RecordedIrcBlocks;
 }
 
 /**
- * Custom transcript entry recording the peer roster a subagent's prompt block shows, so the builds of a warm
- * revive render that block again from the transcript rather than from a copy kept in memory while parked.
- * Custom entries never enter the model's context.
+ * The peer roster of each block of `base` (the held base prompt a revive replays) that the transcript holds an
+ * `IRC_ROSTER_ENTRY` record for, the newest record of a block winning, and which blocks it records
+ * ({@link readIrcRosters}). A transcript written before rosters were recorded holds none: a build after the revived
+ * session's first model call then renders the live registry's roster.
  */
-const IRC_ROSTER_ENTRY = "subagent-irc-roster";
-
-/** Data of an {@link IRC_ROSTER_ENTRY}. */
-interface IrcRosterRecord {
-	/** {@link ircRosterBlockKey} of the rendered prompt block. */
-	block: string;
-	roster: IrcPeerRosterData;
-}
-
-function isIrcRosterRecord(data: unknown): data is IrcRosterRecord {
-	if (!isRecord(data) || typeof data.block !== "string" || !isRecord(data.roster)) return false;
-	const { peers, parkedCount, omittedCount } = data.roster;
-	return (
-		Array.isArray(peers) &&
-		peers.every(isRecord) &&
-		typeof parkedCount === "number" &&
-		typeof omittedCount === "number"
-	);
-}
-
-/** The roster record `entry` holds, when it is a well-formed {@link IRC_ROSTER_ENTRY}. */
-export function ircRosterRecordOf(entry: SessionEntry): IrcRosterRecord | undefined {
-	return entry.type === "custom" && entry.customType === IRC_ROSTER_ENTRY && isIrcRosterRecord(entry.data)
-		? entry.data
-		: undefined;
-}
-
-/** Key an {@link IRC_ROSTER_ENTRY} names its block by: the transcript keeps the block itself in `session_init`. */
-export function ircRosterBlockKey(block: string): string {
-	return Bun.hash(block).toString(36);
-}
-
-/**
- * The peer roster of each block of `base` (the held base prompt a revive replays) that `entries` hold an
- * {@link IRC_ROSTER_ENTRY} for, the newest record of a block winning, and the keys of every block they record. A
- * transcript written before rosters were recorded holds none: a build after the revived session's first model call then
- * renders the live registry's roster.
- */
-function recordedIrcRosters(
-	entries: readonly SessionEntry[],
+async function recordedIrcRosters(
+	sessionManager: SessionManager,
 	base: readonly string[],
-): { renders: Map<string, IrcPeerRosterData>; recorded: Set<string> } {
-	const keys = new Map(base.map(block => [ircRosterBlockKey(block), block]));
+): Promise<{ renders: Map<string, IrcPeerRosterData>; recorded: RecordedIrcBlocks }> {
+	const blocks = new Map(base.map(block => [ircRosterBlockKey(block), block]));
+	const { rosters, recorded } = await readIrcRosters(sessionManager, [...blocks.keys()]);
 	const renders = new Map<string, IrcPeerRosterData>();
-	const recorded = new Set<string>();
-	for (const entry of entries) {
-		const record = ircRosterRecordOf(entry);
-		if (!record) continue;
-		recorded.add(record.block);
-		const block = keys.get(record.block);
-		if (block !== undefined) renders.set(block, record.roster);
-	}
+	for (const [key, roster] of rosters) renders.set(blocks.get(key)!, roster);
 	return { renders, recorded };
 }
 
@@ -410,7 +367,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 		// those its transcript records for the base it replays.
 		const rosters =
 			cache && spec.prompt.ircEnabled
-				? recordedIrcRosters(sessionManager.getEntries(), revive?.cache ? (held.blocks ?? []) : [])
+				? await recordedIrcRosters(sessionManager, revive?.cache ? (held.blocks ?? []) : [])
 				: undefined;
 		// The base a warm revive replays shows the peer roster of the park, which the transcript records beside it.
 		// One that records none of them (a transcript written before rosters were recorded) would replay a roster no
@@ -904,7 +861,7 @@ function heldIrcRoster(inputs: SubagentPromptInputs, defaultPrompt: readonly str
 /**
  * Remembers the roster `block` shows, dropping blocks the live session's base prompt no longer holds, and, where a
  * warm revive can read the transcript back ({@link SubagentPromptInputs.ircRecorded}), records it there unless the
- * transcript already holds that block's roster.
+ * transcript already holds that block's roster ({@link recordIrcRoster}).
  */
 function recordIrcRender(
 	inputs: SubagentPromptInputs,
@@ -915,13 +872,7 @@ function recordIrcRender(
 	const held = ownAttachedSession(inputs.id)?.baseSystemPrompt;
 	if (held) pruneIrcRenders(inputs.ircRenders, held);
 	inputs.ircRenders.set(block, roster);
-	const recorded = inputs.ircRecorded;
-	if (!recorded) return;
-	const key = ircRosterBlockKey(block);
-	if (recorded.has(key)) return;
-	recorded.add(key);
-	const record: IrcRosterRecord = { block: key, roster };
-	sessionManager.appendCustomEntry(IRC_ROSTER_ENTRY, record);
+	if (inputs.ircRecorded) void recordIrcRoster(sessionManager, inputs.ircRecorded, ircRosterBlockKey(block), roster);
 }
 
 /** Drops from `ircRenders` the roster of every block that `held`, a base prompt, does not hold. */

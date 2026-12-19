@@ -89,7 +89,7 @@ const REDUCED: Record<string, Read> = {
 	readReducerWindow: manager =>
 		manager.readReducerWindow(
 			memoryTranscriptReducer,
-			{ recallTurns: WINDOW_RECALL_TURNS, resolveAppendResults: true, resolveDocuments: true },
+			{ recallTurns: WINDOW_RECALL_TURNS },
 			memoryTranscriptWindow,
 			FIXED_NOW + 24 * 60 * 60_000,
 		),

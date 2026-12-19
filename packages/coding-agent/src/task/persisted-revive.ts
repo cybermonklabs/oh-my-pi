@@ -28,6 +28,7 @@ import { discoverSessionExtensionPaths } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AuthStorage } from "../session/auth-storage";
+import { sessionFactsReducer } from "../session/open-facts";
 import {
 	formatRetryFallbackBaseSelector,
 	getRetryFallbackRole,
@@ -1111,7 +1112,8 @@ function perCallApproval(
 export async function revivePersistedSubagent(spec: PersistedReviveSpec, expectedRef: AgentRef): Promise<AgentSession> {
 	const { prepared, restoredSeance } = spec;
 	const reopened = await reopenParkedSubagent(spec.id, spec.sessionFile, spec.storage);
-	const init = extractSessionInit(reopened.getEntries());
+	const newestInit = reopened.readReducer(sessionFactsReducer).sessionInit;
+	const init = newestInit ? extractSessionInit([newestInit]) : null;
 	if (!init) {
 		await reopened.close();
 		throw new Error(

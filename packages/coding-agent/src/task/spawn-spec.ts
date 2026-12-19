@@ -374,7 +374,7 @@ const subagentPromptInputClasses: InputClasses<SubagentPromptInputs> = {
 	// Resolved again at each build (`refreshSubagentIrcRoot`).
 	ircRoot: "D",
 	// Made by each build; a warm revive's read again from the roster records its transcript holds
-	// (`IRC_ROSTER_ENTRY`, subagent-session-options.ts), so a parked subagent keeps none.
+	// (`IRC_ROSTER_ENTRY`, irc-roster-records.ts), so a parked subagent keeps none.
 	ircRenders: "D",
 	ircRecorded: "D",
 };

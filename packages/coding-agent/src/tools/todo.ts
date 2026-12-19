@@ -201,12 +201,15 @@ export function getLatestTodoSnapshotIdentity(entries: SessionEntry[]): TodoSnap
 }
 
 /** A HUD choice applies only to the snapshot it names and fingerprints. */
-function hudChoiceOf(entry: SessionEntry, snapshot: TodoSnapshotIdentity): TodoHudVisibility | undefined {
+function hudChoiceOf(
+	entry: SessionEntry,
+	snapshot: { readonly sourceEntryId: string; readonly phases: readonly TodoPhase[] },
+): TodoHudVisibility | undefined {
 	if (entry.type !== "custom" || entry.customType !== TODO_HUD_STATE_CUSTOM_TYPE) return undefined;
 	const data = entry.data as Partial<TodoHudStateEntryData> | undefined;
 	return data?.sourceEntryId === snapshot.sourceEntryId &&
-		data.fingerprint === snapshot.fingerprint &&
-		(data.visibility === "dismissed" || data.visibility === "revealed")
+		(data.visibility === "dismissed" || data.visibility === "revealed") &&
+		data.fingerprint === todoPhasesFingerprint(snapshot.phases)
 		? data.visibility
 		: undefined;
 }
@@ -225,7 +228,7 @@ export function getTodoHudVisibility(
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
 		if (entry.id === snapshot.sourceEntryId) break;
-		const choice = hudChoiceOf(entry, snapshot);
+		const choice = hudChoiceOf(entry, { sourceEntryId: snapshot.sourceEntryId, phases });
 		if (choice !== undefined) return choice;
 	}
 	return undefined;
@@ -254,10 +257,11 @@ export function getLatestTodoPhasesFromEntries(entries: SessionEntry[]): TodoPha
  * State of {@link todoReducer}: the newest canonical snapshot on the branch and the newest HUD choice for it, as a
  * stored state holds them; and, in memory only, the entries since then that may be snapshots or HUD choices, unread.
  * A read walks those newest first, as {@link getLatestTodoPhasesFromEntries} and {@link getTodoHudVisibility} do, so a
- * cold one is read back from the store only when the answer needs it.
+ * cold one is read back from the store only when the answer needs it. The snapshot's fingerprint is computed from its
+ * phases where a read compares it, so a stored state holds the phases once.
  */
 export interface TodoState {
-	snapshot?: { sourceEntryId: string; fingerprint: string; phases: TodoPhase[] };
+	snapshot?: { sourceEntryId: string; phases: TodoPhase[] };
 	hud?: TodoHudVisibility;
 	/** The to-do results, edits and HUD choices after `snapshot`, in path order; never stored. */
 	later?: SessionEntry[];
@@ -289,7 +293,7 @@ function resolvedTodo(state: TodoState): Pick<TodoState, "snapshot" | "hud"> {
 	for (let index = later.length - 1; index >= 0; index--) {
 		const phases = todoSnapshotPhases(later[index]!) as TodoPhase[] | undefined;
 		if (!phases) continue;
-		snapshot = { sourceEntryId: later[index]!.id, fingerprint: todoPhasesFingerprint(phases), phases };
+		snapshot = { sourceEntryId: later[index]!.id, phases };
 		hud = undefined;
 		start = index;
 		break;
@@ -309,9 +313,9 @@ function resolvedTodo(state: TodoState): Pick<TodoState, "snapshot" | "hud"> {
 /** The to-do list a resume restores ({@link getLatestTodoPhasesFromEntries}, {@link getTodoHudVisibility}) as a fold. */
 export const todoReducer: SessionReducer<TodoState, TodoAnswer, readonly TodoPhase[] | undefined> = {
 	id: "core.todo",
-	version: 1,
+	version: 2,
 	scope: "path",
-	retains: "the newest to-do snapshot and the newest HUD choice recorded for it",
+	retains: "the newest to-do snapshot's id and phases, and the newest HUD choice recorded for it",
 	init: () => ({}),
 	step(state, entry) {
 		if (isTodoCandidate(entry)) (state.later ??= []).push(entry);
@@ -320,8 +324,8 @@ export const todoReducer: SessionReducer<TodoState, TodoAnswer, readonly TodoPha
 	read(state, _now, held) {
 		const { snapshot, hud } = resolvedTodo(state);
 		const phases = snapshot ? clonePhases(snapshot.phases) : [];
-		const fingerprint = todoPhasesFingerprint(held ?? phases);
-		return { phases, hud: snapshot?.fingerprint === fingerprint ? hud : undefined };
+		const holds = held === undefined || todoPhasesFingerprint(held) === todoPhasesFingerprint(phases);
+		return { phases, hud: snapshot && holds ? hud : undefined };
 	},
 	validate: (state): state is TodoState =>
 		isRecord(state) &&
@@ -329,8 +333,28 @@ export const todoReducer: SessionReducer<TodoState, TodoAnswer, readonly TodoPha
 		(state.snapshot === undefined ||
 			(isRecord(state.snapshot) &&
 				typeof state.snapshot.sourceEntryId === "string" &&
-				typeof state.snapshot.fingerprint === "string" &&
 				Array.isArray(state.snapshot.phases))),
+};
+
+/**
+ * {@link todoReducer}'s newest snapshot as a HUD choice names it, when the phases the read names match it: what
+ * {@link createTodoHudStateData} builds from the branch, read from the stored state where the snapshot lies before the
+ * newest compaction's cut of a session a resume read from that cut on.
+ */
+export const todoSnapshotIdentityReader: SessionReducer<
+	TodoState,
+	TodoSnapshotIdentity | undefined,
+	readonly TodoPhase[]
+> = {
+	...todoReducer,
+	read(state, _now, held) {
+		const { snapshot } = resolvedTodo(state);
+		if (!snapshot) return undefined;
+		const fingerprint = todoPhasesFingerprint(snapshot.phases);
+		return fingerprint === todoPhasesFingerprint(held)
+			? { sourceEntryId: snapshot.sourceEntryId, fingerprint }
+			: undefined;
+	},
 };
 
 function resolveTaskOrError(

@@ -34,6 +34,49 @@ export function positionOf(entry: SessionEntry): SessionEntry {
  */
 export type SessionEntryReader = (ids: readonly string[]) => readonly (SessionEntry | undefined)[];
 
+/**
+ * The entries a stored state names by where they start, not by id: every entry from the one at `firstId` (file order
+ * `order`, stored at `line`) to the record's cut, `count` in all, in file order, every branch's. `endId` is the cut's
+ * entry, where the state holds it. `keep` is what the read keeps of each entry, given as a full read holds it (its
+ * prunes and patches applied, sanitized) with its file order. `proof` is the record's proof of the stored lines from
+ * `line` to the stored byte `end` where the cut's line starts: the sum of their terms (`storedLineTerm`); a read of
+ * stored lines whose terms sum otherwise read lines the record did not capture.
+ */
+export interface SessionReducerStream {
+	readonly firstId: string;
+	readonly order: number;
+	readonly line?: StoredSessionLine;
+	readonly proof?: { readonly sum: number; readonly end: number };
+	readonly count: number;
+	readonly endId?: string;
+	readonly keep: (entry: SessionEntry, order: number) => SessionEntry;
+	/**
+	 * What `keep` keeps of each entry, equal for two streams only where their `keep`s give equal entries for equal
+	 * input. While the reader holds the session's writer lease, a reducer-window operation gives a stream with a key
+	 * the entries it read for an earlier stream of the same descriptor and key ({@link SessionReducerWindowCache.stream});
+	 * a stream without one is always read.
+	 */
+	readonly key?: string;
+}
+
+/**
+ * Reads the entries of a {@link SessionReducerStream}, each through its `keep`; throws
+ * {@link SessionHistoryNotLoadedError} where it does not hold them as the stream names them.
+ */
+export type SessionEntryStreamReader = (stream: SessionReducerStream) => readonly SessionEntry[];
+
+/** A {@link SessionEntryStreamReader} of `entries`, a session's entries in file order from any one on. */
+export function entriesStreamReader(entries: readonly SessionEntry[]): SessionEntryStreamReader {
+	return stream => {
+		const start = entries.findIndex(entry => entry.id === stream.firstId);
+		const end = start + stream.count;
+		if (start === -1 || end > entries.length || (stream.endId !== undefined && entries[end]?.id !== stream.endId)) {
+			throw new SessionHistoryNotLoadedError(`read the entries from ${stream.firstId} to the cut`);
+		}
+		return entries.slice(start, end).map((entry, index) => stream.keep(entry, stream.order + index));
+	};
+}
+
 /** A memory or stored-prompt operation's immutable id/range plan, captured before its first asynchronous read. */
 export interface SessionReducerWindowPlan {
 	readonly entries: readonly {
@@ -43,13 +86,30 @@ export interface SessionReducerWindowPlan {
 		readonly targets?: readonly string[];
 	}[];
 	readonly coalesceGap: number;
+	/** The most bytes of the entries read by id together, and of each stored window a stream reads. */
 	readonly byteLimit: number;
+	/** The entries the read takes by stream ({@link SessionReducerStream}). */
+	readonly stream?: SessionReducerStream;
 }
 
 /** Bodies live only for one reducer-window operation; a held retry must not retain this cache. */
 export class SessionReducerWindowCache {
 	readonly entries = new Map<string, SessionEntry>();
 	fullPrefix: SessionEntry[] | undefined;
+	/**
+	 * The entries the operation's newest keyed stream ({@link SessionReducerStream.key}) took from storage, through its
+	 * `keep`, as the read proved them: `journal` is the reader's journal they were read from, `lease` the reader's
+	 * writer lease on the session, held from before the read to after it, and `identity` names the stream, its key,
+	 * the records applied to it and the stored lines' snapshot.
+	 */
+	stream:
+		| {
+				readonly journal: object;
+				readonly lease: object;
+				readonly identity: string;
+				readonly entries: readonly SessionEntry[];
+		  }
+		| undefined;
 	#source: object | undefined;
 	#revision = -1;
 	#digest = "";
@@ -58,6 +118,7 @@ export class SessionReducerWindowCache {
 		if (source !== this.#source || revision !== this.#revision || digest !== this.#digest) {
 			this.entries.clear();
 			this.fullPrefix = undefined;
+			this.stream = undefined;
 			this.#source = source;
 			this.#revision = revision;
 			this.#digest = digest;
@@ -97,8 +158,15 @@ export interface SessionReducer<State, Answer, Query = void> {
 	 * The reader's answer; throws {@link SessionHistoryNotLoadedError} for a read past what a bounded state retains.
 	 * `history` reads the entries the caller holds by id: a state that keeps an entry by its id alone reads its body
 	 * there, and throws the same error where the caller gives no reader or its reader does not hold the entry.
+	 * `stream` reads the entries a state names by where they start ({@link SessionReducerStream}), the same way.
 	 */
-	read(state: State, now: number, query: Query, history?: SessionEntryReader): Answer;
+	read(
+		state: State,
+		now: number,
+		query: Query,
+		history?: SessionEntryReader,
+		stream?: SessionEntryStreamReader,
+	): Answer;
 	validate(state: unknown): state is State;
 }
 
@@ -437,7 +505,7 @@ export function foldSessionReducer<State, Answer, Query>(
  * `reducer`'s answer from a validated record of `sessionId` plus its tail. Without a usable record, or when the
  * requested answer exceeds retained state, throws {@link SessionHistoryNotLoadedError}. A caller holding complete
  * history can then use {@link fullReadSessionReducer}; this function never folds a partial tail from init. `history`
- * reads the entries before the tail that the stored state names by id ({@link SessionReducer.read}).
+ * and `stream` read the entries before the tail that the stored state names ({@link SessionReducer.read}).
  */
 export function readSessionReducer<State, Answer, Query>(
 	reducer: SessionReducer<State, Answer, Query>,
@@ -447,8 +515,9 @@ export function readSessionReducer<State, Answer, Query>(
 	query: Query,
 	sessionId: string,
 	history?: SessionEntryReader,
+	stream?: SessionEntryStreamReader,
 ): Answer {
-	return reducer.read(captureSessionReducer(reducer, entries, path, now, sessionId), now, query, history);
+	return reducer.read(captureSessionReducer(reducer, entries, path, now, sessionId), now, query, history, stream);
 }
 
 /**
@@ -526,7 +595,7 @@ interface CachedRead {
  * (`false`), or only the record of the compaction whose id it gives. A record's states are folded from the entries as
  * their stored lines hold them, which equal the entries in memory only for entries read from the store: under store
  * masking, an entry appended in this process keeps its values in memory, so the session manager starts such a fold at
- * no record this process wrote. `history` reads the entries before a record's cut that its states name by id
+ * no record this process wrote. `history` and `stream` read the entries before a record's cut that its states name
  * ({@link SessionReducer.read}). The states are kept by the entry list they were folded from, weakly: a state can hold
  * entries, and it goes with the list when the session manager replaces it (a new or branched session, a reload, the
  * release at dispose), not at the next read.
@@ -545,6 +614,7 @@ export class SessionReducerReads {
 		useRecords: () => boolean | string,
 		sessionId: string,
 		history?: SessionEntryReader,
+		stream?: SessionEntryStreamReader,
 	): Answer {
 		const digest = sessionReducersDigest();
 		let cached = this.#reads.get(entries)?.get(reducer);
@@ -575,7 +645,7 @@ export class SessionReducerReads {
 			this.#extend(reducer, entries, cached);
 		}
 		try {
-			return reducer.read(cached.state as State, now, query, history);
+			return reducer.read(cached.state as State, now, query, history, stream);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || !holdsEveryEntry || cached.builtAt === undefined) {
 				throw error;

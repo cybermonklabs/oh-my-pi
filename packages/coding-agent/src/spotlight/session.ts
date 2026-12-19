@@ -169,12 +169,35 @@ export class SpotlightExperiment implements SpotlightSession {
 
 	/**
 	 * The agent session moved to another session file (new, resume, fork): its journal gets the live
-	 * `spotlight:session` entry unless its last one already matches, and shaping starts over.
+	 * `spotlight:session` entry unless its last one already matches, and shaping starts over. Of a session read from its
+	 * newest compaction on, the last entry is read with the entries before the cut, since it can lie among them; the
+	 * returned promise settles once that read and the journal are done, and a read that fails (a reload of the session
+	 * meanwhile left its older entries unread) is logged and journals nothing.
 	 */
-	onSessionChange(): void {
+	onSessionChange(): Promise<void> | undefined {
 		this.shapeState = newShapeState();
 		this.#shapedCalls = new Set();
-		const last = lastSessionEntry(this.#sessionManager.getEntries());
+		const manager = this.#sessionManager;
+		if (manager.isHistoryLoaded()) {
+			this.#journalSession(lastSessionEntry(manager.getEntries()));
+			return undefined;
+		}
+		const sessionId = manager.getSessionId();
+		return manager
+			.withHistory(() => lastSessionEntry(manager.getEntries()))
+			.then(
+				last => {
+					// A change since journals the session it moved to.
+					if (manager.getSessionId() === sessionId) this.#journalSession(last);
+				},
+				(error: unknown) => {
+					logger.warn("spotlight: journal entry failed", { type: SPOTLIGHT_ENTRY.session, error: String(error) });
+				},
+			);
+	}
+
+	/** Journal the live `spotlight:session` entry unless `last`, the session's last one, already matches it. */
+	#journalSession(last: Partial<SpotlightSessionEntry> | undefined): void {
 		if (
 			last?.holdout === this.shares.holdout &&
 			last.scoreFree === this.shares.scoreFree &&

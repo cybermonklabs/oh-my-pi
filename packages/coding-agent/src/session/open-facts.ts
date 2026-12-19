@@ -19,7 +19,6 @@ import {
 	MODEL_CANDIDATES_ENTRY_TYPE,
 	type ModelChangeEntry,
 	PREWALK_MODEL_CHANGE_ROLE,
-	type SessionEntry,
 	type SessionInitEntry,
 } from "./session-entries";
 import { movesConversation } from "./session-listing";
@@ -47,6 +46,12 @@ export interface ModelCooldownEntryData {
  */
 export const PROVIDER_FALLBACKS_ENTRY_TYPE = "provider-fallbacks";
 
+/** Where the conversation stands: the newest entry that moves it, by its id and time. */
+export interface ConversationTip {
+	id: string;
+	timestamp: string;
+}
+
 /** State of {@link sessionFactsReducer}. */
 export interface SessionFactsState {
 	/** The newest `session_init` entry, whose contract `extractSessionInit` gives. */
@@ -62,7 +67,7 @@ export interface SessionFactsState {
 	/** The id of the newest entry of the file that moves the conversation. */
 	fileTip?: string;
 	/** The newest entry on the branch that moves the conversation. */
-	branchTip?: SessionEntry;
+	branchTip?: ConversationTip;
 	/** A bounded state's build time: a read at an earlier time takes no cooldown from it. */
 	builtAt?: number;
 }
@@ -86,17 +91,18 @@ export interface SessionFactsAnswer {
 	/** The recorded cooldowns still running at the read (`AgentSession.#restoreRecordedCooldowns`), in file order. */
 	cooldowns: { entryId: string; data: ModelCooldownEntryData }[];
 	/** `conversationTip`. */
-	conversationTip: SessionEntry | undefined;
+	conversationTip: ConversationTip | undefined;
 }
 
 /** The readers at open of facts over every entry of the file, as one fold. */
 export const sessionFactsReducer: SessionReducer<SessionFactsState, SessionFactsAnswer> = {
 	id: "core.session-facts",
-	version: 1,
+	version: 2,
 	scope: "file",
 	retains:
 		"the newest session_init, transfer marker and provider fallbacks record, the cooldowns running at the build, the " +
-		"compaction count, the conversation tip, and whether the file holds a conversation, a reply and a mode change",
+		"compaction count, the conversation tip's id and time, and whether the file holds a conversation, a reply and a " +
+		"mode change",
 	init: () => ({
 		conversationalHistory: false,
 		assistantWritten: false,
@@ -126,12 +132,24 @@ export const sessionFactsReducer: SessionReducer<SessionFactsState, SessionFacts
 		}
 		if (movesConversation(entry)) {
 			state.fileTip = entry.id;
-			if (onPath) state.branchTip = entry;
+			if (onPath) state.branchTip = { id: entry.id, timestamp: entry.timestamp };
 		}
 	},
-	bound(state, builtAt) {
-		return { ...state, cooldowns: state.cooldowns.filter(({ data }) => data.untilMs > builtAt), builtAt };
-	},
+	// Every field in one order: a field the stored JSON leaves out while undefined, set again after the cut, would
+	// otherwise take another place in a state built on the previous record than in one built from every entry.
+	bound: (state, builtAt) => ({
+		init: state.init,
+		conversationalHistory: state.conversationalHistory,
+		assistantWritten: state.assistantWritten,
+		explicitMode: state.explicitMode,
+		compactions: state.compactions,
+		transfer: state.transfer,
+		providerFallbacks: state.providerFallbacks,
+		cooldowns: state.cooldowns.filter(({ data }) => data.untilMs > builtAt),
+		fileTip: state.fileTip,
+		branchTip: state.branchTip,
+		builtAt,
+	}),
 	read(state, now) {
 		if (state.builtAt !== undefined && now < state.builtAt) {
 			throw pastReducerBound(sessionFactsReducer, "cooldowns at a time before the record was built");
@@ -145,7 +163,7 @@ export const sessionFactsReducer: SessionReducer<SessionFactsState, SessionFacts
 			transfer: state.transfer,
 			providerFallbacks: state.providerFallbacks,
 			cooldowns: state.cooldowns.filter(({ data }) => data.untilMs > now),
-			conversationTip: state.branchTip && state.branchTip.id === state.fileTip ? state.branchTip : undefined,
+			conversationTip: state.branchTip && state.branchTip.id === state.fileTip ? { ...state.branchTip } : undefined,
 		};
 	},
 	validate: (state): state is SessionFactsState =>
@@ -154,7 +172,11 @@ export const sessionFactsReducer: SessionReducer<SessionFactsState, SessionFacts
 		typeof state.assistantWritten === "boolean" &&
 		typeof state.explicitMode === "boolean" &&
 		Number.isSafeInteger(state.compactions) &&
-		Array.isArray(state.cooldowns),
+		Array.isArray(state.cooldowns) &&
+		(state.branchTip === undefined ||
+			(isRecord(state.branchTip) &&
+				typeof state.branchTip.id === "string" &&
+				typeof state.branchTip.timestamp === "string")),
 };
 
 /** The checkpoint a resume restores (`AgentSession.#rehydrateCheckpointRewindState`). */
@@ -275,6 +297,19 @@ export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAns
 			if (completed) state.checkpoint = { completed };
 		}
 	},
+	// Every field in one order, as the session facts' bound gives them.
+	bound: state => ({
+		pins: state.pins,
+		modelChange: state.modelChange,
+		assignedRole: state.assignedRole,
+		evalHistory: state.evalHistory,
+		thinkingChange: state.thinkingChange,
+		serviceTierChange: state.serviceTierChange,
+		planApproval: state.planApproval,
+		modelCandidates: state.modelCandidates,
+		messages: state.messages,
+		checkpoint: state.checkpoint,
+	}),
 	read: state => ({
 		credentialPins: new Map(Object.entries(state.pins).map(([provider, pin]) => [provider, { ...pin }])),
 		lastModelChangeRole: state.modelChange && (state.modelChange.role ?? "default"),

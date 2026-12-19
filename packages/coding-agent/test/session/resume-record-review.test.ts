@@ -397,7 +397,7 @@ describe("resume-record equivalence with independent readers", () => {
 		const s = SessionManager.inMemory();
 		const older = s.appendMessage(user("older entry"));
 		const c = clone(s.getEntry(compact(s)) as CompactionEntry);
-		c.resume!.ids!.filters[0]!.bits = "";
+		c.resume!.ids!.bits = "";
 		const r = readResumeRecord(c);
 		expect(r === undefined || readResumeIdSet(r.ids!)(older)).toBe(true);
 	});

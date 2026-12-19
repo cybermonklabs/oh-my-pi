@@ -410,18 +410,33 @@ function isSeen(seen: unknown): seen is string {
 	return filter.length === SEEN_BITS / 8 && filter.toString("base64") === seen;
 }
 
+/**
+ * What a fold from `init()` (over every entry, or since a context reset) knows of the texts {@link RecallState.seen}
+ * holds, from which it answers the reads that {@link RecallState.unknown} fences on a stored state.
+ */
+interface DisplacedRecalls {
+	/** By text moved out of {@link RecallState.texts}, the scope of the newest recall recorded with it. */
+	scopes: Record<string, string>;
+	/** By scope, the newest hidden recall message of that scope whose text had moved out. */
+	hidden: Record<string, { text: string; at: number }>;
+	/** The newest hidden recall message whose text the filter holds by a false hit: no recall recorded it. */
+	unresolved?: { text: string; at: number };
+}
+
 /** State of {@link recallReducer}: the branch's recalls since its last context reset, as the recall readers read them. */
 export interface RecallState {
 	/** Entries folded: the place of each held recall and message. */
 	at: number;
 	scopes: Record<string, RecallScopeState>;
-	/** By recall text, the scope of the newest recall recorded with it. */
+	/**
+	 * By text of each recall a role held at the newest recall's step (a scope's newest, or the newest one a message
+	 * followed), the scope of the newest recall recorded with it.
+	 */
 	texts: Record<string, string>;
 	/**
-	 * A Bloom filter, base64, of every recall text recorded since the last context reset that a bound saw: a text it
-	 * does not hold was never recorded, so only a text it may hold and {@link texts} does not needs the entries before
-	 * the cut. Absent until a bound sees a recall. Each bound adds the texts it holds, so a record built on the previous
-	 * record holds the filter a record built from every entry holds.
+	 * A Bloom filter, base64, of every recall text a recall's step moved out of {@link texts} since the last context
+	 * reset: a text in neither was never recorded. Absent until one moves. It follows the entries alone, so a record
+	 * built on the previous record holds the filter a record built from every entry holds.
 	 */
 	seen?: string;
 	/** The newest hidden recall message, of any scope. */
@@ -429,11 +444,12 @@ export interface RecallState {
 	/** The newest hidden recall message no recorded recall resolves: of every scope. */
 	unresolved?: { text: string; at: number };
 	/**
-	 * The place of the newest hidden recall message whose scope a bounded state cannot tell. A fold from every entry
-	 * knows every scope and never sets it, so a record is not built on a state that holds it ({@link recallReducer}'s
-	 * `exact`).
+	 * The place of the newest hidden recall message whose text {@link seen} may hold and {@link texts} does not: every
+	 * fold sets it alike, and only {@link displaced} tells its scope, so a stored state fences the reads it may answer.
 	 */
 	unknown?: number;
+	/** Only in a fold from `init()` or since a context reset; a bound drops it. */
+	displaced?: DisplacedRecalls;
 }
 
 /** What the readers of the branch's memory recalls give, for `scope` and for each of `texts`. */
@@ -465,6 +481,26 @@ function newer<T extends { at: number }>(a: T | undefined, b: T | undefined): T 
 }
 
 /**
+ * Moves each text of {@link RecallState.texts} no role holds (a scope's newest recall, or the newest one a message
+ * followed) to {@link RecallState.seen}. Only a recall's step runs it: a message that lets the followed recall go
+ * leaves its text, which the prompt sent since may end with, in {@link RecallState.texts} until the next recall.
+ */
+function displaceUnheld(state: RecallState): void {
+	const held = new Set<string>();
+	for (const scope of Object.values(state.scopes)) {
+		if (scope.newest) held.add(scope.newest.text);
+		if (scope.followed) held.add(scope.followed.text);
+	}
+	const left = Object.keys(state.texts).filter(text => !held.has(text));
+	if (left.length === 0) return;
+	for (const text of left) {
+		if (state.displaced) setOwnField(state.displaced.scopes, text, state.texts[text]!);
+		delete state.texts[text];
+	}
+	state.seen = addSeen(state.seen, left);
+}
+
+/**
  * The memory recall readers ({@link findPersistedRecall}, {@link findConversationRecall}, {@link findDeliveredRecall},
  * {@link findDeliveredRecallChanges}, {@link isRecordedRecall}) as a fold over the branch since its last context reset.
  * Read with the scope the live backend's recall reads and the texts to look up.
@@ -475,13 +511,13 @@ export const recallReducer: SessionReducer<
 	{ readonly scope: string | undefined; readonly texts?: readonly string[] }
 > = {
 	id: "core.memory-recall",
-	version: 2,
+	version: 3,
 	scope: "path",
 	retains:
 		"since the last context reset: per scope the newest recall, the newest one a turn followed, the change reports " +
 		"since the newest and the newest hidden recall message; the newest hidden message; the texts of the newest " +
-		"recalls, and a fixed-size digest of every recall text",
-	init: () => ({ at: 0, scopes: {}, texts: {} }),
+		"recalls, and a fixed-size digest of every recall text that left them",
+	init: () => ({ at: 0, scopes: {}, texts: {}, displaced: { scopes: {}, hidden: {} } }),
 	step(state, entry) {
 		state.at++;
 		if (entry.type === "reset_boundary") {
@@ -507,6 +543,7 @@ export const recallReducer: SessionReducer<
 			scope.newestFollowed = false;
 			scope.reports = [];
 			setOwnField(state.texts, recall.text, recall.scope);
+			displaceUnheld(state);
 			return;
 		}
 		if (entry.type !== "custom_message" || typeof entry.content !== "string") return;
@@ -523,27 +560,48 @@ export const recallReducer: SessionReducer<
 		if (entry.customType !== MEMORY_RECALL_MESSAGE_TYPE) return;
 		const hidden = { text: entry.content, at: state.at };
 		state.newestHidden = hidden;
-		if (Object.hasOwn(state.texts, entry.content)) scopeState(state, state.texts[entry.content]!).hidden = hidden;
-		else if (maySee(state.seen, entry.content)) state.unknown = state.at;
-		else state.unresolved = hidden;
+		if (Object.hasOwn(state.texts, entry.content)) {
+			scopeState(state, state.texts[entry.content]!).hidden = hidden;
+		} else if (maySee(state.seen, entry.content)) {
+			state.unknown = state.at;
+			const { displaced } = state;
+			if (displaced && Object.hasOwn(displaced.scopes, entry.content)) {
+				setOwnField(displaced.hidden, displaced.scopes[entry.content]!, hidden);
+			} else if (displaced) displaced.unresolved = hidden;
+		} else state.unresolved = hidden;
 	},
+	// The stored state takes one key order whatever the order its fields and entries were set in: a field the stored
+	// JSON leaves out while undefined, or a text that left the roles and a later recall records again, would otherwise
+	// take another place in a state built on the previous record than in one built from every entry. No read or bound
+	// depends on the order of `scopes` or `texts` (each is read by key; `seen` is a set), so both are sorted by key.
 	bound(state) {
-		const kept = new Set<string>();
-		for (const scope of Object.values(state.scopes)) {
-			if (scope.newest) kept.add(scope.newest.text);
-			if (scope.followed) kept.add(scope.followed.text);
+		const scopes: Record<string, RecallScopeState> = {};
+		for (const name of Object.keys(state.scopes).sort()) {
+			const { newest, newestFollowed, followed, reports, hidden } = state.scopes[name]!;
+			setOwnField(scopes, name, { newest, newestFollowed, followed, reports, hidden });
 		}
 		const texts: Record<string, string> = {};
-		for (const [text, scope] of Object.entries(state.texts)) if (kept.has(text)) setOwnField(texts, text, scope);
-		const seen = addSeen(state.seen, Object.keys(state.texts));
-		return seen === undefined ? { ...state, texts } : { ...state, texts, seen };
+		for (const text of Object.keys(state.texts).sort()) setOwnField(texts, text, state.texts[text]!);
+		return {
+			at: state.at,
+			scopes,
+			texts,
+			seen: state.seen,
+			newestHidden: state.newestHidden,
+			unresolved: state.unresolved,
+			unknown: state.unknown,
+		};
 	},
-	exact: state => state.unknown === undefined,
 	read(state, _now, { scope, texts = [] }) {
 		const held = scope !== undefined && Object.hasOwn(state.scopes, scope) ? state.scopes[scope] : undefined;
 		const followed = held?.newestFollowed ? held.newest : held?.followed;
-		const hidden = newer(held?.hidden, state.unresolved);
-		if (state.unknown !== undefined && state.unknown > (hidden?.at ?? -1)) {
+		const { displaced } = state;
+		let hidden = newer(held?.hidden, state.unresolved);
+		if (displaced) {
+			const ofScope =
+				scope !== undefined && Object.hasOwn(displaced.hidden, scope) ? displaced.hidden[scope] : undefined;
+			hidden = newer(hidden, newer(ofScope, displaced.unresolved));
+		} else if (state.unknown !== undefined && state.unknown > (hidden?.at ?? -1)) {
 			throw pastReducerBound(recallReducer, "a hidden recall message repeats a recall from before the cut");
 		}
 		const conversation = newer(hidden, followed);
@@ -562,6 +620,7 @@ export const recallReducer: SessionReducer<
 			changes: held ? [...held.reports] : [],
 			recorded: texts.map(text => {
 				if (Object.hasOwn(state.texts, text)) return true;
+				if (displaced) return Object.hasOwn(displaced.scopes, text);
 				if (maySee(state.seen, text)) throw pastReducerBound(recallReducer, "a recall text from before the cut");
 				return false;
 			}),

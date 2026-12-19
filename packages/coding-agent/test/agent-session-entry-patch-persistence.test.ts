@@ -16,15 +16,19 @@ import {
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { memoryTranscriptReducer } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
+import {
+	type MemoryTranscriptState,
+	memoryTranscriptReducer,
+} from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { applyEntryPatches } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
 import {
 	RESUME_RECORD_MAX_BYTES,
+	RESUME_RECORD_MEMORY_TRANSCRIPT_POSITION_BYTES,
+	RESUME_RECORD_MEMORY_TRANSCRIPT_SPREAD_BYTES,
 	RESUME_RECORD_PRE_CUT_ENTRY_BYTES,
-	RESUME_RECORD_WINDOW_ENTRY_BYTES,
 } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type {
 	CompactionEntry,
@@ -525,13 +529,22 @@ describe("AgentSession entry patch persistence", () => {
 		}
 
 		/**
-		 * What the record's own growth is bounded by: the window entries it keeps (`core.memory-transcript`'s journal),
-		 * its entries before the cut, and the stored bytes of `core.turn-persistence`'s fixed-size filters.
+		 * What the record's own growth is bounded by: the stored bytes of `core.memory-transcript`'s state, which no
+		 * window or entry before the cut grows, and its stored positions (the user turns its windows count back to, which
+		 * a short session holds fewer of, and the first message); its entries before the cut; and the stored bytes of
+		 * `core.turn-persistence`'s fixed-size filters.
 		 */
-		function recordCounts(resume: ResumeRecord): { window: number; beforeCut: number; filters: number } {
-			const { journal } = decodeReducerState(resume.reducers, memoryTranscriptReducer.id) as { journal: unknown[] };
+		function recordCounts(resume: ResumeRecord): {
+			memory: number;
+			positions: number;
+			beforeCut: number;
+			filters: number;
+		} {
+			const memory = Buffer.byteLength(resume.reducers.states[memoryTranscriptReducer.id]!, "utf8");
+			const state = decodeReducerState(resume.reducers, memoryTranscriptReducer.id) as MemoryTranscriptState;
+			const positions = state.userTurnIds.length + (state.firstMessage === undefined ? 0 : 1);
 			const filters = Buffer.byteLength(resume.reducers.states[turnPersistenceReducer.id]!, "utf8");
-			return { window: journal.length, beforeCut: resume.entryCount, filters };
+			return { memory, positions, beforeCut: resume.entryCount, filters };
 		}
 
 		it("lands the warning on every whole-file reader in bytes that do not grow with the transcript", async () => {
@@ -550,15 +563,20 @@ describe("AgentSession entry patch persistence", () => {
 			// Each record is written whole, within its cap: one past the cap is left out, and a resume reads it all.
 			expect(short.resumeBytes).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES);
 			expect(long.resumeBytes).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES);
-			// The record's own growth: each window entry the long record adds may cost the stated bytes, each entry
-			// before the cut it adds the stated bytes, and the turn-persistence filters what they grew by, each within
-			// their stated maximum. Message bodies put back into the memory transcript's state fail this bound.
+			// The record's own growth: the memory transcript's state within its stated spread and the stated bytes for
+			// each stored position one record keeps more, each entry before the cut the long record adds the stated bytes,
+			// and the turn-persistence filters what they grew by, each within their stated maximum. Message bodies put
+			// back into the memory transcript's state fail this bound.
 			const shortCounts = recordCounts(short.resume);
 			const longCounts = recordCounts(long.resume);
 			expect(shortCounts.filters).toBeLessThanOrEqual(TURN_PERSISTENCE_STORED_MAX_BYTES);
 			expect(longCounts.filters).toBeLessThanOrEqual(TURN_PERSISTENCE_STORED_MAX_BYTES);
+			const memorySpread =
+				RESUME_RECORD_MEMORY_TRANSCRIPT_SPREAD_BYTES +
+				RESUME_RECORD_MEMORY_TRANSCRIPT_POSITION_BYTES * Math.abs(longCounts.positions - shortCounts.positions);
+			expect(Math.abs(longCounts.memory - shortCounts.memory)).toBeLessThanOrEqual(memorySpread);
 			expect(long.resumeBytes - short.resumeBytes).toBeLessThanOrEqual(
-				RESUME_RECORD_WINDOW_ENTRY_BYTES * (longCounts.window - shortCounts.window) +
+				memorySpread +
 					RESUME_RECORD_PRE_CUT_ENTRY_BYTES * (longCounts.beforeCut - shortCounts.beforeCut) +
 					(longCounts.filters - shortCounts.filters),
 			);

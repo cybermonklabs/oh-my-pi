@@ -51,14 +51,13 @@ import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { calculateTokensPerSecond } from "../utils/token-rate";
 
 import {
-	parseLifecycleEvent,
 	VIBE_LIFECYCLE_CUSTOM_TYPE,
 	VIBE_LIFECYCLE_VERSION,
 	type VibeLifecycleBase,
 	type VibeLifecycleEvent,
-	type VibeSpawnLifecycleEvent,
 	type VibeTombstoneReason,
 } from "./lifecycle";
+import { readVibeLifecycle } from "./lifecycle-records";
 import { type VibeCli } from "@oh-my-pi/pi-tui/tools/vibe";
 
 import { cfgTaskAgentAccountPools, cfgTaskAgentModelOverrides, cfgTaskEnableLsp } from "../task/settings";
@@ -104,20 +103,19 @@ export interface VibeParentSession {
 	getSessionFile: () => string | null;
 	sessionManager?: ToolSession["sessionManager"] &
 		Partial<
-			Pick<SessionManager, "appendModeChange" | "appendEntriesAtomically" | "recoverPersistenceFromCurrentState">
+			Pick<
+				SessionManager,
+				| "appendModeChange"
+				| "appendEntriesAtomically"
+				| "recoverPersistenceFromCurrentState"
+				| "readReducer"
+				| "withHistory"
+			>
 		>;
 	asyncJobManager?: AsyncJobManagerApi;
 	settings: ToolSession["settings"];
 	getRequestedModelPatterns?: () => string[] | undefined;
 	getModelString?: () => string | undefined;
-}
-
-interface VibeRestoreCandidate {
-	spawn: VibeSpawnLifecycleEvent;
-	turnCount: number;
-	lastActivityAt: number;
-	inFlight: boolean;
-	tombstoneReason?: VibeTombstoneReason;
 }
 
 interface ResolvedVibeWorker {
@@ -429,23 +427,10 @@ export class VibeSessionRegistry {
 		);
 	}
 
-	#hasInMemoryTombstone(session: VibeParentSession, record: VibeRecord): boolean {
-		let terminalReason: VibeTombstoneReason | undefined;
-		for (const entry of session.sessionManager?.getEntries() ?? []) {
-			if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
-			const event = parseLifecycleEvent(entry.data);
-			if (
-				!event ||
-				event.id !== record.id ||
-				event.ownerId !== record.ownerId ||
-				event.parentSessionId !== record.parentSessionId
-			) {
-				continue;
-			}
-			if (event.action === "tombstone") terminalReason = event.reason;
-			else if (event.action === "tombstone-revoked" && terminalReason === "mode-exit") terminalReason = undefined;
-		}
-		return terminalReason !== undefined;
+	async #hasTombstone(session: VibeParentSession, record: VibeRecord): Promise<boolean> {
+		if (!session.sessionManager) return false;
+		const { terminal } = await readVibeLifecycle(session.sessionManager, record);
+		return terminal.some(worker => worker.id === record.id);
 	}
 
 	async #persistModeExit(
@@ -585,29 +570,23 @@ export class VibeSessionRegistry {
 		}));
 	}
 
-	#persistedIds(session: VibeParentSession, scope: VibeOwnerScope): Set<string> {
-		const ids = new Set<string>();
-		for (const entry of session.sessionManager?.getEntries() ?? []) {
-			if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
-			const event = parseLifecycleEvent(entry.data);
-			if (event?.ownerId === scope.ownerId && event.parentSessionId === scope.parentSessionId) ids.add(event.id);
-		}
+	async #persistedIds(session: VibeParentSession, scope: VibeOwnerScope): Promise<Set<string>> {
+		const ids = new Set(session.sessionManager ? (await readVibeLifecycle(session.sessionManager, scope)).ids : []);
 		for (const record of this.#records.values()) {
 			if (matchesScope(record, scope)) ids.add(record.id);
 		}
 		return ids;
 	}
 
+	/** The transcript `<id>.jsonl` of worker `id` beside `parentSessionFile`, when it holds the `session_init` a spawn writes. */
 	async #resolvePersistedChild(
 		parentSessionFile: string,
-		spawn: VibeSpawnLifecycleEvent,
+		id: string,
 		storage: SessionStorage,
-		options?: { requireAgentMatch?: boolean },
 	): Promise<string | undefined> {
-		if (options?.requireAgentMatch !== false && spawn.agent !== VIBE_CLI_AGENT[spawn.cli]) return undefined;
-		if (!/^[A-Za-z0-9_-]+$/.test(spawn.id) || spawn.childSessionFile !== `${spawn.id}.jsonl`) return undefined;
+		if (!/^[A-Za-z0-9_-]+$/.test(id)) return undefined;
 		const artifactsDir = path.resolve(parentSessionFile.slice(0, -6));
-		const childSessionFile = path.resolve(artifactsDir, spawn.childSessionFile);
+		const childSessionFile = path.resolve(artifactsDir, `${id}.jsonl`);
 		const relative = path.relative(artifactsDir, childSessionFile);
 		if (!relative || path.isAbsolute(relative) || relative.startsWith(`..${path.sep}`) || relative === "..") {
 			return undefined;
@@ -710,66 +689,21 @@ export class VibeSessionRegistry {
 		if (!sessionFile || !sessionManager) return 0;
 		const scope = this.ownerScope(session);
 		const childStorage = sessionTreeStorage(session);
-		const allSpawns = new Map<string, VibeSpawnLifecycleEvent>();
-		const terminalIntents = new Map<string, VibeTombstoneReason>();
-		for (const entry of sessionManager.getEntries()) {
-			if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
-			const event = parseLifecycleEvent(entry.data);
-			if (!event || event.ownerId !== scope.ownerId || event.parentSessionId !== scope.parentSessionId) continue;
-			if (event.action === "spawn") allSpawns.set(event.id, event);
-			else if (event.action === "tombstone") terminalIntents.set(event.id, event.reason);
-			else if (event.action === "tombstone-revoked" && terminalIntents.get(event.id) === "mode-exit") {
-				terminalIntents.delete(event.id);
-			}
-		}
-
-		const candidates = new Map<string, VibeRestoreCandidate>();
-		for (const entry of sessionManager.getBranch()) {
-			if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
-			const event = parseLifecycleEvent(entry.data);
-			if (!event || event.ownerId !== scope.ownerId || event.parentSessionId !== scope.parentSessionId) continue;
-			const eventTime = Date.parse(entry.timestamp);
-			if (event.action === "spawn") {
-				candidates.set(event.id, {
-					spawn: event,
-					turnCount: 0,
-					lastActivityAt: Number.isFinite(eventTime) ? eventTime : event.createdAt,
-					inFlight: false,
-				});
-				continue;
-			}
-			const candidate = candidates.get(event.id);
-			if (!candidate) continue;
-			candidate.lastActivityAt = Number.isFinite(eventTime) ? eventTime : candidate.lastActivityAt;
-			if (event.action === "turn-started" && event.turn >= candidate.turnCount) {
-				candidate.turnCount = event.turn;
-				candidate.inFlight = true;
-			} else if (event.action === "turn-settled" && event.turn >= candidate.turnCount) {
-				candidate.turnCount = event.turn;
-				candidate.inFlight = false;
-			} else if (event.action === "tombstone") {
-				candidate.tombstoneReason = event.reason;
-			} else if (event.action === "tombstone-revoked" && candidate.tombstoneReason === "mode-exit") {
-				candidate.tombstoneReason = undefined;
-			}
-		}
-
-		for (const id of terminalIntents.keys()) {
-			const spawn = allSpawns.get(id);
-			if (!spawn) continue;
-			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, childStorage, {
-				requireAgentMatch: false,
-			});
+		const { terminal, candidates } = await readVibeLifecycle(sessionManager, scope);
+		for (const { id, spawned } of terminal) {
+			if (!spawned) continue;
+			const childSessionFile = await this.#resolvePersistedChild(sessionFile, id, childStorage);
 			if (!childSessionFile) continue;
 			await this.#markTerminalRef(id, scope.ownerId, childSessionFile, childStorage);
 			this.#records.delete(scopeKey(scope, id));
 		}
 
 		let restored = 0;
-		for (const candidate of candidates.values()) {
+		for (const candidate of candidates) {
 			const { spawn } = candidate;
-			if (candidate.tombstoneReason || terminalIntents.has(spawn.id) || candidate.turnCount < 1) continue;
-			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, childStorage);
+			if (candidate.tombstoneReason || candidate.turnCount < 1) continue;
+			if (spawn.agent !== VIBE_CLI_AGENT[spawn.cli] || spawn.childSessionFile !== `${spawn.id}.jsonl`) continue;
+			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn.id, childStorage);
 			if (!childSessionFile) continue;
 			const key = scopeKey(scope, spawn.id);
 			if (this.#records.has(key)) continue;
@@ -846,7 +780,7 @@ export class VibeSessionRegistry {
 				storage: sessionTreeStorage(session),
 			});
 		}
-		const reservedIds = this.#persistedIds(session, scope);
+		const reservedIds = await this.#persistedIds(session, scope);
 		for (const ref of AgentRegistry.global().list()) reservedIds.add(ref.id);
 		await session.agentOutputManager.reserve(reservedIds);
 		const id = await session.agentOutputManager.allocate(sanitizeAgentId(args.name) || generateTaskName());
@@ -1195,7 +1129,7 @@ export class VibeSessionRegistry {
 					if (!recover) throw new ToolError("Vibe tombstone recovery requires parent-session persistence.");
 					await recover.call(session.sessionManager);
 				}
-				if (!this.#hasInMemoryTombstone(session, record) && record.childSessionFile) {
+				if (!(await this.#hasTombstone(session, record)) && record.childSessionFile) {
 					if (!(await this.#appendTombstone(session, record, reason))) {
 						throw new ToolError(`Vibe session "${record.id}" changed parent scope before termination.`);
 					}
@@ -1246,7 +1180,7 @@ export class VibeSessionRegistry {
 			if (recover) {
 				try {
 					await recover.call(session.sessionManager);
-					if (!this.#hasInMemoryTombstone(session, record) && record.childSessionFile) {
+					if (!(await this.#hasTombstone(session, record)) && record.childSessionFile) {
 						if (!(await this.#appendTombstone(session, record, reason))) {
 							throw new ToolError(`Vibe session "${record.id}" changed parent scope before termination.`);
 						}

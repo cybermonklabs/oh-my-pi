@@ -4,11 +4,14 @@ import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { MEMORY_FIRST_APPEND } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import { toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { type CarryRuleSpec, carryOf, registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import {
 	buildResumeRecord,
+	IdSetWriter,
+	RESUME_ID_SET_STORED_MAX_BYTES,
 	RESUME_RECORD_MAX_BYTES,
 	readResumeIdSet,
 	readResumeRecord,
@@ -115,7 +118,7 @@ function appendEveryKind(session: SessionManager, round: number) {
 	session.appendServiceTierChange({ openai: round % 2 ? "priority" : "flex" });
 	session.appendTtsrInjection([`rule-${round}`]);
 	session.appendCredentialPin("anthropic", `anthropic-${round}`);
-	session.appendMessage(assistant(`pinned ${round}`, "anthropic", t + 2));
+	ids.pinned = session.appendMessage(assistant(`pinned ${round}`, "anthropic", t + 2));
 	session.appendModeChange("plan");
 	session.appendModeChange("none", { approvedPlanFilePath: `/plans/${round}.md` });
 	session.appendModeChange("goal", { goal: { objective: `goal ${round}` } });
@@ -170,11 +173,12 @@ function appendEveryKind(session: SessionManager, round: number) {
 	});
 	session.appendCustomEntry("system-prompt-hold-end", { digest: `d${round % 2}` });
 	session.appendCustomEntry("hindsight_retain", { version: 1, scope: `bank-${round % 2}`, lastEntryId: ids.user });
+	// A pending window ends at the newest message with text when the retain writes its record.
 	session.appendCustomEntry("hindsight_retain_pending", {
 		version: 1,
 		scopeCodes: toCodes(`bank-${round % 2}`),
 		firstEntryCodes: toCodes(ids.user),
-		lastEntryCodes: toCodes(ids.assistant),
+		lastEntryCodes: toCodes(ids.pinned),
 		transcriptParts: ["window"],
 		documentTime: t,
 		sourceTime: t,
@@ -259,7 +263,7 @@ function expectResumeMatchesFullRead(session: SessionManager, compactionId: stri
 	expect(record.sessionId).toBe(session.getSessionId());
 	const holdsId = readResumeIdSet(record.ids!);
 	expect(scope.every(entry => holdsId(entry.id))).toBe(true);
-	expect(record.ids!.filters.reduce((total, filter) => total + filter.count, 0)).toBe(scope.length);
+	expect(record.ids!.count).toBe(scope.length);
 
 	// Copies: verbatim, marked on the path or not, each chosen by an extension's carry rule; no core kind is copied.
 	const pathIds = new Set(ids(pathScope));
@@ -278,10 +282,13 @@ function expectResumeMatchesFullRead(session: SessionManager, compactionId: stri
 	// Each core reader at open, from its reducer read from the record plus the entries from the cut on: the full
 	// read's answer, or the typed error where the read reaches past what the record retains (the read then reads every
 	// entry). The recall texts the comparison asks of every scope include ones this session never recorded, which a
-	// bounded recall state cannot tell from texts it dropped.
+	// bounded recall state cannot tell from texts it dropped; and a scope with no position (one the session never
+	// wrote) has its first append's tool results back to the session's start, which no bounded state keeps.
 	const { differences, fenced } = resumedReaderDifferences(session, compactionId);
 	expect(differences).toEqual([]);
-	expect(fenced.filter(line => !line.includes("a recall text from before the cut"))).toEqual([]);
+	expect(
+		fenced.filter(line => !line.includes("a recall text from before the cut") && !line.includes(MEMORY_FIRST_APPEND)),
+	).toEqual([]);
 	// The extensions' readers: the fallback restore walk from its reducer, the rule kinds from the copies.
 	expect(readFromRecord(session, compactionId, FALLBACK_REDUCER, undefined)).toEqual(fallbackRestoreView(path));
 	const anywhere = [EXT_TYPE, NOTE_TYPE, UNRULED_TYPE];
@@ -553,7 +560,7 @@ describe("compaction resume records", () => {
 		const recordBytes = Buffer.byteLength(JSON.stringify(record), "utf8");
 		const idBytes = Buffer.byteLength(JSON.stringify(record.ids), "utf8");
 		console.log(
-			`50,000 entries: record ${recordBytes} bytes, id set ${idBytes} bytes in ${record.ids!.filters.length} filters, ` +
+			`50,000 entries: record ${recordBytes} bytes, id set ${idBytes} bytes, ` +
 				`false positives ${falsePositives} of ${probes} random 8-hex ids (${(rate * 100).toFixed(2)}%)`,
 		);
 		console.log(
@@ -564,12 +571,12 @@ describe("compaction resume records", () => {
 				),
 			),
 		);
-		expect(rate).toBeLessThan(0.06);
+		// 100,000 of 262,144 bits set twice over: (1 - e^(-100000/131072))^2 is about 10%.
+		expect(rate).toBeLessThan(0.11);
 		expect(recordBytes).toBeLessThan(RESUME_RECORD_MAX_BYTES / 2);
 	});
 
-	it("writes a record without its id set at 140,000 entries, naming the id set, and the next has none either", () => {
-		const warn = vi.spyOn(logger, "warn");
+	it("keeps its id set at 140,000 entries, and one built on it holds the bits a build from every entry holds", () => {
 		const session = SessionManager.inMemory();
 		session.appendModelChange("anthropic/claude-sonnet-4-5");
 		for (let index = 1; index < 140_000; index++) session.appendMessage(user(`m${index}`, NOW + index));
@@ -577,20 +584,40 @@ describe("compaction resume records", () => {
 		const first = session.getEntry(session.appendCompaction("one", undefined, kept, 10)) as CompactionEntry;
 		const record = readResumeRecord(first, session.getSessionId())!;
 		expect(record.entryCount).toBe(140_000);
-		expect(record.ids).toBeUndefined();
-		// Without its id set the record still serves the readers: the model the context reads from before the cut.
-		expect(readFromRecord(session, first.id, modelContextReducer, undefined).models).toEqual(
-			buildSessionContext(session.getEntries(), session.getLeafId()).models,
-		);
-		const call = warn.mock.calls.find(([message]) => String(message).includes("without its id set"));
-		const { bytes, idSetBytes, capBytes } = call![1] as { bytes: number; idSetBytes: number; capBytes: number };
-		expect(idSetBytes).toBeGreaterThan(capBytes);
-		console.log(`140,000 entries: record ${bytes} bytes with its id set of ${idSetBytes} bytes; written without it`);
+		const holdsId = readResumeIdSet(record.ids!);
+		const scope = session.getEntries().slice(0, 140_000);
+		expect(scope.every(entry => holdsId(entry.id))).toBe(true);
+		const recordBytes = Buffer.byteLength(JSON.stringify(record), "utf8");
+		const idSetBytes = Buffer.byteLength(JSON.stringify(record.ids), "utf8");
+		console.log(`140,000 entries: record ${recordBytes} bytes with its id set of ${idSetBytes} bytes`);
+		expect(idSetBytes).toBeLessThanOrEqual(RESUME_ID_SET_STORED_MAX_BYTES);
+		expect(recordBytes).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES);
 
-		const keptAgain = session.appendMessage(user("kept again", NOW + 140_001));
+		for (let index = 1; index <= 1000; index++) session.appendMessage(user(`n${index}`, NOW + 140_000 + index));
+		const keptAgain = session.appendMessage(user("kept again", NOW + 141_001));
 		const second = session.getEntry(session.appendCompaction("two", undefined, keptAgain, 10)) as CompactionEntry;
-		expect(readResumeRecord(second, session.getSessionId())).toMatchObject({ entryCount: 140_002 });
-		expect(second.resume!.ids).toBeUndefined();
+		const again = readResumeRecord(second, session.getSessionId())!;
+		expect(again.entryCount).toBe(141_002);
+		const everyEntry = new IdSetWriter();
+		for (const entry of session.getEntries().slice(0, again.entryCount)) everyEntry.add(entry.id);
+		expect(again.ids).toEqual(everyEntry.finish());
+	});
+
+	it("gives a record built on one written without its id set every id before its cut", () => {
+		const session = SessionManager.inMemory();
+		session.appendModelChange("anthropic/claude-sonnet-4-5");
+		for (let index = 1; index < 100; index++) session.appendMessage(user(`m${index}`, NOW + index));
+		const kept = session.appendMessage(user("kept", NOW + 100));
+		const first = session.getEntry(session.appendCompaction("one", undefined, kept, 10)) as CompactionEntry;
+		// As a record past its cap is written.
+		delete first.resume!.ids;
+		const keptAgain = session.appendMessage(user("kept again", NOW + 101));
+		const second = session.getEntry(session.appendCompaction("two", undefined, keptAgain, 10)) as CompactionEntry;
+		const record = readResumeRecord(second, session.getSessionId())!;
+		expect(record.entryCount).toBe(102);
+		const everyEntry = new IdSetWriter();
+		for (const entry of session.getEntries().slice(0, record.entryCount)) everyEntry.add(entry.id);
+		expect(record.ids).toEqual(everyEntry.finish());
 	});
 
 	it("names its session, and a record of another session is neither read nor built on", () => {
@@ -650,7 +677,7 @@ describe("compaction resume records", () => {
 		}
 	});
 
-	it("refuses a record with a negative count, an empty or short id set, a build time or a state it cannot read, or a copy that is no entry", () => {
+	it("refuses a record with a negative count, an id set of another size or count, a build time or a state it cannot read, or a copy that is no entry", () => {
 		const session = SessionManager.inMemory();
 		session.appendMessage(user("older", NOW));
 		const compaction = session.getEntry(
@@ -665,9 +692,13 @@ describe("compaction resume records", () => {
 		};
 		expect(changed(record => (record.entryCount = -1))).toBeUndefined();
 		expect(changed(record => (record.entryCount = 0.5))).toBeUndefined();
-		expect(changed(record => (record.ids!.filters = []))).toBeUndefined();
-		expect(changed(record => (record.ids!.filters[0]!.bits = ""))).toBeUndefined();
-		expect(changed(record => (record.ids!.filters[0]!.count += 1))).toBeUndefined();
+		expect(changed(record => (record.ids = new IdSetWriter().finish()))).toBeUndefined();
+		expect(changed(record => (record.ids!.count += 1))).toBeUndefined();
+		expect(changed(record => (record.ids!.bits = ""))).toBeUndefined();
+		expect(changed(record => (record.ids!.bits = record.ids!.bits.slice(0, -8)))).toBeUndefined();
+		expect(
+			changed(record => (record.ids!.bits = Bun.zstdCompressSync(new Uint8Array(1024)).toString("base64"))),
+		).toBeUndefined();
 		expect(changed(record => (record.builtAt = Number.NaN))).toBeUndefined();
 		expect(changed(record => (record.reducers.states[usageReducer.id] = "AAAA"))).toBeUndefined();
 		expect(changed(record => delete record.reducers.states[usageReducer.id])).toBeUndefined();
@@ -1057,7 +1088,9 @@ async function writeOpenedFiles(root: string, session: SessionManager, compactio
 	return { full, partial };
 }
 
-/** Runs `resume-record-open-probe.ts` on `file` in a process of its own, with no session store or home of this one. */
+/**
+ * Runs `resume-record-open-probe.ts` on `file` in a process of its own, with no session store or home of this one.
+ */
 async function openProbe(
 	file: string,
 	prepare?: { partial: string; compactionId: string },

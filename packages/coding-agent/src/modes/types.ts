@@ -267,7 +267,9 @@ export interface InteractiveModeContext {
 	/**
 	 * Leave link-hint mode and open the fullscreen link browser over the viewed transcript, where
 	 * links already in terminal scrollback can be picked too. Returns false, opening nothing, when
-	 * links are not routed, it is already open, or the transcript draws no extension link.
+	 * links are not routed, it is already open, or the transcript draws no extension link. Of a
+	 * session read from its newest compaction on, it returns true and reads the entries before the
+	 * cut first, then opens the browser or reports that the transcript draws no extension link.
 	 */
 	openLinkBrowser(): boolean;
 	/**

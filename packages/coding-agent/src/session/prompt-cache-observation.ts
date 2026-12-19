@@ -2,16 +2,45 @@
  * What a branch says about the prompt cache its newest cached reply left, as a fold over the branch: read at open, so
  * that a resumed session's first request knows whether the provider still holds the entry its prefix wrote.
  */
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { observedPromptCacheTtlMs } from "./cache-warmer";
+import { observedPromptCacheTtlMs, requestedModelId } from "./cache-warmer";
 import type { SessionEntry } from "./session-entries";
 import type { SessionReducer } from "./session-reducers";
 import { promptDigestOfEntry, toolsDigestOfEntry } from "./session-tools";
 
+/**
+ * What the observation keeps of the reply that left the entry cached: the fields the inferred cache entry reads, the
+ * usage whole, and the model its request asked for ({@link requestedModelId}), which a server-side fallback can differ
+ * from `model` by. Its content and provider payload stay out, so the observation has a size no reply can grow.
+ */
+export interface PromptCacheReply {
+	provider: string;
+	model: string;
+	api: Api;
+	timestamp: number;
+	usage: Usage;
+	promptCacheModelKey?: string;
+	/** {@link requestedModelId} of the reply. */
+	requestedModel: string;
+}
+
+function promptCacheReplyOf(reply: AssistantMessage): PromptCacheReply {
+	const projected: PromptCacheReply = {
+		provider: reply.provider,
+		model: reply.model,
+		api: reply.api,
+		timestamp: reply.timestamp,
+		usage: reply.usage,
+		requestedModel: requestedModelId(reply),
+	};
+	if (reply.promptCacheModelKey !== undefined) projected.promptCacheModelKey = reply.promptCacheModelKey;
+	return projected;
+}
+
 /** What a branch says about the prompt cache its newest cached reply left. */
 export interface BranchPromptCacheObservation {
-	reply: AssistantMessage;
+	reply: PromptCacheReply;
 	/** Send time of the latest warm refresh after the reply that left the entry cached; 0 without one. */
 	warmedAt: number;
 	/** The latest warm refresh after the reply neither read nor wrote the cache. */
@@ -92,7 +121,7 @@ function stepPromptCache(fold: PromptCacheFold, entry: SessionEntry): void {
 	if (ttlMs !== undefined) fold.reported = { provider: reply.provider, model: reply.model, ttlMs };
 	const reported = fold.reported;
 	fold.observation = {
-		reply,
+		reply: promptCacheReplyOf(reply),
 		warmedAt: 0,
 		refreshMissed: false,
 		compacted: false,
@@ -113,12 +142,26 @@ export function observePromptCache(branch: readonly SessionEntry[]): BranchPromp
 /** {@link observePromptCache} as a fold over the branch. */
 export const promptCacheReducer: SessionReducer<PromptCacheFold, BranchPromptCacheObservation | undefined> = {
 	id: "core.prompt-cache",
-	version: 2,
+	version: 3,
 	scope: "path",
-	retains: "the newest reply that read or wrote the prompt cache, with what followed it, and the newest digests",
+	retains:
+		"the newest reply that read or wrote the prompt cache, without its content, with what followed it, and the " +
+		"newest digests",
 	init: emptyPromptCacheFold,
 	step: stepPromptCache,
+	// Every field in one order: a digest the stored JSON leaves out while undefined, recorded after the cut, would
+	// otherwise take another place in a state built on the previous record than in one built from every entry.
+	bound: state => ({
+		digest: state.digest,
+		toolsDigest: state.toolsDigest,
+		observation: state.observation,
+		reported: state.reported,
+	}),
 	read: state => state.observation && { ...state.observation },
 	validate: (state): state is PromptCacheFold =>
-		isRecord(state) && (state.observation === undefined || isRecord(state.observation)),
+		isRecord(state) &&
+		(state.observation === undefined ||
+			(isRecord(state.observation) &&
+				isRecord(state.observation.reply) &&
+				typeof state.observation.reply.requestedModel === "string")),
 };

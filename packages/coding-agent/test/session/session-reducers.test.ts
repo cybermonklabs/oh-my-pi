@@ -300,7 +300,7 @@ it("strictly rejects invalid records for partial reads and folds complete histor
 		[
 			"bad ids",
 			record => {
-				record.ids!.filters[0]!.count++;
+				record.ids!.count++;
 			},
 		],
 		[
