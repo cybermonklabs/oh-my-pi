@@ -17,7 +17,14 @@ describe("/changelog", () => {
 	it("shows the recent default, one release for bare last, N releases for last N, and all for full", async () => {
 		const all = await parseChangelog(getChangelogPath());
 		expect(all.length).toBeGreaterThan(RECENT_CHANGELOG_ENTRY_LIMIT);
-		const headings = all.map(entry => `## [${entry.major}.${entry.minor}.${entry.patch}]`);
+		// Each release's own heading: a fork release's carries a suffix after its version
+		// (`## [18.18.6-sami.20261216-034156]`), so it is not rebuilt from major.minor.patch.
+		const headings = all.map(entry => {
+			const heading = entry.content.match(/^## \[[^\]]+\]/m)?.[0];
+			if (heading === undefined)
+				throw new Error(`release ${entry.major}.${entry.minor}.${entry.patch} has no heading`);
+			return heading;
+		});
 		expect(await printedHeadings("/changelog")).toEqual(headings.slice(0, RECENT_CHANGELOG_ENTRY_LIMIT));
 		expect(await printedHeadings("/changelog last")).toEqual(headings.slice(0, 1));
 		expect(await printedHeadings("/changelog last 2")).toEqual(headings.slice(0, 2));

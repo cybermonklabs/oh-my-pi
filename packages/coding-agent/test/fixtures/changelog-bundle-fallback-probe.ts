@@ -12,7 +12,9 @@ const latest = entries[0];
 // release entry" — not that the latest entry matches the package version (a
 // release may legally ship without coding-agent changelog content).
 const version = latest ? `${latest.major}.${latest.minor}.${latest.patch}` : undefined;
-if (version === undefined || !latest?.content.startsWith(`## [${version}]`)) {
+// A fork build's heading carries a suffix after the version it builds on: `## [18.18.6-sami.20261216-034156]`.
+const heading = new RegExp(`^## \\[${version?.replaceAll(".", "\\.")}(-sami\\.\\d{8}-\\d{6})?\\]`);
+if (version === undefined || !heading.test(latest?.content ?? "")) {
 	throw new Error(`Bundled changelog fallback did not parse a release entry: ${JSON.stringify({ version })}`);
 }
 

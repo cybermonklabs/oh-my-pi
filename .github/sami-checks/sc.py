@@ -116,6 +116,7 @@ CODING_AGENT_SHARDS = 10
 TS_SMALL = (
     ("natives", "packages/natives", 900, ["test"]),
     ("utils", "packages/utils", 900, ["test"]),
+    ("fix-changelogs", ".", 600, ["./scripts/fix-changelogs.test.ts"]),
     ("mnemopi", "packages/mnemopi", 1200, ["--isolate", "test"]),
 )
 PI_SHELL = "omp-shell"
