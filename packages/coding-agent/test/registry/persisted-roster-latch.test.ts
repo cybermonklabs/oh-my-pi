@@ -3,9 +3,13 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { ensurePersistedRoster, registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	isSessionLeaseHeld,
+	sessionJournalLiveness,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { cleanupTempDirs, tempDir } from "../helpers/tcodingagen38";
 
 /** Latch-cache bound enforced by `ensurePersistedRoster` (see MAX_PERSISTED_ROSTER_LATCHES). */
@@ -66,6 +70,28 @@ function spyOnStat(
 		});
 	}
 	return reached;
+}
+
+/** A root transcript's record of a Vibe child spawn: `<id>.jsonl` is the Vibe runtime's, not a parked subagent's. */
+function vibeSpawnRecord(id: string): string {
+	return JSON.stringify({
+		type: "custom",
+		customType: "vibe-session-lifecycle",
+		id: `vibe-spawn-${id}`,
+		parentId: null,
+		timestamp: "2026-08-25T10:00:02.000Z",
+		data: {
+			version: 1,
+			ownerId: "Main",
+			parentSessionId: "main",
+			action: "spawn",
+			id,
+			cli: "fast",
+			agent: "sonic",
+			childSessionFile: `${id}.jsonl`,
+			createdAt: 0,
+		},
+	});
 }
 
 /** Collects unhandled rejections raised until the returned stop function runs. */
@@ -317,6 +343,262 @@ describe("persisted roster latch semantics", () => {
 		expect(r.fileOf("Worker")).toBe(r.at("main/Worker.jsonl"));
 		expect(r.scans("main.jsonl")).toBe(2);
 	}, 10_000);
+
+	it("awaits filesystem calls in a rescan only for the transcripts it restores", async () => {
+		const dir = await tempDir("omp-roster-rescan-awaits-");
+		const rootFile = path.join(dir, "main.jsonl");
+		const workerFile = path.join(dir, "main", "Worker.jsonl");
+		const leadFile = path.join(dir, "main", "Lead.jsonl");
+		const helperFile = path.join(dir, "main", "Lead", "Lead.Helper.jsonl");
+		await Bun.write(rootFile, `${header("main")}\n`);
+		await Bun.write(workerFile, transcript("worker"));
+		await Bun.write(leadFile, transcript("lead"));
+		await Bun.write(helperFile, transcript("helper"));
+		const registry = new AgentRegistry();
+		await ensurePersistedRoster(registry, rootFile);
+		expect(registry.get("Lead.Helper")?.sessionFile).toBe(helperFile);
+		// Each awaited filesystem call is at least one event-loop turn. A rescan
+		// follows each release of a restored ref (each time a subagent that is
+		// not kept alive ends), and while one that awaited calls for every
+		// transcript and directory runs, every agent:// and history:// read, every
+		// message to a parked agent and every subagent start waits for it.
+		const awaited: string[] = [];
+		const realReaddir = fs.promises.readdir;
+		vi.spyOn(fs.promises, "readdir").mockImplementation(((target: fs.PathLike, options?: unknown) => {
+			awaited.push(String(target));
+			return realReaddir(target, options as never);
+		}) as unknown as typeof fs.promises.readdir);
+		const realAccess = fs.promises.access;
+		vi.spyOn(fs.promises, "access").mockImplementation((target: fs.PathLike, mode?: number) => {
+			awaited.push(String(target));
+			return realAccess(target, mode);
+		});
+		// Written after the first scan: the rescan still finds them.
+		const lateFile = path.join(dir, "main", "Late.jsonl");
+		const childFile = path.join(dir, "main", "Worker", "Worker.Child.jsonl");
+		await Bun.write(lateFile, transcript("late"));
+		await Bun.write(childFile, transcript("child"));
+		expect(registry.unregister("Worker")).toBe(true);
+		await ensurePersistedRoster(registry, rootFile);
+		expect(registry.get("Worker")).toMatchObject({ status: "parked", sessionFile: workerFile });
+		expect(registry.get("Late")).toMatchObject({ status: "parked", sessionFile: lateFile });
+		expect(registry.get("Worker.Child")).toMatchObject({
+			status: "parked",
+			sessionFile: childFile,
+			parentId: "Worker",
+		});
+		expect(registry.get("Lead.Helper")?.sessionFile).toBe(helperFile);
+		// Lead and Lead.Helper are registered and unchanged: nothing is awaited for them.
+		expect(awaited.filter(target => target.includes(`${path.sep}Lead`))).toEqual([]);
+		expect(awaited.length).toBeGreaterThan(0);
+	}, 10_000);
+
+	it("yields to the event loop only after running 16 ms without awaiting", async () => {
+		const dir = await tempDir("omp-roster-yield-by-time-");
+		const rootFile = path.join(dir, "main.jsonl");
+		await Bun.write(rootFile, `${header("main")}\n`);
+		for (let index = 0; index < 64; index++) {
+			await Bun.write(path.join(dir, "main", `Worker${index}.Child.jsonl`), transcript(`w${index}`));
+		}
+		// Each transcript the scan registers awaits reads, and in a busy process
+		// each awaited read lasts a whole event-loop turn: here 20 ms. An awaited
+		// read already gives the loop its turn, so a yield soon after one only
+		// costs another, as a yield for every 16 transcripts did. Each yield must
+		// come at least 16 ms after the last awaited read returned. A count of
+		// yields would also depend on how often a loaded box deschedules the
+		// process, which this measures as time and so allows.
+		let lastAwaitReturn = performance.now();
+		const realAccess = fs.promises.access;
+		vi.spyOn(fs.promises, "access").mockImplementation(async (target: fs.PathLike, mode?: number) => {
+			try {
+				await new Promise(resolve => setTimeout(resolve, 20));
+				return await realAccess(target, mode);
+			} finally {
+				lastAwaitReturn = performance.now();
+			}
+		});
+		const realSleep = Bun.sleep;
+		const sinceAwait: number[] = [];
+		vi.spyOn(Bun, "sleep").mockImplementation((ms: number | Date) => {
+			if (ms === 0) sinceAwait.push(performance.now() - lastAwaitReturn);
+			return realSleep(ms);
+		});
+		const registry = new AgentRegistry();
+		lastAwaitReturn = performance.now();
+		await ensurePersistedRoster(registry, rootFile);
+		expect(registry.get("Worker63.Child")?.status).toBe("parked");
+		// 1 ms below the bound for timer rounding.
+		expect(sinceAwait.filter(gap => gap < 15)).toEqual([]);
+	}, 60_000);
+
+	it("lets a timer run during a rescan of many small registered directories", async () => {
+		const dir = await tempDir("omp-roster-yield-nested-");
+		const rootFile = path.join(dir, "main.jsonl");
+		await Bun.write(rootFile, `${header("main")}\n`);
+		for (let index = 0; index < 40; index++) {
+			const top = path.join(dir, "main", `Lead${index}.jsonl`);
+			await Bun.write(top, transcript(`lead${index}`));
+			await Bun.write(
+				path.join(dir, "main", `Lead${index}`, `Lead${index}.Helper.jsonl`),
+				transcript(`helper${index}`),
+			);
+		}
+		const registry = new AgentRegistry();
+		await ensurePersistedRoster(registry, rootFile);
+		expect(registry.get("Lead39.Helper")?.status).toBe("parked");
+		// Every ref is registered, so the rescan awaits no read; each directory
+		// takes 1 ms here. A clock that started again in each directory, or
+		// after each child directory, never reached 16 ms, and the walk held the
+		// event loop for all 41 directories.
+		const realListFilesSync = FileSessionStorage.prototype.listFilesSync;
+		vi.spyOn(FileSessionStorage.prototype, "listFilesSync").mockImplementation(function (
+			this: FileSessionStorage,
+			...args: Parameters<FileSessionStorage["listFilesSync"]>
+		) {
+			const end = performance.now() + 1;
+			while (performance.now() < end) {}
+			return Reflect.apply(realListFilesSync, this, args);
+		});
+		let scanning = true;
+		let ranDuringScan = false;
+		setTimeout(() => {
+			ranDuringScan = scanning;
+		}, 0);
+		await registerPersistedSubagents(registry, rootFile, { hydrateHistory: false });
+		scanning = false;
+		expect(ranDuringScan).toBe(true);
+	}, 20_000);
+
+	it("honors a Vibe spawn record the root transcript gained after an earlier read", async () => {
+		const dir = await tempDir("omp-roster-vibe-appended-");
+		const rootFile = path.join(dir, "main.jsonl");
+		await Bun.write(rootFile, `${header("main")}\n`);
+		await Bun.write(path.join(dir, "main", "Worker.jsonl"), transcript("worker"));
+		const registry = new AgentRegistry();
+		await ensurePersistedRoster(registry, rootFile);
+		expect(registry.get("Worker")?.status).toBe("parked");
+		// A Vibe child spawned after that read: its transcript is the Vibe
+		// runtime's, never a parked subagent's.
+		fs.appendFileSync(rootFile, `${vibeSpawnRecord("Pair")}\n`);
+		await Bun.write(path.join(dir, "main", "Pair.jsonl"), transcript("pair"));
+		expect(registry.unregister("Worker")).toBe(true);
+		await ensurePersistedRoster(registry, rootFile);
+		expect(registry.get("Worker")?.status).toBe("parked");
+		expect(registry.get("Pair")).toBeUndefined();
+	});
+
+	it("reads a root transcript rewritten past its last read again from its start", async () => {
+		const dir = await tempDir("omp-roster-vibe-rewritten-");
+		const rootFile = path.join(dir, "main.jsonl");
+		const note = (bytes: number) =>
+			JSON.stringify({ type: "custom", customType: "note", id: "n", data: "x".repeat(bytes) });
+		await Bun.write(rootFile, `${header("main")}\n${note(2000)}\n`);
+		await Bun.write(path.join(dir, "main", "Worker.jsonl"), transcript("worker"));
+		const registry = new AgentRegistry();
+		await ensurePersistedRoster(registry, rootFile);
+		expect(registry.get("Worker")?.status).toBe("parked");
+		// A whole-file rewrite (pruning, a header change) shortens an earlier
+		// line, and the file grows past the last read's offset again: the
+		// offset now falls inside the spawn record, which a read from there
+		// would skip as a broken line.
+		await Bun.write(rootFile, `${header("main")}\n${note(1900)}\n${vibeSpawnRecord("Pair")}\n`);
+		await Bun.write(path.join(dir, "main", "Pair.jsonl"), transcript("pair"));
+		expect(registry.unregister("Worker")).toBe(true);
+		await ensurePersistedRoster(registry, rootFile);
+		expect(registry.get("Worker")?.status).toBe("parked");
+		expect(registry.get("Pair")).toBeUndefined();
+	});
+
+	it("reads a root transcript rewritten in place with the same length again from its start", async () => {
+		const dir = await tempDir("omp-roster-vibe-in-place-");
+		const rootFile = path.join(dir, "main.jsonl");
+		const note = (bytes: number) =>
+			JSON.stringify({ type: "custom", customType: "note", id: "n", data: "x".repeat(bytes) });
+		const tail = note(200);
+		const spawn = vibeSpawnRecord("Pair");
+		// `note(spawn.length + 101)` is as long as the spawn record, a newline and `note(100)`.
+		await Bun.write(rootFile, `${header("main")}\n${note(spawn.length + 101)}\n${tail}\n`);
+		await Bun.write(path.join(dir, "main", "Worker.jsonl"), transcript("worker"));
+		const registry = new AgentRegistry();
+		await ensurePersistedRoster(registry, rootFile);
+		expect(registry.get("Worker")?.status).toBe("parked");
+		// Rewritten in place (same file, same length, same last line): a spawn
+		// record now sits before every byte an earlier read covered.
+		const before = fs.statSync(rootFile);
+		fs.writeFileSync(rootFile, `${header("main")}\n${spawn}\n${note(100)}\n${tail}\n`);
+		const after = fs.statSync(rootFile);
+		expect([after.ino, after.size]).toEqual([before.ino, before.size]);
+		await Bun.write(path.join(dir, "main", "Pair.jsonl"), transcript("pair"));
+		expect(registry.unregister("Worker")).toBe(true);
+		await ensurePersistedRoster(registry, rootFile);
+		expect(registry.get("Worker")?.status).toBe("parked");
+		expect(registry.get("Pair")).toBeUndefined();
+	});
+
+	it("honors a Vibe spawn record that ends the root transcript without a newline", async () => {
+		const dir = await tempDir("omp-roster-vibe-last-line-");
+		const rootFile = path.join(dir, "main.jsonl");
+		await Bun.write(rootFile, `${header("main")}\n${vibeSpawnRecord("Pair")}`);
+		await Bun.write(path.join(dir, "main", "Pair.jsonl"), transcript("pair"));
+		const registry = new AgentRegistry();
+		await ensurePersistedRoster(registry, rootFile);
+		expect(registry.get("Pair")).toBeUndefined();
+	});
+
+	it("asks who holds each transcript without taking or creating its lease", async () => {
+		const dir = await tempDir("omp-roster-lease-probe-");
+		const rootFile = path.join(dir, "main.jsonl");
+		await Bun.write(rootFile, `${header(`main-${crypto.randomUUID()}`)}\n`);
+		const sessionIds = Array.from({ length: 3 }, (_, index) => `probe-${index}-${crypto.randomUUID()}`);
+		for (const [index, sessionId] of sessionIds.entries()) {
+			await Bun.write(path.join(dir, "main", `Worker${index}.jsonl`), transcript(sessionId));
+		}
+		const registry = new AgentRegistry();
+		await ensurePersistedRoster(registry, rootFile);
+		expect(registry.get("Worker2")?.status).toBe("parked");
+		// The scan asks two or three times per transcript whether a live session
+		// holds it. Taking the lease to ask created and locked a sidecar in the
+		// shared owners directory for every transcript (62,891 of them on one
+		// box), and in a tree of 2,400 transcripts that was most of a first scan
+		// of 90 s. A query of the lease leaves nothing behind.
+		const ownersDir = process.env.PI_TEST_SESSION_OWNERS_DIR;
+		expect(ownersDir).toBeString();
+		const sidecars = sessionIds.filter(sessionId => fs.existsSync(path.join(ownersDir!, `${sessionId}.lock`)));
+		expect(sidecars).toEqual([]);
+	});
+
+	// The Windows branch is driven by `process.platform`, and its take-and-
+	// release is seen here through the POSIX lock file it leaves; a real
+	// Windows lease is a named mutex with no file, so this runs on POSIX only.
+	it.skipIf(process.platform === "win32")("asks by taking and releasing the lease on Windows", async () => {
+		const dir = await tempDir("omp-roster-lease-probe-win32-");
+		const sessionId = `probe-win32-${crypto.randomUUID()}`;
+		const journal = path.join(dir, "Worker.jsonl");
+		fs.writeFileSync(journal, transcript(sessionId));
+		// A private owners directory, made here: on the Windows branch the lease
+		// path skips creating it, so the test cannot rely on one an earlier
+		// probe left. Owner-only, as the POSIX lease lookup below requires of
+		// the directory it reads, or it answers no lease state at all.
+		const ownersDir = path.join(dir, "owners");
+		fs.mkdirSync(ownersDir, { mode: 0o700 });
+		const savedOwnersDir = process.env.PI_TEST_SESSION_OWNERS_DIR;
+		process.env.PI_TEST_SESSION_OWNERS_DIR = ownersDir;
+		try {
+			// On Windows the non-taking query lists every named object on each
+			// call: the probe takes and releases the lease there, as before.
+			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+			try {
+				expect(sessionJournalLiveness(journal)).toBe("free");
+			} finally {
+				Object.defineProperty(process, "platform", platform);
+			}
+			expect(fs.readdirSync(ownersDir)).toEqual([`${sessionId}.lock`]);
+			expect(isSessionLeaseHeld(sessionId)).toBe(false);
+		} finally {
+			process.env.PI_TEST_SESSION_OWNERS_DIR = savedOwnersDir;
+		}
+	});
 
 	// chmod does not restrict root, and Windows has no POSIX mode bits.
 	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(

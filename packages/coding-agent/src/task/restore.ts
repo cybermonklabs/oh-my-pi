@@ -30,7 +30,7 @@ import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import { readEvalAgentJobRecord } from "../eval/agent-job-records";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
+import { ensurePersistedRoster, lookOnceMore } from "../registry/persisted-agents";
 import { persistedVibeChildIds } from "../vibe/lifecycle";
 import type { AgentSession } from "../session/agent-session";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
@@ -254,7 +254,9 @@ async function findRevivals(
 			logger.debug("Interrupted subagent's spawn was discarded by its parent; not restored", { id });
 			continue;
 		}
-		const ref = registry.get(id);
+		// A subagent that ended just before is absent until a roster re-scan that
+		// covers its end offers it as parked: a miss waits for that re-scan.
+		const ref = await lookOnceMore(registry, () => registry.get(id), { sessionFile, storage });
 		const init = extractSessionInit(branch);
 		if (!ref?.sessionFile || ref.kind !== "sub" || !init || init.isolated) {
 			logger.debug("Interrupted subagent cannot be revived; not restored", { id });

@@ -11,13 +11,18 @@ import { Effort } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import {
+	ensurePersistedRoster,
+	waitForPersistedRosterRefresh,
+} from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
-import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
+import { type RestoreOptions, restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { persistedSpawnSpec, spawnSpecFromSpawn } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
@@ -47,7 +52,9 @@ const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as co
  * `user-prompt` first has the operator prompt it and get a `yield` in that pause.
  * The job is an eval cell, which holds the run; `backgroundKind: "bash"` starts a bash
  * job, which passes to the parent (`task.pendingJobs: handoff`) instead.
- * `settings` go over the restoring process's settings.
+ * `settings` go over the restoring process's settings. `rescanHeld` first runs the
+ * child in this process and ends it, so the roster's background re-scan is what offers
+ * it as parked again, and holds that re-scan while restore looks the child up.
  */
 async function restoreInterruptedChild(
 	options: {
@@ -58,6 +65,7 @@ async function restoreInterruptedChild(
 		settings?: Readonly<Record<string, unknown>>;
 		wakeLimit?: number;
 		directory?: "launch" | "no-opt-in" | "independent";
+		rescanHeld?: boolean;
 	} = {},
 ) {
 	const background = Promise.withResolvers<string>();
@@ -259,7 +267,8 @@ async function restoreInterruptedChild(
 	});
 
 	try {
-		const outcome = await restoreSession(session);
+		const restoreOptions = options.rescanHeld ? await holdRescanOfEndedChild(mainFile, childFile) : {};
+		const outcome = await restoreSession(session, restoreOptions);
 		expect(outcome.subagents).toEqual([AGENT_ID]);
 		if (options.pause) {
 			await paused.promise;
@@ -289,6 +298,48 @@ async function restoreInterruptedChild(
 	}
 }
 
+/**
+ * Runs the cut-off child in this process and ends it, as a revive that ran and ended
+ * does, so its ref is gone until the roster's background re-scan offers it as parked
+ * again. That re-scan is then held until restore has looked the child up: restore's
+ * subagent collection refreshes the session storage first, the re-scan second, and
+ * only restore's own lookup of the child, after the collection, lets it go on.
+ */
+async function holdRescanOfEndedChild(mainFile: string, childFile: string): Promise<RestoreOptions> {
+	const registry = AgentRegistry.global();
+	const storage: SessionStorage = new FileSessionStorage();
+	await ensurePersistedRoster(registry, mainFile, storage);
+	expect(registry.get(AGENT_ID)?.status).toBe("parked");
+	const running = await SessionManager.open(childFile, path.dirname(childFile), new FileSessionStorage(), {
+		suppressBreadcrumb: true,
+		throwIfMissing: true,
+	});
+	running.claimForWriting();
+	const live = {
+		isStreaming: false,
+		deliverIrcMessage: async () => "injected" as const,
+		emitIrcRelayObservation: () => {},
+		dispose: async () => {},
+	} as unknown as AgentSession;
+	expect(registry.attachSession(AGENT_ID, live, childFile)).toBe(true);
+	await ensurePersistedRoster(registry, mainFile, storage);
+	await waitForPersistedRosterRefresh(registry);
+	await running.close();
+	expect(registry.unregister(AGENT_ID)).toBe(true);
+	const gate = Promise.withResolvers<void>();
+	let loads = 0;
+	storage.refresh = async () => {
+		loads++;
+		if (loads === 2) await gate.promise;
+	};
+	const get = registry.get.bind(registry);
+	vi.spyOn(registry, "get").mockImplementation(id => {
+		if (id === AGENT_ID && loads >= 1) setTimeout(() => gate.resolve(), 20);
+		return get(id);
+	});
+	return { storage };
+}
+
 it("revives a subagent a crash cut off mid tool call, runs the call again, and delivers its answer to the parent", async () => {
 	const { delivered, readResults } = await restoreInterruptedChild();
 
@@ -296,6 +347,12 @@ it("revives a subagent a crash cut off mid tool call, runs the call again, and d
 	expect(readResults[SPAWN_MODEL]).toHaveLength(1);
 	expect(readResults[SPAWN_MODEL]![0]).toContain("the answer is 42");
 }, 20_000);
+
+it("relaunches a cut-off subagent that ran here and ended, while the re-scan that offers it as parked is held", async () => {
+	const { delivered } = await restoreInterruptedChild({ rescanHeld: true });
+
+	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
+}, 30_000);
 
 it.each([
 	{ directory: "launch", expected: "the launch directory" },

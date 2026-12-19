@@ -1191,6 +1191,19 @@ interface SessionLease {
 
 const sessionLeases = new Map<string, SessionLease>();
 
+/** Bumped each time a holder here starts or stops writing a journal, or moves its writer to another file. */
+let writerClaimGeneration = 0;
+
+/**
+ * A count that changes whenever a holder in this process starts or stops
+ * writing a session journal, or moves its writer to another file: every
+ * change here to what {@link sessionJournalLiveness} answers. A cache built
+ * from those answers is stale once the count has moved since it was built.
+ */
+export function sessionWriterClaimGeneration(): number {
+	return writerClaimGeneration;
+}
+
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 
 /** Suffix of the draft marker written beside a claimed session's lease. */
@@ -1291,12 +1304,27 @@ export function sessionJournalLiveness(sessionPath: string): SessionJournalLiven
 		if (held.writers === 0) return "free";
 		return held.writerPath !== undefined && isSameJournalFile(held.writerPath, sessionPath) ? "here" : "copy";
 	}
-	// Observe without taking the lease: a roster probe must not make a
-	// concurrent owner's claim fail and divert its next write to a sibling.
-	// A lock this process cannot probe (`null`, logged with this path) says
-	// nothing about the journal: keep the answer every caller had before the
-	// probe existed rather than hide a transcript behind a broken lock directory.
-	return isSessionLeaseHeld(id, sessionPath) === true ? "elsewhere" : "free";
+	// Asked without taking the lease: a probe that took it would make a
+	// concurrent claim in another process fail, and it would create and lock a
+	// sidecar in the owners directory for every journal it met, which is most of
+	// a roster scan's time. Where the lock cannot be queried (Android), take it.
+	// On Windows the lease is a named mutex with no sidecar, and the query lists
+	// every named object on each call, so take it there too.
+	const leaseHeld = process.platform === "win32" ? null : isSessionLeaseHeld(id);
+	if (leaseHeld !== null) return leaseHeld ? "elsewhere" : "free";
+	let lease: FileLockHandle | null;
+	try {
+		lease = tryAcquireSessionLease(id);
+	} catch (err) {
+		// A lock this process cannot probe says nothing about the journal: keep
+		// the answer every caller had before the probe existed rather than hide
+		// a transcript behind a broken lock directory.
+		logger.debug("Session ownership lease probe failed", { sessionPath, error: toError(err).message });
+		return "free";
+	}
+	if (!lease) return "elsewhere";
+	lease.release();
+	return "free";
 }
 
 /** Shared safe session-id segment for ownership leases and local archive recovery. */
@@ -1374,16 +1402,12 @@ export function claimSessionLease(sessionId: string): FileLockHandle | null {
  * Whether a process, this one included, holds a session's ownership lease,
  * observed without taking it, so it never makes a concurrent claim fork the
  * session (see `isFileLockHeld`). `null` when
- * the lease cannot be probed; when the caller passes the journal's
- * `sessionPath`, a debug log records the failure with that path. Never throws.
+ * the lease cannot be probed. Never throws.
  */
-export function isSessionLeaseHeld(sessionId: string, sessionPath?: string): boolean | null {
+export function isSessionLeaseHeld(sessionId: string): boolean | null {
 	try {
 		return isFileLockHeld(sessionLeasePath(sessionId, false));
-	} catch (err) {
-		if (sessionPath !== undefined) {
-			logger.debug("Session ownership lease probe failed", { sessionPath, error: toError(err).message });
-		}
+	} catch {
 		return null;
 	}
 }
@@ -2347,6 +2371,7 @@ export class FileSessionStorage implements SessionStorage {
 			// One writer per journal, so one path: it tells a journal this
 			// process is running from a copy of it that shares the session id.
 			claim.writerPath = sessionPath;
+			writerClaimGeneration++;
 		}
 		let released = false;
 		return () => {
@@ -2355,6 +2380,7 @@ export class FileSessionStorage implements SessionStorage {
 			if (writer) {
 				claim.writers--;
 				if (claim.writers === 0) claim.writerPath = undefined;
+				writerClaimGeneration++;
 			}
 			if (--claim.holders > 0) return;
 			sessionLeases.delete(sessionId);
@@ -2377,7 +2403,10 @@ export class FileSessionStorage implements SessionStorage {
 
 	retargetWriterClaim(sessionId: string, sessionPath: string): void {
 		const held = sessionLeases.get(sessionId);
-		if (held && held.writers > 0) held.writerPath = sessionPath;
+		if (held && held.writers > 0) {
+			held.writerPath = sessionPath;
+			writerClaimGeneration++;
+		}
 	}
 
 	/**

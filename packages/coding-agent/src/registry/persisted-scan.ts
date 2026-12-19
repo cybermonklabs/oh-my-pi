@@ -22,7 +22,7 @@ import {
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
-import { persistedVibeChildIds } from "../vibe/lifecycle";
+import { isVibeChildIdForm, persistedVibeChildIds } from "../vibe/lifecycle";
 import {
 	type AgentHistorySummary,
 	type AgentMetricsSummary,
@@ -35,6 +35,8 @@ import {
 } from "./agent-registry";
 import {
 	findAttachedJournalRef,
+	type LiveJournalHolder,
+	type LiveOwnedEntry,
 	noteSuppressedTranscript,
 	type PersistedScanOptions,
 	sessionFileBelongsToRoot,
@@ -44,6 +46,20 @@ import { MetadataWindowConflictError, metadataPrefixChunks, metadataWindowChunks
 
 /** Maximum prefix entries inspected for task metadata. */
 const MAX_METADATA_LINES = 64;
+/** Longest a roster scan runs between two yields to the event loop: one frame. */
+const SCAN_YIELD_MS = 16;
+
+/**
+ * When a roster walk last let the event loop run: at a yield, or once an
+ * awaited read came back (which waits for a turn of the loop). One clock for
+ * the whole walk, so a tree of many small directories still yields every
+ * {@link SCAN_YIELD_MS}: a transcript whose ref is registered costs no awaited
+ * read, and a yield for every 16 of them made a rescan of a large tree wait on
+ * hundreds of event-loop turns, each as long as the slowest task the loop runs.
+ */
+interface ScanYieldClock {
+	lastYield: number;
+}
 /** Bytes of a transcript a key-indexed store reads first for a roster row. */
 const METADATA_FIRST_READ_BYTES = 64 * 1024;
 /** Bytes of the bounded prefix read after it, and of each window read past it. */
@@ -192,8 +208,8 @@ function setAssistantContent(metrics: AssistantMetrics, content: unknown): void 
  * JSONL records never surface as errors: the stream visitor skips them
  * in-band. ENOENT is the tolerated optional-file race (a transcript listed by
  * readdir can vanish before its metadata is read). So a coded non-ENOENT
- * error means the read itself failed and must propagate — dropping the
- * roster latch so the next call retries — instead of masquerading as an
+ * error means the read itself failed and must propagate — failing the scan
+ * so a later call scans again — instead of masquerading as an
  * incomplete transcript.
  */
 function isFilesystemError(error: unknown): boolean {
@@ -201,7 +217,7 @@ function isFilesystemError(error: unknown): boolean {
 	return typeof code === "string" && code !== "ENOENT";
 }
 
-/** Storage faults and exhausted rewrite races invalidate a roster latch rather than inventing empty metadata. */
+/** Storage faults and exhausted rewrite races fail a roster scan rather than inventing empty metadata. */
 function isReadFailure(error: unknown): boolean {
 	return (
 		isFilesystemError(error) ||
@@ -535,7 +551,7 @@ async function readPersistedAgentMetadata(
 		}
 	} catch (error) {
 		// Malformed records are skipped in-band. Storage faults and rewrites through every retry
-		// surface so the roster latch drops and the next call retries.
+		// surface so the scan fails and a later call scans again.
 		if (isReadFailure(error)) throw error;
 	}
 	const [hasOutput, hasPatch] = await artifactFiles;
@@ -553,6 +569,14 @@ async function readPersistedAgentMetadata(
 	};
 }
 
+/**
+ * The Vibe child ids the root transcript's spawn records claim, read from its
+ * start on each call. A per-scan memo ({@link scanPersistedSubagents}) reads it
+ * at most once per scan, and only a scan that meets a transcript with no
+ * registered ref and an id that can be a Vibe child reads it at all. A cursor
+ * kept across scans cannot tell an appended journal from a rewritten one (a
+ * session rewrites its whole journal at times), so none is kept.
+ */
 async function readPersistedVibeChildIds(
 	sessionFile: string,
 	shouldContinue: () => boolean,
@@ -607,8 +631,10 @@ export async function scanPersistedSubagents(
 		storage,
 		options.owned,
 		options.rootParentId !== undefined,
+		{ lastYield: performance.now() },
 		options.suppressed,
 		options.onCopiedRef,
+		options.live,
 	);
 	if (!hydrateHistory || !shouldContinue()) return;
 	let nextTranscript = 0;
@@ -683,8 +709,12 @@ async function registerPersistedSubagentsFromDir(
 	owned: Map<string, string> | undefined,
 	// Unscoped roster refreshes retain their existing cross-root supersession behavior.
 	scoped: boolean,
+	// When the walk last gave the event loop a turn; one for the whole walk,
+	// shared through recursion (see {@link ScanYieldClock}).
+	clock: ScanYieldClock,
 	suppressed?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
+	liveOwned?: Map<string, LiveOwnedEntry>,
 ): Promise<void> {
 	if (!shouldContinue()) return;
 	const names = storage
@@ -692,7 +722,11 @@ async function registerPersistedSubagentsFromDir(
 		.map(file => path.basename(file))
 		.filter(name => !name.includes(".bak"))
 		.sort();
-	const localEntries = await localDirEntries(dir);
+	// Listed only once this scan registers a transcript from here: an awaited
+	// listing is an event-loop turn, and a rescan of a tree whose refs are
+	// registered needs none.
+	let localEntries: Promise<fs.Dirent[]> | undefined;
+	const readLocalEntries = () => (localEntries ??= localDirEntries(dir));
 	if (!shouldContinue() || names.length === 0) return;
 	const childDirectories = new Set(storage.listDirsSync(dir));
 	// Only real child directories from this listing may be traversed: transcript
@@ -712,17 +746,16 @@ async function registerPersistedSubagentsFromDir(
 			storage,
 			owned,
 			scoped,
+			clock,
 			suppressed,
 			onCopiedRef,
+			liveOwned,
 		);
 	};
 	const recordExistingTranscript = async (ref: AgentRef, sessionFile: string): Promise<void> => {
-		// A fork that copied this tree moved the ref onto its own id; its transcript still names this root.
-		const rootId = await rootSessionId();
-		if (!shouldContinue()) return;
-		if (rootId !== undefined && ref.history?.rootSessionId !== rootId) {
-			registry.setHistory(ref.id, { rootSessionId: rootId }, sessionFile);
-		}
+		// Latched before the root id read below: the caller decided on the
+		// liveness of the journal it has just read, and a session can claim the
+		// journal while that read awaits.
 		owned?.set(ref.id, sessionFile);
 		transcripts.push({
 			id: ref.id,
@@ -730,19 +763,36 @@ async function registerPersistedSubagentsFromDir(
 			createdAt: ref.createdAt,
 			lastActivity: ref.lastActivity,
 		});
+		// A fork that copied this tree moved the ref onto its own id; its transcript still names this root.
+		const rootId = await rootSessionId();
+		if (!shouldContinue()) return;
+		if (rootId !== undefined && ref.history?.rootSessionId !== rootId) {
+			registry.setHistory(ref.id, { rootSessionId: rootId }, sessionFile);
+		}
 	};
-	// A journal with a writer is not a parked transcript. Resolve its name to
-	// the local session that runs it, or remember why it cannot be revived.
-	// Its parked children remain restorable in either case.
-	const takeLiveJournal = async (entryName: string, sessionFile: string): Promise<boolean> => {
-		const liveness = sessionJournalLiveness(sessionFile);
-		if (liveness === "free") return false;
-		if (isAdvisorTranscriptName(entryName)) return true;
+	// A journal with a writer (`liveness` is any answer but "free") is not a
+	// parked transcript. Resolve its name to the local session that runs it,
+	// or remember why it cannot be revived. Its parked children remain
+	// restorable in either case. The caller reads `liveness` itself,
+	// synchronously, and calls this only for a held journal: for a free one it
+	// must decide on that answer before anything else runs, since a session
+	// can claim the journal in any task that runs in between.
+	const takeLiveJournal = async (
+		entryName: string,
+		sessionFile: string,
+		liveness: LiveJournalHolder,
+	): Promise<void> => {
+		if (isAdvisorTranscriptName(entryName)) return;
 		const id = entryName.slice(0, -".jsonl".length);
 		const live = findAttachedJournalRef(registry, sessionFile, liveness);
 		if (live?.sessionFile) {
 			noteSuppressedTranscript(id, sessionFile, "free");
 			suppressed?.delete(id);
+			// A run in this process ends with a writer release here, which moves
+			// the writer generation a missed lookup waits on, so the latch can
+			// answer its end as old. A worker's lease is held in its own process:
+			// its end moves nothing here and stays stale.
+			if (liveness === "here") liveOwned?.set(id, { runner: live.id, sessionFile });
 			if (live.id === id && live.sessionFile === sessionFile) {
 				await recordExistingTranscript(live, sessionFile);
 			} else {
@@ -780,23 +830,25 @@ async function registerPersistedSubagentsFromDir(
 					readSessionHeaderId(existing.sessionFile, storage),
 					readSessionHeaderId(sessionFile, storage),
 				]);
-				if (!shouldContinue()) return true;
+				if (!shouldContinue()) return;
 				if (sourceId !== undefined && sourceId === copiedId && registry.get(id) === existing) onCopiedRef(existing);
 			}
 		}
 		await registerChildrenOf(id);
-		return true;
 	};
-	let entriesSinceYield = 0;
 	for (const name of names) {
 		if (!shouldContinue()) return;
-		if (++entriesSinceYield >= 16) {
-			entriesSinceYield = 0;
+		if (performance.now() - clock.lastYield >= SCAN_YIELD_MS) {
 			await Bun.sleep(0);
+			clock.lastYield = performance.now();
 		}
 		if (!shouldContinue()) return;
 		const sessionFile = path.join(dir, name);
-		if (await takeLiveJournal(name, sessionFile)) continue;
+		const entryLiveness = sessionJournalLiveness(sessionFile);
+		if (entryLiveness !== "free") {
+			await takeLiveJournal(name, sessionFile, entryLiveness);
+			continue;
+		}
 		// The advisor transcript is observability-only: register it as a non-peer
 		// `advisor` kind under its owning session so the Hub can show its read-only
 		// transcript, but it never joins agent-facing rosters and is not revivable.
@@ -816,7 +868,16 @@ async function registerPersistedSubagentsFromDir(
 					readPersistedAgentMetadata(sessionFile, [], storage),
 					rootSessionId(),
 				]);
+				clock.lastYield = performance.now();
 				if (!shouldContinue()) return;
+				// The metadata read yields, and a session can take this journal
+				// while it does: register on a free answer with nothing awaited
+				// in between, as for a subagent transcript below.
+				const advisorLiveness = sessionJournalLiveness(sessionFile);
+				if (advisorLiveness !== "free") {
+					await takeLiveJournal(name, sessionFile, advisorLiveness);
+					continue;
+				}
 				// The id is reused across `/new`; refresh it to the current session's file.
 				if (existing) registry.unregister(advisorId);
 				registry.register({
@@ -854,24 +915,27 @@ async function registerPersistedSubagentsFromDir(
 		const fsId = name.slice(0, -6);
 		noteSuppressedTranscript(fsId, sessionFile, "free");
 		const existingBare = registry.get(fsId);
-		if (existingBare?.sessionFile !== sessionFile && (await vibeOwned()).has(fsId)) continue;
-		let tombstoned = false;
-		try {
-			await fs.promises.access(getAgentTombstonePath(sessionFile));
-			tombstoned = true;
-		} catch (error) {
-			// A missing tombstone is the normal case. Any other fault (EACCES/
-			// EMFILE/EIO) is transient: surface it so the roster latch drops and
-			// the next call retries instead of silently skipping this transcript.
-			if (isFilesystemError(error)) throw error;
+		// The Vibe children are read from the root transcript, which in a long
+		// session holds over 100 MB; a nested (dotted) id is never one of them.
+		const vibeLookup = existingBare?.sessionFile !== sessionFile && isVibeChildIdForm(fsId);
+		if (vibeLookup) {
+			// Not a turn of the loop when the scan's memo already holds the ids.
+			const vibeIds = await vibeOwned();
+			if (vibeIds.has(fsId)) continue;
 		}
-		if (!shouldContinue()) return;
 		const ownerId = parentId ?? MAIN_AGENT_ID;
 		let id = scoped ? scopedPersistedAgentId(registry, ownerId, fsId, sessionFile) : fsId;
 		const existing = scoped ? registry.get(id) : existingBare;
-		// Both probes yield: re-check before latching an existing ref or
-		// deriving a parked ref from an answer that may have become stale.
-		if (await takeLiveJournal(name, sessionFile)) continue;
+		// The vibe lookup yields: a session can take the journal while it
+		// does. Both branches below speak for this transcript from here on —
+		// one latches the ref it finds, the other goes on to register a new
+		// one — so ask again here, and decide on a free answer before anything
+		// else can run.
+		const liveness = sessionJournalLiveness(sessionFile);
+		if (liveness !== "free") {
+			await takeLiveJournal(name, sessionFile, liveness);
+			continue;
+		}
 		const replaceable =
 			existing !== undefined &&
 			existing.kind === "sub" &&
@@ -895,6 +959,7 @@ async function registerPersistedSubagentsFromDir(
 					readSessionHeaderId(existing.sessionFile, storage),
 					readSessionHeaderId(sessionFile, storage),
 				]);
+				clock.lastYield = performance.now();
 				if (!shouldContinue()) return;
 				if (sourceHeaderId !== undefined && sourceHeaderId === copiedHeaderId && registry.get(id) === existing) {
 					onCopiedRef?.(existing);
@@ -905,13 +970,33 @@ async function registerPersistedSubagentsFromDir(
 			}
 		} else {
 			const expected = existing ?? null;
+			// Probed only here, for a transcript this scan may register: the probe
+			// is an awaited filesystem call, and a registered ref needs no answer from it.
+			let tombstoned = false;
+			try {
+				await fs.promises.access(getAgentTombstonePath(sessionFile));
+				tombstoned = true;
+			} catch (error) {
+				// A missing tombstone is the normal case. Any other fault (EACCES/
+				// EMFILE/EIO) is transient: surface it so the scan fails and a
+				// later call scans again instead of silently skipping this transcript.
+				if (isFilesystemError(error)) throw error;
+			}
+			if (!shouldContinue()) return;
 			const [metadata, rootId] = await Promise.all([
-				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, localEntries), storage),
+				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, await readLocalEntries()), storage),
 				rootSessionId(),
 			]);
+			clock.lastYield = performance.now();
 			if (!shouldContinue()) return;
-			// A resume can claim the journal before its session is registered.
-			if (await takeLiveJournal(name, sessionFile)) continue;
+			// A resume can claim the journal before its session is registered:
+			// ask again, and register on a free answer with nothing awaited in
+			// between.
+			const registerLiveness = sessionJournalLiveness(sessionFile);
+			if (registerLiveness !== "free") {
+				await takeLiveJournal(name, sessionFile, registerLiveness);
+				continue;
+			}
 			// A spawn may claim the id while metadata is read: never replace it.
 			let current = registry.get(id);
 			// A scan or spawn can claim any candidate while metadata is read.

@@ -18,6 +18,7 @@
  *   an array index when the current value is an array
  *   (`agent://Parent.Child/reports/0/data`)
  */
+import { readdirSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -26,7 +27,7 @@ import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/mode
 import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import { ensurePersistedRoster, lookOnceMore, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
@@ -165,7 +166,8 @@ interface ProgressOptions {
 interface OutputTarget {
 	outputId: string;
 	segments: string[];
-	dirs: string[];
+	/** The scan of the output dirs for `<id>.md`; `undefined` with no dir to scan. */
+	scan: OutputScan | undefined;
 	registry?: AgentRegistryApi;
 	storage?: SessionStorage;
 	/** Last status published by the peer that owns this subagent. */
@@ -385,9 +387,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
 		if (isSuperseded(context?.agentRegistry ?? AgentRegistry.global(), outputId)) return null;
-		const dirs = await this.#outputDirs(context);
-		if (dirs.length === 0) return null;
-		const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
+		const foundPath = (await this.#scanFor(context, outputId))?.foundPath;
 		return foundPath && !(await isBlankFile(foundPath)) ? foundPath : null;
 	}
 
@@ -488,10 +488,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const pid = crossInstance ? pidTarget(url) : undefined;
 		if (pid && !pid.local) return this.#resolvePeer(url, pid);
+		const targetId = pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId;
 		return this.#resolveOutput(url, {
-			outputId: pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId,
+			outputId: targetId,
 			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
-			dirs: await this.#outputDirs(context),
+			scan: await this.#scanFor(context, targetId),
 			registry,
 			storage: context?.storage,
 		});
@@ -559,7 +560,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		return this.#resolveOutput(url, {
 			outputId: id,
 			segments: target.segments,
-			dirs: [dir],
+			scan: await this.#findOutput([dir], id),
 			remoteStatus: agent?.status,
 			remoteProgress: async () => {
 				const exists = await Bun.file(transcript).exists();
@@ -575,9 +576,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	}
 
 	async #resolveOutput(url: InternalUrl, target: OutputTarget): Promise<InternalResource> {
-		const { outputId, dirs, registry } = target;
+		const { outputId, scan, registry } = target;
 		const extraction = target.segments.length > 0;
-		const scan = dirs.length > 0 ? await this.#findOutput(dirs, outputId) : undefined;
 		if (!scan?.foundPath) {
 			// No published output yet. A registered agent (running, idle after a
 			// non-terminal yield, or parked before publishing) is the same
@@ -752,60 +752,118 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	}
 
 	/**
+	 * Scan the caller's output dirs for `<id>.md` ({@link #findOutput}), or
+	 * `undefined` with no dir to scan. A subagent's output sits beside its
+	 * transcript, so the dir of the target's own `sub` ref is searched last (a
+	 * nested agent's dir is otherwise listed only through its parent's ref,
+	 * which an ended parent loses until a re-scan restores it). A ref then
+	 * proves its output was looked for, and a registered agent with no output
+	 * answers with its progress at once. Only with no output and no ref does
+	 * the read wait for the running re-scan and look once more
+	 * ({@link lookOnceMore}). A main ref's transcript sits in the sessions
+	 * dir, never an output dir.
+	 */
+	async #scanFor(context: ResolveContext | undefined, id: string): Promise<OutputScan | undefined> {
+		const registry = context?.agentRegistry ?? AgentRegistry.global();
+		let scan: OutputScan | undefined;
+		await lookOnceMore(
+			AgentRegistry.global(),
+			async () => {
+				const dirs = await this.#outputDirs(context);
+				const ref = registry.get(id);
+				if (ref?.kind === "sub" && ref.sessionFile) {
+					const ownDir = path.dirname(ref.sessionFile);
+					if (!dirs.includes(ownDir)) dirs.push(ownDir);
+				}
+				scan = dirs.length > 0 ? await this.#findOutput(dirs, id) : undefined;
+				return scan?.foundPath !== undefined || ref !== undefined ? true : undefined;
+			},
+			{ sessionFile: context?.sessionFile, storage: context?.storage },
+		);
+		return scan;
+	}
+
+	/**
 	 * Scan every registered artifacts dir (in priority order) for `<id>.md`.
 	 * Returns the resolved path and its same-dir `.json` sidecar, plus the set
 	 * of available ids gathered from the scanned dirs for the not-found message.
+	 *
+	 * There is a dir for each registered agent, thousands in a large session
+	 * tree, and most do not exist. An awaited listing waits for a turn of the
+	 * event loop, which in a busy process took minutes when they ran one at a
+	 * time; {@link listOutputDirs} lists them in place in time slices, and the
+	 * scan stops at the first dir with `<id>.md` (no later dir can take
+	 * precedence over it, and `availableIds` is read only when none has it).
 	 */
 	async #findOutput(dirs: string[], id: string): Promise<OutputScan> {
 		const byId = new Map<string, string>();
-		const jsonById = new Map<string, string>();
-		let anyDirExists = false;
-		for (const dir of dirs) {
-			let files: string[];
-			try {
-				files = await fs.readdir(dir);
-			} catch (err) {
-				if (isEnoent(err)) continue;
-				throw err;
-			}
-			anyDirExists = true;
+		const sidecars = new Set<string>();
+		const anyDirExists = await listOutputDirs(dirs, (dir, files) => {
 			for (const f of files) {
 				if (f.endsWith(".json")) {
-					const jsonId = f.slice(0, -5);
-					if (!jsonById.has(jsonId)) jsonById.set(jsonId, path.join(dir, f));
+					sidecars.add(path.join(dir, f));
 					continue;
 				}
 				if (!f.endsWith(".md")) continue;
-				const id = f.slice(0, -3);
-				if (!byId.has(id)) byId.set(id, path.join(dir, f));
+				const fileId = f.slice(0, -3);
+				if (!byId.has(fileId)) byId.set(fileId, path.join(dir, f));
 			}
-		}
+			return byId.has(id);
+		});
 		const availableIds = new Set(byId.keys());
 		const foundPath = byId.get(id);
 		if (!foundPath) return { anyDirExists, availableIds };
 		// Pair the sidecar with the SAME dir as the matched `<id>.md`: two
-		// coexisting roots can both hold `Worker`, and a first-hit sidecar
-		// from the other root would answer with a foreign agent's payload
-		// (see the `preferredDir` comment above and caller-root-ab.test.ts).
-		const sidecar = jsonById.get(id);
-		const jsonPath = sidecar && path.dirname(sidecar) === path.dirname(foundPath) ? sidecar : undefined;
+		// coexisting roots can both hold `Worker`, and a sidecar from the other
+		// root would answer with a foreign agent's payload (see the
+		// `preferredDir` comment above and caller-root-ab.test.ts), while a
+		// stray `<id>.json` in an earlier dir must not hide this one's own.
+		const sidecar = path.join(path.dirname(foundPath), `${id}.json`);
+		const jsonPath = sidecars.has(sidecar) ? sidecar : undefined;
 		return { foundPath, jsonPath, anyDirExists, availableIds };
 	}
 
+	/** Ids with a published output, from batched listings for the reason {@link #findOutput} gives. */
 	async complete(): Promise<UrlCompletion[]> {
 		const ids = new Set<string>();
-		for (const dir of artifactsDirsFromRegistry()) {
-			let files: string[];
-			try {
-				files = await fs.readdir(dir);
-			} catch (err) {
-				if (isEnoent(err)) continue;
-				throw err;
-			}
+		await listOutputDirs(artifactsDirsFromRegistry(), (_dir, files) => {
 			for (const f of files) {
 				if (f.endsWith(".md")) ids.add(f.slice(0, -3));
 			}
-		}
+			return false;
+		});
 		return [...ids].sort().map(value => ({ value }));
 	}
+}
+
+/** Longest an `agent://` lookup or completion lists directories before it yields to the event loop: one frame. */
+const OUTPUT_DIR_LISTING_SLICE_MS = 16;
+
+/**
+ * List `dirs` in order and hand each listing to `visit`, skipping a dir that
+ * does not exist; stop once `visit` returns true. The listings run in place,
+ * since each awaited one would wait for a turn of the event loop, and the
+ * walk yields a turn after each {@link OUTPUT_DIR_LISTING_SLICE_MS} of them.
+ * Resolves whether any listed dir exists; a listing fault other than a
+ * missing dir rejects.
+ */
+async function listOutputDirs(dirs: string[], visit: (dir: string, files: string[]) => boolean): Promise<boolean> {
+	let anyDirExists = false;
+	let sliceStart = performance.now();
+	for (const dir of dirs) {
+		if (performance.now() - sliceStart >= OUTPUT_DIR_LISTING_SLICE_MS) {
+			await Bun.sleep(0);
+			sliceStart = performance.now();
+		}
+		let files: string[];
+		try {
+			files = readdirSync(dir);
+		} catch (err) {
+			if (isEnoent(err)) continue;
+			throw err;
+		}
+		anyDirExists = true;
+		if (visit(dir, files)) break;
+	}
+	return anyDirExists;
 }

@@ -175,4 +175,20 @@ describe("internal URL tools resolve against the caller root (A/B same ids)", ()
 		expect(JSON.parse(resourceText(resource))).toBe(1);
 		expect(resource.sourcePath?.endsWith(path.join("a", "main", "Worker.md"))).toBe(true);
 	});
+
+	it("agent://Worker/<field> reads the matched Worker.md's own sidecar past a stray Worker.json in an earlier dir", async () => {
+		// The caller's root A comes first and holds only a stray sidecar (its
+		// Worker.md removed); the output and its own sidecar are in root B. The
+		// lookup must read B's sidecar, not give up on it because the first
+		// sidecar it met belongs to another directory.
+		await fs.promises.rm(artifactA, { force: true });
+		await Bun.write(path.join(dir, "a", "main", "Worker.json"), JSON.stringify({ count: 9 }));
+		await Bun.write(artifactB, "B OUTPUT, not JSON");
+		await Bun.write(path.join(dir, "b", "main", "Worker.json"), JSON.stringify({ count: 2 }));
+
+		const router = InternalUrlRouter.instance();
+		const resource = await router.resolve("agent://Worker/count", { sessionFile: rootA });
+		expect(JSON.parse(resourceText(resource))).toBe(2);
+		expect(resource.sourcePath?.endsWith(path.join("b", "main", "Worker.json"))).toBe(true);
+	});
 });
