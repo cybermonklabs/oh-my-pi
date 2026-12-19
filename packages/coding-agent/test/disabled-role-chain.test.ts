@@ -618,6 +618,30 @@ describe("a role whose every model is on a disabled provider", () => {
 			});
 		});
 
+		test.each([
+			["yml", "@review"],
+			["ext", "@review"],
+			["yml", "litprov/lit-router,openai/gpt-4o"],
+			["ext", "litprov/lit-router,openai/gpt-4o"],
+		] as const)("%s, default = %s: announces the disabled origin", async (source, value) => {
+			expect(
+				await launch({
+					source,
+					args: [],
+					roles: { default: value, review: "litprov/lit-router" },
+					chains: { default: [sonnet] },
+					disabled: ["litprov", "openai"],
+					keys: ["anthropic", "openai"],
+				}),
+			).toEqual({
+				startModel: sonnet,
+				notice: served(value, sonnet, "default"),
+				fallbackOf: null,
+				isFallback: false,
+				requests: [sonnet],
+			});
+		});
+
 		// Control: with no chain, the keyed provider's default model stands in, as before, with its own notice.
 		test.each(["yml", "ext"] as const)(
 			"%s, no chain: an available model, with its notice (control)",

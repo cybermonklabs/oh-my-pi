@@ -4153,12 +4153,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					restoredSessionThinkingLevel = retryFallback.originalThinkingLevel;
 				}
 				model = selected;
-				// A role model on a disabled provider is no model the session may start on: the chain's entry serves in
-				// its place, and the session says so, naming the provider and the entry, as for a role selector
-				// (`resolveDisabledRoleChain`), so the switch is never silent.
+				// Resolve the role rather than its unexpanded value: the value may be another role or a list.
+				// Only a role whose matches are all disabled needs this notice; its existing walk selected `servedVia`.
+				const disabledRole = resolveCliModel({
+					cliModel: "@default",
+					modelRegistry,
+					settings,
+					preferences: modelMatchPreferences,
+				});
 				modelFallbackMessage = servedChainNotice =
-					!requested?.model && originalModel && disabledProviders?.includes(originalModel.provider)
-						? chainServedNotice(originalSelector, { disabled: originalModel.provider, via: servedVia })
+					!requested?.model && disabledRole.disabledProvider
+						? chainServedNotice(originalSelector, { disabled: disabledRole.disabledProvider, via: servedVia })
 						: undefined;
 				adoptThinkingForModel(selected);
 				prewarmUnlessPaused(selected);
