@@ -13,7 +13,10 @@
 //! - `program` (Unix): a program a test writes and then runs, written so that
 //!   no other test's child can make the kernel refuse to run it.
 //! - [`golden`]: the golden event checker.
+//! - [`absent`]: a test's record of a capability its run-time probe found
+//!   missing (sami checks' gVisor rows).
 
+pub mod absent;
 pub mod child;
 mod conformance;
 pub mod fault;

@@ -830,104 +830,56 @@ impl Pty {
 		Ok(())
 	}
 
-	/// Send `signal` to the terminal's foreground process group (what the
-	/// line discipline does for `^C`, `^\`, `^Z` with `ISIG`).
-	///
-	/// # Errors
-	///
-	/// When the group cannot be read or signalled.
-	pub fn signal_foreground(&self, signal: i32) -> io::Result<()> {
-		let pgid = tty::foreground(self.master.as_raw_fd())?;
-		// SAFETY: kill takes integer ids.
-		if unsafe { libc::kill(-pgid, signal) } == -1 {
-			return Err(io::Error::last_os_error());
-		}
-		Ok(())
+	/// The terminal's foreground process group read from the shell, the
+	/// session leader, alone ([`controlling_foreground_group`]: the `tpgid`
+	/// of its `/proc/PID/stat`); `None` where it gives none (off Linux, or
+	/// the shell is gone).
+	#[must_use]
+	pub fn foreground_group_of_the_session_leader(&self) -> Option<i32> {
+		controlling_foreground_group(self.pid())
 	}
 
-	/// Wait until `programs` all run, not stopped, in one process group that
-	/// is not the shell's (a job's), then send `signal` to that group: what
-	/// the line discipline does for `^Z` or `^C` once the job has the
-	/// terminal, without reading the terminal's foreground group, which
-	/// gVisor does not answer ([`foreground_group`]), and without waiting
-	/// for the shell to hand the job the terminal after `fg`.
+	/// The terminal's foreground process group read on the master alone
+	/// (`tcgetpgrp`): `None` where the master does not answer (gVisor).
 	///
 	/// # Errors
 	///
-	/// When the group cannot be signalled, or `TimedOut` (with the output so
-	/// far).
-	pub fn signal_job(
-		&mut self,
-		programs: &[&str],
-		signal: i32,
-		timeout: Duration,
-	) -> io::Result<()> {
-		let what = format!("{programs:?} running in a job's process group");
-		let shell = self.pid();
-		let mut group = None;
-		self.wait_processes(timeout, &what, |_, procs| {
-			let runs_all = |g: i32| {
-				programs.iter().all(|p| {
-					procs
-						.iter()
-						.any(|q| q.pgid == g && !q.stopped && q.comm == *p)
-				})
-			};
-			group = procs
-				.iter()
-				.map(|q| q.pgid)
-				.find(|&g| g != shell && runs_all(g));
-			group.is_some()
-		})?;
-		let pgid = group.ok_or_else(|| self.timeout(&what))?;
-		// SAFETY: kill takes integer ids.
-		if unsafe { libc::kill(-pgid, signal) } == -1 {
-			return Err(io::Error::last_os_error());
+	/// When the master answers neither a group nor `ENOTTY`.
+	pub fn foreground_group_on_the_master(&self) -> io::Result<Option<i32>> {
+		match tty::foreground(self.master.as_raw_fd()) {
+			Ok(group) => Ok(Some(group)),
+			Err(e) if e.raw_os_error() == Some(libc::ENOTTY) => Ok(None),
+			Err(e) => Err(e),
 		}
-		Ok(())
 	}
 
 	/// Wait until `programs` all run in the terminal's foreground process
 	/// group, a job's and not the shell's: the command just typed has
-	/// started every process the keys `^Z` and `^C` are meant to signal.
-	/// `true` when the foreground group was read.
-	///
-	/// Where it cannot be read ([`foreground_group`]; `false`), the wait is
-	/// for `programs` all running, not stopped, in one group that is not the
-	/// shell's. That is the same fact for a job that has just started: a
-	/// job-control shell gives a job a group of its own, and each of the
-	/// job's processes makes that group the terminal's foreground before it
-	/// execs (zsh's `entersubsh`, obash's spawner), so a process that runs
-	/// its program already has the terminal. It is not the same fact for a
-	/// job `bg` already continued: after `fg` the job runs before the shell
-	/// gives it the terminal (zsh's `bin_fg` prints the `running` line
-	/// before `attachtty`), so a caller that needs the terminal handed over
-	/// treats `false` there as nothing compared.
+	/// started every process the keys `^Z` and `^C` are meant to signal, and
+	/// a job `fg` resumed has the terminal (zsh's `bin_fg` prints the
+	/// `running` line before `attachtty`, so the job runs before it has
+	/// it). The group is read on the master, else from the session leader
+	/// ([`foreground_group`]), which answers on every kernel the checks run
+	/// on (Linux and macOS on the master, gVisor from `/proc`); a poll that
+	/// reads none does not satisfy the wait.
 	///
 	/// # Errors
 	///
-	/// When the group cannot be read, or `TimedOut` (with the output so
-	/// far).
-	pub fn wait_job_running(&mut self, programs: &[&str], timeout: Duration) -> io::Result<bool> {
+	/// When the master answers an error other than `ENOTTY`, or `TimedOut`
+	/// (with the output so far).
+	pub fn wait_job_running(&mut self, programs: &[&str], timeout: Duration) -> io::Result<()> {
 		let what = format!("{programs:?} running in the terminal's foreground");
 		let shell = self.pid();
-		let mut read = false;
 		self.wait_processes(timeout, &what, |fg, procs| {
-			let running_in = |group: i32| {
+			fg.is_some_and(|group| {
 				group != shell
 					&& programs.iter().all(|p| {
 						procs
 							.iter()
 							.any(|q| q.pgid == group && !q.stopped && q.comm == *p)
 					})
-			};
-			read = fg.is_some();
-			match fg {
-				Some(fg) => running_in(fg),
-				None => procs.iter().any(|q| running_in(q.pgid)),
-			}
-		})?;
-		Ok(read)
+			})
+		})
 	}
 
 	/// Wait until no process the shell started is left (dead processes the
@@ -954,7 +906,7 @@ impl Pty {
 		let deadline = Instant::now() + timeout;
 		loop {
 			self.pump()?;
-			let fg = foreground_group(&self.master)?;
+			let fg = foreground_group(&self.master, self.pid())?;
 			if done(fg, &descendants(self.pid())?) {
 				return Ok(());
 			}
@@ -1013,18 +965,49 @@ impl Drop for Pty {
 }
 
 /// The foreground process group of the terminal whose master is `master`
-/// (`tcgetpgrp`), or `None` where the master does not answer: gVisor (GKE
-/// Sandbox) gives `ENOTTY` for `TIOCGPGRP` on any descriptor of a terminal
-/// that is not the caller's controlling terminal, the master included
-/// (`ThreadGroup::ForegroundProcessGroup`,
-/// `pkg/sentry/kernel/thread_group.go`), where Linux answers on the master to
-/// anyone holding it.
-fn foreground_group(master: &fs::File) -> io::Result<Option<i32>> {
+/// (`tcgetpgrp`), else the group the session leader `shell` has its
+/// terminal's foreground as ([`controlling_foreground_group`]); `None`
+/// where neither answers.
+///
+/// gVisor (GKE Sandbox) gives `ENOTTY` for `TIOCGPGRP` on any descriptor of
+/// a terminal that is not the caller's controlling terminal, the master
+/// included (`ThreadGroup::ForegroundProcessGroup`,
+/// `pkg/sentry/kernel/thread_group.go`), where Linux answers on the master
+/// to anyone holding it. It is the same fact either way: Linux's `tpgid`
+/// is `tcgetpgrp` of the process's controlling terminal
+/// (`fs/proc/array.c`), and gVisor's is the foreground group of that
+/// terminal's session (`ThreadGroup::ControllingTTYStat`). Measured for one
+/// pty whose session runs a foreground `sleep`: on the runner's kernel both
+/// readings are the job's group; under runsc release-20261116.0 (systrap),
+/// as root and as uid 1000, the master gives `ENOTTY` (errno 25) and
+/// `tpgid` is the job's group.
+fn foreground_group(master: &fs::File, shell: i32) -> io::Result<Option<i32>> {
 	match tty::foreground(master.as_raw_fd()) {
 		Ok(group) => Ok(Some(group)),
-		Err(e) if e.raw_os_error() == Some(libc::ENOTTY) => Ok(None),
+		Err(e) if e.raw_os_error() == Some(libc::ENOTTY) => Ok(controlling_foreground_group(shell)),
 		Err(e) => Err(e),
 	}
+}
+
+/// The foreground process group of `pid`'s controlling terminal, the
+/// `tpgid` field of `/proc/PID/stat`: `None` where the process is gone, has
+/// no controlling terminal, or its terminal has no foreground group.
+#[cfg(target_os = "linux")]
+fn controlling_foreground_group(pid: i32) -> Option<i32> {
+	// `PID (COMM) STATE PPID PGRP SESSION TTY_NR TPGID …`; COMM may hold
+	// spaces, so the fields are read after its closing parenthesis.
+	let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+	let rest: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+	let terminal: i32 = rest.get(4)?.parse().ok()?;
+	let group: i32 = rest.get(5)?.parse().ok()?;
+	(terminal != 0 && group > 0).then_some(group)
+}
+
+/// Off Linux there is no `/proc/PID/stat` to read it from; the master
+/// answers there.
+#[cfg(not(target_os = "linux"))]
+const fn controlling_foreground_group(_pid: i32) -> Option<i32> {
+	None
 }
 
 /// A process a shell started ([`descendants`]).

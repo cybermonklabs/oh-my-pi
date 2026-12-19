@@ -1084,11 +1084,19 @@ fn settle_now(
 	}
 }
 
-/// Whether this kernel refuses to run a program held open for writing
-/// (Linux does; gVisor runs it). The probe is a program in `dir`, the
-/// calling test's own directory.
+/// Whether this kernel lacks a busy exec, probed with a program in `dir`,
+/// the calling test's own directory, held open for writing: Linux refuses
+/// to run it (`ETXTBSY`), and the test runs; gVisor runs it to exit 0,
+/// having no such check (its `pkg/sentry/vfs/write_count.go` counts only
+/// executions, never writers), and the test does not run. It records that
+/// with what the probe saw, `NOT-RUN <test>: ABSENT: ETXTBSY: ...`
+/// ([`crate::testkit::absent::record`]), or where nothing records it says
+/// so on the binary's stderr, past libtest's capture, one whole line in one
+/// write. The policy tests cover the retry there. Any other answer of the
+/// probe (busy_exec_reading) fails the test.
 #[cfg(target_os = "linux")]
-fn busy_exec_refused(dir: &std::path::Path) -> bool {
+fn busy_exec_absent(dir: &std::path::Path, test: &str) -> bool {
+	use std::io::Write as _;
 	let program = dir.join("busy-probe");
 	write_program(&program, "#!/bin/sh\nexit 0\n");
 	let held = std::fs::OpenOptions::new()
@@ -1097,19 +1105,64 @@ fn busy_exec_refused(dir: &std::path::Path) -> bool {
 		.expect("open the probe for writing");
 	let ran = std::process::Command::new(&program).status();
 	drop(held);
-	ran.err().and_then(|e| e.raw_os_error()) == Some(libc::ETXTBSY)
+	match busy_exec_reading(ran, test) {
+		Ok(None) => false,
+		Ok(Some(line)) => {
+			if !crate::testkit::absent::record(test, &line) {
+				let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+			}
+			true
+		},
+		Err(why) => panic!("{why}"),
+	}
 }
 
-/// Says on the test binary's stderr, past libtest's capture, that `test`
-/// did not run: this kernel runs a program held open for writing, so there
-/// is no busy exec to retry. The policy tests cover the retry there.
+/// What the busy-exec probe's run of a program held open for writing says:
+/// `Ok(None)` when it was refused with `ETXTBSY` (the test runs), the
+/// absence line `test` prints when it ran and ended with exit 0, else why
+/// the probe failed: a run that ended otherwise (another exit, a signal) is
+/// no proof that this kernel runs a program held open for writing.
 #[cfg(target_os = "linux")]
-fn say_not_run(test: &str) {
-	use std::io::Write as _;
-	let _ = writeln!(
-		std::io::stderr(),
-		"NOT-RUN {test}: this kernel runs a program held open for writing"
+fn busy_exec_reading(
+	ran: io::Result<std::process::ExitStatus>,
+	test: &str,
+) -> Result<Option<String>, String> {
+	match ran {
+		Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => Ok(None),
+		Ok(status) if status.success() => Ok(Some(format!(
+			"NOT-RUN {test}: ABSENT: ETXTBSY: a program held open for writing ran ({status})"
+		))),
+		Ok(status) => Err(format!(
+			"the busy-exec probe: a program held open for writing ran and ended with {status}, not \
+			 exit 0"
+		)),
+		Err(e) => {
+			Err(format!("the busy-exec probe: running a program held open for writing failed: {e}"))
+		},
+	}
+}
+
+/// The busy-exec probe reads an absence only from a run that ended with
+/// exit 0: a program that ran and failed, or died of a signal, is no proof
+/// that the kernel runs a program held open for writing, so the test fails.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_busy_exec_probe_reads_an_absence_only_from_exit_0() {
+	use std::os::unix::process::ExitStatusExt as _;
+	let read = |ran| busy_exec_reading(ran, "t");
+	assert_eq!(
+		read(Ok(std::process::ExitStatus::from_raw(0))),
+		Ok(Some(
+			"NOT-RUN t: ABSENT: ETXTBSY: a program held open for writing ran (exit status: 0)"
+				.to_owned()
+		))
 	);
+	assert_eq!(read(Err(io::Error::from_raw_os_error(libc::ETXTBSY))), Ok(None));
+	for status in [3 << 8, libc::SIGKILL] {
+		let status = std::process::ExitStatus::from_raw(status);
+		assert!(read(Ok(status)).is_err(), "{status} read as {:?}", read(Ok(status)));
+	}
+	assert!(read(Err(io::Error::from_raw_os_error(libc::ENOENT))).is_err());
 }
 
 /// Writes `text` to `path`, mode 0755, through a child (see
@@ -1207,8 +1260,7 @@ const BUSY_PATHS: [&str; 3] = ["posix_spawn", "fork", "deferred"];
 #[test]
 fn a_busy_program_runs_once_its_holder_lets_go() {
 	let dir = tempfile::tempdir().expect("the test's directory");
-	if !busy_exec_refused(dir.path()) {
-		say_not_run("a_busy_program_runs_once_its_holder_lets_go");
+	if busy_exec_absent(dir.path(), "a_busy_program_runs_once_its_holder_lets_go") {
 		return;
 	}
 	let env = EnvView::default();
@@ -1250,8 +1302,7 @@ fn a_busy_program_runs_once_its_holder_lets_go() {
 #[test]
 fn a_program_that_stays_busy_fails_after_the_waits() {
 	let dir = tempfile::tempdir().expect("the test's directory");
-	if !busy_exec_refused(dir.path()) {
-		say_not_run("a_program_that_stays_busy_fails_after_the_waits");
+	if busy_exec_absent(dir.path(), "a_program_that_stays_busy_fails_after_the_waits") {
 		return;
 	}
 	let env = EnvView::default();
@@ -1430,8 +1481,7 @@ fn drain(pipe: &mut std::io::PipeReader) -> Vec<u8> {
 #[test]
 fn a_busy_spawn_leaves_its_thread_to_other_tasks() {
 	let dir = tempfile::tempdir().expect("the test's directory");
-	if !busy_exec_refused(dir.path()) {
-		say_not_run("a_busy_spawn_leaves_its_thread_to_other_tasks");
+	if busy_exec_absent(dir.path(), "a_busy_spawn_leaves_its_thread_to_other_tasks") {
 		return;
 	}
 	for kind in SESSION_PATHS {
@@ -1506,8 +1556,7 @@ fn run_record(said: &flume::Receiver<String>, after: &std::path::Path) -> (Strin
 #[test]
 fn an_abort_ends_a_run_whose_program_is_busy() {
 	let dir = tempfile::tempdir().expect("the test's directory");
-	if !busy_exec_refused(dir.path()) {
-		say_not_run("an_abort_ends_a_run_whose_program_is_busy");
+	if busy_exec_absent(dir.path(), "an_abort_ends_a_run_whose_program_is_busy") {
 		return;
 	}
 	for kind in SESSION_PATHS {
@@ -1555,8 +1604,7 @@ fn an_abort_ends_a_run_whose_program_is_busy() {
 #[test]
 fn a_timeout_ends_a_run_whose_program_is_busy() {
 	let dir = tempfile::tempdir().expect("the test's directory");
-	if !busy_exec_refused(dir.path()) {
-		say_not_run("a_timeout_ends_a_run_whose_program_is_busy");
+	if busy_exec_absent(dir.path(), "a_timeout_ends_a_run_whose_program_is_busy") {
 		return;
 	}
 	for kind in SESSION_PATHS {
@@ -1699,8 +1747,7 @@ async fn said_until(said: &flume::Receiver<String>, want: &str) -> String {
 #[test]
 fn a_background_jobs_pid_is_known_while_its_program_is_busy() {
 	let dir = tempfile::tempdir().expect("the test's directory");
-	if !busy_exec_refused(dir.path()) {
-		say_not_run("a_background_jobs_pid_is_known_while_its_program_is_busy");
+	if busy_exec_absent(dir.path(), "a_background_jobs_pid_is_known_while_its_program_is_busy") {
 		return;
 	}
 	for kind in SESSION_PATHS {
@@ -1748,8 +1795,10 @@ fn a_background_jobs_pid_is_known_while_its_program_is_busy() {
 #[test]
 fn a_background_program_that_stays_busy_fails_as_in_the_foreground() {
 	let dir = tempfile::tempdir().expect("the test's directory");
-	if !busy_exec_refused(dir.path()) {
-		say_not_run("a_background_program_that_stays_busy_fails_as_in_the_foreground");
+	if busy_exec_absent(
+		dir.path(),
+		"a_background_program_that_stays_busy_fails_as_in_the_foreground",
+	) {
 		return;
 	}
 	let program = dir.path().join("held");
@@ -1782,8 +1831,10 @@ fn a_background_program_that_stays_busy_fails_as_in_the_foreground() {
 #[test]
 fn a_busy_background_script_without_a_shebang_still_runs_as_a_script() {
 	let dir = tempfile::tempdir().expect("the test's directory");
-	if !busy_exec_refused(dir.path()) {
-		say_not_run("a_busy_background_script_without_a_shebang_still_runs_as_a_script");
+	if busy_exec_absent(
+		dir.path(),
+		"a_busy_background_script_without_a_shebang_still_runs_as_a_script",
+	) {
 		return;
 	}
 	let program = dir.path().join("plain");
