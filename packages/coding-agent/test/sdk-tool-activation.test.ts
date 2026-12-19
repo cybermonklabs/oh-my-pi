@@ -216,17 +216,23 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		return { entered: entered.promise, release: () => release.resolve() };
 	};
 
-	/** The first presentation apply never settles until aborted; later ones run normally. */
-	const stallFirstPresentation = (session: AgentSession, afterApply?: (toolNames: string[]) => void): void => {
+	/** The first presentation apply never settles until aborted; later ones run normally. Holds that apply's signal. */
+	const stallFirstPresentation = (
+		session: AgentSession,
+		afterApply?: (toolNames: string[]) => void,
+	): { signal?: AbortSignal } => {
+		const stalled: { signal?: AbortSignal } = {};
 		const original = session.setActiveToolPresentation.bind(session);
 		vi.spyOn(session, "setActiveToolPresentation")
-			.mockImplementationOnce((_toolNames, _mounted, _force, signal) =>
-				untilAborted(signal, Promise.withResolvers<void>().promise),
-			)
+			.mockImplementationOnce((_toolNames, _mounted, _force, signal) => {
+				stalled.signal = signal;
+				return untilAborted(signal, Promise.withResolvers<void>().promise);
+			})
 			.mockImplementation(async (...args) => {
 				await original(...args);
 				afterApply?.(args[0]);
 			});
+		return stalled;
 	};
 
 	/** Drives one turn whose single tool call is `name(args)`, returning that call's result message. */
@@ -877,13 +883,16 @@ describe("createAgentSession defaultInactive tool activation", () => {
 				},
 			],
 		});
-		stallFirstPresentation(session);
+		const stalled = stallFirstPresentation(session);
 		const errors: string[] = [];
 		cleanups.push(runnerOf(session).onError(error => errors.push(error.error)));
 		// The runner reads the budget once per emission, so only the stalled emission runs under 10ms;
 		// the recovering registration is a later emission under the default budget.
 		testSetExtensionHandlerTimeoutMs(10);
 		await emitStart(session);
+		// The stalled activation is released by the handler timeout itself, not
+		// later by some other budget.
+		expect(stalled.signal?.aborted).toBe(true);
 		testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
 		await emitStart(session);
 
