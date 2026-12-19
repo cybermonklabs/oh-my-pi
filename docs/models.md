@@ -630,6 +630,10 @@ These are what the rules above do not cover today.
 - A model that only a gateway's list names, such as `openai/gpt-5.6-cyber`, is not offered on a
   cold start whose `/models` request fails, even where it was offered before: with no cached
   list, the catalog is offered.
+- A list cached by an earlier omp for built-in `anthropic` or `google` at a gateway is offered as
+  that build stored it, from startup until the gateway next answers: the rules on whose rows are
+  the provider's own apply when a list arrives. `openai`'s names (`chat-latest` in, `gpt-live-`
+  out) apply to a cached list too.
 
 ### Provider-model cache and static fingerprint
 

@@ -422,9 +422,13 @@ function ownsGatewayListing(
  * 2026-12-19), which the shared prefixes miss; and `gpt-live-`, OpenAI's realtime family beside
  * `gpt-realtime`, which the gateway's /v1/model/info gives the mode `realtime` (2026-12-19) and
  * which answers no chat turn. A listed id that models config declares for the provider at that
- * endpoint is offered whatever these names say, as it is at 7cdd7604.
+ * endpoint is offered whatever these names say, as it is at 7cdd7604. The roster applies the
+ * names again when it reads the list (`ModelRegistry#endpointRoster`), so a list an earlier build
+ * cached under its own names is offered under these.
  */
-const GATEWAY_LISTED_ROW_RULES: Readonly<Record<string, (model: ModelSpec<Api>) => boolean>> = Object.freeze({
+const GATEWAY_LISTED_ROW_RULES: Readonly<
+	Partial<Record<string, (model: Pick<ModelSpec<Api>, "id" | "kind">) => boolean>>
+> = Object.freeze({
 	openai: model => {
 		const id = model.id.trim();
 		if (id.length === 0 || id.startsWith("gpt-live-")) return false;
@@ -2372,12 +2376,15 @@ export class ModelRegistry {
 	 * endpoint listed in the discovery pass or fresh cache that made it authoritative, plus every
 	 * model an extension registers for it, plus every model models config declares for it.
 	 *
-	 * At a gateway (`#atGateway`) the declarations are read differently, because there the list is
-	 * the account of what the address serves: a declared model sets that model's metadata when the
-	 * gateway lists it, under either spelling the gateway uses for it, and adds nothing when the
-	 * gateway does not list it. An exact selector still finds such a model (`find`). A declared
-	 * model whose own `baseUrl` sends it to another address is not that gateway's to list, so it
-	 * stays offered. Undefined while no answer stands, so the catalog is offered.
+	 * At a gateway (`#atGateway`) the list is the account of what the address serves, so it is read
+	 * by the gateway's rules. A listed row the provider's own names leave out
+	 * (`GATEWAY_LISTED_ROW_RULES`) is not offered unless models config declares it: a list cached
+	 * before those names held, by an earlier build, is read under them. A declared model sets that
+	 * model's metadata when the gateway lists it, under either spelling the gateway uses for it, and
+	 * adds nothing when the gateway does not list it. An exact selector still finds such a model
+	 * (`find`). A declared model whose own `baseUrl` sends it to another address is not that
+	 * gateway's to list, so it stays offered. Undefined while no answer stands, so the catalog is
+	 * offered.
 	 */
 	#endpointRoster(providerId: string): ReadonlySet<string> | undefined {
 		const listed = this.#runtimeAuthoritativeProviders.has(providerId)
@@ -2387,18 +2394,27 @@ export class ModelRegistry {
 				: undefined;
 		if (!listed || !this.#takesRosterFromEndpoint(providerId)) return undefined;
 		const ids = new Set<string>();
-		for (const row of listed) if (row.provider === providerId) ids.add(row.id);
-		for (const row of this.#runtimeModelOverlays) if (row.provider === providerId) ids.add(row.id);
 		if (!this.#atGateway(providerId)) {
-			for (const row of this.#customModelOverlays) if (row.provider === providerId) ids.add(row.id);
+			for (const rows of [listed, this.#customModelOverlays, this.#runtimeModelOverlays]) {
+				for (const row of rows) if (row.provider === providerId) ids.add(row.id);
+			}
 			return ids;
 		}
-		const endpoint = this.#providerOverrides.get(providerId)?.baseUrl;
+		const listedRowRule = GATEWAY_LISTED_ROW_RULES[providerId];
+		const declared = listedRowRule ? this.#declaredAtEndpoint(providerId) : undefined;
 		// The id the gateway lists a row under, where discovery mapped it to a bare id.
 		const listedWire = new Set<string>();
 		for (const row of listed) {
-			if (row.provider === providerId) listedWire.add(row.requestModelId ?? row.id);
+			if (row.provider !== providerId) continue;
+			const wire = row.requestModelId ?? row.id;
+			if (listedRowRule && declared && !listedRowRule(row) && !declared.has(row.id) && !declared.has(wire)) {
+				continue;
+			}
+			ids.add(row.id);
+			listedWire.add(wire);
 		}
+		for (const row of this.#runtimeModelOverlays) if (row.provider === providerId) ids.add(row.id);
+		const endpoint = this.#providerOverrides.get(providerId)?.baseUrl;
 		for (const row of this.#customModelOverlays) {
 			if (row.provider !== providerId) continue;
 			const elsewhere =
