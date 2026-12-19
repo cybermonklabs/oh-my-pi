@@ -160,12 +160,26 @@ export class YieldQueue {
 		}
 	}
 
-	/** Ends {@link holdInside}: the next delivery (an explicit request's run) takes the held entries, once. */
-	releaseHeld(): void {
+	/**
+	 * Ends {@link holdInside}: the next delivery (an explicit request's run) takes the held entries, once. Returns the
+	 * restore of that hold, for an explicit run that fails to start: the entries it released and still queued are held
+	 * again, in place.
+	 */
+	releaseHeld(): () => void {
+		const holding = this.#holdingInside;
+		const released: StoredEntry[] = [];
 		this.#holdingInside = false;
 		for (const entries of this.#entries.values()) {
-			for (const entry of entries) entry.held = undefined;
+			for (const entry of entries) {
+				if (!entry.held) continue;
+				entry.held = undefined;
+				released.push(entry);
+			}
 		}
+		return () => {
+			if (holding) this.#holdingInside = true;
+			for (const entry of released) entry.held = true;
+		};
 	}
 
 	/** Arrange an idle flush for entries queued near the end of a streaming run. */

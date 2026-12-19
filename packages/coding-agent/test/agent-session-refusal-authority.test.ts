@@ -38,6 +38,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
@@ -1242,4 +1243,122 @@ describe("an explicit prompt the usage check blocks at its setup", () => {
 		await personPrompt(h);
 		expect(lastRequestCounts(h.provider.sent(), [HELD_TEXT, HELD_TURN])).toEqual([1, 1]);
 	});
+});
+
+describe("an explicit request whose run fails to start after its release", () => {
+	// Failure mode: the request released the held input, then stopped (an abort, a failed setup compaction, a retry
+	// whose continuation fails to start) before a run took the queue; nothing put the hold back, so the next run with its
+	// own input (a peer's message) carries the input and an unmarked prompt starts a model call.
+	it.each(["an abort", "a failed setup compaction", "a failed retry start"] as const)(
+		"holds the released input again after %s: no automatic call takes it, the next explicit prompt carries it once",
+		async exit => {
+			const h = await startSession();
+			const afterRefusal = await refuseRun(h);
+			expectRefused(h);
+			const afterSeed = await seedHeld(h);
+			expect(afterSeed).toBe(afterRefusal);
+
+			if (exit === "a failed retry start") {
+				vi.spyOn(h.s.agent, "continue").mockRejectedValueOnce(new Error("continuation start failed"));
+				expect(await h.s.retry()).toBe(true);
+			} else {
+				let aborting: Promise<void> | undefined;
+				vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+					async () => {
+						if (exit === "an abort") aborting = h.s.abort();
+						else throw new Error("setup compaction failed");
+					},
+				);
+				await h.s.prompt(ENTRY, { origin: "outside" }).catch(() => {});
+				await aborting;
+			}
+			await h.settle();
+			expect(h.provider.requests.length).toBe(afterSeed);
+
+			await h.s.deliverIrcMessage({
+				id: "peer-after-exit",
+				from: "peer",
+				to: "main",
+				body: "Peer message",
+				ts: Date.now(),
+			});
+			await h.s.prompt(AUTOMATIC);
+			await h.settle();
+			const automatic = h.provider.requests.slice(afterSeed).map(request => request.messages);
+			expect({
+				requests: automatic.length,
+				heldText: mentions(automatic, HELD_TEXT),
+				heldTurn: mentions(automatic, HELD_TURN),
+				automaticPrompt: mentions(automatic, AUTOMATIC),
+			}).toEqual({ requests: 1, heldText: false, heldTurn: false, automaticPrompt: false });
+
+			await personPrompt(h);
+			expect(lastRequestCounts(h.provider.sent(), [HELD_TEXT, HELD_TURN])).toEqual([1, 1]);
+		},
+	);
+});
+
+describe("outside input that arrives while an explicit prompt's setup holds its release", () => {
+	const ARRIVAL = "Outside input that arrived during the prompt's setup";
+
+	// Failure mode: the prompt released the held input, then awaits in its setup before its run starts; a peer's message
+	// or a job's result arriving then starts a run of its own first, and that run carries the released input.
+	it.each(["a peer's IRC message", "a job's result"] as const)(
+		"starts no run for %s before the prompt's run, which carries the held input once",
+		async source => {
+			const h = await startSession();
+			await refuseRun(h);
+			const afterSeed = await seedHeld(h);
+			const runsBefore = h.runs();
+			const reached = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(async () => {
+				reached.resolve();
+				await gate.promise;
+			});
+			const person = h.s.prompt(PERSON, { origin: "outside" });
+			await reached.promise;
+
+			let delivered: Promise<unknown>;
+			if (source === "a peer's IRC message") {
+				delivered = h.s.deliverIrcMessage({
+					id: "peer-in-setup",
+					from: "peer",
+					to: "main",
+					body: ARRIVAL,
+					ts: Date.now(),
+				});
+			} else {
+				h.s.yieldQueue.register<string>("job-result", {
+					build: entries => ({
+						role: "custom",
+						customType: "job-result",
+						content: entries.join("\n"),
+						display: false,
+						attribution: "agent",
+						timestamp: Date.now(),
+					}),
+					outside: true,
+				});
+				delivered = h.s.yieldQueue.enqueueWithReceipt("job-result", ARRIVAL);
+			}
+			// Room for a run the arrival could start: a job result's idle flush waits a millisecond first.
+			await scheduler.wait(20);
+			expect({ requests: h.provider.requests.length, runs: h.runs() }).toEqual({
+				requests: afterSeed,
+				runs: runsBefore,
+			});
+			if (source === "a peer's IRC message") expect(await delivered).toBe("injected");
+
+			gate.resolve();
+			await person;
+			await delivered;
+			await h.settle();
+			const fresh = h.provider.requests.slice(afterSeed).map(request => request.messages);
+			expect({
+				first: [PERSON, HELD_TEXT, HELD_TURN].map(text => (fresh[0] ?? "").split(text).length - 1),
+				arrived: mentions(fresh, ARRIVAL),
+			}).toEqual({ first: [1, 1, 1], arrived: true });
+		},
+	);
 });
