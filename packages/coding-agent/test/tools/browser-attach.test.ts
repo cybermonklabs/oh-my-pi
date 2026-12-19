@@ -21,8 +21,10 @@ import {
 	findReusableCdp,
 	gracefulKillTreeOnce,
 	pickElectronTarget,
-	probeCdpStatus,
+	probeCdp,
 	resolveSpawnArgs,
+	setProbeClockForTest,
+	waitForCdp,
 	waitForMainFrame,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import {
@@ -48,6 +50,7 @@ import {
 } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable, chromiumDevToolsListening } from "./chromium-probe";
+import { driveProbeClock, ManualProbeClock, RequestCounter } from "./manual-probe-clock";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 let sharedHeadless: BrowserHandle | undefined;
@@ -291,7 +294,10 @@ describe("pickElectronTarget", () => {
 				const title = await prelude.invoke({ action: "run", name, code: "return await tab.title();" }, context);
 				expect(title.details).toMatchObject({ value: "First attached page" });
 				await prelude.invoke({ action: "close", name, kill: true }, context);
-				expect(await probeCdpStatus(`${cdpUrl}/json/version`, { timeoutMs: 1500 })).toBe(200);
+				expect(await probeCdp(`${cdpUrl}/json/version`, { timeoutMs: 1500, readBody: false })).toMatchObject({
+					kind: "response",
+					response: { status: 200 },
+				});
 			} finally {
 				controller.abort();
 				restoreWait?.();
@@ -797,7 +803,9 @@ describe("pickElectronTarget", () => {
 				const title = await invoke({ action: "run", name: borrowedName, code: "return await tab.title();" });
 				expect(title.details).toMatchObject({ value: "Borrowed" });
 				await invoke({ action: "close", name: borrowedName, kill: true });
-				expect(await probeCdpStatus(`http://127.0.0.1:${port}/json/version`, { timeoutMs: 1500 })).toBe(200);
+				expect(
+					await probeCdp(`http://127.0.0.1:${port}/json/version`, { timeoutMs: 1500, readBody: false }),
+				).toMatchObject({ kind: "response", response: { status: 200 } });
 			} finally {
 				await invoke({ action: "close", name: ownedName, kill: true }).catch(() => {});
 				await invoke({ action: "close", name: borrowedName, kill: true }).catch(() => {});
@@ -1616,7 +1624,7 @@ describe("attach hardening", () => {
 	});
 });
 
-describe("probeCdpStatus", () => {
+describe("probeCdp", () => {
 	// Regression for #8567: a local proxy (Clash, corporate) 502s internal
 	// loopback addresses, so a bare fetch()/node:http probe misreports a healthy
 	// CDP daemon as dead. The raw-TCP probe must ignore HTTP_PROXY entirely.
@@ -1627,8 +1635,11 @@ describe("probeCdpStatus", () => {
 		process.env.HTTP_PROXY = `http://127.0.0.1:${proxy.port}`;
 		process.env.http_proxy = `http://127.0.0.1:${proxy.port}`;
 		try {
-			const status = await probeCdpStatus(`http://127.0.0.1:${cdp.port}/json/version`, { timeoutMs: 1500 });
-			expect(status).toBe(200);
+			const outcome = await probeCdp(`http://127.0.0.1:${cdp.port}/json/version`, {
+				timeoutMs: 1500,
+				readBody: false,
+			});
+			expect(outcome).toEqual({ kind: "response", response: { status: 200, body: "" } });
 		} finally {
 			// Bun's fetch never unlearns a deleted proxy var: `delete process.env.X`
 			// (or assigning undefined) leaves the proxy active process-wide, silently
@@ -1646,29 +1657,136 @@ describe("probeCdpStatus", () => {
 	test("surfaces a non-2xx status from a live endpoint", async () => {
 		const server = Bun.serve({ port: 0, fetch: () => new Response("nope", { status: 503 }) });
 		try {
-			const status = await probeCdpStatus(`http://127.0.0.1:${server.port}/json/version`, { timeoutMs: 1500 });
-			expect(status).toBe(503);
+			const outcome = await probeCdp(`http://127.0.0.1:${server.port}/json/version`, {
+				timeoutMs: 1500,
+				readBody: false,
+			});
+			expect(outcome).toEqual({ kind: "response", response: { status: 503, body: "" } });
 		} finally {
 			await server.stop(true);
 		}
 	});
 
-	test("returns null when the endpoint is unreachable", async () => {
+	test("reports a refused connection as absent", async () => {
 		const port = await findFreeCdpPort();
-		const status = await probeCdpStatus(`http://127.0.0.1:${port}/json/version`, { timeoutMs: 500 });
-		expect(status).toBeNull();
+		expect(await probeCdp(`http://127.0.0.1:${port}/json/version`, { timeoutMs: 500, readBody: false })).toEqual({
+			kind: "absent",
+		});
 	});
 
-	test("returns null when the request is already aborted", async () => {
+	test("reports a request already aborted as aborted", async () => {
 		const server = Bun.serve({ port: 0, fetch: () => new Response("{}", { status: 200 }) });
 		try {
-			const status = await probeCdpStatus(`http://127.0.0.1:${server.port}/json/version`, {
+			const outcome = await probeCdp(`http://127.0.0.1:${server.port}/json/version`, {
 				timeoutMs: 1500,
+				readBody: false,
 				signal: AbortSignal.abort(),
 			});
-			expect(status).toBeNull();
+			expect(outcome).toEqual({ kind: "aborted" });
 		} finally {
 			await server.stop(true);
+		}
+	});
+});
+
+describe("an endpoint that answers every probe past its bound", () => {
+	// The answer window never runs out: only the late answer, read on a probe kept open past its bound, can end the
+	// probe, however loaded the machine. A probe dropped at its bound fails the test.
+	beforeEach(() => setProbeClockForTest(new ManualProbeClock()));
+	afterEach(() => setProbeClockForTest(undefined));
+
+	test("is read by waitForCdp instead of timing out", async () => {
+		// Real time on purpose: the 2 s bound under test is the interval at which the old probe gave up.
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: async () => {
+				await Bun.sleep(2_500);
+				return Response.json({ Browser: "Chrome/150.0.7871.24" });
+			},
+		});
+		try {
+			await waitForCdp(`http://127.0.0.1:${server.port}`, 5_000);
+		} finally {
+			await server.stop(true);
+		}
+	}, 10_000);
+
+	test("is reused by findReusableCdp instead of reported as running without an endpoint", async () => {
+		// Real time on purpose: the 1.5 s bound under test is the interval at which the old probe gave up.
+		const cdp = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: async () => {
+				await Bun.sleep(2_000);
+				return new Response("{}");
+			},
+		});
+		const profile = path.join(os.tmpdir(), `omp-cdp-late-${crypto.randomUUID()}`);
+		const existing = await spawnDisposableExecutable([
+			`--user-data-dir=${profile}`,
+			`--remote-debugging-port=${cdp.port}`,
+		]);
+		try {
+			expect(await findReusableCdp(existing.path, { appArgs: [`--user-data-dir=${profile}`] })).toEqual({
+				cdpUrl: `http://127.0.0.1:${cdp.port}`,
+				pid: existing.pid,
+			});
+		} finally {
+			await existing.close();
+			await cdp.stop(true);
+		}
+	}, 10_000);
+});
+
+describe("an endpoint that accepts connections and answers no request", () => {
+	let clock: ManualProbeClock;
+	let requests: RequestCounter;
+	let stuck: Bun.Server<undefined>;
+
+	beforeEach(() => {
+		clock = new ManualProbeClock();
+		requests = new RequestCounter();
+		setProbeClockForTest(clock);
+		stuck = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => {
+				requests.hit();
+				return new Promise<Response>(() => {});
+			},
+		});
+	});
+
+	afterEach(async () => {
+		setProbeClockForTest(undefined);
+		await stuck.stop(true);
+	});
+
+	test("fails waitForCdp saying it did not answer", async () => {
+		const url = `http://127.0.0.1:${stuck.port}`;
+		const error = await driveProbeClock(clock, requests, rejectionOf(waitForCdp(url, 5_000)));
+		expect((error as Error).message).toBe(`CDP endpoint ${url} did not answer within 5s: it is busy or stuck.`);
+	});
+
+	test("is not taken for an instance without a CDP endpoint by findReusableCdp", async () => {
+		const profile = path.join(os.tmpdir(), `omp-cdp-stuck-${crypto.randomUUID()}`);
+		const existing = await spawnDisposableExecutable([
+			`--user-data-dir=${profile}`,
+			`--remote-debugging-port=${stuck.port}`,
+		]);
+		try {
+			const error = await driveProbeClock(
+				clock,
+				requests,
+				rejectionOf(findReusableCdp(existing.path, { appArgs: [`--user-data-dir=${profile}`] })),
+			);
+			const name = path.basename(existing.path);
+			expect((error as Error).message).toBe(
+				`Cannot launch ${name} because it is already running (pid ${existing.pid}) and its CDP endpoint on port ${stuck.port} did not answer within 10s: it is busy or stuck. Retry once it answers, or close ${name}.`,
+			);
+		} finally {
+			await existing.close();
 		}
 	});
 });

@@ -343,22 +343,10 @@ export async function answerCdp(
 }
 
 /**
- * Proxy-proof loopback probe resolving to the response status code, or null
- * when the endpoint is unreachable, aborted, malformed, or slow past `timeoutMs`.
- * {@link probeCdp} tells those apart.
- */
-export async function probeCdpStatus(
-	url: string,
-	opts: { timeoutMs: number; signal?: AbortSignal },
-): Promise<number | null> {
-	const outcome = await probeCdp(url, { ...opts, readBody: false });
-	return outcome.kind === "response" ? outcome.response.status : null;
-}
-
-/**
- * Proxy-proof loopback probe that also reads the response body (for endpoints
- * whose non-2xx answer carries state, like the relay's 503). Null on the same
- * conditions as {@link probeCdpStatus}.
+ * Proxy-proof loopback probe that also reads the response body, or null when
+ * the endpoint is unreachable, aborted, malformed, or slow past `timeoutMs`
+ * ({@link probeCdp} tells those apart). Only for an error message's detail:
+ * a decision that starts or stops something reads {@link answerCdp} instead.
  */
 export async function probeCdpResponse(
 	url: string,
@@ -368,19 +356,35 @@ export async function probeCdpResponse(
 	return outcome.kind === "response" ? outcome.response : null;
 }
 
-/** Poll `${cdpUrl}/json/version` until it responds with 200, with abort + timeout support. */
+/**
+ * Poll `${cdpUrl}/json/version` until it responds with 200, with abort + timeout support. A probe unanswered
+ * 2 s after it was sent stays open while others go out beside it ({@link answerCdp}), until `timeoutMs`, so an
+ * endpoint that answers every request late is still read; a refused connection or another status is polled
+ * again, as an endpoint not listening yet.
+ */
 export async function waitForCdp(cdpUrl: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	const probeUrl = `${cdpUrl.replace(/\/+$/, "")}/json/version`;
 	let lastStatus: number | null = null;
+	let unanswered = false;
 	while (Date.now() < deadline) {
 		throwIfAborted(signal);
-		const status = await probeCdpStatus(probeUrl, { timeoutMs: 2000, signal });
-		if (status !== null && status >= 200 && status < 300) return;
-		lastStatus = status;
+		const answer = await answerCdp(probeUrl, {
+			probeTimeoutMs: 2000,
+			readBody: false,
+			signal,
+			windowMs: Math.max(1, deadline - Date.now()),
+		});
+		if (answer.kind === "response" && answer.response.status >= 200 && answer.response.status < 300) return;
+		lastStatus = answer.kind === "response" ? answer.response.status : null;
+		unanswered = answer.kind === "unanswered";
+		if (unanswered) break;
 		await Bun.sleep(150);
 	}
 	throwIfAborted(signal);
+	if (unanswered) {
+		throw new ToolError(`CDP endpoint ${cdpUrl} did not answer within ${timeoutMs / 1000}s: it is busy or stuck.`);
+	}
 	throw new ToolError(
 		`Timed out waiting for CDP endpoint ${cdpUrl}${lastStatus !== null ? `: HTTP ${lastStatus}` : ""}`,
 	);
@@ -502,10 +506,21 @@ function normalizeUserDataDir(userDataDir: string): string {
 	return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
-/** One-shot probe: returns true when `/json/version` answers 200 within the timeout. */
-async function probeCdpAt(port: number, signal?: AbortSignal): Promise<boolean> {
-	const status = await probeCdpStatus(`http://127.0.0.1:${port}/json/version`, { timeoutMs: 1500, signal });
-	return status !== null && status >= 200 && status < 300;
+/**
+ * Whether `/json/version` on `port` answers: `answered` on a 2xx within the
+ * answer window ({@link answerCdp}), `absent` on a refusal or any other
+ * answer, `unanswered` when nothing answered within the window.
+ */
+async function probeCdpAt(port: number, signal?: AbortSignal): Promise<"answered" | "absent" | "unanswered"> {
+	const answer = await answerCdp(`http://127.0.0.1:${port}/json/version`, {
+		probeTimeoutMs: 1500,
+		readBody: false,
+		signal,
+	});
+	if (answer.kind === "unanswered") return "unanswered";
+	return answer.kind === "response" && answer.response.status >= 200 && answer.response.status < 300
+		? "answered"
+		: "absent";
 }
 
 /**
@@ -678,6 +693,8 @@ export async function findReusableCdp(
 	}
 	const candidateArgs: string[][] = [];
 	let hasUnreadableCandidate = false;
+	// A running instance whose CDP endpoint answered nothing within the window: busy or stuck, not endpoint-less.
+	let unanswered: { pid: number; port: number } | undefined;
 	for (const process of candidates) {
 		let args: string[];
 		try {
@@ -699,9 +716,9 @@ export async function findReusableCdp(
 		}
 		const port = findCdpPortInArgs(args);
 		if (port === null) continue;
-		if (await probeCdpAt(port, options.signal)) {
-			return { cdpUrl: `http://127.0.0.1:${port}`, pid: process.pid };
-		}
+		const presence = await probeCdpAt(port, options.signal);
+		if (presence === "answered") return { cdpUrl: `http://127.0.0.1:${port}`, pid: process.pid };
+		if (presence === "unanswered") unanswered ??= { pid: process.pid, port };
 	}
 	const canLaunchIsolatedProfile =
 		normalizedRequestedUserDataDir !== null &&
@@ -716,6 +733,11 @@ export async function findReusableCdp(
 		});
 	if (!canLaunchIsolatedProfile && candidates.length > 0) {
 		const name = path.basename(exe);
+		if (unanswered) {
+			throw new ToolError(
+				`Cannot launch ${name} because it is already running (pid ${unanswered.pid}) and its CDP endpoint on port ${unanswered.port} did not answer within ${CDP_ANSWER_WINDOW_MS / 1000}s: it is busy or stuck. Retry once it answers, or close ${name}.`,
+			);
+		}
 		throw new ToolError(
 			`Cannot launch ${name} because it is already running without a reusable CDP endpoint. Close ${name}, relaunch it with --remote-debugging-port, or pass app.cdp_url for an existing endpoint.`,
 		);
