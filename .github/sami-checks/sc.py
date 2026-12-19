@@ -4,8 +4,9 @@
   sc.py plan                       GITHUB_OUTPUT lines: the commit, the rows and jobs that run, the job matrices, the controls
   sc.py shard WHO N K META WEIGHTS the pi-shell test binaries of shard N of K, one "id<TAB>path" a line
   sc.py ts-small                   the small TypeScript suites, one "unit<TAB>dir<TAB>bound<TAB>args" a line
-  sc.py sweep NAME TOKEN           kills every process whose environment holds NAME=TOKEN (what a unit left
-                                   running, in any session); prints how many it found
+  sc.py reap REPORT COMMAND...     runs COMMAND as a child subreaper's child; after it, ends every process it
+                                   left (in any session) and writes them to REPORT; exits as COMMAND did
+  sc.py retry-cleanup RESULT CLEANUP LABEL   adds a retry's reap REPORT (CLEANUP) to the unit's RESULT
   sc.py libtest LOG EXIT SECS ROW UNIT WHO   one libtest binary's result (JSON on stdout)
   sc.py nextest JUNIT EXIT SECS ROW UNIT WHO one nextest run's result
   sc.py gv-control LOG EXIT SECS ROW UNIT WHO the map-limit control: gv-libtest, UNKNOWN unless each ORPHAN_CONTROL_TESTS test ran
@@ -26,7 +27,7 @@
   sc.py skip-forms TREE NOT_MARKERS        each print of TREE/crates that says skip is read or named (JSON)
   sc.py skip-lines RESULTS NOT_MARKERS     each skip line a passing test printed is read or named (JSON)
   sc.py flaky-failed RESULT KNOWN          the failed tests of one result with a `flaky: ` entry, one a line
-  sc.py retried RESULT TEST REPORT SHAPE [SCOPE]   adds one retry (pass, partial, skip or fail) to RESULT;
+  sc.py retried RESULT TEST REPORT SHAPE [SCOPE [ATTEMPT]]   adds one retry (pass, partial, skip or fail) to RESULT;
                                            SCOPE whole-unit (the default) or own-process (nextest)
   sc.py junit-merge OUT JUNIT...           one JUnit report of several (nextest.sh's two passes)
   sc.py selftest                           the counters and the summary against hand-made inputs
@@ -94,11 +95,13 @@ step whose findings file is missing or was cut short reads UNKNOWN, named under 
 step whose job did not run reads NOT RUN, which is no gap.
 """
 
+import contextlib
 import fnmatch
 import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -119,9 +122,10 @@ TS_SMALL = (
     ("ci-release-publish", ".", 300, ["./scripts/ci-release-publish.test.ts"]),
     ("mnemopi", "packages/mnemopi", 1200, ["--isolate", "test"]),
     # The test preload in each of the 16 test roots: a child `bun test` per root. Bun's --timeout ends
-    # only a waiting test, so each case gives its child a deadline of 90 s, then kills every process of
-    # the run (SIGTERM, SIGKILL 2 s later, 2 s for the pipes): a hang of any kind in every root ends in
-    # about 16 x 94 s = 1504 s, and 1800 s leaves room for the run's start and its report.
+    # only a waiting test, so each case gives its child a deadline of 90 s; there its reaper ends every
+    # process of the run (SIGTERM, SIGKILL 2 s later) and exits, or the case kills the reaper 10 s later,
+    # and the pipes get 2 s: a hang of any kind in every root ends in about 16 x 94 s = 1504 s, at most
+    # 16 x 102 s = 1632 s, and 1800 s leaves room for the run's start and its report.
     ("test-preload", ".", 1800, ["./scripts/test-preload.test.ts"]),
 )
 PI_SHELL = "pi-shell"
@@ -482,41 +486,154 @@ def cmd_ts_small():
         print("\t".join([unit, d, str(bound)] + args))
 
 
-def processes_with(entry):
-    """The pids of the processes whose environment holds `entry` (b"NAME=value"), this one excluded."""
-    pids = []
+PR_SET_CHILD_SUBREAPER = 36
+
+
+def proc_stat(pid):
+    """(ppid, state, start in clock ticks since boot, name) of process `pid`, or None once it is gone."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            stat = f.read()
+    except OSError:
+        return None
+    fields = stat[stat.rindex(b")") + 2:].split()
+    return int(fields[1]), fields[0].decode(), int(fields[19]), stat[stat.index(b"(") + 1:stat.rindex(b")")].decode(errors="replace")
+
+
+def descendants(root):
+    """The live (not zombie) descendants of process `root`: {pid: (start, name)}. A process's stat is
+    readable whatever its environment or dumpable flag, so none is hidden from this."""
+    children = {}
     for name in os.listdir("/proc"):
-        if not name.isdigit() or int(name) == os.getpid():
-            continue
+        if name.isdigit():
+            st = proc_stat(name)
+            if st:
+                children.setdefault(st[0], []).append((int(name), st))
+    found, todo = {}, [root]
+    while todo:
+        for pid, (_, state, start, comm) in children.get(todo.pop(), []):
+            if state != "Z":
+                found[pid] = (start, comm)
+            todo.append(pid)
+    return found
+
+
+def signal_same(pid, start, sig):
+    """Sends `sig` to process `pid` only while it is the process that started at `start`; whether it was sent.
+
+    The pidfd is opened before the start is read again, so when the two match it names that process. A pid
+    reused since the scan is signalled only by a process that started in the same clock tick (10 ms) as the
+    one the scan found, after that one ended: a full pid wrap within a tick. A refusal other than "gone"
+    (EPERM, for a process that changed its user) is raised for the caller to report."""
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return False
+    try:
+        st = proc_stat(pid)
+        if st is None or st[2] != start:
+            return False
+        signal.pidfd_send_signal(fd, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def end_below(root, grace=2.0, rounds=50):
+    """Ends every process below `root`, a child subreaper whose own command has exited and been reaped:
+    SIGTERM, then after `grace` seconds SIGKILL each 0.1 s, reaping each child that ends (as init would).
+    Scans of /proc only find whom to signal: a scan can miss a process that forks and exits while it reads.
+    It is done when the kernel says `root` has no child left (`waitpid` raises ECHILD); every process below
+    `root` is a child of it or below one, so none is left. (["<pid> <name>" of each process it found, marked
+    when it still runs or a signal to it was refused], whether the kernel said none is left, and None or a
+    note that the kernel still names a child no scan found, which names no process.)
+
+    A scan skips a zombie, and so a zombie thread-group leader whose other threads still run: it is then
+    never signalled, the kernel still names it, and the report stays incomplete."""
+    found, termed, refused, hard_at = {}, set(), {}, time.monotonic() + grace
+
+    def none_left():
         try:
-            with open(f"/proc/{name}/environ", "rb") as f:
-                environ = f.read()
-        except OSError:  # gone, or another user's
-            continue
-        if b"\0" + entry + b"\0" in b"\0" + environ:
-            pids.append(int(name))
-    return pids
-
-
-def sweep(name, token):
-    """Kills every process whose environment holds NAME=TOKEN, until none is left; the count it found.
-
-    ts.sh gives each unit's `bun test` a token of its own. Every process the run starts inherits it,
-    in any process group or session and after its parent is gone, so this ends what `timeout` cannot
-    reach: a child in a session of its own, or one left when the runner itself was killed."""
-    entry, found = f"{name}={token}".encode(), set()
-    for _ in range(50):
-        pids = processes_with(entry)
-        if not pids:
-            return len(found)
-        for pid in pids:
-            try:
-                os.kill(pid, 9)
-            except ProcessLookupError:
+            while os.waitpid(-1, os.WNOHANG)[0] > 0:
                 pass
-        found.update(pids)
+        except ChildProcessError:
+            return True
+        return False
+
+    for _ in range(int(grace / 0.1) + rounds):
+        if none_left():
+            return [f"{pid} {comm}" for (pid, _), comm in found.items()], True, None
+        hard = time.monotonic() >= hard_at
+        for pid, (start, comm) in descendants(root).items():
+            found[(pid, start)] = comm
+            if hard or (pid, start) not in termed:
+                try:
+                    signal_same(pid, start, signal.SIGKILL if hard else signal.SIGTERM)
+                except OSError as e:
+                    refused[(pid, start)] = e.strerror
+                termed.add((pid, start))
         time.sleep(0.1)
-    raise RuntimeError(f"processes with {name}={token} outlived 50 SIGKILLs: {sorted(processes_with(entry))}")
+    # The last kill may have ended the last child after the last round's wait.
+    if none_left():
+        return [f"{pid} {comm}" for (pid, _), comm in found.items()], True, None
+    left = descendants(root)
+
+    def mark(pid, start):
+        if pid not in left:
+            return ""
+        return f" (still running; signal refused: {refused[(pid, start)]})" if (pid, start) in refused else " (still running)"
+
+    named = [f"{pid} {comm}{mark(pid, start)}" for (pid, start), comm in found.items()]
+    named += [f"{pid} {comm} (still running)" for pid, (start, comm) in left.items() if (pid, start) not in found]
+    return named, False, None if left else "a child the kernel still names, which no scan found"
+
+
+def cmd_reap(report, *cmd):
+    """ts.sh's run of one `bun test`: COMMAND runs as the child of this process, a child subreaper, so every
+    process the run starts stays below it until it ends, whatever session, group or environment it has and
+    whether or not its parent is alive (`timeout` signals only its own group). Children that end are reaped
+    as they end. SIGINT or SIGTERM to this process (a local Ctrl-C) is passed to COMMAND through a pidfd,
+    which `timeout` passes to its own group; only the main wait below collects COMMAND's status. When
+    COMMAND ends, every process it left is ended, and REPORT gets {"left": ["<pid> <name>", ...],
+    "complete": whether the kernel said none is left}, with "unseen" when the kernel still names a child no
+    scan found; when the cleanup itself fails, "complete": false and "error": what failed. This exits as
+    COMMAND did."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        sys.exit(f"sc.py reap: prctl(PR_SET_CHILD_SUBREAPER): {os.strerror(ctypes.get_errno())}")
+    target, pending = [], []
+
+    def forward(signum, _frame):
+        # Never through Popen.send_signal: it polls, and a poll can collect COMMAND's status first.
+        if not target:
+            pending.append(signum)
+            return
+        with contextlib.suppress(ProcessLookupError):
+            signal.pidfd_send_signal(target[0], signum)
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, forward)
+    proc = subprocess.Popen(list(cmd))
+    target.append(os.pidfd_open(proc.pid))
+    for signum in pending:
+        forward(signum, None)
+    while True:
+        pid, status = os.waitpid(-1, 0)
+        if pid == proc.pid:
+            break
+    proc.returncode = code = os.waitstatus_to_exitcode(status)
+    try:
+        left, complete, unseen = end_below(os.getpid())
+        error = None
+    except Exception as e:  # noqa: BLE001 - any failure of the cleanup is the report's to name
+        left, complete, unseen, error = [], False, None, f"the cleanup failed: {type(e).__name__}: {e}"
+    with open(report, "w", encoding="utf-8") as f:
+        json.dump({"left": left, "complete": complete} | ({"error": error} if error else {})
+                  | ({"unseen": unseen} if unseen else {}), f)
+    sys.exit(code if code >= 0 else 128 - code)
 
 
 def read_weights(path, who):
@@ -907,24 +1024,93 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
     return skip_verdict(r("FAIL" if failures else "PASS"))
 
 
-def parse_bun(junit, log, exit_code, secs, row, unit):
+def add_cleanup(res, cleanup, label="the run"):
+    """Adds `sc.py reap`'s REPORT `cleanup` of one run (`label`: the run, or retry N) to result `res`: each
+    process the run left is named in `leftovers`; a report that is missing, unreadable or not complete sets
+    `cleanup_verified` false, keeps why in `cleanup_notes` and the note, and a PASS or KNOWN reads UNKNOWN.
+    The summary applies the same rule after each of its own promotions (to KNOWN or PASS). A complete report
+    keeps a unit's verdict. A cleanup that failed itself names its error in the report's `error`, and a child
+    the kernel names that no scan found is its `unseen`; neither is a process the run left. A report is read
+    only when it is whole and agrees with itself: `complete` true or false, `left` a list of process names,
+    `error` and `unseen` text when present; beside `complete: true` no `error` or `unseen` key at all,
+    whatever its value, and no process in `left` marked still running. Any other report leaves the cleanup
+    unverified, with the reason; the reader never raises on it."""
+    left, complete, error, unseen = [], False, None, None
+    try:
+        with open(cleanup, encoding="utf-8") as f:
+            rep = json.load(f)
+        problems = []
+    except (OSError, ValueError) as e:
+        rep, problems = {}, [f"wrote no readable report ({e})"]
+    if not problems:
+        if not isinstance(rep, dict):
+            problems.append(f"its report is {json.dumps(rep)}, not an object")
+            rep = {}
+        left, complete = rep.get("left"), rep.get("complete")
+        if not isinstance(complete, bool):
+            problems.append(f"its report's `complete` is {json.dumps(complete)}, not true or false")
+        if not (isinstance(left, list) and all(isinstance(e, str) for e in left)):
+            problems.append(f"its report's `left` is {json.dumps(left)}, not a list of processes")
+            left = []
+        for key in ("error", "unseen"):
+            if key not in rep:
+                continue
+            if not isinstance(rep[key], str):
+                problems.append(f"its report's `{key}` is {json.dumps(rep[key])}, not text")
+            elif key == "error":
+                error = rep[key]
+            else:
+                unseen = rep[key]
+            if complete is True:
+                problems.append(f"its report says complete and also has `{key}`: {json.dumps(rep[key])}")
+        running = [e for e in left if "(still running" in e]
+        if complete is True and running:
+            problems.append("its report says complete and marks a process still running: " + ", ".join(running))
+        complete = complete is True and not problems
+    if problems:
+        why = f"the cleanup after {label}: " + "; ".join(problems)
+    elif not complete:
+        why = (f"{error} (after {label})" if error else f"{unseen} (after {label})" if unseen
+               else f"processes {label} left are not all gone: " + ", ".join(left))
+    else:
+        why = ""
+    res["leftovers"] = res.get("leftovers", []) + ([f"{label}: {p}" for p in left] if label != "the run" else left)
+    res["cleanup_verified"] = res.get("cleanup_verified", True) and complete
+    if not complete:
+        note = f"cleanup unverified: {why}"
+        res["cleanup_notes"] = res.get("cleanup_notes", []) + [note]
+        res["note"] = f"{res['note']}; {note}" if res.get("note") else note
+        if res["status"] in ("PASS", "KNOWN"):
+            res["status"] = "UNKNOWN"
+    return res
+
+
+def cmd_retry_cleanup(result_path, cleanup, label):
+    """ts.sh, after a retry of a unit: adds the retry's cleanup report to the unit's result (add_cleanup), so a
+    failure that reads KNOWN from a retry does not hide a retry that left processes or wrote no report."""
+    r = add_cleanup(json.load(open(result_path, encoding="utf-8")), cleanup, label)
+    r["cleanup_records"] = r.get("cleanup_records", []) + [label]
+    json.dump(r, open(result_path, "w", encoding="utf-8"))
+
+
+def parse_bun(junit, log, exit_code, secs, row, unit, cleanup=None):
+    """One `bun test` run's result; with `cleanup`, `sc.py reap`'s REPORT of the run, read by add_cleanup."""
     try:
         text = open(log, encoding="utf-8", errors="replace").read()
     except OSError:
         text = ""
     res = parse_junit(junit, exit_code, secs, row, unit, "runner", (0,), (1,))
     m = re.search(r"^Ran (\d+) tests? across (\d+) files?\.", text, re.M)
+    # bun's own counts must agree with what the JUnit reader counted.
+    own = {k: int(n) for n, k in re.findall(r"^\s*(\d+) (pass|fail)\s*$", text, re.M)}
     if res["status"] != "UNKNOWN" and not m:
         res["status"] = "UNKNOWN"
         res["note"] = "bun ended without its summary line (`Ran N tests across M files.`), so the files after its last output never ran"
-        return res
-    # bun's own counts must agree with what the JUnit reader counted.
-    own = {k: int(n) for n, k in re.findall(r"^\s*(\d+) (pass|fail)\s*$", text, re.M)}
-    if res["status"] != "UNKNOWN" and (own.get("pass"), own.get("fail", 0)) != (res["passed"] + len(res["self_skipped"]), res["failed"]):
+    elif res["status"] != "UNKNOWN" and (own.get("pass"), own.get("fail", 0)) != (res["passed"] + len(res["self_skipped"]), res["failed"]):
         res["status"] = "UNKNOWN"
         res["note"] = (f"bun counts {own.get('pass')} pass and {own.get('fail', 0)} fail, the JUnit report "
                        f"{res['passed'] + len(res['self_skipped'])} and {res['failed']}")
-    return res
+    return res if cleanup is None else add_cleanup(res, cleanup)
 
 
 def parse_plain(exit_code, secs, row, unit, log):
@@ -1749,7 +1935,7 @@ def flaky_failed(result_path, known_path):
             if (known_reason(known, r["row"], r["who"], r["unit"], f) or "").startswith("flaky: ")]
 
 
-def record_retry(result_path, test, report, shape, scope="whole-unit"):
+def record_retry(result_path, test, report, shape, scope="whole-unit", attempt=None):
     """Reads one retry and adds to the result's `retries` for `test`: the outcome, how many of the
     unit's tests the retry ran, `shape` (the script's words for how it ran) and `scope`. REPORT is a
     libtest log or a JUnit report (nextest, bun). The outcome is `pass`, `partial`, `skip` (it passed
@@ -1758,7 +1944,8 @@ def record_retry(result_path, test, report, shape, scope="whole-unit"):
     threads and user), and a pass in it that did not run every test the unit ran is `partial`: a
     test alone or at another size is not the same race. With scope `own-process`, the runner gives
     each test a process of its own (nextest), so its retry alone is that same process again, as in
-    nextest's own retries; a pass then counts however many tests ran. Returns the outcome."""
+    nextest's own retries; a pass then counts however many tests ran. `attempt` names the retry that ran
+    (ts.sh's `retry N`), which the summary matches to that retry's own cleanup record. Returns the outcome."""
     if scope not in ("whole-unit", "own-process"):
         sys.exit(f"retried: scope {scope!r} is neither whole-unit nor own-process")
     outcome, ran = "fail", set()
@@ -1789,7 +1976,7 @@ def record_retry(result_path, test, report, shape, scope="whole-unit"):
     if outcome == "pass" and n < of and scope == "whole-unit":
         outcome = "partial"
     r.setdefault("retries", {}).setdefault(test, []).append(
-        {"outcome": outcome, "ran": n, "of": of, "shape": shape, "scope": scope})
+        {"outcome": outcome, "ran": n, "of": of, "shape": shape, "scope": scope} | ({"attempt": attempt} if attempt else {}))
     json.dump(r, open(result_path, "w", encoding="utf-8"))
     return outcome
 
@@ -2403,6 +2590,32 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                                                        "were not linted, each named below")
                 else:
                     r = dict(r, status="KNOWN")
+            # A unit run under `sc.py reap` (it has `cleanup_verified`) needs, for each whole-unit retry outcome,
+            # the cleanup record of the retry that produced it (its `attempt`, ts.sh's retry N, recorded by `sc.py
+            # retry-cleanup`), and of every retry before that one. A retry whose record is missing (retry-cleanup
+            # died) is a run whose cleanup nobody read; one retry's record does not stand in for another's,
+            # since each run's processes are its own. An outcome that names no attempt matches no record.
+            if "cleanup_verified" in r:
+                whole = [t for ts in r.get("retries", {}).values() for t in ts if t.get("scope") == "whole-unit"]
+                named = [m for t in whole if (m := re.fullmatch(r"retry ([1-9]\d*)", str(t.get("attempt", ""))))]
+                why = []
+                if len(named) < len(whole):
+                    why.append(f"{len(whole) - len(named)} retry outcome(s) name no attempt")
+                highest = max((int(m.group(1)) for m in named), default=0)
+                unrecorded = [f"retry {n}" for n in range(1, highest + 1) if f"retry {n}" not in r.get("cleanup_records", [])]
+                if unrecorded:
+                    why.append("no cleanup record of " + ", ".join(unrecorded))
+                if why:
+                    r = dict(r, cleanup_verified=False, cleanup_notes=r.get("cleanup_notes", []) + [
+                        "cleanup unverified: " + "; ".join(why)])
+            # One gate after every promotion above (a known failure, a known or covered self-skip): a unit
+            # whose cleanup nobody verified never reads KNOWN or PASS, and keeps the cleanup's reason.
+            if r.get("cleanup_verified") is False:
+                missing = [n for n in r.get("cleanup_notes", []) if n not in r.get("note", "")]
+                if r["status"] in ("PASS", "KNOWN"):
+                    r = dict(r, status="UNKNOWN", note=f"it would read {r['status']}, but " + "; ".join(r.get("cleanup_notes", [])))
+                elif missing:
+                    r = dict(r, note="; ".join(([r["note"]] if r.get("note") else []) + missing))
             rs.append(r)
         if key in notes and not units:
             verdict, counts = "UNKNOWN", "-"
@@ -2431,6 +2644,10 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         for r in rs:
             if r["status"] == "UNKNOWN":
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): UNKNOWN: {r['note']}")
+            if r.get("leftovers"):
+                details.append(f"- **{title}** `{r['unit']}` ({r['who']}): the run left {len(r['leftovers'])} process(es) "
+                               "running after it ended; the cleanup ended each one not marked still running: "
+                               + ", ".join(f"`{p}`" for p in r["leftovers"][:12]))
             # A unit that counts its findings (breakdown: the builtins-lint row, thousands of them)
             # lists the first of each kind here; its section below counts them all by lint and file.
             cap = LISTED_PER_KIND if "breakdown" in r else None
@@ -2930,6 +3147,89 @@ def selftest():
     with open(blog2, "w") as f:
         f.write(" 2 pass\n 1 fail\nRan 3 tests across 1 file. [2.00s]\n")
     check("bun counts that differ from the JUnit report", parse_bun(ju, blog2, "1", 1, "ts-small", "u")["status"], "UNKNOWN")
+    # The cleanup report `sc.py reap` writes beside a run: leftovers named, a passing unit still passing;
+    # a report missing or not complete leaves the cleanup unverified (a PASS reads UNKNOWN, a FAIL stays).
+    jp, bp = os.path.join(d, "bp.xml"), os.path.join(d, "bp.log")
+    with open(jp, "w") as f:
+        f.write('<testsuites><testsuite name="t.test.ts"><testcase classname="s" name="a" time="1"/></testsuite></testsuites>')
+    with open(bp, "w") as f:
+        f.write(" 1 pass\n 0 fail\nRan 1 test across 1 file. [1.00s]\n")
+
+    def bun_cleanup(rep, log=bp, junit=jp, code="0"):
+        cp = os.path.join(d, "cleanup.json")
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(cp)
+        if rep is not None:
+            with open(cp, "w") as f:
+                f.write(rep if isinstance(rep, str) else json.dumps(rep))
+        try:
+            r = parse_bun(junit, log, code, 1, "ts-small", "u", cp)
+        except Exception as e:  # noqa: BLE001 - the reader raising is the row's result
+            return f"raised {type(e).__name__}", None, False
+        return r["status"], r.get("leftovers"), r["note"].startswith("cleanup unverified") or "; cleanup unverified" in r["note"]
+
+    check("bun cleanup: none left", bun_cleanup({"left": [], "complete": True}), ("PASS", [], False))
+    check("bun cleanup: leftovers ended, named, the unit still passes",
+          bun_cleanup({"left": ["12 sleep"], "complete": True}), ("PASS", ["12 sleep"], False))
+    check("bun cleanup: a leftover that outlived the cleanup", bun_cleanup({"left": ["12 sleep (still running)"], "complete": False}),
+          ("UNKNOWN", ["12 sleep (still running)"], True))
+    check("bun cleanup: no report", bun_cleanup(None), ("UNKNOWN", [], True))
+    check("bun cleanup: a report that does not parse", bun_cleanup("{"), ("UNKNOWN", [], True))
+    # A report is read only when it is whole and agrees with itself: `complete` a boolean, `left` a list of
+    # process names, and no `error` or `unseen` beside `complete: true`.
+    check("bun cleanup: complete, with an error beside it", bun_cleanup(
+        {"left": [], "complete": True, "error": "the cleanup failed: OSError: planted"}), ("UNKNOWN", [], True))
+    check("bun cleanup: complete, with `left` not a list", bun_cleanup({"left": "", "complete": True}), ("UNKNOWN", [], True))
+    check("bun cleanup: complete, with a `left` entry that is not a name", bun_cleanup({"left": [7], "complete": True}),
+          ("UNKNOWN", [], True))
+    check("bun cleanup: complete, with an unseen child beside it",
+          bun_cleanup({"left": [], "complete": True, "unseen": "a child the kernel still names, which no scan found"}),
+          ("UNKNOWN", [], True))
+    check("bun cleanup: `complete` the text true", bun_cleanup({"left": [], "complete": "true"}), ("UNKNOWN", [], True))
+    # The keys decide, not their values: `error` or `unseen` present beside `complete: true` is a report that
+    # disagrees with itself, and so is a process marked still running in it.
+    check("bun cleanup: complete, with `error` null beside it", bun_cleanup({"left": [], "complete": True, "error": None}),
+          ("UNKNOWN", [], True))
+    check("bun cleanup: complete, with `unseen` empty beside it", bun_cleanup({"left": [], "complete": True, "unseen": ""}),
+          ("UNKNOWN", [], True))
+    check("bun cleanup: complete, with a process marked still running",
+          bun_cleanup({"left": ["12 sleep (still running)"], "complete": True}), ("UNKNOWN", ["12 sleep (still running)"], True))
+    check("bun cleanup: complete, with a process whose signal was refused",
+          bun_cleanup({"left": ["12 sleep (still running; signal refused: Operation not permitted)"], "complete": True}),
+          ("UNKNOWN", ["12 sleep (still running; signal refused: Operation not permitted)"], True))
+    # A report of the wrong shape reads unverified with its reason; the reader never raises.
+    for name, rep in (("`error` a number", {"left": [], "complete": True, "error": 5}),
+                      ("`unseen` a list", {"left": [], "complete": True, "unseen": ["x"]}),
+                      ("`unseen` an object", {"left": [], "complete": True, "unseen": {"a": 1}}),
+                      ("`error` a number, not complete", {"left": [], "complete": False, "error": 5})):
+        check(f"bun cleanup: {name}", bun_cleanup(rep), ("UNKNOWN", [], True))
+    check("bun cleanup: the report is JSON null", bun_cleanup("null"), ("UNKNOWN", [], True))
+    # A child the kernel names and no scan found is in the note, not among the processes the cleanup ended.
+    up = os.path.join(d, "unseen.cleanup")
+    with open(up, "w") as f:
+        json.dump({"left": [], "complete": False, "unseen": "a child the kernel still names, which no scan found"}, f)
+    r = parse_bun(jp, bp, "0", 1, "ts-small", "u", up)
+    check("bun cleanup: a child no scan found is in the note, not among the processes the run left",
+          (r["status"], r.get("leftovers"), "which no scan found" in r["note"]), ("UNKNOWN", [], True))
+    check("bun cleanup: a failing unit stays FAIL", bun_cleanup(None, blog, ju, "1"), ("FAIL", [], True))
+    check("bun cleanup: none given reads as before", "leftovers" in parse_bun(jp, bp, "0", 1, "ts-small", "u"), False)
+    # A cleanup that failed itself writes its error apart from the processes the run left: it names no
+    # process, and the note gives the error.
+    ep = os.path.join(d, "error.cleanup")
+    with open(ep, "w") as f:
+        json.dump({"left": [], "complete": False, "error": "the cleanup failed: OSError: planted"}, f)
+    r = parse_bun(jp, bp, "0", 1, "ts-small", "u", ep)
+    check("bun cleanup: the cleanup's own error is in the note, not among the processes the run left",
+          (r["status"], r.get("leftovers"), "the cleanup failed: OSError: planted" in r["note"]), ("UNKNOWN", [], True))
+    # ts.sh writes the cleanup report as <log>.cleanup under res/logs, beside the results the summary reads
+    # (every .json under res): it is no unit's result (named .json, the summary stopped on it: KeyError 'row').
+    lr = tempfile.mkdtemp(dir=d)
+    os.makedirs(os.path.join(lr, "logs"))
+    with open(os.path.join(lr, "u.json"), "w") as f:
+        json.dump(result("ts-small", "u", "runner", "PASS", 0, 1), f)
+    with open(os.path.join(lr, "logs", "ts-small-u.cleanup"), "w") as f:
+        json.dump({"left": [], "complete": True}, f)
+    check("bun cleanup: the report ts.sh writes beside a result is not read as one", [r["unit"] for r in load_results(lr)], ["u"])
     check("check:ts timed out", parse_plain("124", 1, "checkts", "check:ts", blog)["status"], "UNKNOWN")
     check("check:ts could not run", parse_plain("127", 1, "checkts", "check:ts", blog)["status"], "UNKNOWN")
     check("check:ts failed", parse_plain("2", 1, "checkts", "check:ts", blog)["status"], "FAIL")
@@ -4054,6 +4354,133 @@ def selftest():
     check("summary exit: every row passed exits 0", (rc, ln),
           (0, "**Exit 0 (PASS)**: every row that ran passed (a KNOWN row, whose only failures are on the known-failure "
               "list, passes)."))
+    # A ts unit whose cleanup nobody verified never reads KNOWN, on either path to KNOWN, and its reason is
+    # in the summary: a FAIL whose one failure is on the known-failure list, and a flaky failure that
+    # passed in a retry whose own cleanup report is missing. The same units with complete reports read
+    # KNOWN (the controls). Each result is read as ts.sh reads it (parse_bun, retried, retry-cleanup).
+    tk = next(k for k in paths if k[0] == "ts-small")
+    tk_passing = open(paths[tk]).read()
+    cdir = tempfile.mkdtemp(dir=d)
+    fj, fl, okj = (os.path.join(cdir, n) for n in ("fail.xml", "fail.log", "ok.xml"))
+    with open(fj, "w") as f:
+        f.write('<testsuites><testsuite name="t.test.ts"><testcase classname="suite" name="planted" time="1">'
+                '<failure/></testcase></testsuite></testsuites>')
+    with open(fl, "w") as f:
+        f.write(" 0 pass\n 1 fail\nRan 1 test across 1 file. [1.00s]\n")
+    with open(okj, "w") as f:
+        f.write('<testsuites><testsuite name="t.test.ts"><testcase classname="suite" name="planted" time="1"/>'
+                '</testsuite></testsuites>')
+    complete_report = os.path.join(cdir, "complete.cleanup")
+    with open(complete_report, "w") as f:
+        json.dump({"left": [], "complete": True}, f)
+    absent_report = os.path.join(cdir, "absent.cleanup")
+
+    def report_file(report):
+        """A cleanup report given as a path, or as a dict written to a file of its own."""
+        if not isinstance(report, dict):
+            return report
+        path = os.path.join(cdir, f"given-{len(os.listdir(cdir))}.cleanup")
+        with open(path, "w") as f:
+            json.dump(report, f)
+        return path
+
+    def cleanup_summary(reason, first, retry=None):
+        """The ts unit `tk` failed `suite::planted` (known with `reason`), its run's cleanup report `first`;
+        with `retry`, a retry passed it and wrote `retry` as its report (`retry` "unrecorded": the retry's
+        pass was recorded, and its cleanup never was, as when `sc.py retry-cleanup` died). (its status,
+        whether the summary names the unverified cleanup)."""
+        kf = os.path.join(cdir, "known.txt")
+        with open(kf, "w") as f:
+            f.write(f"ts-small\trunner\t{tk[1]}\tsuite::planted\t{reason}\n")
+        json.dump(parse_bun(fj, fl, "1", 1, "ts-small", tk[1], report_file(first)), open(paths[tk], "w"))
+        if retry == "no attempt":
+            # Retry 1's cleanup was read, and the pass was saved naming no attempt (an older writer).
+            cmd_retry_cleanup(paths[tk], complete_report, "retry 1")
+            record_retry(paths[tk], "suite::planted", okj, "the unit again")
+        elif retry == "skewed":
+            # Retry 1's cleanup was read and its outcome never saved; retry 2's pass was saved and its
+            # cleanup never read.
+            cmd_retry_cleanup(paths[tk], complete_report, "retry 1")
+            try:
+                record_retry(paths[tk], "suite::planted", okj, "the unit again", "whole-unit", "retry 2")
+            except TypeError:  # a record_retry that takes no attempt records the pass without it
+                record_retry(paths[tk], "suite::planted", okj, "the unit again")
+        elif retry is not None:
+            if retry != "unrecorded":
+                cmd_retry_cleanup(paths[tk], report_file(retry), "retry 1")
+            try:
+                record_retry(paths[tk], "suite::planted", okj, "the unit again", "whole-unit", "retry 1")
+            except TypeError:
+                record_retry(paths[tk], "suite::planted", okj, "the unit again")
+        os.environ["SC_RUST_TESTS"] = "rust_test=success rust_test_macos=success"
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                cmd_summary(res, build, kf)
+        finally:
+            os.environ.pop("SC_RUST_TESTS", None)
+            open(paths[tk], "w").write(tk_passing)
+        out = buf.getvalue()
+        line = next((ln for ln in out.splitlines() if f"`{tk[1]}` (runner): UNKNOWN" in ln), "")
+        status = "UNKNOWN" if line else "KNOWN" if f"`{tk[1]}` (runner): FAILED `suite::planted`: KNOWN" in out else "?"
+        return status, "cleanup unverified" in line
+
+    check("summary: a known failure with a complete cleanup report reads KNOWN (control)",
+          cleanup_summary("planted: known", complete_report), ("KNOWN", False))
+    check("summary: a known failure whose cleanup report is missing reads UNKNOWN, naming the cleanup",
+          cleanup_summary("planted: known", absent_report), ("UNKNOWN", True))
+    check("summary: a known failure whose cleanup report has no `complete` reads UNKNOWN, naming the cleanup",
+          cleanup_summary("planted: known", {"left": []}), ("UNKNOWN", True))
+    check("summary: a flaky failure that passed in a retry with a complete report reads KNOWN (control)",
+          cleanup_summary("flaky: planted", complete_report, complete_report), ("KNOWN", False))
+    check("summary: a flaky failure that passed in a retry whose cleanup report is missing reads UNKNOWN",
+          cleanup_summary("flaky: planted", complete_report, absent_report), ("UNKNOWN", True))
+    check("summary: a flaky failure that passed in a retry with no cleanup record of that retry reads UNKNOWN",
+          cleanup_summary("flaky: planted", complete_report, "unrecorded"), ("UNKNOWN", True))
+    check("summary: retry 1's cleanup record does not certify retry 2's pass, whose cleanup was never read",
+          cleanup_summary("flaky: planted", complete_report, "skewed"), ("UNKNOWN", True))
+    check("summary: a retry's pass that names no attempt is matched to no cleanup record",
+          cleanup_summary("flaky: planted", complete_report, "no attempt"), ("UNKNOWN", True))
+
+    def skip_summary(report, covered=False):
+        """The ts unit `tk` passed `suite::planted`, which printed `skipped: no network here`: a `skips: `
+        entry of the known-failure list (a skip-only unit the summary makes KNOWN), or with `covered` no
+        entry and the same test passing as root (the summary makes it PASS); its cleanup report is
+        `report`. (whether it reads UNKNOWN, whether that line names the unverified cleanup)."""
+        kf = os.path.join(cdir, "known.txt")
+        with open(kf, "w") as f:
+            f.write("" if covered else f"ts-small\trunner\t{tk[1]}\tsuite::planted\tskips: net\tskipped: no network here\n")
+        r = skip_verdict(result("ts-small", tk[1], "runner", "PASS", 0, 1, passed=1, tests=[("suite::planted", 1.0)],
+                                self_skipped=["suite::planted"],
+                                skip_lines={"suite::planted": ["skipped: no network here"]}))
+        json.dump(add_cleanup(r, report_file(report)), open(paths[tk], "w"))
+        as_root = os.path.join(res, "covered-as-root.json")
+        if covered:
+            json.dump(result("ts-small", tk[1], "root", "PASS", 0, 1, passed=1, tests=[("suite::planted", 1.0)]),
+                      open(as_root, "w"))
+        os.environ["SC_RUST_TESTS"] = "rust_test=success rust_test_macos=success"
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                cmd_summary(res, build, kf)
+        finally:
+            os.environ.pop("SC_RUST_TESTS", None)
+            open(paths[tk], "w").write(tk_passing)
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(as_root)
+        line = next((ln for ln in buf.getvalue().splitlines() if f"`{tk[1]}` (runner): UNKNOWN" in ln), "")
+        return bool(line), "cleanup unverified" in line
+
+    check("summary: a known self-skip with a complete cleanup report is not UNKNOWN (control)",
+          skip_summary(complete_report), (False, False))
+    check("summary: a known self-skip whose cleanup report is missing reads UNKNOWN, naming the cleanup",
+          skip_summary(absent_report), (True, True))
+    check("summary: a known self-skip whose cleanup report has no `complete` reads UNKNOWN, naming the cleanup",
+          skip_summary({"left": []}), (True, True))
+    check("summary: a self-skip covered by a pass as root, with a complete cleanup report, is not UNKNOWN (control)",
+          skip_summary(complete_report, covered=True), (False, False))
+    check("summary: a self-skip covered by a pass as root whose cleanup report is missing reads UNKNOWN",
+          skip_summary(absent_report, covered=True), (True, True))
     # A summary that stops before its verdict judged no row: `sc.py summary` (summary_main) exits 2,
     # and says so, for a known-failure list it cannot read and for a result with no row.
 
@@ -6054,32 +6481,186 @@ def selftest():
                         + "/sc-findings-rust-test/rust-test.tsv")[1],
           "its line 2 is no record of a findings file: 'end\\t\u00b2'")
 
-    # The sweep: a process with the token in a session of its own, and one whose parent is gone, are
-    # killed; one without the token is not.
-    token = hashlib.sha256(os.urandom(8)).hexdigest()[:16]
-    env = {**os.environ, "SC_SWEEP_TEST": token}
-    own = subprocess.Popen(["setsid", "sleep", "60"], env=env)
-    orphan_pid = int(subprocess.run(["sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"], env=env, capture_output=True,
-                                    text=True, check=True).stdout)
-    other = subprocess.Popen(["sleep", "60"])
-    time.sleep(0.2)
-    check("sweep: the processes that hold the token, in a session of their own or orphaned, counted",
-          sweep("SC_SWEEP_TEST", token), 2)
-    time.sleep(0.5)
+    # The reap, run as ts.sh runs it: the command leaves four processes, each reporting once it is ready.
+    # One leads a session of its own and ignores SIGTERM (only the SIGKILL ends it), one runs with an empty
+    # environment, one is not dumpable (no process of its user can read its environment), one is orphaned in
+    # the command's own group. Each is ended, the reap exits as the command did, and a process outside the
+    # command (`other`) is never signalled.
+    left_dir = tempfile.mkdtemp(dir=d)
+    probe = ("import ctypes, os, signal, sys, time\n"
+             "mode, out = sys.argv[1], sys.argv[2]\n"
+             "if mode in ('session', 'hidden'): os.setsid()\n"
+             "if mode == 'session': signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+             "if mode == 'hidden': ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n"
+             "st = open('/proc/self/stat').read().rsplit(')', 1)[1].split()\n"
+             "open(out + '.tmp', 'w').write(f'{os.getpid()} {st[19]} {st[3]}')\n"
+             "os.rename(out + '.tmp', out)\n"
+             "time.sleep(600)\n")
+    modes = ("session", "empty", "hidden", "orphan")
+    py = sys.executable  # an interpreter, not a version manager's shim that needs the environment `env -i` clears
+    starts = " ".join(f"{'env -i ' if m == 'empty' else ''}{py} -c \"$P\" {m} {left_dir}/{m} >/dev/null 2>&1 &" for m in modes)
+    waits = " ".join(f"n=0; while [ ! -s {left_dir}/{m} ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n + 1)); done;" for m in modes)
+    other = subprocess.Popen(["sleep", "600"])
+    reap_report = os.path.join(left_dir, "report.json")
+    took = time.monotonic()
+    reaped = subprocess.run([sys.executable, os.path.abspath(__file__), "reap", reap_report, "sh", "-c", f"{starts} {waits} exit 3"],
+                            env={**os.environ, "P": probe}, timeout=60)
+    took = time.monotonic() - took
+    ready = {m: open(p).read().split() if os.path.exists(p := os.path.join(left_dir, m)) else ["0", "0", "never ready"]
+             for m in modes}
+    with open(reap_report) as f:
+        rep = json.load(f)
+    check("reap: exits as its command did, and ends each process the command left, in any session or environment",
+          (reaped.returncode, rep["complete"], sorted(int(p.split()[0]) for p in rep["left"]),
+           [m for m, (pid, start, _) in ready.items() if (st := proc_stat(pid)) and st[1] != "Z" and st[2] == int(start)]),
+          (3, True, sorted(int(pid) for pid, _, _ in ready.values()), []))
+    check("reap: each probe was ready before the command ended: the session one led its own session",
+          (ready["session"][0] == ready["session"][2], ready["hidden"][0] == ready["hidden"][2]), (True, True))
+    check("reap: the SIGTERM-ignoring one ended at the SIGKILL, after the grace", took >= 2.0, True)
+    check("reap: a process outside the command is not signalled", other.poll(), None)
+    # More reaps, each in a process of its own (a subreaper that reaps). The scans only find whom to signal:
+    # the tree is empty when the kernel says the reap has no child left, so scans that miss a live adopted
+    # process (once, twice in a row as two fork-and-exits can make them, or every time) never certify it
+    # gone. A signal refused (EPERM, as for a descendant that changed its user) is reported, not raised; the
+    # cleanup's own failure is written as its error, apart from the processes; and SIGINT to the reap (a
+    # local Ctrl-C) reaches the command and still ends what it left and writes the report, also when it
+    # arrives after the command exited and before the reap's wait collected it.
+    me = os.path.abspath(__file__)
+    load_sc = (f"import ctypes, importlib.util, json, os, signal, subprocess, sys, time\n"
+               f"spec = importlib.util.spec_from_file_location('sc', {me!r})\n"
+               "sc = importlib.util.module_from_spec(spec); spec.loader.exec_module(sc)\n")
+    left_pid = os.path.join(left_dir, "left.pid")
 
-    def running(pid):
-        try:
-            with open(f"/proc/{pid}/stat") as f:
-                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
-        except OSError:
-            return False
+    def missed_scans(misses):
+        """end_below over a reap whose first `misses` scans (every scan for None) miss its one adopted child."""
+        script = (load_sc +
+                  "ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)\n"
+                  f"subprocess.run(['sh', '-c', 'sleep 600 >/dev/null 2>&1 & echo $! > {left_pid}'], check=True)\n"
+                  "real, calls = sc.descendants, []\n"
+                  f"misses = {misses!r}\n"
+                  "sc.descendants = lambda root: {} if not calls.append(1) and (misses is None or len(calls) <= misses) "
+                  "else real(root)\n"
+                  "out = sc.end_below(os.getpid(), grace=0.5, rounds=10)\n"
+                  "left, complete = out[0], out[1]\n"
+                  f"pid = int(open({left_pid!r}).read())\n"
+                  "st = sc.proc_stat(pid)\n"
+                  "alive = st is not None and st[1] != 'Z'\n"
+                  "print(json.dumps({'complete': complete, 'alive': alive, 'unseen_named_as_left': any('no scan found' in e for e in left)}))\n"
+                  "if alive: os.kill(pid, signal.SIGKILL)\n")
+        got = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+        return got.stdout.strip() or got.stderr[-300:]
 
-    check("sweep: each process with the token is gone, the one without it still runs",
-          (own.poll(), running(orphan_pid), other.poll()), (-9, False, None))
-    for pid in processes_with(f"SC_SWEEP_TEST={token}".encode()) + [other.pid]:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, 9)
-    own.wait()
+    check("reap: one scan that misses a live descendant does not certify the tree empty: it is ended",
+          missed_scans(1), json.dumps({"complete": True, "alive": False, "unseen_named_as_left": False}))
+    check("reap: two scans in a row that miss a live descendant do not certify the tree empty: it is ended",
+          missed_scans(2), json.dumps({"complete": True, "alive": False, "unseen_named_as_left": False}))
+    check("reap: scans that never see a live child leave the report incomplete (the kernel still names a child)",
+          missed_scans(None), json.dumps({"complete": False, "alive": True, "unseen_named_as_left": False}))
+    failed_report = os.path.join(left_dir, "failed.json")
+    failing = (load_sc +
+               "def fail(*a, **k):\n"
+               "    raise OSError('planted')\n"
+               "sc.end_below = fail\n"
+               "try:\n"
+               f"    sc.cmd_reap({failed_report!r}, 'true')\n"
+               "except SystemExit as e:\n"
+               "    print(e.code)\n")
+    got = subprocess.run([sys.executable, "-c", failing], capture_output=True, text=True, timeout=60)
+    rep = json.load(open(failed_report)) if os.path.exists(failed_report) else None
+    check("reap: a cleanup that fails itself writes its error apart from the processes the run left",
+          (got.stdout.strip(), rep), ("0", {"left": [], "complete": False, "error": "the cleanup failed: OSError: planted"}))
+    # The delayed wait: the reap's first wait for the command starts 2 s late, and SIGINT arrives after the
+    # command (sh, leaving an adopted sleep) exited and before that wait.
+    late_report, late_ready = os.path.join(left_dir, "late.json"), os.path.join(left_dir, "late.pid")
+    late = (load_sc +
+            "real_wait, waits = os.waitpid, []\n"
+            "def late_wait(pid, options):\n"
+            "    if options == 0 and not waits:\n"
+            "        waits.append(1)\n"
+            "        time.sleep(2)\n"
+            "    return real_wait(pid, options)\n"
+            "os.waitpid = late_wait\n"
+            "try:\n"
+            f"    sc.cmd_reap({late_report!r}, 'sh', '-c', 'setsid sleep 600 >/dev/null 2>&1 & echo $! > {late_ready}')\n"
+            "except SystemExit as e:\n"
+            "    print(e.code)\n")
+    late_proc = subprocess.Popen([sys.executable, "-c", late], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    for _ in range(200):
+        if os.path.exists(late_ready) and open(late_ready).read().strip():
+            break
+        time.sleep(0.05)
+    time.sleep(0.3)
+    late_proc.send_signal(signal.SIGINT)
+    try:
+        late_out, late_err = late_proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        late_proc.kill()
+        late_out, late_err = late_proc.communicate()
+    late_pid = int(open(late_ready).read()) if os.path.exists(late_ready) and open(late_ready).read().strip() else 0
+    late_st = proc_stat(late_pid) if late_pid else None
+    late_rep = json.load(open(late_report)) if os.path.exists(late_report) else None
+    check("reap: SIGINT between the command's exit and the reap's wait loses neither its status nor the report",
+          (late_out.strip() or late_err[-200:], late_rep and late_rep["complete"],
+           late_rep and any(e.startswith(f"{late_pid} ") for e in late_rep["left"]), late_st is not None and late_st[1] != "Z"),
+          ("0", True, True, False))
+    if late_st is not None and late_st[1] != "Z":
+        os.kill(late_pid, signal.SIGKILL)
+    refused_report, other_pid = os.path.join(left_dir, "refused.json"), os.path.join(left_dir, "other.pid")
+    refused = (load_sc +
+               "real_send = sc.signal.pidfd_send_signal\n"
+               "def refuse(fd, sig, *a):\n"
+               "    target = int(open(f'/proc/self/fdinfo/{fd}').read().split('Pid:')[1].split()[0])\n"
+               f"    if target == int(open({left_pid!r}).read()):\n"
+               "        raise PermissionError(1, 'Operation not permitted')\n"
+               "    return real_send(fd, sig, *a)\n"
+               "sc.signal.pidfd_send_signal = refuse\n"
+               "try:\n"
+               f"    sc.cmd_reap({refused_report!r}, 'sh', '-c', 'sleep 600 >/dev/null 2>&1 & echo $! > {left_pid}; "
+               f"sleep 600 >/dev/null 2>&1 & echo $! > {other_pid}')\n"
+               "except SystemExit as e:\n"
+               "    print(e.code)\n"
+               f"os.kill(int(open({left_pid!r}).read()), signal.SIGKILL)\n")
+    got = subprocess.run([sys.executable, "-c", refused], capture_output=True, text=True, timeout=180)
+    rep = json.load(open(refused_report)) if os.path.exists(refused_report) else None
+    rp = open(left_pid).read().strip() if os.path.exists(left_pid) else "?"
+    op = open(other_pid).read().strip() if os.path.exists(other_pid) else "?"
+    op_st = proc_stat(op) if op != "?" else None
+    check("reap: a signal the kernel refuses is reported for that process (complete false, the cause named); "
+          "the others are still ended",
+          (got.stdout.strip(), rep and rep["complete"],
+           rep and f"{rp} sleep (still running; signal refused: Operation not permitted)" in rep["left"],
+           op_st is not None and op_st[1] != "Z"),
+          ("0", False, True, False))
+    if op_st is not None and op_st[1] != "Z":
+        os.kill(int(op), signal.SIGKILL)
+    int_report, int_ready = os.path.join(left_dir, "int.json"), os.path.join(left_dir, "int.pid")
+    reap_proc = subprocess.Popen([sys.executable, me, "reap", int_report, "timeout", "30", "sh", "-c",
+                                  f"setsid sleep 600 >/dev/null 2>&1 & echo $! > {int_ready}; sleep 30"])
+    for _ in range(400):
+        if os.path.exists(int_ready) and open(int_ready).read().strip():
+            break
+        time.sleep(0.05)
+    int_pid = int(open(int_ready).read())
+    reap_proc.send_signal(signal.SIGINT)
+    reap_proc.wait(timeout=60)
+    int_st = proc_stat(int_pid)
+    int_rep = json.load(open(int_report)) if os.path.exists(int_report) else None
+    check("reap: SIGINT reaches the command, and the reap still ends what it left and writes its report",
+          (reap_proc.returncode != 0, int_rep and int_rep["complete"], int_rep and any(e.startswith(f"{int_pid} ") for e in int_rep["left"]),
+           int_st is not None and int_st[1] != "Z"), (True, True, True, False))
+    if int_st is not None and int_st[1] != "Z":
+        os.kill(int_pid, signal.SIGKILL)
+    # The pid-reuse race: a process found at one start, signalled once its pid names another process (here
+    # `other`, which never matched), is reported gone and `other` gets nothing; one that ended is gone.
+    other_start = proc_stat(other.pid)[2]
+    gone = subprocess.Popen(["sleep", "600"])
+    gone_start = proc_stat(gone.pid)[2]
+    gone.kill()
+    gone.wait()
+    check("signal_same: a pid that names another process now, and a process that ended, get no signal",
+          (signal_same(other.pid, other_start - 1, signal.SIGKILL), signal_same(gone.pid, gone_start, signal.SIGKILL),
+           other.poll()), (False, False, None))
+    check("signal_same: the same process is signalled", signal_same(other.pid, other_start, signal.SIGKILL), True)
     other.wait()
 
     if fails:
@@ -6100,8 +6681,9 @@ def selftest():
           "comparison over the Rust rows' own findings (a findings file read whole, or UNKNOWN with the reason; a "
           "step that did not run told from one that wrote no file; a finding first made at a cut named though the "
           "row read FAIL at the cut before; one whose counts or place moved not named; and a row no step of which "
-          "could be read compared by its verdict and named as not compared), and the sweep of a unit's leftover "
-          "processes (in their own session, orphaned, and a control without the token)")
+          "could be read compared by its verdict and named as not compared), and the reap of a unit's leftover "
+          "processes (in their own session, ignoring SIGTERM, with no environment, not dumpable, orphaned; a pid "
+          "reused by a process that never matched gets no signal) with the cleanup report the bun reader reads")
 
 
 # The docs row (docs.sh): `cargo doc --no-deps -p pi-shell` with -D rustdoc::broken_intra_doc_links,
@@ -7263,8 +7845,10 @@ def main(argv):
         cmd_shard(*a)
     elif c == "ts-small":
         cmd_ts_small()
-    elif c == "sweep":
-        print(sweep(*a))
+    elif c == "reap":
+        cmd_reap(*a)
+    elif c == "retry-cleanup":
+        cmd_retry_cleanup(*a)
     elif c == "libtest":
         print(json.dumps(parse_libtest(*a)))
     elif c == "nextest":

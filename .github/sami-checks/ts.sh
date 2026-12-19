@@ -37,7 +37,7 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 	bunrun "$dir" "$bound" "$junit" "$log" "$@"
 	rc=$?
 	secs=$(($(date +%s) - s))
-	python3 "$tool/sc.py" bun "$junit" "$log" "$rc" "$secs" "$row" "$unit" > "$SC/res/$safe.json"
+	python3 "$tool/sc.py" bun "$junit" "$log" "$rc" "$secs" "$row" "$unit" "${log%.log}.cleanup" > "$SC/res/$safe.json"
 	echo "BUN $row $unit exit=$rc ${secs}s $(grep -E '^Ran [0-9]+ tests? across' "$log" | tail -n 1)"
 	grep -E '^\(fail\)' "$log" | head -n 40 || true
 	local flaky left
@@ -46,9 +46,13 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 		[ "${#flaky[@]}" -gt 0 ] || break
 		rj=$SC/res/logs/$safe.retry$try.xml
 		bunrun "$dir" "$bound" "$rj" "$SC/res/logs/$safe.retry$try.log" "$@"
+		# The summary counts a retry's pass only with that retry's cleanup record, which this writes.
+		python3 "$tool/sc.py" retry-cleanup "$SC/res/$safe.json" "$SC/res/logs/$safe.retry$try.cleanup" "retry $try" ||
+			echo "RETRY $row $unit: try $try: its cleanup record was not written (sc.py retry-cleanup exit $?)"
 		left=()
 		for t in "${flaky[@]}"; do
-			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" "the unit again: bun test, its $# arguments")
+			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" "the unit again: bun test, its $# arguments" \
+				whole-unit "retry $try")
 			echo "RETRY $row $unit $t: try $try of 2 (the whole unit): $got"
 			[ "$got" = pass ] || left+=("$t")
 		done
@@ -56,20 +60,22 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 	done
 }
 
-# Every process of the run inherits SC_UNIT, a token of the run's own, in any process group or session
-# and after its parent is gone; `timeout` signals only its own group, so after the run sc.py sweep
-# kills what is left by the token (a child in a session of its own, or one whose runner was killed).
+# sc.py reap runs the run as the child of a child subreaper, outside the process group `timeout`
+# signals: every process the run starts stays below it until it ends, in any session or group, with
+# any environment, and after its parent is gone (killed by `timeout`, say). When the run ends it ends
+# them all, through pidfds checked against each process's start, and writes what it ended beside the
+# log (<log>.cleanup, JSON but not named .json: the summary reads every .json under res as a unit's
+# result), which the bun reader adds to the unit's result. A cancelled job stops this script before
+# that: the ts jobs run on a GitHub-hosted runner, which is discarded after the job.
 bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one `bun test`; returns its exit
-	local dir=$1 bound=$2 junit=$3 log=$4 home rc token left
+	local dir=$1 bound=$2 junit=$3 log=$4 home rc
 	shift 4
 	home=$(mktemp -d)
-	token=$(cat /proc/sys/kernel/random/uuid)
-	(cd "$SC_TREE/$dir" && timeout -k 10 "$bound" env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
-		OMP_TEST_TIMEOUT="$omp_timeout" SC_UNIT="$token" ${chrome_env[@]+"${chrome_env[@]}"} \
+	(cd "$SC_TREE/$dir" && python3 "$tool/sc.py" reap "${log%.log}.cleanup" \
+		timeout -k 10 "$bound" env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
+		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} \
 		"$bun" test --timeout="$((omp_timeout * 1000))" --reporter=junit --reporter-outfile="$junit" "$@" < /dev/null) > "$log" 2>&1
 	rc=$?
-	left=$(python3 "$tool/sc.py" sweep SC_UNIT "$token") || left="unknown (the sweep failed)"
-	[ "$left" = 0 ] || echo "SWEEP $log: killed $left process(es) the run left running"
 	rm -rf "${home:?}"
 	return "$rc"
 }
