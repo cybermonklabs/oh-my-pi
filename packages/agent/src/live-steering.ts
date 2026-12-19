@@ -27,6 +27,8 @@ export interface LiveSteeringQueue {
 	take(signal: AbortSignal): Promise<AgentMessage[]>;
 	/** Marks the original messages sent, independently of acknowledgment. */
 	onSent?(messages: readonly AgentMessage[]): void;
+	/** Told the original messages of a claim the provider accepted: the server owns that input from then on. */
+	onAccepted?(messages: readonly AgentMessage[]): void;
 	/**
 	 * Told that the request's dispatch hold refused the submission of steering: `claimed` holds the originals the
 	 * provider had claimed for it, and is empty when the hold refused before any claim, while the steering still waited
@@ -102,6 +104,7 @@ export class LiveSteeringChannel implements LiveSteering {
 				if (settled) return;
 				settled = true;
 				this.accepted.push(...messages);
+				this.#queue.onAccepted?.(messages);
 				if (provider.replacements) {
 					const accepted = (this.acceptedReplacements ??= new Map());
 					for (const [original, replacement] of provider.replacements) accepted.set(original, replacement);

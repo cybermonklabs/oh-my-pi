@@ -41,8 +41,13 @@ interface StoredEntry {
 	value: unknown;
 	resolve?: () => void;
 	reject?: (error: Error) => void;
-	/** Held back by a refusal ({@link YieldQueue.holdInside}): no delivery takes it until the hold is released. */
-	held?: boolean;
+	/**
+	 * The hold generation a refusal held it under ({@link YieldQueue.holdInside}): no delivery takes it until a release
+	 * of that generation or a later one.
+	 */
+	held?: number;
+	/** An explicit request's release freed it: a later refusal's hold leaves it free. */
+	released?: true;
 }
 
 interface BuiltMessage {
@@ -65,7 +70,8 @@ export class YieldQueue {
 	/** The idle messages built from {@link YieldDispatcher.outside} kinds' entries. */
 	readonly outsideMessages = new WeakSet<AgentMessage>();
 	#idleFlushPending = false;
-	#holdingInside = false;
+	/** The generation of the refusal whose hold stands ({@link holdInside}), until a release of it or a later one. */
+	#holdingInside: number | undefined;
 
 	constructor(options: YieldQueueOptions) {
 		this.#options = options;
@@ -110,9 +116,9 @@ export class YieldQueue {
 			this.#entries.set(kind, entries);
 		}
 		const dispatcher = this.#dispatchers.get(kind)!;
-		if (this.#holdingInside && !dispatcher.outside) entry.held = true;
+		if (this.#holdingInside !== undefined && !dispatcher.outside) entry.held = this.#holdingInside;
 		entries.push(entry);
-		if (!entry.held && !this.#options.isStreaming() && !dispatcher.skipIdleFlush) {
+		if (entry.held === undefined && !this.#options.isStreaming() && !dispatcher.skipIdleFlush) {
 			this.#scheduleIdleFlush();
 		}
 		return true;
@@ -136,7 +142,7 @@ export class YieldQueue {
 		if (!entries || entries.length === 0) return false;
 		const isStale = this.#dispatchers.get(kind)?.isStale;
 		return entries.some(entry => {
-			if (entry.held) return false;
+			if (entry.held !== undefined) return false;
 			if (!isStale) return true;
 			try {
 				return !isStale(entry.value);
@@ -148,49 +154,58 @@ export class YieldQueue {
 	}
 
 	/**
-	 * Holds every queued entry of a kind that is not {@link YieldDispatcher.outside}, and each such entry queued until
-	 * {@link releaseHeld}: no idle flush, streaming flush or lazy drain takes a held entry. A run that accepted a refusal
-	 * holds them, so a run with its own input (a peer's message, a job's result) does not carry them.
+	 * Holds every queued entry of a kind that is not {@link YieldDispatcher.outside} under `generation`, the refusal's,
+	 * and each such entry queued until {@link releaseHeld} of that generation: no idle flush, streaming flush or lazy
+	 * drain takes a held entry. An entry held already keeps its older generation, and one an explicit release freed
+	 * stays free. A run that accepted a refusal holds them, so a run with its own input (a peer's message, a job's
+	 * result) does not carry them.
 	 */
-	holdInside(): void {
-		this.#holdingInside = true;
+	holdInside(generation: number): void {
+		this.#holdingInside = generation;
 		for (const [kind, entries] of this.#entries) {
 			if (this.#dispatchers.get(kind)?.outside) continue;
-			for (const entry of entries) entry.held = true;
+			for (const entry of entries) {
+				if (entry.held === undefined && !entry.released) entry.held = generation;
+			}
 		}
 	}
 
 	/** Whether a refusal's hold ({@link holdInside}) stands until an explicit request's {@link releaseHeld}. */
 	get holdingInside(): boolean {
-		return this.#holdingInside;
+		return this.#holdingInside !== undefined;
 	}
 
 	/**
-	 * Ends {@link holdInside}: the next delivery (an explicit request's run) takes the held entries, once. Returns the
-	 * restore of that hold, for an explicit run that fails to start: the entries it released and still queued are held
+	 * An explicit request's release of what refusals up to generation `through` held: the next delivery takes those
+	 * entries, once. A hold of a later generation keeps standing, with the entries held under it. Returns the restore
+	 * of this release, for an explicit run that fails to start: the entries it released and still queued are held
 	 * again, in place.
 	 */
-	releaseHeld(): () => void {
+	releaseHeld(through: number): () => void {
 		const holding = this.#holdingInside;
-		const released: StoredEntry[] = [];
-		this.#holdingInside = false;
+		const released: Array<[StoredEntry, number]> = [];
+		if (holding !== undefined && holding <= through) this.#holdingInside = undefined;
 		for (const entries of this.#entries.values()) {
 			for (const entry of entries) {
-				if (!entry.held) continue;
+				if (entry.held === undefined || entry.held > through) continue;
+				released.push([entry, entry.held]);
 				entry.held = undefined;
-				released.push(entry);
+				entry.released = true;
 			}
 		}
 		return () => {
-			if (holding) this.#holdingInside = true;
-			for (const entry of released) entry.held = true;
+			if (holding !== undefined && this.#holdingInside === undefined) this.#holdingInside = holding;
+			for (const [entry, held] of released) {
+				entry.held = held;
+				entry.released = undefined;
+			}
 		};
 	}
 
 	/** Arrange an idle flush for entries queued near the end of a streaming run. */
 	requestIdleFlush(): void {
 		for (const [kind, dispatcher] of this.#dispatchers) {
-			if (!dispatcher.skipIdleFlush && this.#entries.get(kind)?.some(entry => !entry.held)) {
+			if (!dispatcher.skipIdleFlush && this.#entries.get(kind)?.some(entry => entry.held === undefined)) {
 				this.#scheduleIdleFlush();
 				return;
 			}
@@ -308,12 +323,12 @@ export class YieldQueue {
 	#drain(kind: string): StoredEntry[] {
 		const entries = this.#entries.get(kind);
 		if (!entries || entries.length === 0) return [];
-		const taken = entries.filter(entry => !entry.held);
+		const taken = entries.filter(entry => entry.held === undefined);
 		if (taken.length === entries.length) this.#entries.delete(kind);
 		else
 			this.#entries.set(
 				kind,
-				entries.filter(entry => entry.held),
+				entries.filter(entry => entry.held !== undefined),
 			);
 		return taken;
 	}

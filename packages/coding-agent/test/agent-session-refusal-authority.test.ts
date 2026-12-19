@@ -13,7 +13,7 @@ import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Context, SimpleStreamOptions, ToolCall } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, ImageContent, SimpleStreamOptions, ToolCall } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
@@ -41,9 +41,11 @@ import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { removeSyncWithRetries, removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ClientSideConnection, ndJsonStream } from "@oh-my-pi/pi-utils/acp";
 
@@ -134,14 +136,22 @@ interface ProviderRequest {
  * (`side`, used by compaction, branch summaries and ephemeral turns). Every request it receives is recorded. A primary
  * request answers "ok"; a side request answers with a document every side caller accepts (a handoff needs its `## Goal`
  * heading). `refuseNext` makes the next primary request's dispatch hold refuse it on `owner`'s live run, as a hold's
- * refusal reaches it; `probeNext` makes it call `probe`.
+ * refusal reaches it; `probeNext` makes it call `probe`; `serveNext` answers the next primary request itself, with the
+ * options the agent gave it.
  */
 class Provider {
 	readonly requests: ProviderRequest[] = [];
 	owner?: AgentSession;
 	refuseNext = false;
 	probeNext = false;
-	readonly primary = (_model: unknown, context: Context) => this.#serve("primary", context);
+	serveNext?: (options: SimpleStreamOptions | undefined) => AssistantMessageEventStream;
+	readonly primary = (_model: unknown, context: Context, options?: SimpleStreamOptions) => {
+		const serve = this.serveNext;
+		if (!serve) return this.#serve("primary", context);
+		this.serveNext = undefined;
+		this.requests.push({ kind: "primary", messages: JSON.stringify(context.messages) });
+		return serve(options);
+	};
 	readonly side = (_model: unknown, context: Context) => this.#serve("side", context);
 
 	sent(kind: ProviderRequest["kind"] = "primary"): string[] {
@@ -1575,8 +1585,8 @@ describe("the release an explicit follow-up asks for while a refusal is in force
 	const FIRST = "First explicit follow-up";
 	const SECOND = "Second explicit follow-up";
 
-	/** {@link seedHeld}, plus an MCP notice (a yield kind that is not outside input) the refusal holds. */
-	async function seedHeldWithNotice(h: Harness): Promise<number> {
+	/** Registers the MCP notice kind: a yield kind that is not outside input, which a refusal holds. */
+	function registerNotes(h: Harness): void {
 		h.s.yieldQueue.register<string>("note", {
 			build: entries => ({
 				role: "custom",
@@ -1587,6 +1597,11 @@ describe("the release an explicit follow-up asks for while a refusal is in force
 				timestamp: Date.now(),
 			}),
 		});
+	}
+
+	/** {@link seedHeld}, plus an MCP notice the refusal holds. */
+	async function seedHeldWithNotice(h: Harness): Promise<number> {
+		registerNotes(h);
 		const afterSeed = await seedHeld(h);
 		h.s.yieldQueue.enqueue("note", NOTE);
 		await h.settle();
@@ -1753,10 +1768,13 @@ describe("the release an explicit follow-up asks for while a refusal is in force
 	const PEER = "Peer message whose run takes the follow-up";
 
 	/**
-	 * Delivers a peer's IRC message, whose run waits before its first model call until `open`; resolves once it waits,
-	 * so input sent then queues behind that run.
+	 * Starts a run with `start`, which waits before its first model call until `open`; resolves once it waits, so input
+	 * sent then queues behind that run.
 	 */
-	async function peerRunHeldAtItsFirstCall(h: Harness): Promise<{ open: () => void; delivered: Promise<unknown> }> {
+	async function runHeldAtItsFirstCall(
+		h: Harness,
+		start: () => Promise<unknown>,
+	): Promise<{ open: () => void; delivered: Promise<unknown> }> {
 		const reached = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<void>();
 		let armed = true;
@@ -1766,10 +1784,16 @@ describe("the release an explicit follow-up asks for while a refusal is in force
 			reached.resolve();
 			await gate.promise;
 		});
-		const delivered = h.s.deliverIrcMessage({ id: "peer-run", from: "peer", to: "main", body: PEER, ts: Date.now() });
+		const delivered = start();
 		await reached.promise;
 		return { open: () => gate.resolve(), delivered };
 	}
+
+	/** {@link runHeldAtItsFirstCall} for a peer's IRC message. */
+	const peerRunHeldAtItsFirstCall = (h: Harness) =>
+		runHeldAtItsFirstCall(h, () =>
+			h.s.deliverIrcMessage({ id: "peer-run", from: "peer", to: "main", body: PEER, ts: Date.now() }),
+		);
 
 	// Failure mode: the peer's run, which takes the explicit follow-up only at its end-of-run poll, released what the
 	// refusal held back when it started, so its first request carried the held input before the follow-up.
@@ -1820,5 +1844,292 @@ describe("the release an explicit follow-up asks for while a refusal is in force
 			heldOnlyFromTheTake: true,
 			carried: [1, 1, 1, 1],
 		});
+	});
+
+	const LATER_TEXT = "User text an extension sent after the peer run's refusal";
+	const LATER_TURN = "Turn an extension asked for after the peer run's refusal";
+	const LATER_NOTE = "MCP notice queued after the peer run's refusal";
+	const LATER = [LATER_TEXT, LATER_TURN, LATER_NOTE];
+	const WAKE = "Peer message after the follow-up's run";
+
+	/**
+	 * After a first refusal and {@link seedHeldWithNotice}: a peer's run waits at its first call, the explicit follow-up
+	 * queues behind it, and that run is refused at its first request, a second refusal. As that run ends, an extension's
+	 * `agent_end` listener sends input of each carrier the second refusal holds (user text, a turn, an MCP notice).
+	 * Resolves once the run that takes the follow-up ended, with the provider's request count after the seed.
+	 */
+	async function followUpPastASecondRefusal(): Promise<{ h: Harness; afterSeed: number }> {
+		const live: { s?: AgentSession; armed: boolean; sends: Promise<unknown>[] } = { armed: false, sends: [] };
+		const h = await startSession({
+			extension: pi => {
+				pi.on("agent_end", () => {
+					if (!live.armed) return;
+					live.armed = false;
+					live.sends.push(
+						pi.sendUserMessage(LATER_TEXT),
+						pi.sendMessage({ customType: "later-turn", content: LATER_TURN, display: false }, { triggerTurn: true }),
+					);
+					live.s?.yieldQueue.enqueue("note", LATER_NOTE);
+				});
+			},
+		});
+		live.s = h.s;
+		await refuseRun(h);
+		const afterSeed = await seedHeldWithNotice(h);
+		const peer = await peerRunHeldAtItsFirstCall(h);
+		await h.s.followUp(ENTRY, undefined, { origin: "outside" });
+		h.provider.refuseNext = true;
+		live.armed = true;
+		peer.open();
+		await peer.delivered;
+		await Promise.allSettled(live.sends);
+		await h.settle();
+		return { h, afterSeed };
+	}
+
+	// Failure mode: the follow-up, entered before the peer run's refusal, released at its take what that refusal held
+	// back too, so input held under the second refusal went out with no explicit input entered after it.
+	it("keeps what a later refusal held from a follow-up entered before it and from a peer's run after it", async () => {
+		const { h, afterSeed } = await followUpPastASecondRefusal();
+		await h.s.deliverIrcMessage({ id: "peer-wake", from: "peer", to: "main", body: WAKE, ts: Date.now() });
+		await h.settle();
+		const sent = h.provider.requests.slice(afterSeed).map(request => request.messages);
+		expect({
+			entry: mentions(sent, ENTRY),
+			wake: mentions(sent, WAKE),
+			later: LATER.filter(text => mentions(sent, text)),
+		}).toEqual({ entry: true, wake: true, later: [] });
+	});
+
+	// Failure mode: the second refusal's hold kept the first refusal's held input from the follow-up entered under the
+	// first: the follow-up's run carried none of it, or it went out before the follow-up.
+	it("lets a follow-up entered before a later refusal carry the first refusal's held input once, after it", async () => {
+		const { h, afterSeed } = await followUpPastASecondRefusal();
+		const sent = h.provider.requests.slice(afterSeed).map(request => request.messages);
+		expect({
+			heldOnlyFromTheTake: heldOnlyFromTheTake(sent, [ENTRY]),
+			carried: lastRequestCounts(sent, [ENTRY, HELD_TEXT, HELD_TURN, NOTE]),
+		}).toEqual({ heldOnlyFromTheTake: true, carried: [1, 1, 1, 1] });
+	});
+
+	// Failure mode: what the second refusal held stays held past explicit input entered after that refusal, or goes out
+	// before that input.
+	it("carries what a later refusal held once in the run of a follow-up entered after that refusal", async () => {
+		const { h, afterSeed } = await followUpPastASecondRefusal();
+		await h.s.followUp(SECOND, undefined, { origin: "outside" });
+		await h.settle();
+		const sent = h.provider.requests.slice(afterSeed).map(request => request.messages);
+		const take = sent.findIndex(messages => messages.includes(SECOND));
+		const later = sent.findIndex(messages => LATER.some(text => messages.includes(text)));
+		expect({
+			laterFromTheTake: take >= 0 && later >= take,
+			carried: lastRequestCounts(sent, [SECOND, ...LATER]),
+		}).toEqual({ laterFromTheTake: true, carried: [1, 1, 1, 1] });
+	});
+
+	const IMAGE: ImageContent = {
+		type: "image",
+		mimeType: "image/png",
+		data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+	};
+
+	// Failure mode: the follow-up read its hold generation where it reached the queue, after its image was prepared, so
+	// a refusal accepted while the image was prepared counted as held when the person entered it: the follow-up's take
+	// released what that refusal held.
+	it("lets a follow-up entered before a refusal, and queued after it, release nothing that refusal held", async () => {
+		const h = await startSession();
+		registerNotes(h);
+		await personPrompt(h, EARLIER);
+		const run = await runHeldAtItsFirstCall(h, () => h.s.prompt(PERSON, { origin: "outside" }));
+		const preparing = Promise.withResolvers<void>();
+		const prepared = Promise.withResolvers<void>();
+		const normalize = imageLoading.normalizeModelContextImages;
+		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async (images, options) => {
+			if (images?.length) {
+				preparing.resolve();
+				await prepared.promise;
+			}
+			return normalize(images, options);
+		});
+		const followUp = h.s.followUp(ENTRY, [IMAGE], { origin: "outside" });
+		await preparing.promise;
+		h.provider.refuseNext = true;
+		run.open();
+		await run.delivered;
+		const afterRefusal = h.provider.requests.length;
+		h.s.yieldQueue.enqueue("note", LATER_NOTE);
+		prepared.resolve();
+		await followUp;
+		await h.settle();
+		const sent = h.provider.requests.slice(afterRefusal).map(request => request.messages);
+		expect({ entry: mentions(sent, ENTRY), notice: mentions(sent, LATER_NOTE) }).toEqual({
+			entry: true,
+			notice: false,
+		});
+	});
+
+	/** Delivers a peer's IRC message, whose run carries only its own input; resolves once the session is idle. */
+	async function peerWake(h: Harness): Promise<void> {
+		await h.s.deliverIrcMessage({ id: "peer-wake", from: "peer", to: "main", body: WAKE, ts: Date.now() });
+		await h.settle();
+	}
+
+	// Failure mode: an explicit aside folded into the transcript with no run (plan mode folds stranded asides) released
+	// what the refusal held back, so a peer's run after it carried that input with no explicit input sent.
+	it("releases nothing for an explicit aside that folds into the transcript without a run", async () => {
+		const h = await startSession();
+		await refuseRun(h);
+		const afterSeed = await seedHeldWithNotice(h);
+		h.s.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
+		const queued = await h.s.promptCustomMessage(
+			{ customType: "person-aside", content: ENTRY, display: true, attribution: "user" },
+			{ queueOnly: true, streamingBehavior: "aside", origin: "outside" },
+		);
+		await h.settle();
+		const folded = h.s.agent.state.messages.some(
+			message => message.role === "custom" && message.customType === "person-aside",
+		);
+		const foldRequests = h.provider.requests.length - afterSeed;
+		h.s.setPlanModeState(undefined);
+		await peerWake(h);
+		const sent = h.provider.requests.slice(afterSeed).map(request => request.messages);
+		expect({
+			queued,
+			folded,
+			foldRequests,
+			wake: mentions(sent, WAKE),
+			held: [HELD_TEXT, HELD_TURN, NOTE].filter(text => mentions(sent, text)),
+		}).toEqual({ queued: true, folded: true, foldRequests: 0, wake: true, held: [] });
+	});
+
+	// Failure mode: a before-model gate stopped the run that took the explicit follow-up before any request; the follow-
+	// up's record released what the refusal held back, so a peer's run after it carried that input.
+	it("releases nothing when a gate stops the run that takes the follow-up before its request", async () => {
+		const h = await startSession();
+		await refuseRun(h);
+		const afterSeed = await seedHeldWithNotice(h);
+		const removeGate = h.s.agent.addBeforeModelCall(async () => ({ stop: true }));
+		await h.s.followUp(ENTRY, undefined, { origin: "outside" });
+		await h.settle();
+		const stopped = h.provider.requests.length - afterSeed;
+		removeGate();
+		await peerWake(h);
+		const sent = h.provider.requests.slice(afterSeed).map(request => request.messages);
+		expect({
+			stopped,
+			wake: mentions(sent, WAKE),
+			held: [HELD_TEXT, HELD_TURN, NOTE].filter(text => mentions(sent, text)),
+		}).toEqual({ stopped: 0, wake: true, held: [] });
+	});
+
+	// Failure mode: a run with its own input (a peer's message, a job's result) ended the refusal as it started while
+	// what the refusal held still waited, so an unmarked ephemeral turn after that run sent a side request.
+	it.each(["a peer's message", "a job's result"] as const)(
+		"holds an unmarked ephemeral turn after %s ran with its own input",
+		async source => {
+			const h = await startSession();
+			await refuseRun(h);
+			const afterSeed = await seedHeldWithNotice(h);
+			if (source === "a peer's message") await peerWake(h);
+			else await jobResultRun(h, afterSeed);
+			const sent = h.provider.requests.slice(afterSeed).map(request => request.messages);
+			const sideBefore = h.provider.sent("side").length;
+			const [outcome] = await Promise.allSettled([h.s.runEphemeralTurn({ promptText: AUTOMATIC, tools: false })]);
+			expect({
+				ran: mentions(sent, source === "a peer's message" ? WAKE : JOB_RESULT),
+				notice: mentions(sent, NOTE),
+				side: h.provider.sent("side").length - sideBefore,
+				outcome: outcome!.status,
+			}).toEqual({ ran: true, notice: false, side: 0, outcome: "rejected" });
+		},
+	);
+
+	const STEER = "Steer the person sent while the peer's response streamed";
+
+	// Failure mode: the provider took the person's steer into the peer's response, which was then refused; the steer's
+	// take was put off to the run's end, after that second refusal, so it released nothing (or what the second refusal
+	// held too) instead of what was held when the person entered it.
+	it("lets a steer the provider took before its response was refused release only what was held at its entry", async () => {
+		const h = await startSession();
+		await refuseRun(h);
+		await seedHeldWithNotice(h);
+		const serving = Promise.withResolvers<boolean>();
+		const accepted = Promise.withResolvers<void>();
+		h.provider.serveNext = options => {
+			const stream = new AssistantMessageEventStream();
+			const live = options?.liveSteering;
+			serving.resolve(live !== undefined);
+			const partial = assistant([], "stop");
+			stream.push({ type: "start", partial });
+			void (async () => {
+				const signal = options?.signal ?? new AbortController().signal;
+				if (live) {
+					await live.wait(signal);
+					const claim = await live.claim(signal);
+					claim?.markSent?.();
+					claim?.accept();
+				}
+				accepted.resolve();
+				h.s.primaryRunRefusalRecorder()(REFUSAL);
+				h.s.yieldQueue.enqueue("note", LATER_NOTE);
+				stream.fail(REFUSAL);
+			})();
+			return stream;
+		};
+		const peer = h.s.deliverIrcMessage({ id: "peer-run", from: "peer", to: "main", body: PEER, ts: Date.now() });
+		const live = await serving.promise;
+		await h.s.steer(STEER, undefined, { origin: "outside" });
+		await accepted.promise;
+		await peer;
+		await h.settle();
+		const afterRefusal = h.provider.requests.length;
+		await peerWake(h);
+		const sent = h.provider.requests.slice(afterRefusal).map(request => request.messages);
+		expect({
+			live,
+			wake: mentions(sent, WAKE),
+			heldAtEntry: [HELD_TEXT, HELD_TURN, NOTE].filter(text => mentions(sent, text)),
+			heldLater: mentions(sent, LATER_NOTE),
+		}).toEqual({ live: true, wake: true, heldAtEntry: [HELD_TEXT, HELD_TURN, NOTE], heldLater: false });
+	});
+});
+
+describe("a refusal accepted before any run starts", () => {
+	// Failure mode: memory refused the explicit follow-up's batch while the continuation that takes it prepared it,
+	// before its run started; no run recorded that refusal, so nothing held after it: an automatic prompt and a side call
+	// each sent a request.
+	it("holds an automatic prompt and a side call after memory refuses a queued follow-up before its run", async () => {
+		const h = await startSession();
+		await personPrompt(h, EARLIER);
+		const refused = Promise.withResolvers<void>();
+		const ensure = SessionMemory.prototype.ensurePublishedMemory;
+		let armed = true;
+		vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementation(async function (
+			this: SessionMemory,
+			signal,
+			onRefusal,
+		) {
+			if (!armed) return ensure.call(this, signal, onRefusal);
+			armed = false;
+			onRefusal?.(REFUSAL);
+			refused.resolve();
+			throw REFUSAL;
+		});
+		const runsBefore = h.runs();
+		const before = h.provider.requests.length;
+		await h.s.followUp(ENTRY, undefined, { origin: "outside" });
+		await refused.promise;
+		await h.settle();
+		await h.s.prompt(AUTOMATIC);
+		await h.settle();
+		const [compaction] = await Promise.allSettled([h.s.compact()]);
+		expect({ runs: h.runs() - runsBefore, requests: h.provider.requests.length - before }).toEqual({
+			runs: 0,
+			requests: 0,
+		});
+		heldSideCall(compaction!);
+
+		await personPrompt(h);
+		expect(lastRequestCounts(h.provider.sent(), [ENTRY, AUTOMATIC, PERSON])).toEqual([1, 1, 1]);
 	});
 });

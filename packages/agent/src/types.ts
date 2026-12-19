@@ -557,6 +557,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	onLiveSteeringTaken?: (messages: AgentMessage[]) => void;
 	/** Called synchronously on socket send with the original messages taken for the live frame. */
 	onLiveSteeringSent?: (messages: readonly AgentMessage[]) => void;
+	/** Called synchronously when the provider accepts a live frame, with the original messages taken for it. */
+	onLiveSteeringAccepted?: (messages: readonly AgentMessage[]) => void;
 	/**
 	 * Called when the request's dispatch hold refused the live submission of steering, before the provider claimed
 	 * any (`claimed` is empty, and the steering still waits in the queue) or after (`claimed` holds the originals taken

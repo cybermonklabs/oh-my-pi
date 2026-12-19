@@ -759,6 +759,8 @@ export class Agent {
 	prepareInputSettlement?: AgentLoopConfig["prepareInputSettlement"];
 	/** Synchronous boundary where the loop commits input events. */
 	onInputMessagesEmitted?: AgentLoopConfig["onInputMessagesEmitted"];
+	/** Synchronous boundary where the provider accepts steering live, into the response it streams. */
+	onLiveSteeringAccepted?: AgentLoopConfig["onLiveSteeringAccepted"];
 	hasPendingDrainedAside?: AgentLoopConfig["hasPendingDrainedAside"];
 	commitInputThinking?: AgentLoopConfig["commitInputThinking"];
 	/** Scope the usual directive selection for particular unrecorded inputs. */
@@ -3639,6 +3641,9 @@ export class Agent {
 			waitForSteeringMessages: signal => this.#waitForSteeringMessages(signal),
 			onLiveSteeringTaken: messages => this.#adoptLiveSteering(messages),
 			onLiveSteeringSent: messages => this.#markLiveSteeringSent(messages),
+			onLiveSteeringAccepted: messages => {
+				if (this.#abortController === loopAbortController) this.onLiveSteeringAccepted?.(messages);
+			},
 			onLiveSteeringRefused: claimed => this.#refuseLiveSteering(claimed),
 			hasIrcInterrupts: this.hasIrcInterrupts,
 			hasBackgroundCompletions: this.hasBackgroundCompletions,
