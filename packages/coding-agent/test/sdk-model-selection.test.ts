@@ -1735,11 +1735,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					value: string;
 					disabledProviders: string[];
 					keys: string[];
-					/**
-					 * What every path must give: the chain's entry with its notice, or nothing with "provider disabled".
-					 * A refused copy or a role whose models are on disabled providers is served by its chain.
-					 */
-					expected: "chain served" | "provider disabled";
+					/** The notice distinguishes a disabled provider from a refused copy; an empty chain still refuses. */
+					expected: "chain served" | "disabled chain served" | "provider disabled";
+					emptyChain?: boolean;
 				}
 				const shapes: RoleShape[] = [
 					{
@@ -1761,7 +1759,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						value: keyed,
 						disabledProviders: ["anthropic"],
 						keys: ["anthropic"],
-						expected: "chain served",
+						expected: "disabled chain served",
 					},
 					{
 						name: "keyless model on an enabled provider",
@@ -1815,7 +1813,23 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						value: keyed,
 						disabledProviders: ["anthropic"],
 						keys: [],
-						expected: "chain served",
+						expected: "disabled chain served",
+					},
+					{
+						name: "keyed model on a disabled provider, empty chain",
+						value: keyed,
+						disabledProviders: ["anthropic"],
+						keys: ["anthropic"],
+						expected: "provider disabled",
+						emptyChain: true,
+					},
+					{
+						name: "disabled provider and aggregators, no key, empty chain",
+						value: keyed,
+						disabledProviders: ["anthropic"],
+						keys: [],
+						expected: "provider disabled",
+						emptyChain: true,
 					},
 				];
 				const spellings = [
@@ -1827,6 +1841,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				/** The kind of message a prewalk outcome gave. */
 				const kindOf = (messages: string[]): string => {
 					const text = messages.join("\n").toLowerCase();
+					if (text.includes("is disabled; remove")) return "disabled chain served";
 					if (text.includes("served by its retry.fallbackchains entry")) return "chain served";
 					if (text.includes("is disabled")) return "provider disabled";
 					if (text.includes("no api key")) return "no API key";
@@ -2212,14 +2227,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 									name: shape.name,
 									target: spelling.target,
 									roles: { [spelling.role]: shape.value },
-									chains: { [spelling.role]: [chainEntry] },
+									chains: { [spelling.role]: shape.emptyChain ? [] : [chainEntry] },
 									disabledProviders: shape.disabledProviders,
 									keys: shape.keys,
 									expected:
-										shape.expected === "chain served"
-											? `${chainEntry}, chain served`
-											: "none, provider disabled",
-									aliasPaths: spelling.target.startsWith("@"),
+										shape.expected === "provider disabled"
+											? "none, provider disabled"
+											: `${chainEntry}, ${shape.expected}`,
+									aliasPaths: spelling.target.startsWith("@") || (shape.emptyChain && spelling.target === "default"),
 								}),
 							),
 						),
