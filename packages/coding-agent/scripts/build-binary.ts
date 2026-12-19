@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import * as path from "node:path";
-import { compileCodingAgent } from "./compile-binary";
+import { type CodingAgentCompileOptions, compileCodingAgent, releaseBuildVersion } from "./compile-binary";
 
 const packageDir = path.join(import.meta.dir, "..");
 const repoRoot = path.join(packageDir, "..", "..");
@@ -51,14 +51,32 @@ async function runCommand(command: string[]): Promise<void> {
 	}
 }
 
+/**
+ * What `bun run build`, and so the Nix package, compiles, read from `env`: the host binary or `CROSS_TARGET`'s,
+ * named by `OMP_BUILD_VERSION` as a release binary is.
+ */
+export function localCompileOptions(
+	env: Readonly<Record<string, string | undefined>> = Bun.env,
+): CodingAgentCompileOptions {
+	const crossBuild = resolveCrossBuild(env.CROSS_TARGET);
+	return {
+		repoRoot,
+		entrypoint: path.join(packageDir, "src", "cli.ts"),
+		outfile: path.join(packageDir, "dist", crossBuild ? `omp-${crossBuild.id}` : "omp"),
+		native: crossBuild ?? { platform: process.platform, arch: process.arch },
+		target: crossBuild?.target,
+		executablePath: env.BUN_COMPILE_EXECUTABLE_PATH || undefined,
+		// Signed ad hoc after the build instead, with omp's entitlements.
+		skipBuiltinCodesign:
+			process.platform === "darwin" &&
+			(!crossBuild || crossBuild.platform === "darwin") &&
+			env.BUN_NO_CODESIGN_MACHO_BINARY !== "1",
+		buildVersion: releaseBuildVersion(env),
+	};
+}
+
 async function main(): Promise<void> {
-	const crossBuild = resolveCrossBuild(Bun.env.CROSS_TARGET);
-	const shouldAdhocSign =
-		process.platform === "darwin" &&
-		(!crossBuild || crossBuild.platform === "darwin") &&
-		Bun.env.BUN_NO_CODESIGN_MACHO_BINARY !== "1";
-	const outName = crossBuild ? `omp-${crossBuild.id}` : "omp";
-	const outputPath = path.join(packageDir, "dist", outName);
+	const options = localCompileOptions();
 	// Generate inside the try so the finally always restores the empty checked-in
 	// placeholders (stats client archive, docs index) even on failure.
 	try {
@@ -66,17 +84,9 @@ async function main(): Promise<void> {
 		// Embed metadata for the same content-addressed viewer used by source exports.
 		// Generate here too for clean checkouts that skipped install hooks.
 		await runCommand(["bun", "--cwd=../collab-web", "run", "gen:export-viewer"]);
-		await compileCodingAgent({
-			repoRoot,
-			entrypoint: path.join(packageDir, "src", "cli.ts"),
-			outfile: outputPath,
-			native: crossBuild ?? { platform: process.platform, arch: process.arch },
-			target: crossBuild?.target,
-			executablePath: Bun.env.BUN_COMPILE_EXECUTABLE_PATH || undefined,
-			skipBuiltinCodesign: shouldAdhocSign,
-		});
+		await compileCodingAgent(options);
 
-		if (shouldAdhocSign) {
+		if (options.skipBuiltinCodesign) {
 			await runCommand([
 				"codesign",
 				"--force",
@@ -84,7 +94,7 @@ async function main(): Promise<void> {
 				"-",
 				"--entitlements",
 				path.join(repoRoot, "scripts", "macos-entitlements.plist"),
-				outputPath,
+				options.outfile,
 			]);
 		}
 	} finally {

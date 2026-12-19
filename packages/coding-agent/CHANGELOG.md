@@ -29,6 +29,7 @@
 
 ### Added
 
+- A release build can name itself: `OMP_BUILD_VERSION` (a leading `v` dropped) is compiled into the binary, and `omp --version` prints it, e.g. `omp/18.18.6-sami.20261215-204018`. Without it, `--version` prints the package version as before; the running environment cannot change a compiled binary's value.
 - Print events, TTSR checks, extension rewrites, ACP approval comparisons and HTML exports handle deeply nested tool arguments.
 - Persistence rebuilds retain the first value read from each getter, including reentrant writes, and preserve encrypted compaction items only in provider replay slots.
 - Side-question history keeps Date and Map values alongside deeply nested JSON.
