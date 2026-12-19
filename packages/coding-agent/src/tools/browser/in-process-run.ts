@@ -61,6 +61,8 @@ export interface InProcessRunTab {
 export interface CallInProcessOptions {
 	chain: readonly TabCallStep[];
 	timeoutMs: number;
+	/** The timeout the caller asked for, which a timed-out call reports when part of it was spent before the call (default `timeoutMs`). */
+	reportedTimeoutMs?: number;
 	signal?: AbortSignal;
 	/** Session facts for the facades. */
 	snapshot: SessionSnapshot;
@@ -71,6 +73,8 @@ export interface RunInProcessOptions {
 	/** The run's JavaScript body. */
 	code: string;
 	timeoutMs: number;
+	/** The timeout the caller asked for, which a timed-out run reports when part of it was spent before the run (default `timeoutMs`). */
+	reportedTimeoutMs?: number;
 	signal?: AbortSignal;
 	/** The calling tool session (host tool calls). */
 	session: ToolSession;
@@ -257,7 +261,10 @@ export async function callInProcessTab(tab: InProcessRunTab, opts: CallInProcess
 	const budget = createInProcessBudget(
 		opts.timeoutMs,
 		opts.signal,
-		() => new ToolError(`Browser code execution timed out after ${opts.timeoutMs}ms (stalled on ${stalled})`),
+		() =>
+			new ToolError(
+				`Browser code execution timed out after ${opts.reportedTimeoutMs ?? opts.timeoutMs}ms (stalled on ${stalled})`,
+			),
 	);
 	const { signal, deadline } = budget;
 	const runContext: InProcessRunContext = {
@@ -292,8 +299,8 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 		() =>
 			new ToolError(
 				started
-					? `Browser code execution timed out after ${opts.timeoutMs}ms`
-					: formatQueueTimeoutMessage(opts.tabName, opts.timeoutMs, activeRunHolder),
+					? `Browser code execution timed out after ${opts.reportedTimeoutMs ?? opts.timeoutMs}ms`
+					: formatQueueTimeoutMessage(opts.tabName, opts.reportedTimeoutMs ?? opts.timeoutMs, activeRunHolder),
 			),
 	);
 	const { signal, cancelRejection } = budget;

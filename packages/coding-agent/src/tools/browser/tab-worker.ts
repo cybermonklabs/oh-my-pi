@@ -2599,19 +2599,24 @@ export class WorkerCore {
 		}
 	}
 
-	async #run(msg: Extract<WorkerInbound, { type: "run" }>): Promise<void> {
+	/** Answer a run the page cannot take: its renderer crashed, or Chrome detached omp from it, before the run. */
+	#refusedBeforeRun(id: string): boolean {
+		let error: ToolError;
 		if (this.#crashed) {
-			const error = new RendererCrashedError(
+			error = new RendererCrashedError(
 				"Browser tab's renderer had crashed before this run, so its code did not run",
 			);
-			this.#sendResult({ id: msg.id, ok: false, error: errorPayload(error) });
-			return;
+		} else if (this.#debuggerDetached !== undefined) {
+			error = new DebuggerDetachedError(this.#debuggerDetached, "before", this.#debuggerDetachedUrl);
+		} else {
+			return false;
 		}
-		if (this.#debuggerDetached !== undefined) {
-			const error = new DebuggerDetachedError(this.#debuggerDetached, "before", this.#debuggerDetachedUrl);
-			this.#sendResult({ id: msg.id, ok: false, error: errorPayload(error) });
-			return;
-		}
+		this.#sendResult({ id, ok: false, error: errorPayload(error) });
+		return true;
+	}
+
+	async #run(msg: Extract<WorkerInbound, { type: "run" }>): Promise<void> {
+		if (this.#refusedBeforeRun(msg.id)) return;
 		const lostBefore = this.#active ? undefined : this.#lostPageReason();
 		if (lostBefore !== undefined) {
 			this.#sendResult({
@@ -2652,6 +2657,28 @@ export class WorkerCore {
 			codeStarted: false,
 		};
 		this.#active = active;
+		// Chromium's report of a renderer crash (or the relay's of a detach) that came before this run can still sit
+		// unread on the page's connection behind it: a busy worker thread reads the run first. A run started on it
+		// would drive the dead page, and a navigation sent while Chromium is still handling the crash can end the
+		// browser process. Chromium answers `Inspector.enable` itself, after every report it sent before, so once its
+		// reply is read the check below sees each one. A failed send is read the same way; an abort is reported below.
+		await untilAborted(signal, () => this.#requirePage().mainFrame().client.send("Inspector.enable")).catch(
+			() => undefined,
+		);
+		if (this.#refusedBeforeRun(msg.id)) {
+			this.#active = null;
+			return;
+		}
+		// A browser that answers nothing spends the whole budget here: the run times out as one whose code stalled
+		// on the page, and the supervisor reattaches the tab.
+		if (timeoutSignal.aborted) {
+			this.#active = null;
+			const error = new ToolError(
+				`Browser code execution timed out after ${msg.reportedTimeoutMs ?? msg.timeoutMs}ms (stalled on Inspector.enable, before the code started)`,
+			);
+			this.#sendResult({ id: msg.id, ok: false, error: errorPayload(error) });
+			return;
+		}
 		this.#unanswered = active;
 		this.#downloads?.setRunActive(true);
 		for (const text of this.#heldDialogNotices.splice(0)) this.#notice(text);
@@ -2720,7 +2747,7 @@ export class WorkerCore {
 						pageErrorCount > 0 ? `; ${pageErrorCount} page error(s) since run start — see tab.errors()` : "";
 					rejectCancel(
 						new ToolError(
-							`Browser code execution timed out after ${msg.timeoutMs}ms${stalled ? ` (stalled on ${stalled})` : ""}${dialogNote}${pageErrorNote}`,
+							`Browser code execution timed out after ${msg.reportedTimeoutMs ?? msg.timeoutMs}ms${stalled ? ` (stalled on ${stalled})` : ""}${dialogNote}${pageErrorNote}`,
 						),
 					);
 				} else {
