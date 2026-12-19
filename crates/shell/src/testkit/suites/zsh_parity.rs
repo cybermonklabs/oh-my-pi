@@ -623,6 +623,10 @@ fn trace_debug_trap_without_debug_before_cmd_runs_after_each_list() {
 }
 
 #[test]
+#[expect(
+	clippy::literal_string_with_formatting_args,
+	reason = "A zsh brace group is intentional fixture syntax, not Rust formatting."
+)]
 fn trace_functions_assignment_functions_source_and_functrace() {
 	let (out, err, st) = zsh(
 		"functions+=(a \"echo foo\"); a; functions+=(a \"echo bar\"); a; functions[b]=\"print -r \
@@ -633,6 +637,10 @@ fn trace_functions_assignment_functions_source_and_functrace() {
 }
 
 #[test]
+#[expect(
+	clippy::literal_string_with_formatting_args,
+	reason = "A zsh brace group is intentional fixture syntax, not Rust formatting."
+)]
 fn trace_ps4_command_stack_and_braceless_bodies_keep_the_callers_line() {
 	let (out, err, st) = zsh(
 		"PS4=\"%_> \"; set -x; if true; then true; else false; fi; while false; do :; done; { : } \

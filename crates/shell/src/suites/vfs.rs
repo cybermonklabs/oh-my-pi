@@ -442,7 +442,7 @@ fn native_local_paths_answer_at_once() {
 	let real = host(&std::fs::canonicalize(dir.path()).unwrap());
 	let real = real
 		.strip_prefix(br"\\?\")
-		.map_or(real.clone(), BString::from);
+		.map_or_else(|| real.clone(), BString::from);
 	assert_eq!(ready(fs.realpath(dir_b.as_ref())).unwrap(), real);
 
 	let mut listing = Vec::new();

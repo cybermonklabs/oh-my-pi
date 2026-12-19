@@ -57,8 +57,8 @@ fn words(t: &State) -> Vec<String> {
 		.collect()
 }
 
-fn plain(s: &Option<Vec<u8>>) -> String {
-	let mut v = s.clone().unwrap_or_default();
+fn plain(s: Option<&[u8]>) -> String {
+	let mut v = s.unwrap_or_default().to_vec();
 	tok::untokenize(&mut v);
 	String::from_utf8_lossy(&v).into_owned()
 }
@@ -112,15 +112,15 @@ fn subscripts() {
 	let g = gcs("echo $arr[1", true);
 	assert_eq!((g.t.inwhat, g.t.insubscr), (IN_MATH, 1));
 	assert_eq!(g.t.varname.as_deref().map(Vec::as_slice), Some(&b"arr"[..]));
-	assert_eq!(plain(&g.s), "1");
+	assert_eq!(plain(g.s.as_deref()), "1");
 	let g = gcs("echo ${assoc[k", true);
 	assert_eq!((g.t.inwhat, g.t.insubscr), (IN_MATH, 2));
 	assert_eq!(g.t.keypm.as_deref().map(Vec::as_slice), Some(&b"assoc"[..]));
-	assert_eq!(plain(&g.s), "k");
+	assert_eq!(plain(g.s.as_deref()), "k");
 	let g = gcs("assoc[k", true);
 	assert_eq!((g.t.inwhat, g.t.insubscr), (IN_MATH, 2));
 	assert_eq!(g.t.varname.as_deref().map(Vec::as_slice), Some(&b"assoc"[..]));
-	assert_eq!(plain(&g.s), "k");
+	assert_eq!(plain(g.s.as_deref()), "k");
 }
 
 #[test]
@@ -137,14 +137,14 @@ fn redirections() {
 fn math() {
 	let g = gcs("(( fo", true);
 	assert_eq!(g.t.inwhat, IN_MATH);
-	assert_eq!(plain(&g.s), " fo");
+	assert_eq!(plain(g.s.as_deref()), " fo");
 	assert_eq!(g.t.wb, 2);
 	let g = gcs("echo $((fo", true);
 	assert_eq!(g.t.inwhat, IN_MATH);
-	assert_eq!(plain(&g.s), "fo");
+	assert_eq!(plain(g.s.as_deref()), "fo");
 	// Without a completion function: the parameter name at the cursor.
 	let g = gcs("(( 1 + fo", false);
-	assert_eq!((g.t.inwhat, plain(&g.s).as_str(), g.t.wb), (IN_MATH, "fo", 7));
+	assert_eq!((g.t.inwhat, plain(g.s.as_deref()).as_str(), g.t.wb), (IN_MATH, "fo", 7));
 }
 
 #[test]
@@ -155,7 +155,7 @@ fn assignments() {
 	// zsh's quirk: in the middle of the value it is a subscript.
 	let g = gcs_with("FOO=bar", 6, true, &opts());
 	assert_eq!((g.t.inwhat, g.t.insubscr), (IN_MATH, 1));
-	assert_eq!(plain(&g.s), "OO=bar");
+	assert_eq!(plain(g.s.as_deref()), "OO=bar");
 	let g = gcs("x=(a b", false);
 	assert_eq!((g.t.inwhat, g.t.varname.as_deref().map(Vec::as_slice)), (IN_ENV, Some(&b"x"[..])));
 	assert_eq!(g.s.as_deref(), Some(&b"b"[..]));
@@ -180,7 +180,7 @@ fn quotes_come_off_the_word_and_the_line() {
 #[test]
 fn braces() {
 	let g = gcs("echo a{b,c", false);
-	assert_eq!(plain(&g.s), "ac");
+	assert_eq!(plain(g.s.as_deref()), "ac");
 	assert_eq!(g.t.nbrbeg, 1);
 	assert_eq!(g.t.brbeg[0].str.as_slice(), b"{b,");
 	assert_eq!((g.t.brbeg[0].pos, g.t.brbeg[0].qpos), (1, 1));
@@ -188,7 +188,7 @@ fn braces() {
 	assert!(g.t.commaspecial);
 	// Closed braces before the cursor are left alone.
 	let g = gcs_with("echo a{b,c}d", 12, false, &opts());
-	assert_eq!(plain(&g.s), "a{b,c}d");
+	assert_eq!(plain(g.s.as_deref()), "a{b,c}d");
 	assert_eq!(g.t.nbrbeg, 0);
 }
 
@@ -212,7 +212,7 @@ fn conditions() {
 
 #[test]
 fn wildcards_and_prefixes() {
-	let star = [b'*'];
+	let star = *b"*";
 	assert!(!cmphaswilds(&[tok::INBRACK], false, false));
 	assert!(cmphaswilds(&[b'a', tok::STAR], false, false));
 	assert!(!cmphaswilds(&[b'%', tok::QUEST, b'x'], false, false));

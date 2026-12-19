@@ -1,5 +1,8 @@
 use std::{
+	ffi::OsString,
+	io,
 	os::{fd::AsFd, unix::net::UnixStream},
+	path::PathBuf,
 	time::Duration,
 };
 
@@ -130,10 +133,11 @@ impl Libei {
 		self.disconnected
 	}
 
-	pub(super) fn new() -> CoreResult<Self> {
+	/// `libei_socket` is `LIBEI_SOCKET`'s value, read by the caller.
+	pub(super) fn new(libei_socket: Option<OsString>) -> CoreResult<Self> {
 		control::check()?;
 		let runtime = super::portal::portal_runtime()?;
-		let (context, portal_session, targets) = match ei::Context::connect_to_env() {
+		let (context, portal_session, targets) = match Self::connect_to_socket(libei_socket) {
 			Ok(Some(context)) => (context, None, DiscoveryTargets::ALL),
 			Ok(None) => {
 				let (context, session, targets) = Self::portal_context(runtime)?;
@@ -174,6 +178,24 @@ impl Libei {
 			));
 		}
 		Ok(backend)
+	}
+
+	/// `ei::Context::connect_to_env` on a `LIBEI_SOCKET` value the caller read:
+	/// a relative path is under `XDG_RUNTIME_DIR`. `None`, also for a relative
+	/// path without `XDG_RUNTIME_DIR`, means the portal is asked instead.
+	fn connect_to_socket(libei_socket: Option<OsString>) -> io::Result<Option<ei::Context>> {
+		let Some(path) = libei_socket.map(PathBuf::from) else {
+			return Ok(None);
+		};
+		let path = if path.is_relative() {
+			let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
+				return Ok(None);
+			};
+			PathBuf::from(runtime_dir).join(path)
+		} else {
+			path
+		};
+		ei::Context::new(UnixStream::connect(path)?).map(Some)
 	}
 
 	fn portal_context(

@@ -117,7 +117,7 @@ fn exit_status(pid: c_int) -> c_int {
 
 /// A child of `argv` (NULL-terminated) with an empty environment, cwd `/`,
 /// nothing else set up.
-fn plain<'a>(argv: &'a [*const c_char], envp: &'a [*const c_char]) -> vfork::Child<'a> {
+const fn plain<'a>(argv: &'a [*const c_char], envp: &'a [*const c_char]) -> vfork::Child<'a> {
 	vfork::Child {
 		path:    argv[0],
 		argv:    argv.as_ptr(),

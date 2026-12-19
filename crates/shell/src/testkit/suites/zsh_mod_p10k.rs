@@ -1,5 +1,5 @@
 //! The module checks powerlevel10k (and gitstatus) run at startup, as one
-//! acceptance suite over ModulesA's registry and ModulesB's modules.
+//! acceptance suite over `ModulesA`'s registry and `ModulesB`'s modules.
 //! Expected output comes from `/bin/zsh -f -c` 5.9.
 
 use crate::{
