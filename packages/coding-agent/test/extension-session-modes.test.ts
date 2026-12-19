@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -239,6 +240,30 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		});
 		expect(restored.modes.getState().precise).toEqual({ status: "active" });
 		expect(restored.session.getPreciseModeState()).toEqual({ enabled: true });
+	});
+
+	// Failure mode: `/precise <skill>` sends the person's skill prompt as automatic input, so after a refused run it
+	// waits for another explicit request instead of starting the precise run.
+	it("submits a /precise skill prompt as the person's input", async () => {
+		const { session, mode } = await tui();
+		const dir = TempDir.createSync("omp-precise-skill-");
+		cleanups.push(() => dir.removeSync());
+		const filePath = path.join(dir.path(), "test-skill.md");
+		await Bun.write(filePath, "---\nname: test-skill\n---\nDo the thing.\n");
+		mode.skillCommands.set("skill:test-skill", {
+			name: "test-skill",
+			description: "",
+			filePath,
+			baseDir: dir.path(),
+			source: "test",
+		});
+		const submit = vi.spyOn(session, "promptCustomMessage").mockResolvedValue(true);
+
+		expect(await mode.handlePreciseModeCommand("/skill:test-skill go")).toBe(true);
+
+		expect(session.getPreciseModeState()).toEqual({ enabled: true });
+		expect(submit).toHaveBeenCalledTimes(1);
+		expect(submit.mock.calls[0]?.[1]).toMatchObject({ origin: "outside" });
 	});
 
 	it.each(["vibe", "precise", "goal"] as const)("unblocks /%s after a single /plan exit", async target => {
