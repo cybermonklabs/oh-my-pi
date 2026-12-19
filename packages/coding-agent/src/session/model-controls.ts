@@ -70,7 +70,12 @@ import type { AgentSessionEvent } from "./agent-session-events";
 import type { AgentKindModelChange } from "./agent-session-handle";
 import type { ModelCycleResult, ResolvedRoleModel, RoleModelCycle, RoleModelCycleResult } from "./agent-session-types";
 import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
-import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE, TEMPORARY_MODEL_CHANGE_ROLE } from "./session-entries";
+import {
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type ModelFallbackOf,
+	PREWALK_MODEL_CHANGE_ROLE,
+	TEMPORARY_MODEL_CHANGE_ROLE,
+} from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { resolveKimiApiFormat } from "./settings-stream-fn";
 
@@ -382,6 +387,10 @@ export class ModelControls {
 		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model);
 	}
 
+	/**
+	 * `isCurrent`, when given, is asked right after the model's metadata loads: a `false` answer writes nothing and
+	 * returns `{ switched: false }`. `fallbackOf` is recorded with the model change (`ModelChangeEntry.fallbackOf`).
+	 */
 	async setModel(
 		model: Model,
 		role: string = "default",
@@ -390,6 +399,7 @@ export class ModelControls {
 			thinkingLevel?: ThinkingLevel;
 			persist?: boolean;
 			isCurrent?: () => boolean;
+			fallbackOf?: ModelFallbackOf;
 		},
 	): Promise<{ switched: boolean }> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
@@ -405,7 +415,9 @@ export class ModelControls {
 			// The route the requests went to (the agent's model), not the requested model `#model` names.
 			const previousModel = this.#host.agent.state.model;
 			await this.#host.setModelWithProviderSessionReset(targetModel);
-			this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel), role);
+			this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel), role, {
+				fallbackOf: options?.fallbackOf,
+			});
 			if (options?.persist) {
 				this.#host.settings.setModelRole(
 					role,
@@ -437,7 +449,7 @@ export class ModelControls {
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean; prewalk?: boolean; metadataResolved?: boolean },
+		options?: { ephemeral?: boolean; prewalk?: boolean; metadataResolved?: boolean; fallbackOf?: ModelFallbackOf },
 		selection: "explicit" | "automatic" = "explicit",
 		isCurrent?: () => boolean,
 	): Promise<boolean> {
@@ -470,6 +482,7 @@ export class ModelControls {
 			selectionIsCurrent?: () => boolean;
 			onModelSelected?: () => void;
 			onModelRecorded?: () => void;
+			fallbackOf?: ModelFallbackOf;
 		},
 		selection: "explicit" | "automatic" = "explicit",
 		previousEditMode = this.#host.resolveActiveEditMode(),
@@ -488,6 +501,7 @@ export class ModelControls {
 						: options?.ephemeral
 							? EPHEMERAL_MODEL_CHANGE_ROLE
 							: TEMPORARY_MODEL_CHANGE_ROLE,
+					{ fallbackOf: options?.fallbackOf },
 				);
 				options?.onModelRecorded?.();
 				this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);

@@ -380,6 +380,11 @@ export interface SingleResult {
 	resolvedModelIsFallback?: boolean;
 	/** Mirrors {@link AgentProgress.resolvedModelRoute} onto the settled result. */
 	resolvedModelRoute?: string;
+	/**
+	 * The session's notice about the model it started on, where that is not the one the run requested (a selector
+	 * whose `retry.fallbackChains` entry served instead, a model a revive could not restore): the parent sees why.
+	 */
+	modelNotice?: string;
 	/** Retains {@link AgentProgress.advisor} after the advised session is disposed. */
 	advisor?: boolean;
 	error?: string;
