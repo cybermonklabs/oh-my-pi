@@ -3408,8 +3408,10 @@ impl Live {
 
 // Size guards for the idle-vproc target (≤ 2,048 B back to back): an idle
 // background job holds one boxed `Vproc`, one `Frame`, one boxed `Scratch` and
-// one boxed `ExecState`, so every byte here is a byte per idle vproc. Raise a
-// bound only with the testkit `memory` bench's numbers in hand.
+// one boxed `ExecState`, and its parent's job table one `Job` (a vector that
+// doubles, so up to two `Job`s' room), so every byte here is a byte per idle
+// vproc or more. Raise a bound only with the testkit `memory` bench's numbers
+// in hand.
 // zsh support added the boxed zsh side table `Vproc::zsh` (8 B; `Frame` is
 // unchanged, its zsh state lives there and in `FrameKind`): the memory
 // bench measured 1,785 B per idle vproc with it (target ≤ 2,048).

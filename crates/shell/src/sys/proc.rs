@@ -343,7 +343,9 @@ fn parse_stat(pid: i32, line: &[u8]) -> Option<ProcInfo> {
 
 /// A `Z` leader with another unreleased thread still belongs to a running
 /// process. Linux and gVisor count the exited leader in `num_threads`
-/// (field 20); `X` is dead regardless of that count.
+/// (field 20); `X` is dead regardless of that count. (`/proc/<pid>/task`
+/// would name the threads, but gVisor stops listing it once the leader has
+/// exited.)
 #[cfg_attr(
 	not(target_os = "linux"),
 	allow(dead_code, reason = "Linux-only outside tests; the rule is tested everywhere")
