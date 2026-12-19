@@ -29,6 +29,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { getPuppeteerDir } from "@oh-my-pi/pi-utils";
 import type { CDPSession } from "puppeteer-core";
 import { NodeWebSocketTransport } from "puppeteer-core/internal/node/NodeWebSocketTransport.js";
+import { type RunClock, runClock, setRunClockForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/run-clock";
 import { chromiumAvailable, visibleBrowserAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
@@ -688,16 +689,26 @@ describe("browser tabs whose renderer crashed", () => {
 		send(message: string, send: (message: string) => void): void;
 	}
 
+	/** One run's budget: `timeoutMs` counts from `deadline`, as the supervisor's dispatch stamps it; see `startTappedCore`. */
+	interface TappedRun {
+		timeoutMs?: number;
+		deadline?: number;
+		reportedTimeoutMs?: number;
+	}
+
 	/**
 	 * Start a tab worker core in this realm, on the shared browser, with its CDP connection seen through `tap`, and
 	 * navigate its page to `url`. The supervisor terminates the worker of a crashed page, as `dispose` does; the page
-	 * is closed over the test's own connection, which does not wait on the core.
+	 * is closed over the test's own connection, which does not wait on the core. A run's budget counts from `deadline`,
+	 * on this thread's run clock, as the supervisor's dispatch stamps it: by default, `timeoutMs` from now. The core is an
+	 * inline one unless `isolated` (a core on a tab worker thread of its own, which counts its budget from arrival).
 	 */
 	async function startTappedCore(
 		browser: PuppeteerBrowserHandle,
 		url: string,
 		tap: CdpTap,
-	): Promise<{ run(id: string, code: string, timeoutMs?: number): Promise<RunResult>; dispose(): Promise<void> }> {
+		options: { isolated?: boolean } = {},
+	): Promise<{ run(id: string, code: string, budget?: TappedRun): Promise<RunResult>; dispose(): Promise<void> }> {
 		const uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-tapped-core-"));
 		const outcome = Promise.withResolvers<Extract<WorkerOutbound, { type: "ready" | "init-failed" }>>();
 		const results = new Map<string, PromiseWithResolvers<RunResult>>();
@@ -714,7 +725,7 @@ describe("browser tabs whose renderer crashed", () => {
 				},
 				close() {},
 			},
-			false,
+			options.isolated ?? false,
 		);
 		let targetId: string | undefined;
 		const dispose = async (): Promise<void> => {
@@ -730,10 +741,21 @@ describe("browser tabs whose renderer crashed", () => {
 			}
 			fs.rmSync(uploadDir, { recursive: true, force: true });
 		};
-		const run = (id: string, code: string, timeoutMs = 10_000): Promise<RunResult> => {
+		const run = (id: string, code: string, budget: TappedRun = {}): Promise<RunResult> => {
+			const timeoutMs = budget.timeoutMs ?? 10_000;
+			const deadline = budget.deadline ?? runClock().now() + timeoutMs;
 			const result = Promise.withResolvers<RunResult>();
 			results.set(id, result);
-			receive({ type: "run", id, name: "tapped-core", code, timeoutMs, session: { cwd: process.cwd() } });
+			receive({
+				type: "run",
+				id,
+				name: "tapped-core",
+				code,
+				timeoutMs,
+				reportedTimeoutMs: budget.reportedTimeoutMs,
+				deadline,
+				session: { cwd: process.cwd() },
+			});
 			return result.promise;
 		};
 		// The core's is the one connection opened while `create` is replaced.
@@ -831,28 +853,348 @@ describe("browser tabs whose renderer crashed", () => {
 	);
 
 	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"times out a run whose browser never answers before its code starts as a run whose code stalled",
+		"times out a run whose browser never answers before its code starts, on a tab worker thread, as a run whose code stalled",
 		async () => {
 			// The supervisor reattaches a tab whose run reports "Browser code execution timed out after"; a run that ends
-			// as a bare abort instead leaves a tab on a browser that answers nothing.
+			// as a bare abort instead leaves a tab on a browser that answers nothing. On a core of its own thread, only the
+			// browser can stall the read of the page's reports.
 			vi.useRealTimers();
 			const browser = headless();
 			const url = `data:text/html,<title>unanswered-${process.pid}</title>`;
 			let wedged = false;
-			const core = await startTappedCore(browser, url, {
-				receive: (message, deliver) => deliver(message),
-				send(message, send) {
-					if (!wedged) send(message);
+			const core = await startTappedCore(
+				browser,
+				url,
+				{
+					receive: (message, deliver) => deliver(message),
+					send(message, send) {
+						if (!wedged) send(message);
+					},
 				},
-			});
+				{ isolated: true },
+			);
 			try {
 				wedged = true;
-				const result = await core.run("wedged", "return 1;", 300);
+				const result = await core.run("wedged", "return 1;", { timeoutMs: 300 });
 				expect(result.ok ? "ran" : result.error.message).toStartWith(
 					"Browser code execution timed out after 300ms",
 				);
 			} finally {
 				await core.dispose();
+			}
+		},
+		45_000,
+	);
+
+	/** A run clock that moves only when the test advances it. */
+	function manualRunClock(): { clock: RunClock; advance(ms: number): void } {
+		let now = performance.now();
+		const timers: { at: number; fn: () => void; done: boolean }[] = [];
+		const setTimer = (fn: () => void, ms: number): (() => void) => {
+			const timer = { at: now + Math.max(0, ms), fn, done: false };
+			timers.push(timer);
+			return () => {
+				timer.done = true;
+			};
+		};
+		return {
+			clock: {
+				now: () => now,
+				timeout: ms => {
+					const controller = new AbortController();
+					setTimer(() => controller.abort(new DOMException("The operation timed out.", "TimeoutError")), ms);
+					return controller.signal;
+				},
+				setTimer,
+			},
+			advance(ms) {
+				now += ms;
+				for (const timer of timers.filter(entry => !entry.done && entry.at <= now).sort((a, b) => a.at - b.at)) {
+					timer.done = true;
+					timer.fn();
+				}
+			},
+		};
+	}
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"starts a run that waited behind one cut off while it read its page's reports as soon as that run ends",
+		async () => {
+			// The first run's Inspector.enable never reaches Chromium, and its budget runs out on a clock the test moves.
+			// The second run arrives in that same turn, while the first is cut off but has not ended, so it waits for the
+			// first run to finish. It must start as soon as the first run answers, not at the end of its own budget.
+			vi.useRealTimers();
+			const browser = headless();
+			const url = `data:text/html,<title>queued-behind-barrier-${process.pid}</title>`;
+			let dropNextEnable = false;
+			const enableDropped = Promise.withResolvers<void>();
+			let enablesSent = 0;
+			const core = await startTappedCore(browser, url, {
+				receive: (message, deliver) => deliver(message),
+				send(message, send) {
+					if ((JSON.parse(message) as { method?: string }).method === "Inspector.enable") {
+						if (dropNextEnable) {
+							dropNextEnable = false;
+							enableDropped.resolve();
+							return;
+						}
+						enablesSent++;
+					}
+					send(message);
+				},
+			});
+			const clock = manualRunClock();
+			setRunClockForTest(clock.clock);
+			try {
+				enablesSent = 0;
+				dropNextEnable = true;
+				const first = core.run("cut-off", "return 1;", { timeoutMs: 300 });
+				await enableDropped.promise;
+				clock.advance(300);
+				const second = core.run("queued", "return 1 + 1;", { timeoutMs: 30_000 });
+				const firstResult = await first;
+				expect(firstResult.ok ? "ran" : firstResult.error.message).toStartWith(
+					"Browser code did not start within its 300ms budget",
+				);
+				// Every step from the first run's answer to the second run's Inspector.enable is a microtask.
+				await new Promise<void>(resolve => setImmediate(resolve));
+				expect(enablesSent).toBe(1);
+				const secondResult = await second;
+				expect(secondResult.ok ? secondResult.payload.returnValue : secondResult.error.message).toBe(2);
+			} finally {
+				// A run still waiting ends with its budget.
+				clock.advance(60_000);
+				setRunClockForTest(undefined);
+				await core.dispose();
+			}
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"fails a run delivered to an inline tab worker past its deadline as not started, without asking Chromium",
+		async () => {
+			// The supervisor keeps an inline tab whose run says its code did not start, and reattaches one whose run
+			// "timed out": a run whose budget ran out before it reached the worker ran nothing on the page.
+			vi.useRealTimers();
+			const browser = headless();
+			const url = `data:text/html,<title>delivered-late-${process.pid}</title>`;
+			let armed = false;
+			const sent: string[] = [];
+			const core = await startTappedCore(browser, url, {
+				receive: (message, deliver) => deliver(message),
+				send(message, send) {
+					if (armed) sent.push(String((JSON.parse(message) as { method?: string }).method));
+					send(message);
+				},
+			});
+			try {
+				armed = true;
+				const late = await core.run("late", "return 1;", { timeoutMs: 300, deadline: runClock().now() - 1 });
+				expect(late.ok ? "ran" : late.error.message).toStartWith(
+					"Browser code did not start within its 300ms budget",
+				);
+				expect(sent).not.toContain("Inspector.enable");
+			} finally {
+				await core.dispose();
+			}
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"answers a run whose budget runs out while an inline tab worker reads its page's reports as not started",
+		async () => {
+			// An inline core shares the host's thread: a host stall after Inspector.enable is sent brings the run's timer
+			// and Chromium's reply due together. Here the timer comes first: the reply is held until the budget is spent.
+			// None of the run's code ran, so it says so, and the supervisor keeps the tab ("timed out" would kill it).
+			vi.useRealTimers();
+			const browser = headless();
+			const url = `data:text/html,<title>stalled-on-reports-${process.pid}</title>`;
+			let armed = false;
+			let enableId: number | undefined;
+			const replyHeld = Promise.withResolvers<void>();
+			let releaseReply: (() => void) | undefined;
+			const core = await startTappedCore(browser, url, {
+				receive(message, deliver) {
+					if (enableId !== undefined && (JSON.parse(message) as { id?: number }).id === enableId) {
+						enableId = undefined;
+						releaseReply = () => deliver(message);
+						replyHeld.resolve();
+						return;
+					}
+					deliver(message);
+				},
+				send(message, send) {
+					const command = JSON.parse(message) as { id?: number; method?: string };
+					if (armed && command.method === "Inspector.enable") {
+						armed = false;
+						enableId = command.id;
+					}
+					send(message);
+				},
+			});
+			const clock = manualRunClock();
+			setRunClockForTest(clock.clock);
+			try {
+				armed = true;
+				const stalled = core.run("stalled", "return 1;", { timeoutMs: 300 });
+				await replyHeld.promise;
+				clock.advance(300);
+				const result = await stalled;
+				expect(result.ok ? "ran" : result.error.message).toStartWith(
+					"Browser code did not start within its 300ms budget",
+				);
+			} finally {
+				releaseReply?.();
+				clock.advance(60_000);
+				setRunClockForTest(undefined);
+				await core.dispose();
+			}
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"reports the timeout the caller asked for when a run whose budget a resume shortened was delivered late",
+		async () => {
+			// The supervisor dispatches what a resume left of a 2,000 ms call as its budget (`timeoutMs`), with the
+			// caller's timeout as `reportedTimeoutMs`. A run that did not start reports the caller's.
+			vi.useRealTimers();
+			const browser = headless();
+			const url = `data:text/html,<title>late-shortened-${process.pid}</title>`;
+			const core = await startTappedCore(browser, url, {
+				receive: (message, deliver) => deliver(message),
+				send: (message, send) => send(message),
+			});
+			try {
+				const late = await core.run("late-shortened", "return 1;", {
+					timeoutMs: 1_400,
+					reportedTimeoutMs: 2_000,
+					deadline: runClock().now() - 1,
+				});
+				expect(late.ok ? "ran" : late.error.message).toStartWith(
+					"Browser code did not start within its 2000ms budget",
+				);
+			} finally {
+				await core.dispose();
+			}
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"takes the next run when the answer to a run that ended before its code could not be sent",
+		async () => {
+			// The run is ended before its code (delivered past its deadline) and sending its answer throws: the core must
+			// still let the next run take the tab, not leave it waiting for the first run's cleanup until its own budget.
+			// The throw ends that run's handler as a rejection nobody awaits, which fails any test in this process, so
+			// the core runs in a child process on the shared browser; the child counts that rejection.
+			vi.useRealTimers();
+			const browser = headless();
+			const workerModule = Bun.resolveSync("@oh-my-pi/pi-coding-agent/tools/browser/tab-worker", import.meta.dir);
+			const clockModule = Bun.resolveSync("@oh-my-pi/pi-coding-agent/tools/browser/run-clock", import.meta.dir);
+			const script = `
+				import { WorkerCore } from ${JSON.stringify(workerModule)};
+				import { runClock } from ${JSON.stringify(clockModule)};
+				import { getPuppeteerDir } from "@oh-my-pi/pi-utils";
+				const sendFailure = new Error("the test's transport refused this answer");
+				const otherRejections = [];
+				let refusedRejections = 0;
+				process.on("unhandledRejection", reason => {
+					if (reason === sendFailure) refusedRejections++;
+					else otherRejections.push(String(reason));
+				});
+				const waiting = new Map();
+				let receive;
+				const core = new WorkerCore(
+					{
+						send(message) {
+							if (message.type === "result" && message.id === "unanswerable") throw sendFailure;
+							waiting.get(message.type === "result" ? message.id : message.type)?.(message);
+						},
+						onMessage(handler) {
+							receive = handler;
+							return () => {};
+						},
+						close() {},
+					},
+					false,
+				);
+				const answer = key => new Promise(resolve => waiting.set(key, resolve));
+				const run = (id, code, timeoutMs, deadline) => {
+					const result = answer(id);
+					receive({ type: "run", id, name: "answer-throws", code, timeoutMs, deadline, session: { cwd: process.cwd() } });
+					return result;
+				};
+				const ready = Promise.race([answer("ready"), answer("init-failed")]);
+				receive({
+					type: "init",
+					payload: {
+						mode: "headless",
+						browserWSEndpoint: ${JSON.stringify(browser.wsEndpoint)},
+						safeDir: getPuppeteerDir(),
+						uploadDir: process.env.UPLOAD_DIR,
+					},
+				});
+				const started = await ready;
+				if (started.type !== "ready") throw new Error("worker core did not start: " + started.error.message);
+				// The first run's answer throws on delivery. Left waiting on the first run's cleanup, the second is refused as
+				// busy, or answers at its own budget's end that it did not start.
+				void run("unanswerable", "return 1;", 300, runClock().now() - 1);
+				const next = await run("next", "return 1 + 1;", 10_000, runClock().now() + 10_000);
+				// A rejection nobody awaited is reported once the microtasks of its turn have run: one turn later.
+				await new Promise(resolve => setImmediate(resolve));
+				const report = JSON.stringify({
+					targetId: started.info.targetId,
+					next: next.ok ? next.payload.returnValue : next.error.message,
+					refusedRejections,
+					otherRejections,
+				});
+				// Written before the exit, which would drop output still buffered for the pipe.
+				await Bun.write(Bun.stdout, report + "\\n");
+				core.terminate();
+				process.exit(0);
+			`;
+			const uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-answer-throws-"));
+			let targetId: string | undefined;
+			try {
+				const proc = Bun.spawn([process.execPath, "-e", script], {
+					cwd: import.meta.dir,
+					env: { ...process.env, UPLOAD_DIR: uploadDir },
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				const [exitCode, stdout, stderr] = await Promise.all([
+					proc.exited,
+					new Response(proc.stdout).text(),
+					new Response(proc.stderr).text(),
+				]);
+				const line = stdout.trim().split("\n").at(-1) ?? "";
+				// The child's stderr is shown when it failed or reported nothing.
+				expect({ exitCode, stderr: exitCode === 0 && line ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
+				const report = JSON.parse(line) as {
+					targetId: string;
+					next: unknown;
+					refusedRejections: number;
+					otherRejections: string[];
+				};
+				targetId = report.targetId;
+				expect({ next: report.next, refused: report.refusedRejections, others: report.otherRejections }).toEqual({
+					next: 2,
+					refused: 1,
+					others: [],
+				});
+			} finally {
+				if (targetId && browser.browser.connected) {
+					const session = await browser.browser
+						.target()
+						.createCDPSession()
+						.catch(() => undefined);
+					await session?.send("Target.closeTarget", { targetId }).catch(() => undefined);
+					await session?.detach().catch(() => undefined);
+				}
+				fs.rmSync(uploadDir, { recursive: true, force: true });
 			}
 		},
 		45_000,

@@ -17,6 +17,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { daemonRuntimeDir } from "@oh-my-pi/pi-coding-agent/launch/paths";
 import {
+	closeCdpTarget,
 	collectOrphanTargets,
 	forgetSharedTarget,
 	reapOrphanSharedTargets,
@@ -25,6 +26,10 @@ import {
 	type SharedTargetScope,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/orphan-registry";
 import type { Browser } from "puppeteer-core";
+import { chromiumWithDepartedClient, targetIdOf } from "../helpers/departed-browser-target";
+import { chromiumAvailable } from "./chromium-probe";
+
+const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
 const DAEMON_NAME = "omp.browser.headless";
 
@@ -58,12 +63,11 @@ async function deadPid(): Promise<number> {
 /** Minimal puppeteer Browser stub recording closes and optionally failing selected targets. */
 function makeBrowser(closed: string[], failTargets: ReadonlySet<string> = new Set()): Browser {
 	const destroyedHandlers = new Set<(event: { targetId: string }) => void>();
-	const session = {
+	const connection = {
 		send: async (method: string, params?: { targetId: string }) => {
 			if (method === "Target.getTargets") {
 				return { targetInfos: [...failTargets].map(targetId => ({ targetId })) };
 			}
-			if (method === "Target.setDiscoverTargets") return {};
 			if (!params) throw new Error(`Missing params for ${method}`);
 			if (failTargets.has(params.targetId)) throw new Error("transient CDP failure");
 			closed.push(params.targetId);
@@ -75,11 +79,11 @@ function makeBrowser(closed: string[], failTargets: ReadonlySet<string> = new Se
 		},
 		on: (_event: string, handler: (event: { targetId: string }) => void) => destroyedHandlers.add(handler),
 		off: (_event: string, handler: (event: { targetId: string }) => void) => destroyedHandlers.delete(handler),
-		detach: async () => undefined,
+		createSession: async () => {
+			throw new Error("closes must not attach to targets");
+		},
 	};
-	return {
-		target: () => ({ createCDPSession: async () => session }),
-	} as unknown as Browser;
+	return { _connection: connection } as unknown as Browser;
 }
 
 const scopes: SharedTargetScope[] = [];
@@ -224,4 +228,18 @@ describe("orphan-registry — reap", () => {
 		expect(retryClosed).toEqual(["retry-later"]);
 		expect(await Bun.file(path.join(registryDir(scope), `${dead}.json`)).exists()).toBe(false);
 	});
+});
+
+describe.skipIf(!CHROMIUM_AVAILABLE)("orphan-registry — closeCdpTarget in a real Chromium", () => {
+	it("closes a target through a connection whose first listed browser target belongs to a client that left", async () => {
+		// A browser-target session per close attached to `Browser#target()`, which can name a DevTools client that
+		// has left: the close then failed and the page stayed open.
+		const departed = await chromiumWithDepartedClient();
+		try {
+			const page = await departed.browser.newPage();
+			expect(await closeCdpTarget(departed.browser, targetIdOf(page.target()))).toBe(true);
+		} finally {
+			await departed.close();
+		}
+	}, 60_000);
 });

@@ -303,6 +303,32 @@ function isCdpConnection(value: unknown): value is Connection {
 	return isRecord(value) && typeof value.send === "function" && typeof value.createSession === "function";
 }
 
+/** The browser-session creation in flight on each connection (see {@link createBrowserSession}). */
+const browserSessionCreations = new WeakMap<Connection, Promise<unknown>>();
+
+/**
+ * A new session on the browser target of this client's own connection. Never `browser.target().createCDPSession()`:
+ * Chromium gives each DevTools client a browser target of its own, a connection lists those of the clients that were
+ * connected when it connected, sorted by id, and puppeteer never drops one, so `Browser#target()` (the first listed)
+ * can be another client's, whose attach fails ("No target with given id found") once that client has left.
+ *
+ * One connection creates one such session at a time: two attaches to the browser target in flight at once make
+ * puppeteer lose that target (puppeteer#15750). A command that needs no events of its own belongs on
+ * {@link browserConnection} instead.
+ */
+export async function createBrowserSession(browser: Browser): Promise<CDPSession> {
+	const connection = browserConnection(browser);
+	const previous = browserSessionCreations.get(connection) ?? Promise.resolve();
+	const creation = previous
+		.catch(() => undefined)
+		.then(async () => {
+			const { targetInfo } = await connection.send("Target.getTargetInfo");
+			return await connection.createSession(targetInfo);
+		});
+	browserSessionCreations.set(connection, creation);
+	return await creation;
+}
+
 /** Return device descriptors from the already-loaded Puppeteer module. */
 export function loadedKnownDevices(): Readonly<Record<string, Device>> {
 	if (!knownDevices) throw new ToolError("Puppeteer device descriptors are not loaded");
@@ -1080,7 +1106,7 @@ async function configureUserAgentTargets(
 	targetTimeoutMs = USER_AGENT_TARGET_TIMEOUT_MS,
 ): Promise<void> {
 	if (!state.browserSession) {
-		state.browserSession = await browser.target().createCDPSession();
+		state.browserSession = await createBrowserSession(browser);
 		await state.browserSession.send("Target.setAutoAttach", {
 			autoAttach: true,
 			waitForDebuggerOnStart: false,

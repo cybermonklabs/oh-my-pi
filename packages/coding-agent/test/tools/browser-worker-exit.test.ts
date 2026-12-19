@@ -385,6 +385,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 		expect(await run(name, "return 2;")).toBe(2);
 	}, 30_000);
 
+	it("reports the timeout a call asked for when it waited on the reattach and then timed out", async () => {
+		const name = "worker-exit-timeout";
+		await open(name, "original");
+		const { release } = await crashAndHoldRecovery(name);
+		// The reattach spends part of the call's budget, so the code gets less than 3000 ms.
+		const timedOut = messageOf(runInTab(name, { code: "await new Promise(() => {});", timeoutMs: 3_000, session }));
+		release();
+		expect(await timedOut).toStartWith("Browser code execution timed out after 3000ms");
+	}, 30_000);
+
 	it("does not run a call waiting on the reattach on a tab reopened under the same name", async () => {
 		const name = "worker-exit-reopened";
 		await open(name, "original");

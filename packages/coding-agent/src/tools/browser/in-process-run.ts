@@ -5,7 +5,6 @@
  * facades in scope. Guest promise rejections are attributed to the run whose
  * guest file appears in their stack.
  */
-import { AsyncLocalStorage } from "node:async_hooks";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
@@ -22,6 +21,7 @@ import {
 	withBrowserPromiseCombinatorTracking,
 } from "../run-scope";
 import { ToolAbortError, throwIfAborted } from "../tool-errors";
+import { queueRunTurn, runInsideTurn } from "./realm-turn";
 import { cloneSafe, RunOutput } from "./run-output";
 import type { RunResultOk, ScreenshotResult, SessionSnapshot } from "./tab-protocol";
 
@@ -63,6 +63,8 @@ export interface RunInProcessOptions {
 	code: string;
 	/** The run's budget. */
 	timeoutMs: number;
+	/** The timeout the caller asked for, which a timed-out run reports when part of it was spent before the run (default `timeoutMs`). */
+	reportedTimeoutMs?: number;
 	/** Cancels the run. */
 	signal?: AbortSignal;
 	/** The calling tool session (host tool calls). */
@@ -131,24 +133,6 @@ function rememberRunFile(filename: string): void {
 
 postmortem.interceptUnhandledRejections(consumeRunRejection);
 
-/**
- * Every in-process run executes in this process's one realm, where only one `JsRuntime` may run at a time: runs of
- * different tabs (`Promise.all` over tabs, parallel subagents) take turns here instead of failing. The tail settles
- * once the latest queued run has had its turn.
- */
-let runQueueTail: Promise<void> = Promise.resolve();
-/** Set inside a run: a run its code starts (through a tool call) cannot wait for its own turn to end. */
-const insideRun = new AsyncLocalStorage<true>();
-
-/** Queue for a turn: `ready` settles when every earlier run has finished; call `release` when this one has. */
-function queueRunTurn(): { ready: Promise<void>; release: () => void } {
-	if (insideRun.getStore()) return { ready: Promise.resolve(), release: () => {} };
-	const previous = runQueueTail;
-	const turn = Promise.withResolvers<void>();
-	runQueueTail = previous.then(() => turn.promise);
-	return { ready: previous, release: () => turn.resolve() };
-}
-
 /** Run `opts.code` against `tab`'s facades in this process. */
 export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOptions): Promise<RunResultOk> {
 	const runAc = new AbortController();
@@ -195,7 +179,7 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 	});
 	const onAbort = (): void => {
 		if (timeoutSignal.aborted) {
-			reject(new ToolError(`Browser code execution timed out after ${opts.timeoutMs}ms`));
+			reject(new ToolError(`Browser code execution timed out after ${opts.reportedTimeoutMs ?? opts.timeoutMs}ms`));
 		} else {
 			reject(
 				signal.reason instanceof ToolAbortError
@@ -267,7 +251,7 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 		let runSettled = false;
 		try {
 			returnValue = await withBrowserPromiseCombinatorTracking(rejectionOwner, recordFloatingFailure, async () => {
-				const running = insideRun.run(true, () =>
+				const running = runInsideTurn(signal, () =>
 					runtime.run(opts.code, filename, hooks, { runId, cwd: opts.snapshot.cwd }),
 				);
 				running.then(

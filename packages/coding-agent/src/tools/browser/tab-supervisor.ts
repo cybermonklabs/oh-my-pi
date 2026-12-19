@@ -8,12 +8,12 @@ import {
 	withTimeout,
 	workerHostEntry,
 } from "@oh-my-pi/pi-utils";
-import type { CDPSession, Page, Target } from "puppeteer-core";
+import type { Browser, CDPSession, Page, Target } from "puppeteer-core";
 import { callSessionTool } from "../../eval/js/tool-bridge";
 import { webpExclusionForModel } from "@oh-my-pi/pi-tui/chat/image-loading";
 import type { ToolSession } from "../index";
 import { expandPath } from "../path-utils";
-import { CELL_BUDGET_SLACK_MS } from "../run-scope";
+import { runBudgetForNavigation } from "../run-scope";
 import { ToolAbortError, toWorkerErrorPayload } from "../tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTarget } from "./attach";
@@ -28,6 +28,8 @@ import {
 	recordSharedTarget,
 	type SharedTargetScope,
 } from "./orphan-registry";
+import { heldTurn, withHeldTurn } from "./realm-turn";
+import { runClock } from "./run-clock";
 import { stopSharedBrowserIfUnreachable } from "./shared-daemon";
 import {
 	acquireBrowser,
@@ -45,6 +47,7 @@ import {
 	type ReadyInfo,
 	type RunErrorPayload,
 	type RunResultOk,
+	runNotStartedMessage,
 	type SessionSnapshot,
 	type Transferable,
 	type Transport,
@@ -91,6 +94,14 @@ export interface PendingRun {
 	closeAc?: AbortController;
 	/** A direct `tab.waitForDownload()` call: it holds the tab until a download finishes. */
 	waitsForDownload?: boolean;
+	/**
+	 * The realm turn held by the run whose code started this run (`heldTurn()` where it was dispatched), if any. Tool
+	 * calls this run's code makes carry it: a threaded tab worker's messages arrive outside the caller's async context,
+	 * and a run they start back in this realm must not queue behind its own caller.
+	 */
+	heldTurn?: AbortSignal;
+	/** The worker reported that this run's code began to evaluate: from then on it may have touched the page. */
+	codeStarted?: boolean;
 }
 
 interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
@@ -121,12 +132,19 @@ interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
 	/** Wall-clock (`Date.now()`) last use: create, reuse, or run start. Drives idle-close. */
 	lastActivityAt: number;
 	/**
-	 * True after a successful settle-freeze (`Page.setWebLifecycleState`
-	 * frozen). Cleared on unfreeze/create. Freeze pauses rAF/timers so an
-	 * idle animated page stops burning CPU/GPU; the renderer, worker, and
-	 * DOM state stay alive for millisecond resume.
+	 * The page's settle-freeze state (`Page.setWebLifecycleState`): true once Chromium confirmed `frozen`, false once it
+	 * confirmed `active` (and on create), "unknown" when a lifecycle command got no answer in time, so it may or may not
+	 * have landed. Freeze pauses rAF/timers so an idle animated page stops burning CPU/GPU; the renderer, worker, and
+	 * DOM state stay alive for millisecond resume. A run resumes a page in either state but false; a settle freezes a
+	 * page in either state but true, so an unconfirmed transition is checked again by the next one.
 	 */
-	frozen: boolean;
+	frozen: boolean | "unknown";
+	/**
+	 * The tab's lifecycle transition still running (a freeze or a resume, with the reconciliation of a command already
+	 * sent), settled when it has; undefined when none runs. Transitions run one at a time, in order, so a resume or a
+	 * later freeze never acts on a `frozen` flag that a command still in flight will change (see `inLifecycleLane`).
+	 */
+	lifecycle?: Promise<void>;
 }
 
 export interface WorkerTabSession extends TabSessionBase<PuppeteerBrowserHandle> {
@@ -285,6 +303,12 @@ const USER_CANCELLED_DEBUGGER = "canceled_by_user";
 const WORKER_EXIT_REATTACH_TIMEOUT_MS = 10_000;
 // A replacement worker that exits on its own this soon after the previous exit closes the tab instead of looping.
 const WORKER_EXIT_RETRY_WINDOW_MS = 10_000;
+// Bound on a whole target lookup: listing, Chromium's answer, and the wait for this connection to list a page Chromium
+// still has (the tab worker bounds its own wait the same). The lookup waits on no cleanup. Overridable in tests.
+const TARGET_LOOKUP_TIMEOUT_MS = 5_000;
+let targetLookupTimeoutMs = TARGET_LOOKUP_TIMEOUT_MS;
+/** Chromium's reply for a target it does not have (content/browser/devtools/protocol/target_handler.cc, kTargetNotFound). */
+const NO_SUCH_TARGET = "No target with given id found";
 class RecoverableWorkerError extends ToolError {}
 /** A message from a tab worker failed to deserialize; the worker keeps running. */
 class WorkerMessageError extends ToolError {}
@@ -464,15 +488,13 @@ async function acquireTabImpl(
 				// error a run would raise, instead of reporting a reuse
 				// that can never execute.
 				existing.lastActivityAt = Date.now();
-				// Resume BEFORE applying `persist` below: flipping the flag
-				// first would make `isSettleManaged` reject this very
-				// resume, so reopening a frozen tab with `persist: true`
-				// would always fail.
-				if (!(await unfreezeTabSession(existing))) {
-					throw new ToolError(
-						`Tab ${JSON.stringify(name)} is frozen and could not be resumed. Close and reopen it.`,
-					);
-				}
+				// Resume BEFORE applying `persist` below: the resume waits
+				// for a freeze still in flight to be reconciled, so the tab
+				// never turns persistent over a page that freeze is about
+				// to leave frozen.
+				const resume = await unfreezeTabSession(existing, opts.signal);
+				if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
+				if (!resume.resumed) throw frozenTabError(name, resume);
 				// The worker may have exited while the resume awaited Chrome: once its reattach settles, start over, so
 				// the open reuses the reattached tab or opens a fresh one, as an open arriving during a reattach does.
 				const reattachingMeanwhile = awaitWorkerRecovery(name, opts, "Browser tab open aborted");
@@ -673,15 +695,18 @@ async function navigateOpenedTab(
 	startedAt: number,
 	created?: WorkerTabSession,
 ): Promise<string | undefined> {
-	const remainingMs = opts.timeoutMs - (performance.now() - startedAt);
+	// On the run clock, as the run below stamps its deadline: `startedAt` reads the same clock in production
+	// (`performance.now()`), and a test that moves the run clock moves both.
+	const remainingMs = opts.timeoutMs - (runClock().now() - startedAt);
 	const gotoMs = Math.max(1, Math.round(remainingMs - Math.min(OPEN_NAVIGATION_REPORT_MS, remainingMs / 2)));
 	try {
 		await runInTabWithSnapshot(
 			name,
 			{
 				code: `await tab.goto(${JSON.stringify(url)}, { waitUntil: ${JSON.stringify(opts.waitUntil ?? "load")} });`,
-				// tab.goto bounds itself to the cell budget less CELL_BUDGET_SLACK_MS.
-				timeoutMs: gotoMs + CELL_BUDGET_SLACK_MS,
+				// tab.goto keeps navigationReserveMs back from what is left of the run's budget; this budget is the one
+				// that leaves it exactly `gotoMs`, so the open's own reserve stays for goto's report.
+				timeoutMs: runBudgetForNavigation(gotoMs),
 				signal: opts.signal,
 			},
 			{ cwd: getProjectDir() },
@@ -932,6 +957,8 @@ async function runInTabWithSnapshot(
 	opts: {
 		code: string;
 		timeoutMs: number;
+		/** The timeout the caller asked for; `timeoutMs` is what a worker reattach or a retry left of it. */
+		requestedTimeoutMs?: number;
 		signal?: AbortSignal;
 		session?: ToolSession;
 		/** This run follows a re-adoption that a detach before the previous attempt caused; it is not retried again. */
@@ -950,7 +977,11 @@ async function runInTabWithSnapshot(
 		if (current && current !== recovered) {
 			throw new ToolError(`Tab ${JSON.stringify(name)} was closed while its worker was being reattached.`);
 		}
-		opts = { ...opts, timeoutMs: Math.max(1, opts.timeoutMs - Math.round(performance.now() - waitStartedAt)) };
+		opts = {
+			...opts,
+			requestedTimeoutMs: opts.requestedTimeoutMs ?? opts.timeoutMs,
+			timeoutMs: Math.max(1, opts.timeoutMs - Math.round(performance.now() - waitStartedAt)),
+		};
 	}
 	const tab = tabs.get(name);
 	if (!tab || tab.state === "dead") {
@@ -977,6 +1008,8 @@ async function runInTabWithSnapshot(
 	tab.lastActivityAt = Date.now();
 	// A retry after a detach gets only what is left of this call's budget, not a fresh one.
 	const startedAt = performance.now();
+	// The timeout a timed-out run reports: the caller's, not what is left of it.
+	const requestedMs = opts.requestedTimeoutMs ?? opts.timeoutMs;
 	const id = Snowflake.next();
 	const { promise, resolve, reject } = Promise.withResolvers<RunResultOk>();
 	// `releaseTab` calls `pending.reject(closeError)` when the tab dies
@@ -1003,6 +1036,7 @@ async function runInTabWithSnapshot(
 		toolCalls: new Map(),
 		closeAc,
 		waitsForDownload: opts.waitsForDownload,
+		heldTurn: heldTurn(),
 	};
 	// Register BEFORE the unfreeze await below. Settle-freeze guards on
 	// `pending` (and undoes a transition already in flight when it observes
@@ -1019,13 +1053,18 @@ async function runInTabWithSnapshot(
 	const dispatchWorker = tab.backend === "worker" ? tab.worker : undefined;
 	// Resume a settle-frozen page before driving it — frozen rAF/timers would
 	// otherwise hang the execution below. A refused resume fails the run
-	// here with an actionable error instead of stalling to timeout.
-	if (!(await unfreezeTabSession(tab))) {
-		tab.pending.delete(id);
-		throw new ToolError(`Tab ${JSON.stringify(name)} is frozen and could not be resumed. Close and reopen it.`);
-	}
+	// here with an actionable error instead of stalling to timeout. The
+	// resume can wait for a freeze of this tab still in flight; that wait
+	// spends this call's budget, so it ends at the call's timeout and the
+	// code gets only what is left, and a close of the tab ends it at once.
+	const budget = AbortSignal.timeout(Math.max(1, opts.timeoutMs));
+	const resume = await unfreezeTabSession(
+		tab,
+		AbortSignal.any(opts.signal ? [opts.signal, budget, closeAc.signal] : [budget, closeAc.signal]),
+	);
 	// An abort that landed during the resume roundtrip must not dispatch:
-	// the worker ignores `abort` for a run that was never started.
+	// the worker ignores `abort` for a run that was never started. It ends
+	// the resume too, so it is checked before the outcome.
 	if (opts.signal?.aborted) {
 		tab.pending.delete(id);
 		throw new ToolAbortError();
@@ -1040,6 +1079,17 @@ async function runInTabWithSnapshot(
 		tab.pending.delete(id);
 		const notAlive = new ToolError(`Tab ${JSON.stringify(name)} is not alive. Open it first with action:"open".`);
 		return await Promise.race([promise, Promise.reject(notAlive)]);
+	}
+	const runTimeoutMs = Math.ceil(opts.timeoutMs - (performance.now() - startedAt));
+	if (budget.aborted || runTimeoutMs <= 0) {
+		tab.pending.delete(id);
+		throw new ToolError(
+			`Browser code execution timed out after ${requestedMs}ms while tab ${JSON.stringify(name)} was being resumed; the code did not run.`,
+		);
+	}
+	if (!resume.resumed) {
+		tab.pending.delete(id);
+		throw frozenTabError(name, resume);
 	}
 	// A worker that exited during the resume already failed this run (its exit handler rejected it) and is being
 	// replaced; dispatching now would run the code on the replacement after the caller was told it failed.
@@ -1066,6 +1116,17 @@ async function runInTabWithSnapshot(
 				);
 				return await promise;
 			}
+			// The import spends this call's budget too: the runner gets what is left at dispatch, and a call with
+			// nothing left starts no run.
+			const inProcessTimeoutMs = Math.ceil(opts.timeoutMs - (performance.now() - startedAt));
+			if (inProcessTimeoutMs <= 0) {
+				reject(
+					new ToolError(
+						`Browser code execution timed out after ${requestedMs}ms before tab ${JSON.stringify(name)} started it; the code did not run.`,
+					),
+				);
+				return await promise;
+			}
 			// `runInProcessTab.then(resolve, reject)` publishes the run's real
 			// outcome to `promise`, but `releaseTab` may have already
 			// rejected it — `Promise.withResolvers` settles on the first
@@ -1073,7 +1134,8 @@ async function runInTabWithSnapshot(
 			// error still wins the race.
 			runInProcessTab(tab.backend === "cmux" ? tab.cmuxTab : tab.ternTab, {
 				code: opts.code,
-				timeoutMs: opts.timeoutMs,
+				timeoutMs: inProcessTimeoutMs,
+				reportedTimeoutMs: requestedMs,
 				signal: runSignal,
 				session: pending.session,
 				snapshot,
@@ -1103,7 +1165,11 @@ async function runInTabWithSnapshot(
 				id,
 				name,
 				code: opts.code,
-				timeoutMs: opts.timeoutMs,
+				timeoutMs: runTimeoutMs,
+				reportedTimeoutMs: requestedMs,
+				// The budget counts from here, as the watchdog below does: a host that stalls before an inline worker gets
+				// the run must not give it a fresh budget. Only an inline core reads this (this thread's monotonic clock).
+				deadline: runClock().now() + runTimeoutMs,
 				session: snapshot,
 			});
 		} catch (error) {
@@ -1116,9 +1182,25 @@ async function runInTabWithSnapshot(
 		try {
 			const result = await raceWithTimeout(
 				promise,
-				opts.timeoutMs + GRACE_MS,
+				runTimeoutMs + GRACE_MS,
 				"Browser code execution hung past grace; tab killed",
-				async reason => await forceKillTab(tab, reason),
+				async reason => {
+					// An inline tab's run whose code never evaluated (it was waiting for its turn at the realm, being
+					// compiled, or still being prepared, when the host stalled past both deadlines) ran none of the
+					// caller's code: end the run and keep the tab. Its worker shares this thread, drops the run on the
+					// abort, and takes a retry once that run's cleanup is done.
+					if (tab.worker.mode === "inline" && !pending.codeStarted) {
+						safeSend(tab, { type: "abort", id });
+						throw new ToolError(
+							runNotStartedMessage(
+								requestedMs,
+								"omp was too busy to start it in time, though it may have resumed the page for it, and a reapply of the tab's emulation settings may still finish",
+							),
+						);
+					}
+					await forceKillTab(tab, reason);
+				},
+				runClock().setTimer,
 			);
 			if (result.recoverTab) {
 				const reattached = await recoverWorkerTab(
@@ -1192,7 +1274,7 @@ async function runInTabWithSnapshot(
 				const remainingMs = Math.floor(opts.timeoutMs - (performance.now() - startedAt));
 				if (remainingMs <= 0) {
 					throw new DebuggerReattachedError(
-						`${detached}. omp reattached to the same tab on a new worker without reloading it, but that used up this call's ${opts.timeoutMs}ms budget, so the call was not run again; repeat it. ${WORKER_RESETS}.`,
+						`${detached}. omp reattached to the same tab on a new worker without reloading it, but that used up this call's ${requestedMs}ms budget, so the call was not run again; repeat it. ${WORKER_RESETS}.`,
 						error.when,
 					);
 				}
@@ -1200,7 +1282,7 @@ async function runInTabWithSnapshot(
 				tab.pending.delete(id);
 				const result = await runInTabWithSnapshot(
 					name,
-					{ ...opts, timeoutMs: remainingMs, readopted: true },
+					{ ...opts, timeoutMs: remainingMs, requestedTimeoutMs: requestedMs, readopted: true },
 					snapshot,
 				);
 				result.displays.unshift({
@@ -1579,144 +1661,452 @@ function isIdleManaged(tab: TabSession): boolean {
 }
 
 /**
- * Find the live puppeteer target backing a tab. Mirrors the tab worker's
- * attach scan: fast `_targetId` path first, CDP comparison across targets
- * otherwise. Returns undefined when the target is already gone.
+ * What a target lookup learned: the target; Chromium's own word that it no longer has it; or no answer (the lookup's
+ * bound or the caller's cancel ended it, or a protocol call failed), in which case the page may still be there.
  */
-async function findTargetForTab(tab: WorkerTabSession): Promise<Target | undefined> {
-	for (const target of tab.browser.browser.targets()) {
-		if ((await targetIdForTarget(target).catch(() => "")) !== tab.targetId) continue;
-		return target;
+type TargetLookup = { kind: "found"; target: Target } | { kind: "absent" } | { kind: "unknown"; reason: string };
+
+/**
+ * Find the live puppeteer target backing a tab, within {@link TARGET_LOOKUP_TIMEOUT_MS} for the whole lookup, or
+ * sooner when `signal` aborts. Mirrors the tab worker's attach scan: fast `_targetId` path first, CDP comparison
+ * across targets otherwise. The worker drives the page over its own connection, so this connection can list a page
+ * the worker already reported only later, once its own `Target.attachedToTarget` arrives: while Chromium still has
+ * the target, wait for it. Only Chromium's reply that it has no such target makes the lookup `absent`. `listedOnly`
+ * scans this connection's targets and nothing else: a page not listed yet is `unknown`.
+ */
+async function findTargetForTab(
+	tab: WorkerTabSession,
+	signal?: AbortSignal,
+	listedOnly = false,
+): Promise<TargetLookup> {
+	const timeoutMs = targetLookupTimeoutMs;
+	const deadline = AbortSignal.timeout(timeoutMs);
+	const bound = signal ? AbortSignal.any([signal, deadline]) : deadline;
+	try {
+		return await untilAborted(bound, () => lookUpTarget(tab, bound, listedOnly));
+	} catch (error) {
+		const reason = signal?.aborted
+			? "the lookup was cancelled"
+			: deadline.aborted
+				? `no answer within ${timeoutMs}ms`
+				: error instanceof Error
+					? error.message
+					: String(error);
+		return { kind: "unknown", reason };
 	}
-	return undefined;
 }
 
 /**
- * Set a tab's web lifecycle state through a supervisor-owned CDP session —
- * no worker-protocol change needed; CDP allows multiple sessions per target.
- * `frozen` pauses rAF/timers (the SwiftShader burn in #8246); `active`
- * resumes. Best-effort in the safe direction: false when the tab is gone or
- * the protocol call fails, leaving `frozen` untouched so the next checkpoint
- * retries and close paths still apply.
- *
- * Race protocol (all flag reads/writes below run atomically between awaits):
- * runs register `pending` before driving the page, so a freeze that starts
- * after a run began stands down at the guard. A freeze already past the
- * guard when a run registers rechecks `pending` after its CDP roundtrip and
- * re-asserts `active` on the same session — a frozen frame already sent
- * cannot be unsent, so the undo guarantees the run never executes on a
- * frozen page. Unfreezing always proceeds: resuming is safe under any
- * pending state.
+ * The lookup's own steps. `findTargetForTab` stops waiting for them when `signal` aborts; each step checks `signal`
+ * before it starts, so none starts after that: no session, no probe, and no wait, which Puppeteer would leave
+ * subscribed to the browser's target events (its `waitForTarget` listens for an abort to come, and never notices
+ * one that already happened). `listedOnly` matches listed targets only by the id Puppeteer holds, with no CDP call.
  */
-async function setTabFrozen(tab: TabSession, frozen: boolean): Promise<boolean> {
-	if (!isSettleManaged(tab) || tab.backend !== "worker") return false;
-	if (tab.frozen === frozen) return false;
-	if (frozen && tab.pending.size > 0) return false;
-	const target = await findTargetForTab(tab).catch(() => undefined);
-	if (!target) return false;
-	const session = await target.createCDPSession().catch(() => null);
-	if (!session) return false;
-	try {
-		await session.send("Page.enable").catch(() => undefined);
-		await session.send("Page.setWebLifecycleState", { state: frozen ? "frozen" : "active" });
-		if (tab.state !== "alive") return false;
-		if (frozen) {
-			if (tab.frozen) return false;
-			if (tab.pending.size > 0 || tab.persist) {
-				// A run registered, or the owner opted out with `persist`,
-				// while our CDP roundtrip was in flight. Either way the
-				// frozen frame may already have landed, so re-assert
-				// `active` instead of recording frozen — a persist tab left
-				// frozen could never resume (unfreeze is rejected by the
-				// same persist eligibility gate).
-				if (await sendLifecycleState(session, "active")) return false;
-				// One retry for the in-flight run's sake: a brief frozen
-				// blip is harmless (rAF just skips frames), but an
-				// indefinite freeze stalls it to timeout.
-				await Bun.sleep(100);
-				if (await sendLifecycleState(session, "active")) return false;
-				tab.frozen = true;
-				return false;
-			}
-			tab.frozen = true;
-			return true;
+async function lookUpTarget(tab: WorkerTabSession, signal: AbortSignal, listedOnly: boolean): Promise<TargetLookup> {
+	const browser = tab.browser.browser;
+	const isTabTarget = async (target: Target) =>
+		(await targetIdForTarget(target, signal).catch(() => "")) === tab.targetId;
+	for (const target of browser.targets()) {
+		signal.throwIfAborted();
+		const held = heldTargetId(target);
+		if (held !== undefined ? held === tab.targetId : !listedOnly && (await isTabTarget(target))) {
+			return { kind: "found", target };
 		}
-		tab.frozen = false;
+	}
+	if (listedOnly) return { kind: "unknown", reason: "not listed on this connection yet" };
+	signal.throwIfAborted();
+	if (!(await chromiumHasTarget(browser, tab.targetId, signal))) return { kind: "absent" };
+	signal.throwIfAborted();
+	// No timeout of Puppeteer's own: the lookup's bound ends this wait through `signal`.
+	return { kind: "found", target: await browser.waitForTarget(isTabTarget, { timeout: 0, signal }) };
+}
+
+/**
+ * Whether Chromium still has the target, whether or not this connection lists it yet: false only on Chromium's reply
+ * for an unknown target ({@link NO_SUCH_TARGET}); any other failure throws, so a probe that got no answer is never
+ * taken for a closed page. A session that opens after `signal` aborted sends no probe, and a probe still awaiting its
+ * answer when `signal` aborts is given up. The session is detached without waiting for the reply.
+ */
+async function chromiumHasTarget(browser: Browser, targetId: string, signal: AbortSignal): Promise<boolean> {
+	const session = await browser.target().createCDPSession();
+	try {
+		await startCommand(signal, () => session.send("Target.getTargetInfo", { targetId }));
 		return true;
 	} catch (error) {
-		logger.debug("Browser tab lifecycle transition failed; leaving tab lifecycle state unchanged", {
+		if (isNoSuchTargetReply(error)) return false;
+		throw error;
+	} finally {
+		closeSession(session);
+	}
+}
+
+/** Whether `error` is Puppeteer's error for Chromium's protocol reply {@link NO_SUCH_TARGET}, and nothing else. */
+function isNoSuchTargetReply(error: unknown): boolean {
+	return error instanceof Error && "originalMessage" in error && error.originalMessage === NO_SUCH_TARGET;
+}
+
+/** Detach a supervisor-owned CDP session without waiting for Chromium's answer. */
+function closeSession(session: CDPSession): void {
+	void session.detach().catch(() => undefined);
+}
+
+/** Open a CDP session on `target` unless `signal` aborts first; a session that opens after that is closed unused. */
+async function openSession(target: Target, signal?: AbortSignal): Promise<CDPSession | null> {
+	if (signal?.aborted) return null;
+	const opening = target.createCDPSession();
+	try {
+		return await untilAborted(signal, opening);
+	} catch {
+		void opening.then(closeSession, () => undefined);
+		return null;
+	}
+}
+
+/**
+ * Start a CDP command unless `signal` has aborted: the check and the send are one synchronous step, so a cancel that
+ * lands while the caller waited on an earlier step (a session opening) starts nothing. The caller stops waiting for
+ * the reply when `signal` aborts.
+ */
+function startCommand<T>(signal: AbortSignal | undefined, send: () => Promise<T>): Promise<T> {
+	signal?.throwIfAborted();
+	return untilAborted(signal, sendSafely(send));
+}
+
+/**
+ * Send a CDP command so that a send which throws synchronously (Puppeteer's callback registry rethrows a transport
+ * error from the send itself) comes back as a rejected promise, the same as a refused reply.
+ */
+function sendSafely<T>(send: () => Promise<T>): Promise<T> {
+	try {
+		return send();
+	} catch (error) {
+		return Promise.reject(error);
+	}
+}
+
+/**
+ * Send `Page.setWebLifecycleState` and wait for Chromium's answer (see {@link replyTo}). A command never sent is
+ * "refused", since Chromium cannot have applied it: its session had already closed (Puppeteer would reject it with
+ * a `TargetCloseError` that says nothing about the page), or the send threw synchronously.
+ */
+async function lifecycleCommand(session: CDPSession, state: "frozen" | "active"): Promise<Reply> {
+	if (session.detached) return "refused";
+	let sent: Promise<unknown>;
+	try {
+		sent = session.send("Page.setWebLifecycleState", { state });
+	} catch {
+		return "refused";
+	}
+	return await replyTo(sent);
+}
+
+/** The caller's signal joined with a fresh {@link targetLookupTimeoutMs} bound: for the steps before a lifecycle command. */
+function boundSteps(signal?: AbortSignal): AbortSignal {
+	const deadline = AbortSignal.timeout(targetLookupTimeoutMs);
+	return signal ? AbortSignal.any([signal, deadline]) : deadline;
+}
+
+/**
+ * Chromium's answer to a command: applied; refused (Chromium replied with an error, or the command was never sent);
+ * or no answer (none within {@link targetLookupTimeoutMs}, or the reply was lost), after which the command may or may
+ * not have been applied.
+ */
+type Reply = "ok" | "refused" | "no-answer";
+
+/** Chromium's answer to a command already sent, waited for at most {@link targetLookupTimeoutMs}. */
+async function replyTo(sent: Promise<unknown>): Promise<Reply> {
+	const deadline = AbortSignal.timeout(targetLookupTimeoutMs);
+	try {
+		await untilAborted(deadline, sent);
+		return "ok";
+	} catch (error) {
+		return deadline.aborted || isLostReply(error) ? "no-answer" : "refused";
+	}
+}
+
+/**
+ * Whether a command's rejection carries no reply text, which is how Puppeteer (25.3) exposes a reply it gave up on:
+ * the session or connection closed while the command was pending (`TargetCloseError`), or its protocol timeout fired.
+ * Chromium's lifecycle refusals carry their text. Two rejections read the same way although nothing was applied: an
+ * error reply with empty text, and Chromium's "Session with given id not found", which Puppeteer rewrites into an empty
+ * `TargetCloseError`. Both err on the safe side: the next transition sends its command again.
+ */
+function isLostReply(error: unknown): boolean {
+	return error instanceof Error && "originalMessage" in error && !error.originalMessage;
+}
+
+/** Test hook: bound the target lookup at `ms` instead of {@link TARGET_LOOKUP_TIMEOUT_MS}; `undefined` restores it. */
+export function setTargetLookupTimeoutForTest(ms: number | undefined): void {
+	targetLookupTimeoutMs = ms ?? TARGET_LOOKUP_TIMEOUT_MS;
+}
+
+/** Tabs whose page omp can freeze and resume: worker-backed headless tabs that are alive, `persist` or not. */
+function isResumable(tab: TabSession): tab is WorkerTabSession {
+	return tab.backend === "worker" && tab.kindTag === "headless" && tab.state === "alive";
+}
+
+/**
+ * Run `transition` as the tab's next lifecycle transition (see `TabSessionBase.lifecycle`): once every earlier one has
+ * settled, its reconciliation included, and only if `signal` has not aborted by then. So a resume or a freeze always
+ * reads a `frozen` flag that no command in flight will change, and an older freeze's undo cannot cancel a newer
+ * freeze. The caller waits at most until `signal` aborts and then gets `fallback`; the transition starts no command
+ * after that except the undo it owes for a freeze already sent (`freezeTab`). Each of its steps is bounded at
+ * {@link TARGET_LOOKUP_TIMEOUT_MS} (5 s), so when Chromium answers nothing at all a transition holds the lane at most
+ * about 35 s for a freeze (the lookup, the steps before its command, the reply, then the undo and its retry 100 ms
+ * later, each on a fresh session if the one before closed) and about 30 s for a resume (the lookup, the crash check,
+ * then two attempts of a session and `active`). A run waits for the lane within its own timeout, and its code gets what
+ * is left; a run that registers while a settle freeze still looks up its page waits for that freeze the same way.
+ */
+function inLifecycleLane<T>(
+	tab: TabSession,
+	signal: AbortSignal | undefined,
+	fallback: T,
+	transition: () => Promise<T>,
+): Promise<T> {
+	const previous = tab.lifecycle;
+	const running = (async () => {
+		await previous;
+		return signal?.aborted ? fallback : await transition();
+	})();
+	const settled = running.then(
+		() => undefined,
+		() => undefined,
+	);
+	tab.lifecycle = settled;
+	void settled.then(() => {
+		if (tab.lifecycle === settled) tab.lifecycle = undefined;
+	});
+	return untilAborted(signal, running).catch(() => fallback);
+}
+
+/**
+ * Freeze a tab's page through a supervisor-owned CDP session — no worker-protocol change needed; CDP allows multiple
+ * sessions per target. `frozen` pauses rAF/timers (the SwiftShader burn in #8246). Runs only in the tab's lifecycle
+ * lane. Best-effort in the safe direction: false when the target lookup does not find the page (gone, or no answer
+ * within its bound) or Chromium refuses a command, leaving `frozen` untouched so the next checkpoint retries and close
+ * paths still apply. `listedOnly` freezes only a page this connection already lists, with no CDP call to find it.
+ *
+ * Before the `frozen` command, every step is bounded and checks `signal`: once it aborts, no further command starts.
+ * The guards are checked again right before the send, in the same step as the send: a run that registered meanwhile,
+ * a `persist` opt-out or a closed tab gets no freeze. Once the command is sent it cannot be unsent, so the transition
+ * records where the page is whatever its caller does: frozen when Chromium confirms it, "unknown" when Chromium does
+ * not answer in time or the reply is lost with its session (the next settle freezes again, the next run resumes), or,
+ * when nobody wants the freeze any more (its caller gave up, a run registered, the tab opted out), the one undo it
+ * owes. Until the undo is confirmed the tab says the page may be frozen; the run that registered resumes it next, in
+ * this lane.
+ */
+async function freezeTab(tab: TabSession, signal: AbortSignal | undefined, listedOnly: boolean): Promise<boolean> {
+	if (tab.backend !== "worker" || !isSettleManaged(tab) || tab.frozen === true || tab.pending.size > 0) return false;
+	const lookup = await findTargetForTab(tab, signal, listedOnly);
+	if (lookup.kind !== "found") return false;
+	const steps = boundSteps(signal);
+	const session = await openSession(lookup.target, steps);
+	if (!session) return false;
+	try {
+		await startCommand(steps, () => session.send("Page.enable")).catch(() => undefined);
+		// Only this lane changes `frozen`, so the guards that can change meanwhile are the tab's and its runs'.
+		if (steps.aborted || !isSettleManaged(tab) || tab.pending.size > 0) return false;
+		const reply = await lifecycleCommand(session, "frozen");
+		if (reply === "refused" || tab.state !== "alive") return false;
+		if (!signal?.aborted && tab.pending.size === 0 && isSettleManaged(tab)) {
+			tab.frozen = reply === "ok" ? true : "unknown";
+			return reply === "ok";
+		}
+		tab.frozen = "unknown";
+		const undo = await undoFreeze(tab, lookup.target, session);
+		if (tab.state !== "alive") return false;
+		// Only a confirmed `active` clears the freeze. Both attempts refused after a confirmed freeze: the page is frozen.
+		// Any attempt unanswered, or a freeze that was never confirmed: it may or may not be.
+		tab.frozen = undo.applied ? false : !undo.unanswered && reply === "ok" ? true : "unknown";
+		return false;
+	} catch (error) {
+		logger.debug("Browser tab freeze failed; leaving tab lifecycle state unchanged", {
 			name: tab.name,
-			frozen,
 			error: error instanceof Error ? error.message : String(error),
 		});
 		return false;
 	} finally {
-		await session.detach().catch(() => undefined);
+		closeSession(session);
 	}
 }
 
-/** Best-effort lifecycle write on an owned CDP session; false when the call fails. */
-async function sendLifecycleState(session: CDPSession, state: "frozen" | "active"): Promise<boolean> {
-	try {
-		await session.send("Page.setWebLifecycleState", { state });
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-/** Test hook for the lifecycle transition without a tabs-map entry. */
-export function setTabFrozenForTest(tab: TabSession, frozen: boolean): Promise<boolean> {
-	return setTabFrozen(tab, frozen);
+/** What the `active` attempts of a thaw or an undo learned: applied by one of them, or not; any of them unanswered. */
+interface ThawResult {
+	applied: boolean;
+	unanswered: boolean;
 }
 
 /**
- * Resume a tab before driving it. Returns false only when the page target
- * exists but refuses the `active` transition even after one retry — the
- * page is most likely still paused, so the caller must not dispatch onto
- * it. A vanished target returns true: the run proceeds and surfaces the
- * real page error immediately instead of hanging to timeout.
+ * Undo a freeze already sent: `active`, and once more after 100 ms if Chromium refuses it or does not answer (a brief
+ * frozen blip is harmless, an indefinite freeze stalls a run to its timeout). A refused retry does not show that an
+ * earlier unanswered attempt failed, so the result keeps whether any attempt went unanswered. The undo uses the
+ * freeze's session while it is open; once that session has closed, an attempt opens a fresh one, under a bound of its
+ * own (the undo is owed after its caller gave up), while the tab is alive: before the attach and again after it.
  */
-async function unfreezeTabSession(tab: TabSession): Promise<boolean> {
-	if (!tab.frozen) return true;
-	if (tab.backend === "worker") {
-		const target = await findTargetForTab(tab).catch(() => undefined);
-		// Page target gone: let the run proceed and surface the real page
-		// error immediately instead of hanging to timeout.
-		if (!target) return true;
-		// A crashed renderer answers no lifecycle call. The run goes ahead: its worker refuses it as crashed, and
-		// the recycle that follows brings the page back on a new renderer, which is not frozen.
-		if (await rendererCrashed(target)) {
-			tab.frozen = false;
-			return true;
+async function undoFreeze(tab: TabSession, target: Target, session: CDPSession): Promise<ThawResult> {
+	let unanswered = false;
+	let current: CDPSession | null = session;
+	const opened: CDPSession[] = [];
+	try {
+		for (let attempt = 0; attempt < 2; attempt++) {
+			if (attempt > 0) await Bun.sleep(100);
+			if (tab.state !== "alive") break;
+			if (!current || current.detached) {
+				current = await openSession(target, boundSteps());
+				if (!current) continue;
+				opened.push(current);
+				// The tab can be released while the session attaches: send nothing to a page that is being closed.
+				if (tab.state !== "alive") break;
+			}
+			const reply = await lifecycleCommand(current, "active");
+			if (reply === "ok") return { applied: true, unanswered };
+			if (reply === "no-answer") unanswered = true;
 		}
+		return { applied: false, unanswered };
+	} finally {
+		for (const fresh of opened) closeSession(fresh);
 	}
-	if (await setTabFrozen(tab, false).catch(() => false)) return true;
-	await Bun.sleep(100);
-	return await setTabFrozen(tab, false).catch(() => false);
 }
 
-/** Whether the target's renderer is dead: Chromium answers `Inspector.enable` itself and reports a crash first. */
-async function rendererCrashed(target: Target): Promise<boolean> {
-	const session = await target.createCDPSession().catch(() => null);
+/** Freeze a tab in its lifecycle lane; false at once when `signal` aborts first. */
+function freezeTabInLane(tab: TabSession, signal?: AbortSignal, listedOnly = false): Promise<boolean> {
+	return inLifecycleLane(tab, signal, false, () => freezeTab(tab, signal, listedOnly));
+}
+
+/** Test hook for one lifecycle transition, in the tab's lane, without a tabs-map entry: whether it took place. */
+export function setTabFrozenForTest(tab: TabSession, frozen: boolean, signal?: AbortSignal): Promise<boolean> {
+	if (frozen) return freezeTabInLane(tab, signal);
+	if (!tab.frozen || !isResumable(tab)) return Promise.resolve(false);
+	return unfreezeTabSession(tab, signal).then(outcome => outcome.resumed);
+}
+
+/**
+ * What a resume did: resumed (or found the page gone), or not; `unfound` then gives why omp could not find the page,
+ * and `unconfirmed` says Chromium did not answer `active` in time. Neither: Chromium refused the `active` transition,
+ * or the caller cancelled.
+ */
+type ResumeOutcome = { resumed: true } | { resumed: false; unfound?: string; unconfirmed?: true };
+
+const RESUMED: ResumeOutcome = { resumed: true };
+const NOT_RESUMED: ResumeOutcome = { resumed: false };
+
+/**
+ * Resume a tab before driving it, in its lifecycle lane, so a freeze still in flight is reconciled first. Resumed when
+ * the page is resumed, or when Chromium says its target is gone: the run then proceeds and surfaces the real page error
+ * at once instead of hanging to timeout. Not resumed when the page may still be paused, so the caller must not
+ * dispatch onto it: the target refuses the `active` transition even after one retry, Chromium does not answer it in
+ * time (the tab's state is then "unknown", so the next run or settle sends its command again), the lookup got no
+ * answer (its bound or a protocol failure) and cannot tell a frozen page from a closed one, or `signal` aborted, after
+ * which no further command starts. A resume Chromium applies after that, within the reply bound, is still recorded.
+ */
+async function unfreezeTabSession(tab: TabSession, signal?: AbortSignal): Promise<ResumeOutcome> {
+	if (!tab.frozen && !tab.lifecycle) return RESUMED;
+	return await inLifecycleLane(tab, signal, NOT_RESUMED, () => resumeTab(tab, signal));
+}
+
+async function resumeTab(tab: TabSession, signal: AbortSignal | undefined): Promise<ResumeOutcome> {
+	if (!tab.frozen) return RESUMED;
+	if (!isResumable(tab)) return NOT_RESUMED;
+	const lookup = await findTargetForTab(tab, signal);
+	if (lookup.kind === "absent") return RESUMED;
+	if (lookup.kind === "unknown") {
+		logger.debug("Browser tab resume could not find its page; not dispatching onto a page that may be frozen", {
+			name: tab.name,
+			reason: lookup.reason,
+		});
+		return { resumed: false, unfound: lookup.reason };
+	}
+	// A crashed renderer answers no lifecycle call. The run goes ahead: its worker refuses it as crashed, and the
+	// recycle that follows brings the page back on a new renderer, which is not frozen. The check is optional, so it
+	// has a bound of its own: the resume waits for it at most that long, and its time does not count against `active`.
+	if (await rendererCrashed(lookup.target, boundSteps(signal))) {
+		tab.frozen = false;
+		return RESUMED;
+	}
+	const thaw = await thawPage(tab, lookup.target, signal);
+	if (thaw.applied) return RESUMED;
+	return thaw.unanswered ? { resumed: false, unconfirmed: true } : NOT_RESUMED;
+}
+
+/**
+ * Send `active` to the tab's page: an attempt, and once more after 100 ms if Chromium refuses it, does not answer, or
+ * the attempt's session does not open. Each attempt opens a session of its own, so a failed attach or a session that
+ * died is retried on a new one. `Page.enable` is sent first but not waited for: the browser process answers
+ * `Page.setWebLifecycleState` itself (content/browser/devtools/protocol/page_handler.cc), with no Page domain enabled.
+ * As soon as an attempt goes unanswered, or its reply is lost with its session, the tab says "unknown": that `active`
+ * may still land, so the next settle freezes the page again and the next run resumes it, whatever the retry or a
+ * cancel does after. Only a confirmed `active` marks the tab active. Once `signal` aborts, no further session opens and
+ * no further command is sent.
+ */
+async function thawPage(tab: TabSession, target: Target, signal: AbortSignal | undefined): Promise<ThawResult> {
+	let unanswered = false;
+	for (let attempt = 0; attempt < 2; attempt++) {
+		if (attempt > 0) await Bun.sleep(100);
+		if (signal?.aborted) break;
+		const session = await openSession(target, boundSteps(signal));
+		if (!session) continue;
+		try {
+			if (signal?.aborted) break;
+			void sendSafely(() => session.send("Page.enable")).catch(() => undefined);
+			const reply = await lifecycleCommand(session, "active");
+			if (tab.state !== "alive") break;
+			if (reply === "ok") {
+				tab.frozen = false;
+				return { applied: true, unanswered };
+			}
+			if (reply === "no-answer") {
+				unanswered = true;
+				tab.frozen = "unknown";
+			}
+		} finally {
+			closeSession(session);
+		}
+	}
+	return { applied: false, unanswered };
+}
+
+/** The error for a run or open onto a frozen tab that its resume left frozen, or did not confirm. */
+function frozenTabError(name: string, outcome: ResumeOutcome): ToolError {
+	const tab = JSON.stringify(name);
+	if (!outcome.resumed && outcome.unfound) {
+		return new ToolError(
+			`Tab ${tab} is frozen and could not be resumed: omp could not find its page (${outcome.unfound}). Retry the call, or close and reopen the tab.`,
+		);
+	}
+	if (!outcome.resumed && outcome.unconfirmed) {
+		return new ToolError(
+			`Tab ${tab} is frozen and its resume was not confirmed: Chromium did not answer in time. Retry the call, or close and reopen the tab.`,
+		);
+	}
+	return new ToolError(`Tab ${tab} is frozen and could not be resumed. Close and reopen it.`);
+}
+
+/**
+ * Whether the target's renderer is dead: Chromium answers `Inspector.enable` itself and reports a crash first. False
+ * when `signal` aborts first. The crash listener is removed whether or not the session's detach succeeds.
+ */
+async function rendererCrashed(target: Target, signal: AbortSignal): Promise<boolean> {
+	const session = await openSession(target, signal);
 	if (!session) return false;
 	let crashed = false;
-	session.once("Inspector.targetCrashed", () => {
+	const onCrash = (): void => {
 		crashed = true;
-	});
+	};
+	session.once("Inspector.targetCrashed", onCrash);
 	try {
-		await session.send("Inspector.enable");
+		await startCommand(signal, () => session.send("Inspector.enable"));
 		return crashed;
 	} catch {
 		return false;
 	} finally {
-		await session.detach().catch(() => undefined);
+		session.off("Inspector.targetCrashed", onCrash);
+		closeSession(session);
 	}
 }
 
-/** Test hook for the pre-run resume without a tabs-map entry. */
-export function unfreezeTabSessionForTest(tab: TabSession): Promise<boolean> {
-	return unfreezeTabSession(tab);
+/** Test hook for the pre-run resume without a tabs-map entry: whether it resumed. */
+export async function unfreezeTabSessionForTest(tab: TabSession, signal?: AbortSignal): Promise<boolean> {
+	return (await unfreezeTabSession(tab, signal)).resumed;
 }
 
 /**
@@ -1724,17 +2114,50 @@ export function unfreezeTabSessionForTest(tab: TabSession): Promise<boolean> {
  * checkpoint: an idle animated page stops burning CPU/GPU while keeping its
  * renderer, worker, and DOM state for millisecond resume on next use. Tabs
  * with in-flight runs are skipped at the guard; a freeze already past the
- * guard when a run registers undoes itself at completion (see
- * `setTabFrozen`), so neither path can stall a run mid-execution.
+ * guard when a run registers undoes itself (see `freezeTab`), so neither
+ * path can stall a run mid-execution.
+ *
+ * Tabs whose page this connection already lists, matched by the id
+ * Puppeteer holds, are frozen first, with no CDP call to find them; then the
+ * others, each looked up as `findTargetForTab` does. A tab whose earlier
+ * transition still runs also waits for the second pass. So no single tab can
+ * use up the caller's budget before the others are frozen. `signal` stops
+ * the sweep: once it aborts, no further command starts (see `freezeTab` for
+ * one already sent).
  */
-export async function freezeTabsForOwner(ownerId: string): Promise<number> {
+export async function freezeTabsForOwner(ownerId: string, signal?: AbortSignal): Promise<number> {
 	if (!ownerId) return 0;
+	const owned = [...tabs.values()].filter(tab => tab.ownerSessionId === ownerId);
 	let count = 0;
-	for (const tab of tabs.values()) {
-		if (tab.ownerSessionId !== ownerId) continue;
-		if (await setTabFrozen(tab, true).catch(() => false)) count++;
+	for (const listedOnly of [true, false]) {
+		for (const tab of owned) {
+			if (signal?.aborted) return count;
+			if (listedOnly && tab.lifecycle) continue;
+			if (await freezeTabInLane(tab, signal, listedOnly)) count++;
+		}
 	}
 	return count;
+}
+
+/** How long turn settle waits for its freeze sweep. */
+export const SETTLE_FREEZE_BUDGET_MS = 3_000;
+
+/**
+ * Turn settle's freeze: {@link freezeTabsForOwner} within {@link SETTLE_FREEZE_BUDGET_MS}. The sweep stops when the
+ * wait does, so no tab lookup or freeze goes on in the background (a freeze already sent is still reconciled, in its
+ * tab's lane). Rejects when the budget runs out; the tabs frozen by then stay frozen.
+ */
+export async function freezeTabsAtSettle(ownerId: string): Promise<number> {
+	const sweep = new AbortController();
+	try {
+		return await withTimeout(
+			freezeTabsForOwner(ownerId, sweep.signal),
+			SETTLE_FREEZE_BUDGET_MS,
+			"Timed out freezing owned browser tabs at turn settle",
+		);
+	} finally {
+		sweep.abort(new Error("Turn settle stopped waiting for the browser tab freeze"));
+	}
 }
 /**
  * Idle-close eligibility: owned, settle-managed, no in-flight run, and idle
@@ -2023,6 +2446,11 @@ function handleTabMessage(tab: WorkerTabSession, msg: WorkerOutbound): void {
 		tab.info = msg.info;
 		return;
 	}
+	if (msg.type === "code-started") {
+		const pending = tab.pending.get(msg.runId);
+		if (pending) pending.codeStarted = true;
+		return;
+	}
 	if (msg.type === "tool-call") {
 		void dispatchToolCall(tab, msg);
 		return;
@@ -2052,14 +2480,16 @@ async function dispatchToolCall(
 	if (pending.signal?.aborted) onParentAbort();
 	else pending.signal?.addEventListener("abort", onParentAbort, { once: true });
 	try {
-		const value = await callSessionTool(msg.name, msg.args, {
-			session: pending.session,
-			signal: ctrl.signal,
-			emitStatus: () => {
-				// Status events from tool calls aren't piped back to user code yet; the worker
-				// already pushes its own helper status via the display channel.
-			},
-		});
+		const value = await withHeldTurn(pending.heldTurn, () =>
+			callSessionTool(msg.name, msg.args, {
+				session: pending.session,
+				signal: ctrl.signal,
+				emitStatus: () => {
+					// Status events from tool calls aren't piped back to user code yet; the worker
+					// already pushes its own helper status via the display channel.
+				},
+			}),
+		);
 		safeSend(tab, { type: "tool-reply", id: msg.id, reply: { ok: true, value } });
 	} catch (error) {
 		safeSend(tab, { type: "tool-reply", id: msg.id, reply: { ok: false, error: toWorkerErrorPayload(error) } });
@@ -2268,8 +2698,10 @@ async function forceKillTab(tab: WorkerTabSession, reason: string): Promise<void
 	for (const pending of tab.pending.values()) {
 		// Host tool calls the run started would otherwise keep running with no one to answer, as on a release.
 		for (const ctrl of pending.toolCalls.values()) ctrl.abort(error);
-		// As a release does. Only cmux and Tern runs listen to closeAc, and they never reach a kill; the worker's
-		// terminate below ends a worker run.
+		// As a release does. A run of any backend that still waits in the tab's lifecycle lane, before dispatch,
+		// listens to closeAc: the abort wakes it, and it ends with this kill's error and dispatches nothing. Code
+		// already dispatched listens to it only on cmux and Tern, which never reach a kill; the worker's terminate
+		// below ends a worker run.
 		pending.closeAc?.abort(error);
 		pending.reject(error);
 	}
@@ -2321,7 +2753,7 @@ async function forceKillTabTeardown(tab: WorkerTabSession): Promise<void> {
 
 /**
  * Best-effort close of a specific page target in the browser. Close through
- * the browser CDP session rather than `page.close()`: a page whose navigation
+ * the root CDP connection rather than `page.close()`: a page whose navigation
  * wedged during initialization can make Puppeteer's page close wait for the
  * protocol timeout, retaining the cleanup hold for tens of seconds.
  */
@@ -2419,16 +2851,30 @@ async function targetIdForPage(page: Page): Promise<string> {
 	return await targetIdForTarget(page.target());
 }
 
-async function targetIdForTarget(target: Target): Promise<string> {
+/** The target id Puppeteer already holds for `target`, with no CDP call; undefined when it holds none. */
+function heldTargetId(target: Target): string | undefined {
 	const raw = target as unknown as { _targetId?: unknown };
-	if (typeof raw._targetId === "string") return raw._targetId;
+	return typeof raw._targetId === "string" ? raw._targetId : undefined;
+}
+
+/**
+ * The target's id: the one Puppeteer holds, else Chromium's answer on a CDP session of the target's own. Once `signal`
+ * aborts, no session opens, no command is sent, and an answer still awaited is given up; the session is detached
+ * without waiting for the reply.
+ */
+async function targetIdForTarget(target: Target, signal?: AbortSignal): Promise<string> {
+	const held = heldTargetId(target);
+	if (held !== undefined) return held;
+	signal?.throwIfAborted();
 	const session = await target.createCDPSession();
 	try {
-		const info = (await session.send("Target.getTargetInfo")) as { targetInfo?: { targetId?: string } };
+		const info = (await startCommand(signal, () => session.send("Target.getTargetInfo"))) as {
+			targetInfo?: { targetId?: string };
+		};
 		if (info.targetInfo?.targetId) return info.targetInfo.targetId;
 		throw new ToolError("Target id unavailable from CDP target info");
 	} finally {
-		await session.detach().catch(() => undefined);
+		closeSession(session);
 	}
 }
 
@@ -2469,6 +2915,10 @@ async function raceWithTimeout<T>(
 	timeoutMs: number,
 	reason: string,
 	onTimeout?: (reason: string) => Promise<void>,
+	setTimer: (fn: () => void, ms: number) => () => void = (fn, ms) => {
+		const timer = setTimeout(fn, ms);
+		return () => clearTimeout(timer);
+	},
 ): Promise<T> {
 	// Manual timer rather than `AbortSignal.timeout()`: under the Bun test
 	// runner, a `Promise.race` with a never-settling bare member and an
@@ -2478,14 +2928,14 @@ async function raceWithTimeout<T>(
 	// plain `setTimeout` fires reliably under both the runner and plain
 	// execution (Bun 1.3.14).
 	const { promise: timeoutPromise, reject } = Promise.withResolvers<never>();
-	const timer = setTimeout(() => reject(new ToolError(reason)), timeoutMs);
+	const cancel = setTimer(() => reject(new ToolError(reason)), timeoutMs);
 	try {
 		return await Promise.race([promise, timeoutPromise]);
 	} catch (error) {
 		if (error instanceof ToolError && error.message === reason) await onTimeout?.(reason);
 		throw error;
 	} finally {
-		clearTimeout(timer);
+		cancel();
 	}
 }
 
