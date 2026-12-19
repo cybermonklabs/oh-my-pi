@@ -1,10 +1,12 @@
 import { describe, expect, it } from "bun:test";
+import { registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
+import { MOCK_API } from "@oh-my-pi/pi-ai/providers/mock";
 import {
 	buildTransformedCodexRequestBody,
 	convertCodexResponsesMessages,
 	convertOpenAICodexResponsesTools,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
-import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { buildParams, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { encodeResponse, encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { ResponseInput } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
@@ -1143,6 +1145,60 @@ describe("auth-gateway OpenAI Responses signed tool-call replay", () => {
 			{ type: "done", reason: "toolUse", message: final },
 		];
 	};
+
+	// A Gemini tool call's thought signature is the item id a client echoes back; it can land only at
+	// toolcall_end (OpenRouter's encrypted details). The gateway streams the call under one id, so the client
+	// decodes a turn whose keys agree and runs the call, and a client that echoes the finished item gets a 200
+	// and sends the signature on to the provider. With the signature as the `.done`'s item id only, the turn
+	// ended at length.
+	it.each(cases)("runs a signed call and replays its signature through the gateway: $name", async ({ early, api }) => {
+		const signature = `sig_${"A".repeat(4096)}`;
+		await using gw = await startMockGateway({ provider: "openai", id: "mock/signed-replay" });
+		const upstreamContexts: Context[] = [];
+		registerCustomApi(MOCK_API, (_model, context) => {
+			upstreamContexts.push(context);
+			if (upstreamContexts.length === 1) return streamOf(signedCallEvents(signature, early, api));
+			const message = assistant([{ type: "text", text: "done" }], { provider: "openai", stopReason: "stop" });
+			return streamOf(eventsFor(message));
+		});
+		const client = responsesModel("mock/signed-replay", { baseUrl: `${gw.url}/v1` });
+		const tools = [
+			{
+				name: "edit",
+				description: "Edit a file",
+				parameters: { type: "object", properties: { path: { type: "string" } } },
+			},
+		];
+		const user = { role: "user" as const, content: "edit a.ts", timestamp: Date.now() };
+
+		const first = await streamOpenAIResponses(client, { messages: [user], tools }, { apiKey: "gw-token" }).result();
+		expect(first.stopReason).toBe("toolUse");
+		expect(first.content).toEqual([expect.objectContaining({ type: "toolCall", arguments: { path: "a.ts" } })]);
+
+		// The next turn echoes the finished item, as a client that sends `output` back as input does.
+		const payload: unknown = first.providerPayload;
+		const finished =
+			typeof payload === "object" && payload !== null && "items" in payload && Array.isArray(payload.items)
+				? payload.items
+				: [];
+		expect(finished).toEqual([
+			expect.objectContaining({ type: "function_call", id: signature, call_id: "call_sig" }),
+		]);
+		const response = await gw.post("/v1/responses", {
+			model: "mock/signed-replay",
+			input: [
+				{ role: "user", content: "edit a.ts" },
+				...finished,
+				{ type: "function_call_output", call_id: "call_sig", output: "edited" },
+			],
+		});
+		expect(response.status).toBe(200);
+		await response.text();
+		const replayed = upstreamContexts[1]?.messages
+			.flatMap(message => (message.role === "assistant" ? message.content : []))
+			.find(block => block.type === "toolCall");
+		expect(replayed).toMatchObject({ id: "call_sig", thoughtSignature: signature });
+	});
 
 	// A client may check that every event of an item names the id its `output_item.added` carried: the OpenAI
 	// Node SDK (openai 7.79.0) throws "expected item_id '<added id>', got '<other id>'" on any other, and so

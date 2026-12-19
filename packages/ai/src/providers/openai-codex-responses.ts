@@ -887,6 +887,31 @@ class CodexStreamRuntime {
 		if (outputIndex !== undefined) return this.openItemsByOutputIndex.get(outputIndex) ?? null;
 		return this.currentEntry;
 	}
+	/** The open item whose block is `block`; `null` once that item closed. */
+	openItemOf(block: ToolCall): CodexOpenItem | null {
+		for (const entry of this.openItems.values()) if (entry.block === block) return entry;
+		for (const entry of this.openItemsByOutputIndex.values()) if (entry.block === block) return entry;
+		return this.currentEntry?.block === block ? this.currentEntry : null;
+	}
+	/** The open tool call at the event's `output_index`, if any. */
+	openToolCallAt(rawEvent: Record<string, unknown>): ToolCall | undefined {
+		const outputIndex =
+			typeof rawEvent.output_index === "number" && Number.isFinite(rawEvent.output_index)
+				? Math.trunc(rawEvent.output_index)
+				: undefined;
+		const block = outputIndex === undefined ? undefined : this.openItemsByOutputIndex.get(outputIndex)?.block;
+		return block?.type === "toolCall" ? block : undefined;
+	}
+	/**
+	 * Checks the keys of a tool-call argument event, on any turn ({@link ResponsesCutRecorder.checkKeys}): an
+	 * `item_id` that names one call at another open call's index, or none at the index of a call that owns an
+	 * id, keeps the turn from running any call. The event still routes by its `item_id` alone.
+	 */
+	checkEventKeys(rawEvent: Record<string, unknown>): void {
+		const itemId = typeof rawEvent.item_id === "string" && rawEvent.item_id.length > 0 ? rawEvent.item_id : undefined;
+		if (itemId === undefined) return;
+		this.cutRecorder.checkKeys(this.cutRecorder.namedCall({ itemId }), this.openToolCallAt(rawEvent));
+	}
 	/**
 	 * Notes a tool-call event routing bound to `block`. One that named no item reached {@link currentEntry},
 	 * which may be another call than the one the event belongs to; one that names another call's keys (its
@@ -1018,6 +1043,7 @@ class CodexStreamRuntime {
 		if (interruption) return interruption;
 		// Route to the entry the event keys to; a delta whose item already closed
 		// is dropped instead of leaking into a sibling tool call (#2619).
+		this.checkEventKeys(rawEvent);
 		const entry = this.openItemForEvent(rawEvent);
 		if (!entry) return undefined;
 		if (entry.item.type !== itemType || entry.block?.type !== "toolCall") return undefined;
@@ -1032,6 +1058,7 @@ class CodexStreamRuntime {
 	}
 
 	handleToolCallArgumentsDone(rawEvent: Record<string, unknown>): void {
+		this.checkEventKeys(rawEvent);
 		const entry = this.openItemForEvent(rawEvent);
 		if (entry?.item.type !== "function_call" || entry.block?.type !== "toolCall") return;
 		const args = (rawEvent as { arguments?: string }).arguments;
@@ -1050,6 +1077,7 @@ class CodexStreamRuntime {
 	}
 
 	handleCustomToolCallInputDone(rawEvent: Record<string, unknown>, tools: readonly Tool[] | undefined): void {
+		this.checkEventKeys(rawEvent);
 		const entry = this.openItemForEvent(rawEvent);
 		if (entry?.item.type !== "custom_tool_call" || entry.block?.type !== "toolCall") return;
 		const input = (rawEvent as { input?: string }).input;
@@ -2567,11 +2595,33 @@ class CodexStreamProcessor {
 		// most-recently-added block may belong to a sibling (#2619). Some Codex
 		// function/custom tool items omit `id`; in that case `output_index` still
 		// routes `output_item.done` to the block that received `output_item.added`.
-		// An item that has an id routes only by it: one whose id names no open item
-		// (a closed call's, or one never added) reaches no sibling by output index
-		// or as the latest item.
+		// An item binds only to the call its own ids (its id and call id) name, whatever its output index says;
+		// ids that name a closed call or two calls bind to none, and a cut then ends at length. An item whose
+		// ids name no call routes by its id only (one whose id names no open item reaches no sibling by output
+		// index or as the latest item); with no id, by output index or as the latest item, and then, when it
+		// carries a call id, only to an item that owns no id. A tool item whose keys disagree (ids that name two
+		// calls, one call at another open call's index, or none at the index of a call that owns an id) keeps the
+		// turn from running any call; in the last case no call takes it.
 		const itemId = "id" in item && typeof item.id === "string" ? item.id : "";
-		const entry = itemId ? (runtime.openItems.get(itemId) ?? null) : runtime.openItemForEvent(rawEvent);
+		const callId = "call_id" in item && typeof item.call_id === "string" ? item.call_id : "";
+		const named = runtime.cutRecorder.namedCall({ itemId, callId });
+		const toolItem =
+			item.type === "function_call" || item.type === "custom_tool_call" || item.type === "computer_call";
+		const agree =
+			!toolItem || !(itemId || callId) || runtime.cutRecorder.checkKeys(named, runtime.openToolCallAt(rawEvent));
+		let entry: CodexOpenItem | null;
+		if (named) entry = runtime.openItemOf(named);
+		else if (named === null || !agree) entry = null;
+		else if (itemId) entry = runtime.openItems.get(itemId) ?? null;
+		else {
+			entry = runtime.openItemForEvent(rawEvent);
+			if (callId && entry?.block?.type === "toolCall" && !runtime.cutRecorder.ownsNoId(entry.block)) entry = null;
+		}
+		if ((named !== undefined || !agree) && !entry) {
+			runtime.cutRecorder.boundToNone();
+			runtime.nativeOutputItems.push(item as unknown as Record<string, unknown>);
+			return;
+		}
 		if (entry?.block?.type === "toolCall") runtime.noteToolCallRoute(entry.block, rawEvent, item);
 		const nativeOutputItem = item as unknown as Record<string, unknown>;
 		if (entry) entry.nativeOutputItem = nativeOutputItem;
@@ -2814,7 +2864,7 @@ class CodexStreamProcessor {
 		}
 
 		const listing = response && "output" in response ? response.output : undefined;
-		const cutToolUse = runtime.cutRecorder.settle(
+		const callsVerdict = runtime.cutRecorder.settle(
 			output,
 			listing,
 			status === "incomplete" ? incompleteReason : undefined,
@@ -2831,7 +2881,7 @@ class CodexStreamProcessor {
 		promoteResponsesToolUseStopReason(
 			output,
 			endTurn === true ? true : endTurn === false ? false : undefined,
-			cutToolUse,
+			callsVerdict,
 		);
 	}
 
