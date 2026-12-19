@@ -9,7 +9,7 @@ import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
-/** Capabilities the IRC bridge borrows from its owning session. */
+/** @internal Capabilities the IRC bridge borrows from its owning session; only AgentSession implements it. */
 export interface IrcBridgeHost {
 	agent: Agent;
 	sessionManager: SessionManager;
@@ -40,8 +40,8 @@ export class IrcBridge {
 	 *  A broadcast leg from the recipient's ancestor does interrupt and is not kept here. */
 	readonly #quietRecords = new WeakSet<AgentMessage>();
 	/**
-	 * The session's queued input that carries authority after a refused run, recorded where it is queued. An IRC
-	 * message is outside input and carries it; the session records the rest.
+	 * @internal The session's queued input that carries authority after a refused run, recorded where it is queued. An
+	 * IRC message is outside input and carries it; the session records the rest.
 	 */
 	readonly authorizedInput = new WeakSet<AgentMessage>();
 
@@ -193,7 +193,7 @@ export class IrcBridge {
 		this.#asides.push(...records);
 	}
 
-	/** Takes the queued asides without authority ({@link authorizedInput}), in queue order. */
+	/** @internal Takes the queued asides without authority ({@link authorizedInput}), in queue order. */
 	takeUnauthorizedAsides(): AgentMessage[] {
 		const taken = this.#asides.filter(record => !this.authorizedInput.has(record));
 		if (taken.length > 0) this.#asides = this.#asides.filter(record => this.authorizedInput.has(record));

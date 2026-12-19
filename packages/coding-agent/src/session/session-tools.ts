@@ -128,7 +128,7 @@ export function standbyTools(registry: ReadonlyMap<string, AgentTool>, active: r
 	return goal ? [goal] : [];
 }
 
-/** Capabilities borrowed from the owning AgentSession. */
+/** @internal Capabilities borrowed from the owning AgentSession; only AgentSession implements it. */
 export interface SessionToolsHost {
 	agent: Agent;
 	sessionManager: SessionManager;
@@ -274,7 +274,7 @@ interface SystemPromptPreparation {
 }
 
 /** How a base-prompt rebuild publishes ({@link SessionTools.refreshBaseSystemPrompt}). */
-export interface BaseSystemPromptRefreshOptions {
+interface BaseSystemPromptRefreshOptions {
 	onPublished?: () => void;
 	memoryRepair?: boolean;
 }
@@ -767,11 +767,12 @@ export class SessionTools {
 		return this.#baseSystemPrompt;
 	}
 
+	/** @internal The memory generation the base prompt was published under. */
 	get memoryPublication(): MemoryPublicationStamp {
 		return this.#memoryPublication;
 	}
 
-	/** An installed override must belong to the same live memory generation as the canonical base. */
+	/** @internal An installed override must belong to the same live memory generation as the canonical base. */
 	get requestMemoryPublication(): MemoryPublicationStamp | undefined {
 		if (
 			this.#turnSystemPromptOverride &&
@@ -785,6 +786,7 @@ export class SessionTools {
 	 * Replaces the controller-owned base prompt and its sources without applying them to the agent.
 	 * Pass the sources built with `prompt`; a prompt built before an appended memory promotion keeps
 	 * the current sources, since promotion only appends a block.
+	 * @internal Only AgentSession calls it.
 	 */
 	restoreBaseSystemPrompt(
 		prompt: string[],
@@ -2222,6 +2224,7 @@ export class SessionTools {
 	 * Whether nothing binds the prompt yet, on any model: the transcript holds no reply, and no primary model call has
 	 * captured the prompt ({@link recordPrimaryModelCall}). A rebuild in the background that must not change a prompt a
 	 * request was built from commits only while this holds.
+	 * @internal Only AgentSession calls it.
 	 */
 	promptUnanswered(): boolean {
 		return this.#promptUnanswered(this.#latestReply());
@@ -3122,6 +3125,7 @@ export class SessionTools {
 	 * without a rebuilder it publishes the live clear generation, since nothing
 	 * renders memory into a fixed prompt. An active per-turn override the repair
 	 * cannot vouch for stays as it is, and its turn stays refused.
+	 * @internal `options` are AgentSession's own.
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BaseSystemPromptRefreshOptions): Promise<void> {
 		return this.runToolRegistryMutation(async () => {

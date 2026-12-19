@@ -294,7 +294,7 @@ export interface RecoveryCompactionResult {
 
 type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "handled-terminal";
 
-/** Capabilities borrowed from the owning AgentSession. */
+/** @internal Capabilities borrowed from the owning AgentSession; only AgentSession implements it. */
 export interface TurnRecoveryHost {
 	agent: Agent;
 	sessionManager: SessionManager;
@@ -345,8 +345,8 @@ export interface TurnRecoveryHost {
 		onError?: (error: unknown) => void;
 		/** An explicit host request, which still runs after an accepted refusal. */
 		explicit?: boolean;
-		/** The explicit request's run releases what an accepted refusal held as it claims the agent. */
-		release?: boolean;
+		/** The refusal generation the explicit request stamped at its entry: its run's first request takes that release. */
+		release?: number;
 		/**
 		 * Runs once the start passed its checks, before its run claims the agent: a blocked start skips it. It hands each
 		 * change it makes to `record`, which puts that change back if the run then does not start.
@@ -954,6 +954,7 @@ export class TurnRecovery {
 	/**
 	 * Applies model fallback policy from live usage health before a turn starts. A fail-closed denial is recorded
 	 * through `onDenial` before it is thrown, so its owner ends the request it guards on that record, not on its text.
+	 * @internal `onDenial` is AgentSession's own option.
 	 */
 	maybeApplyUsageAwareFallback(
 		signal: AbortSignal,
@@ -1728,6 +1729,7 @@ export class TurnRecovery {
 	 * frame). The refusal ended the request, so no retry, credential rotation or bookkeeping, model fallback, compaction
 	 * or continuation acts on it; a later explicit request is a new request. Error text proves nothing either way: a
 	 * provider error worded like a refusal is a provider error.
+	 * @internal Only AgentSession calls it.
 	 */
 	isTerminalRefusal(message: AssistantMessage): boolean {
 		return message.stopReason === "error" && message.errorDispatchRefused === true;
@@ -3867,14 +3869,15 @@ export class TurnRecovery {
 	 *
 	 * `replayTools: false` never replays: the model answers from the failed results.
 	 * `dropAtRunStart` drops the failed turn only once the retry's run starts, past its checks, so a retry whose start
-	 * is blocked leaves it (a refused turn's record stands until an explicit run replaces it). `release` makes that run
-	 * release what the refusal held as it starts.
+	 * is blocked leaves it (a refused turn's record stands until an explicit run replaces it). `release` is the retry's
+	 * entry stamp: the first request its run sends takes what refusals up to it held.
+	 * @internal `dropAtRunStart` and `release` are AgentSession's own options.
 	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
 	async retry(
 		prunedTerminalFailure?: AssistantMessage,
-		options?: { replayTools?: boolean; dropAtRunStart?: boolean; release?: boolean },
+		options?: { replayTools?: boolean; dropAtRunStart?: boolean; release?: number },
 	): Promise<boolean> {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
@@ -3901,7 +3904,7 @@ export class TurnRecovery {
 			delayMs: 1,
 			explicit: true,
 			...(options?.dropAtRunStart ? { prepareRun: dropFailedTurn } : {}),
-			...(options?.release ? { release: true } : {}),
+			...(options?.release !== undefined ? { release: options.release } : {}),
 		});
 
 		return true;

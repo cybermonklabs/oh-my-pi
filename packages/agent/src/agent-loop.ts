@@ -105,6 +105,7 @@ import type {
 	AgentMessage,
 	AgentOperationOwner,
 	AgentPreModelCallResult,
+	AgentRunRefusal,
 	AgentTool,
 	AgentToolArgStream,
 	AgentToolCall,
@@ -159,6 +160,44 @@ export const STREAM_INTERRUPTED_AFTER_CONTENT_STOP_DETAIL = "stream_interrupted_
 
 /** Sentinel returned by the abort race in `streamAssistantResponse`. */
 const ABORTED: unique symbol = Symbol("agent-loop-aborted");
+
+// The `Agent`'s own loop options, kept off the exported `AgentLoopConfig`; `agent.ts` sets each under the same
+// registered symbol.
+/**
+ * Called synchronously when a request's provider stream starts (its first `start` event), with the input messages that
+ * request carries. A request a gate stops, a failure ends, an admission refuses or an abort stops before its stream
+ * starts never calls it, also when the start arrives after the abort.
+ */
+const INPUT_SENT: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-input-sent");
+/**
+ * The run's refusal authority. Each model call of the run shares it as its own refusal record: a refusal the run
+ * accepts from any channel (a live claim's dequeue or preparation, a queue or model-call hook, a send's admission) ends
+ * the active call before any later result of that call is projected, and the loop reads it before each later dequeue,
+ * preparation and abort-before-model ending. Without it, the loop creates a shared run record that reports to
+ * `onDispatchRefusal`.
+ */
+const RUN_REFUSAL: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-run-refusal");
+/**
+ * Called when the provider accepts taken live steering into the response being streamed: it reached the model. A call
+ * that then ends refused ends without projecting anything else of its response, but the steering it accepted before
+ * the refusal was delivered, and its owner records it.
+ */
+const LIVE_STEERING_ACCEPTED: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-live-steering-accepted");
+/** Dequeues steering for a live frame of the response being streamed, in place of `getSteeringMessages`. */
+const LIVE_TAKE: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-live-take");
+/**
+ * The held input a live frame's explicit item deferred, for the run's next request: it rides behind the steering that
+ * request continues from, and never a live frame itself.
+ */
+const LIVE_CARRY: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-live-carry");
+
+function loopOption<T>(config: AgentLoopConfig, key: symbol): T | undefined {
+	return key in config ? ((config as unknown as Record<symbol, unknown>)[key] as T) : undefined;
+}
+
+function reportInputSent(config: AgentLoopConfig, messages: readonly AgentMessage[]): void {
+	loopOption<(messages: readonly AgentMessage[]) => void>(config, INPUT_SENT)?.(messages);
+}
 
 /**
  * Cap on consecutive re-samples triggered by a non-terminal stop
@@ -1379,7 +1418,7 @@ async function runLoopBody(
 		armDeadline();
 		signal = signal ? AbortSignal.any([signal, deadlineAbortController.signal]) : deadlineAbortController.signal;
 	}
-	let runRefusal = config.runRefusal;
+	let runRefusal = loopOption<AgentRunRefusal>(config, RUN_REFUSAL);
 	if (!runRefusal) {
 		const refused = new AbortController();
 		const onRefusal = config.onDispatchRefusal;
@@ -1726,6 +1765,11 @@ async function runLoopBody(
 								)
 							);
 						},
+						() => {
+							// A request an abort or a refusal settled before its provider started stays settled: a late start
+							// is no acceptance, so it carries and authorizes nothing.
+							if (!signal?.aborted && record.refusal === undefined) reportInputSent(config, turnMessages);
+						},
 					);
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
@@ -2069,8 +2113,16 @@ async function runLoopBody(
 				if (liveReachedModel) {
 					// The server continues from exactly this steering; anything else
 					// queued now would not line up with its continuation, so it waits
-					// for the next boundary (or is steered into that response).
-					pendingMessages = live;
+					// for the next boundary (or is steered into that response). Held
+					// input the steering's explicit item deferred rides that request.
+					const carried = signal?.aborted
+						? []
+						: ((await loopOption<(signal: AbortSignal | undefined) => Promise<AgentMessage[]>>(
+								config,
+								LIVE_CARRY,
+							)?.(signal)) ?? []);
+					owner.complete();
+					pendingMessages = carried.length > 0 ? [...live, ...carried] : live;
 				} else {
 					const steeringLaps = new Laps();
 					const steering = signal?.aborted
@@ -2255,11 +2307,13 @@ function openLiveSteering(
 	return new LiveSteeringChannel({
 		wait: signal => waitForSteeringMessages(bound(signal)),
 		take: async signal => {
-			const messages = await getSteeringMessages(bound(signal));
+			const take =
+				loopOption<(signal: AbortSignal) => Promise<AgentMessage[]>>(config, LIVE_TAKE) ?? getSteeringMessages;
+			const messages = await take(bound(signal));
 			if (messages.length > 0) config.onLiveSteeringTaken?.(messages);
 			return messages;
 		},
-		accepted: messages => config.onLiveSteeringAccepted?.(messages),
+		accepted: messages => loopOption<(messages: AgentMessage[]) => void>(config, LIVE_STEERING_ACCEPTED)?.(messages),
 		toProvider: async (messages, signal) => {
 			const transformed = config.transformContext
 				? await config.transformContext(messages, bound(signal))
@@ -2378,6 +2432,8 @@ async function streamAssistantResponse(
 	prepared?: PreparedProviderCall,
 	onProviderStart?: () => void,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
+	/** Called at the provider stream's first `start` event: the request reached the model. */
+	onStreamStart?: () => void,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
 	const { model, context: llmContext, promptToolWireTools, ownedDialect } = providerCall;
@@ -2823,6 +2879,7 @@ async function streamAssistantResponse(
 								context.messages.push(partialMessage);
 								addedPartial = true;
 								turnSnapshot = snapshotAssistantMessage(partialMessage);
+								onStreamStart?.();
 								stream.push({ type: "message_start", message: turnSnapshot });
 							}
 							break;

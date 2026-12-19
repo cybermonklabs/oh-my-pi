@@ -28,7 +28,11 @@ import type {
 	Model,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
-import { createDispatchRefusalFence, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import {
+	createDispatchRefusalFence,
+	transportFetch,
+	transportFetchWithRefusal,
+} from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -390,9 +394,9 @@ describe("compact() Anthropic native lane", () => {
 			ancestorNotices.push(error);
 			if (order === "refusal before cancellation") controller.abort(cancellation);
 		});
-		const fetch = transportFetch(
+		const fetch = transportFetchWithRefusal(
 			model,
-			transportFetch(model, send, retained, error => {
+			transportFetchWithRefusal(model, send, retained, error => {
 				throwingNotices.push(error);
 				throw new Error("retained compaction observer failed");
 			}),
