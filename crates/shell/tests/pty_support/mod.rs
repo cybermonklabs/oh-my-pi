@@ -37,6 +37,10 @@
 
 #![allow(dead_code, reason = "each test crate uses a subset")]
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod ownership;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod still;
 pub mod vt;
 
 #[path = "../obash_support/executable.rs"]
@@ -62,7 +66,20 @@ use omp_shell::{
 	sys::tty,
 };
 
+#[cfg(target_os = "linux")]
+#[allow(unused_imports, reason = "each test crate uses a subset")]
+pub use self::still::calls_absent;
 pub use self::vt::Screen;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(unused_imports, reason = "each test crate uses a subset")]
+pub use self::{
+	ownership::{
+		Facts, Id, Kernel, Os, Pin, end_session, end_session_with, group_order, kill_pinned,
+		list_processes, listallpids_answer, listed, live, process_id, signal_group_parents_first,
+		signal_group_parents_first_with, stopped,
+	},
+	still::{now, switches_absent},
+};
 
 /// Set every signal but `KILL` and `STOP` to its default in the child
 /// about to exec, whatever the test runner left ignored: a terminal,
@@ -1127,29 +1144,106 @@ fn descendants_by_parent(pid: i32) -> io::Result<Vec<Proc>> {
 /// blocks does not wait so ([`wait_until_it_waits`]). Bounded as every
 /// wait ([`TIMEOUT`]): then it fails, naming the processes still running.
 ///
-/// Blocked is read per platform ([`running_below`]): on Linux the state in
-/// `/proc/PID/stat`, on macOS the threads `proc_pidinfo` counts as
-/// running. A wait that returns at once is no wait: where a caller gets
-/// the promise on one platform and nothing on another, a signal lands at
-/// an arbitrary point of the command there, and a command that polls (a
-/// loop around `/bin/sleep 0.01`) takes an `INT` as its own child's
-/// business — the macOS failures of `process_signals`'
-/// `bash_acts_on_int_only_once_its_foreground_command_died_of_it`, 10 of
-/// 40 runs at Cut18 where the Linux legs of the same trees showed none.
+/// A wait that returns at once is no wait: where a caller gets the promise
+/// on one platform and nothing on another, a signal lands at an arbitrary
+/// point of the command there, and a command that polls (a loop around
+/// `/bin/sleep 0.01`) takes an `INT` as its own child's business — the
+/// macOS failures of `process_signals`'
+/// `bash_acts_on_int_only_once_its_foreground_command_died_of_it`,
+/// 10 of 40 runs at Cut18 where the Linux legs of the same trees showed
+/// none.
+///
+/// What it proves, read per platform (`still::look_itself`):
+/// - Every thread of each process was blocked at once, all through the span
+///   between two looks [`still::LOOK_GAP`] apart: each look reads every
+///   thread's state and its count of context switches (Linux:
+///   `/proc/PID/task/TID/stat` and `status`; macOS: `pti_numrunning` and
+///   `pti_csw` of the task), and the second finds every thread blocked with the
+///   count the first read. One look is no moment when all were blocked: a
+///   thread read asleep can be woken by one read later, asleep again by then.
+/// - On Linux, an obash is parked, not in the launcher window: its engine
+///   thread is blocked in the `poll` it parks in
+///   (`/proc/PID/task/PID/syscall`). At each spawn that thread waits on a futex
+///   in `Launcher::run` while the launcher thread (`serve`, `launch`) finishes
+///   the spawn of a program that has already run, before obash's wait for it
+///   begins (`wait_starts`, `bash/vm/command.rs`); every thread can be asleep
+///   then, which still looks cannot tell from the wait. That window is all the
+///   `poll` excludes: the engine parks in the same `poll` for any blocked step
+///   (`process::wait_runnable`), also a spawn whose program the kernel refused
+///   as busy (`ETXTBSY`, `Started::Busy`, `sys/spawn/mod.rs`), which waits on a
+///   timer before its next try with no process started yet. No program a test
+///   of these runs runs is open for writing, so no such spawn comes before its
+///   wait there.
+///
+/// Under gVisor neither holds past the round-1 promise, every thread
+/// blocked at each read: it counts no context switches (each count reads
+/// 0) and has no `syscall` file (`still::switches_absent`,
+/// `still::calls_absent`). Every caller (`process_signals`' INT test among
+/// them) has only that there; a signal that comes early there is a flaky
+/// failure, not a false pass. So there one look that finds every thread
+/// blocked ends the wait (`still::Looks::take`): a second look would see
+/// only the threads and their `sched_yield` calls, and require them the
+/// same, which a command that polls (a new `/bin/sleep` each 10 ms) does
+/// not keep for two looks of gVisor's `/proc`. On macOS the first holds
+/// with `pti_csw`, which XNU sums one thread at a time, and the second has
+/// no reading (no wait channel in `proc_threadinfo`); obash spawns on its
+/// engine thread there, with no handoff before its wait.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn wait_blocked(pid: i32) {
+	wait_blocked_window(pid);
+}
+
+/// [`wait_blocked`], returning the span its two last looks prove every
+/// thread blocked in, from the end of the first to the start of the
+/// second, in `CLOCK_MONOTONIC` nanoseconds ([`now`]); where no context
+/// switch is counted (gVisor), the span of its one last look, which proves
+/// each thread blocked only at its own read.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn wait_blocked_window(pid: i32) -> (u64, u64) {
+	wait_looks(pid, still::Looks::default(), true)
+}
+
+/// Two looks at `pid` and below, `gap` apart, as [`wait_blocked`] takes
+/// them: the still moment they prove, if any. Where context switches are
+/// counted, none for a process whose counts move between the two looks;
+/// where they are not (gVisor), the second look's own span once it finds
+/// every thread blocked.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[must_use]
+pub fn two_looks(pid: i32, gap: Duration) -> Option<(u64, u64)> {
+	let mut looks = still::Looks::default();
+	let _ = looks.take(pid, true);
+	std::thread::sleep(gap);
+	looks.take(pid, true).0
+}
+
+/// [`wait_blocked`] for `pid` and below, `pid` held to obash's park
+/// whatever program it runs: its first thread blocked in `poll` (Linux).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn wait_parked(pid: i32) {
+	wait_looks(pid, still::Looks::parked(pid), true);
+}
+
+/// Look at `pid` (and below with `below`) until two looks in a row make a
+/// still moment ([`still::Looks::take`]), bounded by [`TIMEOUT`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_looks(pid: i32, mut looks: still::Looks, below: bool) -> (u64, u64) {
 	let deadline = Instant::now() + TIMEOUT;
 	loop {
-		let mut running = Vec::new();
-		running_below(pid, &mut running);
-		if running.is_empty() {
-			return;
+		let (window, running) = looks.take(pid, below);
+		if let Some(window) = window {
+			return window;
 		}
 		assert!(
 			Instant::now() < deadline,
-			"after {TIMEOUT:?}, still running below {pid} (pid, state, name): {running:?}"
+			"after {TIMEOUT:?}, still running below {pid} (pid, state, name), or none running in two \
+			 looks with no thread switched between them: {running:?}"
 		);
-		std::thread::sleep(Duration::from_millis(5));
+		std::thread::sleep(if running.is_empty() {
+			still::LOOK_GAP
+		} else {
+			still::RUN_PAUSE
+		});
 	}
 }
 
@@ -1179,14 +1273,22 @@ pub fn wait_until_it_waits(pid: i32) {
 	let Some(program) = program_path(pid) else {
 		return;
 	};
+	// Looks as [`wait_blocked`] takes them: two with the same switch counts
+	// where a sleep's switches are counted; under gVisor, which counts only a
+	// thread's `sched_yield` calls, not the switch of a sleep or a blocking
+	// wait ([`switches_absent`]), one look that finds every thread blocked
+	// (since 2e0e061c), which proves each thread blocked only at its own read.
+	let mut looks = still::Looks::default();
 	loop {
 		let copies: Vec<i32> = children(pid)
 			.into_iter()
 			.filter(|&kid| program_path(kid).is_some_and(|p| p == program))
 			.collect();
-		let mut running = Vec::new();
-		running_itself(pid, &mut running);
-		if copies.is_empty() || running.is_empty() {
+		if copies.is_empty() {
+			return;
+		}
+		let (window, running) = looks.take(pid, false);
+		if window.is_some() {
 			return;
 		}
 		assert!(
@@ -1194,7 +1296,11 @@ pub fn wait_until_it_waits(pid: i32) {
 			"after {TIMEOUT:?}, {pid} still runs, not waiting for its copies {copies:?} (pid, state, \
 			 name): {running:?}"
 		);
-		std::thread::sleep(Duration::from_millis(5));
+		std::thread::sleep(if running.is_empty() {
+			still::LOOK_GAP
+		} else {
+			still::RUN_PAUSE
+		});
 	}
 }
 
@@ -1215,8 +1321,10 @@ fn program_path(pid: i32) -> Option<std::path::PathBuf> {
 /// into a signal (`^C`): a shell still running then (returning from a
 /// `zle -F` handler) can leave the signal unanswered. On Linux this is
 /// [`wait_blocked`]. On macOS, until none of its threads runs
-/// (`pti_numrunning` of `proc_pidinfo`'s `PROC_PIDTASKINFO`). Bounded as
-/// every wait ([`TIMEOUT`]): then it fails. Elsewhere it returns at once.
+/// (`pti_numrunning` of `proc_pidinfo`'s `PROC_PIDTASKINFO`) in two looks
+/// with its context switches (`pti_csw`) unchanged, as [`wait_blocked`]
+/// takes them. Bounded as every wait ([`TIMEOUT`]): then it fails.
+/// Elsewhere it returns at once.
 #[cfg(target_os = "linux")]
 pub fn wait_shell_blocked(pid: i32) {
 	wait_blocked(pid);
@@ -1225,25 +1333,14 @@ pub fn wait_shell_blocked(pid: i32) {
 /// [`wait_shell_blocked`] on macOS.
 #[cfg(target_os = "macos")]
 pub fn wait_shell_blocked(pid: i32) {
-	let deadline = Instant::now() + TIMEOUT;
-	loop {
-		let running = running_threads(pid);
-		if running == Some(0) {
-			return;
-		}
-		assert!(
-			Instant::now() < deadline,
-			"after {TIMEOUT:?}, shell {pid} still runs (running threads: {running:?})"
-		);
-		thread::sleep(Duration::from_millis(5));
-	}
+	wait_looks(pid, still::Looks::default(), false);
 }
 
 /// The threads of `pid` running now (`pti_numrunning` of `proc_pidinfo`'s
 /// `PROC_PIDTASKINFO`); `None` where that cannot be read: a process that
 /// has gone, a zombie whose task is gone, and anything else that refuses
-/// the read. macOS's reading of blocked, which `/proc/PID/stat` gives on
-/// Linux.
+/// the read. macOS's reading of blocked, which each thread's
+/// `/proc/PID/task/TID/stat` gives on Linux.
 #[cfg(target_os = "macos")]
 fn running_threads(pid: i32) -> Option<i32> {
 	let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
@@ -1271,20 +1368,35 @@ fn running_below(pid: i32, out: &mut Vec<(i32, String, String)>) {
 	}
 }
 
-/// `pid`, into `out` with its state and name, if it is running or in an
-/// uninterruptible wait (state `R` or `D`); whether it is there at all
-/// ([`wait_until_it_waits`], [`running_below`]).
+/// `pid`, into `out` with the id, state and name of each thread of it that
+/// is running or in an uninterruptible wait (state `R` or `D`); whether it
+/// is there at all ([`wait_until_it_waits`], [`running_below`]). Each
+/// thread, not only the first one, whose state `/proc/PID/stat` gives:
+/// obash's thread waits on a futex (`S`) while its launcher thread
+/// finishes the spawn of a command that has already started, before obash
+/// begins its wait for that command.
 #[cfg(target_os = "linux")]
 fn running_itself(pid: i32, out: &mut Vec<(i32, String, String)>) -> bool {
-	let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+	let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
 		return false;
 	};
-	let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
-		return false;
-	};
-	let state = stat[close + 1..].split_whitespace().next().unwrap_or("");
-	if matches!(state, "R" | "D") {
-		out.push((pid, state.to_owned(), stat[open + 1..close].to_owned()));
+	for task in tasks.flatten() {
+		// A thread may have ended meanwhile.
+		let Ok(stat) = fs::read_to_string(task.path().join("stat")) else {
+			continue;
+		};
+		let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+			continue;
+		};
+		let state = stat[close + 1..].split_whitespace().next().unwrap_or("");
+		if matches!(state, "R" | "D") {
+			let tid = task
+				.file_name()
+				.to_str()
+				.and_then(|t| t.parse().ok())
+				.unwrap_or(pid);
+			out.push((tid, state.to_owned(), stat[open + 1..close].to_owned()));
+		}
 	}
 	true
 }
@@ -1337,7 +1449,7 @@ fn proc_stat(pid: i32) -> Option<(Proc, i32)> {
 /// Each of `pid` and the processes below it that has a thread running now
 /// ([`running_threads`]), into `out` with that count and its name
 /// ([`wait_blocked`]); one gone is none. The Linux reading is the state
-/// `R` or `D` of `/proc/PID/stat`.
+/// `R` or `D` of each thread's `/proc/PID/task/TID/stat`.
 #[cfg(target_os = "macos")]
 fn running_below(pid: i32, out: &mut Vec<(i32, String, String)>) {
 	if running_itself(pid, out) {
