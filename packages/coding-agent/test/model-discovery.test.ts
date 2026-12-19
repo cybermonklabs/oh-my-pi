@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from "bun:test";
 import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
+import { factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -13,10 +14,11 @@ import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { createModelManager, fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
 	cursorModelManagerOptions,
+	factoryDroidModelManagerOptions,
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
@@ -6896,6 +6898,131 @@ describe("ModelRegistry runtime discovery", () => {
 				expect({ afterLogin, afterFull: accountIds(registry) }).toEqual({
 					afterLogin: ["s11-account-b"],
 					afterFull: ["s11-account-b"],
+				});
+			} finally {
+				auth.close();
+			}
+		});
+
+		/** An OAuth access token: a JWT whose subject names the account. */
+		const accountToken = (subject: string, version: number) =>
+			`e30.${Buffer.from(JSON.stringify({ sub: subject, jti: String(version) })).toString("base64url")}.sig`;
+		/** A credential store whose OAuth refresh always fails, as a transient outage does. */
+		async function failingRefreshStore() {
+			let refreshes = 0;
+			const auth = await AuthStorage.create(path.join(tempDir, "agent.db"), {
+				refreshOAuthCredential: async () => {
+					refreshes++;
+					throw new Error("transient refresh failure");
+				},
+			});
+			return { auth, refreshes: () => refreshes };
+		}
+
+		test.each([
+			{ account: "another account B", next: "b" },
+			{ account: "the same account A", next: "a" },
+		] as const)(
+			"a Cursor token of $account that expired and fails to refresh lists that account's cached list",
+			async ({ next }) => {
+				writeRawModelsJson({});
+				const cursorKeys = { a: accountToken("s11-cursor-user-a", 1), b: accountToken("s11-cursor-user-b", 1) };
+				const fingerprint = fingerprintStaticModels(getBundledModels("cursor"), { authoritative: true });
+				for (const [account, key] of Object.entries(cursorKeys)) {
+					const cursorModel = buildModel({
+						...getBundledModels("cursor")[0],
+						id: `s11-cursor-${account}`,
+						name: `s11-cursor-${account}`,
+					});
+					writeModelCache(
+						resolveModelCacheProviderId("cursor", { apiKey: key }),
+						Date.now(),
+						[cursorModel],
+						true,
+						fingerprint,
+						cacheDbPath,
+					);
+				}
+				const cursorIds = (registry: ModelRegistry) =>
+					registry
+						.getAll()
+						.filter(model => model.provider === "cursor" && model.id.startsWith("s11-cursor-"))
+						.map(model => model.id)
+						.sort();
+				const login = (account: keyof typeof cursorKeys, expired: boolean) =>
+					auth.credentials.set("cursor", {
+						type: "oauth",
+						access: cursorKeys[account],
+						refresh: `s11-cursor-refresh-${account}`,
+						expires: Date.now() + (expired ? -60_000 : 3_600_000),
+					});
+				const { auth, refreshes } = await failingRefreshStore();
+				try {
+					await login("a", false);
+					const registry = new ModelRegistry(auth, modelsJsonPath, { fetch: offline });
+					await registry.hydrateCredentialScopedModelCaches();
+					expect(cursorIds(registry)).toEqual(["s11-cursor-a"]);
+					await login(next, true);
+					await registry.refreshProvider("cursor", "online");
+					expect({ refreshed: refreshes() > 0, listed: cursorIds(registry) }).toEqual({
+						refreshed: true,
+						listed: [`s11-cursor-${next}`],
+					});
+				} finally {
+					auth.close();
+				}
+			},
+		);
+
+		test("a Factory Droid token that expired and fails to refresh keeps its account's cached list", async () => {
+			writeRawModelsJson({});
+			const access = "s11-factory-access";
+			const flags: Record<string, boolean> = {};
+			for (const entry of factoryDroidRegistry()) {
+				const flag = entry.policy.entitlement.featureFlag;
+				if (flag) flags[flag] = true;
+			}
+			// The account's list, as discovery cached it: it holds a model the credential-less seed lacks.
+			const manager = createModelManager({
+				...factoryDroidModelManagerOptions({
+					apiKey: access,
+					fetch: async input =>
+						Response.json(
+							String(input).endsWith("/api/feature-flags")
+								? { flags }
+								: { settings: { modelPolicy: { allowAllFactoryModels: true }, imageGenerationEnabled: true } },
+						),
+				}),
+				cacheDbPath,
+			});
+			const seed = new Set((await manager.refresh("offline")).models.map(model => model.id));
+			const listed = await manager.refresh("online");
+			expect(listed.source).toBe("provider");
+			const gated = listed.models.find(model => !seed.has(model.id) && (model.kind ?? "chat") === "chat");
+			if (!gated) throw new Error("the fixture lists no model beyond the seed");
+			const { auth, refreshes } = await failingRefreshStore();
+			try {
+				const login = (expires: number) =>
+					auth.credentials.set("factory-droid", {
+						type: "oauth",
+						access,
+						refresh: "s11-factory-refresh",
+						expires,
+					});
+				await login(Date.now() + 3_600_000);
+				const registry = new ModelRegistry(auth, modelsJsonPath, { fetch: offline });
+				await registry.hydrateCredentialScopedModelCaches();
+				expect(registry.getAll().some(model => model.provider === "factory-droid" && model.id === gated.id)).toBe(
+					true,
+				);
+				await login(Date.now() - 60_000);
+				await registry.refreshProvider("factory-droid", "online");
+				expect({
+					refreshed: refreshes() > 0,
+					kept: registry.find("factory-droid", gated.id) !== undefined,
+				}).toEqual({
+					refreshed: true,
+					kept: true,
 				});
 			} finally {
 				auth.close();

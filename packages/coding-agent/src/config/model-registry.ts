@@ -3420,7 +3420,11 @@ export class ModelRegistry {
 	): Promise<BuiltInDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#activeConfiguredDiscoveries().map(p => p.provider));
-		const { options: managerOptions, signedOut } = await this.#collectBuiltInModelManagerOptions(
+		const {
+			options: managerOptions,
+			signedOut,
+			offlineOnly,
+		} = await this.#collectBuiltInModelManagerOptions(
 			strategy,
 			providerFilter,
 			configuredDiscoveryProviders,
@@ -3437,7 +3441,11 @@ export class ModelRegistry {
 		const writesBefore = getModelCacheWriteStats();
 		const discoveries = await Promise.all(
 			managerOptions.map(options =>
-				this.#discoverWithModelManager(options, strategy, generations.get(options.providerId) ?? 0),
+				this.#discoverWithModelManager(
+					options,
+					offlineOnly.has(options) ? "offline" : strategy,
+					generations.get(options.providerId) ?? 0,
+				),
 			),
 		);
 		const writesAfter = getModelCacheWriteStats();
@@ -3540,15 +3548,20 @@ export class ModelRegistry {
 
 	/**
 	 * The managers a built-in discovery pass runs, and the credential-scoped providers it skips because they
-	 * have no credential at all (`signedOut`). Records in `identities` the account each credential-scoped
-	 * provider's answer is read for.
+	 * have no credential at all (`signedOut`). A manager in `offlineOnly` holds an expired token whose refresh
+	 * failed: it reads its account's cache and fetches nothing. Records in `identities` the account each
+	 * credential-scoped provider's answer is read for.
 	 */
 	async #collectBuiltInModelManagerOptions(
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		configuredDiscoveryProviders: ReadonlySet<string>,
 		identities: Map<string, string>,
-	): Promise<{ options: ModelManagerOptions<Api>[]; signedOut: string[] }> {
+	): Promise<{
+		options: ModelManagerOptions<Api>[];
+		signedOut: string[];
+		offlineOnly: ReadonlySet<ModelManagerOptions<Api>>;
+	}> {
 		const specialProviderDescriptors: Array<{
 			providerId: string;
 			resolveKey: (value: string | undefined) => string | undefined;
@@ -3669,11 +3682,25 @@ export class ModelRegistry {
 		);
 		const options: ModelManagerOptions<Api>[] = [];
 		const signedOut: string[] = [];
+		const offlineOnly = new Set<ModelManagerOptions<Api>>();
 		for (let i = 0; i < standardProviderDescriptors.length; i++) {
 			// Some descriptors build seed catalogs here, through the rule cascade.
 			while (sliceExpired()) await nextSlice();
 			const descriptor = standardProviderDescriptors[i];
-			const apiKey = standardProviderKeys[i];
+			let apiKey = standardProviderKeys[i];
+			// An unusable token is not a missing credential: an expired token whose refresh failed still names its
+			// account. The pass reads that account's cached list offline, and never lists the provider without it.
+			let storedTokenOnly = false;
+			if (
+				!isAuthenticated(apiKey) &&
+				isCredentialScopedModelCacheProvider(descriptor.providerId) &&
+				this.authStorage.keys.source(descriptor.providerId) !== undefined
+			) {
+				const storedKey = await this.#peekApiKeyForProvider(descriptor.providerId, { includeExpired: true });
+				if (!isAuthenticated(storedKey)) continue;
+				apiKey = storedKey;
+				storedTokenOnly = true;
+			}
 			const hasExplicitVllmConfig =
 				descriptor.providerId === "vllm" &&
 				(this.#runtimeProviderOverrides.has(descriptor.providerId) ||
@@ -3775,26 +3802,26 @@ export class ModelRegistry {
 				// there (`"described"`), so a field the endpoint omits keeps the catalog's
 				// value, the shared catalog's included; the rows of any other manager
 				// replace the catalog's outright.
-				options.push(
-					redirected
-						? {
-								...withModelsDev,
-								cacheProviderId: this.#endpointRosterCacheProviderId(
-									descriptor.providerId,
-									withModelsDev.cacheProviderId ?? descriptor.providerId,
-								),
-								dynamicModelsAuthoritative:
-									withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined,
-								dynamicInputAuthoritative:
-									withModelsDev.dynamicInputAuthoritative === "described" ? "described" : true,
-								dynamicReasoningAuthoritative:
-									withModelsDev.dynamicReasoningAuthoritative === "described" ? "described" : true,
-								retainedRowsAuthoritative: true,
-								dynamicKindsAuthoritative: true,
-								cacheTtlMs: ENDPOINT_ROSTER_CACHE_TTL_MS,
-							}
-						: withModelsDev,
-				);
+				const built: ModelManagerOptions<Api> = redirected
+					? {
+							...withModelsDev,
+							cacheProviderId: this.#endpointRosterCacheProviderId(
+								descriptor.providerId,
+								withModelsDev.cacheProviderId ?? descriptor.providerId,
+							),
+							dynamicModelsAuthoritative:
+								withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined,
+							dynamicInputAuthoritative:
+								withModelsDev.dynamicInputAuthoritative === "described" ? "described" : true,
+							dynamicReasoningAuthoritative:
+								withModelsDev.dynamicReasoningAuthoritative === "described" ? "described" : true,
+							retainedRowsAuthoritative: true,
+							dynamicKindsAuthoritative: true,
+							cacheTtlMs: ENDPOINT_ROSTER_CACHE_TTL_MS,
+						}
+					: withModelsDev;
+				options.push(built);
+				if (storedTokenOnly) offlineOnly.add(built);
 			} else if (
 				isCredentialScopedModelCacheProvider(descriptor.providerId) &&
 				this.authStorage.keys.source(descriptor.providerId) === undefined
@@ -3844,7 +3871,7 @@ export class ModelRegistry {
 				options.push(managerOpts);
 			}
 		}
-		return { options, signedOut };
+		return { options, signedOut, offlineOnly };
 	}
 
 	async #discoverWithModelManager(
