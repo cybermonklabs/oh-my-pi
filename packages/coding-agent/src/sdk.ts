@@ -73,6 +73,7 @@ import { ModelRegistry } from "./config/model-registry";
 import {
 	disabledProviderIds,
 	enabledProviderModels,
+	extractExplicitThinkingSelector,
 	type FallbackChainSource,
 	filterAvailableModelsByEnabledPatterns,
 	formatModelString,
@@ -3680,11 +3681,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const chainKey = absentModelChainKey(selector);
 				if (!chainKey) return [];
 				const refused = refusedSwapFor(selector);
+				const parsedSelector = parseModelString(selector, { allowMaxSuffix: true, allowAutoAlias: true });
 				const candidates = chainPatterns(absentChainContext, chainKey, selector, undefined, {
 					role: chainKey,
 					originalSelector: selector,
-					originalThinkingLevel: parseModelString(selector, { allowMaxSuffix: true, allowAutoAlias: true })
-						?.thinkingLevel,
+					// A bare id (`missing-model:low`) names no `provider/id`, and its suffix is still the selector's level.
+					originalThinkingLevel: parsedSelector
+						? parsedSelector.thinkingLevel
+						: extractExplicitThinkingSelector(selector, settings, {
+								isLiteralModelId: (_provider, id) => allEnabledModels.some(model => model.id === id),
+							}),
 				});
 				return refused
 					? candidates.map(candidate => ({ ...candidate, refusedOrigin: { selector, model: refused, chainKey } }))
@@ -3729,7 +3735,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						const retryFallback: InitialRetryFallbackState = {
 							role: chainKey,
 							originalSelector,
-							originalThinkingLevel: parsedOriginal?.thinkingLevel,
+							// A bare id (`missing-model:low`) names no `provider/id`, and its suffix is still the role's level.
+							originalThinkingLevel: parsedOriginal
+								? parsedOriginal.thinkingLevel
+								: extractExplicitThinkingSelector(originalSelector, settings, {
+										isLiteralModelId: (_provider, id) => allEnabledModels.some(model => model.id === id),
+									}),
 						};
 						const candidates = chainPatterns(
 							fallbackContext,
@@ -3992,7 +4003,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const retryFallback: InitialRetryFallbackState = {
 					role: chainKey,
 					originalSelector,
-					originalThinkingLevel: parsedOriginal?.thinkingLevel,
+					// A bare id (`missing-model:low`) names no `provider/id`, and its suffix is still the role's level.
+					originalThinkingLevel: parsedOriginal
+						? parsedOriginal.thinkingLevel
+						: extractExplicitThinkingSelector(originalSelector, settings, {
+								isLiteralModelId: (_provider, id) => modelRegistry.getAll().some(model => model.id === id),
+							}),
 				};
 				// `fallbackCandidates` is the default-availability pool, which ignores
 				// cross-provider env aliases (`xai-oauth` borrowing `XAI_API_KEY`).

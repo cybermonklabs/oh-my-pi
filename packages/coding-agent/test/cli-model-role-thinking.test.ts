@@ -2,6 +2,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "bun:
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -12,6 +14,8 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 // Regression: `--model` used to record the `default` role without its effort,
 // so cycling back into that role with ctrl+p ran at the previous role's effort.
@@ -199,6 +203,210 @@ describe("--model role override thinking suffix", () => {
 			expect(
 				await retryChainOf({ model: getBundledModel("anthropic", "claude-opus-4-5"), sessionManager, settings }),
 			).toEqual([leadFallback]);
+		});
+	});
+
+	// `--model review:low` whose role names a model the catalog lacks defers to createAgentSession, where the role's
+	// chain supplies the model. A chain entry without a level of its own takes the role's level, so the session runs
+	// at `low`, as the role resolved at once does. The deferred selection read that level only from a `provider/id`
+	// value, so a bare id (`missing-model-x:low`) lost it and the session ran at its default level.
+	describe("a deferred role's level reaches the model its chain supplies", () => {
+		const sonnet = "anthropic/claude-sonnet-4-5";
+
+		/** `--model <cliModel>`, `review = <review>`, the `review` chain `[sonnet]`: where it starts, at what level. */
+		async function launch(cliModel: string, review: string) {
+			authStorage.keys.setRuntime("anthropic", "test-key");
+			const settings = Settings.isolated({
+				modelRoles: { review },
+				"retry.fallbackChains": { review: [sonnet] },
+			});
+			vi.spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
+				throw new Error(`buildSessionOptions unexpectedly exited with ${code}`);
+			});
+			const options = await buildSessionOptions(
+				parseArgs(["--model", cliModel]),
+				[],
+				SessionManager.inMemory(),
+				modelRegistry,
+				settings,
+			);
+			const { session } = await createAgentSession({
+				...options,
+				settings,
+				cwd: tempDir,
+				agentDir: tempDir,
+				authStorage,
+				modelRegistry,
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				enableMCP: false,
+				enableLsp: false,
+			});
+			try {
+				const requests: string[] = [];
+				const mock = createMockModel();
+				session.agent.streamFn = (model, context, streamOptions) => {
+					requests.push(`${model.provider}/${model.id}@${streamOptions?.reasoning ?? "-"}`);
+					mock.push({ content: ["ok"] });
+					return mock.stream(model, context, streamOptions);
+				};
+				await session.prompt("hi");
+				await session.waitForIdle();
+				return { deferred: options.model === undefined, thinkingLevel: session.thinkingLevel, requests };
+			} finally {
+				await session.dispose();
+			}
+		}
+
+		test.each([
+			{
+				name: "review:low, deferred",
+				cliModel: "review:low",
+				review: "missing-model-x",
+				deferred: true,
+				level: ThinkingLevel.Low,
+			},
+			{
+				name: "@review:low, deferred",
+				cliModel: "@review:low",
+				review: "missing-model-x",
+				deferred: true,
+				level: ThinkingLevel.Low,
+			},
+			{
+				name: "review:low, at once (control)",
+				cliModel: "review:low",
+				review: sonnet,
+				deferred: false,
+				level: ThinkingLevel.Low,
+			},
+			{
+				name: "review, deferred, no suffix (control)",
+				cliModel: "review",
+				review: "missing-model-x",
+				deferred: true,
+				level: ThinkingLevel.High,
+			},
+		])("$name", async ({ cliModel, review, deferred, level }) => {
+			expect(await launch(cliModel, review)).toEqual({
+				deferred,
+				thinkingLevel: level,
+				requests: [`${sonnet}@${level}`],
+			});
+		});
+	});
+
+	// A bare first pattern's level (`missing-model-x:low`) also reaches the model its chain supplies at the default
+	// role's startup fallback with no `--model`, and in a task spawn whose selector names a model the catalog lacks.
+	// Both read that level only from a `provider/id` value, so a bare id lost it; `anthropic/missing-model-x:low`
+	// kept it. Only anthropic is keyed; the `default` chain is `[sonnet, haiku]`.
+	describe("a bare pattern's level reaches the model its chain supplies at startup and in a spawn", () => {
+		const sonnet = "anthropic/claude-sonnet-4-5";
+		const haiku = "anthropic/claude-haiku-4-5";
+
+		/**
+		 * A session from `options`, then one prompt whose `failing` model answers 429: where it starts, at what level,
+		 * each request with its level, and the level it ends at. A new credential store per run keeps no cooldown.
+		 */
+		async function run(
+			defaultRole: string | undefined,
+			options: (settings: Settings, registry: ModelRegistry) => Promise<CreateAgentSessionOptions>,
+			failing?: string,
+		) {
+			const auth = createInMemoryAuthStorage();
+			auth.keys.setRuntime("anthropic", "test-key");
+			const dir = path.join(tempDir, `bare-level-${Snowflake.next()}`);
+			fs.mkdirSync(dir, { recursive: true });
+			const registry = new ModelRegistry(auth, path.join(dir, "models.yml"));
+			const settings = Settings.isolated({
+				...(defaultRole === undefined ? {} : { modelRoles: { default: defaultRole } }),
+				"retry.fallbackChains": { default: [sonnet, haiku] },
+				"retry.enabled": true,
+				"retry.maxRetries": 1,
+				"retry.baseDelayMs": 1,
+			});
+			try {
+				const { session } = await createAgentSession({
+					...(await options(settings, registry)),
+					settings,
+					cwd: dir,
+					agentDir: dir,
+					authStorage: auth,
+					modelRegistry: registry,
+					disableExtensionDiscovery: true,
+					skills: [],
+					contextFiles: [],
+					enableMCP: false,
+					enableLsp: false,
+				});
+				try {
+					const startModel = session.model ? `${session.model.provider}/${session.model.id}` : null;
+					const startLevel = session.thinkingLevel;
+					mockSchedulerWaitWithClock();
+					const requests: string[] = [];
+					const mock = createMockModel();
+					session.agent.streamFn = (model, context, streamOptions) => {
+						const requested = `${model.provider}/${model.id}`;
+						requests.push(`${requested}@${streamOptions?.reasoning ?? "-"}`);
+						mock.push(
+							requested === failing
+								? { throw: "429 rate_limit_error: rate limit exceeded" }
+								: { content: ["ok"] },
+						);
+						return mock.stream(model, context, streamOptions);
+					};
+					await session.prompt("hi");
+					await session.waitForIdle();
+					return { startModel, startLevel, requests, endLevel: session.thinkingLevel };
+				} finally {
+					await session.dispose();
+				}
+			} finally {
+				auth.close();
+			}
+		}
+
+		const levels = [
+			{ name: "a bare id with a level", pattern: "missing-model-x:low", level: ThinkingLevel.Low },
+			{
+				name: "a provider/id with a level (control)",
+				pattern: "anthropic/missing-model-x:low",
+				level: ThinkingLevel.Low,
+			},
+			{ name: "a bare id without a level (control)", pattern: "missing-model-x", level: ThinkingLevel.High },
+		];
+
+		// No `--model`: the default role names a model the catalog lacks, so startup serves its chain.
+		test.each(levels)("the default role's startup fallback, $name", async ({ pattern, level }) => {
+			const launched = await run(
+				pattern,
+				(settings, registry) =>
+					buildSessionOptions(parseArgs([]), [], SessionManager.inMemory(), registry, settings),
+				sonnet,
+			);
+			expect(launched).toEqual({
+				startModel: sonnet,
+				startLevel: level,
+				requests: [`${sonnet}@${level}`, `${haiku}@${level}`],
+				endLevel: level,
+			});
+		});
+
+		// A task spawn (`modelPatternChainFallback`) whose model the catalog lacks takes its configured chain's first entry.
+		test.each(levels)("a task spawn, $name", async ({ pattern, level }) => {
+			const spawned = await run(undefined, async () => ({
+				modelPattern: pattern,
+				modelPatternChainFallback: true,
+				modelPatternFallbackRole: "subagent:test",
+				sessionManager: SessionManager.inMemory(),
+			}));
+			expect(spawned).toEqual({
+				startModel: sonnet,
+				startLevel: level,
+				requests: [`${sonnet}@${level}`],
+				endLevel: level,
+			});
 		});
 	});
 });
