@@ -344,6 +344,36 @@ describe("ModelRegistry runtime source cleanup", () => {
 			await registry.awaitBackgroundRefresh();
 			expect(registry.find(provider, cachedModel.id)).toBeDefined();
 		});
+
+		// opencode-go's own model-list URL: a registration there does not move it.
+		const ownEndpoint = "https://opencode.ai/inference/go/v1";
+		for (const { name, source, config } of [
+			{
+				name: "a handoff to an extension that registers headers only",
+				source: "ext://b",
+				config: { headers: { "x-team": "b" } },
+			},
+			{
+				name: "a handoff to an extension that registers its own URL",
+				source: "ext://b",
+				config: { baseUrl: ownEndpoint },
+			},
+			{ name: "the same extension registering its own URL", source: "ext://a", config: { baseUrl: ownEndpoint } },
+		]) {
+			test(`after ${name}, the account roster is back while it is loaded and after it unloads`, async () => {
+				using tempDir = TempDir.createSync("@omp-model-registry-move-return-");
+				const { registry, cachedModel } = await hydratedAccount(tempDir);
+				registry.registerProvider(provider, { baseUrl: gateway }, "ext://a");
+				expect(registry.find(provider, cachedModel.id)).toBeUndefined();
+				registry.registerProvider(provider, config, source);
+				await registry.awaitBackgroundRefresh();
+				const whileLoaded = registry.find(provider, cachedModel.id) !== undefined;
+				registry.clearSourceRegistrations(source);
+				await registry.awaitBackgroundRefresh();
+				const afterUnload = registry.find(provider, cachedModel.id) !== undefined;
+				expect({ whileLoaded, afterUnload }).toEqual({ whileLoaded: true, afterUnload: true });
+			});
+		}
 	});
 
 	test("extension rebinding discards discoveries removed from the model config", async () => {

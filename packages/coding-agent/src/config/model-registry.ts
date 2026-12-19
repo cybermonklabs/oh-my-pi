@@ -5033,9 +5033,10 @@ export class ModelRegistry {
 
 	/**
 	 * Reads a credential-scoped provider's account roster from the cache again, in the background, under
-	 * the credential and endpoint it has now: after an unload that moves it back, its roster is that
-	 * account's list at that endpoint, whatever the credential or the models config became meanwhile.
-	 * {@link awaitBackgroundRefresh} waits for it. A mirror gets the roster from its owner.
+	 * the credential and endpoint it has now. Every registration and unload that changes its endpoint
+	 * runs it, so its roster is that account's list at that endpoint, whatever the credential or the
+	 * models config became meanwhile; the cache name holds the credential, so the list is this
+	 * account's. {@link awaitBackgroundRefresh} waits for it. A mirror gets the roster from its owner.
 	 */
 	#rereadAccountRoster(providerName: string): void {
 		if (this.#owner) return;
@@ -5133,6 +5134,9 @@ export class ModelRegistry {
 			this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
 		}
 		this.#invalidateProviderModelCache(providerName);
+		// A credential-scoped provider's roster at the endpoint it now has: that account's list there,
+		// its own after a registration that returns it, never the list of the endpoint it left.
+		if (accountMoved) this.#rereadAccountRoster(providerName);
 	}
 
 	/** Endpoint and key of a redirected provider, whether its list comes from the vendor manager or an extension. */
