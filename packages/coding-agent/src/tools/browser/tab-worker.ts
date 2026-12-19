@@ -356,6 +356,8 @@ const REQUESTED_NAVIGATION_WAIT_MS = 5_000;
 interface OpOptions {
 	selector?: string;
 	zeroMatchAfterMs?: number;
+	/** The frame whose document `selector` is matched in; the page's main frame when unset. */
+	scope?: Frame;
 	awaitNavigation?: boolean;
 }
 
@@ -2369,7 +2371,7 @@ export class WorkerCore {
 			const racedSignal = AbortSignal.any([opSignal, earlyAc.signal]);
 			return await Promise.race([
 				fn(racedSignal),
-				this.#zeroMatchWatchdog(watchdog.selector, label, watchdog.afterMs, racedSignal),
+				this.#zeroMatchWatchdog(watchdog.selector, label, watchdog.afterMs, racedSignal, opts?.scope),
 			]);
 		} catch (err) {
 			// Fail fast with a named, attributable error instead of the opaque whole-cell timeout:
@@ -2380,7 +2382,7 @@ export class WorkerCore {
 				const refusal = err instanceof ClickRefusedError ? err.refusal : undefined;
 				// Typing that had started proves the element was actionable; the match count would only mislead.
 				const interrupted = err instanceof TypingInterruptedError ? err : undefined;
-				const probe = selector && !interrupted ? await this.#selectorMatchCount(selector) : undefined;
+				const probe = selector && !interrupted ? await this.#selectorMatchCount(selector, opts?.scope) : undefined;
 				const countNote =
 					probe === undefined
 						? undefined
@@ -2413,14 +2415,20 @@ export class WorkerCore {
 	 * matches; an inconclusive probe (mid-navigation, detached frame) never counts
 	 * toward the zero-match window.
 	 */
-	async #zeroMatchWatchdog(selector: string, label: string, afterMs: number, signal: AbortSignal): Promise<never> {
-		const page = this.#requirePage();
+	async #zeroMatchWatchdog(
+		selector: string,
+		label: string,
+		afterMs: number,
+		signal: AbortSignal,
+		scope: Frame | undefined,
+	): Promise<never> {
+		const root = scope ?? this.#requirePage();
 		const resolved = normalizeSelector(selector);
 		const deadline = Date.now() + afterMs;
 		while (!signal.aborted) {
 			let count: number | null = null;
 			try {
-				const handles = await page.$$(resolved);
+				const handles = await root.$$(resolved);
 				count = handles.length;
 				for (const handle of handles) void handle.dispose().catch(() => undefined);
 			} catch {
@@ -2444,11 +2452,14 @@ export class WorkerCore {
 	 * that fails or stalls reports why, since that same probe failing is what keeps
 	 * the zero-match watchdog from failing fast. Undefined for an aria-ref.
 	 */
-	async #selectorMatchCount(selector: string): Promise<{ count: number } | { failure: string } | undefined> {
+	async #selectorMatchCount(
+		selector: string,
+		scope: Frame | undefined,
+	): Promise<{ count: number } | { failure: string } | undefined> {
 		if (parseAriaRefSelector(selector) !== null) return undefined;
 		try {
 			const handles = await Promise.race([
-				this.#requirePage().$$(normalizeSelector(selector)),
+				(scope ?? this.#requirePage()).$$(normalizeSelector(selector)),
 				Bun.sleep(MATCH_COUNT_PROBE_TIMEOUT_MS).then(() => null),
 			]);
 			if (!handles) return { failure: `no answer within ${MATCH_COUNT_PROBE_TIMEOUT_MS}ms` };

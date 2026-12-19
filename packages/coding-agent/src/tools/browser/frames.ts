@@ -86,7 +86,7 @@ export type FrameOperation = <T>(
 	label: string,
 	deadlineMs: number,
 	operation: (signal: AbortSignal) => Promise<T>,
-	selectorOptions?: { selector?: string; zeroMatchAfterMs?: number },
+	selectorOptions?: { selector?: string; zeroMatchAfterMs?: number; scope?: Frame },
 ) => Promise<T>;
 
 /** Worker hooks needed to build a frame-scoped helper without coupling it to WorkerCore. */
@@ -188,9 +188,11 @@ export async function resolveFrame(
 
 /** Build the scoped operations for one already-resolved Puppeteer frame. */
 export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrameApi {
-	const selectorOptions = (selector: string): { selector: string; zeroMatchAfterMs: number } => ({
+	// The zero-match fast-fail counts the selector in this frame's document, not the page's.
+	const selectorOptions = (selector: string): { selector: string; zeroMatchAfterMs: number; scope: Frame } => ({
 		selector,
 		zeroMatchAfterMs: hooks.zeroMatchAfterMs,
+		scope: frame,
 	});
 	const waitForSelector = (selector: string, options?: FrameWaitOptions): Promise<boolean> => {
 		const deadline = hooks.waitMs(options?.timeout);
@@ -212,6 +214,7 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			{
 				selector,
 				zeroMatchAfterMs: options?.timeout === undefined && !options?.hidden ? hooks.zeroMatchAfterMs : undefined,
+				scope: frame,
 			},
 		);
 	};

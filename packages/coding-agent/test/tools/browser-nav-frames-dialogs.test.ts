@@ -40,6 +40,13 @@ const server = Bun.serve({
 		const iframe = `<iframe id="f" name="payment" srcdoc="<!doctype html><input id='in'><div id='out'>ready</div><script>document.querySelector('#in').addEventListener('input',e=>document.querySelector('#out').textContent=e.target.value)</script>"></iframe>`;
 		const headers = { "content-type": "text/html" };
 		if (pathname === "/card") return new Response(`<input aria-label="Card"><button>Pay</button>`, { headers });
+		if (pathname === "/slow-frame-button") {
+			// The button is only in the frame, and hidden for longer than the 2 s zero-match fast-fail window.
+			return new Response(
+				`<iframe id="f" srcdoc="<!doctype html><button id='go' style='visibility: hidden'>Go</button><script>const go = document.querySelector('#go'); go.addEventListener('click', () => { go.textContent = 'clicked'; }); setTimeout(() => { go.style.visibility = 'visible'; }, 3000);</script>"></iframe>`,
+				{ headers },
+			);
+		}
 		if (pathname === "/observe-frames") {
 			// localhost and 127.0.0.1 are different sites, so the frame runs out of process.
 			const card = `http://localhost:${new URL(request.url).port}/card`;
@@ -425,6 +432,21 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, dialogs, and t
 				}),
 			),
 		).toBe("direct");
+	}, 30_000);
+
+	test("counts a frame call's selector in the frame, so a frame-only element slow to show is not refused fast", async () => {
+		const invoke = createHost();
+		await invoke({ action: "open", name: "slow-frame", url: `${baseUrl}/slow-frame-button` });
+		// The page's own document has no #go; the frame's does, hidden for 3 s. The click waits for it to show.
+		expect(
+			valueOf(
+				await invoke({
+					action: "run",
+					name: "slow-frame",
+					code: 'const f = await tab.frame("#f"); await f.click("#go"); return await f.text("#go");',
+				}),
+			),
+		).toBe("clicked");
 	}, 30_000);
 
 	test("observes controls inside iframes and acts on them by id", async () => {
