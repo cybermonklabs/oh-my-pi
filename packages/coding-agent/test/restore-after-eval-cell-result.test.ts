@@ -758,6 +758,36 @@ describe("omp --restore after the parent went through several sessions while its
 		return forkFile;
 	}
 
+	/** The reason a stopped pool's read of the live session's entries before the cut counts under. */
+	const SPAWN_RECORDS_BEFORE_CUT = "find a stopped pool's spawn records before the cut";
+
+	/** What each counter of `after` moved by since `before`: only the counters that moved. */
+	function movedSince(
+		before: Readonly<Record<string, number>>,
+		after: Readonly<Record<string, number>>,
+	): Record<string, number> {
+		const moved: Record<string, number> = {};
+		for (const [key, count] of Object.entries(after)) {
+			if (count !== (before[key] ?? 0)) moved[key] = count - (before[key] ?? 0);
+		}
+		return moved;
+	}
+
+	/**
+	 * Appends to the live session 320 user messages of 4,000 bytes of text each (about 1.3 MB), then a compaction that
+	 * keeps the last 25 of them: a resume reads a session of at least 1 MiB from its newest compaction's cut on when the
+	 * cut lies in the session's later half, and every entry before the padding then lies before the cut.
+	 */
+	function padAndCompact(parent: AgentSession): void {
+		const manager = parent.sessionManager;
+		const ids: string[] = [];
+		for (let n = 0; n < 320; n++) {
+			const content = `pad${n} `.repeat(800).slice(0, 4_000);
+			ids.push(manager.appendMessage({ role: "user", content, timestamp: Date.now() }));
+		}
+		manager.appendCompaction("summary of the padding", undefined, ids[ids.length - 25]!, 1_000);
+	}
+
 	it("records the discards in the pool's session and the fork it left, not in the session it resumed", async () => {
 		// If this regresses, the stop reaches only the live session and the pool's own: the fork B the parent left for
 		// another session D keeps the spawn records and no discard, and its `--restore` relaunches the worker.
@@ -814,6 +844,33 @@ describe("omp --restore after the parent went through several sessions while its
 		expect(ids).toHaveLength(2);
 		expect(await discardedIn(movedFile)).toEqual(ids);
 		expect(await discardedIn(forkB)).toEqual(ids);
+	}, 60_000);
+
+	it("records the discards in the pool's compacted session a resume back opens from its compaction, counting its one read of the older entries", async () => {
+		// If this regresses, the stop reads the entries before the cut of the session the resume opened from its newest
+		// compaction, where the pool's spawn records are, under no reason: `historyFallbacks` does not count that read.
+		const { parent, parentFile, pool } = await parentWithRunningPool();
+		// The compaction keeps the end of the padding after the spawn records: the spawn records go before its cut.
+		padAndCompact(parent);
+		const forkB = await forkWhole(parent, parentFile);
+		expect(pool?.status).toBe("running");
+		const loads = { ...SessionManager.transcriptLoads };
+		const fallbacks = { ...SessionManager.historyFallbacks };
+		expect(await parent.switchSession(parentFile, { keepModel: true })).toBe(true);
+		await pool?.promise.catch(() => {});
+		await parent.sessionManager.flush();
+
+		expect({
+			partialOpens: SessionManager.transcriptLoads.partial - loads.partial,
+			historyReads: SessionManager.transcriptLoads.history - loads.history,
+			fallbacks: movedSince(fallbacks, SessionManager.historyFallbacks),
+		}).toEqual({ partialOpens: 1, historyReads: 1, fallbacks: { [SPAWN_RECORDS_BEFORE_CUT]: 1 } });
+		const ids = Object.values(await collectSubSessions(parentFile))
+			.map(sub => sub.agentId)
+			.sort();
+		expect(ids).toHaveLength(2);
+		expect(discardedOnDisk(parentFile)).toEqual(ids);
+		expect(discardedOnDisk(forkB)).toEqual(ids);
 	}, 60_000);
 
 	it("does not try the session the parent left before the pool existed", async () => {

@@ -126,6 +126,12 @@ interface TurnOutcome {
 const DELIVERY_OUTPUT_LIMIT = 6_000;
 
 /**
+ * The {@link SessionManager.historyFallbacks} reason of a stop's read of the live session's entries before the cut,
+ * where the entries it holds cannot answer whether it holds one of the pool's spawn records.
+ */
+const SPAWN_RECORDS_BEFORE_CUT = "find a stopped pool's spawn records before the cut";
+
+/**
  * The workers whose latest batch settled, among `batches` (in the order they ran): the results a
  * pool hands over when it shows the cell a batch's output (`peek()`) or delivers its aggregate
  * result. A worker whose latest batch still runs owes that turn, so a handover of its earlier batch
@@ -339,7 +345,7 @@ export class WorkPool {
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
 				writes.push(
-					live.loadHistory().then(
+					live.loadHistory(SPAWN_RECORDS_BEFORE_CUT).then(
 						async () => {
 							// A switch while the entries loaded left the session: it is written as a session left.
 							if (live.getSessionId?.() === liveId) {

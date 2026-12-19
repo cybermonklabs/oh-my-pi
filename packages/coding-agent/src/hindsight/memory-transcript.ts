@@ -398,7 +398,11 @@ export interface MemoryTranscriptQuery {
 		readonly entities: readonly RetainEntity[];
 		readonly before?: string;
 	};
-	/** Read only position/ownership metadata, not an unfinished request's body. */
+	/**
+	 * Read only position/ownership metadata: the answer's {@link MemoryTranscriptAnswer.unfinished} holds none of the
+	 * text the record sends (a retain's `transcriptParts`, a claim's `parts`, `metadata` and `entities` are empty), and
+	 * the answer has no `unfinishedRetain` or `unfinishedAppend`.
+	 */
 	readonly metadataOnly?: boolean;
 	readonly hasEntry?: string;
 	readonly completing?: { readonly pendingEntryId: string; readonly lastEntryId: string };
@@ -427,7 +431,7 @@ export interface MemoryTranscriptAnswer {
 	documentTime: number;
 	/** `retainedPosition` of the scope, by entry id. */
 	retained?: { entryId: string | undefined; start: boolean };
-	/** `findUnfinishedRecord` of the scope. */
+	/** `findUnfinishedRecord` of the scope; without the text it sends for a `metadataOnly` query. */
 	unfinished?: UnfinishedTranscriptRecord;
 	unfinishedRetain?: UnfinishedRetain;
 	unfinishedAppend?: UnfinishedAppend;
@@ -458,11 +462,17 @@ function isHindsightRecord(entry: SessionEntry): boolean {
 	return entry.type === "custom" && HINDSIGHT_TYPES.has(entry.customType);
 }
 
+/** `record` without the text it sends: a retain's transcript, and a claim's parts, metadata and entities. */
+function withoutText(record: PendingRecord): PendingRecord {
+	return record.kind === "retain"
+		? { kind: "retain", data: { ...record.data, transcriptParts: [] } }
+		: { kind: "append", data: { ...record.data, parts: [], metadata: {}, entities: [] } };
+}
+
 /**
- * `entry` as a stored state keeps it before its cut: a pending record of either mode without the text it sends (a
- * retain's transcript, a claim's parts, metadata and entities) and an append marker without its entity union, which
- * leaves each the record it was to every reader that does not read that text; any other Hindsight record as it is;
- * any other entry as its position.
+ * `entry` as a stored state keeps it before its cut: a pending record of either mode without the text it sends
+ * ({@link withoutText}) and an append marker without its entity union, which leaves each the record it was to every
+ * reader that does not read that text; any other Hindsight record as it is; any other entry as its position.
  */
 function frameOf(entry: SessionEntry): SessionEntry {
 	if (!isHindsightRecord(entry) || entry.type !== "custom") return positionOf(entry);
@@ -475,8 +485,7 @@ function frameOf(entry: SessionEntry): SessionEntry {
 		return { ...entry, data };
 	}
 	const record = pendingRecordOf(entry, fromCodes(entry.data.scopeCodes));
-	if (record?.kind === "retain") return { ...entry, data: { ...record.data, transcriptParts: [] } };
-	if (record?.kind === "append") return { ...entry, data: { ...record.data, parts: [], metadata: {}, entities: [] } };
+	if (record) return { ...entry, data: withoutText(record).data };
 	return pending ? positionOf(entry) : entry;
 }
 
@@ -1361,7 +1370,13 @@ export const memoryTranscriptReducer: SessionReducer<
 		const unfinished = findUnfinishedRecord(journal, scope);
 		if (unfinished) {
 			const { index, lastIndex, ...record } = unfinished;
-			answer.unfinished = { ...record, entryId: journal[index]!.id, lastEntryId: journal[lastIndex]!.id };
+			// A record keeps no text of a pending record before its cut, which a metadata-only read does not take by id:
+			// every fold answers it without that text alike.
+			answer.unfinished = {
+				...(query.metadataOnly ? withoutText(record) : record),
+				entryId: journal[index]!.id,
+				lastEntryId: journal[lastIndex]!.id,
+			};
 			if (!query.metadataOnly) {
 				if (unfinished.kind === "retain") answer.unfinishedRetain = unfinishedRetainOf(journal, unfinished);
 				else answer.unfinishedAppend = unfinishedAppendOf(journal, unfinished);

@@ -2014,22 +2014,10 @@ async function hindsightSession(
 								`${at}: a read of ${document.id} met the accepted doubt's fence after a union ended the doubt`,
 							);
 						}
-						// A `metadataOnly` read leaves out the body of the scope's unfinished record, which a full read holds.
-						const comparable = (value: unknown): unknown => {
-							if (!document.query.metadataOnly || !isRecord(value) || !isRecord(value.unfinished)) return value;
-							const data = value.unfinished.data;
-							if (!isRecord(data)) return value;
-							const { parts: _parts, transcriptParts: _transcript, ...metadata } = data;
-							return { ...value, unfinished: { ...value.unfinished, data: metadata } };
-						};
 						const difference =
 							answer === undefined
 								? undefined
-								: firstDifference(
-										comparable(answer),
-										comparable(await readMemoryTranscript(session, document.query)),
-										"",
-									);
+								: firstDifference(answer, await readMemoryTranscript(session, document.query), "");
 						if (difference) {
 							failures.push(
 								`${at}: a read (${Object.keys(document.query).join(", ")}) of ${document.id} after a union ended ` +

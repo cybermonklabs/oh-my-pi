@@ -5011,7 +5011,7 @@ export class SessionManager {
 			) {
 				const resume = stamp.layout.resumes.get(entry.id);
 				if (resume) {
-					entry.resume = resume;
+					holdResumeRecord(entry, resume);
 					if (refreshProvenance) {
 						const built = this.#recordMaskEpochs.get(entry);
 						if (built !== undefined) {
@@ -5831,7 +5831,7 @@ export class SessionManager {
 					});
 					if (entry.type === "compaction" && layout.resumes.has(entry.id)) {
 						const resume = layout.resumes.get(entry.id);
-						if (resume) entry.resume = resume;
+						if (resume) holdResumeRecord(entry, resume);
 						else delete entry.resume;
 						this.#loadRevision++;
 					}

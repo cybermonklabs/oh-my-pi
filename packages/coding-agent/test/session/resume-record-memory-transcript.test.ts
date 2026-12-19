@@ -713,6 +713,81 @@ describe("a resume record with Hindsight retaining every turn and no overlap tur
 		expect(s.readReducer(memoryTranscriptReducer, query, now)).toEqual(full);
 	});
 
+	it("answers a metadata-only read without the text an unfinished record sends, after a full open as from the record", async () => {
+		await initSettings(EVERY_TURN_SETTINGS);
+		const s = SessionManager.inMemory("/work");
+		const RETAIN_SCOPE = "bank-b";
+		user(s, "question 1");
+		const a1 = reply(s, "answer 1");
+		persistRetainedThrough(s, SCOPE, a1, Date.now());
+		persistRetainedThrough(s, RETAIN_SCOPE, a1, Date.now());
+		const q2 = user(s, "question 2");
+		const a2 = reply(s, "answer 2");
+		const document = appendDocumentId(s.getSessionId(), SCOPE);
+		const claim: HindsightAppendPendingEntryData = {
+			version: 1,
+			scopeCodes: toCodes(SCOPE),
+			lastEntryCodes: toCodes(a2),
+			documentCodes: toCodes(document),
+			operationCodes: toCodes("op-1"),
+			replace: false,
+			parts: ["question 2, answer 2"],
+			sourceTime: Date.now(),
+			sessionIdCodes: toCodes(s.getSessionId()),
+			metadata: { session_id: s.getSessionId() },
+			entities: [{ text: "lib/edit-2.ts", type: "file" }],
+			firstEntryCodes: toCodes(q2),
+		};
+		const claimId = persistAppendClaim(s, claim);
+		const retain = {
+			version: 1 as const,
+			scopeCodes: toCodes(RETAIN_SCOPE),
+			firstEntryCodes: toCodes(q2),
+			lastEntryCodes: toCodes(a2),
+			transcriptParts: ["question 2, answer 2"],
+			documentTime: Date.now(),
+			sourceTime: Date.now(),
+			sessionIdCodes: toCodes(s.getSessionId()),
+		};
+		const retainId = persistRetainPending(s, retain);
+		// Both unfinished records lie before the cut.
+		const compaction = s.appendCompaction("summary", undefined, user(s, "question 3"), 100);
+		reply(s, "answer 3");
+
+		const now = Date.now();
+		const cases: { query: MemoryTranscriptQuery; unfinished: MemoryTranscriptAnswer["unfinished"] }[] = [
+			{
+				query: { scope: SCOPE, documentId: document, metadataOnly: true },
+				unfinished: {
+					kind: "append",
+					data: { ...claim, parts: [], metadata: {}, entities: [] },
+					entryId: claimId,
+					lastEntryId: a2,
+				},
+			},
+			{
+				query: { scope: RETAIN_SCOPE, metadataOnly: true },
+				unfinished: {
+					kind: "retain",
+					data: { ...retain, transcriptParts: [] },
+					entryId: retainId,
+					lastEntryId: a2,
+				},
+			},
+		];
+		for (const { query, unfinished } of cases) {
+			const full = fullReadSessionReducer(memoryTranscriptReducer, s.getEntries(), s.getBranch(), now, query);
+			expect(full.unfinished).toEqual(unfinished);
+			expect(readFromRecord(s, compaction, memoryTranscriptReducer, query, now)).toEqual(full);
+			expect(s.readReducer(memoryTranscriptReducer, query, now)).toEqual(full);
+		}
+		// A read that is not metadata-only answers with the text.
+		const query = { scope: SCOPE, documentId: document };
+		const full = fullReadSessionReducer(memoryTranscriptReducer, s.getEntries(), s.getBranch(), now, query);
+		expect(full.unfinished?.data).toEqual(claim);
+		expect(readFromRecord(s, compaction, memoryTranscriptReducer, query, now).unfinished).toEqual(full.unfinished);
+	});
+
 	it("streams from the session's first message a window that counts more user turns than the session holds", async () => {
 		await initSettings(EVERY_TURN_SETTINGS);
 		const s = SessionManager.inMemory("/work");
