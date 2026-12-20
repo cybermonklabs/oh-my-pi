@@ -152,48 +152,65 @@ export function writeFileAtomicallySync(filePath: string, content: string, mode:
 
 /**
  * Move a live file across devices without exposing a partial destination.
- * The source remains authoritative while the copy is staged. Publication and
- * source removal are synchronous so in-process writers cannot land between them.
- * `checkSource` gets the source's stats before each copy and throws to refuse
- * the move, which then leaves both paths as they were. A source that changed
- * between that check and its removal is copied again. `moved` gets the stats
- * of the copy published at `destination`, taken from the staged copy before
- * anything else could reach it, in the same synchronous step that publishes it
- * and removes the source, so no other work runs between the move and its report.
+ * The source remains authoritative while the copy is staged.
+ * - `checkSource` gets the source's stats and the attempt's number (from 1)
+ *   before each copy, and throws to refuse the move, which then leaves both
+ *   paths as they were. A source that changed while it was copied is copied
+ *   again, so the caller bounds the attempts.
+ * - `lock` runs the last step, synchronous, under the source's publish lock: a
+ *   check that the source is still the file copied, the link at `destination`
+ *   (which never replaces a file there) and the source's removal, so no writer
+ *   that takes that lock can put a file at the source in between.
+ * - `moved` gets the by-name stats of the copy at `destination`, in that step.
  */
 export async function moveFileAcrossDevices(
 	source: string,
 	destination: string,
-	hooks: { checkSource: (stats: fs.BigIntStats) => void; moved: (copy: fs.BigIntStats) => void },
+	hooks: {
+		checkSource: (stats: fs.BigIntStats, attempt: number) => void;
+		lock: (step: () => void) => void;
+		moved: (copy: fs.BigIntStats) => void;
+	},
 ): Promise<void> {
 	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
 	try {
-		for (;;) {
+		for (let attempt = 1; ; attempt++) {
 			const before = fs.statSync(source, { bigint: true });
-			hooks.checkSource(before);
+			hooks.checkSource(before, attempt);
 			await fs.promises.copyFile(source, staging);
 			// Flush the completed copy before making it discoverable. Neither the
 			// temporary copy nor an existing destination is ever a live write target.
 			const fd = fs.openSync(staging, "r+");
-			let copied: fs.BigIntStats;
 			try {
 				fs.fsyncSync(fd);
-				copied = fs.fstatSync(fd, { bigint: true });
 			} finally {
 				fs.closeSync(fd);
 			}
-			// Stat after the flush, which can take long, so the source removed below is the one the check above passed.
-			const after = fs.statSync(source, { bigint: true });
-			if (before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs) continue;
-			fs.linkSync(staging, destination);
-			try {
-				fs.unlinkSync(source);
-			} catch (error) {
-				fs.unlinkSync(destination);
-				throw error;
-			}
-			hooks.moved(copied);
-			return;
+			let landed = false;
+			hooks.lock(() => {
+				const now = fs.statSync(source, { bigint: true });
+				if (
+					now.dev !== before.dev ||
+					now.ino !== before.ino ||
+					now.birthtimeNs !== before.birthtimeNs ||
+					now.size !== before.size ||
+					now.mtimeNs !== before.mtimeNs
+				) {
+					return;
+				}
+				fs.linkSync(staging, destination);
+				// By name, as the caller's other stats of the file are taken: a handle's can name it otherwise (FSLogix).
+				const copy = fs.statSync(destination, { bigint: true });
+				try {
+					fs.unlinkSync(source);
+				} catch (error) {
+					fs.unlinkSync(destination);
+					throw error;
+				}
+				hooks.moved(copy);
+				landed = true;
+			});
+			if (landed) return;
 		}
 	} finally {
 		await fs.promises.unlink(staging).catch(error => {

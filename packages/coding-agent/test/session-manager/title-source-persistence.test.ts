@@ -11,7 +11,11 @@ import {
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	type SessionStorageWriteOptions,
+	type WriteTextAtomicOptions,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 
@@ -27,9 +31,9 @@ class CountingTitleSlotStorage extends FileSessionStorage {
 		await super.updateSessionTitle(filePath, title);
 	}
 
-	override writeTextSync(filePath: string, content: string): void {
+	override writeTextSync(filePath: string, content: string, options?: SessionStorageWriteOptions): void {
 		this.syncWrites++;
-		super.writeTextSync(filePath, content);
+		super.writeTextSync(filePath, content, options);
 	}
 
 	override async writeTextAtomic(filePath: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {

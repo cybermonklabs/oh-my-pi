@@ -1078,9 +1078,9 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * writer's descriptor on the orphaned previous inode, where the append would
 	 * be silently lost. Under the publish lock no cooperating replacement can
 	 * interleave, so re-open the live path when its identity changed. A file at
-	 * the path other than the one the session expects (`expectedIdentity`) is
-	 * neither followed nor written: the append throws
-	 * {@link SessionWriteConflictError} (`replaced`).
+	 * the path other than the one the session expects (`expectedIdentity`, from
+	 * a by-name stat as the session took it) is neither followed nor written:
+	 * the append throws {@link SessionWriteConflictError} (`replaced`).
 	 *
 	 * Returns the size of the descriptor the next write appends to: while the
 	 * path still names the held file, the one path identity read serves both the
@@ -1091,9 +1091,18 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		const live = statPathByHandle(this.#fpath);
 		if (!live) return fs.fstatSync(this.#fd).size;
 		const expected = this.#expectedIdentity?.();
-		if (expected !== undefined && fileIdentity(live) !== expected) {
-			const size = Number(live.size);
-			throw new SessionWriteConflictError(this.#fpath, size, size, true);
+		if (expected !== undefined) {
+			let named: fs.BigIntStats;
+			try {
+				named = fs.statSync(this.#fpath, { bigint: true });
+			} catch (err) {
+				if (isEnoent(err)) return fs.fstatSync(this.#fd).size;
+				throw err;
+			}
+			if (fileIdentity(named) !== expected) {
+				const size = Number(named.size);
+				throw new SessionWriteConflictError(this.#fpath, size, size, true);
+			}
 		}
 		if (live.ino === held.ino && live.dev === held.dev) return Number(live.size);
 		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
@@ -2618,6 +2627,14 @@ export class FileSessionStorage implements SessionStorage {
 			replaced = true;
 		});
 		return replaced;
+	}
+
+	/**
+	 * Run the synchronous `step` under the cross-process publish lock of `fpath`, which every publish and append of
+	 * it takes. Throws {@link SessionLockError} while another writer holds the lock.
+	 */
+	withPublishLockSync(fpath: string, step: () => void): void {
+		this.#withPublishLock(fpath, step);
 	}
 
 	/**
