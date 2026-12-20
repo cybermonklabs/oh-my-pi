@@ -48,6 +48,8 @@ interface Row {
 	/** The spawn's model, as a request names it: its patterns and role come from `resolveAgentModelSelection`. */
 	source: string | string[];
 	chains: Record<string, string[]>;
+	/** A caller that passes only the expanded patterns and the role, not the request's entries. */
+	roleOnly?: true;
 	expected: Outcome;
 }
 
@@ -102,6 +104,26 @@ const rows: Row[] = [
 	{ name: "list-role-empty-then-direct", source: ["@review", gpt], chains: { review: [] }, expected: direct(gpt) },
 	{ name: "list-role-no-chain-then-direct", source: ["@review", gpt], chains: {}, expected: direct(gpt) },
 	{ name: "list-role-then-enabled-role", source: ["@review", "@plan"], chains: {}, expected: direct(sonnet) },
+	// The request's own thinking suffix holds on the chain's entry, under the role's key or the model's.
+	{
+		name: "suffix-role-chain",
+		source: "@review:low",
+		chains: { review: [sonnet] },
+		expected: servedBy(sonnet, "review", "low"),
+	},
+	{
+		name: "suffix-model-key",
+		source: "@review:low",
+		chains: { "litprov/lit-router": [sonnet] },
+		expected: servedBy(sonnet, "litprov/lit-router", "low"),
+	},
+	{
+		name: "suffix-role-chain-role-only",
+		source: "@review:low",
+		chains: { review: [sonnet] },
+		roleOnly: true,
+		expected: servedBy(sonnet, "review", "low"),
+	},
 ];
 
 describe("real task executor with a disabled role", () => {
@@ -181,7 +203,7 @@ describe("real task executor with a disabled role", () => {
 							id: `ReviewProbe${row.name.replaceAll("-", "")}`,
 							modelOverride: selection.patterns,
 							modelRole: selection.role,
-							modelSelection: selection.selection,
+							modelSelection: row.roleOnly ? undefined : selection.selection,
 							parentActiveModelPattern: gpt,
 							settings,
 							authStorage: auth,

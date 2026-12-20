@@ -399,9 +399,10 @@ function resolveSubagentInheritedRetryFallbackChain(
  * The selection a spawn leaves to session creation when its list names a role every model of which is on a disabled
  * provider: `patterns` (role aliases expanded), with each such role put back as its alias in place of only its own
  * expanded patterns, in order, so session creation reads it as that role. Its chain then serves only where no other
- * entry of the list can (`resolveListDisabledRoleChain`). `selection` is the request before expansion; a caller that
- * gives only `role`, the first alias it named, has that alias put back where its expansion stands. Undefined where no
- * entry is such a role.
+ * entry of the list can (`resolveListDisabledRoleChain`). `selection` is the request before expansion, whose alias
+ * keeps the request's thinking suffix (`@review:low`); a caller that gives only `role`, the first alias it named, has
+ * that alias put back where its expansion stands, with the suffix the expansion carries on every pattern. Undefined
+ * where no entry is such a role.
  */
 function disabledRoleSelection(args: {
 	patterns: string[];
@@ -415,21 +416,41 @@ function disabledRoleSelection(args: {
 	if (source === patterns && role !== undefined) {
 		const alias = formatModelRoleAlias(role);
 		const expansion = resolveConfiguredModelPatterns([alias], settings);
-		const at = patterns.findIndex((_, index) =>
-			expansion.every((pattern, offset) => patterns[index + offset] === pattern),
-		);
-		if (expansion.length > 0 && at >= 0) {
-			source = [...patterns.slice(0, at), alias, ...patterns.slice(at + expansion.length)];
+		// The suffix the run of `expansion` at `index` carries on each of its patterns ("" for none), or null where
+		// the patterns there are not that expansion.
+		const runSuffix = (index: number): string | null => {
+			let level: string | undefined;
+			for (const [offset, pattern] of expansion.entries()) {
+				const candidate = patterns[index + offset];
+				const rest =
+					candidate === pattern
+						? ""
+						: candidate?.startsWith(`${pattern}:`)
+							? candidate.slice(pattern.length + 1)
+							: undefined;
+				if (rest === undefined || (level !== undefined && rest !== level)) return null;
+				level = rest;
+			}
+			return level ?? null;
+		};
+		for (let index = 0; index < patterns.length; index += 1) {
+			const level = runSuffix(index);
+			if (level === null) continue;
+			source = [
+				...patterns.slice(0, index),
+				level ? `${alias}:${level}` : alias,
+				...patterns.slice(index + expansion.length),
+			];
+			break;
 		}
 	}
 	let restored = false;
 	const selection = source.flatMap(entry => {
-		const entryRole = resolveExplicitModelRole([entry], settings);
-		if (entryRole !== undefined) {
+		if (resolveExplicitModelRole([entry], settings) !== undefined) {
 			const resolved = resolveCliModel({ cliModel: entry, modelRegistry, settings });
 			if (resolved.disabledProvider !== undefined && resolved.configuredRole !== undefined) {
 				restored = true;
-				return [formatModelRoleAlias(entryRole)];
+				return [entry];
 			}
 		}
 		return resolveConfiguredModelPatterns([entry], settings);
