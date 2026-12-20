@@ -13,6 +13,7 @@
 - OpenRouter Gemini models now receive JSON-wrapped tool results, preserving surrounding tool-output text the gateway previously dropped
 - Claude models on OpenRouter no longer emit synthetic `"reasoning unavailable"` items or duplicate foreign reasoning across tool-call turns
 - Fixed Antigravity CLI usage showing $0: its models now carry their API list prices, so plan usage shows the pay-as-you-go equivalent cost
+- Fixed LiteLLM discovery sending OpenAI-backed models that the Responses API refuses to the Responses API.
 - Model discovery shares a 10 ms event-loop budget across fetched JSON decoding, parsing, model mapping, resolution and cache writes, with at most one work step of overrun ([#17121](https://github.com/can1357/oh-my-pi/issues/17121))
 - Concurrent refreshes merge each provider's latest cache row in fetch-completion order instead of losing rows or overwriting a later catalog
 - A sliced cache read no longer memoizes or deletes a row another write replaced while it paused
