@@ -260,8 +260,8 @@ export type AdoptHow = "own" | "observed" | "unknown";
  * No value is adopted after a newer one, by three rules its owner keeps:
  * - a storage call's report is adopted inside that call, under its lock, before any other write can land;
  * - a read's value is made at the read's end ({@link readWitness}), and is `unknown` when a write overlapped the read;
- * - an acknowledgement that returns after its call records what that call left only while the slot still holds the
- *   very value the call reported.
+ * - an acknowledgement that returns after its call records what that call left only if no other write of the owner
+ *   (its disk epoch) and no restore (its entry generation) ran since the call was made.
  */
 export class ExpectedFileSlot {
 	#value: ExpectedFile | undefined;

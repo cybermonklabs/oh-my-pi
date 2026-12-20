@@ -371,6 +371,21 @@ const OPERATIONS: Record<string, () => Operation> = {
 			return manager;
 		},
 	}),
+	"an atomic rewrite whose acknowledgement returns after a synchronous rewrite of its own": () => ({
+		setup: ownSession,
+		run: async (manager, _dir, storage) => {
+			const held = { landed: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+			storage.held = held;
+			const first = manager.rewriteEntries();
+			await held.landed.promise;
+			// An entry recorded while the rewrite's acknowledgement waits is published by a synchronous rewrite.
+			manager.appendMessage(userTurn("published synchronously while the acknowledgement waits"));
+			manager.flushSync();
+			held.release.resolve();
+			await first;
+			return manager;
+		},
+	}),
 	"a title change into the file's slot": () => ({
 		flipSlot: true,
 		setup: ownSession,

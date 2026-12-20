@@ -3716,9 +3716,9 @@ export class SessionManager {
 	 * The options of a whole write of `body` to `target`: its precondition, the file this manager expects there, and a
 	 * report that adopts the file the write left as this manager's own, under the store's publish lock, before the
 	 * write returns. `published()` gives that file once reported. `landed()` gives what the acknowledgement of a write
-	 * that landed records: the reported file while the slot still holds it, or, from a storage that reported none,
-	 * {@link ExpectedFileSlot.unreported}, adopted then, but only while the slot still holds the file the write was
-	 * checked against; `undefined` once a later file was adopted, which that write says nothing about.
+	 * that landed records: the reported file, or, from a storage that reported none, {@link ExpectedFileSlot.unreported},
+	 * adopted then; `undefined` once a write of this manager's (the disk epoch) or a restore (the entry generation) ran
+	 * since these options were made, which the acknowledgement then says nothing about.
 	 */
 	#wholeWriteOptions(
 		target: string,
@@ -3728,15 +3728,15 @@ export class SessionManager {
 		published: () => ExpectedFile | undefined;
 		landed: () => ExpectedFile | undefined;
 	} {
-		const checked = this.#expected.at(target);
+		const epoch = this.#diskEpoch;
 		let published: ExpectedFile | undefined;
 		const options = this.#expected.writeOptions(target, next => {
 			published = next;
 			this.#adopt(next, "own", this.#revisionOf(body, target));
 		});
 		const landed = (): ExpectedFile | undefined => {
-			if (published) return this.#expected.value === published ? published : undefined;
-			if (this.#expected.at(target) !== checked) return undefined;
+			if (this.#diskEpoch !== epoch || body.stamp.generation !== this.#entriesGeneration) return undefined;
+			if (published) return published;
 			const next = this.#expected.unreported(this.#storage, target, body.bytes, true);
 			return this.#adopt(next, next.origin === "unknown" ? "unknown" : "own", this.#revisionOf(body, target))
 				? next
@@ -5294,7 +5294,7 @@ export class SessionManager {
 		writeToken: WholeWriteToken,
 		file: ExpectedFile | undefined,
 	): void {
-		if (!file || this.#expected.value !== file) return;
+		if (!file) return;
 		const { stamp, bytes } = body;
 		const atSessionFile = target === this.#sessionFile;
 		SessionManager.#storeAccepted(this.#storage, this);
