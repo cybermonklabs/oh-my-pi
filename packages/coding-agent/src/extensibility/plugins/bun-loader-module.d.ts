@@ -1,0 +1,168 @@
+/**
+ * The `bun:loader` builtin of the Bun build that Oh My Pi ships with: what a module loader running on top of Bun's
+ * own reads from Bun's loader state. Official Bun has no such module; `bun-loader.ts` binds it and refuses every
+ * extension load without it.
+ */
+declare module "bun:loader" {
+	import type { OnLoadResultObject, OnLoadResultSourceCode } from "bun";
+
+	/** The loader capabilities of this build, by name. */
+	export const capabilities: readonly (
+		| "keyed-load"
+		| "load-require"
+		| "user-load-hooks"
+		| "compile-commonjs"
+		| "module-wrapper"
+		| "plain-load"
+		| "call-site"
+		| "resolve-origin"
+	)[];
+
+	/**
+	 * A distinct, reusable wrapper of `callback` that forwards each call with its receiver and arguments. An
+	 * `onResolve` registration of the wrapper registers `callback` itself, marked: Bun skips that registration for an
+	 * import in the own text of a module under a registered key, a {@link requireWithOwner} request of a live owner,
+	 * and an import or `require` from one of the plain table's `paths`, and runs it for every other request.
+	 */
+	export function nativeOnlyResolveHook<This, Args extends unknown[], Result>(
+		callback: (this: This, ...args: Args) => Result,
+	): (this: This, ...args: Args) => Result;
+
+	/**
+	 * The `require` of `specifier` that `nativeRequire` makes, owned by the load whose table holds the query of
+	 * `ownerKey`. Bun runs the user's `onResolve` hooks, then the owner's `table.resolve`, then its own resolution in
+	 * its `require` mode, once. A key of a file in a load goes to `loadKey`, whose result, `undefined` included, is
+	 * the result; any other result continues as Bun's own `require` does. With no live table holding the query of
+	 * `ownerKey`, it is the plain call of `nativeRequire`.
+	 */
+	export function requireWithOwner(
+		ownerKey: string,
+		nativeRequire: NodeJS.Require,
+		specifier: string,
+		loadKey: (resolvedKey: string) => unknown,
+		options?: unknown,
+	): unknown;
+
+	export type Loader = "js" | "jsx" | "ts" | "tsx";
+
+	/** Bun's settled `onLoad` answer shapes: text with any loader Bun's load takes, or `exports` with loader `object`. */
+	export type Contents = OnLoadResultSourceCode | OnLoadResultObject;
+
+	/**
+	 * Where an import from a module of a load goes: a key of that load, the load's own `node:module` record, or the
+	 * key of a module that Bun itself serves, such as `namespace:path` for a module that a `Bun.plugin()` `onLoad` hook
+	 * of that namespace serves.
+	 */
+	export type Resolved = { key: string } | { boundModule: true };
+
+	/** One load's answers for the modules that Bun runs under its keys: a key is a path, `?` and one of `queries`. */
+	export interface LoadTable {
+		/** Every query of the load's keys; Bun copies them at `registerLoad`. */
+		readonly queries: readonly string[];
+		/** The load's own `node:module`: Bun makes one module record of its properties per table. */
+		readonly boundModule: Record<string, unknown>;
+		/**
+		 * Where an import in the own text of a module under one of `queries` goes, given the path that the user's
+		 * `file` `onResolve` hooks returned (`user`; null when none matched). `referrer` is the importing module's plain
+		 * path and `type` its `type` import attribute. Null is Bun's own resolution.
+		 */
+		resolve(specifier: string, referrer: string, type: string | null, user: string | null): Resolved | null;
+		/**
+		 * What Bun loads for `key`, given the settled decision of the user's `file` hooks for the key's plain path,
+		 * unchanged (`user`; null when none matched). Null reads the key's plain path. `text` is the number Bun gives the
+		 * text this call settles, counted from 1 per key.
+		 */
+		load(key: string, user: Contents | null, text: number): Contents | null;
+		/** The `require` of the module that runs under `key`. */
+		require(key: string): NodeJS.Require;
+		/** Bun is about to compile `source` under `key`, numbered `text` as `load` numbers texts. */
+		compiled(
+			key: string,
+			text: number,
+			source: string,
+			...reach: [by: "compile"] | [by: "import" | "require", loader: Loader]
+		): void;
+		/** The key of a plain path in this load's graph, or null outside it. */
+		keyOf(path: string): string | null;
+		/**
+		 * Whether this load owns the `process.getBuiltinModule` call at `line`:`column` of text number `text` of `key`,
+		 * where `line` and `column` are the ones a stack trace shows for the calling frame.
+		 */
+		builtin(key: string, text: number, line: number, column: number): boolean;
+	}
+
+	/** Bun answers through `table` for each module whose key's query is one of `table.queries`; returns its drop. */
+	export function registerLoad(table: LoadTable): () => void;
+
+	/** For text number `text` of `key`, the text Bun runs and the stack-trace position of each of its positions. */
+	export function runText(
+		key: string,
+		text: number,
+	): { text: string; position(line: number, column: number): { line: number; column: number } } | null;
+
+	/** The host copy of a host-served package, in the form of {@link Resolved}'s `{ key }`. */
+	export type HostCopy = { key: string };
+
+	/** A realm's one table for plain paths. */
+	export interface PlainTable {
+		/** Exactly the plain paths Bun asks about; Bun copies them at `setPlainTable`. */
+		readonly paths: ReadonlySet<string>;
+		/** What Bun loads for one of `paths`, given the settled decision of the user's `file` hooks, unchanged. */
+		load(path: string, user: Contents | null): Contents | null;
+		/** Where an import goes whose effective referrer is one of `paths`, after the user's `file` `onResolve` hooks. */
+		resolve(specifier: string, referrer: string, type: string | null, user: string | null): HostCopy | null;
+	}
+
+	/** Installs `table` as the realm's plain table in place of the one before; returns its drop. */
+	export function setPlainTable(table: PlainTable): () => void;
+
+	export type BunLoaderName =
+		| Loader
+		| "json"
+		| "jsonc"
+		| "toml"
+		| "yaml"
+		| "json5"
+		| "md"
+		| "xml"
+		| "text"
+		| "file"
+		| "napi"
+		| "wasm"
+		| "css"
+		| "html"
+		| "base64"
+		| "dataurl"
+		| "bunsh"
+		| "sqlite"
+		| "sqlite_embedded";
+
+	/** What Bun's own `require` of the plain path `path` does next, from Bun's own state. */
+	export function requireStep(
+		path: string,
+	):
+		| { decision: Contents }
+		| { handler: (module: NodeJS.Module, filename: string) => unknown }
+		| { loader: BunLoaderName };
+
+	/** Bun's own `require` of the key's plain path, served under `key` from the step `requireStep` gave. */
+	export function requireUnderKey(
+		key: string,
+		step: { decision: Contents; loader?: never } | { loader: BunLoaderName; decision?: never },
+	): unknown;
+
+	/** Bun's own compile of one CommonJS file, under `key`, wrapped as Bun's own loading wraps it. */
+	export function compileCommonJS(request: {
+		key: string;
+		source: string;
+		loader: Loader | null;
+		reach: "require" | "import";
+		wrapper: readonly [start: string, end: string] | null;
+	}): { fn: (...args: unknown[]) => unknown; argumentCount: 5 | 6; text: number | null };
+
+	/** Bun's own module record for the key's plain path, bound to the live load that holds the key's query. */
+	export function makeModuleRecord(key: string, parent: NodeJS.Module | null): NodeJS.Module;
+
+	/** The strings user code assigned to `Module.wrapper`, or null while no assignment has overridden Bun's pair. */
+	export function moduleWrapper(): readonly [start: string, end: string] | null;
+}
