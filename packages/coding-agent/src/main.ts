@@ -114,7 +114,7 @@ import type { AgentSession } from "./session/agent-session";
 import {
 	refusedSwapMatch,
 	registrySwapCredentials,
-	resolveDisabledRoleChain,
+	resolveListDisabledRoleChain,
 	resolveTypedModelSelector,
 	type TypedModelSelectorResolution,
 } from "./session/retry-fallback-chains";
@@ -1828,18 +1828,18 @@ export async function buildSessionOptions(
 			preferences: modelMatchPreferences,
 		});
 		if (resolved.warning) warn(resolved.warning);
-		// Refuse a disabled selector unless its role's chain can serve or an entry is not in the launch catalog.
-		// Extensions may register the missing entry, so session creation makes that decision after they load.
-		// A direct pin keeps its refusal (issue #13079).
+		// Refuse a disabled selector unless a disabled role's chain serves the list, or names an entry not in the
+		// launch catalog yet (`resolveListDisabledRoleChain`): extensions may register that entry, so session
+		// creation makes the decision after they load. A direct pin keeps its refusal (issue #13079).
 		if (
 			resolved.disabledProvider !== undefined &&
-			!resolveDisabledRoleChain({
-				selector: parsed.model,
-				resolved,
-				settings: activeSettings,
-				modelRegistry,
-				preferences: modelMatchPreferences,
-			})
+			(parsed.provider !== undefined ||
+				!resolveListDisabledRoleChain({
+					selector: parsed.model,
+					settings: activeSettings,
+					modelRegistry,
+					preferences: modelMatchPreferences,
+				}))
 		) {
 			process.stderr.write(
 				`${chalk.red(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`)}\n`,

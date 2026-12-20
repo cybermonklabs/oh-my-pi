@@ -33,7 +33,7 @@ import { claimRpcInput } from "../modes/rpc/rpc-input";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import {
 	chainServedNotice,
-	resolveDisabledRoleChain,
+	resolveListDisabledRoleChain,
 	resolveUnservedSelectorChain,
 	type UnservedChainRegistry,
 } from "../session/retry-fallback-chains";
@@ -48,10 +48,11 @@ const STDIO_PEER = "stdio";
  * that model's configured `retry.fallbackChains` (its role's chain when the
  * entry named a role; never the role's built-in priority list). An entry that
  * names no model this process may run on (another provider's copy without
- * credentials, a role whose models cannot serve, a role every model of which
- * is on a disabled provider) runs on the entries of its own chain that can, as
- * a session does ({@link resolveUnservedSelectorChain},
- * {@link resolveDisabledRoleChain}). Empty when no entry resolves.
+ * credentials, a role whose models cannot serve) runs on the entries of its
+ * own chain that can, as a session does ({@link resolveUnservedSelectorChain}).
+ * A role every model of which is on a disabled provider runs on its chain only
+ * where no entry of the list can serve ({@link resolveListDisabledRoleChain}).
+ * Empty when no entry resolves.
  */
 export function selectorCandidates(
 	selector: string,
@@ -79,6 +80,17 @@ function selectorCandidatesWithNotice(
 			return true;
 		});
 	};
+	const preferences = getModelMatchPreferences(settings);
+	const listChain = resolveListDisabledRoleChain({ selector, settings, modelRegistry: registry, preferences });
+	if (listChain && listChain.chain.entries.length > 0) {
+		const { disabled } = listChain.chain;
+		return unique(
+			listChain.chain.entries.map(entry => ({
+				model: entry.model,
+				notice: chainServedNotice(listChain.selector, { disabled, via: entry.via }),
+			})),
+		);
+	}
 	for (const pattern of normalizeModelPatternList(selector)) {
 		const resolved = resolveCliModel({ cliModel: pattern, modelRegistry: registry, settings });
 		const { model, configuredRole } = resolved;
@@ -89,30 +101,19 @@ function selectorCandidatesWithNotice(
 				})),
 			);
 		}
-		const preferences = getModelMatchPreferences(settings);
-		const chain =
-			resolved.disabledProvider !== undefined
-				? resolveDisabledRoleChain({ selector: pattern, resolved, settings, modelRegistry: registry, preferences })
-				: resolveUnservedSelectorChain({
-						selector: pattern.trim(),
-						role:
-							configuredRole !== undefined
-								? { name: configuredRole, patterns: resolved.configuredPatterns ?? [] }
-								: undefined,
-						settings,
-						modelRegistry: registry,
-						preferences,
-					});
-		if (chain && chain.entries.length > 0) {
-			return unique(
-				chain.entries.map(entry => ({
-					model: entry.model,
-					notice: chain.disabled
-						? chainServedNotice(pattern.trim(), { disabled: chain.disabled, via: entry.via })
-						: undefined,
-				})),
-			);
-		}
+		// A role on a disabled provider serves through the list's decision above, or not at all.
+		if (resolved.disabledProvider !== undefined) continue;
+		const chain = resolveUnservedSelectorChain({
+			selector: pattern.trim(),
+			role:
+				configuredRole !== undefined
+					? { name: configuredRole, patterns: resolved.configuredPatterns ?? [] }
+					: undefined,
+			settings,
+			modelRegistry: registry,
+			preferences,
+		});
+		if (chain && chain.entries.length > 0) return unique(chain.entries.map(entry => ({ model: entry.model })));
 	}
 	return [];
 }

@@ -274,7 +274,7 @@ import {
 	refusedSwapMatch,
 	registrySwapCredentials,
 	type RetryFallbackResolutionContext,
-	resolveDisabledRoleChain,
+	resolveListDisabledRoleChain,
 	resolveRetryFallbackChainKey,
 	resolvePrewalkSelector,
 	resolveUnservedSelectorChain,
@@ -3655,7 +3655,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				refusedOrigin?: { selector: string; model: Model; chainKey: string };
 				/**
 				 * The role selector whose chain this candidate comes from, every model of which is on a disabled provider:
-				 * the selector, that provider, and the chain's key (`resolveDisabledRoleChain`). Starting here is that
+				 * the selector, that provider, and the chain's key (`resolveListDisabledRoleChain`). Starting here is that
 				 * selector's fallback too, and the session's notice names the provider and the entry (`via`).
 				 */
 				disabledOrigin?: { selector: string; provider: string; chainKey: string };
@@ -3726,124 +3726,133 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			/** The refusal of a selector every model of which is on a disabled provider, as `resolveCliModel` words it. */
 			let disabledRefusal: string | undefined;
 			let disabledRoleRefusal = false;
-			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
-				pattern.split(",").flatMap(selector => {
-					const trimmedSelector = selector.trim();
-					if (!trimmedSelector) return [];
-					const resolved = resolveCliModel({
-						cliModel: trimmedSelector,
-						modelRegistry,
-						settings,
-						preferences: matchPreferences,
-					});
-					// Every model the selector names is on a disabled provider, one an extension registered after main.ts
-					// deferred, so it could not refuse there. `resolveCliModel` has tried every enabled match, so the
-					// selector itself names nothing to try: read as a model pattern, a role's bare name would match
-					// another provider's id (`review`, `…-preview`). A role's chain serves it, as at launch, unless the
-					// session is held to its named models; a spawn's own chain still serves its model (`absentModelChain`).
-					if (resolved.disabledProvider !== undefined) {
-						disabledRefusal ??= resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`;
-						const roleChain =
-							options.exclusiveRetryFallbackRole === undefined
-								? resolveDisabledRoleChain({
-										selector: trimmedSelector,
-										resolved,
-										settings,
-										modelRegistry,
-										preferences: matchPreferences,
-									})
-								: undefined;
-						if (roleChain && roleChain.entries.length > 0) {
-							const disabledOrigin = {
-								selector: trimmedSelector,
-								provider: roleChain.disabled,
-								chainKey: roleChain.chainKey,
-							};
-							return roleChain.entries.map(({ model: entryModel, thinkingLevel, via }): DeferredPattern => ({
-								pattern: formatModelSelectorValue(formatModelStringWithRouting(entryModel), thinkingLevel),
-								retryFallback: undefined,
-								via,
-								disabledOrigin,
-							}));
-						}
-						if (resolved.configuredRole !== undefined) {
-							disabledRoleRefusal = true;
-							return [];
-						}
-						return resolveConfiguredModelPatterns([trimmedSelector], settings).flatMap(absentModelChain);
-					}
-					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
-						const primaryPatterns: DeferredPattern[] = resolved.configuredPatterns.map(pattern => ({
-							pattern,
-							retryFallback: undefined,
-						}));
-						if (!resolved.configuredRole || !cfgRetryModelFallback.get(settings)) {
-							return primaryPatterns;
-						}
-						const fallbackContext = roleChainContext(settings, modelRegistry, resolved.configuredRole);
-						const originalSelector = resolved.configuredPatterns[0];
-						const availableOriginal = parseModelPattern(originalSelector, availableModels, matchPreferences);
-						const originalModel =
-							availableOriginal.model ??
-							parseModelPattern(originalSelector, allEnabledModels, matchPreferences).model;
-						const chainKey = resolveRetryFallbackChainKey(
-							fallbackContext,
-							originalSelector,
-							originalModel,
-							resolved.configuredRole,
+			// A role every model of which is on a disabled provider, one an extension may have registered after main.ts
+			// deferred, serves its chain only where no entry of the list can (`resolveListDisabledRoleChain`, as at
+			// launch): then that chain's entries are the selection, as that selector's fallback. A session held to its
+			// named models takes no chain.
+			const listDisabledRole =
+				options.exclusiveRetryFallbackRole === undefined
+					? resolveListDisabledRoleChain({
+							selector: deferredModelPatterns,
+							settings,
+							modelRegistry,
+							preferences: matchPreferences,
+						})
+					: undefined;
+			const disabledRolePatterns: DeferredPattern[] = listDisabledRole
+				? listDisabledRole.chain.entries.map(({ model: entryModel, thinkingLevel, via }) => ({
+						pattern: formatModelSelectorValue(formatModelStringWithRouting(entryModel), thinkingLevel),
+						retryFallback: undefined,
+						via,
+						disabledOrigin: {
+							selector: listDisabledRole.selector,
+							provider: listDisabledRole.chain.disabled,
+							chainKey: listDisabledRole.chain.chainKey,
+						},
+					}))
+				: [];
+			const expandedModelPatterns =
+				disabledRolePatterns.length > 0
+					? disabledRolePatterns
+					: deferredModelPatterns.flatMap(pattern =>
+							pattern.split(",").flatMap((selector): DeferredPattern[] => {
+								const trimmedSelector = selector.trim();
+								if (!trimmedSelector) return [];
+								const resolved = resolveCliModel({
+									cliModel: trimmedSelector,
+									modelRegistry,
+									settings,
+									preferences: matchPreferences,
+								});
+								// Every model the selector names is on a disabled provider. `resolveCliModel` has tried every
+								// enabled match, so the selector itself names nothing to try: read as a model pattern, a role's
+								// bare name would match another provider's id (`review`, `…-preview`). A role's chain serves only
+								// through the list's decision above; a spawn's own chain still serves its model
+								// (`absentModelChain`).
+								if (resolved.disabledProvider !== undefined) {
+									disabledRefusal ??= resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`;
+									if (resolved.configuredRole !== undefined) {
+										disabledRoleRefusal = true;
+										return [];
+									}
+									return resolveConfiguredModelPatterns([trimmedSelector], settings).flatMap(absentModelChain);
+								}
+								if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
+									const primaryPatterns: DeferredPattern[] = resolved.configuredPatterns.map(pattern => ({
+										pattern,
+										retryFallback: undefined,
+									}));
+									if (!resolved.configuredRole || !cfgRetryModelFallback.get(settings)) {
+										return primaryPatterns;
+									}
+									const fallbackContext = roleChainContext(settings, modelRegistry, resolved.configuredRole);
+									const originalSelector = resolved.configuredPatterns[0];
+									const availableOriginal = parseModelPattern(
+										originalSelector,
+										availableModels,
+										matchPreferences,
+									);
+									const originalModel =
+										availableOriginal.model ??
+										parseModelPattern(originalSelector, allEnabledModels, matchPreferences).model;
+									const chainKey = resolveRetryFallbackChainKey(
+										fallbackContext,
+										originalSelector,
+										originalModel,
+										resolved.configuredRole,
+									);
+									if (!chainKey) return primaryPatterns;
+									const parsedOriginal = parseModelString(originalSelector, {
+										allowMaxSuffix: true,
+										allowAutoAlias: true,
+										isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
+									});
+									const retryFallback: InitialRetryFallbackState = {
+										role: chainKey,
+										originalSelector,
+										originalThinkingLevel: parsedOriginal?.thinkingLevel,
+									};
+									const candidates = chainPatterns(
+										fallbackContext,
+										chainKey,
+										originalSelector,
+										originalModel,
+										retryFallback,
+									);
+									// A role none of whose models the session may start on, and one of them only another provider's copy
+									// without credentials, serves its chain as that role selector's fallback, as a typed role alias does
+									// (`resolveUnservedSelectorChain`): marked, with the notice. A role whose models are absent or only
+									// lack a key keeps its chain as its own candidates, as before.
+									const refusedRole = resolved.model
+										? undefined
+										: resolved.configuredPatterns.map(refusedSwapFor).find(match => match !== undefined);
+									return [
+										...primaryPatterns,
+										...(refusedRole
+											? candidates.map(candidate => ({
+													...candidate,
+													refusedOrigin: { selector: trimmedSelector, model: refusedRole, chainKey },
+												}))
+											: candidates),
+									];
+								}
+								if (resolved.model) {
+									return [
+										{
+											pattern: formatModelSelectorValue(
+												resolved.selector ?? formatModelStringWithRouting(resolved.model),
+												resolved.thinkingLevel,
+											),
+											retryFallback: undefined,
+										},
+									];
+								}
+								return resolveConfiguredModelPatterns([trimmedSelector], settings).flatMap(pattern => [
+									{ pattern, retryFallback: undefined },
+									...absentModelChain(pattern),
+								]);
+							}),
 						);
-						if (!chainKey) return primaryPatterns;
-						const parsedOriginal = parseModelString(originalSelector, {
-							allowMaxSuffix: true,
-							allowAutoAlias: true,
-							isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
-						});
-						const retryFallback: InitialRetryFallbackState = {
-							role: chainKey,
-							originalSelector,
-							originalThinkingLevel: parsedOriginal?.thinkingLevel,
-						};
-						const candidates = chainPatterns(
-							fallbackContext,
-							chainKey,
-							originalSelector,
-							originalModel,
-							retryFallback,
-						);
-						// A role none of whose models the session may start on, and one of them only another provider's copy
-						// without credentials, serves its chain as that role selector's fallback, as a typed role alias does
-						// (`resolveUnservedSelectorChain`): marked, with the notice. A role whose models are absent or only
-						// lack a key keeps its chain as its own candidates, as before.
-						const refusedRole = resolved.model
-							? undefined
-							: resolved.configuredPatterns.map(refusedSwapFor).find(match => match !== undefined);
-						return [
-							...primaryPatterns,
-							...(refusedRole
-								? candidates.map(candidate => ({
-										...candidate,
-										refusedOrigin: { selector: trimmedSelector, model: refusedRole, chainKey },
-									}))
-								: candidates),
-						];
-					}
-					if (resolved.model) {
-						return [
-							{
-								pattern: formatModelSelectorValue(
-									resolved.selector ?? formatModelStringWithRouting(resolved.model),
-									resolved.thinkingLevel,
-								),
-								retryFallback: undefined,
-							},
-						];
-					}
-					return resolveConfiguredModelPatterns([trimmedSelector], settings).flatMap(pattern => [
-						{ pattern, retryFallback: undefined },
-						...absentModelChain(pattern),
-					]);
-				}),
-			);
 			const resolutionModels = expandedModelPatterns.some(
 				({ pattern }) => parseModelPattern(pattern, availableModels, matchPreferences).model,
 			)

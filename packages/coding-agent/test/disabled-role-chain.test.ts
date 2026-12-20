@@ -6,6 +6,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { selectorCandidates } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
@@ -699,5 +700,128 @@ describe("a role whose every model is on a disabled provider", () => {
 				});
 			},
 		);
+	});
+
+	// A comma list that names a disabled role: the first entry that can serve does, wherever the list is resolved; the
+	// role's chain applies only where no entry of the list can serve, and then the first such role's chain serves.
+	// `review` and `plan` name only `litprov/lit-router`; `smol` names the keyed gpt-4o.
+	describe("a selector list with a disabled role, on every surface", () => {
+		const roles = { review: "litprov/lit-router", smol: gpt, plan: "litprov/lit-router" };
+		const chains = { review: [sonnet], plan: [gpt] };
+		const keys = ["anthropic", "openai"];
+		type Surface = "launch" | "deferred" | "spawn" | "typed" | "prewalk" | "gateway";
+		const surfaces: Surface[] = ["launch", "deferred", "spawn", "typed", "prewalk", "gateway"];
+
+		/** The candidates `omp auth-gateway stdio` tries, in order, for a request naming `selector`. */
+		const gatewayCandidates = (selector: string) =>
+			withoutAmbientCredentials(async () => {
+				const auth = createInMemoryAuthStorage();
+				for (const key of keys) auth.keys.setRuntime(key, "test-key");
+				const dir = path.join(tempDir, `gateway-${Snowflake.next()}`);
+				fs.mkdirSync(dir, { recursive: true });
+				const modelsPath = path.join(dir, "models.yml");
+				fs.writeFileSync(modelsPath, Bun.YAML.stringify({ providers: { litprov: provider } }));
+				const settings = Settings.isolated({
+					modelRoles: roles,
+					"retry.fallbackChains": chains,
+					disabledProviders: ["litprov"],
+				});
+				const registry = new ModelRegistry(auth, modelsPath, {
+					fetch: async () => new Response("", { status: 404 }),
+					settings,
+				});
+				try {
+					return selectorCandidates(selector, settings, registry).map(model => `${model.provider}/${model.id}`);
+				} finally {
+					auth.close();
+				}
+			});
+
+		/** What `selector` gives on `surface`. */
+		const outcome = (surface: Surface, selector: string): Promise<unknown> => {
+			switch (surface) {
+				case "launch":
+					return launch({ source: "yml", args: ["--model", selector], roles, chains, keys });
+				case "deferred":
+					return launch({ source: "ext", args: ["--model", selector], roles, chains, keys });
+				case "spawn":
+					return launch({ source: "ext", spawn: selector, roles, chains, keys });
+				case "typed":
+					return run(
+						{ source: "yml", args: ["--model", sonnet], roles, chains, keys },
+						async ({ session, settings }) => {
+							const output: string[] = [];
+							await executeAcpBuiltinSlashCommand(`/model ${selector}`, {
+								session,
+								sessionManager: session.sessionManager,
+								settings,
+								cwd: tempDir,
+								output: (text: string) => {
+									output.push(text);
+								},
+								refreshCommands: () => {},
+								reloadPlugins: async () => {},
+							});
+							return { model: modelOf(session), isFallback: session.servingModel?.isFallback === true, output };
+						},
+					);
+				case "prewalk":
+					return run(
+						{ source: "yml", args: ["--model", sonnet, "--prewalk-into", selector], roles, chains, keys },
+						async ({ session, warnings }) => {
+							const target = session.getPrewalkState()?.target;
+							return { armed: target ? `${target.provider}/${target.id}` : null, warnings };
+						},
+					);
+				case "gateway":
+					return gatewayCandidates(selector);
+			}
+		};
+
+		/** What a surface gives when `model`, an entry of the list, serves as the model the list asked for. */
+		const direct = (surface: Surface, model: string): unknown => {
+			switch (surface) {
+				case "launch":
+				case "deferred":
+				case "spawn":
+					return { startModel: model, notice: null, fallbackOf: null, isFallback: false, requests: [model] };
+				case "typed":
+					return { model, isFallback: false, output: [`Model set to ${model}.`] };
+				case "prewalk":
+					return { armed: model, warnings: [] };
+				case "gateway":
+					return [model];
+			}
+		};
+
+		/** What a surface gives when `entry` of `selector`'s chain serves it, with the notice naming `selector`. */
+		const onChain = (surface: Surface, selector: string, entry: string, key: string): unknown => {
+			const notice = served(selector, entry, key);
+			switch (surface) {
+				case "launch":
+				case "deferred":
+				case "spawn":
+					return startedOnChain(selector, entry, key);
+				case "typed":
+					return { model: entry, isFallback: true, output: [notice, `Model set to ${entry}.`] };
+				case "prewalk":
+					return { armed: entry, warnings: [notice] };
+				case "gateway":
+					return [entry];
+			}
+		};
+
+		test.each(surfaces)("%s: `@review,@smol` serves smol's model, ahead of review's chain", async surface => {
+			expect(await outcome(surface, "@review,@smol")).toEqual(direct(surface, gpt));
+		});
+
+		test.each(surfaces)("%s: `@smol,@review` serves smol's model", async surface => {
+			expect(await outcome(surface, "@smol,@review")).toEqual(direct(surface, gpt));
+		});
+
+		// Control: no entry can serve, so the first disabled role's chain does.
+		test.each(surfaces)("%s: `@review,@plan`, both disabled, serves review's chain (control)", async surface => {
+			expect(await outcome(surface, "@review,@plan")).toEqual(onChain(surface, "@review", sonnet, "review"));
+		});
 	});
 });

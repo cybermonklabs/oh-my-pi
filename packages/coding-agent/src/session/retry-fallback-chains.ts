@@ -318,18 +318,8 @@ export function refusedSwapMatch(
 	return match && swapsToUncredentialedProvider(selector, match, credentials) ? match : undefined;
 }
 
-/**
- * Resolves a selector a person typed at a live session: `/model`, `/switch`, a prewalk target. Role aliases, the
- * session's `--models` scope and match preferences apply as for `--model` ({@link resolveCliModel}). Where the
- * selector names no model the session may start on, its chain serves instead ({@link resolveUnservedSelectorChain}),
- * with the notice startup shows: refusing there would skip the fallback chain of the model the person asked for.
- * Only an empty or exhausted chain refuses. A role every model of which is on a disabled provider serves its chain
- * too, as at startup ({@link resolveDisabledRoleChain}), with the notice naming the provider and the entry; with no
- * chain entry that can serve it keeps its refusal, and so does any other selector that names a disabled provider. A
- * launch prewalk target resolves here too, with `roleLookup`, the roles as the launch read them, so the two paths
- * decide a role the same way.
- */
-export function resolveTypedModelSelector(args: {
+/** The arguments a typed selector resolves with ({@link resolveTypedModelSelector}). */
+type TypedSelectorArgs = {
 	selector: string;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
@@ -337,7 +327,99 @@ export function resolveTypedModelSelector(args: {
 	preferences?: ModelMatchPreferences;
 	/** What a role names, where that is not what `settings` holds now ({@link servedByChain}). */
 	roleLookup?: ModelRoleLookup;
-}): TypedModelSelectorResolution {
+};
+
+/**
+ * Resolves a selector a person typed at a live session: `/model`, `/switch`, `--plan-yolo-into`, a prewalk target.
+ * Role aliases, the session's `--models` scope and match preferences apply as for `--model` ({@link resolveCliModel}).
+ * Where the selector names no model the session may start on, its chain serves instead
+ * ({@link resolveUnservedSelectorChain}), with the notice startup shows: refusing there would skip the fallback chain
+ * of the model the person asked for. Only an empty or exhausted chain refuses. A role every model of which is on a
+ * disabled provider serves its chain too, as at startup, with the notice naming the provider and the entry; with no
+ * chain entry that can serve it keeps its refusal, and so does any other selector that names a disabled provider. A
+ * comma list whose whole value names no model with credentials is read entry by entry
+ * ({@link resolveSelectorListEntries}), so a disabled role's chain serves only where no entry can
+ * ({@link resolveListDisabledRoleChain}). A launch prewalk target resolves here too, with `roleLookup`, the roles as
+ * the launch read them, so the two paths decide a role the same way.
+ */
+export function resolveTypedModelSelector(args: TypedSelectorArgs): TypedModelSelectorResolution {
+	const entries = normalizeModelPatternList(args.selector);
+	if (entries.length <= 1) return resolveTypedEntry(args, true);
+	const whole = resolveTypedEntry(args, false);
+	if (namesKeyedModel(whole, args.modelRegistry)) return whole;
+	return resolveSelectorListEntries(args, entries, whole);
+}
+
+/**
+ * Resolves a prewalk target (`--prewalk-into`, `prewalk.into`, `prewalk.autoTarget`, `/prewalk`), which may be a
+ * comma-separated list (`a,b`), entry by entry ({@link resolveSelectorListEntries}). An entry that is a bare role name
+ * (`default`) is that role (`@default`), as a launch has always read a bare `default`: before a model whose id is the
+ * same word (`cursor/default`). A launch target and a typed one both resolve here, so the two agree on a list as they
+ * do on one selector.
+ */
+export function resolvePrewalkSelector(args: TypedSelectorArgs): TypedModelSelectorResolution {
+	const roles = args.roleLookup ?? args.settings;
+	const entries = normalizeModelPatternList(args.selector).map(entry => bareRoleNameAlias(entry, roles) ?? entry);
+	if (entries.length <= 1) return resolveTypedEntry({ ...args, selector: entries[0] ?? args.selector }, true);
+	const resolutions = entries.map(entry => resolveTypedEntry({ ...args, selector: entry }, false));
+	return resolveSelectorListEntries(args, entries, resolutions[0], resolutions);
+}
+
+/** `resolved` names a model with credentials, as the selector itself, not a chain's fallback. */
+function namesKeyedModel(resolved: TypedModelSelectorResolution, modelRegistry: ModelRegistry): boolean {
+	return resolved.model !== undefined && !resolved.fallbackOf && modelRegistry.hasConfiguredAuth(resolved.model);
+}
+
+/**
+ * Resolves a selector list entry by entry, in order: the first entry that names a model with credentials serves;
+ * where none does, the first entry whose own chain serves (a refused copy, a model without credentials) serves that
+ * chain's entry; where none does, the first role every model of which is on a disabled provider serves its chain
+ * ({@link resolveListDisabledRoleChain}), with its notice. With none of these, `otherwise` stands, with its refusal.
+ * This is the order a role whose value is the same list resolves in (`resolveCliModel` prefers a model with
+ * credentials among all the role's patterns before its chain).
+ */
+function resolveSelectorListEntries(
+	args: TypedSelectorArgs,
+	entries: readonly string[],
+	otherwise: TypedModelSelectorResolution,
+	resolutions: readonly TypedModelSelectorResolution[] = entries.map(entry =>
+		resolveTypedEntry({ ...args, selector: entry }, false),
+	),
+): TypedModelSelectorResolution {
+	return (
+		resolutions.find(resolved => namesKeyedModel(resolved, args.modelRegistry)) ??
+		resolutions.find(resolved => resolved.model && resolved.fallbackOf) ??
+		servedDisabledRoleChain(args, entries) ??
+		otherwise
+	);
+}
+
+/** The list's disabled role's chain ({@link resolveListDisabledRoleChain}) serving it, as a typed resolution. */
+function servedDisabledRoleChain(
+	args: TypedSelectorArgs,
+	entries: readonly string[],
+): TypedModelSelectorResolution | undefined {
+	const { settings, modelRegistry, roleLookup } = args;
+	const preferences = args.preferences ?? getModelMatchPreferences(settings);
+	const listChain = resolveListDisabledRoleChain({
+		selector: entries,
+		settings,
+		modelRegistry,
+		availableModels: args.availableModels,
+		preferences,
+		roleLookup,
+	});
+	if (!listChain) return undefined;
+	const { resolved, chain, selector, role } = listChain;
+	const served = servedByChain(chain, { selector, role, settings, roleLookup });
+	return served ? { ...resolved, ...served, error: undefined, disabledProvider: undefined } : undefined;
+}
+
+/**
+ * One selector, as {@link resolveTypedModelSelector} reads it; a role on a disabled provider serves its chain only
+ * with `serveDisabledRole`, which a list's entries leave to the list ({@link resolveSelectorListEntries}).
+ */
+function resolveTypedEntry(args: TypedSelectorArgs, serveDisabledRole: boolean): TypedModelSelectorResolution {
 	const { selector, settings, modelRegistry, availableModels, roleLookup } = args;
 	const preferences = args.preferences ?? getModelMatchPreferences(settings);
 	const resolved = resolveCliModel({
@@ -353,9 +435,7 @@ export function resolveTypedModelSelector(args: {
 			? { name: resolved.configuredRole, patterns: resolved.configuredPatterns ?? [] }
 			: undefined;
 	if (resolved.disabledProvider !== undefined) {
-		const chain = resolveDisabledRoleChain({ selector, resolved, settings, modelRegistry, preferences, roleLookup });
-		const served = chain && servedByChain(chain, { selector, role, settings, roleLookup });
-		return served ? { ...resolved, ...served, error: undefined, disabledProvider: undefined } : resolved;
+		return (serveDisabledRole && servedDisabledRoleChain(args, [selector])) || resolved;
 	}
 	// A model with credentials serves; one without them is no model the session may start on, so its chain serves,
 	// and with no usable entry the caller's "No API key" stands.
@@ -372,33 +452,6 @@ export function resolveTypedModelSelector(args: {
 	});
 	const served = chain && servedByChain(chain, { selector, role, keyless, settings, roleLookup });
 	return served ? { ...resolved, ...served, error: undefined } : resolved;
-}
-
-/**
- * Resolves a prewalk target (`--prewalk-into`, `prewalk.into`, `prewalk.autoTarget`, `/prewalk`), which may be a
- * comma-separated list (`a,b`), entry by entry in order, each through {@link resolveTypedModelSelector}: the first
- * entry that names a model with credentials arms; where none does, the first entry whose chain serves arms that
- * chain's entry, with its notice. This is the order a role whose value is the same list resolves in (`resolveCliModel`
- * prefers a model with credentials among all the role's patterns before its chain). With neither, the first entry's
- * resolution stands, with its refusal. An entry that is a bare role name (`default`) is that role (`@default`), as
- * a launch has always read a bare `default`: before a model whose id is the same word (`cursor/default`). A launch
- * target and a typed one both resolve here, so the two agree on a list as they do on one selector.
- */
-export function resolvePrewalkSelector(
-	args: Parameters<typeof resolveTypedModelSelector>[0],
-): TypedModelSelectorResolution {
-	const roles = args.roleLookup ?? args.settings;
-	const resolutions = normalizeModelPatternList(args.selector).map(entry =>
-		resolveTypedModelSelector({ ...args, selector: bareRoleNameAlias(entry, roles) ?? entry }),
-	);
-	return (
-		resolutions.find(
-			resolved => resolved.model && !resolved.fallbackOf && args.modelRegistry.hasConfiguredAuth(resolved.model),
-		) ??
-		resolutions.find(resolved => resolved.model && resolved.fallbackOf) ??
-		resolutions[0] ??
-		resolveTypedModelSelector(args)
-	);
 }
 
 /**
@@ -614,12 +667,11 @@ export function resolveUnservedSelectorChain(args: {
  * (`resolved.disabledProvider`, with the role kept in `configuredRole` and `configuredPatterns`): the role's chain, by
  * the key a role whose models cannot serve reads ({@link resolveUnservedSelectorChain}), with its entries that can
  * serve. A provider the user switched off is the clearest case of a model that is not available, which is what a
- * chain is for, and nothing is sent to that provider. `--model` at launch (`main.ts`) and deferred (`sdk.ts`), a
- * task spawn, a typed selector ({@link resolveTypedModelSelector}: `/model`, `/switch`, a prewalk target,
- * `--plan-yolo-into`) and the stdio gateway (`selectorCandidates`) use this decision. Sessions name the provider and
- * the entry that serves ({@link chainServedNotice}). An unresolved entry also returns the chain so launch can defer
- * until extension registration. Undefined for a refusal that names no role (a direct pin keeps its refusal), and for
- * a role with no chain or no usable or unresolved entry: the refusal stands.
+ * chain is for, and nothing is sent to that provider. Every path that resolves a selector reads it through
+ * {@link resolveListDisabledRoleChain}, which applies it only where no entry of a list is usable. Sessions name the
+ * provider and the entry that serves ({@link chainServedNotice}). An unresolved entry also returns the chain so launch
+ * can defer until extension registration. Undefined for a refusal that names no role (a direct pin keeps its
+ * refusal), and for a role with no chain or no usable or unresolved entry: the refusal stands.
  */
 export function resolveDisabledRoleChain(args: {
 	selector: string;
@@ -643,6 +695,86 @@ export function resolveDisabledRoleChain(args: {
 		roleLookup: args.roleLookup,
 	});
 	return chain && (chain.entries.length > 0 || chain.hasUnresolvedEntry) ? { ...chain, disabled } : undefined;
+}
+
+/** The disabled role whose chain {@link resolveListDisabledRoleChain} serves a selector list by. */
+export interface ListDisabledRoleChain {
+	/** The list's entry that is that role (`@review`): the notice names it, and the session asks for it again. */
+	selector: string;
+	/** The role and its models. */
+	role: { name: string; patterns: string[] };
+	/** `resolveCliModel`'s refusal of that entry. */
+	resolved: ResolveCliModelResult;
+	chain: UnservedSelectorChain & { disabled: string };
+}
+
+/**
+ * How a selector list (`a,b`, or a spawn's entries) is served where an entry is a role every model of which is on a
+ * disabled provider: the one decision launch (`main.ts`), deferred selection and so a task spawn (`sdk.ts`), the stdio
+ * gateway (`selectorCandidates`), a typed selector and a prewalk target ({@link resolveTypedModelSelector}) share.
+ * Such a role names no model the session may start on, so its chain ({@link resolveDisabledRoleChain}) applies only
+ * where no entry of the list is usable: none names a model with credentials on an enabled provider, and no other
+ * entry's own chain serves ({@link resolveUnservedSelectorChain}). Then the first such role, in list order, whose chain
+ * can serve, or may once an extension registers an entry, serves. Undefined where an entry is usable (it serves, as
+ * the caller reads the list), or where no disabled role's chain can serve (the list's refusal stands). A single
+ * selector is a list of one.
+ */
+export function resolveListDisabledRoleChain(args: {
+	selector: string | readonly string[];
+	settings: Settings;
+	modelRegistry: UnservedChainRegistry;
+	availableModels?: Model[];
+	preferences?: ModelMatchPreferences;
+	/** What a role names, where that is not what `settings` holds now ({@link roleChainContext}). */
+	roleLookup?: ModelRoleLookup;
+}): ListDisabledRoleChain | undefined {
+	const { settings, modelRegistry, availableModels, preferences, roleLookup } = args;
+	const disabledProviders = disabledProviderIds(settings);
+	let served: ListDisabledRoleChain | undefined;
+	for (const entry of normalizeModelPatternList(
+		typeof args.selector === "string" ? args.selector : [...args.selector],
+	)) {
+		const resolved = resolveCliModel({
+			cliModel: entry,
+			modelRegistry,
+			availableModels,
+			settings,
+			roleLookup,
+			preferences,
+		});
+		const role =
+			resolved.configuredRole !== undefined
+				? { name: resolved.configuredRole, patterns: resolved.configuredPatterns ?? [] }
+				: undefined;
+		if (resolved.disabledProvider !== undefined) {
+			const chain =
+				!served && role
+					? resolveDisabledRoleChain({
+							selector: entry,
+							resolved,
+							settings,
+							modelRegistry,
+							preferences,
+							roleLookup,
+						})
+					: undefined;
+			if (chain && role) served = { selector: entry, role, resolved, chain };
+			continue;
+		}
+		const { model } = resolved;
+		if (model && !disabledProviders.has(model.provider) && modelRegistry.hasConfiguredAuth(model)) return undefined;
+		const own = resolveUnservedSelectorChain({
+			selector: entry,
+			role,
+			keyless: model,
+			settings,
+			modelRegistry,
+			preferences,
+			roleLookup,
+		});
+		if (own && own.entries.length > 0) return undefined;
+	}
+	return served;
 }
 
 /**

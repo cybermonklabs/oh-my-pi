@@ -104,6 +104,12 @@ const rows: Row[] = [
 	{ name: "list-role-empty-then-direct", source: ["@review", gpt], chains: { review: [] }, expected: direct(gpt) },
 	{ name: "list-role-no-chain-then-direct", source: ["@review", gpt], chains: {}, expected: direct(gpt) },
 	{ name: "list-role-then-enabled-role", source: ["@review", "@plan"], chains: {}, expected: direct(sonnet) },
+	{
+		name: "list-role-chain-then-direct",
+		source: ["@review", gpt],
+		chains: { review: [sonnet] },
+		expected: direct(gpt),
+	},
 	// The request's own thinking suffix holds on the chain's entry, under the role's key or the model's.
 	{
 		name: "suffix-role-chain",
