@@ -758,18 +758,18 @@ describe("a role whose every model is on a disabled provider", () => {
 		);
 	});
 
-	// A comma list that names a disabled role: the first entry that can serve does, wherever the list is resolved; the
-	// role's chain applies only where no entry of the list can serve, and then the first such role's chain serves.
-	// `review` and `plan` name only `litprov/lit-router`; `smol` names the keyed gpt-4o.
+	// A comma list that names a disabled role: its chain applies only where every entry of the list is on a disabled
+	// provider, and then the first such role's chain serves; any other list resolves as it did before.
+	// `review` and `plan` name only `litprov/lit-router`; `smol` names gpt-4o, keyed unless a row says otherwise.
 	describe("a selector list with a disabled role, on every surface", () => {
 		const roles = { review: "litprov/lit-router", smol: gpt, plan: "litprov/lit-router" };
 		const chains = { review: [sonnet], plan: [gpt] };
-		const keys = ["anthropic", "openai"];
+		const defaultKeys = ["anthropic", "openai"];
 		type Surface = "launch" | "deferred" | "spawn" | "typed" | "prewalk" | "gateway";
 		const surfaces: Surface[] = ["launch", "deferred", "spawn", "typed", "prewalk", "gateway"];
 
 		/** The candidates `omp auth-gateway stdio` tries, in order, for a request naming `selector`. */
-		const gatewayCandidates = (selector: string) =>
+		const gatewayCandidates = (selector: string, keys: string[]) =>
 			withoutAmbientCredentials(async () => {
 				const auth = createInMemoryAuthStorage();
 				for (const key of keys) auth.keys.setRuntime(key, "test-key");
@@ -794,7 +794,7 @@ describe("a role whose every model is on a disabled provider", () => {
 			});
 
 		/** What `selector` gives on `surface`. */
-		const outcome = (surface: Surface, selector: string): Promise<unknown> => {
+		const outcome = (surface: Surface, selector: string, keys = defaultKeys): Promise<unknown> => {
 			switch (surface) {
 				case "launch":
 					return launch({ source: "yml", args: ["--model", selector], roles, chains, keys });
@@ -830,7 +830,7 @@ describe("a role whose every model is on a disabled provider", () => {
 						},
 					);
 				case "gateway":
-					return gatewayCandidates(selector);
+					return gatewayCandidates(selector, keys);
 			}
 		};
 
@@ -867,8 +867,14 @@ describe("a role whose every model is on a disabled provider", () => {
 			}
 		};
 
-		test.each(surfaces)("%s: `@review,@smol` serves smol's model, ahead of review's chain", async surface => {
-			expect(await outcome(surface, "@review,@smol")).toEqual(direct(surface, gpt));
+		// smol's gpt-4o is not on a disabled provider, so the list resolves as on 084d9675: smol's model, except that a
+		// spawn reads review's models as absent and takes their chain unmarked, as it did there.
+		test.each(surfaces)("%s: `@review,@smol` resolves as on 084d9675", async surface => {
+			expect(await outcome(surface, "@review,@smol")).toEqual(
+				surface === "spawn"
+					? { startModel: sonnet, notice: null, fallbackOf: null, isFallback: false, requests: [sonnet] }
+					: direct(surface, gpt),
+			);
 		});
 
 		test.each(surfaces)("%s: `@smol,@review` serves smol's model", async surface => {
@@ -878,6 +884,35 @@ describe("a role whose every model is on a disabled provider", () => {
 		// Control: no entry can serve, so the first disabled role's chain does.
 		test.each(surfaces)("%s: `@review,@plan`, both disabled, serves review's chain (control)", async surface => {
 			expect(await outcome(surface, "@review,@plan")).toEqual(onChain(surface, "@review", sonnet, "review"));
+		});
+
+		// gpt-4o has no key here: an entry not on a disabled provider, so the list resolves as it did on 084d9675. It starts
+		// on gpt-4o, never on review's chain: a session's prompt fails on the missing key, a spawn's walks its own
+		// candidates, `/model` reads the list as no model, prewalk stays off, and the gateway tries gpt-4o.
+		const startsKeyless = {
+			startModel: gpt,
+			notice: null,
+			fallbackOf: null,
+			isFallback: false,
+			requests: [],
+			error: "No API key found for openai.",
+		};
+		const keylessFirst: Record<Surface, unknown> = {
+			launch: startsKeyless,
+			deferred: startsKeyless,
+			spawn: { startModel: gpt, notice: null, fallbackOf: null, isFallback: false, requests: [sonnet] },
+			typed: {
+				model: sonnet,
+				isFallback: false,
+				output: [
+					"Unknown model: openai/gpt-4o,@review. Use ACP `session/setModel` for picker-driven selection or list available models with /model.",
+				],
+			},
+			prewalk: { armed: null, warnings: ["prewalk disabled — no API key for openai/gpt-4o"] },
+			gateway: [gpt],
+		};
+		test.each(surfaces)("%s: `openai/gpt-4o,@review`, gpt-4o keyless, resolves as before", async surface => {
+			expect(await outcome(surface, "openai/gpt-4o,@review", ["anthropic"])).toEqual(keylessFirst[surface]);
 		});
 	});
 });

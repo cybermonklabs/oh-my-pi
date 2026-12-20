@@ -268,6 +268,7 @@ import {
 	chainServedNotice,
 	configuredRetryFallbackChainKey,
 	disabledRoleRefusal,
+	everyEntryOnDisabledProvider,
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackChainCandidates,
 	installRetryFallbackRole,
@@ -3817,17 +3818,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			let disabledRefusal: string | undefined;
 			let disabledRoleRefused = false;
 			// A role every model of which is on a disabled provider, one an extension may have registered after main.ts
-			// deferred, serves its chain only where no entry of the list can (`resolveListDisabledRoleChain`, as at
-			// launch): then that chain's entries are the selection, as that selector's fallback. A session held to its
-			// named models takes no chain.
+			// deferred, serves its chain only where every entry of the list is on a disabled provider
+			// (`resolveListDisabledRoleChain`, as at launch): then that chain's entries are the selection, as that
+			// selector's fallback. Any other list resolves as it did before. A session held to its named models takes no
+			// chain.
+			const listArgs = { selector: deferredModelPatterns, settings, modelRegistry, preferences: matchPreferences };
+			const everyEntryDisabled = everyEntryOnDisabledProvider(listArgs);
 			const listDisabledRole =
-				options.exclusiveRetryFallbackRole === undefined
-					? resolveListDisabledRoleChain({
-							selector: deferredModelPatterns,
-							settings,
-							modelRegistry,
-							preferences: matchPreferences,
-						})
+				options.exclusiveRetryFallbackRole === undefined && everyEntryDisabled
+					? resolveListDisabledRoleChain(listArgs)
 					: undefined;
 			const disabledRolePatterns: DeferredPattern[] = listDisabledRole
 				? listDisabledRole.chain.entries.map(({ model: entryModel, thinkingLevel, via }) => ({
@@ -3856,22 +3855,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								});
 								// Every model the selector names is on a disabled provider. `resolveCliModel` has tried every
 								// enabled match, so the selector itself names nothing to try: read as a model pattern, a role's
-								// bare name would match another provider's id (`review`, `…-preview`). A role's chain serves only
-								// through the list's decision above; a spawn's own chain still serves its model
+								// bare name would match another provider's id (`review`, `…-preview`). Where every entry is
+								// disabled, a role's chain served through the list's decision above, or the role refuses, naming
+								// the chain it tried; otherwise its models stand as before, each with a spawn's own chain
 								// (`absentModelChain`).
 								if (resolved.disabledProvider !== undefined) {
-									// A role's refusal names the chain that was tried, and its entries, where it had one.
-									disabledRefusal ??=
-										resolved.configuredRole !== undefined && options.exclusiveRetryFallbackRole === undefined
-											? disabledRoleRefusal({
-													selector: trimmedSelector,
-													resolved,
-													settings,
-													modelRegistry,
-													preferences: matchPreferences,
-												})
-											: (resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
-									if (resolved.configuredRole !== undefined) {
+									const roleRefused =
+										everyEntryDisabled &&
+										resolved.configuredRole !== undefined &&
+										options.exclusiveRetryFallbackRole === undefined;
+									disabledRefusal ??= roleRefused
+										? disabledRoleRefusal({
+												selector: trimmedSelector,
+												resolved,
+												settings,
+												modelRegistry,
+												preferences: matchPreferences,
+											})
+										: (resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
+									if (everyEntryDisabled && resolved.configuredRole !== undefined) {
 										disabledRoleRefused = true;
 										return [];
 									}

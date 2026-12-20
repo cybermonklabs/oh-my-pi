@@ -51,7 +51,7 @@ const STDIO_PEER = "stdio";
  * credentials, a role whose models cannot serve) runs on the entries of its
  * own chain that can, as a session does ({@link resolveUnservedSelectorChain}).
  * A role every model of which is on a disabled provider runs on its chain only
- * where no entry of the list can serve ({@link resolveListDisabledRoleChain}).
+ * where every entry of the list is on a disabled provider ({@link resolveListDisabledRoleChain}).
  * Empty when no entry resolves.
  */
 export function selectorCandidates(

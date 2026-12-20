@@ -398,8 +398,8 @@ function resolveSubagentInheritedRetryFallbackChain(
 /**
  * The selection a spawn leaves to session creation when its list names a role every model of which is on a disabled
  * provider: `patterns` (role aliases expanded), with each such role put back as its alias in place of only its own
- * expanded patterns, in order, so session creation reads it as that role. Its chain then serves only where no other
- * entry of the list can (`resolveListDisabledRoleChain`). `selection` is the request before expansion, whose alias
+ * expanded patterns, in order, so session creation reads it as that role. Its chain then serves only where every
+ * entry of the list is on a disabled provider (`resolveListDisabledRoleChain`). `selection` is the request before expansion, whose alias
  * keeps the request's thinking suffix (`@review:low`); a caller that gives only `role`, the first alias it named, has
  * that alias put back where its expansion stands, with the suffix the expansion carries on every pattern. Undefined
  * where no entry is such a role.
@@ -4795,8 +4795,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			}
 			const resolution: ModelOverrideAuthResolution = await awaitAbortable(preflight);
 			// The task route has already expanded role aliases to literal model patterns. A role every model of which is
-			// on a disabled provider goes back to session creation as that role, in place of its own patterns only, so
-			// its chain serves where no other entry of the list can, rather than reading its patterns as absent models.
+			// on a disabled provider goes back to session creation as that role, in place of its own patterns only: its
+			// chain serves where every entry of the list is on a disabled provider, and otherwise the list resolves as before.
 			// Exact per-call model grants stay pinned.
 			const deferredSelection = options.perCallModelGrants
 				? undefined
@@ -4840,8 +4840,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				resolution.model !== undefined &&
 				formatModelStringWithRouting(resolution.model) !== formatModelStringWithRouting(firstListed);
 			const deferToList = primaryAuthFailed || servedByLaterEntry;
-			// The preflight's model is the list's first entry with credentials, which serves ahead of a disabled role's
-			// chain; with none, session creation serves that chain or refuses.
+			// The preflight's model is the list's first entry with credentials, which serves as before; with none, session
+			// creation resolves the list, serving a disabled role's chain only where every entry is disabled.
 			const model = deferToList || (deferredSelection && !resolution.model) ? undefined : resolution.model;
 			const resolvedThinkingLevel = deferToList ? undefined : resolution.thinkingLevel;
 			const explicitThinkingLevel = !deferToList && resolution.explicitThinkingLevel;
