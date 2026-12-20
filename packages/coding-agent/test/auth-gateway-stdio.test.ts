@@ -150,15 +150,16 @@ it("names a disabled role and the entry serving its stdio request on stderr, wit
 			contextWindow: 128000,
 			maxTokens: 8192,
 		};
+		const PROVIDER_KEY = "test-key";
 		models.registerProvider("litprov", {
 			api: "anthropic-messages",
-			apiKey: "test-key",
+			apiKey: PROVIDER_KEY,
 			baseUrl: server.url.origin,
 			models: [model],
 		});
 		models.registerProvider("anthropic", {
 			api: "anthropic-messages",
-			apiKey: "test-key",
+			apiKey: PROVIDER_KEY,
 			baseUrl: server.url.origin,
 			models: [{ ...model, id: "claude-sonnet-4-5", name: "sonnet" }],
 		});

@@ -34,9 +34,13 @@ import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 describe("a role whose every model is on a disabled provider", () => {
 	const sonnet = "anthropic/claude-sonnet-4-5";
 	const gpt = "openai/gpt-4o";
+	// The key each test provider's models.yml entry names: the name of an environment variable, or the key itself.
+	const LITPROV_KEY = "LIT_KEY";
+	const EXTPROV_KEY = "EXT_KEY";
+	const MUX_KEY = "MUX_KEY";
 	const provider = {
 		baseUrl: "https://invalid.example/v1",
-		apiKey: "LIT_KEY",
+		apiKey: LITPROV_KEY,
 		api: "openai-completions" as const,
 		models: [
 			{
@@ -54,7 +58,7 @@ describe("a role whose every model is on a disabled provider", () => {
 	const lateExtension: ExtensionFactory = pi =>
 		pi.registerProvider("extprov", {
 			...provider,
-			apiKey: "EXT_KEY",
+			apiKey: EXTPROV_KEY,
 			models: [{ ...provider.models[0], id: "ext-model", name: "ext-model" }],
 		});
 	let tempDir: string;
@@ -119,7 +123,7 @@ describe("a role whose every model is on a disabled provider", () => {
 								? {
 										mux: {
 											...provider,
-											apiKey: "MUX_KEY",
+											apiKey: MUX_KEY,
 											models: setup.mux.map(id => ({ ...provider.models[0], id, name: id })),
 										},
 									}
@@ -1054,7 +1058,7 @@ describe("a role whose every model is on a disabled provider", () => {
 				const modelsPath = path.join(dir, "models.yml");
 				const mux = setup.mux && {
 					...provider,
-					apiKey: "MUX_KEY",
+					apiKey: MUX_KEY,
 					models: setup.mux.map(id => ({ ...provider.models[0], id, name: id })),
 				};
 				fs.writeFileSync(

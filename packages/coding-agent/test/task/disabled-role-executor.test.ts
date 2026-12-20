@@ -18,6 +18,7 @@ import { withoutAmbientCredentials } from "../helpers/ambient-credentials";
 const root = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "disabled-role-task-"));
 const sonnet = "anthropic/claude-sonnet-4-5";
 const gpt = "openai/gpt-4o";
+const LITPROV_KEY = "test-key";
 
 beforeAll(() => {
 	fs.mkdirSync(path.join(root, "work"), { recursive: true });
@@ -160,7 +161,7 @@ describe("real task executor with a disabled role", () => {
 					});
 					registry.registerProvider("litprov", {
 						api: "openai-completions",
-						apiKey: "test-key",
+						apiKey: LITPROV_KEY,
 						baseUrl: "https://invalid.example/v1",
 						models: [
 							{
