@@ -1554,6 +1554,8 @@ export interface AgentModelSelection {
 	patterns: string[];
 	/** Role alias the patterns came from (`@task` -> `task`), when the source named one. */
 	role: string | undefined;
+	/** The source's entries before role expansion (`[@review:low, openai/gpt-4o]`), when a source named the model. */
+	selection?: string[];
 	/** Set when no request, override or agent definition named a model, so the patterns are the parent session's. */
 	inherited?: true;
 }
@@ -1567,7 +1569,11 @@ export interface AgentModelSelection {
 export function resolveAgentModelSelection(options: AgentModelPatternResolutionOptions): AgentModelSelection {
 	const { source, patterns } = resolveEffectiveAgentModelSelection(options);
 	if (source === undefined) return { patterns, role: undefined, inherited: true };
-	return { patterns, role: resolveExplicitModelRole(source, options.settings) };
+	return {
+		patterns,
+		role: resolveExplicitModelRole(source, options.settings),
+		selection: normalizeModelPatternList(source),
+	};
 }
 
 /** Effective agent model patterns alone, for callers with no interest in role identity. */

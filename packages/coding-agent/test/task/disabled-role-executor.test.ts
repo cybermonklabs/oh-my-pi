@@ -3,12 +3,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resolveAgentModelSelection } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import type { ModelChangeEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -32,37 +32,80 @@ afterAll(async () => {
 	AgentStorage.close();
 });
 
-const cases = [
-	{ name: "own-chain", chains: { review: [sonnet], default: [gpt] }, serves: true, key: "review" },
-	{ name: "empty-chain", chains: { review: [], default: [sonnet] }, serves: false },
-	{ name: "inherited", chains: { default: [sonnet] }, serves: true, key: "review" },
+/** What one spawn did: its exit, the requests of its one prompt, and how its session started. */
+interface Outcome {
+	ok: boolean;
+	requests: string[];
+	/** The served model is a fallback of the selector the spawn asked for, under this chain key. */
+	fallbackKey: string | null;
+	/** The session's notice names the disabled provider and the entry it served. */
+	disabledNotice: boolean;
+	thinking?: string;
+}
+
+interface Row {
+	name: string;
+	/** The spawn's model, as a request names it: its patterns and role come from `resolveAgentModelSelection`. */
+	source: string | string[];
+	chains: Record<string, string[]>;
+	expected: Outcome;
+}
+
+/** The session started on `model`, as the fallback of the selector, under `key`'s chain, with the notice. */
+const servedBy = (model: string, key: string, thinking?: string): Outcome => ({
+	ok: true,
+	requests: [model],
+	fallbackKey: key,
+	disabledNotice: true,
+	...(thinking ? { thinking } : {}),
+});
+/** The session started on `model`, as the model the spawn asked for. */
+const direct = (model: string): Outcome => ({ ok: true, requests: [model], fallbackKey: null, disabledNotice: false });
+const refused: Outcome = { ok: false, requests: [], fallbackKey: null, disabledNotice: false };
+
+// `review` names only `litprov/lit-router`, on the disabled `litprov`; `plan` names Sonnet; anthropic and openai are keyed.
+const rows: Row[] = [
+	{
+		name: "own-chain",
+		source: "@review",
+		chains: { review: [sonnet], default: [gpt] },
+		expected: servedBy(sonnet, "review"),
+	},
+	{ name: "empty-chain", source: "@review", chains: { review: [], default: [sonnet] }, expected: refused },
+	{ name: "inherited", source: "@review", chains: { default: [sonnet] }, expected: servedBy(sonnet, "review") },
 	{
 		name: "disabled-first",
+		source: "@review",
 		chains: { review: ["litprov/lit-router", sonnet], default: [gpt] },
-		serves: true,
-		key: "review",
+		expected: servedBy(sonnet, "review"),
 	},
 	{
 		name: "keyless-first",
+		source: "@review",
 		chains: { review: ["google/gemini-2.5-flash", sonnet], default: [gpt] },
-		serves: true,
-		key: "review",
+		expected: servedBy(sonnet, "review"),
 	},
 	{
 		name: "model-key",
+		source: "@review",
 		chains: { review: [gpt], "litprov/lit-router": [sonnet] },
-		serves: true,
-		key: "litprov/lit-router",
+		expected: servedBy(sonnet, "litprov/lit-router"),
 	},
 	{
 		name: "exhausted",
+		source: "@review",
 		chains: { review: ["litprov/lit-router", "google/gemini-2.5-flash"], default: [gpt] },
-		serves: false,
+		expected: refused,
 	},
-] as const;
+	// A list: the first entry that can serve does; the disabled role's chain applies only when none can.
+	{ name: "list-direct-then-role", source: [gpt, "@review"], chains: { review: [sonnet] }, expected: direct(gpt) },
+	{ name: "list-role-empty-then-direct", source: ["@review", gpt], chains: { review: [] }, expected: direct(gpt) },
+	{ name: "list-role-no-chain-then-direct", source: ["@review", gpt], chains: {}, expected: direct(gpt) },
+	{ name: "list-role-then-enabled-role", source: ["@review", "@plan"], chains: {}, expected: direct(sonnet) },
+];
 
 describe("real task executor with a disabled role", () => {
-	for (const row of cases) {
+	for (const row of rows) {
 		test(
 			row.name,
 			() =>
@@ -71,7 +114,7 @@ describe("real task executor with a disabled role", () => {
 					auth.keys.setRuntime("anthropic", "test-key");
 					auth.keys.setRuntime("openai", "test-key");
 					const settings = Settings.isolated({
-						modelRoles: { review: "litprov/lit-router", default: gpt },
+						modelRoles: { review: "litprov/lit-router", default: gpt, plan: sonnet },
 						"retry.fallbackChains": row.chains,
 						disabledProviders: ["litprov"],
 						"task.agentIdleTtlMs": 0,
@@ -94,7 +137,7 @@ describe("real task executor with a disabled role", () => {
 							{
 								id: "lit-router",
 								name: "lit-router",
-								reasoning: false,
+								reasoning: true,
 								input: ["text"],
 								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 								contextWindow: 128000,
@@ -102,14 +145,17 @@ describe("real task executor with a disabled role", () => {
 							},
 						],
 					});
+					// As the task route builds a spawn: patterns, role and selection from one call.
+					const selection = resolveAgentModelSelection({ requestModel: row.source, settings });
 					const requests: string[] = [];
-					const creations: Array<{ notice: string | undefined; fallbackOf: ModelChangeEntry | undefined }> = [];
+					const creations: Array<{ notice: string | undefined; chainKey: string | null; thinking: string }> = [];
 					const realCreate = sdk.createAgentSession;
 					vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
 						const created = await realCreate(options);
 						creations.push({
 							notice: created.modelFallbackMessage,
-							fallbackOf: created.session.sessionManager.getLastModelChange(),
+							chainKey: created.session.sessionManager.getLastModelChange()?.fallbackOf?.chainKey ?? null,
+							thinking: String(created.session.configuredThinkingLevel()),
 						});
 						const mock = createMockModel();
 						created.session.agent.streamFn = (model, context, streamOptions) => {
@@ -133,8 +179,9 @@ describe("real task executor with a disabled role", () => {
 							task: "Reply completed",
 							index: 0,
 							id: `ReviewProbe${row.name.replaceAll("-", "")}`,
-							modelOverride: ["litprov/lit-router"],
-							modelRole: "review",
+							modelOverride: selection.patterns,
+							modelRole: selection.role,
+							modelSelection: selection.selection,
 							parentActiveModelPattern: gpt,
 							settings,
 							authStorage: auth,
@@ -144,18 +191,16 @@ describe("real task executor with a disabled role", () => {
 							enableIrc: false,
 							structured: false,
 						});
-						expect(requests.some(model => model.startsWith("litprov/"))).toBe(false);
-						if (row.serves) {
-							expect(requests).toEqual([sonnet]);
-							expect(result.exitCode).toBe(0);
-							expect(result.resolvedModelIsFallback).toBe(true);
-							expect(creations[0]?.notice).toContain('provider "litprov" is disabled');
-							expect(creations[0]?.notice).toContain(sonnet);
-							expect(creations[0]?.fallbackOf?.fallbackOf?.chainKey).toBe(row.key);
-						} else {
-							expect(requests).toEqual([]);
-							expect(result.exitCode).not.toBe(0);
-						}
+						const notice = creations[0]?.notice ?? "";
+						const outcome: Outcome = {
+							ok: result.exitCode === 0,
+							requests,
+							fallbackKey: result.resolvedModelIsFallback === true ? (creations[0]?.chainKey ?? null) : null,
+							disabledNotice:
+								notice.includes('provider "litprov" is disabled') && notice.includes(requests[0] ?? "-"),
+							...(row.expected.thinking ? { thinking: creations[0]?.thinking } : {}),
+						};
+						expect(outcome).toEqual(row.expected);
 					} finally {
 						auth.close();
 					}

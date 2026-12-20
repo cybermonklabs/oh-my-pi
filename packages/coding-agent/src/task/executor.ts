@@ -395,6 +395,48 @@ function resolveSubagentInheritedRetryFallbackChain(
 	});
 }
 
+/**
+ * The selection a spawn leaves to session creation when its list names a role every model of which is on a disabled
+ * provider: `patterns` (role aliases expanded), with each such role put back as its alias in place of only its own
+ * expanded patterns, in order, so session creation reads it as that role. Its chain then serves only where no other
+ * entry of the list can (`resolveListDisabledRoleChain`). `selection` is the request before expansion; a caller that
+ * gives only `role`, the first alias it named, has that alias put back where its expansion stands. Undefined where no
+ * entry is such a role.
+ */
+function disabledRoleSelection(args: {
+	patterns: string[];
+	selection: readonly string[] | undefined;
+	role: string | undefined;
+	settings: Settings;
+	modelRegistry: ModelRegistry;
+}): string[] | undefined {
+	const { patterns, role, settings, modelRegistry } = args;
+	let source: readonly string[] = args.selection && args.selection.length > 0 ? args.selection : patterns;
+	if (source === patterns && role !== undefined) {
+		const alias = formatModelRoleAlias(role);
+		const expansion = resolveConfiguredModelPatterns([alias], settings);
+		const at = patterns.findIndex((_, index) =>
+			expansion.every((pattern, offset) => patterns[index + offset] === pattern),
+		);
+		if (expansion.length > 0 && at >= 0) {
+			source = [...patterns.slice(0, at), alias, ...patterns.slice(at + expansion.length)];
+		}
+	}
+	let restored = false;
+	const selection = source.flatMap(entry => {
+		const entryRole = resolveExplicitModelRole([entry], settings);
+		if (entryRole !== undefined) {
+			const resolved = resolveCliModel({ cliModel: entry, modelRegistry, settings });
+			if (resolved.disabledProvider !== undefined && resolved.configuredRole !== undefined) {
+				restored = true;
+				return [formatModelRoleAlias(entryRole)];
+			}
+		}
+		return resolveConfiguredModelPatterns([entry], settings);
+	});
+	return restored ? selection : undefined;
+}
+
 function installSubagentRetryFallbackChain(args: {
 	settings: Settings;
 	id: string;
@@ -475,6 +517,11 @@ export interface ExecutorOptions {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/**
+	 * {@link modelOverride}'s entries before role expansion (`[@review:low, openai/gpt-4o]`), as the request named them.
+	 * A role every model of which is on a disabled provider is left to session creation as that role.
+	 */
+	modelSelection?: string[];
 	/** {@link modelOverride} is the parent session's model: no request, override or agent definition named one. */
 	modelInherited?: true;
 	/** Extension routing note for the chosen model; surfaced as `resolvedModelRoute`. */
@@ -4726,17 +4773,19 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				void preflight.catch(() => {}).finally(() => preflightPoolScope.release());
 			}
 			const resolution: ModelOverrideAuthResolution = await awaitAbortable(preflight);
-			// The task route has already expanded a role to literal model patterns. If that role is disabled,
-			// preserve its identity for the SDK's shared role-chain decision rather than treating the literal as
-			// an absent model and accidentally taking the default chain. Exact per-call model grants stay pinned.
-			const roleName = modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings);
-			const roleSelector = roleName && !options.perCallModelGrants ? formatModelRoleAlias(roleName) : undefined;
-			const disabledRoleSelector =
-				roleSelector &&
-				resolveCliModel({ cliModel: roleSelector, modelRegistry, settings: subagentSettings }).disabledProvider !==
-					undefined
-					? roleSelector
-					: undefined;
+			// The task route has already expanded role aliases to literal model patterns. A role every model of which is
+			// on a disabled provider goes back to session creation as that role, in place of its own patterns only, so
+			// its chain serves where no other entry of the list can, rather than reading its patterns as absent models.
+			// Exact per-call model grants stay pinned.
+			const deferredSelection = options.perCallModelGrants
+				? undefined
+				: disabledRoleSelection({
+						patterns: modelPatterns,
+						selection: options.modelSelection,
+						role: modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
+						settings: subagentSettings,
+						modelRegistry,
+					});
 			if (resolution.unauthenticatedModels && resolution.unauthenticatedModels.length > 0) {
 				throw new Error(formatUnauthenticatedNamedModelsError(resolution.unauthenticatedModels));
 			}
@@ -4770,7 +4819,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				resolution.model !== undefined &&
 				formatModelStringWithRouting(resolution.model) !== formatModelStringWithRouting(firstListed);
 			const deferToList = primaryAuthFailed || servedByLaterEntry;
-			const model = deferToList || disabledRoleSelector ? undefined : resolution.model;
+			// The preflight's model is the list's first entry with credentials, which serves ahead of a disabled role's
+			// chain; with none, session creation serves that chain or refuses.
+			const model = deferToList || (deferredSelection && !resolution.model) ? undefined : resolution.model;
 			const resolvedThinkingLevel = deferToList ? undefined : resolution.thinkingLevel;
 			const explicitThinkingLevel = !deferToList && resolution.explicitThinkingLevel;
 			// Session creation resolves every model the spawn asked for that dispatch found none for, whether the
@@ -5035,7 +5086,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			const buildModel: SubagentBuildModel = deferModelPatterns
 				? {
 						kind: "deferred",
-						modelPattern: disabledRoleSelector ?? modelPatterns,
+						modelPattern: deferredSelection ?? modelPatterns,
 						// A model held to its own list is never replaced by the parent's.
 						modelPatternAuthFallback: namedModelsOnly ? undefined : options.parentActiveModelPattern,
 						modelPatternFallbackRole: subagentRetryFallbackRole(id),
