@@ -55,6 +55,12 @@ declare module "bun:loader" {
 	 */
 	export type Resolved = { key: string } | { boundModule: true };
 
+	/**
+	 * How the request that a table's `resolve` answers resolves natively: `"require"` for a `require` (an owned
+	 * {@link requireWithOwner} request, or a `require` from a plain table path), `"import"` for an import.
+	 */
+	export type ResolveMode = "require" | "import";
+
 	/** One load's answers for the modules that Bun runs under its keys: a key is a path, `?` and one of `queries`. */
 	export interface LoadTable {
 		/** Every query of the load's keys; Bun copies them at `registerLoad`. */
@@ -62,11 +68,19 @@ declare module "bun:loader" {
 		/** The load's own `node:module`: Bun makes one module record of its properties per table. */
 		readonly boundModule: Record<string, unknown>;
 		/**
-		 * Where an import in the own text of a module under one of `queries` goes, given the path that the user's
-		 * `file` `onResolve` hooks returned (`user`; null when none matched). `referrer` is the importing module's plain
-		 * path and `type` its `type` import attribute. Null is Bun's own resolution.
+		 * Where a request of a load goes: an import in the own text of a module under one of `queries`, or a
+		 * {@link requireWithOwner} request of its owner, given the path that the user's `file` `onResolve` hooks
+		 * returned (`user`; null when none matched). `referrer` is the importing module's plain path, or the base of the
+		 * owned `require`; `type` is an import's `type` attribute and `mode` the request's own. Null is Bun's own
+		 * resolution.
 		 */
-		resolve(specifier: string, referrer: string, type: string | null, user: string | null): Resolved | null;
+		resolve(
+			specifier: string,
+			referrer: string,
+			type: string | null,
+			user: string | null,
+			mode: ResolveMode,
+		): Resolved | null;
 		/**
 		 * What Bun loads for `key`, given the settled decision of the user's `file` hooks for the key's plain path,
 		 * unchanged (`user`; null when none matched). Null reads the key's plain path. `text` is the number Bun gives the
@@ -109,8 +123,17 @@ declare module "bun:loader" {
 		readonly paths: ReadonlySet<string>;
 		/** What Bun loads for one of `paths`, given the settled decision of the user's `file` hooks, unchanged. */
 		load(path: string, user: Contents | null): Contents | null;
-		/** Where an import goes whose effective referrer is one of `paths`, after the user's `file` `onResolve` hooks. */
-		resolve(specifier: string, referrer: string, type: string | null, user: string | null): HostCopy | null;
+		/**
+		 * Where an import or `require` goes whose effective referrer is one of `paths`, after the user's `file`
+		 * `onResolve` hooks; `mode` is the request's own.
+		 */
+		resolve(
+			specifier: string,
+			referrer: string,
+			type: string | null,
+			user: string | null,
+			mode: ResolveMode,
+		): HostCopy | null;
 	}
 
 	/** Installs `table` as the realm's plain table in place of the one before; returns its drop. */

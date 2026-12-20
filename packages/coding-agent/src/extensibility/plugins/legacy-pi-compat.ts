@@ -31,7 +31,14 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { registerPluginCacheInvalidator } from "../../discovery/helpers";
 import { assertBunCanImport } from "../module-path";
-import { bunLoader, type Contents, type LoadTable, nativeOnlyResolveHook, type Resolved } from "./bun-loader";
+import {
+	bunLoader,
+	type Contents,
+	type LoadTable,
+	nativeOnlyResolveHook,
+	type Resolved,
+	type ResolveMode,
+} from "./bun-loader";
 import {
 	parseFirstWinsJsonc,
 	STARTUP_COMPILER_OPTIONS,
@@ -5671,12 +5678,6 @@ function publishGraphCommonJsRecord(load: LegacyPiLoad, graphPath: string): void
 }
 
 /**
- * Set by an owned `require` for the one `table.resolve` call that its request
- * makes, which then resolves the specifier as a `require` does ({@link requireOwned}).
- */
-let resolvingOwnedRequire = false;
-
-/**
  * Every call form of an owned function closes over one prepared context.
  * Bun resolves its request as that load's, once, from the function's own base
  * ({@link requireOwned}). A bundled host module comes from the registry once
@@ -5726,18 +5727,13 @@ function requireOwned(
 		publishGraphCommonJsRecord(owner, sourcePath);
 		return moduleExports;
 	};
-	resolvingOwnedRequire = true;
-	try {
-		return Reflect.apply(bunLoader().requireWithOwner, undefined, [
-			load.ownerKey,
-			nativeRequire,
-			specifier,
-			loadKey,
-			...rest,
-		]);
-	} finally {
-		resolvingOwnedRequire = false;
-	}
+	return Reflect.apply(bunLoader().requireWithOwner, undefined, [
+		load.ownerKey,
+		nativeRequire,
+		specifier,
+		loadKey,
+		...rest,
+	]);
 }
 
 /**
@@ -6183,10 +6179,10 @@ function keyInLoad(load: LegacyPiLoad, target: string): string {
 /**
  * `table.resolve` of `load`: where an import in the own text of one of its
  * modules goes, or, for an owned `require` ({@link requireOwned}), where that
- * `require` goes, once the user's resolve hooks answered `user`. A graph file
- * of the load gets its key, a host-served package its host copy, a native
- * asset its asset key and `node:module` the load's own; null is Bun's own
- * resolution.
+ * `require` goes, once the user's resolve hooks answered `user`; `mode` is the
+ * request's own, which Bun gives with each call. A graph file of the load gets
+ * its key, a host-served package its host copy, a native asset its asset key
+ * and `node:module` the load's own; null is Bun's own resolution.
  */
 function resolveForLoad(
 	load: LegacyPiLoad,
@@ -6194,10 +6190,8 @@ function resolveForLoad(
 	referrer: string,
 	type: string | null,
 	user: string | null,
+	mode: ResolveMode,
 ): Resolved | null {
-	// Bun passes no reach: the owned `require` that asked marks its own request.
-	const required = resolvingOwnedRequire;
-	resolvingOwnedRequire = false;
 	const importerPath = realpathOrSelf(splitLoadKey(referrer).sourcePath);
 	if (user !== null) {
 		const target = realpathOrSelf(user);
@@ -6207,7 +6201,7 @@ function resolveForLoad(
 	if (isBuiltinSpecifier(specifier)) return null;
 	const hostCopy = hostCopyKey(specifier);
 	if (hostCopy !== null) return { key: isBundledVirtualSpecifier(hostCopy) ? hostCopy : keyInLoad(load, hostCopy) };
-	return required
+	return mode === "require"
 		? resolveRequireInLoad(load, specifier, importerPath)
 		: resolveImportInLoad(load, specifier, importerPath, type);
 }
@@ -6435,7 +6429,7 @@ function registerLoadTable(load: LegacyPiLoad): void {
 	const table: LoadTable = {
 		queries: [`${TAGGED_LOAD_QUERY}=${load.rank}`, `${CONTEXT_LOAD_QUERY}=${load.rank}`],
 		boundModule: boundModuleOf(load),
-		resolve: (specifier, referrer, type, user) => resolveForLoad(load, specifier, referrer, type, user),
+		resolve: (specifier, referrer, type, user, mode) => resolveForLoad(load, specifier, referrer, type, user, mode),
 		load: (key, user, text) => loadForLoad(load, key, user, text),
 		require: key => loadBoundRequire(splitLoadKey(key).sourcePath, load),
 		compiled: (key, text, source, ..._reach) => recordLoadText(load, key, text, source),
@@ -6452,7 +6446,8 @@ function registerLoadTable(load: LegacyPiLoad): void {
  * Install the realm's plain table for the non-host plain paths of every kept
  * load's graph: after the user's hooks, a plain path gets the record that
  * R1's rule for unowned calls selects ({@link serveUnownedPlainPath}), and an
- * import or `require` from one gets the host copy of a host-served package.
+ * import or `require` from one gets the host copy of a host-served package,
+ * the same file for either mode, so the request's mode decides nothing here.
  */
 function installPlainTable(): void {
 	const paths = new Set<string>();

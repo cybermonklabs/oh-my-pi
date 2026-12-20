@@ -7,7 +7,7 @@
  */
 import type * as BunLoader from "bun:loader";
 
-export type { Contents, LoadTable, Resolved } from "bun:loader";
+export type { Contents, LoadTable, Resolved, ResolveMode } from "bun:loader";
 
 /** Every capability of `bun:loader` that the extension loader needs. */
 const REQUIRED_CAPABILITIES = [
@@ -32,7 +32,11 @@ function bind(): { readonly api: typeof BunLoader | null; readonly missing: read
 	} catch {
 		return { api: null, missing: REQUIRED_CAPABILITIES };
 	}
-	const missing = REQUIRED_CAPABILITIES.filter(capability => !api.capabilities.includes(capability));
+	// The capability string alone does not show runText, which a build can lack while advertising call-site.
+	const missing = REQUIRED_CAPABILITIES.filter(
+		capability =>
+			!api.capabilities.includes(capability) || (capability === "call-site" && typeof api.runText !== "function"),
+	);
 	return { api: missing.length === 0 ? api : null, missing };
 }
 
