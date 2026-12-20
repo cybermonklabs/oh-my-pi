@@ -2520,6 +2520,21 @@ export class TurnRecovery {
 		return candidates.filter(candidate => provider !== undefined && candidate.provider === provider);
 	}
 
+	/**
+	 * The model a chain entry names. An entry whose provider the registry knows resolves only within that provider:
+	 * `resolveModelOverride` matches a selector against the whole catalog, so another provider's flat id spelled the
+	 * same way (`myrouter`'s `nextprov/missing`) would otherwise stand in for an id its own provider lacks, and the
+	 * walk would stop there instead of moving to the next entry. An entry naming a provider the registry does not know
+	 * keeps that catalog-wide resolution.
+	 */
+	#resolveRetryFallbackCandidateModel(selector: RetryFallbackSelector): Model | undefined {
+		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings).model;
+		if (resolved && resolved.provider.toLowerCase() === selector.provider.toLowerCase()) return resolved;
+		const exact = this.#host.modelRegistry.find(selector.provider, selector.id);
+		if (exact) return exact;
+		return this.#host.modelRegistry.hasProvider(selector.provider) ? undefined : resolved;
+	}
+
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
@@ -2652,8 +2667,7 @@ export class TurnRecovery {
 		for (const role of this.retryFallbackChainKeys(currentSelector, currentModel)) {
 			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
 				if (this.isRetryFallbackSelectorSuppressed(candidate)) continue;
-				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
-				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
+				const candidateModel = this.#resolveRetryFallbackCandidateModel(candidate);
 				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidateModel.provider !== currentModel.provider) continue;
 				const ceiling = this.#host.thinkingLevelCeiling(candidateModel);
@@ -2751,8 +2765,7 @@ export class TurnRecovery {
 		currentSelector: string,
 		options: { pinFallback?: boolean; apiKey?: string; signal?: AbortSignal; cause: RetryFallbackCause },
 	): Promise<boolean> {
-		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
-		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
+		const candidate = this.#resolveRetryFallbackCandidateModel(selector);
 		if (!candidate) {
 			throw new Error(`Retry fallback model not found: ${selector.raw}`);
 		}
@@ -2886,8 +2899,7 @@ export class TurnRecovery {
 				// pair of chains naming each other alternates: each hop is a model the walk
 				// has already been refused on, and the budget no longer stops it.
 				if (options?.refusalWalk && this.#refusalWalkTried.has(formatRetryFallbackBaseSelector(selector))) continue;
-				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
-				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
+				const candidate = this.#resolveRetryFallbackCandidateModel(selector);
 				if (!candidate) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
 				// A candidate that would leave the request exactly as it is — same
@@ -3149,12 +3161,10 @@ export class TurnRecovery {
 		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } = active;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#host.modelRegistry);
 		if (!originalSelector) {
-			// Defensive: the stored selector is always produced by
-			// `formatRetryFallbackSelector`, so it should never fail to parse. If it
-			// somehow does, nothing is restored and the session keeps running on the
-			// fallback — so drop the chain record but NOT `#fallbackRouted`, whose
-			// clearing would report the fallback's remaining turns as the primary.
-			this.#activeRetryFallback = undefined;
+			// A runtime fallback's stored selector is `formatRetryFallbackSelector`'s output, which always parses, but
+			// a startup fallback records the role's configured pattern, which names no `provider/id` when the role's
+			// value names no provider (`review: lit-router`). Nothing can be restored from such a record, and dropping
+			// it would take the role's chain with it, leaving the session stuck on the entry it started on.
 			return false;
 		}
 

@@ -548,7 +548,16 @@ export function resolveRetryFallbackChainKey(
 			parsedPlainCurrent,
 			currentModel,
 		);
-		if (kind === "none") continue;
+		if (kind === "none") {
+			// A role whose configured value names no selector this module can parse still owns the model that value
+			// names. Without this its chain is unreachable whenever the live-role hint cannot resolve the value, as
+			// when that model's provider loses its credential, while the same role with its provider spelled out owns
+			// its chain through the parsed match above.
+			if (!roleValueNamesModel(context, key, currentModel)) continue;
+			if (key === "default") return "default";
+			matchedRole ??= key;
+			continue;
+		}
 		if (kind === "effort") {
 			if (key === "default" || effortRole === undefined) effortRole = key;
 			continue;
@@ -606,6 +615,27 @@ function parseRetryFallbackChainEntry(
 	return { raw: `${provider}/${id}`, provider, id, thinkingLevel: undefined };
 }
 
+/**
+ * Whether a chain key is a role whose configured value names no selector this module can parse: a value with no
+ * provider (`review: claude-sonnet-4-5`), a comma list, or a role alias. The role still owns the model that value
+ * selected, so its chain applies to that model, as `default`'s already does for the same spellings.
+ */
+function roleValueNamesNoSelector(context: RetryFallbackResolutionContext, chainKey: string): boolean {
+	if (isRetryFallbackModelKey(chainKey) || isRetryFallbackWildcardKey(chainKey)) return false;
+	return (context.getModelRole(chainKey) ?? "").trim() !== "";
+}
+
+/**
+ * Whether a role's configured value, which names no selector this module can parse, names `model`: by its id
+ * (`review: claude-sonnet-4-5`) or by its display name (`review: Primary route`). A value that parses is matched by
+ * the selector comparison instead, and a value that names something else does not match.
+ */
+function roleValueNamesModel(context: RetryFallbackResolutionContext, role: string, model?: Model | null): boolean {
+	if (!model || !roleValueNamesNoSelector(context, role)) return false;
+	const configured = (context.getModelRole(role) ?? "").trim().toLowerCase();
+	return configured === model.id.toLowerCase() || configured === (model.name ?? "").toLowerCase();
+}
+
 /** Builds a fallback chain beginning with its effective primary selector. */
 function getRetryFallbackEffectiveChain(
 	context: RetryFallbackResolutionContext,
@@ -640,7 +670,10 @@ function getRetryFallbackEffectiveChain(
 		if (primarySelector) {
 			chain.push(primarySelector);
 			seen.add(identity(primarySelector));
-		} else if ((chainKey === "default" || allowMissingPrimary) && parsedCurrent) {
+		} else if (
+			(chainKey === "default" || allowMissingPrimary || roleValueNamesNoSelector(context, chainKey)) &&
+			parsedCurrent
+		) {
 			chain.push(parsedCurrent);
 			seen.add(identity(parsedCurrent));
 		} else if (!allowMissingPrimary) {
