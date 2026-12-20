@@ -9,13 +9,26 @@
 import { setSystemTime } from "bun:test";
 import type { SessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { appendDocumentId, HINDSIGHT_APPEND_PENDING_ENTRY_TYPE, type HindsightAppendPendingEntryData, persistAppendClaim } from "@oh-my-pi/pi-coding-agent/hindsight/append-entry";
+import {
+	appendDocumentId,
+	HINDSIGHT_APPEND_PENDING_ENTRY_TYPE,
+	type HindsightAppendPendingEntryData,
+	persistAppendClaim,
+} from "@oh-my-pi/pi-coding-agent/hindsight/append-entry";
 import { computeBankScope, hindsightRecallScope } from "@oh-my-pi/pi-coding-agent/hindsight/bank";
 import { hindsightRecordedServer } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
-import { fromCodes, HINDSIGHT_RETAIN_ENTRY_TYPE, retainedPosition, toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
+import {
+	fromCodes,
+	HINDSIGHT_RETAIN_ENTRY_TYPE,
+	retainedPosition,
+	toCodes,
+} from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
 import { MEMORY_RECALL_MESSAGE_TYPE, persistRecall } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
-import { GOAL_MODE_CONTEXT_MESSAGE_TYPE, PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	GOAL_MODE_CONTEXT_MESSAGE_TYPE,
+	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -226,7 +239,11 @@ function appendCoreKinds(manager: SessionManager, round: number, written: PodSes
 	manager.appendCustomEntry("system-prompt-digest", digest);
 	// A hold of the prompt each round, one told in full, with a setting it names; the third round ends the other
 	// digest's hold.
-	manager.appendCustomEntry("system-prompt-hold", { digest, since: FIXED_NOW + round, ...(round === 2 && { toldInFull: true }) });
+	manager.appendCustomEntry("system-prompt-hold", {
+		digest,
+		since: FIXED_NOW + round,
+		...(round === 2 && { toldInFull: true }),
+	});
 	manager.appendCustomEntry("system-prompt-held-settings", {
 		digest,
 		hold: `hold-${round % 2}`,
@@ -235,11 +252,27 @@ function appendCoreKinds(manager: SessionManager, round: number, written: PodSes
 	if (round === 3) manager.appendCustomEntry("system-prompt-hold-end", { digest: "prompt-0" });
 	// Tool definitions the branch stores: one name defined again each other round.
 	manager.appendCustomEntry("tool-definitions", [
-		{ name: `stored-tool-${round % 2}`, description: `stored in round ${round}`, parameters: { type: "object", properties: {} } },
+		{
+			name: `stored-tool-${round % 2}`,
+			description: `stored in round ${round}`,
+			parameters: { type: "object", properties: {} },
+		},
 	]);
-	manager.appendCustomEntry("provider-image-drop", { version: 1, turn: `user#${round % 2}`, budget: 8, dropped: [`image-${round}`] });
-	manager.appendCustomEntry("autoresearch-control", round === 1 ? { mode: "on", goal: "the first goal" } : { mode: round === 2 ? "off" : "clear" });
-	manager.appendCustomMessageEntry(round % 2 ? PLAN_MODE_CONTEXT_MESSAGE_TYPE : GOAL_MODE_CONTEXT_MESSAGE_TYPE, `mode note ${round}`, false);
+	manager.appendCustomEntry("provider-image-drop", {
+		version: 1,
+		turn: `user#${round % 2}`,
+		budget: 8,
+		dropped: [`image-${round}`],
+	});
+	manager.appendCustomEntry(
+		"autoresearch-control",
+		round === 1 ? { mode: "on", goal: "the first goal" } : { mode: round === 2 ? "off" : "clear" },
+	);
+	manager.appendCustomMessageEntry(
+		round % 2 ? PLAN_MODE_CONTEXT_MESSAGE_TYPE : GOAL_MODE_CONTEXT_MESSAGE_TYPE,
+		`mode note ${round}`,
+		false,
+	);
 	for (let n = 0; n < 3; n++) {
 		const block = `roster-block-${round}-${n}`;
 		written.rosterBlocks.push(block);
@@ -266,7 +299,8 @@ function appendCoreKinds(manager: SessionManager, round: number, written: PodSes
 		});
 		manager.appendCustomEntry("vibe-session-lifecycle", { ...named, action: "turn-started", turn: 1 });
 		manager.appendCustomEntry("vibe-session-lifecycle", { ...named, action: "turn-settled", turn: 1 });
-		if (round % 2) manager.appendCustomEntry("vibe-session-lifecycle", { ...named, action: "tombstone", reason: "mode-exit" });
+		if (round % 2)
+			manager.appendCustomEntry("vibe-session-lifecycle", { ...named, action: "tombstone", reason: "mode-exit" });
 	}
 	// Round 1 places each conversation's reminder on its first turn, keyed by the conversation and with its digest.
 	for (const conversation of written.dateCwdRoots) {
@@ -290,7 +324,11 @@ function appendPluginKinds(manager: SessionManager, round: number, written: PodS
 	written.cards.push(card);
 	if (round === 1) {
 		manager.appendCustomEntry("legion-managed-session", { session_id: session });
-		manager.appendCustomEntry("envoy-role-claim", { role: "implementer", session_id: session, client_instance_id: "pod-process" });
+		manager.appendCustomEntry("envoy-role-claim", {
+			role: "implementer",
+			session_id: session,
+			client_instance_id: "pod-process",
+		});
 	}
 	manager.appendCustomMessageEntry("envoy-message", `envoy:\n  id: ${event}\n---\ncard ${round}`, true, {
 		event_id: event,
@@ -305,21 +343,48 @@ function appendPluginKinds(manager: SessionManager, round: number, written: PodS
 		follows: { [`notifications.issue.POD-${round}.>`]: at },
 	});
 	manager.appendCustomEntry("envoy-replay-state", { topics: [`notifications.issue.POD-${round}.>`], unfollowed: [] });
-	manager.appendCustomEntry("envoy-replay-notice", { id: `notice-${round}`, content: "The Envoy stream was recreated." });
+	manager.appendCustomEntry("envoy-replay-notice", {
+		id: `notice-${round}`,
+		content: "The Envoy stream was recreated.",
+	});
 	if (round > 1) manager.appendCustomEntry("envoy-replay-notice", { id: `notice-${round - 1}`, handed: true });
 	const message = `msg-${round}`;
 	manager.appendCustomEntry("envoy-dispatch-handled-attempt", { message_id: message, attempt: 1 });
 	const address = { session_id: session, message_id: `command-${round}`, attempt: 1 };
-	manager.appendCustomEntry("envoy-dispatch-command-receipt", { ...address, state: "pending", mode: "steer", body: "/status", confirmed_at_ms: at });
+	manager.appendCustomEntry("envoy-dispatch-command-receipt", {
+		...address,
+		state: "pending",
+		mode: "steer",
+		body: "/status",
+		confirmed_at_ms: at,
+	});
 	manager.appendCustomEntry("envoy-dispatch-command-receipt", { ...address, state: "spent" });
 	const request = manager.appendMessage(user(`dispatch message ${round}`));
 	manager.appendCustomEntry("envoy-user-turn-origin", { message_entry_id: request, origin: "dispatch" });
-	manager.appendCustomEntry("envoy-dispatch-message-taken", { session_id: session, message_id: message, message_key: `user@${at}` });
+	manager.appendCustomEntry("envoy-dispatch-message-taken", {
+		session_id: session,
+		message_id: message,
+		message_key: `user@${at}`,
+	});
 	manager.appendMessage(assistant(`handled dispatch message ${round}`, "anthropic"));
 	manager.appendCustomEntry("envoy-answers-sent", {
 		after: `user@${at}`,
-		blocks: [`[Dispatch: what people wrote to this session in the last 72 hours, newest first, word for word. Reference, not a new request.]\n\n1 items`],
-		words: [JSON.stringify(["message", `item-${round}`, "a person", new Date(at).toISOString(), null, null, null, `words ${round}`, "own"])],
+		blocks: [
+			`[Dispatch: what people wrote to this session in the last 72 hours, newest first, word for word. Reference, not a new request.]\n\n1 items`,
+		],
+		words: [
+			JSON.stringify([
+				"message",
+				`item-${round}`,
+				"a person",
+				new Date(at).toISOString(),
+				null,
+				null,
+				null,
+				`words ${round}`,
+				"own",
+			]),
+		],
 		taken_rule: true,
 		snapshot: {
 			items: [
@@ -347,8 +412,18 @@ function appendPluginKinds(manager: SessionManager, round: number, written: PodS
 	});
 	const notice = `workspace-${round}`;
 	written.workspaceNotices.push(notice);
-	manager.appendCustomMessageEntry("legion-workspace-recreated", "The workspace was recreated from its branch.", true, { id: notice });
-	manager.appendCustomEntry("legion-phase-stall", { state: "waiting", count: round, reported: false, lastMessage: `waiting ${round}` });
+	manager.appendCustomMessageEntry(
+		"legion-workspace-recreated",
+		"The workspace was recreated from its branch.",
+		true,
+		{ id: notice },
+	);
+	manager.appendCustomEntry("legion-phase-stall", {
+		state: "waiting",
+		count: round,
+		reported: false,
+		lastMessage: `waiting ${round}`,
+	});
 	manager.appendCustomMessageEntry("legion-phase-reminder", `The current phase still owes work (${round}).`, true);
 	manager.appendCustomEntry("legion-stall-watch", { call: `call-${round}`, state: "told", at });
 	manager.appendCustomEntry("envoy-stream-branch", { id: `branch-${round}` });
@@ -484,7 +559,9 @@ export async function generatePodSession(
 	// A side branch, left; its reply is copied onto the main branch, so a fork of the main branch holds the copy alone.
 	manager.branch(olderRequest);
 	appendEveryKind(manager, 2);
-	const offBranch = manager.getEntries().findLast(entry => entry.type === "message" && entry.message.role === "assistant")!;
+	const offBranch = manager
+		.getEntries()
+		.findLast(entry => entry.type === "message" && entry.message.role === "assistant")!;
 	manager.branch(tip);
 	manager.appendEntryCopies([offBranch]);
 	manager.appendCredentialPin("anthropic", "anthropic-pin");
@@ -495,7 +572,11 @@ export async function generatePodSession(
 	hiddenRecalls(manager, written, 1);
 	manager.appendCustomEntry(KEYED_TYPE, { keys: ["alpha"], until: FIXED_NOW + 30 * DAY });
 	manager.appendCustomEntry(KEYED_TYPE, { keys: ["beta", "gamma"], until: FIXED_NOW + 30 * DAY });
-	manager.appendCustomMessageEntry("session-transfer", "arrived", false, { kind: "arrived", fromCwd: "/old/cwd", cwd: dir });
+	manager.appendCustomMessageEntry("session-transfer", "arrived", false, {
+		kind: "arrived",
+		fromCwd: "/old/cwd",
+		cwd: dir,
+	});
 	counterCall(manager, 1);
 	counterCall(manager, 2);
 
@@ -550,7 +631,10 @@ export async function generatePodSession(
 	// The newest record of key alpha ends it; beta and gamma stay in force.
 	manager.appendCustomEntry(KEYED_TYPE, { keys: ["alpha"], until: Date.now() - 1 });
 	// A transfer marker of a newer build's form, which this build cannot read: the valid one before it still answers.
-	manager.appendCustomMessageEntry("session-transfer", "arrived", false, { kind: "arrived", from: "newer build field" });
+	manager.appendCustomMessageEntry("session-transfer", "arrived", false, {
+		kind: "arrived",
+		from: "newer build field",
+	});
 	counterCall(manager, 3);
 	// A copy of a reply counted before the side calls evicted its origin: before the newest cut.
 	manager.appendEntryCopies([counted]);
@@ -624,7 +708,9 @@ export async function generatePodSession(
 			olderBuildRetain(manager, scope, request);
 			written.heldShape = "user text";
 			sideCalls(manager, 3, "title");
-			compaction = manager.appendCompaction("native summary", undefined, "", 1000, { preserveData: ANTHROPIC_NATIVE_KEPT_NONE });
+			compaction = manager.appendCompaction("native summary", undefined, "", 1000, {
+				preserveData: ANTHROPIC_NATIVE_KEPT_NONE,
+			});
 		} else {
 			manager.appendMessage(assistant("the last answer", "anthropic"));
 			// An auto-compaction that summarized every message, written while the retain was in flight: its marker
@@ -641,7 +727,11 @@ export async function generatePodSession(
 		}
 		newestId = compaction;
 		// Then the pod stopped the process.
-		manager.appendCustomEntry("session_exit", { reason: "SIGTERM", kind: "signal", recordedAt: new Date(Date.now()).toISOString() });
+		manager.appendCustomEntry("session_exit", {
+			reason: "SIGTERM",
+			kind: "signal",
+			recordedAt: new Date(Date.now()).toISOString(),
+		});
 	}
 	if (options.copyAfterCut) {
 		// After the cut: a copy of a side call whose origin left the kept buckets long before. A partial open reads
@@ -670,7 +760,10 @@ export async function forkPodSession(dir: string, session: PodSession): Promise<
 		.getEntries()
 		.find(entry => entry.copyOf !== undefined && entry.type === "message" && entry.message.role === "assistant")!;
 	const offBranch = manager.getEntry(original.copyOf!)!;
-	const foreign = { ...manager.getEntries().find(entry => entry.type === "model_usage")!, id: "f00dcafe" } as SessionEntry;
+	const foreign = {
+		...manager.getEntries().find(entry => entry.type === "model_usage")!,
+		id: "f00dcafe",
+	} as SessionEntry;
 	const file = manager.createBranchedSession(manager.getLeafId()!)!;
 	const fork = manager.getEntries();
 	const kept = fork.findLast(entry => entry.type === "message" && entry.message.role === "user")!;

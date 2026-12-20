@@ -20,7 +20,11 @@ import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-in
 import { dateCwdPlacementsReducer } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
 import { restorableTurnReducer, turnTailReducer } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { modelMentionsReducer } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
-import { branchFactsReducer, modeNotesReducer, sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
+import {
+	branchFactsReducer,
+	modeNotesReducer,
+	sessionFactsReducer,
+} from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { promptCacheReducer } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
 import { imageDropsReducer } from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
 import { readModelCandidatesEntry } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
@@ -206,11 +210,22 @@ function openReaders(
 	if (!hindsight) return readers;
 	for (const { scope, documentId } of session.documents) {
 		const queries: [string, MemoryTranscriptQuery][] = [
-			["append window", { scope, documentId, append: { everyNTurns: 1, options: { cwd: manager.getCwd(), excludePatterns: [], editMode: "hashline" } } }],
+			[
+				"append window",
+				{
+					scope,
+					documentId,
+					append: {
+						everyNTurns: 1,
+						options: { cwd: manager.getCwd(), excludePatterns: [], editMode: "hashline" },
+					},
+				},
+			],
 			["document summary", { scope, documentId, metadataOnly: true }],
 			["document entities", { scope, documentId, documentEntities: true }],
 		];
-		for (const [name, query] of queries) readers.push([`memory ${name} of ${scope}`, () => readMemoryTranscript(manager, query)]);
+		for (const [name, query] of queries)
+			readers.push([`memory ${name} of ${scope}`, () => readMemoryTranscript(manager, query)]);
 	}
 	return readers;
 }
@@ -280,17 +295,21 @@ function recallLoad(session: PodSession, read: PastRead, entries: readonly Sessi
 	}
 	const held = foldSessionReducer(recallReducer, tail, path, { record, start: 0 }).texts;
 	const before = new Set(
-		entries.slice(0, cut).flatMap(entry =>
-			entry.type === "custom" &&
-			entry.customType === "memory_recall" &&
-			typeof entry.data === "object" &&
-			entry.data !== null &&
-			"text" in entry.data
-				? [String(entry.data.text)]
-				: [],
-		),
+		entries
+			.slice(0, cut)
+			.flatMap(entry =>
+				entry.type === "custom" &&
+				entry.customType === "memory_recall" &&
+				typeof entry.data === "object" &&
+				entry.data !== null &&
+				"text" in entry.data
+					? [String(entry.data.text)]
+					: [],
+			),
 	);
-	const texts = Array.isArray(query.texts) ? query.texts.filter((text): text is string => typeof text === "string") : [];
+	const texts = Array.isArray(query.texts)
+		? query.texts.filter((text): text is string => typeof text === "string")
+		: [];
 	const asked = texts.find(text => !Object.hasOwn(held, text));
 	if (asked === undefined) return undefined;
 	return before.has(asked)
@@ -306,7 +325,10 @@ function boundedLoad(session: PodSession, newest: NewestCompaction) {
 	return (read: PastRead, entries: readonly SessionEntry[]): string | undefined => {
 		if (read.operation.startsWith(`Cannot read ${usageReducer.id} (`)) return usageLoad(session, entries);
 		if (read.operation.startsWith(`Cannot read ${recallReducer.id} (`)) return recallLoad(session, read, entries);
-		if (newest === "unreplayable" && /^Cannot read core\.model-context \(no compaction .* can replay\)/.test(read.operation))
+		if (
+			newest === "unreplayable" &&
+			/^Cannot read core\.model-context \(no compaction .* can replay\)/.test(read.operation)
+		)
 			return "the whole open by design: the newest compaction is one the model cannot replay";
 		return undefined;
 	};
@@ -317,10 +339,27 @@ function boundedLoad(session: PodSession, newest: NewestCompaction) {
  * pace, and with pi-envoy's client instance id, which each process draws at random and no session holds before it.
  */
 function minted(text: string): string {
+	// The instance id first, and a minted id only as a whole token: a random id may hold a minted id's digits.
 	return text
-		.replaceAll(/0010[0-9a-f]{4}/g, "<minted at open>")
-		.replaceAll(/(client_instance_id\\*":\\*")[0-9a-f]{32}/g, "$1<this process>");
+		.replaceAll(/(client_instance_id\\*":\\*")[0-9a-f]{32}/g, "$1<this process>")
+		.replaceAll(/(?<![0-9a-f])0010[0-9a-f]{4}(?![0-9a-f])/g, "<minted at open>");
 }
+
+describe("the normalization of ids a reopen mints", () => {
+	// A process draws its client instance id at random: one that holds a minted id's digits must normalize as any other.
+	it("gives one text for client instance ids whether or not they hold a minted id's digits", () => {
+		const records = (id: string) => [
+			JSON.stringify({ client_instance_id: id }),
+			JSON.stringify({ body: JSON.stringify({ client_instance_id: id }) }),
+		];
+		expect(records("03249e0de357ed9e30010abcd3a251d9").map(minted)).toEqual(
+			records("03249e0de357ed9e3ffffffff3a251d9").map(minted),
+		);
+		expect(minted(JSON.stringify({ id: "0010abcd", parentId: "00100fff" }))).toBe(
+			JSON.stringify({ id: "<minted at open>", parentId: "<minted at open>" }),
+		);
+	});
+});
 
 describe("a partial resume gives the model and each reader what a full resume gives", () => {
 	afterEach(() => {
@@ -399,16 +438,23 @@ describe("a partial resume gives the model and each reader what a full resume gi
 					if (services) services.requests.length = 0;
 					const reset = deterministic(REOPEN_IDS);
 					setSystemTime(new Date(session.endedAt + 60_000));
-					const opened = await openPodSession(session.file, dir.path(), full ? new FullReadStorage() : new FileSessionStorage(), {
-						memory,
-						extensions: [extension],
-						services,
-					});
+					const opened = await openPodSession(
+						session.file,
+						dir.path(),
+						full ? new FullReadStorage() : new FileSessionStorage(),
+						{
+							memory,
+							extensions: [extension],
+							services,
+						},
+					);
 					const { manager, ledger } = opened;
 					try {
 						expect(opened.path).toBe(full ? "full" : "partial");
 						// Read whole by design: a newest compaction the model cannot replay, or a first usage read past the bound.
-						expect(manager.isHistoryLoaded()).toBe(full || item.newest === "unreplayable" || item.loadsAtOpen === true);
+						expect(manager.isHistoryLoaded()).toBe(
+							full || item.newest === "unreplayable" || item.loadsAtOpen === true,
+						);
 						ledger.enter("hooks");
 						const effects = watchSessionStart(opened.session, ledger, services);
 						const errors: unknown[] = [];
@@ -436,11 +482,14 @@ describe("a partial resume gives the model and each reader what a full resume gi
 							sessionInit: full
 								? extractSessionInit(manager.getEntries())
 								: extractSessionInit(facts.sessionInit ? [facts.sessionInit] : []),
-							modelCandidates: (full ? readModelCandidatesEntry(manager.getBranch()) : branch.modelCandidates) ?? null,
+							modelCandidates:
+								(full ? readModelCandidatesEntry(manager.getBranch()) : branch.modelCandidates) ?? null,
 							transfer: (full ? lastSessionTransfer(manager.getEntries()) : facts.transfer) ?? null,
 							title: manager.getSessionName() ?? null,
 							leaf: leaf ? { ...leaf } : null,
-							userTurns: full ? countUserTurns(manager) : manager.readReducer(memoryTranscriptReducer, {}).userTurns,
+							userTurns: full
+								? countUserTurns(manager)
+								: manager.readReducer(memoryTranscriptReducer, {}).userTurns,
 							foldedCards: manager.readReducer(cards),
 							counter: manager.readReducer(counter),
 							newestTimeOnPath: full
@@ -489,7 +538,8 @@ describe("a partial resume gives the model and each reader what a full resume gi
 								boundedLoad: boundedLoad(session, item.newest),
 							});
 							expect(decided.refused).toEqual([]);
-							for (const read of decided.allowed) posted.push(`${read} / ${cutBytes} bytes before the cut / ${loadMs} ms`);
+							for (const read of decided.allowed)
+								posted.push(`${read} / ${cutBytes} bytes before the cut / ${loadMs} ms`);
 						}
 					} finally {
 						await opened.close();

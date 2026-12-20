@@ -24,20 +24,34 @@ import {
 import { withoutResumeRecord } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { CompactionEntry, FileEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	type CompactionEntry,
+	type FileEntry,
+	SESSION_TITLE_SLOT_ENTRY_TYPE,
+	type SessionEntry,
+	type SessionTitleSlotEntry,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as sessionReducersModule from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import {
 	decodeReducerState,
+	type SessionReducer,
 	SessionReducerStateInexact,
 	type SessionReducerSnapshot,
+	type SessionReducerWindowCache,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { type UsageReducerState, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { $which, isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { answer, GATEWAY, gatewayModelsYml, gatewaySessionOptions, type MessagesRequest } from "../helpers/anthropic-gateway";
+import {
+	answer,
+	GATEWAY,
+	gatewayModelsYml,
+	gatewaySessionOptions,
+	type MessagesRequest,
+} from "../helpers/anthropic-gateway";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 import { FakeBank } from "../hindsight-retain-harness";
 import type { PositionSnapshot } from "./resume-replay/contracts";
@@ -81,17 +95,32 @@ function listenerAnswer(method: string, route: string, body: Record<string, unkn
 			machine_id: "stand-in",
 			dir: body?.dir,
 			topics: body?.topics,
-			delivery: { mode: "consumer", subject: `notifications.envoy.deliver.${body?.session_id}`, stream_id: "stream-pod", gap: false },
+			delivery: {
+				mode: "consumer",
+				subject: `notifications.envoy.deliver.${body?.session_id}`,
+				stream_id: "stream-pod",
+				gap: false,
+			},
 		});
 	}
 	if (method === "POST" && (route === "/v1/roles/set" || route === "/v1/roles/set-if-holder")) {
-		return Response.json({ session_id: body?.session_id, machine_id: "stand-in", dir: "/", topics: [`notifications.role.${body?.role}`] });
+		return Response.json({
+			session_id: body?.session_id,
+			machine_id: "stand-in",
+			dir: "/",
+			topics: [`notifications.role.${body?.role}`],
+		});
 	}
 	if (method === "POST" && route === "/v1/interests/unsubscribe") return Response.json({});
 	if (method === "DELETE" && route.startsWith("/v1/sessions/")) return new Response(null, { status: 204 });
 	const interest = /^\/v1\/interests\/([^/]+)$/.exec(route);
 	if (method === "GET" && interest) {
-		return Response.json({ session_id: decodeURIComponent(interest[1]!), machine_id: "stand-in", dir: "/", topics: [] });
+		return Response.json({
+			session_id: decodeURIComponent(interest[1]!),
+			machine_id: "stand-in",
+			dir: "/",
+			topics: [],
+		});
 	}
 	return Response.json({ error: `the stand-in has no route ${method} ${route}` }, { status: 404 });
 }
@@ -126,9 +155,15 @@ export async function startPodServices(): Promise<PodServices> {
 		},
 	});
 	const natsBinary = process.env.OMP_TEST_NATS_SERVER ?? $which("nats-server");
-	if (!natsBinary) throw new Error("The plugins' services need a NATS server: put nats-server on the path or set OMP_TEST_NATS_SERVER");
+	if (!natsBinary)
+		throw new Error(
+			"The plugins' services need a NATS server: put nats-server on the path or set OMP_TEST_NATS_SERVER",
+		);
 	const natsPort = freePort();
-	const nats = Bun.spawn([natsBinary, "-a", "127.0.0.1", "-p", String(natsPort)], { stdout: "ignore", stderr: "ignore" });
+	const nats = Bun.spawn([natsBinary, "-a", "127.0.0.1", "-p", String(natsPort)], {
+		stdout: "ignore",
+		stderr: "ignore",
+	});
 	for (let attempt = 0; ; attempt++) {
 		try {
 			const socket = await Bun.connect({ hostname: "127.0.0.1", port: natsPort, socket: { data() {} } });
@@ -145,7 +180,13 @@ export async function startPodServices(): Promise<PodServices> {
 		config,
 		JSON.stringify({
 			dispatch: { enabled: false },
-			envoy: { enabled: true, url: listener, natsUrls: [`nats://127.0.0.1:${natsPort}`], inbound: "nats", natsAuth: "none" },
+			envoy: {
+				enabled: true,
+				url: listener,
+				natsUrls: [`nats://127.0.0.1:${natsPort}`],
+				inbound: "nats",
+				natsAuth: "none",
+			},
 		}),
 	);
 	process.env.ENVOY_CONFIG_FILE = config;
@@ -220,7 +261,8 @@ function counters(): Counters {
 function movedSince(before: Counters): { operations: string[]; loads: number } {
 	const now = counters();
 	const operations = new Set<string>();
-	for (const [message, count] of Object.entries(now.fences)) if (count !== (before.fences[message] ?? 0)) operations.add(message);
+	for (const [message, count] of Object.entries(now.fences))
+		if (count !== (before.fences[message] ?? 0)) operations.add(message);
 	for (const [reason, count] of Object.entries(now.fallbacks))
 		if (count !== (before.fallbacks[reason] ?? 0)) operations.add(reason);
 	return { operations: [...operations], loads: now.loads - before.loads };
@@ -243,9 +285,13 @@ export class ReadLedger {
 	constructor(readonly manager: SessionManager) {
 		const read = manager.readReducer.bind(manager);
 		const window = manager.readReducerWindow.bind(manager);
-		vi.spyOn(manager, "readReducer").mockImplementation((reducer, query, now, cache) =>
-			this.#measured(reducer.id, query, () => read(reducer, query, now, cache)),
-		);
+		const measured = <State, Answer, Query>(
+			reducer: SessionReducer<State, Answer, Query>,
+			query: Query,
+			now?: number,
+			cache?: SessionReducerWindowCache,
+		): Answer => this.#measured(reducer.id, query, () => read(reducer, query, now, cache));
+		vi.spyOn(manager, "readReducer").mockImplementation(measured);
 		vi.spyOn(manager, "readReducerWindow").mockImplementation((reducer, query, planOf, now, cache, operation) =>
 			this.#measuredAsync(reducer.id, query, () => window(reducer, query, planOf, now, cache, operation)),
 		);
@@ -265,13 +311,24 @@ export class ReadLedger {
 			this.reads.push({ phase: this.phase, hook: this.hook, operation, leaf: this.manager.getLeafId() });
 		}
 		if (moved.loads > this.#attributed.loads && moved.operations.length === 0) {
-			this.reads.push({ phase: this.phase, hook: this.hook, operation: "a history load no read names", leaf: this.manager.getLeafId() });
+			this.reads.push({
+				phase: this.phase,
+				hook: this.hook,
+				operation: "a history load no read names",
+				leaf: this.manager.getLeafId(),
+			});
 		}
 		this.#phaseStart = counters();
 		this.#attributed = { operations: new Set(), loads: 0 };
 	}
 
-	#record(reducer: string, query: unknown, before: Counters, leaf: string | null, result: { answer?: unknown; error?: unknown }): void {
+	#record(
+		reducer: string,
+		query: unknown,
+		before: Counters,
+		leaf: string | null,
+		result: { answer?: unknown; error?: unknown },
+	): void {
 		const moved = movedSince(before);
 		for (const operation of moved.operations) {
 			this.#attributed.operations.add(operation);
@@ -351,7 +408,7 @@ export function watchSessionStart(session: AgentSession, ledger: ReadLedger, ser
 					ledger.hook = undefined;
 					const effect = effects.get(extension.path) ?? { reads: [], entries: [], listener: [] };
 					const written: string[] = [];
-					for (let id = ledger.manager.getLeafId(); id !== null && id !== leaf; ) {
+					for (let id = ledger.manager.getLeafId(); id !== null && id !== leaf;) {
 						const entry = ledger.manager.getEntry(id);
 						if (!entry) break;
 						written.unshift(shown({ ...entry, id: undefined, parentId: undefined }));
@@ -411,7 +468,9 @@ export async function openPodSession(
 		}),
 	);
 	const bank = options.memory === "hindsight" ? new FakeBank() : undefined;
-	const clientSpy = bank ? vi.spyOn(hindsightClient, "createHindsightClient").mockImplementation(() => bank) : undefined;
+	const clientSpy = bank
+		? vi.spyOn(hindsightClient, "createHindsightClient").mockImplementation(() => bank)
+		: undefined;
 	// pi-shared keeps one interface per process and declares each plugin reducer once in it, so a second load of the
 	// plugins in this process (after the generator's) would own none and the host would read every entry for its hooks.
 	// The open starts from the interface a pod's fresh process starts from.
@@ -468,44 +527,63 @@ export async function storedEntries(file: string): Promise<SessionEntry[]> {
 	const entries: SessionEntry[] = [];
 	for (const line of (await Bun.file(file).text()).split("\n")) {
 		if (!line.startsWith("{")) continue;
-		let entry: FileEntry;
+		let entry: FileEntry | SessionTitleSlotEntry;
 		try {
-			entry = JSON.parse(line) as FileEntry;
+			entry = JSON.parse(line) as FileEntry | SessionTitleSlotEntry;
 		} catch {
 			continue;
 		}
-		if (entry.type !== "session" && entry.type !== "title" && typeof entry.id === "string") entries.push(entry as SessionEntry);
+		if (entry.type !== "session" && entry.type !== SESSION_TITLE_SLOT_ENTRY_TYPE) entries.push(entry);
 	}
 	return entries;
 }
 
 /** Why `core.memory-transcript` read past its bound, by the reason its typed error gives. */
-const MEMORY_CAUSES: { matches: (what: string) => boolean; cause: string; holds: (decided: OracleView) => boolean }[] = [
-	{ matches: what => what === MEMORY_FIRST_APPEND, cause: "a scope's first append with no position", holds: view => view.position.rawPosition.kind === "none" },
-	{
-		matches: what => /^an? (marker|pending record) of .* names an entry from before the cut$/.test(what) || what === "an entry the record names without its position",
-		cause: "an unknown position or pending entry",
-		holds: view => view.position.markerUnknown || view.position.pendingUnknown,
-	},
-	{ matches: what => what === MEMORY_ENTITIES_UNSETTLED, cause: "a marker without an entity union", holds: view => view.causes.includes("unsettled-claims") },
-	{ matches: what => what === MEMORY_ENTITIES_REFUSED, cause: "a marker refusing an operation already in a union", holds: view => view.causes.includes("refused-covered") },
-	{ matches: what => what === MEMORY_ENTITIES_BEFORE_UNION, cause: "a document request older than the covered claims", holds: view => view.causes.includes("request-before-union") },
-	{
-		matches: what => what === MEMORY_REFUSED_DROPPED,
-		cause: "a pending doubtful claim",
-		holds: view => view.causes.includes("pending-doubt") || view.causes.includes("written-doubt"),
-	},
-	{
-		matches: what => what === MEMORY_ACCEPTED_UNSURE,
-		cause: "an accepted doubt",
-		holds: view => view.causes.includes("accepted-doubt") || view.causes.includes("written-doubt"),
-	},
-	{
-		matches: what => what === "whether an append document holds a claim the bank kept",
-		cause: "the written-claim read while no sure claim answers it",
-		holds: view => view.causes.includes("written-doubt"),
-	},
-];
+const MEMORY_CAUSES: { matches: (what: string) => boolean; cause: string; holds: (decided: OracleView) => boolean }[] =
+	[
+		{
+			matches: what => what === MEMORY_FIRST_APPEND,
+			cause: "a scope's first append with no position",
+			holds: view => view.position.rawPosition.kind === "none",
+		},
+		{
+			matches: what =>
+				/^an? (marker|pending record) of .* names an entry from before the cut$/.test(what) ||
+				what === "an entry the record names without its position",
+			cause: "an unknown position or pending entry",
+			holds: view => view.position.markerUnknown === true || view.position.pendingUnknown === true,
+		},
+		{
+			matches: what => what === MEMORY_ENTITIES_UNSETTLED,
+			cause: "a marker without an entity union",
+			holds: view => view.causes.includes("unsettled-claims"),
+		},
+		{
+			matches: what => what === MEMORY_ENTITIES_REFUSED,
+			cause: "a marker refusing an operation already in a union",
+			holds: view => view.causes.includes("refused-covered"),
+		},
+		{
+			matches: what => what === MEMORY_ENTITIES_BEFORE_UNION,
+			cause: "a document request older than the covered claims",
+			holds: view => view.causes.includes("request-before-union"),
+		},
+		{
+			matches: what => what === MEMORY_REFUSED_DROPPED,
+			cause: "a pending doubtful claim",
+			holds: view => view.causes.includes("pending-doubt") || view.causes.includes("written-doubt"),
+		},
+		{
+			matches: what => what === MEMORY_ACCEPTED_UNSURE,
+			cause: "an accepted doubt",
+			holds: view => view.causes.includes("accepted-doubt") || view.causes.includes("written-doubt"),
+		},
+		{
+			matches: what => what === "whether an append document holds a claim the bank kept",
+			cause: "the written-claim read while no sure claim answers it",
+			holds: view => view.causes.includes("written-doubt"),
+		},
+	];
 
 /** What the replay's oracles decide from the recorded markers for a read of `query`. */
 interface OracleView {
@@ -541,7 +619,10 @@ function oracleView(entries: readonly SessionEntry[], scope: string, query: Repl
 export async function decideReads(
 	file: string,
 	reads: readonly PastRead[],
-	options: { hindsight: boolean; boundedLoad: (read: PastRead, entries: readonly SessionEntry[]) => string | undefined },
+	options: {
+		hindsight: boolean;
+		boundedLoad: (read: PastRead, entries: readonly SessionEntry[]) => string | undefined;
+	},
 ): Promise<{ allowed: string[]; refused: string[] }> {
 	const entries = await storedEntries(file);
 	const allowed: string[] = [];
@@ -562,7 +643,9 @@ export async function decideReads(
 				unread = String(error);
 			}
 			if (known && view && known.holds(view)) {
-				allowed.push(`core.memory-transcript / ${known.cause} / ${query.scope} ${Object.keys(query).join(", ")} / ${where}`);
+				allowed.push(
+					`core.memory-transcript / ${known.cause} / ${query.scope} ${Object.keys(query).join(", ")} / ${where}`,
+				);
 				continue;
 			}
 			refused.push(

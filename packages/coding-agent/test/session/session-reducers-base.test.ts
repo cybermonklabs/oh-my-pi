@@ -38,8 +38,14 @@ import {
 	isRecordedRecall,
 	recallReducer,
 } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
-import { type DateCwdReminderPlacement, dateCwdPlacementsReducer } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
-import { GOAL_MODE_CONTEXT_MESSAGE_TYPE, PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	type DateCwdReminderPlacement,
+	dateCwdPlacementsReducer,
+} from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
+import {
+	GOAL_MODE_CONTEXT_MESSAGE_TYPE,
+	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { modelMentionsReducer, readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import {
 	MODEL_COOLDOWN_ENTRY_TYPE,
@@ -53,7 +59,11 @@ import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-t
 import { modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
-import { extractSessionInit, hasConversationalHistory, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	extractSessionInit,
+	hasConversationalHistory,
+	SessionManager,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as sessionReducersModule from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import {
 	type AnySessionReducer,
@@ -66,7 +76,11 @@ import {
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { promptHoldWritesReducer, toolDefinitionsReducer } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
-import { lastMessageReducer, sessionMessagePersistenceKey, turnPersistenceReducer } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
+import {
+	lastMessageReducer,
+	sessionMessagePersistenceKey,
+	turnPersistenceReducer,
+} from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { ircRostersReducer } from "@oh-my-pi/pi-coding-agent/task/irc-roster-records";
 import { todoReducer } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { vibeLifecycleReducer } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle-records";
@@ -92,7 +106,13 @@ import {
 	baseVibeLifecycle,
 } from "./base-readers";
 import { activeModelUsage, entriesReader, CASES as READER_CASES, recordTail } from "./reducer-readers";
-import { forkPodSession, generatePodSession, type PodSession, registerPodRules, smallForkPodSession } from "./resume-same-session";
+import {
+	forkPodSession,
+	generatePodSession,
+	type PodSession,
+	registerPodRules,
+	smallForkPodSession,
+} from "./resume-same-session";
 import {
 	declareResumeExtensions,
 	deterministic,
@@ -104,7 +124,12 @@ import {
 } from "./resume-tail-fixture";
 import { rolloverRequestOf } from "./resumed-readers";
 
-const CASES: readonly { name: string; newest: NewestCompaction; fork?: "many origins" | "few origins"; rollover?: boolean }[] = [
+const CASES: readonly {
+	name: string;
+	newest: NewestCompaction;
+	fork?: "many origins" | "few origins";
+	rollover?: boolean;
+}[] = [
 	{ name: "keeps", newest: "keeps" },
 	{ name: "unreplayable", newest: "unreplayable" },
 	{ name: "keeps-none-ended", newest: "keeps-none-ended" },
@@ -247,7 +272,9 @@ function readerCase(id: string, queries?: BaseCase["queries"]): BaseCase {
 
 /** The custom data of `type` in `entries`, each a record. */
 function customData(entries: readonly SessionEntry[], type: string): Record<string, unknown>[] {
-	return entries.flatMap(entry => (entry.type === "custom" && entry.customType === type && isRecord(entry.data) ? [entry.data] : []));
+	return entries.flatMap(entry =>
+		entry.type === "custom" && entry.customType === type && isRecord(entry.data) ? [entry.data] : [],
+	);
 }
 
 /** The prompt-cache reply as the design keeps it: provider, model, api, timestamp, whole usage, cache key, requested model. */
@@ -276,7 +303,9 @@ function projectedReply(answer: unknown): unknown {
  * the key `root` of its first turn, else the newest one whose first turn digests to `digest`; undefined for none.
  */
 function conversationOf(placements: readonly DateCwdReminderPlacement[], query: { root: string; digest: string }) {
-	const conversation = placements.some(placement => placement.conversation === query.root && placement.turn === query.root)
+	const conversation = placements.some(
+		placement => placement.conversation === query.root && placement.turn === query.root,
+	)
 		? query.root
 		: placements.findLast(placement => placement.firstTurn === query.digest)?.conversation;
 	return conversation === undefined
@@ -343,7 +372,8 @@ const BASE_CASES: readonly BaseCase[] = [
 			for (const entry of all) {
 				if (entry.type !== "custom" || entry.customType !== PROVIDER_FALLBACKS_ENTRY_TYPE) continue;
 				const data = entry.data as { version?: unknown; fallbacks?: unknown } | undefined;
-				if (data?.version === 1 && Array.isArray(data.fallbacks)) providerFallbacks = { entryId: entry.id, fallbacks: data.fallbacks };
+				if (data?.version === 1 && Array.isArray(data.fallbacks))
+					providerFallbacks = { entryId: entry.id, fallbacks: data.fallbacks };
 			}
 			return {
 				sessionInit: extractSessionInit(all),
@@ -391,7 +421,10 @@ const BASE_CASES: readonly BaseCase[] = [
 		project: (answer, query) =>
 			answer === undefined
 				? undefined
-				: conversationOf((answer as { placements: DateCwdReminderPlacement[] }).placements, query as { root: string; digest: string }),
+				: conversationOf(
+						(answer as { placements: DateCwdReminderPlacement[] }).placements,
+						query as { root: string; digest: string },
+					),
 	},
 	{
 		reducer: ircRostersReducer as unknown as AnySessionReducer,
@@ -399,12 +432,20 @@ const BASE_CASES: readonly BaseCase[] = [
 		base: ({ all }, query) => {
 			const keys = query as string[];
 			const { renders, recorded } = baseRecordedIrcRosters(all, keys);
-			return { rosters: [...renders].sort(([a], [b]) => (a < b ? -1 : 1)), recorded: keys.map(key => recorded.has(key)) };
+			return {
+				rosters: [...renders].sort(([a], [b]) => (a < b ? -1 : 1)),
+				recorded: keys.map(key => recorded.has(key)),
+			};
 		},
 		omits: (answer, query) =>
-			(query as string[]).some(key => (answer as { recorded: { has(key: string): boolean | undefined } }).recorded.has(key) === undefined),
+			(query as string[]).some(
+				key => (answer as { recorded: { has(key: string): boolean | undefined } }).recorded.has(key) === undefined,
+			),
 		adapt: (answer, query) => {
-			const { rosters, recorded } = answer as { rosters: Map<string, unknown>; recorded: { has(key: string): boolean | undefined } };
+			const { rosters, recorded } = answer as {
+				rosters: Map<string, unknown>;
+				recorded: { has(key: string): boolean | undefined };
+			};
 			return {
 				rosters: [...rosters].sort(([a], [b]) => (a < b ? -1 : 1)),
 				recorded: (query as string[]).map(key => recorded.has(key)),
@@ -417,7 +458,8 @@ const BASE_CASES: readonly BaseCase[] = [
 			Object.fromEntries(
 				session.vibeOwners.map(ownerId => [ownerId, { ownerId, parentSessionId: session.envoySession }]),
 			),
-		base: ({ all, path }, query) => baseVibeLifecycle(all, path, query as { ownerId: string; parentSessionId: string }),
+		base: ({ all, path }, query) =>
+			baseVibeLifecycle(all, path, query as { ownerId: string; parentSessionId: string }),
 	},
 	{
 		reducer: memoryTranscriptReducer as unknown as AnySessionReducer,
@@ -439,7 +481,13 @@ const BASE_CASES: readonly BaseCase[] = [
 			return queries;
 		},
 		base: ({ all, now }, query) => {
-			const read = query as { recallTurns?: number; scope?: string; retain?: unknown; append?: unknown; documentId?: string };
+			const read = query as {
+				recallTurns?: number;
+				scope?: string;
+				retain?: unknown;
+				append?: unknown;
+				documentId?: string;
+			};
 			const answer: Record<string, unknown> = {
 				userTurns: countUserTurns({ getEntries: () => [...all] }),
 				documentTime: nextDocumentTime(all, now),
@@ -450,7 +498,10 @@ const BASE_CASES: readonly BaseCase[] = [
 			}
 			const scope = read.scope;
 			const position = retainedPosition(all, scope);
-			answer.retained = { entryId: position.index === -1 ? undefined : all[position.index]!.id, start: position.start };
+			answer.retained = {
+				entryId: position.index === -1 ? undefined : all[position.index]!.id,
+				start: position.start,
+			};
 			const unfinished = findUnfinishedRecord(all, scope);
 			if (unfinished) {
 				const { index, lastIndex, ...record } = unfinished;
@@ -496,13 +547,19 @@ const BASE_CASES: readonly BaseCase[] = [
 	},
 	{
 		reducer: modeNotesReducer as unknown as AnySessionReducer,
-		queries: () => ({ plan: PLAN_MODE_CONTEXT_MESSAGE_TYPE, goal: GOAL_MODE_CONTEXT_MESSAGE_TYPE, other: "other-note" }),
+		queries: () => ({
+			plan: PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+			goal: GOAL_MODE_CONTEXT_MESSAGE_TYPE,
+			other: "other-note",
+		}),
 		base: overEveryEntry(modeNotesReducer as unknown as AnySessionReducer),
 	},
 	{
 		reducer: promptHoldWritesReducer as unknown as AnySessionReducer,
 		queries: ({ all }) => {
-			const queries: Record<string, unknown> = { never: { digest: "never", since: 0, toldInFull: false, hold: "never" } };
+			const queries: Record<string, unknown> = {
+				never: { digest: "never", since: 0, toldInFull: false, hold: "never" },
+			};
 			const names = new Set(customData(all, "system-prompt-held-settings").map(data => String(data.hold)));
 			for (const hold of customData(all, "system-prompt-hold")) {
 				for (const name of [...names, "never"]) {
@@ -537,7 +594,12 @@ const BASE_CASES: readonly BaseCase[] = [
 	readerCase("core.turn-tail"),
 	readerCase("core.branch-facts"),
 	readerCase("core.prompt-records", ({ all }) =>
-		Object.fromEntries([...new Set(customData(all, "system-prompt").map(data => String(data.digest))), "never"].map(digest => [digest, digest])),
+		Object.fromEntries(
+			[...new Set(customData(all, "system-prompt").map(data => String(data.digest))), "never"].map(digest => [
+				digest,
+				digest,
+			]),
+		),
 	),
 ];
 
@@ -549,7 +611,9 @@ function withoutRecords(value: unknown): unknown {
 	return JSON.parse(
 		JSON.stringify(value, (_key, item: unknown) => {
 			if (item instanceof Map || item instanceof Set) return [...item];
-			return isRecord(item) && item.type === "compaction" ? withoutResumeRecord(item as unknown as CompactionEntry) : item;
+			return isRecord(item) && item.type === "compaction"
+				? withoutResumeRecord(item as unknown as CompactionEntry)
+				: item;
 		}) ?? "null",
 	);
 }
@@ -578,15 +642,28 @@ function pluginCases(readers: PluginReaders): BaseCase[] {
 			base: ({ all, now }) => readers.replaySnapshot(all, now).state,
 			// The design keeps the replay state for the `state` query: the reducer's answer narrowed to it.
 			project: answer =>
-				typeof answer === "object" && answer !== null && "state" in answer && "ledger" in answer ? answer.state : answer,
+				typeof answer === "object" && answer !== null && "state" in answer && "ledger" in answer
+					? answer.state
+					: answer,
 		},
-		{ reducer: reducer("pi-envoy.role-record"), queries: one, base: ({ path }) => readers.transcriptRoleRecord(path) },
+		{
+			reducer: reducer("pi-envoy.role-record"),
+			queries: one,
+			base: ({ path }) => readers.transcriptRoleRecord(path),
+		},
 		{ reducer: reducer("pi-envoy.branch-started"), queries: one, base: ({ path }) => path.length > 0 },
-		{ reducer: reducer("pi-envoy.legion-managed"), queries: one, base: ({ path }) => path.some(readers.isLegionManagedEntry) },
+		{
+			reducer: reducer("pi-envoy.legion-managed"),
+			queries: one,
+			base: ({ path }) => path.some(readers.isLegionManagedEntry),
+		},
 		{
 			reducer: reducer("pi-envoy.handled-attempts"),
 			queries: ({ all }) => {
-				const messages = [...customData(all, "envoy-dispatch-handled-attempt").map(data => String(data.message_id)), "absent"];
+				const messages = [
+					...customData(all, "envoy-dispatch-handled-attempt").map(data => String(data.message_id)),
+					"absent",
+				];
 				return { "": { attempts: messages.map(message => `${message}#1`), messages } };
 			},
 			base: ({ all }) => ({ attempts: readers.handledAttempts(all), messages: readers.handledMessages(all) }),
@@ -595,7 +672,9 @@ function pluginCases(readers: PluginReaders): BaseCase[] {
 			reducer: reducer("pi-envoy.command-receipts"),
 			queries: ({ all }, session) => {
 				const keys = [
-					...new Set(customData(all, "envoy-dispatch-command-receipt").map(data => `${data.message_id}#${data.attempt}`)),
+					...new Set(
+						customData(all, "envoy-dispatch-command-receipt").map(data => `${data.message_id}#${data.attempt}`),
+					),
 					"absent#1",
 				];
 				return { own: { session: session.envoySession, keys }, other: { session: "other", keys } };
@@ -687,7 +766,11 @@ function pluginCases(readers: PluginReaders): BaseCase[] {
 			queries: ({ path }) => ({ none: [], newest: branchMessages(path).slice(-16) }),
 			base: overEveryEntry(reducer("pi-legion.controller-records")),
 		},
-		{ reducer: reducer("pi-legion.phase-stall"), queries: one, base: ({ path }) => readers.restorePhaseStallEntry(path) },
+		{
+			reducer: reducer("pi-legion.phase-stall"),
+			queries: one,
+			base: ({ path }) => readers.restorePhaseStallEntry(path),
+		},
 		{
 			reducer: reducer("pi-legion.workspace-notices"),
 			queries: (_view, session) =>
@@ -704,27 +787,43 @@ function pluginCases(readers: PluginReaders): BaseCase[] {
 /** Every case: the core reducers' and, with the plugins loaded, theirs. A core reducer no case names fails here. */
 function allCases(): BaseCase[] {
 	const named = new Set(BASE_CASES.map(item => item.reducer.id));
-	expect(coreSessionReducers().map(([reducer]) => reducer.id).filter(id => !named.has(id))).toEqual([]);
+	expect(
+		coreSessionReducers()
+			.map(([reducer]) => reducer.id)
+			.filter(id => !named.has(id)),
+	).toEqual([]);
 	return plugins ? [...BASE_CASES, ...pluginCases(plugins)] : [...BASE_CASES];
 }
 
 /** `value` as JSON text, a map or a set as its entries, for a failure message. */
 function shown(value: unknown): string {
 	return (
-		JSON.stringify(value, (_key, item: unknown) => (item instanceof Map ? [...item] : item instanceof Set ? [...item] : item)) ??
-		"undefined"
+		JSON.stringify(value, (_key, item: unknown) =>
+			item instanceof Map ? [...item] : item instanceof Set ? [...item] : item,
+		) ?? "undefined"
 	).slice(0, 300);
 }
 
 /** Where `a`, the reducer's answer, and `b`, the base's, first differ: the path and both values; undefined where equal. */
 function firstDifference(a: unknown, b: unknown, at: string): string | undefined {
 	if (Bun.deepEquals(a, b)) return undefined;
-	if (typeof a === "object" && a !== null && typeof b === "object" && b !== null && !(a instanceof Map) && Array.isArray(a) === Array.isArray(b)) {
+	if (
+		typeof a === "object" &&
+		a !== null &&
+		typeof b === "object" &&
+		b !== null &&
+		!(a instanceof Map) &&
+		Array.isArray(a) === Array.isArray(b)
+	) {
 		const keys = Array.isArray(a)
 			? Array.from({ length: Math.max(a.length, (b as unknown[]).length) }, (_, index) => String(index))
 			: [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
 		for (const key of keys) {
-			const found = firstDifference((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], `${at}.${key}`);
+			const found = firstDifference(
+				(a as Record<string, unknown>)[key],
+				(b as Record<string, unknown>)[key],
+				`${at}.${key}`,
+			);
 			if (found) return found;
 		}
 	}
@@ -761,7 +860,8 @@ function differencesAt(view: View, sessionId: string, session: PodSession, compa
 			let head: unknown;
 			try {
 				head = readSessionReducer(item.reducer, tail, tailPath, now, query as never, sessionId, history, stream);
-				if (item.omits?.(head, query)) throw new SessionHistoryNotLoadedError(`${item.reducer.id} left part of its answer out`);
+				if (item.omits?.(head, query))
+					throw new SessionHistoryNotLoadedError(`${item.reducer.id} left part of its answer out`);
 				count.record++;
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
@@ -786,7 +886,8 @@ async function differencesThroughManager(opened: SessionManager, view: View, ses
 	const later: { item: BaseCase; name: string; query: unknown }[] = [];
 	const read = (item: BaseCase, query: unknown) => {
 		const answer = opened.readReducer(item.reducer, query as never, view.now);
-		if (item.omits?.(answer, query)) throw new SessionHistoryNotLoadedError(`${item.reducer.id} left part of its answer out`);
+		if (item.omits?.(answer, query))
+			throw new SessionHistoryNotLoadedError(`${item.reducer.id} left part of its answer out`);
 		return answer;
 	};
 	for (const item of allCases()) {
@@ -832,7 +933,9 @@ describe("session reducers against the base's readers they replace", () => {
 				undo();
 			}
 			setSystemTime(new Date(session.endedAt + 60_000));
-			const manager = await SessionManager.open(session.file, dir.path(), new FullReadStorage(), { suppressBreadcrumb: true });
+			const manager = await SessionManager.open(session.file, dir.path(), new FullReadStorage(), {
+				suppressBreadcrumb: true,
+			});
 			const view: View = { all: [...manager.getEntries()], path: [...manager.getBranch()], now: Date.now() };
 			try {
 				const compactions = view.path.filter(
@@ -849,14 +952,20 @@ describe("session reducers against the base's readers they replace", () => {
 					const rollover = compactions.at(-1)!;
 					expect(rollover.id).toBe(session.newest);
 					expect(rollover.details).toMatchObject({ kind: "experimental-context-rollover" });
-					const state = decodeReducerState(rollover.resume!.reducers, modelContextReducer.id) as { path: SessionEntry[] };
-					const stubs = state.path.filter(entry => entry.type === "custom" && entry.customType === "resume-rollover-request");
+					const state = decodeReducerState(rollover.resume!.reducers, modelContextReducer.id) as {
+						path: SessionEntry[];
+					};
+					const stubs = state.path.filter(
+						entry => entry.type === "custom" && entry.customType === "resume-rollover-request",
+					);
 					const request = rolloverRequestOf(view.path.slice(0, view.path.indexOf(rollover)));
-					expect(request).toBeDefined();
+					if (!request) throw new Error("The rollover's branch holds no request a rollover takes");
 					expect(stubs.map(({ id, timestamp }) => ({ id, timestamp }))).toEqual([request]);
 				}
 				// The base's readers read the whole-read manager's entries, whose older bodies it reads while open.
-				const opened = await SessionManager.open(session.file, dir.path(), new FileSessionStorage(), { suppressBreadcrumb: true });
+				const opened = await SessionManager.open(session.file, dir.path(), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
 				try {
 					expect(await differencesThroughManager(opened, view, session)).toEqual([]);
 				} finally {

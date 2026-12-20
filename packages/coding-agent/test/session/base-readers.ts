@@ -16,7 +16,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { movesConversation } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import type { IrcPeerRosterData } from "@oh-my-pi/pi-coding-agent/task/subagent-session-options";
-import type { TodoHudVisibility, TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/todo";
+import type { TodoHudVisibility } from "@oh-my-pi/pi-coding-agent/tools/todo";
+import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import {
 	parseLifecycleEvent,
 	VIBE_LIFECYCLE_CUSTOM_TYPE,
@@ -50,7 +51,9 @@ function todoPhasesFingerprint(phases: readonly TodoPhase[]): string {
 }
 
 /** `getLatestTodoSnapshotIdentity` of todo.ts at the base. */
-function getLatestTodoSnapshotIdentity(entries: SessionEntry[]): { sourceEntryId: string; fingerprint: string } | undefined {
+function getLatestTodoSnapshotIdentity(
+	entries: SessionEntry[],
+): { sourceEntryId: string; fingerprint: string } | undefined {
 	let latest: TodoPhase[] | undefined;
 	let sourceEntryId: string | undefined;
 	for (let i = entries.length - 1; i >= 0; i--) {
@@ -66,7 +69,10 @@ function getLatestTodoSnapshotIdentity(entries: SessionEntry[]): { sourceEntryId
 }
 
 /** `getTodoHudVisibility` of todo.ts at the base, with its `hudChoiceOf`. */
-export function baseTodoHudVisibility(entries: SessionEntry[], phases: readonly TodoPhase[]): TodoHudVisibility | undefined {
+export function baseTodoHudVisibility(
+	entries: SessionEntry[],
+	phases: readonly TodoPhase[],
+): TodoHudVisibility | undefined {
 	const snapshot = getLatestTodoSnapshotIdentity(entries);
 	if (!snapshot || snapshot.fingerprint !== todoPhasesFingerprint(phases)) return undefined;
 	for (let i = entries.length - 1; i >= 0; i--) {
@@ -133,7 +139,12 @@ export function baseRecordedIrcRosters(
 		const { block, roster } = entry.data;
 		if (typeof block !== "string" || !isRecord(roster)) continue;
 		const { peers, parkedCount, omittedCount } = roster;
-		if (!Array.isArray(peers) || !peers.every(isRecord) || typeof parkedCount !== "number" || typeof omittedCount !== "number")
+		if (
+			!Array.isArray(peers) ||
+			!peers.every(isRecord) ||
+			typeof parkedCount !== "number" ||
+			typeof omittedCount !== "number"
+		)
 			continue;
 		recorded.add(block);
 		if (asked.has(block)) renders.set(block, roster as unknown as IrcPeerRosterData);
@@ -175,7 +186,8 @@ export function baseVibeLifecycle(
 		ids.add(event.id);
 		if (event.action === "spawn") spawns.set(event.id, event);
 		else if (event.action === "tombstone") terminal.set(event.id, event.reason);
-		else if (event.action === "tombstone-revoked" && terminal.get(event.id) === "mode-exit") terminal.delete(event.id);
+		else if (event.action === "tombstone-revoked" && terminal.get(event.id) === "mode-exit")
+			terminal.delete(event.id);
 	}
 	const candidates = new Map<string, VibeRestoreCandidate>();
 	for (const { entry, event } of events(branch)) {
