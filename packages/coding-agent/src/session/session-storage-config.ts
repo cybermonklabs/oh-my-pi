@@ -24,14 +24,30 @@
  * refuse, only when something first uses the store.
  */
 
-import { toError } from "@oh-my-pi/pi-utils";
+import * as path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
-import { FileSessionStorage, type SessionStorage, setDefaultSessionStorage } from "./session-storage";
-import { SqlSessionStorage } from "./sql-session-storage";
+import { IndexedSessionStorage } from "./indexed-session-storage";
+import {
+	FileSessionStorage,
+	MemorySessionStorage,
+	type SessionStorage,
+	SessionLeaseLostError,
+	SessionWriteConflictError,
+	sessionHeaderIdInPrefix,
+	sessionLeaseId,
+	setDefaultSessionStorage,
+	storeUnavailable,
+} from "./session-storage";
+import { eexist, enoent, enotdir } from "./session-storage-errors";
+import { localBlob, SqlSessionStorage } from "./sql-session-storage";
 import { cfgSessionSqlDsnFile, cfgSessionStorage } from "./storage-settings";
+import { warnStorageUser } from "./storage-user-warnings";
 
 const SESSION_STORAGE_ENV = "OMP_SESSION_STORAGE";
+const SESSION_STORAGE_MODULE_ENV = "OMP_SESSION_STORAGE_MODULE";
 const SESSION_SQL_DSN_FILE_ENV = "OMP_SESSION_SQL_DSN_FILE";
 /**
  * `0` or `false` opens the store with `createTable: false`: it makes no table
@@ -65,6 +81,181 @@ export class SessionStorageConfigError extends Error {
 	}
 }
 
+/**
+ * Runtime facilities supplied to a session-storage provider: the running build's own classes and
+ * helpers, so `instanceof` checks in omp hold for what the provider makes and throws.
+ */
+export interface SessionStorageModuleHost {
+	env: NodeJS.ProcessEnv;
+	IndexedSessionStorage: typeof IndexedSessionStorage;
+	MemorySessionStorage: typeof MemorySessionStorage;
+	FileSessionStorage: typeof FileSessionStorage;
+	SessionWriteConflictError: typeof SessionWriteConflictError;
+	/** Thrown for a write refused because another holder took the session's lease; `SessionManager` reacts only to this class. */
+	SessionLeaseLostError: typeof SessionLeaseLostError;
+	/** The session whose lease a path is written under, as the SQL store derives it. */
+	sessionLeaseId: typeof sessionLeaseId;
+	/** The session id in a stored prefix's header, past the title slot. */
+	sessionHeaderIdInPrefix: typeof sessionHeaderIdInPrefix;
+	/** The process's exit hooks, where a store registers its lease release (`exitOnly`, `afterOthers`). */
+	postmortem: typeof postmortem;
+	/** This machine's copy of a blob by its SHA-256, or `null` unless the local blob store holds bytes that hash to it. */
+	localBlob: typeof localBlob;
+	/** pi-utils' logger, so a provider logs where the running build logs. */
+	logger: typeof logger;
+	/**
+	 * Show the user one line as a warning in the running mode (interactive: a warning line; print, RPC and
+	 * ACP: stderr). One raised before any mode starts, as while the provider loads, waits until one starts.
+	 */
+	warnUser: (message: string) => void;
+	/**
+	 * The error to throw for a write the store's service could not take for now: omp counts it as an
+	 * outage, so a session keeps its entries and writes them once the store accepts writes again.
+	 */
+	storeUnavailable: typeof storeUnavailable;
+	enoent: typeof enoent;
+	eexist: typeof eexist;
+	enotdir: typeof enotdir;
+}
+
+type RequiredStorageMethod = {
+	[K in keyof SessionStorage]-?: {} extends Pick<SessionStorage, K> ? never : K;
+}[keyof SessionStorage];
+
+const REQUIRED_STORAGE_METHODS = {
+	ensureDirSync: true,
+	existsSync: true,
+	writeTextSync: true,
+	updateSessionTitle: true,
+	statSync: true,
+	listFilesSync: true,
+	listDirsSync: true,
+	exists: true,
+	readText: true,
+	readTextSlices: true,
+	writeText: true,
+	writeTextAtomic: true,
+	rename: true,
+	unlink: true,
+	deleteSessionWithArtifacts: true,
+	openWriter: true,
+	drain: true,
+} satisfies Record<RequiredStorageMethod, true>;
+
+type OptionalStorageMethod = {
+	[K in keyof SessionStorage]-?: {} extends Pick<SessionStorage, K>
+		? NonNullable<SessionStorage[K]> extends (...args: never[]) => unknown
+			? K
+			: never
+		: never;
+}[keyof SessionStorage];
+
+const OPTIONAL_STORAGE_METHODS = {
+	confirmWrites: true,
+	existsConfirmedSync: true,
+	writeLinesSync: true,
+	readStoredSize: true,
+	refresh: true,
+	load: true,
+	isLoaded: true,
+	holdPath: true,
+	releasePath: true,
+	listPrefixSync: true,
+	listUnderSync: true,
+	listAllSync: true,
+	findPathsById: true,
+	findPathsByIdPrefix: true,
+	refreshAndFindPathsById: true,
+	readTextSync: true,
+	readTextRangeSync: true,
+	readStoredSlices: true,
+	readTextHeads: true,
+	readStoredHeads: true,
+	readTextFrom: true,
+	readBytesRange: true,
+	readChunks: true,
+	readTextRefreshing: true,
+	readTextRefreshingCapped: true,
+	readChunksRefreshing: true,
+	scanLines: true,
+	writeLinesAtomic: true,
+	renameNoReplace: true,
+	withSessionFileLockSync: true,
+	claimSession: true,
+	acquireSessionClaim: true,
+	sessionClaimLost: true,
+	sessionClaimHolder: true,
+	retargetWriterClaim: true,
+	releaseHeldClaims: true,
+	deleteSessionWithArtifactsIf: true,
+	waitForAppendAdmission: true,
+} satisfies Record<OptionalStorageMethod, true>;
+
+function isSessionStorage(value: unknown): value is SessionStorage {
+	if (value === null || (typeof value !== "object" && typeof value !== "function")) return false;
+	if (Object.keys(REQUIRED_STORAGE_METHODS).some(method => typeof Reflect.get(value, method) !== "function"))
+		return false;
+	if (
+		Object.keys(OPTIONAL_STORAGE_METHODS).some(method => {
+			const capability = Reflect.get(value, method);
+			return capability !== undefined && typeof capability !== "function";
+		})
+	)
+		return false;
+	for (const property of ["crossesWorkerBoundary", "defersSyncPublish"]) {
+		const flag = Reflect.get(value, property);
+		if (flag !== undefined && typeof flag !== "boolean") return false;
+	}
+	const tier = Reflect.get(value, "blobTier");
+	if (tier === undefined) return true;
+	if (tier === null || typeof tier !== "object") return false;
+	for (const method of ["store", "sizes", "read", "repair", "reference", "sweep"]) {
+		if (typeof Reflect.get(tier, method) !== "function") return false;
+	}
+	for (const method of ["referencesComplete", "markReferencesComplete", "backfillReferences", "referenced"]) {
+		const capability = Reflect.get(tier, method);
+		if (capability !== undefined && typeof capability !== "function") return false;
+	}
+	return true;
+}
+
+async function resolveModuleSessionStorage(env: NodeJS.ProcessEnv): Promise<SessionStorage> {
+	const modulePath = env[SESSION_STORAGE_MODULE_ENV]?.trim();
+	if (!modulePath) {
+		throw new SessionStorageConfigError(`${SESSION_STORAGE_MODULE_ENV} must name an absolute path or file: URL`);
+	}
+	try {
+		const filename = modulePath.startsWith("file:") ? fileURLToPath(modulePath) : modulePath;
+		if (!path.isAbsolute(filename)) throw new Error("expected an absolute path or file: URL");
+		// The provider is selected by the environment at runtime.
+		const module = await import(pathToFileURL(filename).href);
+		if (typeof module.default !== "function") throw new Error("default export must be a function");
+		const host: SessionStorageModuleHost = {
+			env,
+			IndexedSessionStorage,
+			MemorySessionStorage,
+			FileSessionStorage,
+			SessionWriteConflictError,
+			SessionLeaseLostError,
+			sessionLeaseId,
+			sessionHeaderIdInPrefix,
+			postmortem,
+			localBlob,
+			logger,
+			warnUser: warnStorageUser,
+			storeUnavailable,
+			enoent,
+			eexist,
+			enotdir,
+		};
+		const storage: unknown = await module.default(host);
+		if (!isSessionStorage(storage)) throw new Error("default export must return a SessionStorage");
+		return storage;
+	} catch (cause) {
+		throw new SessionStorageConfigError(`${SESSION_STORAGE_MODULE_ENV}: ${toError(cause).message}`, { cause });
+	}
+}
+
 export interface ResolveSessionStorageInput {
 	settings: Settings;
 	env: NodeJS.ProcessEnv;
@@ -91,9 +282,20 @@ export async function resolveSessionStorage({
 	// The environment comes from `env`, not the handle, for the same reason.
 	const kind: unknown = envKind || (settings.rawValue(cfgSessionStorage) ?? cfgSessionStorage.default);
 	if (kind === "file") return new FileSessionStorage();
+	if (kind === "module") {
+		if (!envKind) {
+			throw new SessionStorageConfigError(
+				`${SESSION_STORAGE_SETTING} cannot select module storage because settings may come from a project; ` +
+					`set ${SESSION_STORAGE_ENV}=module and ${SESSION_STORAGE_MODULE_ENV} in the environment`,
+			);
+		}
+		return await resolveModuleSessionStorage(env);
+	}
 	if (kind !== "sql") {
 		const source = envKind ? SESSION_STORAGE_ENV : SESSION_STORAGE_SETTING;
-		throw new SessionStorageConfigError(`${source} is ${JSON.stringify(kind)}; expected "file" or "sql"`);
+		throw new SessionStorageConfigError(
+			`${source} is ${JSON.stringify(kind)}; expected "file", "sql", or environment-only "module"`,
+		);
 	}
 
 	const envPath = env[SESSION_SQL_DSN_FILE_ENV]?.trim();
