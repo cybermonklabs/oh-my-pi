@@ -229,9 +229,9 @@ export function replayStoredCopy(processDir: string): string {
 }
 
 /**
- * The RSS each replay process stops itself at, in MiB: OMP_TEST_REPLAY_RSS_LIMIT_MIB (run.sh passes it through), or
- * common.ts's default of 6000. It sits below the pod's memory guard, so the harness fails with a named error
- * instead of the pod killing a process.
+ * The RSS past which a replay child, or the runner itself, stops the way ({@link watchReplayRss}), in MiB:
+ * OMP_TEST_REPLAY_RSS_LIMIT_MIB (run.sh passes it through), or common.ts's default of 6000. It sits below the pod's
+ * memory guard, so the harness fails with a named error instead of the pod killing a process.
  */
 export function replayRssLimitMiB(): number {
 	const value = process.env.OMP_TEST_REPLAY_RSS_LIMIT_MIB;
@@ -240,8 +240,47 @@ export function replayRssLimitMiB(): number {
 	return limit;
 }
 
-function guardReplayRss(code: string): void {
-	if (process.memoryUsage().rss > replayRssLimitMiB() * 1024 * 1024) throw new Error(code);
+/** What {@link watchReplayRss} saw of a process's resident set. */
+export interface ReplayRssWatch {
+	/** The largest resident set sampled, in bytes; 0 before the first sample. */
+	readonly peakBytes: number;
+	/** The first sample past the limit, in bytes, where one passed it: `stop` was then called. */
+	readonly overLimitBytes: number | null;
+	close(): void;
+}
+
+/**
+ * Samples the resident set of process `pid` (a replay child, or this process) from /proc every 250 ms until closed:
+ * this sandbox (gVisor) has no VmHWM, and its wait4 maxRSS is not the child's own (a `true` child reports about
+ * 150 MB). With the RSS each event records, the peak gives the child's to within one sample. The first sample past
+ * `limitBytes` calls `stop`, once. The timer runs in this process, so it stops a child whose own event loop a
+ * synchronous read or fold holds; on this process it samples only between its own synchronous steps. The timer keeps
+ * no process alive.
+ */
+export function watchReplayRss(pid: number, limitBytes: number, stop: () => void): ReplayRssWatch {
+	const statusFile = `/proc/${pid}/status`;
+	const watch: { peakBytes: number; overLimitBytes: number | null; close(): void } = {
+		peakBytes: 0,
+		overLimitBytes: null,
+		close: () => clearInterval(timer),
+	};
+	const timer = setInterval(() => {
+		let status: string;
+		try {
+			status = fs.readFileSync(statusFile, "utf8");
+		} catch {
+			return; // The process exited between two ticks.
+		}
+		const kib = /^VmRSS:\s+(\d+) kB$/m.exec(status)?.[1];
+		if (!kib) return;
+		const rss = Number(kib) * 1024;
+		watch.peakBytes = Math.max(watch.peakBytes, rss);
+		if (rss <= limitBytes || watch.overLimitBytes !== null) return;
+		watch.overLimitBytes = rss;
+		stop();
+	}, 250);
+	timer.unref();
+	return watch;
 }
 
 /**
@@ -589,7 +628,7 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 	let proxy: CountingProxy | undefined;
 	let admin: SQL | undefined;
 	let child: RpcAgentProcess | undefined;
-	let sampledRss = 0;
+	let childWatch: ReplayRssWatch | undefined;
 	let stderrWritten: Promise<void> | undefined;
 	let actualDsnFile = input.dsnFile;
 	const observations: ProxyObservation[] = [];
@@ -597,6 +636,13 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 	const failures: string[] = [];
 	let layout: ReplayPartLayout = { version: 1, parts: [] };
 	let client: RpcClient | undefined;
+	const limitBytes = replayRssLimitMiB() * 1024 * 1024;
+	// This process's own resident set, from the seed to the result: past the limit it stops the child, and the way
+	// fails at its next step with this process's named failure.
+	const parentWatch = watchReplayRss(process.pid, limitBytes, () => child?.kill(undefined, -1));
+	const checkParent = (): void => {
+		if (parentWatch.overLimitBytes !== null) throw new Error("replay-rss-limit-parent");
+	};
 	try {
 		if (input.backend === "postgres") {
 			if (
@@ -649,30 +695,35 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 			const seedClient = new SQL(destination.href, { max: 1 });
 			const storage = await SqlSessionStorage.create({ client: seedClient, claims: false });
 			await storage.refresh();
-			const seedFd = fs.openSync(sessionFile, "r");
-			function* seedLines(): Generator<string> {
-				let pending = "";
-				const decoder = new TextDecoder("utf-8", { fatal: true });
-				try {
-					const buffer = Buffer.alloc(1024 * 1024);
-					for (;;) {
-						const read = fs.readSync(seedFd, buffer);
-						if (!read) break;
-						pending += decoder.decode(buffer.subarray(0, read), { stream: true });
-						let newline: number;
-						while ((newline = pending.indexOf("\n")) !== -1) {
-							yield pending.slice(0, newline + 1);
-							pending = pending.slice(newline + 1);
+			// Read afresh on each pass: the store copies a source it can read only once into an array of all its lines
+			// before it spools them (session-body.ts SpoolSource), which held about five times the session's size.
+			const seedLines: Iterable<string> = {
+				*[Symbol.iterator]() {
+					const fd = fs.openSync(sessionFile, "r");
+					let pending = "";
+					const decoder = new TextDecoder("utf-8", { fatal: true });
+					try {
+						const buffer = Buffer.alloc(1024 * 1024);
+						for (;;) {
+							const read = fs.readSync(fd, buffer);
+							if (!read) break;
+							pending += decoder.decode(buffer.subarray(0, read), { stream: true });
+							let newline: number;
+							while ((newline = pending.indexOf("\n")) !== -1) {
+								yield pending.slice(0, newline + 1);
+								pending = pending.slice(newline + 1);
+							}
 						}
+						pending += decoder.decode();
+						if (pending) throw new Error("replay-seed-incomplete-line");
+					} finally {
+						fs.closeSync(fd);
 					}
-					pending += decoder.decode();
-					if (pending) throw new Error("replay-seed-incomplete-line");
-				} finally {
-					fs.closeSync(seedFd);
-				}
-			}
-			storage.writeLinesSync!(sessionFile, seedLines());
+				},
+			};
+			storage.writeLinesSync!(sessionFile, seedLines);
 			await storage.drain();
+			checkParent();
 			// The layout's digests are taken by the server: fetching every part's content would hold the whole
 			// session (several hundred MB, twice as JS strings) in this process while the next way seeds.
 			const rows = (await seedClient.unsafe(
@@ -705,11 +756,9 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 			OMP_REPLAY_PROCESS_INPUT: inputFile,
 			OMP_TEST_REPLAY_RUN_DIR: input.runDir,
 			OMP_SESSION_STORAGE: input.backend === "file" ? "file" : "sql",
-			OMP_TEST_REPLAY_RSS_LIMIT_MIB: String(replayRssLimitMiB()),
 		};
 		env.PATH = `${env.PATH}:${jjDir}`;
-		// The parent holds the seeded copy and the stored-bytes check; it stops itself under the pod's guard too.
-		guardReplayRss("replay-rss-limit-parent");
+		checkParent();
 		if (actualDsnFile) env.OMP_SESSION_SQL_DSN_FILE = actualDsnFile;
 		result.modelsCompatDropped = await writeReplayModelsConfig(
 			path.join(env.PI_CODING_AGENT_DIR!, "models.yml"),
@@ -803,21 +852,9 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 					{ cwd, env, stdin: "pipe", stderr: "full" },
 				);
 				child = process;
-				// The child's resident set, sampled from /proc every 250 ms while it runs: this sandbox (gVisor) has no
-				// VmHWM, and its wait4 maxRSS is not the child's own (a `true` child reports about 150 MB). With the RSS
-				// each event records, it gives the child's peak to within one sample.
-				const statusFile = `/proc/${process.proc.pid}/status`;
-				const sampler = setInterval(() => {
-					let status: string;
-					try {
-						status = fs.readFileSync(statusFile, "utf8");
-					} catch {
-						return; // The child exited between two ticks.
-					}
-					const kib = /^VmRSS:\s+(\d+) kB$/m.exec(status)?.[1];
-					if (kib) sampledRss = Math.max(sampledRss, Number(kib) * 1024);
-				}, 250);
-				void process.exited.finally(() => clearInterval(sampler));
+				const watch = watchReplayRss(process.proc.pid, limitBytes, () => process.kill(undefined, -1));
+				childWatch = watch;
+				void process.exited.finally(() => watch.close());
 				const stderr = process.stderr;
 				if (stderr) stderrWritten = keepReplayStderr(stderr, input.processDir, "stderr", input.diagnose);
 				return {
@@ -864,7 +901,13 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 		await waitReceipt(path.join(input.processDir, "memory-ready"), child);
 		await Bun.write(path.join(input.processDir, "control.json"), JSON.stringify({ id: 1, name: "turn" }));
 		await waitReceipt(path.join(input.processDir, "control-1.done"), child);
-		await client.promptAndWait("Continue.", undefined, 120_000);
+		// On the full way the turn's compaction builds its record from every entry, which takes minutes on a session of
+		// a gigabyte: the turn has what remains of the run's limit, as the open has.
+		await client.promptAndWait(
+			"Continue.",
+			undefined,
+			Math.max(1, Math.floor(input.readyTimeoutMs - (performance.now() - spawnedAt))),
+		);
 		await client.waitForSettled(120_000);
 		// models.yml routes only the recorded model's provider to the replay host, so a completion
 		// that reached the stand-in is that provider's; its body must name the recorded model.
@@ -909,6 +952,7 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 		const stdin = child.stdin as { write(data: string): unknown; end(): unknown };
 		stdin.end();
 		result.exitCode = await child.exited;
+		checkParent();
 		// The compaction proof recomputes memory proofs over these bytes; the caller removes the copy once it is read.
 		const storedCopy = replayStoredCopy(input.processDir);
 		if (input.backend === "file") {
@@ -977,13 +1021,34 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 			if (result.compactionRecordFile && fs.existsSync(result.compactionRecordFile))
 				result.compactionRecordSizes = replayCompactionRecordSizes(result.compactionRecordFile);
 		}
-		const peakRss = events.reduce((peak, event) => Math.max(peak, event.rssBytes), sampledRss);
+		const peakRss = events.reduce((peak, event) => Math.max(peak, event.rssBytes), childWatch?.peakBytes ?? 0);
 		result.peakRssBytes = peakRss > 0 ? peakRss : null;
 		await stderrWritten?.catch(() => undefined);
 		fs.writeFileSync(path.join(input.processDir, "events-summary.json"), JSON.stringify(eventsSummary(events)), {
 			mode: 0o600,
 		});
 		result.services = readReplayServiceEvidence(input.runDir, services.serviceEventsFile);
+		// A way stopped past the limit gives no result, whatever its exit: its failure names the process and the limit.
+		parentWatch.close();
+		const parentOver = parentWatch.overLimitBytes;
+		const childOver = childWatch?.overLimitBytes ?? null;
+		result.rssLimit =
+			parentOver !== null
+				? { process: "parent", rssBytes: parentOver, limitBytes }
+				: childOver !== null
+					? { process: "child", rssBytes: childOver, limitBytes }
+					: null;
+		if (result.rssLimit) {
+			result.completed = false;
+			await Bun.write(
+				path.join(input.processDir, "failure.json"),
+				JSON.stringify({
+					code: `replay-rss-limit-${result.rssLimit.process}`,
+					rssMiB: Math.floor(result.rssLimit.rssBytes / 1048576),
+					limitMiB: limitBytes / 1048576,
+				}),
+			);
+		}
 		await Bun.write(input.resultFile, JSON.stringify(result));
 		await fs.promises.rm(sessionDir, { recursive: true, force: true });
 		await fs.promises.rm(cwdRoot, { recursive: true, force: true });

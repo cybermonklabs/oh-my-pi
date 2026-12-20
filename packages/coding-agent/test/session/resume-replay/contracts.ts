@@ -486,6 +486,12 @@ export interface ReplayProcessResult extends ReplayIdentity {
 	/** The child's peak resident set in bytes, sampled every 250 ms and at each event, or null when it wrote none. */
 	peakRssBytes?: number | null;
 	/**
+	 * The process that passed the run's RSS limit (OMP_TEST_REPLAY_RSS_LIMIT_MIB) and the sample that passed it: the
+	 * child, which the runner then hard-killed, or the runner itself, which then stopped the child and failed the way.
+	 * Null or absent where neither passed it.
+	 */
+	rssLimit?: { process: "child" | "parent"; rssBytes: number; limitBytes: number } | null;
+	/**
 	 * The compat keys (dotted paths under `compat`) the child's models.yml left out of the recorded descriptor because
 	 * the product's models.yml schema refuses them; the capability probe still compares the whole descriptor.
 	 */
