@@ -15,11 +15,13 @@ import { hindsightRecordedServer } from "@oh-my-pi/pi-coding-agent/hindsight/cli
 import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { fromCodes, HINDSIGHT_RETAIN_ENTRY_TYPE, retainedPosition, toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
 import { MEMORY_RECALL_MESSAGE_TYPE, persistRecall } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import { GOAL_MODE_CONTEXT_MESSAGE_TYPE, PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { appendConfig, appendSettings, FakeBank, Process } from "../hindsight-retain-harness";
+import { rolloverWriter } from "./composition-rollover";
 import {
 	ANTHROPIC_NATIVE_KEPT_NONE,
 	appendEveryKind,
@@ -209,7 +211,10 @@ function counterCall(manager: SessionManager, count: number): void {
 	manager.appendMessage({ ...toolResult(COUNTER_TOOL, { count }), toolCallId: id });
 }
 
-/** The core readers' own kinds the every-kind rounds do not write: cooldowns, prompts, rosters, Vibe, date and cwd. */
+/**
+ * The core readers' own kinds the every-kind rounds do not write: cooldowns, prompts and their holds, tool definitions,
+ * rosters, Vibe, date and cwd, image drops, autoresearch control and plan and goal mode notes.
+ */
 function appendCoreKinds(manager: SessionManager, round: number, written: PodSession): void {
 	manager.appendCustomEntry("model-cooldown", {
 		route: `anthropic/r${round}`,
@@ -219,6 +224,22 @@ function appendCoreKinds(manager: SessionManager, round: number, written: PodSes
 	const digest = `prompt-${round % 2}`;
 	manager.appendCustomEntry("system-prompt", { digest, blocks: [`prompt ${round}`] });
 	manager.appendCustomEntry("system-prompt-digest", digest);
+	// A hold of the prompt each round, one told in full, with a setting it names; the third round ends the other
+	// digest's hold.
+	manager.appendCustomEntry("system-prompt-hold", { digest, since: FIXED_NOW + round, ...(round === 2 && { toldInFull: true }) });
+	manager.appendCustomEntry("system-prompt-held-settings", {
+		digest,
+		hold: `hold-${round % 2}`,
+		settings: [{ id: `setting-${round}`, value: round }],
+	});
+	if (round === 3) manager.appendCustomEntry("system-prompt-hold-end", { digest: "prompt-0" });
+	// Tool definitions the branch stores: one name defined again each other round.
+	manager.appendCustomEntry("tool-definitions", [
+		{ name: `stored-tool-${round % 2}`, description: `stored in round ${round}`, parameters: { type: "object", properties: {} } },
+	]);
+	manager.appendCustomEntry("provider-image-drop", { version: 1, turn: `user#${round % 2}`, budget: 8, dropped: [`image-${round}`] });
+	manager.appendCustomEntry("autoresearch-control", round === 1 ? { mode: "on", goal: "the first goal" } : { mode: round === 2 ? "off" : "clear" });
+	manager.appendCustomMessageEntry(round % 2 ? PLAN_MODE_CONTEXT_MESSAGE_TYPE : GOAL_MODE_CONTEXT_MESSAGE_TYPE, `mode note ${round}`, false);
 	for (let n = 0; n < 3; n++) {
 		const block = `roster-block-${round}-${n}`;
 		written.rosterBlocks.push(block);
@@ -397,12 +418,14 @@ function repeatClaim(manager: SessionManager, scope: string, operation: string):
  * session moved from keeps an accepted doubt that no later union clears. The newest cut follows an older build's
  * last-turn marker of the scope, with no pending record behind it, that names an entry before the cut while the newest
  * message has no text, or a newer user message has text; or (`keeps-none-ended`) the compaction is written while the
- * pod's retain is in flight, so its marker lies after the cut.
+ * pod's retain is in flight, so its marker lies after the cut. With `rollover` (a `keeps` session), the newest compaction
+ * is the one the product's rollover writer writes under `compaction.experimentalContextManagement`, after a request over
+ * the 16 KiB a record keeps of a rollover request whole.
  */
 export async function generatePodSession(
 	dir: string,
 	newest: NewestCompaction,
-	options: { copyAfterCut?: boolean } = {},
+	options: { copyAfterCut?: boolean; rollover?: boolean } = {},
 ): Promise<PodSession> {
 	await declareResumeExtensions(dir);
 	const config = podHindsightConfig();
@@ -538,7 +561,8 @@ export async function generatePodSession(
 	if (newest === "keeps" || newest === "unreplayable") {
 		// The reply with text is followed by a call without text and its result, which an older build's last-turn retain
 		// names it after; then side calls, right before the newest compaction's first kept entry, another call.
-		manager.appendMessage(user("the request before the cut"));
+		// Under `rollover`, a request over the 16 KiB a bound keeps of a rollover request whole.
+		manager.appendMessage(user(`the request before the cut${options.rollover ? ` ${"r".repeat(20 * KiB)}` : ""}`));
 		const answer = manager.appendMessage(assistant("the answer before the cut", "anthropic"));
 		silentCall(manager, "call-after-answer");
 		manager.appendMessage({ ...toolResult("bash", undefined), toolCallId: "call-after-answer" });
@@ -547,9 +571,21 @@ export async function generatePodSession(
 		const firstKept = silentCall(manager, "call-before-cut");
 		manager.appendMessage({ ...toolResult("bash", undefined), toolCallId: "call-before-cut" });
 		written.heldShape = "assistant text";
-		newestId = manager.appendCompaction("summary two", undefined, firstKept, 1000, {
-			preserveData: newest === "unreplayable" ? OPENAI_NATIVE_COMPACTION : undefined,
-		});
+		if (options.rollover) {
+			// The product's writer under `compaction.experimentalContextManagement` picks its own cut.
+			const writer = await rolloverWriter();
+			try {
+				const rollover = await writer.write(manager);
+				if (!rollover) throw new Error("The rollover writer wrote no compaction");
+				newestId = rollover.id;
+			} finally {
+				writer.close();
+			}
+		} else {
+			newestId = manager.appendCompaction("summary two", undefined, firstKept, 1000, {
+				preserveData: newest === "unreplayable" ? OPENAI_NATIVE_COMPACTION : undefined,
+			});
+		}
 		appendEveryKind(manager, 4);
 		appendCoreKinds(manager, 3, written);
 		appendPluginKinds(manager, 3, written);

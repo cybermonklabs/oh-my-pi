@@ -308,7 +308,7 @@ function dateCwdQueries(path: readonly SessionEntry[]): Record<string, DateCwdCo
 	return queries;
 }
 
-const CASES: readonly ReducerCase[] = [
+export const CASES: readonly ReducerCase[] = [
 	{
 		reducer: modelContextReducer as unknown as AnySessionReducer,
 		queries: one,
