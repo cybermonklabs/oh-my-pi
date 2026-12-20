@@ -4907,7 +4907,8 @@ function resolveGraphImport(
 			const candidate = Bun.resolveSync(specifier, path.dirname(importerPath));
 			return hasSourceModuleExtension(candidate) ? realpathOrSelf(candidate) : null;
 		} catch {
-			return null;
+			// A compiled binary's `Bun.resolveSync` can fail for a file on disk.
+			return resolveSourceModuleFile(path.resolve(path.dirname(importerPath), specifier));
 		}
 	}
 	if (specifier.startsWith("#")) {
@@ -5202,6 +5203,10 @@ async function moduleRequiresNativeAddonUncached(modulePath: string): Promise<bo
 // table's, and a load's key of one outside that load's own graph reaches its
 // plain record ({@link servePlainPathRecord}).
 const keptGraphModules = new Set<string>();
+// The walk's text of each ES graph file of an in-flight load, by key: the load
+// owns the text its walk read until its entry settles, also when the file is
+// edited before a lazy reach. The first serve of a key consumes it.
+const pendingGraphSources = new Map<string, ExtensionGraphSources>();
 const COMMONJS_REQUIRE_GLOBAL = "__ompLegacyPiRequireGraphModule";
 const BIND_CREATE_REQUIRE_GLOBAL = "__ompLegacyPiBindCreateRequire";
 const BIND_NODE_MODULE_GLOBAL = "__ompLegacyPiBindNodeModule";
@@ -5586,7 +5591,10 @@ function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad, imported
 		definition = prepareGraphCommonJsDefinition(metadata, body, targetPath);
 	}
 	const nativeRequire = createRequire(definition.filename);
-	const ownedRequire = graphRequireCall(nativeRequire, owner);
+	// Bun names the base of an owned require in a missing module's require
+	// stack, so the base is the record's key; its user hooks get the key's
+	// plain path, since Bun cuts an importer's query before they run.
+	const ownedRequire = graphRequireCall(createRequire(metadata.key), owner);
 	const graphRequire = requireOfNativeLayout(nativeRequire, ownedRequire, getCommonJsRequirePrototype(nativeRequire));
 	const module = new NativeNodeModule(metadata.key);
 	module.filename = definition.filename;
@@ -6237,7 +6245,17 @@ function resolveImportInLoad(
 	}
 	if (RELATIVE_SPECIFIER.test(specifier) && !specifier.includes("?")) {
 		const target = resolveGraphImport(specifier, importerPath);
-		if (target !== null) return load.graph.modules.has(target) ? { key: loadRecordKey(load, target) } : null;
+		if (target !== null) {
+			if (!load.graph.modules.has(target)) return null;
+			// Bun splits a key at its first `?` and reads the path cut there, so a
+			// real path holding one is keyed by the `?`-free path that reaches it.
+			const spelled = path.resolve(path.dirname(importerPath), specifier);
+			if (target.includes("?") && !spelled.includes("?") && realpathOrSelf(spelled) === target) {
+				const tag = load.taggedModules.has(target) ? load.rank : null;
+				return { key: withLoadKey(stripWindowsExtendedLengthPathPrefix(spelled), tag, load.rank) };
+			}
+			return { key: loadRecordKey(load, target) };
+		}
 		if (!load.taggedModules.has(importerPath)) return null;
 		try {
 			const asset = Bun.resolveSync(specifier, path.dirname(importerPath));
@@ -6273,7 +6291,9 @@ function resolveRequireInLoad(load: LegacyPiLoad, specifier: string, basePath: s
 /**
  * `table.load` of `load`: a user hook's decision as it is; a graph CommonJS
  * file through its evaluator; a key of the load for another load's graph file
- * its plain record; null, Bun's read of the file's own text, for the rest.
+ * its plain record; an ES graph file of the load in flight whose file no longer
+ * holds the text its walk read, that text ({@link pendingGraphSources}); null,
+ * Bun's read of the file's own text, for the rest.
  */
 function loadForLoad(load: LegacyPiLoad, key: string, user: Contents | null, text: number): Contents | null {
 	if (user !== null) {
@@ -6284,7 +6304,22 @@ function loadForLoad(load: LegacyPiLoad, key: string, user: Contents | null, tex
 	if (!load.graph.modules.has(served.sourcePath)) {
 		return keptGraphModules.has(served.sourcePath) ? servePlainPathRecord(served) : null;
 	}
-	return load.graph.commonJs.has(served.sourcePath) ? serveGraphCommonJsModule(served, load, true) : null;
+	if (load.graph.commonJs.has(served.sourcePath)) return serveGraphCommonJsModule(served, load, true);
+	const walk = pendingGraphSources.get(key);
+	if (!walk) return null;
+	pendingGraphSources.delete(key);
+	const source = walk.readSync(served.sourcePath);
+	let current: string | undefined;
+	try {
+		current = readSourceSync(served.sourcePath);
+	} catch {
+		// A file that is gone or unreadable now still has the walk's text.
+	}
+	// Bun reads a file that still holds that text, so it types and compiles the
+	// file as its own load of the key does.
+	if (current === source) return null;
+	recordLoadText(load, key, text, source);
+	return { contents: source, loader: getLoader(served.sourcePath) };
 }
 
 /**
@@ -7162,9 +7197,10 @@ function exportsDefault(modulePath: string, source: string): boolean {
  * context's CommonJS record, which has the default that Bun gives a CommonJS
  * module unless its body is native-empty ({@link serveGraphCommonJsModule});
  * another loaded CommonJS record; the shape of the text Bun compiled under the
- * key ({@link recordLoadText}); else the file as it is now, which Bun reads for
- * the key. Undefined when that file cannot be read or scanned: no valid shape
- * exists, and the import of the record fails as Bun fails it.
+ * key ({@link recordLoadText}); the text an in-flight load's walk read for the
+ * key ({@link pendingGraphSources}); else the file as it is now, which Bun
+ * reads for the key. Undefined when that file cannot be read or scanned: no
+ * valid shape exists, and the import of the record fails as Bun fails it.
  */
 function recordExportsDefault(sourcePath: string, key: string): boolean | undefined {
 	const record = bunRequireCacheOf()[key];
@@ -7175,8 +7211,9 @@ function recordExportsDefault(sourcePath: string, key: string): boolean | undefi
 	if (record && !isUnloadedRequireRecord(record)) return true;
 	const served = servedDefaultExports.get(key);
 	if (served !== undefined) return served;
+	const walk = pendingGraphSources.get(key);
 	try {
-		return exportsDefault(sourcePath, readSourceSync(sourcePath));
+		return exportsDefault(sourcePath, walk ? walk.readSync(sourcePath) : readSourceSync(sourcePath));
 	} catch {
 		return undefined;
 	}
@@ -7577,12 +7614,20 @@ async function prepareLegacyPiLoad(
 			dropPlainPathRecord(modulePath);
 		}
 	}
+	const pendingKeys: string[] = [];
+	for (const modulePath of files.modules) {
+		if (files.commonJs.has(modulePath)) continue;
+		const key = loadRecordKey(load, modulePath);
+		pendingGraphSources.set(key, graph.sources);
+		pendingKeys.push(key);
+	}
 	inFlightLegacyPiLoads.add(load);
 	reconcilePlainRecords(files.modules);
 	return {
 		load,
 		nativeRefusal: graph.nativeRefusal,
 		clear() {
+			for (const key of pendingKeys) pendingGraphSources.delete(key);
 			for (const metadata of load.commonJs.modules.values()) delete metadata.definition;
 			inFlightLegacyPiLoads.delete(load);
 			reconcilePlainRecords(load.graph.modules);
