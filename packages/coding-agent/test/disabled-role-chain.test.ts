@@ -91,7 +91,7 @@ describe("a role whose every model is on a disabled provider", () => {
 		spawn?: string;
 		/** Register an enabled fallback provider only while creating the session. */
 		lateExtension?: boolean;
-		/** Model ids of an enabled models.yml provider `mux`, keyed when `keys` names it. */
+		/** Model ids of an enabled models.yml provider `mux`, which always has a key (`MUX_KEY`, written with it). */
 		mux?: string[];
 	}
 
