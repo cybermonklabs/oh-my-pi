@@ -19,6 +19,7 @@ import { CURRENT_SESSION_VERSION, type SessionEntry } from "@oh-my-pi/pi-coding-
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
 	SessionManager,
+	SessionMoveRefusedError,
 	type SessionPersistenceNotice,
 	WRITE_CONFLICT_READ,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -28,6 +29,7 @@ import {
 	SessionReadConflictError,
 	type SessionFileIdentity,
 	type SessionStorage,
+	type SessionStorageWriter,
 	tryAcquireSessionLease,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -499,6 +501,90 @@ describe("conflict recovery of a session file another writer renamed over at the
 		});
 		await ours.close();
 	});
+
+	it("reads the source back when another writer renamed a file of the size it expects over it just before a move copies it across filesystems, and moves that file's entries", async () => {
+		using dir = TempDir.createSync("@omp-conflict-replaced-");
+		const file = await paddedSession(dir);
+		const original = fs.readFileSync(file, "utf8");
+		const theirs = await open(file, new FileSessionStorage());
+		const theirTurn = theirs.appendMessage(userTurn("their turn"));
+		await theirs.close();
+		const replacement = shrunkToLoadedSize(file, Buffer.byteLength(original));
+		renameOver(file, original);
+		const storage = new ReplacedBeforeCrossDeviceCopy();
+		const ours = await open(file, storage);
+		storage.replace = () => renameOver(file, replacement);
+		const reads = conflictReads();
+		const cwd = movedDirectory(dir);
+
+		await ours.moveTo(cwd, cwd);
+		const moved = ours.getSessionFile()!;
+
+		expect({
+			replaced: storage.replace === undefined,
+			reads: conflictReads() - reads,
+			moved,
+			stored: recordedIds(moved).includes(theirTurn),
+			source: fs.existsSync(file),
+		}).toEqual({
+			replaced: true,
+			reads: 1,
+			moved: path.join(cwd, path.basename(file)),
+			stored: true,
+			source: false,
+		});
+		await ours.close();
+	});
+
+	it("refuses a move across filesystems, and changes neither path, when another session's file was renamed over the source just before the copy", async () => {
+		using dir = TempDir.createSync("@omp-conflict-replaced-");
+		const file = await paddedSession(dir);
+		const another = fs.readFileSync(await paddedSession(dir), "utf8");
+		const storage = new ReplacedBeforeCrossDeviceCopy();
+		const ours = await open(file, storage);
+		storage.replace = () => renameOver(file, another);
+		const reads = conflictReads();
+		const cwd = movedDirectory(dir);
+
+		const refusal = await ours.moveTo(cwd, cwd).catch((error: unknown) => error);
+
+		expect({
+			refused: refusal instanceof SessionMoveRefusedError,
+			reads: conflictReads() - reads,
+			sessionFile: ours.getSessionFile(),
+			source: fs.readFileSync(file, "utf8") === another,
+			destination: fs.existsSync(path.join(cwd, path.basename(file))),
+		}).toEqual({ refused: true, reads: 1, sessionFile: file, source: true, destination: false });
+		await ours.close();
+	});
+
+	it("reads the file back at an append when another writer renamed a file of the size it expects over it after the append checked the file", async () => {
+		using dir = TempDir.createSync("@omp-conflict-replaced-");
+		const file = await paddedSession(dir);
+		const original = fs.readFileSync(file, "utf8");
+		const theirs = await open(file, new FileSessionStorage());
+		const theirTurn = theirs.appendMessage(userTurn("their turn"));
+		await theirs.close();
+		const replacement = shrunkToLoadedSize(file, Buffer.byteLength(original));
+		renameOver(file, original);
+		const storage = new ReplacedBeforeAppend();
+		const ours = await open(file, storage);
+		storage.replace = () => renameOver(file, replacement);
+		const reads = conflictReads();
+
+		const ourTurn = ours.appendMessage(userTurn("our turn"));
+		const atAppend = {
+			replaced: storage.replace === undefined,
+			reads: conflictReads() - reads,
+			held: ours.getEntry(theirTurn) !== undefined,
+		};
+		await ours.close();
+
+		expect({ atAppend, stored: [theirTurn, ourTurn].filter(id => recordedIds(file).includes(id)).length }).toEqual({
+			atAppend: { replaced: true, reads: 1, held: true },
+			stored: 2,
+		});
+	});
 });
 
 /** File storage that runs `replace` once, right after its next range read returned. */
@@ -521,6 +607,40 @@ class CrossDeviceStorage extends FileSessionStorage {
 	}
 }
 
+/** Cross-device file storage that runs `replace` once, just before a move falls back to its copy. */
+class ReplacedBeforeCrossDeviceCopy extends CrossDeviceStorage {
+	replace: (() => void) | undefined;
+
+	override rename(): Promise<void> {
+		const replace = this.replace;
+		this.replace = undefined;
+		replace?.();
+		return super.rename();
+	}
+}
+
+/** File storage whose writers run `replace` once, just before their next append takes the writer's lock. */
+class ReplacedBeforeAppend extends FileSessionStorage {
+	replace: (() => void) | undefined;
+
+	override openWriter(
+		fpath: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; expectedIdentity?: () => string },
+	): SessionStorageWriter {
+		const writer = super.openWriter(fpath, options);
+		const appendSync = writer.appendSync?.bind(writer);
+		if (appendSync) {
+			writer.appendSync = line => {
+				const replace = this.replace;
+				this.replace = undefined;
+				replace?.();
+				appendSync(line);
+			};
+		}
+		return writer;
+	}
+}
+
 /** File storage whose first rename waits for `release` once it landed (`renamed`). */
 class PausedRenameStorage extends FileSessionStorage {
 	readonly renamed = Promise.withResolvers<void>();
@@ -538,6 +658,18 @@ function movedDirectory(dir: TempDir): string {
 	const cwd = dir.join("moved");
 	fs.mkdirSync(cwd);
 	return cwd;
+}
+
+/** File storage that runs `replace` once, just before its next atomic publish stages its body. */
+class ReplacedBeforeAtomicPublish extends FileSessionStorage {
+	replace: (() => void) | undefined;
+
+	override async writeLinesAtomic(fpath: string, lines: Iterable<string>, options?: WriteTextAtomicOptions) {
+		const replace = this.replace;
+		this.replace = undefined;
+		replace?.();
+		return super.writeLinesAtomic(fpath, lines, options);
+	}
 }
 
 /** File storage whose first atomic publish, once it landed (`published`), waits for `release` before it returns. */
@@ -595,6 +727,21 @@ const OWN_WRITES: Record<string, () => OwnWrite> = {
 			return manager;
 		},
 	}),
+	"an atomic rewrite a synchronous rewrite superseded before its acknowledgement returned": () => {
+		const storage = new GatedAfterAtomicPublish();
+		return {
+			storage,
+			run: async manager => {
+				const rewriting = manager.rewriteEntries();
+				await storage.published.promise;
+				manager.appendCustomEntry("written-while-the-rewrite-returns", {});
+				manager.flushSync();
+				storage.release.resolve();
+				await rewriting;
+				return manager;
+			},
+		};
+	},
 	"an atomic rewrite a refused synchronous rewrite superseded after it landed": () => {
 		const storage = new GatedAfterAtomicPublish();
 		return {
@@ -705,6 +852,65 @@ describe("a session's own writes keep the file its next write expects", () => {
 		});
 	}
 
+	it("reports no persistence error and reads nothing back for an entry recorded while a move across filesystems removes its staged copy", async () => {
+		using dir = TempDir.createSync("@omp-own-writes-");
+		const file = await paddedSession(dir);
+		const manager = await open(file, new CrossDeviceStorage());
+		const errors: Error[] = [];
+		manager.onPersistenceError(error => errors.push(error));
+		const removing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const unlink = fs.promises.unlink;
+		vi.spyOn(fs.promises, "unlink").mockImplementation(async target => {
+			if (String(target).endsWith(".move")) {
+				removing.resolve();
+				await release.promise;
+			}
+			return unlink(target);
+		});
+		const reads = conflictReads();
+		try {
+			const cwd = movedDirectory(dir);
+			const moving = manager.moveTo(cwd, cwd);
+			await removing.promise;
+			const written = manager.appendMessage(userTurn("written while the move removes its staged copy"));
+			release.resolve();
+			await moving;
+
+			expect({
+				errors,
+				reads: conflictReads() - reads,
+				stored: recordedIds(manager.getSessionFile()!).includes(written),
+			}).toEqual({ errors: [], reads: 0, stored: true });
+		} finally {
+			release.resolve();
+			vi.restoreAllMocks();
+		}
+		await manager.close();
+	});
+
+	it("reads nothing back at the writes after a synchronous rewrite superseded an authoritative repair before the repair's acknowledgement returned", async () => {
+		using dir = TempDir.createSync("@omp-own-writes-");
+		const file = await paddedSession(dir);
+		const storage = new GatedAfterAtomicPublish();
+		const manager = await open(file, storage);
+		const reads = conflictReads();
+		const repairing = manager.recoverPersistenceFromCurrentState().catch((error: unknown) => error);
+		await storage.published.promise;
+		const superseding = manager.appendCustomEntry("written-while-the-repair-returns", {});
+		storage.release.resolve();
+		await repairing;
+
+		const appended = manager.appendMessage(userTurn("appended after"));
+		await manager.flush();
+		await manager.close();
+
+		expect({
+			reads: conflictReads() - reads,
+			stored: recordedIds(file).filter(id => id === superseding || id === appended),
+		}).toEqual({ reads: 0, stored: [superseding, appended] });
+	});
+
 	it("reads nothing back as an atomic batch whose publish landed without its acknowledgement rolls back", async () => {
 		using dir = TempDir.createSync("@omp-own-writes-");
 		const file = await paddedSession(dir);
@@ -727,6 +933,38 @@ describe("a session's own writes keep the file its next write expects", () => {
 			held: manager.getEntry(staged) !== undefined,
 			stored: recordedIds(file).filter(id => id === staged || id === appended),
 		}).toEqual({ reads: 0, held: false, stored: [appended] });
+	});
+
+	it("does not send a held transcript over a file of the same size another writer renamed over it after the send read it", async () => {
+		using dir = TempDir.createSync("@omp-own-writes-");
+		const file = await paddedSession(dir);
+		const storage = new ReplacedBeforeAtomicPublish();
+		const manager = await open(file, storage);
+		const disk = installFullDisk(fpath => fpath === file);
+		try {
+			manager.appendMessage(assistant("an answer the store refuses"));
+			await expect(manager.close()).rejects.toThrow();
+			disk.full = false;
+			let replacement = "";
+			storage.replace = () => {
+				replacement = fs.readFileSync(file, "utf8").replace('"content":"first"', '"content":"FIRST"');
+				renameOver(file, replacement);
+			};
+			// A close that lands sends each transcript the store refused.
+			const other = SessionManager.create(dir.path(), dir.join("other"), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			other.appendMessage(assistant("another session's answer lands"));
+			await other.close();
+
+			expect({
+				replaced: storage.replace === undefined,
+				kept: fs.readFileSync(file, "utf8") === replacement,
+				holds: manager.holdsTranscript(),
+			}).toEqual({ replaced: true, kept: true, holds: false });
+		} finally {
+			vi.restoreAllMocks();
+		}
 	});
 
 	it("reads nothing back at the writes after the send of a transcript its refused close held", async () => {

@@ -1236,7 +1236,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		let userTurns = this.lastRetainedTurn;
 		try {
 			for (;;) {
-				if (this.#keepOtherWriters(sessionManager) === undefined) return;
+				if ((await this.#keepOtherWritersSettled(sessionManager)) === undefined) return;
 				if (!this.#ownsSession(sessionManager, ownership)) return;
 				let read = await readMemoryTranscript(
 					sessionManager,
@@ -1336,6 +1336,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				);
 				const kept = this.#keepOtherWriters(sessionManager);
 				if (kept === undefined) return;
+				if (kept instanceof Promise) await kept;
 				if (kept) continue;
 				if (!this.#ownsSession(sessionManager, ownership)) return;
 				const latest = sessionManager.readReducer(
@@ -1532,18 +1533,31 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	/**
 	 * Keeps what another process appended to the session file since this one loaded it, before a retain builds a
 	 * claim from what this one holds: a claim built on less can repeat that process's operation id and its window.
-	 * Whether it kept any; undefined where this run must stop, as another process holds the session, or appended what
-	 * this one could not keep, which its next write reads back and the next retain claims on.
+	 * Whether it kept any; while the session manager's own whole rewrite or move is in flight, which reads back what
+	 * another process left when it meets it, a promise that settles with it, after which the caller reads the session
+	 * again; undefined where this run must stop, as another process holds the session, or appended what this one could
+	 * not keep, which its next write reads back and the next retain claims on.
 	 */
-	#keepOtherWriters(sessionManager: SessionManager): boolean | undefined {
+	#keepOtherWriters(sessionManager: SessionManager): boolean | Promise<void> | undefined {
 		const kept = sessionManager.adoptEntriesWrittenElsewhere();
 		if (kept === "unadopted") {
+			const ownWrite = sessionManager.ownWholeWriteSettled();
+			if (ownWrite) return ownWrite;
 			logger.debug("Hindsight: append retain waits for the entries another process appended to be read back", {
 				providerSessionId: this.sessionId,
 				sessionFile: sessionManager.getSessionFile(),
 			});
 		}
 		return kept === "elsewhere" || kept === "unadopted" ? undefined : kept === "adopted";
+	}
+
+	/** {@link #keepOtherWriters} once no whole rewrite or move of the session manager's own is in flight. */
+	async #keepOtherWritersSettled(sessionManager: SessionManager): Promise<boolean | undefined> {
+		for (;;) {
+			const kept = this.#keepOtherWriters(sessionManager);
+			if (!(kept instanceof Promise)) return kept;
+			await kept;
+		}
 	}
 
 	/**
@@ -1558,7 +1572,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	): Promise<void> {
 		const { documentId } = claim;
 		const { scope } = ownership;
-		if (this.#keepOtherWriters(sessionManager) === undefined) return;
+		if ((await this.#keepOtherWritersSettled(sessionManager)) === undefined) return;
 		const read = await readMemoryTranscript(
 			sessionManager,
 			{ scope, documentId, documentText: true, hasEntry: claim.lastEntryId },

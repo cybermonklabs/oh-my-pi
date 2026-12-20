@@ -154,17 +154,24 @@ export function writeFileAtomicallySync(filePath: string, content: string, mode:
  * Move a live file across devices without exposing a partial destination.
  * The source remains authoritative while the copy is staged. Publication and
  * source removal are synchronous so in-process writers cannot land between them.
- * Resolves to the stats of the copy published at `destination`, taken from the
- * staged copy before anything else could reach it.
+ * `checkSource` gets the source's stats before each copy and throws to refuse
+ * the move, which then leaves both paths as they were. A source that changed
+ * between that check and its removal is copied again. `moved` gets the stats
+ * of the copy published at `destination`, taken from the staged copy before
+ * anything else could reach it, in the same synchronous step that publishes it
+ * and removes the source, so no other work runs between the move and its report.
  */
-export async function moveFileAcrossDevices(source: string, destination: string): Promise<fs.BigIntStats> {
+export async function moveFileAcrossDevices(
+	source: string,
+	destination: string,
+	hooks: { checkSource: (stats: fs.BigIntStats) => void; moved: (copy: fs.BigIntStats) => void },
+): Promise<void> {
 	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
 	try {
 		for (;;) {
 			const before = fs.statSync(source, { bigint: true });
+			hooks.checkSource(before);
 			await fs.promises.copyFile(source, staging);
-			const after = fs.statSync(source, { bigint: true });
-			if (before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs) continue;
 			// Flush the completed copy before making it discoverable. Neither the
 			// temporary copy nor an existing destination is ever a live write target.
 			const fd = fs.openSync(staging, "r+");
@@ -175,6 +182,9 @@ export async function moveFileAcrossDevices(source: string, destination: string)
 			} finally {
 				fs.closeSync(fd);
 			}
+			// Stat after the flush, which can take long, so the source removed below is the one the check above passed.
+			const after = fs.statSync(source, { bigint: true });
+			if (before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs) continue;
 			fs.linkSync(staging, destination);
 			try {
 				fs.unlinkSync(source);
@@ -182,7 +192,8 @@ export async function moveFileAcrossDevices(source: string, destination: string)
 				fs.unlinkSync(destination);
 				throw error;
 			}
-			return copied;
+			hooks.moved(copied);
+			return;
 		}
 	} finally {
 		await fs.promises.unlink(staging).catch(error => {

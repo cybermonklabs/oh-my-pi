@@ -10,6 +10,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { BUILTIN_TOOLS, HIDDEN_TOOLS, MemoryRecallTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger, type TempDir } from "@oh-my-pi/pi-utils";
 import recallSourceFactsFixture from "./fixtures/hindsight-1.2.0/recall_source_facts.json";
@@ -39,6 +41,7 @@ import {
 	Process,
 	reopen,
 	requestsWhileOn,
+	rewriteReply,
 	sessionFileOf,
 	startClock,
 	stopClock,
@@ -182,6 +185,21 @@ function expectInOrder(text: string, values: readonly string[]): void {
 		const idx = text.indexOf(value, cursor);
 		expect(idx).toBeGreaterThanOrEqual(0);
 		cursor = idx + value.length;
+	}
+}
+
+/** File storage whose next atomic publish once `armed` lands (`published`), then waits for `release` before it returns. */
+class GatedAfterAtomicPublish extends FileSessionStorage {
+	armed = false;
+	readonly published = Promise.withResolvers<void>();
+	readonly release = Promise.withResolvers<void>();
+
+	override async writeLinesAtomic(fpath: string, lines: Iterable<string>, options?: WriteTextAtomicOptions) {
+		await super.writeLinesAtomic(fpath, lines, options);
+		if (!this.armed) return;
+		this.armed = false;
+		this.published.resolve();
+		await this.release.promise;
 	}
 }
 
@@ -780,6 +798,47 @@ describe("Hindsight append retain", () => {
 		expect(enqueued[0]?.async).toBe(true);
 		expectUuid(enqueued[0]?.operationId);
 		expect(bank.documents.size).toBe(1);
+		expectEachOnce(bank, [...turn("one"), ...turn("two")]);
+	});
+
+	it("/memory enqueue while the session's own whole rewrite returns sends the document whole once it returned", async () => {
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const storage = new GatedAfterAtomicPublish();
+		const omp = new Process(SessionManager.create(dir.path(), dir.join("sessions"), storage), bank, appendConfig());
+		const headerId = headerIdOf(omp);
+		omp.userTurn("question one");
+		await omp.endTurn();
+		omp.userTurn("question two");
+		await omp.endTurn();
+		const docId = expectAppendDocumentId(bank.requests[0]?.documentId, headerId);
+		const adopt = omp.sessionManager.adoptEntriesWrittenElsewhere.bind(omp.sessionManager);
+		const answers: string[] = [];
+		const asked = Promise.withResolvers<void>();
+		vi.spyOn(omp.sessionManager, "adoptEntriesWrittenElsewhere").mockImplementation(() => {
+			const answer = adopt();
+			answers.push(answer);
+			asked.resolve();
+			return answer;
+		});
+		const from = bank.requests.length;
+		// An edit in place changes the body's length: until the rewrite returns, the file measures other than recorded.
+		rewriteReply(omp.sessionManager, "reply to question one", "reply to question one, edited in place");
+		storage.armed = true;
+
+		const rewriting = omp.sessionManager.rewriteEntries();
+		await storage.published.promise;
+		const enqueued = omp.enqueue();
+		await asked.promise;
+		storage.release.resolve();
+		await rewriting;
+		await enqueued;
+		await omp.exit();
+
+		expect({
+			firstAnswer: answers[0],
+			sent: bank.requests.slice(from).map(request => [request.documentId, request.updateMode]),
+		}).toEqual({ firstAnswer: "unadopted", sent: [[docId, "replace"]] });
 		expectEachOnce(bank, [...turn("one"), ...turn("two")]);
 	});
 

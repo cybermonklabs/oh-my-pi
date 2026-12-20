@@ -933,7 +933,16 @@ export interface SessionStorage {
 	 * cross-process conditional-delete primitive must skip opportunistic GC.
 	 */
 	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
-	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
+	/**
+	 * `expectedIdentity`, on a store that names its files ({@link identifySync}), gives the identity the file at the
+	 * path must have when an append lands, read under the writer's publish lock: an append that finds another file
+	 * there throws {@link SessionWriteConflictError} (`replaced`) and writes nothing. A store that names no files
+	 * ignores it.
+	 */
+	openWriter(
+		path: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; expectedIdentity?: () => string },
+	): SessionStorageWriter;
 	/**
 	 * Wait for every backing write scheduled by this storage to become durably
 	 * visible. Sync backends (file, memory) return immediately because their
@@ -1023,6 +1032,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	#heldIdentity: { ino: bigint; dev: bigint } | undefined;
 	#fpath: string;
 	#publishLock: ((append: () => void, landed: () => boolean) => void) | undefined;
+	#expectedIdentity: (() => string) | undefined;
 	#closed = false;
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
@@ -1032,11 +1042,13 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		options?: {
 			flags?: "a" | "w";
 			onError?: (err: Error) => void;
+			expectedIdentity?: () => string;
 			publishLock?: (append: () => void, landed: () => boolean) => void;
 		},
 	) {
 		this.#fpath = fpath;
 		this.#publishLock = options?.publishLock;
+		this.#expectedIdentity = options?.expectedIdentity;
 		this.#onError = options?.onError;
 		const flags = options?.flags ?? "a";
 		// Ensure parent directory exists
@@ -1065,7 +1077,10 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * A publish that renamed a fresh file over the session path leaves this
 	 * writer's descriptor on the orphaned previous inode, where the append would
 	 * be silently lost. Under the publish lock no cooperating replacement can
-	 * interleave, so re-open the live path when its identity changed.
+	 * interleave, so re-open the live path when its identity changed. A file at
+	 * the path other than the one the session expects (`expectedIdentity`) is
+	 * neither followed nor written: the append throws
+	 * {@link SessionWriteConflictError} (`replaced`).
 	 *
 	 * Returns the size of the descriptor the next write appends to: while the
 	 * path still names the held file, the one path identity read serves both the
@@ -1075,6 +1090,11 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		const held = this.#heldFile();
 		const live = statPathByHandle(this.#fpath);
 		if (!live) return fs.fstatSync(this.#fd).size;
+		const expected = this.#expectedIdentity?.();
+		if (expected !== undefined && fileIdentity(live) !== expected) {
+			const size = Number(live.size);
+			throw new SessionWriteConflictError(this.#fpath, size, size, true);
+		}
 		if (live.ino === held.ino && live.dev === held.dev) return Number(live.size);
 		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
 		writerRegistry.unregister(this);
@@ -1172,6 +1192,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 				this.#writeNow(line, fs.fstatSync(this.#fd).size);
 			}
 		} catch (err) {
+			// A refused precondition wrote nothing to the file at the path: no later append can follow a gap there.
+			if (err instanceof SessionWriteConflictError) throw err;
 			throw this.#recordError(err);
 		}
 	}
@@ -2565,7 +2587,10 @@ export class FileSessionStorage implements SessionStorage {
 		return Promise.resolve();
 	}
 
-	openWriter(fpath: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
+	openWriter(
+		fpath: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; expectedIdentity?: () => string },
+	): SessionStorageWriter {
 		const lockPath = this.#publishLockPath(fpath);
 		const gatePath = this.#osGatePath(lockPath);
 		return new FileSessionStorageWriter(fpath, {
