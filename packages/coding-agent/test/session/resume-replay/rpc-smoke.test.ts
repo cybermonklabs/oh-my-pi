@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "../../../src/config/settings";
 import { loadExtensions } from "../../../src/extensibility/extensions/loader";
@@ -16,6 +17,7 @@ import { assistant } from "../resume-tail-fixture";
 import { ReplayPositionOracle } from "./position-oracle";
 import { scanReplayFile } from "./prefix-storage";
 import type { ReplayCompactionProof, ReplayLine, ReplayManifest, ReplayProcessInput, ReplayStop } from "./contracts";
+import { REPLAY_CONTROLS, type ReplayControlName, replayControl, replayRunIdentity, replaySwitch } from "./controls";
 import { replayDiscoveryOverlay } from "./discovery-overlay";
 import { digest } from "./process-observer";
 import {
@@ -28,15 +30,107 @@ import {
 import { startReplayPostgres, startReplayServices } from "./services";
 import { replayEligibility } from "./stop-selection";
 import { accountReplay } from "./accounting";
-import { type ReplayVerdictRun, verdictForReplay } from "./verdict";
+import { evaluateReplayStop, type ReplayStopReceipt, type ReplayVerdictRun, verdictForReceipts } from "./verdict";
 
 const enabled = process.env.OMP_TEST_REPLAY_SMOKE === "1";
 
+const KEPT_QUESTION = "Synthetic kept question.";
+
+/** The synthetic session through the turn before its compaction, as `cwd`'s manager writes it into `sessions`. */
+async function writeSyntheticExport(
+	cwd: string,
+	sessions: string,
+	model: Model,
+	scope: string,
+	stage: "process" | "compaction",
+): Promise<{ manager: SessionManager; kept: string }> {
+	const manager = SessionManager.create(cwd, sessions, new FileSessionStorage(), { suppressBreadcrumb: true });
+	manager.appendSessionInit({
+		systemPrompt: ["Synthetic replay fixture."],
+		task: "Synthetic replay task.",
+		tools: ["read", "write"],
+	});
+	manager.appendModelChange(`${model.provider}/${model.id}`);
+	await manager.ensureOnDisk();
+	for (let index = 0; index < 4; index++)
+		manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
+	manager.appendCustomEntry("legion-phase-stall", { state: "working", count: 0, reported: false, lastMessage: "" });
+	manager.appendMessage({ role: "user", content: "Synthetic prior question.", timestamp: Date.now() });
+	const prior = manager.appendMessage(assistant("Synthetic prior answer.", model.provider, model.id));
+	const document = appendDocumentId(manager.getSessionId(), scope);
+	persistAppendClaim(manager, {
+		version: 1,
+		scopeCodes: toCodes(scope),
+		lastEntryCodes: toCodes(prior),
+		documentCodes: toCodes(document),
+		operationCodes: toCodes("00000000-0000-5000-8000-000000000001"),
+		replace: true,
+		parts: ["Synthetic prior transcript."],
+		sourceTime: Date.now(),
+		sessionIdCodes: toCodes(manager.getSessionId()),
+		metadata: {},
+		entities: [],
+	});
+	persistAppendMarker(manager, {
+		version: 1,
+		scopeCodes: toCodes(scope),
+		lastEntryCodes: toCodes(prior),
+		documentCodes: toCodes(document),
+		lastOperationCodes: toCodes("00000000-0000-5000-8000-000000000001"),
+		openOperationCodes: [],
+		replaceNext: false,
+		refused: false,
+		entities: [],
+		entityClaims: 1,
+	});
+	const kept = manager.appendMessage({ role: "user", content: KEPT_QUESTION, timestamp: Date.now() });
+	manager.appendMessage(assistant("Synthetic kept answer.", model.provider, model.id));
+	// A recorded compaction fires with a full window, so its kept context is large enough for snapcompact to
+	// reduce it. Ten pairs of about 40 KB stay inside the head's first 512 KiB window back from the end.
+	if (stage === "compaction")
+		for (let index = 0; index < 10; index++) {
+			manager.appendMessage({
+				role: "user",
+				timestamp: Date.now(),
+				content: Array.from(
+					{ length: 700 },
+					(_, line) => `Synthetic replay context ${index}.${line}: the kept window carries this line.`,
+				).join("\n"),
+			});
+			manager.appendMessage(assistant(`Synthetic context answer ${index}.`, model.provider, model.id));
+		}
+	await manager.flush();
+	return { manager, kept };
+}
+
+/** A copy of the export another smoke wrote, opened from `sessions`, and the id of its kept question. */
+async function openSyntheticExport(
+	exported: string,
+	sessions: string,
+): Promise<{ manager: SessionManager; kept: string }> {
+	const file = path.join(sessions, path.basename(exported));
+	fs.mkdirSync(sessions, { recursive: true });
+	fs.copyFileSync(exported, file);
+	const question = [...scanReplayFile(file)].find(
+		({ entry }) =>
+			entry.type === "message" && entry.message.role === "user" && entry.message.content === KEPT_QUESTION,
+	);
+	if (!question?.line.id) throw new Error("smoke-export-kept-missing");
+	const manager = await SessionManager.open(file, sessions, new FileSessionStorage(), { suppressBreadcrumb: true });
+	return { manager, kept: question.line.id };
+}
+
+/**
+ * The synthetic stop's manifest: its export, the session through the turn before its compaction, written here or
+ * taken from `exported`, and its work, the export with its compaction, whose record the plugins loaded here build.
+ * A scratch-copy control and its switch-off run so share one export and differ in their records alone.
+ */
 export async function syntheticReplayManifest(
 	root: string,
 	plugins: string[],
 	legionRoot: string,
 	stage: "process" | "compaction" = "process",
+	exported?: string,
 ): Promise<{ manifest: ReplayManifest; file: string }> {
 	const cwd = path.join(root, "seed", "legion");
 	fs.mkdirSync(cwd, { recursive: true });
@@ -71,73 +165,22 @@ export async function syntheticReplayManifest(
 	registerCarryRule("test.memory-window-padding", "none");
 	const model = getBundledModel("anthropic", "claude-opus-5-5");
 	if (!model) throw new Error("smoke-model-unavailable");
-	const manager = SessionManager.create(cwd, path.join(root, "seed-sessions"), new FileSessionStorage(), {
-		suppressBreadcrumb: true,
-	});
-	manager.appendSessionInit({
-		systemPrompt: ["Synthetic replay fixture."],
-		task: "Synthetic replay task.",
-		tools: ["read", "write"],
-	});
-	manager.appendModelChange(`${model.provider}/${model.id}`);
-	await manager.ensureOnDisk();
-	for (let index = 0; index < 4; index++)
-		manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
-	manager.appendCustomEntry("legion-phase-stall", { state: "working", count: 0, reported: false, lastMessage: "" });
-	manager.appendMessage({ role: "user", content: "Synthetic prior question.", timestamp: Date.now() });
-	const prior = manager.appendMessage(assistant("Synthetic prior answer.", model.provider, model.id));
 	const scope = JSON.stringify(["hindsight", "http://hindsight.replay.invalid", "replay", ["project:legion"]]);
-	const document = appendDocumentId(manager.getSessionId(), scope);
-	persistAppendClaim(manager, {
-		version: 1,
-		scopeCodes: toCodes(scope),
-		lastEntryCodes: toCodes(prior),
-		documentCodes: toCodes(document),
-		operationCodes: toCodes("00000000-0000-5000-8000-000000000001"),
-		replace: true,
-		parts: ["Synthetic prior transcript."],
-		sourceTime: Date.now(),
-		sessionIdCodes: toCodes(manager.getSessionId()),
-		metadata: {},
-		entities: [],
-	});
-	persistAppendMarker(manager, {
-		version: 1,
-		scopeCodes: toCodes(scope),
-		lastEntryCodes: toCodes(prior),
-		documentCodes: toCodes(document),
-		lastOperationCodes: toCodes("00000000-0000-5000-8000-000000000001"),
-		openOperationCodes: [],
-		replaceNext: false,
-		refused: false,
-		entities: [],
-		entityClaims: 1,
-	});
-	const kept = manager.appendMessage({ role: "user", content: "Synthetic kept question.", timestamp: Date.now() });
-	manager.appendMessage(assistant("Synthetic kept answer.", model.provider, model.id));
-	// A recorded compaction fires with a full window, so its kept context is large enough for snapcompact to
-	// reduce it. Ten pairs of about 40 KB stay inside the head's first 512 KiB window back from the end.
-	if (stage === "compaction")
-		for (let index = 0; index < 10; index++) {
-			manager.appendMessage({
-				role: "user",
-				timestamp: Date.now(),
-				content: Array.from(
-					{ length: 700 },
-					(_, line) => `Synthetic replay context ${index}.${line}: the kept window carries this line.`,
-				).join("\n"),
-			});
-			manager.appendMessage(assistant(`Synthetic context answer ${index}.`, model.provider, model.id));
-		}
-	await manager.flush();
+	const sessions = path.join(root, "seed-sessions");
+	const { manager, kept } = exported
+		? await openSyntheticExport(exported, sessions)
+		: await writeSyntheticExport(cwd, sessions, model, scope, stage);
+	const exportFile = exported ?? path.join(root, "export.jsonl");
+	const work = manager.getSessionFile();
+	if (!work) throw new Error("smoke-session-file-missing");
+	if (!exported) fs.copyFileSync(work, exportFile);
+	const exportBytes = await Bun.file(exportFile).bytes();
 	// Recorded pod compactions carry method "snapcompact" (s5: 63 of 63, s1: 131 of 132), so the fixture records it too.
 	const compactionId = manager.appendCompaction("Synthetic summary.", undefined, kept, 100, { method: "snapcompact" });
 	await manager.flush();
 	const compaction = manager.getEntry(compactionId) as CompactionEntry;
 	if (!compaction.resume?.ids || compaction.resumeLeftOut) throw new Error("smoke-genuine-record-missing");
 	const sessionId = manager.getSessionId();
-	const work = manager.getSessionFile();
-	if (!work) throw new Error("smoke-session-file-missing");
 	await manager.close();
 	const bytes = await Bun.file(work).bytes();
 	if (bytes.length <= 1024 * 1024) throw new Error("smoke-partial-fixture-too-small");
@@ -166,6 +209,7 @@ export async function syntheticReplayManifest(
 		[],
 	);
 	if (!walk.eligible) throw new Error("smoke-stop-ineligible");
+	const position = oracle.snapshot(scope);
 	const stop: ReplayStop = {
 		k: 1,
 		compactionId,
@@ -179,11 +223,15 @@ export async function syntheticReplayManifest(
 		eligible: true,
 		exclusion: null,
 		walk: walk.walk,
-		position: oracle.snapshot(scope),
+		position,
 		cards: 0,
 		answersLine: null,
 		comparison: true,
-		selectionReasons: ["smoke"],
+		// As stop selection names it (stop-selection.ts): the append then has to stream the stretch the open left out.
+		selectionReasons:
+			position.position.kind === "entry" && position.position.line.start < cut.start
+				? ["smoke", "held-position-before-cut"]
+				: ["smoke"],
 		model,
 		modelSource: {
 			entryId: served.line.id,
@@ -205,7 +253,7 @@ export async function syntheticReplayManifest(
 		purpose: "smoke",
 		smokeStage: stage,
 		runDir: root,
-		source: { path: work, bytes: bytes.length, entries: entryIndex + 1, sha256: digest(bytes) },
+		source: { path: exportFile, bytes: exportBytes.length, entries: compact.index, sha256: digest(exportBytes) },
 		work: { path: work, bytes: bytes.length, sha256: digest(bytes) },
 		linesFile,
 		sessionId,
@@ -235,27 +283,20 @@ const SMOKE_READY_TIMEOUT_MS = 60_000;
 // A turn's listener answers wait at most this long for the turn's first model completion request.
 const SMOKE_LISTENER_HOLD_MS = 20_000;
 
-type SmokeControl = Exclude<ReplayProcessInput["control"], "none" | "yield-prefix">;
-
-/** The failure each control must cause in the verdict: the defect it plants, caught by its own gate. */
-const CONTROL_FAILURES: Record<SmokeControl, string> = {
-	"request-mismatch": "provider-request-mismatch",
-	"missing-retain": "retain-missing",
-	"page-repeat": "database-part-repeated-in-call",
-	"prefix-fetch-discard": "database-part-outside-permission",
-};
-
 /**
- * Both ways of the synthetic stop through the real CLI on `backend`, and the verdict over them. A
- * control plants its defect in the partial way only, and the verdict must then fail with its code.
- * The compaction stage runs the threshold compaction after the turn under D's plan and proves the
- * partial way's record against the full way's fold.
+ * Both ways of the synthetic stop through the real CLI on `backend`, and the verdict over them. A switch
+ * control plants its fault in the partial way only, the proof control in the compaction proof's stored copy, and a
+ * scratch-copy control is the plugin tree OMP_TEST_RESUME_EXTENSIONS names; its switch-off receipt is `baseline`'s,
+ * the replay-input.json of a run of this smoke on the original tree, whose export this run builds its records from.
+ * A control run must then give its predicted code and, unless `loose`, no failure the fault does not give. The
+ * compaction stage runs the threshold compaction after the turn under D's plan and proves the partial way's record
+ * against the full way's fold. Every run leaves its receipts in its own replay-input.json.
  */
 async function smokeReplay(
 	backend: "file" | "postgres",
-	options: { control?: SmokeControl; stage?: "process" | "compaction" } = {},
+	options: { control?: ReplayControlName; stage?: "process" | "compaction"; loose?: boolean; baseline?: string } = {},
 ): Promise<void> {
-	const { control, stage = "process" } = options;
+	const { control = "", stage = "process", loose = false, baseline } = options;
 	const base = process.env.OMP_TEST_REPLAY_RUNS;
 	const bin = process.env.OMP_TEST_REPLAY_STACK_BIN;
 	const legionRoot = process.env.OMP_TEST_REPLAY_LEGION_ROOT;
@@ -264,13 +305,23 @@ async function smokeReplay(
 	if (!base || !bin || !legionRoot || plugins.length !== 2 || (backend === "postgres" && !pgBin))
 		throw new Error("replay-smoke-prerequisites-missing");
 	fs.mkdirSync(base, { recursive: true });
+	// PostgreSQL's socket path (`<root>/postgres/.s.PGSQL.<port>`) must stay under 108 bytes, whatever the control.
 	const root = fs.mkdtempSync(
 		path.join(
 			base,
-			`rpc-smoke-${backend}-${stage === "compaction" ? "compaction-" : ""}${control ? `${control}-` : ""}`,
+			`rpc-smoke-${backend === "postgres" ? "pg" : backend}-${stage === "compaction" ? "compaction-" : ""}${control ? `${control}-` : ""}`,
 		),
 	);
-	const { manifest, file } = await syntheticReplayManifest(root, plugins, legionRoot, stage);
+	const switchedOff = baseline
+		? ((await Bun.file(baseline).json()) as { manifest: ReplayManifest; receipts: ReplayStopReceipt[] })
+		: undefined;
+	const { manifest, file } = await syntheticReplayManifest(
+		root,
+		plugins,
+		legionRoot,
+		stage,
+		switchedOff?.manifest.source.path,
+	);
 	const stop = manifest.stops[0]!;
 	const settings = Settings.isolated((await Bun.file(manifest.settingsFile).json()) as Record<string, unknown>);
 	const choice = stage === "compaction" ? await replayCompactionPlan(manifest, settings, stop) : null;
@@ -278,12 +329,20 @@ async function smokeReplay(
 	const planFile = plan ? path.join(root, "compaction-plan.json") : null;
 	if (planFile) await Bun.write(planFile, JSON.stringify(plan));
 	const postgres = backend === "postgres" ? await startReplayPostgres(root, pgBin!) : null;
+	const identity = await replayRunIdentity({ control, developmentSubset: null, legionRoot });
+	// A switch control's stop runs a third process, the partial way with the switch off: its receipt must be clean.
+	const switched = replaySwitch(control);
+	const ways = [
+		{ way: "partial" as const, dir: "partial", control: switched },
+		{ way: "full" as const, dir: "full", control: "" as const },
+		...(switched ? [{ way: "partial" as const, dir: "baseline", control: "" as const }] : []),
+	];
 	try {
-		const runs: ReplayVerdictRun[] = [];
-		for (const [index, way] of (["partial", "full"] as const).entries()) {
-			const processDir = path.join(root, way);
+		const processed: ReplayVerdictRun[] = [];
+		for (const [index, { way, dir, control: planted }] of ways.entries()) {
+			const processDir = path.join(root, dir);
 			const services = await startReplayServices({
-				runDir: root,
+				runDir: dir === "baseline" ? path.join(root, "baseline-services") : root,
 				legionRoot,
 				binDir: bin,
 				manifest,
@@ -314,7 +373,7 @@ async function smokeReplay(
 					idSkipLine: stop.compaction,
 					autoCompact: plan !== null,
 					compactionPlanFile: planFile,
-					control: control && way === "partial" ? control : "none",
+					control: planted,
 					readyTimeoutMs: SMOKE_READY_TIMEOUT_MS,
 					listenerHoldMs: SMOKE_LISTENER_HOLD_MS,
 				};
@@ -328,31 +387,71 @@ async function smokeReplay(
 					partLayoutFile: input.partLayoutFile ?? undefined,
 					sessionPath: replaySessionFile(processDir, manifest.sessionId),
 				});
-				runs.push({ result, events, accounting });
+				processed.push({ result, events, accounting });
 			} finally {
 				await services.stop();
 			}
 		}
-		const compactions: ReplayCompactionProof[] = choice?.failure
-			? [
-					{
-						stop: stop.k,
-						failures: [choice.failure],
-						entryFile: null,
-						recordFile: null,
-						entryDigest: null,
-						recordDigest: null,
-					},
-				]
-			: plan
-				? [await proveReplayCompaction({ stop, plan, settings, runDir: root, runs })]
-				: [];
+		const runs = processed.slice(0, 2);
+		const baselineRuns = switched ? [processed[2]!, processed[1]!] : runs;
+		const failedPlan = choice?.failure
+			? {
+					stop: stop.k,
+					failures: [choice.failure],
+					entryFile: null,
+					recordFile: null,
+					entryDigest: null,
+					recordDigest: null,
+				}
+			: null;
+		const prove = async (proved: ReplayVerdictRun[], proofControl?: "stored-byte") =>
+			failedPlan
+				? [failedPlan]
+				: plan
+					? [
+							await proveReplayCompaction({
+								stop,
+								plan,
+								settings,
+								runDir: root,
+								runs: proved,
+								control: proofControl,
+							}),
+						]
+					: [];
+		// The proof control's switch-off proof reads the stored copy before the control changes a byte of it.
+		const baselineCompactions: ReplayCompactionProof[] = await prove(baselineRuns);
+		const compactions: ReplayCompactionProof[] =
+			control === "proof-stored-byte"
+				? await prove(runs, "stored-byte")
+				: switched
+					? await prove(runs)
+					: baselineCompactions;
 		if (choice) await Bun.write(path.join(root, "compaction-proof.json"), JSON.stringify(compactions[0]));
-		const verdict = await verdictForReplay({ manifest, runs, compactions });
+		const receipts = [await evaluateReplayStop({ manifest, stop: stop.k, runs, compactions, run: identity })];
+		await Bun.write(path.join(root, "replay-input.json"), JSON.stringify({ manifest, receipts }));
+		const baselineReceipts =
+			control && (switched || control === "proof-stored-byte")
+				? [
+						await evaluateReplayStop({
+							manifest,
+							stop: stop.k,
+							runs: baselineRuns,
+							compactions: baselineCompactions,
+							run: { ...identity, control: "" },
+						}),
+					]
+				: switchedOff?.receipts;
+		if (baselineReceipts)
+			await Bun.write(path.join(root, "baseline-receipt.json"), JSON.stringify(baselineReceipts[0]));
+		const verdict = verdictForReceipts({ manifest, receipts, baselineReceipts });
 		await Bun.write(path.join(root, "verdict.json"), JSON.stringify(verdict));
-		if (control) {
-			expect(verdict.failures.map(failure => failure.code)).toContain(CONTROL_FAILURES[control]);
+		if (control && loose) {
+			expect(verdict.control?.predictedCount).toBeGreaterThan(0);
 			expect(verdict.status).toBe("fail");
+		} else if (control) {
+			expect(verdict.control?.other).toEqual([]);
+			expect(verdict.control?.counted).toBe(true);
 		} else {
 			expect(verdict.failures.map(failure => failure.code)).toEqual([]);
 			expect(verdict.status).toBe("pass");
@@ -374,20 +473,52 @@ test.skipIf(!enabled)(
 	240_000,
 );
 
-for (const [control, backend] of [
-	["request-mismatch", "file"],
-	["missing-retain", "file"],
-	["page-repeat", "postgres"],
-	["prefix-fetch-discard", "postgres"],
+// The two harness checks fail on comparisons and retain gates that name no storage call, so they only have to give
+// their code (`missing-retain` also fails the process's settle step); the negative controls of the readers check must
+// count under the control rule, and run where the real replay runs them, on PostgreSQL.
+for (const [control, backend, loose] of [
+	["request-mismatch", "file", true],
+	["missing-retain", "file", true],
+	["page-repeat", "postgres", false],
+	["prefix-fetch-discard", "postgres", false],
+	["hindsight-stream-from-zero", "postgres", false],
+	["range-from-zero", "postgres", false],
+	["stretch-window-twice", "postgres", false],
+	["walk-window-repeat", "postgres", false],
+	["prefetch-session-parts", "postgres", false],
+	["append-stretch-undescribed", "postgres", false],
 ] as const)
 	test.skipIf(!enabled)(
-		`real RPC ${backend} replay fails the ${control} control with ${CONTROL_FAILURES[control]}`,
-		() => smokeReplay(backend, { control }),
-		240_000,
+		`real RPC ${backend} replay fails the ${control} control with ${REPLAY_CONTROLS[control].predicted}`,
+		() => smokeReplay(backend, { control, loose }),
+		// Three processes: the controlled partial way, the full way and the partial way with the switch off.
+		360_000,
 	);
+
+// Its switch-off receipt comes from a run of this smoke on the original plugin tree, which this process cannot also
+// load: OMP_TEST_REPLAY_CONTROL_BASELINE names that run's replay-input.json. Without it the smoke only asserts the
+// predicted code, beside `control-baseline-missing`.
+const scratchControl = replayControl(process.env.OMP_TEST_REPLAY_CONTROL);
+const scratchBaseline = process.env.OMP_TEST_REPLAY_CONTROL_BASELINE || undefined;
+test.skipIf(!enabled || scratchControl === "" || REPLAY_CONTROLS[scratchControl].mechanism !== "legion-commit")(
+	"real RPC PostgreSQL replay fails the scratch-copy control OMP_TEST_REPLAY_CONTROL names, on the plugins of its copy",
+	() =>
+		smokeReplay("postgres", {
+			control: scratchControl || undefined,
+			loose: !scratchBaseline,
+			baseline: scratchBaseline,
+		}),
+	240_000,
+);
 
 test.skipIf(!enabled)(
 	"real RPC file replay compacts at the threshold after the turn and proves the record against the full fold",
 	() => smokeReplay("file", { stage: "compaction" }),
+	240_000,
+);
+
+test.skipIf(!enabled)(
+	`real RPC file replay fails the proof-stored-byte control with ${REPLAY_CONTROLS["proof-stored-byte"].predicted}`,
+	() => smokeReplay("file", { stage: "compaction", control: "proof-stored-byte" }),
 	240_000,
 );

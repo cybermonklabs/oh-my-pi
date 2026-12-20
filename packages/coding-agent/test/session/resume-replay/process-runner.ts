@@ -4,6 +4,7 @@ import { ptree } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { ModelsConfigFile } from "../../../src/config/models-config";
 import type { Settings } from "../../../src/config/settings";
 import { memoryTranscriptReducer } from "../../../src/hindsight/memory-transcript";
 import { RpcClient, type RpcAgentProcess } from "../../../src/modes/rpc/rpc-client";
@@ -633,19 +634,9 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 		// The parent holds the seeded copy and the stored-bytes check; it stops itself under the pod's guard too.
 		guardReplayRss("replay-rss-limit-parent");
 		if (actualDsnFile) env.OMP_SESSION_SQL_DSN_FILE = actualDsnFile;
-		const model = { ...replayPresentedModel(stop.model), apiKey: REPLAY_MODEL_STANDIN_AUTH };
-		await Bun.write(
+		result.modelsCompatDropped = await writeReplayModelsConfig(
 			path.join(env.PI_CODING_AGENT_DIR!, "models.yml"),
-			Bun.YAML.stringify({
-				providers: {
-					[stop.model.provider]: {
-						baseUrl: REPLAY_MODEL_BASE_URL,
-						api: stop.model.api,
-						apiKey: REPLAY_MODEL_STANDIN_AUTH,
-						models: [model],
-					},
-				},
-			}),
+			stop.model,
 		);
 		const cliSettings = await replayCliSettings(manifest.settingsFile, path.join(input.processDir, "settings.yml"));
 		const cliRoleSettings = await replayCliSettings(
@@ -833,19 +824,7 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 		);
 		// Discovery must leave the model the turn ran on as recorded; only its address is the stand-in's.
 		const active = (await client.getState()).model;
-		const recorded = stop.model;
-		if (
-			!active ||
-			active.provider !== recorded.provider ||
-			active.id !== recorded.id ||
-			active.api !== recorded.api ||
-			active.baseUrl !== REPLAY_MODEL_BASE_URL ||
-			active.contextWindow !== recorded.contextWindow ||
-			active.maxTokens !== recorded.maxTokens ||
-			active.reasoning !== recorded.reasoning ||
-			!Bun.deepEquals(active.input, recorded.input) ||
-			!Bun.deepEquals(active.cost, recorded.cost)
-		) {
+		if (replayModelChanges(active, stop.model).length > 0) {
 			await Bun.write(path.join(input.processDir, "active-model.json"), JSON.stringify(active ?? null));
 			throw new Error("replay-model-capabilities-changed");
 		}
@@ -992,15 +971,13 @@ function eventsSummary(events: readonly ReplayEvent[]): Record<string, unknown> 
 				},
 			];
 		}),
-		last: events
-			.slice(-40)
-			.map(event => ({
-				order: event.order,
-				kind: event.kind,
-				phase: event.phase,
-				name: label(event),
-				point: "point" in event ? event.point : null,
-			})),
+		last: events.slice(-40).map(event => ({
+			order: event.order,
+			kind: event.kind,
+			phase: event.phase,
+			name: label(event),
+			point: "point" in event ? event.point : null,
+		})),
 	};
 }
 
@@ -1047,6 +1024,67 @@ export function replayPresentedModel(model: Model): Model {
 	return { ...model, baseUrl: REPLAY_MODEL_BASE_URL };
 }
 
+/**
+ * The capabilities in which the child's active model differs from the stop's recorded descriptor (empty where it is
+ * the recorded model at the stand-in's address): the recorded descriptor whole, whatever models.yml had to leave out.
+ */
+export function replayModelChanges(active: Model | undefined, recorded: Model): string[] {
+	if (!active) return ["model"];
+	const changed: string[] = [];
+	for (const key of ["provider", "id", "api", "contextWindow", "maxTokens", "reasoning"] as const)
+		if (active[key] !== recorded[key]) changed.push(key);
+	if (active.baseUrl !== REPLAY_MODEL_BASE_URL) changed.push("baseUrl");
+	if (!Bun.deepEquals(active.input, recorded.input)) changed.push("input");
+	if (!Bun.deepEquals(active.cost, recorded.cost)) changed.push("cost");
+	return changed;
+}
+
+/**
+ * Writes the models.yml that routes the recorded model's provider to the stand-in, with the recorded descriptor as
+ * the model. A resolved descriptor can hold compat values only the resolver produces, which the file's own schema
+ * refuses, so the child would refuse its whole config: each compat key the product's models.yml loader refuses is
+ * left out, and its name (a dotted path under `compat`) returned. Any other refusal fails the run.
+ */
+export async function writeReplayModelsConfig(file: string, recorded: Model): Promise<string[]> {
+	const dropped: string[] = [];
+	const compat = recorded.compat ? (structuredClone(recorded.compat) as Record<string, unknown>) : undefined;
+	const prefix = `providers.${recorded.provider}.models.0.compat.`;
+	for (;;) {
+		const model = { ...replayPresentedModel(recorded), apiKey: REPLAY_MODEL_STANDIN_AUTH, ...(compat && { compat }) };
+		await Bun.write(
+			file,
+			Bun.YAML.stringify({
+				providers: {
+					[recorded.provider]: {
+						baseUrl: REPLAY_MODEL_BASE_URL,
+						api: recorded.api,
+						apiKey: REPLAY_MODEL_STANDIN_AUTH,
+						models: [model],
+					},
+				},
+			}),
+		);
+		const config = ModelsConfigFile.relocate(file);
+		config.invalidate();
+		const loaded = config.tryLoad();
+		if (loaded.status === "ok") return dropped;
+		const error = loaded.status === "error" ? loaded.error : undefined;
+		const refused = (error?.schemaErrors ?? []).map(found =>
+			found.instancePath.startsWith(prefix) ? found.instancePath.slice(prefix.length).split(".") : [],
+		);
+		const invalid = `replay-models-config-invalid: ${error?.message ?? loaded.status}`;
+		if (!compat || refused.length === 0 || refused.some(keys => keys.length === 0)) throw new Error(invalid);
+		for (const keys of refused) {
+			let owner: unknown = compat;
+			for (const key of keys.slice(0, -1))
+				owner = owner && typeof owner === "object" ? Reflect.get(owner, key) : undefined;
+			if (!owner || typeof owner !== "object" || !Reflect.deleteProperty(owner, keys.at(-1)!))
+				throw new Error(invalid);
+			dropped.push(keys.join("."));
+		}
+	}
+}
+
 export type ReplayCompactionChoice =
 	| { plan: ReplayCompactionPlan; failure?: undefined }
 	| { plan?: undefined; failure: ReplayFailure };
@@ -1082,7 +1120,7 @@ export async function replayCompactionPlan(
 /**
  * The compaction proof of a comparison pair: the partial way's record checked against the full way's fold, and each
  * way's memory proofs against its stored copy (`replayStoredCopy`). The run-level control `stored-byte` changes one
- * byte of the full way's copy, in the line before the cut, before the proof reads it.
+ * byte of the partial way's copy, in the line before the cut, before the proof reads it.
  */
 export async function proveReplayCompaction(input: {
 	stop: ReplayStop;
@@ -1100,14 +1138,14 @@ export async function proveReplayCompaction(input: {
 	) as ReplayProcessInput;
 	const manifest = JSON.parse(fs.readFileSync(processInput.manifestFile, "utf8")) as ReplayManifest;
 	if (input.control === "stored-byte") {
-		const record = full.result.compactionRecordFile
-			? (JSON.parse(fs.readFileSync(full.result.compactionRecordFile, "utf8")) as ResumeRecord)
+		const record = partial.result.compactionRecordFile
+			? (JSON.parse(fs.readFileSync(partial.result.compactionRecordFile, "utf8")) as ResumeRecord)
 			: null;
 		const state = record
 			? (decodeReducerState(record.reducers, memoryTranscriptReducer.id) as { proofEnd?: number })
 			: null;
 		if (typeof state?.proofEnd !== "number") throw new Error("replay-proof-control-no-proof-end");
-		const fd = fs.openSync(replayStoredCopy(processDir(full)), "r+");
+		const fd = fs.openSync(replayStoredCopy(processDir(partial)), "r+");
 		try {
 			const byte = Buffer.alloc(1);
 			fs.readSync(fd, byte, 0, 1, state.proofEnd - 2);
@@ -1129,17 +1167,19 @@ export async function proveReplayCompaction(input: {
 		events: full.events,
 		snapshots: fullSnapshots,
 		storedFile: replayStoredCopy(processDir(full)),
+		storedBytes: full.result.storedBytes ?? null,
 	};
 	return verifyCompaction({
 		stop: input.stop,
 		plan: input.plan,
 		settings: input.settings,
 		runDir: input.runDir,
-		exportFile: manifest.work.path,
+		workFile: manifest.work.path,
 		partial: {
 			events: partial.events,
 			snapshots: await snapshotBytes(partial.events, fullSnapshots),
 			storedFile: replayStoredCopy(processDir(partial)),
+			storedBytes: partial.result.storedBytes ?? null,
 		},
 		full: fullRun,
 		accounting: partial.accounting,

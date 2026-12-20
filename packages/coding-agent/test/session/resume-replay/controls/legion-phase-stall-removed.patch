@@ -1,0 +1,15 @@
+--- a/packages/pi-legion/extensions/legion.ts
++++ b/packages/pi-legion/extensions/legion.ts
+@@ -225,7 +225,11 @@
+ 
+ export default function legionExtension(pi: PiApi): void {
+   const reducers = legionSessionReducers(historyFence);
+-  declareSessionReducers(pi, LEGION_UNCARRIED, Object.values(reducers));
++  declareSessionReducers(
++    pi,
++    LEGION_UNCARRIED,
++    Object.values(reducers).filter((reducer) => reducer !== PHASE_STALL)
++  );
+   // One instance per session (a `task` subagent gets its own); the id tells them apart in the log.
+   const instance = randomUUID().slice(0, 8);
+   logger.debug("extension instance loaded", { extension: import.meta.url, instance });

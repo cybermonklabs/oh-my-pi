@@ -1,0 +1,19 @@
+--- a/packages/coding-agent/test/session/resume-replay/common.ts
++++ b/packages/coding-agent/test/session/resume-replay/common.ts
+@@ -16,7 +16,6 @@
+ 	loadExtensions,
+ } from "../../../src/extensibility/extensions/loader";
+ import { loadHindsightConfig } from "../../../src/hindsight/config";
+-import { MEMORY_ACCEPTED_UNSURE, MEMORY_REFUSED_DROPPED } from "../../../src/hindsight/memory-transcript";
+ import { cfgMemoryBackend } from "../../../src/memory-backend/settings";
+ import { carryRulesDigest } from "../../../src/session/cold-entry-policy";
+ import { type AnySessionReducer, sessionReducersDigest } from "../../../src/session/session-reducers";
+@@ -320,8 +319,6 @@
+  * manager and the plugins throw; one they do not match counts as null, and the row keeps the reason for a second look.
+  */
+ export function droppedKeyClass(reducer: string, what: string): string | null {
+-	if (what === MEMORY_REFUSED_DROPPED) return "MEMORY_REFUSED_DROPPED";
+-	if (what === MEMORY_ACCEPTED_UNSURE) return "MEMORY_ACCEPTED_UNSURE";
+ 	if (/recovers a request from before the cut/.test(what)) return "stubbed rollover request";
+ 	if (reducer === "pi-envoy.answers" || reducer === "pi-envoy.answers-takes") return "incomplete answers read";
+ 	if (

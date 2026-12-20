@@ -4,6 +4,10 @@
 # Every Bun process holds the same required lock; final exports are never acquired by this script.
 # Optional: OMP_TEST_REPLAY_TIMEOUT_S (seconds, default 21600), OMP_TEST_REPLAY_RSS_LIMIT_MIB (common.ts guard),
 # and, for development only, OMP_TEST_REPLAY_ONLY_STOPS="63,8,40" (a subset whose verdict cannot pass).
+# A negative control sets OMP_TEST_REPLAY_CONTROL to a name in controls.ts (unset, the run has none, and only such
+# a run on clean trees can pass); a scratch-copy control first makes its copy with prepare-control.sh. A control run
+# also names, in OMP_TEST_REPLAY_CONTROL_BASELINE, a copy of the replay-input.json of the same stops run with no control
+# from the same input; for a scratch-copy control, that run is on the commit its copy's control commit was made on.
 set -f
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 package=$(CDPATH= cd -- "$here/../../.." && pwd) || exit 2
@@ -54,7 +58,8 @@ run_case() {
    OMP_TEST_REPLAY_RUN_DIR="$root" OMP_TEST_REPLAY_AGENT_DIR="$root/driver/agent" OMP_TEST_REPLAY_CWD="$root/legion" \
    OMP_TEST_REPLAY_MEMORY_SETTINGS="${OMP_TEST_REPLAY_MEMORY_SETTINGS:-}" OMP_TEST_RESUME_EXTENSIONS="$OMP_TEST_RESUME_EXTENSIONS" \
    OMP_TEST_REPLAY_LEGION_ROOT="$OMP_TEST_REPLAY_LEGION_ROOT" OMP_TEST_REPLAY_STACK_BIN="$OMP_TEST_REPLAY_STACK_BIN" OMP_TEST_REPLAY_PG_BIN="$OMP_TEST_REPLAY_PG_BIN" \
-   OMP_TEST_REPLAY_LOCK="$OMP_TEST_REPLAY_LOCK" OMP_TEST_REPLAY_CONTROL="${OMP_TEST_REPLAY_CONTROL:-none}" \
+   OMP_TEST_REPLAY_LOCK="$OMP_TEST_REPLAY_LOCK" OMP_TEST_REPLAY_CONTROL="${OMP_TEST_REPLAY_CONTROL:-}" \
+   OMP_TEST_REPLAY_CONTROL_BASELINE="${OMP_TEST_REPLAY_CONTROL_BASELINE:-}" \
    OMP_TEST_REPLAY_TIMEOUT_S="$timeout_s" OMP_TEST_REPLAY_ONLY_STOPS="${OMP_TEST_REPLAY_ONLY_STOPS:-}" \
    ${OMP_TEST_REPLAY_RSS_LIMIT_MIB:+OMP_TEST_REPLAY_RSS_LIMIT_MIB=$OMP_TEST_REPLAY_RSS_LIMIT_MIB} \
    flock -x "$OMP_TEST_REPLAY_LOCK" timeout "$((timeout_s + 300))" "$@"

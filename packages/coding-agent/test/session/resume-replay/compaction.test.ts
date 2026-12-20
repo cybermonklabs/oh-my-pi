@@ -35,9 +35,16 @@ const RUN = "/replay-compaction-test";
 const AT = 1_800_000_000_000;
 const SETTINGS_FILE = `${RUN}/recorded-settings.json`;
 
+interface FixtureRun {
+	events: ReplayEvent[];
+	snapshots: Map<string, Uint8Array>;
+	storedFile: string;
+	storedBytes: "matched" | "unaccounted" | null;
+}
+
 interface Fixture extends Omit<ReplayCompactionVerification, "partial" | "full"> {
-	partial: { events: ReplayEvent[]; snapshots: Map<string, Uint8Array>; storedFile: string };
-	full: { events: ReplayEvent[]; snapshots: Map<string, Uint8Array>; storedFile: string };
+	partial: FixtureRun;
+	full: FixtureRun;
 }
 
 function recordedModel(): Model {
@@ -248,7 +255,7 @@ function fixture(): Fixture {
 				reason: "threshold",
 			},
 		];
-		return { events, snapshots, storedFile: `${prefix}/stored-session.jsonl` };
+		return { events, snapshots, storedFile: `${prefix}/stored-session.jsonl`, storedBytes: "matched" as const };
 	};
 	const partial = makeRun("partial");
 	const full = makeRun("full");
@@ -302,7 +309,7 @@ function fixture(): Fixture {
 		plan,
 		settings,
 		runDir: RUN,
-		exportFile: `${RUN}/work/session.jsonl`,
+		workFile: `${RUN}/work/session.jsonl`,
 		partial,
 		full,
 		accounting,
@@ -1124,6 +1131,11 @@ describe("memory transcript proofs", () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compaction-proofs-"));
 	afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
 	const line = (value: unknown): Buffer => Buffer.from(`${JSON.stringify(value)}\n`);
+	/** A 64-byte title slot line, padded as the store pads it. */
+	const titleSlot = (title: string): Buffer => {
+		const body = Buffer.from(JSON.stringify({ type: "title", title }));
+		return Buffer.concat([body, Buffer.alloc(63 - body.length, " "), Buffer.from("\n")]);
+	};
 	/** The proof of `bytes`' lines from `from` to `end`, built with the product's own helpers as the expected value. */
 	const productProof = (bytes: Buffer, from: number, end: number): number => {
 		let proof = 0;
@@ -1135,20 +1147,32 @@ describe("memory transcript proofs", () => {
 		}
 		return proof;
 	};
+	const pointer = (id: string) => `/reducers/states/core.memory-transcript/items/sha256:${sha256(id)}/proof`;
 	let runs = 0;
+
+	interface Scenario {
+		/** Alters the stored copies or the work copy after the proofs are taken. */
+		change?: (bytes: Record<ReplayWay | "work", Buffer>, at: { end: number; afterStart: number }) => void;
+		/** Alters a way's memory transcript state after its proofs are set. */
+		state?: (way: ReplayWay, state: { items: Record<string, Record<string, unknown>> }) => void;
+		/** Ends the proofs at the stop's cut entry (`after001`) instead of the record's own (`cut00001`). */
+		endAt?: "stop-cut";
+		/** Adds an item whose line is the title slot, so the slot's bytes count in a proof. */
+		titleItem?: boolean;
+		/** Title-slot rewrites, before or after the compaction entry's write; the newest is the copy's final slot. */
+		titles?: { way: ReplayWay; when: "before" | "after"; title: string; copy?: "changed" }[];
+		storedBytes?: Partial<Record<ReplayWay, "unaccounted">>;
+	}
+
 	/**
-	 * A stop whose prefix holds a memory item's line, an older compaction with its record and one more line; the run
-	 * writes a line and the cut. The full way's store serves the older compaction without its record, padded to its
-	 * length, as the reference view does, so the ways' proofs differ while each is the proof of its own bytes.
-	 * `change` alters the bytes after the proofs are taken; `fullState` alters the full way's state.
+	 * A stop whose work copy holds a title slot, a memory item's line, an older compaction with its record and the
+	 * stop's cut entry; each way writes a line, its record's cut entry, the compaction entry and one later line. The full
+	 * way's store serves the older compaction without its record, padded to its length, as the reference view does, so
+	 * the ways' proofs differ while each is the proof of the bytes its store held when the compaction entry was written.
 	 */
-	function scenario(
-		options: {
-			change?: (bytes: { partial: Buffer; full: Buffer; work: Buffer }, end: number) => void;
-			fullState?: (state: Record<string, unknown>) => void;
-		} = {},
-	): Fixture {
+	function scenario(options: Scenario = {}): Fixture {
 		const input = fixture();
+		const head = titleSlot("synthetic title");
 		const item = line({ type: "custom", id: "item0001", customType: "synthetic-memory", data: {} });
 		const recorded = line({ type: "compaction", id: "older001", resume: { synthetic: "record".repeat(8) } });
 		const stripped = Buffer.from(JSON.stringify({ type: "compaction", id: "older001" }));
@@ -1160,37 +1184,100 @@ describe("memory transcript proofs", () => {
 		const after = line({ type: "custom", id: "after001", customType: "synthetic", data: {} });
 		const written = line({ type: "custom", id: "written1", customType: "synthetic", data: {} });
 		const cut = line({ type: "custom", id: "cut00001", customType: "synthetic-cut", data: {} });
-		const end = item.length + recorded.length + after.length;
-		const bytes = {
-			partial: Buffer.concat([item, recorded, after, written, cut]),
-			full: Buffer.concat([item, reference, after, written, cut]),
-			work: Buffer.concat([item, recorded, after, line({ type: "custom", id: "future01" })]),
+		const compaction = line({ type: "compaction", id: "new00001" });
+		const end = head.length + item.length + recorded.length + after.length;
+		const afterStart = end - after.length;
+		const proofEnd = options.endAt === "stop-cut" ? afterStart : end + written.length;
+		const titles = (way: ReplayWay, when?: "before") =>
+			(options.titles ?? []).filter(title => title.way === way && (!when || title.when === when));
+		const slotOf = (titles: { title: string }[]) => (titles.length ? titleSlot(titles.at(-1)!.title) : head);
+		const middle = { partial: recorded, full: reference };
+		const body = (way: ReplayWay) => [item, middle[way], after, written, cut, compaction];
+		const held = {
+			partial: Buffer.concat([slotOf(titles("partial", "before")), ...body("partial")]),
+			full: Buffer.concat([slotOf(titles("full", "before")), ...body("full")]),
 		};
-		const proofEnd = end + written.length;
-		const proofs = { partial: productProof(bytes.partial, 0, proofEnd), full: productProof(bytes.full, 0, proofEnd) };
-		expect(proofs.partial).not.toBe(proofs.full);
-		options.change?.(bytes, end);
-		const folder = path.join(dir, String(++runs));
-		fs.mkdirSync(folder);
-		input.exportFile = path.join(folder, "work.jsonl");
-		fs.writeFileSync(input.exportFile, bytes.work);
-		input.stop = { ...input.stop, end };
+		const later = line({ type: "custom", id: "later001" });
+		const ordered = (way: ReplayWay) => [
+			...titles(way, "before"),
+			...titles(way).filter(title => title.when === "after"),
+		];
+		const bytes: Record<ReplayWay | "work", Buffer> = {
+			partial: Buffer.concat([slotOf(ordered("partial")), ...body("partial"), later]),
+			full: Buffer.concat([slotOf(ordered("full")), ...body("full"), later]),
+			work: Buffer.concat([head, item, recorded, after, line({ type: "custom", id: "future01" })]),
+		};
+		const states = {} as Record<ReplayWay, { items: Record<string, Record<string, unknown>>; proofEnd: number }>;
 		for (const way of ["partial", "full"] as const) {
-			input[way].storedFile = path.join(folder, `${way}.jsonl`);
-			fs.writeFileSync(input[way].storedFile, bytes[way]);
-			const state: Record<string, unknown> = {
-				items: { item0001: { order: 0, line: { start: 0, bytes: item.length }, proof: proofs[way] } },
+			states[way] = {
+				items: {
+					item0001: {
+						order: 0,
+						line: { start: head.length, bytes: item.length },
+						proof: productProof(held[way], head.length, proofEnd),
+					},
+					...(options.titleItem && {
+						title001: {
+							order: 1,
+							line: { start: 0, bytes: head.length },
+							proof: productProof(held[way], 0, proofEnd),
+						},
+					}),
+				},
 				proofEnd,
 			};
-			if (way === "full") options.fullState?.(state);
+		}
+		expect(states.partial.items.item0001!.proof).not.toBe(states.full.items.item0001!.proof);
+		options.change?.(bytes, { end, afterStart });
+		const folder = path.join(dir, String(++runs));
+		fs.mkdirSync(folder);
+		input.workFile = path.join(folder, "work.jsonl");
+		fs.writeFileSync(input.workFile, bytes.work);
+		input.stop = {
+			...input.stop,
+			end,
+			cut: { ...input.stop.cut, id: "after001", start: afterStart, bytes: after.length },
+		};
+		for (const way of ["partial", "full"] as const) {
+			const run = input[way];
+			run.storedFile = path.join(folder, `${way}.jsonl`);
+			fs.writeFileSync(run.storedFile, bytes[way]);
+			run.storedBytes = options.storedBytes?.[way] ?? "matched";
+			options.state?.(way, states[way]);
 			const set = (value: Record<string, unknown>) => {
 				(value.reducers as { states: Record<string, string> }).states["core.memory-transcript"] =
-					encodeReducerState(state);
+					encodeReducerState(states[way]);
 			};
 			if (way === "full") changeFullRecord(input, set);
 			else {
 				changeSnapshot(input, "partial", "record", set);
 				changeSnapshot(input, "partial", "entry", entry => set(entry.resume as Record<string, unknown>));
+			}
+			const compactionWrite = run.events.findIndex(
+				event => event.kind === "write" && event.entryType === "compaction",
+			);
+			const write = run.events[compactionWrite]!;
+			if (write.kind === "write")
+				write.stored = {
+					id: "new00001",
+					index: 3,
+					start: end + written.length + cut.length,
+					bytes: compaction.length,
+					digest: sha256(compaction.toString()),
+				};
+			for (const [index, title] of titles(way).entries()) {
+				const slot = titleSlot(title.title);
+				const file = path.join(folder, `${way}-title-${index}`);
+				fs.writeFileSync(file, title.copy === "changed" ? titleSlot("another title") : slot);
+				const event: ReplayEvent = {
+					...base(way, 0, 3),
+					phase: "turn",
+					kind: "write",
+					point: "title-slot",
+					titleSlot: { path: "session", start: 0, bytes: slot.length, digest: sha256(slot.toString()), file },
+				};
+				if (title.when === "before") run.events.splice(compactionWrite, 0, event);
+				else run.events.push(event);
 			}
 		}
 		let at = end;
@@ -1212,49 +1299,143 @@ describe("memory transcript proofs", () => {
 			});
 			at += content.length;
 		}
-		input.partial.events.forEach((event, order) => {
-			event.order = order;
-		});
+		for (const way of ["partial", "full"] as const)
+			input[way].events.forEach((event, order) => {
+				event.order = order;
+			});
 		return input;
 	}
 
-	it("checks each way's proofs against its own stored bytes and leaves them out of the comparison", () => {
-		expect(codes(scenario())).toEqual([]);
+	it("checks each way's proofs against its own bytes, leaving the proofs out of the cross-way comparison", () => {
+		const proof = verifyCompaction(scenario());
+		expect(proof.failures).toEqual([]);
+		expect(proof.workCopyCheck).toEqual({ applied: true, reason: null });
 	});
 
-	it("fails only the proof of the way whose stored line between the item and the cut changed by one byte", () => {
-		const failures = verifyCompaction(
-			scenario({
-				change: (bytes, end) => {
-					bytes.full[end - 2]! ^= 1;
-				},
-			}),
-		).failures;
-		expect(failures.map(failure => [failure.code, failure.way, failure.path])).toEqual([
-			[
-				"compaction-proof-recompute-mismatch",
-				"full",
-				`/reducers/states/core.memory-transcript/items/sha256:${sha256("item0001")}/proof`,
+	describe("(1) the proof ends at the start of the line of the record's own cut entry", () => {
+		it("accepts proofs that end at the record's cut entry, not the stop's", () => {
+			expect(codes(scenario())).toEqual([]);
+		});
+
+		it("fails proofs that end at the stop's cut entry", () => {
+			const failures = codes(scenario({ endAt: "stop-cut" }));
+			expect(failures).toContain("compaction-proof-end-not-cut");
+			expect(failures).not.toContain("compaction-record-bytes-mismatch");
+		});
+
+		it("fails a proof end whose line is not the cut entry's", () => {
+			const failures = codes(
+				scenario({
+					change: bytes => {
+						for (const way of ["partial", "full"] as const)
+							bytes[way].write("cut00002", bytes[way].indexOf("cut00001"));
+					},
+				}),
+			);
+			expect(failures).toContain("compaction-proof-end-not-cut");
+		});
+	});
+
+	describe("(2) each way's proofs bind the bytes its store held when the compaction entry was written", () => {
+		const titled: Scenario = {
+			titleItem: true,
+			titles: [
+				{ way: "partial", when: "after", title: "later title" },
+				{ way: "full", when: "before", title: "earlier title" },
+				{ way: "full", when: "after", title: "later title" },
 			],
-		]);
+		};
+
+		it("restores the title slot as of the compaction entry's write and ignores what was written after it", () => {
+			expect(codes(scenario(titled))).toEqual([]);
+		});
+
+		it("fails only the partial way's proof when one stored byte between the item and the cut changed in its store", () => {
+			const failures = verifyCompaction(
+				scenario({
+					change: (bytes, at) => {
+						bytes.partial[at.end - 2]! ^= 1;
+					},
+				}),
+			).failures;
+			expect(failures.map(failure => [failure.code, failure.way, failure.path])).toEqual([
+				["compaction-proof-recompute-mismatch", "partial", pointer("item0001")],
+			]);
+		});
+
+		it("fails a title slot whose copy no longer holds the bytes the observer recorded", () => {
+			const failures = codes(
+				scenario({ ...titled, titles: titled.titles!.map(title => ({ ...title, copy: "changed" as const })) }),
+			);
+			expect(failures).toEqual(["compaction-proof-title-slot-unrestorable"]);
+		});
+
+		it("fails a store the runner could not account, whose rewrites cannot be undone", () => {
+			expect(codes(scenario({ storedBytes: { full: "unaccounted" } }))).toEqual([
+				"compaction-proof-store-unaccounted",
+			]);
+		});
 	});
 
-	it("fails a partial proof the export's real bytes do not give", () => {
-		const failures = codes(
-			scenario({
-				change: (bytes, end) => {
-					bytes.work[end - 2]! ^= 1;
-				},
-			}),
-		);
-		expect(failures).toEqual(["compaction-proof-export-mismatch"]);
+	describe("(3) the partial way's proofs against the work copy, where it rewrote no stored line before the cut", () => {
+		const workByte = (bytes: Record<ReplayWay | "work", Buffer>, at: { end: number }) => {
+			bytes.work[at.end - 2]! ^= 1;
+		};
+
+		it("fails a partial proof the work copy and the way's writes do not give", () => {
+			const proof = verifyCompaction(scenario({ change: workByte }));
+			expect(proof.failures.map(failure => [failure.code, failure.way, failure.path])).toEqual([
+				["compaction-proof-work-copy-mismatch", "partial", pointer("item0001")],
+			]);
+			expect(proof.workCopyCheck).toEqual({ applied: true, reason: null });
+		});
+
+		it("records why it did not apply where the partial way rewrote the title slot before the compaction", () => {
+			const proof = verifyCompaction(
+				scenario({ change: workByte, titles: [{ way: "partial", when: "before", title: "earlier title" }] }),
+			);
+			expect(proof.failures).toEqual([]);
+			expect(proof.workCopyCheck).toEqual({ applied: false, reason: "title-slot-rewritten" });
+		});
+
+		it("records why it did not apply where the runner could not account the partial way's store", () => {
+			const proof = verifyCompaction(scenario({ change: workByte, storedBytes: { partial: "unaccounted" } }));
+			expect(proof.failures.map(failure => failure.code)).toEqual(["compaction-proof-store-unaccounted"]);
+			expect(proof.workCopyCheck).toEqual({ applied: false, reason: "stored-bytes-unaccounted" });
+		});
 	});
 
-	it("still compares every other field of the memory transcript state across the ways", () => {
+	describe("(4) an item has a proof in one way exactly where it has one in the other", () => {
+		it("accepts an item that has no proof in either way", () => {
+			const failures = codes(
+				scenario({
+					state: (_way, state) => {
+						delete state.items.item0001!.proof;
+					},
+				}),
+			);
+			expect(failures).toEqual([]);
+		});
+
+		it("fails an item that has a proof in one way only", () => {
+			const failures = verifyCompaction(
+				scenario({
+					state: (way, state) => {
+						if (way === "full") delete state.items.item0001!.proof;
+					},
+				}),
+			).failures;
+			expect(failures.map(failure => [failure.code, failure.path])).toEqual([
+				["compaction-proof-presence-mismatch", pointer("item0001")],
+			]);
+		});
+	});
+
+	it("still compares every other field of the memory transcript state, in the record and its full fold", () => {
 		const failures = verifyCompaction(
 			scenario({
-				fullState: state => {
-					(state.items as Record<string, Record<string, unknown>>).item0001!.order = 1;
+				state: (way, state) => {
+					if (way === "full") state.items.item0001!.order = 1;
 				},
 			}),
 		).failures;
@@ -1262,23 +1443,8 @@ describe("memory transcript proofs", () => {
 			.filter(failure => failure.code === "compaction-record-bytes-mismatch")
 			.map(failure => failure.path);
 		expect(recordPaths.length).toBeGreaterThan(0);
-		for (const pointer of recordPaths) expect(pointer).toStartWith("/reducers/states/core.memory-transcript");
+		for (const path of recordPaths) expect(path).toStartWith("/reducers/states/core.memory-transcript");
 		expect(failures.map(failure => failure.code)).toContain("compaction-record-full-fold-mismatch");
-	});
-
-	it("rejects a proof end that is not the cut's line", () => {
-		expect(
-			codes(
-				scenario({
-					change: bytes => {
-						for (const way of ["partial", "full"] as const) {
-							const at = bytes[way].indexOf("cut00001");
-							bytes[way].write("cut00002", at);
-						}
-					},
-				}),
-			),
-		).toContain("compaction-proof-end-not-cut");
 	});
 });
 

@@ -21,13 +21,14 @@ const manifest = JSON.parse(fs.readFileSync(input.manifestFile, "utf8")) as Repl
 const services = JSON.parse(fs.readFileSync(input.servicesFile, "utf8")) as ReplayServices;
 const hook = "globalThis[Symbol.for('omp.resume-replay.observer')]";
 const smoke = manifest.purpose === "smoke";
+const control = input.control;
 // Parsing every module of the CLI and the plugins does not fit a child's 30 s ready window, so each
-// run keeps the output under its own directory, keyed by this preload, the purpose, the path and the
+// run keeps the output under its own directory, keyed by this preload, the purpose, the control, the path and the
 // source. The runner fills it for the CLI's own sources before the first child starts
 // (OMP_REPLAY_TRANSFORM_WARM=1 runs this file for that and writes no event).
 const transformCache = path.join(input.runDir, "transform-cache");
 fs.mkdirSync(transformCache, { recursive: true, mode: 0o700 });
-const transformVersion = digest(`${fs.readFileSync(import.meta.path, "utf8")}\0${smoke}`);
+const transformVersion = digest(`${fs.readFileSync(import.meta.path, "utf8")}\0${smoke}\0${control}`);
 if (process.env.OMP_REPLAY_TRANSFORM_WARM === "1") {
 	const sourceRoot = path.resolve(import.meta.dir, "../../../src");
 	for (const file of new Bun.Glob("**/*.ts").scanSync({ cwd: sourceRoot, absolute: true }))
@@ -474,7 +475,83 @@ function transformed(source: string, file: string): string {
 	const insert = (start: number, text: string): void => {
 		edits.push({ start, end: start, text });
 	};
+	const replace = (node: ts.Node, text: string): void => {
+		edits.push({ start: node.getStart(parsed), end: node.end, text });
+	};
+	const within = (node: ts.Node, test: (ancestor: ts.Node) => boolean): boolean => {
+		for (let ancestor = node.parent; ancestor; ancestor = ancestor.parent) if (test(ancestor)) return true;
+		return false;
+	};
+	const inFunction =
+		(name: string) =>
+		(ancestor: ts.Node): boolean =>
+			(ts.isFunctionDeclaration(ancestor) || ts.isMethodDeclaration(ancestor)) &&
+			ancestor.name?.getText(parsed) === name;
+	// The visitor of the stored lines a reducer window streams, not that of the second read of a line a record names.
+	const streamVisitor = (ancestor: ts.Node): boolean =>
+		ts.isCallExpression(ancestor) &&
+		ancestor.expression.getText(parsed) === "visitEntriesFromFileStream" &&
+		ancestor.arguments[2]?.getText(parsed).includes("storedBytes(first.start") === true;
+	// What the way's control changes in the product path: the change its name states, and nothing else.
+	const controlled = (node: ts.Node): void => {
+		if (
+			control === "append-stretch-undescribed" &&
+			moduleName === "hindsight/memory-transcript.ts" &&
+			ts.isSpreadAssignment(node) &&
+			within(node, inFunction("transcriptPlan"))
+		) {
+			const spread = node.expression.getText(parsed);
+			if (spread.startsWith("(items[from]!.line &&") || spread.startsWith("(items[from]!.proof !== undefined"))
+				insert(node.expression.getStart(parsed) + 1, "!query.append && ");
+		}
+		if (moduleName !== "session/session-manager.ts") return;
+		if (
+			control === "walk-window-repeat" &&
+			ts.isVariableStatement(node) &&
+			node.getText(parsed).startsWith("const read = await visitSessionSuffix(") &&
+			within(node, inFunction("readTranscriptTail"))
+		)
+			insert(
+				node.end,
+				`\nawait ${hook}.repeatWalkWindow(() => visitSessionSuffix(filePath, storage, size - window, () => undefined));\n`,
+			);
+		if (control !== "hindsight-stream-from-zero" && control !== "stretch-window-twice") return;
+		if (
+			!(
+				ts.isCallExpression(node) ||
+				ts.isPropertyAssignment(node) ||
+				ts.isVariableStatement(node) ||
+				ts.isBinaryExpression(node) ||
+				ts.isVariableDeclaration(node) ||
+				ts.isFunctionDeclaration(node)
+			) ||
+			!within(node, inFunction("#readStreamLines"))
+		)
+			return;
+		const text = node.getText(parsed);
+		if (control === "hindsight-stream-from-zero") {
+			if (ts.isCallExpression(node) && text === "storedBytes(first.start, cutOffset - first.start, whole)")
+				replace(node, "storedBytes(0, cutOffset, whole)");
+			if (ts.isPropertyAssignment(node) && text === "maxBytes: cutOffset - first.start")
+				replace(node, "maxBytes: cutOffset");
+			if (within(node, streamVisitor)) {
+				if (ts.isVariableStatement(node) && text === "const line = storedSessionLine(parsed);")
+					insert(node.end, "\nif (line && line.start < first.start) return;\n");
+				if (ts.isBinaryExpression(node) && text === "line.start !== 0") replace(node, "line.start !== first.start");
+				if (ts.isVariableDeclaration(node) && text === "start = first.start + line.start" && node.initializer)
+					replace(node.initializer, "line.start");
+			}
+		} else {
+			if (ts.isFunctionDeclaration(node) && node.name?.text === "storedBytes")
+				insert(node.parameters.end, ", __replayStretch = false");
+			if (ts.isCallExpression(node) && text === 'storage.readChunks!(file, at, "stored", size)')
+				replace(node, `(__replayStretch ? ${hook}.repeatedWindow(${text}, () => ${text}) : ${text})`);
+			if (ts.isCallExpression(node) && text === "storedBytes(first.start, cutOffset - first.start, whole)")
+				insert(node.arguments.end, ", true");
+		}
+	};
 	const walk = (node: ts.Node): void => {
+		if (control !== "") controlled(node);
 		if (ts.isCallExpression(node)) {
 			let parent: ts.Node | undefined = node.parent;
 			let caught: string | undefined;
@@ -501,6 +578,17 @@ function transformed(source: string, file: string): string {
 					insert(node.end, ")");
 				}
 			}
+		}
+		// pi-envoy runs a request's readers again once its branch read's history load has completed: the observer
+		// records that run as an operation naming the load, which the comparison's reader pairing reads.
+		if (
+			moduleName === "src/session-answers-context.ts" &&
+			ts.isCallExpression(node) &&
+			node.getText(parsed) === "reading.then(() => withAnswersContext(messages, request, older, earlier))"
+		) {
+			const again = node.arguments[0]!;
+			insert(again.getStart(parsed), `()=>${hook}.rerun(reading,`);
+			insert(again.end, ")");
 		}
 		if (
 			ts.isExpressionStatement(node) &&
@@ -593,7 +681,10 @@ function transformed(source: string, file: string): string {
 		if (ts.isFunctionDeclaration(node) && node.name?.text === "readSessionHead" && node.body)
 			insert(node.body.statements.pos, `\n${hook}.purpose('open-header');\n`);
 		if (ts.isFunctionDeclaration(node) && node.name?.text === "readTranscriptTail" && node.body)
-			insert(node.body.statements.pos, `\n${hook}.purpose('open-walk');\n`);
+			insert(
+				node.body.statements.pos,
+				`\n${hook}.purpose('open-walk');\n${control === "prefetch-session-parts" ? `await ${hook}.prefetchSession(storage, filePath);\n` : ""}`,
+			);
 		if (ts.isFunctionDeclaration(node) && node.name?.text === "rewriteLegacyExtensionSource" && node.body) {
 			for (const statement of node.body.statements)
 				if (ts.isReturnStatement(statement) && statement.expression) {
@@ -637,6 +728,14 @@ function transformed(source: string, file: string): string {
 					`\n__replaySnapshot(){return {model:this.#model,settings:this.#compactionSettings,window:this.#compactionWindow};}\n`,
 				);
 			if (name === "SqlSessionStorageBackend") insert(position, `\n__replayClient(){return this.#client;}\n`);
+			// Control `prefetch-session-parts`: the backend's own whole read, and the start record a chunked read gives.
+			if (name === "SqlSessionStorageBackend" && control === "prefetch-session-parts")
+				insert(
+					position,
+					`\n__replayReadFull(path){return this.#exclusive(()=>this.#readOne("readFull",this.#q.readFull,{path}));}\n__replayStart(path,row){return {size:this.#measured(path,row.byte_len),title:rowTitle(row)};}\n`,
+				);
+			if (name === "IndexedSessionStorage" && control === "prefetch-session-parts")
+				insert(position, `\n__replayBackend(){return this.#backend;}\n`);
 			for (const member of node.members) {
 				if (!ts.isMethodDeclaration(member) || !member.body || !member.name) continue;
 				const method = member.name.getText(parsed);
@@ -654,6 +753,11 @@ function transformed(source: string, file: string): string {
 					insert(member.body.statements.pos, `\n${hook}.purpose('lease-header');\n`);
 				if (name === "SqlSessionStorageBackend" && method === "#beat")
 					insert(member.body.end - 1, `\n${hook}.claim('heartbeat');\n`);
+				if (name === "SqlSessionStorageBackend" && method === "readChunks" && control === "prefetch-session-parts")
+					insert(
+						member.body.statements.pos,
+						`\nconst __replayCopy=${hook}.prefetchedChunks(this,path,fromByte,maxBytes);\nif(__replayCopy){yield* __replayCopy;return;}\n`,
+					);
 				// An in-place title-slot rewrite is no append: it reports its bytes once the file write landed, or once
 				// the indexed store's commit settled.
 				if (name === "FileSessionStorage" && method === "updateSessionTitle") {

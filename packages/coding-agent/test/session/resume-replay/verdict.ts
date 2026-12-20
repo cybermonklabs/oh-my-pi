@@ -1,19 +1,28 @@
 import * as path from "node:path";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { isHindsightAppendEntryData, isHindsightAppendPendingEntryData } from "../../../src/hindsight/append-entry";
+import { markerPosition } from "../../../src/hindsight/retain-entry";
+import type { ResumeRecord, SessionEntry } from "../../../src/session/session-entries";
+import { decodeReducerState } from "../../../src/session/session-reducers";
 import { REPLAY_ACCOUNTING_FAILURE_CODES } from "./accounting";
-import { compareReplayRuns, confinedSnapshot, sha256 } from "./compare";
+import { compareReplayRuns, confinedSnapshot, type ReplayRerunReader, rerunReaders, sha256 } from "./compare";
 import type {
 	ReplayAccounting,
+	ReplayCallEvidence,
 	ReplayCompactionProof,
+	ReplayControlVerdict,
 	ReplayEvent,
 	ReplayFailure,
+	ReplayLine,
 	ReplayManifest,
 	ReplayProcessResult,
+	ReplayRunIdentity,
 	ReplayStop,
 	ReplayVerdict,
 	RequestEvent,
 	StorageEvent,
 } from "./contracts";
+import { isReplayControl, REPLAY_CONTROLS, type ReplayControlSpec } from "./controls";
 import { attributeThrows, isWithinOperation, operationParents } from "./fences";
 import { replayModelKey, replayModelsDevCatalog } from "./network-guard";
 
@@ -26,11 +35,24 @@ export interface ReplayVerdictInput {
 	manifest: ReplayManifest;
 	runs: ReplayVerdictRun[];
 	compactions: readonly ReplayCompactionProof[];
+	run: ReplayRunIdentity;
+	/** For a control run: the receipts of its stops from a run with the switch off. */
+	baselineReceipts?: readonly ReplayStopReceipt[];
 }
 
-function externalFailure(failure: ReplayFailure, code: string, stop: number): ReplayFailure {
+/** The storage call or the database statement `event` belongs to, as `ReplayFailure.call` names it. */
+function callOf(event: ReplayEvent | undefined): string | undefined {
+	if ((event?.kind === "storage" || event?.kind === "database") && event.readId !== undefined)
+		return `read:${event.readId}`;
+	return event?.kind === "database" ? `statement:${event.connection}.${event.execution}` : undefined;
+}
+
+function externalFailure(failure: ReplayFailure, code: string, stop: number, call?: string): ReplayFailure {
+	// A compaction proof's codes are the verifier's fixed names; another external failure keeps only a known code.
 	const known =
-		code === "accounting-failure" && (REPLAY_ACCOUNTING_FAILURE_CODES as readonly string[]).includes(failure.code);
+		(code === "accounting-failure" &&
+			(REPLAY_ACCOUNTING_FAILURE_CODES as readonly string[]).includes(failure.code)) ||
+		(code === "compaction-failure" && /^[a-z]+(?:-[a-z0-9]+)+$/.test(failure.code));
 	return {
 		code: known ? failure.code : code,
 		stop,
@@ -38,7 +60,21 @@ function externalFailure(failure: ReplayFailure, code: string, stop: number): Re
 		operation: failure.operation,
 		eventOrder: failure.eventOrder,
 		digest: sha256(JSON.stringify(failure)),
+		call,
 	};
+}
+
+/** How many memory transcript items of the resume record in `bytes` hold a proof; null where that state is unreadable. */
+function provedItems(bytes: Uint8Array): number | null {
+	try {
+		const record = JSON.parse(new TextDecoder().decode(bytes)) as ResumeRecord;
+		if (!Object.hasOwn(record.reducers.states, "core.memory-transcript")) return 0;
+		const state = decodeReducerState(record.reducers, "core.memory-transcript");
+		if (!isRecord(state) || !isRecord(state.items)) return null;
+		return Object.values(state.items).filter(item => isRecord(item) && item.proof !== undefined).length;
+	} catch {
+		return null;
+	}
 }
 
 /** A way's append operations outside compaction, and the storage events that ran within them. */
@@ -81,10 +117,30 @@ function appendReadCauses(
 	return causes;
 }
 
+/** The entry `id` as the stop's work file stores it, at the line `manifest.linesFile` gives for it; null when absent. */
+async function storedEntry(manifest: ReplayManifest, id: string): Promise<Record<string, unknown> | null> {
+	for (const text of (await Bun.file(manifest.linesFile).text()).split("\n")) {
+		if (!text) continue;
+		const line = JSON.parse(text) as ReplayLine;
+		if (line.id !== id) continue;
+		const bytes = new Uint8Array(
+			await Bun.file(manifest.work.path)
+				.slice(line.start, line.start + line.bytes)
+				.arrayBuffer(),
+		);
+		if (bytes.length !== line.bytes || sha256(bytes) !== line.digest) throw new Error("replay-stored-line-mismatch");
+		const entry: unknown = JSON.parse(new TextDecoder().decode(bytes));
+		return entry !== null && typeof entry === "object" && !Array.isArray(entry)
+			? (entry as Record<string, unknown>)
+			: null;
+	}
+	return null;
+}
+
 async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: ReplayVerdictRun): Promise<ReplayFailure[]> {
 	const { events, result, accounting } = run;
 	const failures: ReplayFailure[] = [];
-	const fail = (code: string, event?: ReplayEvent, digest?: string): void => {
+	const fail = (code: string, event?: ReplayEvent, digest?: string, call = callOf(event)): void => {
 		failures.push({
 			code,
 			stop: stop.k,
@@ -92,6 +148,7 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 			operation: event?.operation,
 			eventOrder: event?.order,
 			digest,
+			call,
 		});
 	};
 	if (!result.completed || result.exitCode !== 0 || result.signal !== null || result.timedOut)
@@ -101,8 +158,18 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 	if (result.storedBytes !== "matched")
 		fail(result.storedBytes === "unaccounted" ? "stored-bytes-unaccounted" : "stored-bytes-unchecked");
 	if (accounting.stop !== stop.k) fail("accounting-stop-mismatch");
-	for (const failure of accounting.failures) failures.push(externalFailure(failure, "accounting-failure", stop.k));
-	if (accounting.reads.some(read => !read.allowed)) fail("accounting-read-refused");
+	const byOrder = new Map(events.map(event => [event.order, event]));
+	for (const failure of accounting.failures)
+		failures.push(
+			externalFailure(
+				failure,
+				"accounting-failure",
+				stop.k,
+				callOf(failure.eventOrder === undefined ? undefined : byOrder.get(failure.eventOrder)),
+			),
+		);
+	for (const read of accounting.reads)
+		if (!read.allowed) fail("accounting-read-refused", undefined, undefined, `read:${read.readId}`);
 	let priorOrder = -1;
 	for (const event of events) {
 		if (
@@ -240,24 +307,30 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 		)
 	)
 		fail("capability-probe-evidence-missing");
-	const requiredReaders: { name: string; phase: "open" | "turn" }[] = [
-		{ name: "pi-legion.phase-stall", phase: "open" },
-		{ name: "pi-envoy.answers", phase: "turn" },
-		{ name: "pi-envoy.answers-takes", phase: "turn" },
+	// Each reader answers by its point in the check: the phase-stall reader by the end of the open, which the RPC
+	// startup's settling marks; the answers readers by the turn's first request, which carries the stop's cards.
+	const openEnd =
+		events.find(event => event.kind === "status" && event.name === "startup-complete" && event.ok)?.order ??
+		-Infinity;
+	const requiredReaders: { name: string; phase: "open" | "turn"; by: number }[] = [
+		{ name: "pi-legion.phase-stall", phase: "open", by: openEnd },
+		{ name: "pi-envoy.answers", phase: "turn", by: firstModelOrder },
+		{ name: "pi-envoy.answers-takes", phase: "turn", by: firstModelOrder },
 	];
-	if (stop.cards > 0) requiredReaders.push({ name: "pi-envoy.card-times", phase: "turn" });
+	if (stop.cards > 0) requiredReaders.push({ name: "pi-envoy.card-times", phase: "turn", by: firstModelOrder });
 	for (const reader of requiredReaders) {
-		const begin = events.find(
+		const begins = events.filter(
 			event =>
 				event.kind === "reader" &&
 				event.reader === reader.name &&
 				event.point === "begin" &&
 				event.phase === reader.phase &&
-				event.order < firstModelOrder,
+				event.order < reader.by,
 		);
-		const end =
-			begin &&
-			events.find(
+		// A reader without its reducer hits the fence: that call ends in the typed error, and the reader is called
+		// again once the load the error starts has read the session, so it ran where a call answered by its point.
+		const answered = begins.some(begin =>
+			events.some(
 				event =>
 					event.kind === "reader" &&
 					event.reader === reader.name &&
@@ -265,9 +338,10 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 					event.operation === begin.operation &&
 					event.phase === reader.phase &&
 					event.order > begin.order &&
-					event.order < firstModelOrder,
-			);
-		if (!begin || !end) fail("reader-missing", begin, sha256(reader.name));
+					event.order < reader.by,
+			),
+		);
+		if (!answered) fail("reader-missing", begins[0], sha256(reader.name));
 	}
 	const requests = events.filter((event): event is RequestEvent => event.kind === "request");
 	const probes = requests.filter(event => event.probe && event.point === "sent");
@@ -401,6 +475,15 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 	);
 	if (retains.length === 0) fail("retain-missing");
 	let lastSettledOrder = -1;
+	const unfinishedId = stop.position.unfinishedId;
+	const recordedNamed =
+		stop.position.latestRecord?.id === unfinishedId ? stop.position.latestRecord?.namedId : undefined;
+	const firstOwnClaim = ownClaims[0]?.event.order ?? Infinity;
+	let recorded: Record<string, unknown> | null | undefined;
+	let ownRetains = 0;
+	const finishes: RequestEvent[] = [];
+	/** The operation of the recorded append claim the turn finished, whose marker names that claim's operation. */
+	let finishedOperation: string | undefined;
 	for (const retain of retains) {
 		const received = requests.find(
 			event =>
@@ -425,20 +508,69 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 		if (!received) fail("retain-not-received", retain);
 		if (!answered) fail("retain-not-settled", retain);
 		else lastSettledOrder = Math.max(lastSettledOrder, answered.order);
-		let ownOperation: string | undefined;
+		let operation: unknown;
+		let bodyRead = true;
 		try {
 			const body: unknown = retain.bodyFile
 				? JSON.parse(new TextDecoder().decode(await confinedSnapshot(retain.bodyFile, manifest.runDir)))
 				: undefined;
-			const operation: unknown =
-				body !== null && typeof body === "object" ? Reflect.get(body, "operation_id") : undefined;
-			if (typeof operation === "string" && (claimOperations.get(operation) ?? Infinity) < retain.order)
-				ownOperation = operation;
+			operation = body !== null && typeof body === "object" ? Reflect.get(body, "operation_id") : undefined;
 		} catch {
+			bodyRead = false;
 			fail("turn-retain-body-invalid", retain);
 		}
-		if (!ownOperation) fail("retain-not-current-turn", retain);
+		if (typeof operation === "string" && (claimOperations.get(operation) ?? Infinity) < retain.order) {
+			ownRetains++;
+			continue;
+		}
+		// Before its own claim, the turn may finish the record the stop holds unfinished: by that record's own mode's
+		// resend (an earlier-mode retain record's carries no operation, an append claim's carries the claim's), which a
+		// turn-owned marker of that mode then completes by naming the record's entry, before the next retain.
+		if (
+			bodyRead &&
+			answered &&
+			unfinishedId !== null &&
+			recordedNamed !== undefined &&
+			retain.order < firstOwnClaim
+		) {
+			try {
+				recorded ??= await storedEntry(manifest, unfinishedId);
+			} catch {
+				fail("unfinished-record-unreadable", retain);
+			}
+			const kind = recorded?.type === "custom" ? recorded.customType : undefined;
+			const recordedOperation =
+				kind === "hindsight_append_pending" && isHindsightAppendPendingEntryData(recorded?.data)
+					? recorded.data.operationCodes.map(code => String.fromCharCode(code)).join("")
+					: undefined;
+			const resent =
+				kind === "hindsight_retain_pending"
+					? operation === undefined
+					: recordedOperation !== undefined && operation === recordedOperation;
+			const markerType = kind === "hindsight_retain_pending" ? "hindsight_retain" : "hindsight_append";
+			const next = retains.find(later => later.order > retain.order)?.order ?? Infinity;
+			if (
+				resent &&
+				writtenEntries.some(
+					item =>
+						item.event.kind === "write" &&
+						item.event.turnOwned &&
+						item.event.order > answered.order &&
+						item.event.order < next &&
+						item.entry.type === "custom" &&
+						item.entry.customType === markerType &&
+						markerPosition(item.entry as unknown as SessionEntry, manifest.scope) === recordedNamed,
+				)
+			) {
+				finishes.push(retain);
+				finishedOperation ??= recordedOperation;
+				continue;
+			}
+		}
+		fail("retain-not-current-turn", retain);
 	}
+	// A finish only goes before the turn's own retain, which still has to come.
+	if (ownRetains === 0 && finishes.length > 0) fail("retain-not-current-turn", finishes.at(-1));
 	const turnEnd = events.find(event => event.kind === "status" && event.name === "turn-complete" && event.ok);
 	const idle = events.find(
 		event =>
@@ -512,9 +644,13 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 			// A marker without entities only restates the document's state, which may name an earlier turn's
 			// operation; the guard above already refused entities without their claim count.
 			if (data.entities === undefined) continue;
-			if (claimOperations.has(data.lastOperationCodes.map(code => String.fromCharCode(code)).join("")))
-				writeMarkers++;
-			else fail("turn-marker-invalid", event);
+			const markerOperation = data.lastOperationCodes.map(code => String.fromCharCode(code)).join("");
+			if (claimOperations.has(markerOperation)) writeMarkers++;
+			else if (
+				markerOperation !== finishedOperation ||
+				data.lastEntryCodes.map(code => String.fromCharCode(code)).join("") !== recordedNamed
+			)
+				fail("turn-marker-invalid", event);
 		} catch {
 			fail("turn-marker-snapshot-invalid", event);
 		}
@@ -531,8 +667,15 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 		result.way === "partial" &&
 		stop.selectionReasons.includes("held-position-before-cut") &&
 		!Object.hasOwn(appendReadCauses(appendReads, accounting), "position-stream")
-	)
-		fail("append-stretch-not-streamed");
+	) {
+		// The append's read that took the stretch's place, where it made one.
+		const replacing = appendReads.find(
+			event =>
+				event.point === "begin" &&
+				accounting.reads.some(read => read.readId === event.readId && read.cause !== "position-stream"),
+		);
+		fail("append-stretch-not-streamed", undefined, undefined, replacing && `read:${replacing.readId}`);
+	}
 	if (appendReads.length > 0) {
 		const first = appendReads[0]!;
 		const last = appendReads.at(-1)!;
@@ -650,13 +793,39 @@ export interface ReplayStopReceipt {
 	purpose: ReplayManifest["purpose"];
 	sourceDigest: string;
 	manifestDigest: string;
+	/** The run's control and the trees it ran, the same in every receipt of the run. */
+	run: ReplayRunIdentity;
 	partialEventDigest: string | null;
 	fullEventDigest: string | null;
 	partialProcess: number | null;
 	fullProcess: number | null;
 	wholeSessionRead: boolean;
+	/** The accounting causes of the stop's refused reads (either way) and of its partial way's counted whole reads. */
+	readCauses: { refused: string[]; whole: string[] };
+	/** The calls (`read:<readId>`) of the partial way's counted whole reads, which a whole-read rate names. */
+	wholeCalls: string[];
+	/** What each storage call or statement the stop's failures name did, which a control receipt checks. */
+	calls: ReplayCallEvidence[];
 	compared: boolean;
 	compactionVerified: boolean;
+	/**
+	 * Where the stop's compaction proof matched its digests: how many memory transcript items of the partial way's
+	 * record hold a proof, and each failure the proof gave, which a control receipt checks.
+	 */
+	proof: { proved: number | null; failures: Pick<ReplayFailure, "code" | "way" | "path">[] } | null;
+	/**
+	 * The partial way's append and the history loads among its counted whole reads, which a control receipt checks:
+	 * whether a read of the append streamed the held position, where its first operation began, where each of its
+	 * storage reads began, and each load's call, begin and the reducer whose typed error caused it.
+	 */
+	append: {
+		streamed: boolean;
+		began: number | null;
+		reads: number[];
+		loads: { call: string; began: number; reducer: string | null }[];
+	} | null;
+	/** The reader calls the comparison left out of its pairing, of either way: pi-envoy's runs again after a load. */
+	rerunReaders: ReplayRerunReader[];
 	failures: ReplayFailure[];
 	report: object[];
 	receiptDigest: string;
@@ -666,6 +835,8 @@ export interface ReplayReceiptInput {
 	manifest: ReplayManifest;
 	receipts: readonly ReplayStopReceipt[];
 	markerDecisionAttestation?: MarkerDecisionAttestation;
+	/** For a control run: the receipts of its stops from a run with the switch off. */
+	baselineReceipts?: readonly ReplayStopReceipt[];
 }
 
 export interface MarkerDecisionAttestation {
@@ -701,6 +872,10 @@ export async function evaluateReplayStop(input: ReplayStopEvaluationInput): Prom
 		failures.push({ code: "comparison-run-missing-or-duplicate", stop: input.stop });
 	const processIds = new Set<number>();
 	let wholeSessionRead = false;
+	const refused = new Set<string>();
+	const whole = new Set<string>();
+	const wholeCalls = new Set<string>();
+	let append: ReplayStopReceipt["append"] = null;
 	for (const run of runs) {
 		if (run.result.stop !== input.stop) {
 			failures.push({ code: "evaluation-stop-mismatch", stop: input.stop });
@@ -710,6 +885,7 @@ export async function evaluateReplayStop(input: ReplayStopEvaluationInput): Prom
 			failures.push({ code: "process-reused", stop: input.stop, way: run.result.way });
 		processIds.add(run.result.process);
 		if (stop) failures.push(...(await verifyRun(manifest, stop, run)));
+		for (const read of run.accounting.reads) if (!read.allowed) refused.add(read.cause);
 		const idleOrder =
 			run.events.find(
 				event => event.kind === "status" && event.name === "retain-idle" && event.ok && event.count === 0,
@@ -723,24 +899,66 @@ export async function evaluateReplayStop(input: ReplayStopEvaluationInput): Prom
 						);
 			return !event || (event.phase !== "compaction" && event.order <= idleOrder);
 		});
+		if (run.result.way !== "partial") continue;
+		for (const read of countedReads)
+			if (read.whole) {
+				whole.add(read.cause);
+				wholeCalls.add(`read:${read.readId}`);
+			}
+		if (run.accounting.wholeSessionRead && !run.accounting.reads.some(read => read.whole))
+			whole.add("accounting-whole-session-read");
 		if (
-			run.result.way === "partial" &&
-			(countedReads.some(read => read.whole) ||
-				(run.accounting.wholeSessionRead && !run.accounting.reads.some(read => read.whole)) ||
-				run.events.some(
-					event =>
-						event.order <= idleOrder &&
-						event.phase !== "compaction" &&
-						((event.kind === "open" && event.path === "full") ||
-							(event.kind === "load" && (event.point === "begin" || event.point === "join"))),
-				))
+			run.events.some(
+				event =>
+					event.order <= idleOrder &&
+					event.phase !== "compaction" &&
+					event.kind === "load" &&
+					event.point === "join",
+			)
+		)
+			whole.add("load-join");
+		if (
+			whole.size > 0 ||
+			run.events.some(
+				event =>
+					event.order <= idleOrder &&
+					event.phase !== "compaction" &&
+					((event.kind === "open" && event.path === "full") || (event.kind === "load" && event.point === "begin")),
+			)
 		)
 			wholeSessionRead = true;
+		if (partial.length !== 1) continue;
+		let parents: ReadonlyMap<number, number>;
+		try {
+			parents = operationParents(run.events);
+		} catch {
+			continue;
+		}
+		const { operations, reads } = appendStorage(run.events, parents);
+		append = {
+			streamed: Object.hasOwn(appendReadCauses(reads, run.accounting), "position-stream"),
+			began:
+				run.events.find(
+					event => event.kind === "operation" && event.point === "begin" && operations.includes(event.operation),
+				)?.order ?? null,
+			reads: reads.flatMap(event => (event.point === "begin" ? [event.order] : [])),
+			loads: countedReads.flatMap(read => {
+				const event =
+					read.whole && read.readId < 0 ? run.events.find(item => item.order === -read.readId) : undefined;
+				if (event?.kind !== "load" || event.point !== "begin") return [];
+				const thrown = run.events.find(item => item.kind === "throw" && item.errorId === event.causeErrorId);
+				const reducer = thrown?.kind === "throw" ? (thrown.reducer ?? null) : null;
+				return [{ call: `read:${read.readId}`, began: event.order, reducer }];
+			}),
+		};
 	}
 	const proof = compactions.filter(item => item.stop === input.stop);
 	let compactionVerified = false;
+	let proofEvidence: ReplayStopReceipt["proof"] = null;
+	const rerun: ReplayRerunReader[] = [];
 	if (compared && stop && partial.length === 1 && full.length === 1) {
 		failures.push(...(await compareReplayRuns({ manifest, stop, partial: partial[0]!, full: full[0]! })));
+		for (const run of [partial[0]!, full[0]!]) rerun.push(...(await rerunReaders(run, manifest.runDir)));
 		if (processSmoke) {
 			compactionVerified = false;
 		} else if (
@@ -754,12 +972,23 @@ export async function evaluateReplayStop(input: ReplayStopEvaluationInput): Prom
 		else {
 			const item = proof[0]!;
 			try {
-				if (
-					sha256(await confinedSnapshot(item.entryFile!, manifest.runDir)) !== item.entryDigest ||
-					sha256(await confinedSnapshot(item.recordFile!, manifest.runDir)) !== item.recordDigest
-				)
+				const record =
+					sha256(await confinedSnapshot(item.entryFile!, manifest.runDir)) === item.entryDigest
+						? await confinedSnapshot(item.recordFile!, manifest.runDir)
+						: undefined;
+				if (!record || sha256(record) !== item.recordDigest)
 					failures.push({ code: "compaction-proof-digest-mismatch", stop: input.stop });
-				else compactionVerified = item.failures.length === 0;
+				else {
+					compactionVerified = item.failures.length === 0;
+					proofEvidence = {
+						proved: provedItems(record),
+						failures: item.failures.map(failure => ({
+							code: failure.code,
+							way: failure.way,
+							path: failure.path,
+						})),
+					};
+				}
 			} catch {
 				failures.push({ code: "compaction-proof-snapshot-invalid", stop: input.stop });
 			}
@@ -782,19 +1011,63 @@ export async function evaluateReplayStop(input: ReplayStopEvaluationInput): Prom
 		purpose: manifest.purpose,
 		sourceDigest: manifest.source.sha256,
 		manifestDigest: sha256(JSON.stringify(manifest)),
+		run: input.run,
 		partialEventDigest: partial.length === 1 ? sha256(JSON.stringify(partial[0]!.events)) : null,
 		fullEventDigest: full.length === 1 ? sha256(JSON.stringify(full[0]!.events)) : null,
 		partialProcess: partial.length === 1 ? partial[0]!.result.process : null,
 		fullProcess: full.length === 1 ? full[0]!.result.process : null,
 		wholeSessionRead,
+		readCauses: { refused: [...refused].sort(), whole: [...whole].sort() },
+		wholeCalls: [...wholeCalls].sort(),
+		calls: runs.flatMap(run => callEvidence(run, failures)),
 		compared: compared && partial.length === 1 && full.length === 1,
 		compactionVerified,
+		proof: proofEvidence,
+		append,
+		rerunReaders: rerun,
 		failures,
 		report: reportForReplay({ manifest, runs, compactions }, localVerdict).filter(
 			row => Reflect.get(row, "kind") !== "verdict" && Reflect.get(row, "kind") !== "record",
 		),
 	};
 	return { ...receipt, receiptDigest: receiptDigest(receipt) };
+}
+
+/** What each call `failures` name in `run`'s way did: what a storage call yielded and its statements, the parts returned. */
+function callEvidence(run: ReplayVerdictRun, failures: readonly ReplayFailure[]): ReplayCallEvidence[] {
+	const way = run.result.way;
+	const calls = new Set(
+		failures.flatMap(failure => (failure.way === way && failure.call !== undefined ? [failure.call] : [])),
+	);
+	return [...calls].sort().map(call => {
+		const read = /^read:(-?\d+)$/.exec(call);
+		const statement = /^statement:(\d+)\.(\d+)$/.exec(call);
+		const ofCall = (event: ReplayEvent): boolean =>
+			read
+				? (event.kind === "storage" || event.kind === "database") && event.readId === Number(read[1])
+				: event.kind === "database" &&
+					event.readId === undefined &&
+					event.connection === Number(statement?.[1]) &&
+					event.execution === Number(statement?.[2]);
+		const events = run.events.filter(ofCall);
+		return {
+			way,
+			call,
+			yielded: events.flatMap(event =>
+				event.kind === "storage" && event.point === "yield" && event.returned ? [event.returned] : [],
+			),
+			statements: events.filter(event => event.kind === "database" && event.point === "statement").length,
+			parts: events.flatMap(event =>
+				event.kind === "database" && event.point === "row"
+					? (event.payloads ?? []).map(payload => ({
+							partStart: event.partStart ?? payload.range.start,
+							partStoredBytes: event.partStoredBytes ?? payload.range.bytes,
+							range: payload.range,
+						}))
+					: [],
+			),
+		};
+	});
 }
 
 export function verdictForReceipts(input: ReplayReceiptInput): ReplayVerdict {
@@ -875,6 +1148,33 @@ export function verdictForReceipts(input: ReplayReceiptInput): ReplayVerdict {
 	}
 	if (Object.values(manifest.exactRefusals).some(count => count !== 0))
 		failures.push({ code: "record-exact-refusal", stop: -1 });
+	// Every receipt of a run records the same run: its control, its development subset and the trees it ran.
+	const run = receipts[0]?.run;
+	const subset = run?.developmentSubset ?? null;
+	const spec = run && run.control !== "" && isReplayControl(run.control) ? REPLAY_CONTROLS[run.control] : undefined;
+	if (run && run.control !== "" && !spec) failures.push({ code: "control-unknown", stop: -1 });
+	if (run)
+		for (const [name, tree] of Object.entries(run.trees)) {
+			const planted =
+				(spec?.mechanism === "legion-commit" && name === "legion") ||
+				(spec?.mechanism === "fork-commit" && name === "fork")
+					? run.control
+					: null;
+			if (planted !== null && tree.control?.name !== planted)
+				failures.push({ code: "control-commit-missing", stop: -1, path: `/trees/${name}` });
+			if (tree.control !== null && tree.control.name !== planted)
+				failures.push({ code: "control-commit-unexpected", stop: -1, path: `/trees/${name}` });
+		}
+	// A final run replays every eligible stop with no control, on trees clean at the commits its receipts record.
+	if (manifest.purpose === "acceptance" && subset === null) {
+		if (!run) failures.push({ code: "acceptance-run-identity-missing", stop: -1 });
+		else {
+			if (run.control !== "") failures.push({ code: "acceptance-control-set", stop: -1 });
+			for (const [name, tree] of Object.entries(run.trees))
+				if (tree.commit === null || !tree.clean)
+					failures.push({ code: "acceptance-tree-unclean", stop: -1, path: `/trees/${name}` });
+		}
+	}
 	const wholeStops = new Set<number>();
 	const seen = new Set<number>();
 	const processIds = new Set<number>();
@@ -892,6 +1192,10 @@ export function verdictForReceipts(input: ReplayReceiptInput): ReplayVerdict {
 			(receipt.compared && !/^[0-9a-f]{64}$/.test(receipt.fullEventDigest ?? ""))
 		) {
 			failures.push({ code: "receipt-binding-invalid", stop: receipt.stop });
+			continue;
+		}
+		if (JSON.stringify(receipt.run) !== JSON.stringify(run)) {
+			failures.push({ code: "receipt-run-mismatch", stop: receipt.stop });
 			continue;
 		}
 		if (!stop || seen.has(receipt.stop)) {
@@ -914,8 +1218,13 @@ export function verdictForReceipts(input: ReplayReceiptInput): ReplayVerdict {
 		failures.push(...receipt.failures);
 		if (receipt.wholeSessionRead) wholeStops.add(receipt.stop);
 	}
-	for (const stop of eligible) if (!seen.has(stop.k)) failures.push({ code: "stop-receipt-missing", stop: stop.k });
-	if (wholeStops.size * 20 > eligible.length) failures.push({ code: "whole-read-rate", stop: -1 });
+	// A control run replays the stops it names; their whole reads are rated among them.
+	const controlSubset = spec && subset ? subset : null;
+	for (const stop of eligible)
+		if (!seen.has(stop.k) && (!controlSubset || controlSubset.includes(stop.k)))
+			failures.push({ code: "stop-receipt-missing", stop: stop.k });
+	if (wholeStops.size * 20 > (controlSubset ? seen.size : eligible.length))
+		failures.push({ code: "whole-read-rate", stop: -1 });
 	const attestation = input.markerDecisionAttestation;
 	const approved =
 		attestation?.approved === true &&
@@ -928,13 +1237,158 @@ export function verdictForReceipts(input: ReplayReceiptInput): ReplayVerdict {
 		);
 	if (attestation && !approved) failures.push({ code: "marker-decision-attestation-invalid", stop: -1 });
 	const decisionRequired = manifest.markerBytes * 100 > manifest.source.bytes && !approved;
+	// Each code of a control run must come from the switch: the same stop, with the switch off, passed every gate. That
+	// run ran the control run's trees, except a scratch-copy control's changed tree, which it ran at the commit the
+	// control commit was made on: the tree a final run records.
+	const planted = spec?.mechanism === "legion-commit" ? "legion" : spec?.mechanism === "fork-commit" ? "fork" : null;
+	const baselineOf = (stop: number): ReplayStopReceipt | undefined =>
+		(input.baselineReceipts ?? []).find(baseline => {
+			const { receiptDigest: digest, ...body } = baseline;
+			const trees = (["fork", "legion"] as const).every(name => {
+				const ran = run?.trees[name];
+				const off = baseline.run.trees[name];
+				return name === planted
+					? !!ran?.control?.base && off.commit === ran.control.base && off.clean && off.control === null
+					: JSON.stringify(off) === JSON.stringify(ran);
+			});
+			return (
+				baseline.stop === stop &&
+				baseline.sourceDigest === manifest.source.sha256 &&
+				baseline.purpose === manifest.purpose &&
+				baseline.run.control === "" &&
+				trees &&
+				baseline.failures.length === 0 &&
+				digest === receiptDigest(body)
+			);
+		});
+	if (spec) for (const stop of seen) if (!baselineOf(stop)) failures.push({ code: "control-baseline-missing", stop });
+	const control =
+		spec && run ? controlVerdict(run.control, spec, failures, receipts, wholeStops, manifest, baselineOf) : undefined;
+	if (control && control.predictedCount === 0) failures.push({ code: "control-predicted-code-missing", stop: -1 });
+	else if (control && control.other.length > 0) failures.push({ code: "control-failed-other", stop: -1 });
 	return {
 		status: failures.length ? "fail" : decisionRequired ? "decision-required" : "pass",
 		failures,
 		eligibleCompactions: eligible.length,
 		wholeReadCompactions: wholeStops.size,
 		comparisonStops: comparisons,
+		...(control && { control }),
 	};
+}
+
+/** Whether `range` lies within the union of `ranges`. */
+function covered(
+	range: { start: number; bytes: number },
+	ranges: readonly { start: number; bytes: number }[],
+): boolean {
+	let at = range.start;
+	for (const part of [...ranges].sort((left, right) => left.start - right.start))
+		if (part.start <= at && part.start + part.bytes > at) at = part.start + part.bytes;
+	return at >= range.start + range.bytes;
+}
+
+/**
+ * A control run's failures, split into the control's predicted code, the consequent codes it declared that fired on a
+ * call the predicted code names, and every other failure, which leaves the control uncounted. A whole-read rate names
+ * the counted whole reads of its stops: it is on the predicted call only where each of them is. A code declared for
+ * the predicted code's parts may fire on another storage call of the same way, one that issued no statement of its own
+ * and yielded only bytes of the parts the predicted code's statements returned. A code declared on the stop's proof
+ * or on the fence's history load names no call: it counts only where its receipt pins what raised it.
+ */
+function controlVerdict(
+	name: string,
+	spec: ReplayControlSpec,
+	failures: readonly ReplayFailure[],
+	receipts: readonly ReplayStopReceipt[],
+	wholeStops: ReadonlySet<number>,
+	manifest: ReplayManifest,
+	baselineOf: (stop: number) => ReplayStopReceipt | undefined,
+): ReplayControlVerdict {
+	const predicted = failures.filter(failure => failure.code === spec.predicted && failure.call !== undefined);
+	const onPredicted = (stop: number, way: string | undefined, call: string | undefined): boolean =>
+		call !== undefined && predicted.some(item => item.stop === stop && item.way === way && item.call === call);
+	const evidence = (stop: number, way: string | undefined, call: string | undefined) =>
+		receipts.find(receipt => receipt.stop === stop)?.calls.find(item => item.way === way && item.call === call);
+	const sameCall = (failure: ReplayFailure): boolean =>
+		failure.code === "whole-read-rate"
+			? [...wholeStops].every(stop => {
+					const calls = receipts.find(receipt => receipt.stop === stop)?.wholeCalls ?? [];
+					return calls.length > 0 && calls.every(call => onPredicted(stop, "partial", call));
+				})
+			: onPredicted(failure.stop, failure.way, failure.call);
+	const inPredictedParts = (failure: ReplayFailure): boolean => {
+		const own = evidence(failure.stop, failure.way, failure.call);
+		if (!own || own.statements > 0 || own.yielded.length === 0) return false;
+		const parts = predicted
+			.filter(item => item.stop === failure.stop && item.way === failure.way)
+			.flatMap(item => evidence(item.stop, item.way, item.call)?.parts.map(part => part.range) ?? []);
+		return own.yielded.every(range => covered(range, parts));
+	};
+	// The stop compared both ways outside a process smoke, its proof was found, matched its digests and was read, and
+	// the proof failed by the predicted code alone: on the partial way once for each item with a proof, never on the
+	// full way. Only then does an unverified compaction come from the control's fault.
+	const onProof = (failure: ReplayFailure): boolean => {
+		const receipt = receipts.find(item => item.stop === failure.stop);
+		const proved = receipt?.proof?.proved;
+		if (!receipt?.proof || !proved) return false;
+		const unread = [
+			"compaction-proof-missing",
+			"compaction-proof-digest-mismatch",
+			"compaction-proof-snapshot-invalid",
+		];
+		const { failures: found } = receipt.proof;
+		return (
+			manifest.comparisonStops.includes(failure.stop) &&
+			!(manifest.purpose === "smoke" && manifest.smokeStage === "process") &&
+			receipt.compared &&
+			!receipt.failures.some(item => unread.includes(item.code)) &&
+			found.length === proved &&
+			new Set(found.map(item => item.path)).size === proved &&
+			found.every(item => item.code === spec.predicted && item.way === "partial")
+		);
+	};
+	// The stop's counted whole reads hold a history load the control's reducer's typed error caused, begun before the
+	// turn's append, which made no storage read after the load began; the same stop with the switch off streamed its
+	// append from storage.
+	const onFenceLoad = (failure: ReplayFailure): boolean => {
+		const receipt = receipts.find(item => item.stop === failure.stop);
+		const append = receipt?.append;
+		if (failure.way !== "partial" || !receipt || !append || append.began === null || !wholeStops.has(failure.stop))
+			return false;
+		const appended = append.began;
+		return (
+			append.loads.some(
+				load =>
+					load.reducer === spec.reducer &&
+					receipt.wholeCalls.includes(load.call) &&
+					load.began < appended &&
+					append.reads.every(order => order < load.began),
+			) && baselineOf(failure.stop)?.append?.streamed === true
+		);
+	};
+	const verdict: ReplayControlVerdict = {
+		name,
+		predicted: spec.predicted,
+		predictedCount: 0,
+		consequent: {},
+		other: [],
+		counted: false,
+	};
+	for (const failure of failures) {
+		const declared = spec.consequent.find(item => item.code === failure.code);
+		if (failure.code === spec.predicted) verdict.predictedCount++;
+		else if (
+			declared &&
+			(sameCall(failure) ||
+				(declared.on === "predicted-parts" && inPredictedParts(failure)) ||
+				(declared.on === "stop-proof" && onProof(failure)) ||
+				(declared.on === "fence-load" && onFenceLoad(failure)))
+		)
+			verdict.consequent[failure.code] = (verdict.consequent[failure.code] ?? 0) + 1;
+		else verdict.other.push(failure);
+	}
+	verdict.counted = verdict.predictedCount > 0 && verdict.other.length === 0;
+	return verdict;
 }
 
 export async function verdictForReplay(input: ReplayVerdictInput): Promise<ReplayVerdict> {
@@ -950,12 +1404,13 @@ export async function verdictForReplay(input: ReplayVerdictInput): Promise<Repla
 				stop,
 				runs: input.runs.filter(run => run.result.stop === stop),
 				compactions: input.compactions.filter(proof => proof.stop === stop),
+				run: input.run,
 			}),
 		);
-	return verdictForReceipts({ manifest: input.manifest, receipts });
+	return verdictForReceipts({ manifest: input.manifest, receipts, baselineReceipts: input.baselineReceipts });
 }
 
-export function reportForReplay(input: ReplayVerdictInput, verdict: ReplayVerdict): object[] {
+export function reportForReplay(input: Omit<ReplayVerdictInput, "run">, verdict: ReplayVerdict): object[] {
 	const rows: object[] = [
 		{
 			purpose: input.manifest.purpose,
@@ -973,6 +1428,16 @@ export function reportForReplay(input: ReplayVerdictInput, verdict: ReplayVerdic
 			sessionBytes: input.manifest.source.bytes,
 			markerDecisionRequired:
 				input.manifest.markerBytes * 100 > input.manifest.source.bytes && verdict.status === "decision-required",
+			control: verdict.control
+				? {
+						name: verdict.control.name,
+						predicted: verdict.control.predicted,
+						predictedCount: verdict.control.predictedCount,
+						consequent: verdict.control.consequent,
+						other: verdict.control.other.length,
+						counted: verdict.control.counted,
+					}
+				: null,
 		},
 	];
 	for (const stop of input.manifest.stops)
@@ -1006,6 +1471,7 @@ export function reportForReplay(input: ReplayVerdictInput, verdict: ReplayVerdic
 			databaseSessionFetches: run.accounting.databaseSessionFetches,
 			databaseMetadataRows: run.accounting.databaseMetadataRows,
 			boundaryBytes: run.accounting.boundaryBytes,
+			modelsCompatDropped: run.result.modelsCompatDropped ?? [],
 		});
 		let appendReads: StorageEvent[] | null = null;
 		try {
@@ -1140,8 +1606,11 @@ export function reportForReceipts(input: ReplayReceiptInput, verdict: ReplayVerd
 			compared: receipt.compared,
 			compactionVerified: receipt.compactionVerified,
 			wholeSessionRead: receipt.wholeSessionRead,
+			readCauses: receipt.readCauses,
+			wholeCalls: receipt.wholeCalls,
 			partialEventDigest: receipt.partialEventDigest,
 			fullEventDigest: receipt.fullEventDigest,
+			run: receipt.run,
 			digest,
 		});
 		rows.push(...receipt.report);

@@ -347,6 +347,69 @@ function headRead(events: ReplayEvent[], bytes: Uint8Array, stop: ReplayStop): v
 	storageBegin(events, 1).causeErrorId = 7;
 }
 
+/**
+ * SQL storage for read 1 over the session head: two stored parts split at the cut, the first returned whole. A title
+ * slot rewrite leaves these stored bytes as first stored.
+ */
+async function storedHead(input: ReplayAccountingInput, bytes: Uint8Array): Promise<void> {
+	input.backend = "postgres";
+	const cut = input.stop.cut.start;
+	const parts = [
+		{ start: 0, bytes: cut },
+		{ start: cut, bytes: bytes.length - cut },
+	].map(part => ({
+		path: "session",
+		...part,
+		digest: digest(bytes.subarray(part.start, part.start + part.bytes)),
+		source: "part",
+	}));
+	input.partLayoutFile = path.join(input.manifest.runDir, "parts.json");
+	await Bun.write(input.partLayoutFile, JSON.stringify({ version: 1, parts }));
+	const events = input.events as ReplayEvent[];
+	const begin = storageBegin(events, 1);
+	begin.joinTag = "read:1";
+	const statement: DatabaseEvent = {
+		...base,
+		operation: begin.operation,
+		order: begin.order + 0.1,
+		kind: "database",
+		point: "statement",
+		connection: 1,
+		execution: 1,
+		reservation: 1,
+		ordinal: 1,
+		joinTag: "read:1",
+		backendPid: 10,
+		readId: 1,
+		sqlDigest: digest("sql"),
+		queryKind: "readParts",
+		path: "session",
+		bounds: {},
+	};
+	events.push(
+		statement,
+		{
+			...statement,
+			order: begin.order + 0.2,
+			point: "row",
+			row: 0,
+			source: "part",
+			partStart: 0,
+			partStoredBytes: cut,
+			payloads: [
+				{
+					column: "content",
+					range: { start: 0, bytes: cut },
+					digest: digest(bytes.subarray(0, cut)),
+					wireBytes: cut,
+				},
+			],
+		},
+		{ ...statement, order: begin.order + 0.9, point: "end" },
+	);
+	events.sort((left, right) => left.order - right.order);
+}
+
 describe("chronological storage accounting", () => {
 	it("allows the exact held-position stretch once and rejects byte-zero yielding with unchanged query", async () => {
 		await fixture(async (input, bytes, lines) => {
@@ -1075,22 +1138,24 @@ describe("chronological storage accounting", () => {
 	});
 });
 
+/** A retain record of the earlier mode, recorded before the stop and left unfinished, through the held position. */
+const unfinishedRetain = {
+	type: "custom",
+	id: "unfinished",
+	customType: "hindsight_retain_pending",
+	data: {
+		version: 1,
+		scopeCodes: codes("scope"),
+		lastEntryCodes: codes("position"),
+		firstEntryCodes: codes("padding"),
+		transcriptParts: ["old"],
+		sourceTime: 0,
+		documentTime: 0,
+		sessionIdCodes: codes("session"),
+	},
+};
+
 it("gives the unfinished completion its own once budget, then starts the own append at the completion position", async () => {
-	const pending = {
-		type: "custom",
-		id: "unfinished",
-		customType: "hindsight_retain_pending",
-		data: {
-			version: 1,
-			scopeCodes: codes("scope"),
-			lastEntryCodes: codes("position"),
-			firstEntryCodes: codes("padding"),
-			transcriptParts: ["old"],
-			sourceTime: 0,
-			documentTime: 0,
-			sessionIdCodes: codes("session"),
-		},
-	};
 	await fixture(
 		async (input, bytes, lines, root) => {
 			input.stop.position.pendingId = "unfinished";
@@ -1151,7 +1216,77 @@ it("gives the unfinished completion its own once budget, then starts the own app
 			events.splice(writeAt, 1);
 			expect((await accountReplay(input)).failures.map(failure => failure.code)).toContain("yielded-line-repeated");
 		},
-		[pending],
+		[unfinishedRetain],
+	);
+});
+
+it("starts the own append's budgets when the operation that holds the completion marker ends, before the store commits it", async () => {
+	await fixture(
+		async (input, bytes, lines, root) => {
+			input.stop.position.pendingId = "unfinished";
+			input.stop.position.unfinishedId = "unfinished";
+			const events = input.events as ReplayEvent[];
+			const operation = events[0]!;
+			if (operation.kind !== "operation") throw new Error("fixture operation");
+			const range = { start: lines[2]!.start, bytes: input.stop.cut.start - lines[2]!.start };
+			read(events, bytes, range);
+			const marker = {
+				type: "custom",
+				id: "completed",
+				customType: "hindsight_retain",
+				data: { version: 1, scope: "scope", lastEntryId: "position" },
+			};
+			const line = new TextEncoder().encode(`${JSON.stringify(marker)}\n`);
+			const file = path.join(root, "completed.jsonl");
+			await Bun.write(file, line);
+			const append = { ...base, operation: 3, kind: "operation" as const, name: "SessionManager.appendCustomEntry" };
+			events.push({ ...append, order: 6, point: "begin" }, { ...append, order: 7, point: "end" });
+			events.push({
+				...base,
+				order: 8,
+				operation: 2,
+				kind: "operation",
+				point: "begin",
+				name: "readReducerWindow",
+				reducer: "core.memory-transcript",
+				queryFile: operation.queryFile,
+				snapshotFile: operation.snapshotFile,
+			});
+			read(events, bytes, range, 2, 2);
+			const ownRead = storageBegin(events, 2).order;
+			events.push({
+				...base,
+				order: ownRead + 0.05,
+				operation: 3,
+				kind: "write",
+				point: "entry",
+				entryFile: file,
+				entryId: "completed",
+				turnOwned: true,
+				stored: {
+					id: "completed",
+					index: lines.length - 1,
+					start: bytes.length,
+					bytes: line.length,
+					digest: digest(line),
+				},
+			});
+			finish(events);
+			await database(input, bytes, lines);
+			await database(input, bytes, lines, false, 2);
+			const baseline = await accountReplay(input);
+			expect(baseline.failures).toEqual([]);
+			expect(baseline.reads.map(read => read.cause)).toEqual(["unfinished-stream", "position-stream"]);
+			expect(new Set(baseline.reads.map(read => read.appendEpoch)).size).toBe(2);
+			// The marker enters the session only after the own append's read began, so that read is still the finish's.
+			for (const event of events)
+				if (event.kind === "operation" && event.operation === 3) event.order += ownRead - 6 + 0.01;
+			events.sort((left, right) => left.order - right.order);
+			const control = (await accountReplay(input)).failures.map(failure => failure.code);
+			expect(control).toContain("yielded-line-repeated");
+			expect(control).toContain("database-stretch-part-repeated");
+		},
+		[unfinishedRetain],
 	);
 });
 
@@ -1623,6 +1758,53 @@ it("does not spend ordinary byte or part budgets on an explicitly linked stream-
 	});
 });
 
+it("accounts a counted whole read's row past its requested end as that whole read, and refuses it to an ordinary stream", async () => {
+	await fixture(async (input, bytes, lines) => {
+		const opened = [...input.events];
+		/** `stream` as read 1, its statement also returning the part after its requested end: the cut's line. */
+		const accounted = async (stream: (events: ReplayEvent[]) => void) => {
+			const events = [...opened];
+			stream(events);
+			finish(events);
+			input.events = events;
+			await database(input, bytes, lines);
+			// An unbounded read's statement returns the parts stored after its request was taken.
+			const last = events.findLast(
+				(event): event is DatabaseEvent => event.kind === "database" && event.point === "row",
+			)!;
+			const after = input.stop.cut;
+			events.push({
+				...last,
+				order: last.order + 0.001,
+				row: last.row! + 1,
+				source: "part",
+				partStart: after.start,
+				partStoredBytes: after.bytes,
+				payloads: [
+					{
+						column: "content",
+						range: { start: after.start, bytes: after.bytes },
+						digest: digest(bytes.subarray(after.start, after.start + after.bytes)),
+						wireBytes: after.bytes,
+					},
+				],
+			});
+			events.sort((left, right) => left.order - right.order);
+			for (const event of events) if (event.kind === "database") event.queryKind = "readParts";
+			return accountReplay(input);
+		};
+		const whole = await accounted(events => headRead(events, bytes, input.stop));
+		expect(whole.failures).toEqual([]);
+		expect(whole.reads.map(read => [read.cause, read.whole, read.allowed])).toEqual([
+			["stream-mismatch", true, true],
+		]);
+		const ordinary = await accounted(events =>
+			read(events, bytes, { start: lines[2]!.start, bytes: input.stop.cut.start - lines[2]!.start }),
+		);
+		expect(ordinary.failures.map(failure => failure.code)).toEqual(["database-part-outside-permission"]);
+	});
+});
+
 it("joins batched lookup heads by each requested path instead of the batch placeholder", async () => {
 	await fixture(async (input, bytes, lines, root) => {
 		const events = input.events as ReplayEvent[];
@@ -2032,6 +2214,31 @@ describe("title slot rewritten in place", () => {
 			{ title: "original" },
 		);
 	});
+
+	it("expects the first-stored slot from a stored-view head read on SQL, and the rewritten slot without a view", async () => {
+		await fixture(
+			async (input, bytes, _lines, root) => {
+				const opened = [...input.events];
+				const slot = await rewriteTitle(opened, root, "renamed");
+				const renamed = Buffer.concat([slot, bytes.subarray(slot.length)]);
+				const failuresOf = async (view: "stored" | undefined, yielded: Uint8Array): Promise<string[]> => {
+					const events = [...opened];
+					headRead(events, yielded, input.stop);
+					for (const event of events) if (event.kind === "storage" && event.readId === 1) event.view = view;
+					finish(events);
+					input.events = events;
+					await storedHead(input, bytes);
+					return (await accountReplay(input)).failures.map(failure => failure.code);
+				};
+				expect(await failuresOf("stored", bytes)).toEqual([]);
+				expect(await failuresOf(undefined, renamed)).toEqual([]);
+				expect(await failuresOf("stored", renamed)).toEqual(["yielded-digest-mismatch"]);
+				expect(await failuresOf(undefined, bytes)).toEqual(["yielded-digest-mismatch"]);
+			},
+			[],
+			{ title: "original" },
+		);
+	});
 });
 
 describe("independent captured dropped-key evidence", () => {
@@ -2145,11 +2352,71 @@ describe("independent captured dropped-key evidence", () => {
 		});
 	});
 
+	it("gives a read inside a fence's history load that load's cause, and a read after the load ends its own", async () => {
+		await fixture(async (input, bytes) => {
+			const opened = [...input.events];
+			const fence = (events: ReplayEvent[], readInside: boolean): void => {
+				const next = () => events.at(-1)!.order + 1;
+				const stall = { ...base, operation: 2, kind: "operation" as const, name: "SessionManager.readReducer" };
+				events.push({ ...stall, order: next(), point: "begin", reducer: "pi-legion.phase-stall" });
+				events.push({
+					...base,
+					order: next(),
+					operation: 2,
+					kind: "throw",
+					reducer: "pi-legion.phase-stall",
+					errorId: 9,
+					caller: "reader",
+					reason: digest("fence"),
+				});
+				events.push({ ...stall, order: next(), point: "error" });
+				const history = { ...base, operation: 3, kind: "operation" as const, name: "SessionManager.loadHistory" };
+				events.push({ ...history, order: next(), point: "begin", causeErrorId: 9 });
+				const load = {
+					...base,
+					operation: 3,
+					kind: "load" as const,
+					loadId: 1,
+					reason: digest("load"),
+					causeErrorId: 9,
+				};
+				events.push({ ...load, order: next(), point: "begin" });
+				const stored = () => {
+					read(events, bytes, { start: 0, bytes: input.stop.cut.start }, 1, 3);
+					storageBegin(events, 1).causeErrorId = 9;
+				};
+				if (readInside) stored();
+				events.push({ ...load, order: next(), point: "end" });
+				if (!readInside) stored();
+				events.push({ ...history, order: next(), point: "end" });
+				finish(events);
+			};
+			const causes = async (readInside: boolean) => {
+				const events = [...opened];
+				fence(events, readInside);
+				input.events = events;
+				const result = await accountReplay(input);
+				expect(result.failures).toEqual([]);
+				return result.reads.map(read => [read.readId > 0 ? "read" : "load", read.cause, read.whole, read.allowed]);
+			};
+			expect(await causes(true)).toEqual([
+				["load", "history-load", true, true],
+				["read", "history-load", true, true],
+			]);
+			expect(await causes(false)).toEqual([
+				["load", "history-load", true, true],
+				["read", "other-pre-cut", true, true],
+			]);
+		});
+	});
+
 	it("counts all four whole-read surfaces and ignores the full-reference way", async () => {
 		await fixture(async (input, bytes) => {
 			const events = input.events as ReplayEvent[];
 			events.push({ ...base, order: 3, kind: "open", path: "full", recordId: null, cutId: null, cause: "hook" });
 			events.push({ ...base, order: 4, kind: "load", point: "begin", loadId: 1, reason: null });
+			// A read inside the load is the load's; this one, after it, is the fourth surface of its own.
+			events.push({ ...base, order: 5, kind: "load", point: "end", loadId: 1, reason: null });
 			read(events, bytes, { start: 0, bytes: input.stop.cut.start });
 			finish(events);
 			const result = await accountReplay(input);

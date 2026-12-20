@@ -5,6 +5,7 @@ import type { SessionEntry } from "../../../src/session/session-entries";
 import type {
 	ByteRange,
 	DatabaseEvent,
+	LoadEvent,
 	OperationEvent,
 	ReplayAccounting,
 	ReplayAccountingInput,
@@ -17,6 +18,7 @@ import type {
 	ReplayPositionReader,
 	ReplayReadClassification,
 	StorageEvent,
+	WriteEvent,
 } from "./contracts";
 import {
 	ReplayDoubtOracle,
@@ -120,6 +122,13 @@ interface Operation {
 	ended: boolean;
 }
 
+/** A history load while it runs: the cause it is counted by and whether it is allowed. */
+interface Load {
+	event: LoadEvent;
+	cause: string;
+	allowed: boolean;
+}
+
 interface Read {
 	event: StorageEvent;
 	operation: Operation | null;
@@ -131,6 +140,8 @@ interface Read {
 	claim: number | null;
 	batchPaths: Set<string> | null;
 	exempt: ReplayExemptCall | undefined;
+	/** The history load the read runs inside, whose read it is. */
+	load: Load | null;
 }
 
 interface Execution {
@@ -794,6 +805,7 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 	const streamReturns = new Map<string, { readId: number; window: ByteRange; head: boolean; range: ByteRange }[]>();
 	const mutationSeen = new Map<string, number>();
 	const throws = new Map<number, { event: ReplayEvent; operation: Operation | null }>();
+	const loads = new Map<number, Load>();
 	const epochLeases = new Map<string, number>();
 	const interruptedEpochs = new Set<string>();
 	let walkAt = 0;
@@ -1001,10 +1013,82 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 		});
 		result.wholeSessionRead = true;
 	};
+	const ownEvent = (event: ReplayEvent): boolean =>
+		event.stop === stop.k && event.way === "partial" && (!identity || event.process === identity.process);
+	// The product holds an entry, and its readers fold it, from the end of the operation that appended it; the store
+	// commits it later. So the session that permissions come from steps by the entry at that end, the stored bytes at
+	// the commit.
+	const operationEnds = new Map<number, number>();
+	for (const event of input.events)
+		if (
+			ownEvent(event) &&
+			event.kind === "operation" &&
+			event.point !== "begin" &&
+			!operationEnds.has(event.operation)
+		)
+			operationEnds.set(event.operation, event.order);
+	const heldAtEnd = new Map<number, WriteEvent[]>();
+	for (const event of input.events)
+		if (
+			ownEvent(event) &&
+			event.kind === "write" &&
+			event.point === "entry" &&
+			(operationEnds.get(event.operation) ?? Number.POSITIVE_INFINITY) < event.order
+		) {
+			const appended = heldAtEnd.get(event.operation) ?? [];
+			appended.push(event);
+			heldAtEnd.set(event.operation, appended);
+		}
+	/** Each write once the session holds its entry: its confined entry file and stored line, null when invalid. */
+	const held = new Map<WriteEvent, { file: string; stored: ReplayLine } | null>();
+	const hold = async (event: WriteEvent): Promise<void> => {
+		held.set(event, null);
+		try {
+			if (!event.entryFile || !event.stored) throw new Error("missing-replay-write");
+			const file = await confined(event.entryFile);
+			const bytes = new Uint8Array(await Bun.file(file).arrayBuffer());
+			const entry = replayObject(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+			if (
+				!entry ||
+				typeof entry.id !== "string" ||
+				entry.id !== event.stored.id ||
+				event.stored.bytes !== bytes.length ||
+				bytes.at(-1) !== 10 ||
+				event.stored.digest !== new Bun.CryptoHasher("sha256").update(bytes).digest("hex") ||
+				lines.has(entry.id)
+			)
+				throw new Error("invalid-replay-write");
+			held.set(event, { file, stored: event.stored });
+			lines.set(entry.id, event.stored);
+			positions.step(entry as unknown as SessionEntry, event.stored);
+			doubts.step(entry);
+			const mutation = mutationOf(entry, event.stored);
+			if (mutation) mutations.push(mutation);
+			const nowUnfinished = positions.snapshot(manifest.scope).unfinishedId;
+			if (unfinished && nowUnfinished !== unfinished) unfinished = null;
+			if (
+				entry.type === "custom" &&
+				(entry.customType === "hindsight_retain_pending" || entry.customType === "hindsight_append_pending")
+			) {
+				const data = replayObject(entry.data);
+				if (data && Array.isArray(data.lastEntryCodes))
+					unfinishedEndpoints.set(entry.id, replayCodes(data.lastEntryCodes));
+				if (!unfinished) ownPending.set(entry.id, `own:${appendGeneration}`);
+			}
+			if (
+				entry.type === "custom" &&
+				(entry.customType === "hindsight_append" || entry.customType === "hindsight_retain") &&
+				!unfinished
+			)
+				appendGeneration++;
+		} catch {
+			fail("committed-write-invalid", event);
+		}
+	};
 	for (const event of input.events) {
 		if (event.order <= lastOrder) fail("event-order-not-monotonic", event);
 		lastOrder = event.order;
-		if (event.stop !== stop.k || event.way !== "partial" || (identity && event.process !== identity.process)) {
+		if (!ownEvent(event)) {
 			fail("event-identity-mismatch", event);
 			continue;
 		}
@@ -1022,50 +1106,16 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 			continue;
 		}
 		if (event.kind === "write" && event.point === "entry") {
-			try {
-				if (!event.entryFile || !event.stored) throw new Error("missing-replay-write");
-				const file = await confined(event.entryFile);
-				const bytes = new Uint8Array(await Bun.file(file).arrayBuffer());
-				const entry = replayObject(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
-				if (
-					!entry ||
-					typeof entry.id !== "string" ||
-					entry.id !== event.stored.id ||
-					event.stored.start !== storedEnd ||
-					event.stored.bytes !== bytes.length ||
-					bytes.at(-1) !== 10 ||
-					event.stored.digest !== new Bun.CryptoHasher("sha256").update(bytes).digest("hex") ||
-					lines.has(entry.id)
-				)
-					throw new Error("invalid-replay-write");
-				writes.push({ range: event.stored, file });
-				storedEnd += bytes.length;
-				lines.set(entry.id, event.stored);
-				positions.step(entry as unknown as SessionEntry, event.stored);
-				doubts.step(entry);
-				const mutation = mutationOf(entry, event.stored);
-				if (mutation) mutations.push(mutation);
-				const nowUnfinished = positions.snapshot(manifest.scope).unfinishedId;
-				if (unfinished && nowUnfinished !== unfinished) unfinished = null;
-				if (
-					entry.type === "custom" &&
-					(entry.customType === "hindsight_retain_pending" || entry.customType === "hindsight_append_pending")
-				) {
-					const data = replayObject(entry.data);
-					if (data && Array.isArray(data.lastEntryCodes))
-						unfinishedEndpoints.set(entry.id, replayCodes(data.lastEntryCodes));
-					if (!unfinished) ownPending.set(entry.id, `own:${appendGeneration}`);
-				}
-				if (
-					entry.type === "custom" &&
-					(entry.customType === "hindsight_append" || entry.customType === "hindsight_retain") &&
-					!unfinished
-				)
-					appendGeneration++;
-				if (event.partLayoutFile) await readLayout(event.partLayoutFile, event);
-			} catch {
+			if (!held.has(event)) await hold(event);
+			const write = held.get(event);
+			if (!write) continue;
+			if (write.stored.start !== storedEnd) {
 				fail("committed-write-invalid", event);
+				continue;
 			}
+			writes.push({ range: write.stored, file: write.file });
+			storedEnd += write.stored.bytes;
+			if (event.partLayoutFile) await readLayout(event.partLayoutFile, event);
 			continue;
 		}
 		if (event.kind === "write" && event.point === "title-slot") {
@@ -1139,6 +1189,7 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 				const operation = operations.get(event.operation);
 				if (!operation || operation.ended) fail("operation-end-unmatched", event);
 				else operation.ended = true;
+				for (const write of heldAtEnd.get(event.operation) ?? []) if (!held.has(write)) await hold(write);
 			}
 			continue;
 		}
@@ -1178,26 +1229,32 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 		if (event.kind === "load" && event.point === "begin") {
 			const operation = operationOf(event);
 			if (event.guard) fail("guard-prefix-read", event);
-			const allowed =
-				!operation?.permission.hindsight ||
-				!operation.permission.held ||
-				fullCause(
-					{
-						...event,
-						kind: "storage",
-						point: "begin",
-						readId: -event.loadId,
-						method: "loadHistory",
-						path: "",
-						requested: null,
-						reason: event.reason ?? undefined,
-						causeErrorId: event.causeErrorId,
-					},
-					operation,
-					operation.permission,
-				) !== null;
+			const counted =
+				operation?.permission.hindsight && operation.permission.held
+					? fullCause(
+							{
+								...event,
+								kind: "storage",
+								point: "begin",
+								readId: -event.loadId,
+								method: "loadHistory",
+								path: "",
+								requested: null,
+								reason: event.reason ?? undefined,
+								causeErrorId: event.causeErrorId,
+							},
+							operation,
+							operation.permission,
+						)
+					: null;
+			const allowed = !operation?.permission.hindsight || !operation.permission.held || counted !== null;
 			addVirtual(event, "history-load", allowed);
 			if (!allowed) fail("hindsight-unexpected-history-load", event);
+			loads.set(event.loadId, { event, cause: counted ?? "history-load", allowed });
+			continue;
+		}
+		if (event.kind === "load") {
+			if (event.point === "end" || event.point === "error") loads.delete(event.loadId);
 			continue;
 		}
 		if (event.kind === "storage") {
@@ -1243,7 +1300,13 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 						walk = true;
 					}
 				}
-				const exempt = exemptCall(event, operation, permission, walk);
+				const load =
+					[...loads.values()].find(
+						open =>
+							open.event.operation === event.operation ||
+							ancestry(operation).some(owner => owner.event.operation === open.event.operation),
+					) ?? null;
+				const exempt = load ? "counted" : exemptCall(event, operation, permission, walk);
 				if (exempt) classification.exempt = exempt;
 				const read: Read = {
 					event,
@@ -1256,6 +1319,7 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 					claim: lease,
 					batchPaths,
 					exempt,
+					load,
 				};
 				reads.set(event.readId, read);
 				result.reads.push(classification);
@@ -1287,9 +1351,14 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 					read.spans.push(range);
 					read.classification.ranges.push(range);
 					// A yield of the head shows the slot the newest rewrite durable before its read began left there, as the
-					// store shows it (SQL payloads stay the stored bytes); a rewrite landing during the read, or one whose bytes
-					// are unverified, leaves the slot the read saw unknown.
-					const slotRead = event.path === sessionPath && range.start < slotEnd && range.bytes > 0;
+					// display view lays it over the head and file storage writes it in place; SQL storage keeps the slot as
+					// first stored, which its stored view yields. A rewrite landing during a read that shows it, or one whose
+					// bytes are unverified, leaves the slot the read saw unknown.
+					const slotRead =
+						event.path === sessionPath &&
+						range.start < slotEnd &&
+						range.bytes > 0 &&
+						!(input.backend === "postgres" && read.event.view === "stored");
 					const slot = slotRead
 						? slotRewrites.filter(rewrite => rewrite.order < read.event.order).at(-1)
 						: undefined;
@@ -1351,6 +1420,11 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 								contained(range, [requested])
 							)
 								cause = purpose;
+						}
+						if (!cause && read.load) {
+							cause = read.load.cause;
+							read.classification.whole = true;
+							if (!read.load.allowed) read.classification.allowed = false;
 						}
 						const rangeRead = /range/i.test(read.event.method);
 						if (
@@ -1579,10 +1653,11 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 			allowed = [{ start: 0, bytes: Math.min(storedSize, byteWindowCap(purpose)) }];
 		else if (purpose === "open-walk")
 			allowed = read?.exempt === "walk" && read.event.requested ? [read.event.requested] : [];
-		const whole = read ? fullCause(read.event, read.operation, permission) : null;
+		const whole = read ? (read.load?.cause ?? fullCause(read.event, read.operation, permission)) : null;
 		if (whole || (read && !permission.hindsight && (!purpose || purpose === "other"))) allowed = [full];
 		if (foreignHeader && !permittedForeign) allowed = [];
-		if (read?.event.requested) {
+		// A counted whole read's range is the whole session, also the parts stored after its request was taken.
+		if (read?.event.requested && whole === null) {
 			const requested = read.event.requested;
 			allowed = allowed
 				.filter(range => overlap(range, requested))

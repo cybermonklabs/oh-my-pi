@@ -1,0 +1,13 @@
+--- a/packages/pi-envoy/extensions/envoy.ts
++++ b/packages/pi-envoy/extensions/envoy.ts
+@@ -1115,7 +1115,9 @@
+   declareSessionReducers(
+     pi,
+     [...ENVOY_UNCARRIED, MESSAGE_TAKEN_ENTRY],
+-    Object.values(SESSION_REDUCERS)
++    Object.values(SESSION_REDUCERS).filter(
++      (reducer) => reducer !== SESSION_REDUCERS.answers
++    )
+   );
+   // Whether this session's stop has begun (`shutDownSession`), the one stop reading every gate
+   // and every control-flow read below takes.

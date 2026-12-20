@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { encodeReducerState } from "../../../src/session/session-reducers";
 import {
 	compareReplayRuns,
 	diffJsonPointers,
@@ -15,10 +16,16 @@ import type {
 	DatabaseEvent,
 	ReaderEvent,
 	ReplayAccounting,
+	ReplayCallEvidence,
+	ReplayCompactionProof,
 	ReplayEvent,
+	ReplayFailure,
 	ReplayManifest,
 	ReplayProcessResult,
+	ReplayRunIdentity,
 	ReplayStop,
+	ReplayTreeIdentity,
+	RequestEvent,
 	StorageEvent,
 	WriteEvent,
 } from "./contracts";
@@ -29,6 +36,7 @@ import {
 	evaluateReplayStop,
 	reportForReceipts,
 	reportForReplay,
+	type ReplayStopReceipt,
 	type ReplayVerdictInput,
 	verdictForReceipts,
 	verdictForReplay,
@@ -78,6 +86,13 @@ function stop(k: number): ReplayStop {
 		idSetBytes: 10,
 		cardTimesBytes: 0,
 	};
+}
+function tree(root: string, change: Partial<ReplayTreeIdentity> = {}): ReplayTreeIdentity {
+	return { root, commit: "0".repeat(40), clean: true, control: null, ...change };
+}
+/** A run with no control on clean trees, as a final run records itself. */
+function finalRun(): ReplayRunIdentity {
+	return { control: "", developmentSubset: null, trees: { fork: tree("/fork"), legion: tree("/legion") } };
 }
 async function fixture(): Promise<ReplayVerdictInput> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "replay-verdict-"));
@@ -140,6 +155,9 @@ async function fixture(): Promise<ReplayVerdictInput> {
 		cutId: "cut",
 		cause: "record",
 	});
+	// The phase-stall reader runs at the open, before the RPC startup settles; the answers readers at the turn.
+	for (const point of ["begin", "end"] as const)
+		events.push({ ...base(), phase: "open", kind: "reader", reader: "pi-legion.phase-stall", point });
 	status("startup-complete");
 	status("get-state");
 	status("hindsight-ready");
@@ -154,10 +172,9 @@ async function fixture(): Promise<ReplayVerdictInput> {
 		settings: { mode: "append", retainEveryTurns: 1, overlapTurns: 0, scopeDigest: sha256(scope) },
 	});
 	events.push({ ...base(), kind: "status", name: "recall-reuse", ok: true, reused: true });
-	for (const reader of ["pi-legion.phase-stall", "pi-envoy.answers", "pi-envoy.answers-takes"]) {
-		const phase = reader === "pi-legion.phase-stall" ? ("open" as const) : ("turn" as const);
-		events.push({ ...base(), phase, kind: "reader", reader, point: "begin" });
-		events.push({ ...base(), phase, kind: "reader", reader, point: "end" });
+	for (const reader of ["pi-envoy.answers", "pi-envoy.answers-takes"]) {
+		events.push({ ...base(), kind: "reader", reader, point: "begin" });
+		events.push({ ...base(), kind: "reader", reader, point: "end" });
 	}
 	for (const point of ["sent", "received", "answered"] as const)
 		events.push({
@@ -462,6 +479,7 @@ async function fixture(): Promise<ReplayVerdictInput> {
 				recordDigest: sha256("{}"),
 			},
 		],
+		run: finalRun(),
 	};
 }
 function replaceEvent(
@@ -473,6 +491,134 @@ function replaceEvent(
 }
 async function failureCodes(input: ReplayVerdictInput): Promise<string[]> {
 	return (await verdictForReplay(input)).failures.map(failure => failure.code);
+}
+/**
+ * Gives the stop a record recorded before the stop and left unfinished through `recorded-last`, and has both ways finish
+ * it before the event `at` picks (by default the turn's own claim's write): the record's resend, then the turn-owned
+ * marker that completes it, naming `named`. The record is a retain record of the earlier mode, whose resend carries no
+ * operation, or with `append` an append claim of operation `recorded-operation`, whose resend carries `append.sent`.
+ */
+async function recordedFinish(
+	input: ReplayVerdictInput,
+	{
+		named = "recorded-last",
+		at = event => event.kind === "write" && event.entryType === "hindsight_append_pending",
+		append,
+	}: { named?: string; at?: (event: ReplayEvent) => boolean; append?: { sent: string } } = {},
+): Promise<void> {
+	const { manifest } = input;
+	const stop = manifest.stops[0]!;
+	stop.position.unfinishedId = "recorded";
+	stop.position.latestRecord = { id: "recorded", namedId: "recorded-last", held: true, role: "pending" };
+	const header = `${JSON.stringify({ type: "session", id: "recorded-session" })}\n`;
+	const record = `${JSON.stringify({
+		type: "custom",
+		id: "recorded",
+		...(append
+			? {
+					customType: "hindsight_append_pending",
+					data: {
+						version: 1,
+						scopeCodes: codes(manifest.scope),
+						lastEntryCodes: codes("recorded-last"),
+						documentCodes: codes("document"),
+						operationCodes: codes("recorded-operation"),
+						replace: false,
+						parts: ["old"],
+						sourceTime: 0,
+						sessionIdCodes: codes("recorded-session"),
+						metadata: {},
+						entities: [{ text: "entity", type: "fact" }],
+					},
+				}
+			: {
+					customType: "hindsight_retain_pending",
+					data: {
+						version: 1,
+						scopeCodes: codes(manifest.scope),
+						lastEntryCodes: codes("recorded-last"),
+						firstEntryCodes: codes("recorded-first"),
+						transcriptParts: ["old"],
+						sourceTime: 0,
+						documentTime: 0,
+						sessionIdCodes: codes("recorded-session"),
+					},
+				}),
+	})}\n`;
+	await Bun.write(manifest.work.path, header + record);
+	await Bun.write(
+		manifest.linesFile,
+		`${JSON.stringify({ id: "recorded", index: 0, start: header.length, bytes: record.length, digest: sha256(record) })}\n`,
+	);
+	const body = JSON.stringify(append ? { text: "old", operation_id: append.sent } : { text: "old" });
+	const bodyFile = path.join(manifest.runDir, "finish.json");
+	await Bun.write(bodyFile, body);
+	const markerFile = path.join(manifest.runDir, "finish-marker.json");
+	const markerType = append ? "hindsight_append" : "hindsight_retain";
+	await Bun.write(
+		markerFile,
+		JSON.stringify({
+			type: "custom",
+			id: "finished",
+			customType: markerType,
+			// The product's marker after a sent append claim carries the document's entity union and claim count.
+			data: append
+				? {
+						version: 1,
+						scopeCodes: codes(manifest.scope),
+						lastEntryCodes: codes(named),
+						documentCodes: codes("document"),
+						lastOperationCodes: codes("recorded-operation"),
+						openOperationCodes: [codes("recorded-operation")],
+						replaceNext: false,
+						refused: false,
+						entities: [{ text: "entity", type: "fact" }],
+						entityClaims: 1,
+					}
+				: {
+						version: 1,
+						scope: manifest.scope,
+						lastEntryId: named,
+						scopeCodes: codes(manifest.scope),
+						lastEntryCodes: codes(named),
+						documentTime: 0,
+					},
+		}),
+	);
+	for (const run of input.runs) {
+		const index = run.events.findIndex(at);
+		const before = run.events[index]!;
+		const retain = run.events.find(
+			(event): event is RequestEvent => event.kind === "request" && event.requestKind === "retain",
+		)!;
+		const resend = (["sent", "received", "answered"] as const).map((point): RequestEvent => ({
+			...retain,
+			requestId: 4,
+			bodyFile,
+			bodyDigest: sha256(body),
+			point,
+		}));
+		const marker: WriteEvent = {
+			process: before.process,
+			stop: before.stop,
+			way: before.way,
+			phase: before.phase,
+			operation: before.operation,
+			elapsedMs: before.elapsedMs,
+			rssBytes: before.rssBytes,
+			order: before.order,
+			kind: "write",
+			point: "entry",
+			entryFile: markerFile,
+			entryId: "finished",
+			entryType: markerType,
+			turnOwned: true,
+			scopeDigest: sha256(manifest.scope),
+		};
+		run.events = [...run.events.slice(0, index), ...resend, marker, ...run.events.slice(index)].map(
+			(event, position) => ({ ...event, order: position + 1 }),
+		);
+	}
 }
 /**
  * The failure codes of comparing `input`'s two ways once each way's first reader read is a `reader` read answering its
@@ -569,6 +715,68 @@ describe("replay verdict admission", () => {
 			expect(await failureCodes(input)).toContain("reader-missing");
 		},
 	);
+	// A reader whose reducer was left out hits the fence: its first call ends in the typed error, and the call made
+	// once the load has read the session answers it, which counts only by the reader's point, the end of the open.
+	it.each([
+		["finds the phase-stall reader that answers after its fenced call, by the end of the open", "open", false],
+		["fails the phase-stall reader whose fenced call no call answers after", "none", true],
+		["fails the phase-stall reader that answers after its fenced call only once the open has ended", "late", true],
+	] as const)("%s", async (_name, retry, missing) => {
+		const input = await fixture();
+		const partial = input.runs[0]!;
+		const at = partial.events.findIndex(
+			event => event.kind === "reader" && event.reader === "pi-legion.phase-stall" && event.point === "begin",
+		);
+		const answered = partial.events[at]!;
+		const { process: owner, stop: k, way, elapsedMs, rssBytes } = answered;
+		const call = (order: number) => ({
+			process: owner,
+			stop: k,
+			way,
+			elapsedMs,
+			rssBytes,
+			order,
+			phase: "open" as const,
+		});
+		const fenced: ReplayEvent[] = [
+			{
+				...call(answered.order - 0.75),
+				operation: 2,
+				kind: "reader",
+				reader: "pi-legion.phase-stall",
+				point: "begin",
+			},
+			{
+				...call(answered.order - 0.5),
+				operation: 2,
+				kind: "throw",
+				errorId: 1,
+				caller: "session/session-reducers.ts",
+				reason: "0",
+			},
+			{
+				...call(answered.order - 0.25),
+				operation: 2,
+				kind: "reader",
+				reader: "pi-legion.phase-stall",
+				point: "error",
+				errorId: 1,
+			},
+		];
+		const startup = partial.events.find(event => event.kind === "status" && event.name === "startup-complete")!;
+		const retried =
+			retry === "none"
+				? []
+				: partial.events
+						.slice(at, at + 2)
+						.map((event, index) =>
+							retry === "late" ? { ...event, order: startup.order + 0.25 * (index + 1) } : event,
+						);
+		partial.events = [...partial.events.slice(0, at), ...fenced, ...retried, ...partial.events.slice(at + 2)].sort(
+			(left, right) => left.order - right.order,
+		);
+		expect((await failureCodes(input)).includes("reader-missing")).toBe(missing);
+	});
 	it.each([
 		"scope",
 		"project-label",
@@ -812,6 +1020,48 @@ describe("replay verdict admission", () => {
 			);
 		},
 	);
+	it("accepts the resend that finishes the stop's unfinished earlier-mode record before the turn's own claim", async () => {
+		const input = await fixture();
+		await recordedFinish(input);
+		expect(await failureCodes(input)).toEqual([]);
+	});
+	it.each(["marker-entry", "after-own-claim", "no-own-retain"] as const)(
+		"rejects a recorded record's finish with %s",
+		async control => {
+			const input = await fixture();
+			await recordedFinish(
+				input,
+				control === "marker-entry"
+					? { named: "other-entry" }
+					: control === "after-own-claim"
+						? {
+								at: event =>
+									event.kind === "request" &&
+									event.requestKind === "retain" &&
+									event.requestId === 3 &&
+									event.point === "sent",
+							}
+						: {},
+			);
+			if (control === "no-own-retain")
+				for (const run of input.runs)
+					run.events = run.events.filter(event => event.kind !== "request" || event.requestId !== 3);
+			expect(await failureCodes(input)).toContain("retain-not-current-turn");
+		},
+	);
+	it("accepts the resend of the stop's unfinished append claim with that claim's operation, then the turn's own retain", async () => {
+		const input = await fixture();
+		await recordedFinish(input, { append: { sent: "recorded-operation" } });
+		expect(await failureCodes(input)).toEqual([]);
+	});
+	it("rejects the resend of the stop's unfinished append claim with another operation", async () => {
+		const input = await fixture();
+		await recordedFinish(input, { append: { sent: "other-operation" } });
+		// Neither the resend nor the marker completing the recorded claim is then the finish.
+		const failures = await failureCodes(input);
+		expect(failures).toContain("retain-not-current-turn");
+		expect(failures).toContain("turn-marker-invalid");
+	});
 	it("preserves evaluated proof after raw snapshots are deleted and rejects receipt corruption", async () => {
 		const input = await fixture();
 		const receipt = await evaluateReplayStop({ ...input, stop: 1 });
@@ -1350,6 +1600,16 @@ describe("typed throw attribution", () => {
 			event.kind === "load" ? { ...event, reason: null, causeErrorId: undefined } : event,
 		);
 		expect(attributeThrows([thrown, ...unrelated], []).failures.map(failure => failure.code)).toContain(
+			"throw-unanswered",
+		);
+	});
+	// A fence's load runs outside every operation, so no parent ties it to the reader's throw: only its cause does.
+	it("answers a fence's throw by a load outside every operation only where the load names the throw as its cause", () => {
+		const fence: ReplayEvent = { ...thrown, operation: 247 };
+		const outside = load.map(event => ({ ...event, operation: 250 }));
+		expect(attributeThrows([fence, ...outside], []).failures).toEqual([]);
+		const causeless = outside.map(event => (event.kind === "load" ? { ...event, causeErrorId: undefined } : event));
+		expect(attributeThrows([fence, ...causeless], []).failures.map(failure => failure.code)).toContain(
 			"throw-unanswered",
 		);
 	});
@@ -1905,5 +2165,405 @@ describe("minted ids named by entry kind", () => {
 		expect(
 			await comparison(await withWrites(entries, entries, [...MINTED, "11111111-1111-4111-8111-1111c0000001"])),
 		).toEqual(["mint-evidence-invalid"]);
+	});
+});
+
+describe("replay control runs and the final-run refusal", () => {
+	/** The verdict of `input`'s one stop evaluated under `run`, its receipt kept. */
+	async function verdictUnder(input: ReplayVerdictInput, run: ReplayRunIdentity) {
+		const receipt = await evaluateReplayStop({ ...input, stop: 1, run });
+		return { receipt, verdict: verdictForReceipts({ manifest: input.manifest, receipts: [receipt] }) };
+	}
+	/** `receipt` with `change`, bound again as an evaluation binds it. */
+	function reseal(receipt: ReplayStopReceipt, change: Partial<ReplayStopReceipt>): ReplayStopReceipt {
+		const { receiptDigest: _bound, ...body } = { ...receipt, ...change };
+		return { ...body, receiptDigest: sha256(JSON.stringify(body)) };
+	}
+	/**
+	 * The verdict of a `control` run of the fixture's stop whose receipt holds `failures`, counted whole reads on
+	 * `wholeCalls` and the evidence `calls`, beside the stop's clean switch-off receipt unless `baseline` is false.
+	 */
+	async function controlRun(
+		failures: ReplayFailure[],
+		wholeCalls: string[],
+		{
+			baseline = true,
+			control = "range-from-zero",
+			calls = [],
+		}: { baseline?: boolean; control?: string; calls?: ReplayCallEvidence[] } = {},
+	) {
+		const input = await fixture();
+		const clean = (await verdictUnder(input, finalRun())).receipt;
+		const controlled = await evaluateReplayStop({ ...input, stop: 1, run: { ...finalRun(), control } });
+		const receipt = reseal(controlled, { failures, wholeCalls, calls, wholeSessionRead: wholeCalls.length > 0 });
+		return verdictForReceipts({
+			manifest: input.manifest,
+			receipts: [receipt],
+			baselineReceipts: baseline ? [clean] : [],
+		});
+	}
+	const predicted = { code: "database-part-outside-permission", stop: 1, way: "partial" as const, call: "read:7" };
+	const refused = (call: string) => ({ code: "accounting-read-refused", stop: 1, way: "partial" as const, call });
+	const refusals = ["acceptance-control-set", "acceptance-tree-unclean", "control-commit-unexpected"];
+
+	it("records the run in every receipt, the empty control value in a final run's", async () => {
+		const input = await fixture();
+		const { receipt, verdict } = await verdictUnder(input, finalRun());
+		expect(receipt.run.control).toBe("");
+		expect(verdict.status).toBe("pass");
+		expect(verdict.control).toBeUndefined();
+		const other = await evaluateReplayStop({ ...input, stop: 1, run: { ...finalRun(), control: "page-repeat" } });
+		expect(
+			verdictForReceipts({ manifest: input.manifest, receipts: [receipt, other] }).failures.map(
+				failure => failure.code,
+			),
+		).toContain("receipt-run-mismatch");
+	});
+
+	it.each([
+		["a control switch", { ...finalRun(), control: "range-from-zero" }, "acceptance-control-set"],
+		[
+			"a dirty Legion tree",
+			{ ...finalRun(), trees: { fork: tree("/fork"), legion: tree("/legion", { clean: false }) } },
+			"acceptance-tree-unclean",
+		],
+		[
+			"an unrecorded fork commit",
+			{ ...finalRun(), trees: { fork: tree("/fork", { commit: null }), legion: tree("/legion") } },
+			"acceptance-tree-unclean",
+		],
+		[
+			"a control commit in the fork tree",
+			{
+				...finalRun(),
+				trees: {
+					fork: tree("/fork", {
+						control: { name: "memory-transcript-17195b0b", patchSha256: "1".repeat(64), base: "0".repeat(40) },
+					}),
+					legion: tree("/legion"),
+				},
+			},
+			"control-commit-unexpected",
+		],
+	] as const)("refuses an acceptance run with %s", async (_name, run, code) => {
+		const input = await fixture();
+		input.manifest.purpose = "acceptance";
+		delete input.manifest.smokeStage;
+		const clean = (await verdictUnder(input, finalRun())).verdict.failures.map(failure => failure.code);
+		expect(clean.filter(found => refusals.includes(found))).toEqual([]);
+		expect((await verdictUnder(input, run)).verdict.failures.map(failure => failure.code)).toContain(code);
+	});
+
+	it("leaves a development subset's control unrefused, as it can never pass", async () => {
+		const input = await fixture();
+		input.manifest.purpose = "acceptance";
+		delete input.manifest.smokeStage;
+		const { verdict } = await verdictUnder(input, {
+			...finalRun(),
+			control: "range-from-zero",
+			developmentSubset: [1],
+		});
+		expect(verdict.failures.map(failure => failure.code)).not.toContain("acceptance-control-set");
+		expect(verdict.status).toBe("fail");
+	});
+
+	it("counts a control whose declared consequences fire on the predicted code's own call", async () => {
+		const verdict = await controlRun([predicted, refused("read:7")], ["read:7"]);
+		expect(verdict.failures.map(failure => failure.code)).toEqual([
+			"database-part-outside-permission",
+			"accounting-read-refused",
+			"whole-read-rate",
+		]);
+		expect(verdict.control).toMatchObject({
+			predictedCount: 1,
+			consequent: { "accounting-read-refused": 1, "whole-read-rate": 1 },
+			other: [],
+			counted: true,
+		});
+	});
+
+	it.each([
+		["a declared code on another call", [predicted, refused("read:8")], ["read:7"], "accounting-read-refused"],
+		["a whole read on another call", [predicted, refused("read:7")], ["read:8"], "whole-read-rate"],
+		[
+			"an undeclared code",
+			[predicted, { code: "yielded-line-repeated", stop: 1, call: "read:7" }],
+			[],
+			"yielded-line-repeated",
+		],
+	] as const)("fails a control run with %s as control-failed-other", async (_name, failures, wholeCalls, other) => {
+		const verdict = await controlRun([...failures], [...wholeCalls]);
+		expect(verdict.control?.other.map(failure => failure.code)).toContain(other);
+		expect(verdict.control?.counted).toBe(false);
+		expect(verdict.failures.map(failure => failure.code)).toContain("control-failed-other");
+	});
+
+	it("fails a control run with no clean switch-off receipt of its stop", async () => {
+		const verdict = await controlRun([predicted], [], { baseline: false });
+		expect(verdict.control?.other).toEqual([{ code: "control-baseline-missing", stop: 1 }]);
+		expect(verdict.control?.counted).toBe(false);
+	});
+
+	it("fails a control run without its predicted code", async () => {
+		const verdict = await controlRun([], []);
+		expect(verdict.failures.map(failure => failure.code)).toEqual(["control-predicted-code-missing"]);
+		expect(verdict.control).toMatchObject({ predictedCount: 0, counted: false });
+	});
+
+	describe("a consequent code on another call of the prefetch control", () => {
+		const prefetched = {
+			code: "database-read-join-missing",
+			stop: 1,
+			way: "partial" as const,
+			call: "statement:1.4",
+		};
+		const unreconciled = {
+			code: "database-yielded-reconciliation",
+			stop: 1,
+			way: "partial" as const,
+			call: "read:3",
+		};
+		/** The prefetch statement's parts, and the walk call yielding `yielded` after `statements` statements of its own. */
+		const calls = (yielded: { start: number; bytes: number }, statements = 0): ReplayCallEvidence[] => [
+			{
+				way: "partial",
+				call: "statement:1.4",
+				yielded: [],
+				statements: 1,
+				parts: [
+					{ partStart: 0, partStoredBytes: 600, range: { start: 0, bytes: 600 } },
+					{ partStart: 600, partStoredBytes: 400, range: { start: 600, bytes: 400 } },
+				],
+			},
+			{ way: "partial", call: "read:3", yielded: [yielded], statements, parts: [] },
+		];
+		it.each([
+			["counts it where the call yielded only bytes of the statement's parts", { start: 550, bytes: 450 }, 0, true],
+			["fails it where the call yielded one byte outside those parts", { start: 550, bytes: 451 }, 0, false],
+			["fails it where the call issued a statement of its own", { start: 550, bytes: 450 }, 1, false],
+		] as const)("%s", async (_name, yielded, statements, counted) => {
+			const verdict = await controlRun([prefetched, unreconciled], [], {
+				control: "prefetch-session-parts",
+				calls: calls(yielded, statements),
+			});
+			expect(verdict.control?.counted).toBe(counted);
+			expect(verdict.control?.other.map(failure => failure.code)).toEqual(
+				counted ? [] : ["database-yielded-reconciliation"],
+			);
+		});
+	});
+
+	describe("the phase-stall control's unstreamed append", () => {
+		const base = "1".repeat(40);
+		const control = { name: "legion-phase-stall-removed", patchSha256: "3".repeat(64), base };
+		const scratchRun: ReplayRunIdentity = {
+			...finalRun(),
+			control: "legion-phase-stall-removed",
+			trees: { fork: tree("/fork"), legion: tree("/scratch", { commit: "2".repeat(40), control }) },
+		};
+		const originalRun: ReplayRunIdentity = {
+			...finalRun(),
+			trees: { fork: tree("/fork"), legion: tree("/legion", { commit: base }) },
+		};
+		const fenced: NonNullable<ReplayStopReceipt["append"]> = {
+			streamed: false,
+			began: 2068,
+			reads: [],
+			loads: [{ call: "read:-869", began: 869, reducer: "pi-legion.phase-stall" }],
+		};
+		interface FenceRun {
+			append?: ReplayStopReceipt["append"];
+			wholeCalls?: string[];
+			streamed?: boolean;
+			baselineRun?: ReplayRunIdentity;
+		}
+		/**
+		 * The verdict of the control's stop whose partial way's append and loads are `append`, its counted whole reads
+		 * `wholeCalls`, beside the switch-off receipt of `baselineRun` whose append `streamed` its position.
+		 */
+		async function fenceRun({
+			append = fenced,
+			wholeCalls = ["read:-869", "read:6"],
+			streamed = true,
+			baselineRun = originalRun,
+		}: FenceRun = {}) {
+			const input = await fixture();
+			const clean = (await verdictUnder(input, baselineRun)).receipt;
+			const controlled = await evaluateReplayStop({ ...input, stop: 1, run: scratchRun });
+			const unstreamed = { code: "append-stretch-not-streamed", stop: 1, way: "partial" as const };
+			return verdictForReceipts({
+				manifest: input.manifest,
+				receipts: [reseal(controlled, { failures: [unstreamed], wholeCalls, wholeSessionRead: true, append })],
+				baselineReceipts: [reseal(clean, { append: { ...fenced, loads: [], reads: [400], streamed } })],
+			});
+		}
+
+		it("counts it where the reducer's typed error loaded the history before the append and the switch-off run streamed", async () => {
+			const verdict = await fenceRun();
+			expect(verdict.failures.map(failure => failure.code)).toEqual([
+				"append-stretch-not-streamed",
+				"whole-read-rate",
+			]);
+			expect(verdict.control).toMatchObject({
+				predictedCount: 1,
+				consequent: { "append-stretch-not-streamed": 1 },
+				other: [],
+				counted: true,
+			});
+		});
+
+		it.each([
+			[
+				"another reducer's typed error caused the load",
+				{ append: { ...fenced, loads: [{ ...fenced.loads[0]!, reducer: "pi-envoy.answers" }] } },
+			],
+			["the whole-read rate does not count the load", { wholeCalls: ["read:6"] }],
+			["the load began after the append", { append: { ...fenced, began: 800 } }],
+			["the append read storage after the load began", { append: { ...fenced, reads: [900] } }],
+			["the switch-off run did not stream its append", { streamed: false }],
+		] satisfies [string, FenceRun][])("fails it as control-failed-other where %s", async (_name, change) => {
+			const verdict = await fenceRun(change);
+			expect(verdict.control?.other.map(failure => failure.code)).toEqual(["append-stretch-not-streamed"]);
+			expect(verdict.failures.map(failure => failure.code)).toContain("control-failed-other");
+		});
+
+		it.each([
+			["ran the control commit", { ...scratchRun, control: "" }],
+			[
+				"ran another commit than the control commit's base",
+				{ ...originalRun, trees: { ...originalRun.trees, legion: tree("/legion", { commit: "4".repeat(40) }) } },
+			],
+			[
+				"ran another fork tree",
+				{ ...originalRun, trees: { ...originalRun.trees, fork: tree("/fork", { clean: false }) } },
+			],
+		] as const)("misses the switch-off run that %s", async (_name, baselineRun) => {
+			const verdict = await fenceRun({ baselineRun });
+			expect(verdict.failures.map(failure => failure.code)).toContain("control-baseline-missing");
+			expect(verdict.control?.counted).toBe(false);
+		});
+	});
+
+	describe("the proof control's unverified compaction", () => {
+		const pointer = (item: string) => `/reducers/states/core.memory-transcript/items/sha256:${sha256(item)}/proof`;
+		const mismatch = (way: "partial" | "full", item: string): ReplayFailure => ({
+			code: "compaction-proof-recompute-mismatch",
+			stop: 1,
+			way,
+			path: pointer(item),
+			digest: sha256(`${way}:${item}`),
+		});
+		/**
+		 * The verdict of a `proof-stored-byte` run whose stop's proof gives `failures` on a record with two items that
+		 * hold a proof and one that does not, its proof changed by `proof` and its receipt by `receipt`.
+		 */
+		async function proofRun(
+			failures: ReplayFailure[],
+			{
+				proof = {},
+				receipt = {},
+			}: { proof?: Partial<ReplayCompactionProof>; receipt?: Partial<ReplayStopReceipt> } = {},
+		) {
+			const input = await fixture();
+			const clean = (await verdictUnder(input, finalRun())).receipt;
+			const items = { a: { line: { start: 10 }, proof: 1 }, b: { line: { start: 20 }, proof: 2 }, c: {} };
+			const record = JSON.stringify({
+				reducers: { states: { "core.memory-transcript": encodeReducerState({ items }) } },
+			});
+			const recordFile = path.join(input.manifest.runDir, "proof-record.json");
+			await Bun.write(recordFile, record);
+			input.compactions = [
+				{ ...input.compactions[0]!, failures, recordFile, recordDigest: sha256(record), ...proof },
+			];
+			const controlled = await evaluateReplayStop({
+				...input,
+				stop: 1,
+				run: { ...finalRun(), control: "proof-stored-byte" },
+			});
+			return verdictForReceipts({
+				manifest: input.manifest,
+				receipts: [reseal(controlled, receipt)],
+				baselineReceipts: [clean],
+			});
+		}
+
+		it("counts it where the proof failed by the predicted code alone, once for each proved item on the partial way", async () => {
+			const verdict = await proofRun([mismatch("partial", "a"), mismatch("partial", "b")]);
+			expect(verdict.failures.map(failure => failure.code)).toEqual([
+				"receipt-comparison-incomplete",
+				"compaction-proof-recompute-mismatch",
+				"compaction-proof-recompute-mismatch",
+			]);
+			expect(verdict.control).toMatchObject({
+				predictedCount: 2,
+				consequent: { "receipt-comparison-incomplete": 1 },
+				other: [],
+				counted: true,
+			});
+		});
+
+		it.each([
+			["the proof also failed on the full way", [mismatch("full", "a")], {}, {}],
+			["the receipt's compared flag disagrees with the comparison list", [], {}, { compared: false }],
+			["the stop's proof is missing", [], { entryFile: null }, {}],
+		] as const)("fails it as control-failed-other where %s", async (_name, extra, proof, receipt) => {
+			const verdict = await proofRun([mismatch("partial", "a"), mismatch("partial", "b"), ...extra], {
+				proof,
+				receipt,
+			});
+			expect(verdict.control?.other.map(failure => failure.code)).toContain("receipt-comparison-incomplete");
+			expect(verdict.control?.counted).toBe(false);
+			expect(verdict.failures.map(failure => failure.code)).toContain("control-failed-other");
+		});
+	});
+
+	it("names each refused read's call in its failure and each counted whole read's call in the receipt", async () => {
+		const input = await fixture();
+		input.runs[0]!.accounting.reads.push({
+			operation: 1,
+			readId: 90,
+			cause: "database-unpermitted-part",
+			whole: true,
+			allowed: false,
+			bytes: 100,
+			fetches: 1,
+			ranges: [],
+		});
+		const { receipt } = await verdictUnder(input, finalRun());
+		expect(receipt.failures.filter(failure => failure.code === "accounting-read-refused")).toMatchObject([
+			{ call: "read:90" },
+		]);
+		expect(receipt.wholeCalls).toEqual(["read:90"]);
+	});
+
+	it("requires a scratch-copy control's commit in the tree it changes", async () => {
+		const input = await fixture();
+		const run: ReplayRunIdentity = { ...finalRun(), control: "legion-phase-stall-removed" };
+		expect((await verdictUnder(input, run)).verdict.failures.map(failure => failure.code)).toContain(
+			"control-commit-missing",
+		);
+		const planted = {
+			...run,
+			trees: {
+				fork: tree("/fork"),
+				legion: tree("/scratch", {
+					control: { name: "legion-phase-stall-removed", patchSha256: "2".repeat(64), base: "0".repeat(40) },
+				}),
+			},
+		};
+		expect((await verdictUnder(input, planted)).verdict.failures.map(failure => failure.code)).not.toContain(
+			"control-commit-missing",
+		);
+	});
+
+	it("misses no receipt of a stop a control run's subset left out", async () => {
+		const input = await fixture();
+		input.manifest.stops.push({ ...stop(2), comparison: false });
+		input.runs[0]!.accounting.failures = [{ code: "database-part-outside-permission", stop: 1 }];
+		const control = { ...finalRun(), control: "range-from-zero" };
+		const missing = async (run: ReplayRunIdentity) =>
+			(await verdictUnder(input, run)).verdict.failures.filter(failure => failure.code === "stop-receipt-missing");
+		expect(await missing({ ...control, developmentSubset: [1] })).toEqual([]);
+		expect(await missing(control)).toEqual([{ code: "stop-receipt-missing", stop: 2 }]);
 	});
 });

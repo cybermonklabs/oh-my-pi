@@ -6,6 +6,7 @@ import type { ResumeRecord } from "../../../src/session/session-entries";
 import { accountReplay } from "./accounting";
 import { decodedCompactionRecord } from "./compaction";
 import type { ReplayCompactionProof, ReplayEvent, ReplayManifest, ReplayProcessInput, ReplayStop } from "./contracts";
+import { replayControl, replayRunIdentity, replaySwitch } from "./controls";
 import { digest } from "./process-observer";
 import {
 	proveReplayCompaction,
@@ -196,10 +197,12 @@ test.skipIf(!manifestFile)(
 		const { stops, subset } = replayStops(manifest, process.env.OMP_TEST_REPLAY_ONLY_STOPS);
 		const settings = Settings.isolated((await Bun.file(manifest.settingsFile).json()) as Record<string, unknown>);
 		const deadline = performance.now() + REPLAY_TIMEOUT_S * 1000;
-		// `proof-stored-byte` is a control of the compaction proof: the processes run uncontrolled, and the proof reads
-		// the full way's stored copy with one byte of the line before the cut changed.
-		const control = process.env.OMP_TEST_REPLAY_CONTROL ?? "none";
+		// A switch control runs in the partial way's process; `proof-stored-byte` changes what the compaction proof
+		// reads; a scratch-copy control is the trees themselves, which every receipt records.
+		const control = replayControl(process.env.OMP_TEST_REPLAY_CONTROL);
+		const partialControl = replaySwitch(control);
 		const proofControl = control === "proof-stored-byte" ? ("stored-byte" as const) : undefined;
+		const identity = await replayRunIdentity({ control, developmentSubset: subset, legionRoot });
 		const postgres = await startReplayPostgres(root, pgBin);
 		const receipts: ReplayStopReceipt[] = [];
 		let processIndex = 0;
@@ -259,7 +262,7 @@ test.skipIf(!manifestFile)(
 								idSkipLine: stop.compaction,
 								autoCompact: stop.comparison,
 								compactionPlanFile: planFile,
-								control: (proofControl ? "none" : control) as ReplayProcessInput["control"],
+								control: way === "partial" ? partialControl : "",
 								readyTimeoutMs: readyTimeoutMs(deadline),
 								listenerHoldMs: REPLAY_LISTENER_HOLD_MS,
 							};
@@ -282,7 +285,13 @@ test.skipIf(!manifestFile)(
 						proofs.push(
 							await proveReplayCompaction({ stop, plan, settings, runDir: root, runs, control: proofControl }),
 						);
-					const receipt = await evaluateReplayStop({ manifest, stop: stop.k, runs, compactions: proofs });
+					const receipt = await evaluateReplayStop({
+						manifest,
+						stop: stop.k,
+						runs,
+						compactions: proofs,
+						run: identity,
+					});
 					// Each way's stored copy (several hundred MB on an acceptance session) is read by now.
 					for (const run of runs)
 						fs.rmSync(replayStoredCopy(path.dirname(run.result.eventsFile)), { force: true });
@@ -302,14 +311,26 @@ test.skipIf(!manifestFile)(
 					await fs.promises.rm(pairRoot, { recursive: true, force: true });
 				}
 			}
-			const verdict = verdictForReceipts({ manifest, receipts });
+			// A control run's switch-off receipts: the saved replay-input.json of the same stops' run with no control.
+			const baselineFile = process.env.OMP_TEST_REPLAY_CONTROL_BASELINE;
+			const baselineReceipts = baselineFile
+				? ((await Bun.file(baselineFile).json()) as { receipts: ReplayStopReceipt[] }).receipts
+				: undefined;
+			const verdict = verdictForReceipts({ manifest, receipts, baselineReceipts });
 			if ((await savedSources(root, manifest)) !== sourceDigest) throw new Error("replay-source-changed");
+			const ended = await replayRunIdentity({ control, developmentSubset: subset, legionRoot });
+			if (JSON.stringify(ended) !== JSON.stringify(identity)) throw new Error("replay-tree-changed");
 			await Bun.write(
 				path.join(root, "verdict.json"),
 				JSON.stringify(subset ? { developmentSubset: subset, ...verdict } : verdict),
 			);
-			expect(verdict.failures.map(failure => failure.code)).toEqual([]);
-			expect(verdict.status).toBe("pass");
+			if (control !== "") {
+				expect(verdict.control?.other).toEqual([]);
+				expect(verdict.control?.counted).toBe(true);
+			} else {
+				expect(verdict.failures.map(failure => failure.code)).toEqual([]);
+				expect(verdict.status).toBe("pass");
+			}
 		} finally {
 			await postgres.stop();
 		}

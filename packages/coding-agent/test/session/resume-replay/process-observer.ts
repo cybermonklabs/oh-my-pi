@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
+import type { SessionStorageChunk, SessionStorageReadTitle } from "../../../src/session/indexed-session-storage";
 import type { CompactionSettings } from "../../../src/session/context-settings";
 import type { ResumeRecord, SessionEntry } from "../../../src/session/session-entries";
 import type {
@@ -40,6 +41,8 @@ interface Context {
 	appendEpoch?: number;
 	purpose?: ReplayOperationSnapshot["purpose"];
 	guard?: "clock" | "digest";
+	/** The history loads begun within a caused context, shared by reference with the operations under it. */
+	loads?: number[];
 }
 interface ManagerSnapshot {
 	history: { compactionId: string; cutEntry: { id: string }; record: { states?: unknown }; cutOffset: number } | null;
@@ -90,6 +93,11 @@ interface SqlStorageFactory {
 interface ObservedAgent {
 	setHindsightSessionState(state: PassiveMemory | undefined): unknown;
 }
+/** A SQL backend with the accessors the preload gives it under control `prefetch-session-parts`. */
+interface PrefetchingBackend {
+	__replayReadFull(path: string): Promise<SqlSessionStorageResult>;
+	__replayStart(path: string, row: object): { size: number; title: SessionStorageReadTitle };
+}
 interface WireField {
 	name: string;
 	typeOid: number;
@@ -124,6 +132,28 @@ function bytesOf(value: unknown): Uint8Array | undefined {
 	return undefined;
 }
 
+/**
+ * The operation an operation begun in `context` runs within. Operation 0 is no operation: a caused context outside
+ * every operation holds it, and no event begins it, so it is never a parent.
+ */
+function parentOf(context: Context | undefined): number | undefined {
+	return context?.operation === 0 ? undefined : context?.operation;
+}
+
+/** The argument each storage read takes its view in; a read that names the stored view reads only it. */
+const VIEW_ARGUMENT: Readonly<Record<string, number>> = {
+	readText: 1,
+	readTextRefreshing: 1,
+	readChunksRefreshing: 1,
+	readChunks: 2,
+	readTextRefreshingCapped: 2,
+};
+const STORED_VIEW_READS: Readonly<Record<string, true>> = {
+	readStoredSlices: true,
+	readStoredHeads: true,
+	readBytesRange: true,
+};
+
 export class ReplayObserver {
 	readonly input: ReplayProcessInput;
 	readonly manifest: ReplayManifest;
@@ -135,6 +165,8 @@ export class ReplayObserver {
 	readonly #errors = new WeakMap<object, number>();
 	readonly #claims = new WeakMap<object, number>();
 	readonly #loads = new WeakMap<object, { id: number; promise: unknown }>();
+	/** What each caused call returned (a read waiting on its history load), and the loads begun within it. */
+	readonly #causedLoads = new WeakMap<object, number[]>();
 	readonly #wrapped = new WeakSet<object>();
 	readonly #minted = new Set<string>();
 	readonly #mintedSuffixes = new Set<string>();
@@ -175,6 +207,8 @@ export class ReplayObserver {
 	#turn = false;
 	#maintenance: { context: Context; snapshot: MaintenanceSnapshot } | undefined;
 	#observing = false;
+	#walkRepeated = false;
+	#prefetched: { file: string; backend: PrefetchingBackend; rows: SqlSessionStorageResult } | undefined;
 
 	constructor(input: ReplayProcessInput, manifest: ReplayManifest) {
 		this.input = input;
@@ -274,15 +308,64 @@ export class ReplayObserver {
 
 	caused<T>(error: unknown, invoke: () => T): T {
 		const parent = this.context.getStore();
-		return this.context.run(
+		const loads: number[] = [];
+		const value = this.context.run(
 			{
 				...parent,
 				operation: parent?.operation ?? 0,
 				phase: parent?.phase ?? this.#phase,
 				causeErrorId: this.cause(error),
+				loads,
 			},
 			invoke,
 		);
+		if (value !== null && typeof value === "object") this.#causedLoads.set(value, loads);
+		return value;
+	}
+
+	/**
+	 * pi-envoy's run of a request's readers again once the read before it, `after`, has completed: an operation naming
+	 * the history loads that read began, which the readers it runs again sit under.
+	 */
+	rerun<T>(after: unknown, invoke: () => T): T {
+		const parent = this.context.getStore();
+		const context: Context = {
+			...parent,
+			parentOperation: parentOf(parent),
+			operation: ++this.#nextOperation,
+			phase:
+				parent?.phase === "compaction" || parent?.phase === "retain"
+					? parent.phase
+					: this.#turn
+						? "turn"
+						: (parent?.phase ?? this.#phase),
+			loads: undefined,
+		};
+		const loads = after !== null && typeof after === "object" ? this.#causedLoads.get(after) : undefined;
+		return this.context.run(context, () => {
+			this.emit({
+				kind: "operation",
+				point: "begin",
+				name: "pi-envoy.rerun",
+				rerunLoads: [...(loads ?? [])],
+				snapshotFile: this.snapshot("operation", {
+					state: null,
+					appendEpoch: context.appendEpoch,
+					purpose: context.purpose ?? "other",
+				}),
+			});
+			const end = (): void => void this.emit({ kind: "operation", point: "end", name: "pi-envoy.rerun" });
+			let value: T;
+			try {
+				value = invoke();
+			} catch (error) {
+				end();
+				throw error;
+			}
+			if (value instanceof Promise) return value.finally(end) as T;
+			end();
+			return value;
+		});
 	}
 
 	call(target: unknown, name: string, args: unknown[], invoke: () => unknown): unknown {
@@ -295,7 +378,7 @@ export class ReplayObserver {
 		const maintenance = name === "SessionMaintenance.runAutoCompaction" && args[0] === "threshold";
 		const context: Context = {
 			...parent,
-			parentOperation: parent?.operation,
+			parentOperation: parentOf(parent),
 			operation: ++this.#nextOperation,
 			phase: maintenance
 				? "compaction"
@@ -375,6 +458,7 @@ export class ReplayObserver {
 					load = { id: ++this.#nextLoad, promise: undefined };
 					this.#loads.set(target, load);
 				}
+				context.loads?.push(load.id);
 				this.emit({
 					kind: "load",
 					point: load.promise ? "join" : "begin",
@@ -562,6 +646,11 @@ export class ReplayObserver {
 				observer.#requests.set(readId, requested);
 				const claimId = observer.claim("before-read");
 				const joinTag = `read:${readId}`;
+				const viewArgument = VIEW_ARGUMENT[name];
+				const stored =
+					selfReadsOnly ||
+					STORED_VIEW_READS[name] === true ||
+					(viewArgument !== undefined && args[viewArgument] === "stored");
 				const fields = {
 					kind: "storage" as const,
 					readId,
@@ -571,6 +660,7 @@ export class ReplayObserver {
 					claimId,
 					causeErrorId: context.causeErrorId,
 					joinTag,
+					...(stored && { view: "stored" as const }),
 				};
 				observer.#answerMismatch(context.causeErrorId, readId);
 				observer.emit({ ...fields, point: "begin" }, context);
@@ -696,13 +786,15 @@ export class ReplayObserver {
 					const sql = current === 1 ? `/* replay-reservation:${reservation} */ ${query}` : query;
 					const context = observer.context.getStore() ?? { operation: 0, phase: "startup" as const };
 					const read = context.readId;
+					const fromZero = observer.#fromZero(query, values);
+					const sent = fromZero?.values ?? values;
 					const join: SqlJoin = {
 						reservation,
 						ordinal: current,
 						context,
 						sqlDigest: digest(query),
 						sqlFile: observer.snapshot("sql", query),
-						valuesFile: observer.snapshot("sql-values", values ?? []),
+						valuesFile: observer.snapshot("sql-values", sent ?? []),
 						readId: read,
 						path: observer.#manager?.getSessionFile() ?? null,
 						requested: read ? (observer.#requests.get(read) ?? null) : null,
@@ -710,12 +802,12 @@ export class ReplayObserver {
 					fs.appendFileSync(observer.#joinFile, `${JSON.stringify(join)}\n`);
 					let rows: SqlSessionStorageResult;
 					try {
-						rows = await connection.unsafe(sql, values);
+						rows = await connection.unsafe(sql, sent);
 					} catch (error) {
-						observer.consumeSql(join, query, values ?? [], undefined);
+						observer.consumeSql(join, query, sent ?? [], undefined);
 						throw error;
 					}
-					observer.consumeSql(join, query, values ?? [], rows);
+					observer.consumeSql(join, query, sent ?? [], rows);
 					observer.reconcileRows(reservation, current, rows);
 					if (observer.input.control === "page-repeat" && /^SELECT start_offset,/i.test(query)) {
 						const repeated = ++ordinal;
@@ -724,26 +816,8 @@ export class ReplayObserver {
 						observer.consumeSql({ ...join, ordinal: repeated }, query, values ?? [], discarded);
 						observer.reconcileRows(reservation, repeated, discarded);
 					}
-					// Control: the same part page again from byte 0 (its `@next` start), so its rows bring prefix bytes the read was not allowed.
-					const offsetIndex = (observer.#parameterNames.get(query) ?? []).indexOf("next");
-					if (
-						observer.input.control === "prefix-fetch-discard" &&
-						/^SELECT start_offset,/i.test(query) &&
-						values &&
-						offsetIndex >= 0
-					) {
-						const prefixValues = values.map((value, index) => (index === offsetIndex ? 0 : value));
-						const extra = ++ordinal;
-						fs.appendFileSync(
-							observer.#joinFile,
-							`${JSON.stringify({ ...join, ordinal: extra, valuesFile: observer.snapshot("sql-values", prefixValues) })}\n`,
-						);
-						const discarded = await connection.unsafe(query, prefixValues);
-						observer.consumeSql({ ...join, ordinal: extra }, query, prefixValues, discarded);
-						observer.reconcileRows(reservation, extra, discarded);
-					}
 					if (/\bomp_session_leases\b/i.test(query) && /^UPDATE/i.test(query)) observer.claim("heartbeat");
-					return rows;
+					return fromZero ? fromZero.rows(rows) : rows;
 				};
 				const wrapped: SqlSessionStorageTransaction = { unsafe: execute };
 				return { ...wrapped, release: () => connection.release(), close: () => connection.close() };
@@ -764,6 +838,149 @@ export class ReplayObserver {
 			path.join(this.input.processDir, "sql-returned.jsonl"),
 			`${JSON.stringify({ reservation, ordinal, rows: shape(rows) })}\n`,
 		);
+	}
+
+	/**
+	 * Controls `range-from-zero` and `prefix-fetch-discard`: the values a nonzero-offset statement runs with from byte 0
+	 * (an exact-range statement's `@offset`, a chunked read's first page's `@next`), and the rows the product then gets,
+	 * the bytes or parts before its own start dropped, as SQL storage would discard them before yielding.
+	 */
+	#fromZero(
+		query: string,
+		values: unknown[] | undefined,
+	): { values: unknown[]; rows(rows: SqlSessionStorageResult): SqlSessionStorageResult } | undefined {
+		const control = this.input.control;
+		if (!values || (control !== "range-from-zero" && control !== "prefix-fetch-discard")) return undefined;
+		const names = this.#parameterNames.get(query) ?? [];
+		const at = (name: string): number => names.indexOf(name);
+		const kept = (rows: SqlSessionStorageResult, out: unknown[]): SqlSessionStorageResult =>
+			Object.assign(out, { affectedRows: rows.affectedRows, command: rows.command });
+		if (
+			control === "range-from-zero" &&
+			/^SELECT bytes FROM \(/i.test(query) &&
+			/range_bytes ORDER BY range_start/i.test(query)
+		) {
+			const offset = Number(values[at("offset")]);
+			const end = Number(values[at("end")]);
+			if (!(offset > 0) || at("end") < 0 || at("row_from") < 0 || at("take") < 0) return undefined;
+			const sent = values.map((value, index) =>
+				index === at("offset") ? 0 : index === at("row_from") ? 1 : index === at("take") ? end : value,
+			);
+			return {
+				values: sent,
+				rows: rows => {
+					let left = offset;
+					return kept(
+						rows,
+						rows.map(row => {
+							const bytes = row && typeof row === "object" ? Reflect.get(row, "bytes") : undefined;
+							if (left === 0 || !(bytes instanceof Uint8Array)) return row;
+							const cut = Math.min(left, bytes.byteLength);
+							left -= cut;
+							return { ...(row as object), bytes: bytes.subarray(cut) };
+						}),
+					);
+				},
+			};
+		}
+		if (control === "prefix-fetch-discard" && /^SELECT start_offset,/i.test(query)) {
+			const next = Number(values[at("next")]);
+			// Only a read's first page starts at the part the read starts in, the one its anchor names.
+			if (!(next > 0) || values[at("next")] !== values[at("anchor")]) return undefined;
+			return {
+				values: values.map((value, index) => (index === at("next") ? 0 : value)),
+				rows: rows =>
+					kept(
+						rows,
+						rows.filter(
+							row => Number(row && typeof row === "object" ? Reflect.get(row, "start_offset") : 0) >= next,
+						),
+					),
+			};
+		}
+		return undefined;
+	}
+
+	/** Control `stretch-window-twice`: `first`'s items, then the same window again in a storage call whose answer is dropped. */
+	async *repeatedWindow<T>(first: AsyncIterable<T>, again: () => AsyncIterable<T>): AsyncGenerator<T> {
+		try {
+			yield* first;
+		} finally {
+			for await (const discarded of again()) void discarded;
+		}
+	}
+
+	/** Control `walk-window-repeat`: the open's first walk window read once more, in a storage call of its own. */
+	async repeatWalkWindow(read: () => Promise<unknown>): Promise<void> {
+		if (this.#walkRepeated) return;
+		this.#walkRepeated = true;
+		await read();
+	}
+
+	/**
+	 * Control `prefetch-session-parts`: before the open's first walk call and outside every storage call, SQL storage
+	 * reads every part of the session in one statement of its own (its whole read's), and keeps the copy.
+	 */
+	async prefetchSession(storage: object, file: string): Promise<void> {
+		if (this.#prefetched) return;
+		const backendOf = Reflect.get(storage, "__replayBackend");
+		const backend = typeof backendOf === "function" ? (backendOf.call(storage) as PrefetchingBackend) : undefined;
+		if (typeof backend?.__replayReadFull !== "function") return;
+		this.#prefetched = { file, backend, rows: await backend.__replayReadFull(file) };
+	}
+
+	/**
+	 * Control `prefetch-session-parts`: a walk or stretch call's chunked read answered from the copy, as the backend's
+	 * own read gives it (its start record, then the row's and each part's bytes in the window); undefined for any
+	 * other read.
+	 */
+	prefetchedChunks(
+		backend: object,
+		file: string,
+		fromByte: number,
+		maxBytes: number | undefined,
+	): AsyncGenerator<SessionStorageChunk> | undefined {
+		const copy = this.#prefetched;
+		const purpose = this.context.getStore()?.purpose;
+		if (
+			!copy ||
+			copy.file !== file ||
+			copy.backend !== backend ||
+			(purpose !== "open-walk" && purpose !== "hindsight")
+		)
+			return undefined;
+		return this.#fromCopy(copy, fromByte, maxBytes);
+	}
+
+	async *#fromCopy(
+		copy: { file: string; backend: PrefetchingBackend; rows: SqlSessionStorageResult },
+		fromByte: number,
+		maxBytes: number | undefined,
+	): AsyncGenerator<SessionStorageChunk> {
+		let session: object | undefined;
+		const pieces: { start: number; bytes: Uint8Array }[] = [];
+		for (const row of copy.rows) {
+			if (!row || typeof row !== "object") continue;
+			const bytes = Buffer.from(String(Reflect.get(row, "content") ?? ""), "utf8");
+			if (Number(Reflect.get(row, "kind")) === 0) {
+				session = row;
+				pieces.unshift({ start: 0, bytes });
+			} else pieces.push({ start: Number(Reflect.get(row, "start_offset")), bytes });
+		}
+		if (!session) throw new Error("replay-prefetched-session-missing");
+		const start = copy.backend.__replayStart(copy.file, session);
+		yield { title: start.title };
+		const stop = maxBytes === undefined ? start.size : Math.min(start.size, fromByte + maxBytes);
+		// The row's own bytes come first, before a part that also starts at 0.
+		pieces.sort((a, b) => a.start - b.start);
+		for (const piece of pieces) {
+			if (piece.bytes.byteLength === 0 || piece.start + piece.bytes.byteLength <= fromByte || piece.start >= stop)
+				continue;
+			yield piece.bytes.subarray(
+				Math.max(0, fromByte - piece.start),
+				Math.min(piece.bytes.byteLength, stop - piece.start),
+			);
+		}
 	}
 
 	mint(value: string): string {
@@ -1244,7 +1461,7 @@ export class ReplayObserver {
 		const context = {
 			...parent,
 			operation: ++this.#nextOperation,
-			parentOperation: parent?.operation,
+			parentOperation: parentOf(parent),
 			phase: parent?.phase ?? "open",
 			purpose,
 		};
@@ -1285,7 +1502,7 @@ export class ReplayObserver {
 		this.context.enterWith({
 			...parent,
 			operation: ++this.#nextOperation,
-			parentOperation: parent?.operation,
+			parentOperation: parentOf(parent),
 			phase: parent?.phase ?? "compaction",
 		});
 		this.emit({ kind: "operation", point: "begin", name: "buildResumeRecordCandidate" });
@@ -1377,7 +1594,8 @@ export class ReplayObserver {
 			for (const column of ["content", "cut", "head", "tail", "bytes"] as const) {
 				const field = decoded.get(column);
 				if (!field || field.bytes === null) continue;
-				if (kind === "metadata" || kind === "unknown" || join.readId === undefined || field.digest === null)
+				// A payload no storage call fetched is still placed and recorded: the accounting fails it as unassigned.
+				if (kind === "metadata" || kind === "unknown" || field.digest === null)
 					throw new Error("replay-wire-payload-unattributed");
 				let from = start ?? 0;
 				if (kind === "readRange") {

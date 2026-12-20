@@ -1,6 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { CompactionMethod } from "../../../src/session/compaction-methods";
 import type { SessionEntry } from "../../../src/session/session-entries";
+import type { ReplaySwitchControl } from "./controls";
 
 export type ReplayWay = "partial" | "full";
 export type ReplayPhase = "startup" | "open" | "state" | "turn" | "retain" | "compaction" | "shutdown";
@@ -159,6 +160,8 @@ export interface OperationEvent extends ReplayEventBase {
 	errorId?: number;
 	causeErrorId?: number;
 	snapshotFile?: string;
+	/** On a `pi-envoy.rerun` begin: the history loads the read before the rerun started, which ended before it. */
+	rerunLoads?: number[];
 }
 
 export interface OpenEvent extends ReplayEventBase {
@@ -204,6 +207,11 @@ export interface StorageEvent extends ReplayEventBase {
 	reason?: string;
 	causeErrorId?: number;
 	joinTag?: string;
+	/**
+	 * `"stored"` when the read asked for the stored view, or is a backend's own read: its head yields the bytes as the
+	 * store holds them. Without it, the display view, where SQL storage lays the current title slot over the head.
+	 */
+	view?: "stored";
 }
 
 export interface DatabaseEvent extends ReplayEventBase {
@@ -386,7 +394,7 @@ export interface ReplayProcessInput extends ReplayIdentity {
 	idSkipLine: ReplayLine;
 	autoCompact: boolean;
 	compactionPlanFile: string | null;
-	control: "none" | "request-mismatch" | "missing-retain" | "prefix-fetch-discard" | "yield-prefix" | "page-repeat";
+	control: ReplaySwitchControl | "";
 	/** The run's limit, in ms, for the child to report ready over RPC (`RpcClientOptions.readyTimeoutMs`). */
 	readyTimeoutMs: number;
 	/** The run's limit, in ms, for the listener stand-in to hold answers that arrive during the turn before the turn's first model completion request is sent. */
@@ -425,6 +433,11 @@ export interface ReplayProcessResult extends ReplayIdentity {
 	};
 	/** The child's peak resident set in bytes, sampled every 250 ms and at each event, or null when it wrote none. */
 	peakRssBytes?: number | null;
+	/**
+	 * The compat keys (dotted paths under `compat`) the child's models.yml left out of the recorded descriptor because
+	 * the product's models.yml schema refuses them; the capability probe still compares the whole descriptor.
+	 */
+	modelsCompatDropped?: string[];
 }
 
 export interface ReplayFailure {
@@ -435,6 +448,61 @@ export interface ReplayFailure {
 	eventOrder?: number;
 	path?: string;
 	digest?: string;
+	/**
+	 * The storage call (`read:<readId>`) or the database statement (`statement:<connection>.<execution>`) the failure
+	 * names, where it names one: a control's consequent code counts only on its predicted code's call.
+	 */
+	call?: string;
+}
+
+/** What a storage call or database statement a failure names did, as a control receipt checks it. */
+export interface ReplayCallEvidence {
+	way: ReplayWay;
+	call: string;
+	/** The stored byte ranges a storage call yielded. */
+	yielded: ByteRange[];
+	/** The database statements that ran for a storage call. */
+	statements: number;
+	/** The parts a call's or a statement's rows returned: each physical part, and the stored range of it returned. */
+	parts: { partStart: number; partStoredBytes: number; range: ByteRange }[];
+}
+
+/** A Git checkout a run used, as it stood when the run started. */
+export interface ReplayTreeIdentity {
+	root: string;
+	/** HEAD's commit; null where `root` is in no Git checkout. */
+	commit: string | null;
+	/** Whether Git's porcelain status reports no staged, unstaged or untracked change. */
+	clean: boolean;
+	/**
+	 * The control HEAD's commit plants (its `Replay-Control` trailer), the digest of that commit's diff, and the commit
+	 * it was made on (its parent), the tree a switch-off run of the control runs.
+	 */
+	control: { name: string; patchSha256: string; base: string | null } | null;
+}
+
+/** What every receipt of a run records about the run itself. */
+export interface ReplayRunIdentity {
+	/** OMP_TEST_REPLAY_CONTROL as the run read it; empty for a run with no control. */
+	control: string;
+	/** The stops a development run replayed (OMP_TEST_REPLAY_ONLY_STOPS); null where it replayed every eligible stop. */
+	developmentSubset: number[] | null;
+	trees: { fork: ReplayTreeIdentity; legion: ReplayTreeIdentity };
+}
+
+/** A control run's verdict: its predicted failure, the fault's other failures, and every failure besides. */
+export interface ReplayControlVerdict {
+	name: string;
+	predicted: string;
+	predictedCount: number;
+	/** The declared consequent codes that fired on the predicted code's call, by code. */
+	consequent: Record<string, number>;
+	other: ReplayFailure[];
+	/**
+	 * Whether the run shows the control: its predicted code, only declared consequences on the same call, and a clean
+	 * receipt of each of its stops with the switch off.
+	 */
+	counted: boolean;
 }
 
 /** The storage calls the check names as outside an append's ordinary-stream duplicate budget. */
@@ -504,4 +572,5 @@ export interface ReplayVerdict {
 	eligibleCompactions: number;
 	wholeReadCompactions: number;
 	comparisonStops: number[];
+	control?: ReplayControlVerdict;
 }

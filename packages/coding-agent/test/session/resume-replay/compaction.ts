@@ -55,8 +55,13 @@ export interface ReplayCompactionPlanInput {
 export interface ReplayCompactionRun {
 	events: readonly ReplayEvent[];
 	snapshots: ReadonlyMap<string, Uint8Array>;
-	/** The session's stored bytes once the way's process exited: its prefix as written, then its written lines. */
+	/** The session's stored bytes once the way's process exited. */
 	storedFile: string;
+	/**
+	 * The runner's account of those bytes: `matched` when they are the prefix it seeded followed by the lines the way
+	 * wrote, in order, with no stored line rewritten in place but the title slot.
+	 */
+	storedBytes: "matched" | "unaccounted" | null;
 }
 
 export interface ReplayCompactionVerification {
@@ -64,11 +69,24 @@ export interface ReplayCompactionVerification {
 	plan: ReplayCompactionPlan;
 	settings: ScopeLike;
 	runDir: string;
-	/** The exported session: the partial way's store holds its bytes through `stop.end` as written. */
-	exportFile: string;
+	/** The build's rewritten session (the work copy): the runner seeded each way's store from its bytes through `stop.end`. */
+	workFile: string;
 	partial: ReplayCompactionRun;
 	full: ReplayCompactionRun;
 	accounting: ReplayAccounting;
+}
+
+/**
+ * Whether the partial way's proofs were also checked against the work copy through the stop plus that way's written
+ * lines, and why not: that check applies only where the way rewrote no stored line before its record's cut entry.
+ */
+export interface ReplayWorkCopyCheck {
+	applied: boolean;
+	reason: "stored-bytes-unaccounted" | "title-slot-rewritten" | "compaction-unobserved" | null;
+}
+
+export interface ReplayCompactionProofResult extends ReplayCompactionProof {
+	workCopyCheck: ReplayWorkCopyCheck;
 }
 
 export interface ReplayCompactionExceptionEvidence {
@@ -312,12 +330,12 @@ function* fileLines(file: string, from: number, until = Number.POSITIVE_INFINITY
 }
 
 /**
- * The partial way's lines from byte `from` as the export gives them: the exported bytes through `stop.end`, then the
- * lines the way wrote, from their snapshots in stored order. A gap in the written lines ends them.
+ * The partial way's lines from byte `from` as the harness seeded them: the work copy's bytes through `stop.end`, then
+ * the lines the way wrote, from their snapshots in stored order. A gap in the written lines ends them.
  */
-function* exportLines(input: ReplayCompactionVerification, from: number): Generator<StoredLine> {
+function* workCopyLines(input: ReplayCompactionVerification, from: number): Generator<StoredLine> {
 	let at = from;
-	for (const line of fileLines(input.exportFile, from, input.stop.end)) {
+	for (const line of fileLines(input.workFile, from, input.stop.end)) {
 		yield line;
 		at = line.start + line.line.length;
 	}
@@ -334,10 +352,38 @@ function* exportLines(input: ReplayCompactionVerification, from: number): Genera
 }
 
 /**
+ * `rest`'s lines from byte `from`, with the stored line at byte 0 served as `head`: the title slot as the store held
+ * it. A `from` inside that line is no line start, so it gives no lines.
+ */
+function* withHead(
+	head: Uint8Array,
+	from: number,
+	rest: (from: number) => Iterable<StoredLine>,
+): Generator<StoredLine> {
+	if (from < head.length) {
+		if (from !== 0) return;
+		yield { start: 0, line: head };
+		from = head.length;
+	}
+	yield* rest(from);
+}
+
+/** A record's memory transcript items, with each proof's item line start, and its state's `proofEnd`. */
+interface MemoryItems {
+	items: { id: string; start?: number; proof?: unknown }[];
+	end: unknown;
+}
+
+function proofPointer(id: string): string {
+	return `/reducers/states/${MEMORY_TRANSCRIPT}/items/sha256:${sha256(id)}/proof`;
+}
+
+/**
  * `record` (a stored record or a decoded one) with its memory transcript state decoded and its items' `proof`s left
  * out. A proof binds its way's own stored bytes, which differ between the ways where the full way's reference serves
- * a compaction line without its record, so each way's proofs are checked against that way's bytes (`proofs`) and
- * every other field of the state is compared across the ways. A state that does not decode stays as stored.
+ * a compaction line without its record, so each way's proofs are checked against that way's bytes (`proofs`), which
+ * items have one is compared across the ways (`proofPresence`), and every other field is compared as stored. A state
+ * that does not decode stays as stored.
  */
 function withoutMemoryProofs(record: unknown): unknown {
 	if (!isRecord(record) || !isRecord(record.reducers) || !isRecord(record.reducers.states)) return record;
@@ -955,40 +1001,119 @@ class CompactionVerifier {
 	}
 
 	/**
-	 * Each memory transcript item's `proof` against the sum of line terms over `lines` from the item's line to the
-	 * line its state's `proofEnd` names, which must be the line of the record's cut. `code` names the bytes `lines`
-	 * reads; an item without a proof, or one whose line is no line of those bytes, fails as a mismatch.
+	 * The record's memory transcript items, each with its line's start where it has a proof, and the state's `proofEnd`;
+	 * undefined where the record holds no such state or it does not decode (`compare` reports that).
 	 */
-	proofs(observed: ObservedCompaction, code: string, lines: (from: number) => Iterable<StoredLine>): void {
+	memory(observed: ObservedCompaction): MemoryItems | undefined {
 		const { record, written } = observed;
-		if (!Object.hasOwn(record.reducers.states, MEMORY_TRANSCRIPT)) return;
+		if (!Object.hasOwn(record.reducers.states, MEMORY_TRANSCRIPT)) return undefined;
 		let state: unknown;
 		try {
 			state = decodeReducerState(record.reducers, MEMORY_TRANSCRIPT);
 		} catch {
-			// `compare` reports a record whose state does not decode.
-			return;
+			return undefined;
 		}
 		if (!isRecord(state) || !isRecord(state.items)) {
 			this.fail("compaction-proof-state-invalid", written);
-			return;
+			return undefined;
 		}
-		const items: [string, number, unknown][] = [];
+		const items: MemoryItems["items"] = [];
 		for (const [id, item] of Object.entries(state.items)) {
-			const line = isRecord(item) && isRecord(item.line) ? item.line.start : undefined;
-			if (!Number.isSafeInteger(line)) {
+			const start = isRecord(item) && isRecord(item.line) ? item.line.start : undefined;
+			if (!isRecord(item) || (item.proof !== undefined && !Number.isSafeInteger(start))) {
 				this.fail("compaction-proof-state-invalid", written);
-				return;
+				return undefined;
 			}
-			items.push([id, line as number, isRecord(item) ? item.proof : undefined]);
+			items.push(item.proof === undefined ? { id } : { id, start: start as number, proof: item.proof });
 		}
-		if (items.length === 0) return;
-		const end = state.proofEnd;
+		return { items, end: state.proofEnd };
+	}
+
+	/**
+	 * The lines of a way's store as it held them when its compaction entry was written: the final stored copy through
+	 * the end of that entry's line, with the title slot as the newest title-slot write before the entry left it (the
+	 * work copy's slot where none came before), from the observer's copy of that slot. Only where the runner accounted
+	 * the copy as the seeded prefix and the way's writes, no stored line rewritten in place but the title slot: any
+	 * other rewrite after the entry cannot be undone from the evidence, so the proof fails instead.
+	 */
+	held(observed: ObservedCompaction): ((from: number) => Iterable<StoredLine>) | undefined {
+		const { run, written } = observed;
+		if (run.storedBytes !== "matched") {
+			this.fail("compaction-proof-store-unaccounted", written);
+			return undefined;
+		}
+		const write = this.compactionWrite(observed);
+		if (!write?.stored) {
+			this.fail("compaction-proof-write-unlocated", written);
+			return undefined;
+		}
+		const until = write.stored.start + write.stored.bytes;
+		const rest = (from: number) => fileLines(run.storedFile, from, until);
+		const slots = run.events.filter(
+			(event): event is WriteEvent => event.kind === "write" && event.point === "title-slot" && !!event.titleSlot,
+		);
+		if (slots.length === 0) return rest;
+		const newest = slots.filter(event => event.order < write.order).at(-1)?.titleSlot;
+		let head: Buffer;
+		try {
+			if (newest) {
+				head = fs.readFileSync(newest.file);
+				if (sha256(head) !== newest.digest) throw new Error("title-slot-copy-changed");
+			} else {
+				head = Buffer.alloc(slots[0]!.titleSlot!.bytes);
+				const fd = fs.openSync(this.#input.workFile, "r");
+				try {
+					if (fs.readSync(fd, head, 0, head.length, 0) !== head.length) throw new Error("work-copy-short");
+				} finally {
+					fs.closeSync(fd);
+				}
+			}
+		} catch {
+			this.fail("compaction-proof-title-slot-unrestorable", written);
+			return undefined;
+		}
+		// Every rewrite must have laid one slot of the same size at byte 0, or the offsets after it moved.
+		if (
+			head.at(-1) !== 10 ||
+			slots.some(event => event.titleSlot!.start !== 0 || event.titleSlot!.bytes !== head.length)
+		) {
+			this.fail("compaction-proof-title-slot-unrestorable", written);
+			return undefined;
+		}
+		return from => withHead(head, from, rest);
+	}
+
+	/** The durable write of the way's compaction entry. */
+	compactionWrite(observed: ObservedCompaction): WriteEvent | undefined {
+		return observed.run.events.find(
+			(event): event is WriteEvent =>
+				event.kind === "write" &&
+				event.point === "entry" &&
+				event.entryType === "compaction" &&
+				event.entryId === observed.entry.id,
+		);
+	}
+
+	/**
+	 * Each memory transcript item's `proof` against the sum of line terms over `lines` from the item's line to the
+	 * start of the line of the record's own cut entry, which the state's `proofEnd` must name. `code` names the bytes
+	 * `lines` reads; a proof whose item's line is no line of those bytes fails as a mismatch.
+	 */
+	proofs(
+		observed: ObservedCompaction,
+		memory: MemoryItems,
+		code: string,
+		lines: (from: number) => Iterable<StoredLine>,
+	): void {
+		const { record, written } = observed;
+		const proved = memory.items.filter(item => item.proof !== undefined);
+		if (proved.length === 0) return;
+		const end = memory.end;
 		if (typeof end !== "number" || !Number.isSafeInteger(end)) {
 			this.fail("compaction-proof-end-not-cut", written);
 			return;
 		}
-		const starts = new Set(items.map(([, start]) => start));
+		const starts = new Set(proved.map(item => item.start!));
 		const before = new Map<number, number>();
 		let total = 0;
 		let cutId: unknown;
@@ -1006,21 +1131,54 @@ class CompactionVerifier {
 			return;
 		}
 		if (cutId !== record.cutEntryId) this.fail("compaction-proof-end-not-cut", written);
-		for (const [id, start, proof] of items) {
-			const sum = before.get(start);
+		for (const { id, start, proof } of proved) {
+			const sum = before.get(start!);
 			const recomputed = sum === undefined ? undefined : (total - sum + PROOF_MODULUS) % PROOF_MODULUS;
 			if (recomputed !== undefined && proof === recomputed) continue;
+			this.report(code, [proofPointer(id)], sha256(`${recomputed}:${String(proof)}`), written);
+		}
+	}
+
+	/**
+	 * The partial way's proofs against the work copy through the stop plus that way's written lines, where the way
+	 * rewrote no stored line before its record's cut entry when the compaction entry was written: its runner-accounted
+	 * copy holds no rewrite but the title slot, and no title-slot write came before that entry.
+	 */
+	workCopy(observed: ObservedCompaction | undefined, memory: MemoryItems | undefined): ReplayWorkCopyCheck {
+		if (!observed) return { applied: false, reason: "compaction-unobserved" };
+		if (observed.run.storedBytes !== "matched") return { applied: false, reason: "stored-bytes-unaccounted" };
+		const write = this.compactionWrite(observed);
+		if (!write) return { applied: false, reason: "compaction-unobserved" };
+		if (
+			observed.run.events.some(
+				event => event.kind === "write" && event.point === "title-slot" && event.order < write.order,
+			)
+		)
+			return { applied: false, reason: "title-slot-rewritten" };
+		if (memory)
+			this.proofs(observed, memory, "compaction-proof-work-copy-mismatch", from => workCopyLines(this.#input, from));
+		return { applied: true, reason: null };
+	}
+
+	/** Each item has a `proof` in one way exactly where it has one in the other. */
+	proofPresence(partial: ObservedCompaction, chained: MemoryItems, folded: MemoryItems): void {
+		const proved = (memory: MemoryItems) =>
+			new Set(memory.items.filter(item => item.proof !== undefined).map(item => item.id));
+		const left = proved(chained);
+		const right = proved(folded);
+		for (const id of new Set([...left, ...right])) {
+			if (left.has(id) === right.has(id)) continue;
 			this.report(
-				code,
-				[`/reducers/states/${MEMORY_TRANSCRIPT}/items/sha256:${sha256(id)}/proof`],
-				sha256(`${recomputed}:${String(proof)}`),
-				written,
+				"compaction-proof-presence-mismatch",
+				[proofPointer(id)],
+				sha256(`${left.has(id)}:${right.has(id)}`),
+				partial.written,
 			);
 		}
 	}
 }
 
-export function verifyCompaction(input: ReplayCompactionVerification): ReplayCompactionProof {
+export function verifyCompaction(input: ReplayCompactionVerification): ReplayCompactionProofResult {
 	const verifier = new CompactionVerifier(input);
 	let expected: ReplayCompactionPlan | undefined;
 	try {
@@ -1038,15 +1196,21 @@ export function verifyCompaction(input: ReplayCompactionVerification): ReplayCom
 	const partial = verifier.observe(input.partial, "partial");
 	const full = verifier.observe(input.full, "full");
 	if (partial) verifier.reads(partial);
-	for (const observed of [partial, full])
-		if (observed)
-			verifier.proofs(observed, "compaction-proof-recompute-mismatch", from =>
-				fileLines(input[observed.way].storedFile, from),
-			);
-	if (partial) verifier.proofs(partial, "compaction-proof-export-mismatch", from => exportLines(input, from));
+	const chained = partial && verifier.memory(partial);
+	const folded = full && verifier.memory(full);
+	for (const [observed, memory] of [
+		[partial, chained],
+		[full, folded],
+	] as const) {
+		if (!observed || !memory?.items.some(item => item.proof !== undefined)) continue;
+		const held = verifier.held(observed);
+		if (held) verifier.proofs(observed, memory, "compaction-proof-recompute-mismatch", held);
+	}
+	const workCopyCheck = verifier.workCopy(partial, chained);
 	if (partial && full) {
 		verifier.fullFold(partial, full);
 		verifier.compare(partial, full);
+		if (chained && folded) verifier.proofPresence(partial, chained, folded);
 	}
 	return {
 		stop: input.stop.k,
@@ -1055,5 +1219,6 @@ export function verifyCompaction(input: ReplayCompactionVerification): ReplayCom
 		recordFile: partial?.written.recordFile ?? null,
 		entryDigest: partial ? new Bun.CryptoHasher("sha256").update(partial.entryBytes).digest("hex") : null,
 		recordDigest: partial ? new Bun.CryptoHasher("sha256").update(partial.recordBytes).digest("hex") : null,
+		workCopyCheck,
 	};
 }
