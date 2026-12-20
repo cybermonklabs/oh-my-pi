@@ -1,3 +1,4 @@
+diff --git a/packages/pi-envoy/extensions/envoy.ts b/packages/pi-envoy/extensions/envoy.ts
 --- a/packages/pi-envoy/extensions/envoy.ts
 +++ b/packages/pi-envoy/extensions/envoy.ts
 @@ -1115,7 +1115,9 @@

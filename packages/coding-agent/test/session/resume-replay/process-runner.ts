@@ -1,11 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ptree } from "@oh-my-pi/pi-utils";
+import { ptree, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { ModelsConfigFile } from "../../../src/config/models-config";
 import type { Settings } from "../../../src/config/settings";
+import { resolveExtensionDirectory } from "../../../src/extensibility/extensions/directory-resolution";
 import { memoryTranscriptReducer } from "../../../src/hindsight/memory-transcript";
 import { RpcClient, type RpcAgentProcess } from "../../../src/modes/rpc/rpc-client";
 import {
@@ -37,8 +38,9 @@ import type {
 	ReplayStop,
 } from "./contracts";
 import { REPLAY_MODEL_BASE_URL, REPLAY_MODEL_STANDIN_AUTH, replayModelKey } from "./network-guard";
-import { digest } from "./process-observer";
-import { confined, isolatedEnv, type ReplayServices, roleEnvironment } from "./services";
+import { scanReplayFile } from "./prefix-storage";
+import { digest, wireField } from "./process-observer";
+import { confined, isolatedEnv, readReplayServiceEvidence, type ReplayServices, roleEnvironment } from "./services";
 import type { ReplayVerdictRun } from "./verdict";
 
 interface ProxyObservation {
@@ -63,25 +65,7 @@ export function recordWireReceipt(
 		ordinal: statement.ordinal,
 		backendPid: statement.backendPid,
 		row: row?.row,
-		fields: row?.fields.map(field => {
-			const payload = ["content", "cut", "head", "tail", "bytes"].includes(field.name);
-			const bytes =
-				field.value instanceof Uint8Array
-					? field.value
-					: typeof field.value === "string"
-						? Buffer.from(field.value)
-						: null;
-			return {
-				name: field.name,
-				typeOid: field.typeOid,
-				format: field.format,
-				wireBytes: field.wireBytes,
-				payload,
-				bytes: payload && bytes ? bytes.length : null,
-				digest: payload && bytes ? digest(bytes) : null,
-				value: payload ? null : typeof field.value === "bigint" ? String(field.value) : field.value,
-			};
-		}),
+		fields: row?.fields.map(wireField),
 	};
 	fs.appendFileSync(file, `${JSON.stringify(receipt)}\n`, { mode: 0o600 });
 }
@@ -182,9 +166,54 @@ async function waitReceipt(file: string, child: RpcAgentProcess, timeoutMs = 60_
 	}
 }
 
-/** The path the child resumes: its file on file storage, its key on PostgreSQL. */
-export function replaySessionFile(processDir: string, sessionId: string): string {
-	return path.join(processDir, "sessions", `${sessionId}.jsonl`);
+/**
+ * The path the child resumes: its file on file storage, its key on PostgreSQL. Oh My Pi names a session's file
+ * `<header time>_<id>.jsonl` (`fileSafeTimestamp` in session-manager.ts), and pi-legion takes the session id only from
+ * that name, so the time is the work copy's session header's.
+ */
+export function replaySessionFile(processDir: string, manifest: Pick<ReplayManifest, "sessionId" | "work">): string {
+	for (const { entry } of scanReplayFile(manifest.work.path)) {
+		if (entry.type === "title") continue;
+		if (entry.type !== "session" || entry.id !== manifest.sessionId || typeof entry.timestamp !== "string") break;
+		return path.join(processDir, "sessions", `${entry.timestamp.replace(/[:.]/g, "-")}_${manifest.sessionId}.jsonl`);
+	}
+	throw new Error("replay-session-header-invalid");
+}
+
+const PLUGIN_ROOT_OPTIONS = { indexNames: [], isScanFile: () => false };
+
+/**
+ * The package root of a plugin entry, which Legion's launch names with `--extension` (`/opt/legion/pi-envoy`): the
+ * nearest directory above `entry` whose package.json declares exactly that entry as its extension, so the root loads
+ * the module the records were built under and nothing else.
+ */
+export function replayPluginRoot(entry: string): string {
+	const module = path.resolve(entry);
+	for (let dir = path.dirname(module); dir !== path.dirname(dir); dir = path.dirname(dir)) {
+		const resolution = resolveExtensionDirectory(dir, PLUGIN_ROOT_OPTIONS);
+		if (!resolution.declared) continue;
+		if (resolution.files.length === 1 && resolution.files[0] === module) return dir;
+		break;
+	}
+	throw new Error("replay-plugin-root-missing");
+}
+
+/** `value`'s bytes as the resume-record writer measures them against its cap (`recordWithinCap`). */
+function writerBytes(value: unknown): number {
+	return value === undefined ? 0 : Buffer.byteLength(stringifyDeepJson(value) ?? "", "utf8");
+}
+
+/** The sizes of the compaction record `recordFile` holds (the observer's snapshot of the written `resume`). */
+export function replayCompactionRecordSizes(
+	recordFile: string,
+): NonNullable<ReplayProcessResult["compactionRecordSizes"]> {
+	const record = JSON.parse(fs.readFileSync(recordFile, "utf8")) as ResumeRecord | null;
+	if (!record) return { recordBytes: 0, idSetBytes: 0, cardTimesBytes: 0 };
+	return {
+		recordBytes: writerBytes(record),
+		idSetBytes: writerBytes(record.ids),
+		cardTimesBytes: writerBytes(record.reducers.states["pi-envoy.card-times"]),
+	};
 }
 
 /** The copy of a way's stored session bytes the runner keeps after its process exits, until the proof has read it. */
@@ -488,7 +517,7 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 	const cwd = path.join(cwdRoot, "legion");
 	fs.rmSync(cwdRoot, { recursive: true, force: true });
 	fs.mkdirSync(cwd, { recursive: true });
-	const sessionFile = replaySessionFile(input.processDir, manifest.sessionId);
+	const sessionFile = replaySessionFile(input.processDir, manifest);
 	const sessionDir = path.dirname(sessionFile);
 	fs.mkdirSync(sessionDir, { recursive: true });
 	await copyPrefix(manifest, stop, sessionFile, input.way === "full");
@@ -509,6 +538,8 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 		compactionRecordFile: null,
 		fullFoldRecordFile: null,
 		databaseDropped: input.backend === "file",
+		services: null,
+		compactionRecordSizes: null,
 	};
 	let proxy: CountingProxy | undefined;
 	let admin: SQL | undefined;
@@ -643,7 +674,11 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 			manifest.roleSettingsFile,
 			path.join(input.processDir, "role-settings.yml"),
 		);
+		// Legion's launch (manifest.go `agentArgv`) names each plugin's package root by `--extension`, the model by
+		// `--model`, then the resume. The run adds its own session directory and settings layers, and passes no
+		// `--append-system-prompt`: that file is the daemon's prompt for the recorded generation, which no export holds.
 		const args = [
+			...manifest.pluginEntries.flatMap(entry => ["--extension", replayPluginRoot(entry)]),
 			"--resume",
 			manifest.sessionId,
 			"--resume-in-cwd",
@@ -653,7 +688,6 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 			cliSettings,
 			"--config",
 			cliRoleSettings,
-			...manifest.pluginEntries.flatMap(entry => ["--trusted-extension", entry]),
 		];
 		if (input.compactionPlanFile) {
 			const plan = (await Bun.file(input.compactionPlanFile).json()) as { settingsFile: string };
@@ -701,8 +735,7 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 		const started = Promise.withResolvers<void>();
 		client = new RpcClient({
 			args,
-			provider: stop.model.provider,
-			model: stop.model.id,
+			model: replayModelKey(stop.model),
 			readyTimeoutMs: input.readyTimeoutMs,
 			spawn(agentArgs) {
 				// OMP_TEST_REPLAY_CPU_PROF=1 is a diagnosis switch: the child writes a CPU profile under its process directory on exit.
@@ -897,6 +930,9 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 			result.compactionEntryFile = written.entryFile ?? null;
 			result.compactionRecordFile = written.recordFile ?? null;
 			result.fullFoldRecordFile = written.fullFoldRecordFile ?? null;
+			// A missing record snapshot is the compaction proof's failure (`compaction-snapshot-missing`).
+			if (result.compactionRecordFile && fs.existsSync(result.compactionRecordFile))
+				result.compactionRecordSizes = replayCompactionRecordSizes(result.compactionRecordFile);
 		}
 		const peakRss = events.reduce((peak, event) => Math.max(peak, event.rssBytes), sampledRss);
 		result.peakRssBytes = peakRss > 0 ? peakRss : null;
@@ -904,6 +940,7 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 		fs.writeFileSync(path.join(input.processDir, "events-summary.json"), JSON.stringify(eventsSummary(events)), {
 			mode: 0o600,
 		});
+		result.services = readReplayServiceEvidence(input.runDir, services.serviceEventsFile);
 		await Bun.write(input.resultFile, JSON.stringify(result));
 		await fs.promises.rm(sessionDir, { recursive: true, force: true });
 		await fs.promises.rm(cwdRoot, { recursive: true, force: true });

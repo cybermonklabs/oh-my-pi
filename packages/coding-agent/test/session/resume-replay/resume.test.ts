@@ -1,11 +1,20 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../../src/config/settings";
 import type { ResumeRecord } from "../../../src/session/session-entries";
 import { accountReplay } from "./accounting";
+import { loadPlugins } from "./common";
 import { decodedCompactionRecord } from "./compaction";
-import type { ReplayCompactionProof, ReplayEvent, ReplayManifest, ReplayProcessInput, ReplayStop } from "./contracts";
+import type {
+	ReplayCompactionProof,
+	ReplayEvent,
+	ReplayGeneratedSizeReceipt,
+	ReplayManifest,
+	ReplayProcessInput,
+	ReplayStop,
+} from "./contracts";
 import { replayControl, replayRunIdentity, replaySwitch } from "./controls";
 import { digest } from "./process-observer";
 import {
@@ -16,7 +25,14 @@ import {
 	replayStoredCopy,
 	runReplayProcess,
 } from "./process-runner";
-import { confined, startReplayPostgres, startReplayServices } from "./services";
+import {
+	confined,
+	refusedReplayEnvironment,
+	replayLockHeld,
+	replayStartEnvironment,
+	startReplayPostgres,
+	startReplayServices,
+} from "./services";
 import { evaluateReplayStop, type ReplayStopReceipt, type ReplayVerdictRun, verdictForReceipts } from "./verdict";
 
 const manifestFile = process.env.OMP_TEST_REPLAY_MANIFEST;
@@ -184,10 +200,16 @@ function keepEvidence(processDir: string, kept: string): void {
 test.skipIf(!manifestFile)(
 	"replays every eligible stop through real RPC and PostgreSQL",
 	async () => {
-		if (!manifestFile || !process.env.OMP_TEST_REPLAY_LOCK) throw new Error("replay-manifest-and-lock-required");
+		const lock = process.env.OMP_TEST_REPLAY_LOCK;
+		if (!manifestFile || !lock) throw new Error("replay-manifest-and-lock-required");
 		const manifest = (await Bun.file(manifestFile).json()) as ReplayManifest;
 		if (manifest.purpose !== "acceptance") throw new Error("acceptance-manifest-required");
 		const root = manifest.runDir;
+		// run.sh starts this process under `env -i` and its `flock -x`.
+		const unclean = refusedReplayEnvironment(replayStartEnvironment(), root);
+		if (unclean.length > 0) throw new Error(`replay-environment-not-run-sh: ${unclean.join(",")}`);
+		if (!(await replayLockHeld(lock))) throw new Error("replay-lock-not-held");
+		const plugins = await loadPlugins(root);
 		const legionRoot = process.env.OMP_TEST_REPLAY_LEGION_ROOT;
 		const bin = process.env.OMP_TEST_REPLAY_STACK_BIN;
 		const pgBin = process.env.OMP_TEST_REPLAY_PG_BIN;
@@ -274,7 +296,8 @@ test.skipIf(!manifestFile)(
 								events,
 								backend: "postgres",
 								partLayoutFile: input.partLayoutFile ?? undefined,
-								sessionPath: replaySessionFile(processDir, manifest.sessionId),
+								sessionPath: replaySessionFile(processDir, manifest),
+								reducers: plugins.reducers,
 							});
 							runs.push({ result, events, accounting });
 						} finally {
@@ -316,7 +339,16 @@ test.skipIf(!manifestFile)(
 			const baselineReceipts = baselineFile
 				? ((await Bun.file(baselineFile).json()) as { receipts: ReplayStopReceipt[] }).receipts
 				: undefined;
-			const verdict = verdictForReceipts({ manifest, receipts, baselineReceipts });
+			// The generated five-day session's receipt (rv3-size.test.ts, run.sh's step before this one) of the same trees
+			// and control; where that step wrote none, the verdict fails `generated-receipt-missing`.
+			const generatedFile = process.env.OMP_TEST_REPLAY_GENERATED_RECEIPT;
+			let generatedReceipt: ReplayGeneratedSizeReceipt | undefined;
+			try {
+				if (generatedFile) generatedReceipt = (await Bun.file(generatedFile).json()) as ReplayGeneratedSizeReceipt;
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+			const verdict = verdictForReceipts({ manifest, receipts, baselineReceipts, generatedReceipt });
 			if ((await savedSources(root, manifest)) !== sourceDigest) throw new Error("replay-source-changed");
 			const ended = await replayRunIdentity({ control, developmentSubset: subset, legionRoot });
 			if (JSON.stringify(ended) !== JSON.stringify(identity)) throw new Error("replay-tree-changed");

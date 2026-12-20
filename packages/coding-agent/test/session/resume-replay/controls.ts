@@ -1,6 +1,9 @@
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
+import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import type { ReplayRunIdentity, ReplayTreeIdentity } from "./contracts";
+import type { ReplayControlPatchCheck, ReplayRunIdentity, ReplayTreeIdentity } from "./contracts";
 
 /** How a control plants its fault. */
 export type ReplayControlMechanism =
@@ -21,13 +24,16 @@ export interface ReplayConsequentCode {
 	/**
 	 * Where it may fire: on a call the predicted code names (`same-call`, the default); on another storage call that
 	 * issued no database statement and yielded only bytes of the parts the predicted code's statement returned
-	 * (`predicted-parts`); or, naming no call, on a stop that compared both ways outside a process smoke and whose
-	 * proof was found, matched its digests and failed by the predicted code alone, on the partial way once for each
-	 * item with a proof and never on the full way (`stop-proof`); or, naming no call, on a stop whose counted whole
-	 * reads hold a history load the control's reducer's typed error caused, begun before the turn's append, which made
-	 * no storage read after it, and whose switch-off run streamed its append from storage (`fence-load`).
+	 * (`predicted-parts`); or, naming no call, on the partial way's compaction proof of a stop whose partial way's
+	 * accounting is of that stop and holds only the predicted code and declared codes that count on their own calls
+	 * (`accounting-stop`); or, naming no call, on a stop that compared both ways outside a process smoke and whose
+	 * proof was found, matched its digests and failed only by the control's fault: by the predicted code on the partial
+	 * way once for each item with a proof and never on the full way, or by one `compaction-accounting-failed` of the
+	 * partial way that counts (`stop-proof`); or, naming no call, on a stop whose counted whole reads hold a history
+	 * load the control's reducer's typed error caused, begun before the turn's append, which made no storage read after
+	 * it, and whose switch-off run streamed its append from storage (`fence-load`).
 	 */
-	on?: "same-call" | "predicted-parts" | "stop-proof" | "fence-load";
+	on?: "same-call" | "predicted-parts" | "accounting-stop" | "stop-proof" | "fence-load";
 }
 
 export interface ReplayControlSpec {
@@ -36,6 +42,10 @@ export interface ReplayControlSpec {
 	predicted: string;
 	/** The reducer a scratch-copy control leaves undeclared, whose readers' typed error starts the fence's history load. */
 	reducer?: string;
+	/** Where the check places that reducer's reader: at the open, or at the turn's first request. */
+	readerPoint?: "open" | "first-request";
+	/** For a fork-commit control: the files its commit restores whole from an older commit before its patch applies. */
+	restored?: { commit: string; paths: readonly string[] };
 	/**
 	 * The other codes the fault causes, declared before any run: one counts only where it names the same storage call
 	 * or fetch as the predicted code. Any other failure fails the control run (`control-failed-other`).
@@ -51,6 +61,20 @@ const REFUSED_FETCH: readonly ReplayConsequentCode[] = [
 	{
 		code: "whole-read-rate",
 		cause: "the accounting counts that refused call as a whole-session read, which makes its stop a whole-read stop",
+	},
+];
+
+/** What an accounting failure does at a comparison stop: the compaction proof checks the partial way's accounting. */
+const UNVERIFIED_COMPACTION: readonly ReplayConsequentCode[] = [
+	{
+		code: "compaction-accounting-failed",
+		cause: "the compaction proof checks the partial way's accounting, which holds the control's failures",
+		on: "accounting-stop",
+	},
+	{
+		code: "receipt-comparison-incomplete",
+		cause: "that failure leaves the stop's compaction unverified, which a comparison stop outside a process smoke needs",
+		on: "stop-proof",
 	},
 ];
 
@@ -71,9 +95,13 @@ export const REPLAY_CONTROLS = {
 	"prefix-fetch-discard": {
 		mechanism: "switch",
 		predicted: "database-part-outside-permission",
-		consequent: REFUSED_FETCH,
+		consequent: [...REFUSED_FETCH, ...UNVERIFIED_COMPACTION],
 	},
-	"page-repeat": { mechanism: "switch", predicted: "database-part-repeated-in-call", consequent: [] },
+	"page-repeat": {
+		mechanism: "switch",
+		predicted: "database-part-repeated-in-call",
+		consequent: UNVERIFIED_COMPACTION,
+	},
 	"proof-stored-byte": {
 		mechanism: "proof",
 		predicted: "compaction-proof-recompute-mismatch",
@@ -89,6 +117,7 @@ export const REPLAY_CONTROLS = {
 		mechanism: "legion-commit",
 		predicted: "whole-read-rate",
 		reducer: "pi-legion.phase-stall",
+		readerPoint: "open",
 		consequent: [
 			{
 				code: "append-stretch-not-streamed",
@@ -101,6 +130,7 @@ export const REPLAY_CONTROLS = {
 		mechanism: "legion-commit",
 		predicted: "whole-read-rate",
 		reducer: "pi-envoy.answers",
+		readerPoint: "first-request",
 		consequent: [
 			{
 				code: "append-stretch-not-streamed",
@@ -109,7 +139,15 @@ export const REPLAY_CONTROLS = {
 			},
 		],
 	},
-	"memory-transcript-17195b0b": { mechanism: "fork-commit", predicted: "record-left-out-states", consequent: [] },
+	"memory-transcript-17195b0b": {
+		mechanism: "fork-commit",
+		predicted: "record-left-out-states",
+		restored: {
+			commit: "17195b0b8bac5724fb184e7c42121cb143d4532b",
+			paths: ["packages/coding-agent/src/hindsight/memory-transcript.ts"],
+		},
+		consequent: [],
+	},
 	"hindsight-stream-from-zero": {
 		mechanism: "switch",
 		predicted: "yielded-range-outside-permission",
@@ -123,9 +161,14 @@ export const REPLAY_CONTROLS = {
 				code: "append-stretch-not-streamed",
 				cause: "the accounting names a read the position's stream only where a yield lies wholly in the stretch, and a stretch inside one part gives no such yield",
 			},
+			...UNVERIFIED_COMPACTION,
 		],
 	},
-	"range-from-zero": { mechanism: "switch", predicted: "database-part-outside-permission", consequent: REFUSED_FETCH },
+	"range-from-zero": {
+		mechanism: "switch",
+		predicted: "database-part-outside-permission",
+		consequent: [...REFUSED_FETCH, ...UNVERIFIED_COMPACTION],
+	},
 	"stretch-window-twice": {
 		mechanism: "switch",
 		predicted: "database-stretch-part-repeated",
@@ -134,6 +177,7 @@ export const REPLAY_CONTROLS = {
 				code: "yielded-line-repeated",
 				cause: "storage yields the second call's answer before the stream drops it, so that call yields the window's lines again",
 			},
+			...UNVERIFIED_COMPACTION,
 		],
 	},
 	"walk-window-repeat": {
@@ -149,6 +193,7 @@ export const REPLAY_CONTROLS = {
 				cause: "for the same reason, the bytes it yields from before the cut have no allowed range",
 			},
 			...REFUSED_FETCH,
+			...UNVERIFIED_COMPACTION,
 		],
 	},
 	"prefetch-session-parts": {
@@ -164,6 +209,7 @@ export const REPLAY_CONTROLS = {
 				cause: "the walk and stretch calls yield bytes of the copy the prefetch statement returned, which no statement of theirs fetched",
 				on: "predicted-parts",
 			},
+			...UNVERIFIED_COMPACTION,
 		],
 	},
 	"append-stretch-undescribed": {
@@ -201,23 +247,75 @@ export function replaySwitch(name: ReplayControlName | ""): ReplaySwitchControl 
 	return name !== "" && REPLAY_CONTROLS[name].mechanism === "switch" ? (name as ReplaySwitchControl) : "";
 }
 
-/** The trailers prepare-control.sh writes into a control commit's message, and the commit it was made on. */
-function controlTrailers(details: { message: string; parents: string[] }): ReplayTreeIdentity["control"] {
-	const name = /^Replay-Control: (\S+)$/m.exec(details.message)?.[1];
-	const patch = /^Replay-Control-Patch: ([0-9a-f]{64})$/m.exec(details.message)?.[1];
-	return name ? { name, patchSha256: patch ?? "", base: details.parents[0] ?? null } : null;
+/** The patch a scratch-copy control's commit applies, as the harness holds it. */
+export function replayControlPatchFile(name: string): string {
+	return path.join(import.meta.dir, "controls", `${name}.patch`);
 }
 
-/** The commit `dir`'s Git checkout is at, whether it holds a change, and the control its commit plants. */
+/**
+ * Whether the control commit `commit` of `repo` changes exactly what its control names: its one parent is the base,
+ * its `Replay-Control-Patch` trailer is the sha256 of `controls/<name>.patch`, and its tree is the base's with the
+ * control's restored files and that patch applied, built in an index of its own. Trees are compared, not rendered
+ * diffs, so the check holds whatever renders a diff.
+ */
+async function controlPatchCheck(
+	repo: VcsGitRepo,
+	commit: string,
+	control: { name: string; patchSha256: string; parents: readonly string[] },
+): Promise<ReplayControlPatchCheck> {
+	if (!isReplayControl(control.name)) return "unknown-control";
+	const spec: ReplayControlSpec = REPLAY_CONTROLS[control.name];
+	if (spec.mechanism !== "legion-commit" && spec.mechanism !== "fork-commit") return "unknown-control";
+	const base = control.parents[0];
+	if (control.parents.length !== 1 || base === undefined) return "parent-mismatch";
+	const patch = await Bun.file(replayControlPatchFile(control.name)).bytes();
+	if (new Bun.CryptoHasher("sha256").update(patch).digest("hex") !== control.patchSha256)
+		return "patch-digest-mismatch";
+	const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "replay-control-index-"));
+	const index = path.join(scratch, "index");
+	try {
+		await repo.readTree(base, index);
+		if (spec.restored) {
+			const restore = await repo.diffText({
+				base,
+				head: spec.restored.commit,
+				files: [...spec.restored.paths],
+				binary: true,
+			});
+			await repo.applyPatch(restore, { cached: true, indexPath: index });
+		}
+		await repo.applyPatch(new TextDecoder().decode(patch), { cached: true, indexPath: index });
+		return (await repo.writeTree(index)) === (await repo.resolveRef(`${commit}^{tree}`))
+			? "verified"
+			: "tree-mismatch";
+	} catch {
+		return "tree-mismatch";
+	} finally {
+		await fs.rm(scratch, { recursive: true, force: true });
+	}
+}
+
+/** The commit `dir`'s Git checkout is at, whether it holds a change, and the control its commit plants, checked. */
 export async function replayTreeIdentity(dir: string): Promise<ReplayTreeIdentity> {
 	const repo = vcs.git(dir);
 	if (!repo) return { root: path.resolve(dir), commit: null, clean: false, control: null };
 	const commit = (await repo.headSha()) ?? null;
+	const details = commit ? await repo.commitDetails(commit) : null;
+	const name = details && /^Replay-Control: (\S+)$/m.exec(details.message)?.[1];
+	const patchSha256 = (details && /^Replay-Control-Patch: ([0-9a-f]{64})$/m.exec(details.message)?.[1]) ?? "";
 	return {
 		root: repo.info().repoRoot,
 		commit,
 		clean: !(await repo.isDirty()),
-		control: commit ? controlTrailers(await repo.commitDetails(commit)) : null,
+		control:
+			commit && details && name
+				? {
+						name,
+						patchSha256,
+						base: details.parents[0] ?? null,
+						patch: await controlPatchCheck(repo, commit, { name, patchSha256, parents: details.parents }),
+					}
+				: null,
 	};
 }
 

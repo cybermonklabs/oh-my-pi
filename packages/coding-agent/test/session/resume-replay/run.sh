@@ -8,6 +8,9 @@
 # a run on clean trees can pass); a scratch-copy control first makes its copy with prepare-control.sh. A control run
 # also names, in OMP_TEST_REPLAY_CONTROL_BASELINE, a copy of the replay-input.json of the same stops run with no control
 # from the same input; for a scratch-copy control, that run is on the commit its copy's control commit was made on.
+# The resume step first runs the generated five-day session (rv3-size.test.ts) on the same plugins and control, whose
+# receipt the resume test's verdict checks. The resume test refuses any variable this script does not set, and runs
+# only while this script holds the lock.
 set -f
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 package=$(CDPATH= cd -- "$here/../../.." && pwd) || exit 2
@@ -33,6 +36,7 @@ mkdir -p "$root/work" "$root/driver/home" "$root/driver/tmp" "$root/driver/agent
 chmod 700 "$root" "$root/driver"
 work=$root/work/session.jsonl
 manifest=${OMP_TEST_REPLAY_MANIFEST:-$work.manifest.json}
+generated=$root/generated-receipt.json
 # The replay's limit in seconds; the default fits every eligible stop of an acceptance session. A test's own
 # limit is this; `timeout` gets 5 minutes more, so the test fails and cleans up before the process is killed.
 timeout_s=${OMP_TEST_REPLAY_TIMEOUT_S:-21600}
@@ -60,6 +64,7 @@ run_case() {
    OMP_TEST_REPLAY_LEGION_ROOT="$OMP_TEST_REPLAY_LEGION_ROOT" OMP_TEST_REPLAY_STACK_BIN="$OMP_TEST_REPLAY_STACK_BIN" OMP_TEST_REPLAY_PG_BIN="$OMP_TEST_REPLAY_PG_BIN" \
    OMP_TEST_REPLAY_LOCK="$OMP_TEST_REPLAY_LOCK" OMP_TEST_REPLAY_CONTROL="${OMP_TEST_REPLAY_CONTROL:-}" \
    OMP_TEST_REPLAY_CONTROL_BASELINE="${OMP_TEST_REPLAY_CONTROL_BASELINE:-}" \
+   OMP_TEST_RESUME_SIZE_RECEIPT="$generated" OMP_TEST_REPLAY_GENERATED_RECEIPT="$generated" \
    OMP_TEST_REPLAY_TIMEOUT_S="$timeout_s" OMP_TEST_REPLAY_ONLY_STOPS="${OMP_TEST_REPLAY_ONLY_STOPS:-}" \
    ${OMP_TEST_REPLAY_RSS_LIMIT_MIB:+OMP_TEST_REPLAY_RSS_LIMIT_MIB=$OMP_TEST_REPLAY_RSS_LIMIT_MIB} \
    flock -x "$OMP_TEST_REPLAY_LOCK" timeout "$((timeout_s + 300))" "$@"
@@ -77,6 +82,9 @@ if [ "$step" = build ] || [ "$step" = all ]; then
 fi
 if [ "$step" = resume ] || [ "$step" = all ]; then
  [ -s "$manifest" ] || { printf '%s\n' 'replay manifest missing' >&2; exit 2; }
+ # A control can make the generated session's records fail; its receipt still goes on to the verdict, which judges it.
+ rm -f -- "$generated"
+ run_case ../rv3-size.test.ts 'keeps all 30 records with their id sets within the writer cap and preserves actual reader answers' generated.log ''
  run_case resume.test.ts 'replays every eligible stop through real RPC and PostgreSQL' resume.log '' || exit "$?"
  "$here/report.sh" "$root"
 fi

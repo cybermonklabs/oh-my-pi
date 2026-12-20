@@ -1,13 +1,14 @@
 #!/bin/sh
 # Usage: prepare-control.sh <control> <n>
 # Makes the scratch copy a scratch-copy control runs on, its change one local commit (never pushed) whose message
-# carries `Replay-Control: <control>` and `Replay-Control-Patch: <sha256 of the commit's diff>`, which the replay
-# records in every receipt and the verdict refuses in a final run (controls.ts, verdict.ts).
+# carries `Replay-Control: <control>` and `Replay-Control-Patch: <sha256 of controls/<control>.patch>`, which the replay
+# records in every receipt, checks against the commit's tree (controls.ts `replayTreeIdentity`) and refuses in a final
+# run (verdict.ts).
 #   legion-phase-stall-removed, envoy-answers-removed: a copy of OMP_TEST_REPLAY_LEGION_ROOT's HEAD at
 #     /legion/scratch/tmp/controls-legion-<n>, with that reducer's registration removed (controls/<control>.patch).
 #   memory-transcript-17195b0b: a copy of this fork's HEAD at /legion/scratch/tmp/controls-fork-<n>, with
-#     core.memory-transcript restored whole to fork commit 17195b0b and the harness's one import of what that commit
-#     lacks removed (controls/memory-transcript-17195b0b.patch).
+#     core.memory-transcript restored whole to fork commit 17195b0b (controls.ts `restored`) and the harness's one
+#     import of what that commit lacks removed (controls/memory-transcript-17195b0b.patch).
 # Each copy shares its source's Git objects and dependencies; its source is only read.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 control=${1:?control name required}
@@ -44,7 +45,8 @@ memory-transcript-17195b0b)
  for native in "$source"/packages/natives/native/*.node; do
   [ -e "$native" ] && { cp -- "$native" "$dest/packages/natives/native/" || exit 2; }
  done
- git -C "$dest" checkout --quiet 17195b0b -- packages/coding-agent/src/hindsight/memory-transcript.ts || exit 2
+ git -C "$dest" checkout --quiet 17195b0b8bac5724fb184e7c42121cb143d4532b -- \
+  packages/coding-agent/src/hindsight/memory-transcript.ts || exit 2
  ;;
 *)
  ln -s -- "$source/node_modules" "$dest/node_modules" || exit 2
@@ -56,7 +58,8 @@ memory-transcript-17195b0b)
 esac
 git -C "$dest" apply -- "$here/controls/$control.patch" || exit 2
 git -C "$dest" add -A || exit 2
-patch=$(git -C "$dest" diff --cached --binary | sha256sum | cut -d ' ' -f 1) || exit 2
+patch=$(sha256sum -- "$here/controls/$control.patch") || exit 2
+patch=${patch%% *}
 # No hook adds to the control commit's message: its trailers are what the replay reads.
 git -C "$dest" -c core.hooksPath=/dev/null -c user.name=replay-control -c user.email=replay-control@invalid \
  commit --quiet --no-verify -m "replay control $control" -m "Replay-Control: $control

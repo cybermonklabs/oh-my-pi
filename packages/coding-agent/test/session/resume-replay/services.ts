@@ -1,9 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as net from "node:net";
-import { SQL } from "bun";
+import { $, SQL } from "bun";
 import type { Subprocess } from "bun";
-import type { ReplayManifest, ReplayRole, ReplayStop, ReplayWay } from "./contracts";
+import type { ByteRange, ReplayManifest, ReplayRole, ReplayServiceEvidence, ReplayStop, ReplayWay } from "./contracts";
 import { loopbackEndpoint } from "./network-guard";
 
 export interface ReplayServices {
@@ -26,6 +26,184 @@ export function confined(root: string, file: string): string {
 	const absolute = path.resolve(file);
 	if (!absolute.startsWith(`${path.resolve(root)}${path.sep}`)) throw new Error("replay-path-outside-run");
 	return absolute;
+}
+
+/** The variables run.sh's `env -i` starts the replay's test process with. */
+export const REPLAY_RUN_ENV_NAMES = [
+	"PATH",
+	"LANG",
+	"HOME",
+	"TMPDIR",
+	"PI_CODING_AGENT_DIR",
+	"OMP_CONFIG_ROOT",
+	"XDG_CONFIG_HOME",
+	"XDG_DATA_HOME",
+	"XDG_STATE_HOME",
+	"XDG_CACHE_HOME",
+	"LEGION_STATE_DIR",
+	"OMP_TEST_REPLAY_FILE",
+	"OMP_TEST_REPLAY_WORK",
+	"OMP_TEST_REPLAY_MANIFEST",
+	"OMP_TEST_REPLAY_INPUT",
+	"OMP_TEST_REPLAY_RUN_DIR",
+	"OMP_TEST_REPLAY_AGENT_DIR",
+	"OMP_TEST_REPLAY_CWD",
+	"OMP_TEST_REPLAY_MEMORY_SETTINGS",
+	"OMP_TEST_RESUME_EXTENSIONS",
+	"OMP_TEST_REPLAY_LEGION_ROOT",
+	"OMP_TEST_REPLAY_STACK_BIN",
+	"OMP_TEST_REPLAY_PG_BIN",
+	"OMP_TEST_REPLAY_LOCK",
+	"OMP_TEST_REPLAY_CONTROL",
+	"OMP_TEST_REPLAY_CONTROL_BASELINE",
+	"OMP_TEST_REPLAY_GENERATED_RECEIPT",
+	"OMP_TEST_RESUME_SIZE_RECEIPT",
+	"OMP_TEST_REPLAY_TIMEOUT_S",
+	"OMP_TEST_REPLAY_ONLY_STOPS",
+	"OMP_TEST_REPLAY_RSS_LIMIT_MIB",
+] as const;
+
+/** run.sh's variables that name directories of the run's own. */
+const REPLAY_RUN_DIRECTORIES: readonly string[] = [
+	"HOME",
+	"TMPDIR",
+	"XDG_CONFIG_HOME",
+	"XDG_DATA_HOME",
+	"XDG_STATE_HOME",
+	"XDG_CACHE_HOME",
+	"LEGION_STATE_DIR",
+];
+
+/**
+ * The environment this process started with, as the kernel keeps it (`/proc/self/environ`): the test runner, its
+ * preload and the modules it loads set and remove names of their own after that, which `process.env` shows.
+ */
+export function replayStartEnvironment(): Record<string, string> {
+	const env: Record<string, string> = {};
+	for (const entry of fs.readFileSync("/proc/self/environ", "utf8").split("\0")) {
+		const at = entry.indexOf("=");
+		if (at > 0) env[entry.slice(0, at)] = entry.slice(at + 1);
+	}
+	return env;
+}
+
+/**
+ * The names in `env` a replay's test process must not start with, sorted: each outside run.sh's list, and each of
+ * run.sh's run-owned directories that lies outside `runDir`. A replay started from the pod's shell instead of run.sh
+ * carries the pod's settings to every process it starts.
+ */
+export function refusedReplayEnvironment(env: Readonly<Record<string, string | undefined>>, runDir: string): string[] {
+	const allowed = new Set<string>(REPLAY_RUN_ENV_NAMES);
+	const root = `${path.resolve(runDir)}${path.sep}`;
+	return Object.keys(env)
+		.filter(
+			name =>
+				!allowed.has(name) ||
+				(REPLAY_RUN_DIRECTORIES.includes(name) && !`${path.resolve(env[name] ?? "")}${path.sep}`.startsWith(root)),
+		)
+		.sort();
+}
+
+/** Whether another holder has `lockFile`'s exclusive flock, as run.sh's `flock -x` does: a non-blocking attempt fails. */
+export async function replayLockHeld(lockFile: string): Promise<boolean> {
+	const attempt = await $`flock -n -E 75 ${lockFile} true`.quiet().nothrow();
+	return attempt.exitCode === 75;
+}
+
+/**
+ * The answers list the session recorded before the stop: the items of the structured snapshot (`data.snapshot.items`,
+ * pi-envoy's `AnswersSent.snapshot`) on the `envoy-answers-sent` line the build chose; none where it chose none.
+ */
+export function recordedAnswers(workFile: string, line: ByteRange | null): unknown[] {
+	if (!line) return [];
+	const fd = fs.openSync(workFile, "r");
+	try {
+		const bytes = Buffer.alloc(line.bytes);
+		if (fs.readSync(fd, bytes, 0, bytes.length, line.start) !== bytes.length)
+			throw new Error("replay-answers-line-incomplete");
+		const entry = JSON.parse(bytes.toString("utf8")) as { data?: { snapshot?: { items?: unknown } } };
+		const items = entry.data?.snapshot?.items;
+		if (!Array.isArray(items)) throw new Error("replay-answers-snapshot-missing");
+		return items;
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/**
+ * The Dispatch stand-in's answer to an answers read: the invented message targeted at the session, sent five minutes
+ * before the stop's clock, then the recorded list. How many recorded items it served, with their digest, goes to
+ * `eventsFile` (`readReplayServiceEvidence` reads it).
+ */
+export function replayAnswersRead(
+	setup: { sessionId: string; at: number; answers: readonly unknown[] },
+	since: string | null,
+	eventsFile: string,
+): { session_id: string; since: string | null; total: number; items: readonly unknown[] } {
+	const invented = {
+		kind: "message",
+		relation: "sent_you_a_message",
+		id: "replay-targeted-message",
+		at: new Date(setup.at - 300_000).toISOString(),
+		author: { kind: "user", id: "replay-harness" },
+		text: "Synthetic targeted replay message.",
+		owner: null,
+		ref: null,
+		href: `/agents/${setup.sessionId}/live`,
+		targeted: true,
+	};
+	const items = [invented, ...setup.answers];
+	const recorded = items.slice(1);
+	const answers = {
+		count: recorded.length,
+		sha256: new Bun.CryptoHasher("sha256").update(JSON.stringify(recorded)).digest("hex"),
+	};
+	fs.appendFileSync(eventsFile, `${JSON.stringify({ service: "dispatch", answers })}\n`);
+	return { session_id: setup.sessionId, since, total: items.length, items };
+}
+
+/**
+ * A proxy that answers each connection's first bytes with 403. Each refusal goes to `eventsFile` by the digest and
+ * length of those bytes (`readReplayServiceEvidence` reads it).
+ */
+export function startRefusingProxy(eventsFile: string): { port: number; stop(): void } {
+	const refused = new WeakSet<object>();
+	const listener = Bun.listen({
+		hostname: "127.0.0.1",
+		port: 0,
+		socket: {
+			data(socket, bytes) {
+				if (refused.has(socket)) return;
+				refused.add(socket);
+				const refusal = {
+					digest: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+					bytes: bytes.byteLength,
+				};
+				fs.appendFileSync(eventsFile, `${JSON.stringify({ service: "refusing-proxy", refusal })}\n`);
+				socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+			},
+		},
+	});
+	return { port: listener.port, stop: () => listener.stop(true) };
+}
+
+/** What a way's services recorded in `file` (`ReplayServices.serviceEventsFile`); null where it cannot be read whole. */
+export function readReplayServiceEvidence(runDir: string, file: string): ReplayServiceEvidence | null {
+	try {
+		const evidence: ReplayServiceEvidence = { proxyRefusals: [], answers: [] };
+		for (const line of fs.readFileSync(confined(runDir, file), "utf8").split("\n")) {
+			if (!line) continue;
+			const record = JSON.parse(line) as {
+				refusal?: ReplayServiceEvidence["proxyRefusals"][number];
+				answers?: ReplayServiceEvidence["answers"][number];
+			};
+			if (record.refusal) evidence.proxyRefusals.push(record.refusal);
+			if (record.answers) evidence.answers.push(record.answers);
+		}
+		return evidence;
+	} catch {
+		return null;
+	}
 }
 
 export function isolatedEnv(root: string): Record<string, string> {
@@ -214,19 +392,7 @@ export async function startReplayServices(options: {
 	const failureFile = path.join(root, "services-failure.txt");
 	const source = path.join(root, "services-host.ts");
 	const setupFile = path.join(root, "setup.json");
-	const answers = options.stop.answersLine
-		? (() => {
-				const fd = fs.openSync(options.manifest.work.path, "r");
-				try {
-					const bytes = Buffer.alloc(options.stop.answersLine!.bytes);
-					fs.readSync(fd, bytes, 0, bytes.length, options.stop.answersLine!.start);
-					const entry = JSON.parse(bytes.toString("utf8")) as { data?: { items?: unknown[] } };
-					return entry.data?.items ?? [];
-				} finally {
-					fs.closeSync(fd);
-				}
-			})()
-		: [];
+	const answers = recordedAnswers(options.manifest.work.path, options.stop.answersLine);
 	const setup = {
 		root,
 		resultFile,
@@ -250,6 +416,7 @@ export async function startReplayServices(options: {
 		`import { startEnvoyStack } from ${JSON.stringify(stackHelper)};
 import { serveStandin } from ${JSON.stringify(standinHelper)};
 import { connect } from ${JSON.stringify(natsModule)};
+import { replayAnswersRead, startRefusingProxy } from ${JSON.stringify(import.meta.path)};
 import * as fs from "node:fs";
 import * as path from "node:path";
 const setup = await Bun.file(${JSON.stringify(setupFile)}).json();
@@ -267,8 +434,7 @@ if(await streamId()!==setup.streamId){ fs.writeFileSync(setup.failureFile,"repla
 const bootTokenFile=path.join(setup.root,"boot-token"); await Bun.write(bootTokenFile,"replay-boot"); fs.chmodSync(bootTokenFile,0o600);
 const dispatch=serveStandin(cleanup,(url,body,request)=>{ receipt("dispatch",url.pathname,body);
  if(request.method==="GET" && /^\\/api\\/v1\\/agents\\/[^/]+\\/answers$/.test(url.pathname)) {
- const item={kind:"message",relation:"sent_you_a_message",id:"replay-targeted-message",at:new Date(setup.at-300000).toISOString(),author:{kind:"user",id:"replay-harness"},text:"Synthetic targeted replay message.",owner:null,ref:null,href:"/agents/"+setup.sessionId+"/live",targeted:true};
- return Response.json({session_id:setup.sessionId,since:url.searchParams.get("since"),total:setup.answers.length+1,items:[item,...setup.answers]}); }
+ return Response.json(replayAnswersRead(setup,url.searchParams.get("since"),events)); }
  if(request.method==="GET" && url.pathname==="/api/v1/asks/open") return Response.json({session_id:"",as_of:new Date(setup.at).toISOString(),opened_since:false,count:0,waiting_on_human:0,waiting_on_agent:0,asks:[]});
  return Response.json({error:"unregistered-fixture-route"},{status:404}); });
 const registered=await Bun.file(path.join(setup.packageRoot,"contracts/fixtures/daemon-api/register.json")).json();
@@ -285,7 +451,7 @@ const daemon=serveStandin(cleanup,(url,body,request)=>{ receipt("daemon",url.pat
  if(request.method==="GET" && /^\\/legion\\/v1\\/issues\\/[^/]+\\/record$/.test(url.pathname)) return Response.json({...record,key:setup.role.issue,tree:setup.role.tree,phase:"accepting"});
  if(setup.role.controller && request.method==="GET" && url.pathname==="/legion/v1/controller/record" && controllerRecord) return Response.json(controllerRecord);
  return Response.json({error:"unregistered-fixture-route"},{status:404}); },{responseHeaders:()=>({"Legion-Daemon-Contract":String(contract)})});
-const refusing=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket,bytes){receipt("refusing-proxy","refused",{digest:Bun.CryptoHasher.hash("sha256",bytes,"hex"),bytes:bytes.byteLength});socket.end("HTTP/1.1 403 Forbidden\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n");}}}); cleanup.push(async()=>refusing.stop(true));
+const refusing=startRefusingProxy(events); cleanup.push(async()=>refusing.stop());
 const envoyConfigFile=path.join(setup.root,"envoy.json"); await Bun.write(envoyConfigFile,JSON.stringify({dispatch:{enabled:true,serverUrl:dispatch.base,token:"replay-dispatch"},envoy:{enabled:true,url:stack.envoyUrl,natsUrls:[stack.natsUrl],inbound:"nats",natsAuth:"none"}}));
 await Bun.write(setup.resultFile,JSON.stringify({version:1,listener:stack.envoyUrl,nats:stack.natsUrl,dispatch:dispatch.base,daemon:daemon.base,refusingProxy:"http://127.0.0.1:"+refusing.port,bootTokenFile,envoyConfigFile,generation:1,legionRoot:path.dirname(setup.packageRoot),postgresAdminFile:null,postgresData:null,serviceEventsFile:events}));
 let stopping=false; const stop=async check=>{if(stopping)return;stopping=true;

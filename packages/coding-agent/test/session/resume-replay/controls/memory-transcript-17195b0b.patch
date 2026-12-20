@@ -1,3 +1,4 @@
+diff --git a/packages/coding-agent/test/session/resume-replay/common.ts b/packages/coding-agent/test/session/resume-replay/common.ts
 --- a/packages/coding-agent/test/session/resume-replay/common.ts
 +++ b/packages/coding-agent/test/session/resume-replay/common.ts
 @@ -16,7 +16,6 @@

@@ -7,7 +7,7 @@ import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../../src/config/settings";
 import { loadExtensions } from "../../../src/extensibility/extensions/loader";
 import { carryKindRuleOf, carryOf, carryRulesDigest } from "../../../src/session/cold-entry-policy";
-import { readResumeIdSet, readResumeRecord } from "../../../src/session/resume-record";
+import { RESUME_RECORD_MAX_BYTES, readResumeIdSet, readResumeRecord } from "../../../src/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "../../../src/session/session-entries";
 import { SessionHistoryNotLoadedError } from "../../../src/session/session-history-error";
 import { SessionManager } from "../../../src/session/session-manager";
@@ -19,6 +19,14 @@ import {
 	sessionReducerIdentities,
 	sessionReducersDigest,
 } from "../../../src/session/session-reducers";
+import type { ReplayGeneratedSizeReceipt, ReplayTreeIdentity } from "./contracts";
+import {
+	isReplayControl,
+	REPLAY_CONTROLS,
+	type ReplayControlName,
+	type ReplayControlSpec,
+	replayTreeIdentity,
+} from "./controls";
 
 const HOUR = 3_600_000;
 const START = Date.parse("2026-12-01T00:00:00.000Z");
@@ -34,7 +42,8 @@ const WORDS = [
 	"A handed notice stays handed after restart. A held notice keeps its first text until it is handed.",
 	"Use a disposable session store and count the encoded reducer states and the complete entry identifier set.",
 ].join(" ");
-const PLUGIN_REDUCERS = [
+/** The session reducers pi-envoy and pi-legion declare at the head. */
+export const PLUGIN_REDUCERS: readonly string[] = [
 	"pi-envoy.role-record",
 	"pi-envoy.branch-started",
 	"pi-envoy.legion-managed",
@@ -52,7 +61,7 @@ const PLUGIN_REDUCERS = [
 	"pi-legion.phase-stall",
 	"pi-legion.workspace-notices",
 	"pi-legion.controller-records",
-] as const;
+];
 
 export interface PluginSizeRow {
 	hour: number;
@@ -84,8 +93,19 @@ export interface PluginSizeFixtureResult {
 	followChanges: number;
 	phaseReminders: number;
 	reducers: string[];
-	declarations: { reducers: string; rules: string };
+	/**
+	 * The digests of every registered reducer and of the carry rules, which stay the same while the session is written;
+	 * the digest of the plugin reducers' identities; and the head's plugin reducers the run lacks.
+	 */
+	declarations: { reducers: string; rules: string; plugins: string; removed: string[] };
+	trees: PluginTrees;
 	rows: PluginSizeRow[];
+}
+
+/** The fork the fixture runs from and the Legion tree whose plugins it loads. */
+interface PluginTrees {
+	fork: ReplayTreeIdentity;
+	legion: ReplayTreeIdentity;
 }
 
 class FixtureFailure extends Error {
@@ -106,7 +126,60 @@ function requirePlugins(inputs: readonly string[]): string[] {
 	return plugins;
 }
 
-async function declarations(plugins: readonly string[], cwd: string): Promise<Map<string, AnySessionReducer>> {
+/**
+ * OMP_TEST_REPLAY_CONTROL as the fixture takes it, with the head's plugin reducers the run lacks: none, or the one a
+ * Legion-commit control removes. The generated session takes part in no other control.
+ */
+function fixtureControl(value: string): { name: ReplayControlName | ""; removed: string[] } {
+	if (value === "") return { name: "", removed: [] };
+	if (!isReplayControl(value)) throw new FixtureFailure("control-unknown");
+	const spec: ReplayControlSpec = REPLAY_CONTROLS[value];
+	if (spec.mechanism !== "legion-commit" || spec.reducer === undefined)
+		throw new FixtureFailure("control-unsupported");
+	return { name: value, removed: [spec.reducer] };
+}
+
+/**
+ * Fails unless the Legion tree holds both plugins at a commit with no change, and a control commit is in it exactly
+ * where `control` is named, its patch verified; the fork plants none.
+ */
+function checkTrees(plugins: readonly string[], trees: PluginTrees, control: ReplayControlName | ""): void {
+	const { legion } = trees;
+	if (legion.commit === null || plugins.some(file => path.relative(legion.root, file).startsWith("..")))
+		throw new FixtureFailure("plugin-tree-unknown");
+	if (!legion.clean) throw new FixtureFailure("plugin-tree-unclean");
+	if (trees.fork.control !== null || (control === "" && legion.control !== null))
+		throw new FixtureFailure("control-commit-unexpected");
+	if (control === "") return;
+	if (legion.control?.name !== control) throw new FixtureFailure("control-commit-missing");
+	if (legion.control.patch !== "verified") throw new FixtureFailure("control-patch-unverified");
+}
+
+/**
+ * Whether `declared` are the head's plugin reducers less exactly `removed`, each registered with its owner and module
+ * hash, and no reducer of `removed` registered.
+ */
+export function declaredAsHead(
+	declared: ReadonlyMap<string, unknown>,
+	registered: readonly { id: string; owner: string | undefined; moduleHash: string | undefined }[],
+	removed: readonly string[],
+): boolean {
+	const expected = PLUGIN_REDUCERS.filter(id => !removed.includes(id));
+	return (
+		removed.every(id => PLUGIN_REDUCERS.includes(id)) &&
+		declared.size === expected.length &&
+		expected.every(
+			id => declared.has(id) && registered.some(item => item.id === id && item.owner && item.moduleHash),
+		) &&
+		!registered.some(item => removed.includes(item.id))
+	);
+}
+
+async function declarations(
+	plugins: readonly string[],
+	cwd: string,
+	removed: readonly string[],
+): Promise<Map<string, AnySessionReducer>> {
 	const loaded = await loadExtensions(plugins, cwd);
 	if (loaded.errors.length !== 0 || loaded.extensions.length !== 2) throw new FixtureFailure("plugin-load");
 	const iface: unknown = Reflect.get(globalThis, Symbol.for("legion.pi-shared.envoy-plugin-interface"));
@@ -114,12 +187,7 @@ async function declarations(plugins: readonly string[], cwd: string): Promise<Ma
 		typeof iface === "object" && iface !== null ? Reflect.get(iface, "sessionReducers") : undefined;
 	if (!(shared instanceof Map)) throw new FixtureFailure("canonical-reducers");
 	const reducers = shared as Map<string, AnySessionReducer>;
-	const registered = sessionReducerIdentities();
-	for (const id of PLUGIN_REDUCERS) {
-		if (!reducers.has(id) || !registered.some(item => item.id === id && item.owner && item.moduleHash)) {
-			throw new FixtureFailure("plugin-declarations");
-		}
-	}
+	if (!declaredAsHead(reducers, sessionReducerIdentities(), removed)) throw new FixtureFailure("plugin-declarations");
 	for (const customType of ["advisor-gate", "advisor-gate-record"]) {
 		const historical: SessionEntry = {
 			type: "custom",
@@ -217,7 +285,9 @@ function measure(
 	};
 	const partial = <Answer, Query>(id: string, query: Query): Answer =>
 		readSessionReducer(reducer<Answer, Query>(id), tail, tailPath, Date.now(), query, session);
+	// A control run lacks the reducer its commit removes, and with it that reducer's readers.
 	const check = <Query>(id: string, query: Query, want?: unknown) => {
+		if (!reducers.has(id)) return;
 		const whole = full<unknown, Query>(id, query);
 		const resumed = partial<unknown, Query>(id, query);
 		try {
@@ -298,31 +368,37 @@ function measure(
 			byMessage: new Map(taken.map((id, n) => [`user@${START + n * HOUR + 25 * 60_000}`, new Set([id])])),
 		},
 	);
-	const answerQuery: AnswerQuery = { messages: [{ role: "user", timestamp: expected.answerAt }], position: true };
-	const answers = full<AnswerRead, AnswerQuery>("pi-envoy.answers", answerQuery);
-	row.answerRecords = answers.records.length;
-	try {
-		assert.deepStrictEqual(
-			answers.records.map(answer => answer.blocks),
-			[[`${ANSWER_MARKER}\n\n${WORDS}\n\n${WORDS}\n\n${WORDS}`]],
-		);
-	} catch {
-		row.differ.push("pi-envoy.answers.body");
+	if (reducers.has("pi-envoy.answers")) {
+		const answerQuery: AnswerQuery = { messages: [{ role: "user", timestamp: expected.answerAt }], position: true };
+		const answers = full<AnswerRead, AnswerQuery>("pi-envoy.answers", answerQuery);
+		row.answerRecords = answers.records.length;
+		try {
+			assert.deepStrictEqual(
+				answers.records.map(answer => answer.blocks),
+				[[`${ANSWER_MARKER}\n\n${WORDS}\n\n${WORDS}\n\n${WORDS}`]],
+			);
+		} catch {
+			row.differ.push("pi-envoy.answers.body");
+		}
+		try {
+			partial<AnswerRead, AnswerQuery>("pi-envoy.answers", answerQuery);
+		} catch (error) {
+			if (!(error instanceof SessionHistoryNotLoadedError) || !error.pastBound) throw error;
+			row.answerAnchorFenced = true;
+		}
+		const currentMessages = tailPath.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		check("pi-envoy.answers", { messages: currentMessages, position: true });
 	}
-	try {
-		partial<AnswerRead, AnswerQuery>("pi-envoy.answers", answerQuery);
-	} catch (error) {
-		if (!(error instanceof SessionHistoryNotLoadedError) || !error.pastBound) throw error;
-		row.answerAnchorFenced = true;
-	}
-	const currentMessages = tailPath.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
-	check("pi-envoy.answers", { messages: currentMessages, position: true });
 	const phase = branch.findLast(entry => entry.type === "custom" && entry.customType === "legion-phase-stall");
 	if (!phase || Date.parse(phase.timestamp) !== expected.phaseAt) row.differ.push("phase-cadence");
 	return row;
 }
 
-async function generate(hours: number, reducers: Map<string, AnySessionReducer>): Promise<PluginSizeFixtureResult> {
+async function generate(
+	hours: number,
+	reducers: Map<string, AnySessionReducer>,
+	run: { trees: PluginTrees; removed: string[] },
+): Promise<PluginSizeFixtureResult> {
 	const nativeDate = Date;
 	let now = START;
 	globalThis.Date = new Proxy(nativeDate, {
@@ -348,7 +424,15 @@ async function generate(hours: number, reducers: Map<string, AnySessionReducer>)
 		followChanges: 0,
 		phaseReminders: 0,
 		reducers: [...reducers.keys()].sort(),
-		declarations: { reducers: sessionReducersDigest(), rules: carryRulesDigest() },
+		declarations: {
+			reducers: sessionReducersDigest(),
+			rules: carryRulesDigest(),
+			plugins: new Bun.CryptoHasher("sha256")
+				.update(JSON.stringify(sessionReducerIdentities().filter(item => reducers.has(item.id))))
+				.digest("hex"),
+			removed: run.removed,
+		},
+		trees: run.trees,
 		rows: [],
 	};
 	const manager = SessionManager.inMemory();
@@ -574,24 +658,97 @@ async function generate(hours: number, reducers: Map<string, AnySessionReducer>)
 	}
 }
 
+/** What keeps a row from showing its compaction's record whole and its readers answering as a full read does. */
+export function rowFaults(row: PluginSizeRow, index: number, result: PluginSizeFixtureResult): string[] {
+	const faults = Object.entries({
+		hour: row.hour === (index + 1) * 4,
+		record: row.record && row.idSet && row.idSetCoversPrefix,
+		"resume-left-out": !row.resumeLeftOut,
+		bytes: row.bytes !== undefined && row.bytes <= RESUME_RECORD_MAX_BYTES,
+		"raw-plugin-copies": row.rawPluginCopies === 0,
+		reducers: row.reducerCount === result.reducers.length,
+		answers: !result.reducers.includes("pi-envoy.answers") || (row.answerRecords === 1 && row.answerAnchorFenced),
+	}).flatMap(([name, held]) => (held ? [] : [name]));
+	return [...faults, ...row.differ.map(id => `differ:${id}`)];
+}
+
+/** The receipt of one run of the fixture, from what it wrote, the control it was given and its plugin entries. */
+export function pluginSizeReceipt(
+	stdout: string,
+	control: string,
+	pluginEntries: readonly string[],
+): ReplayGeneratedSizeReceipt {
+	let output: PluginSizeFixtureResult | { failure: string; trees?: PluginTrees };
+	try {
+		output = JSON.parse(stdout) as PluginSizeFixtureResult | { failure: string; trees?: PluginTrees };
+	} catch {
+		output = { failure: "fixture-output" };
+	}
+	const body: Omit<ReplayGeneratedSizeReceipt, "receiptDigest"> =
+		"failure" in output
+			? {
+					version: 1,
+					control,
+					trees: output.trees ?? null,
+					pluginEntries: [...pluginEntries],
+					failure: output.failure,
+					declarations: null,
+					hours: 0,
+					compactions: 0,
+					held: 0,
+					recordBytes: [],
+					maxCardStateBytes: null,
+				}
+			: {
+					version: 1,
+					control,
+					trees: output.trees,
+					pluginEntries: [...pluginEntries],
+					failure: null,
+					declarations: {
+						ids: output.reducers,
+						removed: output.declarations.removed,
+						plugins: output.declarations.plugins,
+						rules: output.declarations.rules,
+					},
+					hours: output.hours,
+					compactions: output.rows.length,
+					held: output.rows.filter((row, index) => rowFaults(row, index, output).length === 0).length,
+					recordBytes: output.rows.map(row => row.bytes ?? null),
+					maxCardStateBytes: output.rows.reduce<number | null>(
+						(most, row) => (row.cardStateBytes === undefined ? most : Math.max(most ?? 0, row.cardStateBytes)),
+						null,
+					),
+				};
+	return { ...body, receiptDigest: new Bun.CryptoHasher("sha256").update(JSON.stringify(body)).digest("hex") };
+}
+
 if (import.meta.main) {
+	let trees: PluginTrees | undefined;
 	try {
 		const [mode, root, ...inputs] = process.argv.slice(2);
 		const plugins = requirePlugins(inputs);
 		if ((mode !== "source" && mode !== "five-day") || !root || !path.isAbsolute(root))
 			throw new FixtureFailure("fixture-input");
+		const control = fixtureControl(process.env.OMP_TEST_REPLAY_CONTROL ?? "");
+		// TMPDIR is under the run's root, and a control's patch check builds its index there.
 		await fs.mkdir(path.join(root, "tmp"), { recursive: true });
+		trees = {
+			fork: await replayTreeIdentity(import.meta.dir),
+			legion: await replayTreeIdentity(path.dirname(plugins[0]!)),
+		};
+		checkTrees(plugins, trees, control.name);
 		await Settings.init({
 			agentDir: path.join(root, "agent"),
 			inMemory: true,
 			overrides: { "memory.backend": "off" },
 		});
-		const reducers = await declarations(plugins, root);
-		process.stdout.write(`${JSON.stringify(await generate(mode === "source" ? 4 : 120, reducers))}\n`);
+		const reducers = await declarations(plugins, root, control.removed);
+		const result = await generate(mode === "source" ? 4 : 120, reducers, { trees, removed: control.removed });
+		process.stdout.write(`${JSON.stringify(result)}\n`);
 	} catch (error) {
-		process.stdout.write(
-			`${JSON.stringify({ failure: error instanceof FixtureFailure ? error.code : "fixture-error" })}\n`,
-		);
+		const failure = error instanceof FixtureFailure ? error.code : "fixture-error";
+		process.stdout.write(`${JSON.stringify({ failure, ...(trees && { trees }) })}\n`);
 		process.exitCode = 1;
 	}
 }

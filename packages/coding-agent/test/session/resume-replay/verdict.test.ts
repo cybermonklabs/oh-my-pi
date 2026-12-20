@@ -20,6 +20,8 @@ import type {
 	ReplayCompactionProof,
 	ReplayEvent,
 	ReplayFailure,
+	ReplayGeneratedSizeReceipt,
+	ReplayServiceEvidence,
 	ReplayManifest,
 	ReplayProcessResult,
 	ReplayRunIdentity,
@@ -29,6 +31,7 @@ import type {
 	StorageEvent,
 	WriteEvent,
 } from "./contracts";
+import { REPLAY_CONTROLS } from "./controls";
 import { attributeThrows } from "./fences";
 import { replayDiscoveryOverlay } from "./discovery-overlay";
 import { replayModelKey } from "./network-guard";
@@ -93,6 +96,32 @@ function tree(root: string, change: Partial<ReplayTreeIdentity> = {}): ReplayTre
 /** A run with no control on clean trees, as a final run records itself. */
 function finalRun(): ReplayRunIdentity {
 	return { control: "", developmentSubset: null, trees: { fork: tree("/fork"), legion: tree("/legion") } };
+}
+/**
+ * The sealed receipt of a run of the generated five-day session on `run`'s trees and control under `manifest`'s plugin
+ * entries and carry rules, 30 compactions every record held, the head's plugin reducers less `removed`.
+ */
+function generatedReceipt(
+	manifest: ReplayManifest,
+	run: ReplayRunIdentity,
+	removed: string[],
+	change: Partial<Omit<ReplayGeneratedSizeReceipt, "receiptDigest">> = {},
+): ReplayGeneratedSizeReceipt {
+	const body: Omit<ReplayGeneratedSizeReceipt, "receiptDigest"> = {
+		version: 1,
+		control: run.control,
+		trees: run.trees,
+		pluginEntries: manifest.pluginEntries,
+		failure: null,
+		declarations: { ids: [], removed, plugins: "4".repeat(64), rules: manifest.carryRulesDigest },
+		hours: 120,
+		compactions: 30,
+		held: 30,
+		recordBytes: Array.from({ length: 30 }, () => 200_000),
+		maxCardStateBytes: 1000,
+		...change,
+	};
+	return { ...body, receiptDigest: sha256(JSON.stringify(body)) };
 }
 async function fixture(): Promise<ReplayVerdictInput> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "replay-verdict-"));
@@ -392,6 +421,8 @@ async function fixture(): Promise<ReplayVerdictInput> {
 		fullFoldRecordFile: null,
 		databaseDropped: true,
 		storedBytes: "matched",
+		services: { proxyRefusals: [], answers: [{ count: 0, sha256: sha256("[]") }] },
+		compactionRecordSizes: null,
 	};
 	const accounting: ReplayAccounting = {
 		stop: 1,
@@ -415,6 +446,7 @@ async function fixture(): Promise<ReplayVerdictInput> {
 		databaseSessionFetches: 0,
 		databaseMetadataRows: 0,
 		boundaryBytes: 0,
+		blobFetches: [],
 	};
 	const proofFile = path.join(dir, "compaction-proof");
 	await Bun.write(proofFile, "{}");
@@ -1181,6 +1213,49 @@ describe("replay verdict admission", () => {
 		input.runs = input.runs.filter(run => run.result.way === "partial");
 		expect(await failureCodes(input)).toContain("comparison-run-missing-or-duplicate");
 	});
+	it.each([
+		["records no service evidence", null, "service-evidence-missing"],
+		[
+			"had a request refused by the refusing proxy",
+			{ proxyRefusals: [{ digest: sha256("refused"), bytes: 7 }], answers: [{ count: 0, sha256: sha256("[]") }] },
+			"proxy-refused",
+		],
+		["was served no answers read", { proxyRefusals: [], answers: [] }, "answers-served-missing"],
+		[
+			"was served another answers list than the recorded one",
+			{ proxyRefusals: [], answers: [{ count: 1, sha256: sha256('[{"id":"invented"}]') }] },
+			"answers-snapshot-mismatch",
+		],
+	] satisfies [string, ReplayServiceEvidence | null, string][])(
+		"fails a way whose services %s",
+		async (_name, services, code) => {
+			const input = await fixture();
+			expect(await failureCodes(input)).not.toContain(code);
+			input.runs[1]!.result = { ...input.runs[1]!.result, services };
+			expect(await failureCodes(input)).toContain(code);
+		},
+	);
+	it("compares each served answers read with the build's newest recorded answers snapshot before the stop", async () => {
+		const input = await fixture();
+		const items = [{ kind: "message", id: "recorded-answer" }];
+		const line = JSON.stringify({ type: "custom", customType: "envoy-answers-sent", data: { snapshot: { items } } });
+		await Bun.write(input.manifest.work.path, `${line}\n`);
+		input.manifest.stops[0]!.answersLine = { start: 0, bytes: Buffer.byteLength(line) };
+		const served = (answers: { count: number; sha256: string }[]) => {
+			for (const run of input.runs) run.result = { ...run.result, services: { proxyRefusals: [], answers } };
+		};
+		served([{ count: 1, sha256: sha256(JSON.stringify(items)) }]);
+		expect(await failureCodes(input)).toEqual([]);
+		served([{ count: 0, sha256: sha256("[]") }]);
+		expect(await failureCodes(input)).toContain("answers-snapshot-mismatch");
+	});
+	it("accepts a record of exactly the writer's cap and refuses one byte more", async () => {
+		const input = await fixture();
+		input.manifest.stops[0]!.recordBytes = 262_144;
+		expect(await failureCodes(input)).not.toContain("manifest-record-invalid");
+		input.manifest.stops[0]!.recordBytes = 262_145;
+		expect(await failureCodes(input)).toContain("manifest-record-invalid");
+	});
 	it("refuses an acceptance manifest without the recorded replay overlay, with an empty reason or with another catalog", async () => {
 		const input = await fixture();
 		input.manifest.purpose = "acceptance";
@@ -1309,12 +1384,83 @@ describe("replay verdict admission", () => {
 		} else partial.accounting.reads = partial.accounting.reads.map(read => ({ ...read, cause }));
 		expect(await failureCodes(input)).toContain("append-stretch-not-streamed");
 	});
-	it("reports whether each way's append streamed its position, with its reads and bytes in all and by cause", async () => {
+	it("names the append's counted whole read, not a named line it read first, as the unstreamed stretch's call", async () => {
+		const input = await fixture();
+		input.manifest.stops[0]!.selectionReasons = ["held-position-before-cut"];
+		const partial = input.runs[0]!;
+		const named = partial.events.filter(event => event.kind === "storage" && event.readId === 9);
+		const last = named.at(-1)!;
+		const after = partial.events.indexOf(last) + 1;
+		partial.events = [
+			...partial.events.slice(0, after),
+			...named.map((event, offset) =>
+				event.kind === "storage" ? { ...event, readId: 10, order: last.order + (offset + 1) / 10 } : event,
+			),
+			...partial.events.slice(after),
+		];
+		partial.accounting.reads = [
+			{ ...partial.accounting.reads[0]!, cause: "named-line" },
+			{ ...partial.accounting.reads[0]!, readId: 10, cause: "reducer-read", whole: true },
+		];
+		const failure = (await verdictForReplay(input)).failures.find(
+			item => item.code === "append-stretch-not-streamed",
+		);
+		expect(failure?.call).toBe("read:10");
+	});
+	it("reports each way's append with its reads, bytes, database fetches, windows, time, memory and mismatches", async () => {
 		const input = await fixture();
 		const partial = input.runs[0]!;
 		partial.accounting.reads = partial.accounting.reads.map(read => ({ ...read, cause: "position-stream" }));
 		const full = input.runs[1]!;
 		full.accounting.reads = partial.accounting.reads.map(read => ({ ...read, cause: "document-claims" }));
+		// Within the append's storage call: one part row it fetched, at a higher resident set, and a stream mismatch.
+		const yielded = partial.events.findIndex(event => event.kind === "storage" && event.point === "yield");
+		const at = partial.events[yielded]!;
+		const within = {
+			process: 1,
+			stop: 1,
+			way: "partial" as const,
+			phase: "turn" as const,
+			operation: 51,
+			parentOperation: 50,
+			elapsedMs: at.elapsedMs,
+		};
+		partial.events = [
+			...partial.events.slice(0, yielded + 1),
+			{
+				...within,
+				order: at.order + 0.25,
+				rssBytes: 300,
+				kind: "database",
+				point: "row",
+				connection: 1,
+				execution: 1,
+				reservation: 1,
+				ordinal: 1,
+				joinTag: "join",
+				backendPid: 1,
+				readId: 9,
+				sqlDigest: sha256("select"),
+				queryKind: "chunks",
+				path: input.manifest.work.path,
+				row: 0,
+				source: "part",
+				payloads: [{ column: "bytes", range: { start: 500, bytes: 100 }, digest: sha256("part"), wireBytes: 100 }],
+			},
+			{
+				...within,
+				order: at.order + 0.5,
+				rssBytes: 100,
+				kind: "status",
+				name: "stream-mismatch",
+				ok: false,
+				readId: 9,
+			},
+			...partial.events.slice(yielded + 1),
+		];
+		const order = (run: typeof partial, point: "begin" | "end") =>
+			run.events.find(event => event.kind === "operation" && event.operation === 50 && event.point === point)!
+				.elapsedMs;
 		const rows = reportForReplay(input, await verdictForReplay(input)).filter(
 			row => Reflect.get(row, "kind") === "append-reads",
 		);
@@ -1328,6 +1474,12 @@ describe("replay verdict admission", () => {
 				reads: 1,
 				bytes: 100,
 				causes: { "position-stream": { reads: 1, bytes: 100 } },
+				databasePayloadBytes: 100,
+				databaseFetches: 1,
+				windows: [{ start: 500, bytes: 100 }],
+				elapsedMs: order(partial, "end") - order(partial, "begin"),
+				peakRssBytes: 300,
+				streamMismatches: 1,
 			},
 			{
 				kind: "append-reads",
@@ -1338,8 +1490,39 @@ describe("replay verdict admission", () => {
 				reads: 1,
 				bytes: 100,
 				causes: { "document-claims": { reads: 1, bytes: 100 } },
+				databasePayloadBytes: 0,
+				databaseFetches: 0,
+				windows: [],
+				elapsedMs: order(full, "end") - order(full, "begin"),
+				peakRssBytes: 100,
+				streamMismatches: 0,
 			},
 		]);
+	});
+	it("posts each read with the reducer that started it, its time and its peak memory, and the run's compaction sizes", async () => {
+		const input = await fixture();
+		const partial = input.runs[0]!;
+		replaceEvent(
+			input,
+			event => event.kind === "operation" && event.operation === 50 && event.point === "begin",
+			event => (event.kind === "operation" ? { ...event, reducer: "core.memory-transcript" } : event),
+		);
+		partial.events = partial.events.map(event =>
+			event.kind === "storage" && event.point === "yield" ? { ...event, rssBytes: 400 } : event,
+		);
+		partial.result.compactionRecordSizes = { recordBytes: 1000, idSetBytes: 10, cardTimesBytes: 20 };
+		const rows = reportForReplay(input, await verdictForReplay(input));
+		const begin = partial.events.find(event => event.kind === "storage" && event.point === "begin")!;
+		const end = partial.events.find(event => event.kind === "storage" && event.point === "end")!;
+		expect(rows.find(row => Reflect.get(row, "kind") === "read")).toMatchObject({
+			readId: 9,
+			reducer: "core.memory-transcript",
+			elapsedMs: end.elapsedMs - begin.elapsedMs,
+			peakRssBytes: 400,
+		});
+		expect(
+			rows.find(row => Reflect.get(row, "kind") === "process" && Reflect.get(row, "way") === "partial"),
+		).toMatchObject({ compactionRecordBytes: 1000, compactionIdSetBytes: 10, compactionCardTimesBytes: 20 });
 	});
 	it.each(["partial", "full"] as const)(
 		"rejects actual %s guard-branch provenance even without a familiar reason",
@@ -2238,7 +2421,12 @@ describe("replay control runs and the final-run refusal", () => {
 				...finalRun(),
 				trees: {
 					fork: tree("/fork", {
-						control: { name: "memory-transcript-17195b0b", patchSha256: "1".repeat(64), base: "0".repeat(40) },
+						control: {
+							name: "memory-transcript-17195b0b",
+							patchSha256: "1".repeat(64),
+							base: "0".repeat(40),
+							patch: "verified",
+						},
 					}),
 					legion: tree("/legion"),
 				},
@@ -2310,6 +2498,293 @@ describe("replay control runs and the final-run refusal", () => {
 		expect(verdict.control).toMatchObject({ predictedCount: 0, counted: false });
 	});
 
+	it("counts the predicted code on the partial way only", async () => {
+		const verdict = await controlRun([predicted, { ...predicted, way: "full" }], ["read:7"]);
+		expect(verdict.control).toMatchObject({ predictedCount: 1, counted: false });
+		expect(verdict.control?.other).toMatchObject([{ code: "database-part-outside-permission", way: "full" }]);
+	});
+
+	it.each([
+		[
+			"a fork tree holding a change",
+			{
+				...finalRun(),
+				control: "range-from-zero",
+				trees: { fork: tree("/fork", { clean: false }), legion: tree("/legion") },
+			},
+			"control-tree-unclean",
+		],
+		[
+			"a control commit that is not its patch on its base",
+			{
+				...finalRun(),
+				control: "legion-phase-stall-removed",
+				trees: {
+					fork: tree("/fork"),
+					legion: tree("/scratch", {
+						control: {
+							name: "legion-phase-stall-removed",
+							patchSha256: "3".repeat(64),
+							base: "1".repeat(40),
+							patch: "tree-mismatch",
+						},
+					}),
+				},
+			},
+			"control-patch-unverified",
+		],
+	] as const)("refuses a control run on %s", async (_name, run, code) => {
+		const input = await fixture();
+		expect((await verdictUnder(input, finalRun())).verdict.failures.map(failure => failure.code)).not.toContain(code);
+		expect((await verdictUnder(input, run)).verdict.failures.map(failure => failure.code)).toContain(code);
+	});
+
+	it("matches no switch-off run on trees holding a change, though the control run's trees are the same", async () => {
+		const input = await fixture();
+		const dirty = { fork: tree("/fork", { clean: false }), legion: tree("/legion") };
+		const clean = (await verdictUnder(input, { ...finalRun(), trees: dirty })).receipt;
+		const controlled = await evaluateReplayStop({
+			...input,
+			stop: 1,
+			run: { ...finalRun(), control: "range-from-zero", trees: dirty },
+		});
+		const codes = verdictForReceipts({
+			manifest: input.manifest,
+			receipts: [reseal(controlled, { failures: [predicted] })],
+			baselineReceipts: [clean],
+		}).failures.map(failure => failure.code);
+		expect(codes).toContain("control-tree-unclean");
+		expect(codes).toContain("control-baseline-missing");
+	});
+
+	describe("an accounting control at a comparison stop", () => {
+		/**
+		 * The verdict of a `range-from-zero` run of the fixture's comparison stop: its partial way's read 9 fetched bytes
+		 * outside its allowed ranges, so the accounting fails it and counts it as a refused whole read, and the stop's
+		 * compaction proof, which checks that accounting, failed by `compaction-accounting-failed` alone; `change` alters
+		 * the run before its evaluation and `receipt` its receipt after.
+		 */
+		async function accountingRun(
+			change: (input: ReplayVerdictInput) => void = () => {},
+			receipt: Partial<ReplayStopReceipt> = {},
+		) {
+			const input = await fixture();
+			const clean = (await verdictUnder(input, finalRun())).receipt;
+			const partial = input.runs[0]!;
+			const read = partial.events.find(event => event.kind === "storage" && event.readId === 9)!;
+			partial.accounting.failures = [
+				{
+					code: "database-part-outside-permission",
+					stop: 1,
+					way: "partial",
+					operation: read.operation,
+					eventOrder: read.order,
+				},
+			];
+			partial.accounting.reads = partial.accounting.reads.map(item => ({
+				...item,
+				cause: "database-unpermitted-part",
+				whole: true,
+				allowed: false,
+			}));
+			input.compactions = [
+				{
+					...input.compactions[0]!,
+					failures: [
+						{ code: "compaction-accounting-failed", stop: 1, way: "partial", operation: 70, eventOrder: 900 },
+					],
+				},
+			];
+			change(input);
+			const controlled = await evaluateReplayStop({
+				...input,
+				stop: 1,
+				run: { ...finalRun(), control: "range-from-zero" },
+			});
+			return verdictForReceipts({
+				manifest: input.manifest,
+				receipts: [reseal(controlled, receipt)],
+				baselineReceipts: [clean],
+			});
+		}
+
+		it("counts the unverified compaction its accounting failure gives, with every comparison still passing", async () => {
+			const verdict = await accountingRun();
+			expect(verdict.failures.map(failure => failure.code).sort()).toEqual([
+				"accounting-read-refused",
+				"compaction-accounting-failed",
+				"database-part-outside-permission",
+				"receipt-comparison-incomplete",
+				"whole-read-rate",
+			]);
+			expect(verdict.control).toMatchObject({
+				predictedCount: 1,
+				consequent: {
+					"accounting-read-refused": 1,
+					"compaction-accounting-failed": 1,
+					"receipt-comparison-incomplete": 1,
+					"whole-read-rate": 1,
+				},
+				other: [],
+				counted: true,
+			});
+		});
+
+		it.each([
+			[
+				"compaction-accounting-failed",
+				"the accounting also holds a failure off the predicted call",
+				(input: ReplayVerdictInput) => {
+					const request = input.runs[0]!.events.find(event => event.kind === "request")!;
+					input.runs[0]!.accounting.failures.push({
+						code: "yielded-line-repeated",
+						stop: 1,
+						way: "partial",
+						eventOrder: request.order,
+					});
+				},
+			],
+			[
+				"compaction-accounting-failed",
+				"the accounting is another stop's",
+				(input: ReplayVerdictInput) => {
+					input.runs[0]!.accounting.stop = 2;
+				},
+			],
+			[
+				"compaction-accounting-failed",
+				"the compaction's accounting failure is the full way's",
+				(input: ReplayVerdictInput) => {
+					input.compactions[0]!.failures = [{ code: "compaction-accounting-failed", stop: 1, way: "full" }];
+				},
+			],
+			[
+				"receipt-comparison-incomplete",
+				"the compaction also wrote another entry than the full way's",
+				(input: ReplayVerdictInput) => {
+					input.compactions[0]!.failures.push({
+						code: "compaction-entry-bytes-mismatch",
+						stop: 1,
+						way: "partial",
+						path: "/summary",
+					});
+				},
+			],
+			[
+				"receipt-comparison-incomplete",
+				"the stop's proof is missing",
+				(input: ReplayVerdictInput) => {
+					input.compactions[0]!.entryFile = null;
+				},
+			],
+		] as const)("leaves %s uncounted where %s", async (code, _name, change) => {
+			const verdict = await accountingRun(change);
+			expect(verdict.control?.other.map(failure => failure.code)).toContain(code);
+			expect(verdict.control?.counted).toBe(false);
+		});
+
+		it("leaves the control uncounted where the requests differ between the ways", async () => {
+			const verdict = await accountingRun(undefined, {
+				failures: [
+					{
+						code: "database-part-outside-permission",
+						stop: 1,
+						way: "partial",
+						call: "read:9",
+					},
+					{ code: "provider-request-mismatch", stop: 1, way: "partial" },
+				],
+			});
+			expect(verdict.control?.other.map(failure => failure.code)).toEqual(["provider-request-mismatch"]);
+			expect(verdict.control?.counted).toBe(false);
+		});
+	});
+
+	describe("the generated five-day session's receipt", () => {
+		/** The generated-receipt codes of a final run of the fixture's stop, given the receipt `generated` makes. */
+		async function generatedCodes(generated?: (manifest: ReplayManifest) => ReplayGeneratedSizeReceipt) {
+			const input = await fixture();
+			input.manifest.purpose = "acceptance";
+			delete input.manifest.smokeStage;
+			const receipt = await evaluateReplayStop({ ...input, stop: 1, run: finalRun() });
+			return verdictForReceipts({
+				manifest: input.manifest,
+				receipts: [receipt],
+				generatedReceipt: generated?.(input.manifest),
+			})
+				.failures.map(failure => failure.code)
+				.filter(code => code.startsWith("generated-"));
+		}
+
+		it("accepts the receipt of the run's trees, every record held under the head's reducers", async () => {
+			expect(await generatedCodes(manifest => generatedReceipt(manifest, finalRun(), []))).toEqual([]);
+		});
+
+		it.each([
+			["missing", undefined, "generated-receipt-missing"],
+			[
+				"changed after it was sealed",
+				(manifest: ReplayManifest) => ({ ...generatedReceipt(manifest, finalRun(), []), held: 29 }),
+				"generated-receipt-binding-invalid",
+			],
+			[
+				"of another Legion tree",
+				(manifest: ReplayManifest) =>
+					generatedReceipt(
+						manifest,
+						{ ...finalRun(), trees: { fork: tree("/fork"), legion: tree("/other") } },
+						[],
+					),
+				"generated-receipt-run-mismatch",
+			],
+			[
+				"of other plugin entries",
+				(manifest: ReplayManifest) =>
+					generatedReceipt(manifest, finalRun(), [], { pluginEntries: ["/other/extensions/envoy.ts"] }),
+				"generated-receipt-run-mismatch",
+			],
+			[
+				"holding 29 of its 30 records",
+				(manifest: ReplayManifest) => generatedReceipt(manifest, finalRun(), [], { held: 29 }),
+				"generated-records-failed",
+			],
+			[
+				"with a record one byte past the writer's cap",
+				(manifest: ReplayManifest) =>
+					generatedReceipt(manifest, finalRun(), [], {
+						recordBytes: [...Array.from({ length: 29 }, () => 200_000), 262_145],
+					}),
+				"generated-records-failed",
+			],
+			[
+				"of four days",
+				(manifest: ReplayManifest) =>
+					generatedReceipt(manifest, finalRun(), [], {
+						hours: 96,
+						compactions: 24,
+						held: 24,
+						recordBytes: Array.from({ length: 24 }, () => 200_000),
+					}),
+				"generated-records-failed",
+			],
+			[
+				"with a reducer removed",
+				(manifest: ReplayManifest) => generatedReceipt(manifest, finalRun(), ["pi-envoy.answers"]),
+				"generated-declarations-mismatch",
+			],
+			[
+				"under other carry rules",
+				(manifest: ReplayManifest) =>
+					generatedReceipt(manifest, finalRun(), [], {
+						declarations: { ids: [], removed: [], plugins: "4".repeat(64), rules: "other" },
+					}),
+				"generated-declarations-mismatch",
+			],
+		] as const)("fails a final run with a generated receipt %s", async (_name, generated, code) => {
+			expect(await generatedCodes(generated)).toEqual([code]);
+		});
+	});
+
 	describe("a consequent code on another call of the prefetch control", () => {
 		const prefetched = {
 			code: "database-read-join-missing",
@@ -2353,52 +2828,76 @@ describe("replay control runs and the final-run refusal", () => {
 		});
 	});
 
-	describe("the phase-stall control's unstreamed append", () => {
+	describe("a scratch-copy control's fence load", () => {
 		const base = "1".repeat(40);
-		const control = { name: "legion-phase-stall-removed", patchSha256: "3".repeat(64), base };
-		const scratchRun: ReplayRunIdentity = {
+		const scratchRun = (name: string): ReplayRunIdentity => ({
 			...finalRun(),
-			control: "legion-phase-stall-removed",
-			trees: { fork: tree("/fork"), legion: tree("/scratch", { commit: "2".repeat(40), control }) },
-		};
+			control: name,
+			trees: {
+				fork: tree("/fork"),
+				legion: tree("/scratch", {
+					commit: "2".repeat(40),
+					control: { name, patchSha256: "3".repeat(64), base, patch: "verified" },
+				}),
+			},
+		});
 		const originalRun: ReplayRunIdentity = {
 			...finalRun(),
 			trees: { fork: tree("/fork"), legion: tree("/legion", { commit: base }) },
 		};
+		/** The open settles at 900 and the first request goes at 1500; the load began at 869, at the open. */
 		const fenced: NonNullable<ReplayStopReceipt["append"]> = {
 			streamed: false,
 			began: 2068,
 			reads: [],
 			loads: [{ call: "read:-869", began: 869, reducer: "pi-legion.phase-stall" }],
+			openEnd: 900,
+			firstRequest: 1500,
 		};
 		interface FenceRun {
+			control?: "legion-phase-stall-removed" | "envoy-answers-removed";
 			append?: ReplayStopReceipt["append"];
 			wholeCalls?: string[];
 			streamed?: boolean;
 			baselineRun?: ReplayRunIdentity;
+			baselineWhole?: boolean;
+			generated?: boolean;
 		}
 		/**
-		 * The verdict of the control's stop whose partial way's append and loads are `append`, its counted whole reads
-		 * `wholeCalls`, beside the switch-off receipt of `baselineRun` whose append `streamed` its position.
+		 * The verdict of `control`'s stop whose partial way's append and loads are `append`, its counted whole reads
+		 * `wholeCalls`, beside the switch-off receipt of `baselineRun` whose append `streamed` its position and which read
+		 * the session whole where `baselineWhole`, and the generated session's receipt of the run unless not `generated`.
 		 */
 		async function fenceRun({
+			control = "legion-phase-stall-removed",
 			append = fenced,
 			wholeCalls = ["read:-869", "read:6"],
 			streamed = true,
 			baselineRun = originalRun,
+			baselineWhole = false,
+			generated = true,
 		}: FenceRun = {}) {
 			const input = await fixture();
+			const run = scratchRun(control);
 			const clean = (await verdictUnder(input, baselineRun)).receipt;
-			const controlled = await evaluateReplayStop({ ...input, stop: 1, run: scratchRun });
+			const controlled = await evaluateReplayStop({ ...input, stop: 1, run });
 			const unstreamed = { code: "append-stretch-not-streamed", stop: 1, way: "partial" as const };
 			return verdictForReceipts({
 				manifest: input.manifest,
 				receipts: [reseal(controlled, { failures: [unstreamed], wholeCalls, wholeSessionRead: true, append })],
-				baselineReceipts: [reseal(clean, { append: { ...fenced, loads: [], reads: [400], streamed } })],
+				baselineReceipts: [
+					reseal(clean, {
+						append: { ...fenced, loads: [], reads: [400], streamed },
+						wholeSessionRead: baselineWhole,
+					}),
+				],
+				generatedReceipt: generated
+					? generatedReceipt(input.manifest, run, [REPLAY_CONTROLS[control].reducer])
+					: undefined,
 			});
 		}
 
-		it("counts it where the reducer's typed error loaded the history before the append and the switch-off run streamed", async () => {
+		it("counts it where the reducer's typed error loaded the history at the open, before the append, and the switch-off run streamed", async () => {
 			const verdict = await fenceRun();
 			expect(verdict.failures.map(failure => failure.code)).toEqual([
 				"append-stretch-not-streamed",
@@ -2413,28 +2912,65 @@ describe("replay control runs and the final-run refusal", () => {
 		});
 
 		it.each([
+			["the load began after the append", { append: { ...fenced, began: 800 } }],
+			["the append read storage after the load began", { append: { ...fenced, reads: [900] } }],
+			["the switch-off run did not stream its append", { streamed: false }],
+		] satisfies [string, FenceRun][])(
+			"fails the unstreamed append as control-failed-other where %s",
+			async (_name, change) => {
+				const verdict = await fenceRun(change);
+				expect(verdict.control?.other.map(failure => failure.code)).toEqual(["append-stretch-not-streamed"]);
+				expect(verdict.failures.map(failure => failure.code)).toContain("control-failed-other");
+			},
+		);
+
+		it.each([
 			[
 				"another reducer's typed error caused the load",
 				{ append: { ...fenced, loads: [{ ...fenced.loads[0]!, reducer: "pi-envoy.answers" }] } },
 			],
 			["the whole-read rate does not count the load", { wholeCalls: ["read:6"] }],
-			["the load began after the append", { append: { ...fenced, began: 800 } }],
-			["the append read storage after the load began", { append: { ...fenced, reads: [900] } }],
-			["the switch-off run did not stream its append", { streamed: false }],
-		] satisfies [string, FenceRun][])("fails it as control-failed-other where %s", async (_name, change) => {
+			["the load began after the open settled", { append: { ...fenced, openEnd: 800 } }],
+			["the switch-off run read the session whole", { baselineWhole: true }],
+		] satisfies [string, FenceRun][])("misses the predicted whole-read rate where %s", async (_name, change) => {
 			const verdict = await fenceRun(change);
-			expect(verdict.control?.other.map(failure => failure.code)).toEqual(["append-stretch-not-streamed"]);
-			expect(verdict.failures.map(failure => failure.code)).toContain("control-failed-other");
+			expect(verdict.control?.predictedCount).toBe(0);
+			expect(verdict.control?.other.map(failure => failure.code)).toContain("whole-read-rate");
+			expect(verdict.failures.map(failure => failure.code)).toContain("control-predicted-code-missing");
 		});
 
 		it.each([
-			["ran the control commit", { ...scratchRun, control: "" }],
+			["counts", 1000, 1],
+			["misses", 869, 0],
+		] as const)(
+			"%s the answers control's whole-read rate where its load began at %d",
+			async (_name, began, count) => {
+				const verdict = await fenceRun({
+					control: "envoy-answers-removed",
+					append: { ...fenced, loads: [{ call: "read:-869", began, reducer: "pi-envoy.answers" }] },
+				});
+				expect(verdict.control?.predictedCount).toBe(count);
+			},
+		);
+
+		it("fails a run without the generated session's receipt of its trees", async () => {
+			const verdict = await fenceRun({ generated: false });
+			expect(verdict.control?.other.map(failure => failure.code)).toEqual(["generated-receipt-missing"]);
+			expect(verdict.control?.counted).toBe(false);
+		});
+
+		it.each([
+			["ran the control commit", { ...scratchRun("legion-phase-stall-removed"), control: "" }],
 			[
 				"ran another commit than the control commit's base",
 				{ ...originalRun, trees: { ...originalRun.trees, legion: tree("/legion", { commit: "4".repeat(40) }) } },
 			],
 			[
 				"ran another fork tree",
+				{ ...originalRun, trees: { ...originalRun.trees, fork: tree("/fork", { commit: "5".repeat(40) }) } },
+			],
+			[
+				"ran a fork tree holding a change",
 				{ ...originalRun, trees: { ...originalRun.trees, fork: tree("/fork", { clean: false }) } },
 			],
 		] as const)("misses the switch-off run that %s", async (_name, baselineRun) => {
@@ -2547,7 +3083,12 @@ describe("replay control runs and the final-run refusal", () => {
 			trees: {
 				fork: tree("/fork"),
 				legion: tree("/scratch", {
-					control: { name: "legion-phase-stall-removed", patchSha256: "2".repeat(64), base: "0".repeat(40) },
+					control: {
+						name: "legion-phase-stall-removed",
+						patchSha256: "2".repeat(64),
+						base: "0".repeat(40),
+						patch: "verified",
+					},
 				}),
 			},
 		};

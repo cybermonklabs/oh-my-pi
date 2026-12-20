@@ -15,6 +15,7 @@ import { HindsightSessionState } from "../../../src/hindsight/state";
 import { toCodes } from "../../../src/hindsight/retain-entry";
 import { AgentSession } from "../../../src/session/agent-session";
 import type { AuthStorage } from "../../../src/session/auth-storage";
+import { registerCarryRule } from "../../../src/session/cold-entry-policy";
 import { coreSessionReducers } from "../../../src/session/core-reducers";
 import { applyEntryPatches } from "../../../src/session/entry-patches";
 import { RESUME_RECORD_MAX_BYTES } from "../../../src/session/resume-record";
@@ -31,6 +32,7 @@ import {
 	setReplayBuildFields,
 } from "./build-writer";
 import { assertUnderRunDir, guardNetwork, guardRss, loadPlugins, maxRssMiB, netViolations, PLUGINS } from "./common";
+import { heldReplayRecord, ReplayBuildStop, writeReplayBuildReceipt } from "./control-evidence";
 import type { ReplayLine, ReplayManifest, ReplayRole, ReplayStop } from "./contracts";
 import { replayDiscoveryOverlay } from "./discovery-overlay";
 import { ReplayPositionOracle, replayCodeUnits, replayScopeRecord } from "./position-oracle";
@@ -398,30 +400,23 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 				invalidateReplayBuildMutations(manager);
 			}
 			if (written.type === "compaction") {
-				const record = written.resume;
+				const built = written.resume;
 				const ms = performance.now() - started;
 				const refusals = Object.values(exactRefusals).reduce((sum, count) => sum + count, 0) - refusalBefore;
 				console.log(
 					JSON.stringify({
 						mode: "build",
 						k: building,
-						recordBytes: record ? jsonBytes(record) : 0,
-						idSetBytes: record?.ids ? jsonBytes(record.ids) : 0,
-						cardTimesBytes: record ? jsonBytes(record.reducers.states["pi-envoy.card-times"]) : 0,
+						recordBytes: built ? jsonBytes(built) : 0,
+						idSetBytes: built?.ids ? jsonBytes(built.ids) : 0,
+						cardTimesBytes: built ? jsonBytes(built.reducers.states["pi-envoy.card-times"]) : 0,
 						exactRefusals: { ...exactRefusals },
 						elapsedMs: ms,
 						peakRssMiB: maxRssMiB(),
 						warningDigests: warningDigests.splice(0),
 					}),
 				);
-				if (refusals > 0) throw new Error(`Replay record exactness refused at compaction ${building}`);
-				if (
-					!record ||
-					!record.ids ||
-					written.resumeLeftOut !== undefined ||
-					jsonBytes(record) > RESUME_RECORD_MAX_BYTES
-				)
-					throw new Error(`Replay compaction ${building} lacks a whole under-cap resume record and id set`);
+				const record = heldReplayRecord(building, written, refusals);
 				const branch = written.parentId === null ? [] : manager.getBranch(written.parentId);
 				const through = written.providerReplayThroughEntryId
 					? branch.findIndex(entry => entry.id === written.providerReplayThroughEntryId)
@@ -569,6 +564,37 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 	}
 }
 
+/**
+ * Builds `input`'s working copy and writes the build's receipt (control-evidence.ts), whether the build finished or
+ * stopped, so a control's left-out records come from the build that left them out. A stop's message can quote session
+ * data: it stays in the run directory's build-error.txt, and the error thrown carries its digest.
+ */
+export async function buildReplayWorkingCopy(input: ReplayBuildInput, legionRoot: string): Promise<ReplayManifest> {
+	let outcome: { manifest: ReplayManifest } | { error: unknown };
+	try {
+		outcome = { manifest: await buildReplayManifest(input) };
+	} catch (error) {
+		outcome = { error };
+		fs.writeFileSync(
+			path.join(input.runDir, "build-error.txt"),
+			error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error),
+			{ mode: 0o600 },
+		);
+	}
+	await writeReplayBuildReceipt({
+		runDir: input.runDir,
+		source: input.expected,
+		work: input.work,
+		legionRoot,
+		outcome,
+	});
+	if ("error" in outcome)
+		throw new Error(
+			`Replay build failed: sha256=${new Bun.CryptoHasher("sha256").update(String(outcome.error)).digest("hex")}`,
+		);
+	return outcome.manifest;
+}
+
 const EXPORT = process.env.OMP_TEST_REPLAY_FILE;
 it.skipIf(!EXPORT)(
 	"builds the working copy",
@@ -604,19 +630,9 @@ it.skipIf(!EXPORT)(
 			config.retainOverlapTurns !== 0
 		)
 			throw new Error("Replay requires recorded append memory settings, every turn with no overlap");
-		try {
-			await buildReplayManifest(input);
-		} catch (error) {
-			// The message can quote session data: it stays in the run directory, and the log carries its digest.
-			fs.writeFileSync(
-				path.join(input.runDir, "build-error.txt"),
-				error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error),
-				{ mode: 0o600 },
-			);
-			throw new Error(
-				`Replay build failed: sha256=${new Bun.CryptoHasher("sha256").update(String(error)).digest("hex")}`,
-			);
-		}
+		const legionRoot = process.env.OMP_TEST_REPLAY_LEGION_ROOT;
+		if (!legionRoot) throw new Error("OMP_TEST_REPLAY_LEGION_ROOT must name the plugins' Legion tree");
+		await buildReplayWorkingCopy(input, legionRoot);
 		if (netViolations.length > 0) throw new Error(`Replay build refused ${netViolations.length} network operations`);
 	},
 	2_900_000,
@@ -889,16 +905,102 @@ it("rejects a fixed answer found in hidden recorded recalls and changed-memory d
 });
 
 const SYNTHETIC_SCOPE = JSON.stringify(["hindsight", "http://bank.invalid", "synthetic", ["project:legion"]]);
+/** A custom entry type whose `all` carry rule keeps every copy in force, so 270 KB of it passes the record's cap. */
+const OVER_CAP_TYPE = "replay-build.over-cap";
+
+it("stops the build at a record left out for its size and names its cause in the build's receipt", async () => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "replay-left-out-"));
+	scratch.push(directory);
+	resetSettingsForTest();
+	await Settings.init({
+		agentDir: path.join(directory, "agent"),
+		inMemory: true,
+		overrides: { "compaction.enabled": false, "secrets.maskSessionStore": false },
+	});
+	registerCarryRule(OVER_CAP_TYPE, "all");
+	const manager = SessionManager.create(directory, path.join(directory, "sessions"), new FileSessionStorage(), {
+		suppressBreadcrumb: true,
+	});
+	try {
+		await manager.ensureOnDisk();
+		manager.appendCustomEntry(OVER_CAP_TYPE, { body: "x".repeat(270_000) });
+		const kept = manager.appendMessage({ role: "user", content: "kept", timestamp: 1 });
+		const compaction = manager.getEntry(manager.appendCompaction("summary", undefined, kept, 10));
+		await manager.flush();
+		if (compaction?.type !== "compaction") throw new Error("Writer persisted another entry kind");
+		let stopped: unknown;
+		try {
+			heldReplayRecord(1, compaction, 0);
+		} catch (error) {
+			stopped = error;
+		}
+		expect(stopped).toBeInstanceOf(ReplayBuildStop);
+		expect(stopped).toMatchObject({ code: "record-left-out-copies", k: 1 });
+		const work = manager.getSessionFile()!;
+		const bytes = await Bun.file(work).bytes();
+		const receipt = await writeReplayBuildReceipt({
+			runDir: directory,
+			source: { bytes: 1, entries: 1, sha256: "0".repeat(64) },
+			work,
+			legionRoot: directory,
+			outcome: { error: stopped },
+		});
+		expect(receipt).toMatchObject({
+			failure: "record-left-out-copies",
+			manifestDigest: null,
+			work: { bytes: bytes.length, sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex") },
+			records: { compactions: 1, records: 0, leftOut: { copies: 1 }, firstLeftOut: 1 },
+		});
+		expect(await Bun.file(path.join(directory, "build-receipt.json")).json()).toEqual(receipt);
+	} finally {
+		await manager.close();
+		resetSettingsForTest();
+	}
+});
+
+it("writes the build's receipt when the build stops before its working copy, with the stop's digest only", async () => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "replay-build-stop-"));
+	scratch.push(directory);
+	const source = path.join(directory, "source.jsonl");
+	await Bun.write(
+		source,
+		'{"type":"session","id":"synthetic","version":3,"cwd":"/","timestamp":"2026-01-01T00:00:00Z"}\n',
+	);
+	const expected = { bytes: 1, entries: 1, sha256: "0".repeat(64) };
+	const input = {
+		runDir: directory,
+		source,
+		work: path.join(directory, "work.jsonl"),
+		agentDir: path.join(directory, "agent"),
+		cwd: directory,
+		expected,
+		settingsFile: path.join(directory, "settings.json"),
+		roleSettingsFile: path.join(directory, "role.json"),
+		role: { role: "implementer", issue: null, tree: null, project: "infra", controller: false },
+		modelsBySelector: {},
+		recallAnswerFile: path.join(directory, "recall.txt"),
+	} satisfies ReplayBuildInput;
+	await expect(buildReplayWorkingCopy(input, directory)).rejects.toThrow(/^Replay build failed: sha256=[0-9a-f]{64}$/);
+	expect(await Bun.file(path.join(directory, "build-receipt.json")).json()).toMatchObject({
+		failure: "build-failed",
+		source: expected,
+		work: null,
+		records: null,
+		manifestDigest: null,
+	});
+});
 
 /**
  * A 1.6 MB session with one compaction for an infra role. Its model change names `recorded` while `served` answers
  * the turn the compaction follows, as a fallback route does without writing a model change. Its one Hindsight claim
- * and marker come before the compaction, or after it, as a session's first marker can.
+ * and marker come before the compaction, or after it, as a session's first marker can. With `overCapCopy`, a copy kept
+ * in force (`OVER_CAP_TYPE`) before the cut takes the compaction's record past its cap.
  */
 async function syntheticBuildInput(
 	recorded: Model,
 	served: Model,
 	markerAfterCompaction = false,
+	overCapCopy = false,
 ): Promise<{ input: ReplayBuildInput; reply: string }> {
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "replay-build-"));
 	scratch.push(directory);
@@ -940,6 +1042,7 @@ async function syntheticBuildInput(
 		await manager.ensureOnDisk();
 		for (let index = 0; index < 4; index++)
 			manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
+		if (overCapCopy) manager.appendCustomEntry(OVER_CAP_TYPE, { body: "x".repeat(270_000) });
 		const position = manager.appendMessage({
 			role: "user",
 			content: "Synthetic recorded question.",
@@ -1100,6 +1203,31 @@ it.skipIf(PLUGINS.length === 0 || process.env.OMP_TEST_REPLAY_SYNTHETIC !== "1")
 				markerId: null,
 				pendingId: null,
 				unfinishedId: null,
+			});
+		} finally {
+			setSystemTime();
+			resetSettingsForTest();
+		}
+	},
+	60_000,
+);
+
+it.skipIf(PLUGINS.length === 0 || process.env.OMP_TEST_REPLAY_SYNTHETIC !== "1")(
+	"writes the build's own receipt naming the cause of the record its compaction left out",
+	async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Synthetic left-out fixture model is unavailable");
+		try {
+			registerCarryRule(OVER_CAP_TYPE, "all");
+			const { input } = await syntheticBuildInput(model, model, false, true);
+			await expect(buildReplayWorkingCopy(input, input.runDir)).rejects.toThrow(
+				/^Replay build failed: sha256=[0-9a-f]{64}$/,
+			);
+			expect(await Bun.file(path.join(input.runDir, "build-receipt.json")).json()).toMatchObject({
+				failure: "record-left-out-copies",
+				source: input.expected,
+				manifestDigest: null,
+				records: { compactions: 1, records: 0, leftOut: { copies: 1 }, firstLeftOut: 1 },
 			});
 		} finally {
 			setSystemTime();

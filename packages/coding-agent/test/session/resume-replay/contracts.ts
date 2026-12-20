@@ -1,6 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { CompactionMethod } from "../../../src/session/compaction-methods";
 import type { SessionEntry } from "../../../src/session/session-entries";
+import type { AnySessionReducer } from "../../../src/session/session-reducers";
 import type { ReplaySwitchControl } from "./controls";
 
 export type ReplayWay = "partial" | "full";
@@ -146,6 +147,12 @@ export interface ReplayEventBase extends ReplayIdentity {
 	elapsedMs: number;
 	rssBytes: number;
 	appendEpoch?: string | number;
+	/**
+	 * Set on each event of a read the product's clock or digest guard started (`admitHistory`'s load, the history load
+	 * or the whole read that answers a reducer read the guard refused, a reducer's whole read after its admission
+	 * changed), and on each event beneath it: `clock` where the replay's clock is before the record's build time,
+	 * `digest` otherwise.
+	 */
 	guard?: "clock" | "digest";
 }
 
@@ -169,6 +176,12 @@ export interface OpenEvent extends ReplayEventBase {
 	path: "partial" | "full";
 	recordId: string | null;
 	cutId: string | null;
+	/**
+	 * `record`: on the partial way, the open adopted the stop's record and began from its cut (a load that a fence, a
+	 * hook or the guard started before the open returned follows as its own load events); on the full way, the
+	 * reference open. `tail-rule`: the product read the session whole because its suffix windows reached half the
+	 * session without the cut, or the session is under two first windows. `other`: any other refusal of the tail read.
+	 */
 	cause: "record" | "tail-rule" | "clock" | "digest" | "fence" | "hook" | "other";
 	errorId?: number;
 }
@@ -177,7 +190,12 @@ export interface ThrowEvent extends ReplayEventBase {
 	kind: "throw";
 	errorId: number;
 	reducer?: string;
+	/** The module of the throw; for a `getEntry` fence, the function and module that called `getEntry`. */
 	caller: string;
+	/**
+	 * On a `getEntry` fence: the id asked for, and where the export puts it: `absent` (no entry of the stop's prefix),
+	 * `before-cut` (an entry before the stop's cut), `held` (an entry from the cut to the stop's end).
+	 */
 	entryId?: string;
 	entryLocation?: "absent" | "before-cut" | "held";
 	reason: string;
@@ -228,7 +246,8 @@ export interface DatabaseEvent extends ReplayEventBase {
 	queryKind: string;
 	path: string | null;
 	row?: number;
-	source?: "session-content" | "part" | "metadata";
+	/** `blob`: a row of the blob table, whose content lies in no transcript range. */
+	source?: "session-content" | "part" | "metadata" | "blob";
 	partStart?: number;
 	partStoredBytes?: number;
 	bounds?: {
@@ -247,6 +266,8 @@ export interface DatabaseEvent extends ReplayEventBase {
 		digest: string;
 		wireBytes: number;
 	}[];
+	/** On a blob-table row: the digest and byte count of the content it returned. */
+	blob?: { digest: string; bytes: number };
 }
 
 export interface ClaimEvent extends ReplayEventBase {
@@ -264,13 +285,21 @@ export interface RequestEvent extends ReplayEventBase {
 	requestId: number;
 	bodyFile: string | null;
 	bodyDigest: string;
+	/** The bank configuration read the observer's probe operation sent, and no other request. */
 	probe: boolean;
 	turnOwned: boolean;
 	point: "sent" | "received" | "answered" | "error";
+	/** Whether the answer came from the process's own route rather than from a service over the network. */
 	answeredInProcess?: boolean;
+	/**
+	 * Whether a connection opened: every answer over the network; for an in-process answer, a connection or lookup to
+	 * the request's own address that the network guard saw after the request was sent.
+	 */
 	connectionOpened?: boolean;
+	/** Set where the product's Hindsight client sent the request. */
 	client?: "real-hindsight";
 	method?: string;
+	/** SHA-256 of the bytes `targetFile` holds: the request's path with its query. */
 	pathDigest?: string;
 	targetFile?: string;
 }
@@ -401,6 +430,17 @@ export interface ReplayProcessInput extends ReplayIdentity {
 	listenerHoldMs: number;
 }
 
+/** What a way's own services recorded (its services-<k>-<way>/service-events.jsonl), digests and counts only. */
+export interface ReplayServiceEvidence {
+	/** Each request the refusing proxy refused: the sha256 of its bytes and its byte count. */
+	proxyRefusals: { digest: string; bytes: number }[];
+	/**
+	 * Each answers read the Dispatch stand-in served, in order: how many recorded items it served beside the invented
+	 * message, and the sha256 hex of JSON.stringify of those items as served.
+	 */
+	answers: { count: number; sha256: string }[];
+}
+
 export interface ReplayProcessResult extends ReplayIdentity {
 	completed: boolean;
 	exitCode: number | null;
@@ -438,6 +478,13 @@ export interface ReplayProcessResult extends ReplayIdentity {
 	 * the product's models.yml schema refuses them; the capability probe still compares the whole descriptor.
 	 */
 	modelsCompatDropped?: string[];
+	/** What the way's services recorded, read after the child exited; null where their events file could not be read. */
+	services: ReplayServiceEvidence | null;
+	/**
+	 * The way's own compaction record as the writer measures it (stringifyDeepJson UTF-8 bytes): the whole record, its
+	 * id set, and its `pi-envoy.card-times` state (0 where absent); null where the way wrote no compaction.
+	 */
+	compactionRecordSizes: { recordBytes: number; idSetBytes: number; cardTimesBytes: number } | null;
 }
 
 export interface ReplayFailure {
@@ -467,6 +514,18 @@ export interface ReplayCallEvidence {
 	parts: { partStart: number; partStoredBytes: number; range: ByteRange }[];
 }
 
+/**
+ * How a control commit's change compares with its patch: `verified` where the commit's one parent is the base, its
+ * trailer is the sha256 of `controls/<name>.patch`, and its tree is the base tree with the control's restored paths
+ * and that patch applied.
+ */
+export type ReplayControlPatchCheck =
+	| "verified"
+	| "parent-mismatch"
+	| "patch-digest-mismatch"
+	| "tree-mismatch"
+	| "unknown-control";
+
 /** A Git checkout a run used, as it stood when the run started. */
 export interface ReplayTreeIdentity {
 	root: string;
@@ -475,10 +534,11 @@ export interface ReplayTreeIdentity {
 	/** Whether Git's porcelain status reports no staged, unstaged or untracked change. */
 	clean: boolean;
 	/**
-	 * The control HEAD's commit plants (its `Replay-Control` trailer), the digest of that commit's diff, and the commit
-	 * it was made on (its parent), the tree a switch-off run of the control runs.
+	 * The control HEAD's commit plants (its `Replay-Control` trailer), the sha256 of the `controls/<name>.patch` bytes
+	 * the commit applied (its `Replay-Control-Patch` trailer), the commit it was made on (its parent), the tree a
+	 * switch-off run of the control runs, and how the commit's change compares with that patch.
 	 */
-	control: { name: string; patchSha256: string; base: string | null } | null;
+	control: { name: string; patchSha256: string; base: string | null; patch: ReplayControlPatchCheck } | null;
 }
 
 /** What every receipt of a run records about the run itself. */
@@ -488,6 +548,36 @@ export interface ReplayRunIdentity {
 	/** The stops a development run replayed (OMP_TEST_REPLAY_ONLY_STOPS); null where it replayed every eligible stop. */
 	developmentSubset: number[] | null;
 	trees: { fork: ReplayTreeIdentity; legion: ReplayTreeIdentity };
+}
+
+/** What a run of the generated 5-day session (rv3-size.test.ts) records: the trees it ran, digests and counts. */
+export interface ReplayGeneratedSizeReceipt {
+	version: 1;
+	/** OMP_TEST_REPLAY_CONTROL as the run read it; empty for a run with no control. */
+	control: string;
+	/** The fork and the Legion tree whose plugins the run loaded; null where the fixture stopped before reading them. */
+	trees: { fork: ReplayTreeIdentity; legion: ReplayTreeIdentity } | null;
+	/** The plugin entries the run loaded, as given. */
+	pluginEntries: string[];
+	/** The fixture's failure code; null where it built every record. */
+	failure: string | null;
+	/**
+	 * The plugin reducers the run declared: their ids, the head's ids it lacked, the digest of their identities, and the
+	 * carry rules' digest; null where the fixture stopped before loading them.
+	 */
+	declarations: { ids: string[]; removed: string[]; plugins: string; rules: string } | null;
+	hours: number;
+	compactions: number;
+	/**
+	 * Compactions whose record holds its id set over every entry before the cut, within the writer's cap, with no
+	 * resumeLeftOut, and whose readers answer as a full read does.
+	 */
+	held: number;
+	/** Each compaction's record bytes as the writer measures them, in order; null where it holds none. */
+	recordBytes: (number | null)[];
+	maxCardStateBytes: number | null;
+	/** sha256 of JSON.stringify of the receipt without this field. */
+	receiptDigest: string;
 }
 
 /** A control run's verdict: its predicted failure, the fault's other failures, and every failure besides. */
@@ -533,6 +623,8 @@ export interface ReplayAccounting {
 	databaseSessionFetches: number;
 	databaseMetadataRows: number;
 	boundaryBytes: number;
+	/** The blob-table rows the way fetched, by content digest: the content's bytes and how many rows returned it. */
+	blobFetches: { digest: string; bytes: number; fetches: number }[];
 }
 
 export interface ReplayAccountingInput {
@@ -545,6 +637,11 @@ export interface ReplayAccountingInput {
 	partLayoutFile?: string;
 	backend?: "file" | "postgres";
 	positions?: ReplayPositionReader;
+	/**
+	 * The head's plugin reducers by id, which the accounting folds from the stop's record over the tail to decide dropped
+	 * keys; it takes the core reducers itself.
+	 */
+	reducers?: ReadonlyMap<string, AnySessionReducer>;
 }
 
 export interface ReplayCompactionPlan {

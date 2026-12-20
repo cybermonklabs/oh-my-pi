@@ -303,6 +303,7 @@ function fixture(): Fixture {
 		databaseSessionFetches: 0,
 		databaseMetadataRows: 0,
 		boundaryBytes: 0,
+		blobFetches: [],
 	};
 	return {
 		stop: stop(),
@@ -366,7 +367,7 @@ describe("recorded threshold compaction plan", () => {
 		const plan = compactionPlan({ model, settings, settingsFile: SETTINGS_FILE, method: "soft" });
 		expect(plan.thresholdTokens).toBe(70_000);
 		expect(plan.graceTokens).toBe(8_750);
-		expect(plan.usage).toEqual({ input: 78_751, output: 1, cacheRead: 0, cacheWrite: 0 });
+		expect(plan.usage).toEqual({ input: 99_999, output: 1, cacheRead: 0, cacheWrite: 0 });
 		expect(plan.model).toBe(model);
 		expect(model.api).not.toBe("mock");
 	});
@@ -376,7 +377,7 @@ describe("recorded threshold compaction plan", () => {
 		const settings = recordedSettings({ "compaction.thresholdTokens": 90_000 });
 		const plan = compactionPlan({ model, settings, settingsFile: SETTINGS_FILE, method: "soft" });
 		expect(plan.graceTokens).toBe(1_808);
-		expect(plan.usage.input).toBe(91_809);
+		expect(plan.usage.input).toBe(99_999);
 		expect(() =>
 			compactionPlan({
 				model,

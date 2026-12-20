@@ -3,10 +3,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { encodeReducerState, type AnySessionReducer } from "../../../src/session/session-reducers";
 import { serializeTitleSlot } from "../../../src/session/session-title-slot";
 import type {
 	ByteRange,
 	DatabaseEvent,
+	OpenEvent,
+	ReplayAccounting,
 	ReplayAccountingInput,
 	ReplayEvent,
 	ReplayLine,
@@ -1136,6 +1139,193 @@ describe("chronological storage accounting", () => {
 			);
 		});
 	});
+
+	it("counts a full open that a fence or a hook makes as the open's whole read, and fails one by R6's rule, the guard or no named cause", async () => {
+		await fixture(async input => {
+			const opened = [...input.events];
+			const open = async (cause: OpenEvent["cause"], eligible = true): Promise<ReplayAccounting> => {
+				const events: ReplayEvent[] = [
+					...opened,
+					{ ...base, order: 3, kind: "open", path: "full", recordId: null, cutId: null, cause },
+				];
+				finish(events);
+				input.events = events;
+				input.stop.eligible = eligible;
+				return accountReplay(input);
+			};
+			for (const cause of ["fence", "hook"] as const) {
+				const counted = await open(cause);
+				expect(counted.failures).toEqual([]);
+				expect(counted.reads.map(read => [read.cause, read.whole, read.allowed])).toEqual([
+					[`full-open:${cause}`, true, true],
+				]);
+				expect(counted.wholeSessionRead).toBe(true);
+			}
+			for (const cause of ["tail-rule", "clock", "digest", "other", "record"] as const)
+				expect((await open(cause)).failures.map(failure => failure.code)).toEqual(["forbidden-full-open"]);
+			expect((await open("tail-rule", false)).failures).toEqual([]);
+		});
+	});
+
+	it("counts a stream mismatch's fallback at a held position as the whole read it starts", async () => {
+		await fixture(async (input, bytes) => {
+			const events = input.events as ReplayEvent[];
+			headRead(events, bytes, input.stop);
+			finish(events);
+			expect(input.stop.position.position.kind).toBe("entry");
+			const answered = await accountReplay(input);
+			expect(answered.failures).toEqual([]);
+			expect(answered.reads.map(read => [read.cause, read.whole, read.allowed, read.exempt])).toEqual([
+				["stream-mismatch", true, true, "counted"],
+			]);
+			expect(answered.wholeSessionRead).toBe(true);
+			storageBegin(events, 1).causeErrorId = undefined;
+			const unanswered = (await accountReplay(input)).failures.map(failure => failure.code);
+			expect(unanswered).toContain("stream-mismatch-unlinked");
+			expect(unanswered).toContain("yielded-range-outside-permission");
+		});
+	});
+
+	it("allows a range read of each one line a reducer other than the memory transcript names, never of two joined", async () => {
+		await fixture(async (input, bytes, lines, root) => {
+			const opened = [...input.events];
+			const query = path.join(root, "recall-query.json");
+			const state = path.join(root, "recall-state.json");
+			await Bun.write(query, JSON.stringify({ scope: "scope" }));
+			await Bun.write(
+				state,
+				JSON.stringify({
+					state: { first: { id: "padding", line: lines[1] }, second: { id: "position", line: lines[2] } },
+					purpose: "hindsight",
+				}),
+			);
+			const reading = async (range: ByteRange): Promise<ReplayAccounting> => {
+				const events: ReplayEvent[] = [
+					...opened,
+					{
+						...base,
+						order: 3,
+						operation: 2,
+						parentOperation: 1,
+						kind: "operation",
+						point: "begin",
+						name: "SessionManager.readReducer",
+						reducer: "core.memory-recall",
+						queryFile: query,
+						snapshotFile: state,
+					},
+				];
+				read(events, bytes, range, 1, 2);
+				for (const event of events) if (event.kind === "storage") event.method = "readBytesRange";
+				finish(events);
+				input.events = events;
+				return accountReplay(input);
+			};
+			for (const line of [lines[1]!, lines[2]!]) {
+				const named = await reading(line);
+				expect(named.failures).toEqual([]);
+				expect(named.reads.map(read => [read.cause, read.exempt])).toEqual([["named-lines", "named-line"]]);
+			}
+			const joined = { start: lines[1]!.start, bytes: lines[1]!.bytes + lines[2]!.bytes };
+			const part = { start: lines[1]!.start, bytes: lines[1]!.bytes - 1 };
+			for (const range of [joined, part])
+				expect((await reading(range)).failures.map(failure => failure.code)).toContain(
+					"yielded-range-outside-permission",
+				);
+		});
+	});
+
+	it("fails a Hindsight read of stored bytes past the cut unless the reader's state names that line", async () => {
+		await fixture(async (input, bytes, lines, root) => {
+			const opened = [...input.events];
+			const cut = input.stop.cut;
+			const stretch = { start: lines[2]!.start, bytes: cut.start - lines[2]!.start };
+			const reading = async (range: ByteRange, reader?: string, stored = false): Promise<ReplayAccounting> => {
+				const events: ReplayEvent[] = [...opened];
+				if (reader)
+					events.push({
+						...base,
+						order: 3,
+						operation: 2,
+						parentOperation: 1,
+						kind: "operation",
+						point: "begin",
+						name: "SessionManager.readReducer",
+						reducer: "core.memory-recall",
+						queryFile: path.join(root, "query.json"),
+						snapshotFile: reader,
+					});
+				read(events, bytes, range, 1, reader ? 2 : 1);
+				if (reader) for (const event of events) if (event.kind === "storage") event.method = "readBytesRange";
+				finish(events);
+				input.events = events;
+				input.backend = "file";
+				input.partLayoutFile = undefined;
+				if (stored) await database(input, bytes, lines);
+				return accountReplay(input);
+			};
+			expect((await reading(stretch)).failures).toEqual([]);
+			expect((await reading(stretch, undefined, true)).failures).toEqual([]);
+			const past = { start: stretch.start, bytes: stretch.bytes + cut.bytes };
+			const yielded = await reading(past);
+			expect(yielded.failures.map(failure => failure.code)).toEqual(["yielded-range-outside-permission"]);
+			expect(yielded.reads.map(read => [read.cause, read.allowed])).toEqual([["unpermitted-after-cut", false]]);
+			expect((await reading(past, undefined, true)).failures.map(failure => failure.code)).toContain(
+				"database-part-outside-permission",
+			);
+			const naming = path.join(root, "naming-state.json");
+			await Bun.write(naming, JSON.stringify({ state: { kept: { id: "cut", line: cut } }, purpose: "hindsight" }));
+			expect((await reading(cut, naming)).failures).toEqual([]);
+			const silent = path.join(root, "silent-state.json");
+			await Bun.write(silent, JSON.stringify({ state: {}, purpose: "hindsight" }));
+			expect((await reading(cut, silent)).failures.map(failure => failure.code)).toEqual([
+				"yielded-range-outside-permission",
+			]);
+		});
+	});
+
+	it("posts blob-table rows by content digest outside the transcript ranges, and fails one that carries a payload", async () => {
+		await fixture(async (input, bytes, lines) => {
+			const events = input.events as ReplayEvent[];
+			read(events, bytes, { start: lines[2]!.start, bytes: input.stop.cut.start - lines[2]!.start });
+			finish(events);
+			await database(input, bytes, lines);
+			const before = await accountReplay(input);
+			expect(before.failures).toEqual([]);
+			const order = events.at(-1)!.order;
+			const blob = { digest: digest("blob"), bytes: 4 };
+			const statement: DatabaseEvent = {
+				...base,
+				order: order + 1,
+				kind: "database",
+				point: "statement",
+				connection: 2,
+				execution: 1,
+				reservation: 2,
+				ordinal: 1,
+				joinTag: "reservation:2",
+				backendPid: 11,
+				sqlDigest: digest("blobs"),
+				queryKind: "readBlobs",
+				path: null,
+			};
+			const rows: DatabaseEvent[] = [0, 1].map(row => ({
+				...statement,
+				order: order + 2 + row,
+				point: "row",
+				row,
+				source: "blob",
+				blob,
+			}));
+			events.push(statement, ...rows, { ...statement, order: order + 4, point: "end" });
+			const fetched = await accountReplay(input);
+			expect(fetched.failures).toEqual([]);
+			expect(fetched.blobFetches).toEqual([{ ...blob, fetches: 2 }]);
+			expect(fetched.databasePayloadBytes).toBe(before.databasePayloadBytes);
+			rows[1]!.payloads = [{ column: "content", range: { start: 0, bytes: 4 }, digest: blob.digest, wireBytes: 4 }];
+			expect((await accountReplay(input)).failures.map(failure => failure.code)).toEqual(["database-row-opaque"]);
+		});
+	});
 });
 
 /** A retain record of the earlier mode, recorded before the stop and left unfinished, through the held position. */
@@ -1543,7 +1733,7 @@ it("fails as unassigned, not by range, a whole-session fetch outside every stora
 	}, walkEntries);
 });
 
-it("derives offset-less exact SQL projections from request, row order and seeded part lengths", async () => {
+it("derives exact SQL projections from the bound window, row order and seeded part lengths, and fails one bound with no start or end", async () => {
 	await fixture(async (input, bytes, lines) => {
 		const events = input.events as ReplayEvent[];
 		const position = lines[2]!;
@@ -1566,10 +1756,11 @@ it("derives offset-less exact SQL projections from request, row order and seeded
 		for (const event of events)
 			if (event.kind === "database" && event.point === "row" && event.source === "part") event.row = 1;
 		events.sort((left, right) => left.order - right.order);
+		const window = { offset: position.start + 1, end: position.start + 3 };
 		for (const event of events)
 			if (event.kind === "database") {
 				event.queryKind = "readRange";
-				event.bounds = undefined;
+				event.bounds = window;
 				if (event.point === "row") {
 					event.partStart = undefined;
 					event.partStoredBytes = undefined;
@@ -1588,6 +1779,16 @@ it("derives offset-less exact SQL projections from request, row order and seeded
 		expect(baseline.failures).toEqual([]);
 		expect(baseline.databaseSessionFetches).toBe(1);
 		expect(baseline.databaseMetadataRows).toBe(0);
+		statement.bounds = { offset: window.offset, take: 2 };
+		expect((await accountReplay(input)).failures).toEqual([]);
+		// The storage call asked for this same window: what the statement did not bind is not taken from that request.
+		for (const unbound of [{ end: window.end, take: 2 }, { offset: window.offset }]) {
+			statement.bounds = unbound;
+			expect((await accountReplay(input)).failures.map(failure => failure.code)).toContain(
+				"database-projection-bounds-missing",
+			);
+		}
+		statement.bounds = window;
 		const row = events.find(
 			(event): event is DatabaseEvent =>
 				event.kind === "database" && event.point === "row" && event.source === "part",
@@ -1903,7 +2104,7 @@ it("does not count an empty session-row projection inside a later part of the sa
 			sqlDigest: digest("start"),
 			queryKind: "readChunksStart",
 			path: "session",
-			bounds: { offset: from },
+			bounds: { offset: from, take: input.stop.cut.start - from },
 		};
 		events.push(
 			statement,
@@ -2004,6 +2205,11 @@ it("places a size probe's empty read from past the stored end at that end", asyn
 			}),
 		);
 		expect((await accountReplay(input)).failures).toEqual([]);
+		statement.bounds = { offset: Number.MAX_SAFE_INTEGER };
+		expect((await accountReplay(input)).failures.map(failure => failure.code)).toContain(
+			"database-projection-bounds-missing",
+		);
+		statement.bounds = { offset: Number.MAX_SAFE_INTEGER, end: Number.MAX_SAFE_INTEGER, take: 0 };
 		payload.range = { start: Number.MAX_SAFE_INTEGER, bytes: 0 };
 		expect((await accountReplay(input)).failures.map(failure => failure.code)).toContain(
 			"database-projection-mismatch",
@@ -2289,67 +2495,127 @@ describe("independent captured dropped-key evidence", () => {
 		expect(droppedKeyEvidence("pi-envoy.card-times", { ...state, slices: [[1, 1, filter]] }, ["old"])).toBeNull();
 	});
 
-	it("requires the captured dropped-key throw to cause the Hindsight history load", async () => {
-		await fixture(async (input, bytes, _lines, root) => {
-			const events = input.events as ReplayEvent[];
-			const query = path.join(root, "recall-query.json");
-			const state = path.join(root, "recall-state.json");
-			await Bun.write(query, JSON.stringify({ scope: "scope", texts: ["old"] }));
-			await Bun.write(
-				state,
-				JSON.stringify({
-					state: { texts: {}, scopes: {}, seen: Buffer.alloc(512, 255).toString("base64") },
-					purpose: "hindsight",
-				}),
-			);
-			events.push({
-				...base,
-				order: 3,
-				operation: 2,
-				parentOperation: 1,
-				kind: "operation",
-				point: "begin",
-				name: "SessionManager.readReducer",
-				reducer: "core.memory-recall",
-				queryFile: query,
-				snapshotFile: state,
-			});
-			events.push({
-				...base,
-				order: 4,
-				operation: 2,
-				kind: "throw",
-				reducer: "core.memory-recall",
-				errorId: 3,
-				caller: "reader",
-				reason: digest("unrelated"),
-			});
-			events.push({
-				...base,
-				order: 5,
-				operation: 3,
-				parentOperation: 1,
-				kind: "operation",
-				point: "begin",
-				name: "SessionManager.loadHistory",
-				causeErrorId: 3,
-			});
-			read(events, bytes, { start: 0, bytes: input.stop.cut.start }, 1, 3);
-			finish(events);
-			const baseline = await accountReplay(input);
-			expect(baseline.failures).toEqual([]);
-			expect(baseline.reads[0]!.cause).toBe("dropped-key");
-			await Bun.write(
-				state,
-				JSON.stringify({
-					state: { texts: { old: "scope" }, scopes: {}, seen: Buffer.alloc(512, 255).toString("base64") },
-					purpose: "hindsight",
-				}),
-			);
-			expect((await accountReplay(input)).failures.map(failure => failure.code)).toContain(
-				"yielded-range-outside-permission",
-			);
+	it("decides a dropped key from the stop's record state folded over the tail, never from the state the product captured", async () => {
+		const seen = Buffer.alloc(512, 255).toString("base64");
+		const recall = (texts: Record<string, string>) => ({ at: 0, scopes: {}, texts, seen });
+		const keptRow = ["old", "position", 1, null, false, false];
+		const cards = (rows: unknown[]) => ({
+			rows,
+			clock: 300_000_000,
+			slices: [[300_000_000, 1, Buffer.alloc(2048, 255).toString("base64")]],
 		});
+		const cardTimes: AnySessionReducer = {
+			id: "pi-envoy.card-times",
+			version: 1,
+			scope: "file",
+			retains: "the replay test's card rows",
+			init: () => cards([]),
+			step: () => {},
+			read: () => undefined,
+			validate: (_state: unknown): _state is unknown => true,
+		};
+		const plugins = new Map([[cardTimes.id, cardTimes]]);
+		/** A Hindsight history load that `reducer`'s throw starts, its record's state holding the key where `kept`. */
+		const load = async (reducer: string, kept: boolean, reducers?: ReadonlyMap<string, AnySessionReducer>) => {
+			const states = {
+				"core.memory-recall": encodeReducerState(recall(kept ? { old: "scope" } : {})),
+				"pi-envoy.card-times": encodeReducerState(cards(kept ? [keptRow] : [])),
+			};
+			let accounted: ReplayAccounting | undefined;
+			await fixture(
+				async (input, bytes, _lines, root) => {
+					const events = input.events as ReplayEvent[];
+					const query = path.join(root, "reader-query.json");
+					const captured = path.join(root, "reader-state.json");
+					const recallReader = reducer === "core.memory-recall";
+					await Bun.write(query, JSON.stringify(recallReader ? { scope: "scope", texts: ["old"] } : ["old"]));
+					// The state the product captured answers the opposite of the record's fold.
+					await Bun.write(
+						captured,
+						JSON.stringify({
+							state: recallReader ? recall(kept ? {} : { old: "scope" }) : cards(kept ? [] : [keptRow]),
+							purpose: "hindsight",
+						}),
+					);
+					events.push(
+						{
+							...base,
+							order: 3,
+							operation: 2,
+							parentOperation: 1,
+							kind: "operation",
+							point: "begin",
+							name: "SessionManager.readReducer",
+							reducer,
+							queryFile: query,
+							snapshotFile: captured,
+						},
+						{
+							...base,
+							order: 4,
+							operation: 2,
+							kind: "throw",
+							errorId: 3,
+							caller: "reader",
+							reason: digest("bound"),
+						},
+						{
+							...base,
+							order: 5,
+							operation: 3,
+							parentOperation: 1,
+							kind: "operation",
+							point: "begin",
+							name: "SessionManager.loadHistory",
+							causeErrorId: 3,
+						},
+						{
+							...base,
+							order: 6,
+							operation: 3,
+							kind: "load",
+							point: "begin",
+							loadId: 1,
+							reason: null,
+							causeErrorId: 3,
+						},
+					);
+					read(events, bytes, { start: 0, bytes: input.stop.cut.start }, 1, 3);
+					events.push({
+						...base,
+						order: events.at(-1)!.order + 1,
+						operation: 3,
+						kind: "load",
+						point: "end",
+						loadId: 1,
+						reason: null,
+					});
+					finish(events);
+					input.reducers = reducers;
+					accounted = await accountReplay(input);
+				},
+				[],
+				{ compaction: { parentId: "cut", resume: { cutEntryId: "cut", reducers: { digest: "", states } } } },
+			);
+			return {
+				codes: accounted!.failures.map(failure => failure.code),
+				causes: accounted!.reads.map(read => read.cause),
+			};
+		};
+		expect(await load("core.memory-recall", false)).toEqual({
+			codes: [],
+			causes: ["dropped-key:filter", "dropped-key:filter"],
+		});
+		expect((await load("core.memory-recall", true)).codes).toContain("hindsight-unexpected-history-load");
+		expect(await load("pi-envoy.card-times", false, plugins)).toEqual({
+			codes: [],
+			causes: ["dropped-key:slice", "dropped-key:slice"],
+		});
+		expect((await load("pi-envoy.card-times", true, plugins)).codes).toContain("hindsight-unexpected-history-load");
+		expect((await load("pi-envoy.card-times", false)).codes).toEqual([
+			"dropped-state-unfolded",
+			"hindsight-unexpected-history-load",
+		]);
 	});
 
 	it("gives a read inside a fence's history load that load's cause, and a read after the load ends its own", async () => {
@@ -2438,6 +2704,7 @@ describe("independent captured dropped-key evidence", () => {
 				databaseSessionFetches: 0,
 				databaseMetadataRows: 0,
 				boundaryBytes: 0,
+				blobFetches: [],
 			});
 		});
 	});

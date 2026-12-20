@@ -138,9 +138,11 @@ export function compactionPlan(input: ReplayCompactionPlanInput): ReplayCompacti
 		contextWindow - SPECULATION_LEAD_MIN_TOKENS,
 	);
 	const graceTokens = Math.max(0, graceCap - thresholdTokens);
-	const inputTokens = Math.floor(thresholdTokens + graceTokens) + 1;
-	if (!Number.isSafeInteger(inputTokens) || inputTokens >= contextWindow)
-		throw new Error("compaction-plan-no-headroom");
+	// After the turn the product takes the turn's own maintenance frees (pruned tool results) off the reported usage
+	// before it chooses between compacting now and a background speculation, so the usage sits as far past the grace
+	// band as the window allows.
+	const inputTokens = contextWindow - 1;
+	if (inputTokens <= thresholdTokens + graceTokens) throw new Error("compaction-plan-no-headroom");
 	return {
 		model,
 		usage: { input: inputTokens, output: 1, cacheRead: 0, cacheWrite: 0 },

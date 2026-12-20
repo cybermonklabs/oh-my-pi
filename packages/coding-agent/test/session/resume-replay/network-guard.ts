@@ -42,12 +42,23 @@ export function replayModelKey(model: Pick<Model, "provider" | "id">): string {
 	return `${model.provider}/${model.id}`;
 }
 
+/** A subprocess a guarded process spawned, as its environment reaches it. */
+export interface ReplaySpawn {
+	argv: string[];
+	/** Each proxy variable the subprocess's environment holds. */
+	proxy: Record<string, string>;
+	/** Whether that environment still holds NO_PROXY or no_proxy. */
+	noProxy: boolean;
+}
+
 export interface ReplayNetworkPolicy {
 	allowed: string[];
 	refusingProxy: string;
 	onRefusal(kind: string, target: string): void;
-	onSpawn(argv: readonly string[]): void;
+	onSpawn(spawn: ReplaySpawn): void;
 }
+
+const PROXY_VARIABLES = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"];
 
 type Callable = (this: unknown, ...args: unknown[]) => unknown;
 
@@ -151,8 +162,7 @@ export function installNetworkGuard(policy: ReplayNetworkPolicy): { fetch: typeo
 		const env = { ...(provided && typeof provided === "object" ? provided : process.env) } as Record<string, string>;
 		delete env.NO_PROXY;
 		delete env.no_proxy;
-		for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"])
-			env[key] = policy.refusingProxy;
+		for (const key of PROXY_VARIABLES) env[key] = policy.refusingProxy;
 		return env;
 	};
 	for (const [owner, names] of [
@@ -168,17 +178,29 @@ export function installNetworkGuard(policy: ReplayNetworkPolicy): { fetch: typeo
 					: typeof first === "object" && first !== null
 						? (Reflect.get(first, "cmd") as unknown[]).map(String)
 						: [String(first), ...(Array.isArray(args[1]) ? args[1].map(String) : [])];
-				policy.onSpawn(argv);
+				let env: Record<string, string>;
 				if (owner === Bun && !Array.isArray(first) && typeof first === "object" && first !== null) {
-					args[0] = { ...first, env: subprocessEnv(Reflect.get(first, "env")) };
+					env = subprocessEnv(Reflect.get(first, "env"));
+					args[0] = { ...first, env };
 				} else {
 					const index = owner === Bun || !Array.isArray(args[1]) ? 1 : 2;
 					const options = args[index];
 					// A callback in the options slot (exec(cmd, callback)) moves one place right.
-					if (options && typeof options === "object")
-						args[index] = { ...options, env: subprocessEnv(Reflect.get(options, "env")) };
-					else args.splice(index, 0, { env: subprocessEnv(undefined) });
+					if (options && typeof options === "object") {
+						env = subprocessEnv(Reflect.get(options, "env"));
+						args[index] = { ...options, env };
+					} else {
+						env = subprocessEnv(undefined);
+						args.splice(index, 0, { env });
+					}
 				}
+				policy.onSpawn({
+					argv,
+					proxy: Object.fromEntries(
+						PROXY_VARIABLES.filter(key => key in env).map(key => [key, env[key]!] as const),
+					),
+					noProxy: "NO_PROXY" in env || "no_proxy" in env,
+				});
 				return original.apply(this, args);
 			});
 		}

@@ -16,9 +16,18 @@ import { EventBus } from "../../../src/utils/event-bus";
 import { assistant } from "../resume-tail-fixture";
 import { ReplayPositionOracle } from "./position-oracle";
 import { scanReplayFile } from "./prefix-storage";
-import type { ReplayCompactionProof, ReplayLine, ReplayManifest, ReplayProcessInput, ReplayStop } from "./contracts";
+import type {
+	ReplayCompactionProof,
+	ReplayEvent,
+	ReplayLine,
+	ReplayManifest,
+	ReplayProcessInput,
+	ReplayStop,
+} from "./contracts";
+import { loadPlugins } from "./common";
 import { REPLAY_CONTROLS, type ReplayControlName, replayControl, replayRunIdentity, replaySwitch } from "./controls";
 import { replayDiscoveryOverlay } from "./discovery-overlay";
+import type { ReplaySpawn } from "./network-guard";
 import { digest } from "./process-observer";
 import {
 	proveReplayCompaction,
@@ -35,6 +44,15 @@ import { evaluateReplayStop, type ReplayStopReceipt, type ReplayVerdictRun, verd
 const enabled = process.env.OMP_TEST_REPLAY_SMOKE === "1";
 
 const KEPT_QUESTION = "Synthetic kept question.";
+
+/** Each subprocess a way's process spawned, as its spawn snapshot records it. */
+function replaySpawns(events: readonly ReplayEvent[]): ReplaySpawn[] {
+	return events.flatMap(event =>
+		event.kind === "status" && event.name === "spawn" && event.file
+			? [JSON.parse(fs.readFileSync(event.file, "utf8")) as ReplaySpawn]
+			: [],
+	);
+}
 
 /** The synthetic session through the turn before its compaction, as `cwd`'s manager writes it into `sessions`. */
 async function writeSyntheticExport(
@@ -337,6 +355,7 @@ async function smokeReplay(
 		{ way: "full" as const, dir: "full", control: "" as const },
 		...(switched ? [{ way: "partial" as const, dir: "baseline", control: "" as const }] : []),
 	];
+	const loaded = await loadPlugins(root);
 	try {
 		const processed: ReplayVerdictRun[] = [];
 		for (const [index, { way, dir, control: planted }] of ways.entries()) {
@@ -385,9 +404,25 @@ async function smokeReplay(
 					events,
 					backend,
 					partLayoutFile: input.partLayoutFile ?? undefined,
-					sessionPath: replaySessionFile(processDir, manifest.sessionId),
+					sessionPath: replaySessionFile(processDir, manifest),
+					reducers: loaded.reducers,
 				});
 				processed.push({ result, events, accounting });
+				// pi-legion takes the session id from the session file's name and spawns `jj config path --user` at the
+				// open; the spawn goes out with the refusing proxy, and no NO_PROXY, in its environment.
+				const proxy = services.config.refusingProxy;
+				expect(replaySpawns(events)).toContainEqual({
+					argv: ["jj", "config", "path", "--user"],
+					proxy: {
+						HTTP_PROXY: proxy,
+						HTTPS_PROXY: proxy,
+						ALL_PROXY: proxy,
+						http_proxy: proxy,
+						https_proxy: proxy,
+						all_proxy: proxy,
+					},
+					noProxy: false,
+				});
 			} finally {
 				await services.stop();
 			}

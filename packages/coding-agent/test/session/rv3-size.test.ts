@@ -1,7 +1,11 @@
 /**
  * The five-day integration fixture loads the actual pi-envoy and pi-legion declarations in a separate process.
  * Without explicit plugin paths it skips rather than substituting modeled relay rules. Every four-hour record
- * must retain its id set, fit the writer's byte cap and have no resumeLeftOut marker.
+ * must retain its id set, fit the writer's byte cap and have no resumeLeftOut marker. The plugins must lie in one Git
+ * checkout with no change, whose commit the run's receipt records; under a Legion-commit control
+ * (OMP_TEST_REPLAY_CONTROL) the checkout's commit must be that control's verified patch, and the records are built
+ * under the head's plugin reducers less exactly the one it removes. Each five-day run writes its receipt to
+ * OMP_TEST_RESUME_SIZE_RECEIPT.
  * The cap boundary uses fixed entry ids: a record of exactly
  * 262,144 bytes is written whole and without a warning, one of 262,145 is written without its id set, and one that is
  * over the cap without its id set is left out, each of the two with its warning; those sessions use fixed entry ids.
@@ -56,11 +60,21 @@ import {
 	turnPersistenceReducer,
 } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { logger, stringifyDeepJson, TempDir } from "@oh-my-pi/pi-utils";
-import type { PluginSizeFixtureResult } from "./resume-replay/plugin-size-fixture";
+import { $ } from "bun";
+import { replayControlPatchFile } from "./resume-replay/controls";
+import {
+	declaredAsHead,
+	PLUGIN_REDUCERS,
+	type PluginSizeFixtureResult,
+	pluginSizeReceipt,
+	rowFaults,
+} from "./resume-replay/plugin-size-fixture";
 
 const START = Date.parse("2026-12-01T00:00:00.000Z");
 const SIZE_FIXTURE = path.join(import.meta.dir, "resume-replay/plugin-size-fixture.ts");
 const SIZE_PLUGINS = (process.env.OMP_TEST_RESUME_EXTENSIONS ?? "").split(path.delimiter).filter(Boolean);
+const SIZE_CONTROL = process.env.OMP_TEST_REPLAY_CONTROL ?? "";
+const SIZE_RECEIPT = process.env.OMP_TEST_RESUME_SIZE_RECEIPT;
 afterEach(() => setSystemTime());
 
 function assistant(text: string): AssistantMessage {
@@ -86,7 +100,11 @@ function assistant(text: string): AssistantMessage {
 /** The record's bytes as `buildResumeRecord` measures them. */
 const writerBytes = (record: unknown) => Buffer.byteLength(stringifyDeepJson(record) ?? "", "utf8");
 
-async function pluginSizeFixture(mode: "source" | "five-day", plugins: readonly string[] = SIZE_PLUGINS) {
+async function pluginSizeFixture(
+	mode: "source" | "five-day",
+	plugins: readonly string[] = SIZE_PLUGINS,
+	control = SIZE_CONTROL,
+) {
 	using dir = TempDir.createSync("@omp-plugin-record-size-");
 	const root = dir.path();
 	const child = Bun.spawn([process.execPath, SIZE_FIXTURE, mode, root, ...plugins], {
@@ -105,6 +123,7 @@ async function pluginSizeFixture(mode: "source" | "five-day", plugins: readonly 
 			DISPATCH_STATE_DIR: path.join(root, "dispatch"),
 			LEGION_STATE_DIR: path.join(root, "legion-state"),
 			LEGION_WORKSPACE: root,
+			OMP_TEST_REPLAY_CONTROL: control,
 		},
 		stdin: "ignore",
 		stdout: "pipe",
@@ -134,20 +153,7 @@ function assertPluginSizeFixture(result: PluginSizeFixtureResult, hours: number)
 	expect(result.followChanges).toBe(Math.floor((hours + 4) / 6));
 	expect(result.phaseReminders).toBe(result.followChanges);
 	expect(result.rows).toHaveLength(hours / 4);
-	for (const [index, row] of result.rows.entries()) {
-		expect(row.hour).toBe((index + 1) * 4);
-		expect(row.record).toBe(true);
-		expect(row.idSet).toBe(true);
-		expect(row.idSetCoversPrefix).toBe(true);
-		expect(row.resumeLeftOut).toBe(false);
-		expect(row.bytes).toBeDefined();
-		expect(row.bytes!).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES);
-		expect(row.differ).toEqual([]);
-		expect(row.rawPluginCopies).toBe(0);
-		expect(row.reducerCount).toBe(result.reducers.length);
-		expect(row.answerRecords).toBe(1);
-		expect(row.answerAnchorFenced).toBe(true);
-	}
+	expect(result.rows.map((row, index) => rowFaults(row, index, result))).toEqual(result.rows.map(() => []));
 }
 
 describe("the actual-plugin record size fixture", () => {
@@ -155,6 +161,146 @@ describe("the actual-plugin record size fixture", () => {
 		const run = await pluginSizeFixture("source", []);
 		expect(run.exitCode).toBe(1);
 		expect(JSON.parse(run.stdout)).toEqual({ failure: "plugin-input" });
+	});
+
+	describe("takes plugins only from a checkout that pins the rules a run used, and records the tree it saw", () => {
+		/** Git with no configuration but this checkout's, so no pod setting or hook changes a commit. */
+		const git = (cwd: string, ...args: string[]) =>
+			$`git -c user.name=fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false ${args}`
+				.cwd(cwd)
+				.env({ PATH: process.env.PATH ?? "", HOME: cwd, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" })
+				.quiet();
+		const patchFile = replayControlPatchFile("legion-phase-stall-removed");
+		/**
+		 * Stand-in pi-envoy and pi-legion entries under `root`, neither of which loads as a plugin; pi-legion's holds the
+		 * lines the phase-stall control's one hunk changes, at the line it names.
+		 */
+		const standIns = async (root: string) => {
+			const lines = (await Bun.file(patchFile).text()).split("\n");
+			const hunk = lines.findIndex(line => line.startsWith("@@ "));
+			const start = Number(/^@@ -(\d+)/.exec(lines[hunk]!)![1]);
+			const changed = lines
+				.slice(hunk + 1)
+				.filter(line => line.startsWith(" ") || line.startsWith("-"))
+				.map(line => line.slice(1));
+			const plugins = ["pi-envoy/extensions/envoy.ts", "pi-legion/extensions/legion.ts"].map(file =>
+				path.join(root, "packages", file),
+			);
+			await Bun.write(plugins[0]!, "export default function plugin() {}\n");
+			const before = Array.from({ length: start - 1 }, (_, n) => `// ${n + 1}`);
+			await Bun.write(plugins[1]!, `${[...before, ...changed].join("\n")}\n`);
+			return plugins;
+		};
+		const committed = async (root: string) => {
+			const plugins = await standIns(root);
+			await git(root, "init", "-q");
+			await git(root, "add", "-A");
+			await git(root, "commit", "-qm", "plugins");
+			return plugins;
+		};
+		const controlCommit = async (root: string) => {
+			const plugins = await committed(root);
+			await git(
+				root,
+				"commit",
+				"-q",
+				"--allow-empty",
+				"-m",
+				"replay control legion-phase-stall-removed",
+				"-m",
+				`Replay-Control: legion-phase-stall-removed\nReplay-Control-Patch: ${"0".repeat(64)}`,
+			);
+			return plugins;
+		};
+		const verifiedControl = async (root: string) => {
+			const plugins = await committed(root);
+			await git(root, "apply", patchFile);
+			await git(root, "add", "-A");
+			const digest = new Bun.CryptoHasher("sha256").update(await Bun.file(patchFile).bytes()).digest("hex");
+			await git(
+				root,
+				"commit",
+				"-q",
+				"-m",
+				"replay control legion-phase-stall-removed",
+				"-m",
+				`Replay-Control: legion-phase-stall-removed\nReplay-Control-Patch: ${digest}`,
+			);
+			return plugins;
+		};
+
+		const planted = { control: { name: "legion-phase-stall-removed" } };
+		it.each([
+			["outside any Git checkout", standIns, "", "plugin-tree-unknown", { commit: null }],
+			[
+				"with a change not committed",
+				async (root: string) => {
+					const plugins = await committed(root);
+					await Bun.write(path.join(root, "packages/pi-legion/extensions/extra.ts"), "export {};\n");
+					return plugins;
+				},
+				"",
+				"plugin-tree-unclean",
+				{ clean: false },
+			],
+			["at a control commit when no control is named", controlCommit, "", "control-commit-unexpected", planted],
+			[
+				"without the commit of the control named",
+				committed,
+				"legion-phase-stall-removed",
+				"control-commit-missing",
+				{ clean: true, control: null },
+			],
+			[
+				"at a commit that is not its control's patch",
+				controlCommit,
+				"legion-phase-stall-removed",
+				"control-patch-unverified",
+				planted,
+			],
+			[
+				"at the verified commit of the control named, going on to load the plugins",
+				verifiedControl,
+				"legion-phase-stall-removed",
+				"plugin-load",
+				{ clean: true, control: { name: "legion-phase-stall-removed", patch: "verified" } },
+			],
+			["under a control that removes no plugin reducer", committed, "range-from-zero", "control-unsupported", null],
+			["under a control the harness does not define", committed, "no-such-control", "control-unknown", null],
+		] as const)("%s", async (_name, setup, control, failure, legion) => {
+			using dir = TempDir.createSync("@omp-plugin-tree-");
+			const plugins = await setup(dir.path());
+			const run = await pluginSizeFixture("source", plugins, control);
+			expect(run.exitCode).toBe(1);
+			const receipt = pluginSizeReceipt(run.stdout, control, plugins);
+			expect(receipt.failure).toBe(failure);
+			if (legion === null) expect(receipt.trees).toBeNull();
+			else expect(receipt.trees?.legion).toMatchObject(legion);
+		});
+	});
+
+	it("accepts the head's plugin reducers less exactly the one a control removes", () => {
+		const declared = (ids: readonly string[]) => new Map(ids.map(id => [id, {}]));
+		const registered = (ids: readonly string[]) =>
+			ids.map(id => ({ id, owner: `/legion/${id}.ts`, moduleHash: "0".repeat(64) }));
+		const stall = "pi-legion.phase-stall";
+		const less = PLUGIN_REDUCERS.filter(id => id !== stall);
+		const lessAnswers = less.filter(id => id !== "pi-envoy.answers");
+		const extra = [...PLUGIN_REDUCERS, "pi-envoy.extra"];
+		expect(declaredAsHead(declared(PLUGIN_REDUCERS), registered(PLUGIN_REDUCERS), [])).toBe(true);
+		expect(declaredAsHead(declared(less), registered(less), [stall])).toBe(true);
+		// The removed reducer still declared, or still registered.
+		expect(declaredAsHead(declared(PLUGIN_REDUCERS), registered(PLUGIN_REDUCERS), [stall])).toBe(false);
+		expect(declaredAsHead(declared(less), registered(PLUGIN_REDUCERS), [stall])).toBe(false);
+		// Another reducer gone too, or gone with no control.
+		expect(declaredAsHead(declared(lessAnswers), registered(lessAnswers), [stall])).toBe(false);
+		expect(declaredAsHead(declared(less), registered(less), [])).toBe(false);
+		// A reducer the head does not declare, or one registered without its module's hash.
+		expect(declaredAsHead(declared(extra), registered(extra), [])).toBe(false);
+		const unhashed = registered(PLUGIN_REDUCERS).map(item =>
+			item.id === stall ? { ...item, moduleHash: undefined } : item,
+		);
+		expect(declaredAsHead(declared(PLUGIN_REDUCERS), unhashed, [])).toBe(false);
 	});
 
 	it.skipIf(SIZE_PLUGINS.length === 0)(
@@ -173,17 +319,11 @@ describe.skipIf(SIZE_PLUGINS.length === 0)(
 	() => {
 		it("keeps all 30 records with their id sets within the writer cap and preserves actual reader answers", async () => {
 			const run = await pluginSizeFixture("five-day");
+			const receipt = pluginSizeReceipt(run.stdout, SIZE_CONTROL, SIZE_PLUGINS);
+			if (SIZE_RECEIPT) await Bun.write(SIZE_RECEIPT, `${JSON.stringify(receipt)}\n`);
+			console.log(`PLUGIN_RECORD_SIZE ${JSON.stringify(receipt)}`);
 			expect(run.exitCode, `${run.stdout}\n${run.stderr}`).toBe(0);
-			const result = JSON.parse(run.stdout) as PluginSizeFixtureResult;
-			assertPluginSizeFixture(result, 120);
-			console.log(
-				`PLUGIN_RECORD_SIZE ${JSON.stringify({
-					hours: result.hours,
-					cards: result.cards,
-					declarations: result.declarations,
-					rows: result.rows,
-				})}`,
-			);
+			assertPluginSizeFixture(JSON.parse(run.stdout) as PluginSizeFixtureResult, 120);
 		}, 300_000);
 	},
 );

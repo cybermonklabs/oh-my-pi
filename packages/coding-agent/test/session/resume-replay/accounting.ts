@@ -1,7 +1,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ConcatSink } from "@oh-my-pi/pi-utils";
-import type { SessionEntry } from "../../../src/session/session-entries";
+import { coreSessionReducers } from "../../../src/session/core-reducers";
+import type { ResumeRecord, SessionEntry } from "../../../src/session/session-entries";
+import { type AnySessionReducer, foldSessionReducer } from "../../../src/session/session-reducers";
 import type {
 	ByteRange,
 	DatabaseEvent,
@@ -86,6 +88,7 @@ export const REPLAY_ACCOUNTING_FAILURE_CODES = [
 	"storage-request-range-invalid",
 	"database-path-mismatch",
 	"dropped-state-invalid",
+	"dropped-state-unfolded",
 	"guard-prefix-read",
 	"storage-batch-not-authorized",
 	"storage-path-mismatch",
@@ -106,6 +109,8 @@ interface Mutation {
 interface Permission {
 	ordinary: ByteRange[];
 	named: ByteRange[];
+	/** Whether adjacent named lines may be read joined: `core.memory-transcript`'s may, another reducer's one at a time. */
+	namedJoined: boolean;
 	mutations: Map<string, { range: ByteRange; limit: number }>;
 	wholeCause: string | null;
 	claimStream: boolean;
@@ -119,6 +124,14 @@ interface Operation {
 	query: unknown;
 	snapshot: ReplayOperationSnapshot | null;
 	permission: Permission;
+	/** How many entries of the tail the session held when the operation began. */
+	tailAt: number;
+	/** What its reducer's state at its read shows of a dropped key, once asked: see `droppedEvidence`. */
+	evidence?: {
+		found: DroppedKeyEvidence | null;
+		failure?: "dropped-state-unfolded" | "dropped-state-invalid";
+		reported?: boolean;
+	};
 	ended: boolean;
 }
 
@@ -157,6 +170,7 @@ interface Execution {
 const emptyPermission = (): Permission => ({
 	ordinary: [],
 	named: [],
+	namedJoined: false,
 	mutations: new Map(),
 	wholeCause: null,
 	claimStream: false,
@@ -254,6 +268,26 @@ function contained(range: ByteRange, allowed: readonly ByteRange[]): boolean {
 	return covered(range, allowed) === range.bytes;
 }
 
+/**
+ * Whether a range read of `requested` reads only lines the permission's reducer state names: `core.memory-transcript`'s
+ * one by one or adjacent ones joined, any other reducer's exactly one.
+ */
+function namedRead(requested: ByteRange, permission: Permission): boolean {
+	return permission.namedJoined
+		? contained(requested, permission.named)
+		: permission.named.some(line => exact(line, requested));
+}
+
+/**
+ * The stored window an exact-range, from or chunk-start statement selects: from its bound offset to its bound end, or
+ * its offset plus its bound take. Null where it bound neither, as the bytes it returns then have no known start.
+ */
+function boundWindow(bounds: DatabaseEvent["bounds"]): ByteRange | null {
+	const offset = bounds?.offset;
+	const until = bounds?.end ?? (offset === undefined || bounds?.take === undefined ? undefined : offset + bounds.take);
+	return offset === undefined || until === undefined ? null : { start: offset, bytes: until - offset };
+}
+
 function filterHit(filter: unknown, key: string): boolean {
 	if (filter === "") return false;
 	if (typeof filter !== "string") return false;
@@ -292,11 +326,18 @@ function droppedMessageKey(value: unknown, key: string): boolean {
 	return inSpan && filterHit(dropped.filter, key);
 }
 
-export function droppedKeyEvidence(
-	reducer: string,
-	captured: unknown,
-	requested: unknown,
-): "dropped" | "filter" | "slice" | "span" | null {
+export type DroppedKeyEvidence = "dropped" | "filter" | "slice" | "span";
+
+/** The reducers whose state `droppedKeyEvidence` reads: another reducer's state shows no dropped key. */
+const DROPPED_KEY_REDUCERS: Record<string, true> = {
+	"core.memory-recall": true,
+	"pi-envoy.card-times": true,
+	"pi-envoy.handled-attempts": true,
+	"pi-envoy.answers-takes": true,
+	"pi-envoy.answers": true,
+};
+
+export function droppedKeyEvidence(reducer: string, captured: unknown, requested: unknown): DroppedKeyEvidence | null {
 	const state = replayObject(captured);
 	const query = replayObject(requested);
 	if (!state) return null;
@@ -542,6 +583,7 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 		databaseSessionFetches: 0,
 		databaseMetadataRows: 0,
 		boundaryBytes: 0,
+		blobFetches: [],
 	};
 	const identity = input.events[0];
 	if (identity?.way === "full") return result;
@@ -613,6 +655,12 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 	const slotRewrites: { order: number; file: string | null }[] = [];
 	const positions: ReplayPositionReader = input.positions ?? new ReplayPositionOracle();
 	const doubts = new ReplayDoubtOracle({ retainBodies: false });
+	const reducers = new Map<string, AnySessionReducer>(coreSessionReducers().map(([reducer]) => [reducer.id, reducer]));
+	for (const [id, reducer] of input.reducers ?? []) reducers.set(id, reducer);
+	/** The session's entries from the cut on, in file order: the stored tail, then each write once the session holds it. */
+	const tail: SessionEntry[] = [];
+	/** The stop's resume record, as its compaction line stores it. */
+	let record: ResumeRecord | null = null;
 	let storedEnd = stop.end;
 	let walkStopId: string | null = null;
 	let index = -1;
@@ -652,6 +700,7 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 					if (entry.type !== "session") {
 						positions.step(entry as unknown as SessionEntry, line);
 						doubts.step(entry);
+						if (tail.length > 0 || line.id === stop.cut.id) tail.push(entry as unknown as SessionEntry);
 						const mutation = mutationOf(entry, line);
 						if (mutation) mutations.push(mutation);
 						if (
@@ -670,6 +719,8 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 						const kept =
 							entry.firstKeptEntryId === "" ? entry.providerReplayThroughEntryId : entry.firstKeptEntryId;
 						walkStopId = typeof kept === "string" && kept !== "" ? kept : line.id;
+						const resume = replayObject(entry.resume);
+						if (resume) record = resume as unknown as ResumeRecord;
 					}
 					begin = at + 1;
 				}
@@ -801,6 +852,7 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 	const operations = new Map<number, Operation>();
 	const reads = new Map<number, Read>();
 	const executions = new Map<string, Execution>();
+	const blobFetches = new Map<string, { digest: string; bytes: number; fetches: number }>();
 	const ordinarySeen = new Map<string, ByteRange[]>();
 	const streamReturns = new Map<string, { readId: number; window: ByteRange; head: boolean; range: ByteRange }[]>();
 	const mutationSeen = new Map<string, number>();
@@ -833,6 +885,58 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 		}
 		return chain;
 	};
+	/**
+	 * `reducerId`'s state after the first `held` entries of the tail: the stop's record state, folded by the head's
+	 * reducer over them along the branch to the newest of them.
+	 */
+	const foldAt = (reducerId: string, held: number): unknown => {
+		const reducer = reducers.get(reducerId);
+		const base = record;
+		if (!reducer || !base || base.cutEntryId !== stop.cut.id) throw new Error("replay-reducer-unfoldable");
+		const entries = tail.slice(0, held);
+		const byId = new Map(entries.map(entry => [entry.id, entry]));
+		const branch: SessionEntry[] = [];
+		for (let entry = entries.at(-1); entry && branch.length < entries.length;) {
+			branch.push(entry);
+			if (entry.id === stop.cut.id) break;
+			entry = entry.parentId === null ? undefined : byId.get(entry.parentId);
+		}
+		if (branch.at(-1)?.id !== stop.cut.id) throw new Error("replay-tail-branch-unknown");
+		return foldSessionReducer(reducer, entries, branch.reverse(), { record: base, start: 0 });
+	};
+	/**
+	 * What the state of `owner`'s reducer at its read shows of a dropped key the read asked about: the stop's record
+	 * state folded over the tail the session held when the reader began, never the state the product captured. A state
+	 * the head's reducer cannot fold there fails a read whose permission the answer decides (`decides`).
+	 */
+	const droppedEvidence = (owner: Operation, event: ReplayEvent, decides: boolean): DroppedKeyEvidence | null => {
+		const reducer = owner.event.reducer;
+		if (reducer === undefined || !DROPPED_KEY_REDUCERS[reducer]) return null;
+		const reader =
+			ancestry(owner).find(
+				candidate => candidate.event.reducer === reducer && candidate.event.queryFile !== undefined,
+			) ?? owner;
+		if (!reader.evidence) {
+			let state: unknown;
+			try {
+				state = foldAt(reducer, reader.tailAt);
+			} catch {
+				reader.evidence = { found: null, failure: "dropped-state-unfolded" };
+			}
+			if (!reader.evidence)
+				try {
+					reader.evidence = { found: droppedKeyEvidence(reducer, state, reader.query) };
+				} catch {
+					reader.evidence = { found: null, failure: "dropped-state-invalid" };
+				}
+		}
+		const evidence = reader.evidence;
+		if (evidence.failure && !evidence.reported && (decides || evidence.failure === "dropped-state-invalid")) {
+			evidence.reported = true;
+			fail(evidence.failure, event);
+		}
+		return evidence.found;
+	};
 	const permissionFor = (
 		event: OperationEvent,
 		query: unknown,
@@ -862,9 +966,8 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 			permission.claimStream = parent.permission.claimStream;
 			permission.epoch = parent.permission.epoch;
 		}
-		if (snapshot)
-			permission.named.push(...namedRanges(snapshot.state, lines, event.reducer === "core.memory-transcript"));
-		if (event.reducer !== "core.memory-transcript" && permission.named.length > 1) permission.named = [];
+		permission.namedJoined = event.reducer === "core.memory-transcript";
+		if (snapshot) permission.named.push(...namedRanges(snapshot.state, lines, permission.namedJoined));
 		if (!hindsight) return permission;
 		if (position.position.kind === "entry") {
 			if (position.position.line.start < stop.cut.start)
@@ -952,14 +1055,8 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 				if (!causal) return null;
 				const owner = cause.operation;
 				if (owner?.event.reducer && owner.event.reducer !== "core.memory-transcript") {
-					let evidence: string | null = null;
-					try {
-						evidence = droppedKeyEvidence(owner.event.reducer, owner.snapshot?.state, owner.query);
-					} catch {
-						fail("dropped-state-invalid", event);
-					}
-					if (evidence) return `dropped-key:${evidence}`;
-					return null;
+					const evidence = droppedEvidence(owner, event, permission.hindsight);
+					return evidence ? `dropped-key:${evidence}` : null;
 				}
 				if (permission.wholeCause) return permission.wholeCause;
 			}
@@ -969,14 +1066,7 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 				const linked = owner.event.causeErrorId;
 				if (linked !== undefined && throws.has(linked)) {
 					const cause = throws.get(linked)!.operation;
-					if (cause?.event.reducer) {
-						try {
-							if (droppedKeyEvidence(cause.event.reducer, cause.snapshot?.state, cause.query))
-								return "dropped-key";
-						} catch {
-							fail("dropped-state-invalid", event);
-						}
-					}
+					if (cause?.event.reducer && droppedEvidence(cause, event, permission.hindsight)) return "dropped-key";
 				}
 			}
 		return permission.held ? null : permission.wholeCause;
@@ -994,7 +1084,7 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 			return purpose === "lease-header" ? "lease-claim" : "header";
 		}
 		if (purpose === "open-walk") return walk ? "walk" : undefined;
-		if (requested && /range/i.test(event.method) && contained(requested, permission.named)) return "named-line";
+		if (requested && /range/i.test(event.method) && namedRead(requested, permission)) return "named-line";
 		if (requested && [...permission.mutations.values()].some(exception => exact(exception.range, requested)))
 			return "set-aside";
 		if (permission.claimStream || fullCause(event, operation, permission) !== null) return "counted";
@@ -1062,6 +1152,7 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 			lines.set(entry.id, event.stored);
 			positions.step(entry as unknown as SessionEntry, event.stored);
 			doubts.step(entry);
+			tail.push(entry as unknown as SessionEntry);
 			const mutation = mutationOf(entry, event.stored);
 			if (mutation) mutations.push(mutation);
 			const nowUnfinished = positions.snapshot(manifest.scope).unfinishedId;
@@ -1183,6 +1274,7 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 					query,
 					snapshot,
 					permission: permissionFor(event, query, snapshot),
+					tailAt: tail.length,
 					ended: false,
 				});
 			} else {
@@ -1219,8 +1311,10 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 		if (event.kind === "open") {
 			if (event.path === "partial") openedPartial = true;
 			else {
+				// A fence or a hook without a reducer that turns the open into a full read is the open's counted whole read;
+				// R6's rule at an eligible stop, the clock or digest guard, and a refusal with no named cause fail.
 				const allowed =
-					event.cause !== "clock" && event.cause !== "digest" && !(stop.eligible && event.cause === "tail-rule");
+					event.cause === "fence" || event.cause === "hook" || (event.cause === "tail-rule" && !stop.eligible);
 				addVirtual(event, `full-open:${event.cause}`, allowed);
 				if (!allowed) fail("forbidden-full-open", event);
 			}
@@ -1248,9 +1342,10 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 						)
 					: null;
 			const allowed = !operation?.permission.hindsight || !operation.permission.held || counted !== null;
-			addVirtual(event, "history-load", allowed);
+			const cause = counted ?? "history-load";
+			addVirtual(event, cause, allowed);
 			if (!allowed) fail("hindsight-unexpected-history-load", event);
-			loads.set(event.loadId, { event, cause: counted ?? "history-load", allowed });
+			loads.set(event.loadId, { event, cause, allowed });
 			continue;
 		}
 		if (event.kind === "load") {
@@ -1431,7 +1526,7 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 							!cause &&
 							rangeRead &&
 							read.event.requested &&
-							contained(read.event.requested, permission.named) &&
+							namedRead(read.event.requested, permission) &&
 							contained(range, [read.event.requested])
 						)
 							cause = "named-lines";
@@ -1491,6 +1586,20 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 						read.classification.cause = cause;
 						if (read.classification.whole) result.wholeSessionRead = true;
 					}
+					// Hindsight's recall and retain read stored bytes only from the position's entry to the cut, the session
+					// holding the tail after it since the open: past the cut only a counted whole read or a named line.
+					if (
+						read.permission.hindsight &&
+						range.bytes > 0 &&
+						end(range) > stop.cut.start &&
+						read.exempt !== "counted" &&
+						!(read.classification.whole && read.classification.allowed) &&
+						!(read.exempt === "named-line" && read.event.requested && contained(range, [read.event.requested]))
+					) {
+						read.classification.allowed = false;
+						read.classification.cause = "unpermitted-after-cut";
+						fail("yielded-range-outside-permission", event);
+					}
 				} else {
 					read.ended = true;
 					if (read.permission.hindsight && (lease === null || lease !== read.claim))
@@ -1500,6 +1609,27 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 			continue;
 		}
 		if (event.kind !== "database") continue;
+		if (event.queryKind === "readBlobs" || event.source === "blob") {
+			// Blob-table content lies in no transcript range: each row is posted by content digest, outside the range,
+			// join and layout rules.
+			if (event.point !== "row") continue;
+			const blob = event.blob;
+			const fetched = blob && blobFetches.get(blob.digest);
+			if (
+				event.queryKind !== "readBlobs" ||
+				event.source !== "blob" ||
+				!blob ||
+				blob.digest === "" ||
+				!Number.isSafeInteger(blob.bytes) ||
+				blob.bytes < 0 ||
+				(event.payloads?.length ?? 0) > 0 ||
+				(fetched && fetched.bytes !== blob.bytes)
+			)
+				fail("database-row-opaque", event);
+			else if (fetched) fetched.fetches++;
+			else blobFetches.set(blob.digest, { digest: blob.digest, bytes: blob.bytes, fetches: 1 });
+			continue;
+		}
 		if (event.point === "row") {
 			if (event.source === "part") result.databasePartFetches++;
 			if (event.source === "session-content") result.databaseSessionFetches++;
@@ -1607,18 +1737,9 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 		let part = parts.find(candidate => candidate.source === event.source && candidate.start === event.partStart);
 		let projection: ByteRange | null = null;
 		if (projectedRange) {
-			const requested = read?.event.requested;
-			const offset = bounds?.offset ?? requested?.start;
-			const until =
-				bounds?.end ??
-				(offset !== undefined && bounds?.take !== undefined
-					? offset + bounds.take
-					: requested
-						? end(requested)
-						: undefined);
-			if (offset === undefined || until === undefined) fail("database-projection-bounds-missing", event);
+			const wanted = boundWindow(bounds);
+			if (!wanted) fail("database-projection-bounds-missing", event);
 			else {
-				const wanted = { start: offset, bytes: until - offset };
 				const projected = parts.filter(
 					candidate => candidate.source === "session-content" || overlap(candidate, wanted),
 				);
@@ -1642,11 +1763,13 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 					? 0
 					: (headerSnapshots.get(event.path)?.bytes ?? 0);
 		const full = { start: 0, bytes: storedSize };
-		let allowed = [
-			...permission.ordinary,
-			...(/range/i.test(read?.event.method ?? "") ? permission.named : []),
-			{ start: stop.cut.start, bytes: storedEnd - stop.cut.start },
-		];
+		const named =
+			read && /range/i.test(read.event.method)
+				? permission.namedJoined
+					? permission.named
+					: permission.named.filter(line => read.event.requested !== null && exact(line, read.event.requested))
+				: [];
+		let allowed = [...permission.ordinary, ...named];
 		for (const exception of permission.mutations.values())
 			if (read?.event.requested && exact(read.event.requested, exception.range)) allowed.push(exception.range);
 		if (purpose === "lookup-header" || purpose === "lease-header" || purpose === "open-header")
@@ -1740,19 +1863,12 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 					kind === "readFrom" ||
 					kind === "from"
 				) {
-					const offset = bounds?.offset ?? read?.event.requested?.start;
-					const until =
-						bounds?.end ??
-						(offset !== undefined && bounds?.take !== undefined
-							? offset + bounds.take
-							: read?.event.requested
-								? end(read.event.requested)
-								: undefined);
-					if (offset === undefined || until === undefined) fail("database-projection-bounds-missing", event);
+					const wanted = boundWindow(bounds);
+					if (!wanted) fail("database-projection-bounds-missing", event);
 					else {
 						// A read from past the stored end (the product's size probe asks from Number.MAX_SAFE_INTEGER) returns nothing, at the end.
-						const start = Math.max(Math.min(offset, storedSize), part.start);
-						expected = { start, bytes: Math.max(0, Math.min(end(part), until) - start) };
+						const start = Math.max(Math.min(wanted.start, storedSize), part.start);
+						expected = { start, bytes: Math.max(0, Math.min(end(part), end(wanted)) - start) };
 						if (payload.column !== (kind === "readChunksStart" || kind === "chunks-start" ? "head" : "bytes"))
 							fail("database-projection-mismatch", event);
 					}
@@ -1814,5 +1930,6 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 		if (!linkedMismatch.has(errorId)) fail("stream-mismatch-unlinked", mismatch);
 	for (const execution of executions.values())
 		if (!execution.ended) fail("database-execution-unfinished", execution.event);
+	result.blobFetches = [...blobFetches.values()];
 	return result;
 }

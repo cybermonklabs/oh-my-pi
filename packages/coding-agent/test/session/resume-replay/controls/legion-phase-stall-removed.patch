@@ -1,3 +1,4 @@
+diff --git a/packages/pi-legion/extensions/legion.ts b/packages/pi-legion/extensions/legion.ts
 --- a/packages/pi-legion/extensions/legion.ts
 +++ b/packages/pi-legion/extensions/legion.ts
 @@ -225,7 +225,11 @@
