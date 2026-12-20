@@ -974,6 +974,32 @@ class LostAcknowledgementThenWrite extends FileSessionStorage {
 }
 
 /**
+ * File storage whose next atomic publish lands and then fails, as a lost acknowledgement does, and that runs `during`
+ * inside that failure's read-back: after the read, before the read-back's closing stat.
+ */
+class LostAcknowledgementDuringReadBack extends FileSessionStorage {
+	during: (() => void) | undefined;
+	#stats = 0;
+
+	override async writeLinesAtomic(fpath: string, lines: Iterable<string>, options?: WriteTextAtomicOptions) {
+		await super.writeLinesAtomic(fpath, lines, options);
+		if (!this.during || this.#stats > 0) return;
+		// The read-back stats the file before its read and again after it.
+		this.#stats = 2;
+		throw new Error("the acknowledgement of the publish was lost");
+	}
+
+	override identifySync(fpath: string): SessionFileIdentity {
+		if (this.#stats > 0 && --this.#stats === 0) {
+			const during = this.during;
+			this.during = undefined;
+			during?.();
+		}
+		return super.identifySync(fpath);
+	}
+}
+
+/**
  * One way this session's own write leaves the file its next write expects: the storage it opens the session with
  * (file storage when absent), the write, which gives the manager that writes next, and the close of any other manager
  * the write made.
@@ -1532,6 +1558,31 @@ describe("a session's own writes keep the file its next write expects", () => {
 			undone: false,
 			appended: true,
 		});
+	});
+
+	it("keeps its own synchronous write made during a repair's read-back as the file it expects", async () => {
+		using dir = TempDir.createSync("@omp-own-writes-");
+		const file = await paddedSession(dir);
+		const storage = new LostAcknowledgementDuringReadBack();
+		const manager = await open(file, storage);
+		storage.during = () => {
+			// An entry recorded while the repair holds its fence is published by a synchronous rewrite.
+			manager.appendMessage(userTurn("published synchronously during the repair's read-back"));
+		};
+		const repair = await manager.recoverPersistenceFromCurrentState().then(
+			() => "settled",
+			(error: unknown) => (error instanceof Error ? error.name : "rejected"),
+		);
+		const expected = manager.getExpectedFile();
+		const atPath = storage.identifySync(file);
+		await manager.close().catch(() => undefined);
+
+		expect({
+			ran: storage.during === undefined,
+			repair,
+			origin: expected?.origin,
+			sameFile: expected?.identity === atPath.identity && expected?.size === atPath.size,
+		}).toEqual({ ran: true, repair: "SessionPersistenceIndeterminateError", origin: "write", sameFile: true });
 	});
 
 	it("records nothing for a publish its read-back proved after a lost acknowledgement once a synchronous rewrite of its own at that size lands before the record", async () => {
