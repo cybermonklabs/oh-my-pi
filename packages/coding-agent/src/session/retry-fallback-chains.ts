@@ -337,15 +337,18 @@ type TypedSelectorArgs = {
  * of the model the person asked for. Only an empty or exhausted chain refuses. A role every model of which is on a
  * disabled provider serves its chain too, as at startup, with the notice naming the provider and the entry; with no
  * chain entry that can serve it keeps its refusal, and so does any other selector that names a disabled provider. A
- * comma list is read as a whole, as before a disabled role's chain could serve, unless every entry is on a disabled
- * provider: then the first role whose chain can serve does ({@link resolveListDisabledRoleChain}). A launch prewalk
- * target resolves through {@link resolvePrewalkSelector}, with `roleLookup`, the roles as the launch read them, so the
- * two paths decide a role the same way.
+ * comma list is read as a whole, as before a disabled role's chain could serve: a model with credentials it names as a
+ * whole (an id with a comma) serves first; otherwise, where every entry is on a disabled provider, the first role whose
+ * chain can serve does ({@link resolveListDisabledRoleChain}). A launch prewalk target resolves through
+ * {@link resolvePrewalkSelector}, with `roleLookup`, the roles as the launch read them, so the two paths decide a role
+ * the same way.
  */
 export function resolveTypedModelSelector(args: TypedSelectorArgs): TypedModelSelectorResolution {
 	const entries = normalizeModelPatternList(args.selector);
 	if (entries.length <= 1) return resolveTypedEntry(args, true);
-	return servedDisabledRoleChain(args, entries) ?? resolveTypedEntry(args, false);
+	const whole = resolveTypedEntry(args, false);
+	if (namesKeyedModel(whole, args.modelRegistry)) return whole;
+	return servedDisabledRoleChain(args, entries) ?? whole;
 }
 
 /**

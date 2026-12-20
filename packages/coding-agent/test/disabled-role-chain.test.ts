@@ -91,6 +91,8 @@ describe("a role whose every model is on a disabled provider", () => {
 		spawn?: string;
 		/** Register an enabled fallback provider only while creating the session. */
 		lateExtension?: boolean;
+		/** Model ids of an enabled models.yml provider `mux`, keyed when `keys` names it. */
+		mux?: string[];
 	}
 
 	type Started = { session: AgentSession; notice: string | undefined; settings: Settings; warnings: string[] };
@@ -108,7 +110,23 @@ describe("a role whose every model is on a disabled provider", () => {
 			fs.mkdirSync(dir, { recursive: true });
 			const modelsPath = path.join(dir, "models.yml");
 			if (setup.source === "yml")
-				fs.writeFileSync(modelsPath, Bun.YAML.stringify({ providers: { litprov: provider } }));
+				fs.writeFileSync(
+					modelsPath,
+					Bun.YAML.stringify({
+						providers: {
+							litprov: provider,
+							...(setup.mux
+								? {
+										mux: {
+											...provider,
+											apiKey: "MUX_KEY",
+											models: setup.mux.map(id => ({ ...provider.models[0], id, name: id })),
+										},
+									}
+								: {}),
+						},
+					}),
+				);
 			const settings = Settings.isolated({
 				modelRoles: setup.roles ?? { review: "lit-router" },
 				"retry.fallbackChains": setup.chains ?? {},
@@ -993,6 +1011,112 @@ describe("a role whose every model is on a disabled provider", () => {
 				},
 			);
 			expect(outcome).toEqual({ selector: "@review,google/gemini-2.5-flash", firstRequest: "litprov/lit-router" });
+		});
+
+		// `red` and `blue` are roles on the disabled litprov, and `mux/red,blue` is an enabled, keyed model whose id is the
+		// whole selector: that direct match wins before the selector is split, as on d3890073 and 084d9675.
+		const literal = {
+			roles: { red: "litprov/lit-router", blue: "litprov/lit-router" },
+			chains: { red: [gpt], blue: [sonnet] },
+			keys: ["anthropic", "openai", "mux"],
+			mux: ["red,blue"],
+		};
+		test.each(["/model", "/switch"])("`%s red,blue`, with a keyed model `mux/red,blue`: selects it", async verb => {
+			const outcome = await typedAt(sonnet, `${verb} red,blue`, literal, async ({ session }) => ({
+				model: modelOf(session),
+				fallbackOf: session.sessionManager.getLastModelChange()?.fallbackOf ?? null,
+			}));
+			expect(outcome).toEqual({ model: "mux/red,blue", fallbackOf: null });
+		});
+
+		// Control: with no such model, `red,blue` is two disabled roles, so red's chain serves.
+		test("`/model red,blue` with no literal model: red's chain serves (control)", async () => {
+			const { mux: _mux, ...noLiteral } = literal;
+			const outcome = await typedAt(
+				sonnet,
+				"/model red,blue",
+				{ ...noLiteral, keys: ["anthropic", "openai"] },
+				async ({ session }) => ({
+					model: modelOf(session),
+					selector: session.sessionManager.getLastModelChange()?.fallbackOf?.selector ?? null,
+				}),
+			);
+			expect(outcome).toEqual({ model: gpt, selector: "red" });
+		});
+
+		/** The plan-yolo options a launch built: its target and the selector it serves as a fallback of. */
+		const planYoloOptions = (setup: Partial<Setup>, into: string) =>
+			withoutAmbientCredentials(async () => {
+				const auth = createInMemoryAuthStorage();
+				for (const key of setup.keys ?? defaultKeys) auth.keys.setRuntime(key, "test-key");
+				const dir = path.join(tempDir, `plan-yolo-${Snowflake.next()}`);
+				fs.mkdirSync(dir, { recursive: true });
+				const modelsPath = path.join(dir, "models.yml");
+				const mux = setup.mux && {
+					...provider,
+					apiKey: "MUX_KEY",
+					models: setup.mux.map(id => ({ ...provider.models[0], id, name: id })),
+				};
+				fs.writeFileSync(
+					modelsPath,
+					Bun.YAML.stringify({ providers: { litprov: provider, ...(mux ? { mux } : {}) } }),
+				);
+				const settings = Settings.isolated({
+					modelRoles: setup.roles ?? roles,
+					"retry.fallbackChains": setup.chains ?? chains,
+					disabledProviders: setup.disabled ?? ["litprov"],
+				});
+				const registry = new ModelRegistry(auth, modelsPath, {
+					fetch: async () => new Response("", { status: 404 }),
+					settings,
+				});
+				try {
+					const options = await buildSessionOptions(
+						parseArgs(["--model", setup.args?.[1] ?? sonnet, "--plan-yolo", "--plan-yolo-into", into]),
+						[],
+						SessionManager.inMemory(),
+						registry,
+						settings,
+						() => {},
+					);
+					const target = options.planYolo?.target;
+					return {
+						target: target ? `${target.provider}/${target.id}` : null,
+						selector: options.planYolo?.fallbackOf?.selector ?? null,
+					};
+				} catch (error) {
+					return { error: error instanceof Error ? error.message : String(error) };
+				} finally {
+					auth.close();
+				}
+			});
+
+		test("`--plan-yolo-into red,blue`, with a keyed model `mux/red,blue`: hands off to it", async () => {
+			expect(await planYoloOptions(literal, "red,blue")).toEqual({ target: "mux/red,blue", selector: null });
+		});
+
+		// A deliberate difference from 084d9675: `review` names keyless gemini, whose chain serves `mux/multi-start`, and
+		// `smol` names the disabled litprov, with anthropic disabled though keyed. 084d9675 refused `--plan-yolo-into
+		// @review,@smol`, naming anthropic, a provider the list does not use, while `/model`, `/switch` and prewalk served
+		// review's chain there. Plan-yolo now agrees with them.
+		const mixed = {
+			roles: { review: "google/gemini-2.5-flash", smol: "litprov/lit-router" },
+			chains: { "google/gemini-2.5-flash": ["mux/multi-start"] },
+			keys: ["anthropic", "mux"],
+			mux: ["multi-start"],
+			disabled: ["anthropic", "litprov"],
+			args: ["--model", "mux/multi-start"],
+		};
+		test("`--plan-yolo-into @review,@smol` hands off to review's chain entry, as `/model` does", async () => {
+			const typed = await typedAt("mux/multi-start", "/model @review,@smol", mixed, async ({ session }) => ({
+				target: modelOf(session),
+				selector: session.sessionManager.getLastModelChange()?.fallbackOf?.selector ?? null,
+			}));
+			const handOff = await planYoloOptions(mixed, "@review,@smol");
+			expect({ handOff, typed }).toEqual({
+				handOff: { target: "mux/multi-start", selector: "@review,@smol" },
+				typed: { target: "mux/multi-start", selector: "@review,@smol" },
+			});
 		});
 	});
 });
