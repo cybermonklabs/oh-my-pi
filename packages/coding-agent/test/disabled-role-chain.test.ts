@@ -8,6 +8,7 @@ import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { selectorCandidates } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
@@ -600,12 +601,15 @@ describe("a role whose every model is on a disabled provider", () => {
 			});
 		});
 
-		/** The plan-yolo hand-off `--plan-yolo --plan-yolo-into @review` gives, and the launch's warnings. */
-		const planYoloInto = (chains: Record<string, string[]>) =>
+		/** The plan-yolo hand-off `--plan-yolo --plan-yolo-into <into>` gives, and the launch's warnings. */
+		const planYoloInto = (
+			chains: Record<string, string[]>,
+			into = "@review",
+			keys: string[] = ["anthropic", "openai"],
+		) =>
 			withoutAmbientCredentials(async () => {
 				const auth = createInMemoryAuthStorage();
-				auth.keys.setRuntime("anthropic", "test-key");
-				auth.keys.setRuntime("openai", "test-key");
+				for (const key of keys) auth.keys.setRuntime(key, "test-key");
 				const dir = path.join(tempDir, `plan-yolo-${Snowflake.next()}`);
 				fs.mkdirSync(dir, { recursive: true });
 				const modelsPath = path.join(dir, "models.yml");
@@ -622,7 +626,7 @@ describe("a role whose every model is on a disabled provider", () => {
 				const warnings: string[] = [];
 				try {
 					const options = await buildSessionOptions(
-						parseArgs(["--model", gpt, "--plan-yolo", "--plan-yolo-into", "@review"]),
+						parseArgs(["--model", sonnet, "--plan-yolo", "--plan-yolo-into", into]),
 						[],
 						SessionManager.inMemory(),
 						registry,
@@ -654,6 +658,16 @@ describe("a role whose every model is on a disabled provider", () => {
 			expect(await planYoloInto({})).toEqual({
 				error: 'Provider "litprov" is disabled. Remove it from disabledProviders to hand off to "@review".',
 			});
+		});
+
+		// A list that is not all disabled (gpt-4o keyless, with its own chain) is read as on 084d9675: the whole list names
+		// no model, so the launch refuses it, rather than handing off to an entry's chain or deferring.
+		test("`--plan-yolo-into openai/gpt-4o,@review`, gpt-4o keyless: refused at launch, as on 084d9675", async () => {
+			expect(
+				await planYoloInto({ review: [sonnet], [gpt]: ["anthropic/claude-haiku-4-5"] }, `${gpt},@review`, [
+					"anthropic",
+				]),
+			).toEqual({ error: expect.stringContaining(`Model "${gpt},@review" not found`) });
 		});
 
 		// The chain's only entry is registered by an extension: the launch defers the target, as it defers a prewalk
@@ -913,6 +927,72 @@ describe("a role whose every model is on a disabled provider", () => {
 		};
 		test.each(surfaces)("%s: `openai/gpt-4o,@review`, gpt-4o keyless, resolves as before", async surface => {
 			expect(await outcome(surface, "openai/gpt-4o,@review", ["anthropic"])).toEqual(keylessFirst[surface]);
+		});
+
+		/** Types `command` at a live session started on `start`, then gives `after` the session and the output. */
+		const typedAt = <T>(
+			start: string,
+			command: string,
+			setup: Partial<Setup>,
+			after: (started: Started, output: string[]) => Promise<T>,
+		) =>
+			run({ source: "yml", args: ["--model", start], roles, chains, keys: defaultKeys, ...setup }, async started => {
+				const output: string[] = [];
+				await executeAcpBuiltinSlashCommand(command, {
+					session: started.session,
+					sessionManager: started.session.sessionManager,
+					settings: started.settings,
+					cwd: tempDir,
+					output: (text: string) => {
+						output.push(text);
+					},
+					refreshCommands: () => {},
+					reloadPlugins: async () => {},
+				});
+				return after(started, output);
+			});
+
+		// A typed list with no disabled entry is read as a whole, as on 084d9675: that names no model, so the session
+		// keeps its model.
+		test.each(["/model", "/switch"])(
+			"`%s openai/gpt-4o,anthropic/claude-sonnet-4-5`: unknown, as on 084d9675",
+			async verb => {
+				const selector = `${gpt},${sonnet}`;
+				const outcome = await typedAt(sonnet, `${verb} ${selector}`, {}, async ({ session }, output) => ({
+					model: modelOf(session),
+					output: output.join("\n"),
+				}));
+				expect(outcome).toEqual({ model: sonnet, output: expect.stringContaining(`Unknown model: ${selector}`) });
+			},
+		);
+
+		// A typed list whose disabled role is not its only entry keeps the whole list as the selector its fallback serves,
+		// as on 084d9675: once litprov is enabled again, the next prompt asks for the whole list, and reaches litprov.
+		test("`/model @review,google/gemini-2.5-flash`, Google keyless: the fallback records the whole list", async () => {
+			const outcome = await typedAt(
+				gpt,
+				"/model @review,google/gemini-2.5-flash",
+				{
+					keys: ["anthropic", "openai", "litprov"],
+					chains: { review: [gpt], "google/gemini-2.5-flash": [sonnet] },
+				},
+				async ({ session, settings }) => {
+					const selector = session.sessionManager.getLastModelChange()?.fallbackOf?.selector ?? null;
+					cfgDisabledProviders.override(settings, []);
+					mockSchedulerWaitWithClock();
+					const requests: string[] = [];
+					const mock = createMockModel();
+					session.agent.streamFn = (model, context, streamOptions) => {
+						requests.push(`${model.provider}/${model.id}`);
+						mock.push({ content: ["ok"] });
+						return mock.stream(model, context, streamOptions);
+					};
+					await session.prompt("hi");
+					await session.waitForIdle();
+					return { selector, firstRequest: requests[0] ?? null };
+				},
+			);
+			expect(outcome).toEqual({ selector: "@review,google/gemini-2.5-flash", firstRequest: "litprov/lit-router" });
 		});
 	});
 });

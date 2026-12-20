@@ -337,22 +337,25 @@ type TypedSelectorArgs = {
  * of the model the person asked for. Only an empty or exhausted chain refuses. A role every model of which is on a
  * disabled provider serves its chain too, as at startup, with the notice naming the provider and the entry; with no
  * chain entry that can serve it keeps its refusal, and so does any other selector that names a disabled provider. A
- * comma list whose whole value names no model with credentials is read entry by entry
- * ({@link resolveSelectorListEntries}), so a disabled role's chain serves only where every entry is on a disabled
- * provider ({@link resolveListDisabledRoleChain}). A launch prewalk target resolves here too, with `roleLookup`, the roles as
- * the launch read them, so the two paths decide a role the same way.
+ * comma list is read as a whole, as before a disabled role's chain could serve, unless every entry is on a disabled
+ * provider: then the first role whose chain can serve does ({@link resolveListDisabledRoleChain}). A launch prewalk
+ * target resolves through {@link resolvePrewalkSelector}, with `roleLookup`, the roles as the launch read them, so the
+ * two paths decide a role the same way.
  */
 export function resolveTypedModelSelector(args: TypedSelectorArgs): TypedModelSelectorResolution {
 	const entries = normalizeModelPatternList(args.selector);
 	if (entries.length <= 1) return resolveTypedEntry(args, true);
-	const whole = resolveTypedEntry(args, false);
-	if (namesKeyedModel(whole, args.modelRegistry)) return whole;
-	return resolveSelectorListEntries(args, entries, whole);
+	return servedDisabledRoleChain(args, entries) ?? resolveTypedEntry(args, false);
 }
 
 /**
  * Resolves a prewalk target (`--prewalk-into`, `prewalk.into`, `prewalk.autoTarget`, `/prewalk`), which may be a
- * comma-separated list (`a,b`), entry by entry ({@link resolveSelectorListEntries}). An entry that is a bare role name
+ * comma-separated list (`a,b`), entry by entry, in order: the first entry that names a model with credentials arms;
+ * where none does, the first entry whose own chain serves (a refused copy, a model without credentials) arms that
+ * chain's entry; where none does and every entry is on a disabled provider, the first role whose chain can serve does
+ * ({@link resolveListDisabledRoleChain}), with its notice. With none of these, the first entry's resolution stands,
+ * with its refusal. This is the order a role whose value is the same list resolves in (`resolveCliModel` prefers a
+ * model with credentials among all the role's patterns before its chain). An entry that is a bare role name
  * (`default`) is that role (`@default`), as a launch has always read a bare `default`: before a model whose id is the
  * same word (`cursor/default`). A launch target and a typed one both resolve here, so the two agree on a list as they
  * do on one selector.
@@ -362,36 +365,17 @@ export function resolvePrewalkSelector(args: TypedSelectorArgs): TypedModelSelec
 	const entries = normalizeModelPatternList(args.selector).map(entry => bareRoleNameAlias(entry, roles) ?? entry);
 	if (entries.length <= 1) return resolveTypedEntry({ ...args, selector: entries[0] ?? args.selector }, true);
 	const resolutions = entries.map(entry => resolveTypedEntry({ ...args, selector: entry }, false));
-	return resolveSelectorListEntries(args, entries, resolutions[0], resolutions);
+	return (
+		resolutions.find(resolved => namesKeyedModel(resolved, args.modelRegistry)) ??
+		resolutions.find(resolved => resolved.model && resolved.fallbackOf) ??
+		servedDisabledRoleChain(args, entries) ??
+		resolutions[0]
+	);
 }
 
 /** `resolved` names a model with credentials, as the selector itself, not a chain's fallback. */
 function namesKeyedModel(resolved: TypedModelSelectorResolution, modelRegistry: ModelRegistry): boolean {
 	return resolved.model !== undefined && !resolved.fallbackOf && modelRegistry.hasConfiguredAuth(resolved.model);
-}
-
-/**
- * Resolves a selector list entry by entry, in order: the first entry that names a model with credentials serves;
- * where none does, the first entry whose own chain serves (a refused copy, a model without credentials) serves that
- * chain's entry; where none does and every entry is on a disabled provider, the first role whose chain can serve does
- * ({@link resolveListDisabledRoleChain}), with its notice. With none of these, `otherwise` stands, with its refusal.
- * This is the order a role whose value is the same list resolves in (`resolveCliModel` prefers a model with
- * credentials among all the role's patterns before its chain).
- */
-function resolveSelectorListEntries(
-	args: TypedSelectorArgs,
-	entries: readonly string[],
-	otherwise: TypedModelSelectorResolution,
-	resolutions: readonly TypedModelSelectorResolution[] = entries.map(entry =>
-		resolveTypedEntry({ ...args, selector: entry }, false),
-	),
-): TypedModelSelectorResolution {
-	return (
-		resolutions.find(resolved => namesKeyedModel(resolved, args.modelRegistry)) ??
-		resolutions.find(resolved => resolved.model && resolved.fallbackOf) ??
-		servedDisabledRoleChain(args, entries) ??
-		otherwise
-	);
 }
 
 /** The list's disabled role's chain ({@link resolveListDisabledRoleChain}) serving it, as a typed resolution. */
@@ -417,7 +401,7 @@ function servedDisabledRoleChain(
 
 /**
  * One selector, as {@link resolveTypedModelSelector} reads it; a role on a disabled provider serves its chain only
- * with `serveDisabledRole`, which a list's entries leave to the list ({@link resolveSelectorListEntries}).
+ * with `serveDisabledRole`: a list leaves that to its own decision ({@link resolveListDisabledRoleChain}).
  */
 function resolveTypedEntry(args: TypedSelectorArgs, serveDisabledRole: boolean): TypedModelSelectorResolution {
 	const { selector, settings, modelRegistry, availableModels, roleLookup } = args;

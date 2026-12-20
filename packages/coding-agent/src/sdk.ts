@@ -1562,9 +1562,10 @@ function chainAwaitsRegistration(
 /**
  * The plan-yolo hand-off target `requested` names (`--plan-yolo-into`, else `@smol`), read as a typed selector
  * ({@link resolveTypedModelSelector}): its model, or, where it names no model the session may start on, its chain's
- * first entry with credentials, with that notice as a warning, as its fallback. With `deferUnregistered`, a target
- * whose chain names an entry not in the catalog yet is left for session creation to resolve once extensions register
- * (`deferred`), as a prewalk target is. Otherwise it throws the refusal, naming `requested` as the user wrote it.
+ * first entry with credentials, with that notice as a warning, as its fallback. With `deferUnregistered`, a single
+ * selector, or a list every entry of which is on a disabled provider, whose chain names an entry not in the catalog
+ * yet is left for session creation to resolve once extensions register (`deferred`), as a prewalk target is; any other
+ * list is read now, as before. Otherwise it throws the refusal, naming `requested` as the user wrote it.
  */
 export function resolvePlanYoloTarget(args: {
 	requested: string;
@@ -1592,6 +1593,8 @@ export function resolvePlanYoloTarget(args: {
 			warnings.push(served.fallbackOf.notice);
 		} else if (
 			args.deferUnregistered &&
+			(normalizeModelPatternList(requested).length <= 1 ||
+				everyEntryOnDisabledProvider({ selector: requested, settings, modelRegistry, preferences })) &&
 			chainAwaitsRegistration(requested, { settings, modelRegistry, preferences })
 		) {
 			return { deferred: true };
