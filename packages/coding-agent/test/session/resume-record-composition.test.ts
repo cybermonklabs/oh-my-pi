@@ -219,13 +219,16 @@ function built(compaction: CompactionEntry): boolean {
 	return compaction.resume !== undefined || compaction.resumeLeftOut?.compactionId === compaction.id;
 }
 
-/** What two builds of a record must agree on: its entry count, cut entry, the ids of its copies and its decoded states. */
+/**
+ * What two builds of a record must agree on: its entry count, cut entry, its copies (each entry as the record carries
+ * it, and whether it lies on the path) and its decoded states.
+ */
 function shape(record: ResumeRecord | undefined) {
 	return (
 		record && {
 			entryCount: record.entryCount,
 			cutEntryId: record.cutEntryId,
-			carried: record.carried.map(item => item.entry.id),
+			carried: record.carried.map(({ entry, onPath }) => ({ entry, onPath })),
 			states: Object.fromEntries(
 				Object.keys(record.reducers.states).map(id => [id, decodeReducerState(record.reducers, id)]),
 			),
@@ -386,6 +389,8 @@ const COMPOSITION_TIMEOUT = Math.max(COMPOSITION_SEEDS * 10_000, 600_000);
 /** A file a person attached, which a record carries for two hours: two of them pass the record's cap together. */
 const POD_ATTACHMENT_TYPE = "composition.pod-attachment";
 const POD_ATTACHMENT_BODY = "attached file ".repeat(10_000);
+/** A setting a person pinned at a session's start, which every record carries: a record built on another carries it on. */
+const POD_PIN_TYPE = "composition.pod-pin";
 /** Dropped ledger keys live at a restore past which a frame no entry names may hit a dropped slice's filter. */
 const DENSE_LEDGER_OMISSIONS = 1_000;
 /** Frames no entry names that a restore over dense omissions tries, until one hits a dropped slice's filter. */
@@ -417,6 +422,9 @@ const TOOLS = ["read", "grep", "bash", "write", "edit"] as const;
 const APPEND_OPTIONS: AppendExtractOptions = { cwd: "/work", excludePatterns: [], editMode: "hashline" };
 /** The pi-envoy and pi-legion modules `OMP_TEST_RESUME_EXTENSIONS` names, path-delimited: loaded before the sessions. */
 const RESUME_EXTENSIONS = (process.env.OMP_TEST_RESUME_EXTENSIONS ?? "").split(path.delimiter).filter(Boolean);
+/** What a leg's run report says of the plugins' rows where `OMP_TEST_RESUME_EXTENSIONS` names no plugin. */
+const PLUGIN_ROWS_SKIPPED =
+	"OMP_TEST_RESUME_EXTENSIONS names no plugin: the rows of pi-envoy's and pi-legion's reducers are not checked";
 /** The plugins' reducers of the entry kinds the generator writes: each must be among the states compared. */
 const PLUGIN_REDUCERS = [
 	"pi-envoy.card-times",
@@ -537,6 +545,8 @@ interface HindsightCases {
 	leftOutCompactions: number;
 	/** Of those, the ones whose record with no size cap was built on the previous compaction's uncapped record. */
 	leftOutOnPreviousUncapped: number;
+	/** Records built with no size cap on a previous uncapped record that carry on a copy an earlier record carried. */
+	copiesCarriedOn: number;
 	/** Compactions before whose cut `core.subagent-irc-rosters` dropped a block past its 32 blocks, or past its 16 KiB. */
 	rosterPastBlocks: number;
 	rosterPastBytes: number;
@@ -662,6 +672,7 @@ function noCases(): HindsightCases {
 		largeRolloverRequests: 0,
 		leftOutCompactions: 0,
 		leftOutOnPreviousUncapped: 0,
+		copiesCarriedOn: 0,
 		rosterPastBlocks: 0,
 		rosterPastBytes: 0,
 		markerMovedPosition: 0,
@@ -1050,6 +1061,8 @@ interface ResumeChecks {
 		unattributedReads: number;
 	};
 	usageRebuilds: string[];
+	/** Reads at resumed opens compared with the full open's, by reducer: those that fenced, after the history load. */
+	readsByReducer: Record<string, number>;
 }
 
 function resumeChecks(): ResumeChecks {
@@ -1063,6 +1076,7 @@ function resumeChecks(): ResumeChecks {
 			unattributedReads: 0,
 		},
 		usageRebuilds: [],
+		readsByReducer: {},
 	};
 }
 
@@ -1097,7 +1111,9 @@ function baseUsageTotals(entries: readonly SessionEntry[]) {
 
 /**
  * What a build of `compaction`'s record at `now` reads with no size cap on the uncapped records the test built for the
- * compactions before it (`uncapped`): each earlier compaction holds its uncapped record, or none, and no mark.
+ * compactions before it (`uncapped`): each earlier compaction holds its uncapped record, or none, and no mark. As the
+ * session's own build does, a copy the previous record carries is copied again from the entry the session holds, with
+ * the patches made to it since (`held`).
  */
 function onUncappedRecords(
 	session: SessionManager,
@@ -1111,7 +1127,7 @@ function onUncappedRecords(
 		return record ? ({ ...entry, resume: record } as SessionEntry) : entry;
 	});
 	const byId = new Map(entries.map(entry => [entry.id, entry]));
-	return { ...source, entries, path: source.path.map(entry => byId.get(entry.id)!) };
+	return { ...source, entries, path: source.path.map(entry => byId.get(entry.id)!), held: id => byId.get(id) };
 }
 
 /**
@@ -1170,6 +1186,7 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 	using dir = TempDir.createSync("@omp-composition-hindsight-");
 	const session = await fileSession(dir);
 	try {
+		session.appendCustomEntry(POD_PIN_TYPE, { name: "pod pin", seed });
 		const repeatedIds = next() < 0.4;
 		const keepsText = next() >= 0.15;
 		// Some sessions began under a build whose markers held no entity union.
@@ -2490,6 +2507,7 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 						if (fenced) fencedReads.push({ reducer, query, read, expected });
 						else if (!byLedger) {
 							cases.readsCompared++;
+							checks.readsByReducer[reducer.id] = (checks.readsByReducer[reducer.id] ?? 0) + 1;
 							const difference = firstDifference(comparableAnswer(answer), comparableAnswer(expected), "", [
 								"resumed",
 								"opened whole",
@@ -2622,6 +2640,7 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 						}
 						rereadAfterLoad++;
 						cases.readsComparedAfterLoad++;
+						checks.readsByReducer[reducer.id] = (checks.readsByReducer[reducer.id] ?? 0) + 1;
 						const difference = firstDifference(comparableAnswer(final), comparableAnswer(expected), "", [
 							"after the history load",
 							"opened whole",
@@ -2911,6 +2930,12 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			probe.testComposed = false;
 			const chained = buildResumeRecordCandidate(onUncappedRecords(session, compaction, builtAt, uncapped));
 			const chainedOnPrevious = probe.testComposed;
+			const carriedEarlier = new Set(
+				[...uncapped.values()].flatMap(record => record.carried.map(item => item.entry.id)),
+			);
+			if (chainedOnPrevious && chained?.carried.some(item => carriedEarlier.has(item.entry.id))) {
+				cases.copiesCarriedOn++;
+			}
 			if (chained) uncapped.set(compaction.id, chained);
 			const chainDifference = firstDifference(
 				{ ...shape(chained), ids: chained?.ids },
@@ -3241,6 +3266,7 @@ describe("a record built on the previous record", () => {
 	async function compositionLeg(hindsight: boolean): Promise<void> {
 		registerCarryRule(AGENT_EVENT_TYPE, "none");
 		registerCarryRule(POD_ATTACHMENT_TYPE, "all", { maxAgeMs: 2 * HOUR });
+		registerCarryRule(POD_PIN_TYPE, "all");
 		using settingsDir = TempDir.createSync("@omp-composition-hindsight-settings-");
 		setSystemTime(new Date(NOW));
 		await Settings.init({
@@ -3362,9 +3388,14 @@ describe("a record built on the previous record", () => {
 		const memory = hindsight ? "hindsight" : "off";
 		const maxRssMiB = Math.round(process.resourceUsage().maxRSS / 1024);
 		console.log("COMPOSITION_CASES", JSON.stringify({ memory, ...cases, refusedByExact: refused, maxRssMiB }));
-		if (plugins) {
-			console.log("PLUGIN_CASES", JSON.stringify({ memory, reducers: plugins.reducers, ...plugins.cases }));
-		}
+		console.log(
+			"PLUGIN_CASES",
+			JSON.stringify(
+				plugins
+					? { memory, reducers: plugins.reducers, ...plugins.cases }
+					: { memory, skipped: PLUGIN_ROWS_SKIPPED },
+			),
+		);
 		console.log(
 			"BOUNDS",
 			JSON.stringify({
@@ -3381,6 +3412,13 @@ describe("a record built on the previous record", () => {
 		);
 		console.log("RESUME_CHECKS", JSON.stringify({ memory, ...checks, usageCopiesFlagged: cases.usageCopiesFlagged }));
 		expect(failures).toEqual([]);
+		// A run that names the plugins checks their rows on their reducers, each read at a resumed open and compared.
+		if (RESUME_EXTENSIONS.length > 0) {
+			expect({
+				loaded: PLUGIN_REDUCERS.filter(id => plugins?.reducers.includes(id)),
+				unread: PLUGIN_REDUCERS.filter(id => !((checks.readsByReducer[id] ?? 0) > 0)),
+			}).toEqual({ loaded: PLUGIN_REDUCERS, unread: [] });
+		}
 		// Each bounded reducer drops something before some cut, but those whose bound drops nothing and, with memory
 		// off, the memory reducers, which no record of a backend feeds; and opens read from a record.
 		expect({
@@ -3404,13 +3442,19 @@ describe("a record built on the previous record", () => {
 		// reducers.
 		expect(
 			TOUCHED_AGAIN_REDUCERS.filter(
-				id => (hindsight || !MEMORY_REDUCERS.includes(id)) && (plugins || !id.startsWith("pi-")),
+				id =>
+					(hindsight || !MEMORY_REDUCERS.includes(id)) && (RESUME_EXTENSIONS.length > 0 || !id.startsWith("pi-")),
 			).filter(id => checks.touchedAgain[id] === 0),
 		).toEqual([]);
 	}
 
+	const legTitles = {
+		hindsight: `over ${COMPOSITION_SEEDS} generated sessions with Hindsight appended to as the pods run it, builds each record as one built from every entry, and resumes each as a full open reads`,
+		off: `over ${COMPOSITION_SEEDS} generated sessions with memory off, builds each record as one built from every entry, and resumes each as a full open reads`,
+	};
+
 	it(
-		`over ${COMPOSITION_SEEDS} generated sessions with Hindsight appended to as the pods run it, builds each record as one built from every entry, and resumes each as a full open reads`,
+		legTitles.hindsight,
 		async () => {
 			await compositionLeg(true);
 		},
@@ -3418,12 +3462,17 @@ describe("a record built on the previous record", () => {
 	);
 
 	it(
-		`over ${COMPOSITION_SEEDS} generated sessions with memory off, builds each record as one built from every entry, and resumes each as a full open reads`,
+		legTitles.off,
 		async () => {
 			await compositionLeg(false);
 		},
 		COMPOSITION_TIMEOUT,
 	);
+
+	// Without the plugins each leg checks only the core rows: the run's summary counts their rows as skipped.
+	if (RESUME_EXTENSIONS.length === 0) {
+		for (const title of Object.values(legTitles)) it.skip(`${title}: ${PLUGIN_ROWS_SKIPPED}`, () => {});
+	}
 });
 
 describe("a record left out for its size", () => {

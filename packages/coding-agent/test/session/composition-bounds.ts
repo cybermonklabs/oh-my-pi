@@ -4,6 +4,7 @@
  * cut, the keys a later entry touches, whether a fenced read asked for a key the state dropped or one it only answers
  * as possibly dropped, and the cause of each read `core.memory-transcript` makes past its bound.
  */
+import { createHash } from "node:crypto";
 import {
 	HINDSIGHT_APPEND_ENTRY_TYPE,
 	HINDSIGHT_APPEND_PENDING_ENTRY_TYPE,
@@ -69,6 +70,32 @@ const customData = (entry: SessionEntry, type: string): Record<string, unknown> 
 
 const messageDetails = (entry: SessionEntry, type: string): Record<string, unknown> | undefined =>
 	entry.type === "custom_message" && entry.customType === type && isRecord(entry.details) ? entry.details : undefined;
+
+/**
+ * The seven bits `key` sets in a Bloom filter of `size` bits: the first seven big-endian words of the SHA-256 of its
+ * UTF-8 bytes, of `wordBytes` bytes each, each modulo `size`. The plugins' filters and `core.subagent-irc-rosters`'
+ * take 32-bit words; `core.memory-recall`'s and `core.date-cwd-placements`' 16-bit words.
+ */
+function filterBits(key: string, size: number, wordBytes: 2 | 4): number[] {
+	const digest = createHash("sha256").update(key, "utf8").digest();
+	return Array.from({ length: 7 }, (_, word) =>
+		wordBytes === 4 ? digest.readUInt32BE(word * 4) % size : digest.readUInt16BE(word * 2) % size,
+	);
+}
+
+/**
+ * Whether the Bloom filter `filter` (base64; its size is its byte length) holds `key`, read from its bits by the test
+ * rather than by the reducer that fenced: the hit a fence of a key no bound dropped needs.
+ */
+function filterHolds(filter: unknown, key: string, wordBytes: 2 | 4): boolean {
+	if (typeof filter !== "string" || filter === "") return false;
+	const bytes = Buffer.from(filter, "base64");
+	return filterBits(key, bytes.length * 8, wordBytes).every(bit => ((bytes[bit >> 3] ?? 0) & (1 << (bit & 7))) !== 0);
+}
+
+/** Whether a slice of `slices` (`[through, count, filter]` each, as pi-envoy's card readers keep them) holds `key`. */
+const slicesHold = (slices: unknown, key: string): boolean =>
+	Array.isArray(slices) && slices.some(slice => Array.isArray(slice) && filterHolds(slice[2], key, 4));
 
 /** The key `core.memory-transcript` keeps a refused operation by: its document and its operation id. */
 const operationKey = (documentCodes: unknown, operationCodes: unknown): string | undefined =>
@@ -249,9 +276,10 @@ export interface FencedRead {
 /**
  * Whether the fenced read `read` asked for a key or query that its state at the read dropped ("dropped": the fold from
  * every entry holds what it needs and the state does not), or one the state answers as possibly dropped though it did
- * not drop it ("maybe dropped": a hit in its filter of dropped keys or slices, or for `core.usage` a copy at or after
- * the record's cut of an origin no entry before the cut counted, where the record dropped origins); undefined for a
- * fence of no key a bound dropped, which the check fails.
+ * not drop it ("maybe dropped": a hit, read from the state's bits by {@link filterHolds}, in its filter of dropped keys
+ * or slices, or for `core.usage` a copy at or after the record's cut of an origin no entry before the cut counted,
+ * where the state holds fewer origins than it counted); undefined for a fence of no key a bound dropped, which the
+ * check fails.
  */
 export function classifyFence(read: FencedRead): DroppedOrMaybe | undefined {
 	const { reducer, operation, query, bounded, full, now, beforeCut, tail } = read;
@@ -266,8 +294,8 @@ export function classifyFence(read: FencedRead): DroppedOrMaybe | undefined {
 			return operation.includes("a scope the state dropped") ? "dropped" : undefined;
 		case "core.usage": {
 			if (!operation.includes("a copy names an origin")) return "dropped";
-			// A copy fences only where the record kept fewer origins than it had counted: the fold decoded them so.
-			if (bounded.originsDropped !== true) return undefined;
+			// A copy fences only where the record kept fewer origins than it had counted, by the state's own counts.
+			if (typeof bounded.counted !== "number" || usageOrigins(bounded).size >= bounded.counted) return undefined;
 			const before = new Set(
 				beforeCut.flatMap(entry => (entryUsage(entry) === undefined ? [] : [entry.copyOf ?? entry.id])),
 			);
@@ -281,13 +309,18 @@ export function classifyFence(read: FencedRead): DroppedOrMaybe | undefined {
 		case "core.subagent-irc-rosters": {
 			const block = named(/the roster of block (\S+), which/);
 			if (block === undefined) return undefined;
-			return full.displaced instanceof Map && full.displaced.has(block) ? "dropped" : "maybe dropped";
+			if (full.displaced instanceof Map && full.displaced.has(block)) return "dropped";
+			return filterHolds(bounded.filter, block, 4) ? "maybe dropped" : undefined;
 		}
 		case "core.memory-recall": {
 			if (operation.includes("a hidden recall message repeats")) {
+				// A hidden message whose text no recall the record dropped recorded: its text is the filter's false hit.
 				const displaced = isRecord(full.displaced) ? full.displaced : {};
-				const unresolved = isRecord(displaced.unresolved) ? displaced.unresolved.at : undefined;
-				return unresolved !== undefined && unresolved === full.unknown ? "maybe dropped" : "dropped";
+				const unresolved = isRecord(displaced.unresolved) ? displaced.unresolved : undefined;
+				if (unresolved === undefined || unresolved.at !== full.unknown) return "dropped";
+				return typeof unresolved.text === "string" && filterHolds(bounded.seen, unresolved.text, 2)
+					? "maybe dropped"
+					: undefined;
 			}
 			if (!operation.includes("a recall text from before the cut") || !isRecord(query)) return undefined;
 			const texts = isRecord(bounded.texts) ? bounded.texts : {};
@@ -298,23 +331,36 @@ export function classifyFence(read: FencedRead): DroppedOrMaybe | undefined {
 				try {
 					reducer.read(bounded, now, { ...query, texts: [text] } as never);
 				} catch {
-					return Object.hasOwn(displaced, text) ? "dropped" : "maybe dropped";
+					if (Object.hasOwn(displaced, text)) return "dropped";
+					return filterHolds(bounded.seen, text, 2) ? "maybe dropped" : undefined;
 				}
 			}
 			return undefined;
 		}
 		case "core.date-cwd-placements": {
 			if (!isRecord(query)) return undefined;
-			const count = (placements: unknown, of: (item: unknown) => unknown, value: unknown) =>
-				(Array.isArray(placements) ? placements : []).filter(item => of(item) === value).length;
-			const conversationOf = (item: unknown) =>
-				isRecord(item) && isRecord(item.placement) ? item.placement.conversation : undefined;
-			const firstTurnOf = (item: unknown) =>
-				isRecord(item) && isRecord(item.placement) ? item.placement.firstTurn : undefined;
-			const [key, whole, kept] = operation.includes("first-turn digest")
-				? [query.digest, (item: unknown) => (isRecord(item) ? item.firstTurn : undefined), firstTurnOf]
-				: [query.root, (item: unknown) => (isRecord(item) ? item.conversation : undefined), conversationOf];
-			return count(full.all, whole, key) > count(bounded.placements, kept, key) ? "dropped" : "maybe dropped";
+			const kept = (Array.isArray(bounded.placements) ? bounded.placements : []).flatMap(item =>
+				isRecord(item) && isRecord(item.placement) ? [item.placement] : [],
+			);
+			const all = (Array.isArray(full.all) ? full.all : []).filter(isRecord);
+			let field: "conversation" | "firstTurn";
+			let value: unknown;
+			if (operation.includes("a first-turn digest the bound may have dropped")) {
+				[field, value] = ["firstTurn", query.digest];
+			} else if (operation.includes("a conversation the bound may have dropped")) {
+				[field, value] = ["conversation", query.root];
+			} else if (operation.includes("a conversation whose older placements may have left")) {
+				// The conversation the read resolved: the root's own, or that of the newest kept placement of the digest.
+				field = "conversation";
+				value = kept.some(placement => placement.conversation === query.root && placement.turn === query.root)
+					? query.root
+					: kept.findLast(placement => placement.firstTurn === query.digest)?.conversation;
+			} else return undefined;
+			const count = (placements: readonly Record<string, unknown>[]) =>
+				placements.filter(placement => placement[field] === value).length;
+			if (count(all) > count(kept)) return "dropped";
+			const key = `${field === "firstTurn" ? "digest" : "conversation"}\u0000${String(value)}`;
+			return filterHolds(bounded.dropped, key, 2) ? "maybe dropped" : undefined;
 		}
 		case "pi-envoy.card-times": {
 			const event = named(/card event (\S+), displaced/);
@@ -325,28 +371,28 @@ export function classifyFence(read: FencedRead): DroppedOrMaybe | undefined {
 			// A row the state started again after a slice held its event: the entries before it are dropped.
 			if (Array.isArray(row) && row[5] === true) return "dropped";
 			const whole = isRecord(full.whole) ? full.whole : {};
-			return [whole.deliveries, whole.ledger, whole.positions].some(map => map instanceof Map && map.has(event))
-				? "dropped"
-				: "maybe dropped";
+			if ([whole.deliveries, whole.ledger, whole.positions].some(map => map instanceof Map && map.has(event))) {
+				return "dropped";
+			}
+			return slicesHold(bounded.slices, event) ? "maybe dropped" : undefined;
 		}
 		case "pi-envoy.card-reads": {
 			const card = named(/card (\S+) before its retained ids/);
 			if (card === undefined) return undefined;
-			return beforeCut.some(entry => messageDetails(entry, "envoy-message")?.envoyCard === card)
-				? "dropped"
-				: "maybe dropped";
+			if (beforeCut.some(entry => messageDetails(entry, "envoy-message")?.envoyCard === card)) return "dropped";
+			return slicesHold(bounded.slices, card) ? "maybe dropped" : undefined;
 		}
 		case "pi-envoy.held-notices": {
 			const id = named(/whether notice (\S+) was handed/);
 			if (id === undefined) return undefined;
-			return stringsOf(full.displaced).includes(id) ? "dropped" : "maybe dropped";
+			if (stringsOf(full.displaced).includes(id)) return "dropped";
+			return filterHolds(bounded.dropped, id, 4) ? "maybe dropped" : undefined;
 		}
 		case "pi-legion.workspace-notices": {
 			const id = named(/whether notice (\S+) is among/);
 			if (id === undefined) return undefined;
-			return stringsOf(full.displaced).includes(id) && !stringsOf(bounded.ids).includes(id)
-				? "dropped"
-				: "maybe dropped";
+			if (stringsOf(full.displaced).includes(id) && !stringsOf(bounded.ids).includes(id)) return "dropped";
+			return filterHolds(bounded.dropped, id, 4) ? "maybe dropped" : undefined;
 		}
 		case "pi-envoy.answers":
 			// The state's own flag and window: the outstanding ids passed their bound, or a target left the window.
