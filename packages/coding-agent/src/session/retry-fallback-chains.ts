@@ -743,8 +743,9 @@ export function everyEntryOnDisabledProvider(args: SelectorListArgs): boolean {
  * How a selector list (`a,b`, or a spawn's entries) is served where an entry is a role every model of which is on a
  * disabled provider: the one decision launch (`main.ts`), deferred selection and so a task spawn (`sdk.ts`), the stdio
  * gateway (`selectorCandidates`), a typed selector and a prewalk target ({@link resolveTypedModelSelector}) share.
- * Following the ruling's own words, its chain ({@link resolveDisabledRoleChain}) applies only where every entry of the
- * list is on a disabled provider ({@link everyEntryOnDisabledProvider}): then the first role, in list order, whose chain
+ * A role serves its chain ({@link resolveDisabledRoleChain}) only where every model it names is unavailable, so it
+ * applies only where every entry of the list is on a disabled provider ({@link everyEntryOnDisabledProvider}): then
+ * the first role, in list order, whose chain
  * can serve, or may once an extension registers an entry, serves. Undefined where an entry is not on a disabled
  * provider (the list resolves as it did before, with or without that entry's credentials), or where no role's chain
  * can serve (the refusal stands). A single selector is a list of one.

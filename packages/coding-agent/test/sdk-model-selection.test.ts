@@ -1430,7 +1430,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 				// A role whose model is on a disabled provider arms its chain's entry, as a typed role target and `--model`
 				// do, with the notice naming the disabled provider and the entry. With no chain, prewalk stays disabled and
-				// the warning names the provider, as on 1043060344aa.
+				// the warning names the provider.
 				describe("a role target on a disabled provider", () => {
 					const google = getBundledModels("google").find(model => model.id.startsWith("gemini-"));
 					if (!google) throw new Error("Expected a bundled google gemini model");

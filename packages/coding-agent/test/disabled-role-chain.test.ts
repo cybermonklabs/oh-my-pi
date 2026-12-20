@@ -682,9 +682,9 @@ describe("a role whose every model is on a disabled provider", () => {
 			});
 		});
 
-		// A list that is not all disabled (gpt-4o keyless, with its own chain) is read as on 084d9675: the whole list names
-		// no model, so the launch refuses it, rather than handing off to an entry's chain or deferring.
-		test("`--plan-yolo-into openai/gpt-4o,@review`, gpt-4o keyless: refused at launch, as on 084d9675", async () => {
+		// A list that is not all disabled (gpt-4o keyless, with its own chain) is read as a whole: the whole list names no
+		// model, so the launch refuses it, rather than handing off to an entry's chain or deferring.
+		test("`--plan-yolo-into openai/gpt-4o,@review`, gpt-4o keyless: refused at launch", async () => {
 			expect(
 				await planYoloInto({ review: [sonnet], [gpt]: ["anthropic/claude-haiku-4-5"] }, `${gpt},@review`, [
 					"anthropic",
@@ -903,9 +903,9 @@ describe("a role whose every model is on a disabled provider", () => {
 			}
 		};
 
-		// smol's gpt-4o is not on a disabled provider, so the list resolves as on 084d9675: smol's model, except that a
-		// spawn reads review's models as absent and takes their chain unmarked, as it did there.
-		test.each(surfaces)("%s: `@review,@smol` resolves as on 084d9675", async surface => {
+		// smol's gpt-4o is not on a disabled provider, so review's chain does not apply: smol's model serves, except that
+		// a spawn reads review's models as absent and takes their chain unmarked.
+		test.each(surfaces)("%s: `@review,@smol` serves smol's model, except a spawn's unmarked chain", async surface => {
 			expect(await outcome(surface, "@review,@smol")).toEqual(
 				surface === "spawn"
 					? { startModel: sonnet, notice: null, fallbackOf: null, isFallback: false, requests: [sonnet] }
@@ -922,7 +922,7 @@ describe("a role whose every model is on a disabled provider", () => {
 			expect(await outcome(surface, "@review,@plan")).toEqual(onChain(surface, "@review", sonnet, "review"));
 		});
 
-		// gpt-4o has no key here: an entry not on a disabled provider, so the list resolves as it did on 084d9675. It starts
+		// gpt-4o has no key here: an entry not on a disabled provider, so review's chain does not apply. The list starts
 		// on gpt-4o, never on review's chain: a session's prompt fails on the missing key, a spawn's walks its own
 		// candidates, `/model` reads the list as no model, prewalk stays off, and the gateway tries gpt-4o.
 		const startsKeyless = {
@@ -974,10 +974,9 @@ describe("a role whose every model is on a disabled provider", () => {
 				return after(started, output);
 			});
 
-		// A typed list with no disabled entry is read as a whole, as on 084d9675: that names no model, so the session
-		// keeps its model.
+		// A typed list with no disabled entry is read as a whole: that names no model, so the session keeps its model.
 		test.each(["/model", "/switch"])(
-			"`%s openai/gpt-4o,anthropic/claude-sonnet-4-5`: unknown, as on 084d9675",
+			"`%s openai/gpt-4o,anthropic/claude-sonnet-4-5`: unknown model, and the session keeps its own",
 			async verb => {
 				const selector = `${gpt},${sonnet}`;
 				const outcome = await typedAt(sonnet, `${verb} ${selector}`, {}, async ({ session }, output) => ({
@@ -988,8 +987,8 @@ describe("a role whose every model is on a disabled provider", () => {
 			},
 		);
 
-		// A typed list whose disabled role is not its only entry keeps the whole list as the selector its fallback serves,
-		// as on 084d9675: once litprov is enabled again, the next prompt asks for the whole list, and reaches litprov.
+		// A typed list whose disabled role is not its only entry keeps the whole list as the selector its fallback serves:
+		// once litprov is enabled again, the next prompt asks for the whole list, and reaches litprov.
 		test("`/model @review,google/gemini-2.5-flash`, Google keyless: the fallback records the whole list", async () => {
 			const outcome = await typedAt(
 				gpt,
@@ -1018,7 +1017,7 @@ describe("a role whose every model is on a disabled provider", () => {
 		});
 
 		// `red` and `blue` are roles on the disabled litprov, and `mux/red,blue` is an enabled, keyed model whose id is the
-		// whole selector: that direct match wins before the selector is split, as on d3890073 and 084d9675.
+		// whole selector: that direct match wins before the selector is split.
 		const literal = {
 			roles: { red: "litprov/lit-router", blue: "litprov/lit-router" },
 			chains: { red: [gpt], blue: [sonnet] },
@@ -1099,10 +1098,10 @@ describe("a role whose every model is on a disabled provider", () => {
 			expect(await planYoloOptions(literal, "red,blue")).toEqual({ target: "mux/red,blue", selector: null });
 		});
 
-		// A deliberate difference from 084d9675: `review` names keyless gemini, whose chain serves `mux/multi-start`, and
-		// `smol` names the disabled litprov, with anthropic disabled though keyed. 084d9675 refused `--plan-yolo-into
-		// @review,@smol`, naming anthropic, a provider the list does not use, while `/model`, `/switch` and prewalk served
-		// review's chain there. Plan-yolo now agrees with them.
+		// A list that is not all disabled, where no entry names a model to start on: `review` names keyless gemini, whose
+		// chain serves `mux/multi-start`, and `smol` names the disabled litprov, with anthropic disabled though keyed.
+		// Plan-yolo hands off to that chain's entry, as `/model`, `/switch` and prewalk serve it, rather than refusing
+		// and naming anthropic, a provider the list does not use.
 		const mixed = {
 			roles: { review: "google/gemini-2.5-flash", smol: "litprov/lit-router" },
 			chains: { "google/gemini-2.5-flash": ["mux/multi-start"] },
