@@ -3669,19 +3669,22 @@ export class SessionManager {
 		this.#wantedRevision++;
 	}
 
+	/** Whether this manager writes `file`: its session file, or either end of the move in progress. */
+	#holdsPath(file: string): boolean {
+		const relocating = this.#sessionFileRelocating;
+		return file === this.#sessionFile || file === relocating?.source || file === relocating?.dest;
+	}
+
 	/**
 	 * Take `next` as the file at its path ({@link ExpectedFileSlot.adopt}), which carries the wanted revision `holds`
-	 * (`undefined`: a body this manager does not know whole). Only a file at a path this manager writes is taken: its
-	 * session file, or either end of the move in progress; a report of a write to a file it has left says nothing
-	 * about the one it writes. The owed work follows from it alone: a rewrite is owed while it carries less than
-	 * {@link #wantedRevision}, a title change goes in place only into its slot, and the durable frontier counts only
-	 * while it measures this file ({@link #frontierMatchingSessionFile}). Returns whether it was taken.
+	 * (`undefined`: a body this manager does not know whole). Only a file at a path this manager writes is taken
+	 * ({@link #holdsPath}); a report of a write to a file it has left says nothing about the one it writes. The owed
+	 * work follows from it alone: a rewrite is owed while it carries less than {@link #wantedRevision}, a title change
+	 * goes in place only into its slot, and the durable frontier counts only while it measures this file
+	 * ({@link #frontierMatchingSessionFile}). Returns whether it was taken.
 	 */
 	#adopt(next: ExpectedFile, how: AdoptHow, holds: number | undefined): boolean {
-		const relocating = this.#sessionFileRelocating;
-		if (next.path !== this.#sessionFile && next.path !== relocating?.source && next.path !== relocating?.dest) {
-			return false;
-		}
+		if (!this.#holdsPath(next.path)) return false;
 		if (!this.#expected.adopt(next, how)) return false;
 		this.#heldRevision = holds;
 		return true;
@@ -5318,9 +5321,11 @@ export class SessionManager {
 	/**
 	 * Record that `target` now holds `body`, in `file`: the file its write left, or one a read found holding it, which
 	 * was adopted. Whether nothing of this manager's was written since is the caller's to decide (an acknowledgement's
-	 * `landed`, a read-back's `current`), and nothing is recorded without `file`; this checks only the body. Only a
-	 * body serialized from the live entry array, at the session file, moves the durable frontier; one that also
-	 * carries every later change settles pending content and a latched failure.
+	 * `landed`, a read-back's `current`), and nothing is recorded without `file`; this checks only the body and the
+	 * path. A path this manager no longer writes ({@link #holdsPath}) records nothing: the session moved off it (a lost
+	 * lease moves it to a sibling), and a body there describes nothing of the file it writes now, its durable frontier
+	 * least of all. Only a body serialized from the live entry array, at the session file, moves the durable frontier;
+	 * one that also carries every later change settles pending content and a latched failure.
 	 */
 	#recordPublish(
 		body: SessionFileBody,
@@ -5332,6 +5337,7 @@ export class SessionManager {
 		const { stamp, bytes } = body;
 		const atSessionFile = target === this.#sessionFile;
 		SessionManager.#storeAccepted(this.#storage, this);
+		if (!this.#holdsPath(target)) return;
 		this.#oversizedLines = new Set(body.oversizedLines);
 		if (!atSessionFile || stamp.generation !== this.#entriesGeneration) {
 			if (atSessionFile) {
@@ -6168,10 +6174,11 @@ export class SessionManager {
 		// - in-place atomic fence: supersede the pending publish with a
 		//   synchronous full-body rewrite; bumping `#diskEpoch` abandons the
 		//   in-flight atomic via its `commitGuard`. Not on a store that
-		//   publishes later: its index already holds the in-flight body, so a
-		//   synchronous rewrite checked against the size before it is refused.
-		//   There the entry waits: it follows the rewrite as one append once
-		//   the rewrite lands, and a repair publishes again with it.
+		//   publishes later: once that store has prepared the in-flight body
+		//   and put it in its index, a synchronous rewrite checked against the
+		//   size before it is refused. There the entry waits: it follows the
+		//   rewrite as one append once the rewrite lands, and a repair
+		//   publishes again with it.
 		if (this.#sessionFileRelocating) {
 			this.#rewriteSynchronously();
 			return;
