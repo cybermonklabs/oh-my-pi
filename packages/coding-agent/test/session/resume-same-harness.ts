@@ -54,8 +54,14 @@ import {
 } from "../helpers/anthropic-gateway";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 import { FakeBank } from "../hindsight-retain-harness";
+import { usageOriginOf } from "./base-readers";
 import type { PositionSnapshot } from "./resume-replay/contracts";
-import { type ReplayDoubtCause, ReplayDoubtOracle, type ReplayMemoryQuery } from "./resume-replay/doubt-oracle";
+import {
+	type ReplayDoubtCause,
+	ReplayDoubtOracle,
+	type ReplayDoubtSnapshot,
+	type ReplayMemoryQuery,
+} from "./resume-replay/doubt-oracle";
 import { ReplayPositionOracle } from "./resume-replay/position-oracle";
 import { podSettings } from "./resume-same-session";
 import { pathSince, RESUME_EXTENSIONS } from "./resume-tail-fixture";
@@ -538,7 +544,17 @@ export async function storedEntries(file: string): Promise<SessionEntry[]> {
 	return entries;
 }
 
-/** Why `core.memory-transcript` read past its bound, by the reason its typed error gives. */
+/** Whether the oracles find the document's written claim sure: a sure pending claim, or an acceptance with no doubt. */
+function surelyWritten(document: ReplayDoubtSnapshot): boolean {
+	return document.pending.some(claim => !claim.doubtful) || (document.accepted && !document.acceptedUnsure);
+}
+
+/**
+ * Why `core.memory-transcript` read past its bound, by the reason its typed error gives, as v31 and
+ * `composition-bounds.ts` allow each: a pending doubtful claim only while the document holds one and no sure claim
+ * answers (or its own marker has not settled it), an accepted doubt only while one is held and no sure claim answers
+ * (or no later union covers a later claim), and the written-claim read only for a written doubt.
+ */
 const MEMORY_CAUSES: { matches: (what: string) => boolean; cause: string; holds: (decided: OracleView) => boolean }[] =
 	[
 		{
@@ -571,12 +587,18 @@ const MEMORY_CAUSES: { matches: (what: string) => boolean; cause: string; holds:
 		{
 			matches: what => what === MEMORY_REFUSED_DROPPED,
 			cause: "a pending doubtful claim",
-			holds: view => view.causes.includes("pending-doubt") || view.causes.includes("written-doubt"),
+			holds: ({ document, causes }) =>
+				document !== undefined &&
+				document.pending.some(claim => claim.doubtful) &&
+				(!surelyWritten(document) || causes.includes("pending-doubt")),
 		},
 		{
 			matches: what => what === MEMORY_ACCEPTED_UNSURE,
 			cause: "an accepted doubt",
-			holds: view => view.causes.includes("accepted-doubt") || view.causes.includes("written-doubt"),
+			holds: ({ document, causes }) =>
+				document !== undefined &&
+				document.acceptedDoubt > 0 &&
+				(!surelyWritten(document) || causes.includes("accepted-doubt")),
 		},
 		{
 			matches: what => what === "whether an append document holds a claim the bank kept",
@@ -586,15 +608,23 @@ const MEMORY_CAUSES: { matches: (what: string) => boolean; cause: string; holds:
 	];
 
 /** What the replay's oracles decide from the recorded markers for a read of `query`. */
-interface OracleView {
+export interface OracleView {
 	position: PositionSnapshot;
 	causes: ReplayDoubtCause[];
+	/** The doubt oracle's state of the document the read names; undefined for a read of no document. */
+	document?: ReplayDoubtSnapshot;
+}
+
+/** The cause `view` holds for a `core.memory-transcript` read past its bound whose typed error gives `reason`. */
+export function memoryReadCause(reason: string, view: OracleView): string | undefined {
+	const known = MEMORY_CAUSES.find(item => item.matches(reason));
+	return known?.holds(view) ? known.cause : undefined;
 }
 
 /**
  * The oracles' view of the session `entries` hold, for a read of `query` in `scope`. A fork holds a scope's markers
  * without the claims it left in the session it forked from (`createBranchedSession`), which the doubt oracle cannot
- * read: it then finds no doubt cause, and the position oracle still decides.
+ * read: it then finds no doubt cause and no document state, and the position oracle still decides.
  */
 function oracleView(entries: readonly SessionEntry[], scope: string, query: ReplayMemoryQuery): OracleView {
 	const positions = new ReplayPositionOracle();
@@ -607,7 +637,11 @@ function oracleView(entries: readonly SessionEntry[], scope: string, query: Repl
 			doubts = undefined;
 		}
 	});
-	return { position: positions.snapshot(scope), causes: doubts?.assess(query).causes ?? [] };
+	return {
+		position: positions.snapshot(scope),
+		causes: doubts?.assess(query).causes ?? [],
+		...(doubts && query.documentId !== undefined && { document: doubts.snapshot(scope, query.documentId) }),
+	};
 }
 
 /**
@@ -642,9 +676,10 @@ export async function decideReads(
 			} catch (error) {
 				unread = String(error);
 			}
-			if (known && view && known.holds(view)) {
+			const cause = view && memoryReadCause(memory[1]!, view);
+			if (cause) {
 				allowed.push(
-					`core.memory-transcript / ${known.cause} / ${query.scope} ${Object.keys(query).join(", ")} / ${where}`,
+					`core.memory-transcript / ${cause} / ${query.scope} ${Object.keys(query).join(", ")} / ${where}`,
 				);
 				continue;
 			}
@@ -684,30 +719,57 @@ interface Refusal {
 	reducer: string;
 	base: SessionReducerSnapshot;
 	span: SessionEntry[];
-	onPath: ReadonlySet<string>;
 }
 
 /**
- * Whether `refusal` is one the check allows, and why: a `core.usage` refusal where the record the build folds on kept
- * fewer usage origins than it had counted (more than its newest two buckets of 1,024) and the span the build folds
- * holds a copy (`copyOf`) of an origin the state does not hold, named with that copy and the number of copies that
- * left the state uncertain; or a revoke of a stopped worker's mode-exit tombstone in `core.vibe-lifecycle`.
+ * The usage origins a record built after `before`, one file's entries in file order, counted as the base's reader
+ * counts them (`copyOf ?? id` of each entry with usage, the first time in file order), and those its newest two buckets
+ * of 1,024 keep.
  */
-function allowedRefusal(refusal: Refusal): string | undefined {
+function originAccount(before: readonly SessionEntry[]): { counted: number; held: Set<string> } {
+	const counted: string[] = [];
+	const seen = new Set<string>();
+	for (const entry of before) {
+		const origin = usageOriginOf(entry);
+		if (origin === undefined || seen.has(origin)) continue;
+		seen.add(origin);
+		counted.push(origin);
+	}
+	const newestBucket = Math.floor(counted.length / 1024);
+	return { counted: counted.length, held: new Set(counted.slice(Math.max(0, newestBucket - 1) * 1024)) };
+}
+
+/**
+ * Whether `refusal` is one the check allows, and why, decided from the files' entries (`files`, each in file order)
+ * and the record's stored count, never from the head's reducer: a `core.usage` refusal where the record the build folds
+ * on counted more origins than its newest two buckets of 1,024 keep, by the test's own account of the entries before
+ * the span in a file whose count matches that stored count, and the span holds a copy (`copyOf`) of an origin that
+ * account no longer holds; or a revoke of a stopped worker's mode-exit tombstone in `core.vibe-lifecycle`.
+ */
+function allowedRefusal(refusal: Refusal, files: readonly (readonly SessionEntry[])[]): string | undefined {
 	if (refusal.reducer === usageReducer.id) {
 		const state = decodeReducerState(refusal.base, usageReducer.id);
 		if (!usageReducer.validate(state)) return undefined;
-		const counted = (state as UsageReducerState).counted;
+		const { counted } = state as UsageReducerState;
 		if (Math.floor(counted / 1024) < 2) return undefined;
-		const copies: string[] = [];
-		for (const entry of refusal.span) {
-			usageReducer.step(state, entry, { onPath: refusal.onPath.has(entry.id) });
-			if (!(state as UsageReducerState).uncertain) continue;
-			if (entry.copyOf !== undefined) copies.push(entry.id);
-			delete (state as UsageReducerState).uncertain;
+		const first = refusal.span[0]?.id;
+		for (const entries of files) {
+			const at = entries.findIndex(entry => entry.id === first);
+			if (at === -1) continue;
+			const account = originAccount(entries.slice(0, at));
+			if (account.counted !== counted) continue;
+			const copies: string[] = [];
+			for (const entry of refusal.span) {
+				const origin = usageOriginOf(entry);
+				if (origin === undefined || account.held.has(origin)) continue;
+				if (entry.copyOf !== undefined) copies.push(entry.id);
+				else account.held.add(origin);
+			}
+			if (copies.length > 0) {
+				return `core.usage rebuilt for the copy ${copies[0]} of an origin its record dropped (${counted} origins counted); ${copies.length} copies of origins it dropped`;
+			}
 		}
-		if (copies.length === 0) return undefined;
-		return `core.usage rebuilt for the copy ${copies[0]} of an origin its record dropped (${counted} origins counted); ${copies.length} copies left the state uncertain`;
+		return undefined;
 	}
 	if (
 		refusal.reducer === "core.vibe-lifecycle" &&
@@ -727,9 +789,12 @@ function allowedRefusal(refusal: Refusal): string | undefined {
 
 /**
  * Watches the records the sessions build until `decided`: each one built from every entry because a reducer refused
- * the state on the previous record, the allowed ones posted with their cause, the others named as failures.
+ * the state on the previous record, the allowed ones posted with their cause, the others named as failures. `decided`
+ * takes the entries of each file the sessions wrote, in file order.
  */
-export function watchRecordBuilds(): { decided(): { allowed: string[]; refused: string[] } } {
+export function watchRecordBuilds(): {
+	decided(files: readonly (readonly SessionEntry[])[]): { allowed: string[]; refused: string[] };
+} {
 	const refusals: Refusal[] = [];
 	const fold = sessionReducersModule.foldSessionReducers;
 	const spy = spyOn(sessionReducersModule, "foldSessionReducers").mockImplementation(
@@ -738,18 +803,18 @@ export function watchRecordBuilds(): { decided(): { allowed: string[]; refused: 
 				return fold(entries, onPath, builtAt, base, maxBytes);
 			} catch (error) {
 				if (error instanceof SessionReducerStateInexact && base)
-					refusals.push({ reducer: error.reducerId, base, span: [...entries], onPath });
+					refusals.push({ reducer: error.reducerId, base, span: [...entries] });
 				throw error;
 			}
 		},
 	);
 	return {
-		decided() {
+		decided(files) {
 			spy.mockRestore();
 			const allowed: string[] = [];
 			const refused: string[] = [];
 			for (const refusal of refusals) {
-				const why = allowedRefusal(refusal);
+				const why = allowedRefusal(refusal, files);
 				if (why) allowed.push(why);
 				else refused.push(`${refusal.reducer} refused the state folded on the previous record`);
 			}

@@ -13,7 +13,12 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, sp
 import { type ExtensionFactory, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import type { MemoryTranscriptQuery } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
-import { memoryTranscriptReducer, readMemoryTranscript } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
+import {
+	MEMORY_ACCEPTED_UNSURE,
+	MEMORY_REFUSED_DROPPED,
+	memoryTranscriptReducer,
+	readMemoryTranscript,
+} from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import { countUserTurns } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import { recallReducer } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -29,6 +34,7 @@ import { promptCacheReducer } from "@oh-my-pi/pi-coding-agent/session/prompt-cac
 import { imageDropsReducer } from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
 import { readModelCandidatesEntry } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { extractSessionInit, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as sessionReducersModule from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import {
@@ -48,12 +54,14 @@ import { vibeLifecycleReducer } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle-r
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type } from "@oh-my-pi/omptype";
 import { baseUsageTotals, usageOriginOf } from "./base-readers";
+import { ReplayDoubtOracle } from "./resume-replay/doubt-oracle";
+import { ReplayPositionOracle } from "./resume-replay/position-oracle";
 import {
 	decideReads,
+	memoryReadCause,
 	openPodSession,
 	type PastRead,
 	type PodServices,
-	readOrFenced,
 	removeSessionArtifacts,
 	shown,
 	startPodServices,
@@ -80,6 +88,8 @@ import {
 	registerFoldedCards,
 	REOPEN_IDS,
 	RESUME_EXTENSIONS,
+	usage,
+	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
 import { branchTimeReducer, branchTimesFullRead, branchTimesInWindow } from "./session-reducers-extension";
@@ -172,6 +182,12 @@ function openReaders(
 	const read = <State, Answer, Query>(reducer: SessionReducer<State, Answer, Query>, query: Query) =>
 		manager.readReducer(reducer, query);
 	const readers: [string, () => unknown][] = [
+		// A text no recall holds, read first so the record's bounded state answers it: the state's filter of texts
+		// that left it holds none of its bits, so it cannot fence.
+		...session.recallScopes.map((scope): [string, () => unknown] => [
+			`recall ${scope} of a text no entry holds`,
+			() => read(recallReducer, { scope, texts: ["a recall no entry holds"] }),
+		]),
 		["todo", () => read(todoReducer, undefined)],
 		["restorable turn", () => read(restorableTurnReducer, undefined)],
 		["turn tail at exit", () => read(turnTailReducer, "process-exit")],
@@ -278,9 +294,25 @@ function usageLoad(session: PodSession, entries: readonly SessionEntry[]): strin
 }
 
 /**
+ * Whether the recall state's filter of texts that left it (`seen`: 4,096 bits, each text setting the bits of seven
+ * 16-bit words of its SHA-256, as the stored state holds them) holds every bit of `text`.
+ */
+function recallFilterHolds(seen: string | undefined, text: string): boolean {
+	if (seen === undefined) return false;
+	const filter = Buffer.from(seen, "base64");
+	const digest = new Uint8Array(new Bun.CryptoHasher("sha256").update(text).digest());
+	for (let index = 0; index < 7; index++) {
+		const bit = ((digest[index * 2]! << 8) | digest[index * 2 + 1]!) % 4096;
+		if ((filter[bit >> 3]! & (1 << (bit & 7))) === 0) return false;
+	}
+	return true;
+}
+
+/**
  * Whether a `core.memory-recall` read past its bound asks whether a text was recalled that its state at the read (the
- * record's, folded over the entries from the cut on) does not hold by text: dropped where a recall of that text lies
- * before the cut, possibly dropped (a hit in the state's filter of texts that left it) where none does.
+ * record's, folded over the entries from the cut on) does not hold by text but whose filter of texts that left it
+ * holds: dropped where a recall of that text lies before the cut, possibly dropped (a false hit) where none does. A
+ * text the filter does not hold cannot start the load.
  */
 function recallLoad(session: PodSession, read: PastRead, entries: readonly SessionEntry[]): string | undefined {
 	const { record, cut } = recordOf(session, entries);
@@ -293,7 +325,7 @@ function recallLoad(session: PodSession, read: PastRead, entries: readonly Sessi
 	for (let entry = tail.at(-1); entry; entry = entry.parentId === null ? undefined : byId.get(entry.parentId)) {
 		path.unshift(entry);
 	}
-	const held = foldSessionReducer(recallReducer, tail, path, { record, start: 0 }).texts;
+	const state = foldSessionReducer(recallReducer, tail, path, { record, start: 0 });
 	const before = new Set(
 		entries
 			.slice(0, cut)
@@ -310,11 +342,13 @@ function recallLoad(session: PodSession, read: PastRead, entries: readonly Sessi
 	const texts = Array.isArray(query.texts)
 		? query.texts.filter((text): text is string => typeof text === "string")
 		: [];
-	const asked = texts.find(text => !Object.hasOwn(held, text));
-	if (asked === undefined) return undefined;
-	return before.has(asked)
-		? `dropped: the recall text "${asked}" left the state`
-		: `possibly dropped: "${asked}" hits the filter of texts that left`;
+	for (const text of texts) {
+		if (Object.hasOwn(state.texts, text) || !recallFilterHolds(state.seen, text)) continue;
+		return before.has(text)
+			? `dropped: the recall text "${text}" left the state`
+			: `possibly dropped: "${text}" hits the filter of texts that left`;
+	}
+	return undefined;
 }
 
 /**
@@ -335,14 +369,29 @@ function boundedLoad(session: PodSession, newest: NewestCompaction) {
 }
 
 /**
- * `text` with every id minted at a reopen (`REOPEN_IDS` on) in place of the id, the two opens minting at their own
- * pace, and with pi-envoy's client instance id, which each process draws at random and no session holds before it.
+ * `text` with each mint of a reopen (`REOPEN_IDS` on) named by the order it first appears in `text` (`<minted 1>`,
+ * `<minted 2>`, …), the two opens minting at their own pace: a reference keeps which minted entry it names. A mint is
+ * a minted uuid (`deterministic` counts in its tail) or the eight-hex id taken from one; both forms of one mint take one
+ * number. pi-envoy's client instance id, which each process draws at random and no session holds before it, becomes
+ * `<this process>`.
  */
 function minted(text: string): string {
 	// The instance id first, and a minted id only as a whole token: a random id may hold a minted id's digits.
+	const names = new Map<string, string>();
 	return text
 		.replaceAll(/(client_instance_id\\*":\\*")[0-9a-f]{32}/g, "$1<this process>")
-		.replaceAll(/(?<![0-9a-f])0010[0-9a-f]{4}(?![0-9a-f])/g, "<minted at open>");
+		.replaceAll(
+			/00000000-0000-4000-8000-0000(0010[0-9a-f]{4})(?![0-9a-f])|(?<![0-9a-f])(0010[0-9a-f]{4})(?![0-9a-f])/g,
+			(_match, inUuid: string | undefined, id: string | undefined) => {
+				const mint = (inUuid ?? id)!;
+				let name = names.get(mint);
+				if (name === undefined) {
+					name = `minted ${names.size + 1}`;
+					names.set(mint, name);
+				}
+				return inUuid === undefined ? `<${name}>` : `<${name} as a uuid>`;
+			},
+		);
 }
 
 describe("the normalization of ids a reopen mints", () => {
@@ -356,8 +405,75 @@ describe("the normalization of ids a reopen mints", () => {
 			records("03249e0de357ed9e3ffffffff3a251d9").map(minted),
 		);
 		expect(minted(JSON.stringify({ id: "0010abcd", parentId: "00100fff" }))).toBe(
-			JSON.stringify({ id: "<minted at open>", parentId: "<minted at open>" }),
+			JSON.stringify({ id: "<minted 1>", parentId: "<minted 2>" }),
 		);
+	});
+
+	// Each open mints at its own pace, so the ids differ between the opens; which minted entry a reference names must not.
+	it("keeps which minted entry each reference names, whatever ids the open minted", () => {
+		const record = (id: string, parentId: string) => minted(JSON.stringify({ id, parentId }));
+		expect(record("0010abcd", "0010abcd")).toBe(record("00100fff", "00100fff"));
+		expect(record("0010abcd", "00100fff")).toBe(record("00100001", "00100002"));
+		expect(record("0010abcd", "0010abcd")).not.toBe(record("0010abcd", "00100fff"));
+	});
+
+	// A minted uuid (an epoch, a request id) carries its mint's counter in its tail, as the entry id of that mint does.
+	it("names a minted uuid by its mint, as the id of the same mint", () => {
+		const uuid = (counter: string) => `00000000-0000-4000-8000-0000${counter}`;
+		const record = (epoch: string, id: string) => minted(JSON.stringify({ epoch, id }));
+		expect(record(uuid("00100003"), "00100003")).toBe(record(uuid("00100004"), "00100004"));
+		expect(record(uuid("00100003"), "00100003")).not.toBe(record(uuid("00100003"), "00100004"));
+	});
+});
+
+describe("the causes the harness allows a memory read past its bound", () => {
+	// v31 and composition-bounds.ts allow a doubt's fence only while the document holds that doubt: a written doubt
+	// explains the written-claim read alone.
+	it("allows a pending doubtful claim's or an accepted doubt's fence only while the oracles find that doubt", () => {
+		const view = {
+			position: new ReplayPositionOracle().snapshot("scope"),
+			causes: ["written-doubt" as const],
+			document: new ReplayDoubtOracle().snapshot("scope", "document"),
+		};
+		expect(memoryReadCause(MEMORY_ACCEPTED_UNSURE, view)).toBeUndefined();
+		expect(memoryReadCause(MEMORY_REFUSED_DROPPED, view)).toBeUndefined();
+		expect(memoryReadCause("whether an append document holds a claim the bank kept", view)).toBe(
+			"the written-claim read while no sure claim answers it",
+		);
+	});
+});
+
+describe("the record rebuilds the check allows", () => {
+	// The allowance is decided from the entries and the record's stored count, never from the head's reducer: a head that
+	// leaves its state uncertain for a copy of an origin its record holds refuses `exact` where nothing allows it.
+	it("allows no core.usage rebuild for a copy of an origin the previous record holds", () => {
+		const builds = watchRecordBuilds();
+		const session = SessionManager.inMemory();
+		let newest = "";
+		let decided: { allowed: string[]; refused: string[] };
+		try {
+			// More origins than the record's newest two buckets of 1,024 keep, so it drops the oldest.
+			for (let n = 0; n < 2 * 1024 + 100; n++) {
+				newest =
+					session.appendModelUsage(
+						{
+							purpose: "side",
+							api: "anthropic-messages",
+							provider: "anthropic",
+							model: "claude-side",
+							usage: usage(3, 0.125),
+							stopReason: "stop",
+						},
+						{ sessionId: session.getSessionId(), parentId: session.getLeafId() },
+					) ?? newest;
+			}
+			session.appendCompaction("one", undefined, session.appendMessage(user("kept")), 100);
+			session.appendEntryCopies([session.getEntry(newest)!]);
+			session.appendCompaction("two", undefined, session.appendMessage(user("next")), 100);
+		} finally {
+			decided = builds.decided([session.getEntries()]);
+		}
+		expect(decided.refused).toEqual([]);
 	});
 });
 
@@ -370,6 +486,12 @@ describe("a partial resume gives the model and each reader what a full resume gi
 	for (const item of CASES.filter(candidate => !PICKED || PICKED.includes(candidate.name))) {
 		for (const memory of MEMORY) {
 			it(`on a generated session where ${item.name}, memory ${memory}`, async () => {
+				// The case compares pi-envoy's and pi-legion's reducers and hooks: without the plugins those parts pass empty.
+				if (pluginReducers.length === 0) {
+					throw new Error(
+						"OMP_TEST_RESUME_EXTENSIONS names no plugins: set it to pi-envoy's and pi-legion's extensions",
+					);
+				}
 				using dir = TempDir.createSync("@omp-resume-same-");
 				registerFoldedCards();
 				registerPodRules();
@@ -398,15 +520,18 @@ describe("a partial resume gives the model and each reader what a full resume gi
 				const undo = deterministic();
 				const builds = watchRecordBuilds();
 				let session: PodSession;
+				const files: string[] = [];
 				try {
 					session = await generatePodSession(dir.path(), item.newest, { copyAfterCut: item.copyAfterCut });
+					files.push(session.file);
 					if (item.fork === "many origins") session = await forkPodSession(dir.path(), session);
 					if (item.fork === "few origins") session = await smallForkPodSession(dir.path(), session);
+					if (session.file !== files[0]) files.push(session.file);
 				} finally {
 					undo();
 				}
 				// Every record built from every entry after a refused `exact`, at the compaction the session wrote it.
-				const rebuilt = builds.decided();
+				const rebuilt = builds.decided(await Promise.all(files.map(storedEntries)));
 				expect(rebuilt.refused).toEqual([]);
 				// A partial open holds of the keyed rule only what the newest record carries: the newest record of each
 				// key in force at its build, as a fold of every entry before its cut finds them, alpha's ended by its
@@ -463,7 +588,12 @@ describe("a partial resume gives the model and each reader what a full resume gi
 							reportRuntimeError: error => errors.push(error),
 						});
 						expect(errors).toEqual([]);
-						hookEffects.push(minted(shown(effects())));
+						const hooked = effects();
+						// The plugins' hooks are compared: a run without them would compare nothing of theirs.
+						expect(Object.keys(hooked).filter(file => /pi-(envoy|legion)\/extensions\//.test(file))).toHaveLength(
+							2,
+						);
+						hookEffects.push(minted(shown(hooked)));
 						ledger.enter("readers");
 						const facts = manager.readReducer(sessionFactsReducer);
 						const branch = manager.readReducer(branchFactsReducer);
@@ -497,11 +627,19 @@ describe("a partial resume gives the model and each reader what a full resume gi
 								: manager.readReducer(branchTime).get("after-cut"),
 						};
 						const readers: Record<string, unknown> = {};
+						let loadMs = 0;
 						for (const [name, read] of openReaders(manager, session, memory === "hindsight")) {
-							if (deferred.includes(name)) continue;
-							const answer = await readOrFenced(read);
-							if (answer === "fenced" && !full) deferred.push(name);
-							else readers[name] = answer;
+							try {
+								readers[name] = await read();
+							} catch (error) {
+								if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+								// The answer a caller ends with at open: after the history load its fence starts.
+								if (!full) deferred.push(name);
+								const started = performance.now();
+								await manager.loadHistory(error.message);
+								loadMs += Math.round(performance.now() - started);
+								readers[name] = await read();
+							}
 						}
 						answers.push(minted(shown({ at, readers })));
 						ledger.enter("first request");
@@ -523,7 +661,7 @@ describe("a partial resume gives the model and each reader what a full resume gi
 							if (deferred.includes(name)) loaded[name] = await manager.withHistory(read);
 						}
 						const usage = await manager.withHistory(() => manager.getUsageStatistics());
-						const loadMs = Math.round(performance.now() - started);
+						loadMs += Math.round(performance.now() - started);
 						await manager.flush();
 						// The base's reader over every entry the session holds now, the turn's included.
 						expect(usage).toEqual(baseUsageTotals(await storedEntries(session.file)));

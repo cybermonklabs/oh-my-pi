@@ -784,7 +784,10 @@ function pluginCases(readers: PluginReaders): BaseCase[] {
 	return cases;
 }
 
-/** Every case: the core reducers' and, with the plugins loaded, theirs. A core reducer no case names fails here. */
+/**
+ * Every case: the core reducers' and the plugins'. A core reducer no case names fails here, and so does a run without
+ * the plugins, whose comparisons would otherwise pass empty.
+ */
 function allCases(): BaseCase[] {
 	const named = new Set(BASE_CASES.map(item => item.reducer.id));
 	expect(
@@ -792,7 +795,10 @@ function allCases(): BaseCase[] {
 			.map(([reducer]) => reducer.id)
 			.filter(id => !named.has(id)),
 	).toEqual([]);
-	return plugins ? [...BASE_CASES, ...pluginCases(plugins)] : [...BASE_CASES];
+	if (!plugins) {
+		throw new Error("OMP_TEST_RESUME_EXTENSIONS names no plugins: set it to pi-envoy's and pi-legion's extensions");
+	}
+	return [...BASE_CASES, ...pluginCases(plugins)];
 }
 
 /** `value` as JSON text, a map or a set as its entries, for a failure message. */
@@ -845,15 +851,24 @@ function countOf(id: string) {
 
 /**
  * Each reducer's answer at `compactionId`'s record against the base's reader over the whole session `view`: the
- * differences, each named by reducer and query. A read the record cannot serve takes the answer after the history load.
+ * differences, each named by reducer and query, and how many reads were compared. A read the record cannot serve takes
+ * the answer after the history load; a record no read can start from is a difference.
  */
-function differencesAt(view: View, sessionId: string, session: PodSession, compactionId: string): string[] {
+function differencesAt(
+	view: View,
+	sessionId: string,
+	session: PodSession,
+	compactionId: string,
+): { differences: string[]; compared: number } {
 	const { all, path, now } = view;
 	const { tail, tailPath } = recordTail({ getEntries: () => all, getBranch: () => path }, compactionId);
-	if (!reducerResumeBase(tail, tailPath, now, sessionId)) return [];
+	if (!reducerResumeBase(tail, tailPath, now, sessionId)) {
+		return { differences: ["no read can start from its record"], compared: 0 };
+	}
 	const history = entriesReader(all);
 	const stream = entriesStreamReader(all);
 	const differences: string[] = [];
+	let compared = 0;
 	for (const item of allCases()) {
 		const count = countOf(item.reducer.id);
 		for (const [name, query] of Object.entries(item.queries(view, session))) {
@@ -868,11 +883,12 @@ function differencesAt(view: View, sessionId: string, session: PodSession, compa
 				head = fullReadSessionReducer(item.reducer, all, path, now, query as never);
 				count.fenced++;
 			}
+			compared++;
 			const found = difference(item, view, name, query, head);
 			if (found) differences.push(found);
 		}
 	}
-	return differences;
+	return { differences, compared };
 }
 
 /**
@@ -942,10 +958,15 @@ describe("session reducers against the base's readers they replace", () => {
 					(entry): entry is CompactionEntry => entry.type === "compaction" && entry.resume !== undefined,
 				);
 				expect(compactions.length).toBeGreaterThan(0);
-				const differences = compactions.flatMap(entry =>
-					differencesAt(view, manager.getSessionId(), session, entry.id).map(text => `${entry.id}: ${text}`),
-				);
-				expect(differences).toEqual([]);
+				const results = compactions.map(entry => ({
+					entry,
+					...differencesAt(view, manager.getSessionId(), session, entry.id),
+				}));
+				expect(
+					results.flatMap(({ entry, differences }) => differences.map(text => `${entry.id}: ${text}`)),
+				).toEqual([]);
+				// Every compaction's record served the comparisons: none passes for want of a read.
+				expect(results.filter(({ compared }) => compared === 0).map(({ entry }) => entry.id)).toEqual([]);
 				if (item.rollover) {
 					// The product's writer wrote the newest compaction; its record keeps the request it recovers, over the
 					// 16 KiB a bound keeps whole, as a stub with the id and time of the base's newest rollover request.
