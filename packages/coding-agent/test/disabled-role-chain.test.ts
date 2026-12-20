@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -527,6 +528,30 @@ describe("a role whose every model is on a disabled provider", () => {
 				asksAgainFor: "@review",
 				warnings: [served("@review", "extprov/ext-model", "review")],
 			});
+		});
+
+		// Control: a role whose only match is another provider's keyless copy (a kilo `openai/<id>` row that the keyed
+		// `openai` does not list) is a refused copy, not a disabled provider. Its chain's first entry is registered only
+		// by an extension; launch prewalk defers until extensions load, then arms that entry with the refused-copy notice.
+		test("a refused-copy prewalk role target defers its extension-only chain entry (control)", async () => {
+			const refused = getBundledModels("kilo").find(
+				model => model.id.startsWith("openai/") && !getBundledModel("openai", model.id.slice(7) as never),
+			);
+			if (!refused) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+			const result = await armed({
+				source: "yml",
+				args: ["--model", gpt, "--prewalk-into", "@review"],
+				roles: { review: refused.id },
+				lateExtension: true,
+				keys: ["openai", "extprov"],
+				chains: { review: ["extprov/ext-model"] },
+			});
+			expect(result).toEqual({
+				armed: "extprov/ext-model",
+				asksAgainFor: "@review",
+				warnings: [expect.stringMatching(/^Model "@review" not started \(.* matched, but .* has no credentials/)],
+			});
+			expect(result.warnings[0]).toEndWith("; served by its retry.fallbackChains entry");
 		});
 
 		test("`--prewalk-into @review` arms the role's chain entry, with the notice", async () => {
