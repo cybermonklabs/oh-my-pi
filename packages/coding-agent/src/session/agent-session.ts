@@ -6625,7 +6625,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#persistedKeyOnBranch(index: PersistedMessageKeys, key: string, message: AgentMessage): boolean {
 		if (index.keys.has(key)) return true;
 		if (message.timestamp > index.newestBeforeCut) return false;
-		return this.sessionManager.readReducer(turnPersistenceReducer, { key }).present;
+		return this.sessionManager.readReducer(turnPersistenceReducer, { key, timestamp: message.timestamp }).present;
 	}
 
 	/**

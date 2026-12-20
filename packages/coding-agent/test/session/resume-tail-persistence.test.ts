@@ -1,16 +1,23 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { decodeReducerState, encodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { sessionMessagePersistenceKey } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
+import {
+	sessionMessagePersistenceKey,
+	turnPersistenceReducer,
+} from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	assistant,
 	deterministic,
+	FIXED_NOW,
 	FullReadStorage,
 	MiB,
 	openAgentSession,
 	REOPEN_IDS,
+	rewriteCompaction,
 	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
@@ -120,5 +127,85 @@ describe("message persistence after a partial resume", () => {
 		}
 		expect(requests[0]).toBe(requests[1]);
 		expect(branches[0]).toBe(branches[1]);
+	}, 120_000);
+
+	// If this regresses, after a compaction the resumed process wrote, the next reply, stamped by a fixed clock as the
+	// turn before that compaction was, loads the whole session to check that it is not stored yet once a long
+	// session's filters are full, though every message before the open's cut is stamped earlier.
+	it("persists a reply after a compaction it wrote without older history while the stored filters are full", async () => {
+		using dir = TempDir.createSync("@omp-resume-persistence-after-compaction-");
+		await using generation = new AsyncDisposableStack();
+		generation.defer(deterministic());
+		setSystemTime(new Date(FIXED_NOW - 3_600_000));
+		const writing = generation.use(new AsyncDisposableStack());
+		const writer = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		writing.defer(() => writer.close());
+		writer.appendModelChange("anthropic/claude-opus-5-5");
+		await writer.ensureOnDisk();
+		const file = writer.getSessionFile()!;
+		const sizes = new FileSessionStorage();
+		for (let n = 0; sizes.statSync(file).size < 1.25 * MiB; n++) {
+			writer.appendMessage(
+				n % 2 === 0
+					? user(`older request ${n} ${"x".repeat(3800)}`)
+					: assistant(`older answer ${n} ${"y".repeat(3700)}`, "anthropic"),
+			);
+		}
+		const kept = writer.appendMessage(user("the turn the compaction keeps"));
+		const compaction = writer.appendCompaction("summary", undefined, kept, 1000);
+		await writing.disposeAsync();
+		await rewriteCompaction(file, compaction, entry => {
+			const states = entry.resume!.reducers.states;
+			const state = decodeReducerState(entry.resume!.reducers, turnPersistenceReducer.id);
+			if (!turnPersistenceReducer.validate(state)) throw new Error("Expected a stored persistence state");
+			// Every bit set, as a long session fills them: each filter query matches.
+			const full = Buffer.alloc(Buffer.from(state.keys, "base64").length, 0xff).toString("base64");
+			states[turnPersistenceReducer.id] = encodeReducerState({ ...state, keys: full, contents: full });
+		});
+		await generation.disposeAsync();
+
+		await using reopened = new AsyncDisposableStack();
+		reopened.defer(deterministic(REOPEN_IDS));
+		// The store masked, as the replayed role's settings have it: a partial manager then reads each reducer from
+		// the open's record alone, never from the compaction it writes below, whose filters fold the turn's prompt.
+		const opened = await openAgentSession(file, dir.path(), new FileSessionStorage(), {
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"secrets.maskSessionStore": true,
+			}),
+		});
+		reopened.defer(() => opened.close());
+		expect(opened.path).toBe("partial");
+		const errors: unknown[] = [];
+		await initializeExtensions(opened.session, {
+			reportSendError: (_action, error) => errors.push(error),
+			reportRuntimeError: error => errors.push(error),
+		});
+		expect(errors).toEqual([]);
+		await opened.session.prompt("the resumed prompt");
+		const answered = opened.manager
+			.getBranchFromCut()
+			.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+		if (!answered) throw new Error("Expected the turn's reply on the branch");
+		// A compaction that keeps the reply puts the turn's prompt, stamped as the next reply is, before the new cut.
+		opened.manager.appendCompaction("a summary the resumed process wrote", undefined, answered.id, 1000);
+		const fences = SessionManager.historyFenceHits.total;
+		const next = { ...assistant("the reply after the compaction", "anthropic"), responseId: "after-the-compaction" };
+		opened.session.agent.emitExternalEvent({ type: "message_end", message: next });
+		await opened.session.waitForIdle();
+		await opened.manager.flush();
+		expect(SessionManager.historyFenceHits.total - fences).toBe(0);
+		expect(opened.manager.isHistoryLoaded()).toBe(false);
+		const stored = opened.manager
+			.getBranchFromCut()
+			.filter(
+				entry =>
+					entry.type === "message" &&
+					sessionMessagePersistenceKey(entry.message) === sessionMessagePersistenceKey(next),
+			);
+		expect(stored).toHaveLength(1);
 	}, 120_000);
 });

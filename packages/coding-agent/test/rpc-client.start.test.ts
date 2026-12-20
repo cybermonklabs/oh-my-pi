@@ -37,6 +37,41 @@ describe("RpcClient.start", () => {
 			"--no-session",
 		]);
 	});
+
+	/** An agent whose ready signal arrives `delayMs` after it is spawned. */
+	function lateReadyAgent(delayMs: number): RpcAgentProcess {
+		const exited = Promise.withResolvers<number>();
+		let timer: NodeJS.Timeout | undefined;
+		return {
+			stdin: { write: () => undefined },
+			stdout: new ReadableStream<Uint8Array>({
+				start(controller) {
+					timer = setTimeout(
+						() => controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ type: "ready" })}\n`)),
+						delayMs,
+					);
+				},
+			}),
+			peekStderr: () => "",
+			kill: () => {
+				clearTimeout(timer);
+				exited.resolve(0);
+			},
+			exited: exited.promise,
+		};
+	}
+
+	test("fails a start whose ready signal comes after readyTimeoutMs, and waits for one within it", async () => {
+		using short = new RpcClient({ spawn: () => lateReadyAgent(400), readyTimeoutMs: 50 });
+		await expect(short.start()).rejects.toThrow(/Timeout waiting for agent to become ready/);
+
+		using long = new RpcClient({ spawn: () => lateReadyAgent(400), readyTimeoutMs: 5_000 });
+		await long.start();
+	});
+
+	test.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648])("refuses readyTimeoutMs %p", value => {
+		expect(() => new RpcClient({ readyTimeoutMs: value })).toThrow(RangeError);
+	});
 });
 
 describe("RpcClient stdin failures", () => {

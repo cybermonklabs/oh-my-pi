@@ -2,10 +2,20 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:te
 import { CompactionCancelledError, type CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
-import { getThemeByName, setThemeInstance, type Theme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { Container, Spacer } from "@oh-my-pi/pi-tui";
+import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
+import { readResumeRecord, RESUME_RECORD_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/session/resume-record";
+import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
+import { SESSION_TAIL_FIRST_WINDOW_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { type Component, Container, Spacer } from "@oh-my-pi/pi-tui";
 import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+import { getThemeByName, setThemeInstance, type Theme, theme } from "@oh-my-pi/pi-tui/theme";
+import { TempDir } from "@oh-my-pi/pi-utils";
+
+const COMMAND_COUNT_PADDING = "test.command-count.padding";
+registerCarryRule(COMMAND_COUNT_PADDING, "none");
 
 /**
  * Contract under test: `CommandController.executeCompaction` must not leak
@@ -355,4 +365,191 @@ describe("compaction queued for the next yield", () => {
 		await running;
 		expect(handleCompactCommand).toHaveBeenCalledTimes(1);
 	});
+});
+
+describe("command message count on a partially resumed session", () => {
+	let priorTheme: Theme;
+
+	beforeAll(async () => {
+		priorTheme = theme;
+		const dark = await getThemeByName("dark");
+		if (!dark) throw new Error("Expected dark theme");
+		setThemeInstance(dark);
+	});
+
+	afterAll(() => {
+		setThemeInstance(priorTheme);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	async function writePartialSession(dir: string, shape: "two-held" | "sparse-suffix" | "off-leaf-older") {
+		const storage = new FileSessionStorage();
+		const writer = SessionManager.create(dir, dir, storage, { suppressBreadcrumb: true });
+		const user = (content: string) => writer.appendMessage({ role: "user", content, timestamp: Date.now() });
+		try {
+			await writer.ensureOnDisk();
+			let rootId = "";
+			// Uncarried lines put the cut beyond the tail window without overflowing the resume record.
+			for (let index = 0; index < 4; index++) {
+				rootId = writer.appendCustomEntry(COMMAND_COUNT_PADDING, { value: "x".repeat(400_000) });
+			}
+			const olderId = user("older one");
+			user("older two");
+			if (shape === "off-leaf-older") writer.branch(rootId);
+			const cutId = shape === "two-held" ? user("kept first") : writer.appendCustomEntry(COMMAND_COUNT_PADDING, {});
+			let heldOffLeafId: string | undefined;
+			if (shape === "two-held") {
+				heldOffLeafId = writer.appendMessageToBranch(
+					{
+						role: "toolResult",
+						toolCallId: "count-only-result",
+						toolName: "read",
+						content: [{ type: "text", text: "kept off leaf" }],
+						isError: false,
+						timestamp: Date.now(),
+					},
+					cutId,
+				);
+			}
+			await writer.flush();
+			const compactionId = writer.appendCompaction("summary", undefined, cutId, 100);
+			if (shape !== "two-held") user("only held message");
+			await writer.flush();
+			const file = writer.getSessionFile();
+			if (!file) throw new Error("Expected persisted session file");
+			expect(Bun.file(file).size).toBeGreaterThan(2 * SESSION_TAIL_FIRST_WINDOW_BYTES);
+			return { file, storage, compactionId, cutId, olderId, heldOffLeafId };
+		} finally {
+			await writer.close();
+		}
+	}
+
+	function buildPartialCommandCtx(manager: SessionManager) {
+		const compact = vi.fn(async (): Promise<CompactionResult<unknown>> => ({
+			summary: "done",
+			firstKeptEntryId: "",
+			tokensBefore: 0,
+		}));
+		const handoff = vi.fn(async () => ({ document: "handoff doc" }));
+		const { ctx: base, chatContainer, statusContainer } = buildCtx(compact);
+		const warnings: string[] = [];
+		const errors: string[] = [];
+		const ctx = {
+			...base,
+			session: { compact, handoff, isStreaming: false, isCompacting: false },
+			sessionManager: manager,
+			clearTransientSessionUi: vi.fn(),
+			renderInitialMessages: vi.fn(async () => {}),
+			reloadTodos: vi.fn(async () => {}),
+			updateEditorBorderColor: vi.fn(),
+			maintenanceInterruptKey: () => undefined,
+			interruptFromPointer: vi.fn(),
+			showWarning: (message: string) => warnings.push(message),
+			showError: (message: string) => errors.push(message),
+			present: (content: Component | readonly Component[]) => {
+				if (Array.isArray(content)) {
+					for (const component of content) chatContainer.addChild(component);
+				} else {
+					chatContainer.addChild(content as Component);
+				}
+			},
+		} as unknown as InteractiveModeContext;
+		return { ctx, compact, handoff, warnings, errors, chatContainer, statusContainer };
+	}
+
+	const cases = [
+		{
+			name: "two-held avoids loading even when the second message is off-leaf",
+			shape: "two-held",
+			loads: false,
+			fails: false,
+		},
+		{ name: "sparse-suffix loads older messages", shape: "sparse-suffix", loads: true, fails: false },
+		{ name: "off-leaf-older messages satisfy the journal guard", shape: "off-leaf-older", loads: true, fails: false },
+		{
+			name: "read-failure refuses the command and reports the cause",
+			shape: "sparse-suffix",
+			loads: true,
+			fails: true,
+		},
+	] as const;
+
+	for (const command of ["compact", "handoff"] as const) {
+		for (const fixture of cases) {
+			it(`${command}: ${fixture.name}`, async () => {
+				using dir = TempDir.createSync("@omp-command-count-");
+				const { file, storage, compactionId, cutId, olderId, heldOffLeafId } = await writePartialSession(
+					dir.path(),
+					fixture.shape,
+				);
+				const manager = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+				try {
+					expect(manager.isHistoryLoaded()).toBe(false);
+					const compaction = manager.getEntry(compactionId);
+					if (compaction?.type !== "compaction") throw new Error("Expected stored compaction");
+					const record = readResumeRecord(compaction, manager.getSessionId());
+					if (!record) throw new Error("Expected readable resume record");
+					expect(record.cutEntryId).toBe(cutId);
+					expect(record.entryCount).toBe(6);
+					expect(record.ids?.count).toBe(6);
+					expect(record.carried).toEqual([]);
+					expect(Buffer.byteLength(JSON.stringify(record))).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES);
+					expect(() => manager.getEntry(olderId)).toThrow(SessionHistoryNotLoadedError);
+					const held = manager.getLoadedBranch();
+					expect(held[0]?.id).toBe(cutId);
+					expect(held.filter(entry => entry.type === "message")).toHaveLength(1);
+					if (heldOffLeafId) {
+						expect(manager.getEntry(heldOffLeafId)?.type).toBe("message");
+						expect(held.some(entry => entry.id === heldOffLeafId)).toBe(false);
+					}
+					const load = vi.spyOn(manager, "loadHistory");
+					const chunks = vi.spyOn(storage, "readChunks");
+					if (fixture.fails) {
+						chunks.mockImplementationOnce(() => {
+							throw new Error("prefix read boom");
+						});
+					}
+					const { ctx, compact, handoff, warnings, errors, chatContainer, statusContainer } =
+						buildPartialCommandCtx(manager);
+					const before = [...chatContainer.render(120)];
+					const controller = new CommandController(ctx);
+
+					if (command === "compact") {
+						expect(await controller.handleCompactCommand()).toBe(fixture.fails ? "failed" : "ok");
+					} else {
+						await controller.handleHandoffCommand();
+					}
+
+					expect(load.mock.calls).toEqual(
+						fixture.loads ? [[`count the messages before the cut for /${command}`]] : [],
+					);
+					expect(chunks).toHaveBeenCalledTimes(fixture.loads ? 1 : 0);
+					expect(manager.isHistoryLoaded()).toBe(fixture.loads && !fixture.fails);
+					expect(compact).toHaveBeenCalledTimes(command === "compact" && !fixture.fails ? 1 : 0);
+					expect(handoff).toHaveBeenCalledTimes(command === "handoff" && !fixture.fails ? 1 : 0);
+					expect(warnings).toEqual([]);
+					expect(errors).toEqual(
+						fixture.fails ? ["Failed to read the session's older entries: prefix read boom"] : [],
+					);
+					expect(statusContainer.children).toHaveLength(0);
+					if (command === "handoff" && !fixture.fails) {
+						expect(Bun.stripANSI(chatContainer.render(120).join("\n"))).toContain("Context handed off");
+					} else {
+						expect(chatContainer.render(120)).toEqual(before);
+					}
+					if (fixture.loads && !fixture.fails) {
+						expect(manager.getEntries().filter(entry => entry.type === "message")).toHaveLength(3);
+						expect(manager.getBranch().filter(entry => entry.type === "message")).toHaveLength(
+							fixture.shape === "off-leaf-older" ? 1 : 3,
+						);
+					}
+				} finally {
+					await manager.close();
+				}
+			});
+		}
+	}
 });

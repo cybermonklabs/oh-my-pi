@@ -2124,16 +2124,22 @@ export class CommandController {
 		this.ctx.ui.requestRender();
 	}
 
-	/**
-	 * The session's `message` entries, as `/compact` and `/handoff` count them before they refuse a session with fewer
-	 * than two. A session read from its newest compaction on reads the entries before the cut first
-	 * (`SessionManager.loadHistory`): a promise of the count then, undefined, with the error shown, when that read fails.
-	 */
-	#messageCountForCommand(): number | Promise<number | undefined> {
+	static readonly #COMPACT_MESSAGE_COUNT = "count the messages before the cut for /compact";
+	static readonly #HANDOFF_MESSAGE_COUNT = "count the messages before the cut for /handoff";
+
+	/** Two held messages prove the journal-wide lower bound; fewer require the unread entries on every branch. */
+	#hasMessagesForCommand(reason: string): boolean | Promise<boolean | undefined> {
 		const sessionManager = this.ctx.sessionManager;
-		const countMessages = () => sessionManager.getEntries().filter(entry => entry.type === "message").length;
-		if (sessionManager.isHistoryLoaded()) return countMessages();
-		return sessionManager.loadHistory().then(countMessages, (error: unknown) => {
+		const hasMessages = () => {
+			let count = 0;
+			for (const entry of sessionManager.getEntries()) {
+				if (entry.type === "message" && ++count === 2) return true;
+			}
+			return false;
+		};
+		if (sessionManager.isHistoryLoaded()) return hasMessages();
+		if (sessionManager.hasLoadedMessages(2)) return true;
+		return sessionManager.loadHistory(reason).then(hasMessages, (error: unknown) => {
 			this.ctx.showError(
 				`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
 			);
@@ -2147,11 +2153,11 @@ export class CommandController {
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
 	): Promise<CompactionOutcome> {
-		const counted = this.#messageCountForCommand();
-		const messageCount = typeof counted === "number" ? counted : await counted;
-		if (messageCount === undefined) return "failed";
+		const counted = this.#hasMessagesForCommand(CommandController.#COMPACT_MESSAGE_COUNT);
+		const hasMessages = typeof counted === "boolean" ? counted : await counted;
+		if (hasMessages === undefined) return "failed";
 
-		if (messageCount < 2) {
+		if (!hasMessages) {
 			this.ctx.showWarning("Nothing to compact (no messages yet)");
 			return "ok";
 		}
@@ -2399,11 +2405,11 @@ export class CommandController {
 			return;
 		}
 
-		const counted = this.#messageCountForCommand();
-		const messageCount = typeof counted === "number" ? counted : await counted;
-		if (messageCount === undefined) return;
+		const counted = this.#hasMessagesForCommand(CommandController.#HANDOFF_MESSAGE_COUNT);
+		const hasMessages = typeof counted === "boolean" ? counted : await counted;
+		if (hasMessages === undefined) return;
 
-		if (messageCount < 2) {
+		if (!hasMessages) {
 			this.ctx.showWarning("Nothing to hand off (no messages yet)");
 			return;
 		}

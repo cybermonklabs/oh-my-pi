@@ -104,6 +104,10 @@ interface PersistenceState {
 	contents: string;
 	pending: SessionEntry[];
 	bounded: boolean;
+	/**
+	 * The newest stamp of the messages folded into the filters. A key holds its message's stamp, so no filtered key
+	 * matches a message stamped later.
+	 */
 	beforeCut: number | null;
 }
 
@@ -158,7 +162,9 @@ function persistenceContent(message: AgentMessage): string | undefined {
 export const turnPersistenceReducer: SessionReducer<
 	PersistenceState,
 	{ present: boolean; beforeCut: number | null },
-	{ readonly key: string } | { readonly message: AgentMessage } | { readonly cutEntryId: string | null }
+	| { readonly key: string; readonly timestamp: number }
+	| { readonly message: AgentMessage }
+	| { readonly cutEntryId: string | null }
 > = {
 	id: "core.turn-persistence",
 	version: 2,
@@ -223,6 +229,9 @@ export const turnPersistenceReducer: SessionReducer<
 				return { present: true, beforeCut: null };
 		}
 		if (!state.bounded) return { present: false, beforeCut: null };
+		const stamp = "key" in query ? query.timestamp : query.message.timestamp;
+		if (Number.isFinite(stamp) && stamp > (state.beforeCut ?? Number.NEGATIVE_INFINITY))
+			return { present: false, beforeCut: null };
 		const content = "message" in query ? persistenceContent(query.message) : undefined;
 		// An exact pre-cut duplicate set both its key bits and its content bits at the bound, so the content query may
 		// answer absent when either filter excludes it; only a match in both can be an older duplicate.
