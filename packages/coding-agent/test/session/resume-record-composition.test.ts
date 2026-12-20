@@ -550,6 +550,8 @@ interface HindsightCases {
 	acceptedDoubtsUncleared: number;
 	/** Reads at resumed opens compared with the same read of a full open of the same bytes. */
 	readsCompared: number;
+	/** Of the reads that fenced, those compared with the full open's once their caller loaded the history. */
+	readsComparedAfterLoad: number;
 	/** Usage answers of resumed and full opens compared with the base reader's (`SessionEntryIndex`) over every entry. */
 	usageComparedWithBase: number;
 	/** Markers naming the newest user message with text while the newest message has none. */
@@ -668,6 +670,7 @@ function noCases(): HindsightCases {
 		acceptedDoubtsCleared: 0,
 		acceptedDoubtsUncleared: 0,
 		readsCompared: 0,
+		readsComparedAfterLoad: 0,
 		usageComparedWithBase: 0,
 		heldUserText: 0,
 		heldAssistantText: 0,
@@ -2397,12 +2400,13 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 		/**
 		 * Opens a copy of the session file as the pods' next process does and, where the product reads it from its newest
 		 * compaction on (`holder`), makes the open's reads on it, one at a time, and the same reads on a full open of the
-		 * same bytes: each answer must equal the full open's, after the history load where the read fenced, and each usage
-		 * answer the base reader's. The fence, or the whole read a memory window falls back to, may meet only a bounded
-		 * reducer's typed error for a key the state at the read dropped or answers as possibly dropped, or in the Hindsight
-		 * run a read `core.memory-transcript` makes past its bound for a cause the replay's oracles find in the recorded
-		 * markers, each counted by reducer and operation; any other fence or fallback, a load at admission, or another
-		 * error fails. An open the product reads whole by design is counted apart.
+		 * same bytes: each answer must equal the full open's, and each usage answer the base reader's. A read that fences
+		 * is read again as its caller reads it (`withHistory`: the history load the fence starts, then the read), and the
+		 * answer it ends with must equal the full open's too. The fence, or the whole read a memory window falls back to,
+		 * may meet only a bounded reducer's typed error for a key the state at the read dropped or answers as possibly
+		 * dropped, or in the Hindsight run a read `core.memory-transcript` makes past its bound for a cause the replay's
+		 * oracles find in the recorded markers, each counted by reducer and operation; any other fence or fallback, a
+		 * load at admission, or another error fails. An open the product reads whole by design is counted apart.
 		 */
 		const resumedOpen = async (at: string, holder: CompactionEntry) => {
 			const started = performance.now();
@@ -2449,6 +2453,13 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 						});
 					}
 					const references = openReads(full);
+					// The reads that fenced, each with the full open's answer, read again once every read was made.
+					const fencedReads: {
+						reducer: AnySessionReducer;
+						query: unknown;
+						read: () => unknown;
+						expected: unknown;
+					}[] = [];
 					for (const [index, { reducer, query, read, document, byLedger }] of openReads(opened).entries()) {
 						const before = { ...hits };
 						const fallbacksBefore = { ...fallbacks };
@@ -2475,9 +2486,9 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 								met.set(message, count - (fallbacksBefore[message] ?? 0));
 							}
 						}
-						// A fenced read's caller loads the history and reads again: the full open's answer.
 						const expected = await references[index]!.read();
-						if (!fenced && !byLedger) {
+						if (fenced) fencedReads.push({ reducer, query, read, expected });
+						else if (!byLedger) {
 							cases.readsCompared++;
 							const difference = firstDifference(comparableAnswer(answer), comparableAnswer(expected), "", [
 								"resumed",
@@ -2492,7 +2503,7 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 						}
 						if (reducer.id === usageReducer.id) {
 							for (const [way, value] of [
-								["resumed", fenced ? undefined : answer],
+								["resumed", answer],
 								["opened whole", expected],
 							] as const) {
 								if (!isRecord(value)) continue;
@@ -2594,6 +2605,49 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 							} else if (which === "dropped") load.dropped += times;
 							else load.maybeDropped += times;
 						}
+					}
+					// The caller of a fenced read loads the history the fence names and reads again: the answer it ends with
+					// must be the full open's, and a usage answer the base reader's. Every fenced read is read again.
+					let rereadAfterLoad = 0;
+					for (const { reducer, query, read, expected } of fencedReads) {
+						let final: unknown;
+						try {
+							final = await opened.withHistory(read);
+						} catch (error) {
+							failures.push(
+								`${at}: the ${reducer.id} read of the resumed open threw after its history load ` +
+									String(error).slice(0, 300),
+							);
+							continue;
+						}
+						rereadAfterLoad++;
+						cases.readsComparedAfterLoad++;
+						const difference = firstDifference(comparableAnswer(final), comparableAnswer(expected), "", [
+							"after the history load",
+							"opened whole",
+						]);
+						if (difference) {
+							failures.push(
+								`${at}: the ${reducer.id} read ${(JSON.stringify(asStored(query)) ?? "").slice(0, 120)} of the ` +
+									`resumed open, after the history load its fence started, differs from the full open's, ${difference}`,
+							);
+						}
+						if (reducer.id === usageReducer.id && isRecord(final)) {
+							cases.usageComparedWithBase++;
+							const usageDifference = firstDifference(final.totals, baseTotals, "", [
+								"after the history load",
+								"by the base reader",
+							]);
+							if (usageDifference) {
+								failures.push(`${at}: the usage totals differ from the base reader's, ${usageDifference}`);
+							}
+						}
+					}
+					if (rereadAfterLoad < fencedReads.length) {
+						failures.push(
+							`${at}: ${fencedReads.length - rereadAfterLoad} of ${fencedReads.length} fenced reads of the resumed ` +
+								"open were not compared after the history load their fence started",
+						);
 					}
 				}
 			} finally {
