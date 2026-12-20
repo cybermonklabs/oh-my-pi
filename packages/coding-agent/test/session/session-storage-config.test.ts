@@ -8,17 +8,22 @@
 
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveResumeTarget } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	MemorySessionStorage,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	resolveSessionStorage,
 	SessionStorageConfigError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 
 const tempDirs: TempDir[] = [];
 
@@ -163,6 +168,186 @@ describe("resolveSessionStorage", () => {
 		expect(storage).toBeInstanceOf(FileSessionStorage);
 	});
 
+	it("loads a session storage provider from a trusted environment path", async () => {
+		const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "provider.mjs");
+		await Bun.write(modulePath, "export default async ({ MemorySessionStorage }) => new MemorySessionStorage();\n");
+		const storage = await resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
+		});
+		expect(storage).toBeInstanceOf(MemorySessionStorage);
+		setDefaultSessionStorage(storage);
+		const manager = SessionManager.create("/cwd", "/sessions/proj");
+		manager.appendMessage({
+			role: "assistant",
+			provider: "anthropic",
+			model: "test",
+			content: [{ type: "text", text: "provider session" }],
+			usage: fakeUsage(1, 1),
+			api: "anthropic-messages",
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("expected a persisted session path");
+		await manager.flush();
+		await manager.close();
+		const reopened = await SessionManager.open(file, "/sessions/proj");
+		expect(reopened.getLeafEntry()?.type).toBe("message");
+		await reopened.close();
+		expect((await SessionManager.list("/cwd", "/sessions/proj")).map(session => session.path)).toEqual([file]);
+		expect(new FileSessionStorage().existsSync(file)).toBe(false);
+	});
+
+	it("refuses a provider without an environment module path rather than falling back to files", async () => {
+		const error = await rejection(
+			resolveSessionStorage({ settings: Settings.isolated(), env: { OMP_SESSION_STORAGE: "module" } }),
+		);
+		expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
+	});
+
+	it("refuses a provider module that does not return a session store", async () => {
+		const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "bad.mjs");
+		await Bun.write(modulePath, "export default async () => null;\n");
+		const error = await rejection(
+			resolveSessionStorage({
+				settings: Settings.isolated(),
+				env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
+			}),
+		);
+		expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
+	});
+
+	it("loads a provider by file URL with the running build's host", async () => {
+		const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "host.mjs");
+		await Bun.write(
+			modulePath,
+			`
+			export default async host => {
+				if (host.env.PROVIDER_TEST !== "present" ||
+					typeof host.IndexedSessionStorage !== "function" ||
+					typeof host.FileSessionStorage !== "function" ||
+					typeof host.SessionWriteConflictError !== "function" ||
+					host.enoent("/missing").code !== "ENOENT" ||
+					host.eexist("/taken").code !== "EEXIST") throw new Error("incomplete host");
+				return new host.MemorySessionStorage();
+			};
+		`,
+		);
+		const storage = await resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: {
+				OMP_SESSION_STORAGE: "module",
+				OMP_SESSION_STORAGE_MODULE: pathToFileURL(modulePath).href,
+				PROVIDER_TEST: "present",
+			},
+		});
+		expect(storage).toBeInstanceOf(MemorySessionStorage);
+	});
+
+	it("gives a provider the process's own exit hooks, where a store registers its exit release", async () => {
+		const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "postmortem-host.mjs");
+		await Bun.write(
+			modulePath,
+			`
+			export default host => {
+				globalThis.__ompProviderPostmortem = host.postmortem;
+				return new host.MemorySessionStorage();
+			};
+		`,
+		);
+		try {
+			await resolveSessionStorage({
+				settings: Settings.isolated(),
+				env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
+			});
+			expect(Reflect.get(globalThis, "__ompProviderPostmortem")).toBe(postmortem);
+		} finally {
+			Reflect.deleteProperty(globalThis, "__ompProviderPostmortem");
+		}
+	});
+
+	it("ignores the module path when SQL is selected without a provider", async () => {
+		const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "unused.mjs");
+		await Bun.write(modulePath, 'throw new Error("provider must not be loaded");\n');
+		const dsnFile = await writeDsnFile("sqlite::memory:\n");
+		const storage = await resolveSessionStorage({
+			settings: Settings.isolated({ "session.storage": "sql", "session.sql.dsnFile": dsnFile }),
+			env: { OMP_SESSION_STORAGE_MODULE: modulePath },
+		});
+		expect(storage).toBeInstanceOf(SqlSessionStorage);
+		await storage.writeText("/sessions/control.jsonl", "sql control");
+		expect(await storage.readText("/sessions/control.jsonl")).toBe("sql control");
+	});
+
+	it("refuses module storage from project settings", async () => {
+		const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "provider.mjs");
+		await Bun.write(modulePath, "export default ({ MemorySessionStorage }) => new MemorySessionStorage();\n");
+		const cwd = makeTempDir("@pi-storage-project-");
+		await Bun.write(path.join(cwd, ".omp", "config.yml"), "session:\n  storage: module\n");
+		const settings = await Settings.loadReadOnly({ cwd, agentDir: path.join(cwd, "agent") });
+		const error = await rejection(
+			resolveSessionStorage({
+				settings,
+				env: { OMP_SESSION_STORAGE_MODULE: modulePath },
+			}),
+		);
+		expect(error.message).toContain("session.storage");
+		expect(error.message).toContain("project");
+		expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
+	});
+
+	it("refuses a provider that throws", async () => {
+		const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "throw.mjs");
+		await Bun.write(modulePath, 'export default () => { throw new Error("provider failed"); };\n');
+		const error = await rejection(
+			resolveSessionStorage({
+				settings: Settings.isolated(),
+				env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
+			}),
+		);
+		expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
+		expect(error.message).toContain("provider failed");
+	});
+
+	it("refuses a relative provider path", async () => {
+		const error = await rejection(
+			resolveSessionStorage({
+				settings: Settings.isolated(),
+				env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: "./provider.mjs" },
+			}),
+		);
+		expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
+		expect(error.message).toContain("absolute");
+	});
+
+	it("refuses an incomplete storage object", async () => {
+		const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "incomplete.mjs");
+		await Bun.write(modulePath, "export default () => ({ listFilesSync() {} });\n");
+		const error = await rejection(
+			resolveSessionStorage({
+				settings: Settings.isolated(),
+				env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
+			}),
+		);
+		expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
+	});
+
+	it("refuses a storage with a malformed optional capability", async () => {
+		const modulePath = path.join(makeTempDir("@pi-storage-provider-"), "bad-optional.mjs");
+		await Bun.write(
+			modulePath,
+			"export default ({ MemorySessionStorage }) => Object.assign(new MemorySessionStorage(), { refresh: 1 });\n",
+		);
+		const error = await rejection(
+			resolveSessionStorage({
+				settings: Settings.isolated(),
+				env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
+			}),
+		);
+		expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
+	});
+
 	it("session.storage: sql opens the database the setting's file names and round-trips a session through the default seam", async () => {
 		const dsnFile = await writeDsnFile("sqlite::memory:\n");
 		const settings = Settings.isolated({ "session.storage": "sql", "session.sql.dsnFile": dsnFile });
@@ -275,11 +460,13 @@ describe("resolveSessionStorage", () => {
 		expect(error.message).toBe(`session.sql.dsnFile names ${blank}, which is empty`);
 	});
 
-	it("refuses a storage kind other than file or sql, naming the value and its source", async () => {
+	it("refuses an unknown storage kind, naming the value and its source", async () => {
 		const fromEnv = await rejection(
 			resolveSessionStorage({ settings: Settings.isolated(), env: { OMP_SESSION_STORAGE: "redis" } }),
 		);
-		expect(fromEnv.message).toBe('OMP_SESSION_STORAGE is "redis"; expected "file" or "sql"');
+		expect(fromEnv.message).toBe(
+			'OMP_SESSION_STORAGE is "redis"; expected "file", "sql", or environment-only "module"',
+		);
 	});
 
 	it("refuses contents the driver cannot parse as a URL without echoing them, even through Bun.inspect", async () => {

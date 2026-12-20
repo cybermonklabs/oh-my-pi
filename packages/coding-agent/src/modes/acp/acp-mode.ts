@@ -4,6 +4,7 @@ import { getLogsDir, postmortem } from "@oh-my-pi/pi-utils";
 import { AgentSideConnection, ndJsonStream, type Stream } from "@oh-my-pi/pi-utils/acp";
 import type { ExtensionUIContext } from "../../extensibility/extensions/types";
 import type { AgentSession } from "../../session/agent-session";
+import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../../session/storage-user-warnings";
 import { AcpAgent } from "./acp-agent";
 
 /** Session and deferred tool UI hook created for an ACP client workspace. */
@@ -86,6 +87,8 @@ export async function runAcpMode(createSession: AcpSessionFactory, initialSessio
 	let agent: AcpAgent | undefined;
 	postmortem.register("acp-session-teardown", reason => agent?.dispose(reason));
 	postmortem.registerStdioDisconnectHandling();
+	// stdout is the transport: the storage provider's warnings go to stderr until the process ends.
+	attachStorageUserWarnings(writeStorageWarningToStderr);
 	const input = stream.Writable.toWeb(isolateProtocolStdout());
 	const output = stream.Readable.toWeb(process.stdin);
 	const transport = ndJsonStream(input, output);
