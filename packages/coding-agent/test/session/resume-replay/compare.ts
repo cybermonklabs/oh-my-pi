@@ -1,13 +1,23 @@
-// How resume.test.ts compares the two ways of a comparison stop, and which rows fail its run.
-import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { type ReplicatedEntry, withoutResumeRecord } from "../../../src/collab/replication-shrink";
-import { withoutResumeRecords } from "../resume-tail-fixture";
+import type {
+	OperationEvent,
+	ReaderEvent,
+	ReplayEvent,
+	ReplayFailure,
+	ReplayManifest,
+	ReplayProcessResult,
+	ReplayStop,
+	ReplayWay,
+	RequestEvent,
+} from "./contracts";
+import { isWithinOperation, operationParents } from "./fences";
 import { PrefixStorage } from "./prefix-storage";
 
 /**
  * The view the full way of a comparison stop reads: `file`'s bytes through `end`, each of `compactions` (the lines of
- * its compaction entries) served without its resume record, as {@link withoutResumeRecords} writes it, so every
+ * its compaction entries) served without its resume record, so every
  * reducer folds every entry and no bound applies. A whole open of the stored bytes is no reference: it starts each
  * reducer from the newest record's bounded state, so a defect that record carries shows in both ways' answers. Each
  * such line is padded with spaces to its stored length, so every line keeps its offset and the stored positions
@@ -26,13 +36,18 @@ export function referenceView(
 			if (line.start + line.bytes > end) continue;
 			const stored = Buffer.allocUnsafe(line.bytes);
 			if (fs.readSync(fd, stored, 0, line.bytes, line.start) !== line.bytes) {
-				throw new Error(`${file} ends inside the compaction line at ${line.start}`);
+				throw new Error("reference-line-incomplete");
 			}
 			const text = stored.toString("utf8");
 			const ending = /\r?\n$/.exec(text)?.[0] ?? "";
-			const plain = Buffer.from(withoutResumeRecords(text.slice(0, text.length - ending.length)), "utf8");
+			const plain = Buffer.from(
+				JSON.stringify(
+					withoutResumeRecord(JSON.parse(text.slice(0, text.length - ending.length)) as ReplicatedEntry),
+				),
+				"utf8",
+			);
 			const room = line.bytes - Buffer.byteLength(ending) - plain.length;
-			if (room < 0) throw new Error(`the compaction line at ${line.start} grew without its resume record`);
+			if (room < 0) throw new Error("reference-line-overflow");
 			overlays.push({
 				start: line.start,
 				bytes: Buffer.concat([plain, Buffer.alloc(room, " "), Buffer.from(ending)]),
@@ -57,7 +72,7 @@ export function storedCompactions(file: string, lines: readonly { start: number;
 		for (const line of lines) {
 			const bytes = Buffer.allocUnsafe(line.bytes);
 			if (fs.readSync(fd, bytes, 0, line.bytes, line.start) !== line.bytes) {
-				throw new Error(`${file} ends inside the compaction line at ${line.start}`);
+				throw new Error("reference-line-incomplete");
 			}
 			const entry = JSON.parse(bytes.toString("utf8")) as { id: string; parentId: unknown; timestamp: unknown };
 			stored.set(entry.id, { parentId: entry.parentId, timestamp: entry.timestamp });
@@ -113,173 +128,700 @@ export function withoutRecordsAtEntries(id: string, answer: unknown, compactions
 	);
 }
 
-/**
- * An entry id the resume itself wrote under the comparison's counted ids (`crypto.randomUUID().slice(-8)` in
- * `generateId`, the counter starting at 0x100000): the two ways write the same entries in the same order, but can draw
- * a different number of ids before them, so such ids compare by their order of first appearance.
- */
-const RESUME_ID = /^001[0-9a-f]{5}$/;
-
-/** `value` as JSON with sorted keys, maps and sets as arrays: two answers alike give one text. */
-export function canonical(value: unknown): string {
-	const written = new Map<string, string>();
-	const named = (id: string) => {
-		if (!RESUME_ID.test(id)) return id;
-		if (!written.has(id)) written.set(id, `written#${written.size}`);
-		return written.get(id)!;
-	};
+/** A replay ledger answer: its entries, and whatever else it holds beside them. */
+function isLedgerAnswer(value: unknown): value is { ledger: unknown[]; omitted?: unknown; [field: string]: unknown } {
 	return (
-		JSON.stringify(value, (key, item: unknown) => {
-			// A reply's timing fields are measured, not read: no two runs give them alike.
-			if (key === "duration" || key === "ttft") return undefined;
-			if (item instanceof Map) return [...item.entries()];
-			if (item instanceof Set) return [...item.values()];
-			if (typeof item === "string") return named(item);
-			// An id as its UTF-16 code units, as Hindsight's records keep it.
-			if (Array.isArray(item) && item.length === 8 && item.every(code => typeof code === "number")) {
-				const id = String.fromCharCode(...item);
-				if (RESUME_ID.test(id)) return named(id);
-			}
-			if (item !== null && typeof item === "object" && !Array.isArray(item)) {
-				return Object.fromEntries(
-					Object.entries(item)
-						.map(([name, field]) => [named(name), field] as const)
-						.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-				);
-			}
-			return item;
-		}) ?? "null"
+		value !== null &&
+		typeof value === "object" &&
+		!Array.isArray(value) &&
+		Array.isArray(Reflect.get(value, "ledger"))
 	);
 }
 
-/** Where two canonical answers part, as JSON paths whose long keys are hashed: no value of the session is named. */
-function diffPaths(a: unknown, b: unknown, at: string, out: string[]): void {
-	if (out.length >= 6 || JSON.stringify(a) === JSON.stringify(b)) return;
-	if (a !== null && b !== null && typeof a === "object" && typeof b === "object") {
-		if (Array.isArray(a) && Array.isArray(b) && a.length !== b.length)
-			out.push(`${at}: length ${a.length} vs ${b.length}`);
-		for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
-			const shown = key.length > 24 ? `#${createHash("sha256").update(key).digest("hex").slice(0, 8)}` : key;
-			diffPaths(Reflect.get(a, key), Reflect.get(b, key), `${at}.${shown}`, out);
-		}
-		return;
+const MISSED_MESSAGES = new Map<string, Promise<object | undefined>>();
+
+/**
+ * pi-envoy's `missed-messages` module from the tree whose `extensions/envoy.ts` `pluginEntries` names, the tree the
+ * children ran; undefined when no entry names one or it does not load. pi-envoy is no dependency of this package and the
+ * manifest names its tree only at run time, so the module is imported by that path, once per tree.
+ */
+export function missedMessagesOf(pluginEntries: readonly string[]): Promise<object | undefined> {
+	const envoy = pluginEntries.find(file => file.endsWith(path.join("pi-envoy", "extensions", "envoy.ts")));
+	if (envoy === undefined) return Promise.resolve(undefined);
+	const file = path.join(path.dirname(envoy), "..", "src", "missed-messages.ts");
+	let loaded = MISSED_MESSAGES.get(file);
+	if (!loaded) {
+		loaded = import(file).then(
+			(module: unknown) => (module !== null && typeof module === "object" ? module : undefined),
+			() => undefined,
+		);
+		MISSED_MESSAGES.set(file, loaded);
 	}
-	out.push(`${at}: ${a === null ? "null" : typeof a} vs ${b === null ? "null" : typeof b}`);
+	return loaded;
 }
 
-const pastBound = (answer: string | undefined) => answer?.startsWith('{"pastBound":') === true;
-/** A read that threw something other than a fence, kept as its message: no answer to compare, so it never passes. */
-const threw = (answer: string | undefined) => answer?.startsWith('{"threw":') === true;
+/**
+ * Whether pi-envoy's own omissions of a `restore` read, `replayOmissions(omitted, load).mayHold(entry, now)`, may hold
+ * an entry; undefined when the module or its export is missing. `mayHold` never loads, so `load` throws.
+ */
+async function omissionCover(
+	pluginEntries: readonly string[],
+	omitted: unknown,
+	now: number,
+): Promise<((entry: unknown) => boolean) | undefined> {
+	const module = await missedMessagesOf(pluginEntries);
+	const replayOmissions: unknown = module === undefined ? undefined : Reflect.get(module, "replayOmissions");
+	if (typeof replayOmissions !== "function") return undefined;
+	const load = (): never => {
+		throw new Error("replay-omissions-load-unexpected");
+	};
+	let omissions: unknown;
+	try {
+		omissions = Reflect.apply(replayOmissions, undefined, [omitted, load]);
+	} catch {
+		return () => false;
+	}
+	const mayHold: unknown =
+		omissions !== null && typeof omissions === "object" ? Reflect.get(omissions, "mayHold") : undefined;
+	if (typeof mayHold !== "function") return undefined;
+	return entry => {
+		try {
+			return Reflect.apply(mayHold, omissions, [entry, now]) === true;
+		} catch {
+			return false;
+		}
+	};
+}
 
-/** Reader by reader: equal, where they differ, or which way threw, read past a bound or did not answer. */
+export function sha256(value: string | Uint8Array): string {
+	return new Bun.CryptoHasher("sha256").update(value).digest("hex");
+}
+
+export async function confinedSnapshot(file: string, runDir: string): Promise<Uint8Array> {
+	const root = await fs.promises.realpath(runDir);
+	const actual = await fs.promises.realpath(file);
+	const relative = path.relative(root, actual);
+	if (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+		throw new Error("snapshot-outside-run");
+	}
+	return Bun.file(actual).bytes();
+}
+
+interface StringToken {
+	start: number;
+	end: number;
+	value: string;
+	offsets: number[];
+}
+
+function stringToken(text: string, start: number): StringToken {
+	const offsets: number[] = [];
+	let cursor = start + 1;
+	while (cursor < text.length && text[cursor] !== '"') {
+		offsets.push(cursor);
+		if (text[cursor] === "\\") cursor += text[cursor + 1] === "u" ? 6 : 2;
+		else cursor++;
+	}
+	if (cursor === text.length) throw new Error("snapshot-json-invalid");
+	offsets.push(cursor);
+	return { start, end: cursor + 1, value: JSON.parse(text.slice(start, cursor + 1)) as string, offsets };
+}
+
+interface MintOccurrence {
+	start: number;
+	end: number;
+	id: string;
+	token?: StringToken;
+}
+
+function mintOccurrences(text: string, minted: ReadonlySet<string>): MintOccurrence[] {
+	const found: MintOccurrence[] = [];
+	for (let cursor = 0; cursor < text.length; cursor++) {
+		if (text[cursor] === '"') {
+			const token = stringToken(text, cursor);
+			for (const id of minted) {
+				for (let from = token.value.indexOf(id); from !== -1; from = token.value.indexOf(id, from + id.length)) {
+					const to = from + id.length;
+					if (/[A-Za-z0-9]/.test(token.value[from - 1] ?? "") || /[A-Za-z0-9]/.test(token.value[to] ?? ""))
+						continue;
+					found.push({ start: token.offsets[from]!, end: token.offsets[to]!, id, token });
+				}
+			}
+			cursor = token.end - 1;
+		} else if (text[cursor] === "[") {
+			let close = cursor + 1;
+			while (close < text.length && /[\d,\s]/.test(text[close]!)) close++;
+			if (text[close] !== "]") continue;
+			const raw = text.slice(cursor, close + 1);
+			if (!/^\[\s*(?:\d+\s*(?:,\s*\d+\s*)*)?\]$/.test(raw)) continue;
+			const list = JSON.parse(raw) as number[];
+			if (list.some(code => code > 65535)) continue;
+			const id = list.map(code => String.fromCharCode(code)).join("");
+			if (minted.has(id)) found.push({ start: cursor, end: close + 1, id });
+			cursor = close;
+		}
+	}
+	const ordered = found.sort((a, b) => a.start - b.start || b.end - a.end);
+	const distinct: MintOccurrence[] = [];
+	for (const item of ordered) if (item.start >= (distinct.at(-1)?.end ?? 0)) distinct.push(item);
+	return distinct;
+}
+
+/**
+ * Names each minted id that a written entry carries. An id that is a written entry's own `id` is named by that entry's
+ * kind (type and custom type) and its ordinal among the written entries of that kind, in write order; any other id by
+ * the name of the earliest written entry that carries it and its order of first appearance inside that entry. A writer
+ * the product does not order against the turn, such as a plugin's boot entry, then renames none of the turn's ids. An
+ * 8-hex id that is the tail of a minted UUID is that UUID: both forms share its name, the UUID form marked, so a field
+ * that changes form still differs. An id that reaches no written entry keeps its bytes, so it must be equal in both runs.
+ */
+export async function mintedIdsForReplay(
+	events: readonly ReplayEvent[],
+	runDir: string,
+): Promise<ReadonlyMap<string, string>> {
+	const minted = new Set<string>();
+	for (const event of events) {
+		if (event.kind !== "write" || event.point !== "mint") continue;
+		if (
+			!event.mintedId ||
+			!/^(?:[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(event.mintedId)
+		) {
+			throw new Error("mint-evidence-invalid");
+		}
+		minted.add(event.mintedId);
+	}
+	const identity = new Map<string, string>();
+	for (const id of minted) {
+		const tail = id.slice(-8);
+		if (id.length !== 36 || !minted.has(tail)) continue;
+		if (identity.has(tail)) throw new Error("mint-evidence-invalid");
+		identity.set(tail, id);
+	}
+	const identityOf = (id: string) => identity.get(id) ?? id;
+	const entries: { name: string; own: string | undefined; carried: string[] }[] = [];
+	const ordinals = new Map<string, number>();
+	const reached = new Set<string>();
+	for (const event of [...events].sort((a, b) => a.order - b.order)) {
+		if (event.kind !== "write" || event.point !== "entry") continue;
+		if (!event.entryFile) throw new Error("mint-evidence-invalid");
+		const text = new TextDecoder("utf-8", { fatal: true }).decode(await confinedSnapshot(event.entryFile, runDir));
+		const entry: unknown = JSON.parse(text);
+		if (typeof entry !== "object" || entry === null) throw new Error("mint-evidence-invalid");
+		const id: unknown = Reflect.get(entry, "id");
+		const kind = JSON.stringify([Reflect.get(entry, "type") ?? null, Reflect.get(entry, "customType") ?? null]);
+		const ordinal = ordinals.get(kind) ?? 0;
+		ordinals.set(kind, ordinal + 1);
+		const occurrences = mintOccurrences(text, minted).map(occurrence => occurrence.id);
+		for (const item of occurrences) reached.add(item);
+		entries.push({
+			name: `${kind}#${ordinal}`,
+			own: typeof id === "string" && minted.has(id) ? identityOf(id) : undefined,
+			carried: [...new Set(occurrences.map(identityOf))],
+		});
+	}
+	const names = new Map<string, string>();
+	for (const entry of entries) if (entry.own !== undefined && !names.has(entry.own)) names.set(entry.own, entry.name);
+	for (const entry of entries) {
+		for (const [order, item] of entry.carried.entries())
+			if (!names.has(item)) names.set(item, `${entry.name}.${order}`);
+	}
+	const ids = new Map<string, string>();
+	for (const item of reached) {
+		const name = names.get(identityOf(item))!;
+		ids.set(item, item.length === 36 ? `${name}:uuid` : name);
+	}
+	return ids;
+}
+
+/** Preserve all bytes other than observed minted IDs, including JSON whitespace and key order. */
+export function normalizeMintedBytes(bytes: Uint8Array, ids: ReadonlyMap<string, string>): Uint8Array {
+	if (ids.size === 0) return bytes;
+	const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+	const occurrences = mintOccurrences(text, new Set(ids.keys()));
+	if (mintOccurrences(text, new Set(ids.values())).length > 0) throw new Error("mint-token-collision");
+	let cursor = 0;
+	const parts: string[] = [];
+	for (const occurrence of occurrences) {
+		if (occurrence.start < cursor) throw new Error("mint-evidence-invalid");
+		parts.push(text.slice(cursor, occurrence.start));
+		const name = ids.get(occurrence.id)!;
+		parts.push(
+			occurrence.token
+				? JSON.stringify(name).slice(1, -1)
+				: `[${Array.from({ length: name.length }, (_, index) => name.charCodeAt(index)).join(",")}]`,
+		);
+		cursor = occurrence.end;
+	}
+	parts.push(text.slice(cursor));
+	return new TextEncoder().encode(parts.join(""));
+}
+
+function normalizeTargetBytes(bytes: Uint8Array, ids: ReadonlyMap<string, string>): Uint8Array {
+	const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+	const normalized = normalizeMintedBytes(new TextEncoder().encode(JSON.stringify(text)), ids);
+	return new TextEncoder().encode(JSON.parse(new TextDecoder().decode(normalized)) as string);
+}
+
+// Dictionary positions remain private even when their keys happen to resemble a schema field.
+const SCHEMA_FIELDS: Record<string, readonly string[]> = {
+	"": [
+		"messages",
+		"model",
+		"stream",
+		"temperature",
+		"max_tokens",
+		"system",
+		"tools",
+		"tool_choice",
+		"metadata",
+		"text",
+		"items",
+		"entities",
+		"data",
+		"branch",
+		"type",
+		"id",
+		"parentId",
+		"timestamp",
+		"customType",
+		"resume",
+		"content",
+		"entryCount",
+		"cut",
+		"ids",
+		"carried",
+		"reducers",
+	],
+	messages: ["role", "content", "name", "tool_calls", "tool_call_id"],
+	content: ["type", "text", "id", "name", "input", "tool_use_id", "content", "source", "image_url"],
+	data: [
+		"version",
+		"scopeCodes",
+		"lastEntryCodes",
+		"documentCodes",
+		"lastOperationCodes",
+		"openOperationCodes",
+		"replaceNext",
+		"refused",
+		"firstEntryCodes",
+		"entities",
+		"entityClaims",
+		"operationCodes",
+		"parts",
+		"metadata",
+		"sourceTime",
+		"sessionIdCodes",
+	],
+	entities: ["text", "type"],
+	branch: ["live", "dispatchFirst"],
+	live: ["type", "id", "parentId", "timestamp", "resume", "customType", "data", "message"],
+	dispatchFirst: ["type", "id", "parentId", "timestamp", "resume", "customType", "data", "message"],
+};
+
+export function diffJsonPointers(a: unknown, b: unknown): string[] {
+	const out: string[] = [];
+	const walk = (left: unknown, right: unknown, at: string, context: string): void => {
+		if (out.length === 6 || JSON.stringify(left) === JSON.stringify(right)) return;
+		if (
+			left !== null &&
+			right !== null &&
+			typeof left === "object" &&
+			typeof right === "object" &&
+			Array.isArray(left) === Array.isArray(right)
+		) {
+			if (Array.isArray(left) && Array.isArray(right) && left.length !== right.length) out.push(`${at}/length`);
+			const leftKeys = Object.keys(left);
+			const rightKeys = Object.keys(right);
+			if (
+				!Array.isArray(left) &&
+				leftKeys.length === rightKeys.length &&
+				leftKeys.some((key, index) => key !== rightKeys[index])
+			)
+				out.push(at || "/");
+			for (const key of new Set([...leftKeys, ...rightKeys])) {
+				const arrayIndex = Array.isArray(left) && /^(?:0|[1-9]\d*)$/.test(key);
+				const known = !arrayIndex && (SCHEMA_FIELDS[context] ?? []).includes(key);
+				const shown =
+					arrayIndex || known ? key.replaceAll("~", "~0").replaceAll("/", "~1") : `sha256:${sha256(key)}`;
+				walk(
+					Reflect.get(left, key),
+					Reflect.get(right, key),
+					`${at}/${shown}`,
+					arrayIndex ? context : known ? key : "unknown",
+				);
+			}
+			return;
+		}
+		out.push(at || "/");
+	};
+	walk(a, b, "", "");
+	return [...new Set(out)].slice(0, 6);
+}
+
+export function canonical(value: unknown): string {
+	return (
+		JSON.stringify(value, (_key, item: unknown) =>
+			item instanceof Map ? [...item] : item instanceof Set ? [...item] : item,
+		) ?? "null"
+	);
+}
+
 export function compareAnswers(partial: Record<string, string>, full: Record<string, string>) {
 	const readers: Record<string, string> = {};
 	const paths: Record<string, string[]> = {};
 	const digests: Record<string, { partial: string; full: string }> = {};
-	const digest = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16);
-	for (const key of [...new Set([...Object.keys(partial), ...Object.keys(full)])].sort()) {
+	for (const key of new Set([...Object.keys(partial), ...Object.keys(full)])) {
 		if (!Object.hasOwn(partial, key) || !Object.hasOwn(full, key)) {
 			readers[key] = Object.hasOwn(partial, key) ? "partial only" : "full only";
 			continue;
 		}
-		if (threw(partial[key]) || threw(full[key])) {
-			const both = threw(partial[key]) && threw(full[key]);
-			readers[key] = `threw (${both ? "both" : threw(partial[key]) ? "partial" : "full"})`;
-			continue;
-		}
-		if (pastBound(partial[key]) || pastBound(full[key])) {
-			readers[key] = `past bound (${pastBound(partial[key]) ? "partial" : "full"})`;
-			continue;
-		}
 		const a = partial[key]!;
 		const b = full[key]!;
-		if (a === b) {
+		if (/^\{"(?:threw|pastBound)":/.test(a) || /^\{"(?:threw|pastBound)":/.test(b)) {
+			readers[key] = "unanswered";
+		} else if (a === b) {
 			readers[key] = "equal";
-			continue;
+		} else {
+			readers[key] = "differ";
+			paths[key] = diffJsonPointers(JSON.parse(a), JSON.parse(b));
+			digests[key] = { partial: sha256(a), full: sha256(b) };
 		}
-		readers[key] = "differ";
-		const out: string[] = [];
-		diffPaths(JSON.parse(a), JSON.parse(b), key, out);
-		paths[key] = out;
-		digests[key] = { partial: digest(a), full: digest(b) };
 	}
 	const counts: Record<string, number> = {};
 	for (const verdict of Object.values(readers)) counts[verdict] = (counts[verdict] ?? 0) + 1;
-	return { counts, differ: Object.keys(paths), readers, paths, digests };
+	return { counts, differ: Object.keys(readers).filter(key => readers[key] !== "equal"), readers, paths, digests };
 }
 
-/** The fields of a row that {@link gateFailures} reads: a resume row (`mode: "resume"`) or a compare row. */
-export interface GatedRow {
-	mode?: string;
-	k?: number;
-	way?: string;
-	errors?: string[];
-	readerAssertions?: Record<string, unknown>;
-	readers?: Record<string, string>;
-	/** The replayed turn's own retain requests at the stand-in bank and how they settled (resends of older claims and
-	 *  other documents' writes are kept apart from it), and each "retain failed" line Hindsight logged. */
-	hindsight?: { turnRetain?: { requests: number; settled: string; error?: string } };
-	retainFailures?: { message: string; error: string }[];
-	/** Each getEntry fence, with what it led to. */
-	getEntryFences?: { phase: string; caller: string; id: string; led: string }[];
+export interface ReplayComparisonRun {
+	result: ReplayProcessResult;
+	events: readonly ReplayEvent[];
+}
+
+export interface ReplayComparisonInput {
+	manifest: ReplayManifest;
+	stop: ReplayStop;
+	partial: ReplayComparisonRun;
+	full: ReplayComparisonRun;
+}
+
+export async function compareReplayRuns(input: ReplayComparisonInput): Promise<ReplayFailure[]> {
+	const { manifest, stop, partial, full } = input;
+	const failures: ReplayFailure[] = [];
+	const ids: ReadonlyMap<string, string>[] = [];
+	try {
+		ids.push(
+			await mintedIdsForReplay(partial.events, manifest.runDir),
+			await mintedIdsForReplay(full.events, manifest.runDir),
+		);
+	} catch {
+		return [{ code: "mint-evidence-invalid", stop: stop.k }];
+	}
+	/**
+	 * The bytes of `a` and `b` as the two ways compare: minted ids renamed, and a live context's compactions at its entry
+	 * places without their records.
+	 */
+	const snapshots = async (
+		a: string,
+		b: string,
+		target: boolean,
+		reader: string | undefined,
+	): Promise<[Uint8Array, Uint8Array]> => {
+		const rawLeft = await confinedSnapshot(a, manifest.runDir);
+		const rawRight = await confinedSnapshot(b, manifest.runDir);
+		let left = target ? normalizeTargetBytes(rawLeft, ids[0]!) : normalizeMintedBytes(rawLeft, ids[0]!);
+		let right = target ? normalizeTargetBytes(rawRight, ids[1]!) : normalizeMintedBytes(rawRight, ids[1]!);
+		if (reader === "pi-envoy.live-context") {
+			const compactions = storedCompactions(
+				manifest.work.path,
+				manifest.stops.filter(item => item.end <= stop.end).map(item => item.compaction),
+			);
+			left = new TextEncoder().encode(
+				JSON.stringify(withoutRecordsAtEntries(reader, JSON.parse(new TextDecoder().decode(left)), compactions)),
+			);
+			right = new TextEncoder().encode(
+				JSON.stringify(withoutRecordsAtEntries(reader, JSON.parse(new TextDecoder().decode(right)), compactions)),
+			);
+		}
+		return [left, right];
+	};
+	const compareFiles = async (
+		a: string | undefined | null,
+		b: string | undefined | null,
+		code: string,
+		operation?: number,
+		reader?: string,
+		target = false,
+	): Promise<void> => {
+		if (!a || !b) {
+			failures.push({ code: `${code}-missing`, stop: stop.k, operation });
+			return;
+		}
+		try {
+			const [left, right] = await snapshots(a, b, target, reader);
+			if (Buffer.compare(left, right) === 0) return;
+			let pointers = ["/"];
+			try {
+				pointers = diffJsonPointers(
+					JSON.parse(new TextDecoder().decode(left)),
+					JSON.parse(new TextDecoder().decode(right)),
+				);
+			} catch {
+				pointers = ["/"];
+			}
+			if (pointers.length === 0) pointers = ["/"];
+			for (const pointer of pointers)
+				failures.push({
+					code,
+					stop: stop.k,
+					operation,
+					path: pointer,
+					digest: sha256(new TextEncoder().encode(`${sha256(left)}:${sha256(right)}`)),
+				});
+		} catch {
+			failures.push({ code: `${code}-snapshot-invalid`, stop: stop.k, operation });
+		}
+	};
+	const restoreQuery = async (event: ReaderEvent): Promise<boolean> => {
+		if (!event.queryFile) return false;
+		try {
+			const query: unknown = JSON.parse(
+				new TextDecoder().decode(await confinedSnapshot(event.queryFile, manifest.runDir)),
+			);
+			return query === "restore";
+		} catch {
+			return false;
+		}
+	};
+	/**
+	 * A bounded `restore` read of the replay ledger answers its newest entries and hands the rest to its omissions, which
+	 * the delivery ledger answers from every entry. So each entry it answers must be one the full way answers, and each
+	 * the full way answers that it left out must be one its omissions may hold at the read's clock, the children's
+	 * fixed `resumeAt`.
+	 */
+	const compareLedgerRestore = async (a: ReaderEvent, b: ReaderEvent): Promise<void> => {
+		const code = "reader-answer-mismatch";
+		if (!a.answerFile || !b.answerFile) {
+			failures.push({ code: `${code}-missing`, stop: stop.k, operation: a.operation });
+			return;
+		}
+		let partialAnswer: unknown;
+		let fullAnswer: unknown;
+		try {
+			const [left, right] = await snapshots(a.answerFile, b.answerFile, false, a.reader);
+			if (Buffer.compare(left, right) === 0) return;
+			partialAnswer = JSON.parse(new TextDecoder().decode(left));
+			fullAnswer = JSON.parse(new TextDecoder().decode(right));
+		} catch {
+			failures.push({ code: `${code}-snapshot-invalid`, stop: stop.k, operation: a.operation });
+			return;
+		}
+		const fail = (failure: string, pointer: string, value: unknown): void => {
+			failures.push({
+				code: failure,
+				stop: stop.k,
+				operation: a.operation,
+				path: pointer,
+				digest: sha256(JSON.stringify(value) ?? "null"),
+			});
+		};
+		if (!isLedgerAnswer(partialAnswer) || !isLedgerAnswer(fullAnswer)) {
+			fail(code, "/", [partialAnswer, fullAnswer]);
+			return;
+		}
+		const { ledger: partialLedger, omitted, ...partialRest } = partialAnswer;
+		const { ledger: fullLedger, ...fullRest } = fullAnswer;
+		for (const pointer of diffJsonPointers(partialRest, fullRest)) fail(code, pointer, [partialRest, fullRest]);
+		const fullEntries = new Set(fullLedger.map(entry => JSON.stringify(entry)));
+		const partialEntries = new Set(partialLedger.map(entry => JSON.stringify(entry)));
+		const extra = partialLedger.flatMap((entry, index) => (fullEntries.has(JSON.stringify(entry)) ? [] : [index]));
+		for (const index of extra.slice(0, 6))
+			fail("reader-ledger-entry-extra", `/ledger/${index}`, partialLedger[index]);
+		const missing = fullLedger.flatMap((entry, index) => (partialEntries.has(JSON.stringify(entry)) ? [] : [index]));
+		if (missing.length === 0) return;
+		const covered =
+			omitted === undefined ? () => false : await omissionCover(manifest.pluginEntries, omitted, stop.resumeAt);
+		if (!covered) {
+			failures.push({ code: "reader-omission-module-missing", stop: stop.k, operation: a.operation });
+			return;
+		}
+		const uncovered = missing.filter(index => !covered(fullLedger[index]));
+		for (const index of uncovered.slice(0, 6))
+			fail("reader-omission-uncovered", `/ledger/${index}`, fullLedger[index]);
+	};
+	const requests = (run: ReplayComparisonRun): RequestEvent[] =>
+		run.events
+			.filter(
+				(event): event is RequestEvent =>
+					event.kind === "request" && event.service === "hindsight" && event.point === "received" && !event.probe,
+			)
+			.sort((a, b) => a.order - b.order);
+	const leftRequests = requests(partial);
+	const rightRequests = requests(full);
+	if (leftRequests.length !== rightRequests.length) failures.push({ code: "request-count-mismatch", stop: stop.k });
+	for (let index = 0; index < Math.min(leftRequests.length, rightRequests.length); index++) {
+		const a = leftRequests[index]!;
+		const b = rightRequests[index]!;
+		if (
+			a.requestKind !== b.requestKind ||
+			a.method !== b.method ||
+			a.turnOwned !== b.turnOwned ||
+			a.phase !== b.phase
+		) {
+			failures.push({ code: "request-order-mismatch", stop: stop.k, operation: a.operation });
+		}
+		if (a.bodyFile !== null || b.bodyFile !== null || a.bodyDigest !== sha256("") || b.bodyDigest !== sha256("")) {
+			await compareFiles(a.bodyFile, b.bodyFile, "request-body-mismatch", a.operation);
+		}
+		await compareFiles(a.targetFile, b.targetFile, "request-target-mismatch", a.operation, undefined, true);
+	}
+	for (const run of [partial, full]) {
+		if (!requests(run).some(event => event.requestKind === "retain" && event.turnOwned))
+			failures.push({ code: "retain-missing", stop: stop.k, way: run.result.way });
+	}
+	// Only the turn's completions are compared: the provider's model listing and models.dev catalog answers are discovery traffic.
+	const firstModel = (run: ReplayComparisonRun) =>
+		run.events.find(
+			(event): event is RequestEvent =>
+				event.kind === "request" &&
+				event.service === "model" &&
+				event.requestKind === "completion" &&
+				event.point === "received" &&
+				event.turnOwned,
+		);
+	const aModel = firstModel(partial);
+	const bModel = firstModel(full);
+	if (aModel?.method !== bModel?.method) failures.push({ code: "provider-route-mismatch", stop: stop.k });
+	await compareFiles(aModel?.bodyFile, bModel?.bodyFile, "provider-request-mismatch", aModel?.operation);
+	await compareFiles(
+		aModel?.targetFile,
+		bModel?.targetFile,
+		"provider-target-mismatch",
+		aModel?.operation,
+		undefined,
+		true,
+	);
+	const markers = (run: ReplayComparisonRun) =>
+		run.events
+			.filter(
+				event =>
+					event.kind === "write" &&
+					event.point === "entry" &&
+					event.entryType === "hindsight_append" &&
+					event.turnOwned,
+			)
+			.sort((a, b) => a.order - b.order);
+	const leftMarkers = markers(partial);
+	const rightMarkers = markers(full);
+	if (leftMarkers.length === 0 || leftMarkers.length !== rightMarkers.length)
+		failures.push({ code: "marker-count-mismatch", stop: stop.k });
+	for (let index = 0; index < Math.min(leftMarkers.length, rightMarkers.length); index++) {
+		const a = leftMarkers[index]!;
+		const b = rightMarkers[index]!;
+		if (a.kind === "write" && b.kind === "write")
+			await compareFiles(a.entryFile, b.entryFile, "marker-mismatch", a.operation);
+	}
+	const partialRerun = new Set((await rerunReaders(partial, manifest.runDir)).map(call => call.operation));
+	const fullRerun = new Set((await rerunReaders(full, manifest.runDir)).map(call => call.operation));
+	const aReaders = comparedReaders(partial).filter(event => !partialRerun.has(event.operation));
+	const bReaders = comparedReaders(full).filter(event => !fullRerun.has(event.operation));
+	if (aReaders.length !== bReaders.length) failures.push({ code: "reader-parity-mismatch", stop: stop.k });
+	for (let index = 0; index < Math.min(aReaders.length, bReaders.length); index++) {
+		const a = aReaders[index]!;
+		const b = bReaders[index]!;
+		if (a.reader !== b.reader || a.phase !== b.phase)
+			failures.push({
+				code: "reader-parity-mismatch",
+				stop: stop.k,
+				operation: a.operation,
+				digest: sha256(a.reader),
+			});
+		if (
+			a.reader === "pi-envoy.replay-ledger" &&
+			b.reader === a.reader &&
+			(await restoreQuery(a)) &&
+			(await restoreQuery(b))
+		)
+			await compareLedgerRestore(a, b);
+		else await compareFiles(a.answerFile, b.answerFile, "reader-answer-mismatch", a.operation, a.reader);
+		if (a.queryFile || b.queryFile)
+			await compareFiles(a.queryFile, b.queryFile, "reader-query-mismatch", a.operation);
+	}
+	return failures;
+}
+
+/** The reader answers a comparison pairs, in order: pi-envoy's and pi-legion's at the open and before the turn's first request. */
+function comparedReaders(run: ReplayComparisonRun): ReaderEvent[] {
+	const end =
+		run.events.find(
+			event =>
+				event.kind === "request" &&
+				event.service === "model" &&
+				event.requestKind === "completion" &&
+				event.point === "sent" &&
+				event.turnOwned,
+		)?.order ?? Infinity;
+	return run.events
+		.filter(
+			(event): event is ReaderEvent =>
+				event.kind === "reader" &&
+				(event.reader.startsWith("pi-envoy.") || event.reader.startsWith("pi-legion.")) &&
+				event.point === "end" &&
+				(event.phase === "open" || event.phase === "state" || (event.phase === "turn" && event.order < end)),
+		)
+		.sort((a, b) => a.order - b.order);
+}
+
+/** A reader call the comparison leaves out of its pairing: pi-envoy's call of it again after a history load. */
+export interface ReplayRerunReader {
+	way: ReplayWay;
+	operation: number;
+	loadId: number;
 }
 
 /**
- * Why the rows fail the run, one line per stop and kind: an error either way of a resume met (a step that threw or
- * passed its bound, a thrown append included), a reader the two ways of a comparison stop did not answer alike (one
- * that differs, that threw either way, that only one way answered, or that one way could not answer past its bound),
- * a conditional reader that did not run where its condition held, a turn whose own retain never reached the stand-in
- * bank, or was rejected there, or whose retain Hindsight logged as failed (it logs and swallows an untyped failure), a
- * getEntry fence whose outcome its caller left undecided, and a stop this process was asked for that has no partial
- * row, or no compare row where it was to be compared.
+ * The reader calls of `run` the comparison leaves out: pi-envoy runs its readers again once a read's history load
+ * has completed, so a run that loaded calls a reader once more than one that did not. A call is left out only where
+ * its operation runs within that rerun's operation, which names a load that ended before the rerun began, and where
+ * its query and answer are byte for byte those of the same reader's previous call, which stays paired; at most one
+ * call for each reader and load.
  */
-export function gateFailures(
-	rows: readonly GatedRow[],
-	expected: { stops: readonly number[]; compared: readonly number[] },
-): string[] {
-	const failures: string[] = [];
-	const resumed = new Set<number>();
-	const compared = new Set<number>();
-	for (const row of rows) {
-		if (row.mode === "resume") {
-			if (row.way === "partial") resumed.add(row.k ?? -1);
-			const errors = row.errors ?? [];
-			if (errors.length > 0) {
-				failures.push(`k=${row.k} ${row.way}: ${errors.length} error(s), the first: ${errors[0]!.slice(0, 300)}`);
-			}
-			if (row.readerAssertions) {
-				for (const [reader, verdict] of Object.entries(row.readerAssertions)) {
-					if (verdict === "did not run") failures.push(`k=${row.k} ${row.way}: ${reader} did not run`);
-				}
-			}
-			const turnRetain = row.hindsight?.turnRetain;
-			if (!turnRetain || turnRetain.requests === 0) {
-				failures.push(`k=${row.k} ${row.way}: the turn's retain never reached the stand-in bank`);
-			} else if (turnRetain.settled !== "resolved") {
-				failures.push(
-					`k=${row.k} ${row.way}: the turn's retain ${turnRetain.settled === "rejected" ? `was rejected: ${(turnRetain.error ?? "").slice(0, 200)}` : "did not settle"}`,
-				);
-			}
-			for (const fence of row.getEntryFences ?? []) {
-				if (fence.led === "undecided") {
-					failures.push(
-						`k=${row.k} ${row.way}: the getEntry fence of ${fence.id} (${fence.caller}, ${fence.phase}) led to an undecided outcome`,
-					);
-				}
-			}
-			for (const failure of row.retainFailures ?? []) {
-				failures.push(
-					`k=${row.k} ${row.way}: Hindsight logged "${failure.message}": ${failure.error.slice(0, 200)}`,
-				);
-			}
-		} else if (row.mode === "compare") {
-			compared.add(row.k ?? -1);
-			for (const [reader, verdict] of Object.entries(row.readers ?? {})) {
-				if (verdict !== "equal") failures.push(`k=${row.k} ${reader}: ${verdict}`);
-			}
-		}
+export async function rerunReaders(run: ReplayComparisonRun, runDir: string): Promise<ReplayRerunReader[]> {
+	let parents: ReadonlyMap<number, number>;
+	try {
+		parents = operationParents(run.events);
+	} catch {
+		return [];
 	}
-	for (const k of expected.stops) if (!resumed.has(k)) failures.push(`k=${k}: no resume row`);
-	for (const k of expected.compared) if (!compared.has(k)) failures.push(`k=${k}: no compare row`);
-	return failures;
+	const ended = new Map<number, number>();
+	for (const event of run.events)
+		if (event.kind === "load" && event.point === "end") ended.set(event.loadId, event.order);
+	const reruns = run.events.filter(
+		(event): event is OperationEvent =>
+			event.kind === "operation" && event.point === "begin" && event.name === "pi-envoy.rerun",
+	);
+	const same = async (a: string | undefined, b: string | undefined): Promise<boolean> =>
+		a === undefined || b === undefined
+			? a === b
+			: Buffer.from(await confinedSnapshot(a, runDir)).equals(await confinedSnapshot(b, runDir));
+	const left: ReplayRerunReader[] = [];
+	const taken = new Set<string>();
+	const kept = new Map<string, ReaderEvent>();
+	for (const call of comparedReaders(run)) {
+		const rerun = reruns.findLast(event => isWithinOperation(call.operation, event.operation, parents));
+		const loadId = rerun?.rerunLoads?.find(
+			id => (ended.get(id) ?? Infinity) < rerun.order && !taken.has(`${call.reader}\0${id}`),
+		);
+		const previous = kept.get(call.reader);
+		if (
+			loadId !== undefined &&
+			previous !== undefined &&
+			previous.answerFile !== undefined &&
+			(await same(previous.answerFile, call.answerFile)) &&
+			(await same(previous.queryFile, call.queryFile))
+		) {
+			taken.add(`${call.reader}\0${loadId}`);
+			left.push({ way: run.result.way, operation: call.operation, loadId });
+		} else kept.set(call.reader, call);
+	}
+	return left;
 }

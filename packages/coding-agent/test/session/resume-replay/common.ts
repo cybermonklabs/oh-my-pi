@@ -196,6 +196,7 @@ function assertAppendRetains(): void {
 		["hindsight.autoRetain", config.autoRetain, true],
 		["hindsight.retainMode", config.retainMode, "append"],
 		["hindsight.retainEveryNTurns", config.retainEveryNTurns, 1],
+		["hindsight.retainOverlapTurns", config.retainOverlapTurns, 0],
 	];
 	const wrong = settings
 		.filter(([, value, wanted]) => value !== wanted)
@@ -246,7 +247,6 @@ export async function loadPlugins(cwd: string): Promise<{
 	if (loaded.errors.length > 0 || loaded.extensions.length !== PLUGINS.length) {
 		throw new Error(`plugins did not load: ${JSON.stringify(loaded.errors)}`);
 	}
-	await capabilityProbeOff();
 	const owned = new Map(
 		loaded.extensions.map(extension => [extension.path, new Set(extension.sessionReducerIds ?? [])] as const),
 	);
@@ -255,29 +255,6 @@ export async function loadPlugins(cwd: string): Promise<{
 
 /** Each call pi-legion's capability probe made: none runs in the replay, since its host refuses every one. */
 export const capabilityProbes: string[] = [];
-
-/**
- * pi-legion measures its capability rows (agents, web search, MCP, extensions, skills) only in a session it claimed
- * for a Legion role, which the replay's environment never names; its host is replaced besides by one that refuses and
- * records each call (`setLegionCapabilityHostForTests`, the module the loader loaded).
- */
-async function capabilityProbeOff(): Promise<void> {
-	const legionPath = PLUGINS.find(plugin => plugin.endsWith(path.join("pi-legion", "extensions", "legion.ts")));
-	if (!legionPath) return;
-	// The plugin paths come from the environment at run time; the import reaches the module instance the loader loaded.
-	const legion = (await import(legionPath)) as { setLegionCapabilityHostForTests?: (host: () => unknown) => void };
-	if (!legion.setLegionCapabilityHostForTests) throw new Error("pi-legion exports no capability host setter");
-	const refusing = new Proxy(
-		{},
-		{
-			get: (_target, name) => () => {
-				capabilityProbes.push(String(name));
-				return Promise.reject(new Error("pi-legion's capability probe is off in the replay"));
-			},
-		},
-	);
-	legion.setLegionCapabilityHostForTests(() => refusing);
-}
 
 export const mib = (bytes: number) => Math.round(bytes / 1048576);
 export const rssMiB = () => mib(process.memoryUsage().rss);

@@ -1,9 +1,11 @@
 /**
- * The size of each compaction's record in a 5-day role session at 12 cards an hour, under bounded relay rules and a
- * reducer. Each hour includes delivery and replay records, consumer state, four turns, command receipts, answers,
- * a gated write and phase-stall records; every six hours includes follow changes, replay state, held and handed
- * notices, and a phase reminder. A compaction every four hours keeps the last turn. The readers must agree with a
- * full read and every record must stay under RESUME_RECORD_MAX_BYTES.
+ * The five-day integration fixture loads the actual pi-envoy and pi-legion declarations in a separate process.
+ * Without explicit plugin paths it skips rather than substituting modeled relay rules. Every four-hour record
+ * must retain its id set, fit the writer's byte cap and have no resumeLeftOut marker. The plugins must lie in one Git
+ * checkout with no change, whose commit the run's receipt records; under a Legion-commit control
+ * (OMP_TEST_REPLAY_CONTROL) the checkout's commit must be that control's verified patch, and the records are built
+ * under the head's plugin reducers less exactly the one it removes. Each five-day run writes its receipt to
+ * OMP_TEST_RESUME_SIZE_RECEIPT.
  * The cap boundary uses fixed entry ids: a record of exactly
  * 262,144 bytes is written whole and without a warning, one of 262,145 is written without its id set, and one that is
  * over the cap without its id set is left out, each of the two with its warning; those sessions use fixed entry ids.
@@ -15,8 +17,8 @@
  * 1,000 and by 10,000 entries, every turn retained with no overlap, is held to the same figures. In `append` mode a
  * session with 20 MB of tool results before the cut keeps its record, within the cap and the memory range limit.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, it, type Mock, setSystemTime, spyOn } from "bun:test";
-import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
+import { afterEach, beforeEach, describe, expect, it, type Mock, setSystemTime, spyOn } from "bun:test";
+import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -34,7 +36,6 @@ import {
 import { persistRetainedThrough, toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
 import { cfgHindsightRetainEveryNTurns } from "@oh-my-pi/pi-coding-agent/hindsight/settings";
 import { cfgMnemopiRetainEveryNTurns } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
-import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import {
 	RESUME_RECORD_MAX_BYTES,
 	RESUME_RECORD_MEMORY_TRANSCRIPT_SPREAD_BYTES,
@@ -45,11 +46,7 @@ import {
 import type { CompactionEntry, ResumeRecord } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { coalesceStoredSessionLines } from "@oh-my-pi/pi-coding-agent/session/session-entry-ranges";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	decodeReducerState,
-	readSessionReducer,
-	registerSessionReducer,
-} from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	type PackedOriginBuckets,
@@ -63,34 +60,22 @@ import {
 	turnPersistenceReducer,
 } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { logger, stringifyDeepJson, TempDir } from "@oh-my-pi/pi-utils";
-import { type RelayKinds, relayReads, relayReducer, relayRules, withRelayReducer } from "./resume-record-relay-kinds";
+import { $ } from "bun";
+import { replayControlPatchFile } from "./resume-replay/controls";
+import {
+	declaredAsHead,
+	PLUGIN_REDUCERS,
+	type PluginSizeFixtureResult,
+	pluginSizeReceipt,
+	rowFaults,
+} from "./resume-replay/plugin-size-fixture";
 
-const HOUR = 3_600_000;
 const START = Date.parse("2026-12-01T00:00:00.000Z");
-afterAll(() => setSystemTime());
-
-/** The two extensions' kind names, as neutral names of the same lengths. */
-const REAL: RelayKinds = {
-	managed: "phases-managed-session",
-	roleClaim: "relay-role-claim",
-	handled: "relay-commands-handled-attempt",
-	receipt: "relay-commands-command-receipt",
-	cardDelivered: "relay-card-delivered",
-	replayDelivered: "relay-replay-delivered",
-	replayState: "relay-replay-state",
-	replayNotice: "relay-replay-notice",
-	consumer: "relay-consumer-state",
-	answers: "relay-answers-sent",
-	message: "relay-message",
-	askReminder: "commands-ask-reminder",
-	gate: "advisor-gate",
-	gateRecord: "advisor-gate-record",
-	phaseStall: "phases-phase-stall",
-	phaseReminder: "phases-phase-reminder",
-};
-for (const [name, spec] of relayRules(REAL)) registerCarryRule(name, spec);
-const REAL_REDUCER = relayReducer(REAL);
-registerSessionReducer(REAL_REDUCER);
+const SIZE_FIXTURE = path.join(import.meta.dir, "resume-replay/plugin-size-fixture.ts");
+const SIZE_PLUGINS = (process.env.OMP_TEST_RESUME_EXTENSIONS ?? "").split(path.delimiter).filter(Boolean);
+const SIZE_CONTROL = process.env.OMP_TEST_REPLAY_CONTROL ?? "";
+const SIZE_RECEIPT = process.env.OMP_TEST_RESUME_SIZE_RECEIPT;
+afterEach(() => setSystemTime());
 
 function assistant(text: string): AssistantMessage {
 	return {
@@ -115,139 +100,234 @@ function assistant(text: string): AssistantMessage {
 /** The record's bytes as `buildResumeRecord` measures them. */
 const writerBytes = (record: unknown) => Buffer.byteLength(stringifyDeepJson(record) ?? "", "utf8");
 
-function roleSession(cardsPerHour: number, hours: number) {
-	setSystemTime(new Date(START));
-	const s = SessionManager.inMemory();
-	const id = s.getSessionId();
-	s.appendModelChange("anthropic/claude-opus-4-5");
-	s.appendCustomEntry(REAL.managed, { session_id: id });
-	s.appendCustomEntry(REAL.roleClaim, { role: "implementer", session_id: id, client_instance_id: "pod-1" });
-	const rows: { hour: number; bytes: number | undefined; differ: string[] }[] = [];
-	let card = 0;
-	let seq = 0;
-	for (let hour = 0; hour < hours; hour++) {
-		let keep = "";
-		for (let minute = 0; minute < 60; minute++) {
-			setSystemTime(new Date(START + hour * HOUR + minute * 60_000));
-			if (minute % (60 / cardsPerHour) === 0) {
-				const event = `ev-${++card}`;
-				s.appendCustomMessageEntry(
-					REAL.message,
-					`relay:\n  from: commands\n  topic: notifications.commands.issue.tasks-${card}\n${"card text ".repeat(100)}`,
-					true,
-					{ event_id: event, relayCard: true, handOver: false },
-				);
-				s.appendCustomEntry(REAL.cardDelivered, { event_id: event, at: Date.now() });
-				s.appendCustomEntry(REAL.replayDelivered, { event_id: event, at: Date.now() });
-				s.appendCustomEntry(REAL.consumer, { session_id: id, resume: { stream_id: "s1", seq: ++seq } });
-			}
-			if (minute % 15 === 7) {
-				const turn = s.appendMessage({
-					role: "user",
-					content: `turn ${hour}:${minute} ${"u".repeat(400)}`,
-					timestamp: Date.now(),
-				});
-				if (minute === 52) keep = turn;
-				s.appendMessage(assistant(`reply ${hour}:${minute} ${"a".repeat(800)}`));
-			}
-			if (minute === 25) {
-				s.appendMessage({ role: "user", content: `person: ${"p".repeat(200)}`, timestamp: Date.now() });
-				s.appendCustomEntry(REAL.handled, { attempt: 1, message_id: `m-${hour}` });
-				const receipt = { session_id: id, message_id: `cmd-${hour}`, attempt: 1 };
-				s.appendCustomEntry(REAL.receipt, {
-					...receipt,
-					state: "pending",
-					body: "/status",
-					confirmed_at_ms: Date.now(),
-				});
-				s.appendCustomEntry(REAL.receipt, { ...receipt, state: "spent" });
-				s.appendCustomEntry(REAL.answers, { after: `user\n${Date.now()}`, blocks: [`answer ${"z".repeat(1500)}`] });
-				s.appendCustomEntry(REAL.gate, {
-					tool: "commands",
-					toolCallId: `g-${hour}`,
-					decision: "allow",
-					reviewedText: "r".repeat(2500),
-				});
-			}
-			if (minute === 5 || minute === 35) {
-				s.appendCustomEntry(REAL.phaseStall, {
-					state: "waiting",
-					count: hour,
-					reported: false,
-					lastMessage: "l".repeat(250),
-				});
-			}
-			if (minute === 40 && hour % 6 === 1) {
-				const topics = Array.from({ length: 6 }, (_, n) => `notifications.commands.issue.tasks-${hour * 10 + n}.>`);
-				s.appendCustomEntry(REAL.consumer, {
-					session_id: id,
-					resume: { stream_id: "s1", seq },
-					follows: Object.fromEntries(topics.map(topic => [topic, Date.now()])),
-				});
-				s.appendCustomEntry(REAL.replayState, { topics });
-				s.appendCustomEntry(REAL.replayNotice, { id: `n-${hour}`, content: "relay: the stream was recreated" });
-				if (hour > 6) s.appendCustomEntry(REAL.replayNotice, { id: `n-${hour - 6}`, handed: true });
-				s.appendCustomMessageEntry(REAL.phaseReminder, `You owe work. ${"w".repeat(1800)}`, true);
-			}
-		}
-		if (hour % 4 === 3) {
-			setSystemTime(new Date(START + (hour + 1) * HOUR - 500));
-			const compactionId = s.appendCompaction(`through ${hour}`, undefined, keep, 100_000);
-			const compaction = s.getEntry(compactionId) as CompactionEntry;
-			const record = readResumeRecord(compaction, id);
-			const differ: string[] = [];
-			if (record) {
-				const all = s.getEntries();
-				const branch = s.getBranch();
-				const cut = compactionKeptStart(branch, compaction, branch.indexOf(compaction));
-				const fileCut = all.indexOf(branch[cut]!);
-				const resumed = [...record.carried.map(item => item.entry), ...all.slice(fileCut)];
-				const onPath = new Set([
-					...record.carried.filter(item => item.onPath).map(item => item.entry.id),
-					...branch.slice(cut).map(entry => entry.id),
-				]);
-				const events = branch
-					.slice(cut)
-					.flatMap(entry =>
-						entry.type === "custom_message" && entry.customType === REAL.message
-							? [String((entry.details as { event_id: string }).event_id)]
-							: [],
-					);
-				const full = relayReads(REAL, all, branch, Date.now(), id, events);
-				const part = withRelayReducer(
-					relayReads(
-						REAL,
-						resumed,
-						resumed.filter(entry => onPath.has(entry.id)),
-						Date.now(),
-						id,
-						events,
-					),
-					readSessionReducer(REAL_REDUCER, all.slice(fileCut), branch.slice(cut), Date.now(), { events }, id),
-				);
-				for (const key of Object.keys(full) as (keyof typeof full)[]) {
-					if (JSON.stringify(full[key]) !== JSON.stringify(part[key])) differ.push(key);
-				}
-			}
-			rows.push({ hour: hour + 1, bytes: record && writerBytes(compaction.resume), differ });
-		}
-	}
-	return rows;
+async function pluginSizeFixture(
+	mode: "source" | "five-day",
+	plugins: readonly string[] = SIZE_PLUGINS,
+	control = SIZE_CONTROL,
+) {
+	using dir = TempDir.createSync("@omp-plugin-record-size-");
+	const root = dir.path();
+	const child = Bun.spawn([process.execPath, SIZE_FIXTURE, mode, root, ...plugins], {
+		cwd: root,
+		env: {
+			PATH: process.env.PATH ?? "",
+			LANG: process.env.LANG ?? "C.UTF-8",
+			HOME: path.join(root, "home"),
+			TMPDIR: path.join(root, "tmp"),
+			XDG_CONFIG_HOME: path.join(root, "config"),
+			XDG_DATA_HOME: path.join(root, "data"),
+			XDG_STATE_HOME: path.join(root, "state"),
+			XDG_CACHE_HOME: path.join(root, "cache"),
+			OMP_CONFIG_ROOT: path.join(root, "config"),
+			PI_CODING_AGENT_DIR: path.join(root, "agent"),
+			DISPATCH_STATE_DIR: path.join(root, "dispatch"),
+			LEGION_STATE_DIR: path.join(root, "legion-state"),
+			LEGION_WORKSPACE: root,
+			OMP_TEST_REPLAY_CONTROL: control,
+			...(process.env.OMP_TEST_REPLAY_SMOKE === "1" && { OMP_TEST_REPLAY_SMOKE: "1" }),
+		},
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+		signal: AbortSignal.timeout(mode === "source" ? 55_000 : 295_000),
+	});
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	return { stdout, stderr, exitCode };
 }
 
-describe("the record of a 5-day long role session at 12 cards an hour, under the bounded rules", () => {
-	it("is under RESUME_RECORD_MAX_BYTES at every compaction, with a full read's answers", () => {
-		const rows = roleSession(12, 120);
-		console.log(`12/h, 5 days: ${rows.map(row => `${row.hour}h=${row.bytes ?? "none"}`).join(" ")}`);
-		console.log(`largest: ${Math.max(...rows.map(row => row.bytes ?? 0))} of ${RESUME_RECORD_MAX_BYTES}`);
-		expect(rows.length).toBe(30);
-		for (const row of rows) {
-			expect(row.bytes).toBeDefined();
-			expect(row.bytes!).toBeLessThan(RESUME_RECORD_MAX_BYTES);
-			expect(row.differ).toEqual([]);
-		}
-	}, 300_000);
+function assertPluginSizeFixture(result: PluginSizeFixtureResult, hours: number) {
+	expect(result.hours).toBe(hours);
+	expect(result.cards).toBe(hours * 12);
+	expect(result.turns).toBe(hours * 4);
+	expect(result.people).toBe(hours);
+	expect(result.commands).toBe(hours);
+	expect(result.answers).toBe(hours);
+	expect(result.writes).toBe(hours);
+	expect(result.phaseStalls).toBe(hours * 2);
+	expect(result.legacyGateEntries).toBe(hours);
+	expect(result.legacyGateRecordEntries).toBe(0);
+	expect(result.legacyGatePayloadBytes).toBe(hours * 2_500);
+	expect(result.followChanges).toBe(Math.floor((hours + 4) / 6));
+	expect(result.phaseReminders).toBe(result.followChanges);
+	expect(result.rows).toHaveLength(hours / 4);
+	expect(result.rows.map((row, index) => rowFaults(row, index, result))).toEqual(result.rows.map(() => []));
+}
+
+describe("the actual-plugin record size fixture", () => {
+	it("refuses to generate acceptance records without both actual plugin declarations", async () => {
+		const run = await pluginSizeFixture("source", []);
+		expect(run.exitCode).toBe(1);
+		expect(JSON.parse(run.stdout)).toEqual({ failure: "plugin-input" });
+	});
+
+	describe("takes plugins only from a checkout that pins the rules a run used, and records the tree it saw", () => {
+		/** Git with no configuration but this checkout's, so no pod setting or hook changes a commit. */
+		const git = (cwd: string, ...args: string[]) =>
+			$`git -c user.name=fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false ${args}`
+				.cwd(cwd)
+				.env({ PATH: process.env.PATH ?? "", HOME: cwd, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" })
+				.quiet();
+		const patchFile = replayControlPatchFile("legion-phase-stall-removed");
+		/**
+		 * Stand-in pi-envoy and pi-legion entries under `root`, neither of which loads as a plugin; pi-legion's holds the
+		 * lines the phase-stall control's one hunk changes, at the line it names.
+		 */
+		const standIns = async (root: string) => {
+			const lines = (await Bun.file(patchFile).text()).split("\n");
+			const hunk = lines.findIndex(line => line.startsWith("@@ "));
+			const start = Number(/^@@ -(\d+)/.exec(lines[hunk]!)![1]);
+			const changed = lines
+				.slice(hunk + 1)
+				.filter(line => line.startsWith(" ") || line.startsWith("-"))
+				.map(line => line.slice(1));
+			const plugins = ["pi-envoy/extensions/envoy.ts", "pi-legion/extensions/legion.ts"].map(file =>
+				path.join(root, "packages", file),
+			);
+			await Bun.write(plugins[0]!, "export default function plugin() {}\n");
+			const before = Array.from({ length: start - 1 }, (_, n) => `// ${n + 1}`);
+			await Bun.write(plugins[1]!, `${[...before, ...changed].join("\n")}\n`);
+			return plugins;
+		};
+		const committed = async (root: string) => {
+			const plugins = await standIns(root);
+			await git(root, "init", "-q");
+			await git(root, "add", "-A");
+			await git(root, "commit", "-qm", "plugins");
+			return plugins;
+		};
+		const controlCommit = async (root: string) => {
+			const plugins = await committed(root);
+			await git(
+				root,
+				"commit",
+				"-q",
+				"--allow-empty",
+				"-m",
+				"replay control legion-phase-stall-removed",
+				"-m",
+				`Replay-Control: legion-phase-stall-removed\nReplay-Control-Patch: ${"0".repeat(64)}`,
+			);
+			return plugins;
+		};
+		const verifiedControl = async (root: string) => {
+			const plugins = await committed(root);
+			await git(root, "apply", patchFile);
+			await git(root, "add", "-A");
+			const digest = new Bun.CryptoHasher("sha256").update(await Bun.file(patchFile).bytes()).digest("hex");
+			await git(
+				root,
+				"commit",
+				"-q",
+				"-m",
+				"replay control legion-phase-stall-removed",
+				"-m",
+				`Replay-Control: legion-phase-stall-removed\nReplay-Control-Patch: ${digest}`,
+			);
+			return plugins;
+		};
+
+		const planted = { control: { name: "legion-phase-stall-removed" } };
+		it.each([
+			["outside any Git checkout", standIns, "", "plugin-tree-unknown", { commit: null }],
+			[
+				"with a change not committed",
+				async (root: string) => {
+					const plugins = await committed(root);
+					await Bun.write(path.join(root, "packages/pi-legion/extensions/extra.ts"), "export {};\n");
+					return plugins;
+				},
+				"",
+				"plugin-tree-unclean",
+				{ clean: false },
+			],
+			["at a control commit when no control is named", controlCommit, "", "control-commit-unexpected", planted],
+			[
+				"without the commit of the control named",
+				committed,
+				"legion-phase-stall-removed",
+				"control-commit-missing",
+				{ clean: true, control: null },
+			],
+			[
+				"at a commit that is not its control's patch",
+				controlCommit,
+				"legion-phase-stall-removed",
+				"control-patch-unverified",
+				planted,
+			],
+			[
+				"at the verified commit of the control named, going on to load the plugins",
+				verifiedControl,
+				"legion-phase-stall-removed",
+				"plugin-load",
+				{ clean: true, control: { name: "legion-phase-stall-removed", patch: "verified" } },
+			],
+			["under a control that removes no plugin reducer", committed, "range-from-zero", "control-unsupported", null],
+			["under a control the harness does not define", committed, "no-such-control", "control-unknown", null],
+		] as const)("%s", async (_name, setup, control, failure, legion) => {
+			using dir = TempDir.createSync("@omp-plugin-tree-");
+			const plugins = await setup(dir.path());
+			const run = await pluginSizeFixture("source", plugins, control);
+			expect(run.exitCode).toBe(1);
+			const receipt = pluginSizeReceipt(run.stdout, control, plugins);
+			expect(receipt.failure).toBe(failure);
+			if (legion === null) expect(receipt.trees).toBeNull();
+			else expect(receipt.trees?.legion).toMatchObject(legion);
+		});
+	});
+
+	it("accepts the head's plugin reducers less exactly the one a control removes", () => {
+		const declared = (ids: readonly string[]) => new Map(ids.map(id => [id, {}]));
+		const registered = (ids: readonly string[]) =>
+			ids.map(id => ({ id, owner: `/legion/${id}.ts`, moduleHash: "0".repeat(64) }));
+		const stall = "pi-legion.phase-stall";
+		const less = PLUGIN_REDUCERS.filter(id => id !== stall);
+		const lessAnswers = less.filter(id => id !== "pi-envoy.answers");
+		const extra = [...PLUGIN_REDUCERS, "pi-envoy.extra"];
+		expect(declaredAsHead(declared(PLUGIN_REDUCERS), registered(PLUGIN_REDUCERS), [])).toBe(true);
+		expect(declaredAsHead(declared(less), registered(less), [stall])).toBe(true);
+		// The removed reducer still declared, or still registered.
+		expect(declaredAsHead(declared(PLUGIN_REDUCERS), registered(PLUGIN_REDUCERS), [stall])).toBe(false);
+		expect(declaredAsHead(declared(less), registered(PLUGIN_REDUCERS), [stall])).toBe(false);
+		// Another reducer gone too, or gone with no control.
+		expect(declaredAsHead(declared(lessAnswers), registered(lessAnswers), [stall])).toBe(false);
+		expect(declaredAsHead(declared(less), registered(less), [])).toBe(false);
+		// A reducer the head does not declare, or one registered without its module's hash.
+		expect(declaredAsHead(declared(extra), registered(extra), [])).toBe(false);
+		const unhashed = registered(PLUGIN_REDUCERS).map(item =>
+			item.id === stall ? { ...item, moduleHash: undefined } : item,
+		);
+		expect(declaredAsHead(declared(PLUGIN_REDUCERS), unhashed, [])).toBe(false);
+	});
+
+	it.skipIf(SIZE_PLUGINS.length === 0)(
+		"source fixture: preserves plugin reads and legacy none rules at the first four-hour cut",
+		async () => {
+			const run = await pluginSizeFixture("source");
+			expect(run.exitCode, `${run.stdout}\n${run.stderr}`).toBe(0);
+			assertPluginSizeFixture(JSON.parse(run.stdout) as PluginSizeFixtureResult, 4);
+		},
+		60_000,
+	);
 });
+
+describe.skipIf(SIZE_PLUGINS.length === 0)(
+	"the record of a 5-day long role session at 12 cards an hour, under the actual plugin rules",
+	() => {
+		it("keeps all 30 records with their id sets within the writer cap and preserves actual reader answers", async () => {
+			const run = await pluginSizeFixture("five-day");
+			const receipt = pluginSizeReceipt(run.stdout, SIZE_CONTROL, SIZE_PLUGINS);
+			if (SIZE_RECEIPT) await Bun.write(SIZE_RECEIPT, `${JSON.stringify(receipt)}\n`);
+			console.log(`PLUGIN_RECORD_SIZE ${JSON.stringify(receipt)}`);
+			expect(run.exitCode, `${run.stdout}\n${run.stderr}`).toBe(0);
+			assertPluginSizeFixture(JSON.parse(run.stdout) as PluginSizeFixtureResult, 120);
+		}, 300_000);
+	},
+);
 
 describe("the cap the writer uses", () => {
 	/** The `n`th of a fixed sequence of UUIDs: entry ids are their last 8 characters. */
