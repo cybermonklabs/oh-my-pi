@@ -550,6 +550,8 @@ export interface UnservedSelectorChain {
 	disabled?: string;
 	/** An enabled entry before the first usable entry is not in the current catalog. */
 	hasUnresolvedEntry: boolean;
+	/** The key the chain's entries are written under, and every entry walked, as written, usable or not. */
+	tried: { key: string; entries: string[] };
 	/**
 	 * The chain's entries that can serve, in order: each names a model with credentials, on a provider the settings do
 	 * not disable, that is no other provider's copy without credentials; with its own thinking level, else the
@@ -633,6 +635,7 @@ export function resolveUnservedSelectorChain(args: {
 	// An entry is named under the key it is written under: `default` for a role that takes the default chain.
 	const key = configuredRetryFallbackChainKey(cfgRetryFallbackChains.get(settings), chainKey);
 	const entries: UnservedSelectorChain["entries"] = [];
+	const tried: string[] = [];
 	let hasUnresolvedEntry = false;
 	const disabledProviders = disabledProviderIds(settings);
 	for (const { selector: candidate, entry } of findRetryFallbackChainCandidates(
@@ -642,6 +645,7 @@ export function resolveUnservedSelectorChain(args: {
 		primaryModel,
 		{ allowMissingPrimary: true },
 	)) {
+		if (entry !== undefined) tried.push(entry);
 		const resolved = usable(candidate.raw);
 		if (!resolved) {
 			if (
@@ -659,7 +663,7 @@ export function resolveUnservedSelectorChain(args: {
 			via: entry === undefined ? undefined : { kind: "entry", key, entry, expanded: candidate.raw },
 		});
 	}
-	return { chainKey, refused, disabled, hasUnresolvedEntry, entries };
+	return { chainKey, refused, disabled, hasUnresolvedEntry, tried: { key, entries: tried }, entries };
 }
 
 /**
@@ -775,6 +779,35 @@ export function resolveListDisabledRoleChain(args: {
 		if (own && own.entries.length > 0) return undefined;
 	}
 	return served;
+}
+
+/**
+ * The refusal of `selector`, a role every model of which is on a disabled provider, once no entry of its chain could
+ * serve: `resolved.error`, then the chain that was tried and its entries, so a refusal reached after a launch deferred
+ * the role says why the chain did not serve it. A role with no chain, or an empty one, and a selector that names no
+ * role keep the plain refusal.
+ */
+export function disabledRoleRefusal(args: {
+	selector: string;
+	resolved: ResolveCliModelResult;
+	settings: Settings;
+	modelRegistry: UnservedChainRegistry;
+	preferences?: ModelMatchPreferences;
+}): string {
+	const { resolved } = args;
+	const refusal = resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`;
+	if (resolved.configuredRole === undefined || resolved.disabledProvider === undefined) return refusal;
+	const chain = resolveUnservedSelectorChain({
+		selector: args.selector.trim(),
+		role: { name: resolved.configuredRole, patterns: resolved.configuredPatterns ?? [] },
+		disabled: resolved.disabledProvider,
+		settings: args.settings,
+		modelRegistry: args.modelRegistry,
+		preferences: args.preferences,
+	});
+	if (!chain || chain.tried.entries.length === 0) return refusal;
+	const tried = chain.tried.entries.map(entry => `"${entry}"`).join(", ");
+	return `${refusal} retry.fallbackChains["${chain.tried.key}"] was tried, and none of its entries resolved to a model with credentials on an enabled provider: ${tried}.`;
 }
 
 /**

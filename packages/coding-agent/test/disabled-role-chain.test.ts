@@ -250,21 +250,27 @@ describe("a role whose every model is on a disabled provider", () => {
 		};
 	};
 
+	/** The sentence a refusal adds once `key`'s chain was tried and none of `entries` could serve. */
+	const triedChain = (key: string, entries: string[]) =>
+		`retry.fallbackChains["${key}"] was tried, and none of its entries resolved to a model with credentials on an enabled provider: ${entries.map(entry => `"${entry}"`).join(", ")}.`;
+
 	/**
-	 * The refusal of `selector`: the launch exits with it (models.yml), or the deferred session has no model and that
-	 * notice, and its prompt goes nowhere (an extension).
+	 * The refusal of `selector`, with the chain it tried where given: the launch exits with it (models.yml), or the
+	 * deferred session has no model and that notice, and its prompt goes nowhere (an extension).
 	 */
-	const refused = (source: Setup["source"], selector: string) =>
-		source === "yml"
-			? { exit: "buildSessionOptions exited with 1", stderr: expect.stringContaining(refusal(selector)) }
+	const refused = (source: Setup["source"], selector: string, tried?: string) => {
+		const text = tried ? `${refusal(selector)} ${tried}` : refusal(selector);
+		return source === "yml"
+			? { exit: "buildSessionOptions exited with 1", stderr: expect.stringContaining(text) }
 			: {
 					startModel: null,
-					notice: refusal(selector),
+					notice: text,
 					fallbackOf: null,
 					isFallback: false,
 					requests: [],
 					error: "No model selected.",
 				};
+	};
 
 	describe("--model, at launch (models.yml) and deferred (an extension)", () => {
 		// The role's own chain serves: its first entry is the session's model, as that selector's fallback, with a
@@ -368,9 +374,10 @@ describe("a role whose every model is on a disabled provider", () => {
 			expect(await launch({ source, chains: { review: [], default: [sonnet] } })).toEqual(refused(source, "review"));
 		});
 
-		// Control: a chain whose entries are on a disabled provider (`google`) or have no key (`openai`) serves nothing.
+		// A chain whose entries are on a disabled provider (`google`) or have no key (`openai`) serves nothing; the
+		// refusal names the chain it tried.
 		test.each(["yml", "ext"] as const)(
-			"%s, every chain entry disabled or keyless: refused (control)",
+			"%s, every chain entry disabled or keyless: refused, naming the chain tried",
 			async source => {
 				expect(
 					await launch({
@@ -378,9 +385,16 @@ describe("a role whose every model is on a disabled provider", () => {
 						chains: { review: ["google/gemini-2.5-flash", gpt] },
 						disabled: ["litprov", "google"],
 					}),
-				).toEqual(refused(source, "review"));
+				).toEqual(refused(source, "review", triedChain("review", ["google/gemini-2.5-flash", gpt])));
 			},
 		);
+
+		// A chain entry no extension registers: the launch defers, and the refusal after it names the chain it tried.
+		test("yml, a chain entry never registered: refused after deferral, naming the chain tried", async () => {
+			expect(await launch({ source: "yml", chains: { review: ["extprov/ext-model"] } })).toEqual(
+				refused("ext", "review", triedChain("review", ["extprov/ext-model"])),
+			);
+		});
 
 		// Control: a role that also names an enabled model starts on that model, as before.
 		test.each(["yml", "ext"] as const)(

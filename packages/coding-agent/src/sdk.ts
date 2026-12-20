@@ -267,6 +267,7 @@ import {
 	areCandidatesOf,
 	chainServedNotice,
 	configuredRetryFallbackChainKey,
+	disabledRoleRefusal,
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackChainCandidates,
 	installRetryFallbackRole,
@@ -3812,9 +3813,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? candidates.map(candidate => ({ ...candidate, refusedOrigin: { selector, model: refused, chainKey } }))
 					: candidates;
 			};
-			/** The refusal of a selector every model of which is on a disabled provider, as `resolveCliModel` words it. */
+			/** The refusal of a selector every model of which is on a disabled provider (`disabledRoleRefusal` for a role). */
 			let disabledRefusal: string | undefined;
-			let disabledRoleRefusal = false;
+			let disabledRoleRefused = false;
 			// A role every model of which is on a disabled provider, one an extension may have registered after main.ts
 			// deferred, serves its chain only where no entry of the list can (`resolveListDisabledRoleChain`, as at
 			// launch): then that chain's entries are the selection, as that selector's fallback. A session held to its
@@ -3859,9 +3860,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								// through the list's decision above; a spawn's own chain still serves its model
 								// (`absentModelChain`).
 								if (resolved.disabledProvider !== undefined) {
-									disabledRefusal ??= resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`;
+									// A role's refusal names the chain that was tried, and its entries, where it had one.
+									disabledRefusal ??=
+										resolved.configuredRole !== undefined && options.exclusiveRetryFallbackRole === undefined
+											? disabledRoleRefusal({
+													selector: trimmedSelector,
+													resolved,
+													settings,
+													modelRegistry,
+													preferences: matchPreferences,
+												})
+											: (resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
 									if (resolved.configuredRole !== undefined) {
-										disabledRoleRefusal = true;
+										disabledRoleRefused = true;
 										return [];
 									}
 									return resolveConfiguredModelPatterns([trimmedSelector], settings).flatMap(absentModelChain);
@@ -4081,7 +4092,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// the notice names that match, and the part of the chain that asked for it, and a `session_start`
 			// handler can still give the session a model.
 			const refusedChain =
-				model || refusedSwap || disabledRoleRefusal
+				model || refusedSwap || disabledRoleRefused
 					? undefined
 					: deferredModelPatterns.map(absentModelChainKey).find(Boolean);
 			if (refusedChain !== undefined) {

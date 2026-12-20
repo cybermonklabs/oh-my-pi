@@ -113,6 +113,7 @@ import {
 } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
 import {
+	disabledRoleRefusal,
 	refusedSwapMatch,
 	registrySwapCredentials,
 	resolveListDisabledRoleChain,
@@ -1839,9 +1840,17 @@ export async function buildSessionOptions(
 					preferences: modelMatchPreferences,
 				}))
 		) {
-			process.stderr.write(
-				`${chalk.red(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`)}\n`,
-			);
+			// A role's refusal names the chain that was tried, and its entries, where it had one.
+			const refusal = parsed.provider
+				? (resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`)
+				: disabledRoleRefusal({
+						selector: parsed.model,
+						resolved,
+						settings: activeSettings,
+						modelRegistry,
+						preferences: modelMatchPreferences,
+					});
+			process.stderr.write(`${chalk.red(refusal)}\n`);
 			await postmortem.exitAfterCleanup(1);
 		}
 		const matchedAfterMissingRolePattern = (resolved.configuredPatternIndex ?? 0) > 0;
