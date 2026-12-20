@@ -6019,27 +6019,9 @@ export class SessionManager {
 							throw error;
 						}
 					}
-					if (this.#diskEpoch !== epoch) {
-						try {
-							file ??= await this.#readBackBody(sessionFile, body, this.#revisionOf(body, sessionFile));
-							if (file) {
-								this.#recordPublish(body, sessionFile, writeToken, file);
-								if (
-									this.#released &&
-									sessionFile === this.#sessionFile &&
-									this.#allEntriesHandedToStorage() &&
-									!this.#rewriteRequired
-								) {
-									this.#materializeOwnFreshBreadcrumb();
-								}
-								published = true;
-							}
-						} catch {
-							// A superseding rewrite owns the durability record when its body cannot be read back.
-						}
-						return "skipped";
-					}
 					file ??= write.landed();
+					// A write or a restore of this manager's ran since this one was made: the later one owns the record.
+					if (!file) return "skipped";
 					this.#recordPublish(body, sessionFile, writeToken, file);
 					published = true;
 				} finally {

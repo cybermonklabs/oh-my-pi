@@ -193,9 +193,11 @@ function renameAnotherWritersFileOver(file: string, flipSlot: boolean, id: strin
 			: serializeTitleSlot({ title: "another writer's title", source: "user", updatedAt: TIMESTAMP }) + current;
 	}
 	const surplus = Buffer.byteLength(body) + Buffer.byteLength(line) - Buffer.byteLength(current);
+	// The padding the session holds now, which an edit of the session's may have shortened.
+	const pad = /"(p{64,})"/.exec(body)?.[1] ?? "";
 	const padded = body.replace(
-		JSON.stringify(PAD),
-		JSON.stringify(surplus >= 0 ? PAD.slice(surplus) : PAD + "p".repeat(-surplus)),
+		JSON.stringify(pad),
+		JSON.stringify(surplus >= 0 ? pad.slice(surplus) : pad + "p".repeat(-surplus)),
 	);
 	const content = padded + line;
 	if (Buffer.byteLength(content) !== Buffer.byteLength(current)) throw new Error("The rewrite does not keep the size");
@@ -371,21 +373,39 @@ const OPERATIONS: Record<string, () => Operation> = {
 			return manager;
 		},
 	}),
-	"an atomic rewrite whose acknowledgement returns after a synchronous rewrite of its own": () => ({
-		setup: ownSession,
-		run: async (manager, _dir, storage) => {
-			const held = { landed: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
-			storage.held = held;
-			const first = manager.rewriteEntries();
-			await held.landed.promise;
-			// An entry recorded while the rewrite's acknowledgement waits is published by a synchronous rewrite.
-			manager.appendMessage(userTurn("published synchronously while the acknowledgement waits"));
-			manager.flushSync();
-			held.release.resolve();
-			await first;
-			return manager;
-		},
-	}),
+	"an atomic rewrite whose acknowledgement returns after a synchronous rewrite of its own at the size it left": () => {
+		const turn = userTurn("published synchronously while the acknowledgement waits");
+		let turnBytes = 0;
+		return {
+			setup: async (dir, storage) => {
+				const manager = await ownSession(dir, storage);
+				// The bytes such a turn takes in the file, measured on one recorded before.
+				const file = manager.getSessionFile()!;
+				const before = fs.statSync(file).size;
+				manager.appendMessage(turn);
+				await manager.flush();
+				turnBytes = fs.statSync(file).size - before;
+				return manager;
+			},
+			run: async (manager, _dir, storage) => {
+				const held = { landed: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+				storage.held = held;
+				const first = manager.rewriteEntries();
+				await held.landed.promise;
+				// An in-place edit gives up the bytes the next turn takes, so the synchronous rewrite that publishes both
+				// leaves the file at the size the rewrite whose acknowledgement waits left it.
+				const pad = manager.getEntries().find(entry => entry.type === "custom" && entry.customType === "a-pad")!;
+				manager.updateEntryBody(pad.id, entry => {
+					if (entry.type === "custom") entry.data = { pad: PAD.slice(turnBytes) };
+				});
+				manager.appendMessage(turn);
+				manager.flushSync();
+				held.release.resolve();
+				await first;
+				return manager;
+			},
+		};
+	},
 	"a title change into the file's slot": () => ({
 		flipSlot: true,
 		setup: ownSession,
@@ -432,21 +452,25 @@ async function drive(name: string, injectAt: number | undefined): Promise<{ outc
 	const next = await operation.run(manager, dir, storage);
 	const passes = storage.passes.slice(start);
 	storage.crossDevice = false;
+	/** Whether a full read of the session file gives exactly the entries the session holds, each once. */
+	const fullReadIsTheSessions = (): boolean => {
+		const stored = recordedIds(next.getSessionFile()!);
+		const held = new Set(next.getEntries().map(entry => entry.id));
+		return stored.length === held.size && stored.every(id => held.has(id)) && new Set(stored).size === stored.length;
+	};
+	let afterAppend = true;
 	if (!operation.held) {
 		next.appendMessage(userTurn("the next write"));
 		await next.flush();
+		afterAppend = fullReadIsTheSessions();
 		await next.rewriteEntries();
 		await next.flush();
 	}
-	const file = next.getSessionFile()!;
-	const stored = recordedIds(file);
-	const held = new Set(next.getEntries().map(entry => entry.id));
+	const stored = recordedIds(next.getSessionFile()!);
 	const outcome: Outcome = {
 		reads: conflictReads() - reads,
 		foreignKept: stored.includes(foreign),
-		fullReadIsTheSessions:
-			operation.held === true ||
-			(stored.length === held.size && stored.every(id => held.has(id)) && new Set(stored).size === stored.length),
+		fullReadIsTheSessions: operation.held === true || (afterAppend && fullReadIsTheSessions()),
 		notices,
 	};
 	await next.close().catch(() => undefined);
