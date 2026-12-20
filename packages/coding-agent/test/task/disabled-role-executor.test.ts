@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -14,7 +15,7 @@ import { setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { withoutAmbientCredentials } from "../helpers/ambient-credentials";
 
-const root = fs.mkdtempSync(path.join(process.env.TMPDIR!, "disabled-role-task-"));
+const root = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "disabled-role-task-"));
 const sonnet = "anthropic/claude-sonnet-4-5";
 const gpt = "openai/gpt-4o";
 
