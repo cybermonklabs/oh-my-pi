@@ -4,13 +4,7 @@ import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
-import {
-	formatModelString,
-	getModelMatchPreferences,
-	type ResolveCliModelResult,
-	resolveCliModel,
-	splitCliModelSpeed,
-} from "../config/model-resolver";
+import { formatModelString, splitCliModelSpeed } from "../config/model-resolver";
 import { type ModelSpeed, modelSpeedError } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import {
@@ -30,6 +24,11 @@ import type { InteractiveModeContext } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { modelMentionSelector } from "../session/model-mention-syntax";
+import {
+	resolvePrewalkSelector,
+	resolveTypedModelSelector,
+	type TypedModelSelectorResolution,
+} from "../session/retry-fallback-chains";
 import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
@@ -51,25 +50,28 @@ import { formatKeyHint } from "../ui/keys/hints";
  * `--model` do: exact `provider/id`, fuzzy ids (`opus`), role aliases (`@smol`,
  * `smol`), and `:level` thinking suffixes. A leading `^` (the composer's model
  * mention completion) is accepted. Unqualified selectors prefer the session's
- * `--models` scope, else the authenticated set, before the full catalog.
+ * `--models` scope, else the authenticated set, before the full catalog. A selector that names no
+ * model the session may start on is served by its own fallback chain, with a `fallbackOf` whose
+ * notice to show and which the selection records ({@link resolveTypedModelSelector}). A `/prewalk` target passes
+ * {@link resolvePrewalkSelector}, which resolves a list entry by entry, as a launch target does.
  */
 function resolveSessionModelSelector(
 	selector: string,
 	session: AgentSession,
 	settings: Settings,
-): ResolveCliModelResult {
+	resolve: typeof resolveTypedModelSelector = resolveTypedModelSelector,
+): TypedModelSelectorResolution {
 	const scoped = session.scopedModels.map(entry => entry.model);
-	return resolveCliModel({
-		cliModel: modelMentionSelector(selector),
+	return resolve({
+		selector: modelMentionSelector(selector),
+		settings,
 		modelRegistry: session.modelRegistry,
 		availableModels: scoped.length > 0 ? scoped : undefined,
-		settings,
-		preferences: getModelMatchPreferences(settings),
 	});
 }
 
 /** A `/model` or `/switch` selection: the resolved model plus its `:<speed>` suffix, if any. */
-type ModelSwitch = ResolveCliModelResult & { speed?: ModelSpeed };
+type ModelSwitch = TypedModelSelectorResolution & { speed?: ModelSpeed };
 
 /** Resolve a `/model` / `/switch` selector, splitting a `:<speed>` suffix off it as `--model` does (`opus:high:fast`). */
 function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): ModelSwitch {
@@ -79,7 +81,7 @@ function resolveModelSwitch(selector: string, session: AgentSession, settings: S
 
 /** TUI `/model <selector>` and `/switch <selector>`: a session-only switch, like a pick in either picker. */
 async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<void> {
-	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.session, ctx.settings);
+	const { model, thinkingLevel, speed, warning, fallbackOf } = resolveModelSwitch(selector, ctx.session, ctx.settings);
 	if (!model) {
 		ctx.showError(`Unknown model: ${selector}`);
 		return;
@@ -89,18 +91,34 @@ async function switchModelTui(selector: string, ctx: InteractiveModeContext): Pr
 		ctx.showError(speedError);
 		return;
 	}
+	if (fallbackOf) ctx.showStatus(fallbackOf.notice);
 	if (warning) ctx.showStatus(warning);
-	await ctx.switchSessionModel(model, thinkingLevel, speed);
+	await (fallbackOf
+		? ctx.switchSessionModel(model, thinkingLevel, speed, fallbackOf)
+		: ctx.switchSessionModel(model, thinkingLevel, speed));
 }
 
-type ResolvedModel = { model: Model<Api>; thinkingLevel: ResolveCliModelResult["thinkingLevel"] };
+type ResolvedModel = {
+	model: Model<Api>;
+	thinkingLevel: TypedModelSelectorResolution["thinkingLevel"];
+	fallbackOf: TypedModelSelectorResolution["fallbackOf"];
+};
 
 /** Resolve a `/prewalk` selector to a model with configured auth, or the reason it cannot be used. */
-function resolveAuthedModel(selector: string, runtime: SlashCommandRuntime): ResolvedModel | string {
-	const { model, thinkingLevel, error } = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
+function resolveAuthedModel(
+	selector: string,
+	runtime: SlashCommandRuntime,
+	resolve: typeof resolveTypedModelSelector = resolveTypedModelSelector,
+): ResolvedModel | string {
+	const { model, thinkingLevel, error, fallbackOf } = resolveSessionModelSelector(
+		selector,
+		runtime.session,
+		runtime.settings,
+		resolve,
+	);
 	if (error || !model) return error ?? `Model "${selector}" not found`;
 	if (!runtime.session.modelRegistry.hasConfiguredAuth(model)) return `No API key for ${model.provider}/${model.id}`;
-	return { model, thinkingLevel };
+	return { model, thinkingLevel, fallbackOf };
 }
 
 async function outputCurrentModel(runtime: SlashCommandRuntime): Promise<void> {
@@ -420,7 +438,12 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return;
 			}
 			const selector = command.args.trim();
-			const { model: match, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
+			const {
+				model: match,
+				thinkingLevel,
+				speed,
+				fallbackOf,
+			} = resolveModelSwitch(selector, runtime.session, runtime.settings);
 			if (!match) {
 				return usage(
 					`Unknown model: ${selector}. Use ACP \`session/setModel\` for picker-driven selection or list available models with /model.`,
@@ -429,8 +452,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			const speedError = speed && modelSpeedError(match, speed);
 			if (speedError) return usage(speedError, runtime);
+			if (fallbackOf) await runtime.output(fallbackOf.notice);
 			return changeModel(runtime, "Failed to set model", async () => {
-				await runtime.session.setModel(match);
+				await (fallbackOf
+					? runtime.session.setModel(match, undefined, { fallbackOf })
+					: runtime.session.setModel(match));
 				if (thinkingLevel !== undefined) runtime.session.setThinkingLevel(thinkingLevel);
 				if (speed) runtime.session.setModelSpeed(speed);
 				return `Model set to ${match.provider}/${match.id}.`;
@@ -461,12 +487,19 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				await outputCurrentModel(runtime);
 				return;
 			}
-			const { model, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
+			const { model, thinkingLevel, speed, fallbackOf } = resolveModelSwitch(
+				selector,
+				runtime.session,
+				runtime.settings,
+			);
 			if (!model) return usage(`Unknown model: ${selector}`, runtime);
 			const speedError = speed && modelSpeedError(model, speed);
 			if (speedError) return usage(speedError, runtime);
+			if (fallbackOf) await runtime.output(fallbackOf.notice);
 			return changeModel(runtime, "Failed to switch model", async () => {
-				await runtime.session.setModelTemporary(model, thinkingLevel);
+				await (fallbackOf
+					? runtime.session.setModelTemporary(model, thinkingLevel, { fallbackOf })
+					: runtime.session.setModelTemporary(model, thinkingLevel));
 				if (speed) runtime.session.setModelSpeed(speed);
 				return `Session-only model: ${formatModelString(model)}.`;
 			});
@@ -631,10 +664,12 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return;
 			}
 			const into = (restart ? args[1] : args[0]) ?? cfgPrewalkInto.get(runtime.settings);
-			const target = resolveAuthedModel(into, runtime);
+			const target = resolveAuthedModel(into, runtime, resolvePrewalkSelector);
 			if (typeof target === "string") return usage(target, runtime);
 			if (!restart) {
-				if (session.armPrewalk(target.model, target.thinkingLevel)) {
+				if (session.armPrewalk(target.model, target.thinkingLevel, target.fallbackOf)) {
+					// The notice follows the arm: a target the session already runs on arms nothing to explain.
+					if (target.fallbackOf) await runtime.output(target.fallbackOf.notice);
 					await runtime.output(
 						`Prewalk on: switching to ${target.model.provider}/${target.model.id} at the next edit/write (todo-gated).`,
 					);
@@ -649,10 +684,14 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				source.thinkingLevel,
 				target.model,
 				target.thinkingLevel,
+				{ source: source.fallbackOf, target: target.fallbackOf },
 			);
 			if (result === "rejected") return;
 			const sourceLabel = `${from} (${source.model.provider}/${source.model.id})`;
 			const targetLabel = `${into} (${target.model.provider}/${target.model.id})`;
+			// The notices follow the commit: a rejected restart changed nothing to explain.
+			if (source.fallbackOf) await runtime.output(source.fallbackOf.notice);
+			if (result === "armed" && target.fallbackOf) await runtime.output(target.fallbackOf.notice);
 			await runtime.output(
 				result === "armed"
 					? `Prewalk restarted: using ${sourceLabel} for planning, then switching to ${targetLabel} at the next edit/write (todo-gated).`

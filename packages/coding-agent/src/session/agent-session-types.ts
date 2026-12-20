@@ -59,7 +59,7 @@ import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
 import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
-import type { LivePromptBuild } from "./session-entries";
+import type { LivePromptBuild, ModelFallbackOf } from "./session-entries";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
@@ -197,6 +197,11 @@ export type { ShakeMode, ShakeResult } from "./shake-types";
 export interface Prewalk {
 	target: Model;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/**
+	 * The selector `target` stands in for: that selector's chain served. The caller that commits the arm shows its
+	 * notice, after its own no-op checks, and the handoff records it with the model (`ModelChangeEntry.fallbackOf`).
+	 */
+	fallbackOf?: ModelFallbackOf;
 }
 
 /**
@@ -206,6 +211,8 @@ export interface Prewalk {
 export interface PlanYolo {
 	target: Model;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** The selector `target` stands in for, whose chain served it; the handoff records it with the model. */
+	fallbackOf?: ModelFallbackOf;
 }
 
 /** Details shown when confirming a usage-reserve-triggered model fallback. */

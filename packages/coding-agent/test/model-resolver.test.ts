@@ -35,6 +35,7 @@ import {
 	rolePriorityDefaults,
 	resolveProviderModelReference,
 	formatModelStringWithRouting,
+	swapsToUncredentialedProvider,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { DEFAULT_MODEL_ROLE_ALIAS, LEGACY_MODEL_ROLE_ALIAS_PREFIX } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -964,6 +965,193 @@ describe("resolveCliModel", () => {
 			availableModels: [authenticated],
 		});
 		expect(result).toMatchObject({ model: authenticated, error: undefined });
+	});
+
+	describe("a role whose provider-qualified pattern its usable provider lacks", () => {
+		// `openai` is usable but has no `gpt-unbundled-9`; another provider with no key
+		// lists the flat id `openai/gpt-unbundled-9`. `main.ts` starts the session on
+		// whatever model `resolveCliModel` returns for `--model @review`.
+		const mirror = (provider: string, id = "openai/gpt-unbundled-9") =>
+			buildModel({
+				id,
+				name: "GPT Unbundled 9",
+				api: "openai-completions",
+				provider,
+				baseUrl: "https://mirror.example/v1",
+				reasoning: true,
+				input: ["text"],
+				cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 },
+				contextWindow: 128000,
+				maxTokens: 4096,
+			});
+		const usable = allModels.filter(model => model.provider === "openai");
+		const resolveRole = (unusable: Model<Api>) =>
+			resolveCliModel({
+				cliModel: "@review",
+				modelRegistry: { getAll: () => [...usable, unusable], getAvailable: () => usable },
+				availableModels: usable,
+				settings: Settings.isolated({ modelRoles: { review: "openai/gpt-unbundled-9" } }),
+			});
+
+		test("does not resolve to a bundled aggregator's flat id, and says which one it refused", () => {
+			expect(usable.length).toBeGreaterThan(0);
+			const result = resolveRole(mirror("kilo"));
+			expect([result.model, result.error]).toEqual([
+				undefined,
+				expect.stringContaining(
+					": openai does not list it, and kilo/openai/gpt-unbundled-9 matched but kilo has no credentials (to use that copy, add kilo's credentials and select it by that name)",
+				),
+			]);
+		});
+
+		test("still resolves to a models.yml provider's literal id", () => {
+			expect(resolveRole(mirror("my-proxy")).model?.provider).toBe("my-proxy");
+		});
+
+		test("a models.yml provider's literal id is never a swap, also outside roles", () => {
+			// A provider with no bundled catalog is one the user wrote into models.yml (#8800).
+			const openaiOnly = {
+				model: (model: Model<Api>) => model.provider === "openai",
+				name: (name: string) => name === "openai",
+				provider: (name: string) => (name === "openai" ? name : undefined),
+			};
+			expect([
+				swapsToUncredentialedProvider("openai/gpt-unbundled-9", mirror("my-proxy"), openaiOnly),
+				swapsToUncredentialedProvider("openai/gpt-unbundled-9", mirror("kilo"), openaiOnly),
+			]).toEqual([false, true]);
+		});
+
+		test("judges credentials by provider, not by the models a provider lists", () => {
+			const role = (registry: Parameters<typeof resolveCliModel>[0]["modelRegistry"]) =>
+				resolveCliModel({
+					cliModel: "@review",
+					modelRegistry: registry,
+					settings: Settings.isolated({ modelRoles: { review: "openai/gpt-unbundled-9" } }),
+				}).model?.provider;
+			const kilo = mirror("kilo");
+			expect([
+				// `openai` has a key but its gateway lists nothing yet: still a swap.
+				role({
+					getAll: () => [...usable, kilo],
+					getAvailable: () => [],
+					hasConfiguredProviderNameAuth: provider => provider === "openai",
+				}),
+				// Kilo borrows credentials through an env alias and lists no usable model: no swap.
+				role({
+					getAll: () => [...usable, kilo],
+					getAvailable: () => usable,
+					hasConfiguredAuth: model => model.provider === "openai" || model.provider === "kilo",
+					hasConfiguredProviderNameAuth: provider => provider === "openai" || provider === "kilo",
+				}),
+			]).toEqual([undefined, "kilo"]);
+		});
+
+		test("refuses the swap for a direct selector too, also when its provider lists no model at all", () => {
+			// `openai` has a key, but its gateway roster is empty, so `openai` is not even
+			// a provider in the catalog the resolver reads; only Kilo's flat id matches.
+			const kilo = mirror("kilo");
+			const registry = {
+				getAll: () => [kilo],
+				getAvailable: () => [],
+				hasConfiguredProviderNameAuth: (provider: string) => provider === "openai",
+			};
+			const direct = resolveCliModel({ cliModel: "openai/gpt-unbundled-9", modelRegistry: registry });
+			// `--provider` names the provider outright: never a swap.
+			const named = resolveCliModel({
+				cliProvider: "kilo",
+				cliModel: "openai/gpt-unbundled-9",
+				modelRegistry: registry,
+			});
+			expect([direct.model, direct.error, named.model?.provider]).toEqual([
+				undefined,
+				expect.stringContaining(
+					": openai does not list it, and kilo/openai/gpt-unbundled-9 matched but kilo has no credentials (to use that copy, add kilo's credentials and select it by that name)",
+				),
+				"kilo",
+			]);
+		});
+
+		test("names the provider the selector names as the registry lists it, not the start of the copy's id", () => {
+			// A models.yml `OpenRouter` with a key beside the bundled `openrouter` without one: `OpenRouter` does not
+			// list `openai/gpt-4o`, and `openai`, which the copy's id begins with, does. A registry with no id lookup
+			// is read for the providers of the models it lists, exact first, then in any case, one with credentials
+			// first.
+			const keyed = mirror("OpenRouter", "acme/chat-9");
+			const registry = { getAll: () => [keyed, mirror("openrouter", "openai/gpt-4o")], getAvailable: () => [keyed] };
+			const error = (cliModel: string) => resolveCliModel({ cliModel, modelRegistry: registry }).error;
+			const cause =
+				": OpenRouter does not list it, and openrouter/openai/gpt-4o matched but openrouter has no credentials (to use that copy, add openrouter's credentials and select it by that name)";
+			expect([error("OpenRouter/openai/gpt-4o"), error("OPENROUTER/openai/gpt-4o")]).toEqual([
+				expect.stringContaining(cause),
+				expect.stringContaining(cause),
+			]);
+		});
+
+		test("names no disabled provider that would only be refused once enabled", () => {
+			// `openai` has a key but lists nothing; the one copy of the id is Kilo's, which
+			// is disabled and has no key. Enabling Kilo would still be refused.
+			const result = resolveCliModel({
+				cliModel: "openai/gpt-unbundled-9",
+				modelRegistry: {
+					getAll: () => [mirror("kilo")],
+					getAvailable: () => [],
+					hasConfiguredProviderNameAuth: provider => provider === "openai",
+				},
+				settings: Settings.isolated({ disabledProviders: ["kilo"] }),
+			});
+			expect([result.model, result.disabledProvider]).toEqual([undefined, undefined]);
+		});
+
+		test("matches a role's expanded pattern literally in the catalog", () => {
+			// A role set to `default` names the model id `default`, not the default role.
+			const cursorDefault = mirror("cursor", "default");
+			const result = resolveCliModel({
+				cliModel: "@review",
+				modelRegistry: { getAll: () => [...usable, cursorDefault], getAvailable: () => usable },
+				availableModels: usable,
+				settings: Settings.isolated({ modelRoles: { review: "default" } }),
+			});
+			expect(result.model?.provider).toBe("cursor");
+		});
+
+		test("still resolves to a keyed aggregator's flat id outside a --models scope", () => {
+			// `/switch` and ACP `/model` pass the `--models` scope as `availableModels`; a
+			// keyed OpenRouter outside that scope can still serve, so it is no swap.
+			const keyed = mirror("openrouter");
+			const result = resolveCliModel({
+				cliModel: "@review",
+				modelRegistry: { getAll: () => [...usable, keyed], getAvailable: () => [...usable, keyed] },
+				availableModels: usable,
+				settings: Settings.isolated({ modelRoles: { review: "openai/gpt-unbundled-9" } }),
+			});
+			expect(result.model?.provider).toBe("openrouter");
+		});
+
+		test("prefers a keyed aggregator outside a --models scope to an unkeyed one ahead of it", () => {
+			const unkeyed = mirror("openrouter");
+			const keyed = mirror("kilo");
+			const result = resolveCliModel({
+				cliModel: "@review",
+				modelRegistry: { getAll: () => [...usable, unkeyed, keyed], getAvailable: () => [...usable, keyed] },
+				availableModels: usable,
+				settings: Settings.isolated({ modelRoles: { review: "openai/gpt-unbundled-9" } }),
+			});
+			expect(result.model?.provider).toBe("kilo");
+		});
+
+		test("moves on to a later pattern when an earlier one would swap providers", () => {
+			const later = allModels.find(model => model.provider === "anthropic");
+			if (!later) throw new Error("Expected an anthropic model in the fixture catalog");
+			const result = resolveCliModel({
+				cliModel: "@review",
+				modelRegistry: { getAll: () => [...usable, mirror("kilo"), later], getAvailable: () => usable },
+				availableModels: usable,
+				settings: Settings.isolated({
+					modelRoles: { review: `openai/gpt-unbundled-9, ${later.provider}/${later.id}` },
+				}),
+			});
+			expect([result.model?.provider, result.configuredPatternIndex]).toEqual(["anthropic", 1]);
+		});
 	});
 
 	test("prefers decomposed provider+id over a flat id match when ambiguous", () => {

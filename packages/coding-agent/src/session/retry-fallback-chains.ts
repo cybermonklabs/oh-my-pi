@@ -3,8 +3,25 @@ import type { Effort, Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, parseModelString } from "../config/model-selector";
-import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
+import {
+	disabledProviderIds,
+	enabledProviderModels,
+	formatModelString,
+	formatModelStringWithRouting,
+	getModelMatchPreferences,
+	type ModelMatchPreferences,
+	parseModelPattern,
+	type RefusedMatch,
+	resolveCliModel,
+	type ResolveCliModelResult,
+	refusedSwapOf,
+	refusedSwapReason,
+	registryProviderId,
+	type SwapCredentials,
+	swapsToUncredentialedProvider,
+} from "../config/model-resolver";
 import { setOwn, type Settings } from "../config/settings";
+import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import {
 	AUTO_THINKING,
 	clampThinkingLevelToCeiling,
@@ -13,14 +30,16 @@ import {
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import {
+	bareRoleNameAlias,
+	normalizeModelPatternList,
 	resolveConfiguredModelPatterns,
 	resolveModelRoleValue,
 	resolveRoutedModelSelector,
 	revisionSpellingKey,
 } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
-import { MODEL_CANDIDATES_ENTRY_TYPE, type SessionEntry } from "./session-entries";
-import { cfgRetryFallbackChains, type RetrySettings } from "./settings";
+import { MODEL_CANDIDATES_ENTRY_TYPE, type ModelFallbackOf, type SessionEntry } from "./session-entries";
+import { cfgRetryFallbackChains, cfgRetryModelFallback, type RetrySettings } from "./settings";
 
 /** Configured fallback chains keyed by role or model selector. */
 export type RetryFallbackChains = Record<string, string[]>;
@@ -217,6 +236,401 @@ export function expandDefaultRetryFallbackChains(
 		}
 	}
 	return chains;
+}
+
+/**
+ * The `retry.fallbackChains` key a chain key of {@link expandDefaultRetryFallbackChains}'s result is written under:
+ * the key itself, or `default` for a role that takes the default chain.
+ */
+export function configuredRetryFallbackChainKey(configuredChains: RetryFallbackChains, chainKey: string): string {
+	return configuredChains[chainKey] === undefined && Array.isArray(configuredChains.default) ? "default" : chainKey;
+}
+
+/**
+ * The warning a session shows where it serves the chain of a selector that names no model it may start on: the same
+ * text at startup (`sdk.ts`), on `/model` and `/switch`, and for a prewalk target. Why it did not start the selector:
+ * `refused`, the other provider's copy it matched; `keyless`, the model it names, which has no credentials; else it
+ * matched nothing (a role whose models the catalog lacks).
+ */
+export function chainServedNotice(
+	selector: string,
+	why: { refused: RefusedMatch } | { keyless: Model } | undefined,
+): string {
+	const reason =
+		why === undefined
+			? "not found"
+			: "refused" in why
+				? `not started: ${refusedSwapReason(why.refused)}`
+				: `not started (${formatModelString(why.keyless)} has no credentials)`;
+	return `Model "${selector}" ${reason}; served by its retry.fallbackChains entry`;
+}
+
+/**
+ * What {@link resolveTypedModelSelector} made of a selector a person typed: `resolveCliModel`'s result, with
+ * `fallbackOf` where the chain of that selector served: its `notice` is the text to show, and the caller records it
+ * with the model it selects (`ModelChangeEntry.fallbackOf`), so the session serves the model as that selector's
+ * fallback.
+ */
+export type TypedModelSelectorResolution = ResolveCliModelResult & { fallbackOf?: ModelFallbackOf };
+
+/**
+ * What {@link resolveUnservedSelectorChain} reads of a model registry. A registry without `getProviderId` names a
+ * refused swap's provider from its models ({@link registryProviderId}).
+ */
+export type UnservedChainRegistry = Pick<
+	ModelRegistry,
+	"getAll" | "getAvailable" | "find" | "hasProvider" | "hasConfiguredAuth" | "hasConfiguredProviderNameAuth"
+> &
+	Partial<Pick<ModelRegistry, "getProviderId">>;
+
+/**
+ * The credential questions a provider swap is judged by ({@link SwapCredentials}), asked of `modelRegistry`: the
+ * matched model's own provider, and the provider name the selector typed, in any case; and the id it holds for that
+ * name, which a refused swap names ({@link registryProviderId}).
+ */
+export function registrySwapCredentials(
+	modelRegistry: Pick<ModelRegistry, "hasConfiguredAuth" | "hasConfiguredProviderNameAuth"> &
+		Partial<Pick<ModelRegistry, "getProviderId" | "getAll" | "getAvailable">>,
+): SwapCredentials {
+	return {
+		model: model => modelRegistry.hasConfiguredAuth(model),
+		name: name => modelRegistry.hasConfiguredProviderNameAuth(name),
+		provider: name => registryProviderId(modelRegistry, name),
+	};
+}
+
+/**
+ * The match a session refuses to start `selector` on: its match among `models` (the enabled catalog), where that is
+ * another provider's copy without credentials ({@link swapsToUncredentialedProvider}), with the provider `selector`
+ * names as the registry holds it ({@link refusedSwapOf}). Startup (`sdk.ts`, `main.ts`)
+ * and a typed selector ({@link resolveTypedModelSelector}) all ask this one question, so a selector is refused, and its
+ * chain read, the same way on every path, whether or not the provider it names lists other models. A valid
+ * `:<level>` suffix matches as the selector it qualifies; an invalid one matches nothing, as for `--model`
+ * (`resolveCliModel`).
+ */
+export function refusedSwapMatch(
+	selector: string,
+	models: Model[],
+	preferences: ModelMatchPreferences | undefined,
+	credentials: SwapCredentials,
+): RefusedMatch | undefined {
+	const match = parseModelPattern(selector, models, preferences, {
+		allowInvalidThinkingSelectorFallback: false,
+	}).model;
+	return match && swapsToUncredentialedProvider(selector, match, credentials)
+		? refusedSwapOf(selector, match, credentials)
+		: undefined;
+}
+
+/**
+ * Resolves a selector a person typed at a live session: `/model`, `/switch`, a prewalk target. Role aliases, the
+ * session's `--models` scope and match preferences apply as for `--model` ({@link resolveCliModel}). Where the
+ * selector names no model the session may start on, its chain serves instead ({@link resolveUnservedSelectorChain}),
+ * with the notice startup shows: refusing there would skip the fallback chain of the model the person asked for.
+ * Only an empty or exhausted chain refuses. A selector that names a disabled provider keeps its refusal. A launch
+ * prewalk target resolves here too, with `roleLookup`, the roles as the launch read them, so the two paths decide a
+ * role the same way.
+ */
+export function resolveTypedModelSelector(args: {
+	selector: string;
+	settings: Settings;
+	modelRegistry: ModelRegistry;
+	availableModels?: Model[];
+	preferences?: ModelMatchPreferences;
+	/** What a role names, where that is not what `settings` holds now ({@link serveSelectorChain}). */
+	roleLookup?: ModelRoleLookup;
+}): TypedModelSelectorResolution {
+	const { selector, settings, modelRegistry, availableModels, roleLookup } = args;
+	const preferences = args.preferences ?? getModelMatchPreferences(settings);
+	const resolved = resolveCliModel({
+		cliModel: selector,
+		modelRegistry,
+		availableModels,
+		settings,
+		roleLookup,
+		preferences,
+	});
+	if (resolved.disabledProvider !== undefined) return resolved;
+	// A model with credentials serves; one without them is no model the session may start on, so its chain serves,
+	// and with no usable entry the caller's "No API key" stands.
+	const keyless = resolved.model && !modelRegistry.hasConfiguredAuth(resolved.model) ? resolved.model : undefined;
+	if (resolved.model && !keyless) return resolved;
+	const served = serveSelectorChain({
+		selector,
+		role:
+			resolved.configuredRole !== undefined
+				? { name: resolved.configuredRole, patterns: resolved.configuredPatterns ?? [] }
+				: undefined,
+		keyless,
+		settings,
+		modelRegistry,
+		preferences,
+		roleLookup,
+	});
+	return served ? { ...resolved, ...served, error: undefined } : resolved;
+}
+
+/**
+ * Resolves a prewalk target (`--prewalk-into`, `prewalk.into`, `prewalk.autoTarget`, `/prewalk`), which may be a
+ * comma-separated list (`a,b`), entry by entry in order, each through {@link resolveTypedModelSelector}: the first
+ * entry that names a model with credentials arms; where none does, the first entry whose chain serves arms that
+ * chain's entry, with its notice. This is the order a role whose value is the same list resolves in (`resolveCliModel`
+ * prefers a model with credentials among all the role's patterns before its chain). With neither, the first entry's
+ * resolution stands, with its refusal. An entry that is a bare role name (`default`) is that role (`@default`), as
+ * a launch has always read a bare `default`: before a model whose id is the same word (`cursor/default`). A launch
+ * target and a typed one both resolve here, so the two agree on a list as they do on one selector.
+ */
+export function resolvePrewalkSelector(
+	args: Parameters<typeof resolveTypedModelSelector>[0],
+): TypedModelSelectorResolution {
+	const roles = args.roleLookup ?? args.settings;
+	const resolutions = normalizeModelPatternList(args.selector).map(entry =>
+		resolveTypedModelSelector({ ...args, selector: bareRoleNameAlias(entry, roles) ?? entry }),
+	);
+	return (
+		resolutions.find(
+			resolved => resolved.model && !resolved.fallbackOf && args.modelRegistry.hasConfiguredAuth(resolved.model),
+		) ??
+		resolutions.find(resolved => resolved.model && resolved.fallbackOf) ??
+		resolutions[0] ??
+		resolveTypedModelSelector(args)
+	);
+}
+
+/**
+ * The model a selector that names no model the session may start on is served by: the first usable entry of its
+ * chain ({@link resolveUnservedSelectorChain}), with its thinking level and `fallbackOf` (the selector, the chain's
+ * key, and the notice naming `selector` as typed). Undefined where no entry can serve: the caller's refusal stands.
+ * `roleLookup` answers what a role names where that is not what `settings` holds now (a launch's `default`, which
+ * `--model` rewrote); `fallbackOf.selector`, what the session asks for again before each prompt, is then the role's
+ * patterns as that lookup expands them (`role.patterns`), where the settings now expand the selector to others,
+ * also through a nested role (`review = @default`) or an inherited one (an unset `smol`): the session returns to the
+ * model the person meant, not to `--model`'s.
+ */
+function serveSelectorChain(args: {
+	selector: string;
+	role: { name: string; patterns: readonly string[] } | undefined;
+	keyless?: Model;
+	settings: Settings;
+	modelRegistry: UnservedChainRegistry;
+	preferences?: ModelMatchPreferences;
+	roleLookup?: ModelRoleLookup;
+}): { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined; fallbackOf: ModelFallbackOf } | undefined {
+	const { role, keyless, settings, modelRegistry, preferences, roleLookup } = args;
+	const trimmed = args.selector.trim();
+	const chain = resolveUnservedSelectorChain({
+		selector: trimmed,
+		role,
+		keyless,
+		settings,
+		modelRegistry,
+		preferences,
+		roleLookup,
+	});
+	const served = chain?.entries[0];
+	if (!chain || !served) return undefined;
+	const live = role && roleLookup ? resolveConfiguredModelPatterns([trimmed], settings) : undefined;
+	const meant = role && live && role.patterns.join(",") !== live.join(",") ? role.patterns.join(",") : undefined;
+	return {
+		model: served.model,
+		thinkingLevel: served.thinkingLevel,
+		fallbackOf: {
+			selector: meant ?? trimmed,
+			chainKey: chain.chainKey,
+			notice: chainServedNotice(
+				trimmed,
+				chain.refused ? { refused: chain.refused } : keyless ? { keyless } : undefined,
+			),
+		},
+	};
+}
+
+/**
+ * The context a selector the session cannot start on reads its chain in: the configured chains as written, the
+ * settings' roles, and `modelRegistry` for the models an entry names. Startup (`sdk.ts`) reads a spawn's model the
+ * catalog does not hold in it, and {@link resolveUnservedSelectorChain} a match refused as another provider's copy,
+ * so both resolve the same key for the same selector.
+ */
+export function absentModelChainContext(
+	settings: Settings,
+	modelRegistry: RetryFallbackModelLookup,
+): RetryFallbackResolutionContext {
+	return {
+		chains: cfgRetryFallbackChains.get(settings),
+		getModelRole: role => settings.getModelRole(role),
+		modelLookup: modelRegistry,
+	};
+}
+
+/**
+ * The context a role alias whose models cannot serve reads its role's chain in: the configured chains with the
+ * default chain applied to the settings' roles and to `role`, as startup (`sdk.ts`) and
+ * {@link resolveUnservedSelectorChain} both read it. `roleLookup`, where given, answers what a role names in place of
+ * `settings` (a launch's `default` before `--model` rewrote it).
+ */
+export function roleChainContext(
+	settings: Settings,
+	modelRegistry: RetryFallbackModelLookup,
+	role: string,
+	roleLookup: ModelRoleLookup = settings,
+): RetryFallbackResolutionContext {
+	return {
+		chains: expandDefaultRetryFallbackChains(cfgRetryFallbackChains.get(settings), [
+			...Object.keys(settings.getModelRoles()),
+			role,
+		]),
+		getModelRole: name => roleLookup.getModelRole(name),
+		modelLookup: modelRegistry,
+	};
+}
+
+/** The chain {@link resolveUnservedSelectorChain} serves a selector from, and its entries that can serve. */
+export interface UnservedSelectorChain {
+	/** The chain's key: the selector's own `retry.fallbackChains` key, or the role's. */
+	chainKey: string;
+	/** The other provider's copy the selector, or a model of its role, matched and the session refused. */
+	refused: RefusedMatch | undefined;
+	/**
+	 * The chain's entries that can serve, in order: each names a model with credentials, on a provider the settings do
+	 * not disable, that is no other provider's copy without credentials; with its own thinking level, else the
+	 * selector's.
+	 */
+	entries: Array<{ model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined }>;
+}
+
+/**
+ * The chain a session serves in place of a selector that names no model it may start on, as startup reads it
+ * (`sdk.ts`): for a role alias (`role`, the role and its models), the role's chain, whose primary is the role's first
+ * model; for any other selector, where its match among the enabled models is another provider's copy without
+ * credentials ({@link refusedSwapMatch}), or where it names a model without credentials (`keyless`), the selector's
+ * own chain, by the key runtime fallback resolves from the selector, never from a refused copy, whose provider is
+ * another. Undefined where `retry.modelFallback` is off, where a direct selector is neither refused nor keyless (a
+ * model the catalog lacks has no chain here), or where there is no chain. A chain with no entry that serves has empty
+ * `entries`: the caller then refuses as before.
+ */
+export function resolveUnservedSelectorChain(args: {
+	selector: string;
+	role: { name: string; patterns: readonly string[] } | undefined;
+	/** The model the selector names, where it has no credentials. */
+	keyless?: Model;
+	settings: Settings;
+	modelRegistry: UnservedChainRegistry;
+	preferences?: ModelMatchPreferences;
+	/** What a role names, where that is not what `settings` holds now ({@link roleChainContext}). */
+	roleLookup?: ModelRoleLookup;
+}): UnservedSelectorChain | undefined {
+	const { selector, role, keyless, settings, modelRegistry, preferences, roleLookup } = args;
+	if (!cfgRetryModelFallback.get(settings)) return undefined;
+	const { catalog, parse, credentials, usable } = unservedEntryFilter(settings, modelRegistry, preferences);
+	let context: RetryFallbackResolutionContext;
+	let primary: string;
+	let primaryModel: Model | undefined;
+	let refused: RefusedMatch | undefined;
+	let chainKey: string | undefined;
+	if (role) {
+		const [first] = role.patterns;
+		if (first === undefined) return undefined;
+		context = roleChainContext(settings, modelRegistry, role.name, roleLookup);
+		primary = first;
+		primaryModel = parse(first).model;
+		chainKey = resolveRetryFallbackChainKey(context, first, primaryModel, role.name);
+		for (const pattern of role.patterns) {
+			refused = refusedSwapMatch(pattern, catalog, preferences, credentials);
+			if (refused) break;
+		}
+	} else {
+		refused = keyless ? undefined : refusedSwapMatch(selector, catalog, preferences, credentials);
+		if (!refused && !keyless) return undefined;
+		context = absentModelChainContext(settings, modelRegistry);
+		primary = selector;
+		primaryModel = keyless;
+		chainKey = resolveRetryFallbackChainKey(context, selector, keyless, "default");
+	}
+	if (!chainKey) return undefined;
+	const level = parseModelString(primary, {
+		allowMaxSuffix: true,
+		allowAutoAlias: true,
+		isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
+	})?.thinkingLevel;
+	const entries: UnservedSelectorChain["entries"] = [];
+	for (const candidate of findRetryFallbackCandidates(context, chainKey, primary, primaryModel, {
+		allowMissingPrimary: true,
+	})) {
+		const resolved = usable(candidate.raw);
+		if (!resolved) continue;
+		entries.push({
+			model: resolved.model,
+			thinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : level,
+		});
+	}
+	return { chainKey, refused, entries };
+}
+
+/**
+ * The entries of a selector's chain after the one serving it (`served`), that can serve, in order: while a session
+ * serves a selector's fallback (`ModelChangeEntry.fallbackOf`), a failure of that entry moves on to these, as it
+ * does when startup served the chain. `fallbackOf.chainKey` names the chain: a role's, read as a typed role alias
+ * reads it ({@link roleChainContext}), else the selector's own ({@link absentModelChainContext}). The filter is
+ * {@link resolveUnservedSelectorChain}'s; each entry keeps the spelling and the thinking level the chain gives it.
+ */
+export function selectorChainContinuation(args: {
+	fallbackOf: ModelFallbackOf;
+	served: Model;
+	settings: Settings;
+	modelRegistry: UnservedChainRegistry;
+	preferences?: ModelMatchPreferences;
+}): Array<{ model: Model; candidate: RetryFallbackSelector }> {
+	const { fallbackOf, served, settings, modelRegistry, preferences } = args;
+	if (!cfgRetryModelFallback.get(settings)) return [];
+	const { usable } = unservedEntryFilter(settings, modelRegistry, preferences);
+	const context =
+		settings.getModelRole(fallbackOf.chainKey) !== undefined
+			? roleChainContext(settings, modelRegistry, fallbackOf.chainKey)
+			: absentModelChainContext(settings, modelRegistry);
+	const continuation: Array<{ model: Model; candidate: RetryFallbackSelector }> = [];
+	for (const candidate of findRetryFallbackCandidates(
+		context,
+		fallbackOf.chainKey,
+		formatModelString(served),
+		served,
+		{
+			allowMissingPrimary: true,
+		},
+	)) {
+		const resolved = usable(candidate.raw);
+		if (resolved) continuation.push({ model: resolved.model, candidate });
+	}
+	return continuation;
+}
+
+/**
+ * How startup and a typed selector judge a chain entry ({@link resolveUnservedSelectorChain}): matched among the
+ * enabled providers' models with credentials first, then among every enabled model (`sdk.ts`,
+ * `enabledProviderModels`); usable when it names a model with credentials that is no other provider's copy without
+ * credentials.
+ */
+function unservedEntryFilter(
+	settings: Settings,
+	modelRegistry: UnservedChainRegistry,
+	preferences: ModelMatchPreferences | undefined,
+) {
+	const disabled = disabledProviderIds(settings);
+	const catalog = enabledProviderModels(modelRegistry.getAll(), disabled);
+	const keyed = enabledProviderModels(modelRegistry.getAvailable(), disabled);
+	const parse = (pattern: string) => {
+		const found = parseModelPattern(pattern, keyed, preferences);
+		return found.model ? found : parseModelPattern(pattern, catalog, preferences);
+	};
+	const credentials = registrySwapCredentials(modelRegistry);
+	const usable = (raw: string) => {
+		const resolved = parse(raw);
+		return resolved.model &&
+			!swapsToUncredentialedProvider(raw, resolved.model, credentials) &&
+			modelRegistry.hasConfiguredAuth(resolved.model)
+			? { ...resolved, model: resolved.model }
+			: undefined;
+	};
+	return { catalog, parse, credentials, usable };
 }
 
 /** Resolves configured fallback chains, applying the default chain to named roles. */
@@ -695,6 +1109,16 @@ export function parseRetryFallbackChainEntry(
 	return { raw: `${provider}/${id}`, provider, id, thinkingLevel: undefined };
 }
 
+/**
+ * A candidate of an effective fallback chain, with where it came from: `entry` is the `retry.fallbackChains` entry as
+ * configured (a wildcard before its expansion into `selector`), and undefined for the chain's primary: the key's own
+ * model, a role key's model (`modelRoles.<role>`), or the current model.
+ */
+export interface RetryFallbackChainCandidate {
+	selector: RetryFallbackSelector;
+	entry: string | undefined;
+}
+
 /** Builds a fallback chain beginning with its effective primary selector. */
 function getRetryFallbackEffectiveChain(
 	context: RetryFallbackResolutionContext,
@@ -702,7 +1126,7 @@ function getRetryFallbackEffectiveChain(
 	currentSelector: string,
 	currentModel: Model | null | undefined,
 	allowMissingPrimary: boolean,
-): RetryFallbackSelector[] {
+): RetryFallbackChainCandidate[] {
 	const parsedConfigured = parseRetryFallbackSelector(currentSelector, context.modelLookup);
 	const parsedCurrent =
 		parsedConfigured ??
@@ -716,31 +1140,31 @@ function getRetryFallbackEffectiveChain(
 	const seen = new Set<string>();
 	const identity = (selector: RetryFallbackSelector) =>
 		`${formatRetryFallbackBaseSelector(selector)}:${selector.thinkingLevel ?? ""}`;
-	const chain: RetryFallbackSelector[] = [];
+	const chain: RetryFallbackChainCandidate[] = [];
 	if (isRetryFallbackWildcardKey(chainKey)) {
 		// A wildcard key has no fixed primary: the active model is the
 		// primary, followed by the configured provider-level fallbacks.
 		if (parsedCurrent) {
-			chain.push(parsedCurrent);
+			chain.push({ selector: parsedCurrent, entry: undefined });
 			seen.add(identity(parsedCurrent));
 		}
 	} else {
 		const primarySelector = getRetryFallbackPrimarySelector(context, chainKey);
 		if (primarySelector) {
-			chain.push(primarySelector);
+			chain.push({ selector: primarySelector, entry: undefined });
 			seen.add(identity(primarySelector));
 		} else if ((chainKey === "default" || allowMissingPrimary) && parsedCurrent) {
-			chain.push(parsedCurrent);
+			chain.push({ selector: parsedCurrent, entry: undefined });
 			seen.add(identity(parsedCurrent));
 		} else if (!allowMissingPrimary) {
 			return [];
 		}
 	}
-	for (const selector of context.chains[chainKey] ?? []) {
-		const parsed = parseRetryFallbackChainEntry(context, selector, parsedCurrent);
+	for (const entry of context.chains[chainKey] ?? []) {
+		const parsed = parseRetryFallbackChainEntry(context, entry, parsedCurrent);
 		if (!parsed || seen.has(identity(parsed))) continue;
 		seen.add(identity(parsed));
-		chain.push(parsed);
+		chain.push({ selector: parsed, entry });
 	}
 	return chain;
 }
@@ -757,6 +1181,19 @@ export function findRetryFallbackCandidates(
 	currentModel?: Model | null,
 	options?: { allowMissingPrimary?: boolean; wrapAround?: boolean },
 ): RetryFallbackSelector[] {
+	return findRetryFallbackChainCandidates(context, chainKey, currentSelector, currentModel, options).map(
+		candidate => candidate.selector,
+	);
+}
+
+/** {@link findRetryFallbackCandidates}, with the configured entry each candidate came from. */
+export function findRetryFallbackChainCandidates(
+	context: RetryFallbackResolutionContext,
+	chainKey: string,
+	currentSelector: string,
+	currentModel?: Model | null,
+	options?: { allowMissingPrimary?: boolean; wrapAround?: boolean },
+): RetryFallbackChainCandidate[] {
 	const chain = getRetryFallbackEffectiveChain(
 		context,
 		chainKey,
@@ -779,14 +1216,14 @@ export function findRetryFallbackCandidates(
 			? formatRetryFallbackBaseSelector(parseRetryFallbackSelector(currentPlainSelector) ?? parsedCurrent)
 			: undefined;
 	const exactIndex = chain.findIndex(
-		selector => selector.raw === currentSelector || selector.raw === currentPlainSelector,
+		({ selector }) => selector.raw === currentSelector || selector.raw === currentPlainSelector,
 	);
 	if (exactIndex >= 0) {
 		const candidatesAfter = chain.slice(exactIndex + 1);
 		return options?.wrapAround ? [...candidatesAfter, ...chain.slice(0, exactIndex)] : candidatesAfter;
 	}
 	const baseIndex = currentBaseSelector
-		? chain.findIndex(selector => {
+		? chain.findIndex(({ selector }) => {
 				const selectorBase = formatRetryFallbackBaseSelector(selector);
 				return selectorBase === currentBaseSelector || selectorBase === currentPlainBaseSelector;
 			})

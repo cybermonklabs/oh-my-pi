@@ -15,10 +15,19 @@ import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
+import {
+	disabledProviderIds,
+	enabledProviderModels,
+	formatModelStringWithRouting,
+	getModelMatchPreferences,
+	normalizeModelPatternList,
+	registryProviderId,
+	resolveCliModel,
+} from "../config/model-resolver";
 import { Settings } from "../config/settings";
 import { claimRpcInput } from "../modes/rpc/rpc-input";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import { resolveUnservedSelectorChain, type UnservedChainRegistry } from "../session/retry-fallback-chains";
 import { expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
 
 /** Names the caller in the gateway's logs. */
@@ -49,31 +58,54 @@ export const GATEWAY_MODEL_KINDS: readonly ModelKind[] = ["chat", ...new Set(Obj
  * `--model` would pick among models of `kind` (the first entry of a comma
  * list that resolves), then that model's configured `retry.fallbackChains`
  * (its role's chain when the entry named a role; never the role's built-in
- * priority list). Empty when no entry resolves.
+ * priority list). An entry that names no model this process may run on
+ * (another provider's copy without credentials, a role whose models cannot
+ * serve) runs on the entries of its own chain that can, as a session does
+ * ({@link resolveUnservedSelectorChain}). Empty when no entry resolves.
  */
 export function selectorCandidates(
 	selector: string,
 	settings: Settings,
-	registry: Pick<ModelRegistry, "getAll" | "getAvailable"> & Partial<Pick<ModelRegistry, "hasProvider">>,
+	registry: UnservedChainRegistry,
 	kind: ModelKind = "chat",
 ): Model<Api>[] {
-	const available = registry.getAvailable(kind);
-	const scoped = {
+	// A model on a provider the settings disable is no candidate, as a typed selector reads it: the chain expansion
+	// below resolves entries, and a role's other models, among the enabled providers' models only.
+	const available = enabledProviderModels(registry.getAvailable(kind), disabledProviderIds(settings));
+	const scoped: UnservedChainRegistry = {
 		getAll: () => registry.getAll(kind),
-		getAvailable: () => available,
-		hasProvider: registry.hasProvider?.bind(registry),
+		getAvailable: () => registry.getAvailable(kind),
+		find: (provider, id) => registry.find(provider, id),
+		hasProvider: provider => registry.hasProvider(provider),
+		hasConfiguredAuth: model => registry.hasConfiguredAuth(model),
+		hasConfiguredProviderNameAuth: name => registry.hasConfiguredProviderNameAuth(name),
+		getProviderId: name => registryProviderId(registry, name),
 	};
-	for (const pattern of normalizeModelPatternList(selector)) {
-		const { model, configuredRole } = resolveCliModel({ cliModel: pattern, modelRegistry: scoped, settings });
-		if (!model) continue;
-		const chain = expandOnlineTinyModelFallbacks(model, settings, available, configuredRole);
+	const unique = (models: Model<Api>[]): Model<Api>[] => {
 		const seen = new Set<string>();
-		return [model, ...chain].filter(candidate => {
+		return models.filter(candidate => {
 			const key = formatModelStringWithRouting(candidate);
 			if (seen.has(key)) return false;
 			seen.add(key);
 			return true;
 		});
+	};
+	for (const pattern of normalizeModelPatternList(selector)) {
+		const resolved = resolveCliModel({ cliModel: pattern, modelRegistry: scoped, settings });
+		const { model, configuredRole } = resolved;
+		if (model) return unique([model, ...expandOnlineTinyModelFallbacks(model, settings, available, configuredRole)]);
+		if (resolved.disabledProvider !== undefined) continue;
+		const chain = resolveUnservedSelectorChain({
+			selector: pattern.trim(),
+			role:
+				configuredRole !== undefined
+					? { name: configuredRole, patterns: resolved.configuredPatterns ?? [] }
+					: undefined,
+			settings,
+			modelRegistry: scoped,
+			preferences: getModelMatchPreferences(settings),
+		});
+		if (chain && chain.entries.length > 0) return unique(chain.entries.map(entry => entry.model));
 	}
 	return [];
 }
@@ -104,10 +136,17 @@ export async function runAuthGatewayStdio(): Promise<void> {
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.
 	const routed = new Map<string, Model<Api>>();
+	// `settings` is the router's own (its `disabledProviders` may differ from the registry's): `/v1/models` lists no
+	// model on a provider it disables, and `/v1/usage` and `/v1/credentials/check` leave that provider's accounts out,
+	// as `omp auth-gateway serve` does.
 	const router = createAuthGatewayRouter({
 		storage,
 		resolveModel: stdioModelResolver(routed, registry),
-		listModels: () => GATEWAY_MODEL_KINDS.flatMap(kind => registry.getAvailable(kind)),
+		listModels: () =>
+			GATEWAY_MODEL_KINDS.flatMap(kind =>
+				enabledProviderModels(registry.getAvailable(kind), disabledProviderIds(settings)),
+			),
+		excludeProviders: disabledProviderIds(settings),
 	});
 	const route = async (req: Request): Promise<Response> => {
 		// Spotlight's `model` names a Stencil Cloud model, not an omp model selector.

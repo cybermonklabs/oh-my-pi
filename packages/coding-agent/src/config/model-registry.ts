@@ -724,6 +724,22 @@ export async function probeModelApiKey(
 }
 
 /**
+ * A refusal notice names the provider a selector typed, and it must print an id the registry holds, never the typed
+ * text. An exact match wins over a case variant, so a models.yml `OpenRouter` beside the bundled `openrouter` keeps its
+ * own name; among case variants alone, one with credentials is the one the refusal was judged by.
+ */
+export function heldProviderId(
+	name: string,
+	held: Iterable<string>,
+	hasCredentials: (provider: string) => boolean,
+): string | undefined {
+	const lower = name.toLowerCase();
+	const spellings = [...held].filter(provider => provider.toLowerCase() === lower);
+	if (spellings.includes(name)) return name;
+	return spellings.find(hasCredentials) ?? spellings[0];
+}
+
+/**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
@@ -5658,12 +5674,76 @@ export class ModelRegistry {
 	 * ignores that alias so SuperGrok is not auto-selected from a paid key.
 	 */
 	hasConfiguredAuth(model: Model<Api>): boolean {
-		const keyConfig = this.#customProviderApiKeys.get(model.provider);
+		return this.hasConfiguredProviderAuth(model.provider);
+	}
+
+	/** {@link hasConfiguredAuth} for a provider, whatever models it currently lists. */
+	hasConfiguredProviderAuth(provider: string): boolean {
+		const keyConfig = this.#customProviderApiKeys.get(provider);
 		return (
 			keyConfig !== undefined ||
-			this.#keylessProviders.has(model.provider) ||
-			this.authStorage.keys.source(model.provider, { env: "aliases" }) !== undefined ||
-			this.authStorage.keys.keyless(model.provider)
+			this.#keylessProviders.has(provider) ||
+			this.authStorage.keys.source(provider, { env: "aliases" }) !== undefined ||
+			this.authStorage.keys.keyless(provider)
+		);
+	}
+
+	/**
+	 * {@link hasConfiguredProviderAuth} for a provider name a person typed, in any
+	 * case: true when the name as typed, or a registered spelling of it, has
+	 * credentials. Registered spellings are the configured providers (models.yml
+	 * keys and keyless providers), the discovery providers, the providers of
+	 * listed models, and the lowercase bundled id, so a models.yml `OpenAI`
+	 * whose roster is empty still counts when typed `openai`, and the bundled
+	 * `openai` when typed `OpenAI`.
+	 */
+	hasConfiguredProviderNameAuth(name: string): boolean {
+		if (this.hasConfiguredProviderAuth(name)) return true;
+		const lower = name.toLowerCase();
+		const spellings = new Set<string>([lower]);
+		const consider = (provider: string) => {
+			if (provider.toLowerCase() === lower) spellings.add(provider);
+		};
+		for (const provider of this.#customProviderApiKeys.keys()) consider(provider);
+		for (const provider of this.#keylessProviders) consider(provider);
+		for (const { provider } of this.#discoverableProviders) consider(provider);
+		for (const provider of this.#runtimeModelManagers.keys()) consider(provider);
+		for (const model of this.getAll()) consider(model.provider);
+		spellings.delete(name);
+		for (const spelling of spellings) {
+			if (this.hasConfiguredProviderAuth(spelling)) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * The id the registry holds for a provider a person typed as `name`: `name`
+	 * itself where the registry holds it, else the id it holds in another case,
+	 * one with credentials first where it holds several; undefined where it holds
+	 * none ({@link heldProviderId}). The ids it holds are the bundled providers,
+	 * every provider models.yml configures (with a key, `auth: none`, provider or
+	 * model overrides, discovery, or models), the runtime providers with their
+	 * keys and overrides, and the providers of the models it lists. A refused
+	 * provider swap names the provider its selector names by this id. These ids
+	 * name a refusal only: {@link hasConfiguredProviderNameAuth} reads its own
+	 * spellings, so this lookup never changes which copies are refused.
+	 */
+	getProviderId(name: string): string | undefined {
+		return heldProviderId(
+			name,
+			[
+				...getBundledProviders(),
+				...this.#customProviderApiKeys.keys(),
+				...this.#keylessProviders,
+				...this.#providerOverrides.keys(),
+				...this.#modelOverrides.keys(),
+				...this.#discoverableProviders.map(({ provider }) => provider),
+				...this.#runtimeModelManagers.keys(),
+				...this.#runtimeProviderApiKeys.keys(),
+				...this.#runtimeProviderOverrides.keys(),
+				...this.getAll().map(model => model.provider),
+			],
+			provider => this.hasConfiguredProviderAuth(provider),
 		);
 	}
 

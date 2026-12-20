@@ -1,12 +1,18 @@
 import { afterAll, afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
+import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { removeSyncWithRetries, Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { withoutAmbientCredentials } from "./helpers/ambient-credentials";
 
 // An id the startup catalog lacks may still come from an extension or account discovery, so
 // `--provider p --model id` defers like `--model p/id` instead of exiting before either has run.
@@ -85,6 +91,78 @@ describe("--model with a colon in a model id the startup catalog lacks", () => {
 	});
 });
 
+describe("--model whose provider-qualified value its usable provider lacks", () => {
+	/**
+	 * buildSessionOptions for `args` with only `keyedProvider` holding a key; with
+	 * `emptyRoster`, that provider's endpoint lists no model, as a gateway that
+	 * has not answered yet.
+	 */
+	const sessionOptions = (args: string[], keyedProvider: string, settings: Settings, emptyRoster = false) =>
+		withoutAmbientCredentials(async () => {
+			const tempDir = path.join(os.tmpdir(), `pi-cli-role-swap-${Snowflake.next()}`);
+			fs.mkdirSync(tempDir, { recursive: true });
+			try {
+				const authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+				try {
+					authStorage.keys.setRuntime(keyedProvider, "test-key");
+					const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+					expect([...new Set(modelRegistry.getAvailable().map(model => model.provider))]).toEqual([keyedProvider]);
+					if (emptyRoster) {
+						const all = modelRegistry.getAll.bind(modelRegistry);
+						const available = modelRegistry.getAvailable.bind(modelRegistry);
+						vi.spyOn(modelRegistry, "getAll").mockImplementation(kind =>
+							all(kind).filter(model => model.provider !== keyedProvider),
+						);
+						vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind =>
+							available(kind).filter(model => model.provider !== keyedProvider),
+						);
+					}
+					vi.spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
+						throw new Error(`buildSessionOptions exited with ${code}`);
+					});
+					vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+					return await buildSessionOptions(
+						parseArgs(args),
+						[],
+						SessionManager.inMemory(),
+						modelRegistry,
+						settings,
+					);
+				} finally {
+					vi.restoreAllMocks();
+					authStorage.close();
+				}
+			} finally {
+				removeSyncWithRetries(tempDir);
+			}
+		});
+
+	test("a role does not start the session on another provider's flat id", async () => {
+		// `openai` is keyed and lacks `<x>`; bundled providers with no key list the flat
+		// id `openai/<x>`. main.ts starts on whatever model the role resolves to.
+		const flat = getBundledModels("kilo").find(
+			model => model.id.startsWith("openai/") && !getBundledModel("openai", model.id.slice(7) as never),
+		);
+		if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+		const options = await sessionOptions(
+			["--model", "@review"],
+			"openai",
+			Settings.isolated({ modelRoles: { review: flat.id } }),
+		);
+		expect([options.model, options.modelPattern]).toEqual([undefined, "@review"]);
+	});
+
+	test("a refused aggregator id is deferred until extensions load, also with a colon", async () => {
+		// An extension may still register kilo's key; exiting here would refuse a launch
+		// the post-extension resolution can serve.
+		const selector = "deepseek/deepseek-v3.1-terminus:exacto";
+		expect(getBundledModel("kilo", selector as never)).toBeDefined();
+		expect(getBundledModel("deepseek", "deepseek-v3.1-terminus:exacto" as never)).toBeUndefined();
+		const options = await sessionOptions(["--model", selector], "deepseek", Settings.isolated({}), true);
+		expect([options.model, options.modelPattern]).toEqual([undefined, selector]);
+	});
+});
+
 test("print-mode suggestions for a provider-qualified miss never list other providers' models", async () => {
 	using home = TempDir.createSync("@pi-cli-qualified-hint-");
 	const proc = spawnPrintCli(home.path(), ["--provider", "anthropic", "--model", "gpt-4o", "hi"], {
@@ -111,6 +189,157 @@ test("print mode warns on stderr naming a stale configured default and its repla
 	await proc.exited;
 	expect(stderr).toContain(warning);
 }, 60_000);
+
+/**
+ * The model (`provider/id`) and the notice of the session `--model <selector>` starts, as `main.ts` builds it and
+ * `createAgentSession` starts it: no ambient credentials, `keyed` holding a runtime key and `stored` a stored login
+ * key where one is given, and `modelsYml` as the session's models.yml where one is given.
+ */
+async function startWithModel(
+	selector: string,
+	{ keyed, stored, modelsYml }: { keyed?: string; stored?: string; modelsYml?: string },
+): Promise<{ started: string | undefined; message: string | undefined }> {
+	return withoutAmbientCredentials(async () => {
+		const tempDir = TempDir.createSync("@pi-cli-cause-first-");
+		if (modelsYml !== undefined) await Bun.write(tempDir.join("models.yml"), modelsYml);
+		const authStorage = createInMemoryAuthStorage();
+		if (keyed !== undefined) authStorage.keys.setRuntime(keyed, "test-key");
+		if (stored !== undefined) {
+			await authStorage.credentials.upsert(stored, { type: "api_key", key: "test-key", source: "login" });
+		}
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), {
+			fetch: async () => new Response("", { status: 404 }),
+		});
+		const settings = Settings.isolated();
+		try {
+			vi.spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
+				throw new Error(`buildSessionOptions exited with ${code}`);
+			});
+			vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+			const options = await buildSessionOptions(
+				parseArgs(["--model", selector]),
+				[],
+				SessionManager.inMemory(),
+				modelRegistry,
+				settings,
+			);
+			vi.restoreAllMocks();
+			const { session, modelFallbackMessage } = await createAgentSession({
+				...options,
+				settings,
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				authStorage,
+				modelRegistry,
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				enableMCP: false,
+				enableLsp: false,
+			});
+			try {
+				return {
+					started: session.model ? `${session.model.provider}/${session.model.id}` : undefined,
+					message: modelFallbackMessage,
+				};
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			vi.restoreAllMocks();
+			authStorage.close();
+			tempDir.removeSync();
+		}
+	});
+}
+
+// `--model openai/gpt-audio` with `openai` keyed: `openai` does not list `gpt-audio`, and the keyless aggregators list
+// a flat `openai/gpt-audio`. The session refuses that copy, and its notice says the real cause first, that `openai`
+// does not list the id, then which copy matched and how to use it.
+test("--model openai/gpt-audio refused on a keyless aggregator copy names the cause first", async () => {
+	expect(getBundledModels("openai").some(model => model.id === "gpt-audio")).toBe(false);
+	const { started, message } = await startWithModel("openai/gpt-audio", { keyed: "openai" });
+	expect([started, message]).toEqual([
+		undefined,
+		expect.stringMatching(
+			/^Model "openai\/gpt-audio" not found: openai does not list it, and (openrouter|kilo)\/openai\/gpt-audio matched but \1 has no credentials \(to use that copy, add \1's credentials and select it by that name\)/,
+		),
+	]);
+	expect(message).not.toContain("No API key found");
+}, 60_000);
+
+// A models.yml `OpenRouter` with a key, beside the bundled `openrouter` with none: two providers, which differ only in
+// case. `OpenRouter` does not list `openai/gpt-4o`, and the bundled `openrouter` does, so `--model
+// OpenRouter/openai/gpt-4o` is refused on that copy. The cause is the provider the selector names, as the registry
+// holds it: `OpenRouter`, also where the selector types it in another case, and not the `openai` that the copy's id
+// begins with, which lists `gpt-4o`.
+test.each(["OpenRouter", "OPENROUTER"])(
+	"--model %s/openai/gpt-4o refused on the bundled openrouter's copy names OpenRouter as the cause",
+	async typed => {
+		expect(getBundledModel("openrouter", "openai/gpt-4o" as never)).toBeDefined();
+		expect(getBundledModel("openai", "gpt-4o" as never)).toBeDefined();
+		const { started, message } = await startWithModel(`${typed}/openai/gpt-4o`, {
+			modelsYml: `providers:
+  OpenRouter:
+    baseUrl: https://openrouter.example/api/v1
+    api: openai-completions
+    auth: apiKey
+    apiKey: test-key
+    models:
+      - {id: acme/chat-9, name: Acme Chat 9, input: [text], contextWindow: 128000, maxTokens: 4096, cost: {input: 1, output: 2, cacheRead: 0, cacheWrite: 0}}
+`,
+		});
+		expect([started, message]).toEqual([
+			undefined,
+			expect.stringContaining(
+				`Model "${typed}/openai/gpt-4o" not found: OpenRouter does not list it, and openrouter/openai/gpt-4o matched but openrouter has no credentials (to use that copy, add openrouter's credentials and select it by that name)`,
+			),
+		]);
+	},
+	60_000,
+);
+
+/** A models.yml `OpenRouter` that sets only a base URL: it lists no model and holds no key of its own. */
+const BASE_URL_ONLY_OPENROUTER = "providers:\n  OpenRouter:\n    baseUrl: https://openrouter.example/api/v1\n";
+/** Where the key of {@link BASE_URL_ONLY_OPENROUTER} comes from: a stored login, or a runtime key. */
+const OPENROUTER_KEY_SOURCES = [
+	["stored", { stored: "OpenRouter" }],
+	["runtime", { keyed: "OpenRouter" }],
+] as const;
+
+// The same two providers, where the models.yml `OpenRouter` sets only a base URL and its key comes from stored or
+// runtime auth. The registry still holds `OpenRouter` as a configured provider, so the cause is `OpenRouter`, not the
+// bundled `openrouter` whose copy matched.
+test.each(OPENROUTER_KEY_SOURCES)(
+	"--model OpenRouter/openai/gpt-4o with a base-URL-only OpenRouter keyed from %s auth names OpenRouter as the cause",
+	async (_source, auth) => {
+		const { started, message } = await startWithModel("OpenRouter/openai/gpt-4o", {
+			...auth,
+			modelsYml: BASE_URL_ONLY_OPENROUTER,
+		});
+		expect([started, message]).toEqual([
+			undefined,
+			expect.stringContaining(
+				`Model "OpenRouter/openai/gpt-4o" not found: OpenRouter does not list it, and openrouter/openai/gpt-4o matched but openrouter has no credentials (to use that copy, add openrouter's credentials and select it by that name)`,
+			),
+		]);
+	},
+	60_000,
+);
+
+// Naming a refusal never changes which copies are refused. The id lookup holds the base-URL-only `OpenRouter`, but
+// whether the provider a selector types has credentials is asked of the registry's own spellings, which do not hold a
+// provider that is only an override. So `OPENROUTER/openai/gpt-4o` matches no keyed spelling and starts on the bundled
+// `openrouter`'s copy, without a refusal.
+test.each(OPENROUTER_KEY_SOURCES)(
+	"--model OPENROUTER/openai/gpt-4o with a base-URL-only OpenRouter keyed from %s auth still starts on the bundled copy",
+	async (_source, auth) => {
+		expect(
+			await startWithModel("OPENROUTER/openai/gpt-4o", { ...auth, modelsYml: BASE_URL_ONLY_OPENROUTER }),
+		).toEqual({ started: "openrouter/openai/gpt-4o", message: undefined });
+	},
+	60_000,
+);
 
 /** Closed local port: every request through it is refused at once. */
 const DEAD_PROXY = "http://127.0.0.1:9";
