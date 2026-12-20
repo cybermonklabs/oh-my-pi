@@ -180,7 +180,11 @@ import {
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { type AutoQaGrievance, setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
-import { GOAL_COMPLETED_CUSTOM_TYPE, TODO_HUD_STATE_CUSTOM_TYPE } from "../session/session-entries";
+import {
+	GOAL_COMPLETED_CUSTOM_TYPE,
+	type ModelFallbackOf,
+	TODO_HUD_STATE_CUSTOM_TYPE,
+} from "../session/session-entries";
 import { createTodoHudStateData, getTodoHudVisibility } from "../tools/todo";
 import { isClosedTodo, type TodoItem, type TodoPhase } from "../tools/details/todo";
 import type { SpotlightDetails } from "../tools/details/spotlight";
@@ -7549,8 +7553,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showModelSelector(options);
 	}
 
-	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void> {
-		return this.#selectorController.switchSessionModel(model, thinkingLevel, speed);
+	switchSessionModel(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		speed?: ModelSpeed,
+		fallbackOf?: ModelFallbackOf,
+	): Promise<void> {
+		return this.#selectorController.switchSessionModel(model, thinkingLevel, speed, fallbackOf);
 	}
 
 	showPluginSelector(mode?: "install" | "uninstall"): Promise<void> {

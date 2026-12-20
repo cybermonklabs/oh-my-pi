@@ -54,6 +54,7 @@ import { registerDebugSignal } from "./debug/debug-request";
 import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
 	disabledProviderIds,
+	enabledProviderModels,
 	expandRoleAlias,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
@@ -113,6 +114,12 @@ import { AgentLifecycleManager, type PersistedSubagentReviverFactory } from "./r
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, createAgentSession } from "./sdk";
 import type { AgentSession } from "./session/agent-session";
 import {
+	disabledRoleRefusal,
+	refusedSwapMatch,
+	registrySwapCredentials,
+	resolveListDisabledRoleChain,
+} from "./session/retry-fallback-chains";
+import {
 	createAuthStorageSettingsSync,
 	describeAuthBrokerStartupError,
 	discoverSessionAuthStorage as discoverAuthStorage,
@@ -120,7 +127,7 @@ import {
 import type { AuthStorage } from "./session/auth-storage";
 import { describePendingToolCalls, recordSessionActivation } from "./session/exit-diagnostics";
 import { SessionModelRestoreError } from "./session/model-restore-error";
-import { resolvePrewalkTarget } from "./session/prewalk-target";
+import { resolvePlanYoloTarget, resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
 import { WHOLE_SESSION_ID_RE } from "./session/session-id-format";
@@ -1792,13 +1799,62 @@ export async function buildSessionOptions(
 				preferences: modelMatchPreferences,
 			});
 		if (resolved.warning) warn(resolved.warning);
-		// Deferring a disabled pin to post-extension resolution would let it through (#13079).
-		if (resolved.disabledProvider !== undefined) {
-			return exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
+		// Refuse a disabled selector unless a disabled role's chain serves the list, or names an entry not in the
+		// launch catalog yet (`resolveListDisabledRoleChain`): extensions may register that entry, so session
+		// creation makes the decision after they load. A direct pin keeps its refusal (#13079).
+		if (
+			resolved.disabledProvider !== undefined &&
+			(parsed.provider !== undefined ||
+				!resolveListDisabledRoleChain({
+					selector,
+					settings: activeSettings,
+					modelRegistry,
+					preferences: modelMatchPreferences,
+				}))
+		) {
+			// A role's refusal names the chain that was tried, and its entries, where it had one.
+			const refusal = parsed.provider
+				? (resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`)
+				: disabledRoleRefusal({
+						selector,
+						resolved,
+						settings: activeSettings,
+						modelRegistry,
+						preferences: modelMatchPreferences,
+					});
+			return exitWithError(refusal);
 		}
-		if ((resolved.configuredPatternIndex ?? 0) > 0) {
+		const matchedAfterMissingRolePattern = (resolved.configuredPatternIndex ?? 0) > 0;
+		// `--provider p --model id` names `p/id`; a model that already carries the `p/` prefix keeps it once. The
+		// refused-copy check and both deferrals below read this one spelling.
+		const qualifiedModel =
+			parsed.provider && !selector.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
+				? `${parsed.provider}/${selector}`
+				: selector;
+		if (matchedAfterMissingRolePattern) {
 			// Extensions may register an earlier configured role candidate.
 			options.modelPattern = selector;
+		} else if (resolved.disabledProvider !== undefined) {
+			// A role on a disabled provider whose chain can serve, or may gain an entry from an extension: the
+			// deferred selection records a served entry as the role's fallback, as it does for a refused copy.
+			options.modelPattern = selector;
+		} else if (
+			resolved.refusedSwap ||
+			refusedSwapMatch(
+				qualifiedModel,
+				enabledProviderModels(modelRegistry.getAll(), disabledProviderIds(activeSettings)),
+				modelMatchPreferences,
+				registrySwapCredentials(modelRegistry),
+			)
+		) {
+			// The selector matched another provider's model that has no credentials yet;
+			// an extension may still supply them, and the post-extension resolution
+			// refuses the swap again if it does not, or serves the selector's chain. The
+			// one refused-copy check startup and a typed selector share also sees a
+			// selector `resolveCliModel` reports as plain not-found (a provider that
+			// lists other models, a `:<level>` suffix); a valid suffix stays on the
+			// pattern for the deferred selection, and an invalid one matches nothing.
+			options.modelPattern = qualifiedModel;
 		} else if (resolved.error) {
 			if (
 				parsed.provider &&
@@ -1807,9 +1863,7 @@ export async function buildSessionOptions(
 				(modelRegistry.hasProvider(parsed.provider) || modelRegistry.hasProvider(parsed.provider.toLowerCase()))
 			) {
 				// Extensions and account discovery may still add the id; an unknown `--provider` fails here.
-				options.modelPattern = selector.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
-					? selector
-					: `${parsed.provider}/${selector}`;
+				options.modelPattern = qualifiedModel;
 			} else if (
 				!parsed.provider &&
 				((resolved.configuredPatterns?.length ?? 0) > 0 || !thinkingSuffixBlocksDeferral(selector))
@@ -1864,17 +1918,19 @@ export async function buildSessionOptions(
 		const targetPatterns = configuredPatterns.length > 0 ? configuredPatterns : [targetSelector];
 
 		await hydrateModelCaches();
+		// The target, and every role it reaches (nested, inherited, and its chain), is read through `roleLookup`, also
+		// once deferred: the roles as the launch read them, not as the settings `--model` rewrote name them.
 		const selection = await resolvePrewalkTarget(
 			targetPatterns,
 			target,
 			modelRegistry,
 			modelMatchPreferences,
-			disabledProviders,
-			{ deferUnregistered: true },
+			activeSettings,
+			{ deferUnregistered: true, roleLookup },
 		);
 		if (selection.deferred) {
 			// Preserve role fallback order until extensions have registered their providers.
-			options.deferredPrewalk = { target, patterns: targetPatterns };
+			options.deferredPrewalk = { target, patterns: targetPatterns, roleLookup };
 		} else {
 			options.prewalk = selection.prewalk;
 			for (const warning of selection.warnings) warn(warning);
@@ -1886,21 +1942,22 @@ export async function buildSessionOptions(
 	}
 	if (parsed.planYolo) {
 		await hydrateModelCaches();
-		const rolePattern = expandRoleAlias(parsed.planYoloInto ?? "@smol", activeSettings);
-		const resolved = resolveCliModel({ cliModel: rolePattern, modelRegistry, preferences: modelMatchPreferences });
-		if (resolved.warning) warn(resolved.warning);
-		if (resolved.error || !resolved.model) {
-			throw new Error(resolved.error ?? `Model "${parsed.planYoloInto ?? "@smol"}" not found`);
+		const requested = parsed.planYoloInto ?? "@smol";
+		// Read as a typed target, with its chain where it names no model the session may start on; a chain entry not
+		// in the launch catalog defers the target until extensions register, as a prewalk target is deferred.
+		const selection = resolvePlanYoloTarget({
+			requested,
+			settings: activeSettings,
+			modelRegistry,
+			preferences: modelMatchPreferences,
+			deferUnregistered: true,
+		});
+		if ("deferred" in selection) {
+			options.deferredPlanYolo = { target: requested };
+		} else {
+			for (const warning of selection.warnings) warn(warning);
+			options.planYolo = selection.planYolo;
 		}
-		if (disabledProviders.has(resolved.model.provider)) {
-			throw new Error(
-				`Provider "${resolved.model.provider}" is disabled. Remove it from disabledProviders to hand off to "${rolePattern}".`,
-			);
-		}
-		if (!modelRegistry.hasConfiguredAuth(resolved.model)) {
-			throw new Error(`No API key for ${resolved.model.provider}/${resolved.model.id}`);
-		}
-		options.planYolo = { target: resolved.model, thinkingLevel: resolved.thinkingLevel };
 	}
 
 	applyStartupScopedModels(options, parsed, scopedModels, activeSettings, restoringSession);

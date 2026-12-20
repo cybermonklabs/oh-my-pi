@@ -184,10 +184,9 @@ import type { ModelRegistry } from "../config/model-registry";
 import {
 	disabledProviderIds,
 	formatModelStringWithRouting,
-	getModelMatchPreferences,
 	hasSameUpstreamRouting,
+	normalizeModelPatternList,
 	type ResolvedModelRoleValue,
-	resolveCliModel,
 	resolveSessionModelSelector,
 	sessionModelDiscoveryProviders,
 	withUpstreamPinOf,
@@ -582,6 +581,7 @@ import {
 	titleContextWordCount,
 	isUserAuthoredMessage,
 	isUserInterruptAbort,
+	MODEL_FALLBACK_NOTICE_TYPE,
 	isUserInvokedSkillPrompt,
 	logProviderTurnError,
 	markDuringLiveCall,
@@ -637,7 +637,10 @@ import {
 	areCandidatesOf,
 	type ModelCandidates,
 	readModelCandidatesEntry,
+	resolvePrewalkSelector,
+	resolveTypedModelSelector,
 	type ServingModel,
+	type TypedModelSelectorResolution,
 } from "./retry-fallback-chains";
 import {
 	type AdvisorCatchupOptions,
@@ -688,6 +691,7 @@ import {
 	type HeldChangeBase,
 	isAutomaticForkTrigger,
 	type LivePromptBuild,
+	type ModelFallbackOf,
 	type ModelUsageEntry,
 	type NewSessionOptions,
 	type PersistedSessionInit,
@@ -747,13 +751,7 @@ import { carryImageDrops, type RecordedImageDrop, recordedImageDrops } from "./p
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "./sql-session-storage";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import {
-	MODEL_FALLBACK_NOTICE_TYPE,
-	type RetryFallbackStateSnapshot,
-	type RouteHolds,
-	TurnRecovery,
-	type TurnRecoveryHost,
-} from "./turn-recovery";
+import { type RetryFallbackStateSnapshot, type RouteHolds, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -3521,8 +3519,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Arm prewalk outside the normal startup path so an explicit slash command starts immediately.
 	 */
-	armPrewalk(target: Model, thinkingLevel?: ConfiguredThinkingLevel): boolean {
-		return this.#prewalk.arm(target, thinkingLevel);
+	armPrewalk(target: Model, thinkingLevel?: ConfiguredThinkingLevel, fallbackOf?: ModelFallbackOf): boolean {
+		return this.#prewalk.arm(target, thinkingLevel, fallbackOf);
 	}
 
 	/**
@@ -3534,14 +3532,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#prewalk.suppressAuto();
 	}
 
-	/** Restore a planning model and re-arm prewalk without partially applying a rejected restart. */
+	/**
+	 * Restore a planning model and re-arm prewalk without partially applying a rejected restart. `fallbackOf` names
+	 * the selectors the source and the target stand in for, where their chains served.
+	 */
 	restartPrewalk(
 		source: Model,
 		sourceThinkingLevel: ConfiguredThinkingLevel | undefined,
 		target: Model,
 		targetThinkingLevel: ConfiguredThinkingLevel | undefined,
+		fallbackOf?: { source?: ModelFallbackOf; target?: ModelFallbackOf },
 	): Promise<PrewalkRestartResult> {
-		return this.#prewalk.restart(source, sourceThinkingLevel, target, targetThinkingLevel);
+		return this.#prewalk.restart(source, sourceThinkingLevel, target, targetThinkingLevel, fallbackOf);
 	}
 
 	/** Validate the active plan artifact and shape a `propose` result for review-mode hosts. */
@@ -3677,6 +3679,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			model: () => this.#requestedModel ?? this.model,
+			selectorFallback: () => this.#recovery.requestedSelectorFallback()?.fallbackOf,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			restoreThinkingLevel: level => this.#models.restoreThinkingLevel(level),
 			resolveDefaultPrewalk: () => this.#resolveDefaultPrewalk(),
@@ -3711,11 +3714,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					timeoutMs,
 				),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
-			setModelTemporary: (model, thinkingLevel, isCurrent, metadataResolved) =>
+			setModelTemporary: (model, thinkingLevel, isCurrent, metadataResolved, fallbackOf) =>
 				this.#models.setModelTemporary(
 					model,
 					thinkingLevel,
-					{ prewalk: true, metadataResolved },
+					{ prewalk: true, metadataResolved, fallbackOf },
 					"automatic",
 					isCurrent,
 				),
@@ -5097,19 +5100,84 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			if (this.#prewalk.state) return;
 			const prewalk = this.#resolveDefaultPrewalk();
-			if (prewalk) this.#prewalk.arm(prewalk.target, prewalk.thinkingLevel);
+			if (
+				prewalk &&
+				this.#prewalk.arm(prewalk.target, prewalk.thinkingLevel, prewalk.fallbackOf) &&
+				prewalk.fallbackOf
+			) {
+				this.emitNotice("warning", prewalk.fallbackOf.notice, "prewalk");
+			}
 		});
 	}
 
-	/** Resolves a prewalk target selector like `--prewalk-into`: role aliases, scoped models, match preferences. */
+	/**
+	 * Asks again for the selector the requested model serves in place of (`TurnRecovery.requestedSelectorFallback`):
+	 * once it names a model with credentials the session may start on, that model becomes the requested model, under
+	 * the role the fallback was recorded with, and the session says so. A runtime fallback returns to its requested
+	 * model the same way, by asking for it first on each run (`TurnRecovery.routeCandidates`). A selector that is a
+	 * list (a role's value as a launch captured it, `a, b`) is asked for as a list: its first pattern that names such a
+	 * model, in order.
+	 */
+	async #restoreSelectorFallback(): Promise<void> {
+		const current = this.#recovery.requestedSelectorFallback();
+		if (!current) return;
+		const { fallbackOf, role } = current;
+		const scoped = this.scopedModels.map(entry => entry.model);
+		let resolved: TypedModelSelectorResolution | undefined;
+		for (const pattern of normalizeModelPatternList(fallbackOf.selector)) {
+			const candidate = resolveTypedModelSelector({
+				selector: pattern,
+				settings: this.settings,
+				modelRegistry: this.#modelRegistry,
+				availableModels: scoped.length > 0 ? scoped : undefined,
+			});
+			if (candidate.model && !candidate.fallbackOf && this.#modelRegistry.hasConfiguredAuth(candidate.model)) {
+				resolved = candidate;
+				break;
+			}
+		}
+		const restored = resolved?.model;
+		if (!resolved || !restored) return;
+		const served = this.#requestedModel;
+		try {
+			if (role === PREWALK_MODEL_CHANGE_ROLE || role === "temporary") {
+				await this.#models.setModelTemporary(
+					restored,
+					resolved.thinkingLevel,
+					role === PREWALK_MODEL_CHANGE_ROLE ? { prewalk: true } : undefined,
+					"automatic",
+				);
+			} else {
+				await this.#models.setModel(restored, role);
+				if (resolved.thinkingLevel !== undefined) this.setThinkingLevel(resolved.thinkingLevel);
+			}
+		} catch (error) {
+			logger.warn("Could not restore the selector a fallback chain served", {
+				selector: fallbackOf.selector,
+				error: String(error),
+			});
+			return;
+		}
+		this.emitNotice(
+			"info",
+			`Model "${fallbackOf.selector}" is available again: ${formatModelStringWithRouting(restored)} serves in place of its retry.fallbackChains entry${served ? ` ${formatModelStringWithRouting(served)}` : ""}.`,
+			"model-router",
+		);
+	}
+
+	/**
+	 * Resolves a prewalk target selector like `--prewalk-into`: role aliases, scoped models, match preferences, a list
+	 * entry by entry, and, where the selector names no model this session may start on, the chain of the selector
+	 * ({@link resolvePrewalkSelector}). Its notice (`Prewalk.fallbackOf`) is the caller's to show once it commits
+	 * the arm: a no-op or withdrawn arm shows nothing.
+	 */
 	#resolvePrewalkTarget(selector: string): Prewalk | string {
 		const scoped = this.scopedModels.map(entry => entry.model);
-		const resolved = resolveCliModel({
-			cliModel: selector,
+		const resolved = resolvePrewalkSelector({
+			selector,
+			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			availableModels: scoped.length > 0 ? scoped : undefined,
-			settings: this.settings,
-			preferences: getModelMatchPreferences(this.settings),
 		});
 		const target = resolved.model;
 		if (!target) return resolved.error ?? `model "${selector}" not found`;
@@ -5120,7 +5188,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return `provider "${target.provider}" is disabled`;
 		}
 		if (!this.#modelRegistry.hasConfiguredAuth(target)) return `no API key for ${target.provider}/${target.id}`;
-		return { target, thinkingLevel: resolved.thinkingLevel };
+		return { target, thinkingLevel: resolved.thinkingLevel, fallbackOf: resolved.fallbackOf };
 	}
 
 	/** Resolve the configured startup/new-session handoff using the settings-change selection path. */
@@ -14616,6 +14684,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousModel = this.model;
 		const previousRequested = this.#requestedModel ?? previousModel;
 		if (!restore || !previousModel || !previousRequested) return undefined;
+		// The model the task started on may serve a selector's chain: a withdrawn restore returns to it with that mark.
+		const previousFallbackOf = this.#recovery.requestedSelectorFallback()?.fallbackOf;
 		const generation = this.#sessionGeneration;
 		// The whole thinking state, the auto baseline included, for the withdrawal to restore.
 		const thinking = this.#models.captureThinkingSnapshot();
@@ -14647,6 +14717,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					{
 						prewalk: true,
 						restore: true,
+						fallbackOf: restore.fallbackOf,
 						selectionIsCurrent: () =>
 							!withdrawn &&
 							!signal.aborted &&
@@ -14708,6 +14779,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							this.sessionManager.appendModelChange(
 								formatModelStringWithRouting(previousRequested),
 								PREWALK_MODEL_CHANGE_ROLE,
+								{ fallbackOf: previousFallbackOf },
 							);
 							if (effortChanged) {
 								this.sessionManager.appendThinkingLevelChange(level, configured);
@@ -15057,6 +15129,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// When `escalate` can move the task to its planner, that settles first, so setup runs on the planner.
 			const userTask = this.#isUserTask(message);
 			if (userTask) await this.#prewalk.beginAutoTask(message);
+			// A selector whose chain serves the session is asked for again before each prompt, as a runtime fallback's
+			// requested model is asked for first on each run: once it names a model the session may start on, it serves.
+			if (!this.agent.state.isStreaming) await this.#restoreSelectorFallback();
 			// Auto-parallel splits typed prompts only; a skill prompt's body is instructions, not a list of tasks.
 			const autoParallel =
 				userTask && message.role === "user" ? this.#autoParallel.start(expandedText, setupAbort.signal) : undefined;
@@ -19580,6 +19655,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * always take effect; if the current transcript is too large for the target
 	 * model, the next prompt's compaction/error path owns that recovery instead
 	 * of leaving the session pinned to the old model.
+	 * `options.fallbackOf` records the selector `model` stands in for, whose chain served it.
 	 * @throws Error if no API key available for the model
 	 */
 	async setModel(
@@ -19589,16 +19665,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			selector?: string;
 			thinkingLevel?: ThinkingLevel;
 			persist?: boolean;
+			fallbackOf?: ModelFallbackOf;
 		},
 	): Promise<{ switched: boolean }> {
 		return this.#models.setModel(model, role, options);
 	}
 
-	/** Selects a model for this session without updating persisted model settings. */
+	/**
+	 * Selects a model for this session without updating persisted model settings. `options.fallbackOf` records the
+	 * selector `model` stands in for, whose chain served it.
+	 */
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
 	): Promise<void> {
 		await this.#models.setModelTemporary(model, thinkingLevel, options);
 	}

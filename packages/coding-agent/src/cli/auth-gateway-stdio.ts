@@ -15,10 +15,23 @@ import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
+import {
+	disabledProviderIds,
+	enabledProviderModels,
+	formatModelStringWithRouting,
+	getModelMatchPreferences,
+	normalizeModelPatternList,
+	resolveCliModel,
+} from "../config/model-resolver";
 import { Settings } from "../config/settings";
 import { claimRpcInput } from "../modes/rpc/rpc-input";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
+import {
+	chainServedNotice,
+	resolveListDisabledRoleChain,
+	resolveUnservedSelectorChain,
+	type UnservedChainRegistry,
+} from "../session/retry-fallback-chains";
 import { expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
 
 /** Names the caller in the gateway's logs. */
@@ -49,31 +62,84 @@ export const GATEWAY_MODEL_KINDS: readonly ModelKind[] = ["chat", ...new Set(Obj
  * `--model` would pick among models of `kind` (the first entry of a comma
  * list that resolves), then that model's configured `retry.fallbackChains`
  * (its role's chain when the entry named a role; never the role's built-in
- * priority list). Empty when no entry resolves.
+ * priority list). An entry that names no model this process may run on
+ * (another provider's copy without credentials, a role whose models cannot
+ * serve) runs on the entries of its own chain that can, as a session does
+ * ({@link resolveUnservedSelectorChain}). A role every model of which is on a
+ * disabled provider runs on its chain only where every entry of the list is on
+ * a disabled provider ({@link resolveListDisabledRoleChain}). Empty when no
+ * entry resolves.
  */
 export function selectorCandidates(
 	selector: string,
 	settings: Settings,
-	registry: Pick<ModelRegistry, "getAll" | "getAvailable"> & Partial<Pick<ModelRegistry, "hasProvider">>,
+	registry: UnservedChainRegistry,
 	kind: ModelKind = "chat",
 ): Model<Api>[] {
-	const available = registry.getAvailable(kind);
-	const scoped = {
+	return selectorCandidatesWithNotice(selector, settings, registry, kind).map(candidate => candidate.model);
+}
+
+/** Candidates with the notice for the disabled role each one serves, if any. */
+function selectorCandidatesWithNotice(
+	selector: string,
+	settings: Settings,
+	registry: UnservedChainRegistry,
+	kind: ModelKind = "chat",
+): Array<{ model: Model<Api>; notice?: string }> {
+	// A model on a provider the settings disable is no candidate, as a typed selector reads it: the chain expansion
+	// below resolves entries, and a role's other models, among the enabled providers' models only.
+	const available = enabledProviderModels(registry.getAvailable(kind), disabledProviderIds(settings));
+	const scoped: UnservedChainRegistry = {
 		getAll: () => registry.getAll(kind),
-		getAvailable: () => available,
-		hasProvider: registry.hasProvider?.bind(registry),
+		getAvailable: () => registry.getAvailable(kind),
+		find: (provider, id) => registry.find(provider, id),
+		hasProvider: provider => registry.hasProvider(provider),
+		hasConfiguredAuth: model => registry.hasConfiguredAuth(model),
+		hasConfiguredProviderNameAuth: name => registry.hasConfiguredProviderNameAuth(name),
 	};
-	for (const pattern of normalizeModelPatternList(selector)) {
-		const { model, configuredRole } = resolveCliModel({ cliModel: pattern, modelRegistry: scoped, settings });
-		if (!model) continue;
-		const chain = expandOnlineTinyModelFallbacks(model, settings, available, configuredRole);
+	const unique = (models: Array<{ model: Model<Api>; notice?: string }>) => {
 		const seen = new Set<string>();
-		return [model, ...chain].filter(candidate => {
-			const key = formatModelStringWithRouting(candidate);
+		return models.filter(candidate => {
+			const key = formatModelStringWithRouting(candidate.model);
 			if (seen.has(key)) return false;
 			seen.add(key);
 			return true;
 		});
+	};
+	const preferences = getModelMatchPreferences(settings);
+	const listChain = resolveListDisabledRoleChain({ selector, settings, modelRegistry: scoped, preferences });
+	if (listChain && listChain.chain.entries.length > 0) {
+		const { disabled } = listChain.chain;
+		return unique(
+			listChain.chain.entries.map(entry => ({
+				model: entry.model,
+				notice: chainServedNotice(listChain.selector, { disabled, via: entry.via }),
+			})),
+		);
+	}
+	for (const pattern of normalizeModelPatternList(selector)) {
+		const resolved = resolveCliModel({ cliModel: pattern, modelRegistry: scoped, settings });
+		const { model, configuredRole } = resolved;
+		if (model) {
+			return unique(
+				[model, ...expandOnlineTinyModelFallbacks(model, settings, available, configuredRole)].map(candidate => ({
+					model: candidate,
+				})),
+			);
+		}
+		// A role on a disabled provider serves through the list's decision above, or not at all.
+		if (resolved.disabledProvider !== undefined) continue;
+		const chain = resolveUnservedSelectorChain({
+			selector: pattern.trim(),
+			role:
+				configuredRole !== undefined
+					? { name: configuredRole, patterns: resolved.configuredPatterns ?? [] }
+					: undefined,
+			settings,
+			modelRegistry: scoped,
+			preferences,
+		});
+		if (chain && chain.entries.length > 0) return unique(chain.entries.map(entry => ({ model: entry.model })));
 	}
 	return [];
 }
@@ -104,10 +170,17 @@ export async function runAuthGatewayStdio(): Promise<void> {
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.
 	const routed = new Map<string, Model<Api>>();
+	// `settings` is the router's own (its `disabledProviders` may differ from the registry's): `/v1/models` lists no
+	// model on a provider it disables, and `/v1/usage` and `/v1/credentials/check` leave that provider's accounts out,
+	// as `omp auth-gateway serve` does.
 	const router = createAuthGatewayRouter({
 		storage,
 		resolveModel: stdioModelResolver(routed, registry),
-		listModels: () => GATEWAY_MODEL_KINDS.flatMap(kind => registry.getAvailable(kind)),
+		listModels: () =>
+			GATEWAY_MODEL_KINDS.flatMap(kind =>
+				enabledProviderModels(registry.getAvailable(kind), disabledProviderIds(settings)),
+			),
+		excludeProviders: disabledProviderIds(settings),
 	});
 	const route = async (req: Request): Promise<Response> => {
 		// Spotlight's `model` names a Stencil Cloud model, not an omp model selector.
@@ -122,12 +195,12 @@ export async function runAuthGatewayStdio(): Promise<void> {
 		if (!isRecord(body) || typeof body.model !== "string") return router.route(req, STDIO_PEER);
 		const selector = body.model;
 		const kind = ROUTE_KINDS[new URL(req.url).pathname] ?? "chat";
-		const candidates = selectorCandidates(selector, settings, registry, kind);
+		const candidates = selectorCandidatesWithNotice(selector, settings, registry, kind);
 		let response = Response.json(
 			{ error: { message: `No available model matches "${selector}"`, type: "invalid_request_error" } },
 			{ status: 404 },
 		);
-		for (const model of candidates) {
+		for (const { model, notice } of candidates) {
 			const key = formatModelStringWithRouting(model);
 			routed.set(key, model);
 			const attempt = new Request(req.url, {
@@ -137,7 +210,10 @@ export async function runAuthGatewayStdio(): Promise<void> {
 			});
 			response = await router.route(attempt, STDIO_PEER);
 			// 400 is the request's own fault and 499 its caller's: another model would fare no better.
-			if (response.status <= 400 || response.status === 499) return response;
+			if (response.status <= 400 || response.status === 499) {
+				if (response.status < 400 && notice) process.stderr.write(`${notice}\n`);
+				return response;
+			}
 			logger.warn("auth-gateway stdio attempt failed", { selector, model: key, status: response.status });
 		}
 		return response;

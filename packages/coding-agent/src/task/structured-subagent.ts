@@ -11,6 +11,7 @@ import { isEnoent, once, prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
+	type AgentModelSelection,
 	resolveAgentModelSelection,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
@@ -218,6 +219,8 @@ export interface EffectiveSubagentPolicy {
 	modelOverride?: string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** {@link modelOverride}'s entries before role expansion, as the request or definition named them. */
+	modelSelection?: string[];
 	/** No request, override or agent definition named the model: {@link modelOverride} is the parent session's. */
 	modelInherited?: true;
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
@@ -626,8 +629,9 @@ export async function resolveEffectiveSubagentPolicy(
 	const {
 		patterns: modelOverride,
 		role: modelRole,
+		selection: modelSelection,
 		inherited: modelInherited,
-	} = perCallModelGrants
+	}: AgentModelSelection = perCallModelGrants
 		? { patterns: [(perCallSelector as string).trim()], role: undefined, inherited: undefined }
 		: resolveAgentModelSelection(modelResolution);
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
@@ -646,6 +650,7 @@ export async function resolveEffectiveSubagentPolicy(
 		effectiveAgent,
 		modelOverride,
 		modelRole,
+		modelSelection,
 		modelInherited,
 		serviceTierOverride,
 		compactionThresholdOverride,
@@ -705,7 +710,13 @@ async function applySpawnHook(
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
 	if (replacement.length === 0) return policy;
 	// The hook named the replacement, so the child no longer runs the parent's model.
-	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note, modelInherited: undefined };
+	return {
+		...policy,
+		modelOverride: replacement,
+		modelSelection: undefined,
+		modelRoute: spawnResult.note,
+		modelInherited: undefined,
+	};
 }
 
 /** Reserve a session-global agent id only after preflight has succeeded. */
@@ -880,6 +891,7 @@ function buildExecutorOptions(
 		acquiredAt: request.acquiredAt,
 		modelOverride: policy.modelOverride,
 		modelRole: policy.modelRole,
+		modelSelection: policy.modelSelection,
 		modelInherited: policy.modelInherited,
 		modelRoute: policy.modelRoute,
 		serviceTierOverride: policy.serviceTierOverride,

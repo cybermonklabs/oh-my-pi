@@ -36,6 +36,7 @@ import {
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { ModelRegistry } from "../config/model-registry";
+import { formatModelRoleAlias } from "../config/model-roles";
 import { formatModelSelectorValue } from "../config/model-selector";
 import { previewLine, shortenToolArgumentPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
@@ -49,6 +50,7 @@ import {
 	resolveAgentAdvisorSelection,
 	resolveAgentPrewalkPattern,
 	resolveConfiguredModelPatterns,
+	resolveCliModel,
 	resolveExplicitModelRole,
 	resolveModelOverride,
 	type ModelOverrideAuthResolution,
@@ -437,6 +439,69 @@ function resolveSubagentInheritedRetryFallbackChain(
 	});
 }
 
+/**
+ * The selection a spawn leaves to session creation when its list names a role every model of which is on a disabled
+ * provider: `patterns` (role aliases expanded), with each such role put back as its alias in place of only its own
+ * expanded patterns, in order, so session creation reads it as that role. Its chain then serves only where every
+ * entry of the list is on a disabled provider (`resolveListDisabledRoleChain`). `selection` is the request before expansion, whose alias
+ * keeps the request's thinking suffix (`@review:low`); a caller that gives only `role`, the first alias it named, has
+ * that alias put back where its expansion stands, with the suffix the expansion carries on every pattern. Undefined
+ * where no entry is such a role.
+ */
+function disabledRoleSelection(args: {
+	patterns: string[];
+	selection: readonly string[] | undefined;
+	role: string | undefined;
+	settings: Settings;
+	modelRegistry: ModelRegistry;
+}): string[] | undefined {
+	const { patterns, role, settings, modelRegistry } = args;
+	let source: readonly string[] = args.selection && args.selection.length > 0 ? args.selection : patterns;
+	if (source === patterns && role !== undefined) {
+		const alias = formatModelRoleAlias(role);
+		const expansion = resolveConfiguredModelPatterns([alias], settings);
+		// The suffix the run of `expansion` at `index` carries on each of its patterns ("" for none), or null where
+		// the patterns there are not that expansion.
+		const runSuffix = (index: number): string | null => {
+			let level: string | undefined;
+			for (const [offset, pattern] of expansion.entries()) {
+				const candidate = patterns[index + offset];
+				const rest =
+					candidate === pattern
+						? ""
+						: candidate?.startsWith(`${pattern}:`)
+							? candidate.slice(pattern.length + 1)
+							: undefined;
+				if (rest === undefined || (level !== undefined && rest !== level)) return null;
+				level = rest;
+			}
+			return level ?? null;
+		};
+		for (let index = 0; index < patterns.length; index += 1) {
+			const level = runSuffix(index);
+			if (level === null) continue;
+			source = [
+				...patterns.slice(0, index),
+				level ? `${alias}:${level}` : alias,
+				...patterns.slice(index + expansion.length),
+			];
+			break;
+		}
+	}
+	let restored = false;
+	const selection = source.flatMap(entry => {
+		if (resolveExplicitModelRole([entry], settings) !== undefined) {
+			const resolved = resolveCliModel({ cliModel: entry, modelRegistry, settings });
+			if (resolved.disabledProvider !== undefined && resolved.configuredRole !== undefined) {
+				restored = true;
+				return [entry];
+			}
+		}
+		return resolveConfiguredModelPatterns([entry], settings);
+	});
+	return restored ? selection : undefined;
+}
+
 function installSubagentRetryFallbackChain(args: {
 	settings: Settings;
 	id: string;
@@ -528,6 +593,11 @@ export interface ExecutorOptions {
 	/** {@link modelOverride} is the parent session's model: no request, override or agent definition named one. */
 	modelInherited?: true;
 	modelRole?: string;
+	/**
+	 * {@link modelOverride}'s entries before role expansion (`[@review:low, openai/gpt-4o]`), as the request named them.
+	 * A role every model of which is on a disabled provider is left to session creation as that role.
+	 */
+	modelSelection?: string[];
 	/** Extension routing note for the chosen model; surfaced as `resolvedModelRoute`. */
 	modelRoute?: string;
 	/**
@@ -3550,6 +3620,8 @@ interface FinalizeRunArgs {
 		durationMs: number;
 		refused?: boolean;
 		handedOffJobs?: HandedOffJob[];
+		/** The SDK's notice about the model the session started on (`SingleResult.modelNotice`). */
+		modelNotice?: string;
 	};
 	index: number;
 	id: string;
@@ -3814,6 +3886,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		resolvedThinkingLevel: progress.resolvedThinkingLevel,
 		resolvedModelIsFallback: progress.resolvedModelIsFallback,
 		resolvedModelRoute: progress.resolvedModelRoute,
+		...(done.modelNotice ? { modelNotice: done.modelNotice } : {}),
 		advisor: progress.advisor,
 		error: exitCode !== 0 && stderr ? stderr : undefined,
 		aborted: wasAborted,
@@ -5344,6 +5417,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		let abortReasonText: string | undefined;
 		let refused = false;
 		let handedOffJobs: HandedOffJob[] | undefined;
+		// The SDK's notice about the model a session that did start on one runs on (a chain served in place of the
+		// requested selector): the parent reads it in the task result.
+		let modelNotice: string | undefined;
 		const checkAbort = () => {
 			if (abortSignal.aborted) {
 				throw new ToolAbortError();
@@ -5422,6 +5498,19 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				void preflight.catch(() => {}).finally(() => preflightPoolScope.release());
 			}
 			const resolution: ModelOverrideAuthResolution = await awaitAbortable(preflight);
+			// The task route has already expanded role aliases to literal model patterns. A role every model of which is
+			// on a disabled provider goes back to session creation as that role, in place of its own patterns only: its
+			// chain serves where every entry of the list is on a disabled provider, and otherwise the list resolves as before.
+			// Exact per-call model grants stay pinned.
+			const deferredSelection = options.perCallModelGrants
+				? undefined
+				: disabledRoleSelection({
+						patterns: modelPatterns,
+						selection: options.modelSelection,
+						role: modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
+						settings: subagentSettings,
+						modelRegistry,
+					});
 			if (resolution.unauthenticatedModels && resolution.unauthenticatedModels.length > 0) {
 				throw new Error(formatUnauthenticatedNamedModelsError(resolution.unauthenticatedModels));
 			}
@@ -5450,13 +5539,17 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				resolution.model !== undefined &&
 				formatModelStringWithRouting(resolution.model) !== formatModelStringWithRouting(firstListed);
 			const deferToList = primaryAuthFailed || servedByLaterEntry;
-			const model = deferToList ? undefined : resolution.model;
+			// The preflight's model is the list's first entry with credentials, which serves as before; with none, session
+			// creation resolves the list, serving a disabled role's chain only where every entry is disabled.
+			const model = deferToList || (deferredSelection && !resolution.model) ? undefined : resolution.model;
 			const resolvedThinkingLevel = deferToList ? undefined : resolution.thinkingLevel;
 			const explicitThinkingLevel = !deferToList && resolution.explicitThinkingLevel;
-			// Session creation resolves what dispatch could not: an explicit request
-			// it found no model for, a named model held to its own list, any
-			// requested model without credentials, or a list.
-			const deferModelPatterns = !model && (modelOverride !== undefined || namedModelsOnly || deferToList);
+			// Session creation resolves every model the spawn asked for that dispatch found none for, whether the
+			// request or the agent's definition named it (`modelOverride ?? agent.model`): a model dispatch found no
+			// match for, a named model held to its own list, any requested model without credentials, or a list. It
+			// applies that model's `retry.fallbackChains` entry, or refuses the spawn; the session's default model never
+			// stands in for a model the agent named.
+			const deferModelPatterns = !model && modelPatterns.length > 0;
 			if (cfgOffline.get(settings) && !resolution.model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
@@ -5776,9 +5869,12 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			const buildModel: SubagentBuildModel = deferModelPatterns
 				? {
 						kind: "deferred",
-						modelPattern: modelPatterns,
+						modelPattern: deferredSelection ?? modelPatterns,
 						// A model held to its own list is never replaced by the parent's.
 						modelPatternParentFallback: namedModelsOnly ? undefined : options.parentActiveModelPattern,
+						// A model only the agent's definition names serves its own chain, which the parent's model
+						// still ends, or the spawn is refused: the parent's model never stands in for it.
+						modelPatternFromAgentDefinition: modelOverride === undefined ? true : undefined,
 						modelPatternFallbackRole: subagentRetryFallbackRole(id),
 						modelPatternDefaultFallbackChain: inheritedRetryFallbackChain,
 					}
@@ -5805,6 +5901,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// Writes the revival contract with the prompt the session sent; set once the session exists.
 			let persistSessionInit: ((started: AgentSession) => void) | undefined;
 			let spawnPromptState: BaseSystemPromptState | undefined;
+			// The SDK's reason a deferred model resolution left the session on no model; set once the session exists.
+			let modelFallbackMessage: string | undefined;
 			const launch: SubagentLaunchInputs = {
 				settings: subagentSettings,
 				workPoolYieldItems: options.workPoolYieldItems ?? [],
@@ -5825,7 +5923,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					// a cancelled subagent cannot leak them.
 					void creation.then(created => created.session.dispose()).catch(() => {});
 				},
-				created: async ({ session: created, modelFallbackMessage }) => {
+				created: async ({ session: created, modelFallbackMessage: fallbackMessage }) => {
+					modelFallbackMessage = fallbackMessage;
 					// Stash the sibling family candidate once the child session exists,
 					// independent of its initial model, so a later model change (retry
 					// fallback, model switch) still finds it. Consumption is gated per
@@ -5852,16 +5951,6 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					if (journalJudgment) for (const usage of judgmentUsage) journalJudgment(usage);
 					sessionCreatedAt = performance.now();
 					monitor.setActiveSession(created);
-					if (!created.model && modelFallbackMessage) {
-						const role = modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings);
-						const configure = [
-							...(role ? [`\`modelRoles.${role}\``] : []),
-							`\`task.agentModelOverrides.${agent.name}\``,
-						].join(" or ");
-						throw new Error(
-							`Agent \`${agent.name}\` has no usable model: ${modelFallbackMessage}. Configure ${configure}, or spawn another agent.`,
-						);
-					}
 					if (options.rootSessionId !== undefined)
 						registry.setHistory(id, { rootSessionId: options.rootSessionId });
 					const bus = IrcBus.existing();
@@ -6065,6 +6154,20 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			while (pendingExtensionMessages.length > 0) {
 				await awaitAbortable(Promise.all(pendingExtensionMessages.splice(0)));
 			}
+			// A subagent whose model the SDK refused or could not find, and that no
+			// `session_start` handler gave one, fails with the SDK's reason instead of the
+			// first prompt's generic "No model selected" advice to log in.
+			if (!session.model && modelFallbackMessage) {
+				const role = modelRole ?? resolveExplicitModelRole(modelOverride ?? agent.model, subagentSettings);
+				const configure = [
+					...(role ? [`\`modelRoles.${role}\``] : []),
+					`\`task.agentModelOverrides.${agent.name}\``,
+				].join(" or ");
+				throw new Error(
+					`Agent \`${agent.name}\` has no usable model: ${modelFallbackMessage}. Configure ${configure}, or spawn another agent.`,
+				);
+			}
+			modelNotice = modelFallbackMessage;
 
 			unsubscribe = attachDrivingMonitor(monitor, session);
 
@@ -6309,6 +6412,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			durationMs: Date.now() - startTime,
 			refused,
 			handedOffJobs,
+			modelNotice,
 		};
 	};
 

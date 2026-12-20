@@ -296,6 +296,7 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	deferInteractiveStartupWork: "N",
 	modelPattern: "R",
 	modelPatternParentFallback: "R",
+	modelPatternFromAgentDefinition: "R",
 	modelPatternFallbackRole: "R",
 	modelPatternDefaultFallbackChain: "R",
 	// Passed by the spawn's first build only where it left the model to the session; a revive starts on the
@@ -318,6 +319,7 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	scopedModelsFromSettings: "N",
 	prewalk: "S",
 	deferredPrewalk: "N",
+	deferredPlanYolo: "N",
 	onPrewalkWarning: "N",
 	suppressAutoPrewalk: "N",
 	awaitingAssignment: "launch",

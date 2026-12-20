@@ -131,6 +131,7 @@ const OPTION_COMPARES = {
 	// Replaced at a revive by the stored model.
 	modelPattern: "data",
 	modelPatternParentFallback: "data",
+	modelPatternFromAgentDefinition: "flag",
 	modelPatternFallbackRole: "data",
 	modelPatternDefaultFallbackChain: "data",
 	modelPatternChainFallback: "flag",
@@ -158,6 +159,7 @@ const OPTION_COMPARES = {
 	deferHintCompression: "data",
 	deferUsageReserveConfirmation: "data",
 	deferredExtensionPaths: "data",
+	deferredPlanYolo: "data",
 	deferredPrewalk: "data",
 	hydrateStartupModelCaches: "data",
 	deferStartupModelCacheHydration: "data",

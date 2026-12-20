@@ -427,6 +427,8 @@ Discovery never reads other tools' home-directory config (`~/.claude`, `~/.codex
 
 Most provider-control use cases list model provider ids. Disabling the `claude` discovery source is different from disabling the `anthropic` model provider — one stops Claude-format config discovery, the other stops the Anthropic model backend.
 
+If every model named by a chat role is on a disabled provider and `retry.modelFallback` is on, its configured fallback chain can serve the first enabled entry with credentials instead. A session shows a notice naming the disabled provider and the entry used; `omp auth-gateway stdio` writes that notice to stderr on each request the entry serves. In a comma list, a disabled role's chain applies only when every entry of the list is on a disabled provider; otherwise the list resolves as it would without the chain, and the disabled role's name is never read as a model. An explicitly selected role with no usable chain is refused, and the refusal names the chain it tried; a direct model pin to a disabled provider is still refused.
+
 Because arrays replace rather than append, a project that sets `disabledProviders` must list the complete desired set:
 
 ```yaml
