@@ -37,7 +37,13 @@ import {
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { disabledProviderIds, formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
+import {
+	disabledProviderIds,
+	formatModelStringWithRouting,
+	parseModelPattern,
+	resolveModelOverride,
+} from "../config/model-resolver";
+import { cfgModelProviderOrder } from "../config/model-settings";
 
 import type { Settings } from "../config/settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
@@ -2321,11 +2327,24 @@ export class TurnRecovery {
 		return stopType === "refusal" || stopType === "sensitive";
 	}
 
-	#getRetryFallbackResolutionContext(): RetryFallbackResolutionContext {
+	/**
+	 * Chain resolution inputs. The session's own walk (`sessionWalk`) also resolves a role value that names no
+	 * provider, against every model whatever its credentials and without the usage history, so the session's own hops
+	 * do not move the answer. Every other caller, an advisor among them, resolves chains as before.
+	 */
+	#getRetryFallbackResolutionContext(sessionWalk = false): RetryFallbackResolutionContext {
 		return {
 			chains: this.#getRetryFallbackChains(),
 			getModelRole: role => this.#host.settings.getModelRole(role),
 			modelLookup: this.#host.modelRegistry,
+			...(sessionWalk
+				? {
+						resolveModelPattern: (pattern: string) =>
+							parseModelPattern(pattern, this.#host.modelRegistry.getAll(), {
+								providerOrder: cfgModelProviderOrder.get(this.#host.settings),
+							}).model,
+					}
+				: {}),
 		};
 	}
 	#getRetryFallbackChains(): RetryFallbackChains {
@@ -2448,9 +2467,10 @@ export class TurnRecovery {
 		currentSelector: string,
 		currentModel: Model | null | undefined = this.#host.model(),
 		roleHint?: string,
+		options?: { sessionWalk?: boolean },
 	): string | undefined {
 		return resolveRetryFallbackChainKey(
-			this.#getRetryFallbackResolutionContext(),
+			this.#getRetryFallbackResolutionContext(options?.sessionWalk),
 			currentSelector,
 			currentModel,
 			roleHint ?? this.#liveRetryRoleHint(currentModel),
@@ -2473,18 +2493,41 @@ export class TurnRecovery {
 	 * Two keys is the whole walk per attempt. Chains that point at each other
 	 * alternate models instead of looping in place, and every hop still spends a
 	 * retry attempt, so the budget terminates either way.
+	 *
+	 * A startup record nothing can restore (`#isUnrestorableStartupRecord`)
+	 * comes after the current model's key instead: the drop that record used to
+	 * get left the walk with that key alone.
 	 */
 	retryFallbackChainKeys(
 		currentSelector: string,
 		currentModel: Model | null | undefined = this.#host.model(),
-		options?: { pinnedRole?: string; roleHint?: string },
+		options?: { pinnedRole?: string; roleHint?: string; sessionWalk?: boolean },
 	): string[] {
 		// An explicitly supplied pin (even undefined) belongs to a separate owner, e.g. an advisor;
 		// never inherit the main session's active fallback role for it.
-		const pinned = options && "pinnedRole" in options ? options.pinnedRole : this.#activeRetryFallback?.role;
-		const current = this.resolveRetryFallbackRole(currentSelector, currentModel, options?.roleHint);
+		const ownRecord = options && "pinnedRole" in options ? undefined : this.#activeRetryFallback;
+		const pinned = ownRecord ? ownRecord.role : options?.pinnedRole;
+		const current = this.resolveRetryFallbackRole(currentSelector, currentModel, options?.roleHint, {
+			sessionWalk: options?.sessionWalk,
+		});
 		if (!pinned) return current ? [current] : [];
-		return current && current !== pinned ? [pinned, current] : [pinned];
+		if (!current || current === pinned) return [pinned];
+		return ownRecord && this.#isUnrestorableStartupRecord(ownRecord) ? [current, pinned] : [pinned, current];
+	}
+
+	/**
+	 * Whether the session's fallback record is a startup fallback's that nothing can restore: it records the role's
+	 * configured pattern, which names no `provider/id` (`review: lit-router`), under the default revert policy, whose
+	 * restore check used to drop it at the first turn. It is kept so the role's chain stays reachable from the entry
+	 * the session started on, but behind the current model's own chain, and a runtime hop replaces it, as after the
+	 * drop.
+	 */
+	#isUnrestorableStartupRecord(record: ActiveRetryFallbackState): boolean {
+		return (
+			!record.pinned &&
+			this.#getRetryFallbackRevertPolicy() === "cooldown-expiry" &&
+			parseRetryFallbackSelector(record.originalSelector, this.#host.modelRegistry) === undefined
+		);
 	}
 
 	/**
@@ -2506,33 +2549,18 @@ export class TurnRecovery {
 		role: string,
 		currentSelector: string,
 		currentModel: Model | null | undefined = this.#host.model(),
-		options?: { wrapAround?: boolean },
+		options?: { wrapAround?: boolean; sessionWalk?: boolean },
 	): RetryFallbackSelector[] {
 		const candidates = findRetryFallbackCandidates(
-			this.#getRetryFallbackResolutionContext(),
+			this.#getRetryFallbackResolutionContext(options?.sessionWalk),
 			role,
 			currentSelector,
 			currentModel,
-			options,
+			{ wrapAround: options?.wrapAround },
 		);
 		if (!cfgOffline.get(this.#host.settings)) return candidates;
 		const provider = this.#host.model()?.provider;
 		return candidates.filter(candidate => provider !== undefined && candidate.provider === provider);
-	}
-
-	/**
-	 * The model a chain entry names. An entry whose provider the registry knows resolves only within that provider:
-	 * `resolveModelOverride` matches a selector against the whole catalog, so another provider's flat id spelled the
-	 * same way (`myrouter`'s `nextprov/missing`) would otherwise stand in for an id its own provider lacks, and the
-	 * walk would stop there instead of moving to the next entry. An entry naming a provider the registry does not know
-	 * keeps that catalog-wide resolution.
-	 */
-	#resolveRetryFallbackCandidateModel(selector: RetryFallbackSelector): Model | undefined {
-		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings).model;
-		if (resolved && resolved.provider.toLowerCase() === selector.provider.toLowerCase()) return resolved;
-		const exact = this.#host.modelRegistry.find(selector.provider, selector.id);
-		if (exact) return exact;
-		return this.#host.modelRegistry.hasProvider(selector.provider) ? undefined : resolved;
 	}
 
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
@@ -2664,10 +2692,13 @@ export class TurnRecovery {
 		signal: AbortSignal,
 	): Promise<{ role: string; selector: RetryFallbackSelector; apiKey: string } | undefined> {
 		const stale = () => signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel);
-		for (const role of this.retryFallbackChainKeys(currentSelector, currentModel)) {
-			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
+		for (const role of this.retryFallbackChainKeys(currentSelector, currentModel, { sessionWalk: true })) {
+			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel, {
+				sessionWalk: true,
+			})) {
 				if (this.isRetryFallbackSelectorSuppressed(candidate)) continue;
-				const candidateModel = this.#resolveRetryFallbackCandidateModel(candidate);
+				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
+				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
 				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidateModel.provider !== currentModel.provider) continue;
 				const ceiling = this.#host.thinkingLevelCeiling(candidateModel);
@@ -2765,7 +2796,8 @@ export class TurnRecovery {
 		currentSelector: string,
 		options: { pinFallback?: boolean; apiKey?: string; signal?: AbortSignal; cause: RetryFallbackCause },
 	): Promise<boolean> {
-		const candidate = this.#resolveRetryFallbackCandidateModel(selector);
+		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
+		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 		if (!candidate) {
 			throw new Error(`Retry fallback model not found: ${selector.raw}`);
 		}
@@ -2827,7 +2859,7 @@ export class TurnRecovery {
 		});
 		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
 		this.#host.setThinkingLevel(nextThinkingLevel);
-		if (!this.#activeRetryFallback) {
+		if (!this.#activeRetryFallback || this.#isUnrestorableStartupRecord(this.#activeRetryFallback)) {
 			this.#activeRetryFallback = {
 				role,
 				originalSelector: currentSelector,
@@ -2892,14 +2924,18 @@ export class TurnRecovery {
 			!!sourceModel &&
 			sourceModel.provider === latestAssistant.provider &&
 			sourceModel.id === latestAssistant.model;
-		for (const role of this.retryFallbackChainKeys(currentSelector)) {
-			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
+		for (const role of this.retryFallbackChainKeys(currentSelector, undefined, { sessionWalk: true })) {
+			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, {
+				wrapAround: options?.wrapAround,
+				sessionWalk: true,
+			})) {
 				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
 				// A refusal walk visits any one model at most once per turn. Without this a
 				// pair of chains naming each other alternates: each hop is a model the walk
 				// has already been refused on, and the budget no longer stops it.
 				if (options?.refusalWalk && this.#refusalWalkTried.has(formatRetryFallbackBaseSelector(selector))) continue;
-				const candidate = this.#resolveRetryFallbackCandidateModel(selector);
+				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
+				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
 				// A candidate that would leave the request exactly as it is — same
@@ -3090,8 +3126,8 @@ export class TurnRecovery {
 		}
 		if (this.#hasReplayUnsafeOutput(message)) return false;
 		const currentSelector = formatRetryFallbackSelector(model, this.#host.thinkingLevel());
-		return this.retryFallbackChainKeys(currentSelector).some(
-			role => this.findRetryFallbackCandidates(role, currentSelector).length > 0,
+		return this.retryFallbackChainKeys(currentSelector, undefined, { sessionWalk: true }).some(
+			role => this.findRetryFallbackCandidates(role, currentSelector, undefined, { sessionWalk: true }).length > 0,
 		);
 	}
 
@@ -3164,7 +3200,7 @@ export class TurnRecovery {
 			// A runtime fallback's stored selector is `formatRetryFallbackSelector`'s output, which always parses, but
 			// a startup fallback records the role's configured pattern, which names no `provider/id` when the role's
 			// value names no provider (`review: lit-router`). Nothing can be restored from such a record, and dropping
-			// it would take the role's chain with it, leaving the session stuck on the entry it started on.
+			// it would take the role's chain with it; `#isUnrestorableStartupRecord` says how it is kept.
 			return false;
 		}
 

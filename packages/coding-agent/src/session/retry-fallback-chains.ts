@@ -57,6 +57,13 @@ export interface RetryFallbackResolutionContext {
 	chains: RetryFallbackChains;
 	getModelRole(role: string): string | undefined;
 	modelLookup: RetryFallbackModelLookup;
+	/**
+	 * Resolves one model pattern against every model, credentials ignored. Only the session's own walk supplies it.
+	 * With it, a role whose value names one model and no provider (`review: claude-sonnet-4-5`) owns the model that
+	 * value resolves to, still once that model's key is gone, and starts its chain from the live model, as `default`
+	 * does. Without it (advisors, startup, other callers) such a role has no chain at runtime.
+	 */
+	resolveModelPattern?(pattern: string): Model | undefined;
 }
 
 /** Active retry fallback state retained until the primary can be restored. */
@@ -463,7 +470,9 @@ function selectorMatchKind(
 /**
  * Resolve the chain key for a concrete selector by specificity: exact model,
  * longest matching wildcard, hinted role, then matching role keys with
- * `default` preferred over other shared assignments, then default.
+ * `default` preferred over other shared assignments, then a role whose value
+ * names its model without a provider (with `resolveModelPattern` only), then
+ * default.
  */
 export function resolveRetryFallbackChainKey(
 	context: RetryFallbackResolutionContext,
@@ -548,16 +557,7 @@ export function resolveRetryFallbackChainKey(
 			parsedPlainCurrent,
 			currentModel,
 		);
-		if (kind === "none") {
-			// A role whose configured value names no selector this module can parse still owns the model that value
-			// names. Without this its chain is unreachable whenever the live-role hint cannot resolve the value, as
-			// when that model's provider loses its credential, while the same role with its provider spelled out owns
-			// its chain through the parsed match above.
-			if (!roleValueNamesModel(context, key, currentModel)) continue;
-			if (key === "default") return "default";
-			matchedRole ??= key;
-			continue;
-		}
+		if (kind === "none") continue;
 		if (kind === "effort") {
 			if (key === "default" || effortRole === undefined) effortRole = key;
 			continue;
@@ -568,7 +568,12 @@ export function resolveRetryFallbackChainKey(
 	if (matchedRole) return matchedRole;
 	if (effortRole) return effortRole;
 
-	// 4. The default chain. Use it even when `default` has an explicit role
+	// 4. A role whose value names the live model without a provider. Only after every role whose value parses, so a
+	//    role that names the live model exactly keeps it, and only in the session's own walk.
+	const bareRole = matchBareRoleValue(context, currentModel);
+	if (bareRole) return bareRole;
+
+	// 5. The default chain. Use it even when `default` has an explicit role
 	//    primary that is a *different* model than the live one (#12421): a
 	//    /model switch or a mid-chain hop onto Fable/Astra must still reach
 	//    glm/grok/… instead of resolving no key and aborting on wait > maxDelayMs.
@@ -615,25 +620,31 @@ function parseRetryFallbackChainEntry(
 	return { raw: `${provider}/${id}`, provider, id, thinkingLevel: undefined };
 }
 
-/**
- * Whether a chain key is a role whose configured value names no selector this module can parse: a value with no
- * provider (`review: claude-sonnet-4-5`), a comma list, or a role alias. The role still owns the model that value
- * selected, so its chain applies to that model, as `default`'s already does for the same spellings.
- */
-function roleValueNamesNoSelector(context: RetryFallbackResolutionContext, chainKey: string): boolean {
+/** Whether a chain key is a role whose configured value is set but parses as no `provider/id` selector. */
+function roleValueParsesNoSelector(context: RetryFallbackResolutionContext, chainKey: string): boolean {
 	if (isRetryFallbackModelKey(chainKey) || isRetryFallbackWildcardKey(chainKey)) return false;
-	return (context.getModelRole(chainKey) ?? "").trim() !== "";
+	const value = context.getModelRole(chainKey)?.trim();
+	return !!value && parseRetryFallbackSelector(value, context.modelLookup) === undefined;
 }
 
 /**
- * Whether a role's configured value, which names no selector this module can parse, names `model`: by its id
- * (`review: claude-sonnet-4-5`) or by its display name (`review: Primary route`). A value that parses is matched by
- * the selector comparison instead, and a value that names something else does not match.
+ * The role, `default` first, whose value parses as no selector yet resolves through `resolveModelPattern` to `model`
+ * itself, the same provider and id. The value must name one model, as a bare id with or without an `:effort` suffix
+ * or a role alias naming one; a comma list owns no model here. Without the hook, no role matches.
  */
-function roleValueNamesModel(context: RetryFallbackResolutionContext, role: string, model?: Model | null): boolean {
-	if (!model || !roleValueNamesNoSelector(context, role)) return false;
-	const configured = (context.getModelRole(role) ?? "").trim().toLowerCase();
-	return configured === model.id.toLowerCase() || configured === (model.name ?? "").toLowerCase();
+function matchBareRoleValue(context: RetryFallbackResolutionContext, model?: Model | null): string | undefined {
+	if (!model || !context.resolveModelPattern) return undefined;
+	let matched: string | undefined;
+	for (const key in context.chains) {
+		if (isRetryFallbackModelKey(key) || isKindRole(key) || !roleValueParsesNoSelector(context, key)) continue;
+		const patterns = resolveConfiguredModelPatterns(context.getModelRole(key), context);
+		if (patterns.length !== 1) continue;
+		const resolved = context.resolveModelPattern(patterns[0]);
+		if (resolved?.provider !== model.provider || resolved.id !== model.id) continue;
+		if (key === "default") return key;
+		matched ??= key;
+	}
+	return matched;
 }
 
 /** Builds a fallback chain beginning with its effective primary selector. */
@@ -671,7 +682,9 @@ function getRetryFallbackEffectiveChain(
 			chain.push(primarySelector);
 			seen.add(identity(primarySelector));
 		} else if (
-			(chainKey === "default" || allowMissingPrimary || roleValueNamesNoSelector(context, chainKey)) &&
+			(chainKey === "default" ||
+				allowMissingPrimary ||
+				(context.resolveModelPattern !== undefined && roleValueParsesNoSelector(context, chainKey))) &&
 			parsedCurrent
 		) {
 			chain.push(parsedCurrent);
