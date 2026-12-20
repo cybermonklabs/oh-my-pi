@@ -197,7 +197,7 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		const body = await storage.readText(sessionFile);
 		expect(body).toContain("fenced append");
 		expect(body).toContain("later turn");
-		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
+		expect(manager.getExpectedFile()?.size).toBe(Buffer.byteLength(body, "utf8"));
 		await manager.close();
 		await client.end();
 	});

@@ -180,7 +180,7 @@ describe("an atomic publish an entry races on SQL storage (SQLite)", () => {
 				pruned: stored.includes('"data":"pruned"'),
 				// One copy: the type splits the transcript in two.
 				entryCopies: stored.split('"customType":"during_rewrite"').length,
-				expectsWhatIsStored: manager.captureState().expectedDiskSize === Buffer.byteLength(stored, "utf8"),
+				expectsWhatIsStored: manager.getExpectedFile()?.size === Buffer.byteLength(stored, "utf8"),
 			}).toEqual({
 				flushSyncError: undefined,
 				readBack: false,

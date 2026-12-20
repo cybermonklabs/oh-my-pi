@@ -509,7 +509,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					notices,
 					id: manager.getSessionId(),
 					kept: ["mine before the change", "the older build's turn"].map(text => stored?.content.includes(text)),
-					expectsWhatIsStored: manager.captureState().expectedDiskSize === stored?.byteLen,
+					expectsWhatIsStored: manager.getExpectedFile()?.size === stored?.byteLen,
 				}).toEqual({
 					outcomes: ["stored", "stored"],
 					refused: olderBuildAppended ? 1 : 0,
@@ -559,7 +559,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				kept: ["mine before the change", "the older build's turn", "mine after the change", "and my next turn"].map(
 					text => stored?.content.includes(text),
 				),
-				expectsWhatIsStored: manager.captureState().expectedDiskSize === stored?.byteLen,
+				expectsWhatIsStored: manager.getExpectedFile()?.size === stored?.byteLen,
 			}).toEqual({
 				outcomes: ["stored", "stored"],
 				refused: 1,
@@ -619,7 +619,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					withTheRewrite.includes(text),
 				),
 				copies: stored?.content.split("recorded during the rewrite").length,
-				expectsWhatIsStored: manager.captureState().expectedDiskSize === stored?.byteLen,
+				expectsWhatIsStored: manager.getExpectedFile()?.size === stored?.byteLen,
 			}).toEqual({
 				outcome: "stored",
 				failures: [],

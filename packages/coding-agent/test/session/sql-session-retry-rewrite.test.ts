@@ -359,7 +359,7 @@ async function retriedTurnAndNext(
 				afterRetriedTurn.includes(text),
 			),
 			storedAfterNextTurn: [TOOL_RESULT, FIRST_ANSWER, SECOND_ANSWER].map(text => stored?.content.includes(text)),
-			expectsWhatIsStored: manager.captureState().expectedDiskSize === stored?.byteLen,
+			expectsWhatIsStored: manager.getExpectedFile()?.size === stored?.byteLen,
 		},
 	};
 }

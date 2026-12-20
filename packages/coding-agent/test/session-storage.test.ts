@@ -13,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
+	type ExpectedFile,
 	FileSessionStorage,
 	SessionLockError,
 	type SessionStorageWriteOptions,
@@ -712,9 +713,9 @@ describe("FileSessionStorage file identity", () => {
 				if (mode === "sync") storage.writeTextSync(sessionPath, content, options);
 				else await storage.writeTextAtomic(sessionPath, content, options);
 			};
-			const published: string[] = [];
-			const onPublished = (identity: string) => {
-				published.push(identity);
+			const published: ExpectedFile[] = [];
+			const onPublished = (next: ExpectedFile) => {
+				published.push(next);
 			};
 			await write("ours\n", { expectedSize: null, onPublished });
 			const ours = storage.identifySync(sessionPath).identity;
@@ -733,8 +734,11 @@ describe("FileSessionStorage file identity", () => {
 				unrefused,
 				content: fs.readFileSync(sessionPath, "utf8"),
 				published: published.length,
-				first: published[0] === ours,
-				last: published[1] === storage.identifySync(sessionPath).identity && published[1] !== theirs,
+				first: published[0]?.identity === ours,
+				last:
+					published[1]?.identity === storage.identifySync(sessionPath).identity &&
+					published[1]?.identity !== theirs,
+				sizes: published.map(next => next.size),
 				staged: fs.readdirSync(tempDir).filter(name => name.endsWith(".tmp")),
 			}).toEqual({
 				refused: true,
@@ -743,6 +747,7 @@ describe("FileSessionStorage file identity", () => {
 				published: 2,
 				first: true,
 				last: true,
+				sizes: [5, 5],
 				staged: [],
 			});
 		},

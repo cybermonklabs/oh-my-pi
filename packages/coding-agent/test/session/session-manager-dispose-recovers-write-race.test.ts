@@ -175,7 +175,7 @@ describe("SessionManager seal()+close() lands a transcript whose publish raced d
 		const body = backend.files.get(sessionFile) ?? "";
 		expect(body).toContain("FINAL MESSAGE");
 		expect(body).toContain("session_exit");
-		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
+		expect(manager.getExpectedFile()?.size).toBe(Buffer.byteLength(body, "utf8"));
 	});
 
 	it("still rejects when close()'s publish of the exit record cannot reach the backend", async () => {

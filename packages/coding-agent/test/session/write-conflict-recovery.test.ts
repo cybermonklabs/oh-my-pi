@@ -24,12 +24,14 @@ import {
 	WRITE_CONFLICT_READ,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
+	type ExpectedFile,
 	FileSessionStorage,
 	MemorySessionStorage,
 	SessionLockError,
 	SessionReadConflictError,
 	type SessionFileIdentity,
 	type SessionStorage,
+	type SessionStorageMoveOptions,
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
 	tryAcquireSessionLease,
@@ -640,6 +642,39 @@ describe("conflict recovery of a session file another writer renamed over at the
 		await ours.close();
 	});
 
+	it("leaves the source as the other writer left it when a move of a session the load could not account for is refused for a source that changed during each copy", async () => {
+		using dir = TempDir.createSync("@omp-conflict-replaced-");
+		const file = await paddedSession(dir);
+		// A torn record: the load owes a republish and records nothing the file durably holds.
+		fs.appendFileSync(file, TORN_LINE);
+		const ours = await open(file, new CrossDeviceStorage());
+		const cwd = movedDirectory(dir);
+		const before = fs.statSync(file, { bigint: true });
+		let left = "";
+		const copyFile = fs.promises.copyFile;
+		vi.spyOn(fs.promises, "copyFile").mockImplementation(async (source, target, mode) => {
+			await copyFile(source, target, mode);
+			if (String(source) !== file) return;
+			fs.appendFileSync(file, "\n");
+			left = fs.readFileSync(file, "utf8");
+		});
+		let refusal: unknown;
+		try {
+			refusal = await ours.moveTo(cwd, cwd).catch((error: unknown) => error);
+		} finally {
+			vi.restoreAllMocks();
+		}
+		const after = fs.statSync(file, { bigint: true });
+		const bytes = fs.readFileSync(file, "utf8");
+		await ours.close();
+
+		expect({
+			refused: refusal instanceof SessionMoveRefusedError,
+			bytes: bytes === left,
+			identity: after.ino === before.ino && after.birthtimeNs === before.birthtimeNs,
+		}).toEqual({ refused: true, bytes: true, identity: true });
+	}, 10_000);
+
 	it("refuses a move across filesystems whose source another writer changes in place during each copy", async () => {
 		using dir = TempDir.createSync("@omp-conflict-replaced-");
 		const file = await paddedSession(dir);
@@ -785,14 +820,19 @@ class ReplacedAtEachCrossDeviceCopy extends CrossDeviceStorage {
 	}
 }
 
+/** The options a session manager opens its writer with ({@link FileSessionStorage.openWriter}). */
+interface WriterOptions {
+	flags?: "a" | "w";
+	onError?: (err: Error) => void;
+	expected?: () => ExpectedFile | undefined;
+	onAppended?: (next: ExpectedFile) => void;
+}
+
 /** File storage whose writers run `replace` once, just before their next append takes the writer's lock. */
 class ReplacedBeforeAppend extends FileSessionStorage {
 	replace: (() => void) | undefined;
 
-	override openWriter(
-		fpath: string,
-		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; expectedIdentity?: () => string },
-	): SessionStorageWriter {
+	override openWriter(fpath: string, options?: WriterOptions): SessionStorageWriter {
 		const writer = super.openWriter(fpath, options);
 		const appendSync = writer.appendSync?.bind(writer);
 		if (appendSync) {
@@ -812,8 +852,8 @@ class PausedRenameStorage extends FileSessionStorage {
 	readonly renamed = Promise.withResolvers<void>();
 	readonly release = Promise.withResolvers<void>();
 
-	override async rename(from: string, to: string): Promise<void> {
-		await super.rename(from, to);
+	override async rename(from: string, to: string, options?: SessionStorageMoveOptions): Promise<void> {
+		await super.rename(from, to, options);
 		this.renamed.resolve();
 		await this.release.promise;
 	}
@@ -863,10 +903,7 @@ class CountingWrites extends FileSessionStorage {
 		super.writeLinesSync(fpath, lines, options);
 	}
 
-	override openWriter(
-		fpath: string,
-		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; expectedIdentity?: () => string },
-	): SessionStorageWriter {
+	override openWriter(fpath: string, options?: WriterOptions): SessionStorageWriter {
 		const writer = super.openWriter(fpath, options);
 		const appendSync = writer.appendSync?.bind(writer);
 		if (appendSync) {
@@ -1370,6 +1407,55 @@ describe("a session's own writes keep the file its next write expects", () => {
 			reads: conflictReads() - reads,
 			stored: recordedIds(manager.getSessionFile()!).includes(appended),
 		}).toEqual({ reads: 0, stored: true });
+	});
+
+	it("owes no republish after a rollback when nothing it wrote landed since the capture, so a same-content file renamed over the path is kept", async () => {
+		using dir = TempDir.createSync("@omp-own-writes-");
+		const file = await paddedSession(dir);
+		const storage = new CountingWrites();
+		const manager = await open(file, storage);
+		const snapshot = manager.captureState();
+		manager.restoreState(snapshot);
+		// Another writer's copy of the same bytes: a write that owes nothing keeps it and appends.
+		renameOver(file, fs.readFileSync(file, "utf8"));
+		const reads = conflictReads();
+		const appended = manager.appendMessage(userTurn("after the rollback"));
+		await manager.flush();
+		const counted = {
+			syncPublishes: storage.syncPublishes,
+			appends: storage.appends,
+			reads: conflictReads() - reads,
+		};
+		await manager.close();
+
+		expect({ ...counted, stored: recordedIds(file).includes(appended) }).toEqual({
+			syncPublishes: 0,
+			appends: 1,
+			reads: 1,
+			stored: true,
+		});
+	});
+
+	it("drops the entry a rollback undoes from the file at the next write when its append had landed", async () => {
+		using dir = TempDir.createSync("@omp-own-writes-");
+		const file = await paddedSession(dir);
+		const storage = new CountingWrites();
+		const manager = await open(file, storage);
+		const snapshot = manager.captureState();
+		const undone = manager.appendMessage(userTurn("undone by the rollback"));
+		await manager.flush();
+		manager.restoreState(snapshot);
+		const reads = conflictReads();
+		const appended = manager.appendMessage(userTurn("after the rollback"));
+		await manager.flush();
+		const counted = { syncPublishes: storage.syncPublishes, reads: conflictReads() - reads };
+		await manager.close();
+
+		expect({ ...counted, stored: recordedIds(file).filter(id => id === undone || id === appended) }).toEqual({
+			syncPublishes: 1,
+			reads: 0,
+			stored: [appended],
+		});
 	});
 });
 

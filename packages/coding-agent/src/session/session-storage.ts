@@ -17,6 +17,7 @@ import { peekFileEnds, readFileRange } from "@oh-my-pi/pi-utils/peek-file";
 import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
 import type { SessionBlobTier } from "./blob-store";
 import type {
@@ -25,7 +26,7 @@ import type {
 	SessionStorageIndexEntry,
 	SessionStorageReadTitle,
 } from "./indexed-session-storage";
-import type { SessionTitleSlotEntry } from "./session-entries";
+import { SESSION_TITLE_SLOT_BYTES, type SessionTitleSlotEntry } from "./session-entries";
 import { assertStoredSessionRange } from "./session-entry-ranges";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import {
@@ -94,6 +95,224 @@ export interface SessionFileIdentity {
 	identity: string;
 }
 
+/**
+ * Where an {@link ExpectedFile} came from, which decides how a manager may take it ({@link ExpectedFileSlot.adopt}):
+ * `write`, a storage call that changed the file and measured what it left, under its publish lock on file storage;
+ * `read`, a whole read whose stats before and after it agree; `unknown`, anything that proves no file (a stat by
+ * name, a new target, a write the storage did not report on a store that names its files), whose identity matches none.
+ */
+export type ExpectedFileOrigin = "write" | "read" | "unknown";
+
+const MINT: unique symbol = Symbol("ExpectedFile");
+
+/**
+ * What a session manager expects at `path`: the file a storage call of its own left there, or a whole read found,
+ * measured by the storage itself. Immutable, and produced only here: a manager holds one in an
+ * {@link ExpectedFileSlot} and writes against it.
+ */
+export class ExpectedFile {
+	readonly origin: ExpectedFileOrigin;
+	readonly path: string;
+	/** Byte length; `null` when the path holds no file. */
+	readonly size: number | null;
+	/** {@link fileIdentity} on a store that names its files; `""` on any other store, and where none is known, which no file matches. */
+	readonly identity: string;
+	/** Whether the file starts with a title slot. */
+	readonly titleSlot: boolean;
+	/** On a store that keeps one beside the size and names no files (SQL storage's `mtime_ms`), the stored write time a read found. */
+	readonly storedTime: number | undefined;
+
+	constructor(
+		mint: typeof MINT,
+		origin: ExpectedFileOrigin,
+		path: string,
+		size: number | null,
+		identity: string,
+		titleSlot: boolean,
+		storedTime?: number,
+	) {
+		if (mint !== MINT) throw new TypeError("Only session storage produces an ExpectedFile");
+		this.origin = origin;
+		this.path = path;
+		this.size = size;
+		this.identity = identity;
+		this.titleSlot = titleSlot;
+		this.storedTime = storedTime;
+		Object.freeze(this);
+	}
+}
+
+function mintExpectedFile(
+	origin: ExpectedFileOrigin,
+	path: string,
+	size: number | null,
+	identity: string,
+	titleSlot: boolean,
+	storedTime?: number,
+): ExpectedFile {
+	return new ExpectedFile(MINT, origin, path, size, identity, titleSlot, storedTime);
+}
+
+/** What a manager expects at a path it has neither written nor read: no file, which its first write must find. */
+export function absentExpectedFile(path: string): ExpectedFile {
+	return mintExpectedFile("unknown", path, null, "", false);
+}
+
+/** `current` with its file no longer known: a write against it on a store that names its files reads the file back first. */
+export function unknownExpectedFile(current: ExpectedFile): ExpectedFile {
+	return mintExpectedFile("unknown", current.path, current.size, "", current.titleSlot);
+}
+
+/**
+ * The value of a write `storage` applied to `path` without reporting the file it left, `size` bytes long: a store
+ * that names no files reports none, and its size is its witness; on a store that names its files only a wrapper that
+ * did not pass the report on does that, and the value there is `unknown`.
+ */
+export function unreportedExpectedFile(
+	storage: SessionStorage,
+	path: string,
+	size: number | null,
+	titleSlot: boolean,
+): ExpectedFile {
+	return mintExpectedFile(storage.identifySync ? "unknown" : "write", path, size, "", titleSlot);
+}
+
+/**
+ * What `storage` holds at `path` by its own answer, on a store that names no files: its size, and its stored write
+ * time where it keeps one. On a store that names its files a stat by name proves no file, so the value there is
+ * `unknown`.
+ */
+export function storedExpectedFile(storage: SessionStorage, path: string): ExpectedFile {
+	if (!storage.existsSync(path)) return absentExpectedFile(path);
+	const stat = storage.statSync(path);
+	if (storage.identifySync) return mintExpectedFile("unknown", path, stat.size, "", false);
+	return mintExpectedFile("read", path, stat.size, "", false, stat.mtimeMs);
+}
+
+/** A whole read of a stored file in progress ({@link readWitness}). */
+export interface ReadWitness {
+	/** The file read, given the bytes the read consumed (`null`: none there) and whether it found a title slot. */
+	end(size: number | null, titleSlot: boolean): ExpectedFile;
+}
+
+const UNREADABLE: unique symbol = Symbol("unreadable");
+
+function identifiedOrAbsent(storage: SessionStorage, path: string): SessionFileIdentity | null | typeof UNREADABLE {
+	try {
+		return storage.identifySync!(path);
+	} catch (error) {
+		return isEnoent(error) ? null : UNREADABLE;
+	}
+}
+
+/**
+ * Start a whole read of `path` through `storage`. On a store that names its files the storage stats the path now and
+ * again at `end`, when the read's value is made: the value is `read` only when both stats found the same file at the
+ * size the read consumed, or both found none, and `unknown` otherwise, so a file renamed over the path, or a write
+ * that landed while the read ran, has the file read again before anything writes it. Elsewhere the value is the
+ * read's size with an empty identity, and its stored write time where the store keeps one.
+ */
+export function readWitness(storage: SessionStorage, path: string): ReadWitness {
+	if (!storage.identifySync) {
+		return {
+			end: (size, titleSlot) => {
+				let storedTime: number | undefined;
+				if (size !== null) {
+					try {
+						storedTime = storage.statSync(path).mtimeMs;
+					} catch {
+						// Gone since the read: the read's size stays its witness.
+					}
+				}
+				return mintExpectedFile("read", path, size, "", titleSlot, storedTime);
+			},
+		};
+	}
+	const before = identifiedOrAbsent(storage, path);
+	return {
+		end: (size, titleSlot) => {
+			const after = identifiedOrAbsent(storage, path);
+			if (before === null && after === null && size === null)
+				return mintExpectedFile("read", path, null, "", titleSlot);
+			const unchanged =
+				before !== null &&
+				before !== UNREADABLE &&
+				after !== null &&
+				after !== UNREADABLE &&
+				after.identity === before.identity &&
+				after.size === before.size &&
+				after.size === size;
+			if (!unchanged) return mintExpectedFile("unknown", path, size, "", titleSlot);
+			return mintExpectedFile("read", path, size, after.identity, titleSlot);
+		},
+	};
+}
+
+/** How a manager takes an {@link ExpectedFile} ({@link ExpectedFileSlot.adopt}). */
+export type AdoptHow = "own" | "observed" | "unknown";
+
+/**
+ * The file a session manager expects at its session path, as one {@link ExpectedFile}. {@link adopt} is its only
+ * change, and it takes a value produced as `how` says: `own` for a value a storage call of this slot's owner returned
+ * to it ({@link receiver}), `observed` for any other value storage measured (a read, a handed-over file), `unknown`
+ * for one that proves no file.
+ *
+ * No value is adopted after a newer one, by three rules its owner keeps:
+ * - a storage call's report is adopted inside that call, under its lock, before any other write can land;
+ * - a read's value is made at the read's end ({@link readWitness}), and is `unknown` when a write overlapped the read;
+ * - an acknowledgement that returns after its call records what that call left only while the slot still holds the
+ *   very value the call reported.
+ */
+export class ExpectedFileSlot {
+	#value: ExpectedFile | undefined;
+	readonly #issued = new WeakSet<ExpectedFile>();
+
+	get value(): ExpectedFile | undefined {
+		return this.#value;
+	}
+
+	/** The value when it describes `path`. */
+	at(path: string | undefined): ExpectedFile | undefined {
+		const value = this.#value;
+		return value !== undefined && value.path === path ? value : undefined;
+	}
+
+	/**
+	 * The precondition of a whole write of `path`: the value's size and identity, or, with none for that path, no file;
+	 * the write's report goes to `received` as this owner's.
+	 */
+	writeOptions(path: string, received: (next: ExpectedFile) => void): SessionStorageWriteOptions {
+		const expected = this.at(path);
+		return {
+			expectedSize: expected ? expected.size : null,
+			expectedIdentity: expected?.identity ?? "",
+			onPublished: this.receiver(received),
+		};
+	}
+
+	/** A report callback for a storage call of this slot's owner: it hands `received` the value the call produced, as this owner's. */
+	receiver(received: (next: ExpectedFile) => void): (next: ExpectedFile) => void {
+		return next => {
+			this.#issued.add(next);
+			received(next);
+		};
+	}
+
+	/** {@link unreportedExpectedFile} of a write of this slot's owner: this owner's when the store names no files. */
+	unreported(storage: SessionStorage, path: string, size: number | null, titleSlot: boolean): ExpectedFile {
+		const next = unreportedExpectedFile(storage, path, size, titleSlot);
+		if (next.origin === "write") this.#issued.add(next);
+		return next;
+	}
+
+	/** Take `next` as the file expected at its path; returns `false`, and keeps the value held, when it may not. */
+	adopt(next: ExpectedFile, how: AdoptHow): boolean {
+		if (how === "own" ? !this.#issued.has(next) : (how === "unknown") !== (next.origin === "unknown")) return false;
+		this.#value = next;
+		return true;
+	}
+}
+
 export interface SessionStorageStat {
 	size: number;
 	mtimeMs: number;
@@ -147,8 +366,22 @@ export interface SessionStorageWriteOptions {
 	 * no files ignores it.
 	 */
 	expectedIdentity?: string;
-	/** Called under the publish lock once the write landed, with the identity of the file it published. */
-	onPublished?: (identity: string) => void;
+	/** Called under the publish lock once the write landed, with the file it left at the path. */
+	onPublished?: (next: ExpectedFile) => void;
+}
+
+/** A delete of a session file that reports the file it left at the path ({@link SessionStorage.deleteSessionWithArtifacts}). */
+export interface SessionStorageDeleteOptions {
+	/** Called once the session file is gone, with what the caller expects there now: no file. */
+	onDeleted?: (next: ExpectedFile) => void;
+}
+
+/** A move of a session file that checks and reports the file it moves ({@link SessionStorage.rename}). */
+export interface SessionStorageMoveOptions {
+	/** The file the caller expects at the source: another file there is refused (`replaced`), and nothing moves. */
+	expected: ExpectedFile;
+	/** Called under the publish lock once the file is at the destination, with the file the caller expects there. */
+	onMoved: (next: ExpectedFile) => void;
 }
 
 /**
@@ -174,6 +407,33 @@ export class SessionWriteConflictError extends Error {
 		this.actualSize = actualSize;
 		this.replaced = replaced;
 	}
+}
+
+/** A move across filesystems found its source changed during each of its copies, and moved nothing. */
+export class SessionMoveUnstableError extends Error {
+	readonly path: string;
+
+	constructor(path: string, copies: number) {
+		super(
+			`Session file ${JSON.stringify(path)} changed during each of ${copies} copies of a move; nothing was moved.`,
+		);
+		this.name = "SessionMoveUnstableError";
+		this.path = path;
+	}
+}
+
+/**
+ * The stats of the file at `source`, a move's, when it is the one `expected` names (identity and size); throws
+ * {@link SessionWriteConflictError} otherwise, and the stat's own error for a source that is gone.
+ */
+function expectedSource(source: string, expected: ExpectedFile): fs.BigIntStats {
+	const actual = fs.statSync(source, { bigint: true });
+	const size = Number(actual.size);
+	if (size !== expected.size) throw new SessionWriteConflictError(source, expected.size, size);
+	if (expected.identity === "" || fileIdentity(actual) !== expected.identity) {
+		throw new SessionWriteConflictError(source, expected.size, size, true);
+	}
+	return actual;
 }
 
 /**
@@ -549,9 +809,12 @@ export interface SessionStorage {
 	 *
 	 * File-like backends rewrite the fixed-width JSONL title slot; indexed
 	 * backends can store the semantic title fields and synthesize the slot when
-	 * reading.
+	 * reading. With `options`, file storage writes the slot only into the file
+	 * they expect, and only when it starts with a slot, under the publish lock,
+	 * and reports that file; another file, or one without a slot, is refused
+	 * with {@link SessionWriteConflictError} and nothing is written.
 	 */
-	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
+	updateSessionTitle(path: string, update: SessionTitleUpdate, options?: SessionStorageWriteOptions): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	/**
 	 * The size of the file at `path` and which file it is ({@link fileIdentity}), from one stat; throws as
@@ -830,7 +1093,12 @@ export interface SessionStorage {
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
 	writeLinesAtomic?(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void>;
-	rename(path: string, nextPath: string): Promise<void>;
+	/**
+	 * Move `path` to `nextPath`. With `options`, file storage moves only the file they expect, under the source's
+	 * publish lock, and reports it at the destination; a rename across filesystems fails with `EXDEV` as it does
+	 * without them (see {@link FileSessionStorage.moveAcrossDevices}).
+	 */
+	rename(path: string, nextPath: string, options?: SessionStorageMoveOptions): Promise<void>;
 	/**
 	 * {@link rename} that never replaces: when `nextPath` is taken, including
 	 * by another client of a shared store while the rename runs, it rejects
@@ -839,7 +1107,7 @@ export interface SessionStorage {
 	 */
 	renameNoReplace?(path: string, nextPath: string): Promise<void>;
 	unlink(path: string): Promise<void>;
-	deleteSessionWithArtifacts(sessionPath: string): Promise<void>;
+	deleteSessionWithArtifacts(sessionPath: string, options?: SessionStorageDeleteOptions): Promise<void>;
 	/**
 	 * Run a synchronous session mutation under the backend's cross-process
 	 * lock. Optional because only backends with a process-shared lock can
@@ -932,16 +1200,25 @@ export interface SessionStorage {
 	 * accepts the current session content. Optional because backends without a
 	 * cross-process conditional-delete primitive must skip opportunistic GC.
 	 */
-	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
+	deleteSessionWithArtifactsIf?(
+		sessionPath: string,
+		shouldDelete: (content: string) => boolean,
+		options?: SessionStorageDeleteOptions,
+	): Promise<boolean>;
 	/**
-	 * `expectedIdentity`, on a store that names its files ({@link identifySync}), gives the identity the file at the
-	 * path must have when an append lands, read under the writer's publish lock: an append that finds another file
-	 * there throws {@link SessionWriteConflictError} (`replaced`) and writes nothing. A store that names no files
-	 * ignores it.
+	 * `expected`, on a store that names its files ({@link identifySync}), gives the file the path must hold when an
+	 * append lands, read under the writer's publish lock: an append that finds another file there, or none expected,
+	 * throws {@link SessionWriteConflictError} (`replaced`) and writes nothing. `onAppended` then gets the file the
+	 * append left, measured under that lock. A store that names no files ignores both.
 	 */
 	openWriter(
 		path: string,
-		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; expectedIdentity?: () => string },
+		options?: {
+			flags?: "a" | "w";
+			onError?: (err: Error) => void;
+			expected?: () => ExpectedFile | undefined;
+			onAppended?: (next: ExpectedFile) => void;
+		},
 	): SessionStorageWriter;
 	/**
 	 * Wait for every backing write scheduled by this storage to become durably
@@ -1032,7 +1309,10 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	#heldIdentity: { ino: bigint; dev: bigint } | undefined;
 	#fpath: string;
 	#publishLock: ((append: () => void, landed: () => boolean) => void) | undefined;
-	#expectedIdentity: (() => string) | undefined;
+	#expected: (() => ExpectedFile | undefined) | undefined;
+	#onAppended: ((next: ExpectedFile) => void) | undefined;
+	/** The file the append under way checked at the path, which its report names. */
+	#appendingTo: { identity: string; expected: ExpectedFile } | undefined;
 	#closed = false;
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
@@ -1042,13 +1322,15 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		options?: {
 			flags?: "a" | "w";
 			onError?: (err: Error) => void;
-			expectedIdentity?: () => string;
+			expected?: () => ExpectedFile | undefined;
+			onAppended?: (next: ExpectedFile) => void;
 			publishLock?: (append: () => void, landed: () => boolean) => void;
 		},
 	) {
 		this.#fpath = fpath;
 		this.#publishLock = options?.publishLock;
-		this.#expectedIdentity = options?.expectedIdentity;
+		this.#expected = options?.expected;
+		this.#onAppended = options?.onAppended;
 		this.#onError = options?.onError;
 		const flags = options?.flags ?? "a";
 		// Ensure parent directory exists
@@ -1078,20 +1360,20 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * writer's descriptor on the orphaned previous inode, where the append would
 	 * be silently lost. Under the publish lock no cooperating replacement can
 	 * interleave, so re-open the live path when its identity changed. A file at
-	 * the path other than the one the session expects (`expectedIdentity`, from
-	 * a by-name stat as the session took it) is neither followed nor written:
-	 * the append throws {@link SessionWriteConflictError} (`replaced`).
+	 * the path other than the one the session expects (`expected`, compared with
+	 * a by-name stat, as storage takes every identity) is neither followed nor
+	 * written: the append throws {@link SessionWriteConflictError} (`replaced`).
 	 *
 	 * Returns the size of the descriptor the next write appends to: while the
 	 * path still names the held file, the one path identity read serves both the
 	 * identity check and the append rollback point.
 	 */
 	#reopenIfReplaced(): number {
+		this.#appendingTo = undefined;
 		const held = this.#heldFile();
 		const live = statPathByHandle(this.#fpath);
 		if (!live) return fs.fstatSync(this.#fd).size;
-		const expected = this.#expectedIdentity?.();
-		if (expected !== undefined) {
+		if (this.#expected) {
 			let named: fs.BigIntStats;
 			try {
 				named = fs.statSync(this.#fpath, { bigint: true });
@@ -1099,10 +1381,13 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 				if (isEnoent(err)) return fs.fstatSync(this.#fd).size;
 				throw err;
 			}
-			if (fileIdentity(named) !== expected) {
+			const expected = this.#expected();
+			const identity = fileIdentity(named);
+			if (expected === undefined || identity !== expected.identity) {
 				const size = Number(named.size);
 				throw new SessionWriteConflictError(this.#fpath, size, size, true);
 			}
+			this.#appendingTo = { identity, expected };
 		}
 		if (live.ino === held.ino && live.dev === held.dev) return Number(live.size);
 		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
@@ -1194,7 +1479,15 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		try {
 			if (this.#publishLock) {
 				this.#publishLock(
-					() => this.#writeNow(line, this.#reopenIfReplaced()),
+					() => {
+						this.#writeNow(line, this.#reopenIfReplaced());
+						const appendedTo = this.#appendingTo;
+						if (appendedTo && this.#onAppended) {
+							const size = fs.fstatSync(this.#fd).size;
+							const { identity, expected } = appendedTo;
+							this.#onAppended(mintExpectedFile("write", this.#fpath, size, identity, expected.titleSlot));
+						}
+					},
 					() => this.#holdsLivePath(),
 				);
 			} else {
@@ -1808,6 +2101,49 @@ function writeAt(fd: number, buffer: Uint8Array, position: number): Promise<numb
 	return promise;
 }
 
+/** `lines`, passed on as they are read, and whether the first of them, once read, is a title slot. */
+function noteTitleSlot(lines: Iterable<string>): { lines: Iterable<string>; titleSlot: () => boolean } {
+	let first: string | undefined;
+	function* noting(): Generator<string> {
+		for (const line of lines) {
+			first ??= line;
+			yield line;
+		}
+	}
+	return { lines: noting(), titleSlot: () => first !== undefined && parseTitleSlotFromContent(first) !== undefined };
+}
+
+/** Write `slot`, a serialized title slot, over the first bytes of the file at `fpath`. */
+function writeTitleSlotInPlace(fpath: string, slot: Buffer): void {
+	const fd = fs.openSync(fpath, "r+");
+	try {
+		let offset = 0;
+		while (offset < slot.length) {
+			const written = fs.writeSync(fd, slot, offset, slot.length - offset, offset);
+			if (written === 0) {
+				throw new Error("Short write");
+			}
+			offset += written;
+		}
+	} catch (err) {
+		throw toError(err);
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/** Whether the file at `fpath` starts with a title slot. */
+function fileStartsWithTitleSlot(fpath: string): boolean {
+	const fd = fs.openSync(fpath, "r");
+	try {
+		const head = Buffer.alloc(SESSION_TITLE_SLOT_BYTES);
+		const read = fs.readSync(fd, head, 0, head.length, 0);
+		return parseTitleSlotFromContent(head.toString("utf-8", 0, read)) !== undefined;
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
 /** Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation. */
 function writeLinesToFileSync(target: string, lines: Iterable<string>): void {
 	const fd = fs.openSync(target, "w");
@@ -1879,9 +2215,10 @@ async function* readFileWindow(path: string, fromByte: number, limit: number): A
 export class FileSessionStorage implements SessionStorage {
 	readonly crossesWorkerBoundary = true;
 
-	#assertExpected(fpath: string, options: SessionStorageWriteOptions | undefined): void {
+	/** Check `options`' precondition against the file at `fpath`, under its publish lock; returns that file's stats. */
+	#assertExpected(fpath: string, options: SessionStorageWriteOptions | undefined): fs.BigIntStats | undefined {
 		const expectedSize = options?.expectedSize;
-		if (expectedSize === undefined) return;
+		if (expectedSize === undefined) return undefined;
 		let actual: fs.BigIntStats | undefined;
 		try {
 			actual = fs.statSync(fpath, { bigint: true });
@@ -1896,11 +2233,22 @@ export class FileSessionStorage implements SessionStorage {
 		if (actual && expectedIdentity !== undefined && fileIdentity(actual) !== expectedIdentity) {
 			throw new SessionWriteConflictError(fpath, expectedSize, actualSize, true);
 		}
+		return actual;
 	}
 
-	/** {@link SessionStorageWriteOptions.onPublished} of the file a publish just renamed to `target`. */
-	#reportPublished(target: string, options: SessionStorageWriteOptions | undefined): void {
-		options?.onPublished?.(fileIdentity(fs.statSync(target, { bigint: true })));
+	/**
+	 * {@link SessionStorageWriteOptions.onPublished} of the staged file `staged` describes, which a publish to `fpath`
+	 * just renamed into place: its stats were taken by its private name before the rename, so no file renamed over the
+	 * path after it can stand in for it.
+	 */
+	#reportPublished(
+		fpath: string,
+		staged: fs.BigIntStats | undefined,
+		titleSlot: boolean,
+		options: SessionStorageWriteOptions | undefined,
+	): void {
+		if (!staged || !options?.onPublished) return;
+		options.onPublished(mintExpectedFile("write", fpath, Number(staged.size), fileIdentity(staged), titleSlot));
 	}
 
 	#publishLockPath(fpath: string): string {
@@ -2176,7 +2524,12 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	writeTextSync(fpath: string, content: string, options?: SessionStorageWriteOptions): void {
-		this.#publishSync(fpath, tempPath => fs.writeFileSync(tempPath, content), options);
+		this.#publishSync(
+			fpath,
+			tempPath => fs.writeFileSync(tempPath, content),
+			() => parseTitleSlotFromContent(content) !== undefined,
+			options,
+		);
 	}
 
 	/**
@@ -2189,13 +2542,18 @@ export class FileSessionStorage implements SessionStorage {
 			this.writeTextSync(fpath, Array.from(lines).join(""), options);
 			return;
 		}
-		this.#publishSync(fpath, tempPath => writeLinesToFileSync(tempPath, lines), options);
+		const noted = noteTitleSlot(lines);
+		this.#publishSync(fpath, tempPath => writeLinesToFileSync(tempPath, noted.lines), noted.titleSlot, options);
 	}
 
-	/** Stage a body via `stage` at a fresh temp path beside `fpath`, then check freshness and rename it in. */
+	/**
+	 * Stage a body via `stage` at a fresh temp path beside `fpath`, then check freshness and rename it in; `titleSlot`
+	 * says, once it is staged, whether the body starts with a title slot.
+	 */
 	#publishSync(
 		fpath: string,
 		stage: (tempPath: string) => void,
+		titleSlot: () => boolean,
 		options: SessionStorageWriteOptions | undefined,
 	): void {
 		// A symlinked transcript is rewritten through its referent: the rename
@@ -2217,13 +2575,14 @@ export class FileSessionStorage implements SessionStorage {
 		try {
 			this.#withPublishLock(target, () => {
 				this.#assertExpected(target, options);
+				const staged = options?.onPublished ? fs.statSync(tempPath, { bigint: true }) : undefined;
 				try {
 					this.renameSync(tempPath, target);
 				} catch (err) {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
 					this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
 				}
-				this.#reportPublished(target, options);
+				this.#reportPublished(fpath, staged, titleSlot(), options);
 			});
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
@@ -2231,23 +2590,28 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
-		const fd = fs.openSync(fpath, "r+");
-		try {
-			const buf = Buffer.from(serializeTitleSlot(update), "utf-8");
-			let offset = 0;
-			while (offset < buf.length) {
-				const written = fs.writeSync(fd, buf, offset, buf.length - offset, offset);
-				if (written === 0) {
-					throw new Error("Short write");
-				}
-				offset += written;
-			}
-		} catch (err) {
-			throw toError(err);
-		} finally {
-			fs.closeSync(fd);
+	async updateSessionTitle(
+		fpath: string,
+		update: SessionTitleUpdate,
+		options?: SessionStorageWriteOptions,
+	): Promise<void> {
+		const slot = Buffer.from(serializeTitleSlot(update), "utf-8");
+		if (!options) {
+			writeTitleSlotInPlace(fpath, slot);
+			return;
 		}
+		const target = sessionPublishTarget(fpath);
+		this.#withPublishLock(target, () => {
+			const actual = this.#assertExpected(target, options);
+			if (!actual) throw new SessionWriteConflictError(fpath, options.expectedSize ?? null, null);
+			// A file without a slot starts with its header where the slot would go.
+			if (!fileStartsWithTitleSlot(target)) {
+				const size = Number(actual.size);
+				throw new SessionWriteConflictError(fpath, size, size, true);
+			}
+			writeTitleSlotInPlace(target, slot);
+			options.onPublished?.(mintExpectedFile("write", fpath, Number(actual.size), fileIdentity(actual), true));
+		});
 	}
 
 	statSync(path: string): SessionStorageStat {
@@ -2425,7 +2789,12 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	async writeTextAtomic(fpath: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-		await this.#publishAtomic(fpath, tempPath => fs.promises.writeFile(tempPath, content), options);
+		await this.#publishAtomic(
+			fpath,
+			tempPath => fs.promises.writeFile(tempPath, content),
+			() => parseTitleSlotFromContent(content) !== undefined,
+			options,
+		);
 	}
 
 	/**
@@ -2437,13 +2806,15 @@ export class FileSessionStorage implements SessionStorage {
 		if (this.writeTextAtomic !== FileSessionStorage.prototype.writeTextAtomic) {
 			return this.writeTextAtomic(fpath, Array.from(lines).join(""), options);
 		}
-		await this.#publishAtomic(fpath, tempPath => writeLinesToFile(tempPath, lines), options);
+		const noted = noteTitleSlot(lines);
+		await this.#publishAtomic(fpath, tempPath => writeLinesToFile(tempPath, noted.lines), noted.titleSlot, options);
 	}
 
 	/** Async {@link #publishSync}: stages via `stage`, then guard-checks and publishes without yielding. */
 	async #publishAtomic(
 		fpath: string,
 		stage: (tempPath: string) => Promise<void>,
+		titleSlot: () => boolean,
 		options: WriteTextAtomicOptions | undefined,
 	): Promise<void> {
 		// As {@link #publishSync}: a symlinked transcript is rewritten through
@@ -2472,13 +2843,14 @@ export class FileSessionStorage implements SessionStorage {
 			// interleave, and appenders re-open a replaced path before writing.
 			this.#withPublishLock(target, () => {
 				this.#assertExpected(target, options);
+				const staged = options?.onPublished ? fs.statSync(tempPath, { bigint: true }) : undefined;
 				try {
 					this.renameSync(tempPath, target);
 				} catch (err) {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
 					if (!this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard)) return;
 				}
-				this.#reportPublished(target, options);
+				this.#reportPublished(fpath, staged, titleSlot(), options);
 			});
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
@@ -2578,12 +2950,72 @@ export class FileSessionStorage implements SessionStorage {
 		return true;
 	}
 
-	async rename(path: string, nextPath: string): Promise<void> {
+	async rename(from: string, to: string, options?: SessionStorageMoveOptions): Promise<void> {
+		if (!options) {
+			try {
+				await fs.promises.rename(from, to);
+			} catch (err) {
+				throw toError(err);
+			}
+			return;
+		}
+		const move = (): void => {
+			const source = expectedSource(from, options.expected);
+			this.renameSync(from, to);
+			const { titleSlot } = options.expected;
+			options.onMoved(mintExpectedFile("write", to, Number(source.size), fileIdentity(source), titleSlot));
+		};
 		try {
-			await fs.promises.rename(path, nextPath);
+			this.#withVacatingPublishLock(sessionPublishTarget(from), move);
 		} catch (err) {
 			throw toError(err);
 		}
+	}
+
+	/**
+	 * Move the session file `from` to `to` on another filesystem, where a rename fails with `EXDEV`, by copying it
+	 * ({@link moveFileAcrossDevices}). Only the file `options.expected` names is copied: another one at the source is
+	 * refused with {@link SessionWriteConflictError} (`replaced`). A source that changed during each of `maxCopies`
+	 * copies is refused with {@link SessionMoveUnstableError}. Either refusal moves nothing. The last step runs under
+	 * the source's publish lock ({@link #withVacatingPublishLock}), and the copy is reported as stats of its private
+	 * staging name took it, before its link at `to`: a file renamed over `to` after that link is another file to the
+	 * caller.
+	 */
+	async moveAcrossDevices(from: string, to: string, options: SessionStorageMoveOptions & { maxCopies: number }) {
+		const { expected } = options;
+		await moveFileAcrossDevices(from, to, {
+			checkSource: (source, attempt) => {
+				if (attempt > options.maxCopies) throw new SessionMoveUnstableError(from, options.maxCopies);
+				if (expected.identity !== "" && fileIdentity(source) === expected.identity) return;
+				const size = Number(source.size);
+				throw new SessionWriteConflictError(from, size, size, true);
+			},
+			lock: step => this.#withVacatingPublishLock(sessionPublishTarget(from), step),
+			moved: staged =>
+				options.onMoved(
+					mintExpectedFile("write", to, Number(staged.size), fileIdentity(staged), expected.titleSlot),
+				),
+		});
+	}
+
+	/**
+	 * {@link #withPublishLock} for a `step` that moves the file at `fpath` away. The gate sidecar of a path that holds
+	 * no file once the step ran is removed while the gate is still held, so a move leaves the directory it vacated
+	 * without a sidecar of the file it took away (a move undone leaves its destination empty). Only a writer of
+	 * `fpath`, where no file is any more, can be waiting on that sidecar, and the lockfile layer still keeps it apart
+	 * from a writer that makes the sidecar again.
+	 */
+	#withVacatingPublishLock(fpath: string, step: () => void): void {
+		const gatePath = this.#osGatePath(this.#publishLockPath(fpath));
+		this.#withPublishLock(fpath, () => {
+			step();
+			if (fs.existsSync(fpath)) return;
+			try {
+				fs.unlinkSync(gatePath);
+			} catch {
+				// A platform that keeps the name of an open file (Windows) keeps the sidecar, which stays inert.
+			}
+		});
 	}
 
 	unlink(path: string): Promise<void> {
@@ -2598,7 +3030,12 @@ export class FileSessionStorage implements SessionStorage {
 
 	openWriter(
 		fpath: string,
-		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; expectedIdentity?: () => string },
+		options?: {
+			flags?: "a" | "w";
+			onError?: (err: Error) => void;
+			expected?: () => ExpectedFile | undefined;
+			onAppended?: (next: ExpectedFile) => void;
+		},
 	): SessionStorageWriter {
 		const lockPath = this.#publishLockPath(fpath);
 		const gatePath = this.#osGatePath(lockPath);
@@ -2627,14 +3064,6 @@ export class FileSessionStorage implements SessionStorage {
 			replaced = true;
 		});
 		return replaced;
-	}
-
-	/**
-	 * Run the synchronous `step` under the cross-process publish lock of `fpath`, which every publish and append of
-	 * it takes. Throws {@link SessionLockError} while another writer holds the lock.
-	 */
-	withPublishLockSync(fpath: string, step: () => void): void {
-		this.#withPublishLock(fpath, step);
 	}
 
 	/**
@@ -2718,12 +3147,17 @@ export class FileSessionStorage implements SessionStorage {
 	 * Conditionally delete under the same cross-process lock used by the first
 	 * durable append to a draft-only session.
 	 */
-	deleteSessionWithArtifactsIf(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean> {
+	deleteSessionWithArtifactsIf(
+		sessionPath: string,
+		shouldDelete: (content: string) => boolean,
+		options?: SessionStorageDeleteOptions,
+	): Promise<boolean> {
 		const deleted = this.withSessionFileLockSync(sessionPath, () => {
 			const content = fs.readFileSync(sessionPath, "utf-8");
 			if (!shouldDelete(content)) return false;
 
 			fs.unlinkSync(sessionPath);
+			options?.onDeleted?.(absentExpectedFile(sessionPath));
 			const artifactsDir = sessionPath.slice(0, -6);
 			try {
 				fs.rmSync(artifactsDir, { recursive: true, force: true });
@@ -2743,9 +3177,10 @@ export class FileSessionStorage implements SessionStorage {
 	 * Delete a session file and its artifacts directory.
 	 * Artifacts are stored in a sibling directory with the same name minus .jsonl extension.
 	 */
-	async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
+	async deleteSessionWithArtifacts(sessionPath: string, options?: SessionStorageDeleteOptions): Promise<void> {
 		// Delete the session file itself
 		await this.unlink(sessionPath);
+		options?.onDeleted?.(absentExpectedFile(sessionPath));
 
 		// Compute artifacts directory: /path/to/session.jsonl -> /path/to/session
 		const artifactsDir = sessionPath.slice(0, -6);

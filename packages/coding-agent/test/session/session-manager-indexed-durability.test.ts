@@ -201,17 +201,15 @@ describe("SessionManager + indexed backend durability", () => {
 		const { backend, storage, manager } = await makeManager();
 		const sessionFile = manager.getSessionFile();
 		if (!sessionFile) throw new Error("expected a session file");
-		const before = manager.captureState().expectedDiskSize;
+		const before = manager.getExpectedFile()?.size;
 
 		manager.appendMessage({ role: "user", content: "queued turn", timestamp: Date.now() });
 		// The publish is still on the wire: the durable record must not lead it.
-		expect(manager.captureState().expectedDiskSize).toBe(before);
+		expect(manager.getExpectedFile()?.size).toBe(before);
 
 		await manager.flush();
 		await storage.drain();
-		expect(manager.captureState().expectedDiskSize).toBe(
-			Buffer.byteLength(backend.files.get(sessionFile) ?? "", "utf8"),
-		);
+		expect(manager.getExpectedFile()?.size).toBe(Buffer.byteLength(backend.files.get(sessionFile) ?? "", "utf8"));
 		await manager.close();
 	});
 
@@ -266,7 +264,7 @@ describe("SessionManager + indexed backend durability", () => {
 		const body = backend.files.get(sessionFile) ?? "";
 		expect(body).toContain("durable turn");
 		expect(body).toContain("recovered turn");
-		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
+		expect(manager.getExpectedFile()?.size).toBe(Buffer.byteLength(body, "utf8"));
 		await manager.close();
 	});
 
@@ -283,7 +281,7 @@ describe("SessionManager + indexed backend durability", () => {
 		const body = backend.files.get(sessionFile) ?? "";
 		expect(body).toContain("hot turn");
 		expect(body).toContain("probe");
-		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
+		expect(manager.getExpectedFile()?.size).toBe(Buffer.byteLength(body, "utf8"));
 		await manager.close();
 	});
 
@@ -312,7 +310,7 @@ describe("SessionManager + indexed backend durability", () => {
 		const body = backend.files.get(sessionFile) ?? "";
 		expect(body).toContain("first turn");
 		expect(body).toContain("second turn");
-		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
+		expect(manager.getExpectedFile()?.size).toBe(Buffer.byteLength(body, "utf8"));
 		await manager.close();
 	});
 
@@ -330,7 +328,7 @@ describe("SessionManager + indexed backend durability", () => {
 		// until the backend confirms.
 		backend.failWrites = 1;
 		manager.appendMessage(assistantMessage("first turn"));
-		expect(manager.captureState().expectedDiskSize).toBeNull();
+		expect(manager.getExpectedFile()?.size ?? null).toBeNull();
 		expect(manager.captureState().onDisk).toBe(false);
 
 		// The racing turn must not land as a bare append on the unconfirmed
@@ -343,7 +341,7 @@ describe("SessionManager + indexed backend durability", () => {
 
 		// The rejected publish realigns to confirmed state, and the backend
 		// holds no bare append from the race.
-		expect(manager.captureState().expectedDiskSize).toBeNull();
+		expect(manager.getExpectedFile()?.size ?? null).toBeNull();
 		expect(backend.files.get(sessionFile)).toBeUndefined();
 
 		// Recovery converges: the full transcript publishes once the backend
@@ -356,7 +354,7 @@ describe("SessionManager + indexed backend durability", () => {
 		expect(body).toContain("first turn");
 		expect(body).toContain("second turn");
 		expect(body).toContain("third turn");
-		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
+		expect(manager.getExpectedFile()?.size).toBe(Buffer.byteLength(body, "utf8"));
 		await manager.close();
 	});
 	it("rolls back a chained indexed append failure instead of stranding later rewrites", async () => {
@@ -390,7 +388,7 @@ describe("SessionManager + indexed backend durability", () => {
 		expect(body).toContain("first queued turn");
 		expect(body).toContain("second queued turn");
 		expect(body).toContain("healer turn");
-		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
+		expect(manager.getExpectedFile()?.size).toBe(Buffer.byteLength(body, "utf8"));
 		await manager.close();
 	});
 
@@ -451,7 +449,7 @@ describe("SessionManager + indexed backend durability", () => {
 		for (const turn of ["fenced append", "after fenced append", "later turn 1", "later turn 2"]) {
 			expect(body).toContain(turn);
 		}
-		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
+		expect(manager.getExpectedFile()?.size).toBe(Buffer.byteLength(body, "utf8"));
 		await manager.close();
 	});
 

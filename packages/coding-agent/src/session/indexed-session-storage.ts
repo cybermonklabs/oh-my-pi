@@ -4,6 +4,7 @@ import { ConcatSink, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
+	absentExpectedFile,
 	artifactsKeyPrefix,
 	byteLimit,
 	byteOffset,
@@ -11,6 +12,7 @@ import {
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	type SessionStorage,
+	type SessionStorageDeleteOptions,
 	type SessionStorageScope,
 	type SessionStorageStat,
 	type SessionStorageWriter,
@@ -2220,7 +2222,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		});
 	}
 
-	async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
+	async deleteSessionWithArtifacts(sessionPath: string, options?: SessionStorageDeleteOptions): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		const artifactsDir = sessionPath.slice(0, -6);
 		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
@@ -2254,6 +2256,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			try {
 				await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), { trackDrain: false });
 				for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
+				options?.onDeleted?.(absentExpectedFile(sessionPath));
 			} catch (err) {
 				// A failed removal restores every index entry, even when the backend
 				// already deleted the content (the reply was lost): the session

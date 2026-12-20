@@ -232,7 +232,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				kept: ["older0", "older1", "older2", "recovered after the rate limit"].map(text =>
 					stored?.content.includes(text),
 				),
-				expectsWhatIsStored: manager.captureState().expectedDiskSize === stored?.byteLen,
+				expectsWhatIsStored: manager.getExpectedFile()?.size === stored?.byteLen,
 				notices: notices.map(notice => notice.reason),
 			}).toEqual({
 				retried: [true],

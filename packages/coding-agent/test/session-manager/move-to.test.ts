@@ -8,12 +8,28 @@ import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-l
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { stripOuterDoubleQuotes } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 
 // -- helpers ----------------------------------------------------------------
 
 import { makeAssistantMessage } from "./helpers";
+
+/**
+ * Make the renames of the session files `from` fail as a rename across two filesystems does (`EXDEV`), so a move
+ * copies them. File storage renames a session file it moves under its publish lock, synchronously.
+ */
+function crossDeviceRenames(...from: string[]) {
+	const renameSync = fs.renameSync.bind(fs);
+	return spyOn(fs, "renameSync").mockImplementation((source, target) => {
+		if (from.includes(source.toString())) throw Object.assign(new Error("cross-device move"), { code: "EXDEV" });
+		return renameSync(source, target);
+	});
+}
+
+/** File storage's move of a session file, which a test wraps to pause once the rename landed. */
+const storageRename = FileSessionStorage.prototype.rename;
 
 function getHeader(entries: unknown[]): SessionHeader | undefined {
 	return entries.find(
@@ -118,8 +134,9 @@ describe("SessionManager.moveTo", () => {
 		await Bun.write(path.join(oldArtifacts, "child", "2.bash.log"), "nested output");
 		const rename = fs.promises.rename.bind(fs.promises);
 		const link = fs.promises.link.bind(fs.promises);
+		const sessionRenameSpy = crossDeviceRenames(oldFile);
 		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
-			if (from.toString() === oldFile || from.toString().startsWith(oldArtifacts)) {
+			if (from.toString().startsWith(oldArtifacts)) {
 				throw Object.assign(new Error("cross-device move"), { code: "EXDEV" });
 			}
 			return rename(from, to);
@@ -134,6 +151,7 @@ describe("SessionManager.moveTo", () => {
 			await session.moveTo(cwdB);
 		} finally {
 			renameSpy.mockRestore();
+			sessionRenameSpy.mockRestore();
 			linkSpy.mockRestore();
 		}
 		const newFile = session.getSessionFile()!;
@@ -153,11 +171,7 @@ describe("SessionManager.moveTo", () => {
 		await fsp.mkdir(destinationDir);
 		const destination = path.join(destinationDir, path.basename(oldFile));
 		await Bun.write(destination, "another session");
-		const rename = fs.promises.rename.bind(fs.promises);
-		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
-			if (from.toString() === oldFile) throw Object.assign(new Error("cross-device move"), { code: "EXDEV" });
-			return rename(from, to);
-		});
+		const renameSpy = crossDeviceRenames(oldFile);
 		try {
 			await expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow();
 		} finally {
@@ -174,13 +188,9 @@ describe("SessionManager.moveTo", () => {
 		const session = SessionManager.create(cwdA, path.join(testAgentDir, "custom"));
 		await session.ensureOnDisk();
 		const oldFile = session.getSessionFile()!;
-		const rename = fs.promises.rename.bind(fs.promises);
 		const copyFile = fs.promises.copyFile.bind(fs.promises);
 		let appended = false;
-		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
-			if (from.toString() === oldFile) throw Object.assign(new Error("cross-device move"), { code: "EXDEV" });
-			return rename(from, to);
-		});
+		const renameSpy = crossDeviceRenames(oldFile);
 		const copySpy = spyOn(fs.promises, "copyFile").mockImplementation(async (from, to, flags) => {
 			await copyFile(from, to, flags);
 			if (from.toString() === oldFile && !appended) {
@@ -217,10 +227,8 @@ describe("SessionManager.moveTo", () => {
 		const destinationDir = path.join(testAgentDir, "destination");
 		const destinationFile = path.join(destinationDir, path.basename(oldFile));
 		const rename = fs.promises.rename.bind(fs.promises);
+		const sessionRenameSpy = crossDeviceRenames(oldFile, destinationFile);
 		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
-			if (from.toString() === oldFile || from.toString() === destinationFile) {
-				throw Object.assign(new Error("cross-device move"), { code: "EXDEV" });
-			}
 			if (from.toString() === oldArtifacts) {
 				throw Object.assign(new Error("artifact move denied"), { code: "EACCES" });
 			}
@@ -230,6 +238,7 @@ describe("SessionManager.moveTo", () => {
 			await expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow("artifact move denied");
 		} finally {
 			renameSpy.mockRestore();
+			sessionRenameSpy.mockRestore();
 		}
 		expect(session.getSessionFile()).toBe(oldFile);
 		expect(getHeader(await loadEntriesFromFile(oldFile))?.cwd).toBe(cwdA);
@@ -243,12 +252,8 @@ describe("SessionManager.moveTo", () => {
 		await session.ensureOnDisk();
 		const oldFile = session.getSessionFile()!;
 		const destinationDir = path.join(testAgentDir, "destination");
-		const rename = fs.promises.rename.bind(fs.promises);
 		const unlink = fs.unlinkSync.bind(fs);
-		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
-			if (from.toString() === oldFile) throw Object.assign(new Error("cross-device move"), { code: "EXDEV" });
-			return rename(from, to);
-		});
+		const renameSpy = crossDeviceRenames(oldFile);
 		const unlinkSpy = spyOn(fs, "unlinkSync").mockImplementation(file => {
 			if (file.toString() === oldFile) throw Object.assign(new Error("source removal denied"), { code: "EACCES" });
 			return unlink(file);
@@ -456,13 +461,14 @@ describe("SessionManager.moveTo", () => {
 
 		const renameFinished = Promise.withResolvers<void>();
 		const allowMoveToResume = Promise.withResolvers<void>();
-		const rename = fs.promises.rename.bind(fs.promises);
-		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
-			await rename(source, target);
-			if (path.resolve(source.toString()) !== path.resolve(oldFile)) return;
-			renameFinished.resolve();
-			await allowMoveToResume.promise;
-		});
+		const renameSpy = spyOn(FileSessionStorage.prototype, "rename").mockImplementation(
+			async function (this: FileSessionStorage, source, target, options) {
+				await storageRename.call(this, source, target, options);
+				if (path.resolve(source) !== path.resolve(oldFile)) return;
+				renameFinished.resolve();
+				await allowMoveToResume.promise;
+			},
+		);
 
 		try {
 			const move = session.moveTo(cwdB);
@@ -499,13 +505,14 @@ describe("SessionManager.moveTo", () => {
 
 		const renameFinished = Promise.withResolvers<void>();
 		const allowMoveToResume = Promise.withResolvers<void>();
-		const rename = fs.promises.rename.bind(fs.promises);
-		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
-			await rename(source, target);
-			if (path.resolve(source.toString()) !== path.resolve(oldFile)) return;
-			renameFinished.resolve();
-			await allowMoveToResume.promise;
-		});
+		const renameSpy = spyOn(FileSessionStorage.prototype, "rename").mockImplementation(
+			async function (this: FileSessionStorage, source, target, options) {
+				await storageRename.call(this, source, target, options);
+				if (path.resolve(source) !== path.resolve(oldFile)) return;
+				renameFinished.resolve();
+				await allowMoveToResume.promise;
+			},
+		);
 
 		try {
 			const move = session.moveTo(cwdB);
@@ -545,13 +552,14 @@ describe("SessionManager.moveTo", () => {
 
 		const renameFinished = Promise.withResolvers<void>();
 		const allowMoveToResume = Promise.withResolvers<void>();
-		const rename = fs.promises.rename.bind(fs.promises);
-		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
-			await rename(source, target);
-			if (path.resolve(source.toString()) !== path.resolve(oldFile)) return;
-			renameFinished.resolve();
-			await allowMoveToResume.promise;
-		});
+		const renameSpy = spyOn(FileSessionStorage.prototype, "rename").mockImplementation(
+			async function (this: FileSessionStorage, source, target, options) {
+				await storageRename.call(this, source, target, options);
+				if (path.resolve(source) !== path.resolve(oldFile)) return;
+				renameFinished.resolve();
+				await allowMoveToResume.promise;
+			},
+		);
 
 		try {
 			const move = session.moveTo(cwdB);
@@ -609,13 +617,14 @@ describe("SessionManager.moveTo", () => {
 
 		const renameFinished = Promise.withResolvers<{ dest: string }>();
 		const allowMoveToResume = Promise.withResolvers<void>();
-		const rename = fs.promises.rename.bind(fs.promises);
-		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
-			await rename(source, target);
-			if (path.resolve(source.toString()) !== path.resolve(oldFile)) return;
-			renameFinished.resolve({ dest: path.resolve(target.toString()) });
-			await allowMoveToResume.promise;
-		});
+		const renameSpy = spyOn(FileSessionStorage.prototype, "rename").mockImplementation(
+			async function (this: FileSessionStorage, source, target, options) {
+				await storageRename.call(this, source, target, options);
+				if (path.resolve(source) !== path.resolve(oldFile)) return;
+				renameFinished.resolve({ dest: path.resolve(target) });
+				await allowMoveToResume.promise;
+			},
+		);
 
 		let dest = "";
 		try {
@@ -984,12 +993,9 @@ describe("SessionManager.moveTo", () => {
 		await session.saveArtifact("keep me", "bash");
 
 		const realRename = fs.promises.rename.bind(fs.promises);
+		const sessionRenameSpy = crossDeviceRenames(oldFile);
 		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
-			const resolvedSource = path.resolve(source.toString());
-			if (resolvedSource === path.resolve(oldFile)) {
-				throw Object.assign(new Error("EXDEV: cross-device link not permitted"), { code: "EXDEV" });
-			}
-			if (resolvedSource === path.resolve(oldArtifactsDir)) {
+			if (path.resolve(source.toString()) === path.resolve(oldArtifactsDir)) {
 				throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
 			}
 			return realRename(source, target);
@@ -998,6 +1004,7 @@ describe("SessionManager.moveTo", () => {
 			await expect(session.moveTo(cwdB)).rejects.toThrow("EACCES");
 		} finally {
 			renameSpy.mockRestore();
+			sessionRenameSpy.mockRestore();
 		}
 
 		expect(fs.existsSync(oldFile)).toBe(true);

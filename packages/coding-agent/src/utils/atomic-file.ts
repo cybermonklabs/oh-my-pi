@@ -161,7 +161,9 @@ export function writeFileAtomicallySync(filePath: string, content: string, mode:
  *   check that the source is still the file copied, the link at `destination`
  *   (which never replaces a file there) and the source's removal, so no writer
  *   that takes that lock can put a file at the source in between.
- * - `moved` gets the by-name stats of the copy at `destination`, in that step.
+ * - `moved` gets the stats of the copy, taken by its private staging name in that
+ *   step before the link: the file at `destination` once it is linked, which no
+ *   file renamed over `destination` afterwards can stand in for.
  */
 export async function moveFileAcrossDevices(
 	source: string,
@@ -169,7 +171,7 @@ export async function moveFileAcrossDevices(
 	hooks: {
 		checkSource: (stats: fs.BigIntStats, attempt: number) => void;
 		lock: (step: () => void) => void;
-		moved: (copy: fs.BigIntStats) => void;
+		moved: (staged: fs.BigIntStats) => void;
 	},
 ): Promise<void> {
 	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
@@ -198,16 +200,15 @@ export async function moveFileAcrossDevices(
 				) {
 					return;
 				}
+				const staged = fs.statSync(staging, { bigint: true });
 				fs.linkSync(staging, destination);
-				// By name, as the caller's other stats of the file are taken: a handle's can name it otherwise (FSLogix).
-				const copy = fs.statSync(destination, { bigint: true });
 				try {
 					fs.unlinkSync(source);
 				} catch (error) {
 					fs.unlinkSync(destination);
 					throw error;
 				}
-				hooks.moved(copy);
+				hooks.moved(staged);
 				landed = true;
 			});
 			if (landed) return;

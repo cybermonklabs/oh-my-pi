@@ -12,6 +12,7 @@ import {
 	FileSessionStorage,
 	type SessionClaimOptions,
 	type SessionStorageStat,
+	type SessionStorageMoveOptions,
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
 	type WriteTextAtomicOptions,
@@ -353,9 +354,9 @@ export class PrefixStorage extends FileSessionStorage {
 		return true;
 	}
 
-	override async rename(file: string, nextPath: string): Promise<void> {
+	override async rename(file: string, nextPath: string, options?: SessionStorageMoveOptions): Promise<void> {
 		if (this.#owns(file) || this.#owns(nextPath)) throw new Error("the replay view refuses to move its transcript");
-		return super.rename(file, nextPath);
+		return super.rename(file, nextPath, options);
 	}
 
 	override renameSync(source: string, target: string): void {
