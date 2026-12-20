@@ -1,10 +1,10 @@
 /**
  * A record built on the previous record equals the record built from every entry where a later entry needs what the
- * previous record's bound dropped. A record left out for its size marks its compaction, and a later compaction skips
- * its build only while the record it would build from every entry cannot fit, but for the growth a mark of the
- * selection or the reducer states waits for.
+ * previous record's bound dropped, and a resume over it reads as a full open. A record left out for its size marks its
+ * compaction, and a later compaction skips its build only while the record it would build from every entry cannot fit,
+ * but for the growth a mark of the selection or the reducer states waits for.
  */
-import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
@@ -32,6 +32,7 @@ import {
 import { prepareRetentionTranscript } from "@oh-my-pi/pi-coding-agent/hindsight/content";
 import {
 	MEMORY_ACCEPTED_UNSURE,
+	MEMORY_REFUSED_DROPPED,
 	MNEMOPI_RETAIN_CURSOR_ENTRY_TYPE,
 	type MemoryTranscriptQuery,
 	memoryTranscriptReducer,
@@ -47,6 +48,7 @@ import {
 	persistRetainedThrough,
 	persistRetainPending,
 	retainedPosition,
+	retainScopes,
 	toCodes,
 	unfinishedRetainOf,
 } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
@@ -58,6 +60,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { coreSessionReducers } from "@oh-my-pi/pi-coding-agent/session/core-reducers";
+import { dateCwdPlacementsReducer } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
 import { restorableTurnReducer, turnTailReducer } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { branchFactsReducer, sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { promptCacheReducer } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
@@ -68,6 +71,7 @@ import {
 	readResumeRecord,
 	recordWithinCap,
 } from "@oh-my-pi/pi-coding-agent/session/resume-record";
+import { modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type {
 	CompactionEntry,
 	ResumeRecord,
@@ -85,11 +89,13 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-entry-ranges";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SESSION_TAIL_FIRST_WINDOW_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionEntryIndex, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as sessionReducersModule from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import {
 	type AnySessionReducer,
+	captureSessionReducer,
 	decodeReducerState,
+	foldSessionReducer,
 	registerSessionReducer,
 	type SessionReducer,
 	type SessionReducerSnapshot,
@@ -98,13 +104,31 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TOOL_RESULT_PRUNE_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/tool-result-prunes";
-import { type UsageReducerState, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
-import { ircRostersReducer } from "@oh-my-pi/pi-coding-agent/task/irc-roster-records";
+import {
+	entryUsage,
+	USAGE_ORIGIN_BUCKET,
+	type UsageReducerState,
+	usageReducer,
+} from "@oh-my-pi/pi-coding-agent/session/session-usage";
+import { IRC_ROSTER_ENTRY, ircRostersReducer } from "@oh-my-pi/pi-coding-agent/task/irc-roster-records";
 import { todoReducer } from "@oh-my-pi/pi-coding-agent/tools/todo";
-import { vibeLifecycleReducer } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle-records";
+import { type VibeLifecycleState, vibeLifecycleReducer } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle-records";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { plainYml } from "../helpers/masker-sources";
+import {
+	classifyFence,
+	droppedKeys,
+	MEMORY_REDUCERS,
+	memoryFenceCause,
+	TOUCHED_AGAIN_REDUCERS,
+	touchedKeys,
+	usageOrigins,
+} from "./composition-bounds";
+import { type RolloverWriter, rolloverWriter } from "./composition-rollover";
 import { entriesReader } from "./reducer-readers";
+import { ReplayDoubtOracle } from "./resume-replay/doubt-oracle";
+import { ReplayPositionOracle, replayScopeRecord } from "./resume-replay/position-oracle";
+import { openFullReference } from "./resume-tail-fixture";
 import { FENCED, onlyRecordOf, type ResumedView, resumedRead } from "./resumed-readers";
 
 const NOW = Date.parse("2026-12-18T00:00:00Z");
@@ -195,11 +219,12 @@ function built(compaction: CompactionEntry): boolean {
 	return compaction.resume !== undefined || compaction.resumeLeftOut?.compactionId === compaction.id;
 }
 
-/** What two builds of a record must agree on: its entry count, the ids of its copies and its decoded states. */
+/** What two builds of a record must agree on: its entry count, cut entry, the ids of its copies and its decoded states. */
 function shape(record: ResumeRecord | undefined) {
 	return (
 		record && {
 			entryCount: record.entryCount,
+			cutEntryId: record.cutEntryId,
 			carried: record.carried.map(item => item.entry.id),
 			states: Object.fromEntries(
 				Object.keys(record.reducers.states).map(id => [id, decodeReducerState(record.reducers, id)]),
@@ -313,9 +338,14 @@ function sealedFromStoredLines(record: ResumeRecord, entries: readonly SessionEn
 
 /**
  * Where `a`, a value of the record built on the previous record, and `b`, the same value of the one built from every
- * entry, first differ: the path and both values; undefined where they are equal.
+ * entry, first differ: the path and both values, each named by `labels`; undefined where they are equal.
  */
-function firstDifference(a: unknown, b: unknown, path: string): string | undefined {
+function firstDifference(
+	a: unknown,
+	b: unknown,
+	path: string,
+	labels: readonly [string, string] = ["on the previous record", "from every entry"],
+): string | undefined {
 	if (Bun.deepEquals(a, b)) return undefined;
 	if (
 		typeof a === "object" &&
@@ -332,12 +362,13 @@ function firstDifference(a: unknown, b: unknown, path: string): string | undefin
 				(a as Record<string, unknown>)[key],
 				(b as Record<string, unknown>)[key],
 				Array.isArray(a) ? `${path}[${key}]` : `${path}.${key}`,
+				labels,
 			);
 			if (found) return found;
 		}
 	}
 	const [composed, whole] = [a, b].map(value => (JSON.stringify(value) ?? "undefined").slice(0, 240));
-	return `at ${path || "the root"}: ${composed} on the previous record, ${whole} from every entry`;
+	return `at ${path || "the root"}: ${composed} ${labels[0]}, ${whole} ${labels[1]}`;
 }
 
 /** The memory settings Legion's pods run with: Hindsight, appended to after every user turn, with no overlap turns. */
@@ -347,6 +378,28 @@ const POD_MEMORY_SETTINGS = {
 	"hindsight.retainEveryNTurns": 1,
 	"hindsight.retainOverlapTurns": 0,
 };
+/** The generated sessions of each run, from the first: the check's 400 by default. */
+const COMPOSITION_SEEDS = Number(process.env.OMP_TEST_COMPOSITION_SEEDS ?? 400);
+const COMPOSITION_FIRST_SEED = Number(process.env.OMP_TEST_COMPOSITION_FIRST_SEED ?? 1);
+/** Ten seconds a session, and ten minutes at least: a flooded or long session alone takes minutes. */
+const COMPOSITION_TIMEOUT = Math.max(COMPOSITION_SEEDS * 10_000, 600_000);
+/** A file a person attached, which a record carries for two hours: two of them pass the record's cap together. */
+const POD_ATTACHMENT_TYPE = "composition.pod-attachment";
+const POD_ATTACHMENT_BODY = "attached file ".repeat(10_000);
+/** Dropped ledger keys live at a restore past which a frame no entry names may hit a dropped slice's filter. */
+const DENSE_LEDGER_OMISSIONS = 1_000;
+/** Frames no entry names that a restore over dense omissions tries, until one hits a dropped slice's filter. */
+const ABSENT_FRAME_TRIES = 4_096;
+/** The two caps of `pi-envoy.card-times`: rows past which any row leaves, and past which a row touched 72 hours ago does. */
+const KEPT_CARD_EVENTS = 1_536;
+const SOFT_KEPT_CARD_EVENTS = 1_024;
+/**
+ * The roster blocks `core.subagent-irc-rosters` keeps, as its `retains` states it: a block leaves past them, or with
+ * fewer kept, past the 16 KiB of roster JSON it keeps.
+ */
+const KEPT_ROSTER_BLOCKS = 32;
+/** The custom type of the stub of a rollover request a bounded model context keeps by its place only. */
+const ROLLOVER_REQUEST_STUB_TYPE = "resume-rollover-request";
 /** A position-only entry the agent writes between its messages, which no record copies. */
 const AGENT_EVENT_TYPE = "composition.agent-event";
 /**
@@ -394,12 +447,18 @@ interface CompositionProbe {
 	writing: boolean;
 	/**
 	 * Every reducer whose `exact` refuses the state on the previous record, with the tail entry after which it does;
-	 * none where it refuses the previous record's own state.
+	 * none where it refuses the previous record's own state. For `core.usage`, the copies the span folds of an origin
+	 * the state does not hold, where its record kept fewer usage origins than it had counted.
 	 */
-	refusers?: { id: string; by: string | undefined }[];
+	refusers?: { id: string; by: string | undefined; copies?: string[] }[];
+	/** Whether the test's own build since this was last cleared folded on a previous record's states. */
+	testComposed?: boolean;
 }
 
-/** What the Hindsight generator wrote and met, by its own account of each session: every case must occur. */
+/**
+ * What the generator wrote and met, by its own account of each session: every case must occur, those of Hindsight's
+ * records ({@link HINDSIGHT_CASES}) only in the runs with Hindsight on.
+ */
 interface HindsightCases {
 	/** Records built on a previous record, every reducer's `exact` taking its state. */
 	composed: number;
@@ -419,6 +478,13 @@ interface HindsightCases {
 	repeatedCallIds: number;
 	/** User turns after at least 200 entries without one. */
 	longUserGaps: number;
+	/** User turns after at least 2,000 entries without one: a stretch of thousands of entries. */
+	userGapsOfThousands: number;
+	/** Moves of the leaf to an earlier entry, or back to the head an earlier move left, before the next entry. */
+	branchSwitches: number;
+	/** Compactions written on a branch a switch to an earlier entry started, and on the session's first branch. */
+	compactionsOnSideBranches: number;
+	compactionsOnMainLine: number;
 	appendClaims: number;
 	appendMarkers: number;
 	/** Markers that record a document's state at the position (`#writeAppendState`), not a write's answer. */
@@ -463,10 +529,29 @@ interface HindsightCases {
 	usageCopiesForeign: number;
 	/** Copies in the span a build folds on the previous record whose origin that record's usage state does not hold. */
 	usageCopiesFlagged: number;
-	/** Compactions of `experimental-context-rollover`, which recover the newest request. */
+	/** Compactions of `experimental-context-rollover` the product's writer wrote under `experimentalContextManagement`. */
 	rolloverCompactions: number;
-	/** Of those, the ones whose newest request is past the 16 KiB a bound keeps of it whole. */
+	/** Of those, the ones whose record keeps the newest request, past the 16 KiB a bound keeps whole, as a stub. */
 	largeRolloverRequests: number;
+	/** Compactions whose record is left out for its size. */
+	leftOutCompactions: number;
+	/** Of those, the ones whose record with no size cap was built on the previous compaction's uncapped record. */
+	leftOutOnPreviousUncapped: number;
+	/** Compactions before whose cut `core.subagent-irc-rosters` dropped a block past its 32 blocks, or past its 16 KiB. */
+	rosterPastBlocks: number;
+	rosterPastBytes: number;
+	/** Composed records whose span holds a Hindsight marker that moves a scope's position. */
+	markerMovedPosition: number;
+	/** Composed records built on such a record. */
+	markerMovedThenBuiltOn: number;
+	/** Doubtful claims a marker of their own operation later settled; accepted doubts a later union ended, and not. */
+	pendingDoubtsSettled: number;
+	acceptedDoubtsCleared: number;
+	acceptedDoubtsUncleared: number;
+	/** Reads at resumed opens compared with the same read of a full open of the same bytes. */
+	readsCompared: number;
+	/** Usage answers of resumed and full opens compared with the base reader's (`SessionEntryIndex`) over every entry. */
+	usageComparedWithBase: number;
 	/** Markers naming the newest user message with text while the newest message has none. */
 	heldUserText: number;
 	/** Markers naming the newest assistant message with text while the newest message has none. */
@@ -490,6 +575,111 @@ interface HindsightCases {
 	 * of the entries: none may meet the accepted doubt's fence, and each answers as the full read.
 	 */
 	clearedDoubtReads: number;
+}
+
+/** The cases only Hindsight's records make, which a run with memory off has none of. */
+const HINDSIGHT_CASES: Partial<Record<keyof HindsightCases, true>> = {
+	stretchAcrossCompaction: true,
+	stretchAcrossTwoCompactions: true,
+	appendRecordsOnPreviousRecord: true,
+	appendClaims: true,
+	appendMarkers: true,
+	stateMarkers: true,
+	replaces: true,
+	refusedWrites: true,
+	conflicts: true,
+	heldOperations: true,
+	unfinished: true,
+	finished: true,
+	lastTurnRetains: true,
+	movedScopeFirstAppends: true,
+	unionMarkers: true,
+	olderMarkers: true,
+	changedFileEntities: true,
+	openClaimsCovered: true,
+	coveredClaimsRefused: true,
+	coveredClaimsAccepted: true,
+	markerMovedPosition: true,
+	markerMovedThenBuiltOn: true,
+	pendingDoubtsSettled: true,
+	acceptedDoubtsCleared: true,
+	acceptedDoubtsUncleared: true,
+	heldUserText: true,
+	heldAssistantText: true,
+	heldAssistantBeforeUser: true,
+	refusalsPast16: true,
+	doubtfulClaims: true,
+	pendingDoubtAtCut: true,
+	acceptedDoubtAtCut: true,
+	doubtsCleared: true,
+	doubtsAtSessionEnd: true,
+	clearedDoubtReads: true,
+};
+
+function noCases(): HindsightCases {
+	return {
+		composed: 0,
+		stretchAcrossCompaction: 0,
+		stretchAcrossTwoCompactions: 0,
+		appendRecordsOnPreviousRecord: 0,
+		resultsAcrossCut: 0,
+		repeatedCallsAcrossCut: 0,
+		delayedResults: 0,
+		repeatedCallIds: 0,
+		longUserGaps: 0,
+		userGapsOfThousands: 0,
+		branchSwitches: 0,
+		compactionsOnSideBranches: 0,
+		compactionsOnMainLine: 0,
+		appendClaims: 0,
+		appendMarkers: 0,
+		stateMarkers: 0,
+		replaces: 0,
+		refusedWrites: 0,
+		conflicts: 0,
+		heldOperations: 0,
+		unfinished: 0,
+		finished: 0,
+		lastTurnRetains: 0,
+		movedScopeFirstAppends: 0,
+		unionMarkers: 0,
+		olderMarkers: 0,
+		changedFileEntities: 0,
+		openClaimsCovered: 0,
+		coveredClaimsRefused: 0,
+		coveredClaimsAccepted: 0,
+		prunes: 0,
+		elisions: 0,
+		midRunCompactions: 0,
+		vibeScopesPastBound: 0,
+		usageCopiesEvicted: 0,
+		usageCopiesKept: 0,
+		usageCopiesForeign: 0,
+		usageCopiesFlagged: 0,
+		rolloverCompactions: 0,
+		largeRolloverRequests: 0,
+		leftOutCompactions: 0,
+		leftOutOnPreviousUncapped: 0,
+		rosterPastBlocks: 0,
+		rosterPastBytes: 0,
+		markerMovedPosition: 0,
+		markerMovedThenBuiltOn: 0,
+		pendingDoubtsSettled: 0,
+		acceptedDoubtsCleared: 0,
+		acceptedDoubtsUncleared: 0,
+		readsCompared: 0,
+		usageComparedWithBase: 0,
+		heldUserText: 0,
+		heldAssistantText: 0,
+		heldAssistantBeforeUser: 0,
+		refusalsPast16: 0,
+		doubtfulClaims: 0,
+		pendingDoubtAtCut: 0,
+		acceptedDoubtAtCut: 0,
+		doubtsCleared: 0,
+		doubtsAtSessionEnd: 0,
+		clearedDoubtReads: 0,
+	};
 }
 
 /**
@@ -516,6 +706,8 @@ interface PluginCases {
 	controllerRereads: number;
 	heldNotices: number;
 	handedNotices: number;
+	/** Held notices whose id a request handed before: a hold of one the handed window displaced fences its read. */
+	noticesHeldAgain: number;
 	workspaceNotices: number;
 	/** More than 64 cards before the cut: `pi-envoy.card-reads` keeps the newest 64. */
 	cardReadsPastBound: number;
@@ -524,6 +716,9 @@ interface PluginCases {
 	 * 1,024 those touched 72 hours or more before its clock.
 	 */
 	cardEventsPastBound: number;
+	/** Compactions before whose cut a row left past the 1,536 rows, and apart, past the 1,024 by its age. */
+	cardTimesPastHardCap: number;
+	cardTimesPastSoftCap: number;
 	/** Of those, compactions before whose cut its rows hold a returned row, whose read fences. */
 	cardRowsReturned: number;
 	/** Cards whose delivery or ledger record the host wrote before the card's message, after an idle gap. */
@@ -544,6 +739,8 @@ interface PluginCases {
 	ledgerRestores: number;
 	/** Frames those ledgers answered only once their omissions loaded every entry. */
 	ledgerFramesWaited: number;
+	/** Of those, frames no entry names that hit a dropped slice's filter. */
+	absentFramesWaited: number;
 	/** Compactions after more than the 256 answers targets the answers state keeps. */
 	targetsPastBound: number;
 }
@@ -577,11 +774,18 @@ interface LedgerReaders {
 	readonly reducer: SessionReducer<unknown, ReplayRead, "restore">;
 	/** pi-envoy's full-scan reader over every entry (`replaySnapshot`). */
 	readonly replaySnapshot: (entries: readonly unknown[], now: number) => LedgerSnapshot;
-	readonly replayOmissions: (omitted: unknown, load: () => Promise<LedgerSnapshot>) => unknown;
+	readonly replayOmissions: (omitted: unknown, load: () => Promise<LedgerSnapshot>) => LedgerOmissions;
 	readonly createDeliveryLedger: (options: { host: unknown; now: () => number }) => {
-		restore(snapshot: LedgerSnapshot, omitted?: unknown): void;
+		restore(snapshot: LedgerSnapshot, omitted?: LedgerOmissions): void;
 		delivered(frame: DedupeIdentity): boolean | Promise<boolean>;
 	};
+}
+
+/** What a ledger restored over a bounded state may hold of what the state left out (`LedgerOmissions` of envoy-client). */
+interface LedgerOmissions {
+	mayHold(identity: DedupeIdentity, now: number): boolean;
+	/** The keys left out that are live at `now`. */
+	live(now: number): number;
 }
 
 /**
@@ -606,9 +810,12 @@ function noPluginCases(): PluginCases {
 		controllerRereads: 0,
 		heldNotices: 0,
 		handedNotices: 0,
+		noticesHeldAgain: 0,
 		workspaceNotices: 0,
 		cardReadsPastBound: 0,
 		cardEventsPastBound: 0,
+		cardTimesPastHardCap: 0,
+		cardTimesPastSoftCap: 0,
 		cardRowsReturned: 0,
 		cardRecordsFirst: 0,
 		lateCorrections: 0,
@@ -619,6 +826,7 @@ function noPluginCases(): PluginCases {
 		workspaceNoticesPastBound: 0,
 		ledgerRestores: 0,
 		ledgerFramesWaited: 0,
+		absentFramesWaited: 0,
 		targetsPastBound: 0,
 	};
 }
@@ -651,8 +859,8 @@ function ledgerFramesOf(whole: LedgerSnapshot): DedupeIdentity[] {
 
 /**
  * What a delivery ledger restored at `now` from `read` answers for each of `frames`, a frame its omissions may hold once
- * it loaded `whole` (`replayOmissions`), as pi-envoy's reducer tests ask it: the answers, and how many frames waited for
- * the load. Every frame is asked before any load ends.
+ * it loaded `whole` (`replayOmissions`), as pi-envoy's reducer tests ask it: the answers, and for each frame whether it
+ * waited for the load. Every frame is asked before any load ends.
  */
 async function ledgerAnswers(
 	readers: LedgerReaders,
@@ -667,8 +875,7 @@ async function ledgerAnswers(
 		read.omitted === undefined ? undefined : readers.replayOmissions(read.omitted, async () => whole),
 	);
 	const known = frames.map(frame => ledger.delivered(frame));
-	const waited = known.filter(answer => answer instanceof Promise).length;
-	return { answers: await Promise.all(known), waited };
+	return { answers: await Promise.all(known), waited: known.map(answer => answer instanceof Promise) };
 }
 
 /**
@@ -685,8 +892,12 @@ interface BoundChecks {
 	/** The registered reducers with a bound, core and plugin. */
 	readonly reducers: readonly AnySessionReducer[];
 	readonly passed: Record<string, number>;
-	/** The fences a session opened from its newest compaction met: by reducer and operation, with bytes and time. */
-	readonly loads: Record<string, Record<string, { count: number; bytes: number; milliseconds: number }>>;
+	/**
+	 * The fences a session opened from its newest compaction met: by reducer and operation, with bytes and time, how
+	 * many asked for a key the state dropped and how many for one it answers as possibly dropped, and for
+	 * `core.memory-transcript` how many of each cause the check allows.
+	 */
+	readonly loads: Record<string, Record<string, FenceLoad>>;
 	/** Opens that read from the newest compaction on. */
 	opens: number;
 	/**
@@ -749,6 +960,21 @@ function asStored(value: unknown): unknown {
 	);
 }
 
+/**
+ * A reader's answer as plain JSON, as {@link asStored} gives it, without the resume record or mark a compaction entry
+ * holds: a full open of the stored bytes reads none (`openFullReference`), and no reader answers from them.
+ */
+function comparableAnswer(value: unknown): unknown {
+	return JSON.parse(
+		JSON.stringify(value, function (this: unknown, key, item: unknown) {
+			if ((key === "resume" || key === "resumeLeftOut") && isRecord(this) && this.type === "compaction") {
+				return undefined;
+			}
+			return item instanceof Map ? [...item] : item instanceof Set ? [...item] : item;
+		}) ?? "null",
+	);
+}
+
 /** Whether `value` holds something: a value other than null, an empty array or an empty object. */
 const holds = (value: unknown) =>
 	Array.isArray(value) ? value.length > 0 : isRecord(value) ? Object.keys(value).length > 0 : value !== null;
@@ -769,33 +995,134 @@ function lacks(full: unknown, bounded: unknown): boolean {
 	);
 }
 
-/** The ids of `reducers` whose bound, at `builtAt`, drops something of the state folded from `init()` over `entries`. */
-function boundsPassed(
+/**
+ * Each of `reducers` folded from `init()` over `entries`, with what its fold keeps in memory of the keys it dropped, and
+ * the ids of those whose bound, at `builtAt`, drops something of that state.
+ */
+function foldBounded(
 	reducers: readonly AnySessionReducer[],
 	entries: readonly SessionEntry[],
 	onPath: ReadonlySet<string>,
 	builtAt: number,
-): string[] {
-	return reducers.flatMap(reducer => {
+): { passed: string[]; states: Map<string, unknown> } {
+	const states = new Map<string, unknown>();
+	const passed = reducers.flatMap(reducer => {
 		const state = reducer.init();
 		for (const entry of entries) {
 			const entryOnPath = onPath.has(entry.id);
 			if (reducer.scope === "file" || entryOnPath) reducer.step(state, entry, { onPath: entryOnPath });
 		}
+		states.set(reducer.id, state);
 		const full = asStored(state);
 		return lacks(full, asStored(reducer.bound!(state, builtAt))) ? [reducer.id] : [];
 	});
+	return { passed, states };
+}
+
+/** A count of the fences of one reducer and operation that resumed opens met, with their cost and what each asked. */
+interface FenceLoad {
+	count: number;
+	bytes: number;
+	milliseconds: number;
+	dropped: number;
+	maybeDropped: number;
+	causes: Record<string, number>;
 }
 
 /**
- * Writes the generated session of `seed` as an agent with Hindsight's append mode on writes it, and checks each
- * compaction's record against the one built from every entry, adding what differs to `failures`. Runs that a notice
- * starts are frequent and user turns rare, hundreds of entries apart, so an append's stretch spans compactions;
- * parallel calls return out of order with the agent's own entries between their results, call ids repeat in some
- * sessions, and a compaction keeps from any of the newest entries, also between a call and its result. Hindsight's
- * records are written as `HindsightState`'s append retain writes them at an agent's end after a user turn: a claim
- * whose entities are the files its window read, wrote and edited, the agent's own entries while the request is in
- * flight, then a marker with the bank's answer and the document's entity union through the claim; a marker of the
+ * What the resumed opens and the records of a run showed beyond the generator's cases: for each reducer the list of
+ * dispatch://INFRA-7923/comment/e1498f12-752d-4e1f-af1f-28ef749992ea changes, how often an entry touched a key its state
+ * dropped before an earlier cut; how often a Hindsight marker or pending record named an entry before a record's cut
+ * that the record's `core.memory-transcript` journal dropped; the three doubt shapes with the reads each fenced; and
+ * each record built from every entry after `core.usage` refused, with the copy that left its state uncertain.
+ */
+interface ResumeChecks {
+	touchedAgain: Record<string, number>;
+	journalPicksTouched: number;
+	doubts: Record<
+		"pendingSettled" | "acceptedCleared" | "acceptedUncleared",
+		{ count: number; fencedReads: number }
+	> & {
+		/** Doubt fences of a document the generator wrote no doubtful claim of: an operation a filter holds by a false hit. */
+		unattributedReads: number;
+	};
+	usageRebuilds: string[];
+}
+
+function resumeChecks(): ResumeChecks {
+	return {
+		touchedAgain: Object.fromEntries(TOUCHED_AGAIN_REDUCERS.map(id => [id, 0])),
+		journalPicksTouched: 0,
+		doubts: {
+			pendingSettled: { count: 0, fencedReads: 0 },
+			acceptedCleared: { count: 0, fencedReads: 0 },
+			acceptedUncleared: { count: 0, fencedReads: 0 },
+			unattributedReads: 0,
+		},
+		usageRebuilds: [],
+	};
+}
+
+/** A read a resume makes at open: the reducer it reads, its query, and the document of a memory window read. */
+interface OpenRead {
+	readonly reducer: AnySessionReducer;
+	readonly query: unknown;
+	readonly read: () => unknown;
+	readonly document?: { id: string; query: MemoryTranscriptQuery };
+	/** Compared by the answers of a delivery ledger restored from it, not by the read's own answer. */
+	readonly byLedger?: true;
+}
+
+/** One run over the generated sessions: memory off or Hindsight on, with what it counts and the writer it uses. */
+interface Leg {
+	readonly hindsight: boolean;
+	readonly probe: CompositionProbe;
+	readonly cases: HindsightCases;
+	readonly failures: string[];
+	readonly bounds: BoundChecks;
+	readonly plugins: PluginRun | undefined;
+	readonly checks: ResumeChecks;
+	readonly rollover: RolloverWriter;
+}
+
+/** The usage totals the base reader gives over `entries`: the session's entry index (`SessionEntryIndex`). */
+function baseUsageTotals(entries: readonly SessionEntry[]) {
+	const index = new SessionEntryIndex();
+	for (const entry of entries) index.insert(entry);
+	return index.usageSnapshot();
+}
+
+/**
+ * What a build of `compaction`'s record at `now` reads with no size cap on the uncapped records the test built for the
+ * compactions before it (`uncapped`): each earlier compaction holds its uncapped record, or none, and no mark.
+ */
+function onUncappedRecords(
+	session: SessionManager,
+	compaction: CompactionEntry,
+	now: number,
+	uncapped: ReadonlyMap<string, ResumeRecord>,
+): ResumeRecordSource {
+	const source = fromEveryEntry(session, compaction, now);
+	const entries = source.entries.map(entry => {
+		const record = entry.type === "compaction" ? uncapped.get(entry.id) : undefined;
+		return record ? ({ ...entry, resume: record } as SessionEntry) : entry;
+	});
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	return { ...source, entries, path: source.path.map(entry => byId.get(entry.id)!) };
+}
+
+/**
+ * Writes the generated session of `seed` as an agent writes it, with Hindsight's append mode on where `leg.hindsight`,
+ * and checks each compaction's record against the one built from every entry, adding what differs to `failures`. Runs
+ * that a notice starts are frequent and user turns rare, hundreds of entries apart, and in one session in twelve
+ * thousands apart once, so an append's stretch spans compactions; parallel calls return out of order with the agent's
+ * own entries between their results, call ids repeat in some sessions, and a compaction keeps from any of the newest
+ * entries, also between a call and its result. Between runs the leaf at times moves to an earlier entry, before the
+ * newest compaction or after it, or back to the head an earlier move left, so compactions are written on side branches
+ * and on the first branch. Hindsight's records are written as `HindsightState`'s append retain writes them at an
+ * agent's end after a user turn: a claim whose entities are the files its window read, wrote and edited, the agent's
+ * own entries while the request is in flight, then a marker with the bank's answer and the document's entity union
+ * through the claim; a marker of the
  * document's state where an open operation turned final or was lost; a claim whose send failed stays unfinished until
  * the next retain sends it again, or, as a process that lost track of it leaves it, open under a later claim's union
  * until a late answer refuses or accepts it, or none comes. Some sessions begin with markers of an older build, which
@@ -804,33 +1131,36 @@ function boundsPassed(
  * state keeps is at times written again with its operation, which every fold marks unsure, left open across a cut,
  * refused or accepted, and the session ends on one accepted. A run at times ends at a reply the person stopped before
  * it wrote anything, so a `last-turn` marker names an older message with text, and a person's next prompt at times
- * comes while a retain is in flight, before its marker. Between runs the agent also writes the core readers' own kinds
- * (to-do edits, side calls and copies of them, cooldowns, prompts, rosters, Vibe lifecycles, date and cwd reminders).
+ * comes while a retain is in flight, before its marker. With memory off none of Hindsight's records or recalls is
+ * written. Between runs the agent also writes the core readers' own kinds (to-do edits, side calls and copies of them,
+ * cooldowns, prompts, rosters, Vibe lifecycles, date and cwd reminders), and in one session in sixteen two attached
+ * files that records carry for two hours, which pass the record's cap together. One compaction in five is a rollover
+ * the product's writer writes under `compaction.experimentalContextManagement`.
  * With `plugins`, the sessions also hold the pi-envoy and pi-legion entry kinds as a Legion pod writes them: most runs
  * start with an Envoy card and its delivery, ledger and consumer records, and of a Dispatch message its handled
  * attempt, command receipt and take; after an idle gap the host at times records a card's delivery and ledger record
  * before its message, and a request at times records a clock difference measured later for an earlier card; a
  * restart, after an idle gap or between runs, writes a workspace notice, a held stream notice that a later request
- * hands, and a replay of the missed cards that at times shows again a card of the last 72 hours, often one whose event
- * or card id a bound dropped; requests write answers lists and controller re-reads anchored to the newest message;
- * each user turn records its origin; one session in eight is a long chat, and one other in fifty a flood of cards in
- * replays days apart. At each compaction and at the head, a delivery ledger restored from a resume over the newest
- * record must answer every frame as one restored from every entry. Without `plugins` none of these entries is written
- * and no choice is drawn for them, so the sessions are those of a run without the plugins.
+ * hands, at times one handed before, and a replay of the missed cards that at times shows again a card of the last 72
+ * hours, often one whose event or card id a bound dropped; requests write answers lists and controller re-reads
+ * anchored to the newest message; each user turn records its origin; one session in eight is a long chat, and one
+ * other in fifty a flood of cards in replays days apart, one of them thousands of cards long. At each compaction and at
+ * the head, a delivery ledger restored from a resume over the newest record must answer every frame as one restored
+ * from every entry, with a frame no entry names that hits a dropped slice's filter where the omissions are dense.
+ * Without `plugins` none of these entries is written and no choice is drawn for them.
  * At each compaction every bounded reducer's bound is applied to its state folded from every entry before the cut, and
- * counted where it drops something; no reducer's `exact` refuses the state on the previous record but
- * `core.vibe-lifecycle`'s, on a revoke in the span folded; at each compaction and at the head, an open of a copy of the
- * file from its newest compaction on makes the open's reads, and its fence may meet only a bounded reducer's typed
- * error, counted by reducer and operation with the bytes before the cut and the time its read took.
+ * counted where it drops something, and the keys it dropped are kept to count the later entries that touch them again;
+ * no reducer's `exact` refuses the state on the previous record but `core.vibe-lifecycle`'s, on a revoke in the span
+ * folded, and `core.usage`'s, on a copy in that span of an origin its record dropped; the record built with no size cap
+ * on the previous compaction's uncapped record must decode to the one built from every entry with no size cap. At each
+ * compaction and at the head, an open of a copy of the file from its newest compaction on makes the open's reads, each
+ * compared with the same read of a full open of the same bytes, the usage answer with the base reader's too; its fence
+ * may meet only a bounded reducer's typed error for a key the state at the read dropped or answers as possibly dropped,
+ * or in the Hindsight run a cause `core.memory-transcript` may read past its bound for, each counted by reducer and
+ * operation with the bytes before the cut and the time its read took.
  */
-async function hindsightSession(
-	seed: number,
-	probe: CompositionProbe,
-	cases: HindsightCases,
-	failures: string[],
-	bounds: BoundChecks,
-	plugins: PluginRun | undefined,
-): Promise<void> {
+async function hindsightSession(seed: number, leg: Leg): Promise<void> {
+	const { hindsight, probe, cases, failures, bounds, plugins, checks } = leg;
 	const next = seeded(seed);
 	const int = (n: number) => Math.floor(next() * n);
 	setSystemTime(new Date(NOW + seed * 86_400_000));
@@ -864,7 +1194,7 @@ async function hindsightSession(
 		const callOf = new Map<string, string>();
 		// The results at or after the newest cut, in the context an elide or prune pass acts on.
 		let context: string[] = [];
-		const records: { states: Readonly<Record<string, string>>; cut: number }[] = [];
+		const records: { states: Readonly<Record<string, string>>; cut: number; moved: boolean }[] = [];
 		const pluginCases = plugins?.cases ?? noPluginCases();
 		// One session in four restarts often, in crash loops of up to four restarts, each with a short replay.
 		const restartRate = plugins ? (next() < 0.25 ? 0.25 : 0.03) : 0;
@@ -899,9 +1229,29 @@ async function hindsightSession(
 		// seven appends to a bank that refuses most writes, whose person writes every few dozen entries, so a document's
 		// refusals pass the 16 a state keeps.
 		const usageHeavy = next() < 1 / 6;
-		const refusingBank = next() < 1 / 7;
+		const refusingBank = hindsight && next() < 1 / 7;
 		const nextUserGap = () => (refusingBank ? 10 + int(30) : 60 + int(600));
 		userGap = nextUserGap();
+		// One session in twelve has a stretch of thousands of entries between two of its person's messages, as a pod that
+		// works through notices for hours writes one.
+		const quiet = !chatty && !cardFlood && next() < 1 / 12;
+		let quietGap = quiet ? 2_000 + int(2_000) : 0;
+		const attaches = next() < 1 / 16;
+		let attached = false;
+		// One session in four runs subagents of one peer each: their rosters stay within the 16 KiB a roster state
+		// keeps, so the 32 blocks it keeps are what a bound passes.
+		const smallRosters = next() < 0.25;
+		let sessionRestarts = 0;
+		// The heads that branch switches left, each with whether it lay on a side branch, and whether the leaf does.
+		const abandoned: { id: string; side: boolean }[] = [];
+		let onSideBranch = false;
+		// The keys each reducer the e1498f12 list changes dropped before a cut, and the entries checked for touching them.
+		const droppedSoFar = new Map<string, Set<string>>(TOUCHED_AGAIN_REDUCERS.map(id => [id, new Set()]));
+		let touchesScanned = 0;
+		// The newest record's cut and the entries its `core.memory-transcript` journal holds from before it.
+		let journalHold: { cut: number; held: Set<string> } | undefined;
+		// The test's records with no size cap, by compaction: each built on the previous one.
+		const uncapped = new Map<string, ResumeRecord>();
 		// A person's next prompt came while a retain was in flight: it starts the next run.
 		let promptArrived = false;
 		const usageIds: string[] = [];
@@ -910,7 +1260,7 @@ async function hindsightSession(
 		let newestRequestLarge = false;
 		const rosterBlocks: string[] = [];
 		const vibeWorkers: { id: string; ownerId: string; turn: number; inFlight: boolean; tombstone?: string }[] = [];
-		const rebuilds: { at: number; cause: string; bytes: number }[] = [];
+		const rebuilds: { at: number; compaction: string; cause: string; bytes: number }[] = [];
 		let compactions = 0;
 		let rebuiltRun = 0;
 		let longestRun = 0;
@@ -930,6 +1280,10 @@ async function hindsightSession(
 		const acceptedDoubts = new Map<string, number>();
 		const unionClaims = new Map<string, number>();
 		const clearedDoubts = new Set<string>();
+		// The doubts the session holds by that account, with the reads at resumed opens each fenced: each doubtful claim
+		// until a marker of its operation settles it, and each accepted doubt until a later union ends it.
+		const pendingDoubts: { documentId: string; operation: string; settled: boolean; fenced: number }[] = [];
+		const acceptedDoubtRecords: { documentId: string; cleared: boolean; fenced: number }[] = [];
 		/** A marker of `operation` of `documentId`, with the claims its union covers where it carries one. */
 		const accountMarker = (documentId: string, operation: string, refused: boolean, entityClaims?: number) => {
 			if (entityClaims !== undefined && entityClaims >= (unionClaims.get(documentId) ?? 0)) {
@@ -938,6 +1292,9 @@ async function hindsightSession(
 				if (doubt !== undefined && doubt < entityClaims) {
 					acceptedDoubts.delete(documentId);
 					clearedDoubts.add(documentId);
+					for (const record of acceptedDoubtRecords) {
+						if (record.documentId === documentId) record.cleared = true;
+					}
 				}
 			}
 			let doubtful = 0;
@@ -947,21 +1304,61 @@ async function hindsightSession(
 				doubtful = Math.max(doubtful, claim.claim);
 				doubtfulPending.splice(index, 1);
 			}
+			for (const pending of pendingDoubts) {
+				if (pending.documentId === documentId && pending.operation === operation) pending.settled = true;
+			}
 			if (!refused && doubtful > 0) {
 				acceptedDoubts.set(documentId, Math.max(acceptedDoubts.get(documentId) ?? 0, doubtful));
 				clearedDoubts.delete(documentId);
+				if (!acceptedDoubtRecords.some(record => record.documentId === documentId && !record.cleared)) {
+					acceptedDoubtRecords.push({ documentId, cleared: false, fenced: 0 });
+				}
 			}
 		};
 
+		// Whether a replay of thousands of cards is being written: its entries come milliseconds apart, and add to the
+		// session's length, so the replays days apart that follow it are still written.
+		let denseReplay = false;
+		let replayed = 0;
 		const step = () => {
-			setSystemTime(new Date(Date.now() + 1000 + int(15_000)));
+			const pause = int(15_000);
+			setSystemTime(new Date(Date.now() + (denseReplay ? 10 + (pause % 50) : 1000 + pause)));
 			written++;
+			if (denseReplay) replayed++;
 			sinceUser++;
 			sinceCompaction++;
 		};
 		const event = () => {
 			step();
 			session.appendCustomEntry(AGENT_EVENT_TYPE, { at: written, log: AGENT_EVENT_LOG });
+		};
+		/**
+		 * Moves the leaf back to the head an earlier move left, or to one of the newest 300 entries of the branch, before
+		 * or after its newest compaction, so the next entry starts a side branch; an event follows, so the file's last
+		 * line holds the new leaf as a reopen reads it.
+		 */
+		const switchBranch = () => {
+			const path = session.getBranch();
+			const back = abandoned.length > 0 && next() < 0.4 ? abandoned.pop()! : undefined;
+			const target = back?.id ?? path[path.length - 2 - int(Math.min(300, path.length - 2))]!.id;
+			abandoned.push({ id: path.at(-1)!.id, side: onSideBranch });
+			session.branch(target);
+			onSideBranch = back ? back.side : true;
+			cases.branchSwitches++;
+			const onBranch = new Set(session.getBranch().map(entry => entry.id));
+			context = context.filter(result => onBranch.has(result));
+			event();
+		};
+		/** Two attached files a person sent, which records carry for two hours. */
+		const attach = () => {
+			for (let file = 1; file <= 2; file++) {
+				step();
+				session.appendCustomEntry(POD_ATTACHMENT_TYPE, {
+					name: `attachment-${file}.bin`,
+					body: POD_ATTACHMENT_BODY,
+				});
+			}
+			attached = true;
 		};
 		// The core readers' own kinds, written by the agent between runs: to-do edits, side calls, model cooldowns (half
 		// of them already expired), system prompts, subagent rosters, Vibe workers' lifecycles, and date and cwd
@@ -1020,7 +1417,7 @@ async function hindsightSession(
 				for (let rendered = 4 + int(7); rendered > 0; rendered--) {
 					const block = Bun.hash(`irc roster block ${int(64)}`).toString(36);
 					rosterBlocks.push(block);
-					const peers = Array.from({ length: 1 + int(8) }, (_, index) => ({
+					const peers = Array.from({ length: smallRosters ? 1 : 1 + int(8) }, (_, index) => ({
 						id: `peer-${seed}-${index}`,
 						displayName: `Peer ${index} of the pod's subagents`,
 						kind: next() < 0.5 ? "subagent" : "parent",
@@ -1090,10 +1487,12 @@ async function hindsightSession(
 					}
 				}
 			} else {
+				// Placements in twelve conversations, past the eight the state keeps, a conversation's root turn among them.
 				for (let placed = 4 + int(9); placed > 0; placed--) {
+					const conversation = next() < 0.3 ? "conversation-0" : `conversation-${int(12)}`;
 					session.appendCustomEntry("date-cwd-reminder", {
-						conversation: next() < 0.3 ? "conversation-0" : `conversation-${int(12)}`,
-						turn: `user#${written}-${placed}`,
+						conversation,
+						turn: next() < 0.2 ? conversation : `user#${written}-${placed}`,
 						reminder: `Current date: 2026-12-${10 + int(3)}. Working directory: /work.`,
 						placement: next() < 0.5 ? "prefix" : "control",
 					});
@@ -1102,11 +1501,12 @@ async function hindsightSession(
 		};
 		const user = () => {
 			if (userTurns > 0 && sinceUser >= 200) cases.longUserGaps++;
+			if (userTurns > 0 && sinceUser >= 2_000) cases.userGapsOfThousands++;
 			if (++userTurns === moveAt) {
 				scope = MOVED_BANK;
 				moved = true;
 			}
-			if (next() < 0.6) {
+			if (hindsight && next() < 0.6) {
 				// Hindsight's recall before the turn, delivered as a hidden message: at times a text recalled before.
 				const text = recalls.length > 0 && next() < 0.3 ? recalls[int(recalls.length)]! : `recall ${userTurns}`;
 				recalls.push(text);
@@ -1316,11 +1716,13 @@ async function hindsightSession(
 			}
 		};
 		/**
-		 * A restart of the pod's process: its workspace notice, a recreated stream's held notice and new resume point,
-		 * and the replay of the cards it missed, one at times shown again.
+		 * A restart of the pod's process: its workspace notice, a recreated stream's held notice, at times one a request
+		 * handed before, and new resume point, and the replay of the cards it missed, one at times shown again. A flooded
+		 * session's third restart replays thousands of cards within minutes, as a pod back from a long outage does.
 		 */
 		const restart = () => {
 			pluginCases.restarts++;
+			sessionRestarts++;
 			if (next() < 0.8) {
 				const notice =
 					workspace.length > 0 && next() < 0.1
@@ -1337,7 +1739,9 @@ async function hindsightSession(
 				pluginCases.workspaceNotices++;
 			}
 			if (next() < 0.7) {
-				const notice = `notice-${seed}-${++noticeSerial}`;
+				const again = handed.length > 0 && next() < 0.1 ? handed[int(handed.length)]!.notice : undefined;
+				if (again !== undefined) pluginCases.noticesHeldAgain++;
+				const notice = again ?? `notice-${seed}-${++noticeSerial}`;
 				step();
 				session.appendCustomEntry("envoy-replay-notice", {
 					id: notice,
@@ -1361,7 +1765,8 @@ async function hindsightSession(
 					unfollowed: [],
 				});
 			}
-			const burst = cardFlood ? 300 + int(300) : restartRate > 0.1 ? 1 + int(5) : 5 + int(25);
+			denseReplay = cardFlood && sessionRestarts === 3;
+			const burst = denseReplay ? 2_500 : cardFlood ? 300 + int(300) : restartRate > 0.1 ? 1 + int(5) : 5 + int(25);
 			for (let n = 0; n < burst; n++) {
 				if (next() >= 0.05) {
 					card();
@@ -1379,6 +1784,7 @@ async function hindsightSession(
 					pluginCases.reshownAfterDrop++;
 				card(shownAgain);
 			}
+			denseReplay = false;
 			rereadDue = true;
 		};
 		/** What a request writes before its model call: the held notices it hands, a controller re-read, an answers list. */
@@ -1520,7 +1926,9 @@ async function hindsightSession(
 		};
 		/**
 		 * Counts the role that holds the entry `lastEntryId` a marker about to be written names, where it is not the
-		 * newest message: the newest user or assistant message with text (`MemoryTranscriptState.newestText`).
+		 * newest message: the newest user or assistant message with text (`MemoryTranscriptState.newestText`). At times
+		 * the next compaction keeps from the newest entry, so the marker is the scope's newest at a cut and names an entry
+		 * before it, which only the per-role hold keeps.
 		 */
 		const countHeldShape = (lastEntryId: string) => {
 			const entries = session.getEntries();
@@ -1540,10 +1948,15 @@ async function hindsightSession(
 				(entry): entry is SessionMessageEntry =>
 					spoken(entry) && entry.message.role === "assistant" && texted(entry),
 			);
+			const shaped = (userText?.id === lastEntryId && !texted(newest)) || assistantText?.id === lastEntryId;
 			if (userText?.id === lastEntryId && !texted(newest)) cases.heldUserText++;
 			if (assistantText?.id === lastEntryId) {
 				if (texted(newest)) cases.heldAssistantBeforeUser++;
 				else cases.heldAssistantText++;
+			}
+			if (shaped && next() < 0.3) {
+				cutAtHead = true;
+				compactEvery = Math.min(compactEvery, sinceCompaction);
 			}
 		};
 		/** A person's next prompt, sent while a retain is in flight, unless it moves the retain's scope. */
@@ -1643,6 +2056,7 @@ async function hindsightSession(
 				operation,
 				claim: appendClaimCount(session.getEntries(), scope, documentId),
 			});
+			pendingDoubts.push({ documentId, operation, settled: false, fenced: 0 });
 			cases.appendClaims++;
 			cases.doubtfulClaims++;
 			cutAtHead = true;
@@ -1831,21 +2245,10 @@ async function hindsightSession(
 			retainDue = promptArrived;
 		};
 
-		let newest: CompactionEntry | undefined;
-		/**
-		 * Compares a delivery ledger restored from a resume over `compaction`'s record, now, with one restored from
-		 * pi-envoy's full-scan reader over every entry, as pi-envoy's reducer tests do: under one clock, asked the same
-		 * frames, their `delivered` answers must be equal.
-		 */
-		const compareLedgerRestore = async (compaction: CompactionEntry, at: string) => {
-			const readers = plugins!.ledger;
+		/** A resume from `compaction`'s record, as the generator's session holds it: the entries from its cut on. */
+		const resumedViewOf = (compaction: CompactionEntry) => {
 			const all = session.getEntries();
 			const branch = session.getBranch();
-			const record = readResumeRecord(compaction, session.getSessionId());
-			if (!record) {
-				failures.push(`${at}: the record of ${compaction.id} does not read back`);
-				return;
-			}
 			const pathCut = compactionKeptStart(
 				branch,
 				compaction,
@@ -1854,23 +2257,49 @@ async function hindsightSession(
 			const fileCut = pathCut < branch.length ? all.indexOf(branch[pathCut]!) : all.length;
 			const tail = onlyRecordOf(all.slice(fileCut), compaction.id);
 			const byId = new Map(tail.map(entry => [entry.id, entry]));
-			const now = Date.now();
-			const view: ResumedView = {
+			return {
+				all,
+				branch,
+				record: readResumeRecord(compaction, session.getSessionId()),
+				fileCut,
 				tail,
 				tailPath: branch.slice(pathCut).map(entry => byId.get(entry.id)!),
-				record,
-				now,
-				history: entriesReader(all),
 			};
+		};
+		/**
+		 * Compares a delivery ledger restored from a resume over `compaction`'s record, now, with one restored from
+		 * pi-envoy's full-scan reader over every entry, as pi-envoy's reducer tests do: under one clock, asked the same
+		 * frames, their `delivered` answers must be equal. Where the record left out a dense span, a frame no entry names
+		 * that a dropped slice's filter holds is asked too, which must wait for the load and answer as never delivered.
+		 */
+		const compareLedgerRestore = async (compaction: CompactionEntry, at: string) => {
+			const readers = plugins!.ledger;
+			const { all, record, tail, tailPath } = resumedViewOf(compaction);
+			if (!record) {
+				failures.push(`${at}: the record of ${compaction.id} does not read back`);
+				return;
+			}
+			const now = Date.now();
+			const view: ResumedView = { tail, tailPath, record, now, history: entriesReader(all) };
 			const read = resumedRead(view, readers.reducer, "restore");
 			// No reducer starts from the record (an entry before its cut changed after it): the resume reads every entry.
 			if (read === FENCED) return;
 			const whole = readers.replaySnapshot(all, now);
-			const frames = ledgerFramesOf(whole);
+			const absent: DedupeIdentity[] = [];
+			const omissions =
+				read.omitted === undefined ? undefined : readers.replayOmissions(read.omitted, async () => whole);
+			if (omissions && omissions.live(now) >= DENSE_LEDGER_OMISSIONS) {
+				for (let tried = 0; tried < ABSENT_FRAME_TRIES && absent.length === 0; tried++) {
+					const frame: DedupeIdentity = { source: "dispatch", event_id: `absent-${seed}-${tried}` };
+					if (omissions.mayHold(frame, now)) absent.push(frame);
+				}
+			}
+			const frames = [...ledgerFramesOf(whole), ...absent];
 			const expected = await ledgerAnswers(readers, whole, whole, frames, now);
 			const actual = await ledgerAnswers(readers, read, whole, frames, now);
 			pluginCases.ledgerRestores++;
-			pluginCases.ledgerFramesWaited += actual.waited;
+			pluginCases.ledgerFramesWaited += actual.waited.filter(Boolean).length;
+			pluginCases.absentFramesWaited += actual.waited.slice(frames.length - absent.length).filter(Boolean).length;
 			const differing = frames.flatMap((frame, index) =>
 				actual.answers[index] === expected.answers[index]
 					? []
@@ -1886,84 +2315,96 @@ async function hindsightSession(
 		};
 		/**
 		 * The reads a resume makes at open and before its first retain, core and plugin, over `opened`, each by the
-		 * reducer it reads. Hindsight's windows are read as its retains read them (`readMemoryTranscript`), streaming
-		 * stored lines.
+		 * reducer it reads and its query. With Hindsight on, Hindsight's windows are read as its retains read them
+		 * (`readMemoryTranscript`), streaming stored lines, and its recalls; with memory off no memory reader runs.
 		 */
-		const openReads = (
-			opened: SessionManager,
-		): { reducer: string; read: () => unknown; document?: { id: string; query: MemoryTranscriptQuery } }[] => {
-			const reads = [
-				{ reducer: "core.model-context", read: () => opened.buildSessionContext() },
-				{ reducer: "core.usage", read: () => opened.readReducer(usageReducer) },
-				{ reducer: "core.todo", read: () => opened.readReducer(todoReducer, undefined) },
-				{ reducer: "core.session-facts", read: () => opened.readReducer(sessionFactsReducer) },
-				{ reducer: "core.branch-facts", read: () => opened.readReducer(branchFactsReducer) },
-				{ reducer: "core.prompt-cache", read: () => opened.readReducer(promptCacheReducer) },
-				{ reducer: "core.restorable-turn", read: () => opened.readReducer(restorableTurnReducer) },
-				{ reducer: "core.turn-tail", read: () => opened.readReducer(turnTailReducer, "process-exit") },
-				{ reducer: "core.memory-transcript", read: () => opened.readReducer(memoryTranscriptReducer, {}) },
+		const openReads = (opened: SessionManager): OpenRead[] => {
+			const read = <State, Answer, Query>(
+				reducer: SessionReducer<State, Answer, Query>,
+				query: Query,
+			): OpenRead => ({
+				reducer: reducer as unknown as AnySessionReducer,
+				query,
+				read: () => opened.readReducer(reducer, query),
+			});
+			const reads: OpenRead[] = [
 				{
-					reducer: "core.subagent-irc-rosters",
-					read: () => opened.readReducer(ircRostersReducer, [...new Set(rosterBlocks)]),
+					reducer: modelContextReducer as unknown as AnySessionReducer,
+					query: undefined,
+					read: () => opened.buildSessionContext(),
 				},
-				...["main", "planner"].map(ownerId => ({
-					reducer: "core.vibe-lifecycle",
-					read: () =>
-						opened.readReducer(vibeLifecycleReducer, { ownerId, parentSessionId: opened.getSessionId() }),
-				})),
-				...[POD_BANK, MOVED_BANK].flatMap(bank => {
+				read(usageReducer, undefined),
+				read(todoReducer, undefined),
+				read(sessionFactsReducer, undefined),
+				read(branchFactsReducer, undefined),
+				read(promptCacheReducer, undefined),
+				read(restorableTurnReducer, undefined),
+				read(turnTailReducer, "process-exit"),
+				read(ircRostersReducer, [...new Set(rosterBlocks)]),
+				...["main", "planner"].map(ownerId =>
+					read(vibeLifecycleReducer, { ownerId, parentSessionId: opened.getSessionId() }),
+				),
+				...Array.from({ length: 12 }, (_, n) =>
+					read(dateCwdPlacementsReducer, { root: `conversation-${n}`, digest: `first-turn-${n}` }),
+				),
+			];
+			if (hindsight) {
+				reads.push(read(memoryTranscriptReducer, {}));
+				for (const bank of [POD_BANK, MOVED_BANK]) {
 					const documentId = appendDocumentId(opened.getSessionId(), bank);
 					const queries: MemoryTranscriptQuery[] = [
 						{ scope: bank, documentId, append: { everyNTurns: 1, options: APPEND_OPTIONS } },
 						{ scope: bank, documentId, metadataOnly: true },
 						{ scope: bank, documentId, documentEntities: true },
 					];
-					return [
-						...queries.map(query => ({
-							reducer: "core.memory-transcript",
+					for (const query of queries) {
+						reads.push({
+							reducer: memoryTranscriptReducer as unknown as AnySessionReducer,
+							query,
 							read: () => readMemoryTranscript(opened, query),
 							document: { id: documentId, query },
-						})),
-						{
-							reducer: "core.memory-recall",
-							read: () => opened.readReducer(recallReducer, { scope: bank, texts: recalls }),
-						},
-					];
-				}),
-			];
+						});
+					}
+					reads.push(read(recallReducer, { scope: bank, texts: recalls }));
+				}
+			}
 			if (!plugins) return reads;
-			const read = (reducer: string, query: unknown) => ({
-				reducer,
-				read: () =>
-					opened.readReducer(plugins.registered.get(reducer) as SessionReducer<unknown, unknown, unknown>, query),
-			});
+			const plugin = (id: string, query: unknown) =>
+				read(plugins.registered.get(id) as SessionReducer<unknown, unknown, unknown>, query);
+			// A request asks about the cards it holds, all shown within the 72 hours the stream keeps a frame: the card
+			// readers forget a dropped card 72 hours after it left, on the premise that no call asks about one then.
+			const recentCards = cards.filter(row => row.at > Date.now() - 72 * HOUR);
 			return [
 				...reads,
-				read("pi-envoy.live-context", undefined),
-				read("pi-envoy.legion-managed", undefined),
-				read("pi-envoy.replay-ledger", "restore"),
-				read("pi-envoy.held-notices", undefined),
-				read("pi-envoy.card-times", [...new Set(cards.map(row => row.event))]),
-				read("pi-envoy.card-reads", { cards: new Set(cards.map(row => row.card)), owed: new Set() }),
-				read("pi-envoy.consumer-state", envoySession),
-				read("pi-envoy.answers", { messages: [], position: false }),
-				read("pi-envoy.handled-attempts", { attempts: [], messages: [] }),
-				read("pi-envoy.command-receipts", { session: envoySession, keys: [] }),
-				read("pi-envoy.user-turn-origins", []),
-				read("pi-legion.controller-records", []),
+				plugin("pi-envoy.live-context", undefined),
+				plugin("pi-envoy.legion-managed", undefined),
+				{ ...plugin("pi-envoy.replay-ledger", "restore"), byLedger: true },
+				plugin("pi-envoy.replay-ledger", "state"),
+				plugin("pi-envoy.held-notices", undefined),
+				plugin("pi-envoy.card-times", [...new Set(recentCards.map(row => row.event))]),
+				plugin("pi-envoy.card-reads", { cards: new Set(recentCards.map(row => row.card)), owed: new Set() }),
+				plugin("pi-envoy.consumer-state", envoySession),
+				plugin("pi-envoy.answers", { messages: [], position: false }),
+				plugin("pi-envoy.handled-attempts", { attempts: [], messages: [] }),
+				plugin("pi-envoy.command-receipts", { session: envoySession, keys: [] }),
+				plugin("pi-envoy.user-turn-origins", []),
+				plugin("pi-legion.controller-records", []),
 				...[...new Set(workspace.map(row => row.notice))].map(notice =>
-					read("pi-legion.workspace-notices", notice),
+					plugin("pi-legion.workspace-notices", notice),
 				),
 			];
 		};
 		/**
 		 * Opens a copy of the session file as the pods' next process does and, where the product reads it from its newest
-		 * compaction on, makes the open's reads on it, one at a time. The fence, or the whole read a memory window falls
-		 * back to, may meet only a bounded reducer's typed error (`pastReducerBound`), counted by that reducer and its
-		 * operation; any other fence or fallback, a load at admission, or another error fails. An open the product reads
-		 * whole by design is counted apart.
+		 * compaction on (`holder`), makes the open's reads on it, one at a time, and the same reads on a full open of the
+		 * same bytes: each answer must equal the full open's, after the history load where the read fenced, and each usage
+		 * answer the base reader's. The fence, or the whole read a memory window falls back to, may meet only a bounded
+		 * reducer's typed error for a key the state at the read dropped or answers as possibly dropped, or in the Hindsight
+		 * run a read `core.memory-transcript` makes past its bound for a cause the replay's oracles find in the recorded
+		 * markers, each counted by reducer and operation; any other fence or fallback, a load at admission, or another
+		 * error fails. An open the product reads whole by design is counted apart.
 		 */
-		const resumedOpen = async (at: string, cutBytes: number) => {
+		const resumedOpen = async (at: string, holder: CompactionEntry) => {
 			const started = performance.now();
 			await session.flush();
 			// A file under twice the first tail window is read whole by design: no open of it reads from a record.
@@ -1974,7 +2415,8 @@ async function hindsightSession(
 			const opened = await SessionManager.open(copy, dir.join("resumed-open"), new FileSessionStorage(), {
 				suppressBreadcrumb: true,
 			});
-			const bounded = new Set(bounds.reducers.map(reducer => reducer.id));
+			let full: SessionManager | undefined;
+			const bounded = new Map(bounds.reducers.map(reducer => [reducer.id, reducer]));
 			const hits = SessionManager.historyFenceHits.byOperation;
 			const fallbacks = SessionManager.historyFallbacks;
 			try {
@@ -1985,82 +2427,234 @@ async function hindsightSession(
 					await opened.admitHistory();
 					if (opened.isHistoryLoaded()) failures.push(`${at}: the resumed open's admission read every entry`);
 				}
-				for (const { reducer, read, document } of opened.isHistoryLoaded() ? [] : openReads(opened)) {
-					const before = { ...hits };
-					const fallbacksBefore = { ...fallbacks };
-					const readStarted = performance.now();
-					let answer: unknown;
-					try {
-						answer = await read();
-					} catch (error) {
-						if (!(error instanceof SessionHistoryNotLoadedError)) {
-							failures.push(
-								`${at}: the ${reducer} read of the resumed open threw ${String(error).slice(0, 300)}`,
-							);
-						}
+				if (!opened.isHistoryLoaded()) {
+					full = await openFullReference(
+						dir.join("resumed-full.jsonl"),
+						dir.join("resumed-open"),
+						await Bun.file(copy).bytes(),
+					);
+					const view = resumedViewOf(holder);
+					const now = Date.now();
+					const cutBytes =
+						(view.fileCut < view.all.length && storedSessionLine(view.all[view.fileCut]!)?.start) || 0;
+					const baseTotals = baseUsageTotals(view.all);
+					const beforeCut = view.all.slice(0, view.fileCut);
+					// What the recorded markers and pending records leave at the read, by the replay's own oracles.
+					const doubts = new ReplayDoubtOracle({ retainBodies: false });
+					const positions = new ReplayPositionOracle();
+					if (hindsight) {
+						view.all.forEach((entry, index) => {
+							doubts.step(entry);
+							positions.step(entry, { id: entry.id, index, digest: "", start: index, bytes: 1 });
+						});
 					}
-					const met = new Map<string, number>();
-					for (const [message, count] of Object.entries(hits)) {
-						if (count !== (before[message] ?? 0)) met.set(message, count - (before[message] ?? 0));
-					}
-					// A read that loads history after its fence names the same reason in both: counted once.
-					for (const [message, count] of Object.entries(fallbacks)) {
-						if (count !== (fallbacksBefore[message] ?? 0) && !met.has(message)) {
-							met.set(message, count - (fallbacksBefore[message] ?? 0));
+					const references = openReads(full);
+					for (const [index, { reducer, query, read, document, byLedger }] of openReads(opened).entries()) {
+						const before = { ...hits };
+						const fallbacksBefore = { ...fallbacks };
+						const readStarted = performance.now();
+						let answer: unknown;
+						let fenced = false;
+						try {
+							answer = await read();
+						} catch (error) {
+							if (error instanceof SessionHistoryNotLoadedError) fenced = true;
+							else {
+								failures.push(
+									`${at}: the ${reducer.id} read of the resumed open threw ${String(error).slice(0, 300)}`,
+								);
+							}
 						}
-					}
-					if (document && clearedDoubts.has(document.id)) {
-						cases.clearedDoubtReads++;
-						if ([...met.keys()].some(message => message.includes(MEMORY_ACCEPTED_UNSURE))) {
-							failures.push(
-								`${at}: a read of ${document.id} met the accepted doubt's fence after a union ended the doubt`,
-							);
+						const met = new Map<string, number>();
+						for (const [message, count] of Object.entries(hits)) {
+							if (count !== (before[message] ?? 0)) met.set(message, count - (before[message] ?? 0));
 						}
-						const difference =
-							answer === undefined
-								? undefined
-								: firstDifference(answer, await readMemoryTranscript(session, document.query), "");
-						if (difference) {
-							failures.push(
-								`${at}: a read (${Object.keys(document.query).join(", ")}) of ${document.id} after a union ended ` +
-									`its doubt differs from the full read, ${difference}`,
-							);
+						// A read that loads history after its fence names the same reason in both: counted once.
+						for (const [message, count] of Object.entries(fallbacks)) {
+							if (count !== (fallbacksBefore[message] ?? 0) && !met.has(message)) {
+								met.set(message, count - (fallbacksBefore[message] ?? 0));
+							}
 						}
-					}
-					for (const [message, times] of met) {
-						const operation = message.replace(/^Cannot (.*?): the stored state[\s\S]*$/, "$1");
-						const named = /^read (\S+) \(/.exec(operation)?.[1];
-						if (named === undefined || !bounded.has(named)) {
-							failures.push(
-								`${at}: the ${reducer} read of the resumed open met the fence or fallback for "${operation}", ` +
-									"which no bounded reducer's typed error starts",
-							);
-							continue;
+						// A fenced read's caller loads the history and reads again: the full open's answer.
+						const expected = await references[index]!.read();
+						if (!fenced && !byLedger) {
+							cases.readsCompared++;
+							const difference = firstDifference(comparableAnswer(answer), comparableAnswer(expected), "", [
+								"resumed",
+								"opened whole",
+							]);
+							if (difference) {
+								failures.push(
+									`${at}: the ${reducer.id} read ${(JSON.stringify(asStored(query)) ?? "").slice(0, 120)} of the ` +
+										`resumed open differs from the full open's, ${difference}`,
+								);
+							}
 						}
-						const byOperation = (bounds.loads[named] ??= {});
-						const load = (byOperation[operation] ??= { count: 0, bytes: 0, milliseconds: 0 });
-						load.count += times;
-						load.bytes += times * cutBytes;
-						load.milliseconds += performance.now() - readStarted;
+						if (reducer.id === usageReducer.id) {
+							for (const [way, value] of [
+								["resumed", fenced ? undefined : answer],
+								["opened whole", expected],
+							] as const) {
+								if (!isRecord(value)) continue;
+								cases.usageComparedWithBase++;
+								const difference = firstDifference(value.totals, baseTotals, "", [way, "by the base reader"]);
+								if (difference)
+									failures.push(`${at}: the usage totals differ from the base reader's, ${difference}`);
+							}
+						}
+						if (document && clearedDoubts.has(document.id)) {
+							cases.clearedDoubtReads++;
+							if ([...met.keys()].some(message => message.includes(MEMORY_ACCEPTED_UNSURE))) {
+								failures.push(
+									`${at}: a read of ${document.id} met the accepted doubt's fence after a union ended the doubt`,
+								);
+							}
+						}
+						for (const [message, times] of met) {
+							const operation = message.replace(/^Cannot (.*?): the stored state[\s\S]*$/, "$1");
+							const named = /^read (\S+) \(/.exec(operation)?.[1];
+							const owner = named === undefined ? undefined : bounded.get(named);
+							if (owner === undefined) {
+								failures.push(
+									`${at}: the ${reducer.id} read of the resumed open met the fence or fallback for "${operation}", ` +
+										"which no bounded reducer's typed error starts",
+								);
+								continue;
+							}
+							const byOperation = (bounds.loads[owner.id] ??= {});
+							const load = (byOperation[operation] ??= {
+								count: 0,
+								bytes: 0,
+								milliseconds: 0,
+								dropped: 0,
+								maybeDropped: 0,
+								causes: {},
+							});
+							load.count += times;
+							load.bytes += times * cutBytes;
+							load.milliseconds += performance.now() - readStarted;
+							const ownQuery = owner.id === reducer.id ? (document?.query ?? query) : undefined;
+							if (owner.id === memoryTranscriptReducer.id) {
+								const cause = hindsight
+									? memoryFenceCause(
+											operation,
+											ownQuery as MemoryTranscriptQuery | undefined,
+											doubts,
+											positions,
+										)
+									: undefined;
+								if (cause === undefined) {
+									failures.push(
+										operation.includes(MEMORY_REFUSED_DROPPED)
+											? `${at}: a read of ${document?.id} met "${operation}" after a marker of its own operation ` +
+													"settled every doubtful claim of the document"
+											: `${at}: the ${reducer.id} read met "${operation}", for no cause the check allows ` +
+													"core.memory-transcript to read past its bound for",
+									);
+									continue;
+								}
+								load.causes[cause] = (load.causes[cause] ?? 0) + times;
+								if (cause.startsWith("a pending doubtful claim")) {
+									const open = pendingDoubts.filter(
+										doubt => doubt.documentId === document?.id && !doubt.settled,
+									);
+									for (const doubt of open) doubt.fenced += times;
+									if (open.length === 0) checks.doubts.unattributedReads += times;
+								} else if (
+									cause.startsWith("an accepted doubt") ||
+									cause.startsWith("the written-claim read")
+								) {
+									const open = acceptedDoubtRecords.find(
+										doubt => doubt.documentId === document?.id && !doubt.cleared,
+									);
+									if (open) open.fenced += times;
+									else checks.doubts.unattributedReads += times;
+								}
+								continue;
+							}
+							let state: unknown;
+							try {
+								state = captureSessionReducer(owner, view.tail, view.tailPath, now, session.getSessionId());
+							} catch {}
+							const which = classifyFence({
+								reducer: owner,
+								operation,
+								query: ownQuery,
+								bounded: state,
+								full: foldSessionReducer(owner, view.all, view.branch, undefined),
+								now,
+								beforeCut,
+								tail: view.tail,
+							});
+							if (which === undefined) {
+								failures.push(
+									`${at}: the ${reducer.id} read met the fence for "${operation}", for no key the state of ` +
+										`${owner.id} at the read dropped or answers as possibly dropped`,
+								);
+							} else if (which === "dropped") load.dropped += times;
+							else load.maybeDropped += times;
+						}
 					}
 				}
 			} finally {
 				await opened.close();
+				await full?.close();
 				fs.rmSync(copy, { force: true });
 			}
 			bounds.openMilliseconds += performance.now() - started;
+		};
+		/**
+		 * Counts each entry written since the last count that touches a key a reducer of the e1498f12 list dropped before
+		 * an earlier cut, and each Hindsight marker or pending record that names an entry before the newest record's cut
+		 * that the record's `core.memory-transcript` journal dropped.
+		 */
+		const scanTouches = () => {
+			const all = session.getEntries();
+			const indexOf = journalHold && new Map(all.map((entry, index) => [entry.id, index]));
+			for (let index = touchesScanned; index < all.length; index++) {
+				const entry = all[index]!;
+				for (const reducer of TOUCHED_AGAIN_REDUCERS) {
+					const dropped = droppedSoFar.get(reducer)!;
+					if (dropped.size === 0) continue;
+					for (const key of touchedKeys(reducer, entry)) if (dropped.has(key)) checks.touchedAgain[reducer]++;
+				}
+				const named = journalHold && replayScopeRecord(entry)?.namedId;
+				if (named && (indexOf!.get(named) ?? all.length) < journalHold!.cut && !journalHold!.held.has(named)) {
+					checks.journalPicksTouched++;
+				}
+			}
+			touchesScanned = all.length;
 		};
 		const compact = async (midRun: boolean) => {
 			// A summary takes seconds: every line is on disk when the compaction is written.
 			await session.flush();
 			const path = session.getBranch();
 			const after = path.findLastIndex(entry => entry.type === "compaction") + 1;
-			const kept = cutAtHead ? path.at(-1)! : path[Math.max(after, path.length - 1 - int(48))]!;
+			const chosen = cutAtHead ? path.at(-1)! : path[Math.max(after, path.length - 1 - int(48))]!;
+			// One compaction in five is a rollover the product's writer writes, which recovers the newest request whole.
+			const rollover = !cutAtHead && next() < 0.2;
 			cutAtHead = false;
 			const entries = session.getEntries();
 			const indexOf = new Map(entries.map((entry, index) => [entry.id, index]));
-			const cut = indexOf.get(kept.id)!;
 			const position = retainedPosition(entries, scope);
+			Object.assign(probe, {
+				base: undefined,
+				composed: false,
+				refused: undefined,
+				fromEveryEntry: false,
+				writing: true,
+			});
+			step();
+			let compaction = rollover ? await leg.rollover.write(session) : undefined;
+			const rolledOver = compaction !== undefined;
+			if (rolledOver) cases.rolloverCompactions++;
+			compaction ??= session.getEntry(
+				session.appendCompaction(`summary ${written}`, undefined, chosen.id, 1000),
+			) as CompactionEntry;
+			probe.writing = false;
+			const cut = indexOf.get(compaction.firstKeptEntryId) ?? entries.length;
+			if (onSideBranch) cases.compactionsOnSideBranches++;
+			else cases.compactionsOnMainLine++;
 			if (plugins) {
 				const beforeCut = <Row extends { id: string }>(rows: readonly Row[]) =>
 					rows.filter(row => indexOf.get(row.id)! < cut);
@@ -2068,14 +2662,27 @@ async function hindsightSession(
 				const recent = Date.now() - 72 * HOUR;
 				if (new Set(shown.map(row => row.card)).size > 64) pluginCases.cardReadsPastBound++;
 				// The events `pi-envoy.card-times` moved out of its rows before the cut, from a fold of its own reducer:
-				// its rows leave by last touch and its clock, which only the entries decide.
+				// its rows leave by last touch and its clock, which only the entries decide. A row leaves past the hard cap
+				// where more rows were offered than it keeps, and by its age where fewer stay than were offered.
 				const cardTimes = plugins.registered.get("pi-envoy.card-times")!;
 				const times = cardTimes.init() as { rows: readonly (readonly [string, ...unknown[]])[] };
 				const onBranch = new Set(path.map(entry => entry.id));
+				let pastHardCap = false;
+				let pastSoftCap = false;
 				for (const entry of entries.slice(0, cut)) {
 					const entryOnPath = onBranch.has(entry.id);
-					if (cardTimes.scope === "file" || entryOnPath) cardTimes.step(times, entry, { onPath: entryOnPath });
+					if (cardTimes.scope !== "file" && !entryOnPath) continue;
+					const rows = times.rows.length;
+					const event = rows >= SOFT_KEPT_CARD_EVENTS ? touchedKeys(cardTimes.id, entry)[0] : undefined;
+					const fresh = event !== undefined && !times.rows.some(([named]) => named === event);
+					cardTimes.step(times, entry, { onPath: entryOnPath });
+					if (rows < SOFT_KEPT_CARD_EVENTS) continue;
+					const offered = rows + (fresh ? 1 : 0);
+					if (offered > KEPT_CARD_EVENTS) pastHardCap = true;
+					if (times.rows.length < Math.min(KEPT_CARD_EVENTS, offered)) pastSoftCap = true;
 				}
+				if (pastHardCap) pluginCases.cardTimesPastHardCap++;
+				if (pastSoftCap) pluginCases.cardTimesPastSoftCap++;
 				const rowEvents = new Set(times.rows.map(([event]) => event));
 				droppedEvents = new Set(shown.map(row => row.event).filter(event => !rowEvents.has(event)));
 				if (droppedEvents.size > 0) pluginCases.cardEventsPastBound++;
@@ -2097,31 +2704,8 @@ async function hindsightSession(
 				if (new Set(beforeCut(workspace).map(row => row.notice)).size > 16) {
 					pluginCases.workspaceNoticesPastBound++;
 				}
+				if (targetSerial > 256) pluginCases.targetsPastBound++;
 			}
-			if (plugins && targetSerial > 256) pluginCases.targetsPastBound++;
-			// One compaction in five is an `experimental-context-rollover`, which recovers the newest request whole.
-			const rollover = next() < 0.2;
-			if (rollover) {
-				cases.rolloverCompactions++;
-				if (newestRequestLarge) cases.largeRolloverRequests++;
-			}
-			Object.assign(probe, {
-				base: undefined,
-				composed: false,
-				refused: undefined,
-				fromEveryEntry: false,
-				writing: true,
-			});
-			step();
-			const id = session.appendCompaction(
-				`summary ${written}`,
-				undefined,
-				kept.id,
-				1000,
-				rollover ? { details: { kind: "experimental-context-rollover" } } : {},
-			);
-			probe.writing = false;
-			const compaction = session.getEntry(id) as CompactionEntry;
 			const folded = structuredClone(
 				entries.slice(0, cut).map(entry => {
 					if (entry.type !== "compaction") return entry;
@@ -2130,37 +2714,55 @@ async function hindsightSession(
 				}),
 			);
 			const onPath = new Set(path.map(entry => entry.id));
-			for (const reducer of boundsPassed(
-				bounds.reducers,
-				folded,
-				onPath,
-				compaction.resume?.builtAt ?? Date.now(),
-			)) {
-				bounds.passed[reducer]++;
+			const builtAt = compaction.resume?.builtAt ?? Date.parse(compaction.timestamp);
+			const { passed, states } = foldBounded(bounds.reducers, folded, onPath, builtAt);
+			for (const reducer of passed) bounds.passed[reducer]++;
+			// The entries since the last compaction that touch a key dropped before an earlier cut, then this cut's keys.
+			scanTouches();
+			for (const reducer of TOUCHED_AGAIN_REDUCERS) {
+				const keys = droppedSoFar.get(reducer)!;
+				for (const key of droppedKeys(reducer, states.get(reducer), folded)) keys.add(key);
 			}
 			// A Vibe scope dropped for its size: a fold from every entry holds such a scope in memory, apart from one a
 			// revoke dropped.
-			const vibe = vibeLifecycleReducer.init();
-			for (const entry of folded) vibeLifecycleReducer.step(vibe, entry, { onPath: onPath.has(entry.id) });
-			if (vibe.held !== undefined) cases.vibeScopesPastBound++;
+			if ((states.get(vibeLifecycleReducer.id) as VibeLifecycleState | undefined)?.held !== undefined) {
+				cases.vibeScopesPastBound++;
+			}
+			// The roster blocks that left before the cut: past the 32 blocks it keeps, or past its 16 KiB with fewer.
+			const rosters = ircRostersReducer.init();
+			let pastBlocks = false;
+			let pastBytes = false;
+			for (const entry of folded) {
+				if (entry.type !== "custom" || entry.customType !== IRC_ROSTER_ENTRY) continue;
+				const before = rosters.records.map(([key]) => key);
+				ircRostersReducer.step(rosters, entry, { onPath: onPath.has(entry.id) });
+				const kept = new Set(rosters.records.map(([key]) => key));
+				if (!before.some(key => !kept.has(key))) continue;
+				if (rosters.records.length === KEPT_ROSTER_BLOCKS) pastBlocks = true;
+				else pastBytes = true;
+			}
+			if (pastBlocks) cases.rosterPastBlocks++;
+			if (pastBytes) cases.rosterPastBytes++;
 			// A record built from every entry where the previous record could have served: by cause, with the bytes of
 			// the session before the cut that the build folded.
 			const rebuilt = probe.fromEveryEntry && records.length > 0;
 			rebuiltRun = rebuilt ? rebuiltRun + 1 : 0;
 			longestRun = Math.max(longestRun, rebuiltRun);
 			compactions++;
+			const usageCopies = probe.refusers?.find(refuser => refuser.id === usageReducer.id)?.copies ?? [];
 			if (rebuilt) {
 				rebuilds.push({
 					at: entries.length,
+					compaction: compaction.id,
 					cause:
 						probe.refused !== undefined
-							? `exact refused by ${probe.refused}`
+							? `exact refused by ${probe.refused}${usageCopies.length > 0 ? `, a copy ${usageCopies[0]}` : ""}`
 							: previousLeftOut
 								? "the previous compaction holds no record"
 								: sessionReducersModule.changesBeforeCut(entries, records.at(-1)!.cut)
 									? "a patch or prune after the previous cut changed an entry before it"
 									: "the previous record did not serve",
-					bytes: storedSessionLine(kept)?.start ?? 0,
+					bytes: storedSessionLine(entries[cut] ?? compaction)?.start ?? 0,
 				});
 			}
 			previousLeftOut = compaction.resume === undefined;
@@ -2169,15 +2771,24 @@ async function hindsightSession(
 			if (midRun) cases.midRunCompactions++;
 			const at = `seed ${seed} at entry ${entries.length}`;
 			// No reducer refuses but `core.vibe-lifecycle`, on a revoke of a stopped worker's mode-exit tombstone in the span
-			// the build folds, and `core.usage`, on a copy there of an origin the previous record does not hold. A refusal of
-			// the previous record's own state would repeat at every later build.
-			for (const { id: reducer, by } of probe.refusers ?? []) {
-				if (by === undefined) {
+			// the build folds, and `core.usage`, where its record kept fewer usage origins than it had counted, on a copy in
+			// that span of an origin its state does not hold. A refusal of the previous record's own state would repeat at
+			// every later build.
+			for (const { id: reducer, by, copies } of probe.refusers ?? []) {
+				if (reducer === usageReducer.id) {
+					if (copies === undefined || copies.length === 0) {
+						failures.push(
+							`${at}: core.usage refused the state on the previous record with no copy in the span it folds ` +
+								"of an origin that state does not hold, where its record kept fewer usage origins than it had counted",
+						);
+					} else {
+						checks.usageRebuilds.push(
+							`seed ${seed}, compaction ${compaction.id}: a copy ${copies[0]}, ${copies.length} copies in all`,
+						);
+					}
+				} else if (by === undefined) {
 					failures.push(`${at}: ${reducer} refused the previous record's own state, a rebuild that repeats`);
-				} else if (
-					!(reducer === vibeLifecycleReducer.id && by.endsWith("tombstone-revoked")) &&
-					!(reducer === usageReducer.id && by.startsWith("a copy"))
-				) {
+				} else if (!(reducer === vibeLifecycleReducer.id && by.endsWith("tombstone-revoked"))) {
 					failures.push(`${at}: ${reducer} refused the state on the previous record, by ${by}`);
 				}
 			}
@@ -2189,9 +2800,11 @@ async function hindsightSession(
 				cases.composed++;
 				if (baseAt === -1) failures.push(`${at}: built on a record no earlier compaction holds`);
 			}
+			let moved = false;
 			if (baseAt !== -1) {
 				const from = records[baseAt]!.cut;
 				const before = records[baseAt - 1]?.cut;
+				if (records[baseAt]!.moved) cases.markerMovedThenBuiltOn++;
 				if (position.index !== -1 && position.index < from) {
 					cases.stretchAcrossCompaction++;
 					if (before !== undefined && position.index < before) cases.stretchAcrossTwoCompactions++;
@@ -2206,6 +2819,15 @@ async function hindsightSession(
 					)
 				) {
 					cases.appendRecordsOnPreviousRecord++;
+				}
+				// A marker in the span that moves a scope's position from where the base record's cut left it.
+				if (hindsight && span.some(entry => [...retainScopes([entry]).values()].some(Boolean))) {
+					const [atBase, atCut] = [entries.slice(0, from), entries.slice(0, cut)];
+					moved = [POD_BANK, MOVED_BANK].some(bank => {
+						const [left, right] = [retainedPosition(atBase, bank), retainedPosition(atCut, bank)];
+						return left.index !== right.index || left.start !== right.start;
+					});
+					if (moved) cases.markerMovedPosition++;
 				}
 				if (
 					span.some(entry => {
@@ -2230,16 +2852,37 @@ async function hindsightSession(
 					cases.repeatedCallsAcrossCut++;
 				}
 			}
-			const anew = buildResumeRecordCandidate(
-				fromEveryEntry(session, compaction, compaction.resume?.builtAt ?? Date.now()),
+			const anew = buildResumeRecordCandidate(fromEveryEntry(session, compaction, builtAt));
+			// The record with no size cap on the previous compaction's uncapped record, and from every entry.
+			probe.testComposed = false;
+			const chained = buildResumeRecordCandidate(onUncappedRecords(session, compaction, builtAt, uncapped));
+			const chainedOnPrevious = probe.testComposed;
+			if (chained) uncapped.set(compaction.id, chained);
+			const chainDifference = firstDifference(
+				{ ...shape(chained), ids: chained?.ids },
+				{ ...shape(anew), ids: anew?.ids },
+				"",
+				["on the previous uncapped record", "from every entry"],
 			);
+			if (chainDifference) failures.push(`${at}: built with no size cap, ${chainDifference}`);
 			const whole = anew && sealedFromFile(anew, session.getSessionFile()!);
 			if (!compaction.resume) {
+				cases.leftOutCompactions++;
+				if (chainedOnPrevious) cases.leftOutOnPreviousUncapped++;
+				// Left out only where the record from every entry cannot fit, but in the growth a mark of the selection
+				// or the states waits for.
+				const mark = compaction.resumeLeftOut;
 				const fits = whole !== undefined && recordWithinCap(whole) !== undefined;
-				failures.push(
-					`${at}: no record (${compaction.resumeLeftOut?.cause ?? "unmarked"}), where the one built from every ` +
-						`entry ${fits ? "fits" : "passes"} the cap`,
-				);
+				const growing =
+					mark !== undefined &&
+					mark.compactionId !== compaction.id &&
+					mark.cause !== "copies" &&
+					mark.grownBytes! < mark.readBytes!;
+				if (fits && !growing) {
+					failures.push(
+						`${at}: no record (${mark?.cause ?? "unmarked"}), where the one built from every entry fits`,
+					);
+				}
 			} else {
 				const difference = firstDifference(
 					{ ...shape(compaction.resume), ids: compaction.resume.ids },
@@ -2255,16 +2898,16 @@ async function hindsightSession(
 						([reducer, encoded]) => encoded !== whole!.reducers.states[reducer],
 					);
 					for (const [reducer] of stored) {
-						const [composed, anew] = [compaction.resume, whole!].map(record =>
+						const [composed, fromEvery] = [compaction.resume, whole!].map(record =>
 							JSON.stringify(decodeReducerState(record.reducers, reducer)),
 						);
 						let index = 0;
-						while (composed![index] === anew![index]) index++;
+						while (composed![index] === fromEvery![index]) index++;
 						const near = (text: string) => text.slice(Math.max(0, index - 80), index + 80);
 						failures.push(
 							`${at}: built ${basis}, the stored state of ${reducer} differs, its decoded state equal; its ` +
 								`text first differs at ${index}: …${near(composed!)}… on the previous record, ` +
-								`…${near(anew!)}… from every entry`,
+								`…${near(fromEvery!)}… from every entry`,
 						);
 					}
 				}
@@ -2273,8 +2916,17 @@ async function hindsightSession(
 						failures.push(`${at}: the record holds no state of ${reducer}`);
 					}
 				}
-				records.push({ states: compaction.resume.reducers.states, cut });
+				records.push({ states: compaction.resume.reducers.states, cut, moved });
+				// A rollover whose record keeps its request as a stub: the request a later resume reads from history.
+				const model = decodeReducerState(compaction.resume.reducers, modelContextReducer.id) as {
+					path?: { customType?: string }[];
+				};
+				if (rolledOver && model.path?.some(entry => entry.customType === ROLLOVER_REQUEST_STUB_TYPE)) {
+					cases.largeRolloverRequests++;
+					checks.touchedAgain[modelContextReducer.id]++;
+				}
 				const memory = decodeReducerState(compaction.resume.reducers, memoryTranscriptReducer.id) as {
+					journal: { id: string }[];
 					documents: {
 						documentId: string;
 						refusedUnsure?: number;
@@ -2282,6 +2934,7 @@ async function hindsightSession(
 						pending: { unsure?: true }[];
 					}[];
 				};
+				if (hindsight) journalHold = { cut, held: new Set(memory.journal.map(entry => entry.id)) };
 				const refusedUnsure = memory.documents.some(document => document.refusedUnsure !== undefined);
 				const acceptedUnsure = memory.documents.some(document => document.acceptedUnsure);
 				const pendingUnsure = memory.documents.some(document => document.pending.some(claim => claim.unsure));
@@ -2311,15 +2964,14 @@ async function hindsightSession(
 					bounds.cardTimes.totalBytes += cardTimes.length;
 					bounds.cardTimes.maxRows = Math.max(bounds.cardTimes.maxRows, rows.length);
 				}
-				newest = compaction;
 				if (plugins) await compareLedgerRestore(compaction, at);
-				await resumedOpen(at, storedSessionLine(kept)?.start ?? 0);
+				await resumedOpen(at, compaction);
 			}
 			context = context.filter(result => indexOf.get(result)! >= cut);
 			rereadDue = true;
 		};
 		const agentEnd = () => {
-			if (!retainDue) return;
+			if (!hindsight || !retainDue) return;
 			if (lastTurnRetains > 0) lastTurnRetain();
 			else appendRetain();
 		};
@@ -2358,15 +3010,20 @@ async function hindsightSession(
 		};
 
 		await run(true);
-		// A chat runs three times as long, so its user turns pass the newest 256 that turn origins keep, and a card flood
-		// eight times as long, so its replays pass the 1,024 rows of card events a card-times state keeps of old events.
-		while (written < (chatty ? 3 * length : cardFlood ? 8 * length : length)) {
+		// A chat runs three times as long, so its user turns pass the newest 256 that turn origins keep, a card flood
+		// eight times as long, so its replays pass the 1,024 rows of card events a card-times state keeps of old events,
+		// and a session with a stretch of thousands of entries without a person's message as long again as that stretch.
+		const end = chatty ? 3 * length : cardFlood ? 8 * length : length + quietGap;
+		while (written - replayed < end) {
 			if (promptArrived) {
 				await run(true);
 			} else if (chatty && next() < 0.95) {
 				await run(true, true);
 			} else if (sinceUser >= userGap) {
-				userGap = nextUserGap();
+				if (quietGap > 0 && userTurns >= 3) {
+					userGap = quietGap;
+					quietGap = 0;
+				} else userGap = nextUserGap();
 				await run(true);
 			} else {
 				const roll = next();
@@ -2376,7 +3033,9 @@ async function hindsightSession(
 				else await elide();
 			}
 			if (next() < 0.2) sideEntry();
+			if (attaches && !attached && compactions >= 2) attach();
 			if (sinceCompaction >= compactEvery) await compact(false);
+			if (session.getBranch().length > 60 && next() < 0.01) switchBranch();
 		}
 		// A session that ends on an accepted doubt no later union ends.
 		if (
@@ -2386,10 +3045,23 @@ async function hindsightSession(
 		) {
 			await compact(false);
 		}
-		if (plugins && newest) await compareLedgerRestore(newest, `seed ${seed} at the head`);
-		if (newest) {
-			const kept = session.getEntry(newest.firstKeptEntryId);
-			await resumedOpen(`seed ${seed} at the head`, (kept && storedSessionLine(kept)?.start) ?? 0);
+		scanTouches();
+		// The open of the next process reads from the newest compaction on the leaf's branch.
+		const head = session.getBranch().findLast((entry): entry is CompactionEntry => entry.type === "compaction");
+		if (plugins && head?.resume) await compareLedgerRestore(head, `seed ${seed} at the head`);
+		if (head) await resumedOpen(`seed ${seed} at the head`, head);
+		for (const doubt of pendingDoubts) {
+			if (!doubt.settled) continue;
+			cases.pendingDoubtsSettled++;
+			checks.doubts.pendingSettled.count++;
+			checks.doubts.pendingSettled.fencedReads += doubt.fenced;
+		}
+		for (const doubt of acceptedDoubtRecords) {
+			const shape = doubt.cleared ? checks.doubts.acceptedCleared : checks.doubts.acceptedUncleared;
+			if (doubt.cleared) cases.acceptedDoubtsCleared++;
+			else cases.acceptedDoubtsUncleared++;
+			shape.count++;
+			shape.fencedReads += doubt.fenced;
 		}
 		if (unsureSession) bounds.unsure.sessions++;
 		if (doubtedBefore.size > 0) cases.doubtsAtSessionEnd++;
@@ -2400,7 +3072,10 @@ async function hindsightSession(
 					compactions,
 					rebuilds: rebuilds.length,
 					longestRun,
-					builds: rebuilds.map(({ at, cause, bytes }) => `${cause} at entry ${at}, ${bytes} bytes`),
+					builds: rebuilds.map(
+						({ at, compaction, cause, bytes }) =>
+							`${cause} at entry ${at} (compaction ${compaction}), ${bytes} bytes`,
+					),
 				}),
 			);
 			bounds.rebuilds.sessions++;
@@ -2414,6 +3089,57 @@ async function hindsightSession(
 	} finally {
 		await session.close();
 	}
+}
+
+/** The directory the plugins load under, kept for the file's runs: an extension can read it after it loaded. */
+let pluginDir: TempDir | undefined;
+let pluginsLoading: Promise<Omit<PluginRun, "cases"> | undefined> | undefined;
+
+afterAll(async () => {
+	await pluginDir?.remove();
+});
+
+/**
+ * The plugins `OMP_TEST_RESUME_EXTENSIONS` names, loaded once for the file: they register their reducers and carry
+ * rules before any session; undefined without them.
+ */
+function loadedPlugins(): Promise<Omit<PluginRun, "cases"> | undefined> {
+	pluginsLoading ??= (async () => {
+		if (RESUME_EXTENSIONS.length === 0) return undefined;
+		pluginDir = TempDir.createSync("@omp-composition-plugins-");
+		const before = new Set(sessionReducerIdentities().map(item => item.id));
+		const registering = spyOn(sessionReducersModule, "registerSessionReducer");
+		const loaded = await loadExtensions(RESUME_EXTENSIONS, pluginDir.path());
+		const registered = registering.mock.calls.map(([reducer]) => reducer);
+		registering.mockRestore();
+		expect(loaded.errors).toEqual([]);
+		const reducers = sessionReducerIdentities()
+			.map(item => item.id)
+			.filter(id => !before.has(id));
+		expect(reducers).toEqual(expect.arrayContaining(PLUGIN_REDUCERS));
+		const replayLedger = registered.find(reducer => reducer.id === "pi-envoy.replay-ledger");
+		expect(replayLedger).toBeDefined();
+		// pi-envoy is no dependency of this package: its full-scan reader and envoy-client's delivery ledger come from
+		// the pi-envoy tree OMP_TEST_RESUME_EXTENSIONS names.
+		const envoy = RESUME_EXTENSIONS.find(file => file.endsWith(path.join("pi-envoy", "extensions", "envoy.ts")));
+		expect(envoy).toBeDefined();
+		const missedMessages = path.join(path.dirname(envoy!), "..", "src", "missed-messages.ts");
+		const { replaySnapshot, replayOmissions } = await import(missedMessages);
+		const { createDeliveryLedger } = await import(
+			Bun.resolveSync("@legion/envoy-client/delivery-ledger", path.dirname(missedMessages))
+		);
+		return {
+			reducers,
+			registered: new Map(registered.map(reducer => [reducer.id, reducer as AnySessionReducer])),
+			ledger: {
+				reducer: replayLedger as LedgerReaders["reducer"],
+				replaySnapshot,
+				replayOmissions,
+				createDeliveryLedger,
+			},
+		};
+	})();
+	return pluginsLoading;
 }
 
 describe("a record built on the previous record", () => {
@@ -2452,47 +3178,27 @@ describe("a record built on the previous record", () => {
 		expect(composed).toEqual(whole);
 	});
 
-	it("over 400 generated sessions with Hindsight appended to as the pods run it, equals one built from every entry", async () => {
+	/**
+	 * `COMPOSITION_SEEDS` generated sessions from `COMPOSITION_FIRST_SEED` on, with Hindsight on as the pods run it or
+	 * with memory off, and with the plugins `OMP_TEST_RESUME_EXTENSIONS` names loaded: every check of
+	 * {@link hindsightSession} holds, and every case, bound, touch of a dropped key and doubt shape the check names
+	 * occurs.
+	 */
+	async function compositionLeg(hindsight: boolean): Promise<void> {
 		registerCarryRule(AGENT_EVENT_TYPE, "none");
+		registerCarryRule(POD_ATTACHMENT_TYPE, "all", { maxAgeMs: 2 * HOUR });
 		using settingsDir = TempDir.createSync("@omp-composition-hindsight-settings-");
 		setSystemTime(new Date(NOW));
-		await Settings.init({ agentDir: settingsDir.path(), inMemory: true, overrides: POD_MEMORY_SETTINGS });
-		// With OMP_TEST_RESUME_EXTENSIONS, the plugins register their reducers and carry rules before any session.
-		let plugins: PluginRun | undefined;
-		if (RESUME_EXTENSIONS.length > 0) {
-			const before = new Set(sessionReducerIdentities().map(item => item.id));
-			const registering = spyOn(sessionReducersModule, "registerSessionReducer");
-			const loaded = await loadExtensions(RESUME_EXTENSIONS, settingsDir.path());
-			const registered = registering.mock.calls.map(([reducer]) => reducer);
-			registering.mockRestore();
-			expect(loaded.errors).toEqual([]);
-			const reducers = sessionReducerIdentities()
-				.map(item => item.id)
-				.filter(id => !before.has(id));
-			expect(reducers).toEqual(expect.arrayContaining(PLUGIN_REDUCERS));
-			const replayLedger = registered.find(reducer => reducer.id === "pi-envoy.replay-ledger");
-			expect(replayLedger).toBeDefined();
-			// pi-envoy is no dependency of this package: its full-scan reader and envoy-client's delivery ledger come from
-			// the pi-envoy tree OMP_TEST_RESUME_EXTENSIONS names.
-			const envoy = RESUME_EXTENSIONS.find(file => file.endsWith(path.join("pi-envoy", "extensions", "envoy.ts")));
-			expect(envoy).toBeDefined();
-			const missedMessages = path.join(path.dirname(envoy!), "..", "src", "missed-messages.ts");
-			const { replaySnapshot, replayOmissions } = await import(missedMessages);
-			const { createDeliveryLedger } = await import(
-				Bun.resolveSync("@legion/envoy-client/delivery-ledger", path.dirname(missedMessages))
-			);
-			plugins = {
-				reducers,
-				registered: new Map(registered.map(reducer => [reducer.id, reducer as AnySessionReducer])),
-				ledger: {
-					reducer: replayLedger as LedgerReaders["reducer"],
-					replaySnapshot,
-					replayOmissions,
-					createDeliveryLedger,
-				},
-				cases: noPluginCases(),
-			};
-		}
+		await Settings.init({
+			agentDir: settingsDir.path(),
+			inMemory: true,
+			overrides: {
+				...(hindsight ? POD_MEMORY_SETTINGS : { "memory.backend": "off" }),
+				"compaction.experimentalContextManagement": true,
+			},
+		});
+		const loaded = await loadedPlugins();
+		const plugins: PluginRun | undefined = loaded && { ...loaded, cases: noPluginCases() };
 		const bounds = boundChecks([
 			...coreSessionReducers().map(([reducer]) => reducer),
 			...(plugins?.registered.values() ?? []),
@@ -2501,50 +3207,75 @@ describe("a record built on the previous record", () => {
 			...coreSessionReducers().map(([reducer]) => reducer),
 			...(plugins?.registered.values() ?? []),
 		].filter(reducer => reducer.exact !== undefined);
+		const cases = noCases();
 		// Whether a compaction's record was built on the previous record, and on which, or from every entry where a
 		// reducer's `exact` refused its state on the previous record.
 		const probe: CompositionProbe = { composed: false, fromEveryEntry: false, writing: false };
 		const refused: Record<string, number> = {};
+		/**
+		 * Whether `reducer`'s `exact` refuses its state on `base` folded over `entries`, and after which entry. For
+		 * `core.usage`, by the test's own account of the origins it counted: the copies among `entries` of an origin the
+		 * state does not hold at the copy, where its record kept fewer usage origins than it had counted.
+		 */
+		const refusalOf = (
+			reducer: AnySessionReducer,
+			base: SessionReducerSnapshot,
+			entries: readonly SessionEntry[],
+			onPath: ReadonlySet<string>,
+		): NonNullable<CompositionProbe["refusers"]> => {
+			if (!Object.hasOwn(base.states, reducer.id)) return [];
+			const state = decodeReducerState(base, reducer.id);
+			if (!reducer.validate(state)) return [];
+			// For `core.usage`, the copies among `entries` of an origin the state does not hold at the copy: only where its
+			// record dropped origins does such a copy name an origin the state may have counted.
+			const copies: string[] = [];
+			if (reducer.id === usageReducer.id) {
+				const trimmed = (state as UsageReducerState).counted >= 2 * USAGE_ORIGIN_BUCKET;
+				const held = usageOrigins(state);
+				for (const entry of entries) {
+					if (entryUsage(entry) === undefined) continue;
+					const origin = entry.copyOf ?? entry.id;
+					if (held.has(origin)) continue;
+					if (entry.copyOf !== undefined && trimmed) copies.push(entry.id);
+					else held.add(origin);
+				}
+			}
+			let first: SessionEntry | null | undefined = reducer.exact!(state) ? undefined : null;
+			for (const entry of entries) {
+				const entryOnPath = onPath.has(entry.id);
+				if (reducer.scope === "file" || entryOnPath) reducer.step(state, entry, { onPath: entryOnPath });
+				if (first === undefined && !reducer.exact!(state)) first = entry;
+			}
+			if (reducer.exact!(state)) return [];
+			if (reducer.id === usageReducer.id) {
+				cases.usageCopiesFlagged += copies.length;
+				return [{ id: reducer.id, by: copies[0] && `a copy, ${copies[0]}`, copies }];
+			}
+			if (!first) return [{ id: reducer.id, by: undefined }];
+			const kind =
+				first.type === "custom"
+					? `${first.customType}${isRecord(first.data) && typeof first.data.action === "string" ? ` ${first.data.action}` : ""}`
+					: first.type === "custom_message"
+						? first.customType
+						: first.type === "message"
+							? `a ${first.message.role} message`
+							: first.type;
+			return [{ id: reducer.id, by: kind }];
+		};
 		const fold = sessionReducersModule.foldSessionReducers;
 		const spy = spyOn(sessionReducersModule, "foldSessionReducers").mockImplementation(
 			(entries, onPath, builtAt, base, maxBytes) => {
+				if (!probe.writing) {
+					const states = fold(entries, onPath, builtAt, base, maxBytes);
+					if (base) probe.testComposed = true;
+					return states;
+				}
 				if (!base) {
-					if (probe.writing) probe.fromEveryEntry = true;
+					probe.fromEveryEntry = true;
 					return fold(entries, onPath, builtAt, base, maxBytes);
 				}
-				if (probe.writing) {
-					// Every reducer whose `exact` refuses, not only the first, and the tail entry after which it does.
-					probe.refusers = exacting.flatMap(reducer => {
-						if (!Object.hasOwn(base.states, reducer.id)) return [];
-						const state = decodeReducerState(base, reducer.id);
-						if (!reducer.validate(state)) return [];
-						let first: SessionEntry | null | undefined = reducer.exact!(state) ? undefined : null;
-						let flagged = false;
-						for (const entry of entries) {
-							const entryOnPath = onPath.has(entry.id);
-							if (reducer.scope === "file" || entryOnPath) reducer.step(state, entry, { onPath: entryOnPath });
-							// Each copy that leaves the usage state uncertain, counted apart: the flag stays once set.
-							if (reducer.id === usageReducer.id && (state as UsageReducerState).uncertain) {
-								cases.usageCopiesFlagged++;
-								delete (state as UsageReducerState).uncertain;
-								flagged = true;
-								if (first === undefined) first = entry;
-							}
-							if (first === undefined && !reducer.exact!(state)) first = entry;
-						}
-						if (!flagged && reducer.exact!(state)) return [];
-						const kind = !first
-							? undefined
-							: first.type === "custom"
-								? `${first.customType}${isRecord(first.data) && typeof first.data.action === "string" ? ` ${first.data.action}` : ""}`
-								: first.type === "custom_message"
-									? first.customType
-									: first.type === "message"
-										? `a ${first.message.role} message`
-										: first.type;
-						return [{ id: reducer.id, by: first?.copyOf === undefined ? kind : `a copy, ${kind}` }];
-					});
-				}
+				// Every reducer whose `exact` refuses, not only the first, and the tail entry after which it does.
+				probe.refusers = exacting.flatMap(reducer => refusalOf(reducer, base, entries, onPath));
 				probe.base = base;
 				try {
 					const states = fold(entries, onPath, builtAt, base, maxBytes);
@@ -2559,70 +3290,31 @@ describe("a record built on the previous record", () => {
 				}
 			},
 		);
-		const cases: HindsightCases = {
-			composed: 0,
-			stretchAcrossCompaction: 0,
-			stretchAcrossTwoCompactions: 0,
-			appendRecordsOnPreviousRecord: 0,
-			resultsAcrossCut: 0,
-			repeatedCallsAcrossCut: 0,
-			delayedResults: 0,
-			repeatedCallIds: 0,
-			longUserGaps: 0,
-			appendClaims: 0,
-			appendMarkers: 0,
-			stateMarkers: 0,
-			replaces: 0,
-			refusedWrites: 0,
-			conflicts: 0,
-			heldOperations: 0,
-			unfinished: 0,
-			finished: 0,
-			lastTurnRetains: 0,
-			movedScopeFirstAppends: 0,
-			unionMarkers: 0,
-			olderMarkers: 0,
-			changedFileEntities: 0,
-			openClaimsCovered: 0,
-			coveredClaimsRefused: 0,
-			coveredClaimsAccepted: 0,
-			prunes: 0,
-			elisions: 0,
-			midRunCompactions: 0,
-			vibeScopesPastBound: 0,
-			usageCopiesEvicted: 0,
-			usageCopiesKept: 0,
-			usageCopiesForeign: 0,
-			usageCopiesFlagged: 0,
-			rolloverCompactions: 0,
-			largeRolloverRequests: 0,
-			heldUserText: 0,
-			heldAssistantText: 0,
-			heldAssistantBeforeUser: 0,
-			refusalsPast16: 0,
-			doubtfulClaims: 0,
-			pendingDoubtAtCut: 0,
-			acceptedDoubtAtCut: 0,
-			doubtsCleared: 0,
-			doubtsAtSessionEnd: 0,
-			clearedDoubtReads: 0,
-		};
 		const failures: string[] = [];
+		const checks = resumeChecks();
+		const rollover = await rolloverWriter();
+		const leg: Leg = { hindsight, probe, cases, failures, bounds, plugins, checks, rollover };
 		try {
-			for (let seed = 1; seed <= 400 && failures.length < 12; seed++) {
-				await hindsightSession(seed, probe, cases, failures, bounds, plugins);
+			const last = COMPOSITION_FIRST_SEED + COMPOSITION_SEEDS - 1;
+			for (let seed = COMPOSITION_FIRST_SEED; seed <= last && failures.length < 12; seed++) {
+				await hindsightSession(seed, leg);
 				// The spy keeps each call's arguments, every entry a build folded: drop them with the session.
 				spy.mockClear();
 			}
 		} finally {
 			spy.mockRestore();
+			rollover.close();
 		}
+		const memory = hindsight ? "hindsight" : "off";
 		const maxRssMiB = Math.round(process.resourceUsage().maxRSS / 1024);
-		console.log("HINDSIGHT_COMPOSITION_CASES", JSON.stringify({ ...cases, refusedByExact: refused, maxRssMiB }));
-		if (plugins) console.log("PLUGIN_CASES", JSON.stringify({ reducers: plugins.reducers, ...plugins.cases }));
+		console.log("COMPOSITION_CASES", JSON.stringify({ memory, ...cases, refusedByExact: refused, maxRssMiB }));
+		if (plugins) {
+			console.log("PLUGIN_CASES", JSON.stringify({ memory, reducers: plugins.reducers, ...plugins.cases }));
+		}
 		console.log(
 			"BOUNDS",
 			JSON.stringify({
+				memory,
 				passed: bounds.passed,
 				loads: bounds.loads,
 				opens: bounds.opens,
@@ -2633,20 +3325,51 @@ describe("a record built on the previous record", () => {
 				cardTimes: bounds.cardTimes,
 			}),
 		);
+		console.log("RESUME_CHECKS", JSON.stringify({ memory, ...checks, usageCopiesFlagged: cases.usageCopiesFlagged }));
 		expect(failures).toEqual([]);
-		// Each bounded reducer drops something before some cut, but those whose bound drops nothing; and opens read from
-		// a record.
+		// Each bounded reducer drops something before some cut, but those whose bound drops nothing and, with memory
+		// off, the memory reducers, which no record of a backend feeds; and opens read from a record.
 		expect({
 			neverPassed: Object.keys(bounds.passed).filter(
-				id => !BOUNDS_THAT_DROP_NOTHING.includes(id) && bounds.passed[id] === 0,
+				id =>
+					!BOUNDS_THAT_DROP_NOTHING.includes(id) &&
+					(hindsight || !MEMORY_REDUCERS.includes(id)) &&
+					bounds.passed[id] === 0,
 			),
 			droppedByNone: BOUNDS_THAT_DROP_NOTHING.filter(id => bounds.passed[id] !== 0),
 			opensFromRecord: bounds.opens > 0,
 		}).toEqual({ neverPassed: [], droppedByNone: [], opensFromRecord: true });
-		// The generator makes each case it checks.
-		expect(Object.entries(cases).filter(([, count]) => count === 0)).toEqual([]);
+		// The generator makes each case it checks; with memory off, all but Hindsight's.
+		expect(
+			Object.entries(cases).filter(
+				([name, count]) => count === 0 && (hindsight || !HINDSIGHT_CASES[name as keyof HindsightCases]),
+			),
+		).toEqual([]);
 		if (plugins) expect(Object.entries(plugins.cases).filter(([, count]) => count === 0)).toEqual([]);
-	}, 1_500_000);
+		// Each reducer the e1498f12 list changes has a key it dropped touched again; with memory off, but the memory
+		// reducers.
+		expect(
+			TOUCHED_AGAIN_REDUCERS.filter(
+				id => (hindsight || !MEMORY_REDUCERS.includes(id)) && (plugins || !id.startsWith("pi-")),
+			).filter(id => checks.touchedAgain[id] === 0),
+		).toEqual([]);
+	}
+
+	it(
+		`over ${COMPOSITION_SEEDS} generated sessions with Hindsight appended to as the pods run it, builds each record as one built from every entry, and resumes each as a full open reads`,
+		async () => {
+			await compositionLeg(true);
+		},
+		COMPOSITION_TIMEOUT,
+	);
+
+	it(
+		`over ${COMPOSITION_SEEDS} generated sessions with memory off, builds each record as one built from every entry, and resumes each as a full open reads`,
+		async () => {
+			await compositionLeg(false);
+		},
+		COMPOSITION_TIMEOUT,
+	);
 });
 
 describe("a record left out for its size", () => {
