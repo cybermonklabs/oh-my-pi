@@ -73,7 +73,7 @@ import type { SessionEntry, SessionTreeNode } from "../../session/session-entrie
 import { findSessionContinuation, readSessionInfo, type SessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
-import { defaultSessionStorage } from "../../session/session-storage";
+import { defaultSessionStorage, SessionLockError } from "../../session/session-storage";
 import { assertSessionsOnDisk, STATS_DISK_ONLY_REASON } from "../../session/session-storage-config";
 import { listLogoutAccounts, listLogoutProviders, logoutCredential } from "../../slash-commands/helpers/logout";
 import type { LogoutAccount } from "@oh-my-pi/pi-tui/overlays/logout-account-selector";
@@ -2214,9 +2214,13 @@ export class SelectorController {
 			await relocated.close();
 			return { sessionPath: movedPath, movedFrom: info.cwd };
 		} catch (error) {
-			this.ctx.showError(
-				`Could not move the session out of removed worktree ${shortenPath(info.cwd)}: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			const reason =
+				error instanceof SessionLockError
+					? `another process still holds the publish lock of ${shortenPath(error.path)}`
+					: error instanceof Error
+						? error.message
+						: String(error);
+			this.ctx.showError(`Could not move the session out of removed worktree ${shortenPath(info.cwd)}: ${reason}`);
 			return undefined;
 		}
 	}

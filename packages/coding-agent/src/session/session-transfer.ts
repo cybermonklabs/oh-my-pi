@@ -51,7 +51,7 @@ import {
 } from "./session-loader";
 import { sessionFactsReducer } from "./open-facts";
 import { SessionManager } from "./session-manager";
-import { FileSessionStorage } from "./session-storage";
+import { FileSessionStorage, SessionLockError } from "./session-storage";
 import {
 	SESSION_TRANSFER_MESSAGE_TYPE,
 	type SessionTransferDetails,
@@ -781,6 +781,11 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 				);
 			} catch (error) {
 				await restoreAside(aside);
+				if (error instanceof SessionLockError) {
+					throw new SessionTransferError(
+						`Cannot unpack session ${id}: another process still holds the publish lock of ${error.path}. The session was not unpacked.`,
+					);
+				}
 				throw error;
 			}
 			for (const { backup } of aside) await fs.promises.rm(backup, { recursive: true, force: true });

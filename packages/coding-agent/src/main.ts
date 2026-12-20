@@ -138,7 +138,12 @@ import {
 	SessionManager,
 	SessionMoveRefusedError,
 } from "./session/session-manager";
-import { defaultSessionStorage, type SessionClaimHolder, setDefaultSessionStorage } from "./session/session-storage";
+import {
+	defaultSessionStorage,
+	type SessionClaimHolder,
+	SessionLockError,
+	setDefaultSessionStorage,
+} from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { sessionFactsReducer } from "./session/open-facts";
@@ -1023,7 +1028,7 @@ async function moveMissingCwdSessionIfNeeded(
 	return { status: "moved", manager: await openRelocatedSession(session, cwd, sessionDir) };
 }
 
-/** {@link SessionManager.openRelocated} into `cwd`, reporting a live-writer refusal as a CLI error. */
+/** {@link SessionManager.openRelocated} into `cwd`, reporting a refused move as a CLI error. */
 async function openRelocatedSession(
 	session: SessionInfo,
 	cwd: string,
@@ -1032,8 +1037,14 @@ async function openRelocatedSession(
 	try {
 		return await SessionManager.openRelocated(session.path, session.cwd, cwd, sessionDir);
 	} catch (err) {
-		if (!(err instanceof SessionMoveRefusedError)) throw err;
 		// Its directory is gone, so it cannot be resumed in place either.
+		if (err instanceof SessionLockError) {
+			throw new SessionResolutionError(
+				`Cannot move session "${session.path}": another process still holds the publish lock of "${err.path}".`,
+				"Resume it again once that process lets go of the lock.",
+			);
+		}
+		if (!(err instanceof SessionMoveRefusedError)) throw err;
 		throw new SessionResolutionError(
 			err.message,
 			"Close the session in the other omp process, then resume it again.",
