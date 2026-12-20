@@ -75,6 +75,13 @@ export function parseSessionOrigin(value: unknown): SessionOrigin | undefined {
 /** `custom` type of the entry with the candidates a list gave the session's requested model (`ModelCandidates`). */
 export const MODEL_CANDIDATES_ENTRY_TYPE = "model-candidates";
 
+/**
+ * `custom` type of the entry recording the first answer a selector's fallback gave (`retry_fallback_succeeded`), with
+ * `{ entryId }`, the model change that recorded the fallback: a resumed session reads it back, so it neither announces
+ * that fallback again nor takes a reply another route gave after the change for its answer.
+ */
+export const SELECTOR_FALLBACK_SERVED_ENTRY_TYPE = "selector-fallback-served";
+
 export interface SessionHeader {
 	type: "session";
 	version?: number; // v1 sessions don't have this
@@ -339,6 +346,19 @@ export interface ModelFallbackCause {
 	reason?: string;
 }
 
+/**
+ * The selector a model change serves in place of: it named no model the session may start on (another provider's
+ * copy without credentials, or a role whose models cannot serve), so the model is an entry of its fallback chain.
+ */
+export interface ModelFallbackOf {
+	/** The selector the session was asked for, as written. */
+	selector: string;
+	/** The `retry.fallbackChains` key, or role, whose entry serves it. */
+	chainKey: string;
+	/** What the session showed when it served the entry (`chainServedNotice`). */
+	notice: string;
+}
+
 export interface ModelChangeEntry extends SessionEntryBase {
 	type: "model_change";
 	/** Model in "provider/modelId" format */
@@ -359,6 +379,11 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	 * role unflagged without it, so restores tell the two apart by this field alone ({@link isRouterModelChange}).
 	 */
 	fallbackReturn?: true;
+	/**
+	 * The selector `model` serves in place of, while this is the session's last model change. The session's turns on
+	 * `model` are that selector's fallback, and the session asks for the selector again once it names a model.
+	 */
+	fallbackOf?: ModelFallbackOf;
 }
 
 /**
@@ -366,11 +391,14 @@ export interface ModelChangeEntry extends SessionEntryBase {
  * move to a fallback (flagged `resolvedModelIsFallback`) or the return to the requested model
  * ({@link ModelChangeEntry.fallbackReturn}). Restores pass over these, so the requested model's own entry, under its
  * own role, decides what a resumed or revived session uses. A flagged entry of another role (an older build's
- * startup replacement under the role it was started for) is no router record: restores read it as before.
+ * startup replacement under the role it was started for) is no router record: restores read it as before. Neither
+ * is an entry that names the selector its model serves for ({@link ModelChangeEntry.fallbackOf}): the router never
+ * writes one, and it is the session's own selection, flagged because it serves as that selector's fallback.
  */
 export function isRouterModelChange(entry: ModelChangeEntry): boolean {
 	return (
 		entry.role === EPHEMERAL_MODEL_CHANGE_ROLE &&
+		entry.fallbackOf === undefined &&
 		(entry.resolvedModelIsFallback === true || entry.fallbackReturn === true)
 	);
 }
