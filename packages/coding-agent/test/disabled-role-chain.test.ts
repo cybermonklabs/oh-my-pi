@@ -9,6 +9,7 @@ import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { selectorCandidates } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import {
 	type CreateAgentSessionOptions,
@@ -635,9 +636,50 @@ describe("a role whose every model is on a disabled provider", () => {
 			});
 		});
 
-		test("`--plan-yolo-into @review` with no chain: refused (control)", async () => {
+		test("`--plan-yolo-into @review` with no chain: refused, naming `@review` (control)", async () => {
 			expect(await planYoloInto({})).toEqual({
-				error: expect.stringContaining('Provider "litprov" is disabled'),
+				error: 'Provider "litprov" is disabled. Remove it from disabledProviders to hand off to "@review".',
+			});
+		});
+
+		// The chain's only entry is registered by an extension: the launch defers the target, as it defers a prewalk
+		// target, and the session hands off to that entry once the plan is approved.
+		test("`--plan-yolo-into @review` defers its extension-only chain entry, and hands off to it", async () => {
+			const outcome = await run(
+				{
+					source: "yml",
+					args: ["--model", gpt, "--plan-yolo", "--plan-yolo-into", "@review"],
+					lateExtension: true,
+					keys: ["openai", "extprov"],
+					chains: { review: ["extprov/ext-model"] },
+				},
+				async ({ session, warnings }) => {
+					mockSchedulerWaitWithClock();
+					const mock = createMockModel();
+					session.agent.streamFn = (model, context, streamOptions) => {
+						mock.push({ content: ["planning"] });
+						return mock.stream(model, context, streamOptions);
+					};
+					await session.prompt("make a plan");
+					await session.waitForIdle();
+					const planPath = resolveLocalUrlToPath("local://handoff-plan.md", {
+						getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+						getSessionId: () => session.sessionManager.getSessionId(),
+					});
+					await Bun.write(planPath, "# Plan\n\nDo it.\n");
+					const handler = session.peekPlanProposalHandler();
+					if (handler) await handler("handoff");
+					return {
+						model: modelOf(session),
+						fallbackOf: session.sessionManager.getLastModelChange()?.fallbackOf?.selector ?? null,
+						warnings,
+					};
+				},
+			);
+			expect(outcome).toEqual({
+				model: "extprov/ext-model",
+				fallbackOf: "@review",
+				warnings: [served("@review", "extprov/ext-model", "review")],
 			});
 		});
 	});

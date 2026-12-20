@@ -107,6 +107,7 @@ import {
 	createAgentSession,
 	discoverAuthStorage,
 	loadSessionExtensions,
+	resolvePlanYoloTarget,
 	resolvePrewalkTarget,
 	SessionModelRestoreError,
 } from "./sdk";
@@ -115,8 +116,6 @@ import {
 	refusedSwapMatch,
 	registrySwapCredentials,
 	resolveListDisabledRoleChain,
-	resolveTypedModelSelector,
-	type TypedModelSelectorResolution,
 } from "./session/retry-fallback-chains";
 import { createAuthStorageSettingsSync, describeAuthBrokerStartupError } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
@@ -1809,7 +1808,6 @@ export async function buildSessionOptions(
 	// - supports --provider <name> --model <pattern>
 	// - supports --model <provider>/<pattern>
 	const modelMatchPreferences = getModelMatchPreferences(activeSettings);
-	const disabledProviders = disabledProviderIds(activeSettings);
 	// `--model` rewrites the session's `default` role below. Preserve the
 	// configured assignment so explicit prewalk role targets still resolve
 	// against the value that existed when the CLI was invoked.
@@ -2029,49 +2027,21 @@ export async function buildSessionOptions(
 	}
 	if (parsed.planYolo) {
 		const requested = parsed.planYoloInto ?? "@smol";
-		const rolePattern = expandRoleAlias(requested, activeSettings);
-		let resolved: TypedModelSelectorResolution = resolveCliModel({
-			cliModel: rolePattern,
+		// Read as a typed target, with its chain where it names no model the session may start on; a chain entry not
+		// in the launch catalog defers the target until extensions register, as a prewalk target is deferred.
+		const selection = resolvePlanYoloTarget({
+			requested,
+			settings: activeSettings,
 			modelRegistry,
 			preferences: modelMatchPreferences,
+			deferUnregistered: true,
 		});
-		// A target that names no model the session may start on (none, a refused copy, one without credentials, or a
-		// role every model of which is on a disabled provider) hands off to its chain's first entry with credentials,
-		// as a typed or prewalk target does; an empty or exhausted chain keeps the refusal, the "provider disabled" or
-		// the "No API key" below.
-		if (
-			!resolved.model ||
-			disabledProviders.has(resolved.model.provider) ||
-			!modelRegistry.hasConfiguredAuth(resolved.model)
-		) {
-			const served = resolveTypedModelSelector({
-				selector: requested,
-				settings: activeSettings,
-				modelRegistry,
-				preferences: modelMatchPreferences,
-			});
-			if (served.fallbackOf) {
-				resolved = served;
-				warn(served.fallbackOf.notice);
-			}
+		if ("deferred" in selection) {
+			options.deferredPlanYolo = { target: requested };
+		} else {
+			for (const warning of selection.warnings) warn(warning);
+			options.planYolo = selection.planYolo;
 		}
-		if (resolved.warning) warn(resolved.warning);
-		if (resolved.error || !resolved.model) {
-			throw new Error(resolved.error ?? `Model "${requested}" not found`);
-		}
-		if (disabledProviders.has(resolved.model.provider)) {
-			throw new Error(
-				`Provider "${resolved.model.provider}" is disabled. Remove it from disabledProviders to hand off to "${rolePattern}".`,
-			);
-		}
-		if (!modelRegistry.hasConfiguredAuth(resolved.model)) {
-			throw new Error(`No API key for ${resolved.model.provider}/${resolved.model.id}`);
-		}
-		options.planYolo = {
-			target: resolved.model,
-			thinkingLevel: resolved.thinkingLevel,
-			...(resolved.fallbackOf ? { fallbackOf: resolved.fallbackOf } : {}),
-		};
 	}
 
 	// Thinking level

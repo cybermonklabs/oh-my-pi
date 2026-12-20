@@ -158,6 +158,7 @@ const OPTION_COMPARES = {
 	deferSkillDescriptionCompression: "data",
 	deferUsageReserveConfirmation: "data",
 	deferredExtensionPaths: "data",
+	deferredPlanYolo: "data",
 	deferredPrewalk: "data",
 	eventBus: "data",
 	extensions: "data",

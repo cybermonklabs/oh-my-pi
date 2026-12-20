@@ -263,6 +263,7 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	scopedModels: "N",
 	prewalk: "S",
 	deferredPrewalk: "N",
+	deferredPlanYolo: "N",
 	onPrewalkWarning: "N",
 	suppressAutoPrewalk: "N",
 	awaitingAssignment: "launch",

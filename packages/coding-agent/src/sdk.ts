@@ -74,6 +74,7 @@ import {
 	bareRoleNameAlias,
 	disabledProviderIds,
 	enabledProviderModels,
+	expandRoleAlias,
 	type FallbackChainSource,
 	filterAvailableModelsByEnabledPatterns,
 	formatModelString,
@@ -277,8 +278,10 @@ import {
 	resolveListDisabledRoleChain,
 	resolveRetryFallbackChainKey,
 	resolvePrewalkSelector,
+	resolveTypedModelSelector,
 	resolveUnservedSelectorChain,
 	roleChainContext,
+	type TypedModelSelectorResolution,
 } from "./session/retry-fallback-chains";
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
@@ -796,7 +799,12 @@ export interface CreateAgentSessionOptions {
 	 * role the target names through another role or inherits from `default`.
 	 */
 	deferredPrewalk?: { target: string; patterns: string[]; roleLookup?: ModelRoleLookup };
-	/** Host-owned display sink for non-fatal startup prewalk warnings. */
+	/**
+	 * A plan-yolo hand-off target (`--plan-yolo-into`) whose chain names an entry not in the launch catalog: resolved
+	 * once extensions register (`resolvePlanYoloTarget`) into {@link planYolo}, or refused there.
+	 */
+	deferredPlanYolo?: { target: string };
+	/** Host-owned display sink for non-fatal startup prewalk and plan-yolo warnings. */
 	onPrewalkWarning?: (warning: string) => void;
 	/** Keep `prewalk.auto` away from the startup session (`--no-prewalk`); `/new` lifts it. */
 	suppressAutoPrewalk?: boolean;
@@ -1485,28 +1493,9 @@ export async function resolvePrewalkTarget(
 		preferences,
 		roleLookup,
 	});
-	// A chain entry ahead of the first usable entry may be supplied by an extension. Keep the target
-	// deferred until registration finishes; this applies to refused-copy roles as well as disabled roles.
 	if (deferUnregistered && (!resolved.model || resolved.fallbackOf)) {
-		for (const part of normalizeModelPatternList(target)) {
-			const selector = bareRoleNameAlias(part, roleLookup ?? settings) ?? part;
-			const candidate = resolveCliModel({ cliModel: selector, modelRegistry, settings, preferences, roleLookup });
-			if (candidate.model && modelRegistry.hasConfiguredAuth(candidate.model)) continue;
-			const role = candidate.configuredRole
-				? { name: candidate.configuredRole, patterns: candidate.configuredPatterns ?? [] }
-				: undefined;
-			if (candidate.disabledProvider && !role) continue;
-			const chain = resolveUnservedSelectorChain({
-				selector,
-				role,
-				keyless: candidate.model,
-				disabled: candidate.disabledProvider,
-				settings,
-				modelRegistry,
-				preferences,
-				roleLookup,
-			});
-			if (chain?.hasUnresolvedEntry) return { warnings: [], deferred: true };
+		if (chainAwaitsRegistration(target, { settings, modelRegistry, preferences, roleLookup })) {
+			return { warnings: [], deferred: true };
 		}
 	}
 	if (resolved.model && resolved.fallbackOf) {
@@ -1527,6 +1516,105 @@ export async function resolvePrewalkTarget(
 		return { prewalk: { target: resolved.model, thinkingLevel: resolved.thinkingLevel }, warnings, deferred: false };
 	}
 	return { warnings, deferred: false };
+}
+
+/**
+ * Whether an entry of `target` (a selector, or a comma list) that names no model with credentials has a chain whose
+ * entry ahead of its first usable one is not in the catalog yet: an extension may supply it, so a launch target is kept
+ * deferred until registration finishes, for a refused copy as for a role on a disabled provider. A bare role name is
+ * that role, as {@link resolvePrewalkSelector} reads it.
+ */
+function chainAwaitsRegistration(
+	target: string,
+	args: {
+		settings: Settings;
+		modelRegistry: ModelRegistry;
+		preferences: ModelMatchPreferences;
+		roleLookup?: ModelRoleLookup;
+	},
+): boolean {
+	const { settings, modelRegistry, preferences, roleLookup } = args;
+	return normalizeModelPatternList(target).some(part => {
+		const selector = bareRoleNameAlias(part, roleLookup ?? settings) ?? part;
+		const candidate = resolveCliModel({ cliModel: selector, modelRegistry, settings, preferences, roleLookup });
+		if (candidate.model && modelRegistry.hasConfiguredAuth(candidate.model)) return false;
+		const role = candidate.configuredRole
+			? { name: candidate.configuredRole, patterns: candidate.configuredPatterns ?? [] }
+			: undefined;
+		if (candidate.disabledProvider && !role) return false;
+		return (
+			resolveUnservedSelectorChain({
+				selector,
+				role,
+				keyless: candidate.model,
+				disabled: candidate.disabledProvider,
+				settings,
+				modelRegistry,
+				preferences,
+				roleLookup,
+			})?.hasUnresolvedEntry === true
+		);
+	});
+}
+
+/**
+ * The plan-yolo hand-off target `requested` names (`--plan-yolo-into`, else `@smol`), read as a typed selector
+ * ({@link resolveTypedModelSelector}): its model, or, where it names no model the session may start on, its chain's
+ * first entry with credentials, with that notice as a warning, as its fallback. With `deferUnregistered`, a target
+ * whose chain names an entry not in the catalog yet is left for session creation to resolve once extensions register
+ * (`deferred`), as a prewalk target is. Otherwise it throws the refusal, naming `requested` as the user wrote it.
+ */
+export function resolvePlanYoloTarget(args: {
+	requested: string;
+	settings: Settings;
+	modelRegistry: ModelRegistry;
+	preferences: ModelMatchPreferences;
+	deferUnregistered?: boolean;
+}): { planYolo: PlanYolo; warnings: string[] } | { deferred: true } {
+	const { requested, settings, modelRegistry, preferences } = args;
+	const disabledProviders = disabledProviderIds(settings);
+	const rolePattern = expandRoleAlias(requested, settings);
+	let resolved: TypedModelSelectorResolution = resolveCliModel({ cliModel: rolePattern, modelRegistry, preferences });
+	const warnings: string[] = [];
+	// A target that names no model the session may start on (none, a refused copy, one without credentials, or a
+	// role every model of which is on a disabled provider) hands off to its chain's first entry with credentials, as
+	// a typed or prewalk target does; an empty or exhausted chain keeps the refusal below.
+	if (
+		!resolved.model ||
+		disabledProviders.has(resolved.model.provider) ||
+		!modelRegistry.hasConfiguredAuth(resolved.model)
+	) {
+		const served = resolveTypedModelSelector({ selector: requested, settings, modelRegistry, preferences });
+		if (served.fallbackOf) {
+			resolved = served;
+			warnings.push(served.fallbackOf.notice);
+		} else if (
+			args.deferUnregistered &&
+			chainAwaitsRegistration(requested, { settings, modelRegistry, preferences })
+		) {
+			return { deferred: true };
+		}
+	}
+	if (resolved.warning) warnings.push(resolved.warning);
+	if (resolved.error || !resolved.model) {
+		throw new Error(resolved.error ?? `Model "${requested}" not found`);
+	}
+	if (disabledProviders.has(resolved.model.provider)) {
+		throw new Error(
+			`Provider "${resolved.model.provider}" is disabled. Remove it from disabledProviders to hand off to "${requested}".`,
+		);
+	}
+	if (!modelRegistry.hasConfiguredAuth(resolved.model)) {
+		throw new Error(`No API key for ${resolved.model.provider}/${resolved.model.id}`);
+	}
+	return {
+		planYolo: {
+			target: resolved.model,
+			thinkingLevel: resolved.thinkingLevel,
+			...(resolved.fallbackOf ? { fallbackOf: resolved.fallbackOf } : {}),
+		},
+		warnings,
+	};
 }
 
 /**
@@ -2249,6 +2337,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		);
 	let prewalk = options.prewalk;
 	let deferredPrewalk = options.deferredPrewalk;
+	let planYolo = options.planYolo;
 	// Track whether we internally created the authStorage so we can close it
 	// if construction fails before the session takes ownership.
 	const ownsAuthStorage = !options.authStorage && !options.modelRegistry;
@@ -4265,6 +4354,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
+		// A plan-yolo target main.ts deferred, now that extensions have registered: it serves, or the session refuses.
+		if (options.deferredPlanYolo) {
+			const selection = resolvePlanYoloTarget({
+				requested: options.deferredPlanYolo.target,
+				settings,
+				modelRegistry,
+				preferences: modelMatchPreferences,
+			});
+			if ("planYolo" in selection) {
+				planYolo = selection.planYolo;
+				for (const warning of selection.warnings) {
+					logger.warn("Plan-yolo startup warning", { warning });
+					options.onPrewalkWarning?.(warning);
+				}
+			}
+		}
+
 		if (model) {
 			const selectedModel = model;
 			const refreshedModel = await logger.time("refreshInitialModelMetadata", () =>
@@ -5948,7 +6054,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			prewalk,
 			suppressAutoPrewalk: options.suppressAutoPrewalk,
 			awaitingAssignment: options.awaitingAssignment,
-			planYolo: options.planYolo,
+			planYolo,
 			serviceTierByFamily: initialServiceTierByFamily,
 			sessionManager,
 			settings,
