@@ -14,7 +14,8 @@ import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import * as openModule from "@oh-my-pi/pi-coding-agent/utils/open";
 import * as exportHtml from "@oh-my-pi/pi-coding-agent/export/html";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
-import { assistant, heldIds, installFullDisk, storedIds, until } from "./helpers/refusing-session-stores";
+import { until } from "./helpers/fake-clock";
+import { assistant, heldIds, installFullDisk, storedIds } from "./helpers/refusing-session-stores";
 
 // Regression coverage for #12238: when the session store keeps failing, the
 // close-time write fails and dispose() rejects. shutdown() used to swallow the
