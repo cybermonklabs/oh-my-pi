@@ -7,7 +7,13 @@ import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-list
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { markSessionMoved, packSession, unpackSession } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
+import { FileSessionStorage, SessionLockError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	markSessionMoved,
+	packSession,
+	SessionTransferError,
+	unpackSession,
+} from "@oh-my-pi/pi-coding-agent/session/session-transfer";
 import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { makeAssistantMessage } from "./session-manager/helpers";
@@ -140,6 +146,33 @@ describe("omp session unpack against a local copy", () => {
 			fromCwd: path.resolve(cloudCwd),
 			cwd: path.resolve(laptopCwd),
 		});
+	});
+
+	it("puts the stale copy back and names the lock when another process holds it past the move's bound", async () => {
+		const laptopFile = await laptopSessionPacked();
+		const id = headerOf(await loadEntriesFromFile(laptopFile)).id;
+		await markSessionMoved(laptopFile, "cloud");
+		await continueOnCloud();
+		const stale = await fsp.readFile(laptopFile, "utf8");
+		const openRelocated = SessionManager.openRelocated.bind(SessionManager);
+		vi.spyOn(SessionManager, "openRelocated").mockImplementation((sessionPath, recordedCwd, cwd, sessionDir) =>
+			openRelocated(sessionPath, recordedCwd, cwd, sessionDir, { lockWaitMs: 100 }),
+		);
+		const moves = vi.spyOn(FileSessionStorage.prototype, "rename").mockImplementation(async from => {
+			throw new SessionLockError(from, "another writer holds the publish lock");
+		});
+
+		const outcome = await unpackSession(path.join(root, "back.tar"), { cwd: laptopCwd }).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+
+		expect(outcome).toBeInstanceOf(SessionTransferError);
+		expect((outcome as Error).message).toContain("another process still holds the publish lock of");
+		expect(moves.mock.calls.length).toBeGreaterThan(1);
+		expect(await findSessionFiles(id)).toEqual([laptopFile]);
+		expect(await fsp.readFile(laptopFile, "utf8")).toBe(stale);
+		expect((await fsp.readdir(path.dirname(laptopFile))).filter(name => name.includes(".unpack-"))).toEqual([]);
 	});
 
 	it("unpacks as a fork when the local copy diverged", async () => {

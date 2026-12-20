@@ -22,6 +22,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage, SessionLockError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { createSessionWorktree } from "@oh-my-pi/pi-coding-agent/session/session-worktree";
 import * as themeModule from "@oh-my-pi/pi-tui/theme";
 import {
@@ -57,6 +58,9 @@ class StopSignal extends Error {
 }
 
 const QUIET_FLAGS = ["--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"];
+
+/** The unspied {@link SessionManager.openRelocated}, which a test calls with a short lock bound. */
+const openRelocated = SessionManager.openRelocated.bind(SessionManager);
 
 /** Variables a test or `runRootCommand` sets; each is put back after every test. */
 const ENV_KEYS = [
@@ -294,6 +298,26 @@ describe("resume of a session whose directory is gone", () => {
 		const moved = await relocatedManager();
 		expect(normalized(await headerCwd(moved?.getSessionFile()))).toBe(normalized(launchDir));
 		expect(run.error).toBeInstanceOf(StopSignal);
+	}, 15_000);
+
+	it("interactive asks, and yes fails naming the publish lock another process holds past the move's bound", async () => {
+		answer = "y";
+		const moves = vi.spyOn(FileSessionStorage.prototype, "rename").mockImplementation(async from => {
+			throw new SessionLockError(from, "another writer holds the publish lock");
+		});
+		openRelocatedSpy.mockImplementation((sessionPath, recordedCwd, cwd, sessionDir) =>
+			openRelocated(sessionPath, recordedCwd, cwd, sessionDir, { lockWaitMs: 100 }),
+		);
+
+		const run = await runCli(["--resume", storedId.slice(0, 8)], true);
+
+		expect(run.error).toBeInstanceOf(ProcessExitSignal);
+		expect(cleanupExitCodes).toEqual([1]);
+		expect(moves.mock.calls.length).toBeGreaterThan(1);
+		const stderr = stderrWrites.join("");
+		expect(stderr).toContain("another process still holds the publish lock of");
+		expect(stderr).toContain(path.basename(storedPath));
+		expect(normalized(await headerCwd(storedPath))).toBe(normalized(goneDir));
 	}, 15_000);
 
 	it("interactive asks, and no cancels", async () => {

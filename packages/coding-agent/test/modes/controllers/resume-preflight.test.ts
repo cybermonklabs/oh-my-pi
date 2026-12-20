@@ -7,8 +7,10 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import * as sessionListing from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionLockError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 beforeAll(async () => {
 	await initTheme();
@@ -328,5 +330,37 @@ describe("SelectorController.handleResumeSession preflight flush", () => {
 		);
 		expect(hide).toHaveBeenCalledTimes(1);
 		expect(setFocus).toHaveBeenLastCalledWith(editor);
+	});
+});
+
+describe("SelectorController.handleResumeSession of a session from a removed worktree", () => {
+	it("names the publish lock another process holds past the move's bound and does not switch", async () => {
+		const session: SessionInfo = {
+			path: "/tmp/removed-worktree-session.jsonl",
+			id: "removed-worktree-session",
+			cwd: "/tmp/removed-worktree",
+			title: "Removed worktree session",
+			created: new Date("2026-01-01T00:00:00Z"),
+			modified: new Date("2026-01-02T00:00:00Z"),
+			messageCount: 1,
+			size: 1,
+			firstMessage: "first",
+			allMessagesText: "first",
+		};
+		vi.spyOn(sessionListing, "readSessionInfo").mockResolvedValue(session);
+		vi.spyOn(SessionManager, "isFromRemovedWorktree").mockResolvedValue(true);
+		vi.spyOn(SessionManager, "openRelocated").mockRejectedValue(
+			new SessionLockError(session.path, "another writer holds the publish lock"),
+		);
+		const { ctx, switchSession } = createResumeContext();
+		const controller = new SelectorController(ctx);
+
+		const result = await controller.handleResumeSession(session.path);
+
+		expect(result).toBe(false);
+		expect(switchSession).not.toHaveBeenCalled();
+		expect(ctx.showError).toHaveBeenCalledWith(
+			expect.stringContaining(`another process still holds the publish lock of ${session.path}`),
+		);
 	});
 });

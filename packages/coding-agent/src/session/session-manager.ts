@@ -13380,30 +13380,53 @@ export class SessionManager {
 		return (await worktreeSessionDirs(cwd, dir)).some(sibling => path.resolve(sibling) === home);
 	}
 
+	/** How long {@link openRelocated} goes on trying a move that another process's publish lock refuses. */
+	static readonly #relocateLockWaitMs = 5000;
+
 	/**
 	 * Open a session whose recorded directory `recordedCwd` is gone and move it,
-	 * artifacts included, into `cwd` so it resumes from there.
+	 * artifacts included, into `cwd` so it resumes from there. A move that another
+	 * process's publish lock refuses past the storage's wait, leaving the session
+	 * where it was, is tried again until {@link #relocateLockWaitMs} has passed since the first try.
 	 * @param sessionDir Target session directory; defaults to `cwd`'s.
+	 * @param options.lockWaitMs `@internal` That bound in milliseconds in place of {@link #relocateLockWaitMs}.
 	 * @throws {SessionMoveRefusedError} when another live omp process writes the session.
+	 * @throws {SessionLockError} when another process still holds the session's publish lock after that bound.
 	 */
 	static async openRelocated(
 		sessionPath: string,
 		recordedCwd: string,
 		cwd: string,
 		sessionDir?: string,
+		options?: { lockWaitMs?: number },
 	): Promise<SessionManager> {
 		// Anchor at the missing recorded cwd: `open` otherwise falls back to the
 		// launch cwd, which would make the `moveTo` below a no-op whenever the move
 		// target equals it. moveTo never chdirs, so the stale cwd is only the
 		// relocation source, not a directory we enter.
 		const manager = await SessionManager.open(sessionPath, sessionDir, undefined, { initialCwd: recordedCwd });
+		const source = manager.getSessionFile();
+		const deadline = Date.now() + (options?.lockWaitMs ?? SessionManager.#relocateLockWaitMs);
 		try {
-			await manager.moveTo(cwd, sessionDir);
+			for (;;) {
+				const attempt = Date.now();
+				try {
+					await manager.moveTo(cwd, sessionDir);
+					return manager;
+				} catch (error) {
+					// Only a refusal that left the journal at its source is tried again: once it moved, moveTo finds the
+					// session already in `cwd` and would report the refused header rewrite there as a finished move.
+					if (!(error instanceof SessionLockError) || manager.getSessionFile() !== source) throw error;
+					const left = deadline - Date.now();
+					if (left <= 0) throw error;
+					// The storage's own wait for the lock blocks the event loop: leave the loop free as long before the next try.
+					await Bun.sleep(Math.min(Date.now() - attempt, left));
+				}
+			}
 		} catch (error) {
 			await manager.close();
 			throw error;
 		}
-		return manager;
 	}
 
 	/**
