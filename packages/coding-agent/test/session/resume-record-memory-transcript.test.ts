@@ -24,8 +24,11 @@ import * as fs from "node:fs/promises";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	appendClaimCount,
+	appendClaimOf,
 	appendDocumentEntities,
 	appendDocumentId,
+	appendMarkerOf,
+	appendOperationId,
 	appendRequestText,
 	findAppendState,
 	HINDSIGHT_APPEND_ENTRY_TYPE,
@@ -66,7 +69,7 @@ import {
 import { readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager, WRITE_CONFLICT_READ } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { loadSessionReducers } from "@oh-my-pi/pi-coding-agent/session/session-reducer-loaders";
 import {
 	decodeEncodedJson,
@@ -80,20 +83,25 @@ import {
 	type SessionEntryReader,
 	type SessionEntryStreamReader,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { FileSessionStorage, SESSION_HEADER_PREFIX_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import {
 	arrival,
 	assistantMessage,
 	cleanUp,
 	FakeBank,
+	heldRequest,
+	holdAndStop,
 	newSession,
 	Process,
 	reopen,
 	sessionFileOf,
+	settle,
 	startClock,
 	stopClock,
 	tempDir,
 } from "../hindsight-retain-harness";
+import { CountingStorage } from "./counting-storage";
 import { entriesReader, readFromRecord, recordTail } from "./reducer-readers";
 
 type Size = "short" | "long";
@@ -507,6 +515,348 @@ describe("a resume record with Hindsight on", () => {
 			await full.close();
 		}
 	}, 60_000);
+
+	// A full read counts no claim of a refused operation, while a record's summary of a document keeps each claim a
+	// marker accepted, so no writer may claim an accepted operation again. A claim the bank stored before a stop is sent
+	// again from its own entry, and each new claim's operation id chains on the document's newest claim's: the document
+	// sent whole right after its first write, the same text as a replace again, gets an id of its own, which the bank
+	// may refuse (413) or find in use (409).
+	for (const status of [413, 409] as const) {
+		it(`claims no accepted operation again, so a resend the bank answers ${status} reads from the record as from a full open`, async () => {
+			await initSettings(HINDSIGHT_SETTINGS);
+			const dir = tempDir();
+			const bank = new FakeBank();
+			const config = { retainMode: "append" as const, retainEveryNTurns: RETAIN.everyNTurns };
+			/** Each read of `documentId` from `compactionId`'s record, as a full read gives it: one that counts a written claim. */
+			const expectDocumentReadsAsFull = (session: SessionManager, compactionId: string, documentId: string) => {
+				const all = session.getEntries();
+				const scope = scopeOf(all, "bank");
+				const queries = {
+					state: { scope, documentId, metadataOnly: true },
+					text: { scope, documentId, documentText: true },
+					entities: {
+						scope,
+						documentId,
+						documentEntities: true,
+						documentRequest: { replace: false, parts: [], entities: [] },
+					},
+					append: { scope, append: { everyNTurns: RETAIN.everyNTurns, options: APPEND_OPTIONS } },
+				} satisfies Record<string, MemoryTranscriptQuery>;
+				const now = Date.now();
+				const full = (query: MemoryTranscriptQuery) =>
+					fullReadSessionReducer(memoryTranscriptReducer, all, session.getBranch(), now, query);
+				expect(full(queries.state).appendState?.written).toBe(true);
+				for (const query of Object.values(queries)) {
+					expect(readFromRecord(session, compactionId, memoryTranscriptReducer, query, now)).toEqual(full(query));
+				}
+			};
+			const first = new Process(newSession(dir), bank, config);
+			first.userTurn("question 1");
+			await first.endTurn();
+			const accepted = bank.requests[0]!;
+			const answered = bank.next(`status:${status}`);
+			await first.enqueue();
+			await arrival(answered, "the document sent whole");
+			const whole = heldRequest(answered);
+			const documentId = whole.documentId!;
+			expect([accepted.updateMode, whole.updateMode, whole.content]).toEqual([
+				"replace",
+				"replace",
+				accepted.content,
+			]);
+			expect(whole.operationId).toBe(
+				appendOperationId("bank", documentId, "replace", accepted.operationId!, whole.content),
+			);
+			const later = first.sessionManager.appendCustomEntry("a-later-entry", {});
+			expectDocumentReadsAsFull(
+				first.sessionManager,
+				first.sessionManager.appendCompaction("summary 1", undefined, later, 100),
+				documentId,
+			);
+
+			const { request: stored, file } = await holdAndStop(first, "question 2");
+			const session = await reopen(dir, file);
+			const omp = new Process(session, bank, config);
+			try {
+				omp.userTurn("question 3");
+				await omp.endTurn();
+				await session.loadHistory();
+				const all = session.getEntries();
+				const scope = scopeOf(all, "bank");
+				const claims = all.flatMap((entry, index) => {
+					const claim = appendClaimOf(entry, scope);
+					return claim ? [{ index, operation: fromCodes(claim.operationCodes) }] : [];
+				});
+				const operations = claims.map(claim => claim.operation);
+				// After a 409 the same run sends the document whole once more, under the next chained id.
+				expect(operations.slice(0, 2)).toEqual([accepted.operationId!, whole.operationId!]);
+				expect(operations).toContain(stored.operationId!);
+				expect(new Set(operations).size).toBe(operations.length);
+				// The stored claim went to the bank twice, under its own id, from its one entry.
+				expect(bank.requests.filter(request => request.operationId === stored.operationId)).toHaveLength(2);
+				// The bank's answer to the document sent whole: the marker of its operation after its claim.
+				const answer = all
+					.slice(claims[1]!.index)
+					.map(entry => appendMarkerOf(entry, scope))
+					.find(marker => marker && fromCodes(marker.lastOperationCodes) === whole.operationId);
+				expect({ refused: answer?.refused, replaceNext: answer?.replaceNext }).toEqual({
+					refused: status === 413,
+					replaceNext: status === 409,
+				});
+				const kept = session.appendMessage({ role: "user", content: "question 4", timestamp: Date.now() });
+				expectDocumentReadsAsFull(session, session.appendCompaction("summary 2", undefined, kept, 100), documentId);
+			} finally {
+				await omp.exit();
+			}
+		});
+	}
+
+	/**
+	 * The next process on `file`: it resumes the file, writes a record, and reads `documentId` from that record as a
+	 * full read of every entry gives it, one that counts a written claim. The operation ids of the file's claims.
+	 */
+	const claimsOfNextProcess = async (dir: TempDir, file: string, documentId: string): Promise<string[]> => {
+		const session = await reopen(dir, file);
+		try {
+			await session.loadHistory();
+			const compactionId = session.appendCompaction(
+				"summary",
+				undefined,
+				session.appendCustomEntry("a-later-entry", {}),
+				100,
+			);
+			const all = session.getEntries();
+			const scope = scopeOf(all, "bank");
+			const queries = {
+				state: { scope, documentId, metadataOnly: true },
+				text: { scope, documentId, documentText: true },
+				entities: {
+					scope,
+					documentId,
+					documentEntities: true,
+					documentRequest: { replace: false, parts: [], entities: [] },
+				},
+			} satisfies Record<string, MemoryTranscriptQuery>;
+			const now = Date.now();
+			const full = (query: MemoryTranscriptQuery) =>
+				fullReadSessionReducer(memoryTranscriptReducer, all, session.getBranch(), now, query);
+			expect(full(queries.state).appendState?.written).toBe(true);
+			for (const query of Object.values(queries)) {
+				expect(readFromRecord(session, compactionId, memoryTranscriptReducer, query, now)).toEqual(full(query));
+			}
+			return all.flatMap(entry => {
+				const claim = appendClaimOf(entry, scope);
+				return claim ? [fromCodes(claim.operationCodes)] : [];
+			});
+		} finally {
+			await session.close();
+		}
+	};
+
+	// A session file written by one process, or also by a second process that opened it while the first ran it:
+	// opening claims nothing on file storage, so the second's entries stop at what it loaded. Before it claims a write
+	// it takes the session's lease and keeps what the first appended since, reading the file's header and those bytes
+	// alone, where one process reads nothing. Its claim then chains on the first's accepted write and sends that
+	// write's window once, instead of repeating the first's operation, which a full read counts as refused once the
+	// bank refuses the repeat. While the first holds the lease, the second sends nothing. The next process resumes the
+	// file and writes a record of it.
+	const WRITERS = [
+		"one process",
+		"a second process while the first holds the session",
+		"a second process after the first exited",
+	] as const;
+	for (const writers of WRITERS) {
+		it(`reads a document from the record as a full open does after /memory enqueue in ${writers}`, async () => {
+			await initSettings(HINDSIGHT_SETTINGS);
+			const dir = tempDir();
+			const bank = new FakeBank();
+			const config = { retainMode: "append" as const, retainEveryNTurns: RETAIN.everyNTurns };
+			const storage = new CountingStorage();
+			const one = new Process(
+				SessionManager.create(dir.path(), dir.join("sessions"), writers === "one process" ? storage : undefined),
+				bank,
+				config,
+			);
+			// Past a header's read, so a whole read of the file shows apart from one of its header.
+			one.sessionManager.appendCustomEntry("a-pad", { pad: "p".repeat(2 * SESSION_HEADER_PREFIX_BYTES) });
+			one.userTurn("question 1");
+			await one.sessionManager.flush();
+			const file = sessionFileOf(one.sessionManager);
+			const loaded = (await fs.stat(file)).size;
+			const two =
+				writers === "one process"
+					? undefined
+					: new Process(await SessionManager.open(file, dir.join("sessions"), storage), bank, config);
+			await one.endTurn();
+			const accepted = bank.requests[0]!;
+			const documentId = accepted.documentId!;
+			const whole = appendOperationId("bank", documentId, "replace", accepted.operationId!, accepted.content);
+			const refused = bank.next("status:413");
+			if (writers === "a second process while the first holds the session") {
+				await two!.enqueue();
+				// As a write there does: the second process moves to a sibling, before it claims anything.
+				expect(two!.sessionManager.getSessionFile()).not.toBe(file);
+				expect(
+					two!.sessionManager
+						.getEntries()
+						.some(entry => entry.type === "custom" && entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE),
+				).toBe(false);
+				expect(bank.requests).toHaveLength(1);
+				await two!.exit();
+				await one.exit();
+			} else {
+				if (two) await one.exit();
+				const appended = (await fs.stat(file)).size - loaded;
+				const writer = two ?? one;
+				const readBefore = storage.bytesOf(file);
+				await writer.enqueue();
+				await arrival(refused, "the document sent whole");
+				expect(storage.bytesOf(file) - readBefore).toBe(two ? SESSION_HEADER_PREFIX_BYTES + appended : 0);
+				expect([heldRequest(refused).operationId, heldRequest(refused).content]).toEqual([whole, accepted.content]);
+				await writer.exit();
+			}
+
+			expect(await claimsOfNextProcess(dir, file, documentId)).toEqual(
+				writers === "a second process while the first holds the session"
+					? [accepted.operationId!]
+					: [accepted.operationId!, whole],
+			);
+		});
+	}
+
+	// Another writer can rewrite the file whole once the first process exited, as an atomic rewrite does, renaming a new
+	// file over the path at the size the second loaded: the size alone then shows nothing past what the second loaded.
+	// The second's claim waits for the file to be read back, as for bytes it cannot keep; its next append reads it
+	// back, counted, and keeps the first's entries, so no claim of the second repeats the first's accepted one.
+	it("sends no claim built on what it loaded after a file of the size the second loaded was renamed over the first's, and its next append reads the file back", async () => {
+		await initSettings(HINDSIGHT_SETTINGS);
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const config = { retainMode: "append" as const, retainEveryNTurns: RETAIN.everyNTurns };
+		const one = new Process(SessionManager.create(dir.path(), dir.join("sessions")), bank, config);
+		const pad = "p".repeat(64 * 1024);
+		one.sessionManager.appendCustomEntry("a-pad", { pad });
+		one.userTurn("question 1");
+		await one.sessionManager.flush();
+		const file = sessionFileOf(one.sessionManager);
+		const loaded = (await fs.stat(file)).size;
+		const two = new Process(
+			await SessionManager.open(file, dir.join("sessions"), new FileSessionStorage()),
+			bank,
+			config,
+		);
+		const shared = one.sessionManager.getEntries().length;
+		await one.endTurn();
+		const accepted = bank.requests[0]!;
+		const firstsOwn = one.sessionManager
+			.getEntries()
+			.slice(shared)
+			.map(entry => entry.id);
+		await one.exit();
+		const written = await fs.readFile(file, "utf8");
+		const shrunk = written.replace(
+			JSON.stringify(pad),
+			JSON.stringify(pad.slice(Buffer.byteLength(written) - loaded)),
+		);
+		expect(Buffer.byteLength(shrunk)).toBe(loaded);
+		await fs.writeFile(`${file}.staged`, shrunk);
+		await fs.rename(`${file}.staged`, file);
+		const reads = SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0;
+
+		await two.enqueue();
+		await settle();
+		const sent = [...bank.requests];
+		two.userTurn("question 2");
+		await two.sessionManager.flush();
+		const atAppend = {
+			reads: (SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0) - reads,
+			kept: firstsOwn.filter(id => two.sessionManager.getEntry(id) !== undefined).length,
+		};
+		await two.exit();
+
+		expect({ sent, firstsOwn: firstsOwn.length > 0, atAppend }).toEqual({
+			sent: [accepted],
+			firstsOwn: true,
+			atAppend: { reads: 1, kept: firstsOwn.length },
+		});
+		expect(await claimsOfNextProcess(dir, file, accepted.documentId!)).toEqual([accepted.operationId!]);
+	});
+
+	/** Requests and replies of about 3 KB each until `manager`'s file holds `bytes` more: their ids. */
+	const padTurns = (manager: SessionManager, bytes: number, label: string): string[] => {
+		const file = sessionFileOf(manager);
+		const until = Bun.file(file).size + bytes;
+		const ids: string[] = [];
+		for (let n = 0; Bun.file(file).size < until; n++) {
+			const text = `${label} ${n} `.repeat(250);
+			ids.push(
+				manager.appendMessage(
+					n % 2 === 0
+						? { role: "user", content: text, timestamp: Date.now() }
+						: assistantMessage([{ type: "text", text }], "stop"),
+				),
+			);
+		}
+		return ids;
+	};
+
+	// A second process that read the session from its newest compaction's cut on holds no entry before the cut, while
+	// the first can append under one (a tree move's branch summary), or stop in the middle of a record. Before the
+	// second claims a window it keeps what it can read past what it loaded, reading those bytes and the file's header
+	// alone, an entry under a parent before its cut included: the first's accepted write then holds its window. A record
+	// it cannot keep that way, it claims nothing on until its next write reads the file back.
+	const APPENDED = ["a branch summary under an entry before the cut", "a torn record"] as const;
+	for (const appended of APPENDED) {
+		it(`sends nothing the first process sent, and reads the document from the record as a full open does, after it appended ${appended} to a session the second read from its cut on`, async () => {
+			await initSettings(HINDSIGHT_SETTINGS);
+			const dir = tempDir();
+			const sessions = dir.join("sessions");
+			const bank = new FakeBank();
+			const config = { retainMode: "append" as const, retainEveryNTurns: RETAIN.everyNTurns };
+			const one = new Process(SessionManager.create(dir.path(), sessions), bank, config);
+			await one.sessionManager.ensureOnDisk();
+			const older = padTurns(one.sessionManager, 900 * 1024, "older");
+			one.userTurn("question before the cut");
+			await one.endTurn();
+			const recent = padTurns(one.sessionManager, 150 * 1024, "recent");
+			one.sessionManager.appendCompaction("summary", undefined, recent.at(-12)!, 1000);
+			one.userTurn("question 1");
+			await one.sessionManager.flush();
+			const file = sessionFileOf(one.sessionManager);
+			const loaded = (await fs.stat(file)).size;
+			const storage = new FileSessionStorage();
+			const two = new Process(await SessionManager.open(file, sessions, storage), bank, config);
+			expect(two.sessionManager.isHistoryLoaded()).toBe(false);
+			// The first process's write of the window since its position, which the second loaded too.
+			await one.endTurn();
+			const [position, accepted] = bank.requests;
+			const after =
+				appended === "a torn record"
+					? undefined
+					: one.sessionManager.branchWithSummary(older[4]!, "the path left behind");
+			await one.exit();
+			if (appended === "a torn record") await fs.appendFile(file, '{"type":"custom","id":"torn","parentId"');
+			const appendedBytes = (await fs.stat(file)).size - loaded;
+
+			bank.next("status:413");
+			const ranges = vi.spyOn(storage, "readTextRangeSync");
+			const whole = vi.spyOn(storage, "readTextSync");
+			await two.endTurn();
+			expect(bank.requests).toEqual([position, accepted]);
+			expect(two.sessionManager.isHistoryLoaded()).toBe(false);
+			expect(whole).not.toHaveBeenCalled();
+			expect(
+				ranges.mock.results.reduce((bytes, result) => bytes + Buffer.byteLength(result.value as string), 0),
+			).toBe(SESSION_HEADER_PREFIX_BYTES + appendedBytes);
+			if (after !== undefined) expect(two.sessionManager.getEntry(after)?.parentId).toBe(older[4]);
+			await two.exit();
+
+			expect(await claimsOfNextProcess(dir, file, accepted!.documentId!)).toEqual([
+				position!.operationId!,
+				accepted!.operationId!,
+			]);
+		}, 60_000);
+	}
 });
 
 describe("a resume record with Mnemopi on", () => {

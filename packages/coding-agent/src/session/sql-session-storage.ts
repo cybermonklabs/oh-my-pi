@@ -1024,11 +1024,12 @@ interface HeadRow extends TitleColumns, SizeRow {
 	head: Uint8Array | null;
 }
 
-/** `readFrom` row: kind 0 is the session row (with its size and title), kind 1 a part covering the window. */
+/** `readFrom` row: kind 0 is the session row (with its size, time and title), kind 1 a part covering the window. */
 interface ReadFromRow extends TitleColumns {
 	kind: number | string;
 	start_offset: number | bigint | string;
 	byte_len: number | bigint | string | null;
+	mtime_ms?: number | bigint | string | null;
 	bytes: Uint8Array | null;
 }
 
@@ -2679,13 +2680,13 @@ function buildQueries(
 		// reach. Each is the untitled or the titled window's, as the session row's
 		// title time picks.
 		readFrom: sql(
-			`SELECT 0 AS kind, 0 AS start_offset, byte_len, CASE WHEN coalesce(${titleTimeBytes}, 0) = 0 ` +
+			`SELECT 0 AS kind, 0 AS start_offset, byte_len, mtime_ms, CASE WHEN coalesce(${titleTimeBytes}, 0) = 0 ` +
 				`THEN CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
 				`THEN substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) ELSE ${emptyBytes} END ` +
 				`ELSE CASE WHEN ${bigint("@titled_offset")} < ${contentByteLength} ` +
 				`THEN substr(${contentBytes}, ${position("@titled_row_from")}, ${position("@titled_take")}) ` +
 				`ELSE ${emptyBytes} END END AS bytes, title, title_source, title_updated_at FROM ${table} WHERE path = @path ` +
-				`UNION ALL SELECT 1, start_offset, NULL, ` +
+				`UNION ALL SELECT 1, start_offset, NULL, NULL, ` +
 				`substr(${contentBytes}, ${position(`${greatest}(0, ${windowBound("offset", bigint)} - start_offset) + 1`)}, ` +
 				`${windowBound("take", position)}), NULL, NULL, NULL ` +
 				`FROM ${parts} WHERE path = @path AND start_offset < ${windowBound("end", bigint)} ` +
@@ -6163,7 +6164,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const bounds = title ? titledBounds : untitledBounds;
 		// Each piece is capped on its own; the window is capped as a whole.
 		const capped = (title ? titled.maxBytes : maxBytes) !== undefined;
-		return { bytes: capped ? bytes.subarray(0, bounds.take) : bytes, size, title };
+		const read: SessionStorageWindowRead = { bytes: capped ? bytes.subarray(0, bounds.take) : bytes, size, title };
+		if (session.mtime_ms !== undefined && session.mtime_ms !== null) read.mtimeMs = rowNumber(session.mtime_ms);
+		return read;
 	}
 
 	/**

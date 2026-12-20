@@ -79,6 +79,21 @@ export function sessionPublishTarget(fpath: string): string {
 	return fpath;
 }
 
+/**
+ * Which file `stats` describe: its device, inode and birth time. Appends and in-place writes keep it; a file renamed
+ * over the path has another inode, or, where the filesystem reuses a freed inode number, another birth time on a
+ * filesystem that keeps one.
+ */
+export function fileIdentity(stats: fs.BigIntStats): string {
+	return `${stats.dev}:${stats.ino}:${stats.birthtimeNs}`;
+}
+
+/** A stored file's size and {@link fileIdentity}, from one stat ({@link SessionStorage.identifySync}). */
+export interface SessionFileIdentity {
+	size: number;
+	identity: string;
+}
+
 export interface SessionStorageStat {
 	size: number;
 	mtimeMs: number;
@@ -126,6 +141,14 @@ export interface SessionStorageWriter {
 export interface SessionStorageWriteOptions {
 	/** Current UTF-8 byte length, or `null` when the target must not exist. */
 	expectedSize?: number | null;
+	/**
+	 * With a numeric `expectedSize`, the identity ({@link SessionStorage.identifySync}) the target must have: a file
+	 * another process renamed over the path can measure the expected size. `""` matches no file. A store that names
+	 * no files ignores it.
+	 */
+	expectedIdentity?: string;
+	/** Called under the publish lock once the write landed, with the identity of the file it published. */
+	onPublished?: (identity: string) => void;
 }
 
 /**
@@ -136,15 +159,20 @@ export class SessionWriteConflictError extends Error {
 	readonly path: string;
 	readonly expectedSize: number | null;
 	readonly actualSize: number | null;
+	/** The path holds a file of the expected size other than the one the writer expected. */
+	readonly replaced: boolean;
 
-	constructor(path: string, expectedSize: number | null, actualSize: number | null) {
+	constructor(path: string, expectedSize: number | null, actualSize: number | null, replaced = false) {
 		const expected = expectedSize === null ? "missing" : `${expectedSize} bytes`;
 		const actual = actualSize === null ? "missing" : `${actualSize} bytes`;
-		super(`Session file changed before rewrite: ${path} (expected ${expected}, found ${actual}).`);
+		super(
+			`Session file changed before rewrite: ${path} (expected ${expected}, found ${actual}${replaced ? " in a file another writer put there" : ""}).`,
+		);
 		this.name = "SessionWriteConflictError";
 		this.path = path;
 		this.expectedSize = expectedSize;
 		this.actualSize = actualSize;
+		this.replaced = replaced;
 	}
 }
 
@@ -526,11 +554,19 @@ export interface SessionStorage {
 	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	/**
-	 * The stored byte length from a fresh backend read, before any display title overlay.
-	 * Indexed backends provide this so a writer compares its loaded size with the stored size, not the display size
-	 * {@link readTextFrom} reports.
+	 * The size of the file at `path` and which file it is ({@link fileIdentity}), from one stat; throws as
+	 * {@link statSync} does. Only file storage implements it: there another process can rename a file over the path,
+	 * which the size alone does not show. A key-indexed store has no file to rename over (its writes are checked
+	 * against the row's size under the session's claim), and memory storage has no other writer.
 	 */
-	readStoredSize?(path: string): Promise<number>;
+	identifySync?(path: string): SessionFileIdentity;
+	/**
+	 * The stored byte length from a fresh backend read, before any display title overlay, with the stored time of
+	 * the write that left it where the store keeps one beside the size (SQL storage's `mtime_ms`). Indexed backends
+	 * provide this so a writer compares its loaded size with the stored size, not the display size
+	 * {@link readTextFrom} reports, and tells a body another holder rewrote to the same size by its time.
+	 */
+	readStoredStat?(path: string): Promise<{ size: number; mtimeMs?: number }>;
 	/**
 	 * Paths of the files directly inside `dir` (or, for a two-segment pattern
 	 * such as `"*\/*.jsonl"`, one directory below it) whose names match
@@ -1812,18 +1848,28 @@ async function* readFileWindow(path: string, fromByte: number, limit: number): A
 export class FileSessionStorage implements SessionStorage {
 	readonly crossesWorkerBoundary = true;
 
-	#assertExpectedSize(fpath: string, expectedSize: number | null | undefined): void {
+	#assertExpected(fpath: string, options: SessionStorageWriteOptions | undefined): void {
+		const expectedSize = options?.expectedSize;
 		if (expectedSize === undefined) return;
-		let actualSize: number | null;
+		let actual: fs.BigIntStats | undefined;
 		try {
-			actualSize = fs.statSync(fpath).size;
+			actual = fs.statSync(fpath, { bigint: true });
 		} catch (error) {
 			if (!isEnoent(error)) throw error;
-			actualSize = null;
 		}
+		const actualSize = actual ? Number(actual.size) : null;
 		if (actualSize !== expectedSize) {
 			throw new SessionWriteConflictError(fpath, expectedSize, actualSize);
 		}
+		const expectedIdentity = options?.expectedIdentity;
+		if (actual && expectedIdentity !== undefined && fileIdentity(actual) !== expectedIdentity) {
+			throw new SessionWriteConflictError(fpath, expectedSize, actualSize, true);
+		}
+	}
+
+	/** {@link SessionStorageWriteOptions.onPublished} of the file a publish just renamed to `target`. */
+	#reportPublished(target: string, options: SessionStorageWriteOptions | undefined): void {
+		options?.onPublished?.(fileIdentity(fs.statSync(target, { bigint: true })));
 	}
 
 	#publishLockPath(fpath: string): string {
@@ -2139,13 +2185,14 @@ export class FileSessionStorage implements SessionStorage {
 		// append between the size check and the rename.
 		try {
 			this.#withPublishLock(target, () => {
-				this.#assertExpectedSize(target, options?.expectedSize);
+				this.#assertExpected(target, options);
 				try {
 					this.renameSync(tempPath, target);
 				} catch (err) {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
 					this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
 				}
+				this.#reportPublished(target, options);
 			});
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
@@ -2175,6 +2222,11 @@ export class FileSessionStorage implements SessionStorage {
 	statSync(path: string): SessionStorageStat {
 		const stats = fs.statSync(path);
 		return { size: stats.size, mtimeMs: stats.mtimeMs, mtime: stats.mtime, birthtimeMs: stats.birthtimeMs };
+	}
+
+	identifySync(path: string): SessionFileIdentity {
+		const stats = fs.statSync(path, { bigint: true });
+		return { size: Number(stats.size), identity: fileIdentity(stats) };
 	}
 
 	listFilesSync(dir: string, pattern: string): string[] {
@@ -2388,14 +2440,14 @@ export class FileSessionStorage implements SessionStorage {
 			// its EPERM fallback): a cooperating appender or rewrite cannot
 			// interleave, and appenders re-open a replaced path before writing.
 			this.#withPublishLock(target, () => {
-				this.#assertExpectedSize(target, options?.expectedSize);
+				this.#assertExpected(target, options);
 				try {
 					this.renameSync(tempPath, target);
-					return;
 				} catch (err) {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
-					this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard);
+					if (!this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard)) return;
 				}
+				this.#reportPublished(target, options);
 			});
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
@@ -2426,12 +2478,13 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
+	/** Publish `tempPath` at `targetPath` past a refused rename; `false` when `commitGuard` abandoned it. */
 	#replaceSessionFileAfterEpermSync(
 		tempPath: string,
 		targetPath: string,
 		renameError: unknown,
 		commitGuard?: () => boolean,
-	): void {
+	): boolean {
 		const dir = path.resolve(targetPath, "..");
 		const backupPath = path.join(dir, `${path.basename(targetPath)}.${Snowflake.next()}.bak`);
 		try {
@@ -2440,10 +2493,10 @@ export class FileSessionStorage implements SessionStorage {
 			if (isEnoent(moveAsideError)) {
 				if (commitGuard && !commitGuard()) {
 					this.#discardTemp(tempPath, targetPath);
-					return;
+					return false;
 				}
 				this.renameSync(tempPath, targetPath);
-				return;
+				return true;
 			}
 			throw toError(renameError);
 		}
@@ -2462,7 +2515,7 @@ export class FileSessionStorage implements SessionStorage {
 				});
 			}
 			this.#discardTemp(tempPath, targetPath);
-			return;
+			return false;
 		}
 		try {
 			this.renameSync(tempPath, targetPath);
@@ -2491,6 +2544,7 @@ export class FileSessionStorage implements SessionStorage {
 				});
 			}
 		}
+		return true;
 	}
 
 	async rename(path: string, nextPath: string): Promise<void> {

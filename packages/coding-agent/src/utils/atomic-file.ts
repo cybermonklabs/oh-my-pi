@@ -154,8 +154,10 @@ export function writeFileAtomicallySync(filePath: string, content: string, mode:
  * Move a live file across devices without exposing a partial destination.
  * The source remains authoritative while the copy is staged. Publication and
  * source removal are synchronous so in-process writers cannot land between them.
+ * Resolves to the stats of the copy published at `destination`, taken from the
+ * staged copy before anything else could reach it.
  */
-export async function moveFileAcrossDevices(source: string, destination: string): Promise<void> {
+export async function moveFileAcrossDevices(source: string, destination: string): Promise<fs.BigIntStats> {
 	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
 	try {
 		for (;;) {
@@ -166,8 +168,10 @@ export async function moveFileAcrossDevices(source: string, destination: string)
 			// Flush the completed copy before making it discoverable. Neither the
 			// temporary copy nor an existing destination is ever a live write target.
 			const fd = fs.openSync(staging, "r+");
+			let copied: fs.BigIntStats;
 			try {
 				fs.fsyncSync(fd);
+				copied = fs.fstatSync(fd, { bigint: true });
 			} finally {
 				fs.closeSync(fd);
 			}
@@ -178,7 +182,7 @@ export async function moveFileAcrossDevices(source: string, destination: string)
 				fs.unlinkSync(destination);
 				throw error;
 			}
-			return;
+			return copied;
 		}
 	} finally {
 		await fs.promises.unlink(staging).catch(error => {

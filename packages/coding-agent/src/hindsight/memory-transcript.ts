@@ -1264,7 +1264,6 @@ export const memoryTranscriptReducer: SessionReducer<
 	MemoryTranscriptQuery
 > = {
 	id: "core.memory-transcript",
-	// 7: every choice a bound makes is made in `step` (refused operations by last touch, held entries by role).
 	version: 7,
 	scope: "file",
 	retains:

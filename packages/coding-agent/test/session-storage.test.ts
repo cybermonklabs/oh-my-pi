@@ -15,6 +15,7 @@ import { SESSION_TITLE_SLOT_BYTES } from "@oh-my-pi/pi-coding-agent/session/sess
 import {
 	FileSessionStorage,
 	SessionLockError,
+	type SessionStorageWriteOptions,
 	SessionWriteConflictError,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -661,6 +662,91 @@ describe("FileSessionStorage line streaming", () => {
 		expect(Buffer.concat(chunks).toString("utf8") === body("a")).toBe(true);
 		expect((await Bun.file(sessionPath).text()) === `${body("b")}appended\n`).toBe(true);
 	});
+});
+
+describe("FileSessionStorage file identity", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-session-storage-identity-"));
+	});
+
+	afterEach(async () => {
+		await fsp.rm(tempDir, { recursive: true, force: true });
+	});
+
+	/** `content` at `sessionPath` as another process's atomic rewrite leaves it: a new file renamed over the path. */
+	function renameOver(sessionPath: string, content: string): void {
+		const staged = path.join(tempDir, "staged.jsonl");
+		fs.writeFileSync(staged, content);
+		fs.renameSync(staged, sessionPath);
+	}
+
+	it("keeps a file's identity through appends and title writes, and gives a file renamed over it another", async () => {
+		const storage = new FileSessionStorage();
+		const sessionPath = path.join(tempDir, "session.jsonl");
+		storage.writeTextSync(
+			sessionPath,
+			`${serializeTitleSlot({ title: "a", source: "user", updatedAt: "t0" })}first\n`,
+		);
+		const written = storage.identifySync(sessionPath);
+		const writer = storage.openWriter(sessionPath);
+		await writer.append("second\n");
+		await writer.close();
+		await storage.updateSessionTitle(sessionPath, { title: "b", source: "user", updatedAt: "t1" });
+		const kept = storage.identifySync(sessionPath);
+		renameOver(sessionPath, fs.readFileSync(sessionPath, "utf8"));
+		const replaced = storage.identifySync(sessionPath);
+
+		expect(kept).toEqual({ size: written.size + "second\n".length, identity: written.identity });
+		expect(replaced.size).toBe(kept.size);
+		expect(replaced.identity).not.toBe(kept.identity);
+	});
+
+	it.each(["sync", "atomic"] as const)(
+		"refuses a whole rewrite (%s) over an equal-size file renamed over the one it expects, and names the file each publish leaves",
+		async mode => {
+			const storage = new FileSessionStorage();
+			const sessionPath = path.join(tempDir, "session.jsonl");
+			const write = async (content: string, options: SessionStorageWriteOptions): Promise<void> => {
+				if (mode === "sync") storage.writeTextSync(sessionPath, content, options);
+				else await storage.writeTextAtomic(sessionPath, content, options);
+			};
+			const published: string[] = [];
+			const onPublished = (identity: string) => {
+				published.push(identity);
+			};
+			await write("ours\n", { expectedSize: null, onPublished });
+			const ours = storage.identifySync(sessionPath).identity;
+			renameOver(sessionPath, "them\n");
+			const theirs = storage.identifySync(sessionPath).identity;
+
+			const refused = await write("mine\n", { expectedSize: 5, expectedIdentity: ours, onPublished }).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			const unrefused = fs.readFileSync(sessionPath, "utf8");
+			await write("mine\n", { expectedSize: 5, expectedIdentity: theirs, onPublished });
+
+			expect({
+				refused: refused instanceof SessionWriteConflictError && refused.replaced,
+				unrefused,
+				content: fs.readFileSync(sessionPath, "utf8"),
+				published: published.length,
+				first: published[0] === ours,
+				last: published[1] === storage.identifySync(sessionPath).identity && published[1] !== theirs,
+				staged: fs.readdirSync(tempDir).filter(name => name.endsWith(".tmp")),
+			}).toEqual({
+				refused: true,
+				unrefused: "them\n",
+				content: "mine\n",
+				published: 2,
+				first: true,
+				last: true,
+				staged: [],
+			});
+		},
+	);
 });
 
 describe("FileSessionStorage.updateSessionTitle", () => {

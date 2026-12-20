@@ -1236,6 +1236,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		let userTurns = this.lastRetainedTurn;
 		try {
 			for (;;) {
+				if (this.#keepOtherWriters(sessionManager) === undefined) return;
+				if (!this.#ownsSession(sessionManager, ownership)) return;
 				let read = await readMemoryTranscript(
 					sessionManager,
 					{
@@ -1332,6 +1334,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 					},
 					ownership.bodies,
 				);
+				const kept = this.#keepOtherWriters(sessionManager);
+				if (kept === undefined) return;
+				if (kept) continue;
 				if (!this.#ownsSession(sessionManager, ownership)) return;
 				const latest = sessionManager.readReducer(
 					memoryTranscriptReducer,
@@ -1525,6 +1530,23 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/**
+	 * Keeps what another process appended to the session file since this one loaded it, before a retain builds a
+	 * claim from what this one holds: a claim built on less can repeat that process's operation id and its window.
+	 * Whether it kept any; undefined where this run must stop, as another process holds the session, or appended what
+	 * this one could not keep, which its next write reads back and the next retain claims on.
+	 */
+	#keepOtherWriters(sessionManager: SessionManager): boolean | undefined {
+		const kept = sessionManager.adoptEntriesWrittenElsewhere();
+		if (kept === "unadopted") {
+			logger.debug("Hindsight: append retain waits for the entries another process appended to be read back", {
+				providerSessionId: this.sessionId,
+				sessionFile: sessionManager.getSessionFile(),
+			});
+		}
+		return kept === "elsewhere" || kept === "unadopted" ? undefined : kept === "adopted";
+	}
+
+	/**
 	 * After a finished claim of a document that this run does not write, whose state now says
 	 * `replaceNext` with no open operation: claims a replace of that document from this file's
 	 * claims, which {@link #finishUnfinished} then sends (a whole-file copy repairing its parent's).
@@ -1536,6 +1558,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	): Promise<void> {
 		const { documentId } = claim;
 		const { scope } = ownership;
+		if (this.#keepOtherWriters(sessionManager) === undefined) return;
 		const read = await readMemoryTranscript(
 			sessionManager,
 			{ scope, documentId, documentText: true, hasEntry: claim.lastEntryId },

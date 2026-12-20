@@ -4,11 +4,11 @@
  * rewrite, a tree, a branch copy and a replication snapshot without them fail with the fence's error and change
  * nothing; after a full rewrite that patched an entry before the cut, the next resume reads the session whole; a
  * collab host sends its guests no record copy of an entry it does not replicate; appends, a compaction and a close
- * after the partial resume write the entries, ids and order the same steps write after a full one; a write that
- * recovers another writer's append reads the older entries first and keeps every entry, and one that meets a file
- * another writer holds or replaced, when the older entries no longer read, keeps its id, file and entry and writes
- * nothing; and a new entry id never equals an older entry's. Ids and the clock are fixed, and each open starts from
- * the same bytes.
+ * after the partial resume write the entries, ids and order the same steps write after a full one; a write that meets
+ * another writer's append whose parents the record's id set holds keeps it by an append that reads no older entry,
+ * leaving the state a full read gives, and one that meets a file another writer holds or replaced, when the older
+ * entries no longer read, keeps its id, file and entry and writes nothing; and a new entry id never equals an older
+ * entry's. Ids and the clock are fixed, and each open starts from the same bytes.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
@@ -410,9 +410,10 @@ describe("c-resume-guard: features after a partial resume", () => {
 	}, 120_000);
 
 	// If this regresses, a session read from its newest compaction's cut on cannot keep an entry another writer appended
-	// without the session's lease: that entry's parent lies before the cut, so the whole rewrite that keeps it meets the
-	// history fence, and flush rejects with the session's own next entry in no file.
-	it("keeps an entry a writer without the lease appended, and its own next one, reading the older entries first", async () => {
+	// without the session's lease, whose parent lies before the cut, as an append: its flush reads the entries before
+	// the cut first, or meets the history fence and rejects with the session's own next entry in no file. The record's
+	// id set holds that parent, so the append past the frontier keeps the entry and the state equals a full read's.
+	it("keeps an entry a writer without the lease appended, and its own next one, by an append that reads no older entry", async () => {
 		using dir = TempDir.createSync("@omp-resume-contested-");
 		const f = await fixture(dir.path());
 		const manager = await openManager(f, new FileSessionStorage(), "partial");
@@ -431,12 +432,17 @@ describe("c-resume-guard: features after a partial resume", () => {
 		};
 		await fs.appendFile(f.file, `${JSON.stringify(foreign)}\n`);
 		try {
+			const historyReads = SessionManager.transcriptLoads.history;
 			const appended = manager.appendMessage(user("the next request after the other writer's"));
 			await manager.flush();
 			expect(notices).toEqual([]);
 			expect(manager.getSessionId()).toBe(identity);
 			expect(manager.getSessionFile()).toBe(f.file);
-			expect(manager.isHistoryLoaded()).toBe(true);
+			expect({
+				loaded: manager.isHistoryLoaded(),
+				historyReads: SessionManager.transcriptLoads.history - historyReads,
+			}).toEqual({ loaded: false, historyReads: 0 });
+			await manager.loadHistory();
 			const full = await SessionManager.open(f.file, f.dir, new FullReadStorage(), { suppressBreadcrumb: true });
 			try {
 				expect(full.getEntries().map(entry => entry.id)).toEqual([

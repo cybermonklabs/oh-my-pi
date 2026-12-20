@@ -50,7 +50,6 @@ import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-re
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	type PackedOriginBuckets,
-	USAGE_EVICTED_STORED_MAX_BYTES,
 	USAGE_ORIGIN_STORED_BYTES,
 	unpackOrigins,
 	usageReducer,
@@ -734,10 +733,9 @@ describe("the record's growth with the entries before its cut and with its windo
 					TURN_PERSISTENCE_STORED_MAX_BYTES +
 					RESUME_RECORD_MEMORY_TRANSCRIPT_SPREAD_BYTES,
 			);
-			// `core.usage` keeps the origins of its newest two buckets, each in at most the bytes session-usage.ts states,
-			// and a filter of the older ones, a fixed allowance it states.
+			// `core.usage` keeps the origins of its newest two buckets, each in at most the bytes session-usage.ts states.
 			expect(at10000.usage.stored - at1000.usage.stored).toBeLessThanOrEqual(
-				USAGE_ORIGIN_STORED_BYTES * (at10000.usage.origins - at1000.usage.origins) + USAGE_EVICTED_STORED_MAX_BYTES,
+				USAGE_ORIGIN_STORED_BYTES * (at10000.usage.origins - at1000.usage.origins),
 			);
 			// Room for long sessions: a record past its cap means a full open on every resume.
 			expect(at10000.recordBytes).toBeLessThan(RESUME_RECORD_MAX_BYTES / 4);

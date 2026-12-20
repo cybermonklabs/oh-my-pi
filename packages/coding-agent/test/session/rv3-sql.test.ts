@@ -28,8 +28,8 @@ for (const isolation of ["READ COMMITTED", "REPEATABLE READ"]) {
 				wrap: (client: SqlSessionStorageClient) => {
 					const wrap = (tx: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 						async unsafe(query, values) {
-							// Changed: a delete looks at the parts of only the paths whose session rows it locked, so its first parts look
-							// here is the one of P's staging set (`WHERE path >= ...`), at the same point after its locks.
+							// The delete's first read of the parts table comes just after it locks the session rows: the write
+							// here lands between that lock and the delete's look at the parts.
 							if (armed && query.startsWith(`SELECT 1 AS found FROM ${db.table}_parts WHERE path `)) {
 								armed = false;
 								fired = true;

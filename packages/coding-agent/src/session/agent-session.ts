@@ -648,6 +648,7 @@ import {
 	type SettingsChangeOptions,
 	type SystemPromptPreparation,
 } from "./session-tools";
+import { usageReducer } from "./session-usage";
 import { promptCacheModelKey, resolveKimiApiFormat, resolveWebsocketPreference } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "./sql-session-storage";
@@ -20248,6 +20249,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A target read from its newest compaction on reads the entries before the cut only when a context built
 			// for the model that reads it needs them: these builds are the reads that can ask for them.
 			let sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext());
+			// So can the usage totals: the cost gate reads them synchronously, after the outgoing session's jobs are cancelled.
+			await this.sessionManager.withHistory(() => this.sessionManager.readReducer(usageReducer));
 			// Resolve the target's model before announcing the switch, so an
 			// unrestorable one rolls back before any hook sees the target session.
 			const targetModelStrings = getRestorableSessionModels(

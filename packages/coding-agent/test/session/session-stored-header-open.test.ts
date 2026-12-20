@@ -193,7 +193,7 @@ for (const [kind, url] of STORES) {
 				expect(loaded.sourceSize).toBe(bytes);
 				expect(loaded.sourceDigest).toBe(await sessionContentDigest(file, storage));
 				expect((await loadEntriesFromFileStream(file, { storage })).sourceSize).toBe(bytes);
-				expect((await storage.readStoredSize?.(file)) ?? storage.statSync(file).size).toBe(bytes);
+				expect((await storage.readStoredStat?.(file))?.size ?? storage.statSync(file).size).toBe(bytes);
 				const manager = await SessionManager.open(file, dir, storage, { suppressBreadcrumb: true });
 				try {
 					expect(manager.getSessionId()).toBe(X);

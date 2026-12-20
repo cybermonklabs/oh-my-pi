@@ -98,7 +98,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TOOL_RESULT_PRUNE_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/tool-result-prunes";
-import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
+import { type UsageReducerState, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { ircRostersReducer } from "@oh-my-pi/pi-coding-agent/task/irc-roster-records";
 import { todoReducer } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { vibeLifecycleReducer } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle-records";
@@ -461,6 +461,8 @@ interface HindsightCases {
 	usageCopiesKept: number;
 	/** Copies of a usage entry from another session, whose origin this session never counted. */
 	usageCopiesForeign: number;
+	/** Copies in the span a build folds on the previous record whose origin that record's usage state does not hold. */
+	usageCopiesFlagged: number;
 	/** Compactions of `experimental-context-rollover`, which recover the newest request. */
 	rolloverCompactions: number;
 	/** Of those, the ones whose newest request is past the 16 KiB a bound keeps of it whole. */
@@ -2167,11 +2169,15 @@ async function hindsightSession(
 			if (midRun) cases.midRunCompactions++;
 			const at = `seed ${seed} at entry ${entries.length}`;
 			// No reducer refuses but `core.vibe-lifecycle`, on a revoke of a stopped worker's mode-exit tombstone in the span
-			// the build folds. A refusal of the previous record's own state would repeat at every later build.
+			// the build folds, and `core.usage`, on a copy there of an origin the previous record does not hold. A refusal of
+			// the previous record's own state would repeat at every later build.
 			for (const { id: reducer, by } of probe.refusers ?? []) {
 				if (by === undefined) {
 					failures.push(`${at}: ${reducer} refused the previous record's own state, a rebuild that repeats`);
-				} else if (reducer !== vibeLifecycleReducer.id || !by.endsWith("tombstone-revoked")) {
+				} else if (
+					!(reducer === vibeLifecycleReducer.id && by.endsWith("tombstone-revoked")) &&
+					!(reducer === usageReducer.id && by.startsWith("a copy"))
+				) {
 					failures.push(`${at}: ${reducer} refused the state on the previous record, by ${by}`);
 				}
 			}
@@ -2513,13 +2519,21 @@ describe("a record built on the previous record", () => {
 						const state = decodeReducerState(base, reducer.id);
 						if (!reducer.validate(state)) return [];
 						let first: SessionEntry | null | undefined = reducer.exact!(state) ? undefined : null;
+						let flagged = false;
 						for (const entry of entries) {
 							const entryOnPath = onPath.has(entry.id);
 							if (reducer.scope === "file" || entryOnPath) reducer.step(state, entry, { onPath: entryOnPath });
+							// Each copy that leaves the usage state uncertain, counted apart: the flag stays once set.
+							if (reducer.id === usageReducer.id && (state as UsageReducerState).uncertain) {
+								cases.usageCopiesFlagged++;
+								delete (state as UsageReducerState).uncertain;
+								flagged = true;
+								if (first === undefined) first = entry;
+							}
 							if (first === undefined && !reducer.exact!(state)) first = entry;
 						}
-						if (reducer.exact!(state)) return [];
-						const by = !first
+						if (!flagged && reducer.exact!(state)) return [];
+						const kind = !first
 							? undefined
 							: first.type === "custom"
 								? `${first.customType}${isRecord(first.data) && typeof first.data.action === "string" ? ` ${first.data.action}` : ""}`
@@ -2528,7 +2542,7 @@ describe("a record built on the previous record", () => {
 									: first.type === "message"
 										? `a ${first.message.role} message`
 										: first.type;
-						return [{ id: reducer.id, by }];
+						return [{ id: reducer.id, by: first?.copyOf === undefined ? kind : `a copy, ${kind}` }];
 					});
 				}
 				probe.base = base;
@@ -2579,6 +2593,7 @@ describe("a record built on the previous record", () => {
 			usageCopiesEvicted: 0,
 			usageCopiesKept: 0,
 			usageCopiesForeign: 0,
+			usageCopiesFlagged: 0,
 			rolloverCompactions: 0,
 			largeRolloverRequests: 0,
 			heldUserText: 0,

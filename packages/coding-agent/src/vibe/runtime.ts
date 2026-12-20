@@ -1077,7 +1077,10 @@ export class VibeSessionRegistry {
 			record => matchesScope(record, scope) && !(record.state === "dead" && record.terminalPersisted),
 		);
 		if (records.length === 0) {
-			const entries = session.sessionManager?.getBranch() ?? [];
+			const manager = session.sessionManager;
+			const entries = manager?.withHistory
+				? await manager.withHistory(() => manager.getBranch())
+				: (manager?.getBranch() ?? []);
 			for (let index = entries.length - 1; index >= 0; index--) {
 				const entry = entries[index];
 				if (entry.type !== "mode_change") continue;

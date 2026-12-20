@@ -68,11 +68,10 @@ export const RESUME_RECORD_MEMORY_TRANSCRIPT_POSITION_BYTES = 48;
 /**
  * Most bytes a record grows by, on average, for each entry before its cut, measured from 1,000 to 10,000 such entries:
  * `core.usage` stores each usage origin it keeps in at most `USAGE_ORIGIN_STORED_BYTES` (session-usage.ts), about half
- * the entries being replies or side calls, and keeps at most the newest two buckets of `USAGE_ORIGIN_BUCKET` origins;
- * past them it stores a fixed-size filter of the older origins, at most `USAGE_EVICTED_STORED_MAX_BYTES`. The id set is
- * one filter of fixed size whose compressed text grows as it fills, up to {@link RESUME_ID_SET_STORED_MAX_BYTES}, and
- * `core.turn-persistence`'s two fixed-size filters grow so too, up to `TURN_PERSISTENCE_STORED_MAX_BYTES`
- * (turn-persistence.ts): fixed allowances for the record, not costs per entry.
+ * the entries being replies or side calls, and keeps at most the newest two buckets of `USAGE_ORIGIN_BUCKET` origins.
+ * The id set is one filter of fixed size whose compressed text grows as it fills, up to
+ * {@link RESUME_ID_SET_STORED_MAX_BYTES}, and `core.turn-persistence`'s two fixed-size filters grow so too, up to
+ * `TURN_PERSISTENCE_STORED_MAX_BYTES` (turn-persistence.ts): fixed allowances for the record, not costs per entry.
  * The memory transcript's state does not grow with them ({@link RESUME_RECORD_MEMORY_TRANSCRIPT_SPREAD_BYTES}).
  */
 export const RESUME_RECORD_PRE_CUT_ENTRY_BYTES = 6;
@@ -564,7 +563,11 @@ export function buildResumeRecordCandidate(
 	if (base?.record.ids) ids = new IdSetWriter(base.record.ids);
 	else if (!base || (source.holdsEveryEntry !== false && base.record.entryCount === from)) {
 		ids = new IdSetWriter();
-		for (let index = 0; index < from; index++) ids.add(entries[index]!.id);
+		for (let index = 0; index < from; index++) {
+			const entry = entries[index]!;
+			ids.add(entry.id);
+			if (entry.copyOf !== undefined) ids.reserve(entry.copyOf);
+		}
 	}
 	let afterCut: Set<string> | undefined;
 	for (let index = from; index < cut.fileIndex; index++) {
@@ -645,6 +648,7 @@ export function buildResumeRecordCandidate(
 			continue;
 		}
 		ids?.add(entry.id);
+		if (entry.copyOf !== undefined) ids?.reserve(entry.copyOf);
 		const copied = copy(withoutRecord(entry));
 		const line = source.line ? source.line(entry.id) : storedSessionLine(entry);
 		if (line) rememberStoredSessionLine(copied, line);
@@ -859,6 +863,15 @@ export class IdSetWriter {
 	}
 
 	add(id: string): void {
+		this.reserve(id);
+		this.#count++;
+	}
+
+	/**
+	 * Sets the bits of `id` without counting it: the origin a copy names (`copyOf`), which may be no entry of the scope,
+	 * so a new entry never takes an id the usage totals already counted a copy under.
+	 */
+	reserve(id: string): void {
 		const bits = this.#bits;
 		const h1 = Bun.hash.murmur32v3(id, 0);
 		const h2 = Bun.hash.murmur32v3(id, 1);
@@ -866,7 +879,6 @@ export class IdSetWriter {
 			const bit = (h1 + j * h2) % ID_SET_BIT_COUNT;
 			bits[bit >> 3] = bits[bit >> 3]! | (1 << (bit & 7));
 		}
-		this.#count++;
 	}
 
 	finish(): ResumeIdSet {

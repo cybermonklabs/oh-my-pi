@@ -7,7 +7,8 @@
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
@@ -20,11 +21,13 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import {
 	createTodoHudStateData,
 	getLatestTodoPhasesFromEntries,
 	getTodoHudVisibility,
 } from "@oh-my-pi/pi-coding-agent/tools/todo";
+import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { VIBE_LIFECYCLE_CUSTOM_TYPE, VIBE_LIFECYCLE_VERSION } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle";
 import { readVibeLifecycle } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle-records";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
@@ -101,11 +104,14 @@ async function spawnVibeWorker(manager: SessionManager, file: string, id: string
 
 /**
  * A session of about 1.25 MiB whose to-do list and its HUD choice (`dismissed`), with `vibe` the records of
- * {@link PARKED} and {@link KILLED}, with `crowd` those of 200 stopped workers and 5 running ones, and with `link` a
- * reply drawing a `demo:` link, lie before its newest compaction's cut: those, request and reply pairs of about 3.9 KB
- * each, then a compaction that keeps the last 100 KB.
+ * {@link PARKED} and {@link KILLED}, with `crowd` those of 200 stopped workers and 5 running ones, with `inVibe` the
+ * switch into Vibe mode, and with `link` a reply drawing a `demo:` link, lie before its newest compaction's cut:
+ * those, request and reply pairs of about 3.9 KB each, then a compaction that keeps the last 100 KB.
  */
-async function longSession(dir: string, { vibe = false, crowd = false, link = false } = {}): Promise<string> {
+async function longSession(
+	dir: string,
+	{ vibe = false, crowd = false, inVibe = false, link = false } = {},
+): Promise<string> {
 	const manager = SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
 	manager.appendModelChange("anthropic/claude-sonnet-4-5");
 	await manager.ensureOnDisk();
@@ -116,6 +122,7 @@ async function longSession(dir: string, { vibe = false, crowd = false, link = fa
 		TODO_HUD_STATE_CUSTOM_TYPE,
 		createTodoHudStateData(manager.getBranch(), PHASES, "dismissed"),
 	);
+	if (inVibe) manager.appendModeChange("vibe", { previousTools: [] });
 	if (vibe) {
 		await spawnVibeWorker(manager, file, PARKED);
 		await spawnVibeWorker(manager, file, KILLED);
@@ -149,7 +156,20 @@ async function longSession(dir: string, { vibe = false, crowd = false, link = fa
 	return file;
 }
 
-/** An interactive mode on an agent session over `manager`. */
+function stubTool(name: string): AgentTool {
+	return {
+		name,
+		label: name,
+		description: `${name} tool`,
+		parameters: type({ value: "string" }),
+		strict: true,
+		async execute() {
+			return { content: [{ type: "text", text: `${name} executed` }] };
+		},
+	};
+}
+
+/** An interactive mode on an agent session over `manager`, which can enter Vibe mode. */
 function openMode(manager: SessionManager): { session: AgentSession; mode: InteractiveMode } {
 	const modelRegistry = new ModelRegistry(authStorage);
 	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
@@ -159,6 +179,9 @@ function openMode(manager: SessionManager): { session: AgentSession; mode: Inter
 		sessionManager: manager,
 		settings: Settings.isolated(),
 		modelRegistry,
+		toolRegistry: new Map([["read", stubTool("read")]]),
+		builtInToolNames: ["read"],
+		createVibeTools: () => VIBE_TOOL_NAMES.map(stubTool),
 	});
 	return { session, mode: new InteractiveMode(session, "test") };
 }
@@ -244,6 +267,45 @@ it("starts partially on a long session whose own Vibe scope stopped 200 workers 
 		await session.dispose();
 	}
 }, 120_000);
+
+it("leaves Vibe mode with no live worker on a partially opened session once it has read the entries before the cut, counted, and a partial resume then stays out of it", async () => {
+	const dir = tempDir.join("vibe-mode-sessions");
+	const file = await longSession(dir, { inVibe: true });
+	const manager = await SessionManager.open(file, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+	const first = openMode(manager);
+	let errors: unknown[][] = [];
+	let loaded = false;
+	let counted: string[] = [];
+	try {
+		await first.mode.init();
+		expect(first.mode.vibeModeEnabled).toBe(true);
+		expect(manager.isHistoryLoaded()).toBe(false);
+		const historyFallbacks = { ...SessionManager.historyFallbacks };
+		const showError = vi.spyOn(first.mode, "showError");
+		await executeBuiltinSlashCommand("/vibe", { ctx: first.mode });
+		errors = showError.mock.calls;
+		loaded = manager.isHistoryLoaded();
+		counted = Object.keys(SessionManager.historyFallbacks).filter(
+			reason => SessionManager.historyFallbacks[reason] !== (historyFallbacks[reason] ?? 0),
+		);
+	} finally {
+		first.mode.stop();
+		await first.session.dispose();
+	}
+	const reopened = await SessionManager.open(file, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+	expect(reopened.isHistoryLoaded()).toBe(false);
+	const second = openMode(reopened);
+	try {
+		await second.mode.init();
+		expect(second.mode.vibeModeEnabled).toBe(false);
+	} finally {
+		second.mode.stop();
+		await second.session.dispose();
+	}
+	expect({ vibe: first.mode.vibeModeEnabled, errors }).toEqual({ vibe: false, errors: [] });
+	expect(loaded).toBe(true);
+	expect(counted).toEqual([expect.stringContaining("walk a branch past the newest compaction's cut")]);
+}, 60_000);
 
 it("opens the link browser on a link before the cut once it has read the entries before the cut, counted", async () => {
 	const dir = tempDir.join("link-sessions");

@@ -1,7 +1,7 @@
 /**
  * The session's usage totals, as its entry index (`SessionEntryIndex`) sums them, and the usage reducer that folds
  * them with the side calls of the context's usage window; a record stores the newest origins the totals counted,
- * packed ({@link packOrigins}), and a Bloom filter of the older ones.
+ * packed ({@link packOrigins}).
  */
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -96,7 +96,7 @@ export function isUsageWindowBoundary(entry: SessionEntry): boolean {
 
 /**
  * How many origins a bucket of {@link UsageReducerState.origins} holds: the origins are numbered in the order the totals
- * counted them, and a bucket holds those of one run of this many numbers. A fold keeps the newest two buckets.
+ * counted them, and a bucket holds those of one run of this many numbers. A record keeps the newest two buckets.
  */
 export const USAGE_ORIGIN_BUCKET = 1024;
 
@@ -242,7 +242,7 @@ function isPackedBuckets(origins: unknown): origins is PackedOriginBuckets {
 	return isRecord(origins) && isPackedOrigins(origins.older) && isPackedOrigins(origins.newer);
 }
 
-/** The bucket the next of `counted` origins goes to: a fold keeps it and the one before it. */
+/** The bucket the next of `counted` origins goes to: a record keeps it and the one before it. */
 function newestBucket(counted: number): number {
 	return Math.floor(counted / USAGE_ORIGIN_BUCKET);
 }
@@ -303,71 +303,25 @@ function countedOrigins(state: UsageReducerState): Record<string, number> {
 	if (!decoded) throw new Error(`${usageReducer.id}: its stored origins are not packed as packOrigins packs them`);
 	decodedOrigins.delete(origins);
 	state.origins = decoded;
+	if (newestBucket(state.counted) >= 2) state.originsDropped = true;
 	return decoded;
 }
 
 /**
- * Bits of {@link UsageReducerState.evicted}: each position is one 16-bit word of an origin's SHA-256. A fresh origin
- * reads as held at about `(1 - e^(-5n/65536))^5` with `n` evicted: 0.00024% at 1,024, 2.2% at 8,192, 31% at 20,480.
- */
-export const USAGE_EVICTED_BITS = 65_536;
-/** The bits each origin sets in {@link UsageReducerState.evicted}. */
-export const USAGE_EVICTED_HASHES = 5;
-/**
- * Most bytes a record stores for {@link UsageReducerState.evicted} (zstd, then base64): a fixed allowance, not a cost
- * per origin. Measured: 5,992 at 1,024 evicted origins, at most 10,972 at 9,216 (half its bits set), and less as more
- * bits are set.
- */
-export const USAGE_EVICTED_STORED_MAX_BYTES = 11 * 1024;
-
-/** The {@link USAGE_EVICTED_HASHES} bits of `origin` in {@link UsageReducerState.evicted}. */
-function evictedBits(origin: string): number[] {
-	const digest = new Uint8Array(new Bun.CryptoHasher("sha256").update(origin).digest());
-	const bits: number[] = [];
-	for (let index = 0; index < USAGE_EVICTED_HASHES; index++)
-		bits.push((digest[index * 2]! << 8) | digest[index * 2 + 1]!);
-	return bits;
-}
-
-/** Whether `evicted` may hold `origin`: false only for an origin never evicted. */
-function mayBeEvicted(evicted: string | undefined, origin: string): boolean {
-	if (evicted === undefined) return false;
-	const filter = Buffer.from(evicted, "base64");
-	return evictedBits(origin).every(bit => (filter[bit >> 3]! & (1 << (bit & 7))) !== 0);
-}
-
-function isEvictedFilter(evicted: unknown): evicted is string {
-	if (typeof evicted !== "string") return false;
-	const filter = Buffer.from(evicted, "base64");
-	return filter.length === USAGE_EVICTED_BITS / 8 && filter.toString("base64") === evicted;
-}
-
-/** Moves the origins of `bucket` from `origins`, `state`'s own, to its filter of evicted origins. */
-function evictBucket(state: UsageReducerState, origins: Record<string, number>, bucket: number): void {
-	const filter =
-		state.evicted === undefined ? new Uint8Array(USAGE_EVICTED_BITS / 8) : Buffer.from(state.evicted, "base64");
-	for (const [origin, at] of Object.entries(origins)) {
-		if (at !== bucket) continue;
-		delete origins[origin];
-		for (const bit of evictedBits(origin)) filter[bit >> 3]! |= 1 << (bit & 7);
-	}
-	state.evicted = Buffer.from(filter).toString("base64");
-}
-
-/**
  * Count `entry`'s `usage` once per origin, `copyOf ?? id`, as {@link addEntryUsage} does, and number each new origin
- * into its bucket; the step that fills a bucket evicts the one two before it. A copy whose origin the filter of
- * evicted origins may hold counts as a copy of an origin already counted ({@link UsageReducerState.evicted}).
+ * into its bucket. A copy of an origin the state does not hold, where its origins lack those a bound dropped, may name
+ * one of those: it counts nothing and leaves the state uncertain ({@link UsageReducerState.uncertain}).
  */
 function countUsage(state: UsageReducerState, entry: SessionEntry, usage: Usage): void {
 	const origins = countedOrigins(state);
 	const origin = entry.copyOf ?? entry.id;
 	if (Object.hasOwn(origins, origin)) return;
-	if (entry.copyOf !== undefined && mayBeEvicted(state.evicted, origin)) return;
+	if (entry.copyOf !== undefined && state.originsDropped) {
+		state.uncertain = true;
+		return;
+	}
 	setOwnField(origins, origin, newestBucket(state.counted));
 	state.counted++;
-	const newest = newestBucket(state.counted);
-	if (newest >= 2 && state.counted === newest * USAGE_ORIGIN_BUCKET) evictBucket(state, origins, newest - 2);
 	addCountedUsage(state.totals, entry, usage);
 }
 
@@ -380,18 +334,18 @@ export interface UsageReducerState {
 	/** How many origins {@link totals} counted: the number the next one takes. */
 	counted: number;
 	/**
-	 * The origins of the newest two buckets {@link totals} counted ({@link addEntryUsage}), each with its bucket: its
-	 * number divided by {@link USAGE_ORIGIN_BUCKET}. A bounded state stores them packed ({@link PackedOriginBuckets}),
-	 * and a fold decodes them at its first entry with usage.
+	 * The origins {@link totals} counted ({@link addEntryUsage}), each with its bucket: its number divided by
+	 * {@link USAGE_ORIGIN_BUCKET}. A fold from every entry holds every one. A bounded state stores the newest two
+	 * buckets, packed ({@link PackedOriginBuckets}), and a fold decodes them at its first entry with usage.
 	 */
 	origins: Record<string, number> | PackedOriginBuckets;
+	/** Set, in memory only, where {@link origins} were decoded from a bound that dropped buckets before the newest two. */
+	originsDropped?: true;
 	/**
-	 * A Bloom filter, base64, of the origins of every bucket before the newest two, which the step that filled a bucket
-	 * evicted: absent until it first did. A copy whose origin it may hold counts as a copy of an origin already counted,
-	 * in every fold alike: where a false hit names an origin never counted (a fork's first copy of an entry the fork
-	 * does not hold), the totals leave out that copy's usage, which the entry index counts.
+	 * Set, in memory only, by a copy of an origin {@link origins} do not hold where {@link originsDropped} is set: it may
+	 * name an origin the totals counted or one they never did, so they may not be what a fold from every entry gives.
 	 */
-	evicted?: string;
+	uncertain?: true;
 	/** Side calls on the path from {@link offset} on, in path order, as the window's reader adds them. */
 	calls: Usage[];
 	/** Side calls on the path before `calls[0]`, which a bounded state dropped. */
@@ -419,12 +373,11 @@ export interface UsageReducerAnswer {
  */
 export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer> = {
 	id: "core.usage",
-	version: 6,
+	version: 7,
 	scope: "file",
 	retains:
-		"the usage totals with the newest two buckets of 1,024 origins they counted, packed, and a " +
-		`${USAGE_EVICTED_BITS}-bit Bloom filter of the older origins, and the side calls from the newest usage window ` +
-		"boundary, without older entry positions",
+		"the usage totals with the newest two buckets of 1,024 origins they counted, packed, and the side calls from the " +
+		"newest usage window boundary, without older entry positions",
 	init: () => ({
 		totals: emptyUsageStatistics(),
 		counted: 0,
@@ -465,16 +418,16 @@ export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer>
 	 * A record's compaction keeps the first entry from its cut, so its usage window starts at the newest window
 	 * boundary before the cut: the side calls from there on are kept, and no entry's position (a later compaction that
 	 * keeps an entry from before the cut throws the typed error). The origins of the newest two buckets are kept,
-	 * packed, and the filter of the older ones: both follow the count alone, so a record built on the previous record
-	 * keeps what a record built from every entry keeps. The window is stored as starting there too, with no compaction
-	 * lost: a resume, and the next record, step the record's own compaction before any read, and it sets the window
-	 * again. So the window an earlier compaction set leaves no trace, and a record built on the previous record stores
-	 * what a record built from every entry stores. The filter goes last whatever step added it.
+	 * packed: they follow the count alone, so a record built on the previous record keeps what a record built from
+	 * every entry keeps. The window is stored as starting there too, with no compaction lost: a resume, and the next
+	 * record, step the record's own compaction before any read, and it sets the window again. So the window an earlier
+	 * compaction set leaves no trace, and a record built on the previous record stores what a record built from every
+	 * entry stores.
 	 */
 	bound(state) {
 		const from = state.boundary;
 		const offset = Math.max(from, state.offset);
-		const { lost: _lost, evicted, ...rest } = state;
+		const { lost: _lost, originsDropped: _originsDropped, uncertain: _uncertain, ...rest } = state;
 		return {
 			...rest,
 			origins: isPackedBuckets(state.origins) ? state.origins : packBuckets(state.origins, state.counted),
@@ -483,10 +436,13 @@ export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer>
 			positions: {},
 			start: offset,
 			trimmed: state.trimmed || Object.keys(state.positions).length > 0,
-			...(evicted !== undefined && { evicted }),
 		};
 	},
+	exact: state => state.uncertain !== true,
 	read(state) {
+		if (state.uncertain) {
+			throw pastReducerBound(usageReducer, "a copy names an origin that may lie before the kept origins");
+		}
 		if (state.lost !== undefined) {
 			throw pastReducerBound(usageReducer, `compaction ${state.lost} keeps an entry from before the usage window`);
 		}
@@ -502,7 +458,6 @@ export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer>
 		(state.counted as number) >= 0 &&
 		isRecord(state.origins) &&
 		(!isPackedBuckets(state.origins) || decodeOrigins(state.origins, state.counted as number) !== undefined) &&
-		(newestBucket(state.counted as number) < 2 ? state.evicted === undefined : isEvictedFilter(state.evicted)) &&
 		Array.isArray(state.calls) &&
 		Number.isSafeInteger(state.offset) &&
 		isRecord(state.positions) &&

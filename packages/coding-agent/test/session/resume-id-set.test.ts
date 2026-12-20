@@ -3,9 +3,11 @@
  * (`ResumeIdSet`): no id it holds reads as absent, however full it is; a record built on another holds the bits a build
  * from every entry holds; minting a new id ends after a bounded number of draws however many ids it reads as held; a
  * resume's `getEntry` fences are counted by what the caller gets once the older entries are read; and a record of the
- * earlier layout, a list of doubling filters, is refused.
+ * earlier layout, a list of doubling filters, is refused. The set also holds, uncounted, the origin each copy names, so a
+ * new entry never takes an origin a copy counted its usage under.
  */
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	IdSetWriter,
@@ -13,22 +15,77 @@ import {
 	readResumeIdSet,
 	readResumeRecord,
 } from "@oh-my-pi/pi-coding-agent/session/resume-record";
-import { RESUME_ID_SET_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { CompactionEntry, ResumeIdSet, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { RESUME_ID_SET_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { fullReadSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { generateId, SHORT_ID_DRAWS } from "@oh-my-pi/pi-coding-agent/session/session-migrations";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { USAGE_ORIGIN_BUCKET, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { builtAnew } from "./reducer-chain";
+import { readFromRecord } from "./reducer-readers";
 import {
+	assistant,
 	generateSession,
 	KiB,
 	MiB,
+	openFullReference,
 	pathSince,
 	recordsWithOffsets,
 	rewriteCompaction,
+	usage,
 	user,
 } from "./resume-tail-fixture";
+
+/** A side call's usage row of `cost`, as another session holds it: its id is no entry of the session it is copied to. */
+function foreignRow(id: string, cost: number): SessionEntry {
+	return {
+		type: "model_usage",
+		id,
+		parentId: null,
+		timestamp: "2026-11-01T00:00:00.000Z",
+		purpose: "side",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "m",
+		usage: usage(1, cost),
+		stopReason: "stop",
+	};
+}
+
+/** Appends `count` side calls of `cost` on `manager`'s branch; returns the id of the last. */
+function appendSideCalls(manager: SessionManager, count: number, cost: number): string | undefined {
+	let id: string | undefined;
+	for (let n = 0; n < count; n++) {
+		id = manager.appendModelUsage(
+			{
+				purpose: "side",
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "m",
+				usage: usage(1, cost),
+				stopReason: "stop",
+			},
+			{ sessionId: manager.getSessionId(), parentId: manager.getLeafId() },
+		);
+	}
+	return id;
+}
+
+/** `append`, with `id` as the first id `generateId` draws during it. */
+function withFirstDraw<T>(id: string, append: () => T): T {
+	const spy = spyOn(crypto, "randomUUID").mockImplementationOnce(() => `00000000-0000-4000-8000-0000${id}`);
+	try {
+		return append();
+	} finally {
+		spy.mockRestore();
+	}
+}
+
+/** An origin of another session's side call: no entry of the sessions here has it as its id. */
+const FOREIGN_ORIGIN = "f00dcafe";
 
 /** The `n`th of a run of distinct 8-hex-digit ids, as `generateId` mints them. */
 function hexId(n: number): string {
@@ -240,5 +297,131 @@ describe("a resume from a compaction's cut", () => {
 		const { manager: reopened, opened: again } = await open(file);
 		await reopened.close();
 		expect(again).toBe("partial");
+	});
+});
+
+describe("an origin a copy names", () => {
+	it("is no id a whole session mints, so a fold from its record gives the usage a fold of every entry gives", () => {
+		const s = SessionManager.inMemory();
+		s.appendModelChange("anthropic/claude-sonnet-4-5");
+		s.appendEntryCopies([foreignRow(FOREIGN_ORIGIN, 0.5)]);
+		// Past two buckets of origins: the record keeps none of the bucket that holds the copy's.
+		appendSideCalls(s, 2 * USAGE_ORIGIN_BUCKET + 100, 0.125);
+		const compaction = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
+		const minted = withFirstDraw(FOREIGN_ORIGIN, () => appendSideCalls(s, 1, 0.25));
+		const full = fullReadSessionReducer(usageReducer, s.getEntries(), s.getBranch(), Date.now(), undefined).totals;
+		expect(readFromRecord(s, compaction, usageReducer, undefined).totals).toEqual(full);
+		expect(full.cost).toBe(0.5 + (2 * USAGE_ORIGIN_BUCKET + 100) * 0.125 + 0.25);
+		expect(minted).not.toBe(FOREIGN_ORIGIN);
+	});
+
+	describe("in a session read from its newest compaction on", () => {
+		let dir: TempDir;
+		let file: string;
+
+		beforeAll(async () => {
+			dir = TempDir.createSync("@omp-id-set-origins-");
+			const s = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			try {
+				s.appendModelChange("anthropic/claude-sonnet-4-5");
+				await s.ensureOnDisk();
+				s.appendEntryCopies([foreignRow(FOREIGN_ORIGIN, 0.5)]);
+				// Past the 1 MiB a resume reads whole, and past two buckets of origins.
+				appendSideCalls(s, 5 * USAGE_ORIGIN_BUCKET, 0.125);
+				s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
+				await s.flush();
+				file = s.getSessionFile()!;
+			} finally {
+				await s.close();
+			}
+		}, 60_000);
+
+		afterAll(() => dir?.removeSync());
+
+		async function openCopy(name: string): Promise<SessionManager> {
+			const copy = dir.join(`${name}.jsonl`);
+			fs.copyFileSync(file, copy);
+			const manager = await SessionManager.open(copy, dir.path(), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			expect(manager.isHistoryLoaded()).toBe(false);
+			return manager;
+		}
+
+		it("is no id it mints, so its usage equals a full open's", async () => {
+			const opened = await openCopy("mint");
+			try {
+				const minted = withFirstDraw(FOREIGN_ORIGIN, () => appendSideCalls(opened, 1, 0.25));
+				await opened.flush();
+				const full = await openFullReference(
+					dir.join("mint-full.jsonl"),
+					dir.path(),
+					await Bun.file(opened.getSessionFile()!).bytes(),
+				);
+				try {
+					const totals = full.getUsageStatistics();
+					expect(opened.getUsageStatistics()).toEqual(totals);
+					expect(totals.cost).toBe(0.5 + 5 * USAGE_ORIGIN_BUCKET * 0.125 + 0.25);
+				} finally {
+					await full.close();
+				}
+				expect(minted).not.toBe(FOREIGN_ORIGIN);
+			} finally {
+				await opened.close();
+			}
+		}, 60_000);
+
+		it("fences getEntry of it until the older entries load, and then answers absent, counted", async () => {
+			const opened = await openCopy("fence");
+			try {
+				const before = { ...SessionManager.entryFences };
+				const hits = SessionManager.historyFenceHits.total;
+				expect(() => opened.getEntry(FOREIGN_ORIGIN)).toThrow(SessionHistoryNotLoadedError);
+				expect(SessionManager.historyFenceHits.total - hits).toBe(1);
+				await opened.loadHistory();
+				expect(opened.getEntry(FOREIGN_ORIGIN)).toBeUndefined();
+				expect({
+					older: SessionManager.entryFences.older - before.older,
+					absent: SessionManager.entryFences.absent - before.absent,
+				}).toEqual({ older: 0, absent: 1 });
+			} finally {
+				await opened.close();
+			}
+		}, 60_000);
+	});
+
+	it("is in a fork's record built on its previous record as in one built from every entry, uncounted", async () => {
+		using dir = TempDir.createSync("@omp-id-set-fork-origins-");
+		const s = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage(), { suppressBreadcrumb: true });
+		try {
+			s.appendModelChange("anthropic/claude-sonnet-4-5");
+			// Two replies a recovery dropped off the branch: the fork holds a copy of the first, and neither original.
+			const request = s.appendMessage(user("request"));
+			const copied = s.getEntry(s.appendMessage(assistant("dropped and copied", "anthropic")))!;
+			s.branch(request);
+			const later = s.getEntry(s.appendMessage(assistant("dropped", "anthropic")))!;
+			s.branch(request);
+			s.appendEntryCopies([copied]);
+			s.appendMessage(user("next"));
+			await s.flush();
+			s.createBranchedSession(s.getLeafId()!);
+			expect(s.getEntries().some(entry => entry.id === copied.id || entry.id === later.id)).toBe(false);
+			s.appendCompaction("first", undefined, s.appendMessage(user("kept first")), 100);
+			s.appendEntryCopies([later]);
+			s.appendMessage(user("after the copy"));
+			const second = s.getEntry(
+				s.appendCompaction("second", undefined, s.appendMessage(user("kept second")), 100),
+			) as CompactionEntry;
+			const ids = second.resume!.ids!;
+			expect(ids).toEqual(builtAnew(s, second).ids!);
+			expect(ids.count).toBe(second.resume!.entryCount);
+			const mayHold = readResumeIdSet(ids);
+			expect([copied.id, later.id].filter(origin => !mayHold(origin))).toEqual([]);
+			expect(readResumeRecord(second, s.getSessionId())).toBeDefined();
+		} finally {
+			await s.close();
+		}
 	});
 });

@@ -88,11 +88,15 @@ export interface SessionStorageFullRead {
 	mtimeMs?: number;
 }
 
-/** {@link SessionStorageBackend.readFrom}: stored bytes as they are, the session's stored size, and its title metadata. */
+/**
+ * {@link SessionStorageBackend.readFrom}: stored bytes as they are, the session's stored size, and its title
+ * metadata; with them, from the same read, the stored time of the write that left them where the backend keeps one.
+ */
 export interface SessionStorageWindowRead {
 	bytes: Uint8Array;
 	size: number;
 	title: SessionStorageReadTitle;
+	mtimeMs?: number;
 }
 
 /** A window of a session's stored bytes: from byte `start`, at most `maxBytes` of them (to the end without them). */
@@ -1526,9 +1530,12 @@ export class IndexedSessionStorage implements SessionStorage {
 		};
 	}
 
-	/** {@link SessionStorage.readStoredSize}: a fresh zero-byte window, or the stored whole read without a window API. */
-	async readStoredSize(path: string): Promise<number> {
-		if (!this.#backend.readFrom) return byteLength((await this.#readFull(path)).text);
+	/** {@link SessionStorage.readStoredStat}: a fresh zero-byte window, or the stored whole read without a window API. */
+	async readStoredStat(path: string): Promise<{ size: number; mtimeMs?: number }> {
+		if (!this.#backend.readFrom) {
+			const read = await this.#readFull(path);
+			return { size: byteLength(read.text), mtimeMs: read.mtimeMs };
+		}
 		if (this.#deferredOpen) await this.pendingOpen();
 		if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
 		if (!this.#index.has(path)) throw enoent(path);
@@ -1538,7 +1545,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			maxBytes: 0,
 		});
 		if (!read) throw enoent(path);
-		return read.size;
+		return { size: read.size, mtimeMs: read.mtimeMs };
 	}
 
 	/**

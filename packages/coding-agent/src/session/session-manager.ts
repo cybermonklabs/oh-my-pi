@@ -248,6 +248,7 @@ import {
 	defaultSessionStorage,
 	DRAFT_ONLY_SESSION_MARKER,
 	FileSessionStorage,
+	fileIdentity,
 	isSameJournalFile,
 	isSessionStoreOutage,
 	isSessionStoreWriteRefusal,
@@ -313,6 +314,26 @@ export const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
  * inside every read-to-publish window exhausts them.
  */
 const MAX_WRITE_CONFLICT_RECOVERIES = 3;
+/** The {@link SessionManager.historyFallbacks} reason of a write-conflict recovery's read of the whole session file. */
+export const WRITE_CONFLICT_READ = "a write found the session file changed by another writer";
+
+/**
+ * `file`'s stored size, with its identity on a store that names its files ({@link SessionStorage.identifySync}).
+ * Throws as `statSync` does.
+ */
+function storedSizeAndIdentity(storage: SessionStorage, file: string): { size: number; identity?: string } {
+	return storage.identifySync?.(file) ?? { size: storage.statSync(file).size };
+}
+
+/** `file`'s identity ({@link SessionStorage.identifySync}); `""` on a store that names no files, or with no file there. */
+function storedFileIdentity(storage: SessionStorage, file: string): string {
+	if (!storage.identifySync) return "";
+	try {
+		return storage.identifySync(file).identity;
+	} catch {
+		return "";
+	}
+}
 /**
  * How an `entry_patch` record's line writes its data: a bigint as its decimal
  * string, and a value nested past `JSON.stringify`'s reach (an elided turn's
@@ -860,6 +881,8 @@ export class SessionEntryIndex {
 	#usage = emptyUsageStatistics();
 	/** The origins whose usage {@link #usage} counted ({@link addEntryUsage}). */
 	#usageOrigins: Record<string, true> = {};
+	/** The origins the loaded copies name (`copyOf`), which a new entry must not take as its id. */
+	#copyOrigins = new Set<string>();
 	// Branch memo: getBranch() walks leaf-to-root per call (array + Set +
 	// reverse) on per-frame/per-turn paths. The branch only changes on
 	// insert/rebuild/setLeaf, so cache the array keyed on (leaf, generation).
@@ -878,6 +901,7 @@ export class SessionEntryIndex {
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
 		this.#usageOrigins = {};
+		this.#copyOrigins.clear();
 		this.#fence = undefined;
 		this.#generation++;
 		this.#branchCache = undefined;
@@ -953,10 +977,16 @@ export class SessionEntryIndex {
 		}
 
 		addEntryUsage(this.#usage, entry, this.#usageOrigins);
+		if (entry.copyOf !== undefined) this.#copyOrigins.add(entry.copyOf);
 	}
 
 	has(id: string): boolean {
 		return this.#entriesById.has(id);
+	}
+
+	/** Whether a loaded copy names `id` as its origin (`copyOf`). */
+	holdsOrigin(id: string): boolean {
+		return this.#copyOrigins.has(id);
 	}
 
 	get(id: string): SessionEntry | undefined {
@@ -1227,6 +1257,8 @@ interface SessionManagerStateSnapshot {
 	titleSource: SessionTitleSource | undefined;
 	sessionFile: string | undefined;
 	expectedDiskSize: number | null;
+	/** The identity of the file `expectedDiskSize` describes, `""` for none (see `SessionStorage.identifySync`). */
+	fileIdentity: string;
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
 	onDisk: boolean;
@@ -2171,8 +2203,9 @@ export class SessionManager {
 	 */
 	static readonly transcriptLoads = { partial: 0, full: 0, history: 0, recovery: 0 };
 	/**
-	 * Full-history retries by the reason the bounded reader could not answer, and reducer-window operations' local
-	 * whole reads by the reason their window was refused ({@link readReducerWindow}). Keys are refusal reasons, not
+	 * Full-history retries by the reason the bounded reader could not answer, reducer-window operations' local
+	 * whole reads by the reason their window was refused ({@link readReducerWindow}), and each whole read of the
+	 * session file a write-conflict recovery makes ({@link WRITE_CONFLICT_READ}). Keys are refusal reasons, not
 	 * operation labels; a byte-limit reason includes its operation label when constructed.
 	 */
 	static readonly historyFallbacks: Record<string, number> = {};
@@ -2390,6 +2423,20 @@ export class SessionManager {
 	#loadedMalformedRecords = 0;
 	/** Byte length this manager last loaded or durably wrote; `null` means the path was absent. */
 	#expectedDiskSize: number | null = null;
+	/**
+	 * Which file {@link #expectedDiskSize} describes, on a store that names its files
+	 * ({@link SessionStorage.identifySync}): a file another process renamed over the path can measure the same size,
+	 * and only this tells the two apart. Taken at a load from a stat before and one after the read, which must agree,
+	 * and at each publish of this manager under the store's publish lock. `""` when it holds none, which no file
+	 * matches: the next write then reads the file back (write-conflict recovery).
+	 */
+	#fileIdentity = "";
+	/**
+	 * The stored size and write time of the session file as the last load read them, on a store that keeps a write
+	 * time beside the size and names no files (SQL storage's `mtime_ms`): another holder that rewrote the session to
+	 * the same size before this manager claimed it shows by that time ({@link #reloadIfWrittenElsewhere}).
+	 */
+	#loadedStoredTime: { file: string; size: number | null; mtimeMs: number } | undefined;
 	/**
 	 * Ids of the entries whose line, as this manager last loaded or wrote it,
 	 * holds {@link TRANSCRIPT_READ_CAP} bytes or more, newline aside: a collab
@@ -3149,26 +3196,42 @@ export class SessionManager {
 	}
 
 	/**
-	 * After an acquire: read the session again when its stored size is not
-	 * the size this manager last loaded or wrote, so its next write lands on
-	 * what another holder wrote before it let go, never at a stale offset.
+	 * After an acquire: read the session again when what the store holds is not what this manager last loaded or
+	 * wrote, so its next write lands on what another holder wrote before it let go, never at a stale offset or over a
+	 * body it never read. A stored size other than the one it expects shows that; at the same size, another file at
+	 * the path on file storage, or on a store that keeps a write time beside the size (SQL storage) a time other than
+	 * the one its load read while it has written nothing that changed the size since.
 	 */
 	async #reloadIfWrittenElsewhere(): Promise<void> {
 		const sessionFile = this.#sessionFile;
 		const storage = this.#storage;
 		if (!sessionFile) return;
-		let stored: number | null;
+		let stored: { size: number; mtimeMs?: number } | null;
 		try {
-			if (storage.readStoredSize) stored = await storage.readStoredSize(sessionFile);
+			if (storage.readStoredStat) stored = await storage.readStoredStat(sessionFile);
 			else if (storage.readTextFrom)
-				stored = (await storage.readTextFrom(sessionFile, Number.MAX_SAFE_INTEGER, 0)).size;
+				stored = { size: (await storage.readTextFrom(sessionFile, Number.MAX_SAFE_INTEGER, 0)).size };
 			else return;
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 			stored = null;
 		}
-		if (stored === this.#expectedDiskSize || this.#sessionFile !== sessionFile) return;
+		if (this.#sessionFile !== sessionFile) return;
+		if ((stored?.size ?? null) === this.#expectedDiskSize && !this.#rewrittenAtSameSize(sessionFile, stored)) return;
 		await this.#setSessionFile(sessionFile, { keepClaim: true });
+	}
+
+	/** Whether `stored`, which measures what this manager expects, is a body other than the one it loaded or wrote. */
+	#rewrittenAtSameSize(sessionFile: string, stored: { size: number; mtimeMs?: number } | null): boolean {
+		if (!stored) return false;
+		if (this.#storage.identifySync) return storedFileIdentity(this.#storage, sessionFile) !== this.#fileIdentity;
+		const loaded = this.#loadedStoredTime;
+		return (
+			stored.mtimeMs !== undefined &&
+			loaded?.file === sessionFile &&
+			loaded.size === this.#expectedDiskSize &&
+			loaded.mtimeMs !== stored.mtimeMs
+		);
 	}
 
 	/**
@@ -3363,7 +3426,7 @@ export class SessionManager {
 		this.#heldAdoptionFile = undefined;
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: next };
 		// The parent's copy holds this transcript's durable bytes; the publish replaces them.
-		this.#expectedDiskSize = this.#storage.existsSync(next) ? this.#storage.statSync(next).size : null;
+		this.#expectStored(next);
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
 		this.#artifactManager = null;
@@ -3498,6 +3561,61 @@ export class SessionManager {
 	}
 
 	/**
+	 * Take this process's writer claim, as a write would, and keep the entries another writer appended to the file
+	 * since this manager last read or wrote it, reading the header and only the bytes past what it wrote: a caller
+	 * that builds an entry from what the session holds calls this first, so the entry builds on them and not on what
+	 * this manager loaded before that writer appended. `"elsewhere"`: another live process holds the session, and
+	 * this did what a write does there (the session moves to a sibling, or under `OMP_SESSION_EXCLUSIVE=1` stops).
+	 * `"adopted"`: it kept such entries. `"unadopted"`: the file holds bytes it could not keep that way (a torn or
+	 * malformed record, a file rewritten or renamed over it), or this manager's own whole rewrite or move is in flight
+	 * and its durable frontier does not describe the file; this manager's next write reads them back (write-conflict
+	 * recovery). `"current"`: nothing another writer appended.
+	 */
+	adoptEntriesWrittenElsewhere(): "elsewhere" | "adopted" | "unadopted" | "current" {
+		if (this.#sessionOwnedElsewhere()) {
+			this.#rewriteSynchronously();
+			return "elsewhere";
+		}
+		const before = this.#entries.length;
+		const durable = this.#frontierMatchingSessionFile();
+		if (this.#entries.length !== before) return "adopted";
+		return durable || !this.#storedPastExpected() ? "current" : "unadopted";
+	}
+
+	/**
+	 * Whether the file now measures other than what this manager last loaded or wrote, or is another file, on a store
+	 * that applies writes before they return: only another writer changes it there while no write of this manager is
+	 * in flight. While this manager's own whole rewrite or move is in flight the file may hold bytes that rewrite has
+	 * not read back yet, so it counts as changed.
+	 */
+	#storedPastExpected(): boolean {
+		const sessionFile = this.#sessionFile;
+		if (!sessionFile || !this.#persist || this.#storage.defersSyncPublish) return false;
+		if (this.#sessionFileRelocating || this.#atomicRewriteFenceEpoch !== null) return true;
+		try {
+			const stored = storedSizeAndIdentity(this.#storage, sessionFile);
+			return (
+				stored.size !== this.#expectedDiskSize ||
+				(stored.identity !== undefined && stored.identity !== this.#fileIdentity)
+			);
+		} catch {
+			return this.#expectedDiskSize !== null;
+		}
+	}
+
+	/** Expect `file` as the store holds it now: its size and, on a store that names its files, which file it is. */
+	#expectStored(file: string): void {
+		if (!this.#storage.existsSync(file)) {
+			this.#expectedDiskSize = null;
+			this.#fileIdentity = "";
+			return;
+		}
+		const stored = storedSizeAndIdentity(this.#storage, file);
+		this.#expectedDiskSize = stored.size;
+		this.#fileIdentity = stored.identity ?? "";
+	}
+
+	/**
 	 * `#sessionFile` when `error` reports that it changed since this manager
 	 * last wrote it, which the caller can recover from; `undefined` reports the
 	 * conflict as before. A fresh file that already exists is never recovered,
@@ -3614,9 +3732,11 @@ export class SessionManager {
 
 	/**
 	 * Keep the entries another writer added to `#sessionFile`, whose bytes now
-	 * measure `diskSize`. They join this session's tree as a side branch (their
-	 * parents are entries both writers loaded) at their place in the file, and
-	 * the active leaf stays this session's. When the file is exactly this
+	 * measure `diskSize`, in the file `identity` names when a whole read found
+	 * them (an append past the frontier keeps the file). They join this
+	 * session's tree as a side branch (their parents are entries both writers
+	 * loaded) at their place in the file, and the active leaf stays this
+	 * session's. When the file is exactly this
 	 * manager's first entries, at least the durable frontier's, followed by
 	 * them, the frontier extends over all of them, so this manager's next
 	 * entries follow as an append; otherwise the retried rewrite republishes
@@ -3625,7 +3745,7 @@ export class SessionManager {
 	 * the entries it names, as a load does: the rewrite writes those effects
 	 * inline and the patch record empty.
 	 */
-	#adoptForeignEntries(found: ForeignEntries, diskSize: number): void {
+	#adoptForeignEntries(found: ForeignEntries, diskSize: number, identity?: string): void {
 		const leaf = this.#index.leafId();
 		const durable = this.#durable;
 		const kept: SessionEntry[] = [];
@@ -3638,6 +3758,7 @@ export class SessionManager {
 		this.#index.setLeaf(leaf);
 		this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
 		this.#expectedDiskSize = diskSize;
+		if (identity !== undefined) this.#fileIdentity = identity;
 		// A cold target is made whole without reading its images, and goes back to the store with the values
 		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
 		const hydrated: SessionEntry[] = [];
@@ -3726,9 +3847,15 @@ export class SessionManager {
 					continue;
 				}
 				const parentId: unknown = record.parentId;
+				// A session read from its newest compaction's cut on holds no entry before it: there a parent is one the
+				// record's id set may hold. A false positive admits an entry whose parent the file does not hold, which a
+				// full read of the file keeps as well, with the same missing parent.
 				const parentKnown =
 					parentId === null ||
-					(typeof parentId === "string" && (this.#index.has(parentId) || foreignIds.has(parentId)));
+					(typeof parentId === "string" &&
+						(this.#index.has(parentId) ||
+							foreignIds.has(parentId) ||
+							this.#history?.mayHoldId(parentId) === true));
 				if (!parentKnown || foreignIds.has(record.id)) return false;
 				foreign.push(record);
 				foreignIds.add(record.id);
@@ -3738,6 +3865,8 @@ export class SessionManager {
 		}
 		// A record the other writer has not finished would otherwise join the next append's first line.
 		if (partial.length > 0) return false;
+		// The windows were read by path: a file renamed over it meanwhile gave some of them.
+		if (storedFileIdentity(this.#storage, sessionFile) !== this.#fileIdentity) return false;
 		resolveBlobRefsInEntriesSync(foreign, this.#blobs);
 		this.#adoptForeignEntries({ foreign, at: shared, shared, extendsFrontier: true }, storedSize);
 		return this.#durable !== undefined;
@@ -3775,8 +3904,11 @@ export class SessionManager {
 		if (!contested || this.#history) return undefined;
 		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
 		for (let reads = 1; ; reads++) {
+			const identity = storedFileIdentity(this.#storage, contested);
 			const chunks = transcriptByteChunksSync(contested, this.#storage);
 			if (!chunks) return undefined;
+			SessionManager.historyFallbacks[WRITE_CONFLICT_READ] =
+				(SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0) + 1;
 			const scan = this.#foreignEntryScan();
 			try {
 				visitEntriesFromChunksSync(chunks, scan.visit, scan.options);
@@ -3787,6 +3919,7 @@ export class SessionManager {
 				}
 				if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
 				this.#expectedDiskSize = null;
+				this.#fileIdentity = "";
 				this.#oversizedLines = new Set();
 				this.#durable = undefined;
 				return contested;
@@ -3794,7 +3927,9 @@ export class SessionManager {
 			const found = scan.found();
 			if (!found) return this.#moveOffSessionFile("replaced");
 			resolveBlobRefsInEntriesSync(found.foreign, this.#blobs);
-			this.#adoptForeignEntries(found, scan.bytes());
+			// A file renamed over the path during the read leaves no witness: the retry reads it again.
+			const witnessed = storedFileIdentity(this.#storage, contested) === identity ? identity : "";
+			this.#adoptForeignEntries(found, scan.bytes(), witnessed);
 			return contested;
 		}
 	}
@@ -3853,7 +3988,11 @@ export class SessionManager {
 		if (this.#history) await this.loadHistory();
 		const epoch = this.#diskEpoch;
 		let scan = this.#foreignEntryScan();
+		let identity: string;
 		for (let reads = 1; ; reads++) {
+			identity = storedFileIdentity(this.#storage, contested);
+			SessionManager.historyFallbacks[WRITE_CONFLICT_READ] =
+				(SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0) + 1;
 			try {
 				await visitEntriesFromFileStream(contested, scan.visit, {
 					...scan.options,
@@ -3872,18 +4011,21 @@ export class SessionManager {
 				}
 				if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
 				this.#expectedDiskSize = null;
+				this.#fileIdentity = "";
 				this.#oversizedLines = new Set();
 				this.#durable = undefined;
 				return contested;
 			}
 		}
+		// A file renamed over the path during the read leaves no witness: the retry reads it again.
+		const witnessed = storedFileIdentity(this.#storage, contested) === identity ? identity : "";
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 		const found = scan.found();
 		if (!found) return this.#moveOffSessionFile("replaced");
 		await resolveBlobRefsInEntries(found.foreign, this.#blobs);
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 		// An append during the await may have moved the frontier past what was read; the retry republishes.
-		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes());
+		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes(), witnessed);
 		return contested;
 	}
 
@@ -4023,6 +4165,7 @@ export class SessionManager {
 		// A switch loading its new file leaves this sibling, not the session moved off (see #activeSwitch).
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: to };
 		this.#expectedDiskSize = null;
+		this.#fileIdentity = "";
 		this.#oversizedLines = new Set();
 		this.#durable = undefined;
 		this.#fileIsCurrent = false;
@@ -4297,7 +4440,15 @@ export class SessionManager {
 					refused = !commitGuard();
 					return !refused;
 				});
-			const options = { expectedSize: this.#expectedDiskSize, commitGuard: guard };
+			let publishedIdentity = "";
+			const options = {
+				expectedSize: this.#expectedDiskSize,
+				expectedIdentity: this.#fileIdentity,
+				commitGuard: guard,
+				onPublished: (identity: string) => {
+					publishedIdentity = identity;
+				},
+			};
 			try {
 				await (this.#storage.writeLinesAtomic
 					? this.#storage.writeLinesAtomic(target, body.lines, options)
@@ -4332,10 +4483,12 @@ export class SessionManager {
 					recoveryErrors.push(toError(drainFailure));
 				}
 				try {
-					if (!(await this.#bodyMatchesStorage(target, body))) {
+					const readBack = await this.#readBackBody(target, body);
+					if (!readBack.matches) {
 						recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
 						throw this.#latchIndeterminate(operationError, recoveryErrors);
 					}
+					publishedIdentity = readBack.identity;
 				} catch (readFailure) {
 					if (readFailure instanceof SessionPersistenceIndeterminateError) throw readFailure;
 					recoveryErrors.push(toError(readFailure));
@@ -4343,7 +4496,14 @@ export class SessionManager {
 				}
 			}
 			if (refused) return;
-			this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, target === this.#sessionFile, writeToken);
+			this.#recordPublish(
+				body.stamp,
+				body.bytes,
+				body.oversizedLines,
+				target === this.#sessionFile,
+				writeToken,
+				publishedIdentity,
+			);
 			if (target === this.#sessionFile) {
 				if (this.#released) this.#materializeOwnFreshBreadcrumb();
 				else this.#materializeBreadcrumb();
@@ -4936,7 +5096,8 @@ export class SessionManager {
 
 	/**
 	 * Record that the session file (when `atSessionFile`) now holds the body
-	 * serialized as `stamp`, `bytes` long. Only a body serialized from the live
+	 * serialized as `stamp`, `bytes` long, in the file `identity` names (`""`
+	 * when the publish reported none). Only a body serialized from the live
 	 * entry array moves the durable frontier; one that also carries every later
 	 * change settles pending content and a latched failure.
 	 */
@@ -4946,8 +5107,10 @@ export class SessionManager {
 		oversizedLines: ReadonlySet<string>,
 		atSessionFile: boolean,
 		writeToken: WholeWriteToken,
+		identity: string,
 	): void {
 		this.#expectedDiskSize = bytes;
+		this.#fileIdentity = identity;
 		SessionManager.#storeAccepted(this.#storage, this);
 		this.#oversizedLines = new Set(oversizedLines);
 		if (!atSessionFile || stamp.generation !== this.#entriesGeneration) {
@@ -5072,6 +5235,18 @@ export class SessionManager {
 	}
 
 	/**
+	 * {@link #bodyMatchesStorage}, with the identity of the file the read found, taken as a load takes it: from a stat
+	 * before and one after the read, `""` when they disagree. A body read back whole is this manager's whichever write
+	 * left it, and its next write expects that file.
+	 */
+	async #readBackBody(sessionFile: string, body: SessionFileBody): Promise<{ matches: boolean; identity: string }> {
+		const before = storedFileIdentity(this.#storage, sessionFile);
+		const matches = await this.#bodyMatchesStorage(sessionFile, body);
+		const after = storedFileIdentity(this.#storage, sessionFile);
+		return { matches, identity: after === before ? after : "" };
+	}
+
+	/**
 	 * Confirm a publish the backend only queued. The manager's durability state
 	 * (durable size, current-marking) advances only here, never at queue time:
 	 * until the store confirms, the record still describes the last confirmed
@@ -5133,9 +5308,7 @@ export class SessionManager {
 					if (generation === this.#deferredPublishGen && this.#recoverQueuedConflict(err, sessionFile)) return;
 					this.#fileIsCurrent = false;
 					try {
-						this.#expectedDiskSize = this.#storage.existsSync(sessionFile)
-							? this.#storage.statSync(sessionFile).size
-							: null;
+						this.#expectStored(sessionFile);
 					} catch {
 						// Backend unreadable: leave the record for the next write to re-establish.
 					}
@@ -5330,9 +5503,16 @@ export class SessionManager {
 				this.#diskEpoch++;
 				this.#diskTail = Promise.resolve();
 				this.#closeWriterEventually();
+				let publishedIdentity = "";
 				for (let recoveries = 0; ; recoveries++) {
 					try {
-						const options = { expectedSize: this.#expectedDiskSize };
+						const options = {
+							expectedSize: this.#expectedDiskSize,
+							expectedIdentity: this.#fileIdentity,
+							onPublished: (identity: string) => {
+								publishedIdentity = identity;
+							},
+						};
 						if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
 						else this.#storage.writeTextSync(targetPath, Array.from(body.lines).join(""), options);
 						break;
@@ -5375,7 +5555,14 @@ export class SessionManager {
 							// The manager switched to another session since: this body
 							// says nothing about the current session's file.
 							if (targetPath !== this.#sessionFile && !this.#sessionFileRelocating) return false;
-							this.#recordPublish(stamp, bytes, oversizedLines, targetPath === this.#sessionFile, deferredToken);
+							this.#recordPublish(
+								stamp,
+								bytes,
+								oversizedLines,
+								targetPath === this.#sessionFile,
+								deferredToken,
+								publishedIdentity,
+							);
 							if (targetPath !== this.#sessionFile) return false;
 							this.#fileIsCurrent = true;
 							this.#materializeBreadcrumb();
@@ -5401,6 +5588,7 @@ export class SessionManager {
 					body.oversizedLines,
 					targetPath === this.#sessionFile,
 					writeToken,
+					publishedIdentity,
 				);
 				published = true;
 				// Only mark the manager current when writing the active session path.
@@ -5570,9 +5758,14 @@ export class SessionManager {
 				let published = false;
 				try {
 					const body = this.#serializeBody(writeToken);
+					let publishedIdentity = "";
 					const options = {
 						expectedSize: this.#expectedDiskSize,
+						expectedIdentity: this.#fileIdentity,
 						commitGuard: () => !this.#released && this.#diskEpoch === epoch,
+						onPublished: (identity: string) => {
+							publishedIdentity = identity;
+						},
 					};
 					try {
 						await (this.#storage.writeLinesAtomic
@@ -5602,7 +5795,9 @@ export class SessionManager {
 						if (!queuedRecovery && this.#recoverQueuedConflict(error, sessionFile)) return "handedOver";
 						let landed = false;
 						try {
-							landed = await this.#bodyMatchesStorage(sessionFile, body);
+							const readBack = await this.#readBackBody(sessionFile, body);
+							landed = readBack.matches;
+							publishedIdentity = readBack.identity;
 						} catch {
 							// Preserve the publish error when durable state cannot be read back.
 						}
@@ -5614,6 +5809,7 @@ export class SessionManager {
 						// another writer's.
 						if (this.#atomicEntryBatch) {
 							this.#expectedDiskSize = body.bytes;
+							this.#fileIdentity = publishedIdentity;
 							this.#oversizedLines = new Set(body.oversizedLines);
 							this.#durable = undefined;
 							throw error;
@@ -5621,8 +5817,16 @@ export class SessionManager {
 					}
 					if (this.#diskEpoch !== epoch) {
 						try {
-							if (await this.#bodyMatchesStorage(sessionFile, body)) {
-								this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
+							const readBack = await this.#readBackBody(sessionFile, body);
+							if (readBack.matches) {
+								this.#recordPublish(
+									body.stamp,
+									body.bytes,
+									body.oversizedLines,
+									true,
+									writeToken,
+									readBack.identity,
+								);
 								if (
 									this.#released &&
 									sessionFile === this.#sessionFile &&
@@ -5638,7 +5842,7 @@ export class SessionManager {
 						}
 						return "skipped";
 					}
-					this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
+					this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken, publishedIdentity);
 					published = true;
 				} finally {
 					this.#settleWholeWrite(writeToken, published);
@@ -5752,24 +5956,27 @@ export class SessionManager {
 
 	/**
 	 * The durable frontier when it describes the live entries and the session
-	 * file, which no other live process owns, measures exactly what it issued.
-	 * Entries another writer appended past it are adopted first when the
-	 * bytes past it are this manager's next entries followed only by them, so
-	 * this manager's entries follow them instead of a republish writing them
-	 * first.
+	 * file, which no other live process owns, is the file this manager last
+	 * loaded or wrote and measures exactly what it issued. Entries another
+	 * writer appended past it are adopted first when the bytes past it are
+	 * this manager's next entries followed only by them, so this manager's
+	 * entries follow them instead of a republish writing them first.
 	 */
 	#frontierMatchingSessionFile(): DurableFrontier | undefined {
 		const sessionFile = this.#sessionFile;
 		const durable = this.#durable;
 		if (!sessionFile || durable?.generation !== this.#entriesGeneration || this.#sessionOwnedElsewhere())
 			return undefined;
-		let storedSize: number;
+		let stored: { size: number; identity?: string };
 		try {
-			storedSize = this.#storage.statSync(sessionFile).size;
+			stored = storedSizeAndIdentity(this.#storage, sessionFile);
 		} catch {
 			// Absent or unreadable: nothing on disk is known.
 			return undefined;
 		}
+		// Another file renamed over the path can measure what the frontier issued; the republish reads it back.
+		if (stored.identity !== undefined && stored.identity !== this.#fileIdentity) return undefined;
+		const storedSize = stored.size;
 		if (storedSize === durable.issuedSize) return durable;
 		if (storedSize < durable.issuedSize || !this.#adoptEntriesAppendedPastFrontier(sessionFile, durable, storedSize))
 			return undefined;
@@ -5998,6 +6205,7 @@ export class SessionManager {
 		this.#forgetMoveOffs();
 		this.#clearDiskError();
 		this.#expectedDiskSize = null;
+		this.#fileIdentity = "";
 		this.#oversizedLines = new Set();
 		this.#reconcileSessionDirForFallback();
 		if (options?.sessionDir && this.#persist) {
@@ -6108,13 +6316,16 @@ export class SessionManager {
 	readonly #pathFence: PathFence = { crossed: () => this.#fence("walk a branch past the newest compaction's cut") };
 
 	/**
-	 * The ids a new entry must not take: the loaded entries', and, of a session read from its newest compaction on,
-	 * every id the record's id set may hold, so a new id never equals an older entry's.
+	 * The ids a new entry must not take: the loaded entries', the origins their copies name (the usage totals counted
+	 * a copy under its origin, so an entry under that id would count as already counted), and, of a session read from
+	 * its newest compaction on, every id the record's id set may hold, which holds those of the entries and copies
+	 * before the cut.
 	 */
 	#takenIds(): { has(id: string): boolean } {
+		const index = this.#index;
 		const history = this.#history;
-		if (!history) return this.#index;
-		return { has: id => this.#index.has(id) || history.mayHoldId(id) };
+		if (!history) return { has: id => index.has(id) || index.holdsOrigin(id) };
+		return { has: id => index.has(id) || index.holdsOrigin(id) || history.mayHoldId(id) };
 	}
 
 	/** Take the session's identity and title from a loaded `header`. */
@@ -6442,6 +6653,7 @@ export class SessionManager {
 			hasTitleSlot: this.#hasTitleSlot,
 			sessionFile: this.#sessionFile,
 			expectedDiskSize: this.#expectedDiskSize,
+			fileIdentity: this.#fileIdentity,
 			onDisk: this.#fileIsCurrent,
 			needsRewrite: this.#rewriteRequired,
 			durable:
@@ -6489,6 +6701,7 @@ export class SessionManager {
 		if (!persist) {
 			clone.#sessionFile = undefined;
 			clone.#expectedDiskSize = null;
+			clone.#fileIdentity = "";
 			clone.#oversizedLines = new Set();
 			clone.#fileIsCurrent = false;
 			clone.#rewriteRequired = false;
@@ -6540,6 +6753,7 @@ export class SessionManager {
 		this.#sessionDir = snapshot.sessionDir;
 		this.#sessionFile = snapshot.sessionFile;
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
+		this.#fileIdentity = snapshot.fileIdentity;
 		this.#oversizedLines = new Set(snapshot.oversizedLines);
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
@@ -6648,16 +6862,18 @@ export class SessionManager {
 			);
 		}
 		// The inverse moveTo already rewrote the restored source file and left
-		// #expectedDiskSize describing that on-disk body. restoreState resets it
-		// to the pre-move snapshot size, so capture the post-relocation size and
-		// reapply it — otherwise the final rewrite would compare a stale size and
-		// reject an otherwise successful rollback.
+		// #expectedDiskSize and #fileIdentity describing that on-disk body.
+		// restoreState resets them to the pre-move snapshot's, so capture the
+		// post-relocation ones and reapply them — otherwise the final rewrite would
+		// compare a stale size or file and reject an otherwise successful rollback.
 		const relocatedDiskSize = this.#expectedDiskSize;
+		const relocatedIdentity = this.#fileIdentity;
 		const relocatedOversizedLines = this.#oversizedLines;
 		this.restoreState(snapshot);
 		// Persist the captured header so disk and memory agree after a fresh open.
 		if (this.#persist && this.#sessionFile) {
 			this.#expectedDiskSize = relocatedDiskSize;
+			this.#fileIdentity = relocatedIdentity;
 			this.#oversizedLines = relocatedOversizedLines;
 			this.#durable = undefined;
 			this.#forceFileCreation = true;
@@ -6805,6 +7021,11 @@ export class SessionManager {
 			 * {@link #loadTranscriptTail}).
 			 */
 			head?: SessionHead;
+			/**
+			 * The identity of `sessionFile` ({@link SessionStorage.identifySync}) {@link open} took before its probe read
+			 * the bytes `preloaded` and `head` hold: the stat before the read the load's witness compares.
+			 */
+			identityBeforeRead?: string;
 		},
 	): Promise<void> {
 		// An append to this file that is still running (a stopped work pool's discards) lands first,
@@ -6869,6 +7090,8 @@ export class SessionManager {
 		>();
 		let resolvedSessionFile: string;
 		let loaded: LoadedTranscript | undefined;
+		let loadedIdentity = "";
+		let loadedMtimeMs: number | undefined;
 		let headerCwd: string | undefined;
 		let headerCwdEnterable = false;
 		try {
@@ -6924,6 +7147,12 @@ export class SessionManager {
 			// is one whose claim another process refused: the adoption below moves it to a sibling (or its parent
 			// follow does), published whole, before any await could read the entries before a cut.
 			const refusedClaim = options?.claimed?.release === null;
+			// A file renamed over the path between the stats before and after the read leaves no witness: the next
+			// write reads the file back.
+			const identityBefore =
+				options?.identityBeforeRead !== undefined && resolvedSessionFile === sessionFile
+					? options.identityBeforeRead
+					: storedFileIdentity(this.#storage, resolvedSessionFile);
 			loaded =
 				(!tailRead || preloaded || resolvedSessionFile !== requestedFile || refusedClaim
 					? undefined
@@ -6933,6 +7162,15 @@ export class SessionManager {
 					preloaded,
 					refresh: refreshWithRead,
 				}));
+			const identityAfter = storedFileIdentity(this.#storage, resolvedSessionFile);
+			if (identityAfter === identityBefore) loadedIdentity = identityAfter;
+			if (!this.#storage.identifySync && loaded.sourceSize !== null) {
+				try {
+					loadedMtimeMs = this.#storage.statSync(resolvedSessionFile).mtimeMs;
+				} catch {
+					// Gone since the read: the open-time reload compares sizes alone.
+				}
+			}
 			if (loaded.invalidHeader) {
 				throw new Error(
 					`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
@@ -7028,6 +7266,7 @@ export class SessionManager {
 			// immediately.
 			this.#resetToNewSession(options?.newSession, resolvedSessionFile);
 			this.#expectedDiskSize = sourceSize;
+			this.#fileIdentity = loadedIdentity;
 			if (await this.#writeNewSessionFile()) this.#fileIsCurrent = true;
 			return;
 		}
@@ -7081,6 +7320,11 @@ export class SessionManager {
 		this.#adoptLoadedTranscript(header, loaded);
 		SessionManager.transcriptLoads[loaded.history ? "partial" : "full"]++;
 		this.#expectedDiskSize = sourceSize;
+		this.#fileIdentity = loadedIdentity;
+		this.#loadedStoredTime =
+			loadedMtimeMs === undefined
+				? undefined
+				: { file: resolvedSessionFile, size: sourceSize, mtimeMs: loadedMtimeMs };
 		this.#oversizedLines = loaded.oversizedLines;
 		this.#additionalDirectories = header.additionalDirectories ?? [];
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
@@ -7954,6 +8198,7 @@ export class SessionManager {
 		this.#refusedSessionSwitch = undefined;
 		this.#clearDiskError();
 		this.#expectedDiskSize = null;
+		this.#fileIdentity = "";
 		this.#oversizedLines = new Set();
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
@@ -8122,6 +8367,7 @@ export class SessionManager {
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		this.#expectedDiskSize = null;
+		this.#fileIdentity = "";
 		this.#oversizedLines = new Set();
 		this.#durable = undefined;
 		this.#header = {
@@ -8178,7 +8424,8 @@ export class SessionManager {
 				if (!(this.#storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV")
 					throw error;
 				if (mode === "move" && relocating) relocating.copying = true;
-				await moveFileAcrossDevices(from, to);
+				// A rename keeps the file; a copy is another file, this manager's own.
+				this.#fileIdentity = fileIdentity(await moveFileAcrossDevices(from, to));
 			}
 			landed = true;
 		} finally {
@@ -8461,6 +8708,7 @@ export class SessionManager {
 				// publish against an absent file rather than a stale size.
 				if (sessionPathChanged && !sessionMoved) {
 					this.#expectedDiskSize = null;
+					this.#fileIdentity = "";
 					this.#oversizedLines = new Set();
 					this.#durable = undefined;
 				}
@@ -9157,18 +9405,23 @@ export class SessionManager {
 	/**
 	 * What the store holds at this session's path now, read in parts (see
 	 * {@link readStoredTranscriptPass}); with `parseHeader`, also the first
-	 * entry the read parsed. Never rejects.
+	 * entry the read parsed; and the identity of the file read, from a stat
+	 * before and one after the read (`""` when they disagree). Never rejects.
 	 */
-	async #readStoredTranscript(parseHeader = false): Promise<{ state: StoredTranscriptState; first?: FileEntry }> {
+	async #readStoredTranscript(
+		parseHeader = false,
+	): Promise<{ state: StoredTranscriptState; first?: FileEntry; identity: string }> {
 		const sessionFile = this.#sessionFile;
-		if (!sessionFile) return { state: { kind: "absent" } };
+		if (!sessionFile) return { state: { kind: "absent" }, identity: "" };
+		const before = storedFileIdentity(this.#storage, sessionFile);
 		try {
 			const { size, fingerprint, first } = await retryRacedRead(() =>
 				readStoredTranscriptPass(sessionFile, this.#storage, parseHeader),
 			);
-			return { state: { kind: "present", size, fingerprint }, first };
+			const after = storedFileIdentity(this.#storage, sessionFile);
+			return { state: { kind: "present", size, fingerprint }, first, identity: after === before ? after : "" };
 		} catch (error) {
-			return { state: { kind: isEnoent(error) ? "absent" : "unread" } };
+			return { state: { kind: isEnoent(error) ? "absent" : "unread" }, identity: "" };
 		}
 	}
 
@@ -9219,13 +9472,19 @@ export class SessionManager {
 					return stored.size === digest.bytes && stored.fingerprint === digest.fingerprint;
 				};
 				if (storedIsBody(now.state)) {
-					this.#heldSent(body, writeToken);
+					this.#heldSent(body, writeToken, now.identity);
 					published = true;
 					return;
 				}
 				if (!this.#storedAsLeft(left, now.state, now.first))
 					return this.#dropHeld(sessionFile, "another writer changed the file");
-				const options = { expectedSize: now.state.kind === "present" ? now.state.size : null };
+				let publishedIdentity = "";
+				const options = {
+					expectedSize: now.state.kind === "present" ? now.state.size : null,
+					onPublished: (identity: string) => {
+						publishedIdentity = identity;
+					},
+				};
 				try {
 					await (this.#storage.writeLinesAtomic
 						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
@@ -9233,14 +9492,15 @@ export class SessionManager {
 					await this.#storage.drain(sessionFile);
 				} catch (error) {
 					if (!(error instanceof SessionWriteConflictError)) throw error;
-					if (storedIsBody((await this.#readStoredTranscript()).state)) {
-						this.#heldSent(body, writeToken);
+					const stored = await this.#readStoredTranscript();
+					if (storedIsBody(stored.state)) {
+						this.#heldSent(body, writeToken, stored.identity);
 						published = true;
 						return;
 					}
 					return this.#dropHeld(sessionFile, "another writer changed the file");
 				}
-				this.#heldSent(body, writeToken);
+				this.#heldSent(body, writeToken, publishedIdentity);
 				published = true;
 				return;
 			} finally {
@@ -9252,9 +9512,9 @@ export class SessionManager {
 		}
 	}
 
-	#heldSent(body: SessionFileBody, writeToken: WholeWriteToken): void {
+	#heldSent(body: SessionFileBody, writeToken: WholeWriteToken, identity: string): void {
 		this.#clearDiskError();
-		this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
+		this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken, identity);
 		this.#materializeOwnFreshBreadcrumb();
 		this.#unhold();
 	}
@@ -12228,6 +12488,7 @@ export class SessionManager {
 			};
 		}
 		this.#expectedDiskSize = null;
+		this.#fileIdentity = "";
 		this.#oversizedLines = new Set();
 		this.#rewriteSynchronously();
 		carryRetainPosition(this, sourceEntries);
@@ -12313,6 +12574,9 @@ export class SessionManager {
 			try {
 				await manager.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), {
 					expectedSize: null,
+					onPublished: identity => {
+						manager.#fileIdentity = identity;
+					},
 				});
 			} catch (error) {
 				if (!(error instanceof SessionWriteConflictError)) throw error;
@@ -12644,6 +12908,7 @@ export class SessionManager {
 		// from its newest compaction on, yields only its header here (its first 4 KiB); its entries are read below.
 		// Such a transcript under 8 MiB whose header those bytes do not give is read whole here instead, once
 		// (probeSessionFile).
+		const identityBeforeRead = storedFileIdentity(storage, key);
 		const probed =
 			readsRefreshing(storage) && !isArchivedSessionPath(key)
 				? { header: undefined, loaded: undefined, head: undefined }
@@ -12682,6 +12947,7 @@ export class SessionManager {
 				newSession: { parentSession: options?.parentSession },
 				preloaded,
 				appendsAwaited: true,
+				identityBeforeRead,
 				opened: { probedCwd, sessionDir, initialCwd: options?.initialCwd },
 				head: probed.head,
 			});

@@ -959,6 +959,49 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				otherHoldsMoved: true,
 			});
 		}, 60_000);
+
+		// The row keeps the time of the write that left it beside its size: a whole rewrite by another holder that
+		// leaves the size as this process loaded it shows only by that time. Read again, the next write builds on the
+		// other holder's turn; not read again, it builds on what the open read, and a rewrite then drops that turn.
+		it("reads the session again after an acquire when another holder rewrote it at the same size since the open", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = sessionFile(db);
+			const theirTurn = `${JSON.stringify({ type: "message", id: "o1", parentId: "m1", timestamp: "2026-11-17T00:00:01.000Z", message: userTurn("from the other holder") })}\n`;
+			const rewritten = transcript(ID, "short") + theirTurn;
+			const padding = Buffer.byteLength(rewritten) - Buffer.byteLength(transcript(ID, ""));
+			await storage.writeText(file, transcript(ID, "b".repeat(padding)));
+			await storage.drain();
+			const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+			const opened = await storage.readStoredStat(file);
+			// Between the open and the acquire, another holder rewrites the session whole with its turn, at the same size.
+			const other = await db.open({ lease: STILL });
+			const releaseOther = await other.acquireSessionClaim?.(ID, file);
+			expect(releaseOther).toBeFunction();
+			await other.writeText(file, rewritten);
+			releaseOther?.();
+			await other.drain();
+			await storage.refresh();
+			const stored = await storage.readStoredStat(file);
+			expect({ size: stored.size, timeChanged: stored.mtimeMs !== opened.mtimeMs }).toEqual({
+				size: opened.size,
+				timeChanged: true,
+			});
+
+			await manager.claimOpenedSession();
+			manager.appendMessage(userTurn("after the acquire"));
+			await manager.flush();
+			await manager.rewriteEntries();
+
+			const content = (await db.row(file))?.content ?? "";
+			const mine = content.split("\n").find(line => line.includes("after the acquire")) ?? "";
+			expect({
+				kept: content.includes("from the other holder"),
+				onTheOthersTurn: JSON.parse(mine || "{}").parentId,
+				ids: manager.getSessionId(),
+			}).toEqual({ kept: true, onTheOthersTurn: "o1", ids: ID });
+			await manager.close();
+		});
 	});
 }
 

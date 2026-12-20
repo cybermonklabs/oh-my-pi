@@ -35,7 +35,6 @@ import {
 	entryUsage,
 	type PackedOriginBuckets,
 	packOrigins,
-	USAGE_EVICTED_BITS,
 	USAGE_ORIGIN_BUCKET,
 	USAGE_ORIGIN_STORED_BYTES,
 	unpackOrigins,
@@ -489,18 +488,6 @@ describe("packed usage origins", () => {
 			usageReducer.validate({ ...stored, origins: { older: packOrigins([]), newer: packOrigins(randomIds(99)) } }),
 		).toBe(false);
 		expect(usageReducer.validate({ ...stored, counted: 101 })).toBe(false);
-		// A filter of evicted origins only once a step evicted a bucket, and then of its own size.
-		expect(
-			usageReducer.validate({ ...stored, evicted: Buffer.alloc(USAGE_EVICTED_BITS / 8).toString("base64") }),
-		).toBe(false);
-		const evicting = usageReducer.init();
-		for (const id of randomIds(2 * USAGE_ORIGIN_BUCKET)) {
-			usageReducer.step(evicting, usageRow(id, 0.125), { onPath: false });
-		}
-		const evicted = usageReducer.bound!(evicting, 0);
-		expect(usageReducer.validate(evicted)).toBe(true);
-		expect(usageReducer.validate({ ...evicted, evicted: undefined })).toBe(false);
-		expect(usageReducer.validate({ ...evicted, evicted: Buffer.alloc(16).toString("base64") })).toBe(false);
 	});
 
 	it("keep the newest two buckets, each origin in at most USAGE_ORIGIN_STORED_BYTES, at 10,000 origins", () => {
