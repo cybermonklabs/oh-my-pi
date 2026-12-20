@@ -20,7 +20,7 @@ import type { SessionStorageChunk } from "@oh-my-pi/pi-coding-agent/session/inde
 import { sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { CompactionEntry, FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager, WRITE_CONFLICT_READ } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	decodeReducerState,
 	encodeReducerState,
@@ -2513,6 +2513,92 @@ describe("file: superseded atomic rewrite", () => {
 		expect(record(stored, id).resume).toBeDefined();
 		expect(omissions()).toBe(beforeOmissions);
 		noRawRecords(stored, [SECRET]);
+		await fullParity(file, new FileSessionStorage(), dir, configuration, false);
+	}, 120_000);
+});
+
+/** File storage that counts the whole publishes it made, synchronous and atomic. */
+class CountingWholePublishes extends FileSessionStorage {
+	publishes = 0;
+
+	override writeLinesSync(fpath: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
+		this.publishes++;
+		super.writeLinesSync(fpath, lines, options);
+	}
+
+	override writeLinesAtomic(fpath: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void> {
+		this.publishes++;
+		return super.writeLinesAtomic(fpath, lines, options);
+	}
+}
+
+describe("file: an append after a clone's whole rewrite", () => {
+	// Prevents a write that owes only new entries from republishing its own lines over a clone's file, and from
+	// vouching with a resume record for that file's lines, which hold what the clone's masking pass wrote.
+	it("appends after a clone's masked rewrite of the same length, builds no record over its lines until its own whole write, and a partial open answers as a full read", async () => {
+		expect(EQUAL_LENGTH_SECRET.length).toBe(GLOBAL_YML_MARKER.length);
+		const dir = directory();
+		const configuration = await settings(dir, EQUAL_LENGTH_SECRET);
+		await declareResumeExtensions(dir.path());
+		cfgSecretsMaskSessionStore.override(configuration, false);
+		const storage = new CountingWholePublishes();
+		const source = SessionManager.create(dir.path(), dir.join("sessions"), storage, { suppressBreadcrumb: true });
+		bind(source, dir, configuration);
+		cleanup.push(() => source.close());
+		source.appendModelChange("anthropic/claude-sonnet-4-6");
+		await source.ensureOnDisk();
+		for (let index = 0; index < 4; index++) {
+			source.appendCustomEntry(PADDING, { text: "x ".repeat(160_000) });
+		}
+		source.appendCustomEntry("user_todo_edit", {
+			phases: [{ name: EQUAL_LENGTH_SECRET, tasks: [{ content: "keep the task", status: "pending" }] }],
+		});
+		for (let turn = 1; turn <= 3; turn++) {
+			source.appendMessage(user(`clone question ${turn}`));
+			source.appendMessage(assistant(`clone answer ${turn}`, "anthropic", "claude-sonnet-4-6"));
+		}
+		await source.flush();
+		const file = source.getSessionFile()!;
+		const size = fs.statSync(file).size;
+
+		const clone = source.cloneCurrentSession();
+		cleanup.push(() => clone.close());
+		cfgSecretsMaskSessionStore.override(configuration, true);
+		await clone.rewriteEntries();
+		await clone.close();
+		const rewritten = fs.readFileSync(file, "utf8");
+		expect({ size: fs.statSync(file).size, masked: !rewritten.includes(EQUAL_LENGTH_SECRET) }).toEqual({
+			size,
+			masked: true,
+		});
+
+		cfgSecretsMaskSessionStore.override(configuration, false);
+		const reads = SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0;
+		const publishes = storage.publishes;
+		const kept = source.appendMessage(user("kept after the clone's rewrite"));
+		await source.flush();
+		const id = source.appendCompaction("compaction over the clone's lines", undefined, kept, 100);
+		await source.flush();
+		const stored = (await storage.readText(file))!;
+		expect({
+			reads: (SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0) - reads,
+			publishes: storage.publishes - publishes,
+			masked: !stored.includes(EQUAL_LENGTH_SECRET),
+			record: record(stored, id).resume,
+		}).toEqual({ reads: 1, publishes: 0, masked: true, record: undefined });
+		// The session as it stands now, opened apart from the manager that still writes it.
+		const copy = dir.join("after-the-append.jsonl");
+		fs.writeFileSync(copy, stored);
+		const reopened = await fullParity(copy, new FileSessionStorage(), dir, configuration, true);
+		expect(reopened.readReducer(todoReducer, undefined).phases[0]?.name).toBe(GLOBAL_YML_MARKER);
+
+		cfgSecretsMaskSessionStore.override(configuration, true);
+		await source.rewriteEntries();
+		const next = source.appendMessage(user("kept after the manager's own rewrite"));
+		const recorded = source.appendCompaction("compaction after the manager's own rewrite", undefined, next, 100);
+		await source.flush();
+		await source.close();
+		expect(record((await storage.readText(file))!, recorded).resume).toBeDefined();
 		await fullParity(file, new FileSessionStorage(), dir, configuration, false);
 	}, 120_000);
 });

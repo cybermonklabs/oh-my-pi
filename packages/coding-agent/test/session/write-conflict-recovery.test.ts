@@ -38,6 +38,7 @@ import {
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistant, installFullDisk } from "../helpers/refusing-session-stores";
+import { MEMORY_STORES, memoryWindowStore } from "../helpers/memory-window-store";
 
 /** The most a synchronous read-back reads at once. */
 const WINDOW_BYTES = 1024 * 1024;
@@ -897,11 +898,13 @@ class LostAcknowledgementStorage extends FileSessionStorage {
 
 /**
  * One way this session's own write leaves the file its next write expects: the storage it opens the session with
- * (file storage when absent), and the write, which gives the manager that writes next.
+ * (file storage when absent), the write, which gives the manager that writes next, and the close of any other manager
+ * the write made.
  */
 interface OwnWrite {
 	storage?: FileSessionStorage;
 	run(manager: SessionManager, dir: TempDir, file: string): Promise<SessionManager>;
+	close?(): Promise<void>;
 }
 
 const OWN_WRITES: Record<string, () => OwnWrite> = {
@@ -1004,13 +1007,27 @@ const OWN_WRITES: Record<string, () => OwnWrite> = {
 			},
 		};
 	},
-	"a handover to a clone": () => ({
+	"a handover to a clone, at the clone's writes": () => ({
 		run: async manager => {
 			manager.appendMessage(userTurn("claims the journal"));
 			await manager.flush();
 			return manager.cloneCurrentSession();
 		},
 	}),
+	"a handover to a clone, at the original's writes": () => {
+		let clone: SessionManager | undefined;
+		return {
+			run: async manager => {
+				manager.appendMessage(userTurn("claims the journal"));
+				await manager.flush();
+				clone = manager.cloneCurrentSession();
+				return manager;
+			},
+			close: async () => {
+				await clone?.close();
+			},
+		};
+	},
 };
 
 describe("a session's own writes keep the file its next write expects", () => {
@@ -1018,7 +1035,7 @@ describe("a session's own writes keep the file its next write expects", () => {
 		it(`reads nothing back at the writes after ${write}`, async () => {
 			using dir = TempDir.createSync("@omp-own-writes-");
 			const file = await paddedSession(dir);
-			const { storage = new FileSessionStorage(), run } = ownWrite();
+			const { storage = new FileSessionStorage(), run, close } = ownWrite();
 			const opened = await open(file, storage);
 			const reads = conflictReads();
 			const manager = await run(opened, dir, file);
@@ -1040,6 +1057,7 @@ describe("a session's own writes keep the file its next write expects", () => {
 			}).toEqual({ reads: 0, stored: true, notices: [], errors: [] });
 			await manager.close();
 			if (manager !== opened) await opened.close();
+			await close?.();
 		});
 	}
 
@@ -1353,6 +1371,52 @@ describe("a session's own writes keep the file its next write expects", () => {
 			stored: recordedIds(manager.getSessionFile()!).includes(appended),
 		}).toEqual({ reads: 0, stored: true });
 	});
+});
+
+describe("a handover to a clone on a store that names no files", () => {
+	for (const { kind, url } of MEMORY_STORES.filter(store => store.kind !== "file")) {
+		for (const side of ["clone", "original"] as const) {
+			it.skipIf(url === undefined)(
+				`${kind}: reads nothing back at the ${side}'s writes after the handover`,
+				async () => {
+					using dir = TempDir.createSync("@omp-own-writes-");
+					const store = await memoryWindowStore(kind, url, { claims: true });
+					try {
+						const original = SessionManager.create(
+							dir.path(),
+							path.join(path.dirname(store.target), "handover"),
+							store.storage,
+							{ suppressBreadcrumb: true },
+						);
+						original.appendMessage(userTurn("claims the journal"));
+						await original.ensureOnDisk();
+						await original.flush();
+						const clone = original.cloneCurrentSession();
+						const writer = side === "clone" ? clone : original;
+						const errors: Error[] = [];
+						writer.onPersistenceError(error => errors.push(error));
+						const reads = conflictReads();
+						const appended = writer.appendMessage(userTurn("appended after"));
+						await writer.flush();
+						await writer.rewriteEntries();
+						await writer.flush();
+						const counted = conflictReads() - reads;
+						const stored = (await store.storage.readText(writer.getSessionFile()!)) ?? "";
+						await clone.close();
+						await original.close();
+
+						expect({ reads: counted, errors, stored: stored.includes(appended) }).toEqual({
+							reads: 0,
+							errors: [],
+							stored: true,
+						});
+					} finally {
+						await store.close();
+					}
+				},
+			);
+		}
+	}
 });
 
 /** File storage whose next atomic publish waits for `release` once it is `reached`. */
