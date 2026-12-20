@@ -9,9 +9,10 @@
 # a run on clean trees can pass); a scratch-copy control first makes its copy with prepare-control.sh. A control run
 # also names, in OMP_TEST_REPLAY_CONTROL_BASELINE, a copy of the replay-input.json of the same stops run with no control
 # from the same input; for a scratch-copy control, that run is on the commit its copy's control commit was made on.
-# The resume step first runs the generated five-day session (rv3-size.test.ts) on the same plugins and control, whose
-# receipt the resume test's verdict checks. The resume test refuses any variable this script does not set, and runs
-# only while this script holds the lock.
+# With no control or a Legion-commit control, the resume step first runs the generated five-day session
+# (rv3-size.test.ts) on the same plugins and control, whose receipt the resume test's verdict checks; under any other
+# control it does not run. The resume test refuses any variable this script does not set, and runs only while this
+# script holds the lock.
 set -f
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 package=$(CDPATH= cd -- "$here/../../.." && pwd) || exit 2
@@ -25,9 +26,9 @@ step=${2:-all}
 : "${OMP_TEST_REPLAY_STACK_BIN:?prebuilt listener NATS fixturebuckets directory required}"
 : "${OMP_TEST_REPLAY_PG_BIN:?PostgreSQL program directory required}"
 bun=$(command -v bun) || exit 2
-# The image's jj, which pi-legion's claim start spawns at each open: its directory goes on each replay process's PATH.
+# The image's jj, which pi-legion's claim start spawns at each open. Each replay process's PATH gets a directory of the
+# run's own that holds only a link to it (below), since the directory jj is in holds the pod's other programs.
 jj=$(command -v jj) || { printf '%s\n' 'jj required on PATH' >&2; exit 2; }
-jj_dir=$(dirname -- "$jj")
 input=$(realpath -- "$OMP_TEST_REPLAY_INPUT") || exit 2
 root=$(jq -er '.runDir' "$input") || exit 2
 root=$(realpath -m -- "$root") || exit 2
@@ -36,8 +37,10 @@ case "$root/" in "$runs/"*) ;; *) printf '%s\n' 'recorded input run directory is
 case "$root" in /|/tmp|/legion|/legion/scratch|/legion/scratch/tmp) printf '%s\n' 'unsafe run root' >&2; exit 2 ;; esac
 if [ "$step" = clean ]; then rm -rf -- "$root"; exit; fi
 case "$step" in build|resume|all) ;; *) printf '%s\n' 'unknown replay step' >&2; exit 2 ;; esac
-mkdir -p "$root/work" "$root/driver/home" "$root/driver/tmp" "$root/driver/agent" "$root/driver/omp" "$root/driver/xdg/config" "$root/driver/xdg/data" "$root/driver/xdg/state" "$root/driver/xdg/cache" "$root/driver/legion-state"
+mkdir -p "$root/work" "$root/driver/home" "$root/driver/tmp" "$root/driver/agent" "$root/driver/omp" "$root/driver/xdg/config" "$root/driver/xdg/data" "$root/driver/xdg/state" "$root/driver/xdg/cache" "$root/driver/legion-state" "$root/driver/bin"
 chmod 700 "$root" "$root/driver"
+jj_dir=$root/driver/bin
+ln -sf -- "$jj" "$jj_dir/jj" || exit 2
 work=$root/work/session.jsonl
 manifest=${OMP_TEST_REPLAY_MANIFEST:-$work.manifest.json}
 generated=$root/generated-receipt.json
@@ -86,13 +89,28 @@ run_case() {
  printf 'replay-complete log=%s sha256=%s\n' "$log" "$(sha256sum "$log" | cut -d ' ' -f 1)"
 }
 if [ "$step" = build ] || [ "$step" = all ]; then
+ # The writers' own test skips without this preload, which only this step gives, and the build relies on those writers.
+ run_case build.test.ts 'uses the actual marker and compaction writers with recorded identities and physical ranges' build-writers.log "$here/build-preload.ts" || exit "$?"
+ # Bun exits 0 for a skipped test too, and the test skips where the preload installed no bridge: only one test that ran
+ # and passed proves the writers.
+ if ! grep -qx ' 1 pass' "$root/build-writers.log" || ! grep -qx ' 0 fail' "$root/build-writers.log" ||
+  grep -q '^ [1-9][0-9]* skip$' "$root/build-writers.log"; then
+  printf 'replay-writers-test-not-passed log=%s\n' "$root/build-writers.log" >&2
+  exit 1
+ fi
  run_case build.test.ts 'builds the working copy' build.log "$here/build-preload.ts" || exit "$?"
 fi
 if [ "$step" = resume ] || [ "$step" = all ]; then
  [ -s "$manifest" ] || { printf '%s\n' 'replay manifest missing' >&2; exit 2; }
  # A control can make the generated session's records fail; its receipt still goes on to the verdict, which judges it.
  rm -f -- "$generated"
- run_case ../rv3-size.test.ts 'keeps all 30 records with their id sets within the writer cap and preserves actual reader answers' generated.log ''
+ # The fixture takes no control but a Legion-commit one (plugin-size-fixture.ts `fixtureControl`), and the verdict needs
+ # the receipt only of a run with no control or with such a control: under any other, the fixture's refusal would fail it.
+ case "${OMP_TEST_REPLAY_CONTROL:-}" in
+ ''|legion-phase-stall-removed|envoy-answers-removed)
+  run_case ../rv3-size.test.ts 'keeps all 30 records with their id sets within the writer cap and preserves actual reader answers' generated.log ''
+  ;;
+ esac
  run_case resume.test.ts 'replays every eligible stop through real RPC and PostgreSQL' resume.log '' || exit "$?"
  "$here/report.sh" "$root"
 fi

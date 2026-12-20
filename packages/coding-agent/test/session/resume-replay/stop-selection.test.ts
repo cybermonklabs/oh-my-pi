@@ -33,7 +33,12 @@ function stop(k: number, eligible = true): ReplayStop {
 		comparison: false,
 		selectionReasons: [],
 		model: {} as Model,
-		modelSource: { entryId: `reply${k}`, index: k * 10 - 1, selector: "synthetic/model", descriptorSha256: "0".repeat(64) },
+		modelSource: {
+			entryId: `reply${k}`,
+			index: k * 10 - 1,
+			selector: "synthetic/model",
+			descriptorSha256: "0".repeat(64),
+		},
 		role: { role: "worker", issue: null, tree: null, project: "legion", controller: false },
 		recordBytes: 100,
 		idSetBytes: 10,

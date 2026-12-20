@@ -161,7 +161,15 @@ async function fixture(
 	}
 }
 
-function read(events: ReplayEvent[], bytes: Uint8Array, range: ByteRange, id = 1, operation = 1): void {
+/** Storage read `id` of `range` in `operation`, yielding `returned` (by default the range it asked for). */
+function read(
+	events: ReplayEvent[],
+	bytes: Uint8Array,
+	range: ByteRange,
+	id = 1,
+	operation = 1,
+	returned = range,
+): void {
 	const order = (events.at(-1)?.order ?? 0) + 1;
 	const start: StorageEvent = {
 		...base,
@@ -181,8 +189,8 @@ function read(events: ReplayEvent[], bytes: Uint8Array, range: ByteRange, id = 1
 			...start,
 			order: order + 1,
 			point: "yield",
-			returned: range,
-			digest: digest(bytes.subarray(range.start, range.start + range.bytes)),
+			returned,
+			digest: digest(bytes.subarray(returned.start, returned.start + returned.bytes)),
 		},
 		{ ...start, order: order + 2, point: "end" },
 	);
@@ -352,10 +360,10 @@ function headRead(events: ReplayEvent[], bytes: Uint8Array, stop: ReplayStop): v
 }
 
 /**
- * SQL storage for read 1 over the session head: two stored parts split at the cut, the first returned whole. A title
- * slot rewrite leaves these stored bytes as first stored.
+ * SQL storage for read 1 over two stored parts split at the cut, the head (`returned` 0) or the part from the cut (1)
+ * returned whole. A title slot rewrite leaves these stored bytes as first stored.
  */
-async function storedHead(input: ReplayAccountingInput, bytes: Uint8Array): Promise<void> {
+async function storedParts(input: ReplayAccountingInput, bytes: Uint8Array, returned: 0 | 1 = 0): Promise<void> {
 	input.backend = "postgres";
 	const cut = input.stop.cut.start;
 	const parts = [
@@ -369,6 +377,7 @@ async function storedHead(input: ReplayAccountingInput, bytes: Uint8Array): Prom
 	}));
 	input.partLayoutFile = path.join(input.manifest.runDir, "parts.json");
 	await Bun.write(input.partLayoutFile, JSON.stringify({ version: 1, parts }));
+	const part = parts[returned]!;
 	const events = input.events as ReplayEvent[];
 	const begin = storageBegin(events, 1);
 	begin.joinTag = "read:1";
@@ -398,14 +407,14 @@ async function storedHead(input: ReplayAccountingInput, bytes: Uint8Array): Prom
 			point: "row",
 			row: 0,
 			source: "part",
-			partStart: 0,
-			partStoredBytes: cut,
+			partStart: part.start,
+			partStoredBytes: part.bytes,
 			payloads: [
 				{
 					column: "content",
-					range: { start: 0, bytes: cut },
-					digest: digest(bytes.subarray(0, cut)),
-					wireBytes: cut,
+					range: { start: part.start, bytes: part.bytes },
+					digest: part.digest,
+					wireBytes: part.bytes,
 				},
 			],
 		},
@@ -1285,6 +1294,53 @@ describe("chronological storage accounting", () => {
 		});
 	});
 
+	it("holds a named-line call's bytes past the cut to its line, also where a fetched boundary part holds more", async () => {
+		await fixture(async (input, bytes, _lines, root) => {
+			const opened = [...input.events];
+			const { cut, compaction } = input.stop;
+			const naming = path.join(root, "naming-state.json");
+			await Bun.write(naming, JSON.stringify({ state: { kept: { id: "cut", line: cut } }, purpose: "hindsight" }));
+			const reading = async (returned: ByteRange, stored: boolean): Promise<ReplayAccounting> => {
+				const events: ReplayEvent[] = [
+					...opened,
+					{
+						...base,
+						order: 3,
+						operation: 2,
+						parentOperation: 1,
+						kind: "operation",
+						point: "begin",
+						name: "SessionManager.readReducer",
+						reducer: "core.memory-recall",
+						queryFile: path.join(root, "query.json"),
+						snapshotFile: naming,
+					},
+				];
+				read(events, bytes, cut, 1, 2, returned);
+				for (const event of events) if (event.kind === "storage") event.method = "readBytesRange";
+				finish(events);
+				input.events = events;
+				input.backend = "file";
+				input.partLayoutFile = undefined;
+				// One stored part runs from the cut to the end: the named line's boundary part, fetched whole.
+				if (stored) await storedParts(input, bytes, 1);
+				return accountReplay(input);
+			};
+			for (const stored of [false, true]) {
+				const inside = await reading(cut, stored);
+				expect(inside.failures).toEqual([]);
+				expect(inside.reads.map(read => read.exempt)).toEqual(["named-line"]);
+				for (const returned of [compaction, { start: cut.start, bytes: cut.bytes + compaction.bytes }]) {
+					const outside = await reading(returned, stored);
+					expect(outside.failures.map(failure => failure.code)).toEqual(["yielded-range-outside-permission"]);
+					expect(outside.reads.map(read => [read.cause, read.allowed, read.exempt])).toEqual([
+						["unpermitted-after-cut", false, "named-line"],
+					]);
+				}
+			}
+		});
+	});
+
 	it("refuses a Hindsight stream's bytes outside its stretch without counting a whole-session read", async () => {
 		await fixture(async (input, bytes, lines, root) => {
 			const opened = [...input.events];
@@ -1331,31 +1387,39 @@ describe("chronological storage accounting", () => {
 	it("leaves a header or lease call inside a Hindsight operation to its own window past the cut", async () => {
 		await fixture(async (input, bytes, _lines, root) => {
 			const opened = [...input.events];
+			const { compaction } = input.stop;
 			for (const [purpose, exempt] of [
 				["lease-header", "lease-claim"],
 				["open-header", "header"],
 			] as const) {
 				const state = path.join(root, `${purpose}.json`);
 				await Bun.write(state, JSON.stringify({ state: null, purpose }));
-				const events: ReplayEvent[] = [
-					...opened,
-					{
-						...base,
-						order: 3,
-						operation: 2,
-						parentOperation: 1,
-						kind: "operation",
-						point: "begin",
-						name: `storage.${purpose}`,
-						snapshotFile: state,
-					},
-				];
-				read(events, bytes, { start: 0, bytes: input.stop.end }, 1, 2);
-				finish(events);
-				input.events = events;
-				const header = await accountReplay(input);
+				const reading = (window: ByteRange, returned: ByteRange): Promise<ReplayAccounting> => {
+					const events: ReplayEvent[] = [
+						...opened,
+						{
+							...base,
+							order: 3,
+							operation: 2,
+							parentOperation: 1,
+							kind: "operation",
+							point: "begin",
+							name: `storage.${purpose}`,
+							snapshotFile: state,
+						},
+					];
+					read(events, bytes, window, 1, 2, returned);
+					finish(events);
+					input.events = events;
+					return accountReplay(input);
+				};
+				const whole = { start: 0, bytes: input.stop.end };
+				const header = await reading(whole, whole);
 				expect(header.failures).toEqual([]);
 				expect(header.reads.map(read => [read.cause, read.exempt])).toEqual([[purpose, exempt]]);
+				const outside = await reading({ start: 0, bytes: compaction.start }, compaction);
+				expect(outside.failures.map(failure => failure.code)).toEqual(["yielded-range-outside-permission"]);
+				expect(outside.reads.map(read => [read.cause, read.exempt])).toEqual([["unpermitted-after-cut", exempt]]);
 			}
 		});
 	});
@@ -1406,6 +1470,41 @@ describe("chronological storage accounting", () => {
 				expect(before.reads[0]!.exempt).toBeUndefined();
 			},
 			[prune("before"), held, marker, late, prune("inside")],
+		);
+	});
+
+	it("holds a set-aside call's bytes past the cut to its own record", async () => {
+		// A prune in the stretch that names the cut's line sets that line aside, a range past the cut.
+		const prune = {
+			type: "custom",
+			id: "prune",
+			customType: "tool_result_prune",
+			data: { results: [{ entryId: "cut" }] },
+		};
+		await fixture(
+			async (input, bytes, lines) => {
+				const line = (id: string): ReplayLine => lines.find(item => item.id === id)!;
+				const opened = [...input.events];
+				const reading = async (requested: ByteRange, returned: ByteRange): Promise<ReplayAccounting> => {
+					const events: ReplayEvent[] = [...opened];
+					read(events, bytes, requested, 1, 1, returned);
+					for (const event of events) if (event.kind === "storage") event.method = "readBytesRange";
+					finish(events);
+					input.events = events;
+					return accountReplay(input);
+				};
+				const inside = await reading(line("cut"), line("cut"));
+				expect(inside.failures).toEqual([]);
+				expect(inside.reads.map(read => read.exempt)).toEqual(["set-aside"]);
+				for (const requested of [line("prune"), line("cut")]) {
+					const outside = await reading(requested, input.stop.compaction);
+					expect(outside.failures.map(failure => failure.code)).toEqual(["yielded-range-outside-permission"]);
+					expect(outside.reads.map(read => [read.cause, read.allowed, read.exempt])).toEqual([
+						["unpermitted-after-cut", false, "set-aside"],
+					]);
+				}
+			},
+			[prune],
 		);
 	});
 
@@ -2558,7 +2657,7 @@ describe("title slot rewritten in place", () => {
 					for (const event of events) if (event.kind === "storage" && event.readId === 1) event.view = view;
 					finish(events);
 					input.events = events;
-					await storedHead(input, bytes);
+					await storedParts(input, bytes);
 					return (await accountReplay(input)).failures.map(failure => failure.code);
 				};
 				expect(await failuresOf("stored", bytes)).toEqual([]);

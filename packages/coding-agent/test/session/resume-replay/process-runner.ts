@@ -245,8 +245,9 @@ function guardReplayRss(code: string): void {
 }
 
 /**
- * The directory of the image's `jj`, OMP_TEST_REPLAY_JJ_DIR (run.sh sets it from its own `command -v jj`): pi-legion's
- * claim start spawns `jj config path --user` at each open, so the child's PATH holds it, as a pod's does.
+ * OMP_TEST_REPLAY_JJ_DIR, a directory of the run's own that run.sh makes to hold only a link to the image's `jj`:
+ * pi-legion's claim start spawns `jj config path --user` at each open, so the child's PATH holds it, and the directory
+ * the image keeps `jj` in would also hand the child every other program there.
  */
 export function replayJjDirectory(): string {
 	const dir = process.env.OMP_TEST_REPLAY_JJ_DIR;

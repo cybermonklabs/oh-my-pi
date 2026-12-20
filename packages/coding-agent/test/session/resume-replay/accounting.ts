@@ -1582,17 +1582,22 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 					}
 					// Hindsight's recall and retain stream stored bytes only from the position's entry to the cut, the session
 					// holding the tail after it since the open. A call set apart from the stream (header, lease claim, walk,
-					// named line, set-aside, counted) keeps its own ranges.
+					// named line, set-aside) yields past the cut only inside its own request, which its kind's range bounds; a
+					// counted call is a whole read.
 					if (
 						read.permission.hindsight &&
-						read.exempt === undefined &&
+						read.exempt !== "counted" &&
 						range.bytes > 0 &&
 						end(range) > stop.cut.start &&
 						!(read.classification.whole && read.classification.allowed)
 					) {
-						read.classification.allowed = false;
-						read.classification.cause = "unpermitted-after-cut";
-						fail("yielded-range-outside-permission", event);
+						const from = Math.max(range.start, stop.cut.start);
+						const after = { start: from, bytes: end(range) - from };
+						if (read.exempt === undefined || !read.event.requested || !contained(after, [read.event.requested])) {
+							read.classification.allowed = false;
+							read.classification.cause = "unpermitted-after-cut";
+							fail("yielded-range-outside-permission", event);
+						}
 					}
 				} else {
 					read.ended = true;

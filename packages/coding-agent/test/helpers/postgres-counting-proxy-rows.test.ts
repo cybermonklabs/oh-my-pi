@@ -214,7 +214,10 @@ test("proxy keeps an execute's declared parameter types, bound formats and lengt
 			}
 			client.write(
 				Buffer.concat([
-					message("P", Buffer.concat([Buffer.from("s1\0SELECT $1, $2, $3, $4\0"), int16(4), int32(20, 0, 17, 20)])),
+					message(
+						"P",
+						Buffer.concat([Buffer.from("s1\0SELECT $1, $2, $3, $4\0"), int16(4), int32(20, 0, 17, 20)]),
+					),
 					message(
 						"B",
 						Buffer.concat([

@@ -119,6 +119,27 @@ export function countExactRefusals(
 }
 
 /**
+ * Records each `logger.warn` the build makes into `file`, under the stop `k()` names, and its message's digest into
+ * `digests`. A warning's message and context can quote session data (Hindsight's contexts carry the error's text), so
+ * `file` holds its name, code and digest, and its message and context only under OMP_TEST_REPLAY_DIAGNOSE=1. Returns
+ * the spy's restore.
+ */
+export function recordReplayBuildWarnings(file: string, k: () => number, digests: string[]): () => void {
+	const diagnose = replayDiagnose();
+	fs.writeFileSync(file, "", { mode: 0o600 });
+	const warning = spyOn(logger, "warn").mockImplementation((message: string, context?: unknown) => {
+		const record = replayErrorRecord(message, false);
+		digests.push(record.messageDigest);
+		const detail = diagnose && {
+			message,
+			context: context === undefined ? null : (stringifyDeepJson(context) ?? String(context)),
+		};
+		fs.appendFileSync(file, `${JSON.stringify({ k: k(), ...record, ...detail })}\n`);
+	});
+	return () => warning.mockRestore();
+}
+
+/**
  * The clock a stop opens at: one minute after its compaction's recorded time, or, where a model cooldown the session
  * recorded still runs then, one second after the latest such cooldown ends, `cooldownMovedFrom` naming the minute it
  * moved from. The check names no route and no kind of cooldown, so every recorded `model-cooldown` counts.
@@ -229,15 +250,13 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 	let auth: AuthStorage | undefined;
 	let recordedMarker: SessionEntry | undefined;
 	const warningDigests: string[] = [];
-	// A warning can quote session data: its text stays in the run directory, and the log carries its digest.
-	const warningsFile = path.join(input.runDir, "build-warnings.jsonl");
-	fs.writeFileSync(warningsFile, "", { mode: 0o600 });
-	const warning = spyOn(logger, "warn").mockImplementation((message: string, context?: unknown) => {
-		const digest = new Bun.CryptoHasher("sha256").update(message).digest("hex");
-		warningDigests.push(digest);
-		const detail = context === undefined ? null : (stringifyDeepJson(context) ?? String(context));
-		fs.appendFileSync(warningsFile, `${JSON.stringify({ k: stops.length + 1, digest, message, context: detail })}\n`);
-	});
+	restores.push(
+		recordReplayBuildWarnings(
+			path.join(input.runDir, "build-warnings.jsonl"),
+			() => stops.length + 1,
+			warningDigests,
+		),
+	);
 	restores.push(
 		...countExactRefusals(
 			[...coreSessionReducers().map(([reducer]) => reducer), ...plugins.reducers.values()],
@@ -595,7 +614,6 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 		await manager.close();
 		auth?.close();
 		fetchStub.mockRestore();
-		warning.mockRestore();
 		for (const restore of restores) restore();
 		setSystemTime();
 		fs.closeSync(sourceFd);
@@ -707,197 +725,204 @@ it("rejects a wrong exported prefix without exposing its body", async () => {
 	);
 });
 
-it("uses the actual marker and compaction writers with recorded identities and physical ranges", async () => {
-	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "replay-writers-"));
-	scratch.push(directory);
-	resetSettingsForTest();
-	await Settings.init({
-		agentDir: path.join(directory, "agent"),
-		inMemory: true,
-		overrides: { "compaction.enabled": false, "retry.enabled": false, "secrets.maskSessionStore": false },
-	});
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Synthetic writer fixture model is unavailable");
-	const manager = SessionManager.create(directory, path.join(directory, "sessions"), new FileSessionStorage(), {
-		suppressBreadcrumb: true,
-	});
-	await manager.ensureOnDisk();
-	const auth = createInMemoryAuthStorage();
-	const registry = new ModelRegistry(auth, path.join(directory, "models.yml"), { settings: Settings.instance });
-	const session = new AgentSession({
-		agent: new Agent({ initialState: { model, systemPrompt: [], messages: [], tools: [] } }),
-		sessionManager: manager.cloneCurrentSession({ persist: false }),
-		settings: Settings.instance,
-		modelRegistry: registry,
-		memoryEnabled: false,
-		suppressAutoPrewalk: true,
-		deferRetryFallbackValidation: true,
-	});
-	const scope = JSON.stringify(["hindsight", "http://bank.invalid", "synthetic", ["project:legion"]]);
-	const config = loadHindsightConfig(Settings.instance);
-	const state = new HindsightSessionState({
-		sessionId: manager.getSessionId(),
-		client: new HindsightApi({ baseUrl: "http://bank.invalid" }),
-		bankId: "synthetic",
-		retainTags: ["project:legion"],
-		config: { ...config, hindsightApiUrl: "http://bank.invalid" },
-		session,
-		banksSet: new Set<string>(),
-	});
-	let refusal = false;
-	const requests: string[] = [];
-	const fetchStub = spyOn(globalThis, "fetch").mockImplementation(
-		asGlobalFetch(async (input, init) => {
-			const url = new URL(String(input));
-			requests.push(`${init?.method ?? "GET"} ${url.pathname}`);
-			if (init?.method === "POST")
-				return refusal ? Response.json({ detail: "Recorded refusal" }, { status: 422 }) : Response.json({});
-			return Response.json({ status: "completed", config: { store_document_text: true } });
-		}),
-	);
-	const clock = Date.parse("2026-01-02T00:00:00.000Z");
-	try {
-		setSystemTime(clock);
-		const first: SessionEntry = {
-			type: "message",
-			id: "message-one",
-			parentId: null,
-			timestamp: new Date(clock).toISOString(),
-			message: { role: "user", content: "first", timestamp: clock },
-		};
-		const stored = ` \t${JSON.stringify(first)}\r`;
-		keepReplayBuildText(first.id, () => stored);
-		manager.ingestReplicatedEntry(first);
-		await manager.flush();
-		persistAppendClaim(manager, {
-			version: 1,
-			scopeCodes: toCodes(scope),
-			lastEntryCodes: toCodes(first.id),
-			documentCodes: toCodes("document"),
-			operationCodes: toCodes("operation-one"),
-			replace: true,
-			parts: ["first"],
-			sourceTime: clock,
-			sessionIdCodes: toCodes(manager.getSessionId()),
-			metadata: {},
-			entities: [{ type: "topic", text: "one" }],
+// The writers' bridges exist only where build-preload.ts rewrote the source modules before they loaded, which no
+// import from this file can do: run this test with `--preload ./test/session/resume-replay/build-preload.ts`.
+const BUILD_PRELOAD =
+	typeof Reflect.get(HindsightSessionState.prototype, Symbol.for("replay.build.marker")) === "function";
+it.skipIf(!BUILD_PRELOAD)(
+	"uses the actual marker and compaction writers with recorded identities and physical ranges",
+	async () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "replay-writers-"));
+		scratch.push(directory);
+		resetSettingsForTest();
+		await Settings.init({
+			agentDir: path.join(directory, "agent"),
+			inMemory: true,
+			overrides: { "compaction.enabled": false, "retry.enabled": false, "secrets.maskSessionStore": false },
 		});
-		await manager.flush();
-		await rewriteReplayMarker(state, manager, {
-			type: "custom",
-			customType: "hindsight_append",
-			id: "marker-one",
-			parentId: manager.getLeafId(),
-			timestamp: new Date(clock).toISOString(),
-			data: {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Synthetic writer fixture model is unavailable");
+		const manager = SessionManager.create(directory, path.join(directory, "sessions"), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		await manager.ensureOnDisk();
+		const auth = createInMemoryAuthStorage();
+		const registry = new ModelRegistry(auth, path.join(directory, "models.yml"), { settings: Settings.instance });
+		const session = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: [], messages: [], tools: [] } }),
+			sessionManager: manager.cloneCurrentSession({ persist: false }),
+			settings: Settings.instance,
+			modelRegistry: registry,
+			memoryEnabled: false,
+			suppressAutoPrewalk: true,
+			deferRetryFallbackValidation: true,
+		});
+		const scope = JSON.stringify(["hindsight", "http://bank.invalid", "synthetic", ["project:legion"]]);
+		const config = loadHindsightConfig(Settings.instance);
+		const state = new HindsightSessionState({
+			sessionId: manager.getSessionId(),
+			client: new HindsightApi({ baseUrl: "http://bank.invalid" }),
+			bankId: "synthetic",
+			retainTags: ["project:legion"],
+			config: { ...config, hindsightApiUrl: "http://bank.invalid" },
+			session,
+			banksSet: new Set<string>(),
+		});
+		let refusal = false;
+		const requests: string[] = [];
+		const fetchStub = spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (input, init) => {
+				const url = new URL(String(input));
+				requests.push(`${init?.method ?? "GET"} ${url.pathname}`);
+				if (init?.method === "POST")
+					return refusal ? Response.json({ detail: "Recorded refusal" }, { status: 422 }) : Response.json({});
+				return Response.json({ status: "completed", config: { store_document_text: true } });
+			}),
+		);
+		const clock = Date.parse("2026-01-02T00:00:00.000Z");
+		try {
+			setSystemTime(clock);
+			const first: SessionEntry = {
+				type: "message",
+				id: "message-one",
+				parentId: null,
+				timestamp: new Date(clock).toISOString(),
+				message: { role: "user", content: "first", timestamp: clock },
+			};
+			const stored = ` \t${JSON.stringify(first)}\r`;
+			keepReplayBuildText(first.id, () => stored);
+			manager.ingestReplicatedEntry(first);
+			await manager.flush();
+			persistAppendClaim(manager, {
 				version: 1,
 				scopeCodes: toCodes(scope),
 				lastEntryCodes: toCodes(first.id),
 				documentCodes: toCodes("document"),
-				lastOperationCodes: toCodes("operation-one"),
-				openOperationCodes: [],
-				replaceNext: false,
-				refused: false,
-				entities: [{ type: "wrong", text: "old writer" }],
-				entityClaims: 99,
-			},
-		});
-		const firstMarker = manager.getEntry("marker-one");
-		expect(firstMarker?.type === "custom" ? firstMarker.data : null).toMatchObject({
-			entities: [{ type: "topic", text: "one" }],
-			entityClaims: 1,
-		});
-		const second = manager.appendMessage({ role: "user", content: "second", timestamp: clock });
-		persistAppendClaim(manager, {
-			version: 1,
-			scopeCodes: toCodes(scope),
-			lastEntryCodes: toCodes(second),
-			documentCodes: toCodes("document"),
-			operationCodes: toCodes("operation-two"),
-			replace: false,
-			parts: ["second"],
-			sourceTime: clock,
-			sessionIdCodes: toCodes(manager.getSessionId()),
-			metadata: {},
-			entities: [{ type: "topic", text: "two" }],
-		});
-		await manager.flush();
-		refusal = true;
-		await rewriteReplayMarker(state, manager, {
-			type: "custom",
-			customType: "hindsight_append",
-			id: "marker-two",
-			parentId: manager.getLeafId(),
-			timestamp: new Date(clock).toISOString(),
-			data: {
+				operationCodes: toCodes("operation-one"),
+				replace: true,
+				parts: ["first"],
+				sourceTime: clock,
+				sessionIdCodes: toCodes(manager.getSessionId()),
+				metadata: {},
+				entities: [{ type: "topic", text: "one" }],
+			});
+			await manager.flush();
+			await rewriteReplayMarker(state, manager, {
+				type: "custom",
+				customType: "hindsight_append",
+				id: "marker-one",
+				parentId: manager.getLeafId(),
+				timestamp: new Date(clock).toISOString(),
+				data: {
+					version: 1,
+					scopeCodes: toCodes(scope),
+					lastEntryCodes: toCodes(first.id),
+					documentCodes: toCodes("document"),
+					lastOperationCodes: toCodes("operation-one"),
+					openOperationCodes: [],
+					replaceNext: false,
+					refused: false,
+					entities: [{ type: "wrong", text: "old writer" }],
+					entityClaims: 99,
+				},
+			});
+			const firstMarker = manager.getEntry("marker-one");
+			expect(firstMarker?.type === "custom" ? firstMarker.data : null).toMatchObject({
+				entities: [{ type: "topic", text: "one" }],
+				entityClaims: 1,
+			});
+			const second = manager.appendMessage({ role: "user", content: "second", timestamp: clock });
+			persistAppendClaim(manager, {
 				version: 1,
 				scopeCodes: toCodes(scope),
 				lastEntryCodes: toCodes(second),
 				documentCodes: toCodes("document"),
-				lastOperationCodes: toCodes("operation-two"),
-				openOperationCodes: [],
-				replaceNext: false,
+				operationCodes: toCodes("operation-two"),
+				replace: false,
+				parts: ["second"],
+				sourceTime: clock,
+				sessionIdCodes: toCodes(manager.getSessionId()),
+				metadata: {},
+				entities: [{ type: "topic", text: "two" }],
+			});
+			await manager.flush();
+			refusal = true;
+			await rewriteReplayMarker(state, manager, {
+				type: "custom",
+				customType: "hindsight_append",
+				id: "marker-two",
+				parentId: manager.getLeafId(),
+				timestamp: new Date(clock).toISOString(),
+				data: {
+					version: 1,
+					scopeCodes: toCodes(scope),
+					lastEntryCodes: toCodes(second),
+					documentCodes: toCodes("document"),
+					lastOperationCodes: toCodes("operation-two"),
+					openOperationCodes: [],
+					replaceNext: false,
+					refused: true,
+				},
+			});
+			const secondMarker = manager.getEntry("marker-two");
+			expect(secondMarker?.type === "custom" ? secondMarker.data : null).toMatchObject({
 				refused: true,
-			},
-		});
-		const secondMarker = manager.getEntry("marker-two");
-		expect(secondMarker?.type === "custom" ? secondMarker.data : null).toMatchObject({
-			refused: true,
-			entities: [{ type: "topic", text: "one" }],
-			entityClaims: 2,
-		});
-		await rewriteReplayMarker(state, manager, {
-			type: "custom",
-			customType: "hindsight_append",
-			id: "marker-restated",
-			parentId: manager.getLeafId(),
-			timestamp: new Date(clock).toISOString(),
-			data: {
-				version: 1,
-				scopeCodes: toCodes(scope),
-				lastEntryCodes: toCodes(second),
-				documentCodes: toCodes("document"),
-				lastOperationCodes: toCodes("operation-two"),
-				openOperationCodes: [],
-				replaceNext: false,
-				refused: false,
-			},
-		});
-		const restated = manager.getEntry("marker-restated");
-		expect(restated?.type === "custom" ? restated.data : null).not.toHaveProperty("entities");
-		const file = manager.getSessionFile()!;
-		const end = fs.statSync(file).size;
-		setReplayBuildFields(manager, {
-			type: "compaction",
-			id: "compaction-recorded",
-			parentId: manager.getLeafId(),
-			timestamp: new Date(clock).toISOString(),
-		});
-		manager.appendCompaction("summary", undefined, second, 100);
-		await manager.flush();
-		const physical = [...scanReplayFile(file)];
-		const rawFirst = physical.find(row => row.line.id === first.id)!;
-		const compaction = physical.find(row => row.line.id === "compaction-recorded")!;
-		expect(rawFirst.raw.toString("utf8")).toBe(`${stored}\n`);
-		expect(compaction.line.start).toBe(end);
-		if (compaction.entry.type !== "compaction") throw new Error("Writer persisted another entry kind");
-		expect(compaction.entry.resumeLeftOut).toBeUndefined();
-		expect(compaction.entry.resume?.ids).toBeDefined();
-		expect(compaction.entry.resume?.builtAt).toBe(clock);
-		expect(compaction.entry.resume?.cutEntryId).toBe(second);
-		expect(jsonBytes(compaction.entry.resume)).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES);
-		expect(requests.filter(request => request.startsWith("POST"))).toHaveLength(2);
-	} finally {
-		await state.flushRetainQueue();
-		state.dispose();
-		await session.dispose();
-		await manager.close();
-		fetchStub.mockRestore();
-		auth.close();
-		setSystemTime();
-		resetSettingsForTest();
-	}
-});
+				entities: [{ type: "topic", text: "one" }],
+				entityClaims: 2,
+			});
+			await rewriteReplayMarker(state, manager, {
+				type: "custom",
+				customType: "hindsight_append",
+				id: "marker-restated",
+				parentId: manager.getLeafId(),
+				timestamp: new Date(clock).toISOString(),
+				data: {
+					version: 1,
+					scopeCodes: toCodes(scope),
+					lastEntryCodes: toCodes(second),
+					documentCodes: toCodes("document"),
+					lastOperationCodes: toCodes("operation-two"),
+					openOperationCodes: [],
+					replaceNext: false,
+					refused: false,
+				},
+			});
+			const restated = manager.getEntry("marker-restated");
+			expect(restated?.type === "custom" ? restated.data : null).not.toHaveProperty("entities");
+			const file = manager.getSessionFile()!;
+			const end = fs.statSync(file).size;
+			setReplayBuildFields(manager, {
+				type: "compaction",
+				id: "compaction-recorded",
+				parentId: manager.getLeafId(),
+				timestamp: new Date(clock).toISOString(),
+			});
+			manager.appendCompaction("summary", undefined, second, 100);
+			await manager.flush();
+			const physical = [...scanReplayFile(file)];
+			const rawFirst = physical.find(row => row.line.id === first.id)!;
+			const compaction = physical.find(row => row.line.id === "compaction-recorded")!;
+			expect(rawFirst.raw.toString("utf8")).toBe(`${stored}\n`);
+			expect(compaction.line.start).toBe(end);
+			if (compaction.entry.type !== "compaction") throw new Error("Writer persisted another entry kind");
+			expect(compaction.entry.resumeLeftOut).toBeUndefined();
+			expect(compaction.entry.resume?.ids).toBeDefined();
+			expect(compaction.entry.resume?.builtAt).toBe(clock);
+			expect(compaction.entry.resume?.cutEntryId).toBe(second);
+			expect(jsonBytes(compaction.entry.resume)).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES);
+			expect(requests.filter(request => request.startsWith("POST"))).toHaveLength(2);
+		} finally {
+			await state.flushRetainQueue();
+			state.dispose();
+			await session.dispose();
+			await manager.close();
+			fetchStub.mockRestore();
+			auth.close();
+			setSystemTime();
+			resetSettingsForTest();
+		}
+	},
+);
 
 it("rejects a fixed answer found in hidden recorded recalls and changed-memory details", () => {
 	const base = { id: "recall", parentId: null, timestamp: "2026-01-01T00:00:00Z" };
@@ -1031,6 +1056,46 @@ it("writes the build's receipt when the build stops before its working copy, wit
 	const recorded = await Bun.file(path.join(directory, "build-error.txt")).json();
 	expect(Object.keys(recorded).sort()).toEqual(["code", "messageDigest", "name"]);
 	expect(recorded.messageDigest).toMatch(/^[0-9a-f]{64}$/);
+});
+
+// Hindsight's warnings carry the error's text in their context (`error: String(err)`), which can quote session data.
+it("keeps a build warning's name, code and digest, and its text and context only under the diagnose switch", () => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "replay-warnings-"));
+	scratch.push(directory);
+	const file = path.join(directory, "build-warnings.jsonl");
+	const message = "Hindsight: auto-retain failed on the recorded session words";
+	const context = { bankId: "bank", error: "Error: the recorded session said hello" };
+	const messageDigest = new Bun.CryptoHasher("sha256").update(message).digest("hex");
+	const previous = process.env.OMP_TEST_REPLAY_DIAGNOSE;
+	const warn = (diagnose: string | undefined): { text: string; digests: string[] } => {
+		if (diagnose === undefined) delete process.env.OMP_TEST_REPLAY_DIAGNOSE;
+		else process.env.OMP_TEST_REPLAY_DIAGNOSE = diagnose;
+		const digests: string[] = [];
+		const restore = recordReplayBuildWarnings(file, () => 2, digests);
+		try {
+			logger.warn(message, context);
+		} finally {
+			restore();
+		}
+		return { text: fs.readFileSync(file, "utf8"), digests };
+	};
+	try {
+		const kept = warn(undefined);
+		expect(kept.digests).toEqual([messageDigest]);
+		for (const quoted of ["session words", "said hello"]) expect(kept.text).not.toContain(quoted);
+		expect(JSON.parse(kept.text)).toEqual({ k: 2, name: "Error", code: null, messageDigest });
+		expect(JSON.parse(warn("1").text)).toEqual({
+			k: 2,
+			name: "Error",
+			code: null,
+			messageDigest,
+			message,
+			context: stringifyDeepJson(context),
+		});
+	} finally {
+		if (previous === undefined) delete process.env.OMP_TEST_REPLAY_DIAGNOSE;
+		else process.env.OMP_TEST_REPLAY_DIAGNOSE = previous;
+	}
 });
 
 it("counts exactness refusals only while a compaction is built, and stops the build at a refused record", () => {
