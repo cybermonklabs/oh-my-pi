@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type ReplicatedEntry, withoutResumeRecord } from "../../../src/collab/replication-shrink";
 import type {
+	ReaderEvent,
 	ReplayEvent,
 	ReplayFailure,
 	ReplayManifest,
@@ -122,6 +123,71 @@ export function withoutRecordsAtEntries(id: string, answer: unknown, compactions
 			? withoutResumeRecord(value as ReplicatedEntry)
 			: value,
 	);
+}
+
+/** A replay ledger answer: its entries, and whatever else it holds beside them. */
+function isLedgerAnswer(value: unknown): value is { ledger: unknown[]; omitted?: unknown; [field: string]: unknown } {
+	return (
+		value !== null &&
+		typeof value === "object" &&
+		!Array.isArray(value) &&
+		Array.isArray(Reflect.get(value, "ledger"))
+	);
+}
+
+const MISSED_MESSAGES = new Map<string, Promise<object | undefined>>();
+
+/**
+ * pi-envoy's `missed-messages` module from the tree whose `extensions/envoy.ts` `pluginEntries` names, the tree the
+ * children ran; undefined when no entry names one or it does not load. pi-envoy is no dependency of this package and the
+ * manifest names its tree only at run time, so the module is imported by that path, once per tree.
+ */
+export function missedMessagesOf(pluginEntries: readonly string[]): Promise<object | undefined> {
+	const envoy = pluginEntries.find(file => file.endsWith(path.join("pi-envoy", "extensions", "envoy.ts")));
+	if (envoy === undefined) return Promise.resolve(undefined);
+	const file = path.join(path.dirname(envoy), "..", "src", "missed-messages.ts");
+	let loaded = MISSED_MESSAGES.get(file);
+	if (!loaded) {
+		loaded = import(file).then(
+			(module: unknown) => (module !== null && typeof module === "object" ? module : undefined),
+			() => undefined,
+		);
+		MISSED_MESSAGES.set(file, loaded);
+	}
+	return loaded;
+}
+
+/**
+ * Whether pi-envoy's own omissions of a `restore` read, `replayOmissions(omitted, load).mayHold(entry, now)`, may hold
+ * an entry; undefined when the module or its export is missing. `mayHold` never loads, so `load` throws.
+ */
+async function omissionCover(
+	pluginEntries: readonly string[],
+	omitted: unknown,
+	now: number,
+): Promise<((entry: unknown) => boolean) | undefined> {
+	const module = await missedMessagesOf(pluginEntries);
+	const replayOmissions: unknown = module === undefined ? undefined : Reflect.get(module, "replayOmissions");
+	if (typeof replayOmissions !== "function") return undefined;
+	const load = (): never => {
+		throw new Error("replay-omissions-load-unexpected");
+	};
+	let omissions: unknown;
+	try {
+		omissions = Reflect.apply(replayOmissions, undefined, [omitted, load]);
+	} catch {
+		return () => false;
+	}
+	const mayHold: unknown =
+		omissions !== null && typeof omissions === "object" ? Reflect.get(omissions, "mayHold") : undefined;
+	if (typeof mayHold !== "function") return undefined;
+	return entry => {
+		try {
+			return Reflect.apply(mayHold, omissions, [entry, now]) === true;
+		} catch {
+			return false;
+		}
+	};
 }
 
 export function sha256(value: string | Uint8Array): string {
@@ -447,6 +513,34 @@ export async function compareReplayRuns(input: ReplayComparisonInput): Promise<R
 	} catch {
 		return [{ code: "mint-evidence-invalid", stop: stop.k }];
 	}
+	/**
+	 * The bytes of `a` and `b` as the two ways compare: minted ids renamed, and a live context's compactions at its entry
+	 * places without their records.
+	 */
+	const snapshots = async (
+		a: string,
+		b: string,
+		target: boolean,
+		reader: string | undefined,
+	): Promise<[Uint8Array, Uint8Array]> => {
+		const rawLeft = await confinedSnapshot(a, manifest.runDir);
+		const rawRight = await confinedSnapshot(b, manifest.runDir);
+		let left = target ? normalizeTargetBytes(rawLeft, ids[0]!) : normalizeMintedBytes(rawLeft, ids[0]!);
+		let right = target ? normalizeTargetBytes(rawRight, ids[1]!) : normalizeMintedBytes(rawRight, ids[1]!);
+		if (reader === "pi-envoy.live-context") {
+			const compactions = storedCompactions(
+				manifest.work.path,
+				manifest.stops.filter(item => item.end <= stop.end).map(item => item.compaction),
+			);
+			left = new TextEncoder().encode(
+				JSON.stringify(withoutRecordsAtEntries(reader, JSON.parse(new TextDecoder().decode(left)), compactions)),
+			);
+			right = new TextEncoder().encode(
+				JSON.stringify(withoutRecordsAtEntries(reader, JSON.parse(new TextDecoder().decode(right)), compactions)),
+			);
+		}
+		return [left, right];
+	};
 	const compareFiles = async (
 		a: string | undefined | null,
 		b: string | undefined | null,
@@ -460,24 +554,7 @@ export async function compareReplayRuns(input: ReplayComparisonInput): Promise<R
 			return;
 		}
 		try {
-			const rawLeft = await confinedSnapshot(a, manifest.runDir);
-			const rawRight = await confinedSnapshot(b, manifest.runDir);
-			let left = target ? normalizeTargetBytes(rawLeft, ids[0]!) : normalizeMintedBytes(rawLeft, ids[0]!);
-			let right = target ? normalizeTargetBytes(rawRight, ids[1]!) : normalizeMintedBytes(rawRight, ids[1]!);
-			if (reader === "pi-envoy.live-context") {
-				const compactions = storedCompactions(
-					manifest.work.path,
-					manifest.stops.filter(item => item.end <= stop.end).map(item => item.compaction),
-				);
-				left = new TextEncoder().encode(
-					JSON.stringify(withoutRecordsAtEntries(reader, JSON.parse(new TextDecoder().decode(left)), compactions)),
-				);
-				right = new TextEncoder().encode(
-					JSON.stringify(
-						withoutRecordsAtEntries(reader, JSON.parse(new TextDecoder().decode(right)), compactions),
-					),
-				);
-			}
+			const [left, right] = await snapshots(a, b, target, reader);
 			if (Buffer.compare(left, right) === 0) return;
 			let pointers = ["/"];
 			try {
@@ -500,6 +577,73 @@ export async function compareReplayRuns(input: ReplayComparisonInput): Promise<R
 		} catch {
 			failures.push({ code: `${code}-snapshot-invalid`, stop: stop.k, operation });
 		}
+	};
+	const restoreQuery = async (event: ReaderEvent): Promise<boolean> => {
+		if (!event.queryFile) return false;
+		try {
+			const query: unknown = JSON.parse(
+				new TextDecoder().decode(await confinedSnapshot(event.queryFile, manifest.runDir)),
+			);
+			return query === "restore";
+		} catch {
+			return false;
+		}
+	};
+	/**
+	 * A bounded `restore` read of the replay ledger answers its newest entries and hands the rest to its omissions, which
+	 * the delivery ledger answers from every entry. So each entry it answers must be one the full way answers, and each
+	 * the full way answers that it left out must be one its omissions may hold at the read's clock, the children's
+	 * fixed `resumeAt`.
+	 */
+	const compareLedgerRestore = async (a: ReaderEvent, b: ReaderEvent): Promise<void> => {
+		const code = "reader-answer-mismatch";
+		if (!a.answerFile || !b.answerFile) {
+			failures.push({ code: `${code}-missing`, stop: stop.k, operation: a.operation });
+			return;
+		}
+		let partialAnswer: unknown;
+		let fullAnswer: unknown;
+		try {
+			const [left, right] = await snapshots(a.answerFile, b.answerFile, false, a.reader);
+			if (Buffer.compare(left, right) === 0) return;
+			partialAnswer = JSON.parse(new TextDecoder().decode(left));
+			fullAnswer = JSON.parse(new TextDecoder().decode(right));
+		} catch {
+			failures.push({ code: `${code}-snapshot-invalid`, stop: stop.k, operation: a.operation });
+			return;
+		}
+		const fail = (failure: string, pointer: string, value: unknown): void => {
+			failures.push({
+				code: failure,
+				stop: stop.k,
+				operation: a.operation,
+				path: pointer,
+				digest: sha256(JSON.stringify(value) ?? "null"),
+			});
+		};
+		if (!isLedgerAnswer(partialAnswer) || !isLedgerAnswer(fullAnswer)) {
+			fail(code, "/", [partialAnswer, fullAnswer]);
+			return;
+		}
+		const { ledger: partialLedger, omitted, ...partialRest } = partialAnswer;
+		const { ledger: fullLedger, ...fullRest } = fullAnswer;
+		for (const pointer of diffJsonPointers(partialRest, fullRest)) fail(code, pointer, [partialRest, fullRest]);
+		const fullEntries = new Set(fullLedger.map(entry => JSON.stringify(entry)));
+		const partialEntries = new Set(partialLedger.map(entry => JSON.stringify(entry)));
+		const extra = partialLedger.flatMap((entry, index) => (fullEntries.has(JSON.stringify(entry)) ? [] : [index]));
+		for (const index of extra.slice(0, 6))
+			fail("reader-ledger-entry-extra", `/ledger/${index}`, partialLedger[index]);
+		const missing = fullLedger.flatMap((entry, index) => (partialEntries.has(JSON.stringify(entry)) ? [] : [index]));
+		if (missing.length === 0) return;
+		const covered =
+			omitted === undefined ? () => false : await omissionCover(manifest.pluginEntries, omitted, stop.resumeAt);
+		if (!covered) {
+			failures.push({ code: "reader-omission-module-missing", stop: stop.k, operation: a.operation });
+			return;
+		}
+		const uncovered = missing.filter(index => !covered(fullLedger[index]));
+		for (const index of uncovered.slice(0, 6))
+			fail("reader-omission-uncovered", `/ledger/${index}`, fullLedger[index]);
 	};
 	const requests = (run: ReplayComparisonRun): RequestEvent[] =>
 		run.events
@@ -608,7 +752,14 @@ export async function compareReplayRuns(input: ReplayComparisonInput): Promise<R
 				operation: a.operation,
 				digest: sha256(a.reader),
 			});
-		await compareFiles(a.answerFile, b.answerFile, "reader-answer-mismatch", a.operation, a.reader);
+		if (
+			a.reader === "pi-envoy.replay-ledger" &&
+			b.reader === a.reader &&
+			(await restoreQuery(a)) &&
+			(await restoreQuery(b))
+		)
+			await compareLedgerRestore(a, b);
+		else await compareFiles(a.answerFile, b.answerFile, "reader-answer-mismatch", a.operation, a.reader);
 		if (a.queryFile || b.queryFile)
 			await compareFiles(a.queryFile, b.queryFile, "reader-query-mismatch", a.operation);
 	}

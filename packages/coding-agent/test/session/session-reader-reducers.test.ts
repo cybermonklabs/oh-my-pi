@@ -8,7 +8,11 @@ import { modeNotesReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { fullReadSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import {
+	decodeReducerState,
+	encodeReducerState,
+	fullReadSessionReducer,
+} from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import { promptHoldWritesReducer } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import {
@@ -18,6 +22,34 @@ import {
 import { readFromRecord } from "./reducer-readers";
 
 const user = (content: string, timestamp: number) => ({ role: "user" as const, content, timestamp });
+
+const reply = (text: string, timestamp: number, responseId: string) => ({
+	role: "assistant" as const,
+	content: [{ type: "text" as const, text }],
+	api: "openai-responses" as const,
+	provider: "openai",
+	model: "replay-model",
+	usage: {
+		input: 10,
+		output: 2,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 12,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	},
+	stopReason: "stop" as const,
+	responseId,
+	timestamp,
+});
+
+/** Sets every bit of `core.turn-persistence`'s filters in `compaction`'s record, as a long session fills them. */
+function fillPersistenceFilters(compaction: CompactionEntry): void {
+	const states = compaction.resume!.reducers.states;
+	const state = decodeReducerState(compaction.resume!.reducers, turnPersistenceReducer.id);
+	if (!turnPersistenceReducer.validate(state)) throw new Error("Expected a stored persistence state");
+	const full = Buffer.alloc(Buffer.from(state.keys, "base64").length, 0xff).toString("base64");
+	states[turnPersistenceReducer.id] = encodeReducerState({ ...state, keys: full, contents: full });
+}
 
 describe("readers migrated for partial SDK startup and its first turn", () => {
 	it("distinguishes same-key different-content messages and fences possible pre-cut duplicates", () => {
@@ -53,7 +85,7 @@ describe("readers migrated for partial SDK startup and its first turn", () => {
 	// equal, or answers absent for an exact older duplicate.
 	it("answers an exact persistence query from stored filters unless both its key and content may be older", () => {
 		const older = user("an older request", 10);
-		const unrelated = user("another older request", 99);
+		const unrelated = user("another older request", 9);
 		const [withOlder, withUnrelated] = [older, unrelated].map(message => {
 			const state = turnPersistenceReducer.init();
 			const entry = { type: "message", id: "older", parentId: null, timestamp: "", message } as SessionEntry;
@@ -90,6 +122,7 @@ describe("readers migrated for partial SDK startup and its first turn", () => {
 			expect(() =>
 				readFromRecord(session, second.id, turnPersistenceReducer, {
 					key: sessionMessagePersistenceKey(message)!,
+					timestamp: message.timestamp,
 				}),
 			).toThrow(SessionHistoryNotLoadedError);
 		}
@@ -97,6 +130,57 @@ describe("readers migrated for partial SDK startup and its first turn", () => {
 			1_000,
 		);
 		expect(session.readReducer(turnPersistenceReducer, { message: older[0]! }).present).toBe(true);
+	});
+
+	// If this regresses, after a compaction this process wrote, a reply stamped no later than a message between the
+	// open's cut and the new cut (a fixed clock stamps them alike) loads the whole session to check that it is not
+	// stored yet, whenever a long session's filters are full, though no message folded into them is stamped as late.
+	it("answers a persistence query stamped after every filtered message from the loaded tail, filters full", () => {
+		const session = SessionManager.inMemory();
+		session.appendMessage(user("an older request", 10));
+		session.appendMessage(user("the newest older request", 20));
+		const kept = session.appendMessage(user("a kept request", 30));
+		const compaction = session.getEntry(session.appendCompaction("summary", undefined, kept, 100)) as CompactionEntry;
+		fillPersistenceFilters(compaction);
+		const now = 1_000;
+		session.appendMessage(user("the turn's request", now));
+		const answered = session.appendMessage(reply("the turn's reply", now, "turn"));
+		session.appendCompaction("a summary this process wrote", undefined, answered, 100);
+		session.appendMessage({ role: "developer", content: "continue", attribution: "agent", timestamp: now });
+		const next = reply("the reply after the compaction", now, "next");
+		// The turn's request lies before the new cut: the caller's index of the keys from that cut on cannot answer.
+		expect(readFromRecord(session, compaction.id, turnPersistenceReducer, { cutEntryId: answered }).beforeCut).toBe(
+			now,
+		);
+		const queries = [{ message: next }, { key: sessionMessagePersistenceKey(next)!, timestamp: now }];
+		const path = session.getBranch();
+		const answers = queries.map(query => {
+			const full = fullReadSessionReducer(turnPersistenceReducer, session.getEntries(), path, Date.now(), query);
+			try {
+				return {
+					full: full.present,
+					resumed: readFromRecord(session, compaction.id, turnPersistenceReducer, query).present,
+				};
+			} catch (error) {
+				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+				return { full: full.present, resumed: "fenced" };
+			}
+		});
+		expect(answers).toEqual([
+			{ full: false, resumed: false },
+			{ full: false, resumed: false },
+		]);
+		// Stamped at the newest filtered stamp, or without a stamp, a query may match a filtered message: it fences.
+		const atNewest = { ...next, timestamp: 20 };
+		for (const query of [
+			{ message: atNewest },
+			{ key: sessionMessagePersistenceKey(atNewest)!, timestamp: 20 },
+			{ key: sessionMessagePersistenceKey(next)!, timestamp: Number.NaN },
+		]) {
+			expect(() => readFromRecord(session, compaction.id, turnPersistenceReducer, query)).toThrow(
+				SessionHistoryNotLoadedError,
+			);
+		}
 	});
 
 	it("refuses a record with malformed packed persistence state and answers from complete history", () => {

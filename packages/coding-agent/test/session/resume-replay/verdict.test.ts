@@ -3,9 +3,17 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { compareReplayRuns, diffJsonPointers, normalizeMintedBytes, sha256, withoutRecordsAtEntries } from "./compare";
+import {
+	compareReplayRuns,
+	diffJsonPointers,
+	missedMessagesOf,
+	normalizeMintedBytes,
+	sha256,
+	withoutRecordsAtEntries,
+} from "./compare";
 import type {
 	DatabaseEvent,
+	ReaderEvent,
 	ReplayAccounting,
 	ReplayEvent,
 	ReplayManifest,
@@ -15,7 +23,8 @@ import type {
 	WriteEvent,
 } from "./contracts";
 import { attributeThrows } from "./fences";
-import { replayDiscoveryOverlay, replayModelKey } from "./network-guard";
+import { replayDiscoveryOverlay } from "./discovery-overlay";
+import { replayModelKey } from "./network-guard";
 import {
 	evaluateReplayStop,
 	reportForReceipts,
@@ -58,7 +67,12 @@ function stop(k: number): ReplayStop {
 		comparison: true,
 		selectionReasons: [],
 		model,
-		modelSource: { entryId: "assistant", index: 1, selector: `${model.provider}/${model.id}`, descriptorSha256: sha256(JSON.stringify(model)) },
+		modelSource: {
+			entryId: "assistant",
+			index: 1,
+			selector: `${model.provider}/${model.id}`,
+			descriptorSha256: sha256(JSON.stringify(model)),
+		},
 		role: { role: "implementer", issue: null, tree: null, project: "legion", controller: false },
 		recordBytes: 500,
 		idSetBytes: 10,
@@ -459,6 +473,49 @@ function replaceEvent(
 }
 async function failureCodes(input: ReplayVerdictInput): Promise<string[]> {
 	return (await verdictForReplay(input)).failures.map(failure => failure.code);
+}
+/**
+ * The failure codes of comparing `input`'s two ways once each way's first reader read is a `reader` read answering its
+ * entry of `answers` (partial, full), asked `query` when one is given.
+ */
+async function readerComparison(
+	input: ReplayVerdictInput,
+	reader: string,
+	answers: readonly [unknown, unknown],
+	query?: string,
+): Promise<string[]> {
+	for (const [index, answer] of answers.entries()) {
+		const run = input.runs[index]!;
+		const answerFile = path.join(input.manifest.runDir, `${run.result.way}-${reader}-answer`);
+		await Bun.write(answerFile, JSON.stringify(answer));
+		const queryFile =
+			query === undefined ? undefined : path.join(input.manifest.runDir, `${run.result.way}-${reader}-query`);
+		if (queryFile) await Bun.write(queryFile, JSON.stringify(query));
+		const read: ReaderEvent = {
+			process: run.result.process,
+			stop: run.result.stop,
+			way: run.result.way,
+			order: 0,
+			phase: "open",
+			operation: 1,
+			elapsedMs: 0,
+			rssBytes: 0,
+			kind: "reader",
+			reader,
+			point: "end",
+			answerFile,
+			queryFile,
+		};
+		run.events = [read, ...run.events];
+	}
+	return (
+		await compareReplayRuns({
+			manifest: input.manifest,
+			stop: input.manifest.stops[0]!,
+			partial: input.runs[0]!,
+			full: input.runs[1]!,
+		})
+	).map(failure => failure.code);
 }
 
 describe("replay verdict admission", () => {
@@ -903,7 +960,7 @@ describe("replay verdict admission", () => {
 		const input = await fixture();
 		expect(await failureCodes(input)).not.toContain("manifest-model-source-invalid");
 		const first = input.manifest.stops[0]!;
-		input.manifest.stops[0] = { ...first, model: { ...first.model, maxTokens: first.model.maxTokens + 1 } };
+		input.manifest.stops[0] = { ...first, model: { ...first.model, name: `${first.model.name} (changed)` } };
 		expect(await failureCodes(input)).toContain("manifest-model-source-invalid");
 	});
 	it("fails a turn whose listener answers were held past the limit with no completion request", async () => {
@@ -965,15 +1022,74 @@ describe("replay verdict admission", () => {
 		partial.events = [...tagged, statement(60, undefined)].sort((a, b) => a.order - b.order);
 		expect(await failureCodes(input)).toContain("database-operation-mismatch");
 	});
-	it("requires append storage reads from the partial way only, since the full reference reads them from memory", async () => {
+	it("accepts a partial append that read no storage, as one whose window starts after the cut reads memory", async () => {
 		const input = await fixture();
-		const withoutAppendReads = (events: readonly ReplayEvent[]) =>
-			events.filter(event => event.kind !== "storage" || event.readId !== 9);
-		input.runs[1]!.events = withoutAppendReads(input.runs[1]!.events);
-		expect(await failureCodes(input)).not.toContain("append-read-evidence-missing");
-		input.runs[0]!.events = withoutAppendReads(input.runs[0]!.events);
+		input.runs[0]!.events = input.runs[0]!.events.filter(event => event.kind !== "storage" || event.readId !== 9);
 		input.runs[0]!.accounting.reads = [];
+		expect(await failureCodes(input)).toEqual([]);
+	});
+	it("fails a partial way that ran no append operation", async () => {
+		const input = await fixture();
+		input.runs[0]!.events = input.runs[0]!.events.filter(
+			event => event.kind !== "operation" || event.name !== "hindsight.append",
+		);
 		expect(await failureCodes(input)).toContain("append-read-evidence-missing");
+	});
+	it("fails append storage reads made without a confirmed lease", async () => {
+		const input = await fixture();
+		replaceEvent(
+			input,
+			event => event.kind === "claim" && event.point === "before-read",
+			event => (event.kind !== "claim" ? event : { ...event, confirmed: false }),
+		);
+		expect(await failureCodes(input)).toContain("append-lease-unconfirmed");
+	});
+	it.each([
+		["read no storage", null],
+		["read only the document's claims", "document-claims"],
+	] as const)("fails the held-position-before-cut stop when its partial append %s", async (_control, cause) => {
+		const input = await fixture();
+		input.manifest.stops[0]!.selectionReasons = ["held-position-before-cut"];
+		const partial = input.runs[0]!;
+		partial.accounting.reads = partial.accounting.reads.map(read => ({ ...read, cause: "position-stream" }));
+		expect(await failureCodes(input)).not.toContain("append-stretch-not-streamed");
+		if (cause === null) {
+			partial.events = partial.events.filter(event => event.kind !== "storage" || event.readId !== 9);
+			partial.accounting.reads = [];
+		} else partial.accounting.reads = partial.accounting.reads.map(read => ({ ...read, cause }));
+		expect(await failureCodes(input)).toContain("append-stretch-not-streamed");
+	});
+	it("reports whether each way's append streamed its position, with its reads and bytes in all and by cause", async () => {
+		const input = await fixture();
+		const partial = input.runs[0]!;
+		partial.accounting.reads = partial.accounting.reads.map(read => ({ ...read, cause: "position-stream" }));
+		const full = input.runs[1]!;
+		full.accounting.reads = partial.accounting.reads.map(read => ({ ...read, cause: "document-claims" }));
+		const rows = reportForReplay(input, await verdictForReplay(input)).filter(
+			row => Reflect.get(row, "kind") === "append-reads",
+		);
+		expect(rows).toEqual([
+			{
+				kind: "append-reads",
+				process: 1,
+				stop: 1,
+				way: "partial",
+				streamed: true,
+				reads: 1,
+				bytes: 100,
+				causes: { "position-stream": { reads: 1, bytes: 100 } },
+			},
+			{
+				kind: "append-reads",
+				process: 2,
+				stop: 1,
+				way: "full",
+				streamed: false,
+				reads: 1,
+				bytes: 100,
+				causes: { "document-claims": { reads: 1, bytes: 100 } },
+			},
+		]);
 	});
 	it.each(["partial", "full"] as const)(
 		"rejects actual %s guard-branch provenance even without a familiar reason",
@@ -1108,6 +1224,71 @@ describe("replay verdict admission", () => {
 		])
 			expect(printed).not.toContain(secret);
 		expect(verdict.failures.find(failure => failure.code === "accounting-failure")?.digest).toMatch(/^[0-9a-f]{64}$/);
+	});
+});
+
+describe("turn markers", () => {
+	const markerData = (scope: string, fields: Record<string, unknown> = {}) => ({
+		version: 1,
+		scopeCodes: codes(scope),
+		lastEntryCodes: codes("new-user"),
+		documentCodes: codes("document"),
+		lastOperationCodes: codes("operation"),
+		openOperationCodes: [],
+		replaceNext: false,
+		refused: false,
+		...fields,
+	});
+	const union = { entities: [{ text: "entity", type: "fact" }], entityClaims: 1 };
+	const restating = (scope: string, fields: Record<string, unknown> = {}) =>
+		markerData(scope, { lastOperationCodes: codes("earlier-operation"), ...fields });
+	/** The fixture with each way's marker write replaced by one write of each of `markers`' data, in order. */
+	async function withMarkers(markers: (scope: string) => object[]): Promise<ReplayVerdictInput> {
+		const input = await fixture();
+		const files: string[] = [];
+		for (const [index, data] of markers(input.manifest.scope).entries()) {
+			const file = path.join(input.manifest.runDir, `turn-marker-${index}`);
+			await Bun.write(
+				file,
+				JSON.stringify({ type: "custom", id: `turn-marker-${index}`, customType: "hindsight_append", data }),
+			);
+			files.push(file);
+		}
+		for (const run of input.runs) {
+			const at = run.events.findIndex(event => event.kind === "write" && event.entryType === "hindsight_append");
+			const marker = run.events[at];
+			if (marker?.kind !== "write") throw new Error("fixture-marker-missing");
+			run.events = [
+				...run.events.slice(0, at),
+				...files.map((entryFile, index) => ({ ...marker, entryFile, entryId: `turn-marker-${index}` })),
+				...run.events.slice(at + 1),
+			].map((event, index) => ({ ...event, order: index + 1 }));
+		}
+		return input;
+	}
+	it("accepts a marker that restates the document's state before the turn's write marker", async () => {
+		const input = await withMarkers(scope => [restating(scope), markerData(scope, union)]);
+		expect(await failureCodes(input)).toEqual([]);
+	});
+	it("fails a turn whose marker naming its claim carries no entities", async () => {
+		const input = await withMarkers(scope => [markerData(scope)]);
+		expect(await failureCodes(input)).toContain("turn-write-marker-missing");
+	});
+	it("fails a marker whose entities come without their claim count", async () => {
+		const input = await withMarkers(scope => [restating(scope), markerData(scope, { entities: union.entities })]);
+		expect(await failureCodes(input)).toContain("turn-marker-invalid");
+	});
+	it("fails a turn whose only marker restates the document's state", async () => {
+		const failures = await failureCodes(await withMarkers(scope => [restating(scope)]));
+		expect(failures).toContain("turn-write-marker-missing");
+		expect(failures).not.toContain("turn-marker-invalid");
+	});
+	it.each(["restating", "write"] as const)("fails a refused %s marker", async kind => {
+		const input = await withMarkers(scope => [
+			restating(scope, { refused: kind === "restating" }),
+			markerData(scope, { ...union, refused: kind === "write" }),
+		]);
+		expect(await failureCodes(input)).toContain("turn-marker-invalid");
 	});
 });
 
@@ -1247,6 +1428,48 @@ describe("byte-preserving comparisons", () => {
 		) as { branch: { live: { resume?: unknown }[] }; nested: { resume?: unknown } };
 		expect(result.branch.live[0]!.resume).toBeUndefined();
 		expect(result.nested.resume).toEqual({ private: true });
+	});
+	describe("the live context's compaction records", () => {
+		const stored = { type: "compaction", id: "record-1", parentId: "cut", timestamp: "2026-12-01T00:00:00.000Z" };
+		const compaction = { ...stored, summary: "summary", firstKeptEntryId: "kept" };
+		const recorded = { ...stored, resume: { reducers: "record" }, summary: "summary", firstKeptEntryId: "kept" };
+		const user = { type: "message", id: "user", parentId: "record-1", timestamp: "2026-12-01T00:01:00.000Z" };
+		const answer = (entry: object, extra: object = {}) => ({
+			branch: { live: [entry, user], dispatchFirst: entry, hasEarlier: true },
+			...extra,
+		});
+		/** The comparison of a live-context read answering `partial` and `full`, where the session stores `stored` as stop 1's compaction. */
+		async function liveContext(partial: unknown, full: unknown): Promise<string[]> {
+			const input = await fixture();
+			const line = input.manifest.stops[0]!.compaction;
+			await Bun.write(
+				input.manifest.work.path,
+				`${" ".repeat(line.start)}${JSON.stringify(stored).padEnd(line.bytes - 1, " ")}\n`,
+			);
+			return readerComparison(input, "pi-envoy.live-context", [partial, full]);
+		}
+		it("passes answers that differ only by the stored compaction's record at the live entries and the Dispatch entry", async () => {
+			expect(await liveContext(answer(recorded), answer(compaction))).toEqual([]);
+		});
+		it.each([
+			[
+				"outside the branch's entries",
+				answer(recorded, { carried: recorded }),
+				answer(compaction, { carried: compaction }),
+			],
+			[
+				"on a compaction the session does not store",
+				answer({ ...recorded, id: "other" }),
+				answer({ ...compaction, id: "other" }),
+			],
+		])("fails a record %s", async (_place, partial, full) => {
+			expect(await liveContext(partial, full)).toContain("reader-answer-mismatch");
+		});
+		it("fails another field of the stored compaction", async () => {
+			expect(await liveContext(answer({ ...recorded, summary: "changed" }), answer(compaction))).toContain(
+				"reader-answer-mismatch",
+			);
+		});
 	});
 	it("compares HTTP bytes and order, including key order, against independent body files", async () => {
 		const input = await fixture();
@@ -1435,6 +1658,93 @@ describe("byte-preserving comparisons", () => {
 	);
 });
 
+/** The pi-envoy entry `OMP_TEST_RESUME_EXTENSIONS` names, as the resume-record tests read it. */
+const ENVOY = (process.env.OMP_TEST_RESUME_EXTENSIONS ?? "")
+	.split(path.delimiter)
+	.find(file => file.endsWith(path.join("pi-envoy", "extensions", "envoy.ts")));
+
+/** pi-envoy's replay ledger reducer, as its `missed-messages` module's `replayLedgerReducer(fence)` builds it. */
+interface ReplayLedgerReducer {
+	init(): object;
+	step(state: object, entry: object): void;
+	bound(state: object, builtAt: number): object;
+	read(state: object, now: number, query: "restore"): { ledger: unknown[]; omitted?: { slices: unknown[] } };
+}
+
+describe("replay ledger restore reads", () => {
+	const LEDGER = "pi-envoy.replay-ledger";
+	const state = { topics: ["issue:1"] };
+	const ledger = [
+		{ event_id: "event-1", at: 1 },
+		{ event_id: "event-2", at: 2 },
+	];
+	const distinct = (failures: string[]) => [...new Set(failures)];
+	it("fails a restore read that answers an entry the full ledger lacks", async () => {
+		const partial = { state, ledger: [...ledger, { event_id: "event-9", at: 9 }] };
+		expect(await readerComparison(await fixture(), LEDGER, [partial, { state, ledger }], "restore")).toEqual([
+			"reader-ledger-entry-extra",
+		]);
+	});
+	it("fails a restore read whose replay state differs from the full way's", async () => {
+		const partial = { state: { topics: [] }, ledger };
+		expect(
+			distinct(await readerComparison(await fixture(), LEDGER, [partial, { state, ledger }], "restore")),
+		).toEqual(["reader-answer-mismatch"]);
+	});
+	it("compares a whole read exactly, where a restore read checks the entries it left out", async () => {
+		const answers = [
+			{ state, ledger: ledger.slice(1) },
+			{ state, ledger },
+		] as const;
+		expect(distinct(await readerComparison(await fixture(), LEDGER, answers, "whole"))).toEqual([
+			"reader-answer-mismatch",
+		]);
+		expect(await readerComparison(await fixture(), LEDGER, answers, "restore")).toEqual([
+			"reader-omission-uncovered",
+		]);
+	});
+	it("fails a left-out entry when no pi-envoy tree is named to answer the read's omissions", async () => {
+		const partial = { state, ledger: ledger.slice(1), omitted: { slices: [], uncertain: [] } };
+		expect(await readerComparison(await fixture(), LEDGER, [partial, { state, ledger }], "restore")).toEqual([
+			"reader-omission-module-missing",
+		]);
+	});
+	it.skipIf(!ENVOY)(
+		"passes a bounded restore read whose left-out entries pi-envoy's omissions hold, and fails it with a slice dropped",
+		async () => {
+			const now = 1_800_000_000_000;
+			const compared = async (answers: readonly [unknown, unknown]) => {
+				const input = await fixture();
+				input.manifest.pluginEntries = [ENVOY!];
+				input.manifest.stops[0]!.resumeAt = now;
+				return readerComparison(input, LEDGER, answers, "restore");
+			};
+			const module = await missedMessagesOf([ENVOY!]);
+			const factory: unknown = module === undefined ? undefined : Reflect.get(module, "replayLedgerReducer");
+			if (typeof factory !== "function") throw new Error("replay-ledger-reducer-missing");
+			// pi-envoy's own reducer type lives in its tree, which this package cannot import.
+			const reducer = Reflect.apply(factory, undefined, [
+				(reason: string) => new Error(reason),
+			]) as ReplayLedgerReducer;
+			const whole = reducer.init();
+			for (let index = 0; index < 200; index++)
+				reducer.step(whole, {
+					type: "custom",
+					customType: "envoy-replay-delivered",
+					data: { event_id: `event-${index}`, at: now - (200 - index) * 15 * 60_000 },
+				});
+			const partial = reducer.read(reducer.bound(whole, now), now, "restore");
+			const full = reducer.read(whole, now, "restore");
+			const slices = partial.omitted?.slices ?? [];
+			expect(slices.length).toBeGreaterThan(1);
+			expect(partial.ledger.length).toBeLessThan(full.ledger.length);
+			expect(await compared([partial, full])).toEqual([]);
+			const dropped = { ...partial, omitted: { ...partial.omitted, slices: slices.slice(1) } };
+			expect(await compared([dropped, full])).toContain("reader-omission-uncovered");
+		},
+	);
+});
+
 describe("minted ids named by entry kind", () => {
 	const USER = "a0000001";
 	const REPLY = "a0000002";
@@ -1527,6 +1837,15 @@ describe("minted ids named by entry kind", () => {
 				),
 			),
 		).toEqual([]);
+	});
+	it("compares a marker that only restates the document's state byte for byte, as it does the write marker", async () => {
+		const restating = (operation: string): Entry => ({
+			...marker(USER, { lastOperationCodes: codes(operation) }),
+			id: "restating",
+		});
+		const turn = (operation: string) => [message(USER), pending, restating(operation), marker(USER)];
+		expect(await comparison(await withWrites(turn("earlier"), turn("earlier")))).toEqual([]);
+		expect(await comparison(await withWrites(turn("earlier"), turn("other")))).toContain("marker-mismatch");
 	});
 	it.each([
 		[

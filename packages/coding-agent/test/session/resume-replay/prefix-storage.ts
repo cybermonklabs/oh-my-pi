@@ -17,7 +17,7 @@ import {
 	type WriteTextAtomicOptions,
 } from "../../../src/session/session-storage";
 import type { SessionTitleUpdate } from "../../../src/session/session-title-slot";
-import type { FileEntry } from "../../../src/session/session-entries";
+import type { FileEntry, SessionEntry } from "../../../src/session/session-entries";
 import type { ReplayLine } from "./contracts";
 
 const CHUNK = 1 << 20;
@@ -431,7 +431,12 @@ export function* scanReplayFile(file: string): Generator<ReplayPhysicalLine> {
 	}
 }
 
-export function validateReplayPrefix(file: string, expected: { bytes: number; entries: number; sha256: string }): void {
+/** `visit` sees each entry line in file order during the one validating pass, so a caller needs no second scan. */
+export function validateReplayPrefix(
+	file: string,
+	expected: { bytes: number; entries: number; sha256: string },
+	visit?: (entry: SessionEntry) => void,
+): void {
 	if (
 		!Number.isSafeInteger(expected.bytes) ||
 		expected.bytes <= 0 ||
@@ -453,6 +458,7 @@ export function validateReplayPrefix(file: string, expected: { bytes: number; en
 			entries++;
 			if (ids.has(record.line.id)) throw new Error("Replay prefix contains duplicate entry identities");
 			ids.add(record.line.id);
+			visit?.(record.entry);
 		}
 	}
 	const sha256 = hash.digest("hex");

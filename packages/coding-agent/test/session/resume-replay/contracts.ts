@@ -87,13 +87,18 @@ export interface ReplayStop {
 
 /**
  * Product discovery the replay turns off or answers, applied the same way to both processes of every
- * stop: `disabledProviders` joins the role layer's list in the last settings layer, `env` reaches the
+ * stop: `disabledProviders` joins the earlier settings layers' list in the last settings layer, `env` reaches the
  * child, and `modelsDevCatalogs` holds, per recorded model (`provider/id`), the sha256 of the
  * models.dev catalog bytes the model stand-in serves to that provider's own discovery. `reason` is
  * the decision that set it.
  */
 export interface ReplayOverlay {
 	disabledProviders: string[];
+	/**
+	 * The product's implicit keyless local discovery providers (`ModelRegistry.getDiscoverableProviders()` of an
+	 * isolated registry with no models.yml and no disabled providers), disabled here except the recorded models' providers.
+	 */
+	localDiscoveryProviders: string[];
 	env: { PI_AI_CODEX_CLIENT_VERSION: string };
 	modelsDevCatalogs: Record<string, string>;
 	reason: string;
@@ -310,7 +315,8 @@ export interface StatusEvent extends ReplayEventBase {
 		| "process-end"
 		| "recall-reuse"
 		| "turn-complete"
-		| "listener-hold-expired";
+		| "listener-hold-expired"
+		| "entry-id-collision";
 	ok: boolean;
 	count?: number;
 	digest?: string;
@@ -408,8 +414,16 @@ export interface ReplayProcessResult extends ReplayIdentity {
 	 * PostgreSQL ways: the EXPLAIN evidence of the statements the counting proxy recorded, written after the child exited
 	 * and before the stop database was dropped (`explain.jsonl` beside the events). Evidence only, no pass condition.
 	 */
-	explain?: { file: string; statements: number; distinct: number; analyzed: number; planned: number; skipped: number; errors: number };
-	/** The child's peak resident set size in bytes (`process.resourceUsage().maxRSS` at its exit), or null when it wrote none. */
+	explain?: {
+		file: string;
+		statements: number;
+		distinct: number;
+		analyzed: number;
+		planned: number;
+		skipped: number;
+		errors: number;
+	};
+	/** The child's peak resident set in bytes, sampled every 250 ms and at each event, or null when it wrote none. */
 	peakRssBytes?: number | null;
 }
 

@@ -4,8 +4,6 @@ import dns from "node:dns";
 import net from "node:net";
 import tls from "node:tls";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { MODELS_DEV_CATALOG_PROVIDER_IDS } from "@oh-my-pi/pi-catalog/provider-models";
-import type { ReplayOverlay } from "./contracts";
 
 /** Where the replay's models.yml routes the recorded provider: the model stand-in in the child's preload. */
 export const REPLAY_MODEL_BASE_URL = "http://model.replay.invalid";
@@ -42,34 +40,6 @@ export function replayModelsDevCatalog(model: Model): Uint8Array {
 
 export function replayModelKey(model: Pick<Model, "provider" | "id">): string {
 	return `${model.provider}/${model.id}`;
-}
-
-/**
- * Startup discovery a pod's role layer leaves on, which the replay turns off so that no request leaves
- * the run: providers whose model lists need no key, every provider that reads the product's shared
- * models.dev catalog except the recorded models' own (`MODELS_DEV_CATALOG_PROVIDER_IDS`; one of them
- * can otherwise start the shared catalog request before the recorded provider does), and the Codex
- * client version's npm refresh (`PI_AI_CODEX_CLIENT_VERSION`, set to the product's own pin, the version
- * a cold agent dir uses). The recorded provider's own models.dev requests are answered in process with
- * each recorded model's catalog instead.
- */
-export function replayDiscoveryOverlay(models: readonly Model[]): ReplayOverlay {
-	const modelsDevCatalogs: Record<string, string> = {};
-	for (const model of models)
-		modelsDevCatalogs[replayModelKey(model)] = new Bun.CryptoHasher("sha256")
-			.update(replayModelsDevCatalog(model))
-			.digest("hex");
-	const recorded = new Set(models.map(model => model.provider));
-	const keyless = ["alibaba-coding-plan", "charm-hyper", "commandcode", "kilo", "venice", "zenmux"];
-	return {
-		disabledProviders: [...new Set([...keyless, ...MODELS_DEV_CATALOG_PROVIDER_IDS])]
-			.filter(provider => !recorded.has(provider))
-			.sort(),
-		env: { PI_AI_CODEX_CLIENT_VERSION: "0.169.0" },
-		modelsDevCatalogs,
-		reason:
-			"dispatch://INFRA-7923/comment/5544e3b4-562a-48fc-b536-c236366da3d2; reply to dispatch://INFRA-7923/comment/2bcc8460-c0b4-4f46-ad8e-8dd8ef9aadd6; reply to dispatch://INFRA-7923/comment/cf280a62-dad1-47ce-992f-a250e7594ed5",
-	};
 }
 
 export interface ReplayNetworkPolicy {

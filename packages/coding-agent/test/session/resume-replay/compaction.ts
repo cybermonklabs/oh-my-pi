@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	calculateContextTokens,
@@ -11,6 +12,7 @@ import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { isRecord, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import type { ScopeLike } from "../../../src/config/registry";
+import { memoryTranscriptReducer } from "../../../src/hindsight/memory-transcript";
 import {
 	canUseRemoteCompaction,
 	type CompactionMethod,
@@ -21,7 +23,7 @@ import { resolveModelCompactionSettings } from "../../../src/session/model-compa
 import { readResumeIdSet, RESUME_RECORD_MAX_BYTES } from "../../../src/session/resume-record";
 import { decodeResumeIdSetBits, validatedResumeRecord } from "../../../src/session/resume-record-validation";
 import type { CompactionEntry, ResumeRecord } from "../../../src/session/session-entries";
-import { decodeReducerState } from "../../../src/session/session-reducers";
+import { decodeEncodedJson, decodeReducerState } from "../../../src/session/session-reducers";
 import { type PackedOrigins, unpackOrigins, usageReducer } from "../../../src/session/session-usage";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "../../../src/session/speculation-lead";
 import { diffJsonPointers, sha256 } from "./compare";
@@ -38,6 +40,7 @@ import type {
 	ReplayWay,
 	StorageEvent,
 	ThrowEvent,
+	WriteEvent,
 } from "./contracts";
 import { REPLAY_MODEL_BASE_URL } from "./network-guard";
 
@@ -52,6 +55,8 @@ export interface ReplayCompactionPlanInput {
 export interface ReplayCompactionRun {
 	events: readonly ReplayEvent[];
 	snapshots: ReadonlyMap<string, Uint8Array>;
+	/** The session's stored bytes once the way's process exited: its prefix as written, then its written lines. */
+	storedFile: string;
 }
 
 export interface ReplayCompactionVerification {
@@ -59,6 +64,8 @@ export interface ReplayCompactionVerification {
 	plan: ReplayCompactionPlan;
 	settings: ScopeLike;
 	runDir: string;
+	/** The exported session: the partial way's store holds its bytes through `stop.end` as written. */
+	exportFile: string;
 	partial: ReplayCompactionRun;
 	full: ReplayCompactionRun;
 	accounting: ReplayAccounting;
@@ -220,6 +227,142 @@ function schemaPointers(left: unknown, right: unknown, schema: PointerSchema, at
 	return out.slice(0, 6);
 }
 
+/**
+ * A compaction record as the proof compares it: its id set's bits and every reducer state decoded, the usage
+ * reducer's packed origins unpacked beside them. Throws on a record whose id set or a state does not decode.
+ */
+export function decodedCompactionRecord(record: ResumeRecord): unknown {
+	if (!record.ids) throw new Error("compaction-record-id-set-missing");
+	return {
+		...record,
+		ids: { count: record.ids.count, bits: Array.from(decodeResumeIdSetBits(record.ids.bits)) },
+		reducers: {
+			digest: record.reducers.digest,
+			states: Object.fromEntries(
+				Object.keys(record.reducers.states).map(id => {
+					const state = decodeReducerState(record.reducers, id);
+					if (id !== usageReducer.id) return [id, state];
+					if (
+						!isRecord(state) ||
+						!isRecord(state.origins) ||
+						!isRecord(state.origins.older) ||
+						!isRecord(state.origins.newer)
+					)
+						throw new Error("usage-state-invalid");
+					const older = unpackOrigins(state.origins.older as unknown as PackedOrigins);
+					const newer = unpackOrigins(state.origins.newer as unknown as PackedOrigins);
+					if (!older || !newer) throw new Error("usage-origins-invalid");
+					return [id, { ...state, origins: { ...state.origins, decodedOlder: older, decodedNewer: newer } }];
+				}),
+			),
+		},
+	};
+}
+
+/** Memory transcript proofs are sums of stored line terms modulo this: 52 bits, exact in a double. */
+const PROOF_MODULUS = 2 ** 52;
+const PROOF_MASK = BigInt(PROOF_MODULUS - 1);
+const MEMORY_TRANSCRIPT = memoryTranscriptReducer.id;
+
+/**
+ * The term of the stored line at `start` (its bytes, line ending included) in a memory transcript proof: the 52-bit
+ * wyhash of its bytes before the line ending, bound to its place and size. Computed here from the bytes, apart from
+ * the product's own helpers, so the check does not take the product's word for what a line contributes.
+ */
+function proofTerm(start: number, line: Uint8Array): number {
+	const content = line[line.length - 1] === 10 ? line.subarray(0, line.length - 1) : line;
+	const hash = Bun.hash.wyhash(content) & PROOF_MASK;
+	return Number(Bun.hash.wyhash(`${hash}:${line.length}`, BigInt(start)) & PROOF_MASK);
+}
+
+interface StoredLine {
+	start: number;
+	/** The line's bytes, valid until the next line is taken. */
+	line: Uint8Array;
+}
+
+/** The lines of `file` from byte `from`, read as the start of a line, up to byte `until`. */
+function* fileLines(file: string, from: number, until = Number.POSITIVE_INFINITY): Generator<StoredLine> {
+	const fd = fs.openSync(file, "r");
+	try {
+		const chunk = Buffer.alloc(4 * 1024 * 1024);
+		let carry = Buffer.alloc(0);
+		let start = from;
+		let position = from;
+		for (;;) {
+			const read =
+				position < until ? fs.readSync(fd, chunk, 0, Math.min(chunk.length, until - position), position) : 0;
+			if (read === 0) {
+				if (carry.length > 0) yield { start, line: carry };
+				return;
+			}
+			position += read;
+			const data = carry.length > 0 ? Buffer.concat([carry, chunk.subarray(0, read)]) : chunk.subarray(0, read);
+			let offset = 0;
+			for (let newline = data.indexOf(10); newline !== -1; newline = data.indexOf(10, offset)) {
+				yield { start, line: data.subarray(offset, newline + 1) };
+				start += newline + 1 - offset;
+				offset = newline + 1;
+			}
+			carry = Buffer.from(data.subarray(offset));
+		}
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/**
+ * The partial way's lines from byte `from` as the export gives them: the exported bytes through `stop.end`, then the
+ * lines the way wrote, from their snapshots in stored order. A gap in the written lines ends them.
+ */
+function* exportLines(input: ReplayCompactionVerification, from: number): Generator<StoredLine> {
+	let at = from;
+	for (const line of fileLines(input.exportFile, from, input.stop.end)) {
+		yield line;
+		at = line.start + line.line.length;
+	}
+	const writes = input.partial.events
+		.filter((event): event is WriteEvent => event.kind === "write" && event.point === "entry" && !!event.stored)
+		.sort((a, b) => a.stored!.start - b.stored!.start);
+	for (const write of writes) {
+		if (write.stored!.start < at) continue;
+		const line = write.entryFile ? input.partial.snapshots.get(write.entryFile) : undefined;
+		if (write.stored!.start !== at || !line) return;
+		yield { start: at, line };
+		at += line.length;
+	}
+}
+
+/**
+ * `record` (a stored record or a decoded one) with its memory transcript state decoded and its items' `proof`s left
+ * out. A proof binds its way's own stored bytes, which differ between the ways where the full way's reference serves
+ * a compaction line without its record, so each way's proofs are checked against that way's bytes (`proofs`) and
+ * every other field of the state is compared across the ways. A state that does not decode stays as stored.
+ */
+function withoutMemoryProofs(record: unknown): unknown {
+	if (!isRecord(record) || !isRecord(record.reducers) || !isRecord(record.reducers.states)) return record;
+	const states = record.reducers.states;
+	const stored = states[MEMORY_TRANSCRIPT];
+	let state: unknown;
+	try {
+		state = typeof stored === "string" ? decodeEncodedJson(stored) : stored;
+	} catch {
+		return record;
+	}
+	if (!isRecord(state) || !isRecord(state.items)) return record;
+	const items = Object.fromEntries(
+		Object.entries(state.items).map(([id, item]) => {
+			if (!isRecord(item)) return [id, item];
+			const { proof: _proof, ...rest } = item;
+			return [id, rest];
+		}),
+	);
+	return {
+		...record,
+		reducers: { ...record.reducers, states: { ...states, [MEMORY_TRANSCRIPT]: { ...state, items } } },
+	};
+}
+
 class CompactionVerifier {
 	readonly failures: ReplayFailure[] = [];
 	readonly #input: ReplayCompactionVerification;
@@ -286,39 +429,16 @@ class CompactionVerifier {
 	}
 
 	decoded(record: ResumeRecord, event: ReplayEvent): unknown {
+		if (!record.ids) {
+			this.fail("compaction-record-id-set-missing", event);
+			return undefined;
+		}
+		if (record.ids.count !== record.entryCount) {
+			this.fail("compaction-record-id-set-count", event);
+			return undefined;
+		}
 		try {
-			if (!record.ids) {
-				this.fail("compaction-record-id-set-missing", event);
-				return undefined;
-			}
-			if (record.ids.count !== record.entryCount) {
-				this.fail("compaction-record-id-set-count", event);
-				return undefined;
-			}
-			return {
-				...record,
-				ids: { count: record.ids.count, bits: Array.from(decodeResumeIdSetBits(record.ids.bits)) },
-				reducers: {
-					digest: record.reducers.digest,
-					states: Object.fromEntries(
-						Object.keys(record.reducers.states).map(id => {
-							const state = decodeReducerState(record.reducers, id);
-							if (id !== usageReducer.id) return [id, state];
-							if (
-								!isRecord(state) ||
-								!isRecord(state.origins) ||
-								!isRecord(state.origins.older) ||
-								!isRecord(state.origins.newer)
-							)
-								throw new Error("usage-state-invalid");
-							const older = unpackOrigins(state.origins.older as unknown as PackedOrigins);
-							const newer = unpackOrigins(state.origins.newer as unknown as PackedOrigins);
-							if (!older || !newer) throw new Error("usage-origins-invalid");
-							return [id, { ...state, origins: { ...state.origins, decodedOlder: older, decodedNewer: newer } }];
-						}),
-					),
-				},
-			};
+			return decodedCompactionRecord(record);
 		} catch {
 			this.fail("compaction-record-decode-failed", event);
 			return undefined;
@@ -379,9 +499,22 @@ class CompactionVerifier {
 					event.point !== "entry" ||
 					event.entryType !== "message" ||
 					event.phase !== "turn" ||
-					event.order >= threshold.order
+					event.order >= written.order
 				)
 					return false;
+				// A store that batches writes (PostgreSQL) makes the turn's entries durable after the threshold check
+				// that follows the turn; the append that queued the write (the write event's operation) ended before it.
+				const appendedBefore =
+					event.order < threshold.order ||
+					run.events.some(
+						other =>
+							other.kind === "operation" &&
+							other.point === "end" &&
+							other.operation === event.operation &&
+							other.name === "SessionManager.appendMessage" &&
+							other.order < threshold.order,
+					);
+				if (!appendedBefore) return false;
 				const entry = this.json(run, event.entryFile, event);
 				if (
 					!isRecord(entry) ||
@@ -786,29 +919,102 @@ class CompactionVerifier {
 
 	compare(partial: ObservedCompaction, full: ObservedCompaction): void {
 		const decoder = new TextDecoder();
-		for (const [code, left, right, schema] of [
-			["compaction-entry-bytes-mismatch", partial.entryBytes, full.entryBytes, ENTRY_POINTERS],
-			["compaction-record-bytes-mismatch", partial.recordBytes, full.recordBytes, RECORD_POINTERS],
+		const entryWithoutProofs = (entry: unknown): unknown =>
+			isRecord(entry) && entry.resume !== undefined
+				? { ...entry, resume: withoutMemoryProofs(entry.resume) }
+				: entry;
+		for (const [code, left, right, schema, normalized] of [
+			["compaction-entry-bytes-mismatch", partial.entryBytes, full.entryBytes, ENTRY_POINTERS, entryWithoutProofs],
+			[
+				"compaction-record-bytes-mismatch",
+				partial.recordBytes,
+				full.recordBytes,
+				RECORD_POINTERS,
+				withoutMemoryProofs,
+			],
 		] as const) {
 			if (Buffer.compare(left, right) === 0) continue;
-			const pointers = schemaPointers(
-				JSON.parse(decoder.decode(left)),
-				JSON.parse(decoder.decode(right)),
-				schema,
-				"",
-			);
+			const chained = normalized(JSON.parse(decoder.decode(left)));
+			const folded = normalized(JSON.parse(decoder.decode(right)));
+			if (JSON.stringify(chained) === JSON.stringify(folded)) continue;
+			const pointers = schemaPointers(chained, folded, schema, "");
 			this.report(code, pointers, sha256(`${sha256(left)}:${sha256(right)}`), partial.written);
 		}
 		const chained = this.decoded(partial.record, partial.written);
 		const folded = this.decoded(full.record, full.written);
 		if (chained === undefined || folded === undefined) return;
-		const pointers = schemaPointers(chained, folded, RECORD_POINTERS, "");
+		const pointers = schemaPointers(withoutMemoryProofs(chained), withoutMemoryProofs(folded), RECORD_POINTERS, "");
 		if (pointers.length > 0) {
 			this.report(
 				"compaction-record-full-fold-mismatch",
 				pointers,
 				sha256(`${sha256(JSON.stringify(chained))}:${sha256(JSON.stringify(folded))}`),
 				partial.written,
+			);
+		}
+	}
+
+	/**
+	 * Each memory transcript item's `proof` against the sum of line terms over `lines` from the item's line to the
+	 * line its state's `proofEnd` names, which must be the line of the record's cut. `code` names the bytes `lines`
+	 * reads; an item without a proof, or one whose line is no line of those bytes, fails as a mismatch.
+	 */
+	proofs(observed: ObservedCompaction, code: string, lines: (from: number) => Iterable<StoredLine>): void {
+		const { record, written } = observed;
+		if (!Object.hasOwn(record.reducers.states, MEMORY_TRANSCRIPT)) return;
+		let state: unknown;
+		try {
+			state = decodeReducerState(record.reducers, MEMORY_TRANSCRIPT);
+		} catch {
+			// `compare` reports a record whose state does not decode.
+			return;
+		}
+		if (!isRecord(state) || !isRecord(state.items)) {
+			this.fail("compaction-proof-state-invalid", written);
+			return;
+		}
+		const items: [string, number, unknown][] = [];
+		for (const [id, item] of Object.entries(state.items)) {
+			const line = isRecord(item) && isRecord(item.line) ? item.line.start : undefined;
+			if (!Number.isSafeInteger(line)) {
+				this.fail("compaction-proof-state-invalid", written);
+				return;
+			}
+			items.push([id, line as number, isRecord(item) ? item.proof : undefined]);
+		}
+		if (items.length === 0) return;
+		const end = state.proofEnd;
+		if (typeof end !== "number" || !Number.isSafeInteger(end)) {
+			this.fail("compaction-proof-end-not-cut", written);
+			return;
+		}
+		const starts = new Set(items.map(([, start]) => start));
+		const before = new Map<number, number>();
+		let total = 0;
+		let cutId: unknown;
+		try {
+			for (const { start, line } of lines(Math.min(...starts))) {
+				if (start >= end) {
+					if (start === end) cutId = (JSON.parse(new TextDecoder().decode(line)) as { id?: unknown }).id;
+					break;
+				}
+				if (starts.has(start)) before.set(start, total);
+				total = (total + proofTerm(start, line)) % PROOF_MODULUS;
+			}
+		} catch {
+			this.fail("compaction-proof-bytes-unreadable", written);
+			return;
+		}
+		if (cutId !== record.cutEntryId) this.fail("compaction-proof-end-not-cut", written);
+		for (const [id, start, proof] of items) {
+			const sum = before.get(start);
+			const recomputed = sum === undefined ? undefined : (total - sum + PROOF_MODULUS) % PROOF_MODULUS;
+			if (recomputed !== undefined && proof === recomputed) continue;
+			this.report(
+				code,
+				[`/reducers/states/${MEMORY_TRANSCRIPT}/items/sha256:${sha256(id)}/proof`],
+				sha256(`${recomputed}:${String(proof)}`),
+				written,
 			);
 		}
 	}
@@ -832,6 +1038,12 @@ export function verifyCompaction(input: ReplayCompactionVerification): ReplayCom
 	const partial = verifier.observe(input.partial, "partial");
 	const full = verifier.observe(input.full, "full");
 	if (partial) verifier.reads(partial);
+	for (const observed of [partial, full])
+		if (observed)
+			verifier.proofs(observed, "compaction-proof-recompute-mismatch", from =>
+				fileLines(input[observed.way].storedFile, from),
+			);
+	if (partial) verifier.proofs(partial, "compaction-proof-export-mismatch", from => exportLines(input, from));
 	if (partial && full) {
 		verifier.fullFold(partial, full);
 		verifier.compare(partial, full);

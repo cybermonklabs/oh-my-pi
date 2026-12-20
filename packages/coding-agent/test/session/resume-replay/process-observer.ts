@@ -14,6 +14,7 @@ import type {
 	ByteRange,
 	ReplayEvent,
 	ReplayEventBase,
+	ReplayLine,
 	ReplayManifest,
 	ReplayOperationSnapshot,
 	ReplayPartLayout,
@@ -138,6 +139,8 @@ export class ReplayObserver {
 	readonly #minted = new Set<string>();
 	readonly #mintedSuffixes = new Set<string>();
 	readonly #firstWrites = new Set<string>();
+	/** Every entry id of the exported prefix the stop resumes (the manifest's lines through `stop.end`). */
+	readonly #prefixIds = new Set<string>();
 	/** Stream mismatches by error id, with the context they were thrown in, until the fallback read they cause begins. */
 	readonly #unansweredMismatches = new Map<number, Context | undefined>();
 	readonly #entryKinds = new Map<string, number>();
@@ -168,6 +171,7 @@ export class ReplayObserver {
 	#memoryProbe: Promise<void> | undefined;
 	#memoryRuns = new Set<Promise<unknown>>();
 	#retainReceived = 0;
+	#clientInstances = 0;
 	#turn = false;
 	#maintenance: { context: Context; snapshot: MaintenanceSnapshot } | undefined;
 	#observing = false;
@@ -181,6 +185,11 @@ export class ReplayObserver {
 		this.#writeOffset = stop.end;
 		this.#writeIndex = stop.entryIndex + 1;
 		this.#joinFile = path.join(input.processDir, "sql-joins.jsonl");
+		for (const text of fs.readFileSync(manifest.linesFile, "utf8").split("\n")) {
+			if (!text) continue;
+			const line = JSON.parse(text) as ReplayLine;
+			if (line.id && line.start + line.bytes <= stop.end) this.#prefixIds.add(line.id);
+		}
 		this.#layout = input.partLayoutFile
 			? (JSON.parse(fs.readFileSync(input.partLayoutFile, "utf8")) as ReplayPartLayout)
 			: { version: 1, parts: [] };
@@ -825,6 +834,9 @@ export class ReplayObserver {
 	written(entry: SessionEntry, line: string): void {
 		if (this.#written.has(entry.id)) return;
 		this.#written.add(entry.id);
+		// A new entry must not reuse an id the resumed prefix holds; the fixed ids only skip what the id filter may hold.
+		if (this.#prefixIds.has(entry.id))
+			this.emit({ kind: "status", name: "entry-id-collision", ok: false, digest: digest(entry.id) });
 		const file = path.join(this.input.processDir, "snapshots", `${++this.#nextSnapshot}-entry.jsonl`);
 		fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
 		fs.writeFileSync(file, line.endsWith("\n") ? line : `${line}\n`, { mode: 0o600 });
@@ -1007,6 +1019,20 @@ export class ReplayObserver {
 	beginTurn(): void {
 		this.#turn = true;
 		this.#phase = "turn";
+	}
+
+	/** Whether the run's turn has begun: a model request from then on is the turn's, not a startup one-shot's. */
+	get turnStarted(): boolean {
+		return this.#turn;
+	}
+
+	/**
+	 * The Envoy client instance id (envoy-client's `newClientInstanceID`), fixed by its ordinal among this process's
+	 * instance ids. The product draws it from `crypto.getRandomValues` once per process and writes it into each
+	 * role-claim entry, so a drawn one would differ between the two ways of a stop. Only this identity is fixed.
+	 */
+	clientInstanceId(): string {
+		return digest(`${this.input.fixedIdSeed}:envoy-client-instance:${this.#clientInstances++}`).slice(0, 32);
 	}
 
 	async settleMemory(): Promise<void> {

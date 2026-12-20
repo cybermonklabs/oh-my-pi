@@ -97,14 +97,13 @@ try {
 const skipEntry = JSON.parse(skipBytes.toString("utf8")) as { resume?: { ids?: { bits: string; count: number } } };
 if (!skipEntry.resume?.ids) throw new Error("replay-id-skip-record-missing");
 let held: ((id: string) => boolean) | undefined;
-// Modules imported before resume-record.ts mint ids too; each is checked once the product's decoder installs the filter.
-const mintedBeforeFilter: string[] = [];
+// The stored id set is a probabilistic filter. The product consults it only for entry ids (`#takenIds` in
+// generateId, `getEntry`), which it draws after the open installs the filter, so ids drawn before then are not
+// checked against it; drawn after, a held id is skipped as the product would draw again.
 (globalThis as Record<symbol, unknown>)[Symbol.for("omp.resume-replay.id-filter")] = (
 	decode: (ids: { bits: string; count: number }) => (id: string) => boolean,
 ) => {
 	const filter = decode(skipEntry.resume!.ids!);
-	if (mintedBeforeFilter.some(uuid => filter(uuid) || filter(uuid.slice(-8))))
-		throw new Error("replay-id-filter-held-an-earlier-minted-id");
 	held = filter;
 	observer.heldId = id => filter(id);
 };
@@ -112,8 +111,7 @@ const randomUUID = (): `${string}-${string}-${string}-${string}-${string}` => {
 	for (;;) {
 		const suffix = (++nextUuid).toString(16).padStart(12, "0");
 		const uuid = `00000000-0000-4000-8000-${suffix}`;
-		if (!held) mintedBeforeFilter.push(uuid);
-		else if (held(uuid) || held(uuid.slice(-8))) continue;
+		if (held && (held(uuid) || held(uuid.slice(-8)))) continue;
 		return observer.mint(uuid) as `${string}-${string}-${string}-${string}-${string}`;
 	}
 };
@@ -132,19 +130,40 @@ const hindsightUrl = new URL(hindsightBase);
 const plan = input.compactionPlanFile
 	? (JSON.parse(fs.readFileSync(input.compactionPlanFile, "utf8")) as ReplayCompactionPlan)
 	: null;
-let modelRequest = 0;
+// The turn's completion requests and those the process sends before the turn (background one-shots, such as the
+// skill description compressions an open starts) are counted apart, so how many startup requests a way sends moves
+// neither the request that gets the turn's answer and the plan's usage nor the ids the turn's replies store.
+let turnRequest = 0;
+let startupRequest = 0;
 let probe = true;
 
-function modelResponse(body: Record<string, unknown>): Response {
+/** The completion routes of each wire API the stand-in answers, under the model's stand-in base URL. */
+const COMPLETION_ROUTES: Record<string, readonly string[]> = {
+	"anthropic-messages": ["/v1/messages", "/messages"],
+	"openai-completions": ["/v1/chat/completions", "/chat/completions"],
+	"openai-responses": ["/v1/responses", "/responses"],
+};
+
+/**
+ * The stand-in's reply to completion request `request` in the recorded model's own wire API: the turn's answer on
+ * the turn's first request (`answer`), with the compaction plan's usage, and a compaction summary on every other.
+ * Usage is encoded as the product's own gateway encoders do (`*-server.ts`), and ids are fixed by the request's
+ * label, so both ways of a stop store the same reply.
+ */
+function modelResponse(body: Record<string, unknown>, request: string, answer: boolean): Response {
 	const api = observer.stop.model.api;
-	const usage = modelRequest === 1 && plan ? plan.usage : { input: 10, output: 3, cacheRead: 0, cacheWrite: 0 };
+	const usage = answer && plan ? plan.usage : { input: 10, output: 3, cacheRead: 0, cacheWrite: 0 };
 	const model = observer.stop.model.id;
+	const text = answer ? "Synthetic replay answer." : "## Summary\nSynthetic replay compaction summary.\n";
+	const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+	const stream = (events: string): Response =>
+		new Response(events, { headers: { "content-type": "text/event-stream" } });
 	if (api === "anthropic-messages") {
 		const events = [
 			{
 				type: "message_start",
 				message: {
-					id: `msg_replay_${modelRequest}`,
+					id: `msg_replay_${request}`,
 					type: "message",
 					role: "assistant",
 					content: [],
@@ -160,17 +179,7 @@ function modelResponse(body: Record<string, unknown>): Response {
 				},
 			},
 			{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-			{
-				type: "content_block_delta",
-				index: 0,
-				delta: {
-					type: "text_delta",
-					text:
-						modelRequest === 1
-							? "Synthetic replay answer."
-							: "## Summary\nSynthetic replay compaction summary.\n",
-				},
-			},
+			{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
 			{ type: "content_block_stop", index: 0 },
 			{
 				type: "message_delta",
@@ -179,39 +188,78 @@ function modelResponse(body: Record<string, unknown>): Response {
 			},
 			{ type: "message_stop" },
 		];
-		return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
-			headers: { "content-type": "text/event-stream" },
-		});
+		return stream(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
 	}
 	if (api === "openai-completions") {
 		const frame = {
-			id: `chatcmpl_replay_${modelRequest}`,
+			id: `chatcmpl_replay_${request}`,
 			object: "chat.completion.chunk",
 			created: Math.floor(fixedAt / 1000),
 			model,
 		};
-		return new Response(
+		return stream(
 			[
-				{
-					...frame,
-					choices: [
-						{ index: 0, delta: { role: "assistant", content: "Synthetic replay answer." }, finish_reason: null },
-					],
-				},
+				{ ...frame, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] },
 				{
 					...frame,
 					choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
 					usage: {
-						prompt_tokens: usage.input + usage.cacheRead,
+						prompt_tokens: promptTokens,
 						completion_tokens: usage.output,
-						total_tokens: usage.input + usage.cacheRead + usage.output,
+						total_tokens: promptTokens + usage.output,
 						prompt_tokens_details: { cached_tokens: usage.cacheRead },
 					},
 				},
 			]
 				.map(event => `data: ${JSON.stringify(event)}\n\n`)
 				.join("") + "data: [DONE]\n\n",
-			{ headers: { "content-type": "text/event-stream" } },
+		);
+	}
+	if (api === "openai-responses") {
+		const id = `resp_replay_${request}`;
+		const itemId = `msg_replay_${request}`;
+		const part = { type: "output_text", text, annotations: [] };
+		const item = { type: "message", id: itemId, status: "completed", role: "assistant", content: [part] };
+		const response = (status: string, output: unknown[], used: Record<string, unknown> | null) => ({
+			id,
+			object: "response",
+			created_at: Math.floor(fixedAt / 1000),
+			status,
+			model,
+			output,
+			usage: used,
+			incomplete_details: null,
+		});
+		const at = { item_id: itemId, output_index: 0, content_index: 0 };
+		const events: [string, Record<string, unknown>][] = [
+			["response.created", { response: response("in_progress", [], null) }],
+			["response.in_progress", { response: response("in_progress", [], null) }],
+			["response.output_item.added", { output_index: 0, item: { ...item, status: "in_progress", content: [] } }],
+			["response.content_part.added", { ...at, part: { ...part, text: "" } }],
+			["response.output_text.delta", { ...at, delta: text, logprobs: [] }],
+			["response.output_text.done", { ...at, text, logprobs: [] }],
+			["response.content_part.done", { ...at, part }],
+			["response.output_item.done", { output_index: 0, item }],
+			[
+				"response.completed",
+				{
+					response: response("completed", [item], {
+						input_tokens: promptTokens,
+						input_tokens_details: { cached_tokens: usage.cacheRead },
+						output_tokens: usage.output,
+						output_tokens_details: { reasoning_tokens: 0 },
+						total_tokens: promptTokens + usage.output,
+					}),
+				},
+			],
+		];
+		return stream(
+			events
+				.map(
+					([name, data], sequence) =>
+						`event: ${name}\ndata: ${JSON.stringify({ type: name, sequence_number: sequence, ...data })}\n\n`,
+				)
+				.join("") + "data: [DONE]\n\n",
 		);
 	}
 	observer.snapshot("unsupported-model-api", { api, model: body.model });
@@ -333,12 +381,14 @@ const routedFetch = async (resource: string | URL | Request, init?: RequestInit)
 		return response;
 	}
 	// Only the recorded provider's own models.dev callers get the recorded model's catalog, and only
-	// when its bytes are the ones the manifest names; any other catalog request reaches the guard.
+	// when its bytes are the ones the manifest names; any other catalog request reaches the guard. A
+	// provider whose discovery fetches the catalog without a model-manager descriptor (openai) is named
+	// by the discovery pass it runs in.
 	if (
 		url.href === MODELS_DEV_CATALOG_URL &&
 		request.method === "GET" &&
 		modelsDevCatalog &&
-		observer.catalogCaller() === observer.stop.model.provider
+		(observer.catalogCaller() ?? observer.discoveryProvider()) === observer.stop.model.provider
 	) {
 		const receipt = observer.request("model", "models-dev-catalog", raw, false, request.method, url);
 		receipt.received(true);
@@ -355,16 +405,21 @@ const routedFetch = async (resource: string | URL | Request, init?: RequestInit)
 				data: [{ id: observer.stop.model.id, type: "model", display_name: "Replay" }],
 				has_more: false,
 			});
-		else if (
-			request.method === "POST" &&
-			["/v1/messages", "/messages", "/v1/chat/completions", "/chat/completions"].includes(url.pathname)
-		) {
-			modelRequest++;
+		else if (request.method === "POST" && (COMPLETION_ROUTES[observer.stop.model.api] ?? []).includes(url.pathname)) {
+			const turn = observer.turnStarted;
+			const label = turn ? String(++turnRequest) : `startup_${++startupRequest}`;
 			const body = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
-			response = modelResponse(body);
+			response = modelResponse(body, label, turn && turnRequest === 1);
 			releaseListener();
 			await servicesQuiet();
-		} else throw new Error("replay-model-route-unregistered");
+		} else {
+			observer.snapshot("unregistered-model-route", {
+				method: request.method,
+				path: url.pathname,
+				api: observer.stop.model.api,
+			});
+			throw new Error("replay-model-route-unregistered");
+		}
 		receipt.answered();
 		return response;
 	}
@@ -611,6 +666,19 @@ function transformed(source: string, file: string): string {
 			}
 		}
 		if (
+			file.endsWith("/envoy-client/src/transport.ts") &&
+			ts.isFunctionDeclaration(node) &&
+			node.name?.text === "newClientInstanceID" &&
+			node.body
+		) {
+			edits.push({
+				start: node.body.getStart(parsed),
+				end: node.body.end,
+				text: `{return ${hook}.clientInstanceId();}`,
+			});
+			return;
+		}
+		if (
 			moduleName === "extensions/legion.ts" &&
 			ts.isIfStatement(node) &&
 			node.expression.getText(parsed) === "capabilityClaim !== undefined"
@@ -693,9 +761,20 @@ const commands = setInterval(() => {
 		);
 }, 10);
 commands.unref();
+// The child stops itself below the pod's memory guard (the runner passes OMP_TEST_REPLAY_RSS_LIMIT_MIB), with a named
+// failure in its confined stderr, instead of the pod killing it.
+const rssLimitBytes = Number(process.env.OMP_TEST_REPLAY_RSS_LIMIT_MIB) * 1024 * 1024;
+if (!(rssLimitBytes > 0)) throw new Error("replay-rss-limit-missing");
+const rssGuard = setInterval(() => {
+	const rss = process.memoryUsage().rss;
+	if (rss <= rssLimitBytes) return;
+	process.stderr.write(
+		`replay-rss-limit-child: ${Math.floor(rss / 1048576)} MiB over ${rssLimitBytes / 1048576} MiB\n`,
+	);
+	process.exit(75);
+}, 250);
+rssGuard.unref();
 process.on("exit", () => {
 	observer.flushMismatches();
 	observer.emit({ kind: "status", name: "process-end", ok: true });
-	// The peak over the child's whole life; events sample RSS only when they are written. maxRSS is in KiB on Linux.
-	fs.writeFileSync(path.join(input.processDir, "peak-rss.json"), JSON.stringify({ bytes: process.resourceUsage().maxRSS * 1024 }), { mode: 0o600 });
 });

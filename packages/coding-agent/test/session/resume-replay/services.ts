@@ -85,6 +85,22 @@ export async function startReplayPostgres(
 	const root = confined(runDir, path.join(runDir, "postgres"));
 	fs.mkdirSync(root, { recursive: true, mode: 0o700 });
 	const data = path.join(root, "data");
+	// Each replay starts its server on a new data directory. An earlier run's is removed unless its server still
+	// runs; a run that was killed leaves its postmaster.pid naming a process that no longer exists.
+	if (fs.existsSync(data)) {
+		const pidFile = path.join(data, "postmaster.pid");
+		if (fs.existsSync(pidFile)) {
+			const pid = Number(fs.readFileSync(pidFile, "utf8").split("\n")[0]);
+			let running = true;
+			try {
+				process.kill(pid, 0);
+			} catch {
+				running = false;
+			}
+			if (running) throw new Error("replay-postgres-data-in-use");
+		}
+		fs.rmSync(data, { recursive: true, force: true });
+	}
 	const env = isolatedEnv(root);
 	const log = fs.openSync(path.join(root, "postgres.log"), "a", 0o600);
 	const initialize = Bun.spawn(
@@ -152,6 +168,7 @@ export async function startReplayPostgres(
 			async stop() {
 				child.kill("SIGTERM");
 				await child.exited;
+				fs.rmSync(data, { recursive: true, force: true });
 			},
 		};
 	} catch {
@@ -192,7 +209,9 @@ export async function startReplayServices(options: {
 	const packageRoot = path.resolve(options.legionRoot, "packages");
 	const stackHelper = path.join(packageRoot, "envoy-client/test/envoy-stack.ts");
 	const standinHelper = path.join(packageRoot, "pi-shared/test/omp-harness.ts");
+	const natsModule = Bun.resolveSync("nats", path.join(packageRoot, "envoy-client"));
 	const resultFile = path.join(root, "addresses.json");
+	const failureFile = path.join(root, "services-failure.txt");
 	const source = path.join(root, "services-host.ts");
 	const setupFile = path.join(root, "setup.json");
 	const answers = options.stop.answersLine
@@ -211,11 +230,18 @@ export async function startReplayServices(options: {
 	const setup = {
 		root,
 		resultFile,
+		failureFile,
 		sessionId: options.manifest.sessionId,
 		role: options.stop.role,
 		at: options.stop.resumeAt,
 		answers,
 		packageRoot,
+		// The listener draws its stream's identity at random when it creates ENVOY_NOTIFICATIONS, and each way gets a
+		// fresh stack, so the identity the session's consumer state records is fixed by the stop instead.
+		streamId: new Bun.CryptoHasher("sha256")
+			.update(`replay-envoy-stream:${options.stop.k}`)
+			.digest("hex")
+			.slice(0, 32),
 	};
 	await Bun.write(setupFile, JSON.stringify(setup));
 	// The helper import is static in a confined launcher, so its module-local binary selection sees the clean environment.
@@ -223,6 +249,7 @@ export async function startReplayServices(options: {
 		source,
 		`import { startEnvoyStack } from ${JSON.stringify(stackHelper)};
 import { serveStandin } from ${JSON.stringify(standinHelper)};
+import { connect } from ${JSON.stringify(natsModule)};
 import * as fs from "node:fs";
 import * as path from "node:path";
 const setup = await Bun.file(${JSON.stringify(setupFile)}).json();
@@ -233,6 +260,10 @@ const stackRoot=path.join(setup.root,"envoy"); fs.mkdirSync(stackRoot);
 const env = { ...process.env, HOME:path.join(stackRoot,"home"), TMPDIR:path.join(stackRoot,"tmp") }; delete env.LEGION_ENVOY_STACK_BIN;
 fs.mkdirSync(env.HOME,{recursive:true}); fs.mkdirSync(env.TMPDIR,{recursive:true});
 const stack=await startEnvoyStack({work:stackRoot, listenerEnv:env}); cleanup.push(()=>stack.stop());
+const onStream=async use=>{const nc=await connect({servers:[stack.natsUrl],name:"replay-services"}); try{return await use(await nc.jetstreamManager());}finally{await nc.close();}};
+const streamId=()=>onStream(async jsm=>(await jsm.streams.info("ENVOY_NOTIFICATIONS")).config.metadata?.envoy_stream_id);
+await onStream(async jsm=>{const {config}=await jsm.streams.info("ENVOY_NOTIFICATIONS"); await jsm.streams.update("ENVOY_NOTIFICATIONS",{metadata:{...config.metadata,envoy_stream_id:setup.streamId}});});
+if(await streamId()!==setup.streamId){ fs.writeFileSync(setup.failureFile,"replay-envoy-stream-id-replaced",{mode:0o600}); for(const close of cleanup.reverse()) await close(); process.exit(1); }
 const bootTokenFile=path.join(setup.root,"boot-token"); await Bun.write(bootTokenFile,"replay-boot"); fs.chmodSync(bootTokenFile,0o600);
 const dispatch=serveStandin(cleanup,(url,body,request)=>{ receipt("dispatch",url.pathname,body);
  if(request.method==="GET" && /^\\/api\\/v1\\/agents\\/[^/]+\\/answers$/.test(url.pathname)) {
@@ -257,8 +288,10 @@ const daemon=serveStandin(cleanup,(url,body,request)=>{ receipt("daemon",url.pat
 const refusing=Bun.listen({hostname:"127.0.0.1",port:0,socket:{data(socket,bytes){receipt("refusing-proxy","refused",{digest:Bun.CryptoHasher.hash("sha256",bytes,"hex"),bytes:bytes.byteLength});socket.end("HTTP/1.1 403 Forbidden\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n");}}}); cleanup.push(async()=>refusing.stop(true));
 const envoyConfigFile=path.join(setup.root,"envoy.json"); await Bun.write(envoyConfigFile,JSON.stringify({dispatch:{enabled:true,serverUrl:dispatch.base,token:"replay-dispatch"},envoy:{enabled:true,url:stack.envoyUrl,natsUrls:[stack.natsUrl],inbound:"nats",natsAuth:"none"}}));
 await Bun.write(setup.resultFile,JSON.stringify({version:1,listener:stack.envoyUrl,nats:stack.natsUrl,dispatch:dispatch.base,daemon:daemon.base,refusingProxy:"http://127.0.0.1:"+refusing.port,bootTokenFile,envoyConfigFile,generation:1,legionRoot:path.dirname(setup.packageRoot),postgresAdminFile:null,postgresData:null,serviceEventsFile:events}));
-let stopping=false; const stop=async()=>{if(stopping)return;stopping=true;for(const close of cleanup.reverse())await close();process.exit(0);}; process.on("SIGTERM",()=>void stop());
-setInterval(()=>{if(stack.exited())void stop();},1000);
+let stopping=false; const stop=async check=>{if(stopping)return;stopping=true;
+ if(check){ const id=await streamId().catch(()=>null); if(id!==setup.streamId) fs.writeFileSync(setup.failureFile,id===null?"replay-envoy-stream-id-unread":"replay-envoy-stream-id-replaced",{mode:0o600}); }
+ for(const close of cleanup.reverse())await close();process.exit(0);}; process.on("SIGTERM",()=>void stop(true));
+setInterval(()=>{if(stack.exited())void stop(false);},1000);
 `,
 	);
 	const env = {
@@ -289,11 +322,13 @@ setInterval(()=>{if(stack.exited())void stop();},1000);
 			async stop() {
 				child.kill("SIGTERM");
 				await child.exited;
+				if (fs.existsSync(failureFile)) throw new Error(fs.readFileSync(failureFile, "utf8"));
 			},
 		};
 	} catch {
 		child.kill("SIGTERM");
 		await child.exited;
+		if (fs.existsSync(failureFile)) throw new Error(fs.readFileSync(failureFile, "utf8"));
 		throw new Error("replay-services-start-failed");
 	}
 }

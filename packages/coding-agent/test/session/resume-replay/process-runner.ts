@@ -5,6 +5,7 @@ import { SQL } from "bun";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { Settings } from "../../../src/config/settings";
+import { memoryTranscriptReducer } from "../../../src/hindsight/memory-transcript";
 import { RpcClient, type RpcAgentProcess } from "../../../src/modes/rpc/rpc-client";
 import {
 	canUseRemoteCompaction,
@@ -12,8 +13,9 @@ import {
 	resolveMethodSettings,
 } from "../../../src/session/compaction-methods";
 import { resolveModelCompactionSettings } from "../../../src/session/model-compaction-threshold";
+import type { ResumeRecord } from "../../../src/session/session-entries";
+import { decodeReducerState } from "../../../src/session/session-reducers";
 import { SqlSessionStorage } from "../../../src/session/sql-session-storage";
-import { readStoredText } from "../../../src/session/session-storage";
 import {
 	startCountingProxy,
 	type CountingProxy,
@@ -184,27 +186,33 @@ export function replaySessionFile(processDir: string, sessionId: string): string
 	return path.join(processDir, "sessions", `${sessionId}.jsonl`);
 }
 
-/** Stored session bytes read in ranges: a `BunFile` on file storage, `storedBytesOf` on PostgreSQL. */
+/** The copy of a way's stored session bytes the runner keeps after its process exits, until the proof has read it. */
+export function replayStoredCopy(processDir: string): string {
+	return path.join(processDir, "stored-session.jsonl");
+}
+
+/**
+ * The RSS each replay process stops itself at, in MiB: OMP_TEST_REPLAY_RSS_LIMIT_MIB (run.sh passes it through), or
+ * common.ts's default of 6000. It sits below the pod's memory guard, so the harness fails with a named error
+ * instead of the pod killing a process.
+ */
+export function replayRssLimitMiB(): number {
+	const value = process.env.OMP_TEST_REPLAY_RSS_LIMIT_MIB;
+	const limit = value === undefined || value === "" ? 6000 : Number(value);
+	if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error("replay-rss-limit-invalid");
+	return limit;
+}
+
+function guardReplayRss(code: string): void {
+	if (process.memoryUsage().rss > replayRssLimitMiB() * 1024 * 1024) throw new Error(code);
+}
+
+/** Stored session bytes read in ranges: the session file on file storage, its stored copy on PostgreSQL. */
 interface StoredSession {
 	readonly size: number;
 	slice(start: number, end: number): StoredSession;
 	text(): Promise<string>;
 	stream(): ReadableStream<Uint8Array>;
-}
-
-function storedBytesOf(bytes: Uint8Array): StoredSession {
-	return {
-		size: bytes.length,
-		slice: (start, end) => storedBytesOf(bytes.subarray(start, end)),
-		text: async () => new TextDecoder().decode(bytes),
-		stream: () =>
-			new ReadableStream({
-				start(controller) {
-					controller.enqueue(bytes);
-					controller.close();
-				},
-			}),
-	};
 }
 
 async function blobSha256(blob: { stream(): ReadableStream<Uint8Array> }): Promise<string> {
@@ -213,25 +221,36 @@ async function blobSha256(blob: { stream(): ReadableStream<Uint8Array> }): Promi
 	return hasher.digest("hex");
 }
 
-/** The end of the fixed title slot line at offset 0, or 0 when the file opens with another record. */
+/** The end, in bytes, of the fixed title slot line at offset 0, or 0 when the file opens with another record. */
 async function titleSlotEnd(file: string): Promise<number> {
-	const head = await Bun.file(file).slice(0, 4096).text();
-	const newline = head.indexOf("\n");
+	const head = await Bun.file(file).slice(0, 4096).bytes();
+	// A byte offset: a recorded title can hold multibyte characters ("·"), so its string index is shorter.
+	const newline = head.indexOf(10);
 	if (newline === -1) return 0;
 	try {
-		return (JSON.parse(head.slice(0, newline)) as { type?: unknown }).type === "title" ? newline + 1 : 0;
+		const slot = JSON.parse(new TextDecoder().decode(head.subarray(0, newline))) as { type?: unknown };
+		return slot.type === "title" ? newline + 1 : 0;
 	} catch {
 		return 0;
 	}
 }
 
-/** The session's stored bytes as the store holds them, read on a direct connection after the child exited. */
-async function storedSqlSession(dsn: string, sessionFile: string): Promise<StoredSession> {
+/**
+ * The session's stored bytes as the store holds them, read on a direct connection after the child exited and
+ * streamed to `copy`: the stored view's chunks, its start record left out as the product's own readers do. Held in
+ * memory, a recorded session (several hundred MB) took more than the pod's guard allows next to the next way.
+ */
+async function storedSqlSession(dsn: string, sessionFile: string, copy: string): Promise<StoredSession> {
 	const client = new SQL(dsn, { max: 1 });
 	try {
 		const storage = await SqlSessionStorage.create({ client, claims: false });
 		await storage.refresh();
-		return storedBytesOf(new TextEncoder().encode((await readStoredText(storage, sessionFile)).text));
+		const sink = Bun.file(copy).writer();
+		for await (const chunk of storage.readChunks(sessionFile, 0, "stored"))
+			if (chunk instanceof Uint8Array) sink.write(chunk);
+		await sink.end();
+		fs.chmodSync(copy, 0o600);
+		return Bun.file(copy);
 	} finally {
 		await client.end();
 	}
@@ -250,19 +269,25 @@ function explainMode(statement: StatementRecord, sql: string): { mode: "analyze"
 	const bare = body.replace(/'(?:[^']|'')*'/g, "''").replace(/"(?:[^"]|"")*"/g, '""');
 	if (/;\s*\S/.test(bare)) return { mode: "skip", reason: "multi-statement" };
 	const keyword = /^[A-Za-z]+/.exec(body)?.[0]?.toUpperCase();
-	if (keyword === "INSERT" || keyword === "UPDATE" || keyword === "DELETE" || keyword === "MERGE") return { mode: "plan", reason: "write" };
-	if (keyword !== "SELECT" && keyword !== "WITH" && keyword !== "VALUES" && keyword !== "TABLE") return { mode: "skip", reason: "utility" };
+	if (keyword === "INSERT" || keyword === "UPDATE" || keyword === "DELETE" || keyword === "MERGE")
+		return { mode: "plan", reason: "write" };
+	if (keyword !== "SELECT" && keyword !== "WITH" && keyword !== "VALUES" && keyword !== "TABLE")
+		return { mode: "skip", reason: "utility" };
 	const locking = /\bFOR\s+(?:NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)\b/i;
 	if (locking.test(bare)) return { mode: "plan", reason: "locking" };
 	if (/\b(?:INSERT|UPDATE|DELETE|MERGE)\b/i.test(bare)) return { mode: "plan", reason: "write" };
 	const params = statement.params;
-	if (params.length > 0 && (statement.paramFormats?.length !== params.length || statement.paramBytes?.length !== params.length))
+	if (
+		params.length > 0 &&
+		(statement.paramFormats?.length !== params.length || statement.paramBytes?.length !== params.length)
+	)
 		return { mode: "plan", reason: "parameters-unrecorded" };
 	for (const [index, value] of params.entries()) {
 		if (value === null) continue;
 		if (statement.paramFormats![index] !== 0) {
 			if (value.startsWith("<binary ")) return { mode: "plan", reason: "binds-binary" };
-		} else if (Buffer.byteLength(value) !== statement.paramBytes![index]) return { mode: "plan", reason: "binds-long-value" };
+		} else if (Buffer.byteLength(value) !== statement.paramBytes![index])
+			return { mode: "plan", reason: "binds-long-value" };
 	}
 	return { mode: "analyze" };
 }
@@ -275,14 +300,26 @@ function explainMode(statement: StatementRecord, sql: string): { mode: "analyze"
  * write is executed again (EXPLAIN GENERIC_PLAN plans a statement without its values). Plans name bound paths and
  * offsets, never a binary value.
  */
-async function explainStatements(dsn: string, statements: readonly StatementRecord[], eventsFile: string, processDir: string): Promise<ExplainSummary> {
+async function explainStatements(
+	dsn: string,
+	statements: readonly StatementRecord[],
+	eventsFile: string,
+	processDir: string,
+): Promise<ExplainSummary> {
 	const kinds = new Map<string, string>();
 	for (const event of readReplayEvents(eventsFile))
-		if (event.kind === "database" && event.point === "statement") kinds.set(`${event.connection}:${event.execution}`, event.queryKind);
+		if (event.kind === "database" && event.point === "statement")
+			kinds.set(`${event.connection}:${event.execution}`, event.queryKind);
 	const groups = new Map<string, { statement: StatementRecord; sql: string; count: number }>();
 	for (const statement of statements) {
 		const sql = statement.sql.replace(/^\/\*\s*replay-reservation:\d+\s*\*\/\s*/, "");
-		const key = JSON.stringify([sql, statement.params, statement.paramTypes ?? [], statement.paramFormats ?? [], statement.paramBytes ?? []]);
+		const key = JSON.stringify([
+			sql,
+			statement.params,
+			statement.paramTypes ?? [],
+			statement.paramFormats ?? [],
+			statement.paramBytes ?? [],
+		]);
 		const group = groups.get(key);
 		if (group) group.count++;
 		else groups.set(key, { statement, sql, count: 1 });
@@ -291,7 +328,15 @@ async function explainStatements(dsn: string, statements: readonly StatementReco
 	const planDir = path.join(processDir, "explain");
 	fs.mkdirSync(planDir, { recursive: true, mode: 0o700 });
 	fs.writeFileSync(file, "", { mode: 0o600 });
-	const summary: ExplainSummary = { file, statements: statements.length, distinct: groups.size, analyzed: 0, planned: 0, skipped: 0, errors: 0 };
+	const summary: ExplainSummary = {
+		file,
+		statements: statements.length,
+		distinct: groups.size,
+		analyzed: 0,
+		planned: 0,
+		skipped: 0,
+		errors: 0,
+	};
 	const client = new SQL(dsn, { max: 1 });
 	try {
 		const connection = await client.reserve();
@@ -300,7 +345,13 @@ async function explainStatements(dsn: string, statements: readonly StatementReco
 			let index = 0;
 			for (const { statement, sql, count } of groups.values()) {
 				const { mode, reason } = explainMode(statement, sql);
-				const line: Record<string, unknown> = { sqlDigest: digest(sql), queryKind: kinds.get(`${statement.connection}:${statement.execution}`) ?? "unjoined", analyze: mode === "analyze", planFile: null, count };
+				const line: Record<string, unknown> = {
+					sqlDigest: digest(sql),
+					queryKind: kinds.get(`${statement.connection}:${statement.execution}`) ?? "unjoined",
+					analyze: mode === "analyze",
+					planFile: null,
+					count,
+				};
 				if (reason) line.reason = reason;
 				if (mode === "skip") summary.skipped++;
 				else {
@@ -316,13 +367,29 @@ async function explainStatements(dsn: string, statements: readonly StatementReco
 							const types: string[] = [];
 							for (const [position] of statement.params.entries()) {
 								const oid = statement.paramTypes?.[position] ?? 0;
-								if (!typeNames.has(oid)) typeNames.set(oid, ((await connection.unsafe(`SELECT format_type(${oid}, NULL) AS name`).simple()) as { name: string }[])[0]!.name);
+								if (!typeNames.has(oid))
+									typeNames.set(
+										oid,
+										(
+											(await connection.unsafe(`SELECT format_type(${oid}, NULL) AS name`).simple()) as {
+												name: string;
+											}[]
+										)[0]!.name,
+									);
 								types.push(typeNames.get(oid)!);
 							}
-							const values = statement.params.map(value => (value === null ? "NULL" : `'${value.replaceAll("'", "''")}'`));
-							await connection.unsafe(`PREPARE replay_explain${types.length ? `(${types.join(", ")})` : ""} AS ${sql}`).simple();
+							const values = statement.params.map(value =>
+								value === null ? "NULL" : `'${value.replaceAll("'", "''")}'`,
+							);
+							await connection
+								.unsafe(`PREPARE replay_explain${types.length ? `(${types.join(", ")})` : ""} AS ${sql}`)
+								.simple();
 							prepared = true;
-							rows = await connection.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE replay_explain${values.length ? `(${values.join(", ")})` : ""}`).simple();
+							rows = await connection
+								.unsafe(
+									`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE replay_explain${values.length ? `(${values.join(", ")})` : ""}`,
+								)
+								.simple();
 						} else rows = await connection.unsafe(`EXPLAIN (GENERIC_PLAN, FORMAT JSON) ${sql}`).simple();
 						const plan = rows[0]?.["QUERY PLAN"];
 						const planFile = path.join(planDir, `${++index}.json`);
@@ -332,7 +399,9 @@ async function explainStatements(dsn: string, statements: readonly StatementReco
 						else summary.planned++;
 					} catch (error) {
 						summary.errors++;
-						line.error = (error as { errno?: unknown }).errno ?? (error instanceof Error ? digest(error.message) : "unknown");
+						line.error =
+							(error as { errno?: unknown }).errno ??
+							(error instanceof Error ? digest(error.message) : "unknown");
 						// The message can name bound paths; it stays beside the plans, in the process directory.
 						fs.appendFileSync(
 							path.join(processDir, "explain-errors.jsonl"),
@@ -355,6 +424,20 @@ async function explainStatements(dsn: string, statements: readonly StatementReco
 	return summary;
 }
 
+/** Where a way's stored session stops matching its resumed prefix and committed writes, by offsets and digests only. */
+interface StoredBytesCheck {
+	matched: boolean;
+	reason?: "short" | "title-slot" | "prefix" | "write-start" | "write-bytes" | "unwritten-tail" | "unreadable";
+	size: number;
+	end: number;
+	titleEnd: number;
+	/** The committed write (0-based) the stored bytes stop matching at, its expected start and the stored offset. */
+	write?: number;
+	at?: number;
+	expectedStart?: number;
+	digest?: string;
+}
+
 /**
  * Whether `stored` is the resumed prefix followed by exactly the committed writes, in order. The title
  * slot may be rewritten in place, so it must only still be one title-slot line of the same length.
@@ -365,24 +448,29 @@ async function storedBytesAccounted(
 	prefixSha256: string,
 	end: number,
 	writesFile: string,
-): Promise<boolean> {
+): Promise<StoredBytesCheck> {
+	const check: StoredBytesCheck = { matched: false, size: stored.size, end, titleEnd };
 	try {
-		if (stored.size < end) return false;
+		if (stored.size < end) return { ...check, reason: "short" };
 		if (titleEnd > 0) {
 			const slot = await stored.slice(0, titleEnd).text();
-			if (!slot.endsWith("\n") || (JSON.parse(slot) as { type?: unknown }).type !== "title") return false;
+			if (!slot.endsWith("\n") || (JSON.parse(slot) as { type?: unknown }).type !== "title")
+				return { ...check, reason: "title-slot" };
 		}
-		if ((await blobSha256(stored.slice(titleEnd, end))) !== prefixSha256) return false;
+		const prefix = await blobSha256(stored.slice(titleEnd, end));
+		if (prefix !== prefixSha256) return { ...check, reason: "prefix", digest: prefix };
 		let at = end;
-		for (const line of fs.readFileSync(writesFile, "utf8").split("\n").filter(Boolean)) {
+		for (const [index, line] of fs.readFileSync(writesFile, "utf8").split("\n").filter(Boolean).entries()) {
 			const { stored: write } = JSON.parse(line) as { stored: { start: number; bytes: number; digest: string } };
-			if (write.start !== at || (await blobSha256(stored.slice(at, at + write.bytes))) !== write.digest)
-				return false;
+			if (write.start !== at)
+				return { ...check, reason: "write-start", write: index, at, expectedStart: write.start };
+			const written = await blobSha256(stored.slice(at, at + write.bytes));
+			if (written !== write.digest) return { ...check, reason: "write-bytes", write: index, at, digest: written };
 			at += write.bytes;
 		}
-		return at === stored.size;
+		return at === stored.size ? { ...check, matched: true } : { ...check, reason: "unwritten-tail", at };
 	} catch {
-		return false;
+		return { ...check, reason: "unreadable" };
 	}
 }
 
@@ -424,6 +512,8 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 	let proxy: CountingProxy | undefined;
 	let admin: SQL | undefined;
 	let child: RpcAgentProcess | undefined;
+	let sampledRss = 0;
+	let stderrWritten: Promise<void> | undefined;
 	let actualDsnFile = input.dsnFile;
 	const observations: ProxyObservation[] = [];
 	const executed: StatementRecord[] = [];
@@ -506,17 +596,19 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 			}
 			storage.writeLinesSync!(sessionFile, seedLines());
 			await storage.drain();
+			// The layout's digests are taken by the server: fetching every part's content would hold the whole
+			// session (several hundred MB, twice as JS strings) in this process while the next way seeds.
 			const rows = (await seedClient.unsafe(
-				"SELECT path, 0 AS start_offset, octet_length(content) AS bytes, content, 0 AS kind FROM omp_session_files WHERE path=$1 UNION ALL SELECT path, start_offset, octet_length(content), content, 1 FROM omp_session_files_parts WHERE path=$1 ORDER BY start_offset",
+				"SELECT path, 0 AS start_offset, octet_length(content) AS bytes, encode(sha256(convert_to(content, 'UTF8')), 'hex') AS digest, 0 AS kind FROM omp_session_files WHERE path=$1 UNION ALL SELECT path, start_offset, octet_length(content), encode(sha256(convert_to(content, 'UTF8')), 'hex'), 1 FROM omp_session_files_parts WHERE path=$1 ORDER BY start_offset",
 				[sessionFile],
-			)) as { path: string; start_offset: number | string; bytes: number | string; content: string; kind: number }[];
+			)) as { path: string; start_offset: number | string; bytes: number | string; digest: string; kind: number }[];
 			layout = {
 				version: 1,
 				parts: rows.map(row => ({
 					path: row.path,
 					start: Number(row.start_offset),
 					bytes: Number(row.bytes),
-					digest: digest(row.content),
+					digest: row.digest,
 					source: row.kind === 0 ? "session-content" : "part",
 				})),
 			};
@@ -536,7 +628,10 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 			OMP_REPLAY_PROCESS_INPUT: inputFile,
 			OMP_TEST_REPLAY_RUN_DIR: input.runDir,
 			OMP_SESSION_STORAGE: input.backend === "file" ? "file" : "sql",
+			OMP_TEST_REPLAY_RSS_LIMIT_MIB: String(replayRssLimitMiB()),
 		};
+		// The parent holds the seeded copy and the stored-bytes check; it stops itself under the pod's guard too.
+		guardReplayRss("replay-rss-limit-parent");
 		if (actualDsnFile) env.OMP_SESSION_SQL_DSN_FILE = actualDsnFile;
 		const model = { ...replayPresentedModel(stop.model), apiKey: REPLAY_MODEL_STANDIN_AUTH };
 		await Bun.write(
@@ -574,18 +669,29 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 			args.push("--config", plan.settingsFile);
 		}
 		if (manifest.replayOverlay) {
-			// Settings layers replace arrays, so the last layer carries the role layer's list too.
-			const roleLayer = Bun.YAML.parse(await Bun.file(cliRoleSettings).text()) as {
-				disabledProviders?: unknown;
-			} | null;
-			const roleDisabled = Array.isArray(roleLayer?.disabledProviders)
-				? roleLayer.disabledProviders.map(String)
-				: [];
+			// Settings layers replace arrays, so the last layer carries the list in effect before it: that of the last
+			// earlier `--config` layer (base settings, role, compaction plan) that sets one.
+			let effective: string[] = [];
+			for (const [index, arg] of args.entries()) {
+				if (arg !== "--config") continue;
+				const layer = Bun.YAML.parse(await Bun.file(args[index + 1]!).text()) as {
+					disabledProviders?: unknown;
+				} | null;
+				if (Array.isArray(layer?.disabledProviders)) effective = layer.disabledProviders.map(String);
+			}
+			// The manifest's overlay spares every stop's recorded provider. In one stop's child, only that stop's
+			// provider may read the shared models.dev catalog: another recorded provider can start the shared
+			// request first, and the stand-in serves the catalog to the stop's own provider only.
+			const otherRecorded = manifest.stops
+				.map(item => item.model.provider)
+				.filter(provider => provider !== stop.model.provider);
 			const overlayFile = path.join(input.processDir, "replay-overlay.yml");
 			await Bun.write(
 				overlayFile,
 				Bun.YAML.stringify({
-					disabledProviders: [...new Set([...roleDisabled, ...manifest.replayOverlay.disabledProviders])],
+					disabledProviders: [
+						...new Set([...effective, ...manifest.replayOverlay.disabledProviders, ...otherRecorded]),
+					],
 				}),
 			);
 			args.push("--config", overlayFile);
@@ -627,9 +733,24 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 					{ cwd, env, stdin: "pipe", stderr: "full" },
 				);
 				child = process;
+				// The child's resident set, sampled from /proc every 250 ms while it runs: this sandbox (gVisor) has no
+				// VmHWM, and its wait4 maxRSS is not the child's own (a `true` child reports about 150 MB). With the RSS
+				// each event records, it gives the child's peak to within one sample.
+				const statusFile = `/proc/${process.proc.pid}/status`;
+				const sampler = setInterval(() => {
+					let status: string;
+					try {
+						status = fs.readFileSync(statusFile, "utf8");
+					} catch {
+						return; // The child exited between two ticks.
+					}
+					const kib = /^VmRSS:\s+(\d+) kB$/m.exec(status)?.[1];
+					if (kib) sampledRss = Math.max(sampledRss, Number(kib) * 1024);
+				}, 250);
+				void process.exited.finally(() => clearInterval(sampler));
 				const stderr = process.stderr;
 				if (stderr)
-					void Bun.write(path.join(input.processDir, "stderr.log"), new Response(stderr)).then(() =>
+					stderrWritten = Bun.write(path.join(input.processDir, "stderr.log"), new Response(stderr)).then(() =>
 						fs.chmodSync(path.join(input.processDir, "stderr.log"), 0o600),
 					);
 				return {
@@ -642,7 +763,32 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 			},
 		});
 		client.onAvailableCommandsUpdate(() => started.resolve());
-		await client.start();
+		// How long the child took to report ready, against the limit it had: the full way opens the whole session.
+		const readyFile = path.join(input.processDir, "ready.json");
+		const spawnedAt = performance.now();
+		try {
+			await client.start();
+		} catch (error) {
+			fs.writeFileSync(
+				readyFile,
+				JSON.stringify({
+					ready: false,
+					elapsedMs: performance.now() - spawnedAt,
+					readyTimeoutMs: input.readyTimeoutMs,
+				}),
+				{ mode: 0o600 },
+			);
+			throw error;
+		}
+		fs.writeFileSync(
+			readyFile,
+			JSON.stringify({
+				ready: true,
+				elapsedMs: performance.now() - spawnedAt,
+				readyTimeoutMs: input.readyTimeoutMs,
+			}),
+			{ mode: 0o600 },
+		);
 		if (!child) throw new Error("replay-rpc-child-missing");
 		const state = await client.getState();
 		if (state.sessionId !== manifest.sessionId || state.sessionFile !== sessionFile)
@@ -708,10 +854,17 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 		const stdin = child.stdin as { write(data: string): unknown; end(): unknown };
 		stdin.end();
 		result.exitCode = await child.exited;
-		const stored = input.backend === "file" ? Bun.file(sessionFile) : await storedSqlSession(directDsn!, sessionFile);
-		result.storedBytes = (await storedBytesAccounted(stored, titleEnd, prefixSha256, stop.end, input.writesFile))
-			? "matched"
-			: "unaccounted";
+		// The compaction proof recomputes memory proofs over these bytes; the caller removes the copy once it is read.
+		const storedCopy = replayStoredCopy(input.processDir);
+		if (input.backend === "file") {
+			fs.copyFileSync(sessionFile, storedCopy);
+			fs.chmodSync(storedCopy, 0o600);
+		}
+		const stored =
+			input.backend === "file" ? Bun.file(storedCopy) : await storedSqlSession(directDsn!, sessionFile, storedCopy);
+		const storedCheck = await storedBytesAccounted(stored, titleEnd, prefixSha256, stop.end, input.writesFile);
+		fs.writeFileSync(path.join(input.processDir, "stored-bytes.json"), JSON.stringify(storedCheck), { mode: 0o600 });
+		result.storedBytes = storedCheck.matched ? "matched" : "unaccounted";
 		result.completed = result.exitCode === 0 && failures.length === 0 && result.storedBytes === "matched";
 	} catch (error) {
 		const failureFile = path.join(input.processDir, "failure.json");
@@ -766,13 +919,89 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 			result.compactionRecordFile = written.recordFile ?? null;
 			result.fullFoldRecordFile = written.fullFoldRecordFile ?? null;
 		}
-		const peakRssFile = path.join(input.processDir, "peak-rss.json");
-		result.peakRssBytes = fs.existsSync(peakRssFile) ? ((await Bun.file(peakRssFile).json()) as { bytes: number }).bytes : null;
+		const peakRss = events.reduce((peak, event) => Math.max(peak, event.rssBytes), sampledRss);
+		result.peakRssBytes = peakRss > 0 ? peakRss : null;
+		await stderrWritten?.catch(() => undefined);
+		fs.writeFileSync(path.join(input.processDir, "events-summary.json"), JSON.stringify(eventsSummary(events)), {
+			mode: 0o600,
+		});
 		await Bun.write(input.resultFile, JSON.stringify(result));
 		await fs.promises.rm(sessionDir, { recursive: true, force: true });
 		await fs.promises.rm(cwdRoot, { recursive: true, force: true });
 	}
 	return result;
+}
+
+/**
+ * A digest-only account of a way's events, small enough to keep after its directory is removed: how many events of
+ * each kind and name, every status with its outcome, the last 40 events by kind, phase, name and point, and the shape
+ * of each model completion request (turn or startup, size, output budget, temperature, message and tool counts), which
+ * tells the turn's own requests from the one-shots the process sends beside it. It holds no path, body or value.
+ */
+function eventsSummary(events: readonly ReplayEvent[]): Record<string, unknown> {
+	const label = (event: ReplayEvent): string | null =>
+		"name" in event && typeof event.name === "string"
+			? event.name
+			: "service" in event && typeof event.service === "string"
+				? `${event.service}:${"requestKind" in event ? event.requestKind : ""}`
+				: "method" in event && typeof event.method === "string"
+					? event.method
+					: null;
+	const counts: Record<string, number> = {};
+	for (const event of events) {
+		const key = `${event.kind}:${label(event) ?? ""}`;
+		counts[key] = (counts[key] ?? 0) + 1;
+	}
+	return {
+		events: events.length,
+		counts,
+		statuses: events.flatMap(event =>
+			event.kind === "status"
+				? [
+						{
+							order: event.order,
+							name: event.name,
+							ok: event.ok,
+							detail: event.detail ?? null,
+							digest: event.digest ?? null,
+						},
+					]
+				: [],
+		),
+		modelRequests: events.flatMap(event => {
+			if (
+				event.kind !== "request" ||
+				event.service !== "model" ||
+				event.requestKind !== "completion" ||
+				event.point !== "sent" ||
+				!event.bodyFile
+			)
+				return [];
+			const text = fs.readFileSync(event.bodyFile, "utf8");
+			const body = JSON.parse(text) as Record<string, unknown>;
+			const messages = body.messages ?? body.input;
+			return [
+				{
+					order: event.order,
+					turnOwned: event.turnOwned,
+					bodyBytes: Buffer.byteLength(text),
+					maxTokens: body.max_tokens ?? body.max_output_tokens ?? body.max_completion_tokens ?? null,
+					temperature: body.temperature ?? null,
+					messages: Array.isArray(messages) ? messages.length : null,
+					tools: Array.isArray(body.tools) ? body.tools.length : 0,
+				},
+			];
+		}),
+		last: events
+			.slice(-40)
+			.map(event => ({
+				order: event.order,
+				kind: event.kind,
+				phase: event.phase,
+				name: label(event),
+				point: "point" in event ? event.point : null,
+			})),
+	};
 }
 
 /** Every snapshot file a run's events name, with the full fold's nested source and record files. */
@@ -850,16 +1079,44 @@ export async function replayCompactionPlan(
 	return { plan: compactionPlan({ model, settings, settingsFile: manifest.roleSettingsFile, method }) };
 }
 
-/** The compaction proof of a comparison pair: the partial way's record checked against the full way's fold. */
+/**
+ * The compaction proof of a comparison pair: the partial way's record checked against the full way's fold, and each
+ * way's memory proofs against its stored copy (`replayStoredCopy`). The run-level control `stored-byte` changes one
+ * byte of the full way's copy, in the line before the cut, before the proof reads it.
+ */
 export async function proveReplayCompaction(input: {
 	stop: ReplayStop;
 	plan: ReplayCompactionPlan;
 	settings: Settings;
 	runDir: string;
 	runs: readonly ReplayVerdictRun[];
+	control?: "stored-byte";
 }): Promise<ReplayCompactionProof> {
 	const [partial, full] = input.runs;
 	if (!partial || !full) throw new Error("replay-compaction-pair-missing");
+	const processDir = (run: ReplayVerdictRun): string => path.dirname(run.result.eventsFile);
+	const processInput = JSON.parse(
+		fs.readFileSync(path.join(processDir(partial), "input.json"), "utf8"),
+	) as ReplayProcessInput;
+	const manifest = JSON.parse(fs.readFileSync(processInput.manifestFile, "utf8")) as ReplayManifest;
+	if (input.control === "stored-byte") {
+		const record = full.result.compactionRecordFile
+			? (JSON.parse(fs.readFileSync(full.result.compactionRecordFile, "utf8")) as ResumeRecord)
+			: null;
+		const state = record
+			? (decodeReducerState(record.reducers, memoryTranscriptReducer.id) as { proofEnd?: number })
+			: null;
+		if (typeof state?.proofEnd !== "number") throw new Error("replay-proof-control-no-proof-end");
+		const fd = fs.openSync(replayStoredCopy(processDir(full)), "r+");
+		try {
+			const byte = Buffer.alloc(1);
+			fs.readSync(fd, byte, 0, 1, state.proofEnd - 2);
+			byte[0]! ^= 1;
+			fs.writeSync(fd, byte, 0, 1, state.proofEnd - 2);
+		} finally {
+			fs.closeSync(fd);
+		}
+	}
 	const fullRecord = full.result.fullFoldRecordFile;
 	if (fullRecord)
 		for (const run of input.runs) {
@@ -868,13 +1125,22 @@ export async function proveReplayCompaction(input: {
 				if (event.kind === "compaction" && event.point === "written") event.fullFoldRecordFile = fullRecord;
 		}
 	const fullSnapshots = await snapshotBytes(full.events);
-	const fullRun: ReplayCompactionRun = { events: full.events, snapshots: fullSnapshots };
+	const fullRun: ReplayCompactionRun = {
+		events: full.events,
+		snapshots: fullSnapshots,
+		storedFile: replayStoredCopy(processDir(full)),
+	};
 	return verifyCompaction({
 		stop: input.stop,
 		plan: input.plan,
 		settings: input.settings,
 		runDir: input.runDir,
-		partial: { events: partial.events, snapshots: await snapshotBytes(partial.events, fullSnapshots) },
+		exportFile: manifest.work.path,
+		partial: {
+			events: partial.events,
+			snapshots: await snapshotBytes(partial.events, fullSnapshots),
+			storedFile: replayStoredCopy(processDir(partial)),
+		},
 		full: fullRun,
 		accounting: partial.accounting,
 	});

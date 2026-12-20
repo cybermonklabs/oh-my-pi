@@ -32,7 +32,7 @@ import {
 } from "./build-writer";
 import { assertUnderRunDir, guardNetwork, guardRss, loadPlugins, maxRssMiB, netViolations, PLUGINS } from "./common";
 import type { ReplayLine, ReplayManifest, ReplayRole, ReplayStop } from "./contracts";
-import { replayDiscoveryOverlay } from "./network-guard";
+import { replayDiscoveryOverlay } from "./discovery-overlay";
 import { ReplayPositionOracle, replayCodeUnits, replayScopeRecord } from "./position-oracle";
 import { scanReplayFile, validateReplayPrefix } from "./prefix-storage";
 import { replayEligibility, type ReplayMutation, selectReplayStops } from "./stop-selection";
@@ -111,7 +111,26 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 		throw new Error("Replay working copy must not overwrite its export");
 	if (typeof input.role.project !== "string" || !/^\S+$/u.test(input.role.project))
 		throw new Error("Replay build requires a nonempty recorded role project token");
-	validateReplayPrefix(input.source, input.expected);
+	// A compaction can precede the first Hindsight record, so the scope's position at every stop needs the scope first.
+	const scopes = new Set<string>();
+	validateReplayPrefix(input.source, input.expected, entry => {
+		const found = replayScopeRecord(entry);
+		if (found) scopes.add(found.scope);
+	});
+	if (scopes.size !== 1) throw new Error(`Replay prefix records ${scopes.size} Hindsight scopes, not one`);
+	const scope = [...scopes][0]!;
+	const scopeParts: unknown = JSON.parse(scope);
+	if (
+		!Array.isArray(scopeParts) ||
+		scopeParts[0] !== "hindsight" ||
+		typeof scopeParts[1] !== "string" ||
+		typeof scopeParts[2] !== "string" ||
+		!Array.isArray(scopeParts[3]) ||
+		!scopeParts[3].every(tag => typeof tag === "string") ||
+		!scopeParts[3].includes("project:legion")
+	)
+		throw new Error("Replay has no valid recorded Legion Hindsight scope");
+	const [, scopeServer, scopeBank, scopeTags] = scopeParts as [string, string, string, string[]];
 	const recallAnswer = await Bun.file(input.recallAnswerFile).text();
 	if (!recallAnswer) throw new Error("Replay recall answer must not be empty");
 	const recallAnswerDigest = new Bun.CryptoHasher("sha256").update(recallAnswer).digest("hex");
@@ -155,11 +174,9 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 	const unresolvedMutations = new Map<string, { mutation: ReplayMutation; index: number }[]>();
 	const forwardMutations = new Map<string, SessionEntry[]>();
 	const users: number[] = [];
-	const scopes = new Set<string>();
 	const exactRefusals: Record<string, number> = {};
 	const restores: (() => void)[] = [];
 	let building = 0;
-	let scope: string | undefined;
 	let activeModel: Model | undefined;
 	let cooldownEnd = 0;
 	let answersLine: ReplayLine | null = null;
@@ -170,8 +187,14 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 	let auth: AuthStorage | undefined;
 	let recordedMarker: SessionEntry | undefined;
 	const warningDigests: string[] = [];
-	const warning = spyOn(logger, "warn").mockImplementation((message: string) => {
-		warningDigests.push(new Bun.CryptoHasher("sha256").update(message).digest("hex"));
+	// A warning can quote session data: its text stays in the run directory, and the log carries its digest.
+	const warningsFile = path.join(input.runDir, "build-warnings.jsonl");
+	fs.writeFileSync(warningsFile, "", { mode: 0o600 });
+	const warning = spyOn(logger, "warn").mockImplementation((message: string, context?: unknown) => {
+		const digest = new Bun.CryptoHasher("sha256").update(message).digest("hex");
+		warningDigests.push(digest);
+		const detail = context === undefined ? null : (stringifyDeepJson(context) ?? String(context));
+		fs.appendFileSync(warningsFile, `${JSON.stringify({ k: stops.length + 1, digest, message, context: detail })}\n`);
 	});
 	for (const reducer of [...coreSessionReducers().map(([reducer]) => reducer), ...plugins.reducers.values()]) {
 		if (!reducer.exact) continue;
@@ -185,19 +208,12 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 	}
 	const fetchStub = spyOn(globalThis, "fetch").mockImplementation(
 		asGlobalFetch(async (request, init) => {
-			if (
-				!scope ||
-				!recordedMarker ||
-				recordedMarker.type !== "custom" ||
-				!isHindsightAppendEntryData(recordedMarker.data)
-			)
+			if (!recordedMarker || recordedMarker.type !== "custom" || !isHindsightAppendEntryData(recordedMarker.data))
 				throw new Error("Replay build refused an unrelated HTTP request");
-			const parsed: unknown = JSON.parse(scope);
-			if (!Array.isArray(parsed) || typeof parsed[1] !== "string") throw new Error("Replay scope server is invalid");
 			const url = new URL(
 				request instanceof Request ? request.url : request instanceof URL ? request.href : String(request),
 			);
-			if (url.origin !== new URL(parsed[1]).origin)
+			if (url.origin !== new URL(scopeServer).origin)
 				throw new Error("Replay build refused a non-Hindsight HTTP request");
 			const method = init?.method ?? (request instanceof Request ? request.method : "GET");
 			const data = recordedMarker.data;
@@ -208,7 +224,7 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 				const open = data.openOperationCodes.some(codes => replayCodeUnits(codes) === operation);
 				return Response.json({ status: open ? "pending" : "completed", operation_id: operation });
 			}
-			if (method === "PUT" && /\/banks\/[^/]+$/.test(url.pathname)) return Response.json({ bank_id: parsed[2] });
+			if (method === "PUT" && /\/banks\/[^/]+$/.test(url.pathname)) return Response.json({ bank_id: scopeBank });
 			if (method === "POST" && url.pathname.endsWith("/memories"))
 				return data.refused
 					? Response.json({ detail: "Recorded payload refusal" }, { status: 422 })
@@ -220,12 +236,6 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 		for (const physical of scanReplayFile(input.source)) {
 			if (physical.entry.type === "session" || physical.entry.type === "title") continue;
 			const recorded = physical.entry;
-			const scopeRecord = replayScopeRecord(recorded);
-			if (scopeRecord) {
-				scopes.add(scopeRecord.scope);
-				scope ??= scopeRecord.scope;
-				if (scopes.size !== 1) throw new Error("Replay prefix records more than one Hindsight scope");
-			}
 			if (recorded.type === "model_change") {
 				const model = input.modelsBySelector[recorded.model];
 				if (!model) throw new Error(`Replay lacks recorded model capabilities at entry ${physical.line.index}`);
@@ -266,8 +276,8 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 					},
 				);
 			} else if (recorded.type === "custom" && recorded.customType === "hindsight_append") {
-				if (!isHindsightAppendEntryData(recorded.data) || !scope || !activeModel)
-					throw new Error("Replay marker lacks recorded scope or model capabilities");
+				if (!isHindsightAppendEntryData(recorded.data) || !activeModel)
+					throw new Error("Replay marker lacks recorded marker data or model capabilities");
 				if (!session) {
 					auth = createInMemoryAuthStorage();
 					const registry = new ModelRegistry(auth, path.join(input.agentDir, "build-models.yml"), {
@@ -283,24 +293,13 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 						deferRetryFallbackValidation: true,
 						disableExtensionDiscovery: true,
 					});
-					const parts: unknown = JSON.parse(scope);
-					if (
-						!Array.isArray(parts) ||
-						parts[0] !== "hindsight" ||
-						typeof parts[1] !== "string" ||
-						typeof parts[2] !== "string" ||
-						!Array.isArray(parts[3]) ||
-						!parts[3].every(tag => typeof tag === "string") ||
-						!parts[3].includes("project:legion")
-					)
-						throw new Error("Replay recorded Hindsight scope is invalid");
 					const config = loadHindsightConfig(Settings.instance);
 					state = new HindsightSessionState({
 						sessionId: header.id,
-						client: new HindsightApi({ baseUrl: parts[1] }),
-						bankId: parts[2],
-						retainTags: parts[3],
-						config: { ...config, hindsightApiUrl: parts[1] },
+						client: new HindsightApi({ baseUrl: scopeServer }),
+						bankId: scopeBank,
+						retainTags: scopeTags,
+						config: { ...config, hindsightApiUrl: scopeServer },
 						session,
 						banksSet: new Set<string>(),
 					});
@@ -432,8 +431,8 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 				const independentCutId =
 					written.firstKeptEntryId || (through === -1 ? written.id : (branch[through + 1]?.id ?? written.id));
 				const cut = physicalById.get(independentCutId);
-				if (!cut || record.cutEntryId !== independentCutId || !scope)
-					throw new Error(`Replay compaction ${building} record disagrees with its independent physical cut or scope`);
+				if (!cut || record.cutEntryId !== independentCutId)
+					throw new Error(`Replay compaction ${building} record disagrees with its independent physical cut`);
 				const served = branch.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
 				const servedLine = served && physicalById.get(served.id);
 				if (served?.type !== "message" || served.message.role !== "assistant" || !servedLine)
@@ -497,17 +496,6 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 				guardRss("replay record reconstruction");
 			}
 		}
-		if (!scope || scopes.size !== 1) throw new Error("Replay prefix has no unique recorded Hindsight scope");
-		const scopeParts: unknown = JSON.parse(scope);
-		if (
-			!Array.isArray(scopeParts) ||
-			scopeParts[0] !== "hindsight" ||
-			typeof scopeParts[1] !== "string" ||
-			typeof scopeParts[2] !== "string" ||
-			!Array.isArray(scopeParts[3]) ||
-			!scopeParts[3].includes("project:legion")
-		)
-			throw new Error("Replay has no valid recorded Legion Hindsight scope");
 		const chosen =
 			purpose === "smoke"
 				? stops.map(stop => ({
@@ -619,6 +607,12 @@ it.skipIf(!EXPORT)(
 		try {
 			await buildReplayManifest(input);
 		} catch (error) {
+			// The message can quote session data: it stays in the run directory, and the log carries its digest.
+			fs.writeFileSync(
+				path.join(input.runDir, "build-error.txt"),
+				error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error),
+				{ mode: 0o600 },
+			);
 			throw new Error(
 				`Replay build failed: sha256=${new Bun.CryptoHasher("sha256").update(String(error)).digest("hex")}`,
 			);
@@ -898,9 +892,14 @@ const SYNTHETIC_SCOPE = JSON.stringify(["hindsight", "http://bank.invalid", "syn
 
 /**
  * A 1.6 MB session with one compaction for an infra role. Its model change names `recorded` while `served` answers
- * the turn the compaction follows, as a fallback route does without writing a model change.
+ * the turn the compaction follows, as a fallback route does without writing a model change. Its one Hindsight claim
+ * and marker come before the compaction, or after it, as a session's first marker can.
  */
-async function syntheticBuildInput(recorded: Model, served: Model): Promise<{ input: ReplayBuildInput; reply: string }> {
+async function syntheticBuildInput(
+	recorded: Model,
+	served: Model,
+	markerAfterCompaction = false,
+): Promise<{ input: ReplayBuildInput; reply: string }> {
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "replay-build-"));
 	scratch.push(directory);
 	const cwd = path.join(directory, "legion");
@@ -941,30 +940,37 @@ async function syntheticBuildInput(recorded: Model, served: Model): Promise<{ in
 		await manager.ensureOnDisk();
 		for (let index = 0; index < 4; index++)
 			manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
-		const position = manager.appendMessage({ role: "user", content: "Synthetic recorded question.", timestamp: clock });
-		persistAppendClaim(manager, {
-			version: 1,
-			scopeCodes: toCodes(SYNTHETIC_SCOPE),
-			lastEntryCodes: toCodes(position),
-			documentCodes: toCodes("document"),
-			operationCodes: toCodes("operation"),
-			replace: true,
-			parts: ["Synthetic recorded transcript."],
-			sourceTime: clock,
-			sessionIdCodes: toCodes(manager.getSessionId()),
-			metadata: {},
-			entities: [],
+		const position = manager.appendMessage({
+			role: "user",
+			content: "Synthetic recorded question.",
+			timestamp: clock,
 		});
-		manager.appendCustomEntry("hindsight_append", {
-			version: 1,
-			scopeCodes: toCodes(SYNTHETIC_SCOPE),
-			lastEntryCodes: toCodes(position),
-			documentCodes: toCodes("document"),
-			lastOperationCodes: toCodes("operation"),
-			openOperationCodes: [],
-			replaceNext: false,
-			refused: false,
-		});
+		const recordMarker = (): void => {
+			persistAppendClaim(manager, {
+				version: 1,
+				scopeCodes: toCodes(SYNTHETIC_SCOPE),
+				lastEntryCodes: toCodes(position),
+				documentCodes: toCodes("document"),
+				operationCodes: toCodes("operation"),
+				replace: true,
+				parts: ["Synthetic recorded transcript."],
+				sourceTime: clock,
+				sessionIdCodes: toCodes(manager.getSessionId()),
+				metadata: {},
+				entities: [],
+			});
+			manager.appendCustomEntry("hindsight_append", {
+				version: 1,
+				scopeCodes: toCodes(SYNTHETIC_SCOPE),
+				lastEntryCodes: toCodes(position),
+				documentCodes: toCodes("document"),
+				lastOperationCodes: toCodes("operation"),
+				openOperationCodes: [],
+				replaceNext: false,
+				refused: false,
+			});
+		};
+		if (!markerAfterCompaction) recordMarker();
 		const kept = manager.appendMessage({ role: "user", content: "Synthetic kept question.", timestamp: clock });
 		const answer: AssistantMessage = {
 			role: "assistant",
@@ -985,6 +991,7 @@ async function syntheticBuildInput(recorded: Model, served: Model): Promise<{ in
 		};
 		reply = manager.appendMessage(answer);
 		manager.appendCompaction("Synthetic summary.", undefined, kept, 100);
+		if (markerAfterCompaction) recordMarker();
 		await manager.flush();
 		source = manager.getSessionFile();
 	} finally {
@@ -1006,7 +1013,10 @@ async function syntheticBuildInput(recorded: Model, served: Model): Promise<{ in
 			settingsFile,
 			roleSettingsFile,
 			role: { role: "implementer", issue: "REPLAY-1", tree: "REPLAY-1", project: "infra", controller: false },
-			modelsBySelector: { [`${recorded.provider}/${recorded.id}`]: recorded, [`${served.provider}/${served.id}`]: served },
+			modelsBySelector: {
+				[`${recorded.provider}/${recorded.id}`]: recorded,
+				[`${served.provider}/${served.id}`]: served,
+			},
 			recallAnswerFile,
 		},
 	};
@@ -1065,6 +1075,31 @@ it.skipIf(PLUGINS.length === 0 || process.env.OMP_TEST_REPLAY_SYNTHETIC !== "1")
 				index: replyLine.index,
 				selector: servedSelector,
 				descriptorSha256: new Bun.CryptoHasher("sha256").update(JSON.stringify(served)).digest("hex"),
+			});
+		} finally {
+			setSystemTime();
+			resetSettingsForTest();
+		}
+	},
+	60_000,
+);
+
+it.skipIf(PLUGINS.length === 0 || process.env.OMP_TEST_REPLAY_SYNTHETIC !== "1")(
+	"builds a compaction that precedes the session's first Hindsight record with no held position",
+	async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Synthetic first-marker fixture model is unavailable");
+		try {
+			const { input } = await syntheticBuildInput(model, model, true);
+			const manifest = await buildReplayManifest(input);
+			expect(manifest.scope).toBe(SYNTHETIC_SCOPE);
+			expect(manifest.stops).toHaveLength(1);
+			expect(manifest.stops[0]!.position).toMatchObject({
+				position: { kind: "none" },
+				rawPosition: { kind: "none" },
+				markerId: null,
+				pendingId: null,
+				unfinishedId: null,
 			});
 		} finally {
 			setSystemTime();

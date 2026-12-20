@@ -16,7 +16,7 @@ import { assistant } from "../resume-tail-fixture";
 import { ReplayPositionOracle } from "./position-oracle";
 import { scanReplayFile } from "./prefix-storage";
 import type { ReplayCompactionProof, ReplayLine, ReplayManifest, ReplayProcessInput, ReplayStop } from "./contracts";
-import { replayDiscoveryOverlay } from "./network-guard";
+import { replayDiscoveryOverlay } from "./discovery-overlay";
 import { digest } from "./process-observer";
 import {
 	proveReplayCompaction,

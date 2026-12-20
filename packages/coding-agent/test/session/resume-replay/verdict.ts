@@ -12,6 +12,7 @@ import type {
 	ReplayStop,
 	ReplayVerdict,
 	RequestEvent,
+	StorageEvent,
 } from "./contracts";
 import { attributeThrows, isWithinOperation, operationParents } from "./fences";
 import { replayModelKey, replayModelsDevCatalog } from "./network-guard";
@@ -38,6 +39,46 @@ function externalFailure(failure: ReplayFailure, code: string, stop: number): Re
 		eventOrder: failure.eventOrder,
 		digest: sha256(JSON.stringify(failure)),
 	};
+}
+
+/** A way's append operations outside compaction, and the storage events that ran within them. */
+function appendStorage(
+	events: readonly ReplayEvent[],
+	parents: ReadonlyMap<number, number>,
+): { operations: number[]; reads: StorageEvent[] } {
+	const operations = events
+		.filter(
+			event =>
+				event.kind === "operation" &&
+				event.point === "begin" &&
+				event.phase !== "compaction" &&
+				(event.name === "hindsight.append" ||
+					event.name === "hindsight.retain" ||
+					(event.reducer === "core.memory-transcript" && event.phase === "retain")),
+		)
+		.map(event => event.operation);
+	const reads = events.filter(
+		(event): event is StorageEvent =>
+			event.kind === "storage" &&
+			operations.some(operation => isWithinOperation(event.operation, operation, parents)),
+	);
+	return { operations, reads };
+}
+
+/** The accounting's classification of each storage read begun among `reads`, by cause: the reads and their bytes. */
+function appendReadCauses(
+	reads: readonly StorageEvent[],
+	accounting: ReplayAccounting,
+): Record<string, { reads: number; bytes: number }> {
+	const begun = new Set(reads.flatMap(event => (event.point === "begin" ? [event.readId] : [])));
+	const causes: Record<string, { reads: number; bytes: number }> = {};
+	for (const read of accounting.reads) {
+		if (!begun.has(read.readId)) continue;
+		const cause = (causes[read.cause] ??= { reads: 0, bytes: 0 });
+		cause.reads++;
+		cause.bytes += read.bytes;
+	}
+	return causes;
 }
 
 async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: ReplayVerdictRun): Promise<ReplayFailure[]> {
@@ -133,7 +174,10 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 				(event.name !== "spawn" && event.name !== "stream-mismatch" && !event.ok))
 		)
 			fail(
-				event.name === "network-refused" || event.name === "retain-failed" || event.name === "listener-hold-expired"
+				event.name === "network-refused" ||
+					event.name === "retain-failed" ||
+					event.name === "listener-hold-expired" ||
+					event.name === "entry-id-collision"
 					? event.name
 					: "status-refused",
 				event,
@@ -445,6 +489,7 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 			event.phase !== "compaction",
 	);
 	if (markerWrites.length === 0) fail("turn-marker-missing");
+	let writeMarkers = 0;
 	for (const event of markerWrites) {
 		if (event.kind !== "write") continue;
 		if (event.scopeDigest !== scopeDigest || !event.entryFile) {
@@ -459,35 +504,35 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 			if (
 				!isHindsightAppendEntryData(data) ||
 				data.scopeCodes.map(code => String.fromCharCode(code)).join("") !== manifest.scope ||
-				!data.entities ||
-				data.entityClaims === undefined ||
-				data.refused ||
-				!claimOperations.has(data.lastOperationCodes.map(code => String.fromCharCode(code)).join(""))
-			)
+				data.refused
+			) {
 				fail("turn-marker-invalid", event);
+				continue;
+			}
+			// A marker without entities only restates the document's state, which may name an earlier turn's
+			// operation; the guard above already refused entities without their claim count.
+			if (data.entities === undefined) continue;
+			if (claimOperations.has(data.lastOperationCodes.map(code => String.fromCharCode(code)).join("")))
+				writeMarkers++;
+			else fail("turn-marker-invalid", event);
 		} catch {
 			fail("turn-marker-snapshot-invalid", event);
 		}
 	}
-	const appendOperations = events
-		.filter(
-			event =>
-				event.kind === "operation" &&
-				event.point === "begin" &&
-				event.phase !== "compaction" &&
-				(event.name === "hindsight.append" ||
-					event.name === "hindsight.retain" ||
-					(event.reducer === "core.memory-transcript" && event.phase === "retain")),
-		)
-		.map(event => event.operation);
-	const appendReads = events.filter(
-		event =>
-			event.kind === "storage" &&
-			appendOperations.some(operation => isWithinOperation(event.operation, operation, parents)),
-	);
-	// The full reference loads every entry, so its append reads from memory and has no storage reads to lease-check.
-	if (result.way === "partial" && (appendOperations.length === 0 || appendReads.length === 0))
-		fail("append-read-evidence-missing");
+	if (markerWrites.length > 0 && writeMarkers === 0) fail("turn-write-marker-missing");
+	const { operations: appendOperations, reads: appendReads } = appendStorage(events, parents);
+	// A partial append need not read storage: what it sends is compared with the full way's, so only an append
+	// operation is required, and each storage read it does make must hold the confirmed lease below.
+	if (result.way === "partial" && appendOperations.length === 0) fail("append-read-evidence-missing");
+	// Stop selection names a stop whose held position lies before the cut: its append window starts among entries the
+	// partial open left out, so the partial way must stream them, as a read the accounting classifies as the
+	// position's stream; a read of the document's claims, a named line or an unfinished claim is no such read.
+	if (
+		result.way === "partial" &&
+		stop.selectionReasons.includes("held-position-before-cut") &&
+		!Object.hasOwn(appendReadCauses(appendReads, accounting), "position-stream")
+	)
+		fail("append-stretch-not-streamed");
 	if (appendReads.length > 0) {
 		const first = appendReads[0]!;
 		const last = appendReads.at(-1)!;
@@ -518,8 +563,7 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 			)
 		)
 			fail("append-lease-unconfirmed", first);
-		for (const event of appendReads)
-			if (event.kind === "storage" && event.claimId !== claim) fail("append-lease-claim-mismatch", event);
+		for (const event of appendReads) if (event.claimId !== claim) fail("append-lease-claim-mismatch", event);
 		for (const event of events)
 			if (
 				event.kind === "claim" &&
@@ -823,7 +867,10 @@ export function verdictForReceipts(input: ReplayReceiptInput): ReplayVerdict {
 		if (stop.recordBytes <= 0 || stop.recordBytes >= 256 * 1024 || stop.idSetBytes <= 0)
 			failures.push({ code: "manifest-record-invalid", stop: stop.k });
 		// The stop's model is the descriptor of the message that served the turn before its compaction, as the build recorded it.
-		if (stop.modelSource.selector !== `${stop.model.provider}/${stop.model.id}` || stop.modelSource.descriptorSha256 !== sha256(JSON.stringify(stop.model)))
+		if (
+			stop.modelSource.selector !== `${stop.model.provider}/${stop.model.id}` ||
+			stop.modelSource.descriptorSha256 !== sha256(JSON.stringify(stop.model))
+		)
 			failures.push({ code: "manifest-model-source-invalid", stop: stop.k });
 	}
 	if (Object.values(manifest.exactRefusals).some(count => count !== 0))
@@ -959,6 +1006,23 @@ export function reportForReplay(input: ReplayVerdictInput, verdict: ReplayVerdic
 			databaseSessionFetches: run.accounting.databaseSessionFetches,
 			databaseMetadataRows: run.accounting.databaseMetadataRows,
 			boundaryBytes: run.accounting.boundaryBytes,
+		});
+		let appendReads: StorageEvent[] | null = null;
+		try {
+			appendReads = appendStorage(run.events, operationParents(run.events)).reads;
+		} catch {
+			// Conflicting operation parents fail the run in its verdict; the row then names no reads.
+		}
+		const causes = appendReads === null ? null : appendReadCauses(appendReads, run.accounting);
+		rows.push({
+			kind: "append-reads",
+			process: run.result.process,
+			stop: run.result.stop,
+			way: run.result.way,
+			streamed: causes === null ? null : Object.hasOwn(causes, "position-stream"),
+			reads: appendReads === null ? null : appendReads.filter(event => event.point === "begin").length,
+			bytes: appendReads === null ? null : appendReads.reduce((sum, event) => sum + (event.returned?.bytes ?? 0), 0),
+			causes,
 		});
 		for (const read of run.accounting.reads)
 			rows.push({
