@@ -175,7 +175,6 @@ console.log(JSON.stringify(outcomes));
 					HOME: dir,
 					TMPDIR: dir,
 					OMP_REPLAY_PROCESS_INPUT: inputFile,
-					OMP_TEST_REPLAY_RSS_LIMIT_MIB: "2048",
 				},
 				stdout: "pipe",
 				stderr: "pipe",

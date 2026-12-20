@@ -523,19 +523,6 @@ const commands = setInterval(() => {
 		);
 }, 10);
 commands.unref();
-// The child stops itself below the pod's memory guard (the runner passes OMP_TEST_REPLAY_RSS_LIMIT_MIB), with a named
-// failure in its confined stderr, instead of the pod killing it.
-const rssLimitBytes = Number(process.env.OMP_TEST_REPLAY_RSS_LIMIT_MIB) * 1024 * 1024;
-if (!(rssLimitBytes > 0)) throw new Error("replay-rss-limit-missing");
-const rssGuard = setInterval(() => {
-	const rss = process.memoryUsage().rss;
-	if (rss <= rssLimitBytes) return;
-	process.stderr.write(
-		`replay-rss-limit-child: ${Math.floor(rss / 1048576)} MiB over ${rssLimitBytes / 1048576} MiB\n`,
-	);
-	process.exit(75);
-}, 250);
-rssGuard.unref();
 process.on("exit", () => {
 	observer.flushMismatches();
 	observer.emit({ kind: "status", name: "process-end", ok: true });

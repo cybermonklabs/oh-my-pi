@@ -719,6 +719,15 @@ describe("replay verdict admission", () => {
 			expect(await failureCodes(input)).toContain("process-incomplete");
 		},
 	);
+	it.each(["child", "parent"] as const)("names a way stopped past the RSS limit by its %s", async stopped => {
+		const input = await fixture();
+		const result = input.runs[0]!.result;
+		result.completed = false;
+		result.rssLimit = { process: stopped, rssBytes: 7001 * 1048576, limitBytes: 7000 * 1048576 };
+		const codes = await failureCodes(input);
+		expect(codes).toContain(`process-rss-limit-${stopped}`);
+		expect(codes).toContain("process-incomplete");
+	});
 	it.each(["wrong-record", "wrong-cut", "tail-rule", "clock", "digest"])("rejects %s admission", async control => {
 		const input = await fixture();
 		replaceEvent(

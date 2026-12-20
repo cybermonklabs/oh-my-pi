@@ -308,6 +308,7 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 	};
 	if (!result.completed || result.exitCode !== 0 || result.signal !== null || result.timedOut)
 		fail("process-incomplete");
+	if (result.rssLimit) fail(`process-rss-limit-${result.rssLimit.process}`);
 	if (!result.databaseDropped) fail("database-not-dropped");
 	// Every way reads its stored session back after the child exits; a rewrite the observer never saw shows only there.
 	if (result.storedBytes !== "matched")

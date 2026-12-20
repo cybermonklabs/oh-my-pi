@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ptree } from "@oh-my-pi/pi-utils";
 import { ModelsConfigFile } from "../../../src/config/models-config";
 import { RESUME_RECORD_MAX_BYTES, recordWithinCap } from "../../../src/session/resume-record";
 import type { ResumeRecord } from "../../../src/session/session-entries";
@@ -16,6 +17,7 @@ import {
 	replayPluginRoot,
 	replayPresentedModel,
 	replaySessionFile,
+	watchReplayRss,
 	writeReplayModelsConfig,
 } from "./process-runner";
 
@@ -149,4 +151,58 @@ it("keeps a child's stderr by its length and digest, and its text only under the
 	});
 	await keepReplayStderr(new Response(text).body!, dir, "warm", true);
 	expect(await Bun.file(path.join(dir, "warm.log")).text()).toBe(text);
+});
+
+const MIB = 1024 * 1024;
+
+// A full open or a record built from every entry holds the child's event loop for minutes, so its own interval guard
+// never runs; the parent's sampler must stop it there. Like the CLI, the child handles SIGTERM, which a held event
+// loop never runs: only the hard kill stops it.
+it("stops a child past the limit while a synchronous loop holds its event loop, and names the sample", async () => {
+	const child = ptree.spawn(
+		[
+			process.execPath,
+			"-e",
+			'process.on("SIGTERM", () => {}); const held = Buffer.alloc(512 * 1024 * 1024, 1); const until = Date.now() + 30_000; while (Date.now() < until) held[0]++;',
+		],
+		{ stdin: "ignore" },
+	);
+	const watch = watchReplayRss(child.proc.pid, 256 * MIB, () => child.kill(undefined, -1));
+	const started = performance.now();
+	const code = await child.exited;
+	watch.close();
+	expect(code).toBe(137);
+	expect(performance.now() - started).toBeLessThan(15_000);
+	expect(watch.overLimitBytes).toBeGreaterThan(256 * MIB);
+	expect(watch.peakBytes).toBeGreaterThanOrEqual(watch.overLimitBytes!);
+});
+
+// The sampler reads /proc on a real 250 ms timer, so the child holds its memory for several ticks before it exits.
+it("leaves a child under the limit to its own exit and keeps its peak", async () => {
+	const child = ptree.spawn(
+		[process.execPath, "-e", "const held = Buffer.alloc(64 * 1024 * 1024, 1); setTimeout(() => held[0]++, 1500);"],
+		{ stdin: "ignore" },
+	);
+	let stops = 0;
+	const watch = watchReplayRss(child.proc.pid, 4096 * MIB, () => stops++);
+	const code = await child.exited;
+	watch.close();
+	expect(code).toBe(0);
+	expect(stops).toBe(0);
+	expect(watch.overLimitBytes).toBeNull();
+	expect(watch.peakBytes).toBeGreaterThan(64 * MIB);
+});
+
+// The runner watches its own resident set too, through the seed and the whole way. The sampler runs on a real 250 ms
+// timer, so the test holds the memory for several ticks.
+it("watches this process and calls stop once when it passes the limit", async () => {
+	const limit = process.memoryUsage().rss + 128 * MIB;
+	let stops = 0;
+	const watch = watchReplayRss(process.pid, limit, () => stops++);
+	const held = Buffer.alloc(256 * MIB, 1);
+	await Bun.sleep(1000);
+	watch.close();
+	expect(held[0]).toBe(1);
+	expect(stops).toBe(1);
+	expect(watch.overLimitBytes).toBeGreaterThan(limit);
 });
