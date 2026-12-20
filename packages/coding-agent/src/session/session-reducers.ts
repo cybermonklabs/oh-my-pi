@@ -486,7 +486,7 @@ export function foldSessionReducer<State, Answer, Query>(
 	path: readonly SessionEntry[],
 	base: ReducerResumeBase | undefined,
 ): State {
-	const state = startState(reducer, base?.record.reducers) as State;
+	const state = startState(reducer, reducer.id === "core.model-context" ? undefined : base?.record.reducers) as State;
 	if (reducer.scope === "path") {
 		const from = base ? path.findIndex(entry => entry.id === base.record.cutEntryId) : 0;
 		for (let index = Math.max(from, 0); index < path.length; index++)
