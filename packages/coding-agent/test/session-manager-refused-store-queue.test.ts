@@ -16,9 +16,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SqlSessionStorage, type SqlSessionStorageResult } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { until } from "./helpers/fake-clock";
 import {
 	assistant,
 	type FullDisk,
@@ -29,7 +30,6 @@ import {
 	RefusingSqlClient,
 	storedIds,
 	storedSqlContent,
-	until,
 } from "./helpers/refusing-session-stores";
 
 const tempDirs: TempDir[] = [];
@@ -88,6 +88,19 @@ function claimFree(sessionId: string): boolean {
 
 function storedFile(file: string): string[] {
 	return fs.existsSync(file) ? storedIds(fs.readFileSync(file, "utf8")) : [];
+}
+
+/**
+ * A {@link RefusingSqlClient} whose every statement runs `turnsPerStatement` event-loop turns after it is asked,
+ * as a networked store answers after other work has run: how many turns a send spans is the store's, not the code's.
+ */
+class SlowSqlClient extends RefusingSqlClient {
+	turnsPerStatement = 0;
+
+	override async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+		for (let turn = 0; turn < this.turnsPerStatement; turn++) await nextTurn();
+		return super.unsafe(query, values);
+	}
 }
 
 describe("a session the store refused is sent again once another session's write lands", () => {
@@ -256,7 +269,7 @@ describe("a session the store refused is sent again once another session's write
 	});
 
 	it("each landed write starts one send, in queue order, and a refused one goes to the back; once the store accepts, one landed write drains the queue", async () => {
-		const client = new RefusingSqlClient(new SQL("sqlite::memory:"));
+		const client = new SlowSqlClient(new SQL("sqlite::memory:"));
 		const storage = await SqlSessionStorage.create({ client });
 		const children: SessionManager[] = [];
 		for (const name of ["A", "B", "C"]) children.push(await openSqlChild(storage, name));
@@ -276,12 +289,16 @@ describe("a session the store refused is sent again once another session's write
 				.map(write => path.basename(write))
 				.filter((name, index, all) => index === 0 || all[index - 1] !== name);
 		client.writes.splice(0);
+		// Each statement from here runs 100 turns late: the waits below hold on the events they name, never on a count of turns.
+		client.turnsPerStatement = 100;
 
 		const parent = SessionManager.create("/cwd", path.resolve("/sessions/main"), storage);
 		for (let landed = 1; landed <= 4; landed++) {
 			parent.appendMessage(assistant(`landed write ${landed}`));
 			await until(() => sends().length >= landed, `the send of landed write ${landed}`);
-			// The refused send settles in the microtasks after its write failed.
+			// The refused send has settled once the store has no write in flight (the read-back after its refused write
+			// holds one) and the microtasks after that have run.
+			await storage.drain();
 			await nextTurn();
 		}
 		expect(sends()).toEqual(["A.jsonl", "B.jsonl", "C.jsonl", "A.jsonl"]);
@@ -289,7 +306,7 @@ describe("a session the store refused is sent again once another session's write
 		client.refusal = undefined;
 		client.writes.splice(0);
 		parent.appendMessage(assistant("the store accepts writes"));
-		await until(() => sends().length >= 3, "every held transcript sent");
+		await until(() => children.every(child => !child.holdsTranscript()), "every held transcript sent");
 		await storage.drain();
 		expect(sends()).toEqual(["B.jsonl", "C.jsonl", "A.jsonl"]);
 		for (const [i, child] of children.entries()) {

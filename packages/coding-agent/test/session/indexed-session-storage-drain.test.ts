@@ -15,7 +15,8 @@ import {
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { nextTurn, until } from "../helpers/refusing-session-stores";
+import { until } from "../helpers/fake-clock";
+import { nextTurn } from "../helpers/refusing-session-stores";
 
 /** An in-memory backend whose writes to `failing` fail while it is set. */
 class PathFailingBackend implements SessionStorageBackend {

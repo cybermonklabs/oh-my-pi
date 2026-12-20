@@ -257,15 +257,3 @@ export function nextTurn(): Promise<void> {
 	setImmediate(resolve);
 	return promise;
 }
-
-/**
- * Yield to the event loop until `done()` holds, at most `turns` times; a counted wait, never a timed
- * one. Throws naming `what` when it never holds.
- */
-export async function until(done: () => boolean, what: string, turns = 2000): Promise<void> {
-	for (let turn = 0; turn < turns; turn++) {
-		if (done()) return;
-		await nextTurn();
-	}
-	if (!done()) throw new Error(`never happened within ${turns} event-loop turns: ${what}`);
-}

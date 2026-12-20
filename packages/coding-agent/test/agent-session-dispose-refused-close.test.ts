@@ -22,7 +22,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
-import { assistant, type FullDisk, fsError, heldIds, installFullDisk, until } from "./helpers/refusing-session-stores";
+import { until } from "./helpers/fake-clock";
+import { assistant, type FullDisk, fsError, heldIds, installFullDisk } from "./helpers/refusing-session-stores";
 
 const PROVIDER_SESSION_ID = "pooled-provider-session";
 
