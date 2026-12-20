@@ -157,10 +157,12 @@ export function writeFileAtomicallySync(filePath: string, content: string, mode:
  *   before each copy, and throws to refuse the move, which then leaves both
  *   paths as they were. A source that changed while it was copied is copied
  *   again, so the caller bounds the attempts.
- * - `lock` runs the last step, synchronous, under the source's publish lock: a
- *   check that the source is still the file copied, the link at `destination`
- *   (which never replaces a file there) and the source's removal, so no writer
- *   that takes that lock can put a file at the source in between.
+ * - `lock` runs the last step, synchronous, under the caller's locks of both
+ *   paths: a check that the source is still the file copied, the link at
+ *   `destination` (which never replaces a file there), the source's removal or,
+ *   when that fails, the link's undoing, and `moved`. No writer that takes the
+ *   source's lock can put a file at the source in between, and none that takes
+ *   the destination's can put one at `destination` that the undoing removes.
  * - `moved` gets the stats of the copy, taken by its private staging name in that
  *   step before the link: the file at `destination` once it is linked, which no
  *   file renamed over `destination` afterwards can stand in for.

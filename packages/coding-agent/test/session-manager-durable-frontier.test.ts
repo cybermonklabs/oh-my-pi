@@ -33,8 +33,8 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 
 /**
  * Fails full-journal publishes on demand, can park the next atomic one, the
- * next drain, or the next session-file unlink once it took effect, and can
- * park the next session delete and then fail it; appends are untouched.
+ * next drain, or the next session delete once its session file is gone, and
+ * can park the next session delete and then fail it; appends are untouched.
  */
 class ControlledRewriteStorage extends FileSessionStorage {
 	/** Every full rewrite fails while set. */
@@ -54,20 +54,26 @@ class ControlledRewriteStorage extends FileSessionStorage {
 	#parkedUnlink: { started: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
 	#parkedDrain: { started: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
 
-	/** Park the next session-file unlink once it has taken effect, until `release()`; `started` resolves then. */
+	/** Park the next session delete once its session file is gone, until `release()`; `started` resolves then. */
 	parkAfterNextUnlink(): { started: Promise<void>; release: () => void } {
 		const parked = { started: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
 		this.#parkedUnlink = parked;
 		return { started: parked.started.promise, release: () => parked.release.resolve() };
 	}
 
-	override async unlink(fpath: string): Promise<void> {
-		await super.unlink(fpath);
+	/** The storage's delete of `sessionPath`, parked once the file is gone when {@link parkAfterNextUnlink} asked. */
+	async #deleteParkedAfterUnlink(sessionPath: string): Promise<void> {
 		const parked = this.#parkedUnlink;
-		if (!parked || !fpath.endsWith(".jsonl")) return;
+		if (!parked) return super.deleteSessionWithArtifacts(sessionPath);
 		this.#parkedUnlink = undefined;
-		parked.started.resolve();
-		await parked.release.promise;
+		try {
+			await super.deleteSessionWithArtifacts(sessionPath);
+		} finally {
+			if (!fs.existsSync(sessionPath)) {
+				parked.started.resolve();
+				await parked.release.promise;
+			}
+		}
 	}
 
 	/** Park the next drain until `release()`; `started` resolves once it waits. */
@@ -130,11 +136,11 @@ class ControlledRewriteStorage extends FileSessionStorage {
 
 	override async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
 		const parked = this.#parkedDelete;
-		if (!parked) return super.deleteSessionWithArtifacts(sessionPath);
+		if (!parked) return this.#deleteParkedAfterUnlink(sessionPath);
 		this.#parkedDelete = undefined;
 		parked.started.resolve();
 		await parked.release.promise;
-		if (!parked.fail) return super.deleteSessionWithArtifacts(sessionPath);
+		if (!parked.fail) return this.#deleteParkedAfterUnlink(sessionPath);
 		throw Object.assign(new Error("EACCES: synthetic unlink failure"), { code: "EACCES" });
 	}
 

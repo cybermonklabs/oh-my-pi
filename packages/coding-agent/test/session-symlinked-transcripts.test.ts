@@ -5,7 +5,7 @@
  * `omp --session-dir <dir> --resume <id>` found nothing where a hardlink, or
  * a copy, resumed the very same bytes.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -17,7 +17,7 @@ import {
 	listSessions,
 	resolveResumableSession,
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, SessionLockError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 const SESSION_ID = "0198aaaa-0000-7000-8000-000000000001";
 const SESSION_NAME = `2026-10-15T00-00-00-000Z_${SESSION_ID}.jsonl`;
@@ -185,4 +185,44 @@ describe("resuming through a symlinked transcript", () => {
 		expect(await fs.promises.readFile(real, "utf8")).toContain(`"id":"a2"`);
 		expect((await fs.promises.lstat(link)).isSymbolicLink()).toBe(true);
 	});
+
+	// The rewrite renames its staged body over the referent, so an append that lands in the referent while the rewrite
+	// holds its publish lock is erased by that rename: the append through the link takes the referent's lock too.
+	it.skipIf(!symlinksAvailable)(
+		"appends through the link only while no rewrite holds the referent's lock",
+		async () => {
+			const storage = new FileSessionStorage();
+			// Another process's writer, opened on the link before the rewrite.
+			const writer = new FileSessionStorage().openWriter(link);
+			const appendSync = writer.appendSync?.bind(writer);
+			if (!appendSync) throw new Error("File writer must expose appendSync");
+			const line = `${JSON.stringify({ type: "message", id: "a3" })}\n`;
+			const rewritten = `${await fs.promises.readFile(link, "utf8")}${JSON.stringify({ type: "message", id: "a1" })}\n`;
+			let appended: unknown = "not attempted";
+			const renameSync = storage.renameSync.bind(storage);
+			const rename = spyOn(storage, "renameSync").mockImplementation((source, target) => {
+				try {
+					appendSync(line);
+					appended = "landed";
+				} catch (error) {
+					appended = error;
+				}
+				renameSync(source, target);
+			});
+			storage.writeTextSync(link, rewritten);
+			rename.mockRestore();
+
+			// What the append was told landed is in the transcript once the rewrite landed.
+			expect((await fs.promises.readFile(real, "utf8")).includes(line)).toBe(appended === "landed");
+			// It was told nothing landed because the rewrite held the lock it takes.
+			expect(appended).toBeInstanceOf(SessionLockError);
+			await expect(writer.close()).rejects.toBeInstanceOf(SessionLockError);
+			// Once the rewrite let the lock go, an append through the link follows the rewritten body.
+			const after = new FileSessionStorage().openWriter(link);
+			after.appendSync?.(line);
+			await after.close();
+			expect(await fs.promises.readFile(real, "utf8")).toBe(`${rewritten}${line}`);
+			expect((await fs.promises.lstat(link)).isSymbolicLink()).toBe(true);
+		},
+	);
 });

@@ -7,7 +7,7 @@ import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-en
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager, WRITE_CONFLICT_READ } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { stripOuterDoubleQuotes } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
@@ -198,12 +198,15 @@ describe("SessionManager.moveTo", () => {
 				session.appendMessage({ role: "user", content: "during staged copy", timestamp: 2 });
 			}
 		});
+		const reads = SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0;
 		try {
 			await session.moveTo(cwdB);
 		} finally {
 			renameSpy.mockRestore();
 			copySpy.mockRestore();
 		}
+		// The append publishes the source as this session's own file, which the next copy's check expects: no read.
+		expect((SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0) - reads).toBe(0);
 		const entries = await loadEntriesFromFile(session.getSessionFile()!);
 		expect(
 			entries.some(

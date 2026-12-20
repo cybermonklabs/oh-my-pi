@@ -7,7 +7,7 @@ import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-en
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { writeTerminalBreadcrumb } from "@oh-my-pi/pi-coding-agent/session/session-paths";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, SessionLockError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getTerminalId } from "@oh-my-pi/pi-tui";
 import { getConfigRootDir, getTerminalSessionsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 
@@ -186,6 +186,34 @@ describe("SessionManager.continueRecent relocation", () => {
 			// Startup goes on, and the owner's file is not moved out from under it.
 			expect(resumed.getSessionFile()).not.toBe(oldFile);
 			expect(fs.existsSync(oldFile)).toBe(true);
+		} finally {
+			await resumed.close();
+		}
+	});
+
+	it("starts without re-rooting when another process holds the moved session's publish lock past the wait", async () => {
+		const session = SessionManager.create(cwdA);
+		session.appendMessage({ role: "user", content: "before move", timestamp: 1 });
+		session.appendMessage(makeAssistantMessage());
+		await session.flush();
+		const oldFile = session.getSessionFile();
+		if (!oldFile) throw new Error("Expected persisted session file");
+		await session.close();
+		writeBreadcrumb(cwdA, oldFile);
+		await renameProjectDir(cwdA, cwdB);
+
+		// The move's rename meets the source's publish lock, which another process holds past the wait.
+		class LockedSourceStorage extends FileSessionStorage {
+			override rename(from: string): Promise<void> {
+				return Promise.reject(new SessionLockError(from, "held by another process past the wait"));
+			}
+		}
+		const resumed = await SessionManager.continueRecent(cwdB, undefined, new LockedSourceStorage());
+		try {
+			expect({ moved: resumed.getSessionFile() === oldFile, kept: fs.existsSync(oldFile) }).toEqual({
+				moved: false,
+				kept: true,
+			});
 		} finally {
 			await resumed.close();
 		}

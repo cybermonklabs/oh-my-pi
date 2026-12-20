@@ -2,9 +2,11 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
 	MemorySessionStorage,
 	type SessionStorage,
+	type SessionStorageStat,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
@@ -47,6 +49,35 @@ class ChunkedLandingStorage extends MemorySessionStorage {
 		await this.releaseAtomic.promise;
 		this.writeTextSync(path, content);
 	}
+}
+
+/**
+ * {@link ChunkedLandingStorage} that runs `between` as soon as the read that follows its arming has measured what it
+ * read: inside the read-back of a superseded publish, before that read records anything.
+ */
+class ChunkedLandingThenWrite extends ChunkedLandingStorage {
+	between: (() => void) | undefined;
+	#reading = false;
+
+	override async *readChunks(path: string, fromByte = 0, view?: "stored", maxBytes?: number) {
+		if (this.between) this.#reading = true;
+		yield* super.readChunks(path, fromByte, view, maxBytes);
+	}
+
+	override statSync(path: string): SessionStorageStat {
+		const stat = super.statSync(path);
+		const between = this.between;
+		if (this.#reading && between) {
+			this.between = undefined;
+			this.#reading = false;
+			queueMicrotask(between);
+		}
+		return stat;
+	}
+}
+
+function userTurn(content: string) {
+	return { role: "user" as const, content, timestamp: 1 };
 }
 
 describe("a superseded atomic publish", () => {
@@ -99,6 +130,54 @@ describe("a superseded atomic publish", () => {
 		await sessionManager.rewriteEntries();
 		expect(storage.atomicExpectedSizes[publishes]).toBe(Buffer.byteLength(landed, "utf8"));
 		await sessionManager.close();
+	});
+
+	it("records nothing from that read-back when a synchronous rewrite of its own at the size it read lands before the record", async () => {
+		const storage = new ChunkedLandingThenWrite();
+		const manager = SessionManager.create("/cwd", "/sessions", storage, { suppressBreadcrumb: true });
+		await manager.ensureOnDisk();
+		const pad = manager.appendCustomEntry("a-pad", { pad: "p".repeat(4096) });
+		manager.appendMessage(userTurn("seed"));
+		await manager.flush();
+		const file = manager.getSessionFile()!;
+		// The bytes the two entries recorded later take, measured on ones of the same shape recorded before.
+		const sizeBefore = storage.statSync(file).size;
+		manager.appendCustomEntry("during_rewrite", { data: "x" });
+		manager.appendMessage(userTurn("written synchronously during the read-back"));
+		await manager.flush();
+		const laterBytes = storage.statSync(file).size - sizeBefore;
+
+		// The parked rewrite publishes the entries the file holds now, at its size.
+		const landedSize = storage.statSync(file).size;
+		storage.parkNextAtomic = true;
+		const rewrite = manager.rewriteEntries();
+		await storage.atomicParked.promise;
+		// A synchronous rewrite supersedes the parked publish, which then lands over it.
+		manager.appendCustomEntry("during_rewrite", { data: "x" });
+		manager.flushSync();
+		storage.between = () => {
+			// An in-place edit gives up the bytes of the two entries, so the rewrite that publishes them leaves the size
+			// the read-back read.
+			manager.updateEntryBody(pad, entry => {
+				if (entry.type === "custom") entry.data = { pad: "p".repeat(4096 - laterBytes) };
+			});
+			manager.appendMessage(userTurn("written synchronously during the read-back"));
+			manager.flushSync();
+		};
+		storage.releaseAtomic.resolve();
+		await rewrite;
+		const sameSize = storage.statSync(file).size === landedSize;
+		manager.appendMessage(userTurn("the next turn"));
+		await manager.flush();
+		const stored = parseSessionContent((await storage.readText(file))!).entries.slice(1);
+		const held = manager.getEntries();
+		await manager.close();
+
+		expect({
+			armed: storage.between === undefined,
+			sameSize,
+			fullRead: stored.map(entry => entry.id).join() === held.map(entry => entry.id).join(),
+		}).toEqual({ armed: true, sameSize: true, fullRead: true });
 	});
 });
 

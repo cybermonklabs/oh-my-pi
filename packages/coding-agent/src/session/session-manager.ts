@@ -262,6 +262,7 @@ import {
 	SESSION_HEADER_PREFIX_BYTES,
 	type SessionClaimHolder,
 	SessionLeaseLostError,
+	SessionLockError,
 	SessionMoveUnstableError,
 	SessionReadConflictError,
 	type SessionStorage,
@@ -1272,10 +1273,12 @@ interface SessionManagerStateSnapshot {
 	 */
 	durable: { count: number; size: number } | undefined;
 	/**
-	 * The wanted revision the file the manager expected then carried, when it carried every change counted then: a
-	 * restore that finds that file still expected at the size it had, carrying that revision, owes it nothing.
+	 * The wanted revision the file the manager expected then carried, which only a whole write or a read changes: a
+	 * restore that still finds that file carrying it knows the file's body is the one the capture found, appends aside.
 	 */
 	heldRevision: number | undefined;
+	/** Whether that file carried every change counted then. */
+	owedNothing: boolean;
 	draftOnlySessionCleanupArmed: boolean;
 	fallbackRuntimeOnly: boolean;
 	/** Stashed sibling family candidate; moveTo drops it, so a rollback must restore it. */
@@ -3715,10 +3718,14 @@ export class SessionManager {
 	/**
 	 * The options of a whole write of `body` to `target`: its precondition, the file this manager expects there, and a
 	 * report that adopts the file the write left as this manager's own, under the store's publish lock, before the
-	 * write returns. `published()` gives that file once reported. `landed()` gives what the acknowledgement of a write
-	 * that landed records: the reported file, or, from a storage that reported none, {@link ExpectedFileSlot.unreported},
-	 * adopted then; `undefined` once a write of this manager's (the disk epoch) or a restore (the entry generation) ran
-	 * since these options were made, which the acknowledgement then says nothing about.
+	 * write returns. `published()` gives that file once reported. `landed(proven)` gives what the acknowledgement of a
+	 * write that landed records: `proven`, the file a read found holding the body when the acknowledgement failed, else
+	 * the reported file, or, from a storage that reported none, {@link ExpectedFileSlot.unreported}, adopted then; and
+	 * `undefined` once a later write of this manager's or a restore ran since these options were made, which the
+	 * acknowledgement then says nothing about. Which later write counts depends on the store: one that lands writes as
+	 * they are made counts any (the disk epoch); one that defers its publishes lands them in the order they were made,
+	 * so only a later deferred publish (the deferred publish generation, which `issueDeferred()` takes for this write)
+	 * supersedes this one there. A restore (the entry generation) supersedes it on both.
 	 */
 	#wholeWriteOptions(
 		target: string,
@@ -3726,23 +3733,41 @@ export class SessionManager {
 	): {
 		options: SessionStorageWriteOptions;
 		published: () => ExpectedFile | undefined;
-		landed: () => ExpectedFile | undefined;
+		landed: (proven?: ExpectedFile) => ExpectedFile | undefined;
+		issueDeferred: () => number;
 	} {
 		const epoch = this.#diskEpoch;
+		let deferred = this.#deferredPublishGen;
 		let published: ExpectedFile | undefined;
 		const options = this.#expected.writeOptions(target, next => {
 			published = next;
 			this.#adopt(next, "own", this.#revisionOf(body, target));
 		});
-		const landed = (): ExpectedFile | undefined => {
-			if (this.#diskEpoch !== epoch || body.stamp.generation !== this.#entriesGeneration) return undefined;
+		const landed = (proven?: ExpectedFile): ExpectedFile | undefined => {
+			const superseded = this.#storage.defersSyncPublish
+				? this.#deferredPublishGen !== deferred
+				: this.#diskEpoch !== epoch;
+			if (superseded || body.stamp.generation !== this.#entriesGeneration) return undefined;
+			if (proven) return proven;
 			if (published) return published;
 			const next = this.#expected.unreported(this.#storage, target, body.bytes, true);
 			return this.#adopt(next, next.origin === "unknown" ? "unknown" : "own", this.#revisionOf(body, target))
 				? next
 				: undefined;
 		};
-		return { options, published: () => published, landed };
+		const issueDeferred = (): number => {
+			deferred = ++this.#deferredPublishGen;
+			return deferred;
+		};
+		return { options, published: () => published, landed, issueDeferred };
+	}
+
+	/**
+	 * Whether no write of this manager's (the disk epoch) and no restore (the entry generation) ran since `epoch` and
+	 * `generation` were read: a read records what it found only then.
+	 */
+	#nothingWrittenSince(epoch: number, generation: number): boolean {
+		return this.#diskEpoch === epoch && this.#entriesGeneration === generation;
 	}
 
 	/**
@@ -4634,6 +4659,7 @@ export class SessionManager {
 					refused = !commitGuard();
 					return !refused;
 				});
+			const epoch = this.#diskEpoch;
 			const write = this.#wholeWriteOptions(target, body);
 			let file: ExpectedFile | undefined;
 			try {
@@ -4672,7 +4698,14 @@ export class SessionManager {
 					recoveryErrors.push(toError(drainFailure));
 				}
 				try {
-					file = await this.#readBackBody(target, body, this.#revisionOf(body, target));
+					file = await this.#readBackBody(
+						target,
+						body,
+						this.#revisionOf(body, target),
+						() => this.#diskEpoch === epoch,
+					);
+					// A write of this manager's that ran meanwhile supersedes the repair, which its caller reports.
+					if (this.#diskEpoch !== epoch) return;
 					if (!file) {
 						recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
 						throw this.#latchIndeterminate(operationError, recoveryErrors);
@@ -4684,7 +4717,7 @@ export class SessionManager {
 				}
 			}
 			if (refused) return;
-			this.#recordPublish(body, target, writeToken, file ?? write.landed());
+			this.#recordPublish(body, target, writeToken, write.landed(file));
 			if (target === this.#sessionFile) {
 				if (this.#released) this.#materializeOwnFreshBreadcrumb();
 				else this.#materializeBreadcrumb();
@@ -5283,9 +5316,10 @@ export class SessionManager {
 	}
 
 	/**
-	 * Record that `target` now holds `body`, in `file`, the file its write left, which {@link #adopt} took: unless a
-	 * later file was taken since (a later write of this manager's, or a read), which this body then says nothing about.
-	 * Only a body serialized from the live entry array, at the session file, moves the durable frontier; one that also
+	 * Record that `target` now holds `body`, in `file`: the file its write left, or one a read found holding it, which
+	 * was adopted. Whether nothing of this manager's was written since is the caller's to decide (an acknowledgement's
+	 * `landed`, a read-back's `current`), and nothing is recorded without `file`; this checks only the body. Only a
+	 * body serialized from the live entry array, at the session file, moves the durable frontier; one that also
 	 * carries every later change settles pending content and a latched failure.
 	 */
 	#recordPublish(
@@ -5421,17 +5455,20 @@ export class SessionManager {
 
 	/**
 	 * {@link #bodyMatchesStorage}, as a whole read ({@link readWitness}): the file read, adopted as carrying `holds`,
-	 * when it holds `body`; `undefined` when it does not. A body read back whole is this manager's whichever write left
-	 * it, but the file is one a read found, never one a write of its own returned.
+	 * when it holds `body` and `current` still answers true once the read ends; `undefined`, adopting nothing, when it
+	 * does not. A body read back whole is this manager's whichever write left it, but the file is one a read found,
+	 * never one a write of its own returned: a write of its own that landed during the read is newer than it.
 	 */
 	async #readBackBody(
 		target: string,
 		body: SessionFileBody,
 		holds: number | undefined,
+		current: () => boolean,
 	): Promise<ExpectedFile | undefined> {
 		const witness = readWitness(this.#storage, target);
 		if (!(await this.#bodyMatchesStorage(target, body))) return undefined;
 		const file = witness.end(body.bytes, true);
+		if (!current()) return undefined;
 		this.#adoptMeasured(file, holds);
 		return file;
 	}
@@ -5468,12 +5505,12 @@ export class SessionManager {
 		}
 		void confirmed
 			.then(() => {
-				if (generation !== this.#deferredPublishGen) {
-					onSettle?.(false);
-					return;
+				// Only the newest deferred publish clears what an unconfirmed publish held back; whether this one records
+				// is its acknowledgement's to decide.
+				if (generation === this.#deferredPublishGen) {
+					this.#unconfirmedPublishPath = undefined;
+					this.#queuedConflictRecoveries = 0;
 				}
-				this.#unconfirmedPublishPath = undefined;
-				this.#queuedConflictRecoveries = 0;
 				let refreshed = false;
 				try {
 					refreshed = onConfirm() === true;
@@ -5746,7 +5783,7 @@ export class SessionManager {
 					// second provisional publish behind the unconfirmed one; a racing append finds the store's size
 					// past the durable frontier and takes the same path. The success handler below is the single place
 					// the replacement becomes durable state.
-					const generation = ++this.#deferredPublishGen;
+					const generation = write.issueDeferred();
 					const deferredBody = body;
 					const deferredWrite = write;
 					const deferredToken = writeToken;
@@ -5759,6 +5796,8 @@ export class SessionManager {
 							// says nothing about the current session's file.
 							if (deferredTarget !== this.#sessionFile && !this.#sessionFileRelocating) return false;
 							const file = deferredWrite.landed();
+							// A later deferred publish of this manager's, or a restore, since: that one's confirmation records.
+							if (!file) return false;
 							this.#recordPublish(deferredBody, deferredTarget, deferredToken, file);
 							if (deferredTarget !== this.#sessionFile) return false;
 							this.#materializeBreadcrumb();
@@ -6008,10 +6047,13 @@ export class SessionManager {
 								sessionFile,
 								body,
 								batch ? undefined : this.#revisionOf(body, sessionFile),
+								() => this.#diskEpoch === epoch,
 							);
 						} catch {
 							// Preserve the publish error when durable state cannot be read back.
 						}
+						// A write of this manager's that ran meanwhile supersedes this one and owns the durability record.
+						if (!batch && this.#diskEpoch !== epoch) return "skipped";
 						if (!file) throw error;
 						if (batch) {
 							this.#oversizedLines = new Set(body.oversizedLines);
@@ -6019,9 +6061,40 @@ export class SessionManager {
 							throw error;
 						}
 					}
-					file ??= write.landed();
-					// A write or a restore of this manager's ran since this one was made: the later one owns the record.
-					if (!file) return "skipped";
+					file = write.landed(file);
+					if (!file) {
+						// A write or a restore of this manager's ran since this one was made, so the acknowledgement records
+						// nothing; this body may still have landed after that write (a store that committed before it
+						// noticed), which only a read of the store tells. The read records only if nothing of this
+						// manager's ran from its start to the record.
+						const readEpoch = this.#diskEpoch;
+						const readGeneration = this.#entriesGeneration;
+						try {
+							const current = () => this.#nothingWrittenSince(readEpoch, readGeneration);
+							const read = await this.#readBackBody(
+								sessionFile,
+								body,
+								this.#revisionOf(body, sessionFile),
+								current,
+							);
+							// Checked again: a write can run between the read's end and the record.
+							if (read && current()) {
+								this.#recordPublish(body, sessionFile, writeToken, read);
+								if (
+									this.#released &&
+									sessionFile === this.#sessionFile &&
+									this.#allEntriesHandedToStorage() &&
+									!this.#rewriteRequired
+								) {
+									this.#materializeOwnFreshBreadcrumb();
+								}
+								published = true;
+							}
+						} catch {
+							// A superseding rewrite owns the durability record when its body cannot be read back.
+						}
+						return "skipped";
+					}
 					this.#recordPublish(body, sessionFile, writeToken, file);
 					published = true;
 				} finally {
@@ -6166,9 +6239,10 @@ export class SessionManager {
 	/**
 	 * Append every entry past `durable`'s issued position to the session file,
 	 * which holds exactly what the frontier issued. Never throws; a failure is
-	 * latched and the entries stay unsaved. The writer's refusal of a file
-	 * renamed over the path since this manager last saw it is returned
-	 * instead, unlatched, for the caller to republish or report.
+	 * latched and the entries stay unsaved. The writer's refusal of a file it
+	 * does not expect at the path (another file renamed over it, or none: one
+	 * deleted since the frontier check) is returned instead, unlatched, for the
+	 * caller to republish or report.
 	 */
 	#appendTailPastFrontier(durable: DurableFrontier): SessionWriteConflictError | undefined {
 		const start = durable.issued;
@@ -6227,7 +6301,7 @@ export class SessionManager {
 				from = to;
 			}
 		} catch (err) {
-			if (err instanceof SessionWriteConflictError && err.replaced) return err;
+			if (err instanceof SessionWriteConflictError) return err;
 			this.#noteDiskFailure(err);
 		}
 		return undefined;
@@ -6881,7 +6955,8 @@ export class SessionManager {
 				this.#durable?.generation === this.#entriesGeneration && this.#durable.issued === this.#durable.confirmed
 					? { count: this.#durable.confirmed, size: this.#durable.confirmedSize }
 					: undefined,
-			heldRevision: this.#rewriteRequired ? undefined : this.#heldRevision,
+			heldRevision: this.#heldRevision,
+			owedNothing: !this.#rewriteRequired,
 			draftOnlySessionCleanupArmed: this.#draftOnlySessionCleanupArmed,
 			fallbackRuntimeOnly: this.#fallbackRuntimeOnly,
 			taskSiblingCandidate: this.#taskSiblingCandidate,
@@ -7001,16 +7076,21 @@ export class SessionManager {
 		if (kept && this.#entries.some(entry => !restored.has(entry.id) && !this.#recordedHere.has(entry))) {
 			this.#adoptMeasured(unknownExpectedFile(kept), undefined);
 		}
+		// The file is still the body the capture found, appends aside, when it carries the revision it carried then:
+		// only a whole write or a read changes that.
+		const sameBody =
+			kept !== undefined &&
+			this.#expected.value === kept &&
+			kept.origin !== "unknown" &&
+			snapshot.heldRevision !== undefined &&
+			this.#heldRevision === snapshot.heldRevision;
 		// The file holds exactly the restored state when the capture found it carrying every wanted change, and it is
-		// still that file at that size, carrying that revision: nothing this manager wrote landed there since. A clone
-		// holds it when the manager it came from held all it wanted.
+		// still that body at that size: nothing this manager wrote landed there since. A clone holds it when the
+		// manager it came from held all it wanted.
 		const holdsRestored = handed
 			? handed.whole
-			: kept !== undefined &&
-				this.#expected.value === kept &&
-				kept.origin !== "unknown" &&
-				snapshot.heldRevision !== undefined &&
-				this.#heldRevision === snapshot.heldRevision &&
+			: sameBody &&
+				snapshot.owedNothing &&
 				snapshot.durable?.count === snapshot.entries.length &&
 				kept.size === snapshot.durable.size;
 		const restoredFile = holdsRestored ? this.#expected.at(snapshot.sessionFile) : undefined;
@@ -7055,10 +7135,12 @@ export class SessionManager {
 			const acceptedPatchRev = snapshot.acceptedEntryPatchRevisions.get(entry);
 			if (acceptedPatchRev !== undefined) this.#acceptedEntryPatchRevisions.set(entry, acceptedPatchRev);
 		}
-		// The copy holds the same entries in the same order, so the file still holds the snapshot's durable prefix of
-		// it, while the file expected there measures what that prefix did.
+		// The file still holds the snapshot's durable prefix while it is the body the capture found at the size it had
+		// (a clone's handed file is that body at that instant); a file of that size with another body does not.
 		this.#durable =
-			snapshot.durable && this.#expected.at(this.#sessionFile)?.size === snapshot.durable.size
+			snapshot.durable &&
+			(handed !== undefined || sameBody) &&
+			this.#expected.at(this.#sessionFile)?.size === snapshot.durable.size
 				? durableFrontier(this.#entriesGeneration, snapshot.durable.count, snapshot.durable.size)
 				: undefined;
 		// The wanted state is the snapshot's now: a file that holds it carries the new revision, any other owes it.
@@ -8649,16 +8731,16 @@ export class SessionManager {
 		if (relocating) relocating.phase = "renaming";
 		let landed = false;
 		try {
-			// With nothing expected at the source, file storage refuses whatever is there and the recovery reads it.
-			const expected = this.#expected.at(from) ?? absentExpectedFile(from);
-			// The moved file carries what the source did.
-			const holds = this.#heldRevision;
+			// With nothing expected at the source, file storage refuses whatever is there and the recovery reads it. Read
+			// at each check, so a write of this manager's own that lands at the source while a copy runs is its file.
+			const expected = () => this.#expected.at(from) ?? absentExpectedFile(from);
 			let moved: ExpectedFile | undefined;
 			const options = {
 				expected,
 				onMoved: this.#expected.receiver(next => {
 					moved = next;
-					this.#adopt(next, "own", holds);
+					// The moved file carries what the source did when it moved.
+					this.#adopt(next, "own", this.#heldRevision);
 				}),
 			};
 			try {
@@ -8679,8 +8761,9 @@ export class SessionManager {
 			}
 			landed = true;
 			if (!moved) {
-				const next = this.#expected.unreported(this.#storage, to, expected.size, expected.titleSlot);
-				this.#adopt(next, next.origin === "unknown" ? "unknown" : "own", holds);
+				const { size, titleSlot } = expected();
+				const next = this.#expected.unreported(this.#storage, to, size, titleSlot);
+				this.#adopt(next, next.origin === "unknown" ? "unknown" : "own", this.#heldRevision);
 			}
 		} finally {
 			// A move that landed, or a rollback that did not, leaves the journal at the destination.
@@ -9741,6 +9824,8 @@ export class SessionManager {
 			this.#unhold();
 			return;
 		}
+		const epoch = this.#diskEpoch;
+		const generation = this.#entriesGeneration;
 		try {
 			// When the close could not read the store, the stored header says whose transcript it holds now.
 			const now = await this.#readStoredTranscript(left.kind === "unread");
@@ -9759,7 +9844,7 @@ export class SessionManager {
 				};
 				if (storedIsBody(now.state)) {
 					this.#adoptMeasured(now.file, this.#revisionOf(body, sessionFile));
-					this.#heldSent(body, writeToken, now.file);
+					this.#heldSent(body, writeToken, this.#nothingWrittenSince(epoch, generation) ? now.file : undefined);
 					published = true;
 					return;
 				}
@@ -9779,7 +9864,11 @@ export class SessionManager {
 					const stored = await this.#readStoredTranscript();
 					if (stored.file && storedIsBody(stored.state)) {
 						this.#adoptMeasured(stored.file, this.#revisionOf(body, sessionFile));
-						this.#heldSent(body, writeToken, stored.file);
+						this.#heldSent(
+							body,
+							writeToken,
+							this.#nothingWrittenSince(epoch, generation) ? stored.file : undefined,
+						);
 						published = true;
 						return;
 					}
@@ -13527,13 +13616,13 @@ export class SessionManager {
 						if (continuation) options.onSessionContinuation?.(continuation);
 						return manager;
 					} catch (err) {
-						if (!(err instanceof SessionMoveRefusedError)) throw err;
-						// Another live omp process still writes the session (the
-						// project was renamed under it): leave it there and continue
-						// as if no move were possible.
-						logger.warn("Not re-rooting moved session: it is open in another omp process", {
+						if (!(err instanceof SessionMoveRefusedError) && !(err instanceof SessionLockError)) throw err;
+						// Another live omp process still writes the session (the project was renamed under it), or
+						// holds its publish lock past the wait: leave it there and continue as if no move were possible.
+						logger.warn("Not re-rooting moved session: another omp process holds it", {
 							from: breadcrumbCwd,
 							to: resolvedCwd,
+							reason: err.message,
 						});
 						await manager.close();
 					}

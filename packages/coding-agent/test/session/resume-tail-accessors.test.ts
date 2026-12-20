@@ -30,6 +30,7 @@ const METADATA: Record<string, true> = {
 	getLeftSessionsMark: true,
 	getLeftSessions: true,
 	getSessionFile: true,
+	getExpectedFile: true,
 	getArtifactsDir: true,
 	getSeanceSourceArtifactsDir: true,
 	getArtifactManager: true,

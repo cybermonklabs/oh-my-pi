@@ -29,6 +29,7 @@ import type {
 import { SESSION_TITLE_SLOT_BYTES, type SessionTitleSlotEntry } from "./session-entries";
 import { assertStoredSessionRange } from "./session-entry-ranges";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
+import { eexist } from "./session-storage-errors";
 import {
 	overlayTitleSlotContent,
 	parseTitleSlotFromContent,
@@ -37,8 +38,11 @@ import {
 	serializeTitleSlot,
 } from "./session-title-slot";
 
-/** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
-const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
+/** Flags of the held transcript descriptor on the file a path holds: appends of `a`, writes from the start of `w`. */
+const SESSION_APPEND_FLAGS = fs.constants.O_WRONLY | fs.constants.O_APPEND;
+const SESSION_TRUNCATE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_TRUNC;
+/** Flags that make the held descriptor's file (`a` adds `O_APPEND`); `O_EXCL` takes no file that appeared as made. */
+const SESSION_CREATE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL;
 const utf8Decoder = new TextDecoder("utf-8");
 /** A read from an offset: a U+FEFF there is the text's own character, not a byte order mark. */
 const utf8DecoderKeepingBom = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -61,15 +65,17 @@ export function sessionStagingPath(target: string): string {
 }
 
 /**
- * The file a rewrite must land in: the referent when `fpath` is a symlink.
+ * The file a rewrite must land in, and whose publish lock the session file's rewrites, appends, moves and deletes
+ * take: the referent when `fpath` is a symlink.
  *
  * A rewrite stages a body beside the path and renames it over it, which
  * replaces a symlink rather than the transcript it points at. A transcript
  * staged into `--session-dir` as a symlink would then stop being one: the
  * staged file would keep every turn before the rewrite while a new regular
  * file beside it took the rest, and losing the staging directory would lose
- * them (#15878). Appends need none of this — they write through an open
- * descriptor, which follows the link.
+ * them (#15878). Appends write through an open descriptor, which follows the
+ * link, and take the referent's lock too: a lock beside the link would let an
+ * append land in the referent while a rewrite's rename replaces it.
  */
 export function sessionPublishTarget(fpath: string): string {
 	try {
@@ -164,9 +170,17 @@ export function unknownExpectedFile(current: ExpectedFile): ExpectedFile {
 }
 
 /**
+ * The file a store that names no files reports for a whole write its backend confirmed: the `size` bytes the backend
+ * stored, whether they start with a title slot, and no identity.
+ */
+export function confirmedExpectedFile(path: string, size: number, titleSlot: boolean): ExpectedFile {
+	return mintExpectedFile("write", path, size, "", titleSlot);
+}
+
+/**
  * The value of a write `storage` applied to `path` without reporting the file it left, `size` bytes long: a store
- * that names no files reports none, and its size is its witness; on a store that names its files only a wrapper that
- * did not pass the report on does that, and the value there is `unknown`.
+ * that names no files reports none for an append or a title change, and its size is its witness; elsewhere only a
+ * wrapper that did not pass the report on does that, and the value on a store that names its files is `unknown`.
  */
 export function unreportedExpectedFile(
 	storage: SessionStorage,
@@ -258,10 +272,15 @@ export type AdoptHow = "own" | "observed" | "unknown";
  * for one that proves no file.
  *
  * No value is adopted after a newer one, by three rules its owner keeps:
- * - a storage call's report is adopted inside that call, under its lock, before any other write can land;
+ * - a storage call's report is adopted inside that call: on file storage under its lock, before any other write can
+ *   land; on a store that confirms its writes later, at the backend's confirmation, in the path's write order;
  * - a read's value is made at the read's end ({@link readWitness}), and is `unknown` when a write overlapped the read;
- * - an acknowledgement that returns after its call records what that call left only if no other write of the owner
- *   (its disk epoch) and no restore (its entry generation) ran since the call was made.
+ * - an acknowledgement that returns after its call records what that call left only if no restore (the entry
+ *   generation, on every store) and no later write of the owner ran since the call was made. The store's own
+ *   `defersSyncPublish` picks which writes count. A store that lands each write as it is made (file storage) counts
+ *   any write of the owner, by its disk epoch. A store that defers its publishes lands them in the order they were
+ *   issued, so a write issued before the call cannot supersede it there, and only a later deferred publish does, by
+ *   the deferred-publish generation.
  */
 export class ExpectedFileSlot {
 	#value: ExpectedFile | undefined;
@@ -366,21 +385,28 @@ export interface SessionStorageWriteOptions {
 	 * no files ignores it.
 	 */
 	expectedIdentity?: string;
-	/** Called under the publish lock once the write landed, with the file it left at the path. */
+	/**
+	 * Called once the write landed, with the file it left at the path: on file storage under the publish lock, before
+	 * the call returns; on a store that confirms writes later, when its backend confirmed this one, in the path's write
+	 * order ({@link confirmedExpectedFile}).
+	 */
 	onPublished?: (next: ExpectedFile) => void;
 }
 
 /** A delete of a session file that reports the file it left at the path ({@link SessionStorage.deleteSessionWithArtifacts}). */
 export interface SessionStorageDeleteOptions {
-	/** Called once the session file is gone, with what the caller expects there now: no file. */
+	/** Called once the session file is gone, under the lock the delete held, with what is at the path now: no file. */
 	onDeleted?: (next: ExpectedFile) => void;
 }
 
 /** A move of a session file that checks and reports the file it moves ({@link SessionStorage.rename}). */
 export interface SessionStorageMoveOptions {
-	/** The file the caller expects at the source: another file there is refused (`replaced`), and nothing moves. */
-	expected: ExpectedFile;
-	/** Called under the publish lock once the file is at the destination, with the file the caller expects there. */
+	/**
+	 * The file the caller expects at the source now: another file there is refused (`replaced`), and nothing moves.
+	 * Read at each check of the source, so a write of the caller's own that lands while a copy runs is its file.
+	 */
+	expected: () => ExpectedFile;
+	/** Called under the move's publish locks once the file is at the destination, with the file the caller expects there. */
 	onMoved: (next: ExpectedFile) => void;
 }
 
@@ -1209,7 +1235,10 @@ export interface SessionStorage {
 	 * `expected`, on a store that names its files ({@link identifySync}), gives the file the path must hold when an
 	 * append lands, read under the writer's publish lock: an append that finds another file there, or none expected,
 	 * throws {@link SessionWriteConflictError} (`replaced`) and writes nothing. `onAppended` then gets the file the
-	 * append left, measured under that lock. A store that names no files ignores both.
+	 * append left, measured under that lock. Opening the writer changes the file only to make one at a path that holds
+	 * none, or to truncate the one there (`w`); it does so under the same lock, only where `expected` allows it (no file
+	 * expected there, or for a truncate the very file expected), else it throws {@link SessionWriteConflictError} and
+	 * changes nothing, and `onAppended` gets the empty file it left. A store that names no files ignores both.
 	 */
 	openWriter(
 		path: string,
@@ -1339,12 +1368,66 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 			fs.mkdirSync(dir, { recursive: true });
 		}
 		// Open file once, keep fd for lifetime
-		this.#fd = fs.openSync(
-			fpath,
-			SESSION_WRITE_FLAGS | (flags === "w" ? fs.constants.O_TRUNC : fs.constants.O_APPEND),
-		);
+		let fd = -1;
+		const open = (): void => {
+			fd = this.#openChecked(flags);
+		};
+		// Making or truncating the file changes it, so it runs under the lock appends and rewrites take.
+		if (this.#publishLock) this.#publishLock(open, () => true);
+		else open();
+		this.#fd = fd;
 		// Register for cleanup if abandoned without close()
 		writerRegistry.register(this, this.#fd, this);
+	}
+
+	/**
+	 * Open the descriptor appends write through. Opening the file the path holds for `a` changes nothing. Making a file
+	 * at a path that holds none, or truncating the one there for `w`, changes the file: with `expected`, only where it
+	 * allows that (no file expected there, or for a truncate the very file expected), else
+	 * {@link SessionWriteConflictError} and nothing changes. `onAppended` then gets the empty file left there, measured
+	 * by name, as storage takes every identity.
+	 */
+	#openChecked(flags: "a" | "w"): number {
+		const fpath = this.#fpath;
+		let found: fs.BigIntStats | undefined;
+		if (flags === "a") {
+			try {
+				return fs.openSync(fpath, SESSION_APPEND_FLAGS);
+			} catch (err) {
+				if (!isEnoent(err)) throw err;
+			}
+		} else {
+			try {
+				found = fs.statSync(fpath, { bigint: true });
+			} catch (err) {
+				if (!isEnoent(err)) throw err;
+			}
+		}
+		if (this.#expected) {
+			const expected = this.#expected();
+			if (found) {
+				const size = Number(found.size);
+				if (expected?.size !== size) throw new SessionWriteConflictError(fpath, expected?.size ?? null, size);
+				if (expected.identity === "" || fileIdentity(found) !== expected.identity) {
+					throw new SessionWriteConflictError(fpath, size, size, true);
+				}
+			} else if (expected !== undefined && expected.size !== null) {
+				throw new SessionWriteConflictError(fpath, expected.size, null);
+			}
+		}
+		const fd = fs.openSync(
+			fpath,
+			found ? SESSION_TRUNCATE_FLAGS : SESSION_CREATE_FLAGS | (flags === "a" ? fs.constants.O_APPEND : 0),
+		);
+		if (!this.#onAppended) return fd;
+		try {
+			const left = fs.statSync(fpath, { bigint: true });
+			this.#onAppended(mintExpectedFile("write", fpath, Number(left.size), fileIdentity(left), false));
+		} catch (err) {
+			fs.closeSync(fd);
+			throw err;
+		}
+		return fd;
 	}
 
 	#heldFile(): { ino: bigint; dev: bigint } {
@@ -1390,7 +1473,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 			this.#appendingTo = { identity, expected };
 		}
 		if (live.ino === held.ino && live.dev === held.dev) return Number(live.size);
-		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
+		const nextFd = fs.openSync(this.#fpath, SESSION_APPEND_FLAGS);
 		writerRegistry.unregister(this);
 		try {
 			fs.closeSync(this.#fd);
@@ -2960,10 +3043,10 @@ export class FileSessionStorage implements SessionStorage {
 			return;
 		}
 		const move = (): void => {
-			const source = expectedSource(from, options.expected);
+			const expected = options.expected();
+			const source = expectedSource(from, expected);
 			this.renameSync(from, to);
-			const { titleSlot } = options.expected;
-			options.onMoved(mintExpectedFile("write", to, Number(source.size), fileIdentity(source), titleSlot));
+			options.onMoved(mintExpectedFile("write", to, Number(source.size), fileIdentity(source), expected.titleSlot));
 		};
 		try {
 			this.#withVacatingPublishLock(sessionPublishTarget(from), move);
@@ -2974,46 +3057,65 @@ export class FileSessionStorage implements SessionStorage {
 
 	/**
 	 * Move the session file `from` to `to` on another filesystem, where a rename fails with `EXDEV`, by copying it
-	 * ({@link moveFileAcrossDevices}). Only the file `options.expected` names is copied: another one at the source is
-	 * refused with {@link SessionWriteConflictError} (`replaced`). A source that changed during each of `maxCopies`
-	 * copies is refused with {@link SessionMoveUnstableError}. Either refusal moves nothing. The last step runs under
-	 * the source's publish lock ({@link #withVacatingPublishLock}), and the copy is reported as stats of its private
-	 * staging name took it, before its link at `to`: a file renamed over `to` after that link is another file to the
-	 * caller.
+	 * ({@link moveFileAcrossDevices}). Only the file `options.expected` names when a copy starts is copied: another one
+	 * at the source is refused with {@link SessionWriteConflictError} (`replaced`). A source that changed during each of
+	 * `maxCopies` copies is refused with {@link SessionMoveUnstableError}, and a file already at `to` with `EEXIST`.
+	 * Each refusal moves nothing. The last step runs under the publish locks of both paths ({@link #withMoveLocks}),
+	 * and the copy is reported as stats of its private staging name took it, before its link at `to`: a file renamed
+	 * over `to` after that link is another file to the caller.
 	 */
 	async moveAcrossDevices(from: string, to: string, options: SessionStorageMoveOptions & { maxCopies: number }) {
-		const { expected } = options;
 		await moveFileAcrossDevices(from, to, {
 			checkSource: (source, attempt) => {
 				if (attempt > options.maxCopies) throw new SessionMoveUnstableError(from, options.maxCopies);
-				if (expected.identity !== "" && fileIdentity(source) === expected.identity) return;
+				const { identity } = options.expected();
+				if (identity !== "" && fileIdentity(source) === identity) return;
 				const size = Number(source.size);
 				throw new SessionWriteConflictError(from, size, size, true);
 			},
-			lock: step => this.#withVacatingPublishLock(sessionPublishTarget(from), step),
+			lock: step => this.#withMoveLocks(from, to, step),
 			moved: staged =>
 				options.onMoved(
-					mintExpectedFile("write", to, Number(staged.size), fileIdentity(staged), expected.titleSlot),
+					mintExpectedFile("write", to, Number(staged.size), fileIdentity(staged), options.expected().titleSlot),
 				),
 		});
 	}
 
 	/**
-	 * {@link #withPublishLock} for a `step` that moves the file at `fpath` away. The gate sidecar of a path that holds
-	 * no file once the step ran is removed while the gate is still held, so a move leaves the directory it vacated
-	 * without a sidecar of the file it took away (a move undone leaves its destination empty). Only a writer of
-	 * `fpath`, where no file is any more, can be waiting on that sidecar, and the lockfile layer still keeps it apart
-	 * from a writer that makes the sidecar again.
+	 * Run `step`, which links a copy at `to` and removes `from`, or undoes the link, under the publish locks of both
+	 * paths ({@link #withVacatingPublishLock}), taken in the order of their publish targets: two moves between the same
+	 * paths take them alike, and a writer takes only one, so no two of them wait on each other. A file already at `to`
+	 * refuses the move before its lock is taken, as the link would, so the refusal leaves no gate sidecar beside a file
+	 * the move never touched.
+	 */
+	#withMoveLocks(from: string, to: string, step: () => void): void {
+		if (fs.lstatSync(to, { throwIfNoEntry: false })) throw eexist(to);
+		const source = sessionPublishTarget(from);
+		const destination = sessionPublishTarget(to);
+		const [first, second] = source < destination ? [source, destination] : [destination, source];
+		this.#withVacatingPublishLock(first, () => this.#withVacatingPublishLock(second, step));
+	}
+
+	/**
+	 * {@link #withPublishLock} for a `step` that can leave no file at `fpath`: a move away from it, a move to it that is
+	 * undone, a delete. The gate sidecar of a path that holds no file once the step ran, or threw, is removed while
+	 * the gate is still held, so the step leaves the directory without a sidecar of a file that is not there. Only a
+	 * writer of `fpath`, where no file is any more, can be waiting on that sidecar, and the lockfile layer still keeps
+	 * it apart from a writer that makes the sidecar again.
 	 */
 	#withVacatingPublishLock(fpath: string, step: () => void): void {
 		const gatePath = this.#osGatePath(this.#publishLockPath(fpath));
 		this.#withPublishLock(fpath, () => {
-			step();
-			if (fs.existsSync(fpath)) return;
 			try {
-				fs.unlinkSync(gatePath);
-			} catch {
-				// A platform that keeps the name of an open file (Windows) keeps the sidecar, which stays inert.
+				step();
+			} finally {
+				if (!fs.existsSync(fpath)) {
+					try {
+						fs.unlinkSync(gatePath);
+					} catch {
+						// A platform that keeps the name of an open file (Windows) keeps the sidecar, which stays inert.
+					}
+				}
 			}
 		});
 	}
@@ -3037,11 +3139,12 @@ export class FileSessionStorage implements SessionStorage {
 			onAppended?: (next: ExpectedFile) => void;
 		},
 	): SessionStorageWriter {
-		const lockPath = this.#publishLockPath(fpath);
+		const target = sessionPublishTarget(fpath);
+		const lockPath = this.#publishLockPath(target);
 		const gatePath = this.#osGatePath(lockPath);
 		return new FileSessionStorageWriter(fpath, {
 			...options,
-			publishLock: (append, landed) => this.#withAppendLock(fpath, lockPath, gatePath, append, landed),
+			publishLock: (append, landed) => this.#withAppendLock(target, lockPath, gatePath, append, landed),
 		});
 	}
 
@@ -3144,8 +3247,9 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Conditionally delete under the same cross-process lock used by the first
-	 * durable append to a draft-only session.
+	 * Conditionally delete under the same cross-process lock used by the first durable append to a draft-only session,
+	 * and inside it under the session file's publish lock, which every append and rewrite takes: from the read that
+	 * `shouldDelete` judges through the delete and its report, no writer changes the file.
 	 */
 	deleteSessionWithArtifactsIf(
 		sessionPath: string,
@@ -3153,11 +3257,14 @@ export class FileSessionStorage implements SessionStorage {
 		options?: SessionStorageDeleteOptions,
 	): Promise<boolean> {
 		const deleted = this.withSessionFileLockSync(sessionPath, () => {
-			const content = fs.readFileSync(sessionPath, "utf-8");
-			if (!shouldDelete(content)) return false;
-
-			fs.unlinkSync(sessionPath);
-			options?.onDeleted?.(absentExpectedFile(sessionPath));
+			let unlinked = false;
+			this.#withVacatingPublishLock(sessionPublishTarget(sessionPath), () => {
+				if (!shouldDelete(fs.readFileSync(sessionPath, "utf-8"))) return;
+				fs.unlinkSync(sessionPath);
+				unlinked = true;
+				options?.onDeleted?.(absentExpectedFile(sessionPath));
+			});
+			if (!unlinked) return false;
 			const artifactsDir = sessionPath.slice(0, -6);
 			try {
 				fs.rmSync(artifactsDir, { recursive: true, force: true });
@@ -3176,11 +3283,16 @@ export class FileSessionStorage implements SessionStorage {
 	/**
 	 * Delete a session file and its artifacts directory.
 	 * Artifacts are stored in a sibling directory with the same name minus .jsonl extension.
+	 * The session file goes under its publish lock, which the report of no file there is made under too: no writer
+	 * that takes the lock lands a file at the path between the delete and its report.
 	 */
 	async deleteSessionWithArtifacts(sessionPath: string, options?: SessionStorageDeleteOptions): Promise<void> {
-		// Delete the session file itself
-		await this.unlink(sessionPath);
-		options?.onDeleted?.(absentExpectedFile(sessionPath));
+		// A path that holds nothing throws here, before taking its lock would make the session's directory.
+		fs.lstatSync(sessionPath);
+		this.#withVacatingPublishLock(sessionPublishTarget(sessionPath), () => {
+			fs.unlinkSync(sessionPath);
+			options?.onDeleted?.(absentExpectedFile(sessionPath));
+		});
 
 		// Compute artifacts directory: /path/to/session.jsonl -> /path/to/session
 		const artifactsDir = sessionPath.slice(0, -6);

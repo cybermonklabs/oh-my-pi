@@ -847,6 +847,19 @@ class ReplacedBeforeAppend extends FileSessionStorage {
 	}
 }
 
+/** File storage that deletes the session file once, just before the next writer opens it. */
+class DeletedBeforeWriterOpens extends FileSessionStorage {
+	deleteNext = false;
+
+	override openWriter(fpath: string, options?: WriterOptions): SessionStorageWriter {
+		if (this.deleteNext) {
+			this.deleteNext = false;
+			fs.unlinkSync(fpath);
+		}
+		return super.openWriter(fpath, options);
+	}
+}
+
 /** File storage whose first rename waits for `release` once it landed (`renamed`). */
 class PausedRenameStorage extends FileSessionStorage {
 	readonly renamed = Promise.withResolvers<void>();
@@ -930,6 +943,33 @@ class LostAcknowledgementStorage extends FileSessionStorage {
 		if (this.#failed || !body.some(line => line.includes(this.marker))) return;
 		this.#failed = true;
 		throw new Error("the acknowledgement of the publish was lost");
+	}
+}
+
+/**
+ * File storage whose next atomic publish lands and then fails, as a lost acknowledgement does, and that runs `between`
+ * once that failure's read-back has measured the file it read: after the read and before its acknowledgement records.
+ */
+class LostAcknowledgementThenWrite extends FileSessionStorage {
+	between: (() => void) | undefined;
+	#stats = 0;
+
+	override async writeLinesAtomic(fpath: string, lines: Iterable<string>, options?: WriteTextAtomicOptions) {
+		await super.writeLinesAtomic(fpath, lines, options);
+		if (!this.between || this.#stats > 0) return;
+		// The read-back stats the file before its read and again after it.
+		this.#stats = 2;
+		throw new Error("the acknowledgement of the publish was lost");
+	}
+
+	override identifySync(fpath: string): SessionFileIdentity {
+		const identity = super.identifySync(fpath);
+		if (this.#stats > 0 && --this.#stats === 0) {
+			const between = this.between;
+			this.between = undefined;
+			if (between) queueMicrotask(between);
+		}
+		return identity;
 	}
 }
 
@@ -1436,6 +1476,9 @@ describe("a session's own writes keep the file its next write expects", () => {
 		});
 	});
 
+	// The restore keeps the frontier the capture held only while the file it expects still proves that frontier's
+	// ordered prefix: it is the body the capture found (it carries the wanted revision it carried then) and measures
+	// the frontier's size; the next append checks that size again. The landed append fails both size checks here.
 	it("drops the entry a rollback undoes from the file at the next write when its append had landed", async () => {
 		using dir = TempDir.createSync("@omp-own-writes-");
 		const file = await paddedSession(dir);
@@ -1455,6 +1498,80 @@ describe("a session's own writes keep the file its next write expects", () => {
 			syncPublishes: 1,
 			reads: 0,
 			stored: [appended],
+		});
+	});
+
+	// The same file measures the frontier's size again, so both size checks pass: only the restore's proof that the
+	// file is still the body the capture found keeps the rollback from appending past the undone entry.
+	it("drops the entry a rollback undoes when a shorter header and that entry left the file at the size the capture found", async () => {
+		using dir = TempDir.createSync("@omp-own-writes-");
+		const file = await paddedSession(dir);
+		const manager = await open(file, new FileSessionStorage());
+		const turn = userTurn("undone by the rollback");
+		// The bytes such a turn takes in the file, measured on one recorded before.
+		const before = fs.statSync(file).size;
+		manager.appendMessage(turn);
+		await manager.flush();
+		const turnBytes = fs.statSync(file).size - before;
+		await manager.setTaskPromptCacheKey("k".repeat(turnBytes + 1));
+		const captured = fs.statSync(file).size;
+		const snapshot = manager.captureState();
+		// The shorter header publishes the file whole, and the turn then takes exactly the bytes it gave up.
+		await manager.setTaskPromptCacheKey("k");
+		const undone = manager.appendMessage(turn);
+		await manager.flush();
+		const sameSize = fs.statSync(file).size === captured;
+		manager.restoreState(snapshot);
+		const appended = manager.appendMessage(userTurn("after the rollback"));
+		await manager.flush();
+		const stored = recordedIds(file);
+		await manager.close();
+
+		expect({ sameSize, undone: stored.includes(undone), appended: stored.includes(appended) }).toEqual({
+			sameSize: true,
+			undone: false,
+			appended: true,
+		});
+	});
+
+	it("records nothing for a publish its read-back proved after a lost acknowledgement once a synchronous rewrite of its own at that size lands before the record", async () => {
+		using dir = TempDir.createSync("@omp-own-writes-");
+		const file = await paddedSession(dir);
+		const storage = new LostAcknowledgementThenWrite();
+		const manager = await open(file, storage);
+		const turn = userTurn("published synchronously before the record");
+		// The bytes such a turn takes in the file, measured on one recorded before.
+		const before = fs.statSync(file).size;
+		manager.appendMessage(turn);
+		await manager.flush();
+		const turnBytes = fs.statSync(file).size - before;
+		const pad = manager.getEntries().find(entry => entry.type === "custom" && entry.customType === "a-pad")!;
+		let published = 0;
+		storage.between = () => {
+			published = fs.statSync(file).size;
+			// An in-place edit gives up the bytes the next turn takes, so the synchronous rewrite that publishes both
+			// leaves the file at the size the read-back proved.
+			manager.updateEntryBody(pad.id, entry => {
+				if (entry.type === "custom") entry.data = { pad: PAD.slice(turnBytes) };
+			});
+			manager.appendMessage(turn);
+			manager.flushSync();
+		};
+		const reads = conflictReads();
+		await manager.rewriteEntries();
+		const sameSize = fs.statSync(file).size === published;
+		manager.appendMessage(userTurn("the next turn"));
+		await manager.flush();
+		const stored = recordedIds(file);
+		const held = manager.getEntries().map(entry => entry.id);
+		const counted = conflictReads() - reads;
+		await manager.close();
+
+		// The first record is the header.
+		expect({ sameSize, reads: counted, fullRead: stored.slice(1).join() === held.join() }).toEqual({
+			sameSize: true,
+			reads: 0,
+			fullRead: true,
 		});
 	});
 });
@@ -1537,5 +1654,28 @@ describe("what a session keeps of another writer's bytes while its own whole rew
 		await ours.close();
 
 		expect({ during, after }).toEqual({ during: "unadopted", after: "current" });
+	});
+});
+
+describe("a session file deleted between the append's frontier check and its writer's open", () => {
+	it("republishes the whole session instead of latching a failure", async () => {
+		using dir = TempDir.createSync("@omp-deleted-before-open-");
+		const file = await paddedSession(dir);
+		const storage = new DeletedBeforeWriterOpens();
+		const manager = await open(file, storage);
+		storage.deleteNext = true;
+		manager.appendMessage(userTurn("appended after the delete"));
+		await manager.flush();
+		const failure = manager.getPersistenceFailure();
+		const held = manager.getEntries().map(entry => entry.id);
+		const sessionFile = manager.getSessionFile()!;
+		await manager.close();
+
+		// The first record is the header.
+		expect({ deleted: !storage.deleteNext, failure, stored: recordedIds(sessionFile).slice(1) }).toEqual({
+			deleted: true,
+			failure: undefined,
+			stored: held,
+		});
 	});
 });

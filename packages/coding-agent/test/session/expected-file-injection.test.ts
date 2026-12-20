@@ -14,6 +14,7 @@ import { SessionManager, WRITE_CONFLICT_READ } from "@oh-my-pi/pi-coding-agent/s
 import {
 	type ExpectedFile,
 	FileSessionStorage,
+	type SessionFileIdentity,
 	type SessionStorageMoveOptions,
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
@@ -52,7 +53,9 @@ interface WriterOptions {
 /**
  * File storage that records every boundary its file-changing calls pass and runs `inject` at the one numbered
  * `injectAt`; with `crossDevice`, a checked rename fails as one across two filesystems does, so a move copies. With
- * `held`, the next atomic write that landed returns to its caller only once `held.release` resolves.
+ * `held`, the next atomic write that landed returns to its caller only once `held.release` resolves. With
+ * `lostAcknowledgement`, the next atomic write that landed fails, as a lost acknowledgement does, and the function
+ * runs inside that failure's read-back: after the read, before the read-back's closing stat.
  */
 class InjectingStorage extends FileSessionStorage {
 	readonly passes: Pass[] = [];
@@ -60,6 +63,9 @@ class InjectingStorage extends FileSessionStorage {
 	inject: ((file: string) => void) | undefined;
 	crossDevice = false;
 	held: { landed: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
+	lostAcknowledgement: (() => void) | undefined;
+	#duringReadBack: (() => void) | undefined;
+	#readBackStats = 0;
 
 	#pass(boundary: Boundary, call: string, file: string): void {
 		const index = this.passes.push({ boundary, call, file }) - 1;
@@ -88,11 +94,34 @@ class InjectingStorage extends FileSessionStorage {
 		this.#pass("before", "writeLinesAtomic", fpath);
 		await super.writeLinesAtomic(fpath, lines, this.#reported(options, "writeLinesAtomic", fpath));
 		this.#pass("after", "writeLinesAtomic", fpath);
+		const during = this.lostAcknowledgement;
+		if (during) {
+			this.lostAcknowledgement = undefined;
+			this.#duringReadBack = during;
+			// The read-back stats the file before its read and again after it.
+			this.#readBackStats = 2;
+			throw new Error("the acknowledgement of the publish was lost");
+		}
 		const held = this.held;
 		if (!held) return;
 		this.held = undefined;
 		held.landed.resolve();
 		await held.release.promise;
+	}
+
+	override identifySync(fpath: string): SessionFileIdentity {
+		if (this.#readBackStats > 0 && --this.#readBackStats === 0) {
+			const during = this.#duringReadBack;
+			this.#duringReadBack = undefined;
+			during?.();
+		}
+		return super.identifySync(fpath);
+	}
+
+	/** Drop a `lostAcknowledgement` whose read-back ended before its closing stat. */
+	settleReadBack(): void {
+		this.#duringReadBack = undefined;
+		this.#readBackStats = 0;
 	}
 
 	override async updateSessionTitle(fpath: string, update: SessionTitleUpdate, options?: SessionStorageWriteOptions) {
@@ -231,7 +260,9 @@ function movedDirectory(dir: TempDir): string {
 /**
  * One kind of write of the session's own: `setup` gives the manager before it, `run` makes it, through `storage`, and
  * gives the manager that writes next. `flipSlot` makes the other writer's file differ from the session's in its title
- * slot. A held transcript's send (`held`) is made by a closed manager, which writes nothing after it.
+ * slot. A held transcript's send (`held`) is made by a closed manager, which writes nothing after it. `wholePublishes`,
+ * where given, is how many whole publishes the write and the next one make with no rename: an acknowledgement that
+ * drops the record a later write left costs the next write another.
  */
 interface Operation {
 	setup(dir: TempDir, storage: InjectingStorage): Promise<SessionManager>;
@@ -239,6 +270,7 @@ interface Operation {
 	flipSlot?: boolean;
 	held?: boolean;
 	others?: SessionManager[];
+	wholePublishes?: number;
 }
 
 /** The session this manager wrote itself, through `storage`. */
@@ -358,6 +390,7 @@ const OPERATIONS: Record<string, () => Operation> = {
 		},
 	}),
 	"an atomic rewrite whose acknowledgement returns after a restore and a later rewrite of its own": () => ({
+		wholePublishes: 2,
 		setup: ownSession,
 		run: async (manager, _dir, storage) => {
 			const snapshot = manager.captureState();
@@ -406,6 +439,25 @@ const OPERATIONS: Record<string, () => Operation> = {
 			},
 		};
 	},
+	"an atomic rewrite whose acknowledgement fails, with a synchronous rewrite of its own during the read-back": () => ({
+		setup: ownSession,
+		run: async (manager, _dir, storage) => {
+			let ran = false;
+			storage.lostAcknowledgement = () => {
+				ran = true;
+				// An entry recorded while the rewrite holds its fence is published by a synchronous rewrite.
+				manager.appendMessage(userTurn("published synchronously during the read-back"));
+			};
+			await manager.rewriteEntries().catch((error: unknown) => {
+				// Another writer's file renamed over the path after the publish holds nothing the read-back proves, so
+				// the publish's failure stands, and the read-back ends before its closing stat.
+				if (ran) throw error;
+			});
+			storage.settleReadBack();
+			if (!ran && storage.injectAt === undefined) throw new Error("The read-back never reached its closing stat");
+			return manager;
+		},
+	}),
 	"a title change into the file's slot": () => ({
 		flipSlot: true,
 		setup: ownSession,
@@ -434,6 +486,8 @@ interface Outcome {
 	foreignKept: boolean;
 	fullReadIsTheSessions: boolean;
 	notices: string[];
+	/** Whole publishes the write and the next one made. */
+	wholePublishes: number;
 }
 
 /** Run `name` with the other writer's rename at the boundary numbered `injectAt` of its storage calls, or none. */
@@ -463,6 +517,13 @@ async function drive(name: string, injectAt: number | undefined): Promise<{ outc
 		next.appendMessage(userTurn("the next write"));
 		await next.flush();
 		afterAppend = fullReadIsTheSessions();
+	}
+	const wholePublishes = storage.passes
+		.slice(start)
+		.filter(
+			pass => pass.boundary === "before" && (pass.call === "writeLinesSync" || pass.call === "writeLinesAtomic"),
+		).length;
+	if (!operation.held) {
 		await next.rewriteEntries();
 		await next.flush();
 	}
@@ -472,6 +533,7 @@ async function drive(name: string, injectAt: number | undefined): Promise<{ outc
 		foreignKept: stored.includes(foreign),
 		fullReadIsTheSessions: operation.held === true || (afterAppend && fullReadIsTheSessions()),
 		notices,
+		wholePublishes,
 	};
 	await next.close().catch(() => undefined);
 	if (next !== manager) await manager.close().catch(() => undefined);
@@ -489,7 +551,14 @@ describe("a session writes against the file storage last measured for it", () =>
 		it(`reads nothing back after ${name}, and reads back another writer's equal-size file renamed over it at each boundary of its storage calls`, async () => {
 			const clean = await drive(name, undefined);
 			const failures: string[] = [];
-			if (clean.outcome.reads !== 0 || !clean.outcome.fullReadIsTheSessions || clean.outcome.notices.length > 0) {
+			const operation = OPERATIONS[name]!();
+			const publishes = operation.wholePublishes;
+			if (
+				clean.outcome.reads !== 0 ||
+				!clean.outcome.fullReadIsTheSessions ||
+				clean.outcome.notices.length > 0 ||
+				(publishes !== undefined && clean.outcome.wholePublishes !== publishes)
+			) {
 				failures.push(`no rename: ${JSON.stringify(clean.outcome)}`);
 			}
 			for (let at = 0; at < clean.passes.length; at++) {

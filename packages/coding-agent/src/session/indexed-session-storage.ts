@@ -9,6 +9,7 @@ import {
 	byteLimit,
 	byteOffset,
 	byteWindow,
+	confirmedExpectedFile,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	type SessionStorage,
@@ -1468,7 +1469,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize);
+		this.#queueFullWrite(path, this.#bodies.text(path, content), options);
 	}
 
 	/**
@@ -1482,18 +1483,33 @@ export class IndexedSessionStorage implements SessionStorage {
 	writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
 		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options?.expectedSize);
+		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options);
 	}
 
-	/** Install `body` in the index and queue its publish, tracked by {@link drain}. */
-	#queueFullWrite(path: string, body: FullBody, expectedSize: number | null | undefined): void {
+	/**
+	 * Install `body` in the index and queue its publish, tracked by {@link drain}. Its report comes once the backend
+	 * confirmed it: before the path's next write runs, and before a {@link confirmWrites} called after this settles.
+	 */
+	#queueFullWrite(path: string, body: FullBody, options: SessionStorageWriteOptions | undefined): void {
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
 		this.#setIndex(path, body.byteLength, mtimeMs);
 		this.#pushFrame(path, { mtimeMs, previous });
-		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize), { trackDrain: true });
+		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, options?.expectedSize), {
+			trackDrain: true,
+		});
 		this.#trackFrame(path, mtimeMs, write);
+		// A write that failed reports nothing: its failure reaches drain and confirmWrites.
+		void write.then(
+			() => this.#reportConfirmed(path, body, options),
+			() => {},
+		);
 		if (body.release) void write.then(body.release, body.release);
+	}
+
+	/** {@link SessionStorageWriteOptions.onPublished} of a whole write of `body` to `path` its backend confirmed. */
+	#reportConfirmed(path: string, body: FullBody, options: SessionStorageWriteOptions | undefined): void {
+		options?.onPublished?.(confirmedExpectedFile(path, body.byteLength, body.title !== undefined));
 	}
 
 	/**
@@ -2078,16 +2094,17 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	/**
 	 * Publish the body `prepare` makes once the guards pass, then settle the
-	 * optimistic index frame: a failed publish whose body the backend holds
-	 * anyway counts as landed. The write takes its place among the path's
-	 * asynchronous writes when it is called ({@link #reserveAsyncWrite}) and
-	 * prepares its body at once, while the writes called before it settle; a
-	 * write called after it waits until it has settled (its publish and any
-	 * read-back, or its failed preparation) and so have the writes called
-	 * before it. A synchronous write (`writeTextSync`, a writer's append)
-	 * still queues at once, ahead of the publish, since it sets the index at
-	 * once. A body prepared at once adds no turn before the index takes it, as
-	 * one prepared off the event loop must.
+	 * optimistic index frame and report the file the write left: a failed
+	 * publish whose body the backend holds anyway counts as landed. The write
+	 * takes its place among the path's asynchronous writes when it is called
+	 * ({@link #reserveAsyncWrite}) and prepares its body at once, while the
+	 * writes called before it settle; a write called after it waits until it
+	 * has settled (its publish and any read-back, or its failed preparation)
+	 * and so have the writes called before it. A synchronous write
+	 * (`writeTextSync`, a writer's append) still queues at once, ahead of the
+	 * publish, since it sets the index at once. A body prepared at once adds
+	 * no turn before the index takes it, as one prepared off the event loop
+	 * must.
 	 */
 	async #publishAtomic(
 		path: string,
@@ -2140,20 +2157,21 @@ export class IndexedSessionStorage implements SessionStorage {
 					},
 					{ trackDrain: false },
 				);
-				this.#dropFrame(path, mtimeMs);
 			} catch (err) {
 				const error = toError(err);
+				let stored = false;
 				try {
-					if (await ready.isStored()) {
-						this.#dropFrame(path, mtimeMs);
-						return;
-					}
+					stored = await ready.isStored();
 				} catch {
 					// Preserve the original write failure; verification was unavailable.
 				}
-				this.#failFrame(path, mtimeMs);
-				throw error;
+				if (!stored) {
+					this.#failFrame(path, mtimeMs);
+					throw error;
+				}
 			}
+			this.#dropFrame(path, mtimeMs);
+			if (!refused) this.#reportConfirmed(path, ready, options);
 		} finally {
 			reservation.release();
 			body?.release?.();

@@ -182,6 +182,17 @@ function record(text: string, id: string): CompactionEntry {
 	return entry;
 }
 
+/** The name of the first phase of the newest to-do edit `text` holds, as stored. */
+function storedTodoName(text: string): string | undefined {
+	for (const entry of rows(text).reverse()) {
+		if (entry.type !== "custom" || entry.customType !== "user_todo_edit") continue;
+		const data = entry.data;
+		const phase = isRecord(data) && Array.isArray(data.phases) ? data.phases[0] : undefined;
+		return isRecord(phase) && typeof phase.name === "string" ? phase.name : undefined;
+	}
+	return undefined;
+}
+
 function noRaw(value: unknown, secrets: readonly string[] = [SECRET, JOINED]): void {
 	const text = JSON.stringify(value);
 	for (const secret of secrets) expect(text).not.toContain(secret);
@@ -353,6 +364,28 @@ async function fullParity(
 		JSON.parse(JSON.stringify(await answers(manager)));
 	expect(await plain(actual)).toEqual(await plain(full));
 	return actual;
+}
+
+/**
+ * {@link fullParity} for a file whose compaction `compactionId` may or may not carry its record: a reopen answers as a
+ * full read does, partially from the record when there is one, else from a whole read.
+ */
+async function recordParity(
+	file: string,
+	storage: SessionStorage,
+	dir: TempDir,
+	configuration: Settings,
+	compactionId: string,
+) {
+	const keptRecord = record((await storage.readText(file))!, compactionId).resume !== undefined;
+	const loads = { ...SessionManager.transcriptLoads };
+	const reopened = await fullParity(file, storage, dir, configuration, !keptRecord);
+	// A partial open from the record answers with no history load; with no record the reopen reads the file whole.
+	expect({
+		partial: SessionManager.transcriptLoads.partial - loads.partial,
+		history: SessionManager.transcriptLoads.history - loads.history,
+	}).toEqual({ partial: keptRecord ? 1 : 0, history: 0 });
+	return reopened;
 }
 
 for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
@@ -1551,67 +1584,68 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			await fullParity(store.target, store.storage, dir, configuration, false);
 		}, 120_000);
 
-		// Prevents a restore after an equal-length masked rewrite from reusing stale in-memory entries under masking off.
-		it("omits a record after an equal-length rewrite between capture and restore with masking off", async () => {
-			expect(EQUAL_LENGTH_SECRET.length).toBe(GLOBAL_YML_MARKER.length);
-			const dir = directory();
-			const configuration = await settings(dir, EQUAL_LENGTH_SECRET);
-			await declareResumeExtensions(dir.path());
-			const store = await memoryWindowStore(kind.kind, kind.url);
-			cleanup.push(() => store.close());
-			cfgSecretsMaskSessionStore.override(configuration, false);
-			const manager = SessionManager.create(
-				dir.path(),
-				path.join(path.dirname(store.target), "provenance-case1"),
-				store.storage,
-				{ suppressBreadcrumb: true },
-			);
-			bind(manager, dir, configuration);
-			cleanup.push(() => manager.close());
-			manager.appendModelChange("anthropic/claude-sonnet-4-6");
-			await manager.ensureOnDisk();
-			for (let index = 0; index < 4; index++) {
-				manager.appendCustomEntry(PADDING, { text: "x ".repeat(160_000) });
-			}
-			manager.appendCustomEntry("user_todo_edit", {
-				phases: [{ name: EQUAL_LENGTH_SECRET, tasks: [{ content: "keep the task", status: "pending" }] }],
-			});
-			for (let turn = 1; turn <= 3; turn++) {
-				manager.appendMessage(user(`case1 question ${turn}`));
-				manager.appendMessage(assistant(`case1 answer ${turn}`, "anthropic", "claude-sonnet-4-6"));
-			}
-			await manager.flush();
-			const file = manager.getSessionFile()!;
-			const beforeText = (await store.storage.readText(file))!;
-			expect(beforeText).toContain(EQUAL_LENGTH_SECRET);
+		// A rollback over a body that changed since the capture (an equal-length masked rewrite) owes the file whole: the
+		// next write republishes it under the mask in force instead of appending past a body the rollback does not hold.
+		for (const masked of [false, true]) {
+			it(`republishes whole under the mask in force after an equal-length rewrite between capture and restore, with masking ${masked ? "on" : "off"} at the republish`, async () => {
+				expect(EQUAL_LENGTH_SECRET.length).toBe(GLOBAL_YML_MARKER.length);
+				const dir = directory();
+				const configuration = await settings(dir, EQUAL_LENGTH_SECRET);
+				await declareResumeExtensions(dir.path());
+				const store = await memoryWindowStore(kind.kind, kind.url);
+				cleanup.push(() => store.close());
+				cfgSecretsMaskSessionStore.override(configuration, false);
+				const manager = SessionManager.create(
+					dir.path(),
+					path.join(path.dirname(store.target), `provenance-case1-${masked ? "on" : "off"}`),
+					store.storage,
+					{ suppressBreadcrumb: true },
+				);
+				bind(manager, dir, configuration);
+				cleanup.push(() => manager.close());
+				manager.appendModelChange("anthropic/claude-sonnet-4-6");
+				await manager.ensureOnDisk();
+				for (let index = 0; index < 4; index++) {
+					manager.appendCustomEntry(PADDING, { text: "x ".repeat(160_000) });
+				}
+				manager.appendCustomEntry("user_todo_edit", {
+					phases: [{ name: EQUAL_LENGTH_SECRET, tasks: [{ content: "keep the task", status: "pending" }] }],
+				});
+				for (let turn = 1; turn <= 3; turn++) {
+					manager.appendMessage(user(`case1 question ${turn}`));
+					manager.appendMessage(assistant(`case1 answer ${turn}`, "anthropic", "claude-sonnet-4-6"));
+				}
+				await manager.flush();
+				const file = manager.getSessionFile()!;
+				const beforeText = (await store.storage.readText(file))!;
+				expect(beforeText).toContain(EQUAL_LENGTH_SECRET);
 
-			const snapshot = manager.captureState();
-			cfgSecretsMaskSessionStore.override(configuration, true);
-			await manager.rewriteEntries();
-			const afterText = (await store.storage.readText(file))!;
-			expect(afterText).not.toContain(EQUAL_LENGTH_SECRET);
-			expect(afterText).toContain(GLOBAL_YML_MARKER);
-			expect(Buffer.byteLength(afterText, "utf8")).toBe(Buffer.byteLength(beforeText, "utf8"));
+				const snapshot = manager.captureState();
+				cfgSecretsMaskSessionStore.override(configuration, true);
+				await manager.rewriteEntries();
+				const afterText = (await store.storage.readText(file))!;
+				expect(afterText).not.toContain(EQUAL_LENGTH_SECRET);
+				expect(afterText).toContain(GLOBAL_YML_MARKER);
+				expect(Buffer.byteLength(afterText, "utf8")).toBe(Buffer.byteLength(beforeText, "utf8"));
 
-			manager.restoreState(snapshot);
-			cfgSecretsMaskSessionStore.override(configuration, false);
-			const logged = logs();
-			const beforeOmitted = SessionManager.storeMaskRecordOmissions["restored-provenance"];
-			const kept = manager.appendMessage(user("kept after equal-length rewrite"));
-			const id = manager.appendCompaction("equal-length stale restore summary", undefined, kept, 100);
-			await manager.flush();
-			await manager.close();
+				manager.restoreState(snapshot);
+				cfgSecretsMaskSessionStore.override(configuration, masked);
+				const kept = manager.appendMessage(user("kept after equal-length rewrite"));
+				const id = manager.appendCompaction("equal-length stale restore summary", undefined, kept, 100);
+				await manager.flush();
+				await manager.close();
 
-			const stored = (await store.storage.readText(file))!;
-			expect(record(stored, id).resume).toBeUndefined();
-			expect(SessionManager.storeMaskRecordOmissions["restored-provenance"]).toBe(beforeOmitted + 1);
-			const warnings = logged[0]!.mock.calls.map(call => String(call[0]));
-			expect(warnings.some(message => message.includes("store mask changed"))).toBe(false);
-			expect(warnings.some(message => message.includes("restored journal provenance is unverified"))).toBe(true);
-			noRawRecords(stored, [EQUAL_LENGTH_SECRET]);
-			const reopened = await fullParity(file, store.storage, dir, configuration, true);
-			expect(reopened.readReducer(todoReducer, undefined).phases[0]?.name).toBe(GLOBAL_YML_MARKER);
-		}, 120_000);
+				const stored = (await store.storage.readText(file))!;
+				// With masking off only a whole republish writes the older to-do unmasked again; with it on the value
+				// stays masked anywhere on disk.
+				expect(storedTodoName(stored)).toBe(masked ? GLOBAL_YML_MARKER : EQUAL_LENGTH_SECRET);
+				if (masked) expect(stored).not.toContain(EQUAL_LENGTH_SECRET);
+				const reopened = await recordParity(file, store.storage, dir, configuration, id);
+				expect(reopened.readReducer(todoReducer, undefined).phases[0]?.name).toBe(
+					masked ? GLOBAL_YML_MARKER : EQUAL_LENGTH_SECRET,
+				);
+			}, 120_000);
+		}
 
 		// Prevents a clone whose captured entry epoch still equals its current mask epoch from trusting a journal rewritten by its source.
 		it("omits a clone's record after the source rewrites the journal even when captured epoch equals current mask epoch", async () => {
@@ -1737,8 +1771,9 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			});
 		}, 120_000);
 
-		// Prevents a snapshot or clone captured while an atomic rewrite is still pending from writing a stale record before or after settlement.
-		it("omits a record when state is captured and used during a pending atomic rewrite", async () => {
+		// Prevents a clone captured while an atomic rewrite is still pending from writing a stale record; once the rewrite
+		// lands, a restore of that capture is a rollback over a changed body, which the next write republishes whole.
+		it("omits a clone's record during a pending atomic rewrite, and republishes whole under the mask in force after restoring its capture", async () => {
 			expect(EQUAL_LENGTH_SECRET.length).toBe(GLOBAL_YML_MARKER.length);
 			const dir = directory();
 			const configuration = await settings(dir, EQUAL_LENGTH_SECRET);
@@ -1822,18 +1857,16 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			await rewriting;
 
 			source.restoreState(capturedDuringRewrite);
-			const beforeAfterRelease = SessionManager.storeMaskRecordOmissions["restored-provenance"];
 			const afterId = source.appendCompaction("compaction after rewrite release", undefined, kept, 100);
 			await source.flush();
 			await pendingClone.close();
 			await source.close();
 
 			const stored = (await store.storage.readText(file))!;
-			expect(record(stored, afterId).resume).toBeUndefined();
-			expect(SessionManager.storeMaskRecordOmissions["restored-provenance"]).toBe(beforeAfterRelease + 1);
-			noRawRecords(stored, [EQUAL_LENGTH_SECRET]);
-			const reopened = await fullParity(file, store.storage, dir, configuration, true);
-			expect(reopened.readReducer(todoReducer, undefined).phases[0]?.name).toBe(GLOBAL_YML_MARKER);
+			// The rewrite masked the body after the capture; only a whole republish under masking off unmasks the to-do.
+			expect(storedTodoName(stored)).toBe(EQUAL_LENGTH_SECRET);
+			const reopened = await recordParity(file, store.storage, dir, configuration, afterId);
+			expect(reopened.readReducer(todoReducer, undefined).phases[0]?.name).toBe(EQUAL_LENGTH_SECRET);
 		}, 120_000);
 
 		// If this regresses, a compaction appended while this manager's own whole rewrite at another mask epoch is still
@@ -2039,12 +2072,12 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			manager.restoreState(snapshot);
 			cfgSecretsMaskSessionStore.override(configuration, false);
 
-			const beforeOmitted = SessionManager.storeMaskRecordOmissions["restored-provenance"];
 			const firstKept = manager.appendMessage(user("kept while provenance is stale"));
 			const staleId = manager.appendCompaction("stale compaction", undefined, firstKept, 100);
 			await manager.flush();
-			expect(record((await store.storage.readText(file))!, staleId).resume).toBeUndefined();
-			expect(SessionManager.storeMaskRecordOmissions["restored-provenance"]).toBe(beforeOmitted + 1);
+			// The masked rewrite changed the body after the capture: the next write republished it whole, unmasked.
+			expect(storedTodoName((await store.storage.readText(file))!)).toBe(EQUAL_LENGTH_SECRET);
+			await recordParity(file, store.storage, dir, configuration, staleId);
 
 			// Corrective rewrite restores trust without restarting or reopening the manager.
 			cfgSecretsMaskSessionStore.override(configuration, true);
