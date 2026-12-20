@@ -121,7 +121,7 @@ const KiB = 1024;
 const MiB = 1024 * KiB;
 
 /** Actual installed modules are optional inputs, not replaced with neutral fixture extensions. */
-const RESUME_EXTENSIONS = (process.env.OMP_TEST_RESUME_EXTENSIONS ?? "").split(path.delimiter).filter(Boolean);
+export const RESUME_EXTENSIONS = (process.env.OMP_TEST_RESUME_EXTENSIONS ?? "").split(path.delimiter).filter(Boolean);
 
 /** Bind the same actual module declarations before building records that the SDK will admit later. */
 export async function declareResumeExtensions(dir: string): Promise<void> {
@@ -341,7 +341,7 @@ export async function generateSession(
 }
 
 /** Appends one entry of each kind a resume reads at the leaf, with `round` in their values; returns the request id. */
-function appendEveryKind(manager: SessionManager, round: number): string {
+export function appendEveryKind(manager: SessionManager, round: number): string {
 	const request = manager.appendMessage(user(`request ${round}`));
 	manager.appendMessage(assistant(`answer ${round}`, "anthropic"));
 	manager.appendModelUsage(
@@ -497,7 +497,7 @@ export async function generateEveryKindSession(
  * The newest checkpoint, rewound: a resume restores the completed rewind (a checkpoint left pending has the mock
  * provider's turns end in a rewind reminder forever).
  */
-function appendRewoundCheckpoint(manager: SessionManager): void {
+export function appendRewoundCheckpoint(manager: SessionManager): void {
 	manager.appendCustomMessageEntry("rewind-report", "rewound\nReport:\ndone", false, {
 		startedAt: new Date(FIXED_NOW).toISOString(),
 		rewoundAt: new Date(FIXED_NOW + 60_000).toISOString(),
