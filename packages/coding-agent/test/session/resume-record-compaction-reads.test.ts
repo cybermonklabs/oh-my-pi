@@ -9,14 +9,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, vi
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { compactionStartsOnPath, prepareCompaction } from "@oh-my-pi/pi-agent-core/compaction";
-import { type AssistantMessage, type Context, type Model, streamSimple } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { createAgentSession, type CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -27,7 +26,7 @@ import { RETRY_REPLACED_TURN_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/sessio
 import { modelCooldownHoldMessage } from "@oh-my-pi/pi-coding-agent/session/model-cooldown-guard";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
-import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import type { SessionMaintenance, SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { decodeReducerState, registerSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -44,6 +43,7 @@ import {
 	streamedAnswer,
 } from "../helpers/anthropic-gateway";
 import { mockOpenAIGatewayFetch, openAIGatewayModelsYml } from "../helpers/openai-gateway";
+import { maintenanceOver } from "./maintenance-host";
 import {
 	ANTHROPIC_NATIVE_KEPT_NONE,
 	assistant,
@@ -553,83 +553,6 @@ describe("prepareCompaction on a branch read from a compaction's cut on", () => 
 		expect(held).toEqual(whole);
 	});
 });
-
-/**
- * A `SessionMaintenance` over `sessionManager`, its host every member the speculative run and an overflow recovery's
- * checks read, and `members`.
- */
-function maintenanceOver(
-	sessionManager: SessionManager,
-	model: Model,
-	modelRegistry: ModelRegistry,
-	members: Partial<SessionMaintenanceHost> = {},
-	overrides: Record<string, unknown> = {},
-): SessionMaintenance {
-	const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
-	const settings = Settings.isolated({
-		"compaction.enabled": true,
-		"compaction.asyncEnabled": true,
-		"compaction.methodOrder": ["soft"],
-		"compaction.thresholdPercent": 50,
-		"compaction.keepRecentTokens": 2000,
-		"compaction.autoContinue": false,
-		...overrides,
-	});
-	const host = {
-		agent,
-		sessionManager,
-		settings,
-		modelRegistry,
-		extensionRunner: undefined,
-		providerSessionState: new Map(),
-		preferWebsockets: () => undefined,
-		model: () => model,
-		thinkingLevel: () => undefined,
-		isDisposed: () => false,
-		isStreaming: () => false,
-		isGeneratingHandoff: () => false,
-		promptGeneration: () => 0,
-		hasExperimentalContextRolloverTools: () => false,
-		sessionId: () => sessionManager.getSessionId(),
-		messages: () => agent.state.messages,
-		goalModeState: () => undefined,
-		nonMessageTokenSource: () => ({}),
-		memoryBackendSession: () => undefined,
-		emitSessionEvent: async () => {},
-		emitNotice: () => {},
-		convertToLlmForSideRequest: (messages: AgentMessage[]) => messages as never,
-		buildLiveProviderContext: async (): Promise<Context> => ({ messages: [] }),
-		obfuscateTextForProvider: (text: string | undefined) => text,
-		obfuscatePreparationForProvider: <T>(preparation: T) => preparation,
-		getPromptCacheKeyForModel: () => undefined,
-		chooseSideRoute: async (models: readonly Model[], _signal: AbortSignal, tried: ReadonlySet<string>) =>
-			models.find(candidate => !tried.has(formatModelStringWithRouting(candidate))),
-		sideRouteServes: async (models: readonly Model[], _signal: AbortSignal, tried: ReadonlySet<string>) =>
-			models.some(candidate => !tried.has(formatModelStringWithRouting(candidate))),
-		removeAssistantMessageFromActiveContext: () => {},
-		retainTerminalFailure: () => {},
-		dropPersistedAssistantTurn: async () => undefined,
-		scheduleAgentContinue: () => {},
-		scheduleCompactionContinuation: () => false,
-		hasDrainableQueuedMessages: () => false,
-		getContextBreakdown: () => undefined,
-		getContextUsage: () => undefined,
-		findLastAssistantMessage: () => undefined,
-		persistEvalStateContext: () => {},
-		buildDisplaySessionContext: () => sessionManager.buildSessionContext({ model }),
-		replaceMessagesFromSessionContext: (messages: AgentMessage[]) => agent.replaceMessages(messages),
-		rebaseAfterCompaction: () => {},
-		releaseBeforeCut: () => {},
-		resetPlanReference: () => {},
-		resetAdvisorRuntimes: () => {},
-		syncTodoPhasesFromBranch: () => {},
-		closeCodexProviderSessionsForHistoryRewrite: () => {},
-		resetCodexProviderAfterCompaction: () => {},
-		queueExperimentalContextNotesReminder: () => {},
-		...members,
-	} as unknown as SessionMaintenanceHost;
-	return new SessionMaintenance(host);
-}
 
 describe("speculative compaction after a partial resume", () => {
 	afterEach(() => vi.restoreAllMocks());
