@@ -298,7 +298,7 @@ describe("a role whose every model is on a disabled provider", () => {
 			const outcome = await run(
 				{ source, args: ["--model", selector], roles: { review }, chains: { review: [sonnet] } },
 				async started => {
-					const thinking = started.session.configuredThinkingLevel();
+					const thinking = String(started.session.configuredThinkingLevel());
 					return { thinking, ...(await promptOnce(started)) };
 				},
 			);
