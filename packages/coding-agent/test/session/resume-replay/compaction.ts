@@ -20,7 +20,7 @@ import {
 	resolveMethodSettings,
 } from "../../../src/session/compaction-methods";
 import { resolveModelCompactionSettings } from "../../../src/session/model-compaction-threshold";
-import { readResumeIdSet, RESUME_RECORD_MAX_BYTES } from "../../../src/session/resume-record";
+import { RESUME_RECORD_MAX_BYTES } from "../../../src/session/resume-record";
 import { decodeResumeIdSetBits, validatedResumeRecord } from "../../../src/session/resume-record-validation";
 import type { CompactionEntry, ResumeRecord } from "../../../src/session/session-entries";
 import { decodeEncodedJson, decodeReducerState } from "../../../src/session/session-reducers";
@@ -151,28 +151,6 @@ export function compactionPlan(input: ReplayCompactionPlanInput): ReplayCompacti
 		settingsFile,
 		method,
 		contextWindow,
-	};
-}
-
-export function replayIdCandidateAllowed(
-	record: ResumeRecord,
-	heldIds: ReadonlySet<string> = new Set(),
-): (uuid: string) => boolean {
-	if (!record.ids) throw new Error("compaction-id-set-missing");
-	const maybeHeld = readResumeIdSet(record.ids);
-	const carriedIds = new Set(record.carried.map(copy => copy.entry.id));
-	carriedIds.add(record.cutEntryId);
-	return uuid => {
-		if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uuid)) return false;
-		const short = uuid.slice(-8);
-		return (
-			!maybeHeld(uuid) &&
-			!maybeHeld(short) &&
-			!heldIds.has(uuid) &&
-			!heldIds.has(short) &&
-			!carriedIds.has(uuid) &&
-			!carriedIds.has(short)
-		);
 	};
 }
 

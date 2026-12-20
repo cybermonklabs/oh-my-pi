@@ -10,7 +10,7 @@ import {
 	replayModelsDevCatalog,
 	validateReplayDsn,
 } from "./network-guard";
-import { digest, REPLAY_OBSERVER, ReplayObserver } from "./process-observer";
+import { digest, REPLAY_OBSERVER, ReplayObserver, serviceAnswer } from "./process-observer";
 import { transformSource } from "./process-transform";
 import type { ReplayServices } from "./services";
 
@@ -331,7 +331,12 @@ const routedFetch = async (resource: string | URL | Request, init?: RequestInit)
 	if (url.origin === hindsightUrl.origin && url.pathname.startsWith(hindsightUrl.pathname.replace(/\/$/, ""))) {
 		const relative = url.pathname.slice(hindsightUrl.pathname.replace(/\/$/, "").length);
 		const bank = /^\/v1\/default\/banks\/([^/]+)(.*)$/.exec(relative);
-		if (!bank) throw new Error("replay-hindsight-route-unregistered");
+		// A route the stand-in does not answer is refused: its request is recorded, marked refused, before the throw.
+		const unregistered = (): Error => {
+			observer.request("hindsight", "unregistered", raw, request.method, url).refused();
+			return new Error("replay-hindsight-route-unregistered");
+		};
+		if (!bank) throw unregistered();
 		const bankId = decodeURIComponent(bank[1]!);
 		const route = bank[2]!;
 		let requestKind: string;
@@ -376,7 +381,7 @@ const routedFetch = async (resource: string | URL | Request, init?: RequestInit)
 		} else if (request.method === "GET" && route === "/mental-models") {
 			requestKind = "mental-models";
 			response = Response.json({ items: [] });
-		} else throw new Error("replay-hindsight-route-unregistered");
+		} else throw unregistered();
 		const receipt = observer.request("hindsight", requestKind, raw, request.method, url);
 		receipt.received(true);
 		receipt.answered(true);
@@ -420,6 +425,7 @@ const routedFetch = async (resource: string | URL | Request, init?: RequestInit)
 				path: url.pathname,
 				api: observer.stop.model.api,
 			});
+			receipt.refused();
 			throw new Error("replay-model-route-unregistered");
 		}
 		receipt.answered(true);
@@ -445,7 +451,9 @@ const routedFetch = async (resource: string | URL | Request, init?: RequestInit)
 				await hold.gate.promise;
 			}
 			receipt.received(false);
-			if (response.ok || response.status === 404) receipt.answered(false);
+			const answer = serviceAnswer(response.status, new Uint8Array(bytes));
+			if (answer === "answered") receipt.answered(false);
+			else if (answer === "refused") receipt.refused();
 			else receipt.failed();
 			return new Response([101, 103, 204, 205, 304].includes(response.status) ? null : bytes, {
 				status: response.status,

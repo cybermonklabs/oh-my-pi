@@ -1,9 +1,10 @@
 #!/bin/sh
 # Usage: run.sh <session.jsonl> [build|resume|all|clean]
 # Acceptance needs OMP_TEST_REPLAY_INPUT, the independently recorded prefix/settings/model metadata.
-# Every Bun process holds the same required lock; final exports are never acquired by this script.
+# The script holds the required lock across all its steps; final exports are never acquired by this script.
 # Optional: OMP_TEST_REPLAY_TIMEOUT_S (seconds, default 21600), OMP_TEST_REPLAY_RSS_LIMIT_MIB (common.ts guard),
-# and, for development only, OMP_TEST_REPLAY_ONLY_STOPS="63,8,40" (a subset whose verdict cannot pass).
+# and, for development only, OMP_TEST_REPLAY_ONLY_STOPS="63,8,40" (a subset whose verdict cannot pass) and
+# OMP_TEST_REPLAY_DIAGNOSE=1, which keeps raw error text and stderr in the run directory (a final run refuses it).
 # A negative control sets OMP_TEST_REPLAY_CONTROL to a name in controls.ts (unset, the run has none, and only such
 # a run on clean trees can pass); a scratch-copy control first makes its copy with prepare-control.sh. A control run
 # also names, in OMP_TEST_REPLAY_CONTROL_BASELINE, a copy of the replay-input.json of the same stops run with no control
@@ -24,6 +25,9 @@ step=${2:-all}
 : "${OMP_TEST_REPLAY_STACK_BIN:?prebuilt listener NATS fixturebuckets directory required}"
 : "${OMP_TEST_REPLAY_PG_BIN:?PostgreSQL program directory required}"
 bun=$(command -v bun) || exit 2
+# The image's jj, which pi-legion's claim start spawns at each open: its directory goes on each replay process's PATH.
+jj=$(command -v jj) || { printf '%s\n' 'jj required on PATH' >&2; exit 2; }
+jj_dir=$(dirname -- "$jj")
 input=$(realpath -- "$OMP_TEST_REPLAY_INPUT") || exit 2
 root=$(jq -er '.runDir' "$input") || exit 2
 root=$(realpath -m -- "$root") || exit 2
@@ -41,6 +45,9 @@ generated=$root/generated-receipt.json
 # limit is this; `timeout` gets 5 minutes more, so the test fails and cleans up before the process is killed.
 timeout_s=${OMP_TEST_REPLAY_TIMEOUT_S:-21600}
 case "$timeout_s" in ''|*[!0-9]*|0*) printf '%s\n' 'OMP_TEST_REPLAY_TIMEOUT_S must be a positive whole number of seconds' >&2; exit 2 ;; esac
+# One exclusive lock over every step, so nothing runs between the generated five-day session and the replay.
+exec 9>>"$OMP_TEST_REPLAY_LOCK" || exit 2
+flock -x 9 || exit 2
 run_case() {
  test_file=$1
  filter=$2
@@ -65,9 +72,10 @@ run_case() {
    OMP_TEST_REPLAY_LOCK="$OMP_TEST_REPLAY_LOCK" OMP_TEST_REPLAY_CONTROL="${OMP_TEST_REPLAY_CONTROL:-}" \
    OMP_TEST_REPLAY_CONTROL_BASELINE="${OMP_TEST_REPLAY_CONTROL_BASELINE:-}" \
    OMP_TEST_RESUME_SIZE_RECEIPT="$generated" OMP_TEST_REPLAY_GENERATED_RECEIPT="$generated" \
-   OMP_TEST_REPLAY_TIMEOUT_S="$timeout_s" OMP_TEST_REPLAY_ONLY_STOPS="${OMP_TEST_REPLAY_ONLY_STOPS:-}" \
+   OMP_TEST_REPLAY_TIMEOUT_S="$timeout_s" OMP_TEST_REPLAY_ONLY_STOPS="${OMP_TEST_REPLAY_ONLY_STOPS:-}" OMP_TEST_REPLAY_JJ_DIR="$jj_dir" \
+   OMP_TEST_REPLAY_DIAGNOSE="${OMP_TEST_REPLAY_DIAGNOSE:-}" \
    ${OMP_TEST_REPLAY_RSS_LIMIT_MIB:+OMP_TEST_REPLAY_RSS_LIMIT_MIB=$OMP_TEST_REPLAY_RSS_LIMIT_MIB} \
-   flock -x "$OMP_TEST_REPLAY_LOCK" timeout "$((timeout_s + 300))" "$@"
+   timeout "$((timeout_s + 300))" "$@"
  ) >"$log" 2>&1
  status=$?
  chmod 600 "$log"

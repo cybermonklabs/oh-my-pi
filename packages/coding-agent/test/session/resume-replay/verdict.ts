@@ -27,6 +27,7 @@ import type {
 import { isReplayControl, REPLAY_CONTROLS, type ReplayControlSpec } from "./controls";
 import { attributeThrows, isWithinOperation, operationParents } from "./fences";
 import { replayModelKey, replayModelsDevCatalog } from "./network-guard";
+import { selectReplayStops } from "./stop-selection";
 
 export interface ReplayVerdictRun {
 	result: ReplayProcessResult;
@@ -508,6 +509,8 @@ async function verifyRun(manifest: ReplayManifest, stop: ReplayStop, run: Replay
 		if (!answered) fail("reader-missing", begins[0], sha256(reader.name));
 	}
 	const requests = events.filter((event): event is RequestEvent => event.kind === "request");
+	// A request no stand-in answers (an unknown route, a stand-in's 404) is refused, whatever point it reached.
+	for (const request of requests) if (request.refused) fail("request-refused", request);
 	const probes = requests.filter(event => event.probe && event.point === "sent");
 	if (probes.length !== 1) fail("bank-probe-missing");
 	for (const probe of probes) {
@@ -1339,10 +1342,29 @@ export function verdictForReceipts(input: ReplayReceiptInput): ReplayVerdict {
 	}
 	if (Object.values(manifest.exactRefusals).some(count => count !== 0))
 		failures.push({ code: "record-exact-refusal", stop: -1 });
+	// The ten stops are the check's choice, worked out again from the manifest's stops and recorded user messages.
+	if (manifest.purpose === "acceptance") {
+		let chosen: ReplayStop[] | undefined;
+		try {
+			chosen = selectReplayStops(manifest.stops, manifest.userEntryIndexes);
+		} catch {
+			chosen = undefined;
+		}
+		if (
+			!chosen ||
+			chosen.some(
+				(stop, index) =>
+					stop.comparison !== manifest.stops[index]!.comparison ||
+					JSON.stringify(stop.selectionReasons) !== JSON.stringify(manifest.stops[index]!.selectionReasons),
+			)
+		)
+			failures.push({ code: "stop-selection-mismatch", stop: -1 });
+	}
 	// Every receipt of a run records the same run: its control, its development subset and the trees it ran.
 	const run = receipts[0]?.run;
 	const subset = run?.developmentSubset ?? null;
-	const spec = run && run.control !== "" && isReplayControl(run.control) ? REPLAY_CONTROLS[run.control] : undefined;
+	const spec: ReplayControlSpec | undefined =
+		run && run.control !== "" && isReplayControl(run.control) ? REPLAY_CONTROLS[run.control] : undefined;
 	if (run && run.control !== "" && !spec) failures.push({ code: "control-unknown", stop: -1 });
 	if (run)
 		for (const [name, tree] of Object.entries(run.trees)) {
@@ -1370,6 +1392,7 @@ export function verdictForReceipts(input: ReplayReceiptInput): ReplayVerdict {
 		if (!run) failures.push({ code: "acceptance-run-identity-missing", stop: -1 });
 		else {
 			if (run.control !== "") failures.push({ code: "acceptance-control-set", stop: -1 });
+			if (run.diagnose) failures.push({ code: "acceptance-diagnose-set", stop: -1 });
 			for (const [name, tree] of Object.entries(run.trees))
 				if (tree.commit === null || !tree.clean)
 					failures.push({ code: "acceptance-tree-unclean", stop: -1, path: `/trees/${name}` });
@@ -1417,6 +1440,18 @@ export function verdictForReceipts(input: ReplayReceiptInput): ReplayVerdict {
 		}
 		failures.push(...receipt.failures);
 		if (receipt.wholeSessionRead) wholeStops.add(receipt.stop);
+	}
+	// Each stop a control replays is one its text needs.
+	for (const k of seen) {
+		const stop = eligible.find(item => item.k === k)!;
+		const suits = (spec?.stops ?? []).every(need =>
+			need === "comparison"
+				? stop.comparison
+				: need === "held-position-before-cut"
+					? stop.selectionReasons.includes("held-position-before-cut")
+					: stop.eligible,
+		);
+		if (!suits) failures.push({ code: "control-stop-unsuitable", stop: k });
 	}
 	// A control run replays the stops it names; their whole reads are rated among them.
 	const controlSubset = spec && subset ? subset : null;
@@ -1551,8 +1586,10 @@ function controlVerdict(
 	manifest: ReplayManifest,
 	baselineOf: (stop: number) => ReplayStopReceipt | undefined,
 ): ReplayControlVerdict {
+	// A harness self-check's predicted code may name no way; a control's counts on the partial way the switch changes.
+	const onWay = (failure: ReplayFailure): boolean => spec.harnessCheck === true || failure.way === "partial";
 	const predicted = failures.filter(
-		failure => failure.code === spec.predicted && failure.way === "partial" && failure.call !== undefined,
+		failure => failure.code === spec.predicted && onWay(failure) && failure.call !== undefined,
 	);
 	const onPredicted = (stop: number, way: string | undefined, call: string | undefined): boolean =>
 		call !== undefined && predicted.some(item => item.stop === stop && item.way === way && item.call === call);
@@ -1680,7 +1717,7 @@ function controlVerdict(
 		const declared = spec.consequent.find(item => item.code === failure.code);
 		if (
 			failure.code === spec.predicted &&
-			(failure.code === "whole-read-rate" ? failure.way === undefined && tiedWholeRate() : failure.way === "partial")
+			(failure.code === "whole-read-rate" ? failure.way === undefined && tiedWholeRate() : onWay(failure))
 		)
 			verdict.predictedCount++;
 		else if (

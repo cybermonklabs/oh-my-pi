@@ -125,6 +125,8 @@ export interface ReplayManifest {
 	recallAnswerDigest: string;
 	stops: ReplayStop[];
 	comparisonStops: number[];
+	/** The entry indexes of the session's recorded user messages, in order, from which the stop choice picks the longest gap (stop-selection.ts). */
+	userEntryIndexes: number[];
 	exactRefusals: Record<string, number>;
 	markerBytes: number;
 	largestMarkerBytes: number;
@@ -298,6 +300,11 @@ export interface RequestEvent extends ReplayEventBase {
 	connectionOpened?: boolean;
 	/** Set where the product's Hindsight client sent the request. */
 	client?: "real-hindsight";
+	/**
+	 * On an `error` point: no stand-in answers the request's route (a Hindsight route the stand-in does not know, a
+	 * model stand-in route it does not serve, a service's 404 for an unregistered route), so the process refused it.
+	 */
+	refused?: true;
 	method?: string;
 	/** SHA-256 of the bytes `targetFile` holds: the request's path with its query. */
 	pathDigest?: string;
@@ -428,6 +435,11 @@ export interface ReplayProcessInput extends ReplayIdentity {
 	readyTimeoutMs: number;
 	/** The run's limit, in ms, for the listener stand-in to hold answers that arrive during the turn before the turn's first model completion request is sent. */
 	listenerHoldMs: number;
+	/**
+	 * OMP_TEST_REPLAY_DIAGNOSE=1 as the run read it: the process keeps raw error text and stderr, which can quote session
+	 * content. Development only; without it the process's error records hold an error's name, code and digest.
+	 */
+	diagnose: boolean;
 }
 
 /** What a way's own services recorded (its services-<k>-<way>/service-events.jsonl), digests and counts only. */
@@ -485,6 +497,8 @@ export interface ReplayProcessResult extends ReplayIdentity {
 	 * id set, and its `pi-envoy.card-times` state (0 where absent); null where the way wrote no compaction.
 	 */
 	compactionRecordSizes: { recordBytes: number; idSetBytes: number; cardTimesBytes: number } | null;
+	/** The input's `diagnose`: whether the process kept raw error text and stderr. */
+	diagnose: boolean;
 }
 
 export interface ReplayFailure {
@@ -547,6 +561,8 @@ export interface ReplayRunIdentity {
 	control: string;
 	/** The stops a development run replayed (OMP_TEST_REPLAY_ONLY_STOPS); null where it replayed every eligible stop. */
 	developmentSubset: number[] | null;
+	/** Whether the run kept raw error text in its directory (OMP_TEST_REPLAY_DIAGNOSE=1), which a final run refuses. */
+	diagnose: boolean;
 	trees: { fork: ReplayTreeIdentity; legion: ReplayTreeIdentity };
 }
 

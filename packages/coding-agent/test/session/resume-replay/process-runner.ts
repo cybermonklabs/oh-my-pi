@@ -40,7 +40,14 @@ import type {
 import { REPLAY_MODEL_BASE_URL, REPLAY_MODEL_STANDIN_AUTH, replayModelKey } from "./network-guard";
 import { scanReplayFile } from "./prefix-storage";
 import { digest, wireField } from "./process-observer";
-import { confined, isolatedEnv, readReplayServiceEvidence, type ReplayServices, roleEnvironment } from "./services";
+import {
+	confined,
+	isolatedEnv,
+	readReplayServiceEvidence,
+	replayErrorRecord,
+	type ReplayServices,
+	roleEnvironment,
+} from "./services";
 import type { ReplayVerdictRun } from "./verdict";
 
 interface ProxyObservation {
@@ -237,6 +244,21 @@ function guardReplayRss(code: string): void {
 	if (process.memoryUsage().rss > replayRssLimitMiB() * 1024 * 1024) throw new Error(code);
 }
 
+/**
+ * The directory of the image's `jj`, OMP_TEST_REPLAY_JJ_DIR (run.sh sets it from its own `command -v jj`): pi-legion's
+ * claim start spawns `jj config path --user` at each open, so the child's PATH holds it, as a pod's does.
+ */
+export function replayJjDirectory(): string {
+	const dir = process.env.OMP_TEST_REPLAY_JJ_DIR;
+	if (!dir || !path.isAbsolute(dir)) throw new Error("replay-jj-dir-required");
+	try {
+		fs.accessSync(path.join(dir, "jj"), fs.constants.X_OK);
+	} catch {
+		throw new Error("replay-jj-missing");
+	}
+	return dir;
+}
+
 /** Stored session bytes read in ranges: the session file on file storage, its stored copy on PostgreSQL. */
 interface StoredSession {
 	readonly size: number;
@@ -263,6 +285,26 @@ async function titleSlotEnd(file: string): Promise<number> {
 	} catch {
 		return 0;
 	}
+}
+
+/**
+ * A child's stderr as the run keeps it: the text under `diagnose` (`<name>.log`), which can quote session content;
+ * otherwise only its length and digest (`<name>.json`).
+ */
+export async function keepReplayStderr(
+	stream: ReadableStream<Uint8Array>,
+	processDir: string,
+	name: string,
+	diagnose: boolean,
+): Promise<void> {
+	const bytes = await new Response(stream).bytes();
+	if (diagnose) fs.writeFileSync(path.join(processDir, `${name}.log`), bytes, { mode: 0o600 });
+	else
+		fs.writeFileSync(
+			path.join(processDir, `${name}.json`),
+			JSON.stringify({ bytes: bytes.length, sha256: digest(bytes) }),
+			{ mode: 0o600 },
+		);
 }
 
 /**
@@ -335,6 +377,7 @@ async function explainStatements(
 	statements: readonly StatementRecord[],
 	eventsFile: string,
 	processDir: string,
+	diagnose: boolean,
 ): Promise<ExplainSummary> {
 	const kinds = new Map<string, string>();
 	for (const event of readReplayEvents(eventsFile))
@@ -432,10 +475,9 @@ async function explainStatements(
 						line.error =
 							(error as { errno?: unknown }).errno ??
 							(error instanceof Error ? digest(error.message) : "unknown");
-						// The message can name bound paths; it stays beside the plans, in the process directory.
 						fs.appendFileSync(
 							path.join(processDir, "explain-errors.jsonl"),
-							`${JSON.stringify({ sqlDigest: line.sqlDigest, error: line.error, message: error instanceof Error ? error.message : String(error) })}\n`,
+							`${JSON.stringify({ sqlDigest: line.sqlDigest, error: line.error, ...replayErrorRecord(error, diagnose) })}\n`,
 							{ mode: 0o600 },
 						);
 					} finally {
@@ -511,6 +553,7 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 	const stop = manifest.stops.find(item => item.k === input.stop);
 	if (!stop) throw new Error("replay-stop-missing");
 	const services = (await Bun.file(input.servicesFile).json()) as ReplayServices;
+	const jjDir = replayJjDirectory();
 	// The model sees the working directory, so both ways of a stop run in the same one; the ways run one
 	// after the other, and each starts from an empty directory.
 	const cwdRoot = path.join(input.runDir, "cwd");
@@ -540,6 +583,7 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 		databaseDropped: input.backend === "file",
 		services: null,
 		compactionRecordSizes: null,
+		diagnose: input.diagnose,
 	};
 	let proxy: CountingProxy | undefined;
 	let admin: SQL | undefined;
@@ -662,6 +706,7 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 			OMP_SESSION_STORAGE: input.backend === "file" ? "file" : "sql",
 			OMP_TEST_REPLAY_RSS_LIMIT_MIB: String(replayRssLimitMiB()),
 		};
+		env.PATH = `${env.PATH}:${jjDir}`;
 		// The parent holds the seeded copy and the stored-bytes check; it stops itself under the pod's guard too.
 		guardReplayRss("replay-rss-limit-parent");
 		if (actualDsnFile) env.OMP_SESSION_SQL_DSN_FILE = actualDsnFile;
@@ -727,7 +772,7 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 			[process.execPath, "--no-env-file", "--no-install", path.join(import.meta.dir, "process-preload.ts")],
 			{ cwd, env: { ...env, OMP_REPLAY_TRANSFORM_WARM: "1" }, stdin: "ignore", stdout: "ignore", stderr: "pipe" },
 		);
-		const warmLog = Bun.write(path.join(input.processDir, "transform-warm.log"), new Response(warm.stderr));
+		const warmLog = keepReplayStderr(warm.stderr, input.processDir, "transform-warm", input.diagnose);
 		if ((await warm.exited) !== 0) {
 			await warmLog;
 			throw new Error("replay-transform-warm-failed");
@@ -773,10 +818,7 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 				}, 250);
 				void process.exited.finally(() => clearInterval(sampler));
 				const stderr = process.stderr;
-				if (stderr)
-					stderrWritten = Bun.write(path.join(input.processDir, "stderr.log"), new Response(stderr)).then(() =>
-						fs.chmodSync(path.join(input.processDir, "stderr.log"), 0o600),
-					);
+				if (stderr) stderrWritten = keepReplayStderr(stderr, input.processDir, "stderr", input.diagnose);
 				return {
 					stdin: process.stdin,
 					stdout: process.stdout,
@@ -879,16 +921,10 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 		result.storedBytes = storedCheck.matched ? "matched" : "unaccounted";
 		result.completed = result.exitCode === 0 && failures.length === 0 && result.storedBytes === "matched";
 	} catch (error) {
-		const failureFile = path.join(input.processDir, "failure.json");
-		const message = error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error);
 		await Bun.write(
-			failureFile,
-			JSON.stringify({
-				code: "replay-process-failed",
-				digest: digest(error instanceof Error ? error.message : String(error)),
-			}),
+			path.join(input.processDir, "failure.json"),
+			JSON.stringify({ code: "replay-process-failed", error: replayErrorRecord(error, input.diagnose) }),
 		);
-		fs.writeFileSync(path.join(input.processDir, "failure-message.txt"), message, { mode: 0o600 });
 		if (client) await client.stop().catch(() => undefined);
 		if (child) result.exitCode = await child.exited.catch(() => -1);
 	} finally {
@@ -898,11 +934,17 @@ export async function runReplayProcess(input: ReplayProcessInput): Promise<Repla
 		if (directDsn && admin && input.database) {
 			// Evidence only: a failure to explain leaves the run's result as it was.
 			try {
-				result.explain = await explainStatements(directDsn, executed, input.eventsFile, input.processDir);
+				result.explain = await explainStatements(
+					directDsn,
+					executed,
+					input.eventsFile,
+					input.processDir,
+					input.diagnose,
+				);
 			} catch (error) {
 				fs.writeFileSync(
-					path.join(input.processDir, "explain-failure.txt"),
-					error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error),
+					path.join(input.processDir, "explain-failure.json"),
+					JSON.stringify(replayErrorRecord(error, input.diagnose)),
 					{ mode: 0o600 },
 				);
 			}

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "../../../src/config/settings";
 import { loadExtensions } from "../../../src/extensibility/extensions/loader";
@@ -19,6 +20,7 @@ import { scanReplayFile } from "./prefix-storage";
 import type {
 	ReplayCompactionProof,
 	ReplayEvent,
+	ReplayGeneratedSizeReceipt,
 	ReplayLine,
 	ReplayManifest,
 	ReplayProcessInput,
@@ -36,7 +38,7 @@ import {
 	replaySessionFile,
 	runReplayProcess,
 } from "./process-runner";
-import { startReplayPostgres, startReplayServices } from "./services";
+import { isolatedEnv, replayDiagnose, startReplayPostgres, startReplayServices } from "./services";
 import { replayEligibility } from "./stop-selection";
 import { accountReplay } from "./accounting";
 import { evaluateReplayStop, type ReplayStopReceipt, type ReplayVerdictRun, verdictForReceipts } from "./verdict";
@@ -52,6 +54,53 @@ function replaySpawns(events: readonly ReplayEvent[]): ReplaySpawn[] {
 			? [JSON.parse(fs.readFileSync(event.file, "utf8")) as ReplaySpawn]
 			: [],
 	);
+}
+
+/** run.sh's generated five-day step: the test in rv3-size.test.ts that writes the receipt. */
+const GENERATED_TEST =
+	"keeps all 30 records with their id sets within the writer cap and preserves actual reader answers";
+
+/**
+ * The generated five-day session's receipt under `control`, made as run.sh's resume step makes it: rv3-size.test.ts on
+ * the smoke's plugins in an environment of the smoke's own, writing `<root>/generated-receipt.json`. Under a control
+ * its records may fail, so the test's own exit is not read; the verdict judges the receipt, or names it missing.
+ */
+async function generatedReceipt(
+	root: string,
+	plugins: readonly string[],
+	control: string,
+): Promise<ReplayGeneratedSizeReceipt | undefined> {
+	const receipt = path.join(root, "generated-receipt.json");
+	const log = fs.openSync(path.join(root, "generated.log"), "a", 0o600);
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"test",
+			"--no-env-file",
+			"--no-install",
+			path.resolve(import.meta.dir, "../rv3-size.test.ts"),
+			"-t",
+			GENERATED_TEST,
+		],
+		{
+			cwd: path.resolve(import.meta.dir, "../../.."),
+			env: {
+				...isolatedEnv(path.join(root, "generated")),
+				OMP_TEST_RESUME_EXTENSIONS: plugins.join(path.delimiter),
+				OMP_TEST_REPLAY_CONTROL: control,
+				OMP_TEST_RESUME_SIZE_RECEIPT: receipt,
+			},
+			stdio: ["ignore", log, log],
+		},
+	);
+	fs.closeSync(log);
+	await child.exited;
+	try {
+		return (await Bun.file(receipt).json()) as ReplayGeneratedSizeReceipt;
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
 }
 
 /** The synthetic session through the turn before its compaction, as `cwd`'s manager writes it into `sessions`. */
@@ -209,7 +258,9 @@ export async function syntheticReplayManifest(
 	let compact: ReplayLine | undefined;
 	// The model that served the turn before the compaction: the newest assistant message ahead of it.
 	let served: { line: ReplayLine; selector: string } | undefined;
+	const userEntryIndexes: number[] = [];
 	for (const { line, entry } of scanReplayFile(work)) {
+		if (entry.type === "message" && entry.message.role === "user") userEntryIndexes.push(line.index);
 		if (entry.type !== "session" && entry.type !== "title") {
 			entryIndex = line.index;
 			oracle.step(entry as SessionEntry, line);
@@ -268,6 +319,7 @@ export async function syntheticReplayManifest(
 	await Bun.write(recallAnswerFile, "Synthetic novel replay memory 672e7eb1.");
 	const manifest: ReplayManifest = {
 		version: 1,
+		userEntryIndexes,
 		purpose: "smoke",
 		smokeStage: stage,
 		runDir: root,
@@ -395,6 +447,7 @@ async function smokeReplay(
 					control: planted,
 					readyTimeoutMs: SMOKE_READY_TIMEOUT_MS,
 					listenerHoldMs: SMOKE_LISTENER_HOLD_MS,
+					diagnose: replayDiagnose(),
 				};
 				const result = await runReplayProcess(input);
 				const events = readReplayEvents(result.eventsFile);
@@ -479,7 +532,13 @@ async function smokeReplay(
 				: switchedOff?.receipts;
 		if (baselineReceipts)
 			await Bun.write(path.join(root, "baseline-receipt.json"), JSON.stringify(baselineReceipts[0]));
-		const verdict = verdictForReceipts({ manifest, receipts, baselineReceipts });
+		// A Legion-commit control changes the plugins the generated session is built under too, so the verdict checks
+		// its receipt.
+		const generated =
+			control && REPLAY_CONTROLS[control].mechanism === "legion-commit"
+				? await generatedReceipt(root, plugins, control)
+				: undefined;
+		const verdict = verdictForReceipts({ manifest, receipts, baselineReceipts, generatedReceipt: generated });
 		await Bun.write(path.join(root, "verdict.json"), JSON.stringify(verdict));
 		if (control && loose) {
 			expect(verdict.control?.predictedCount).toBeGreaterThan(0);
@@ -543,7 +602,8 @@ test.skipIf(!enabled || scratchControl === "" || REPLAY_CONTROLS[scratchControl]
 			loose: !scratchBaseline,
 			baseline: scratchBaseline,
 		}),
-	240_000,
+	// The generated five-day session's step (up to 300 s) runs before the verdict.
+	570_000,
 );
 
 test.skipIf(!enabled)(

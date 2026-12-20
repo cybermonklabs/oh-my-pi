@@ -35,6 +35,7 @@ import { REPLAY_CONTROLS } from "./controls";
 import { attributeThrows } from "./fences";
 import { replayDiscoveryOverlay } from "./discovery-overlay";
 import { replayModelKey } from "./network-guard";
+import { selectReplayStops } from "./stop-selection";
 import {
 	evaluateReplayStop,
 	reportForReceipts,
@@ -95,7 +96,12 @@ function tree(root: string, change: Partial<ReplayTreeIdentity> = {}): ReplayTre
 }
 /** A run with no control on clean trees, as a final run records itself. */
 function finalRun(): ReplayRunIdentity {
-	return { control: "", developmentSubset: null, trees: { fork: tree("/fork"), legion: tree("/legion") } };
+	return {
+		control: "",
+		developmentSubset: null,
+		diagnose: false,
+		trees: { fork: tree("/fork"), legion: tree("/legion") },
+	};
 }
 /**
  * The sealed receipt of a run of the generated five-day session on `run`'s trees and control under `manifest`'s plugin
@@ -146,6 +152,7 @@ async function fixture(): Promise<ReplayVerdictInput> {
 		recallAnswerDigest: sha256("unrecorded recall"),
 		stops: [stop(1)],
 		comparisonStops: [1],
+		userEntryIndexes: [],
 		exactRefusals: {},
 		markerBytes: 100,
 		largestMarkerBytes: 100,
@@ -423,6 +430,7 @@ async function fixture(): Promise<ReplayVerdictInput> {
 		storedBytes: "matched",
 		services: { proxyRefusals: [], answers: [{ count: 0, sha256: sha256("[]") }] },
 		compactionRecordSizes: null,
+		diagnose: false,
 	};
 	const accounting: ReplayAccounting = {
 		stop: 1,
@@ -1255,6 +1263,57 @@ describe("replay verdict admission", () => {
 		expect(await failureCodes(input)).not.toContain("manifest-record-invalid");
 		input.manifest.stops[0]!.recordBytes = 262_145;
 		expect(await failureCodes(input)).toContain("manifest-record-invalid");
+	});
+	it.each([
+		["the capability probe's evidence", "capability-probe", "capability-probe-evidence-missing"],
+		["the get_state request", "get-state", "startup-evidence-missing"],
+	] as const)("fails a way missing %s", async (_name, status, code) => {
+		const input = await fixture();
+		expect(await failureCodes(input)).not.toContain(code);
+		input.runs[0]!.events = input.runs[0]!.events.filter(event => event.kind !== "status" || event.name !== status);
+		expect(await failureCodes(input)).toContain(code);
+	});
+	it.each([
+		[
+			"a connection the network guard refused",
+			{ kind: "status", name: "network-refused", ok: false },
+			"network-refused",
+		],
+		[
+			"a request no stand-in answers",
+			{
+				kind: "request",
+				service: "hindsight",
+				requestKind: "unregistered",
+				requestId: 99,
+				bodyFile: null,
+				bodyDigest: sha256(""),
+				probe: false,
+				turnOwned: true,
+				point: "error",
+				refused: true,
+			},
+			"request-refused",
+		],
+	] as const)("fails a way with %s", async (_name, event, code) => {
+		const input = await fixture();
+		expect(await failureCodes(input)).not.toContain(code);
+		const last = input.runs[0]!.events.at(-1)!;
+		input.runs[0]!.events = [
+			...input.runs[0]!.events,
+			{
+				process: 1,
+				stop: 1,
+				way: "partial",
+				phase: "turn",
+				operation: 1,
+				order: last.order + 1,
+				elapsedMs: 0,
+				rssBytes: 0,
+				...event,
+			} as ReplayEvent,
+		];
+		expect(await failureCodes(input)).toContain(code);
 	});
 	it("refuses an acceptance manifest without the recorded replay overlay, with an empty reason or with another catalog", async () => {
 		const input = await fixture();
@@ -2502,6 +2561,90 @@ describe("replay control runs and the final-run refusal", () => {
 		const verdict = await controlRun([predicted, { ...predicted, way: "full" }], ["read:7"]);
 		expect(verdict.control).toMatchObject({ predictedCount: 1, counted: false });
 		expect(verdict.control?.other).toMatchObject([{ code: "database-part-outside-permission", way: "full" }]);
+	});
+
+	it("counts a harness self-check's predicted code on no way, as the comparison names a request mismatch", async () => {
+		const verdict = await controlRun([{ code: "provider-request-mismatch", stop: 1 }], [], {
+			control: "request-mismatch",
+		});
+		expect(verdict.control).toMatchObject({ predictedCount: 1, other: [], counted: true });
+	});
+
+	it("fails the stream-from-zero control where its fault counts a whole-session read", async () => {
+		const input = await fixture();
+		input.manifest.stops[0]!.selectionReasons = ["held-position-before-cut"];
+		input.runs[0]!.accounting.reads = input.runs[0]!.accounting.reads.map(read => ({
+			...read,
+			cause: "position-stream",
+		}));
+		const clean = (await verdictUnder(input, finalRun())).receipt;
+		const controlled = await evaluateReplayStop({
+			...input,
+			stop: 1,
+			run: { ...finalRun(), control: "hindsight-stream-from-zero" },
+		});
+		const yielded = { code: "yielded-range-outside-permission", stop: 1, way: "partial" as const, call: "read:7" };
+		const verdict = verdictForReceipts({
+			manifest: input.manifest,
+			receipts: [reseal(controlled, { failures: [yielded], wholeCalls: ["read:7"], wholeSessionRead: true })],
+			baselineReceipts: [clean],
+		});
+		expect(verdict.control?.other.map(failure => failure.code)).toEqual(["whole-read-rate"]);
+		expect(verdict.control?.counted).toBe(false);
+	});
+
+	it.each([
+		["range-from-zero", "a stop that compares no full way", { comparison: false }],
+		["append-stretch-undescribed", "a stop whose held position does not lie before the cut", {}],
+	] as const)("fails %s replayed at %s", async (control, _name, change) => {
+		const input = await fixture();
+		Object.assign(input.manifest.stops[0]!, change);
+		if ("comparison" in change) {
+			input.manifest.comparisonStops = [];
+			input.runs = input.runs.filter(run => run.result.way === "partial");
+		}
+		const { verdict } = await verdictUnder(input, { ...finalRun(), control });
+		expect(verdict.failures).toContainEqual({ code: "control-stop-unsuitable", stop: 1 });
+	});
+
+	it("refuses a final run that kept raw error text", async () => {
+		const input = await fixture();
+		input.manifest.purpose = "acceptance";
+		delete input.manifest.smokeStage;
+		const codes = async (diagnose: boolean) =>
+			(await verdictUnder(input, { ...finalRun(), diagnose })).verdict.failures.map(failure => failure.code);
+		expect(await codes(false)).not.toContain("acceptance-diagnose-set");
+		expect(await codes(true)).toContain("acceptance-diagnose-set");
+	});
+
+	it("works out the ten comparison stops again and fails a manifest whose choice differs", async () => {
+		const input = await fixture();
+		input.manifest.purpose = "acceptance";
+		delete input.manifest.smokeStage;
+		const held = {
+			kind: "entry" as const,
+			id: "held",
+			line: { id: "held", index: 1, start: 10, bytes: 10, digest: "0".repeat(64) },
+		};
+		const stops = Array.from({ length: 16 }, (_, index) => ({
+			...stop(index + 1),
+			entryIndex: (index + 1) * 10,
+			cards: index === 5 ? 1 : 0,
+			position: { ...stop(index + 1).position, position: index === 3 ? held : { kind: "start" as const } },
+		}));
+		input.manifest.userEntryIndexes = [1, 5, 40, 41];
+		input.manifest.stops = selectReplayStops(stops, input.manifest.userEntryIndexes);
+		input.manifest.comparisonStops = input.manifest.stops.filter(item => item.comparison).map(item => item.k);
+		const codes = async () => (await verdictUnder(input, finalRun())).verdict.failures.map(failure => failure.code);
+		expect(await codes()).not.toContain("stop-selection-mismatch");
+		const chosen = input.manifest.stops.find(item => item.comparison)!;
+		const other = input.manifest.stops.find(item => !item.comparison)!;
+		chosen.comparison = false;
+		other.comparison = true;
+		other.selectionReasons = chosen.selectionReasons;
+		chosen.selectionReasons = [];
+		input.manifest.comparisonStops = input.manifest.stops.filter(item => item.comparison).map(item => item.k);
+		expect(await codes()).toContain("stop-selection-mismatch");
 	});
 
 	it.each([

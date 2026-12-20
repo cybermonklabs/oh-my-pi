@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { ReplayControlPatchCheck, ReplayRunIdentity, ReplayTreeIdentity } from "./contracts";
+import { replayDiagnose } from "./services";
 
 /** How a control plants its fault. */
 export type ReplayControlMechanism =
@@ -47,20 +48,30 @@ export interface ReplayControlSpec {
 	/** For a fork-commit control: the files its commit restores whole from an older commit before its patch applies. */
 	restored?: { commit: string; paths: readonly string[] };
 	/**
+	 * The stops its text needs, each stop it replays failing `control-stop-unsuitable` otherwise: a comparison stop where
+	 * the final requests must stay unchanged, the stop whose held position lies before the cut where the turn's append
+	 * must stream the stretch, an eligible stop where the open must begin from its cut.
+	 */
+	stops?: readonly ("comparison" | "held-position-before-cut" | "eligible")[];
+	/** A check of the harness itself, no control of the readers check: its predicted code counts on either way or none. */
+	harnessCheck?: true;
+	/**
 	 * The other codes the fault causes, declared before any run: one counts only where it names the same storage call
 	 * or fetch as the predicted code. Any other failure fails the control run (`control-failed-other`).
 	 */
 	consequent: readonly ReplayConsequentCode[];
 }
 
+const REFUSED_READ: ReplayConsequentCode = {
+	code: "accounting-read-refused",
+	cause: "the call fetched bytes outside its allowed ranges, so the accounting refuses it",
+};
+
 const REFUSED_FETCH: readonly ReplayConsequentCode[] = [
-	{
-		code: "accounting-read-refused",
-		cause: "the call fetched bytes outside its allowed ranges, so the accounting refuses it",
-	},
+	REFUSED_READ,
 	{
 		code: "whole-read-rate",
-		cause: "the accounting counts that refused call as a whole-session read, which makes its stop a whole-read stop",
+		cause: "the accounting counts a refused call outside a Hindsight stream as a whole-session read, which makes its stop a whole-read stop",
 	},
 ];
 
@@ -87,18 +98,21 @@ export const REPLAY_CONTROLS = {
 	"request-mismatch": {
 		mechanism: "switch",
 		predicted: "provider-request-mismatch",
+		harnessCheck: true,
 		consequent: [
 			{ code: "reader-query-mismatch", cause: "the recall answer the stand-in changes is part of a reader's query" },
 		],
 	},
-	"missing-retain": { mechanism: "switch", predicted: "retain-missing", consequent: [] },
+	"missing-retain": { mechanism: "switch", predicted: "retain-missing", harnessCheck: true, consequent: [] },
 	"prefix-fetch-discard": {
 		mechanism: "switch",
 		predicted: "database-part-outside-permission",
+		stops: ["comparison"],
 		consequent: [...REFUSED_FETCH, ...UNVERIFIED_COMPACTION],
 	},
 	"page-repeat": {
 		mechanism: "switch",
+		stops: ["comparison"],
 		predicted: "database-part-repeated-in-call",
 		consequent: UNVERIFIED_COMPACTION,
 	},
@@ -117,6 +131,7 @@ export const REPLAY_CONTROLS = {
 		mechanism: "legion-commit",
 		predicted: "whole-read-rate",
 		reducer: "pi-legion.phase-stall",
+		stops: ["eligible"],
 		readerPoint: "open",
 		consequent: [
 			{
@@ -130,6 +145,7 @@ export const REPLAY_CONTROLS = {
 		mechanism: "legion-commit",
 		predicted: "whole-read-rate",
 		reducer: "pi-envoy.answers",
+		stops: ["eligible"],
 		readerPoint: "first-request",
 		consequent: [
 			{
@@ -151,12 +167,13 @@ export const REPLAY_CONTROLS = {
 	"hindsight-stream-from-zero": {
 		mechanism: "switch",
 		predicted: "yielded-range-outside-permission",
+		stops: ["comparison", "held-position-before-cut"],
 		consequent: [
 			{
 				code: "database-part-outside-permission",
 				cause: "the stream's own statements return the part rows before the position, outside its stretch",
 			},
-			...REFUSED_FETCH,
+			REFUSED_READ,
 			{
 				code: "append-stretch-not-streamed",
 				cause: "the accounting names a read the position's stream only where a yield lies wholly in the stretch, and a stretch inside one part gives no such yield",
@@ -167,11 +184,13 @@ export const REPLAY_CONTROLS = {
 	"range-from-zero": {
 		mechanism: "switch",
 		predicted: "database-part-outside-permission",
+		stops: ["comparison"],
 		consequent: [...REFUSED_FETCH, ...UNVERIFIED_COMPACTION],
 	},
 	"stretch-window-twice": {
 		mechanism: "switch",
 		predicted: "database-stretch-part-repeated",
+		stops: ["comparison", "held-position-before-cut"],
 		consequent: [
 			{
 				code: "yielded-line-repeated",
@@ -183,6 +202,7 @@ export const REPLAY_CONTROLS = {
 	"walk-window-repeat": {
 		mechanism: "switch",
 		predicted: "open-walk-outside-terminal-window",
+		stops: ["comparison"],
 		consequent: [
 			{
 				code: "database-part-outside-permission",
@@ -199,6 +219,7 @@ export const REPLAY_CONTROLS = {
 	"prefetch-session-parts": {
 		mechanism: "switch",
 		predicted: "database-read-join-missing",
+		stops: ["comparison"],
 		consequent: [
 			{
 				code: "database-execution-unjoined",
@@ -215,6 +236,7 @@ export const REPLAY_CONTROLS = {
 	"append-stretch-undescribed": {
 		mechanism: "switch",
 		predicted: "append-stretch-not-streamed",
+		stops: ["held-position-before-cut"],
 		consequent: [
 			{
 				code: "whole-read-rate",
@@ -319,7 +341,7 @@ export async function replayTreeIdentity(dir: string): Promise<ReplayTreeIdentit
 	};
 }
 
-/** What a run records in every receipt: its control and the trees of the fork and the Legion plugins it ran. */
+/** What a run records in every receipt: its control, its error-text switch and the trees of the fork and plugins it ran. */
 export async function replayRunIdentity(input: {
 	control: ReplayControlName | "";
 	developmentSubset: number[] | null;
@@ -328,6 +350,7 @@ export async function replayRunIdentity(input: {
 	return {
 		control: input.control,
 		developmentSubset: input.developmentSubset,
+		diagnose: replayDiagnose(),
 		trees: {
 			fork: await replayTreeIdentity(import.meta.dir),
 			legion: await replayTreeIdentity(input.legionRoot),

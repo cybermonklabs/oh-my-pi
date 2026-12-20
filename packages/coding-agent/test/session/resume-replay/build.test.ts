@@ -19,8 +19,9 @@ import { registerCarryRule } from "../../../src/session/cold-entry-policy";
 import { coreSessionReducers } from "../../../src/session/core-reducers";
 import { applyEntryPatches } from "../../../src/session/entry-patches";
 import { RESUME_RECORD_MAX_BYTES } from "../../../src/session/resume-record";
-import type { SessionEntry, SessionHeader } from "../../../src/session/session-entries";
+import type { CompactionEntry, SessionEntry, SessionHeader } from "../../../src/session/session-entries";
 import { SessionManager } from "../../../src/session/session-manager";
+import type { AnySessionReducer } from "../../../src/session/session-reducers";
 import { FileSessionStorage } from "../../../src/session/session-storage";
 import { applyToolResultPrunes } from "../../../src/session/tool-result-prunes";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
@@ -32,6 +33,7 @@ import {
 	setReplayBuildFields,
 } from "./build-writer";
 import { assertUnderRunDir, guardNetwork, guardRss, loadPlugins, maxRssMiB, netViolations, PLUGINS } from "./common";
+import { replayDiagnose, replayErrorRecord } from "./services";
 import { heldReplayRecord, ReplayBuildStop, writeReplayBuildReceipt } from "./control-evidence";
 import type { ReplayLine, ReplayManifest, ReplayRole, ReplayStop } from "./contracts";
 import { replayDiscoveryOverlay } from "./discovery-overlay";
@@ -91,6 +93,44 @@ export class ReplayStopModelError extends Error {
 		);
 		this.name = "ReplayStopModelError";
 	}
+}
+
+/**
+ * Counts each refusal of `reducers`' exactness checks by reducer id into `refusals` while `building()` names a
+ * compaction under build, spying on the very reducer objects the record builder calls. Returns each spy's restore.
+ */
+export function countExactRefusals(
+	reducers: readonly Pick<AnySessionReducer, "id" | "exact">[],
+	building: () => number,
+	refusals: Record<string, number>,
+): (() => void)[] {
+	const restores: (() => void)[] = [];
+	for (const reducer of reducers) {
+		if (!reducer.exact) continue;
+		const exact = reducer.exact.bind(reducer);
+		const observation = spyOn(reducer, "exact").mockImplementation(value => {
+			const result = exact(value);
+			if (!result && building() > 0) refusals[reducer.id] = (refusals[reducer.id] ?? 0) + 1;
+			return result;
+		});
+		restores.push(() => observation.mockRestore());
+	}
+	return restores;
+}
+
+/**
+ * The clock a stop opens at: one minute after its compaction's recorded time, or, where a model cooldown the session
+ * recorded still runs then, one second after the latest such cooldown ends, `cooldownMovedFrom` naming the minute it
+ * moved from. The check names no route and no kind of cooldown, so every recorded `model-cooldown` counts.
+ */
+export function replayResumeClock(
+	at: number,
+	cooldownEnd: number,
+): { resumeAt: number; cooldownMovedFrom: number | null } {
+	const minute = at + 60_000;
+	return cooldownEnd > minute
+		? { resumeAt: cooldownEnd + 1000, cooldownMovedFrom: minute }
+		: { resumeAt: minute, cooldownMovedFrom: null };
 }
 export async function buildReplayManifest(input: ReplayBuildInput): Promise<ReplayManifest> {
 	const purpose = input.purpose ?? "acceptance";
@@ -198,16 +238,13 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 		const detail = context === undefined ? null : (stringifyDeepJson(context) ?? String(context));
 		fs.appendFileSync(warningsFile, `${JSON.stringify({ k: stops.length + 1, digest, message, context: detail })}\n`);
 	});
-	for (const reducer of [...coreSessionReducers().map(([reducer]) => reducer), ...plugins.reducers.values()]) {
-		if (!reducer.exact) continue;
-		const exact = reducer.exact.bind(reducer);
-		const observation = spyOn(reducer, "exact").mockImplementation(value => {
-			const result = exact(value);
-			if (!result && building > 0) exactRefusals[reducer.id] = (exactRefusals[reducer.id] ?? 0) + 1;
-			return result;
-		});
-		restores.push(() => observation.mockRestore());
-	}
+	restores.push(
+		...countExactRefusals(
+			[...coreSessionReducers().map(([reducer]) => reducer), ...plugins.reducers.values()],
+			() => building,
+			exactRefusals,
+		),
+	);
 	const fetchStub = spyOn(globalThis, "fetch").mockImplementation(
 		asGlobalFetch(async (request, init) => {
 			if (!recordedMarker || recordedMarker.type !== "custom" || !isHindsightAppendEntryData(recordedMarker.data))
@@ -456,7 +493,7 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 					)
 						cards++;
 				}
-				const resumeBase = clock + 60_000;
+				const { resumeAt, cooldownMovedFrom } = replayResumeClock(clock, cooldownEnd);
 				stops.push({
 					k: building,
 					compactionId: written.id,
@@ -465,8 +502,8 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 					cut,
 					compaction: line,
 					at: clock,
-					resumeAt: cooldownEnd > resumeBase ? cooldownEnd + 1000 : resumeBase,
-					cooldownMovedFrom: cooldownEnd > resumeBase ? resumeBase : null,
+					resumeAt,
+					cooldownMovedFrom,
 					eligible: eligibility.eligible,
 					exclusion: eligibility.exclusion,
 					walk: eligibility.walk,
@@ -525,6 +562,7 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 			recallAnswerDigest,
 			stops: chosen,
 			comparisonStops: chosen.filter(stop => stop.comparison).map(stop => stop.k),
+			userEntryIndexes: users,
 			exactRefusals,
 			markerBytes,
 			largestMarkerBytes,
@@ -567,7 +605,8 @@ export async function buildReplayManifest(input: ReplayBuildInput): Promise<Repl
 /**
  * Builds `input`'s working copy and writes the build's receipt (control-evidence.ts), whether the build finished or
  * stopped, so a control's left-out records come from the build that left them out. A stop's message can quote session
- * data: it stays in the run directory's build-error.txt, and the error thrown carries its digest.
+ * data: build-error.txt holds its name, code and digest, and its text only under OMP_TEST_REPLAY_DIAGNOSE=1; the error
+ * thrown carries the digest.
  */
 export async function buildReplayWorkingCopy(input: ReplayBuildInput, legionRoot: string): Promise<ReplayManifest> {
 	let outcome: { manifest: ReplayManifest } | { error: unknown };
@@ -577,7 +616,7 @@ export async function buildReplayWorkingCopy(input: ReplayBuildInput, legionRoot
 		outcome = { error };
 		fs.writeFileSync(
 			path.join(input.runDir, "build-error.txt"),
-			error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error),
+			`${JSON.stringify(replayErrorRecord(error, replayDiagnose()))}\n`,
 			{ mode: 0o600 },
 		);
 	}
@@ -988,6 +1027,37 @@ it("writes the build's receipt when the build stops before its working copy, wit
 		records: null,
 		manifestDigest: null,
 	});
+	// Without OMP_TEST_REPLAY_DIAGNOSE the stop's text stays out of the run directory: its name, code and digest only.
+	const recorded = await Bun.file(path.join(directory, "build-error.txt")).json();
+	expect(Object.keys(recorded).sort()).toEqual(["code", "messageDigest", "name"]);
+	expect(recorded.messageDigest).toMatch(/^[0-9a-f]{64}$/);
+});
+
+it("counts exactness refusals only while a compaction is built, and stops the build at a refused record", () => {
+	const reducer = { id: "test.exact", exact: (state: unknown) => state === "exact" };
+	const refusals: Record<string, number> = {};
+	let building = 0;
+	const restores = countExactRefusals([reducer], () => building, refusals);
+	try {
+		expect(reducer.exact("other")).toBe(false);
+		building = 1;
+		expect(reducer.exact("exact")).toBe(true);
+		expect(reducer.exact("other")).toBe(false);
+		expect(refusals).toEqual({ "test.exact": 1 });
+	} finally {
+		for (const restore of restores) restore();
+	}
+	const compaction = { type: "compaction", id: "c", resume: { ids: { count: 0, bits: "" } } } as CompactionEntry;
+	expect(() => heldReplayRecord(1, compaction, 1)).toThrow(
+		expect.objectContaining({ code: "record-exact-refusal", k: 1 }),
+	);
+});
+
+it("opens a stop a minute after its compaction, or a second after a recorded cooldown that still runs then", () => {
+	const at = Date.parse("2026-01-03T00:00:00.000Z");
+	expect(replayResumeClock(at, 0)).toEqual({ resumeAt: at + 60_000, cooldownMovedFrom: null });
+	expect(replayResumeClock(at, at + 60_000)).toEqual({ resumeAt: at + 60_000, cooldownMovedFrom: null });
+	expect(replayResumeClock(at, at + 90_000)).toEqual({ resumeAt: at + 91_000, cooldownMovedFrom: at + 60_000 });
 });
 
 /**

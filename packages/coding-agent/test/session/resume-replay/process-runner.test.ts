@@ -10,6 +10,7 @@ import type { ResumeRecord } from "../../../src/session/session-entries";
 import { SessionManager } from "../../../src/session/session-manager";
 import { FileSessionStorage } from "../../../src/session/session-storage";
 import {
+	keepReplayStderr,
 	replayCompactionRecordSizes,
 	replayModelChanges,
 	replayPluginRoot,
@@ -133,4 +134,19 @@ it("posts a run compaction's record and card-times sizes as the writer measures 
 	expect(recordWithinCap(pastCap)).not.toBe(pastCap);
 	await Bun.write(file, "null");
 	expect(replayCompactionRecordSizes(file)).toEqual({ recordBytes: 0, idSetBytes: 0, cardTimesBytes: 0 });
+});
+
+// A child's stderr can quote session content; the kept evidence holds only its length and digest unless the run was
+// started with OMP_TEST_REPLAY_DIAGNOSE=1.
+it("keeps a child's stderr by its length and digest, and its text only under the switch", async () => {
+	const dir = await scratchDir("replay-stderr-");
+	const text = "error: the recorded session said hello\n";
+	await keepReplayStderr(new Response(text).body!, dir, "stderr", false);
+	expect(await fs.readdir(dir)).toEqual(["stderr.json"]);
+	expect(await Bun.file(path.join(dir, "stderr.json")).json()).toEqual({
+		bytes: Buffer.byteLength(text),
+		sha256: new Bun.CryptoHasher("sha256").update(text).digest("hex"),
+	});
+	await keepReplayStderr(new Response(text).body!, dir, "warm", true);
+	expect(await Bun.file(path.join(dir, "warm.log")).text()).toBe(text);
 });

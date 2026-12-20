@@ -8,6 +8,7 @@ import {
 	recordedAnswers,
 	refusedReplayEnvironment,
 	replayAnswersRead,
+	replayErrorRecord,
 	replayLockHeld,
 	startRefusingProxy,
 } from "./services";
@@ -156,4 +157,26 @@ it("tells a lock another process holds from one nobody holds", async () => {
 		await holder.exited;
 	}
 	expect(await replayLockHeld(lock)).toBe(false);
+});
+
+// The run's error text may carry digests, paths and counts only; a message can quote session content.
+it("keeps an error by its name, a content-free code and its message's digest, and its text only under the switch", () => {
+	const quoted = new Error("replay-models-config-invalid: the recorded session said hello");
+	const digest = new Bun.CryptoHasher("sha256").update(quoted.message).digest("hex");
+	expect(replayErrorRecord(quoted, false)).toEqual({
+		name: "Error",
+		code: "replay-models-config-invalid",
+		messageDigest: digest,
+	});
+	expect(replayErrorRecord(Object.assign(new TypeError("open /run/x failed"), { code: "ENOENT" }), false)).toEqual(
+		expect.objectContaining({ name: "TypeError", code: "ENOENT" }),
+	);
+	expect(replayErrorRecord(new Error("the recorded session said hello"), false).code).toBeNull();
+	expect(replayErrorRecord(quoted, true)).toEqual({
+		name: "Error",
+		code: "replay-models-config-invalid",
+		messageDigest: digest,
+		message: quoted.message,
+		stack: quoted.stack,
+	});
 });

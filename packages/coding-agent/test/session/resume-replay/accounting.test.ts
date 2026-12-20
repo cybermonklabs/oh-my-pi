@@ -131,6 +131,7 @@ async function fixture(
 			recallAnswerDigest: digest("novel"),
 			stops: [stop],
 			comparisonStops: [],
+			userEntryIndexes: [],
 			exactRefusals: {},
 			markerBytes: 0,
 			largestMarkerBytes: 0,
@@ -1282,6 +1283,130 @@ describe("chronological storage accounting", () => {
 				"yielded-range-outside-permission",
 			]);
 		});
+	});
+
+	it("refuses a Hindsight stream's bytes outside its stretch without counting a whole-session read", async () => {
+		await fixture(async (input, bytes, lines, root) => {
+			const opened = [...input.events];
+			const other = path.join(root, "other-state.json");
+			await Bun.write(other, JSON.stringify({ state: null, purpose: "other" }));
+			const fromZero = async (operation: 1 | 2, stored = false): Promise<ReplayAccounting> => {
+				const events: ReplayEvent[] = [...opened];
+				if (operation === 2)
+					events.push({
+						...base,
+						order: 3,
+						operation: 2,
+						kind: "operation",
+						point: "begin",
+						name: "SessionManager.loadEntries",
+						snapshotFile: other,
+					});
+				read(events, bytes, { start: 0, bytes: input.stop.cut.start }, 1, operation);
+				finish(events);
+				input.events = events;
+				input.backend = "file";
+				input.partLayoutFile = undefined;
+				if (stored) await database(input, bytes, lines);
+				return accountReplay(input);
+			};
+			for (const stored of [false, true]) {
+				const stream = await fromZero(1, stored);
+				const codes = stream.failures.map(failure => failure.code);
+				expect(codes).toContain("yielded-range-outside-permission");
+				if (stored) expect(codes).toContain("database-part-outside-permission");
+				expect(stream.reads.map(read => [read.whole, read.allowed])).toEqual([[false, false]]);
+				expect(stream.wholeSessionRead).toBe(false);
+			}
+			// The same bytes read outside Hindsight are the fourth surface: counted.
+			const counted = await fromZero(2);
+			expect(counted.failures).toEqual([]);
+			expect(counted.reads.map(read => [read.cause, read.whole, read.allowed])).toEqual([
+				["other-pre-cut", true, true],
+			]);
+			expect(counted.wholeSessionRead).toBe(true);
+		});
+	});
+
+	it("leaves a header or lease call inside a Hindsight operation to its own window past the cut", async () => {
+		await fixture(async (input, bytes, _lines, root) => {
+			const opened = [...input.events];
+			for (const [purpose, exempt] of [
+				["lease-header", "lease-claim"],
+				["open-header", "header"],
+			] as const) {
+				const state = path.join(root, `${purpose}.json`);
+				await Bun.write(state, JSON.stringify({ state: null, purpose }));
+				const events: ReplayEvent[] = [
+					...opened,
+					{
+						...base,
+						order: 3,
+						operation: 2,
+						parentOperation: 1,
+						kind: "operation",
+						point: "begin",
+						name: `storage.${purpose}`,
+						snapshotFile: state,
+					},
+				];
+				read(events, bytes, { start: 0, bytes: input.stop.end }, 1, 2);
+				finish(events);
+				input.events = events;
+				const header = await accountReplay(input);
+				expect(header.failures).toEqual([]);
+				expect(header.reads.map(read => [read.cause, read.exempt])).toEqual([[purpose, exempt]]);
+			}
+		});
+	});
+
+	it("sets aside a patch or prune record in the stretch, not one before the position whose target lies in it", async () => {
+		const prune = (id: string) => ({
+			type: "custom",
+			id,
+			customType: "tool_result_prune",
+			data: { results: [{ entryId: "late" }] },
+		});
+		const held = {
+			type: "message",
+			id: "held",
+			message: { role: "assistant", content: [{ type: "text", text: "held" }] },
+		};
+		const marker = {
+			type: "custom",
+			id: "newer-marker",
+			customType: "hindsight_retain",
+			data: { version: 1, scope: "scope", lastEntryId: "held" },
+		};
+		const late = { type: "message", id: "late", message: { role: "user", content: "late" } };
+		await fixture(
+			async (input, bytes, lines) => {
+				const line = (id: string): ReplayLine => lines.find(item => item.id === id)!;
+				input.stop.position = {
+					position: { kind: "entry", id: "held", line: line("held") },
+					rawPosition: { kind: "entry", id: "held" },
+					markerId: "newer-marker",
+					pendingId: null,
+					unfinishedId: null,
+				};
+				const opened = [...input.events];
+				const reading = async (id: string): Promise<ReplayAccounting> => {
+					const events: ReplayEvent[] = [...opened];
+					read(events, bytes, line(id));
+					for (const event of events) if (event.kind === "storage") event.method = "readBytesRange";
+					finish(events);
+					input.events = events;
+					return accountReplay(input);
+				};
+				const inside = await reading("inside");
+				expect(inside.failures).toEqual([]);
+				expect(inside.reads.map(read => [read.cause, read.exempt])).toEqual([["mutation-line", "set-aside"]]);
+				const before = await reading("before");
+				expect(before.failures.map(failure => failure.code)).toEqual(["yielded-range-outside-permission"]);
+				expect(before.reads[0]!.exempt).toBeUndefined();
+			},
+			[prune("before"), held, marker, late, prune("inside")],
+		);
 	});
 
 	it("posts blob-table rows by content digest outside the transcript ranges, and fails one that carries a payload", async () => {
@@ -2677,19 +2802,30 @@ describe("independent captured dropped-key evidence", () => {
 	});
 
 	it("counts all four whole-read surfaces and ignores the full-reference way", async () => {
-		await fixture(async (input, bytes) => {
+		await fixture(async (input, bytes, _lines, root) => {
 			const events = input.events as ReplayEvent[];
+			const other = path.join(root, "other-state.json");
+			await Bun.write(other, JSON.stringify({ state: null, purpose: "other" }));
 			events.push({ ...base, order: 3, kind: "open", path: "full", recordId: null, cutId: null, cause: "hook" });
 			events.push({ ...base, order: 4, kind: "load", point: "begin", loadId: 1, reason: null });
-			// A read inside the load is the load's; this one, after it, is the fourth surface of its own.
+			// A read inside the load is the load's; this one, after it and outside Hindsight, is the fourth surface.
 			events.push({ ...base, order: 5, kind: "load", point: "end", loadId: 1, reason: null });
-			read(events, bytes, { start: 0, bytes: input.stop.cut.start });
+			events.push({
+				...base,
+				order: 6,
+				operation: 2,
+				kind: "operation",
+				point: "begin",
+				name: "SessionManager.loadEntries",
+				snapshotFile: other,
+			});
+			read(events, bytes, { start: 0, bytes: input.stop.cut.start }, 1, 2);
 			finish(events);
 			const result = await accountReplay(input);
-			expect(result.reads.map(read => read.cause)).toEqual([
-				"full-open:hook",
-				"history-load",
-				"unpermitted-pre-cut",
+			expect(result.reads.map(read => [read.cause, read.whole])).toEqual([
+				["full-open:hook", true],
+				["history-load", true],
+				["other-pre-cut", true],
 			]);
 			expect(result.wholeSessionRead).toBe(true);
 			for (const event of events) event.way = "full";

@@ -15,12 +15,7 @@ import {
 	storedLineTerm,
 } from "../../../src/session/session-entry-ranges";
 import { encodeReducerState } from "../../../src/session/session-reducers";
-import {
-	compactionPlan,
-	replayIdCandidateAllowed,
-	verifyCompaction,
-	type ReplayCompactionVerification,
-} from "./compaction";
+import { compactionPlan, verifyCompaction, type ReplayCompactionVerification } from "./compaction";
 import type {
 	CompactionEvent,
 	ReplayAccounting,
@@ -1446,35 +1441,5 @@ describe("memory transcript proofs", () => {
 		expect(recordPaths.length).toBeGreaterThan(0);
 		for (const path of recordPaths) expect(path).toStartWith("/reducers/states/core.memory-transcript");
 		expect(failures.map(failure => failure.code)).toContain("compaction-record-full-fold-mismatch");
-	});
-});
-
-describe("fixed id candidate guard", () => {
-	it("rejects both a full UUID and a short id the record may hold", () => {
-		const first = "00000000-0000-4000-8000-0000feed0001";
-		const second = "00000000-0000-4000-8000-0000feed0002";
-		const ids = new IdSetWriter();
-		ids.add(first);
-		ids.add("feed0002");
-		const value = record();
-		value.ids = ids.finish();
-		const allowed = replayIdCandidateAllowed(value, new Set(["feed0003"]));
-		expect(allowed(first)).toBe(false);
-		expect(allowed(second)).toBe(false);
-		expect(allowed("00000000-0000-4000-8000-0000feed0003")).toBe(false);
-		expect(allowed("00000000-0000-4000-8000-0000feed0004")).toBe(true);
-	});
-
-	it("skips a filter false positive even when no recorded id equals the candidate", () => {
-		const value = record();
-		value.ids = { count: 1, bits: Bun.zstdCompressSync(new Uint8Array(32 * 1024).fill(255)).toString("base64") };
-		expect(replayIdCandidateAllowed(value)("00000000-0000-4000-8000-0000feed0004")).toBe(false);
-	});
-
-	it("rejects an absent id set and malformed candidates before the minter can cause a history load", () => {
-		const value = record();
-		delete value.ids;
-		expect(() => replayIdCandidateAllowed(value)).toThrow();
-		expect(replayIdCandidateAllowed(record())("not-a-uuid")).toBe(false);
 	});
 });

@@ -61,6 +61,8 @@ export const REPLAY_RUN_ENV_NAMES = [
 	"OMP_TEST_REPLAY_TIMEOUT_S",
 	"OMP_TEST_REPLAY_ONLY_STOPS",
 	"OMP_TEST_REPLAY_RSS_LIMIT_MIB",
+	"OMP_TEST_REPLAY_JJ_DIR",
+	"OMP_TEST_REPLAY_DIAGNOSE",
 ] as const;
 
 /** run.sh's variables that name directories of the run's own. */
@@ -108,6 +110,37 @@ export function refusedReplayEnvironment(env: Readonly<Record<string, string | u
 export async function replayLockHeld(lockFile: string): Promise<boolean> {
 	const attempt = await $`flock -n -E 75 ${lockFile} true`.quiet().nothrow();
 	return attempt.exitCode === 75;
+}
+
+/**
+ * OMP_TEST_REPLAY_DIAGNOSE=1 as the runner process reads it: the run keeps raw error text and stderr, which can quote
+ * session content, in its directory. Development only; a final run refuses it.
+ */
+export function replayDiagnose(): boolean {
+	return process.env.OMP_TEST_REPLAY_DIAGNOSE === "1";
+}
+
+/**
+ * What a run keeps of an error: its class name, a code that holds no session content (the error's own upper-case
+ * system code, such as ENOENT, or the harness code its message starts with) and its message's digest; its message and
+ * stack, which can quote session content, only under `diagnose` (`replayDiagnose`).
+ */
+export function replayErrorRecord(
+	error: unknown,
+	diagnose: boolean,
+): { name: string; code: string | null; messageDigest: string; message?: string; stack?: string } {
+	const message = error instanceof Error ? error.message : String(error);
+	const own = error instanceof Error ? Reflect.get(error, "code") : undefined;
+	const code =
+		typeof own === "string" && /^[A-Z][A-Z0-9_]*$/.test(own)
+			? own
+			: (/^(replay-[a-z]+(?:-[a-z]+)*)(?::|$)/.exec(message)?.[1] ?? null);
+	return {
+		name: error instanceof Error ? error.name : "Error",
+		code,
+		messageDigest: new Bun.CryptoHasher("sha256").update(message).digest("hex"),
+		...(diagnose && { message, stack: error instanceof Error ? (error.stack ?? "") : "" }),
+	};
 }
 
 /**

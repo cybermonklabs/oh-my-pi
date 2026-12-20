@@ -29,6 +29,7 @@ import {
 	confined,
 	refusedReplayEnvironment,
 	replayLockHeld,
+	replayDiagnose,
 	replayStartEnvironment,
 	startReplayPostgres,
 	startReplayServices,
@@ -103,18 +104,23 @@ function replayStops(
 	return { stops: stops as ReplayStop[], subset };
 }
 
-/** A way's small evidence files, kept under `evidence/` when its stop's directory is removed. */
+/**
+ * A way's small evidence files, kept under `evidence/` when its stop's directory is removed. The `.log` files exist only
+ * under OMP_TEST_REPLAY_DIAGNOSE=1; by default each stderr is kept by its length and digest (`.json`).
+ */
 const KEPT_EVIDENCE = [
 	"result.json",
 	"events.jsonl",
 	"events-summary.json",
+	"stderr.json",
 	"stderr.log",
+	"transform-warm.json",
 	"transform-warm.log",
 	"explain.jsonl",
 	"explain",
 	"explain-errors.jsonl",
+	"explain-failure.json",
 	"failure.json",
-	"failure-message.txt",
 	"proxy-failures.json",
 	"operation-errors.jsonl",
 	"thrown.jsonl",
@@ -287,6 +293,7 @@ test.skipIf(!manifestFile)(
 								control: way === "partial" ? partialControl : "",
 								readyTimeoutMs: readyTimeoutMs(deadline),
 								listenerHoldMs: REPLAY_LISTENER_HOLD_MS,
+								diagnose: replayDiagnose(),
 							};
 							const result = await runReplayProcess(input);
 							const events = readReplayEvents(result.eventsFile);

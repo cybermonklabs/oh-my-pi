@@ -17,7 +17,7 @@ import type {
 	StatusEvent,
 	ThrowEvent,
 } from "./contracts";
-import { digest, ReplayObserver, wireField } from "./process-observer";
+import { digest, ReplayObserver, serviceAnswer, wireField } from "./process-observer";
 
 const SCOPE = JSON.stringify(["hindsight", "https://hindsight.invalid", "bank", ["project:legion"]]);
 const HINDSIGHT = new URL("https://hindsight.invalid/v1/default/banks/bank/config");
@@ -34,7 +34,7 @@ class Fence extends Error {}
  * and its end at `end`, ids drawn from `seed`.
  */
 async function scratchObserver(
-	options: { lines?: ReplayLine[]; cut?: number; end?: number; seed?: number } = {},
+	options: { lines?: ReplayLine[]; cut?: number; end?: number; seed?: number; diagnose?: boolean } = {},
 ): Promise<{ observer: ReplayObserver; eventsFile: string; processDir: string }> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "replay-observer-"));
 	scratch.push(dir);
@@ -54,6 +54,7 @@ async function scratchObserver(
 		partLayoutFile: null,
 		fixedIdSeed: options.seed ?? 7,
 		control: "",
+		diagnose: options.diagnose ?? false,
 	} as unknown as ReplayProcessInput;
 	const manifest = {
 		linesFile,
@@ -491,12 +492,13 @@ it("labels each open by the product's reason, and an open a load completed insid
 });
 
 // The check fails a stop at which Hindsight logs a failed retain; the verdict fails a `retain-failed` status.
-it("posts each Hindsight warning that a retain failed or was refused, and no other", async () => {
+it("posts each Hindsight warning that a retain or the retain outbox failed, and no other", async () => {
 	const { observer, eventsFile } = await scratchObserver();
 	const messages = [
 		"Hindsight: auto-retain failed",
 		"Hindsight retain delivery failed",
 		"Hindsight: retain refused by bank; passing over window",
+		"Hindsight outbox drain failed",
 		"Hindsight: recall failed",
 		"Hindsight: retain operation id in use; sending the document whole next",
 	];
@@ -505,8 +507,53 @@ it("posts each Hindsight warning that a retain failed or was refused, and no oth
 		(event): event is StatusEvent => event.kind === "status" && event.name === "retain-failed",
 	);
 	expect(posted.map(event => [event.ok, event.digest])).toEqual(
-		messages.slice(0, 3).map(text => [false, digest(text)]),
+		messages.slice(0, 4).map(text => [false, digest(text)]),
 	);
+});
+
+// Row 53: a refused request or connection fails the run, so a route no stand-in answers must leave a refused request.
+it("records a request no stand-in route answers as refused, and the stand-ins' unregistered-route 404 among them", async () => {
+	const { observer, eventsFile } = await scratchObserver();
+	const json = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+	expect([
+		serviceAnswer(404, json({ error: "unregistered-fixture-route" })),
+		serviceAnswer(404, json({ error: "no such ask" })),
+		serviceAnswer(200, json({ asks: [] })),
+		serviceAnswer(500, new Uint8Array()),
+	]).toEqual(["refused", "answered", "answered", "failed"]);
+	observer.request("hindsight", "unregistered", new Uint8Array(), "DELETE", HINDSIGHT).refused();
+	const errors = (await readEvents(eventsFile)).filter(
+		(event): event is RequestEvent => event.kind === "request" && event.point === "error",
+	);
+	expect(errors.map(event => [event.service, event.method, event.refused, event.pathDigest])).toEqual([
+		["hindsight", "DELETE", true, digest(HINDSIGHT.pathname)],
+	]);
+});
+
+// The check: the run's error text carries digests, paths and counts, never session content, unless the development
+// switch keeps it.
+it("keeps an error's text out of the process directory unless the run diagnoses", async () => {
+	const text = 'Cannot parse the line {"text":"session words"}';
+	for (const diagnose of [false, true]) {
+		const { observer, processDir } = await scratchObserver({ diagnose });
+		observer.setErrorType(Fence);
+		observer.thrown(new Fence(text), "session/session-manager.ts");
+		expect(() =>
+			observer.call(fakeManager(null), "SessionManager.flush", [], () => {
+				throw new Error(text);
+			}),
+		).toThrow(text);
+		const records = await Promise.all(
+			["thrown.jsonl", "operation-errors.jsonl"].map(
+				async name => JSON.parse(await Bun.file(path.join(processDir, name)).text()) as Record<string, unknown>,
+			),
+		);
+		for (const record of records) {
+			expect(record.messageDigest).toBe(digest(text));
+			expect(record.message).toBe(diagnose ? text : undefined);
+			expect(JSON.stringify(record).includes("session words")).toBe(diagnose);
+		}
+	}
 });
 
 // The verdict's bank-probe check: one bank configuration read, sent by the real Hindsight client, answered in the

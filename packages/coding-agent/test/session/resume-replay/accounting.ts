@@ -1024,18 +1024,13 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 				}
 			}
 		}
+		// The byte bound sets aside a range read of each patch or prune record in the stretch and of each line it names.
 		for (const mutation of mutations) {
-			const recordInStream = permission.ordinary.some(range => overlap(mutation.line, range));
+			if (!permission.ordinary.some(range => overlap(mutation.line, range))) continue;
 			const targets = mutation.targets.map(id => lines.get(id)).filter(line => line !== undefined);
-			const relevant = targets.filter(
-				line =>
-					recordInStream ||
-					permission.ordinary.some(range => overlap(line, range)) ||
-					permission.named.some(range => exact(line, range)),
-			);
-			if (relevant.length === 0) continue;
-			permission.mutations.set(mutation.line.id, { range: mutation.line, limit: relevant.length });
-			for (const target of relevant) {
+			if (targets.length === 0) continue;
+			permission.mutations.set(mutation.line.id, { range: mutation.line, limit: targets.length });
+			for (const target of targets) {
 				const previous = permission.mutations.get(target.id);
 				permission.mutations.set(target.id, { range: target, limit: (previous?.limit ?? 0) + 1 });
 			}
@@ -1571,30 +1566,29 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 								ordinarySeen.set(permission.epoch, seen);
 							}
 						}
-						if (!cause) {
-							const whole = fullCause(read.event, read.operation, permission);
+						if (!cause && !permission.hindsight && (purpose === undefined || purpose === "other")) {
+							cause = "other-pre-cut";
 							read.classification.whole = true;
-							if (whole) cause = whole;
-							else if (!permission.hindsight && (purpose === undefined || purpose === "other"))
-								cause = "other-pre-cut";
-							else {
-								cause = "unpermitted-pre-cut";
-								read.classification.allowed = false;
-								fail("yielded-range-outside-permission", event);
-							}
+						}
+						if (!cause) {
+							cause = "unpermitted-pre-cut";
+							read.classification.allowed = false;
+							// Bytes a Hindsight stream yields outside its stretch break the byte bound: refused, not a whole read.
+							if (!(permission.hindsight && read.exempt === undefined)) read.classification.whole = true;
+							fail("yielded-range-outside-permission", event);
 						}
 						read.classification.cause = cause;
 						if (read.classification.whole) result.wholeSessionRead = true;
 					}
-					// Hindsight's recall and retain read stored bytes only from the position's entry to the cut, the session
-					// holding the tail after it since the open: past the cut only a counted whole read or a named line.
+					// Hindsight's recall and retain stream stored bytes only from the position's entry to the cut, the session
+					// holding the tail after it since the open. A call set apart from the stream (header, lease claim, walk,
+					// named line, set-aside, counted) keeps its own ranges.
 					if (
 						read.permission.hindsight &&
+						read.exempt === undefined &&
 						range.bytes > 0 &&
 						end(range) > stop.cut.start &&
-						read.exempt !== "counted" &&
-						!(read.classification.whole && read.classification.allowed) &&
-						!(read.exempt === "named-line" && read.event.requested && contained(range, [read.event.requested]))
+						!(read.classification.whole && read.classification.allowed)
 					) {
 						read.classification.allowed = false;
 						read.classification.cause = "unpermitted-after-cut";
@@ -1906,10 +1900,13 @@ export async function accountReplay(input: ReplayAccountingInput): Promise<Repla
 			// A payload no storage call made has no allowed ranges: it fails as unassigned, above, not by range.
 			if (read && !permitted && !boundary) {
 				fail("database-part-outside-permission", event);
-				read.classification.whole = true;
 				read.classification.allowed = false;
 				read.classification.cause = "database-unpermitted-part";
-				result.wholeSessionRead = true;
+				// A Hindsight stream's part outside its stretch breaks the byte bound: refused, not a whole read.
+				if (!(permission.hindsight && read.exempt === undefined)) {
+					read.classification.whole = true;
+					result.wholeSessionRead = true;
+				}
 			}
 			if (boundary) result.boundaryBytes += payload.range.bytes - covered(payload.range, allowed);
 		}

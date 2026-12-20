@@ -26,7 +26,7 @@ import type {
 	ReplayStop,
 	RequestEvent,
 } from "./contracts";
-import { confined } from "./services";
+import { confined, replayErrorRecord } from "./services";
 
 type EventFields = ReplayEvent extends infer Event
 	? Event extends ReplayEvent
@@ -164,6 +164,19 @@ export function wireField(field: DataRowField): WireField {
 		digest: bytes ? digest(bytes) : null,
 		value: kept ? (typeof field.value === "bigint" ? String(field.value) : field.value) : null,
 	};
+}
+
+/** How a service stand-in's answer is recorded: refused for the stand-ins' 404 of an unregistered route. */
+export function serviceAnswer(status: number, body: Uint8Array): "answered" | "refused" | "failed" {
+	if (status === 404) {
+		try {
+			const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
+			if (parsed && typeof parsed === "object" && Reflect.get(parsed, "error") === "unregistered-fixture-route")
+				return "refused";
+		} catch {}
+		return "answered";
+	}
+	return status >= 200 && status < 300 ? "answered" : "failed";
 }
 
 /**
@@ -377,10 +390,9 @@ export class ReplayObserver {
 			reason: digest(object.message),
 			...(fence && { entryId: fence.id, entryLocation: this.#entryLocation(fence.id) }),
 		});
-		// The event carries only the message's digest; its text, which can name paths and ids, stays in the process directory.
 		fs.appendFileSync(
 			path.join(this.input.processDir, "thrown.jsonl"),
-			`${JSON.stringify({ errorId: id, name: object.name, message: object.message })}\n`,
+			`${JSON.stringify({ errorId: id, ...replayErrorRecord(object, this.input.diagnose) })}\n`,
 			{ mode: 0o600 },
 		);
 		return error;
@@ -597,11 +609,10 @@ export class ReplayObserver {
 			};
 			const failed = (error: unknown): never => {
 				this.thrown(error, "observer-boundary");
-				// A failure that is not the product's typed error keeps its text only in the confined process directory.
 				if (this.cause(error) === undefined)
 					fs.appendFileSync(
 						path.join(this.input.processDir, "operation-errors.jsonl"),
-						`${JSON.stringify({ operation: context.operation, name, message: error instanceof Error ? error.message : String(error), stack: error instanceof Error ? error.stack : undefined })}\n`,
+						`${JSON.stringify({ operation: context.operation, operationName: name, ...replayErrorRecord(error, this.input.diagnose) })}\n`,
 						{ mode: 0o600 },
 					);
 				const errorId = this.cause(error);
@@ -1371,7 +1382,7 @@ export class ReplayObserver {
 		body: Uint8Array,
 		method: string,
 		url: URL,
-	): { received(inProcess: boolean): void; answered(inProcess: boolean): void; failed(): void } {
+	): { received(inProcess: boolean): void; answered(inProcess: boolean): void; failed(): void; refused(): void } {
 		const requestId = ++this.#nextRequest;
 		const bodyFile = body.length
 			? path.join(this.input.processDir, "snapshots", `${++this.#nextSnapshot}-request-${service}.body`)
@@ -1425,6 +1436,7 @@ export class ReplayObserver {
 					connectionOpened: opened(inProcess),
 				}),
 			failed: () => this.emit({ ...fields, point: "error" }),
+			refused: () => this.emit({ ...fields, point: "error", refused: true }),
 		};
 	}
 
@@ -1438,9 +1450,13 @@ export class ReplayObserver {
 		return this.#hindsightClient.run(true, send);
 	}
 
-	/** A warning Hindsight logs: one that says a retain failed or was refused is posted as `retain-failed`. */
+	/** A warning Hindsight logs: one that says a retain or the retain outbox failed, or a retain was refused, is `retain-failed`. */
 	hindsightWarning<T>(message: T): T {
-		if (typeof message === "string" && /\bretain\b/i.test(message) && /\b(?:failed|refused)\b/i.test(message))
+		if (
+			typeof message === "string" &&
+			/\b(?:retain|outbox)\b/i.test(message) &&
+			/\b(?:failed|refused)\b/i.test(message)
+		)
 			this.emit({ kind: "status", name: "retain-failed", ok: false, digest: digest(message), detail: message });
 		return message;
 	}
