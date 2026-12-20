@@ -1,0 +1,881 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { ptree } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import type { Settings } from "../../../src/config/settings";
+import { RpcClient, type RpcAgentProcess } from "../../../src/modes/rpc/rpc-client";
+import {
+	canUseRemoteCompaction,
+	resolveCompactionMethodOrder,
+	resolveMethodSettings,
+} from "../../../src/session/compaction-methods";
+import { resolveModelCompactionSettings } from "../../../src/session/model-compaction-threshold";
+import { SqlSessionStorage } from "../../../src/session/sql-session-storage";
+import { readStoredText } from "../../../src/session/session-storage";
+import {
+	startCountingProxy,
+	type CountingProxy,
+	type DataRowRecord,
+	type StatementRecord,
+} from "../../helpers/postgres-counting-proxy";
+import { referenceView } from "./compare";
+import { compactionPlan, type ReplayCompactionRun, verifyCompaction } from "./compaction";
+import type {
+	ReplayCompactionPlan,
+	ReplayCompactionProof,
+	ReplayEvent,
+	ReplayFailure,
+	ReplayManifest,
+	ReplayPartLayout,
+	ReplayProcessInput,
+	ReplayProcessResult,
+	ReplayStop,
+} from "./contracts";
+import { REPLAY_MODEL_BASE_URL, REPLAY_MODEL_STANDIN_AUTH, replayModelKey } from "./network-guard";
+import { digest } from "./process-observer";
+import { confined, isolatedEnv, type ReplayServices, roleEnvironment } from "./services";
+import type { ReplayVerdictRun } from "./verdict";
+
+interface ProxyObservation {
+	point: "statement" | "row" | "end" | "error";
+	statement: StatementRecord;
+	row?: DataRowRecord;
+}
+
+export function recordWireReceipt(
+	root: string,
+	point: ProxyObservation["point"],
+	statement: StatementRecord,
+	row?: DataRowRecord,
+): void {
+	const file = path.join(root, "wire", `${statement.reservation}-${statement.ordinal}.jsonl`);
+	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+	const receipt = {
+		point,
+		connection: statement.connection,
+		execution: statement.execution,
+		reservation: statement.reservation,
+		ordinal: statement.ordinal,
+		backendPid: statement.backendPid,
+		row: row?.row,
+		fields: row?.fields.map(field => {
+			const payload = ["content", "cut", "head", "tail", "bytes"].includes(field.name);
+			const bytes =
+				field.value instanceof Uint8Array
+					? field.value
+					: typeof field.value === "string"
+						? Buffer.from(field.value)
+						: null;
+			return {
+				name: field.name,
+				typeOid: field.typeOid,
+				format: field.format,
+				wireBytes: field.wireBytes,
+				payload,
+				bytes: payload && bytes ? bytes.length : null,
+				digest: payload && bytes ? digest(bytes) : null,
+				value: payload ? null : typeof field.value === "bigint" ? String(field.value) : field.value,
+			};
+		}),
+	};
+	fs.appendFileSync(file, `${JSON.stringify(receipt)}\n`, { mode: 0o600 });
+}
+
+export async function replayCliSettings(source: string, destination: string): Promise<string> {
+	const text = await Bun.file(source).text();
+	const parsed = (source.endsWith(".json") ? JSON.parse(text) : Bun.YAML.parse(text)) as Record<string, unknown>;
+	const nested: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(parsed)) {
+		const keys = key.split(".");
+		let current = nested;
+		for (const segment of keys.slice(0, -1)) {
+			const previous = current[segment];
+			if (previous === undefined) current[segment] = {};
+			else if (!previous || typeof previous !== "object" || Array.isArray(previous))
+				throw new Error("replay-setting-path-conflict");
+			current = current[segment] as Record<string, unknown>;
+		}
+		current[keys.at(-1)!] = value;
+	}
+	await Bun.write(destination, Bun.YAML.stringify(nested));
+	return destination;
+}
+
+export function readReplayEvents(file: string): ReplayEvent[] {
+	if (!fs.existsSync(file)) return [];
+	return fs
+		.readFileSync(file, "utf8")
+		.split("\n")
+		.filter(Boolean)
+		.map(line => JSON.parse(line) as ReplayEvent);
+}
+
+async function copyPrefix(manifest: ReplayManifest, stop: ReplayStop, file: string, full: boolean): Promise<void> {
+	const fd = fs.openSync(file, "w", 0o600);
+	try {
+		if (full) {
+			const view = referenceView(
+				manifest.work.path,
+				stop.end,
+				manifest.stops.map(item => ({ start: item.compaction.start, bytes: item.compaction.bytes })),
+			);
+			const source = fs.openSync(manifest.work.path, "r");
+			try {
+				for (let start = 0; start < stop.end; start += 1024 * 1024) {
+					const bytes = Buffer.alloc(Math.min(1024 * 1024, stop.end - start));
+					if (fs.readSync(source, bytes, 0, bytes.length, start) !== bytes.length)
+						throw new Error("replay-prefix-incomplete");
+					fs.writeSync(fd, bytes);
+				}
+			} finally {
+				fs.closeSync(source);
+			}
+			for (const compaction of manifest.stops) {
+				if (compaction.compaction.start + compaction.compaction.bytes > stop.end) continue;
+				const bytes = await view.readBytesRange!(
+					manifest.work.path,
+					compaction.compaction.start,
+					compaction.compaction.bytes,
+				);
+				fs.writeSync(fd, bytes, 0, bytes.length, compaction.compaction.start);
+			}
+			view.release();
+		} else {
+			const source = fs.openSync(manifest.work.path, "r");
+			try {
+				for (let start = 0; start < stop.end; start += 1024 * 1024) {
+					const bytes = Buffer.alloc(Math.min(1024 * 1024, stop.end - start));
+					if (fs.readSync(source, bytes, 0, bytes.length, start) !== bytes.length)
+						throw new Error("replay-prefix-incomplete");
+					fs.writeSync(fd, bytes);
+				}
+			} finally {
+				fs.closeSync(source);
+			}
+		}
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+async function waitReceipt(file: string, child: RpcAgentProcess, timeoutMs = 60_000): Promise<void> {
+	const until = performance.now() + timeoutMs;
+	let exited = false;
+	void child.exited.then(
+		() => {
+			exited = true;
+		},
+		() => {
+			exited = true;
+		},
+	);
+	while (!fs.existsSync(file)) {
+		if (exited) throw new Error("replay-rpc-ended-before-receipt");
+		if (fs.existsSync(file.replace(/\.done$/, ".failed"))) throw new Error("replay-rpc-control-failed");
+		if (performance.now() >= until) throw new Error("replay-rpc-receipt-timeout");
+		await Bun.sleep(20);
+	}
+}
+
+/** The path the child resumes: its file on file storage, its key on PostgreSQL. */
+export function replaySessionFile(processDir: string, sessionId: string): string {
+	return path.join(processDir, "sessions", `${sessionId}.jsonl`);
+}
+
+/** Stored session bytes read in ranges: a `BunFile` on file storage, `storedBytesOf` on PostgreSQL. */
+interface StoredSession {
+	readonly size: number;
+	slice(start: number, end: number): StoredSession;
+	text(): Promise<string>;
+	stream(): ReadableStream<Uint8Array>;
+}
+
+function storedBytesOf(bytes: Uint8Array): StoredSession {
+	return {
+		size: bytes.length,
+		slice: (start, end) => storedBytesOf(bytes.subarray(start, end)),
+		text: async () => new TextDecoder().decode(bytes),
+		stream: () =>
+			new ReadableStream({
+				start(controller) {
+					controller.enqueue(bytes);
+					controller.close();
+				},
+			}),
+	};
+}
+
+async function blobSha256(blob: { stream(): ReadableStream<Uint8Array> }): Promise<string> {
+	const hasher = new Bun.CryptoHasher("sha256");
+	for await (const chunk of blob.stream()) hasher.update(chunk);
+	return hasher.digest("hex");
+}
+
+/** The end of the fixed title slot line at offset 0, or 0 when the file opens with another record. */
+async function titleSlotEnd(file: string): Promise<number> {
+	const head = await Bun.file(file).slice(0, 4096).text();
+	const newline = head.indexOf("\n");
+	if (newline === -1) return 0;
+	try {
+		return (JSON.parse(head.slice(0, newline)) as { type?: unknown }).type === "title" ? newline + 1 : 0;
+	} catch {
+		return 0;
+	}
+}
+
+/** The session's stored bytes as the store holds them, read on a direct connection after the child exited. */
+async function storedSqlSession(dsn: string, sessionFile: string): Promise<StoredSession> {
+	const client = new SQL(dsn, { max: 1 });
+	try {
+		const storage = await SqlSessionStorage.create({ client, claims: false });
+		await storage.refresh();
+		return storedBytesOf(new TextEncoder().encode((await readStoredText(storage, sessionFile)).text));
+	} finally {
+		await client.end();
+	}
+}
+
+type ExplainSummary = NonNullable<ReplayProcessResult["explain"]>;
+
+/**
+ * How a recorded statement is explained: a plain read runs under EXPLAIN ANALYZE; a write, a locking read, or a
+ * read whose bound values the proxy did not keep whole (a binary value of no declared fixed-width scalar type, such
+ * as bytea content, or a cut text value) is only planned; anything else (BEGIN, SET LOCAL, COMMIT, a
+ * multi-statement simple query) has no plan.
+ */
+function explainMode(statement: StatementRecord, sql: string): { mode: "analyze" | "plan" | "skip"; reason?: string } {
+	const body = sql.replace(/^(?:\s+|\/\*[\s\S]*?\*\/|--[^\n]*\n)*/, "");
+	const bare = body.replace(/'(?:[^']|'')*'/g, "''").replace(/"(?:[^"]|"")*"/g, '""');
+	if (/;\s*\S/.test(bare)) return { mode: "skip", reason: "multi-statement" };
+	const keyword = /^[A-Za-z]+/.exec(body)?.[0]?.toUpperCase();
+	if (keyword === "INSERT" || keyword === "UPDATE" || keyword === "DELETE" || keyword === "MERGE") return { mode: "plan", reason: "write" };
+	if (keyword !== "SELECT" && keyword !== "WITH" && keyword !== "VALUES" && keyword !== "TABLE") return { mode: "skip", reason: "utility" };
+	const locking = /\bFOR\s+(?:NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)\b/i;
+	if (locking.test(bare)) return { mode: "plan", reason: "locking" };
+	if (/\b(?:INSERT|UPDATE|DELETE|MERGE)\b/i.test(bare)) return { mode: "plan", reason: "write" };
+	const params = statement.params;
+	if (params.length > 0 && (statement.paramFormats?.length !== params.length || statement.paramBytes?.length !== params.length))
+		return { mode: "plan", reason: "parameters-unrecorded" };
+	for (const [index, value] of params.entries()) {
+		if (value === null) continue;
+		if (statement.paramFormats![index] !== 0) {
+			if (value.startsWith("<binary ")) return { mode: "plan", reason: "binds-binary" };
+		} else if (Buffer.byteLength(value) !== statement.paramBytes![index]) return { mode: "plan", reason: "binds-long-value" };
+	}
+	return { mode: "analyze" };
+}
+
+/**
+ * The EXPLAIN evidence of every statement the counting proxy recorded for the child, written to `explain.jsonl` in
+ * the process directory with each plan in its own confined file. It runs on a direct connection after the child
+ * exited and before the stop database is dropped, so a plan sees the rows the run left. Identical statements with
+ * identical bound values are explained once and counted. Reads run under `BEGIN READ ONLY` and are rolled back; no
+ * write is executed again (EXPLAIN GENERIC_PLAN plans a statement without its values). Plans name bound paths and
+ * offsets, never a binary value.
+ */
+async function explainStatements(dsn: string, statements: readonly StatementRecord[], eventsFile: string, processDir: string): Promise<ExplainSummary> {
+	const kinds = new Map<string, string>();
+	for (const event of readReplayEvents(eventsFile))
+		if (event.kind === "database" && event.point === "statement") kinds.set(`${event.connection}:${event.execution}`, event.queryKind);
+	const groups = new Map<string, { statement: StatementRecord; sql: string; count: number }>();
+	for (const statement of statements) {
+		const sql = statement.sql.replace(/^\/\*\s*replay-reservation:\d+\s*\*\/\s*/, "");
+		const key = JSON.stringify([sql, statement.params, statement.paramTypes ?? [], statement.paramFormats ?? [], statement.paramBytes ?? []]);
+		const group = groups.get(key);
+		if (group) group.count++;
+		else groups.set(key, { statement, sql, count: 1 });
+	}
+	const file = path.join(processDir, "explain.jsonl");
+	const planDir = path.join(processDir, "explain");
+	fs.mkdirSync(planDir, { recursive: true, mode: 0o700 });
+	fs.writeFileSync(file, "", { mode: 0o600 });
+	const summary: ExplainSummary = { file, statements: statements.length, distinct: groups.size, analyzed: 0, planned: 0, skipped: 0, errors: 0 };
+	const client = new SQL(dsn, { max: 1 });
+	try {
+		const connection = await client.reserve();
+		try {
+			const typeNames = new Map<number, string>([[0, "unknown"]]);
+			let index = 0;
+			for (const { statement, sql, count } of groups.values()) {
+				const { mode, reason } = explainMode(statement, sql);
+				const line: Record<string, unknown> = { sqlDigest: digest(sql), queryKind: kinds.get(`${statement.connection}:${statement.execution}`) ?? "unjoined", analyze: mode === "analyze", planFile: null, count };
+				if (reason) line.reason = reason;
+				if (mode === "skip") summary.skipped++;
+				else {
+					// Every statement here goes as a simple query: under the extended protocol the server would take an
+					// explained statement's `$n` for parameters of the EXPLAIN itself, and the client would cache
+					// prepared statements of its own on the connection.
+					let prepared = false;
+					try {
+						await connection.unsafe("BEGIN READ ONLY").simple();
+						let rows: Record<string, unknown>[];
+						if (mode === "analyze") {
+							// A parameter its Parse declared no type for (0, or past the declared list) is `unknown`: inferred as then.
+							const types: string[] = [];
+							for (const [position] of statement.params.entries()) {
+								const oid = statement.paramTypes?.[position] ?? 0;
+								if (!typeNames.has(oid)) typeNames.set(oid, ((await connection.unsafe(`SELECT format_type(${oid}, NULL) AS name`).simple()) as { name: string }[])[0]!.name);
+								types.push(typeNames.get(oid)!);
+							}
+							const values = statement.params.map(value => (value === null ? "NULL" : `'${value.replaceAll("'", "''")}'`));
+							await connection.unsafe(`PREPARE replay_explain${types.length ? `(${types.join(", ")})` : ""} AS ${sql}`).simple();
+							prepared = true;
+							rows = await connection.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE replay_explain${values.length ? `(${values.join(", ")})` : ""}`).simple();
+						} else rows = await connection.unsafe(`EXPLAIN (GENERIC_PLAN, FORMAT JSON) ${sql}`).simple();
+						const plan = rows[0]?.["QUERY PLAN"];
+						const planFile = path.join(planDir, `${++index}.json`);
+						fs.writeFileSync(planFile, typeof plan === "string" ? plan : JSON.stringify(plan), { mode: 0o600 });
+						line.planFile = planFile;
+						if (mode === "analyze") summary.analyzed++;
+						else summary.planned++;
+					} catch (error) {
+						summary.errors++;
+						line.error = (error as { errno?: unknown }).errno ?? (error instanceof Error ? digest(error.message) : "unknown");
+						// The message can name bound paths; it stays beside the plans, in the process directory.
+						fs.appendFileSync(
+							path.join(processDir, "explain-errors.jsonl"),
+							`${JSON.stringify({ sqlDigest: line.sqlDigest, error: line.error, message: error instanceof Error ? error.message : String(error) })}\n`,
+							{ mode: 0o600 },
+						);
+					} finally {
+						await connection.unsafe("ROLLBACK").simple();
+						if (prepared) await connection.unsafe("DEALLOCATE replay_explain").simple();
+					}
+				}
+				fs.appendFileSync(file, `${JSON.stringify(line)}\n`);
+			}
+		} finally {
+			connection.release();
+		}
+	} finally {
+		await client.end();
+	}
+	return summary;
+}
+
+/**
+ * Whether `stored` is the resumed prefix followed by exactly the committed writes, in order. The title
+ * slot may be rewritten in place, so it must only still be one title-slot line of the same length.
+ */
+async function storedBytesAccounted(
+	stored: StoredSession,
+	titleEnd: number,
+	prefixSha256: string,
+	end: number,
+	writesFile: string,
+): Promise<boolean> {
+	try {
+		if (stored.size < end) return false;
+		if (titleEnd > 0) {
+			const slot = await stored.slice(0, titleEnd).text();
+			if (!slot.endsWith("\n") || (JSON.parse(slot) as { type?: unknown }).type !== "title") return false;
+		}
+		if ((await blobSha256(stored.slice(titleEnd, end))) !== prefixSha256) return false;
+		let at = end;
+		for (const line of fs.readFileSync(writesFile, "utf8").split("\n").filter(Boolean)) {
+			const { stored: write } = JSON.parse(line) as { stored: { start: number; bytes: number; digest: string } };
+			if (write.start !== at || (await blobSha256(stored.slice(at, at + write.bytes))) !== write.digest)
+				return false;
+			at += write.bytes;
+		}
+		return at === stored.size;
+	} catch {
+		return false;
+	}
+}
+
+export async function runReplayProcess(input: ReplayProcessInput): Promise<ReplayProcessResult> {
+	confined(input.runDir, input.processDir);
+	fs.mkdirSync(input.processDir, { recursive: true, mode: 0o700 });
+	const manifest = (await Bun.file(input.manifestFile).json()) as ReplayManifest;
+	const stop = manifest.stops.find(item => item.k === input.stop);
+	if (!stop) throw new Error("replay-stop-missing");
+	const services = (await Bun.file(input.servicesFile).json()) as ReplayServices;
+	// The model sees the working directory, so both ways of a stop run in the same one; the ways run one
+	// after the other, and each starts from an empty directory.
+	const cwdRoot = path.join(input.runDir, "cwd");
+	const cwd = path.join(cwdRoot, "legion");
+	fs.rmSync(cwdRoot, { recursive: true, force: true });
+	fs.mkdirSync(cwd, { recursive: true });
+	const sessionFile = replaySessionFile(input.processDir, manifest.sessionId);
+	const sessionDir = path.dirname(sessionFile);
+	fs.mkdirSync(sessionDir, { recursive: true });
+	await copyPrefix(manifest, stop, sessionFile, input.way === "full");
+	const titleEnd = await titleSlotEnd(sessionFile);
+	const prefixSha256 = await blobSha256(Bun.file(sessionFile).slice(titleEnd, stop.end));
+	let directDsn: string | undefined;
+	const result: ReplayProcessResult = {
+		process: input.process,
+		stop: input.stop,
+		way: input.way,
+		completed: false,
+		exitCode: null,
+		signal: null,
+		timedOut: false,
+		eventsFile: input.eventsFile,
+		writesFile: input.writesFile,
+		compactionEntryFile: null,
+		compactionRecordFile: null,
+		fullFoldRecordFile: null,
+		databaseDropped: input.backend === "file",
+	};
+	let proxy: CountingProxy | undefined;
+	let admin: SQL | undefined;
+	let child: RpcAgentProcess | undefined;
+	let actualDsnFile = input.dsnFile;
+	const observations: ProxyObservation[] = [];
+	const executed: StatementRecord[] = [];
+	const failures: string[] = [];
+	let layout: ReplayPartLayout = { version: 1, parts: [] };
+	let client: RpcClient | undefined;
+	try {
+		if (input.backend === "postgres") {
+			if (
+				!input.database ||
+				!/^[a-z][a-z0-9_]{0,62}$/.test(input.database) ||
+				!input.seedTemplate ||
+				!/^[a-z][a-z0-9_]{0,62}$/.test(input.seedTemplate) ||
+				!services.postgresAdminFile ||
+				!services.postgresData
+			)
+				throw new Error("replay-run-owned-postgres-required");
+			confined(input.runDir, services.postgresData);
+			const adminDsn = (await Bun.file(services.postgresAdminFile).text()).trim();
+			admin = new SQL(adminDsn, { max: 1 });
+			await admin.unsafe(`CREATE DATABASE ${input.database} TEMPLATE ${input.seedTemplate}`);
+			const destination = new URL(adminDsn);
+			destination.pathname = `/${input.database}`;
+			directDsn = destination.href;
+			let measuring = false;
+			proxy = await startCountingProxy({
+				upstreamHost: destination.hostname,
+				upstreamPort: Number(destination.port),
+				strict: true,
+				keepStatements: 0,
+				onExecution: statement => {
+					if (measuring) recordWireReceipt(input.processDir, "statement", statement);
+				},
+				onDataRow: row => {
+					if (measuring)
+						recordWireReceipt(
+							input.processDir,
+							"row",
+							{ ...row, params: [...row.params], rows: row.row, completed: 0 },
+							row,
+						);
+				},
+				onStatement: statement => {
+					if (!measuring) return;
+					recordWireReceipt(input.processDir, statement.error ? "error" : "end", statement);
+					executed.push(statement);
+				},
+				onProtocolError: failure => failures.push(failure.code),
+			});
+			destination.hostname = proxy.host;
+			destination.port = String(proxy.port);
+			destination.searchParams.set("sslmode", "disable");
+			actualDsnFile = path.join(input.processDir, "proxy-dsn");
+			await Bun.write(actualDsnFile, destination.href);
+			fs.chmodSync(actualDsnFile, 0o600);
+			const seedClient = new SQL(destination.href, { max: 1 });
+			const storage = await SqlSessionStorage.create({ client: seedClient, claims: false });
+			await storage.refresh();
+			const seedFd = fs.openSync(sessionFile, "r");
+			function* seedLines(): Generator<string> {
+				let pending = "";
+				const decoder = new TextDecoder("utf-8", { fatal: true });
+				try {
+					const buffer = Buffer.alloc(1024 * 1024);
+					for (;;) {
+						const read = fs.readSync(seedFd, buffer);
+						if (!read) break;
+						pending += decoder.decode(buffer.subarray(0, read), { stream: true });
+						let newline: number;
+						while ((newline = pending.indexOf("\n")) !== -1) {
+							yield pending.slice(0, newline + 1);
+							pending = pending.slice(newline + 1);
+						}
+					}
+					pending += decoder.decode();
+					if (pending) throw new Error("replay-seed-incomplete-line");
+				} finally {
+					fs.closeSync(seedFd);
+				}
+			}
+			storage.writeLinesSync!(sessionFile, seedLines());
+			await storage.drain();
+			const rows = (await seedClient.unsafe(
+				"SELECT path, 0 AS start_offset, octet_length(content) AS bytes, content, 0 AS kind FROM omp_session_files WHERE path=$1 UNION ALL SELECT path, start_offset, octet_length(content), content, 1 FROM omp_session_files_parts WHERE path=$1 ORDER BY start_offset",
+				[sessionFile],
+			)) as { path: string; start_offset: number | string; bytes: number | string; content: string; kind: number }[];
+			layout = {
+				version: 1,
+				parts: rows.map(row => ({
+					path: row.path,
+					start: Number(row.start_offset),
+					bytes: Number(row.bytes),
+					digest: digest(row.content),
+					source: row.kind === 0 ? "session-content" : "part",
+				})),
+			};
+			await seedClient.end();
+			observations.length = 0;
+			proxy.reset();
+			if (!input.partLayoutFile) input.partLayoutFile = path.join(input.processDir, "part-layout.json");
+			await Bun.write(input.partLayoutFile, JSON.stringify(layout));
+			measuring = true;
+		}
+		const effective = { ...input, dsnFile: actualDsnFile };
+		const inputFile = path.join(input.processDir, "input.json");
+		await Bun.write(inputFile, JSON.stringify(effective));
+		const env: Record<string, string> = {
+			...isolatedEnv(input.processDir),
+			...roleEnvironment(stop.role, services, cwd),
+			OMP_REPLAY_PROCESS_INPUT: inputFile,
+			OMP_TEST_REPLAY_RUN_DIR: input.runDir,
+			OMP_SESSION_STORAGE: input.backend === "file" ? "file" : "sql",
+		};
+		if (actualDsnFile) env.OMP_SESSION_SQL_DSN_FILE = actualDsnFile;
+		const model = { ...replayPresentedModel(stop.model), apiKey: REPLAY_MODEL_STANDIN_AUTH };
+		await Bun.write(
+			path.join(env.PI_CODING_AGENT_DIR!, "models.yml"),
+			Bun.YAML.stringify({
+				providers: {
+					[stop.model.provider]: {
+						baseUrl: REPLAY_MODEL_BASE_URL,
+						api: stop.model.api,
+						apiKey: REPLAY_MODEL_STANDIN_AUTH,
+						models: [model],
+					},
+				},
+			}),
+		);
+		const cliSettings = await replayCliSettings(manifest.settingsFile, path.join(input.processDir, "settings.yml"));
+		const cliRoleSettings = await replayCliSettings(
+			manifest.roleSettingsFile,
+			path.join(input.processDir, "role-settings.yml"),
+		);
+		const args = [
+			"--resume",
+			manifest.sessionId,
+			"--resume-in-cwd",
+			"--session-dir",
+			sessionDir,
+			"--config",
+			cliSettings,
+			"--config",
+			cliRoleSettings,
+			...manifest.pluginEntries.flatMap(entry => ["--trusted-extension", entry]),
+		];
+		if (input.compactionPlanFile) {
+			const plan = (await Bun.file(input.compactionPlanFile).json()) as { settingsFile: string };
+			args.push("--config", plan.settingsFile);
+		}
+		if (manifest.replayOverlay) {
+			// Settings layers replace arrays, so the last layer carries the role layer's list too.
+			const roleLayer = Bun.YAML.parse(await Bun.file(cliRoleSettings).text()) as {
+				disabledProviders?: unknown;
+			} | null;
+			const roleDisabled = Array.isArray(roleLayer?.disabledProviders)
+				? roleLayer.disabledProviders.map(String)
+				: [];
+			const overlayFile = path.join(input.processDir, "replay-overlay.yml");
+			await Bun.write(
+				overlayFile,
+				Bun.YAML.stringify({
+					disabledProviders: [...new Set([...roleDisabled, ...manifest.replayOverlay.disabledProviders])],
+				}),
+			);
+			args.push("--config", overlayFile);
+			env.PI_AI_CODEX_CLIENT_VERSION = manifest.replayOverlay.env.PI_AI_CODEX_CLIENT_VERSION;
+		}
+		// The CLI's sources are transformed into the run's cache before the child's 30 s ready window starts.
+		const warm = Bun.spawn(
+			[process.execPath, "--no-env-file", "--no-install", path.join(import.meta.dir, "process-preload.ts")],
+			{ cwd, env: { ...env, OMP_REPLAY_TRANSFORM_WARM: "1" }, stdin: "ignore", stdout: "ignore", stderr: "pipe" },
+		);
+		const warmLog = Bun.write(path.join(input.processDir, "transform-warm.log"), new Response(warm.stderr));
+		if ((await warm.exited) !== 0) {
+			await warmLog;
+			throw new Error("replay-transform-warm-failed");
+		}
+		const started = Promise.withResolvers<void>();
+		client = new RpcClient({
+			args,
+			provider: stop.model.provider,
+			model: stop.model.id,
+			readyTimeoutMs: input.readyTimeoutMs,
+			spawn(agentArgs) {
+				// OMP_TEST_REPLAY_CPU_PROF=1 is a diagnosis switch: the child writes a CPU profile under its process directory on exit.
+				const profile =
+					globalThis.process.env.OMP_TEST_REPLAY_CPU_PROF === "1"
+						? ["--cpu-prof", "--cpu-prof-md", `--cpu-prof-dir=${path.join(input.processDir, "prof")}`]
+						: [];
+				const process = ptree.spawn(
+					[
+						globalThis.process.execPath,
+						...profile,
+						"--no-env-file",
+						"--no-install",
+						"--preload",
+						path.join(import.meta.dir, "process-preload.ts"),
+						path.resolve(import.meta.dir, "../../../src/cli.ts"),
+						...agentArgs,
+					],
+					{ cwd, env, stdin: "pipe", stderr: "full" },
+				);
+				child = process;
+				const stderr = process.stderr;
+				if (stderr)
+					void Bun.write(path.join(input.processDir, "stderr.log"), new Response(stderr)).then(() =>
+						fs.chmodSync(path.join(input.processDir, "stderr.log"), 0o600),
+					);
+				return {
+					stdin: process.stdin,
+					stdout: process.stdout,
+					exited: process.exited,
+					kill: process.kill.bind(process),
+					peekStderr: () => "[confined replay stderr]",
+				};
+			},
+		});
+		client.onAvailableCommandsUpdate(() => started.resolve());
+		await client.start();
+		if (!child) throw new Error("replay-rpc-child-missing");
+		const state = await client.getState();
+		if (state.sessionId !== manifest.sessionId || state.sessionFile !== sessionFile)
+			throw new Error("replay-resumed-wrong-session");
+		await started.promise;
+		await waitReceipt(path.join(input.processDir, "memory-ready"), child);
+		await Bun.write(path.join(input.processDir, "control.json"), JSON.stringify({ id: 1, name: "turn" }));
+		await waitReceipt(path.join(input.processDir, "control-1.done"), child);
+		await client.promptAndWait("Continue.", undefined, 120_000);
+		await client.waitForSettled(120_000);
+		// models.yml routes only the recorded model's provider to the replay host, so a completion
+		// that reached the stand-in is that provider's; its body must name the recorded model.
+		const completions = readReplayEvents(input.eventsFile).filter(
+			event =>
+				event.kind === "request" &&
+				event.service === "model" &&
+				event.requestKind === "completion" &&
+				event.point === "sent",
+		);
+		if (completions.length === 0) throw new Error("replay-model-request-missing");
+		for (const event of completions) {
+			const bodyFile = event.kind === "request" ? event.bodyFile : null;
+			const body = bodyFile
+				? (JSON.parse(fs.readFileSync(confined(input.runDir, bodyFile), "utf8")) as { model?: unknown })
+				: null;
+			if (body?.model !== stop.model.id) throw new Error("replay-model-request-not-recorded-model");
+		}
+		// The recorded provider's models.dev requests are answered in process and open no connection.
+		const catalogs = readReplayEvents(input.eventsFile).filter(
+			event => event.kind === "request" && event.requestKind === "models-dev-catalog" && event.point === "received",
+		);
+		if (
+			catalogs.some(
+				event => event.kind !== "request" || event.answeredInProcess !== true || event.connectionOpened !== false,
+			)
+		)
+			throw new Error("replay-models-dev-catalog-left-process");
+		const servedSha256 = manifest.replayOverlay?.modelsDevCatalogs[replayModelKey(stop.model)] ?? null;
+		await Bun.write(
+			path.join(input.processDir, "models-dev-catalog.json"),
+			JSON.stringify({ count: catalogs.length, sha256: catalogs.length ? servedSha256 : null }),
+		);
+		// Discovery must leave the model the turn ran on as recorded; only its address is the stand-in's.
+		const active = (await client.getState()).model;
+		const recorded = stop.model;
+		if (
+			!active ||
+			active.provider !== recorded.provider ||
+			active.id !== recorded.id ||
+			active.api !== recorded.api ||
+			active.baseUrl !== REPLAY_MODEL_BASE_URL ||
+			active.contextWindow !== recorded.contextWindow ||
+			active.maxTokens !== recorded.maxTokens ||
+			active.reasoning !== recorded.reasoning ||
+			!Bun.deepEquals(active.input, recorded.input) ||
+			!Bun.deepEquals(active.cost, recorded.cost)
+		) {
+			await Bun.write(path.join(input.processDir, "active-model.json"), JSON.stringify(active ?? null));
+			throw new Error("replay-model-capabilities-changed");
+		}
+		await Bun.write(path.join(input.processDir, "control.json"), JSON.stringify({ id: 2, name: "settle" }));
+		await waitReceipt(path.join(input.processDir, "control-2.done"), child);
+		const stdin = child.stdin as { write(data: string): unknown; end(): unknown };
+		stdin.end();
+		result.exitCode = await child.exited;
+		const stored = input.backend === "file" ? Bun.file(sessionFile) : await storedSqlSession(directDsn!, sessionFile);
+		result.storedBytes = (await storedBytesAccounted(stored, titleEnd, prefixSha256, stop.end, input.writesFile))
+			? "matched"
+			: "unaccounted";
+		result.completed = result.exitCode === 0 && failures.length === 0 && result.storedBytes === "matched";
+	} catch (error) {
+		const failureFile = path.join(input.processDir, "failure.json");
+		const message = error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error);
+		await Bun.write(
+			failureFile,
+			JSON.stringify({
+				code: "replay-process-failed",
+				digest: digest(error instanceof Error ? error.message : String(error)),
+			}),
+		);
+		fs.writeFileSync(path.join(input.processDir, "failure-message.txt"), message, { mode: 0o600 });
+		if (client) await client.stop().catch(() => undefined);
+		if (child) result.exitCode = await child.exited.catch(() => -1);
+	} finally {
+		await proxy?.close();
+		if (failures.length)
+			await Bun.write(path.join(input.processDir, "proxy-failures.json"), JSON.stringify(failures));
+		if (directDsn && admin && input.database) {
+			// Evidence only: a failure to explain leaves the run's result as it was.
+			try {
+				result.explain = await explainStatements(directDsn, executed, input.eventsFile, input.processDir);
+			} catch (error) {
+				fs.writeFileSync(
+					path.join(input.processDir, "explain-failure.txt"),
+					error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error),
+					{ mode: 0o600 },
+				);
+			}
+		}
+		if (admin && input.database) {
+			await admin.unsafe(`DROP DATABASE ${input.database} WITH (FORCE)`);
+			result.databaseDropped = true;
+		}
+		await admin?.end();
+		const events = readReplayEvents(input.eventsFile);
+		const wireDirectory = path.join(input.processDir, "wire");
+		if (fs.existsSync(wireDirectory))
+			for (const name of fs.readdirSync(wireDirectory)) {
+				if (!name.endsWith(".jsonl")) continue;
+				const file = path.join(wireDirectory, name);
+				if (
+					!fs.existsSync(`${file}.consumed`) ||
+					fs.readFileSync(`${file}.consumed`, "utf8") !== digest(fs.readFileSync(file))
+				)
+					result.completed = false;
+			}
+		await Bun.write(input.eventsFile, events.map(event => JSON.stringify(event)).join("\n") + "\n");
+		const written = events.find(event => event.kind === "compaction" && event.point === "written");
+		if (written?.kind === "compaction") {
+			result.compactionEntryFile = written.entryFile ?? null;
+			result.compactionRecordFile = written.recordFile ?? null;
+			result.fullFoldRecordFile = written.fullFoldRecordFile ?? null;
+		}
+		const peakRssFile = path.join(input.processDir, "peak-rss.json");
+		result.peakRssBytes = fs.existsSync(peakRssFile) ? ((await Bun.file(peakRssFile).json()) as { bytes: number }).bytes : null;
+		await Bun.write(input.resultFile, JSON.stringify(result));
+		await fs.promises.rm(sessionDir, { recursive: true, force: true });
+		await fs.promises.rm(cwdRoot, { recursive: true, force: true });
+	}
+	return result;
+}
+
+/** Every snapshot file a run's events name, with the full fold's nested source and record files. */
+async function snapshotBytes(
+	events: readonly ReplayEvent[],
+	shared?: ReadonlyMap<string, Uint8Array>,
+): Promise<Map<string, Uint8Array>> {
+	const files = new Set<string>();
+	for (const event of events) {
+		if (event.kind === "operation" && event.snapshotFile) files.add(event.snapshotFile);
+		if (event.kind === "write" && event.entryFile) files.add(event.entryFile);
+		if (event.kind === "compaction")
+			for (const file of [
+				event.entryFile,
+				event.recordFile,
+				event.fullFoldRecordFile,
+				event.modelFile,
+				event.settingsFile,
+				event.exceptionEvidenceFile,
+			])
+				if (file) files.add(file);
+	}
+	const snapshots = new Map(shared);
+	for (const file of files) {
+		const bytes = await Bun.file(file).bytes();
+		snapshots.set(file, bytes);
+		if (
+			!file.endsWith(".json") ||
+			!events.some(
+				event => event.kind === "operation" && event.snapshotFile === file && event.reason === "full-fold",
+			)
+		)
+			continue;
+		const source = JSON.parse(new TextDecoder().decode(bytes)) as { sourceFile?: string; recordFile?: string };
+		for (const nested of [source.sourceFile, source.recordFile])
+			if (nested) snapshots.set(nested, await Bun.file(nested).bytes());
+	}
+	return snapshots;
+}
+
+/** The recorded model as the child sees it: its own capabilities, at the model stand-in's address. */
+export function replayPresentedModel(model: Model): Model {
+	return { ...model, baseUrl: REPLAY_MODEL_BASE_URL };
+}
+
+export type ReplayCompactionChoice =
+	| { plan: ReplayCompactionPlan; failure?: undefined }
+	| { plan?: undefined; failure: ReplayFailure };
+
+/**
+ * The compaction plan for a stop: the first method the product would use for the model as the child
+ * sees it. That method must be the one the stop's own compaction entry recorded, so the replay runs
+ * the recorded method; any other answer is a failure, never a substitute plan.
+ */
+export async function replayCompactionPlan(
+	manifest: ReplayManifest,
+	settings: Settings,
+	stop: ReplayStop,
+): Promise<ReplayCompactionChoice> {
+	const model = replayPresentedModel(stop.model);
+	const policy = resolveModelCompactionSettings(settings, model);
+	const method = resolveCompactionMethodOrder(policy.methodOrder).find(candidate =>
+		candidate === "remote"
+			? canUseRemoteCompaction(model, resolveMethodSettings(policy, candidate))
+			: candidate === "snapcompact"
+				? sendsImageInputOnWire(model)
+				: true,
+	);
+	const entry = Bun.file(manifest.work.path).slice(
+		stop.compaction.start,
+		stop.compaction.start + stop.compaction.bytes,
+	);
+	const recorded = (JSON.parse(await entry.text()) as { method?: unknown }).method;
+	if (!method || method !== recorded) return { failure: { code: "compaction-method-not-recorded", stop: stop.k } };
+	return { plan: compactionPlan({ model, settings, settingsFile: manifest.roleSettingsFile, method }) };
+}
+
+/** The compaction proof of a comparison pair: the partial way's record checked against the full way's fold. */
+export async function proveReplayCompaction(input: {
+	stop: ReplayStop;
+	plan: ReplayCompactionPlan;
+	settings: Settings;
+	runDir: string;
+	runs: readonly ReplayVerdictRun[];
+}): Promise<ReplayCompactionProof> {
+	const [partial, full] = input.runs;
+	if (!partial || !full) throw new Error("replay-compaction-pair-missing");
+	const fullRecord = full.result.fullFoldRecordFile;
+	if (fullRecord)
+		for (const run of input.runs) {
+			run.result.fullFoldRecordFile = fullRecord;
+			for (const event of run.events)
+				if (event.kind === "compaction" && event.point === "written") event.fullFoldRecordFile = fullRecord;
+		}
+	const fullSnapshots = await snapshotBytes(full.events);
+	const fullRun: ReplayCompactionRun = { events: full.events, snapshots: fullSnapshots };
+	return verifyCompaction({
+		stop: input.stop,
+		plan: input.plan,
+		settings: input.settings,
+		runDir: input.runDir,
+		partial: { events: partial.events, snapshots: await snapshotBytes(partial.events, fullSnapshots) },
+		full: fullRun,
+		accounting: partial.accounting,
+	});
+}

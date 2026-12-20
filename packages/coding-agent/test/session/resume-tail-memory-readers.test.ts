@@ -2454,6 +2454,33 @@ describe("streamed memory reads after a real partial open", () => {
 		expect(partial.isHistoryLoaded()).toBe(false);
 	});
 
+	it("streams to the open's cut after this process writes a compaction past it", async () => {
+		const data = await recallSession();
+		const store = await newStore({ kind: "file" });
+		const { partial, full } = await pair(data, store);
+		const four = { partial: user(partial, "original-text-four"), full: user(full, "original-text-four") };
+		for (const manager of [partial, full]) reply(manager, "answer-four");
+		await partial.flush();
+		await full.flush();
+		// As a threshold compaction in this process does: it keeps from an entry the manager holds, past the open's cut.
+		const compaction = partial.appendCompaction("summary before four", undefined, four.partial, 100);
+		full.appendCompaction("summary before four", undefined, four.full, 100);
+		await partial.flush();
+		await full.flush();
+		const written = partial.getEntry(compaction);
+		expect(written?.type === "compaction" ? written.resume?.cutEntryId : undefined).toBe(four.partial);
+		const chunks = vi.spyOn(store.storage, "readChunks");
+		const warn = vi.spyOn(logger, "warn");
+		const streams = { ...SessionManager.reducerStreams };
+		const answer = await recalled(partial);
+		expect(answer).toEqual(await recalled(full));
+		expect(answer).toContain("original-text-two");
+		expect(streamsSince(streams)).toMatchObject({ reads: 1, mismatches: 0 });
+		expect(wholeReads(chunks.mock.calls)).toBe(0);
+		expect(defectCount(warn.mock.calls)).toBe(0);
+		expect(partial.isHistoryLoaded()).toBe(false);
+	});
+
 	it("seals each stream start's proof of the stored lines to the cut, and extends it on the next record to the proof made from every line", async () => {
 		await useSettings("last-turn", 0, 3);
 		const dir = directory();

@@ -1,838 +1,1075 @@
-// Writes the working copy of an exported session (OMP_TEST_REPLAY_FILE → OMP_TEST_REPLAY_WORK): every line as stored,
-// except that each compaction's line carries the resume record this checkout builds, with the plugins loaded, each
-// record built on the one before it as a whole manager builds it, and the build's `resumeLeftOut` mark where it leaves
-// the record out. A record names stored line ranges, and a rebuilt compaction line moves every line after it, so each
-// build reads the lines where the working copy puts them, and its ranges are sealed against those positions as the
-// manager seals a record it writes. The source is read once, through a view that writes nothing back; the copy is
-// streamed. Beside the copy it writes `<work>.build.json` (offsets and record sizes, for resume.test.ts) and
-// `<work>.ids` (each entry's id and the start of its line in the copy, tab-separated, in file order). Prints one build
-// row per compaction and a summary: sizes, counts, times and ids only, never the session's text. With no export
-// named, the test skips; run.sh names every input.
-import { it, spyOn } from "bun:test";
+import { afterEach, expect, it, setSystemTime, spyOn } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
-import { ENTRY_PATCH_CUSTOM_TYPE } from "@oh-my-pi/pi-utils/entry-patches";
-import {
-	appendClaimCount,
-	appendDocumentEntities,
-	HINDSIGHT_APPEND_ENTRY_TYPE,
-	HINDSIGHT_APPEND_PENDING_ENTRY_TYPE,
-	type HindsightAppendEntryData,
-	isHindsightAppendEntryData,
-	isHindsightAppendPendingEntryData,
-	uniqueEntities,
-} from "../../../src/hindsight/append-entry";
-import { memoryTranscriptTextReads, sealMemoryTranscriptRanges } from "../../../src/hindsight/memory-transcript";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { logger, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { ModelRegistry } from "../../../src/config/model-registry";
+import { resetSettingsForTest, Settings } from "../../../src/config/settings";
+import { isHindsightAppendEntryData, persistAppendClaim } from "../../../src/hindsight/append-entry";
+import { HindsightApi } from "../../../src/hindsight/client";
+import { loadHindsightConfig } from "../../../src/hindsight/config";
+import { HindsightSessionState } from "../../../src/hindsight/state";
+import { toCodes } from "../../../src/hindsight/retain-entry";
+import { AgentSession } from "../../../src/session/agent-session";
+import type { AuthStorage } from "../../../src/session/auth-storage";
 import { coreSessionReducers } from "../../../src/session/core-reducers";
-import {
-	buildResumeRecord,
-	RESUME_RECORD_MAX_BYTES,
-	readResumeRecord,
-	recordWithinCap,
-} from "../../../src/session/resume-record";
-import type { CompactionEntry, ResumeLeftOut, ResumeRecord, SessionEntry } from "../../../src/session/session-entries";
-import {
-	addStoredLineTerm,
-	hashedStoredLine,
-	STORED_LINE_PROOF_MODULUS,
-	type StoredSessionLine,
-	storedLineHash,
-	storedLineTerm,
-	storedSessionLine,
-} from "../../../src/session/session-entry-ranges";
+import { applyEntryPatches } from "../../../src/session/entry-patches";
+import { RESUME_RECORD_MAX_BYTES } from "../../../src/session/resume-record";
+import type { SessionEntry, SessionHeader } from "../../../src/session/session-entries";
 import { SessionManager } from "../../../src/session/session-manager";
-import { decodeReducerState } from "../../../src/session/session-reducers";
-import { sealStoredPromptRanges } from "../../../src/session/session-tools";
-import { TOOL_RESULT_PRUNE_CUSTOM_TYPE } from "../../../src/session/tool-result-prunes";
+import { FileSessionStorage } from "../../../src/session/session-storage";
+import { applyToolResultPrunes } from "../../../src/session/tool-result-prunes";
+import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
+import { asGlobalFetch } from "../../helpers/fetch-mock";
 import {
-	assertUnderRunDir,
-	type BuiltCompaction,
-	guardNetwork,
-	guardRss,
-	initSettings,
-	loadPlugins,
-	maxRssMiB,
-	netViolations,
-	rssMiB,
-	sidecarOf,
-} from "./common";
-import { PrefixStorage } from "./prefix-storage";
+	invalidateReplayBuildMutations,
+	keepReplayBuildText,
+	rewriteReplayMarker,
+	setReplayBuildFields,
+} from "./build-writer";
+import { assertUnderRunDir, guardNetwork, guardRss, loadPlugins, maxRssMiB, netViolations, PLUGINS } from "./common";
+import type { ReplayLine, ReplayManifest, ReplayRole, ReplayStop } from "./contracts";
+import { replayDiscoveryOverlay } from "./network-guard";
+import { ReplayPositionOracle, replayCodeUnits, replayScopeRecord } from "./position-oracle";
+import { scanReplayFile, validateReplayPrefix } from "./prefix-storage";
+import { replayEligibility, type ReplayMutation, selectReplayStops } from "./stop-selection";
 
-/** The exported session the build rewrites: with none named, the test skips. */
-const EXPORT = process.env.OMP_TEST_REPLAY_FILE;
-const source = path.resolve(EXPORT ?? ".");
-const work = path.resolve(process.env.OMP_TEST_REPLAY_WORK ?? ".");
-const agentDir = path.resolve(process.env.OMP_TEST_REPLAY_AGENT_DIR ?? ".");
-const cwd = path.resolve(process.env.OMP_TEST_REPLAY_CWD ?? ".");
-const jsonBytes = (value: unknown) => (value === undefined ? 0 : Buffer.byteLength(JSON.stringify(value), "utf8"));
-const MARKERS = [HINDSIGHT_APPEND_ENTRY_TYPE, HINDSIGHT_APPEND_PENDING_ENTRY_TYPE] as const;
-/**
- * OMP_TEST_REPLAY_KEEP_MARKERS=1 keeps the recorded append markers as stored; otherwise each is rewritten as this
- * checkout's writer writes it, since an older writer's marker lacks the entity union a resumed append reads.
- */
-const KEEP_MARKERS = process.env.OMP_TEST_REPLAY_KEEP_MARKERS === "1";
-/**
- * OMP_TEST_REPLAY_TRACE_REDUCER with OMP_TEST_REPLAY_BUILD_TO=k: at compaction k the build records, for that reducer,
- * the base state it composes on (the record before), each step that changed the state's OMP_TEST_REPLAY_TRACE_FIELD
- * (default `uncertain`) with the entry's index, type and time, and the state its `exact` answered for, into
- * `<working copy>.trace.jsonl`; then it stops, writing no copy.
- */
-const TRACE = process.env.OMP_TEST_REPLAY_TRACE_REDUCER;
-const TRACE_FIELD = process.env.OMP_TEST_REPLAY_TRACE_FIELD ?? "uncertain";
-const BUILD_TO = Number(process.env.OMP_TEST_REPLAY_BUILD_TO ?? 0);
-/** `value` as JSON, maps and sets as arrays. */
-const traceJson = (value: unknown) =>
-	JSON.stringify(value, (_key, item: unknown) =>
-		item instanceof Map ? [...item.entries()] : item instanceof Set ? [...item.values()] : item,
-	);
+export interface ReplayBuildInput {
+	purpose?: "smoke" | "acceptance";
+	runDir: string;
+	source: string;
+	work: string;
+	agentDir: string;
+	cwd: string;
+	expected: { bytes: number; entries: number; sha256: string };
+	settingsFile: string;
+	roleSettingsFile: string;
+	role: ReplayRole;
+	modelsBySelector: Record<string, Model>;
+	recallAnswerFile: string;
+	markerApprovalDigest?: string;
+}
 
-/**
- * The marker at `index` as this checkout writes it after the claim it completes (`#sendAppendClaim` in
- * hindsight/state.ts): with the document's entity union through that claim and the claim's number. Undefined for
- * another entry, a marker that carries them already, and one that completes no claim (a restated document state).
- */
-function headMarker(entries: readonly SessionEntry[], index: number): HindsightAppendEntryData | undefined {
-	const entry = entries[index]!;
-	if (entry.type !== "custom" || entry.customType !== HINDSIGHT_APPEND_ENTRY_TYPE) return undefined;
-	if (!isHindsightAppendEntryData(entry.data) || entry.data.entities !== undefined) return undefined;
-	const data = entry.data;
-	const scope = String.fromCharCode(...data.scopeCodes);
-	const documentId = String.fromCharCode(...data.documentCodes);
-	const operation = String.fromCharCode(...data.lastOperationCodes);
-	for (let at = index - 1; at >= 0; at--) {
-		const candidate = entries[at]!;
-		if (candidate.type !== "custom" || candidate.customType !== HINDSIGHT_APPEND_PENDING_ENTRY_TYPE) continue;
-		const claim = candidate.data;
-		if (!isHindsightAppendPendingEntryData(claim) || String.fromCharCode(...claim.operationCodes) !== operation)
-			continue;
-		if (String.fromCharCode(...claim.scopeCodes) !== scope) continue;
-		const prior = appendDocumentEntities(entries, scope, documentId, [], at);
-		return {
-			...data,
-			entities: data.refused ? prior : uniqueEntities([...prior, ...claim.entities]),
-			entityClaims: appendClaimCount(entries, scope, documentId, at) + 1,
-		};
+const jsonBytes = (value: unknown): number =>
+	value === undefined ? 0 : Buffer.byteLength(stringifyDeepJson(value) ?? "null", "utf8");
+
+export function assertReplayRecallAnswerAbsent(entry: SessionEntry, answer: string, index: number): void {
+	let texts: unknown[] = [];
+	let memories: unknown;
+	if (entry.type === "custom" && entry.customType === "memory_recall") {
+		texts = [Reflect.get(Object(entry.data), "text")];
+		memories = Reflect.get(Object(entry.data), "memories");
+	} else if (
+		entry.type === "custom_message" &&
+		(entry.customType === "memory-recall" || entry.customType === "memory-recall-changes")
+	) {
+		texts =
+			typeof entry.content === "string"
+				? [entry.content]
+				: (entry.content ?? []).filter(block => block.type === "text").map(block => block.text);
+		memories = Reflect.get(Object(entry.details), "memories");
 	}
-	return undefined;
+	if (Array.isArray(memories)) texts.push(...memories.map(memory => Reflect.get(Object(memory), "text")));
+	if (texts.some(text => typeof text === "string" && text.includes(answer)))
+		throw new Error(`Replay fixed recall answer occurs in a recorded recall at entry ${index}`);
 }
 
-/**
- * What a build composed on and why it folded every entry, for a row: `refused` are the reducers whose `exact` refused
- * the composed state, `previous` the k of the compaction before.
- */
-function buildBase(
-	base: { k: number | undefined; passedOver: { k: number; by: string }[] },
-	refused: readonly string[],
-	previous: number,
-): Pick<BuiltCompaction, "base" | "rebuiltBy" | "passedOver"> {
-	const { passedOver } = base;
-	if (refused.length > 0)
-		return { base: "every entry", rebuiltBy: `exact refused: ${refused.join(", ")}`, passedOver };
-	if (base.k === undefined) {
-		const newest = passedOver[0];
-		return {
-			base: "every entry",
-			rebuiltBy: newest ? `patch/prune after the cut of k=${newest.k}: ${newest.by}` : "no earlier record",
-			passedOver,
-		};
-	}
-	return { base: base.k === previous ? "previous" : `k=${base.k}`, rebuiltBy: null, passedOver };
-}
-
-/** {@link BuiltCompaction.memoryUnsure} of `record`'s `core.memory-transcript` state. */
-function memoryUnsureOf(record: ResumeRecord | undefined): BuiltCompaction["memoryUnsure"] {
-	if (!record || !Object.hasOwn(record.reducers.states, "core.memory-transcript")) return null;
-	const documents: unknown = Reflect.get(
-		Object(decodeReducerState(record.reducers, "core.memory-transcript")),
-		"documents",
-	);
-	const list: unknown[] = Array.isArray(documents) ? documents : [];
-	return {
-		refusedUnsure: list.filter(document => Reflect.get(Object(document), "refusedUnsure") !== undefined).length,
-		pendingUnsure: list.filter(document => {
-			const pending: unknown = Reflect.get(Object(document), "pending");
-			return Array.isArray(pending) && pending.some(claim => Reflect.get(Object(claim), "unsure") === true);
-		}).length,
-	};
-}
-
-it.skipIf(!EXPORT)(
-	"builds the working copy",
-	async () => {
-		// The build makes no request: any request or connection fails it.
-		guardNetwork();
-		assertUnderRunDir({ work, agentDir, cwd });
-		await initSettings(agentDir);
-		fs.mkdirSync(cwd, { recursive: true });
-		const plugins = await loadPlugins(cwd);
-		// A reducer's `exact` refusing a composed state makes the build fold every entry instead of building on the previous
-		// record: each refusal is counted by reducer, per build.
-		let refusals: Record<string, number> = {};
-		/** The compaction the build is building, for the trace. */
-		let buildingK = 0;
-		const trace: unknown[] = [];
-		const indexOf = new Map<string, number>();
-		// The time of the memory-transcript steps that read a cold message body back (`memoryTranscriptTextReads`).
-		const textReads = { ms: 0 };
-		for (const reducer of [...coreSessionReducers().map(([core]) => core), ...plugins.reducers.values()]) {
-			if (reducer.id === "core.memory-transcript") {
-				const step = reducer.step.bind(reducer);
-				reducer.step = (state, entry, context) => {
-					const bodies = memoryTranscriptTextReads.bodies;
-					const started = performance.now();
-					const answer = step(state, entry, context);
-					if (memoryTranscriptTextReads.bodies !== bodies) textReads.ms += performance.now() - started;
-					return answer;
-				};
-			}
-			const exact = reducer.exact?.bind(reducer);
-			if (reducer.id === TRACE) {
-				const step = reducer.step.bind(reducer);
-				reducer.step = (state, entry, context) => {
-					if (buildingK !== BUILD_TO) return step(state, entry, context);
-					const before = traceJson(Reflect.get(Object(state), TRACE_FIELD));
-					step(state, entry, context);
-					const after = traceJson(Reflect.get(Object(state), TRACE_FIELD));
-					if (before === after) return;
-					trace.push({
-						kind: "step",
-						k: buildingK,
-						entryIndex: indexOf.get(entry.id),
-						entryId: entry.id,
-						type: entry.type,
-						customType: Reflect.get(entry, "customType"),
-						at: Date.parse(entry.timestamp),
-						onPath: context.onPath,
-						before: JSON.parse(before ?? "null"),
-						after: JSON.parse(after ?? "null"),
-						// After `exact` refused, the build folds every entry from the start: those steps are that fold's.
-						fold: trace.some(item => Reflect.get(Object(item), "kind") === "exact") ? "whole" : "composed",
-					});
-				};
-			}
-			if (!exact) continue;
-			reducer.exact = state => {
-				const answer = exact(state);
-				if (!answer) refusals[reducer.id] = (refusals[reducer.id] ?? 0) + 1;
-				if (reducer.id === TRACE && buildingK === BUILD_TO) {
-					trace.push({ kind: "exact", k: buildingK, answer, state: JSON.parse(traceJson(state) ?? "null") });
-				}
-				return answer;
-			};
-		}
-		// The answers reducer's stored state at each compaction: a dropped withdrawal or target makes every resume's first
-		// request read the whole session.
-		const answersFlags: Record<string, number[]> = {
-			withdrawalsDropped: [],
-			targetsDropped: [],
-			withdrawalsOverflowed: [],
-		};
-		const answersShape = (record: ResumeRecord | undefined, k: number): Record<string, unknown> | null => {
-			if (!record || !Object.hasOwn(record.reducers.states, "pi-envoy.answers")) return null;
-			const state = decodeReducerState(record.reducers, "pi-envoy.answers");
-			const shape: Record<string, unknown> = {};
-			for (const [field, value] of Object.entries(Object(state) as Record<string, unknown>)) {
-				shape[field] = Array.isArray(value)
-					? value.length
-					: typeof value === "string"
-						? `${value.length} chars`
-						: value;
-				if (value === true && Object.hasOwn(answersFlags, field)) answersFlags[field]!.push(k);
-			}
-			const targeted: unknown = Reflect.get(Object(state), "targeted");
-			if (Array.isArray(targeted))
-				shape.distinctTargetedIds = new Set(
-					targeted.map(row => JSON.stringify(Array.isArray(row) ? row[0] : row)),
-				).size;
-			return shape;
-		};
-		/** Each compaction whose build refused a composed state as not exact, with the reducers that refused it. */
-		const refusedAt: string[] = [];
-		const refusalTotals: Record<
-			string,
-			{ refusals: number; builds: number; ms: number; maxMs: number; maxNewPeakMiB: number }
-		> = {};
-		console.log(
-			JSON.stringify({
-				mode: "plugins",
-				reducers: [...plugins.reducers.keys()],
-				digest: plugins.digest,
-				rules: plugins.rules,
-			}),
+export class ReplayStopModelError extends Error {
+	constructor(
+		readonly k: number,
+		readonly selector: string | null,
+	) {
+		super(
+			selector === null
+				? `Replay compaction ${k} has no recorded assistant message before it`
+				: `Replay lacks the descriptor of recorded model ${selector}, which served compaction ${k}`,
 		);
-
-		const sourceSize = fs.statSync(source).size;
-		const view = new PrefixStorage(source, sourceSize);
-		const readStarted = performance.now();
-		const manager = await SessionManager.open(source, path.join(agentDir, "sessions"), view, {
-			coldStore: false,
-			suppressBreadcrumb: true,
+		this.name = "ReplayStopModelError";
+	}
+}
+export async function buildReplayManifest(input: ReplayBuildInput): Promise<ReplayManifest> {
+	const purpose = input.purpose ?? "acceptance";
+	if (purpose === "acceptance" && process.env.OMP_TEST_REPLAY_SYNTHETIC === "1")
+		throw new Error("Acceptance replay refuses synthetic carry rules");
+	for (const file of [
+		input.source,
+		input.work,
+		input.agentDir,
+		input.cwd,
+		input.settingsFile,
+		input.roleSettingsFile,
+		input.recallAnswerFile,
+	]) {
+		const relative = path.relative(path.resolve(input.runDir), path.resolve(file));
+		if (!relative || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
+			throw new Error("Replay build path is not confined to its run directory");
+	}
+	if (path.resolve(input.source) === path.resolve(input.work))
+		throw new Error("Replay working copy must not overwrite its export");
+	if (typeof input.role.project !== "string" || !/^\S+$/u.test(input.role.project))
+		throw new Error("Replay build requires a nonempty recorded role project token");
+	validateReplayPrefix(input.source, input.expected);
+	const recallAnswer = await Bun.file(input.recallAnswerFile).text();
+	if (!recallAnswer) throw new Error("Replay recall answer must not be empty");
+	const recallAnswerDigest = new Bun.CryptoHasher("sha256").update(recallAnswer).digest("hex");
+	const first = scanReplayFile(input.source);
+	let prefixBytes = 0;
+	let header: SessionHeader | undefined;
+	for (const physical of first) {
+		if (physical.entry.type === "session") {
+			header = physical.entry;
+			prefixBytes += physical.raw.length;
+			break;
+		}
+		if (physical.entry.type !== "title") throw new Error("Replay header does not precede its entries");
+		prefixBytes += physical.raw.length;
+	}
+	const recordedCwd = path.resolve(header?.cwd ?? ".");
+	const cwdWithinRun = path.relative(path.resolve(input.runDir), recordedCwd);
+	if (fs.existsSync(recordedCwd) && (cwdWithinRun.startsWith(`..${path.sep}`) || path.isAbsolute(cwdWithinRun)))
+		throw new Error("Recorded replay cwd exists outside the confined run directory");
+	if (!header) throw new Error("Replay prefix has no session header");
+	const sourceFd = fs.openSync(input.source, "r");
+	const prefix = Buffer.allocUnsafe(prefixBytes);
+	if (fs.readSync(sourceFd, prefix, 0, prefixBytes, 0) !== prefixBytes)
+		throw new Error("Replay source header became unavailable");
+	await Bun.write(input.work, prefix);
+	const plugins = await loadPlugins(input.cwd);
+	const manager = await SessionManager.open(
+		input.work,
+		path.join(input.agentDir, "sessions"),
+		new FileSessionStorage(),
+		{ initialCwd: input.cwd, coldStore: false, suppressBreadcrumb: true, throwIfMissing: true },
+	);
+	if (!manager.isHistoryLoaded()) await manager.loadHistory("replay build requires complete generated history");
+	manager.setCwdWithoutRelocation(input.cwd);
+	const oracle = new ReplayPositionOracle();
+	const lines: ReplayLine[] = [];
+	const byId = new Map<string, SessionEntry>();
+	const physicalById = new Map<string, ReplayLine>();
+	const stops: ReplayStop[] = [];
+	const mutations: ReplayMutation[] = [];
+	const unresolvedMutations = new Map<string, { mutation: ReplayMutation; index: number }[]>();
+	const forwardMutations = new Map<string, SessionEntry[]>();
+	const users: number[] = [];
+	const scopes = new Set<string>();
+	const exactRefusals: Record<string, number> = {};
+	const restores: (() => void)[] = [];
+	let building = 0;
+	let scope: string | undefined;
+	let activeModel: Model | undefined;
+	let cooldownEnd = 0;
+	let answersLine: ReplayLine | null = null;
+	let markerBytes = 0;
+	let largestMarkerBytes = 0;
+	let state: HindsightSessionState | undefined;
+	let session: AgentSession | undefined;
+	let auth: AuthStorage | undefined;
+	let recordedMarker: SessionEntry | undefined;
+	const warningDigests: string[] = [];
+	const warning = spyOn(logger, "warn").mockImplementation((message: string) => {
+		warningDigests.push(new Bun.CryptoHasher("sha256").update(message).digest("hex"));
+	});
+	for (const reducer of [...coreSessionReducers().map(([reducer]) => reducer), ...plugins.reducers.values()]) {
+		if (!reducer.exact) continue;
+		const exact = reducer.exact.bind(reducer);
+		const observation = spyOn(reducer, "exact").mockImplementation(value => {
+			const result = exact(value);
+			if (!result && building > 0) exactRefusals[reducer.id] = (exactRefusals[reducer.id] ?? 0) + 1;
+			return result;
 		});
-		if (!manager.isHistoryLoaded()) await manager.loadHistory();
-		const entries: SessionEntry[] = manager.getEntries();
-		const sessionId = manager.getSessionId();
-		const header = manager.getHeader();
-		const original = entries.map(entry => storedSessionLine(entry));
-		const unplaced = original.filter(line => line === undefined).length;
-		console.log(
-			JSON.stringify({
-				mode: "read",
-				sessionId,
-				entries: entries.length,
-				unplaced,
-				viewWrites: { appended: view.appended.length, ...view.rewrites },
-				readMs: Math.round(performance.now() - readStarted),
-				maxRssMiB: maxRssMiB(),
-			}),
-		);
-		if (unplaced > 0) throw new Error(`${unplaced} entries have no stored line range`);
-		for (let at = 1; at < original.length; at++) {
-			if (original[at]!.start < original[at - 1]!.start)
-				throw new Error(`entry ${at} is stored before the one before it`);
-		}
-		// The loader keeps each line with the hash of its bytes, as the manager's writer keeps the lines it writes; a line
-		// that moves in the copy keeps its bytes, so it keeps its hash at its new place. The class is the loader's own.
-		if (original.some(line => storedLineHash(line!) === undefined))
-			throw new Error("a stored line has no hash of its bytes");
-		const HashedLine = original[0]!.constructor as new (
-			start: number,
-			bytes: number,
-			hash: number,
-		) => StoredSessionLine;
-		const movedLine = (line: StoredSessionLine, start: number) =>
-			new HashedLine(start, line.bytes, storedLineHash(line)!);
-
-		const warnings: string[] = [];
-		spyOn(logger, "warn").mockImplementation(((message: string) => {
-			warnings.push(String(message).slice(0, 200));
-		}) as typeof logger.warn);
-
-		const byId = new Map(entries.map(entry => [entry.id, entry]));
-		if (TRACE) for (const [at, entry] of entries.entries()) indexOf.set(entry.id, at);
-		let lastRecord: ResumeRecord | undefined;
-		const replayed = new Map<string, CompactionEntry>();
-		const asReplayed = (entry: SessionEntry): SessionEntry =>
-			entry.type === "compaction" ? (replayed.get(entry.id) ?? entry) : entry;
-		const kOf = new Map<string, number>();
-		/** The ids a patch or prune record names, as `changedEntryIds` (session-reducers.ts, not exported) reads them. */
-		const changedIds = (entry: SessionEntry): string[] => {
-			if (entry.type !== "custom") return [];
-			const data: unknown = entry.data;
-			const list: unknown =
-				entry.customType === ENTRY_PATCH_CUSTOM_TYPE
-					? Reflect.get(Object(data), "patches")
-					: entry.customType === TOOL_RESULT_PRUNE_CUSTOM_TYPE
-						? Reflect.get(Object(data), "results")
-						: undefined;
-			if (!Array.isArray(list)) return [];
-			return list.flatMap(item => {
-				const id: unknown = Reflect.get(Object(item), "entryId");
-				return typeof id === "string" ? [id] : [];
-			});
-		};
-		/**
-		 * The record a build composes on, chosen as `previousRecord` (resume-record.ts, not exported) chooses it: the newest
-		 * on the path that reads back under these rules, built no later than `now`, whose cut entry `held` holds, and after
-		 * whose cut no patch or prune names an entry before it. With each newer record passed over for such a record.
-		 */
-		const baseOf = (held: readonly SessionEntry[], path: readonly SessionEntry[], now: number) => {
-			const passedOver: { k: number; by: string }[] = [];
-			for (let index = path.length - 1; index >= 0; index--) {
-				const candidate = path[index]!;
-				if (candidate.type !== "compaction") continue;
-				const record = readResumeRecord(candidate, sessionId, { rules: plugins.rules });
-				if (!record || !(now >= record.builtAt)) continue;
-				const start = held.findIndex(entry => entry.id === record.cutEntryId);
-				if (start === -1) continue;
-				const tail = new Set<string>();
-				for (let at = start; at < held.length; at++) tail.add(held[at]!.id);
-				const patch = held.slice(start).find(entry => changedIds(entry).some(id => !tail.has(id)));
-				const k = kOf.get(candidate.id) ?? -1;
-				if (!patch) return { k, passedOver };
-				passedOver.push({ k, by: `${Reflect.get(patch, "customType")} ${patch.id}` });
+		restores.push(() => observation.mockRestore());
+	}
+	const fetchStub = spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (request, init) => {
+			if (
+				!scope ||
+				!recordedMarker ||
+				recordedMarker.type !== "custom" ||
+				!isHindsightAppendEntryData(recordedMarker.data)
+			)
+				throw new Error("Replay build refused an unrelated HTTP request");
+			const parsed: unknown = JSON.parse(scope);
+			if (!Array.isArray(parsed) || typeof parsed[1] !== "string") throw new Error("Replay scope server is invalid");
+			const url = new URL(
+				request instanceof Request ? request.url : request instanceof URL ? request.href : String(request),
+			);
+			if (url.origin !== new URL(parsed[1]).origin)
+				throw new Error("Replay build refused a non-Hindsight HTTP request");
+			const method = init?.method ?? (request instanceof Request ? request.method : "GET");
+			const data = recordedMarker.data;
+			if (method === "GET" && url.pathname.endsWith("/config"))
+				return Response.json({ config: { store_document_text: true } });
+			if (method === "GET" && url.pathname.includes("/operations/")) {
+				const operation = decodeURIComponent(url.pathname.slice(url.pathname.lastIndexOf("/") + 1));
+				const open = data.openOperationCodes.some(codes => replayCodeUnits(codes) === operation);
+				return Response.json({ status: open ? "pending" : "completed", operation_id: operation });
 			}
-			return { k: undefined, passedOver };
-		};
-		// Each entry's line in the working copy: its stored line moved by what the rebuilt compaction lines before it added.
-		const placed = new Map<string, StoredSessionLine>();
-		const lines = new Map<number, { line: string; storedBytes: number }>();
-		const built: BuiltCompaction[] = [];
-		const sourceFd = fs.openSync(source, "r");
-		let moved = 0;
-		let next = 0;
-		let markersRewritten = 0;
-		// The entries before the compaction being built, as the manager holds them: one array, grown as the build goes.
-		const before: SessionEntry[] = [];
-		/** The stored line at `index`, changed by `change`, at its place in the copy; every later line moves by the change. */
-		const rewrite = (index: number, change: (line: Record<string, unknown>) => void) => {
-			const stored = original[index]!;
-			const start = stored.start + moved;
-			const raw = Buffer.allocUnsafe(stored.bytes);
-			fs.readSync(sourceFd, raw, 0, stored.bytes, stored.start);
-			let text = raw.toString("utf8");
-			const ending = /\r?\n$/.exec(text)?.[0] ?? "";
-			text = text.slice(0, text.length - ending.length);
-			const line = JSON.parse(text) as Record<string, unknown>;
-			if (line.id !== entries[index]!.id)
-				throw new Error(`the stored line at ${stored.start} is not entry ${index}`);
-			change(line);
-			const written = `${JSON.stringify(line)}${ending}`;
-			const bytes = Buffer.byteLength(written, "utf8");
-			lines.set(stored.start, { line: written, storedBytes: stored.bytes });
-			placed.set(entries[index]!.id, hashedStoredLine(start, bytes, JSON.stringify(line)));
-			moved += bytes - stored.bytes;
-			return bytes;
-		};
-		const buildStarted = performance.now();
-		for (const [index, entry] of entries.entries()) {
-			const marker = KEEP_MARKERS ? undefined : headMarker(entries, index);
-			if (entry.type !== "compaction" && !marker) continue;
-			for (; next < index; next++) {
-				const line = original[next]!;
-				placed.set(entries[next]!.id, movedLine(line, line.start + moved));
-				before.push(entries[next]!);
+			if (method === "PUT" && /\/banks\/[^/]+$/.test(url.pathname)) return Response.json({ bank_id: parsed[2] });
+			if (method === "POST" && url.pathname.endsWith("/memories"))
+				return data.refused
+					? Response.json({ detail: "Recorded payload refusal" }, { status: 422 })
+					: Response.json({ async: true });
+			throw new Error("Replay build refused an unexpected Hindsight endpoint");
+		}),
+	);
+	try {
+		for (const physical of scanReplayFile(input.source)) {
+			if (physical.entry.type === "session" || physical.entry.type === "title") continue;
+			const recorded = physical.entry;
+			const scopeRecord = replayScopeRecord(recorded);
+			if (scopeRecord) {
+				scopes.add(scopeRecord.scope);
+				scope ??= scopeRecord.scope;
+				if (scopes.size !== 1) throw new Error("Replay prefix records more than one Hindsight scope");
 			}
-			if (marker && entry.type === "custom") {
-				// The marker as this checkout writes it after the same claim: the line keeps its id, parent and time.
-				rewrite(index, line => {
-					line.data = marker;
-				});
-				entry.data = marker;
-				before.push(entry);
-				next = index + 1;
-				markersRewritten++;
-				continue;
+			if (recorded.type === "model_change") {
+				const model = input.modelsBySelector[recorded.model];
+				if (!model) throw new Error(`Replay lacks recorded model capabilities at entry ${physical.line.index}`);
+				activeModel = model;
 			}
-			const stored = original[index]!;
-			const start = stored.start + moved;
-			const { resume: _resume, resumeLeftOut: _leftOut, ...fields } = entry as CompactionEntry;
-			const compaction = fields as CompactionEntry;
-			const branch: SessionEntry[] = [];
-			for (let id = entry.parentId; id; id = byId.get(id)?.parentId ?? null) branch.push(asReplayed(byId.get(id)!));
-			branch.reverse();
-			const lineOf = (id: string) => (id === compaction.id ? { start, bytes: 0 } : placed.get(id));
-			/** The cards (Envoy messages with an event id) the context keeps from `firstKept` on, which the first request
-			 *  after a resume carries and whose card times pi-envoy reads. */
-			const cardsKept = (path: readonly SessionEntry[], firstKept: string): number => {
-				const from = path.findIndex(held => held.id === firstKept);
-				return from === -1
-					? 0
-					: path
-							.slice(from)
-							.filter(
-								held =>
-									held.type === "custom_message" &&
-									held.customType === "envoy-message" &&
-									typeof Reflect.get(Object(held.details), "event_id") === "string",
-							).length;
-			};
-			/** Where the copy holds the newest answers list the session recorded before this compaction (pi-envoy's
-			 *  `envoy-answers-sent` entry with its structured items), which the Dispatch stand-in answers at this stop. */
-			const newestAnswersLine = (): StoredSessionLine | null => {
-				for (let at = before.length - 1; at >= 0; at--) {
-					const held = before[at]!;
-					if (held.type !== "custom" || held.customType !== "envoy-answers-sent") continue;
-					if (Reflect.get(Object(held.data), "snapshot") === undefined) continue;
-					const line = placed.get(held.id);
-					return line ? { start: line.start, bytes: line.bytes } : null;
-				}
-				return null;
-			};
-			// The proofs of the stored lines from each of `starts` to `end`, as the manager's writer gives them when it
-			// writes a compaction (`SessionManager#lineFor`, a closure no module exports): every line between is one the
-			// writer holds.
-			const proofs = (end: number, starts: readonly number[]): Map<number, number> => {
-				const wanted = new Set(starts);
-				const from = Math.min(...starts);
-				const sums = new Map<number, number>();
-				let proof = 0;
-				let at = from;
-				for (const held of before) {
-					if (at >= end) break;
-					const line = lineOf(held.id);
-					if (line === undefined) {
-						if (at !== from) return new Map();
-						continue;
-					}
-					if (line.start + line.bytes <= from) continue;
-					const hash = storedLineHash(line);
-					if (line.start !== at || hash === undefined) return new Map();
-					if (wanted.has(at)) sums.set(at, proof);
-					proof = addStoredLineTerm(proof, storedLineTerm(line.start, line.bytes, hash));
-					at += line.bytes;
-				}
-				if (at !== end) return new Map();
-				return new Map(
-					[...sums].map(([at, sum]) => [
-						at,
-						(proof - sum + STORED_LINE_PROOF_MODULUS) % STORED_LINE_PROOF_MODULUS,
-					]),
-				);
-			};
-			let leftOut: ResumeLeftOut | undefined;
-			warnings.length = 0;
-			refusals = {};
-			buildingK = built.length + 1;
-			if (TRACE && buildingK === BUILD_TO) {
-				trace.push({
-					kind: "base",
-					k: buildingK,
-					state:
-						lastRecord && Object.hasOwn(lastRecord.reducers.states, TRACE)
-							? decodeReducerState(lastRecord.reducers, TRACE)
-							: null,
-				});
+			if (!activeModel && recorded.type === "message" && recorded.message.role === "assistant")
+				activeModel = input.modelsBySelector[`${recorded.message.provider}/${recorded.message.model}`];
+			if (recorded.type === "message" && recorded.message.role === "user") users.push(physical.line.index);
+			if (recorded.type === "custom" && recorded.customType === "model-cooldown") {
+				const until: unknown = Reflect.get(Object(recorded.data), "untilMs");
+				if (typeof until === "number" && Number.isFinite(until)) cooldownEnd = Math.max(cooldownEnd, until);
 			}
-			const base = baseOf(before, branch, Date.parse(entry.timestamp));
-			const textMark = { ...memoryTranscriptTextReads, ms: textReads.ms };
-			const peakBefore = maxRssMiB();
+			assertReplayRecallAnswerAbsent(recorded, recallAnswer, physical.line.index);
+			const start = fs.statSync(input.work).size;
+			const clock = Date.parse(recorded.timestamp);
+			if (!Number.isFinite(clock))
+				throw new Error(`Replay entry has an invalid recorded clock at index ${physical.line.index}`);
+			setSystemTime(clock);
+			if (recorded.parentId === null) manager.resetLeaf();
+			else manager.branch(recorded.parentId);
 			const started = performance.now();
-			const candidate = buildResumeRecord({
-				sessionId,
-				entries: before,
-				path: branch,
-				compaction,
-				copy: item => JSON.parse(JSON.stringify(item)) as SessionEntry,
-				held: id => {
-					const held = byId.get(id);
-					return held && asReplayed(held);
-				},
-				line: id => placed.get(id),
-				now: Date.parse(entry.timestamp),
-				holdsEveryEntry: true,
-				leftOut: mark => {
-					leftOut = mark;
-				},
-			});
-			// As the manager writes a compaction it builds: ranges sealed against the lines as written, then the cap.
-			let record: ResumeRecord | undefined = candidate;
-			if (record) record = sealMemoryTranscriptRanges(record, lineOf, false, proofs);
-			if (record) record = sealStoredPromptRanges(record, lineOf, false);
-			if (record) record = recordWithinCap(record);
-			const ms = Math.round(performance.now() - started);
-			if (record) compaction.resume = record;
-			if (record) lastRecord = record;
-			if (leftOut) compaction.resumeLeftOut = leftOut;
-			replayed.set(compaction.id, compaction);
-			before.push(compaction);
-
-			const bytes = rewrite(index, line => {
-				delete line.resume;
-				delete line.resumeLeftOut;
-				if (record) line.resume = record;
-				if (leftOut) line.resumeLeftOut = leftOut;
-			});
-			next = index + 1;
-
-			const outcome: BuiltCompaction["outcome"] = record
-				? "record"
-				: candidate
-					? "sealed-out"
-					: leftOut
-						? leftOut.compactionId === compaction.id
-							? "left-out"
-							: "held-out"
-						: "none";
-			const row: BuiltCompaction = {
-				k: built.length + 1,
-				id: entry.id,
-				index,
-				start,
-				bytes,
-				outcome,
-				cause: leftOut?.cause ?? (outcome === "record" ? null : (warnings[0] ?? null)),
-				recordBytes: record ? jsonBytes(record) : null,
-				idsBytes: record ? jsonBytes(record.ids) : null,
-				statesBytes: record ? jsonBytes(record.reducers) : null,
-				carriedBytes: record ? jsonBytes(record.carried) : null,
-				stateBytes: record
-					? Object.fromEntries(
-							Object.entries(record.reducers.states)
-								.map(([id, state]) => [id, jsonBytes(state)] as const)
-								.sort((a, b) => b[1] - a[1]),
-						)
-					: null,
-				cardTimes:
-					record && Object.hasOwn(record.reducers.states, "pi-envoy.card-times")
-						? {
-								storedBytes: jsonBytes(record.reducers.states["pi-envoy.card-times"]),
-								decodedBytes: jsonBytes(decodeReducerState(record.reducers, "pi-envoy.card-times")),
-							}
-						: null,
-				...buildBase(base, Object.keys(refusals), built.length),
-				memoryUnsure: memoryUnsureOf(record),
-				cutStart: record ? (placed.get(record.cutEntryId)?.start ?? null) : null,
-				resumeAt: 0,
-				cards: cardsKept(branch, compaction.firstKeptEntryId),
-				answersLine: newestAnswersLine(),
-			};
-			built.push(row);
-			kOf.set(row.id, row.k);
-			const peakAfter = maxRssMiB();
-			const rssAfter = rssMiB();
-			// The builds' copies are garbage once each record is written; collect them before the next build.
-			const gcStarted = performance.now();
-			Bun.gc(true);
-			const gcMs = Math.round(performance.now() - gcStarted);
-			console.log(
-				JSON.stringify({
-					mode: "build",
-					...row,
-					warnings: [...warnings],
-					exactRefusals: refusals,
-					answersState: answersShape(record, row.k),
-					textReads: {
-						bodies: memoryTranscriptTextReads.bodies - textMark.bodies,
-						bytes: memoryTranscriptTextReads.bytes - textMark.bytes,
-						ms: Math.round(textReads.ms - textMark.ms),
-					},
-					ms,
-					rssMiB: rssAfter,
-					rssAfterGcMiB: rssMiB(),
-					gcMs,
-					newPeakMiB: peakAfter - peakBefore,
-				}),
-			);
-			if (Object.keys(refusals).length > 0)
-				refusedAt.push(`k=${row.k} ${row.id}: ${Object.keys(refusals).join(", ")}`);
-			for (const [id, count] of Object.entries(refusals)) {
-				const total = (refusalTotals[id] ??= { refusals: 0, builds: 0, ms: 0, maxMs: 0, maxNewPeakMiB: 0 });
-				total.refusals += count;
-				total.builds++;
-				total.ms += ms;
-				total.maxMs = Math.max(total.maxMs, ms);
-				total.maxNewPeakMiB = Math.max(total.maxNewPeakMiB, peakAfter - peakBefore);
-			}
-			guardRss(`build ${row.k}`);
-			if (BUILD_TO > 0 && row.k >= BUILD_TO) break;
-		}
-		if (BUILD_TO > 0) {
-			fs.writeFileSync(`${work}.trace.jsonl`, trace.map(item => traceJson(item)).join("\n") + "\n");
-			console.log(
-				JSON.stringify({
-					mode: "trace",
-					reducer: TRACE,
-					k: BUILD_TO,
-					rows: trace.length,
-					file: `${work}.trace.jsonl`,
-				}),
-			);
-			fs.closeSync(sourceFd);
-			await manager.close();
-			view.release();
-			return;
-		}
-		const buildMs = Math.round(performance.now() - buildStarted);
-		for (const row of built) row.resumeAt = Date.parse(entries[row.index]!.timestamp) + 60_000;
-		for (; next < entries.length; next++) {
-			const line = original[next]!;
-			placed.set(entries[next]!.id, movedLine(line, line.start + moved));
-		}
-
-		// The copy: every stored byte, with each compaction's line replaced, read and written in windows.
-		const staging = `${work}.writing`;
-		const out = fs.openSync(staging, "w");
-		const window = Buffer.allocUnsafe(8 << 20);
-		const copy = (from: number, to: number) => {
-			for (let at = from; at < to;) {
-				const n = fs.readSync(sourceFd, window, 0, Math.min(window.length, to - at), at);
-				if (n === 0) throw new Error(`${source} ended at ${at}, before ${to}`);
-				fs.writeSync(out, window, 0, n);
-				at += n;
-			}
-		};
-		let position = 0;
-		for (const [start, { line, storedBytes }] of [...lines].sort((a, b) => a[0] - b[0])) {
-			copy(position, start);
-			fs.writeSync(out, line);
-			position = start + storedBytes;
-		}
-		copy(position, sourceSize);
-		fs.closeSync(out);
-		fs.closeSync(sourceFd);
-		fs.renameSync(staging, work);
-		const workSize = fs.statSync(work).size;
-		if (workSize !== sourceSize + moved)
-			throw new Error(`the copy holds ${workSize} bytes, not ${sourceSize + moved}`);
-
-		// Every compaction line, and every 50th entry, where the build placed it in the copy.
-		const workFd = fs.openSync(work, "r");
-		const lineAt = (line: StoredSessionLine) => {
-			const bytes = Buffer.allocUnsafe(line.bytes);
-			fs.readSync(workFd, bytes, 0, line.bytes, line.start);
-			return JSON.parse(bytes.toString("utf8")) as { id?: string; resume?: { cutEntryId?: string } };
-		};
-		let checked = 0;
-		for (const row of built) {
-			const read = lineAt({ start: row.start, bytes: row.bytes });
-			if (read.id !== row.id || (row.outcome === "record") !== (read.resume !== undefined)) {
-				throw new Error(`compaction ${row.k} is not where the build placed it`);
-			}
-			checked++;
-		}
-		for (let at = 0; at < entries.length; at += 50) {
-			if (lineAt(placed.get(entries[at]!.id)!).id !== entries[at]!.id) throw new Error(`entry ${at} is misplaced`);
-			checked++;
-		}
-		fs.closeSync(workFd);
-
-		const markers = Object.fromEntries(
-			MARKERS.map(type => {
-				const typed = entries.filter(entry => entry.type === "custom" && entry.customType === type);
-				const sizes = typed.map(entry => placed.get(entry.id)!.bytes);
-				// A claim that sends the document whole (`replace`), as against one that appends to it.
-				const replaces = typed.filter(
-					entry => entry.type === "custom" && Reflect.get(Object(entry.data), "replace") === true,
-				).length;
-				return [
-					type,
+			const refusalBefore = Object.values(exactRefusals).reduce((sum, count) => sum + count, 0);
+			if (recorded.type === "compaction") {
+				building = stops.length + 1;
+				setReplayBuildFields(manager, recorded);
+				manager.appendCompaction(
+					recorded.summary,
+					recorded.shortSummary,
+					recorded.firstKeptEntryId,
+					recorded.tokensBefore,
 					{
-						count: sizes.length,
-						totalBytes: sizes.reduce((a, b) => a + b, 0),
-						maxLineBytes: Math.max(0, ...sizes),
-						replaces,
+						details: recorded.details,
+						fromExtension: recorded.fromExtension,
+						preserveData: recorded.preserveData,
+						method: recorded.method,
+						providerReplayThroughEntryId: recorded.providerReplayThroughEntryId,
+						tokensAfter: recorded.tokensAfter,
 					},
-				];
-			}),
-		);
-		const models = new Map<string, number>();
-		for (const entry of entries) {
-			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-			const key = `${entry.message.provider}/${entry.message.model}`;
-			models.set(key, (models.get(key) ?? 0) + 1);
-		}
-		// The Hindsight scopes the session's append markers name (code units where a marker has them), oldest first: the
-		// replay resumes under the newest, as the pod that wrote them did.
-		const scopes: string[] = [];
-		for (const entry of entries) {
-			if (entry.type !== "custom" || entry.customType !== "hindsight_append") continue;
-			const data: unknown = entry.data;
-			const codes: unknown = Reflect.get(Object(data), "scopeCodes");
-			const named: unknown = Reflect.get(Object(data), "scope");
-			const scope = Array.isArray(codes)
-				? String.fromCharCode(...codes)
-				: typeof named === "string"
-					? named
-					: undefined;
-			if (scope === undefined) continue;
-			const seen = scopes.indexOf(scope);
-			if (seen !== -1) scopes.splice(seen, 1);
-			scopes.push(scope);
-		}
-		// The bank operations the session's Hindsight records name: a resumed writer asks the bank about the ones it left
-		// open, and the real bank answers them completed.
-		const operations = new Set<string>();
-		const decode = (value: unknown): string[] =>
-			typeof value === "string"
-				? [value]
-				: Array.isArray(value)
-					? value.every(code => typeof code === "number")
-						? [String.fromCharCode(...value)]
-						: value.flatMap(decode)
-					: [];
-		for (const entry of entries) {
-			if (entry.type !== "custom" || !entry.customType.startsWith("hindsight_append")) continue;
-			for (const [key, value] of Object.entries(Object(entry.data) as Record<string, unknown>)) {
-				if (/operation/i.test(key)) for (const id of decode(value)) if (id) operations.add(id);
+				);
+			} else if (recorded.type === "custom" && recorded.customType === "hindsight_append") {
+				if (!isHindsightAppendEntryData(recorded.data) || !scope || !activeModel)
+					throw new Error("Replay marker lacks recorded scope or model capabilities");
+				if (!session) {
+					auth = createInMemoryAuthStorage();
+					const registry = new ModelRegistry(auth, path.join(input.agentDir, "build-models.yml"), {
+						settings: Settings.instance,
+					});
+					session = new AgentSession({
+						agent: new Agent({ initialState: { model: activeModel, systemPrompt: [], tools: [], messages: [] } }),
+						sessionManager: manager.cloneCurrentSession({ persist: false }),
+						settings: Settings.instance,
+						modelRegistry: registry,
+						memoryEnabled: false,
+						suppressAutoPrewalk: true,
+						deferRetryFallbackValidation: true,
+						disableExtensionDiscovery: true,
+					});
+					const parts: unknown = JSON.parse(scope);
+					if (
+						!Array.isArray(parts) ||
+						parts[0] !== "hindsight" ||
+						typeof parts[1] !== "string" ||
+						typeof parts[2] !== "string" ||
+						!Array.isArray(parts[3]) ||
+						!parts[3].every(tag => typeof tag === "string") ||
+						!parts[3].includes("project:legion")
+					)
+						throw new Error("Replay recorded Hindsight scope is invalid");
+					const config = loadHindsightConfig(Settings.instance);
+					state = new HindsightSessionState({
+						sessionId: header.id,
+						client: new HindsightApi({ baseUrl: parts[1] }),
+						bankId: parts[2],
+						retainTags: parts[3],
+						config: { ...config, hindsightApiUrl: parts[1] },
+						session,
+						banksSet: new Set<string>(),
+					});
+				}
+				recordedMarker = recorded;
+				await rewriteReplayMarker(state!, manager, recorded);
+				recordedMarker = undefined;
+			} else {
+				const rawContent = physical.raw.subarray(0, physical.raw.length - 1).toString("utf8");
+				keepReplayBuildText(recorded.id, () => rawContent);
+				manager.ingestReplicatedEntry(recorded);
+			}
+			await manager.flush();
+			const end = fs.statSync(input.work).size;
+			const raw = Buffer.allocUnsafe(end - start);
+			const writtenFd = fs.openSync(input.work, "r");
+			try {
+				if (fs.readSync(writtenFd, raw, 0, raw.length, start) !== raw.length)
+					throw new Error("Replay writer did not publish its complete line");
+			} finally {
+				fs.closeSync(writtenFd);
+			}
+			const written = JSON.parse(raw.toString("utf8")) as SessionEntry;
+			if (
+				written.id !== recorded.id ||
+				written.parentId !== recorded.parentId ||
+				written.timestamp !== recorded.timestamp
+			)
+				throw new Error("Replay writer changed recorded entry identity");
+			if (
+				recorded.type !== "compaction" &&
+				!(recorded.type === "custom" && recorded.customType === "hindsight_append") &&
+				!raw.equals(physical.raw)
+			)
+				throw new Error(`Replay changed an unpermitted physical line at index ${physical.line.index}`);
+			const line: ReplayLine = {
+				id: written.id,
+				index: physical.line.index,
+				start,
+				bytes: raw.length,
+				digest: new Bun.CryptoHasher("sha256").update(raw).digest("hex"),
+			};
+			physicalById.set(written.id, line);
+			for (const unresolved of unresolvedMutations.get(written.id) ?? [])
+				unresolved.mutation.targets[unresolved.index] = line;
+			unresolvedMutations.delete(written.id);
+			byId.set(written.id, manager.getEntry(written.id)!);
+			const forward = forwardMutations.get(written.id);
+			if (forward) {
+				applyToolResultPrunes(forward, byId);
+				applyEntryPatches(forward, byId);
+				invalidateReplayBuildMutations(manager);
+				forwardMutations.delete(written.id);
+			}
+			lines.push(line);
+			oracle.step(written, line);
+			if (
+				written.type === "custom" &&
+				written.customType === "envoy-answers-sent" &&
+				Reflect.get(Object(written.data), "snapshot") !== undefined
+			)
+				answersLine = line;
+			if (
+				written.type === "custom" &&
+				(written.customType === "hindsight_append" || written.customType === "hindsight_append_pending")
+			) {
+				markerBytes += line.bytes;
+				largestMarkerBytes = Math.max(largestMarkerBytes, line.bytes);
+			}
+			if (
+				written.type === "custom" &&
+				(written.customType === "entry_patch" || written.customType === "tool_result_prune")
+			) {
+				const kind = written.customType === "entry_patch" ? "patch" : "prune";
+				const targets: unknown = Reflect.get(Object(written.data), kind === "patch" ? "patches" : "results");
+				if (!Array.isArray(targets)) throw new Error("Replay mutation record is malformed");
+				const mutation: ReplayMutation = { kind, record: line, targets: [] };
+				for (const target of targets) {
+					const id: unknown = Reflect.get(Object(target), "entryId");
+					if (typeof id !== "string") throw new Error("Replay mutation target has no identity");
+					const targetLine = physicalById.get(id);
+					const index = mutation.targets.length;
+					mutation.targets.push(targetLine ?? null);
+					if (!targetLine) {
+						const waiting = unresolvedMutations.get(id) ?? [];
+						waiting.push({ mutation, index });
+						unresolvedMutations.set(id, waiting);
+						const records = forwardMutations.get(id) ?? [];
+						records.push(written);
+						forwardMutations.set(id, records);
+					}
+				}
+				mutations.push(mutation);
+				applyToolResultPrunes([written], byId);
+				applyEntryPatches([written], byId);
+				invalidateReplayBuildMutations(manager);
+			}
+			if (written.type === "compaction") {
+				const record = written.resume;
+				const ms = performance.now() - started;
+				const refusals = Object.values(exactRefusals).reduce((sum, count) => sum + count, 0) - refusalBefore;
+				console.log(
+					JSON.stringify({
+						mode: "build",
+						k: building,
+						recordBytes: record ? jsonBytes(record) : 0,
+						idSetBytes: record?.ids ? jsonBytes(record.ids) : 0,
+						cardTimesBytes: record ? jsonBytes(record.reducers.states["pi-envoy.card-times"]) : 0,
+						exactRefusals: { ...exactRefusals },
+						elapsedMs: ms,
+						peakRssMiB: maxRssMiB(),
+						warningDigests: warningDigests.splice(0),
+					}),
+				);
+				if (refusals > 0) throw new Error(`Replay record exactness refused at compaction ${building}`);
+				if (
+					!record ||
+					!record.ids ||
+					written.resumeLeftOut !== undefined ||
+					jsonBytes(record) > RESUME_RECORD_MAX_BYTES
+				)
+					throw new Error(`Replay compaction ${building} lacks a whole under-cap resume record and id set`);
+				const branch = written.parentId === null ? [] : manager.getBranch(written.parentId);
+				const through = written.providerReplayThroughEntryId
+					? branch.findIndex(entry => entry.id === written.providerReplayThroughEntryId)
+					: -1;
+				if (!written.firstKeptEntryId && written.providerReplayThroughEntryId && through === -1)
+					throw new Error(`Replay compaction ${building} lacks its recorded replay-through entry`);
+				const independentCutId =
+					written.firstKeptEntryId || (through === -1 ? written.id : (branch[through + 1]?.id ?? written.id));
+				const cut = physicalById.get(independentCutId);
+				if (!cut || record.cutEntryId !== independentCutId || !scope)
+					throw new Error(`Replay compaction ${building} record disagrees with its independent physical cut or scope`);
+				const served = branch.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+				const servedLine = served && physicalById.get(served.id);
+				if (served?.type !== "message" || served.message.role !== "assistant" || !servedLine)
+					throw new ReplayStopModelError(building, null);
+				const selector = `${served.message.provider}/${served.message.model}`;
+				const model = input.modelsBySelector[selector];
+				if (!model) throw new ReplayStopModelError(building, selector);
+				const replayThrough = through === -1 ? null : physicalById.get(written.providerReplayThroughEntryId!);
+				if (replayThrough === undefined)
+					throw new Error(`Replay compaction ${building} lacks its recorded replay-through entry`);
+				const eligibility = replayEligibility(
+					{ end, cut, firstKept: written.firstKeptEntryId ? cut : null, replayThrough, compaction: line },
+					mutations,
+				);
+				for (const cause of eligibility.causes)
+					console.log(JSON.stringify({ mode: "excluded", k: building, cause }));
+				let cards = 0;
+				for (const entry of branch) {
+					const position = physicalById.get(entry.id);
+					if (
+						position &&
+						position.index >= cut.index &&
+						entry.type === "custom_message" &&
+						entry.customType === "envoy-message" &&
+						typeof Reflect.get(Object(entry.details), "event_id") === "string"
+					)
+						cards++;
+				}
+				const resumeBase = clock + 60_000;
+				stops.push({
+					k: building,
+					compactionId: written.id,
+					entryIndex: line.index,
+					end,
+					cut,
+					compaction: line,
+					at: clock,
+					resumeAt: cooldownEnd > resumeBase ? cooldownEnd + 1000 : resumeBase,
+					cooldownMovedFrom: cooldownEnd > resumeBase ? resumeBase : null,
+					eligible: eligibility.eligible,
+					exclusion: eligibility.exclusion,
+					walk: eligibility.walk,
+					position: oracle.snapshot(scope),
+					cards,
+					answersLine,
+					comparison: false,
+					selectionReasons: [],
+					model,
+					modelSource: {
+						entryId: served.id,
+						index: servedLine.index,
+						selector,
+						descriptorSha256: new Bun.CryptoHasher("sha256").update(JSON.stringify(model)).digest("hex"),
+					},
+					role: input.role,
+					recordBytes: jsonBytes(record),
+					idSetBytes: jsonBytes(record.ids),
+					cardTimesBytes: jsonBytes(record.reducers.states["pi-envoy.card-times"]),
+				});
+				building = 0;
+				guardRss("replay record reconstruction");
 			}
 		}
-		const sidecar = sidecarOf(work);
-		fs.writeFileSync(sidecar.ids, entries.map(entry => `${entry.id}\t${placed.get(entry.id)!.start}`).join("\n"));
-		fs.writeFileSync(
-			sidecar.build,
-			JSON.stringify({
-				source,
-				work,
-				sessionId,
-				cwd: header?.cwd ?? null,
-				sourceSize,
-				workSize,
-				entries: entries.length,
-				digest: plugins.digest,
-				rules: plugins.rules,
-				compactions: built,
-				markers,
-				models: Object.fromEntries(models),
-				scopes,
-				operations: [...operations],
-				exactRefusals: refusalTotals,
-				answersFlags,
-			}),
-		);
-		const outcomes: Record<string, number> = {};
-		for (const row of built) outcomes[row.outcome] = (outcomes[row.outcome] ?? 0) + 1;
-		const recordBytes = built.flatMap(row => (row.recordBytes === null ? [] : [row.recordBytes]));
-		const buildCauses: Record<string, number> = {};
-		for (const row of built) {
-			const kind =
-				row.base === "previous"
-					? "on the previous record"
-					: row.base === "every entry"
-						? "from every entry"
-						: "on an older record";
-			buildCauses[kind] = (buildCauses[kind] ?? 0) + 1;
-		}
-		// A rebuild from every entry whose cause recurs: the same refusing reducers, or the same patch or prune record.
-		const rebuildKs = new Map<string, number[]>();
-		for (const row of built) {
-			if (row.rebuiltBy === null) continue;
-			const cause = row.rebuiltBy.replace(/^patch\/prune after the cut of k=\d+: /, "patch/prune ");
-			rebuildKs.set(cause, [...(rebuildKs.get(cause) ?? []), row.k]);
-		}
-		const maxStateBytes: Record<string, { bytes: number; k: number }> = {};
-		for (const row of built) {
-			for (const [id, bytes] of Object.entries(row.stateBytes ?? {})) {
-				if (bytes > (maxStateBytes[id]?.bytes ?? -1)) maxStateBytes[id] = { bytes, k: row.k };
-			}
-		}
+		if (!scope || scopes.size !== 1) throw new Error("Replay prefix has no unique recorded Hindsight scope");
+		const scopeParts: unknown = JSON.parse(scope);
+		if (
+			!Array.isArray(scopeParts) ||
+			scopeParts[0] !== "hindsight" ||
+			typeof scopeParts[1] !== "string" ||
+			typeof scopeParts[2] !== "string" ||
+			!Array.isArray(scopeParts[3]) ||
+			!scopeParts[3].includes("project:legion")
+		)
+			throw new Error("Replay has no valid recorded Legion Hindsight scope");
+		const chosen =
+			purpose === "smoke"
+				? stops.map(stop => ({
+						...stop,
+						comparison: stop.eligible,
+						selectionReasons: stop.eligible ? ["synthetic-smoke"] : [],
+					}))
+				: selectReplayStops(stops, users);
+		if (purpose === "smoke" && chosen.filter(stop => stop.comparison).length !== 1)
+			throw new Error("Replay smoke requires exactly one eligible comparison stop");
+		const workHash = new Bun.CryptoHasher("sha256");
+		for (const physical of scanReplayFile(input.work)) workHash.update(physical.raw);
+		const sha256 = workHash.digest("hex");
+		const bytes = fs.statSync(input.work).size;
+		const linesFile = `${input.work}.lines.jsonl`;
+		await Bun.write(linesFile, lines.map(line => JSON.stringify(line)).join("\n") + "\n");
+		const manifest: ReplayManifest = {
+			version: 1,
+			purpose,
+			runDir: input.runDir,
+			source: { path: input.source, ...input.expected },
+			work: { path: input.work, bytes, sha256 },
+			linesFile,
+			sessionId: header.id,
+			scope,
+			reducersDigest: plugins.digest,
+			carryRulesDigest: plugins.rules,
+			settingsFile: input.settingsFile,
+			roleSettingsFile: input.roleSettingsFile,
+			pluginEntries: [...PLUGINS],
+			recallAnswerFile: input.recallAnswerFile,
+			recallAnswerDigest,
+			stops: chosen,
+			comparisonStops: chosen.filter(stop => stop.comparison).map(stop => stop.k),
+			exactRefusals,
+			markerBytes,
+			largestMarkerBytes,
+			markerDecision:
+				markerBytes <= bytes / 100 ? "not-needed" : input.markerApprovalDigest === sha256 ? "approved" : "required",
+			replayOverlay: replayDiscoveryOverlay(chosen.map(stop => stop.model)),
+		};
+		await Bun.write(`${input.work}.manifest.json`, JSON.stringify(manifest));
 		console.log(
 			JSON.stringify({
 				mode: "build-summary",
-				sessionId,
-				compactions: built.length,
-				outcomes,
-				maxRecordBytes: Math.max(0, ...recordBytes),
-				overCap: recordBytes.filter(bytes => bytes > RESUME_RECORD_MAX_BYTES).length,
-				maxIdsBytes: Math.max(0, ...built.map(row => row.idsBytes ?? 0)),
-				// Each reducer's largest stored state over the compactions, with the compaction that stored it.
-				maxStateBytes: Object.fromEntries(Object.entries(maxStateBytes).sort((a, b) => b[1].bytes - a[1].bytes)),
-				exactRefusals: refusalTotals,
-				refusedAt,
-				answersFlags,
-				buildCauses,
-				rebuilds: built.filter(row => row.rebuiltBy !== null).map(row => `k=${row.k}: ${row.rebuiltBy}`),
-				repeatedRebuilds: Object.fromEntries([...rebuildKs].filter(([, ks]) => ks.length > 1)),
-				passedOver: built
-					.filter(row => row.passedOver.length > 0)
-					.map(row => ({ k: row.k, passedOver: row.passedOver })),
-				// At every compaction: [k, record bytes, card-times stored bytes, card-times decoded bytes].
-				recordAndCardTimes: built.map(row => [
-					row.k,
-					row.recordBytes,
-					row.cardTimes?.storedBytes ?? null,
-					row.cardTimes?.decodedBytes ?? null,
-				]),
-				maxCardTimesBytes: Math.max(0, ...built.map(row => row.cardTimes?.storedBytes ?? 0)),
-				memoryUnsureAt: built
-					.filter(row => (row.memoryUnsure?.refusedUnsure ?? 0) + (row.memoryUnsure?.pendingUnsure ?? 0) > 0)
-					.map(row => ({ k: row.k, ...row.memoryUnsure })),
-				textReads: { ...memoryTranscriptTextReads, ms: Math.round(textReads.ms) },
-				markers,
-				linesChecked: checked,
-				markersRewritten,
-				sourceSize,
-				workSize,
-				buildMs,
-				maxRssMiB: maxRssMiB(),
+				source: input.source,
+				work: input.work,
+				bytes,
+				sha256,
+				entries: lines.length,
+				compactions: stops.length,
+				eligible: chosen.filter(stop => stop.eligible).length,
+				comparisonStops: manifest.comparisonStops,
+				markerBytes,
+				largestMarkerBytes,
+				markerDecision: manifest.markerDecision,
 			}),
 		);
+		return manifest;
+	} finally {
+		if (state) await state.flushRetainQueue();
+		state?.dispose();
+		if (session) await session.dispose();
 		await manager.close();
-		view.release();
-		// A refused composed state makes the build fold every entry: the record is not the one a whole manager builds.
-		if (refusedAt.length > 0) throw new Error(`record builds refused as not exact: ${refusedAt.join("; ")}`);
-		if (netViolations.length > 0)
-			throw new Error(`requests or connections in the build: ${netViolations.join(", ")}`);
+		auth?.close();
+		fetchStub.mockRestore();
+		warning.mockRestore();
+		for (const restore of restores) restore();
+		setSystemTime();
+		fs.closeSync(sourceFd);
+	}
+}
+
+const EXPORT = process.env.OMP_TEST_REPLAY_FILE;
+it.skipIf(!EXPORT)(
+	"builds the working copy",
+	async () => {
+		guardNetwork();
+		const file = process.env.OMP_TEST_REPLAY_INPUT;
+		if (!file) throw new Error("OMP_TEST_REPLAY_INPUT must name the external recorded replay inputs");
+		const input = (await Bun.file(file).json()) as ReplayBuildInput;
+		input.source = path.resolve(EXPORT!);
+		input.work = path.resolve(process.env.OMP_TEST_REPLAY_WORK ?? input.work);
+		assertUnderRunDir({ work: input.work, agentDir: input.agentDir, cwd: input.cwd, input: file });
+		process.env.OMP_TEST_REPLAY_MEMORY_SETTINGS = input.settingsFile;
+		const recordedSettings = (await Bun.file(input.settingsFile).json()) as Record<string, unknown>;
+		await Settings.init({ agentDir: input.agentDir, inMemory: true, overrides: recordedSettings });
+		const config = loadHindsightConfig(Settings.instance);
+		const roleSettings = Bun.YAML.parse(await Bun.file(input.roleSettingsFile).text()) as Record<string, unknown>;
+		const pending: [string, unknown][] = Object.entries(roleSettings);
+		while (pending.length > 0) {
+			const [key, value] = pending.pop()!;
+			if (Object.hasOwn(recordedSettings, key)) {
+				if (JSON.stringify(value) !== JSON.stringify(recordedSettings[key]))
+					throw new Error("Replay settings do not preserve the recorded role settings");
+			} else if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+				pending.push(
+					...Object.entries(value).map(([child, item]) => [`${key}.${child}`, item] as [string, unknown]),
+				);
+			} else throw new Error("Replay settings omit a recorded role setting");
+		}
+		if (
+			!config.autoRetain ||
+			config.retainMode !== "append" ||
+			config.retainEveryNTurns !== 1 ||
+			config.retainOverlapTurns !== 0
+		)
+			throw new Error("Replay requires recorded append memory settings, every turn with no overlap");
+		try {
+			await buildReplayManifest(input);
+		} catch (error) {
+			throw new Error(
+				`Replay build failed: sha256=${new Bun.CryptoHasher("sha256").update(String(error)).digest("hex")}`,
+			);
+		}
+		if (netViolations.length > 0) throw new Error(`Replay build refused ${netViolations.length} network operations`);
 	},
 	2_900_000,
+);
+
+const scratch: string[] = [];
+afterEach(() => {
+	for (const directory of scratch.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
+});
+it("rejects a wrong exported prefix without exposing its body", async () => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "replay-prefix-"));
+	scratch.push(directory);
+	const file = path.join(directory, "source.jsonl");
+	await Bun.write(
+		file,
+		'{"type":"session","id":"synthetic","version":3,"cwd":"/","timestamp":"2026-01-01T00:00:00Z"}\n{"type":"custom","id":"entry","parentId":null,"timestamp":"2026-01-01T00:00:00Z","customType":"synthetic","data":"private-fixture-body"}\n',
+	);
+	const source = await Bun.file(file).bytes();
+	const expected = {
+		bytes: source.length,
+		entries: 1,
+		sha256: new Bun.CryptoHasher("sha256").update(source).digest("hex"),
+	};
+	validateReplayPrefix(file, expected);
+	for (const wrong of [
+		{ ...expected, bytes: expected.bytes + 1 },
+		{ ...expected, entries: 2 },
+		{ ...expected, sha256: "0".repeat(64) },
+	])
+		expect(() => validateReplayPrefix(file, wrong)).toThrow("Replay prefix mismatch");
+	expect(() => validateReplayPrefix(file, { bytes: 1, entries: 1, sha256: "0".repeat(64) })).toThrow(
+		/Replay prefix mismatch: bytes=\d+ entries=1 sha256=[0-9a-f]{64}/,
+	);
+});
+
+it("uses the actual marker and compaction writers with recorded identities and physical ranges", async () => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "replay-writers-"));
+	scratch.push(directory);
+	resetSettingsForTest();
+	await Settings.init({
+		agentDir: path.join(directory, "agent"),
+		inMemory: true,
+		overrides: { "compaction.enabled": false, "retry.enabled": false, "secrets.maskSessionStore": false },
+	});
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Synthetic writer fixture model is unavailable");
+	const manager = SessionManager.create(directory, path.join(directory, "sessions"), new FileSessionStorage(), {
+		suppressBreadcrumb: true,
+	});
+	await manager.ensureOnDisk();
+	const auth = createInMemoryAuthStorage();
+	const registry = new ModelRegistry(auth, path.join(directory, "models.yml"), { settings: Settings.instance });
+	const session = new AgentSession({
+		agent: new Agent({ initialState: { model, systemPrompt: [], messages: [], tools: [] } }),
+		sessionManager: manager.cloneCurrentSession({ persist: false }),
+		settings: Settings.instance,
+		modelRegistry: registry,
+		memoryEnabled: false,
+		suppressAutoPrewalk: true,
+		deferRetryFallbackValidation: true,
+	});
+	const scope = JSON.stringify(["hindsight", "http://bank.invalid", "synthetic", ["project:legion"]]);
+	const config = loadHindsightConfig(Settings.instance);
+	const state = new HindsightSessionState({
+		sessionId: manager.getSessionId(),
+		client: new HindsightApi({ baseUrl: "http://bank.invalid" }),
+		bankId: "synthetic",
+		retainTags: ["project:legion"],
+		config: { ...config, hindsightApiUrl: "http://bank.invalid" },
+		session,
+		banksSet: new Set<string>(),
+	});
+	let refusal = false;
+	const requests: string[] = [];
+	const fetchStub = spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (input, init) => {
+			const url = new URL(String(input));
+			requests.push(`${init?.method ?? "GET"} ${url.pathname}`);
+			if (init?.method === "POST")
+				return refusal ? Response.json({ detail: "Recorded refusal" }, { status: 422 }) : Response.json({});
+			return Response.json({ status: "completed", config: { store_document_text: true } });
+		}),
+	);
+	const clock = Date.parse("2026-01-02T00:00:00.000Z");
+	try {
+		setSystemTime(clock);
+		const first: SessionEntry = {
+			type: "message",
+			id: "message-one",
+			parentId: null,
+			timestamp: new Date(clock).toISOString(),
+			message: { role: "user", content: "first", timestamp: clock },
+		};
+		const stored = ` \t${JSON.stringify(first)}\r`;
+		keepReplayBuildText(first.id, () => stored);
+		manager.ingestReplicatedEntry(first);
+		await manager.flush();
+		persistAppendClaim(manager, {
+			version: 1,
+			scopeCodes: toCodes(scope),
+			lastEntryCodes: toCodes(first.id),
+			documentCodes: toCodes("document"),
+			operationCodes: toCodes("operation-one"),
+			replace: true,
+			parts: ["first"],
+			sourceTime: clock,
+			sessionIdCodes: toCodes(manager.getSessionId()),
+			metadata: {},
+			entities: [{ type: "topic", text: "one" }],
+		});
+		await manager.flush();
+		await rewriteReplayMarker(state, manager, {
+			type: "custom",
+			customType: "hindsight_append",
+			id: "marker-one",
+			parentId: manager.getLeafId(),
+			timestamp: new Date(clock).toISOString(),
+			data: {
+				version: 1,
+				scopeCodes: toCodes(scope),
+				lastEntryCodes: toCodes(first.id),
+				documentCodes: toCodes("document"),
+				lastOperationCodes: toCodes("operation-one"),
+				openOperationCodes: [],
+				replaceNext: false,
+				refused: false,
+				entities: [{ type: "wrong", text: "old writer" }],
+				entityClaims: 99,
+			},
+		});
+		const firstMarker = manager.getEntry("marker-one");
+		expect(firstMarker?.type === "custom" ? firstMarker.data : null).toMatchObject({
+			entities: [{ type: "topic", text: "one" }],
+			entityClaims: 1,
+		});
+		const second = manager.appendMessage({ role: "user", content: "second", timestamp: clock });
+		persistAppendClaim(manager, {
+			version: 1,
+			scopeCodes: toCodes(scope),
+			lastEntryCodes: toCodes(second),
+			documentCodes: toCodes("document"),
+			operationCodes: toCodes("operation-two"),
+			replace: false,
+			parts: ["second"],
+			sourceTime: clock,
+			sessionIdCodes: toCodes(manager.getSessionId()),
+			metadata: {},
+			entities: [{ type: "topic", text: "two" }],
+		});
+		await manager.flush();
+		refusal = true;
+		await rewriteReplayMarker(state, manager, {
+			type: "custom",
+			customType: "hindsight_append",
+			id: "marker-two",
+			parentId: manager.getLeafId(),
+			timestamp: new Date(clock).toISOString(),
+			data: {
+				version: 1,
+				scopeCodes: toCodes(scope),
+				lastEntryCodes: toCodes(second),
+				documentCodes: toCodes("document"),
+				lastOperationCodes: toCodes("operation-two"),
+				openOperationCodes: [],
+				replaceNext: false,
+				refused: true,
+			},
+		});
+		const secondMarker = manager.getEntry("marker-two");
+		expect(secondMarker?.type === "custom" ? secondMarker.data : null).toMatchObject({
+			refused: true,
+			entities: [{ type: "topic", text: "one" }],
+			entityClaims: 2,
+		});
+		await rewriteReplayMarker(state, manager, {
+			type: "custom",
+			customType: "hindsight_append",
+			id: "marker-restated",
+			parentId: manager.getLeafId(),
+			timestamp: new Date(clock).toISOString(),
+			data: {
+				version: 1,
+				scopeCodes: toCodes(scope),
+				lastEntryCodes: toCodes(second),
+				documentCodes: toCodes("document"),
+				lastOperationCodes: toCodes("operation-two"),
+				openOperationCodes: [],
+				replaceNext: false,
+				refused: false,
+			},
+		});
+		const restated = manager.getEntry("marker-restated");
+		expect(restated?.type === "custom" ? restated.data : null).not.toHaveProperty("entities");
+		const file = manager.getSessionFile()!;
+		const end = fs.statSync(file).size;
+		setReplayBuildFields(manager, {
+			type: "compaction",
+			id: "compaction-recorded",
+			parentId: manager.getLeafId(),
+			timestamp: new Date(clock).toISOString(),
+		});
+		manager.appendCompaction("summary", undefined, second, 100);
+		await manager.flush();
+		const physical = [...scanReplayFile(file)];
+		const rawFirst = physical.find(row => row.line.id === first.id)!;
+		const compaction = physical.find(row => row.line.id === "compaction-recorded")!;
+		expect(rawFirst.raw.toString("utf8")).toBe(`${stored}\n`);
+		expect(compaction.line.start).toBe(end);
+		if (compaction.entry.type !== "compaction") throw new Error("Writer persisted another entry kind");
+		expect(compaction.entry.resumeLeftOut).toBeUndefined();
+		expect(compaction.entry.resume?.ids).toBeDefined();
+		expect(compaction.entry.resume?.builtAt).toBe(clock);
+		expect(compaction.entry.resume?.cutEntryId).toBe(second);
+		expect(jsonBytes(compaction.entry.resume)).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES);
+		expect(requests.filter(request => request.startsWith("POST"))).toHaveLength(2);
+	} finally {
+		await state.flushRetainQueue();
+		state.dispose();
+		await session.dispose();
+		await manager.close();
+		fetchStub.mockRestore();
+		auth.close();
+		setSystemTime();
+		resetSettingsForTest();
+	}
+});
+
+it("rejects a fixed answer found in hidden recorded recalls and changed-memory details", () => {
+	const base = { id: "recall", parentId: null, timestamp: "2026-01-01T00:00:00Z" };
+	const entries: SessionEntry[] = [
+		{
+			...base,
+			type: "custom",
+			customType: "memory_recall",
+			data: { text: "prefix novel answer suffix", memories: [] },
+		},
+		{
+			...base,
+			type: "custom",
+			customType: "memory_recall",
+			data: { text: "different", memories: [{ id: "memory", text: "novel answer" }] },
+		},
+		{ ...base, type: "custom_message", customType: "memory-recall", content: "novel answer", display: false },
+		{
+			...base,
+			type: "custom_message",
+			customType: "memory-recall-changes",
+			content: [{ type: "text", text: "novel answer" }],
+			display: false,
+		},
+		{
+			...base,
+			type: "custom_message",
+			customType: "memory-recall-changes",
+			content: "different",
+			display: false,
+			details: { scope: "synthetic", memories: [{ id: "memory", text: "novel answer" }] },
+		},
+	];
+	for (const entry of entries) {
+		expect(() => assertReplayRecallAnswerAbsent(entry, "novel answer", 7)).toThrow(
+			"Replay fixed recall answer occurs in a recorded recall at entry 7",
+		);
+	}
+	assertReplayRecallAnswerAbsent(
+		{ ...base, type: "custom_message", customType: "other", content: "novel answer", display: false },
+		"novel answer",
+		7,
+	);
+});
+
+const SYNTHETIC_SCOPE = JSON.stringify(["hindsight", "http://bank.invalid", "synthetic", ["project:legion"]]);
+
+/**
+ * A 1.6 MB session with one compaction for an infra role. Its model change names `recorded` while `served` answers
+ * the turn the compaction follows, as a fallback route does without writing a model change.
+ */
+async function syntheticBuildInput(recorded: Model, served: Model): Promise<{ input: ReplayBuildInput; reply: string }> {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "replay-build-"));
+	scratch.push(directory);
+	const cwd = path.join(directory, "legion");
+	fs.mkdirSync(cwd, { recursive: true });
+	const agentDir = path.join(directory, "agent");
+	const settingsFile = path.join(directory, "settings.json");
+	const roleSettingsFile = path.join(directory, "role.json");
+	const recallAnswerFile = path.join(directory, "recall.txt");
+	const settings = {
+		"memory.backend": "hindsight",
+		"hindsight.apiUrl": "http://bank.invalid",
+		"hindsight.bankId": "synthetic",
+		"hindsight.autoRecall": true,
+		"hindsight.autoRetain": true,
+		"hindsight.retainMode": "append",
+		"hindsight.retainEveryNTurns": 1,
+		"hindsight.retainOverlapTurns": 0,
+		"hindsight.mentalModelsEnabled": false,
+		"hindsight.scoping": "per-project-tagged",
+		"compaction.enabled": false,
+		"retry.enabled": false,
+		"secrets.maskSessionStore": false,
+	};
+	await Bun.write(settingsFile, JSON.stringify(settings));
+	await Bun.write(roleSettingsFile, "{}");
+	await Bun.write(recallAnswerFile, "Synthetic answer absent from the recorded fixture.");
+	resetSettingsForTest();
+	await Settings.init({ cwd, agentDir, inMemory: true, overrides: settings });
+	const clock = Date.parse("2026-01-03T00:00:00.000Z");
+	setSystemTime(clock);
+	const manager = SessionManager.create(cwd, path.join(directory, "source-sessions"), new FileSessionStorage(), {
+		suppressBreadcrumb: true,
+	});
+	let source: string | undefined;
+	let reply: string;
+	try {
+		manager.appendModelChange(`${recorded.provider}/${recorded.id}`);
+		await manager.ensureOnDisk();
+		for (let index = 0; index < 4; index++)
+			manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
+		const position = manager.appendMessage({ role: "user", content: "Synthetic recorded question.", timestamp: clock });
+		persistAppendClaim(manager, {
+			version: 1,
+			scopeCodes: toCodes(SYNTHETIC_SCOPE),
+			lastEntryCodes: toCodes(position),
+			documentCodes: toCodes("document"),
+			operationCodes: toCodes("operation"),
+			replace: true,
+			parts: ["Synthetic recorded transcript."],
+			sourceTime: clock,
+			sessionIdCodes: toCodes(manager.getSessionId()),
+			metadata: {},
+			entities: [],
+		});
+		manager.appendCustomEntry("hindsight_append", {
+			version: 1,
+			scopeCodes: toCodes(SYNTHETIC_SCOPE),
+			lastEntryCodes: toCodes(position),
+			documentCodes: toCodes("document"),
+			lastOperationCodes: toCodes("operation"),
+			openOperationCodes: [],
+			replaceNext: false,
+			refused: false,
+		});
+		const kept = manager.appendMessage({ role: "user", content: "Synthetic kept question.", timestamp: clock });
+		const answer: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "Synthetic served answer." }],
+			api: served.api,
+			provider: served.provider,
+			model: served.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: clock,
+		};
+		reply = manager.appendMessage(answer);
+		manager.appendCompaction("Synthetic summary.", undefined, kept, 100);
+		await manager.flush();
+		source = manager.getSessionFile();
+	} finally {
+		await manager.close();
+	}
+	if (!source) throw new Error("Synthetic build fixture has no source");
+	const bytes = await Bun.file(source).bytes();
+	const entries = [...scanReplayFile(source)].filter(record => record.line.index >= 0).length;
+	return {
+		reply,
+		input: {
+			purpose: "smoke",
+			runDir: directory,
+			source,
+			work: path.join(directory, "work.jsonl"),
+			agentDir,
+			cwd,
+			expected: { bytes: bytes.length, entries, sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex") },
+			settingsFile,
+			roleSettingsFile,
+			role: { role: "implementer", issue: "REPLAY-1", tree: "REPLAY-1", project: "infra", controller: false },
+			modelsBySelector: { [`${recorded.provider}/${recorded.id}`]: recorded, [`${served.provider}/${served.id}`]: served },
+			recallAnswerFile,
+		},
+	};
+}
+
+it.skipIf(PLUGINS.length === 0 || process.env.OMP_TEST_REPLAY_SYNTHETIC !== "1")(
+	"keeps the recorded infra role project distinct from the Legion Hindsight tag",
+	async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Synthetic project fixture model is unavailable");
+		try {
+			const { input } = await syntheticBuildInput(model, model);
+			for (const project of ["", "two tokens"])
+				await expect(buildReplayManifest({ ...input, role: { ...input.role, project } })).rejects.toThrow(
+					"Replay build requires a nonempty recorded role project token",
+				);
+			const manifest = await buildReplayManifest(input);
+			expect(manifest.stops.map(stop => stop.role.project)).toEqual(["infra"]);
+			expect(manifest.scope).toBe(SYNTHETIC_SCOPE);
+			expect(manifest.comparisonStops).toEqual([1]);
+			expect(manifest.stops[0]!.eligible).toBe(true);
+		} finally {
+			setSystemTime();
+			resetSettingsForTest();
+		}
+	},
+	60_000,
+);
+
+it.skipIf(PLUGINS.length === 0 || process.env.OMP_TEST_REPLAY_SYNTHETIC !== "1")(
+	"takes each stop's model from the assistant message that served the turn before the compaction",
+	async () => {
+		const recorded = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const served = getBundledModel("openai", "gpt-4o-mini");
+		if (!recorded || !served) throw new Error("Synthetic serving-model fixture models are unavailable");
+		const recordedSelector = `${recorded.provider}/${recorded.id}`;
+		const servedSelector = `${served.provider}/${served.id}`;
+		try {
+			const { input, reply } = await syntheticBuildInput(recorded, served);
+			const missing = await buildReplayManifest({
+				...input,
+				work: path.join(input.runDir, "missing.jsonl"),
+				modelsBySelector: { [recordedSelector]: recorded },
+			}).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect(missing).toBeInstanceOf(ReplayStopModelError);
+			expect(missing).toMatchObject({ k: 1, selector: servedSelector });
+			const manifest = await buildReplayManifest(input);
+			const replyLine = [...scanReplayFile(input.source)].find(record => record.line.id === reply)!.line;
+			expect(manifest.stops).toHaveLength(1);
+			expect(manifest.stops[0]!.model).toBe(served);
+			expect(manifest.stops[0]!.modelSource).toEqual({
+				entryId: reply,
+				index: replyLine.index,
+				selector: servedSelector,
+				descriptorSha256: new Bun.CryptoHasher("sha256").update(JSON.stringify(served)).digest("hex"),
+			});
+		} finally {
+			setSystemTime();
+			resetSettingsForTest();
+		}
+	},
+	60_000,
 );

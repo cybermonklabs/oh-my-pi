@@ -125,6 +125,9 @@ describe("full transcript history replay", () => {
 				.getScrollBuffer()
 				.map(row => Bun.stripANSI(row).trim())
 				.filter(row => /^QUEUED-(?:\d+|TAIL)$/.test(row));
+		const expected = [...Array.from({ length: count }, (_, index) => `QUEUED-${index}`), "QUEUED-TAIL"];
+		// The live tail can appear before budgeted retirement has written the middle rows.
+		const isSettled = (): boolean => !composer.hasPendingHistoricalReplay() && Bun.deepEquals(rows(), expected);
 		const until = async (condition: () => boolean): Promise<void> => {
 			const deadline = Date.now() + 20_000;
 			while (!condition() && Date.now() < deadline) await terminal.waitForRender(condition);
@@ -142,8 +145,7 @@ describe("full transcript history replay", () => {
 				expect(terminal.discarded).toBeGreaterThan(0);
 				mode.ui.start();
 				mode.ui.requestRender(true);
-				await until(() => resets > 0 && !composer.hasPendingHistoricalReplay() && rows().includes("QUEUED-TAIL"));
-				await Bun.sleep(200);
+				await until(() => resets > 0 && isSettled());
 				return settled;
 			} finally {
 				unsubscribe();
@@ -156,9 +158,9 @@ describe("full transcript history replay", () => {
 			mode,
 			rows,
 			until,
+			isSettled,
 			handoff,
-			/** The transcript written once, in order, oldest first. */
-			expected: [...Array.from({ length: count }, (_, index) => `QUEUED-${index}`), "QUEUED-TAIL"],
+			expected,
 			dispose: async (): Promise<void> => {
 				mode.stop();
 				await test.cleanup();
@@ -216,9 +218,7 @@ describe("full transcript history replay", () => {
 		const session = await slowTerminalSession(400);
 		try {
 			await session.mode.renderInitialMessages();
-			await session.until(
-				() => !session.composer.hasPendingHistoricalReplay() && session.rows().includes("QUEUED-TAIL"),
-			);
+			await session.until(session.isSettled);
 			expect(session.rows()).toEqual(session.expected);
 			// A redraw clears scrollback and writes the transcript again; the clear queues and is dropped.
 			session.terminal.stall(0);
@@ -321,9 +321,7 @@ describe("full transcript history replay", () => {
 		};
 		try {
 			await session.mode.renderInitialMessages();
-			await session.until(
-				() => !session.composer.hasPendingHistoricalReplay() && session.rows().includes("QUEUED-TAIL"),
-			);
+			await session.until(session.isSettled);
 			Object.defineProperty(agentSession, "isStreaming", { configurable: true, get: () => true });
 			await stream("message_start", "PARTIAL-REPLY");
 			await stream("message_update", "PARTIAL-REPLY");
@@ -355,9 +353,7 @@ describe("full transcript history replay", () => {
 	/** Replay the session until its history and tail are written, and return the components on screen. */
 	async function settledTranscript(session: Awaited<ReturnType<typeof slowTerminalSession>>) {
 		await session.mode.renderInitialMessages();
-		await session.until(
-			() => !session.composer.hasPendingHistoricalReplay() && session.rows().includes("QUEUED-TAIL"),
-		);
+		await session.until(session.isSettled);
 		expect(session.rows()).toEqual(session.expected);
 		return [...session.mode.chatContainer.children];
 	}
@@ -370,14 +366,7 @@ describe("full transcript history replay", () => {
 		});
 		try {
 			session.mode.resetDisplayAfterAppearanceRefresh();
-			await session.until(
-				() =>
-					resets > 0 &&
-					!session.composer.hasPendingHistoricalReplay() &&
-					session.rows().includes("QUEUED-0") &&
-					session.rows().includes("QUEUED-TAIL"),
-			);
-			await Bun.sleep(200);
+			await session.until(() => resets > 0 && session.isSettled());
 		} finally {
 			unsubscribe();
 		}
@@ -565,13 +554,7 @@ describe("full transcript history replay", () => {
 				},
 			);
 			const outcomes = [await first, await second];
-			await session.until(
-				() =>
-					!session.composer.hasPendingHistoricalReplay() &&
-					session.rows().includes("QUEUED-39") &&
-					session.rows().includes("QUEUED-TAIL"),
-			);
-			await Bun.sleep(200);
+			await session.until(session.isSettled);
 			expect({ outcomes, clears: clears(before), rows: session.rows() }).toEqual({
 				outcomes: ["settled", "Error: transcript unavailable"],
 				clears: 1,
@@ -1238,13 +1221,7 @@ describe("full transcript history replay", () => {
 				const rebuilds = vi.spyOn(session.mode, "rebuildTranscriptScrollback");
 				renderer!.version.current = 2;
 				session.agentSession.extensionRunner!.getUIContext().rerenderMessage(11);
-				await session.until(
-					() =>
-						buffer().includes("-REPLY-v2") &&
-						!session.composer.hasPendingHistoricalReplay() &&
-						session.rows().includes("QUEUED-TAIL"),
-				);
-				await Bun.sleep(200);
+				await session.until(() => buffer().includes("-REPLY-v2") && session.isSettled());
 				expect({
 					rebuilds: rebuilds.mock.calls.length,
 					v1: buffer().match(/-REPLY-v1/g)?.length ?? 0,
@@ -1300,13 +1277,7 @@ describe("full transcript history replay", () => {
 				const rebuilds = vi.spyOn(session.mode, "rebuildTranscriptScrollback");
 				extension!.version.current = 2;
 				session.agentSession.extensionRunner!.getUIContext().refreshTranscript(["call-refreshed"]);
-				await session.until(
-					() =>
-						buffer().includes("CALL-v2") &&
-						!session.composer.hasPendingHistoricalReplay() &&
-						session.rows().includes("QUEUED-TAIL"),
-				);
-				await Bun.sleep(200);
+				await session.until(() => buffer().includes("CALL-v2") && session.isSettled());
 				expect({
 					rebuilds: rebuilds.mock.calls.length,
 					v1: buffer().match(/CALL-v1/g)?.length ?? 0,
@@ -1335,13 +1306,7 @@ describe("full transcript history replay", () => {
 			const rebuilds = vi.spyOn(session.mode, "rebuildTranscriptScrollback");
 			// Turning presenters off leaves none: the call draws its full card again.
 			cfgExtensionTranscriptPresenters.set(session.mode.settings, false);
-			await session.until(
-				() =>
-					!buffer().includes("CALL-v1") &&
-					!session.composer.hasPendingHistoricalReplay() &&
-					session.rows().includes("QUEUED-TAIL"),
-			);
-			await Bun.sleep(200);
+			await session.until(() => !buffer().includes("CALL-v1") && session.isSettled());
 			expect({
 				rebuilds: rebuilds.mock.calls.length,
 				compact: buffer().match(/CALL-v1/g)?.length ?? 0,
@@ -1386,13 +1351,7 @@ describe("full transcript history replay", () => {
 					// Turning presenters off asks every block again; the card draws in full.
 					cfgExtensionTranscriptPresenters.set(session.mode.settings, false);
 				}
-				await session.until(
-					() =>
-						!buffer().includes("ADVISOR-v1") &&
-						!session.composer.hasPendingHistoricalReplay() &&
-						session.rows().includes("QUEUED-TAIL"),
-				);
-				await Bun.sleep(200);
+				await session.until(() => !buffer().includes("ADVISOR-v1") && session.isSettled());
 				expect({
 					rebuilds: rebuilds.mock.calls.length,
 					v1: buffer().match(/ADVISOR-v1/g)?.length ?? 0,

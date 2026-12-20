@@ -9666,14 +9666,10 @@ export class SessionManager {
 		let state: State;
 		let plan: SessionReducerWindowPlan;
 		try {
-			state = captureSessionReducer(
-				reducer,
-				this.#entries,
-				branch,
-				now,
-				history.sessionId,
-				this.storeMask() === null ? undefined : history.compactionId,
-			);
+			// From the record this manager opened at, also after a compaction this process wrote: a stream reads the
+			// stored lines to this history's cut and checks them against the record's proofs, which end at the cut of
+			// the record that sealed them.
+			state = captureSessionReducer(reducer, this.#entries, branch, now, history.sessionId, history.compactionId);
 			plan = planOf(state, query);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
@@ -11901,6 +11897,15 @@ export class SessionManager {
 	getEntries(): SessionEntry[] {
 		this.#assertHistoryLoaded("list every entry");
 		return [...this.#entries];
+	}
+
+	/** Whether the held journal entries, including off-branch entries, contain at least `minimum` messages. */
+	hasLoadedMessages(minimum: number): boolean {
+		let count = 0;
+		for (const entry of this.#entries) {
+			if (entry.type === "message" && ++count >= minimum) return true;
+		}
+		return count >= minimum;
 	}
 
 	/** How much of the session lives in its cold entry store; for diagnostics and tests. */

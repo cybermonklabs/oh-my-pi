@@ -17,6 +17,8 @@ import {
 	type WriteTextAtomicOptions,
 } from "../../../src/session/session-storage";
 import type { SessionTitleUpdate } from "../../../src/session/session-title-slot";
+import type { FileEntry } from "../../../src/session/session-entries";
+import type { ReplayLine } from "./contracts";
 
 const CHUNK = 1 << 20;
 const decoder = new TextDecoder("utf-8");
@@ -375,4 +377,85 @@ export class PrefixStorage extends FileSessionStorage {
 		if (this.#owns(file)) return Promise.resolve(false);
 		return super.deleteSessionWithArtifactsIf(file, shouldDelete);
 	}
+}
+
+export interface ReplayPhysicalLine {
+	line: ReplayLine;
+	entry: FileEntry | { type: "title" };
+	raw: Buffer;
+}
+
+export function* scanReplayFile(file: string): Generator<ReplayPhysicalLine> {
+	const descriptor = fs.openSync(file, "r");
+	const chunk = Buffer.allocUnsafe(1024 * 1024);
+	let rest = Buffer.alloc(0);
+	let start = 0;
+	let index = 0;
+	try {
+		for (;;) {
+			const bytes = fs.readSync(descriptor, chunk, 0, chunk.length, null);
+			if (bytes === 0) break;
+			const input = rest.length > 0 ? Buffer.concat([rest, chunk.subarray(0, bytes)]) : chunk.subarray(0, bytes);
+			let from = 0;
+			for (let newline = input.indexOf(10); newline !== -1; newline = input.indexOf(10, from)) {
+				const raw = Buffer.from(input.subarray(from, newline + 1));
+				let entry: FileEntry | { type: "title" };
+				try {
+					entry = JSON.parse(raw.toString("utf8"));
+				} catch {
+					throw new Error(`Invalid replay JSON line at byte ${start}`);
+				}
+				if (typeof entry !== "object" || entry === null || typeof entry.type !== "string")
+					throw new Error(`Invalid replay record at byte ${start}`);
+				const id = entry.type === "title" ? "" : "id" in entry && typeof entry.id === "string" ? entry.id : "";
+				if (entry.type !== "title" && id === "") throw new Error(`Replay record lacks identity at byte ${start}`);
+				yield {
+					line: {
+						id,
+						index: entry.type === "session" || entry.type === "title" ? -1 : index++,
+						start,
+						bytes: raw.length,
+						digest: new Bun.CryptoHasher("sha256").update(raw).digest("hex"),
+					},
+					entry,
+					raw,
+				};
+				start += raw.length;
+				from = newline + 1;
+			}
+			rest = Buffer.from(input.subarray(from));
+		}
+		if (rest.length !== 0) throw new Error(`Replay prefix ends within a physical line at byte ${start}`);
+	} finally {
+		fs.closeSync(descriptor);
+	}
+}
+
+export function validateReplayPrefix(file: string, expected: { bytes: number; entries: number; sha256: string }): void {
+	if (
+		!Number.isSafeInteger(expected.bytes) ||
+		expected.bytes <= 0 ||
+		!Number.isSafeInteger(expected.entries) ||
+		expected.entries <= 0 ||
+		!/^[0-9a-f]{64}$/.test(expected.sha256)
+	)
+		throw new Error("Invalid replay prefix declaration");
+	const hash = new Bun.CryptoHasher("sha256");
+	let bytes = 0;
+	let entries = 0;
+	let headers = 0;
+	const ids = new Set<string>();
+	for (const record of scanReplayFile(file)) {
+		hash.update(record.raw);
+		bytes += record.raw.length;
+		if (record.entry.type === "session") headers++;
+		else if (record.entry.type !== "title") {
+			entries++;
+			if (ids.has(record.line.id)) throw new Error("Replay prefix contains duplicate entry identities");
+			ids.add(record.line.id);
+		}
+	}
+	const sha256 = hash.digest("hex");
+	if (headers !== 1 || bytes !== expected.bytes || entries !== expected.entries || sha256 !== expected.sha256)
+		throw new Error(`Replay prefix mismatch: bytes=${bytes} entries=${entries} sha256=${sha256}`);
 }

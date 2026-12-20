@@ -110,6 +110,11 @@ export interface RpcClientOptions {
 	args?: string[];
 	/** Grace period before escalating process termination (default: process utility default, 1000ms) */
 	terminationGraceMs?: number;
+	/**
+	 * How long {@link RpcClient.start} waits for the agent's ready signal, in milliseconds (default 30000).
+	 * The agent is ready only after it opens its session, so a host resuming a very large session sets it longer.
+	 */
+	readyTimeoutMs?: number;
 	/** Custom tools owned by the embedding host and exposed over the RPC transport */
 	customTools?: RpcClientCustomTool[];
 }
@@ -481,6 +486,16 @@ export class RpcClient {
 	readonly #subagentRecordParents = new Map<string, Map<string, string | null>>();
 
 	constructor(private options: RpcClientOptions = {}) {
+		const readyTimeoutMs = options.readyTimeoutMs;
+		// setTimeout fires at once past 2^31 - 1 ms, so a longer limit would end every start immediately.
+		if (
+			readyTimeoutMs !== undefined &&
+			!(Number.isFinite(readyTimeoutMs) && readyTimeoutMs > 0 && readyTimeoutMs <= 2_147_483_647)
+		) {
+			throw new RangeError(
+				`readyTimeoutMs must be a positive number of milliseconds up to 2147483647, got ${readyTimeoutMs}`,
+			);
+		}
 		this.#customTools = [...(options.customTools ?? [])];
 	}
 
@@ -634,7 +649,7 @@ export class RpcClient {
 		);
 
 		// Timeout to prevent hanging forever
-		const readyTimeout = this.#startTimeout(30000, () => {
+		const readyTimeout = this.#startTimeout(this.options.readyTimeoutMs ?? 30000, () => {
 			if (readySettled) return;
 			readySettled = true;
 			readyReject(new Error(`Timeout waiting for agent to become ready. Stderr: ${child.peekStderr()}`));

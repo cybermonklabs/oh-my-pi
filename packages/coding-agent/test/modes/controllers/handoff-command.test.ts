@@ -46,6 +46,7 @@ describe("/handoff command", () => {
 		const requestRender = vi.fn();
 		const ctx = {
 			sessionManager: {
+				isHistoryLoaded: () => true,
 				getEntries: () => [{ type: "message" }, { type: "message" }],
 			},
 			session: {
@@ -100,6 +101,7 @@ describe("/handoff command", () => {
 		let loadingAnimation: { stop: () => void } | undefined;
 		const ctx = {
 			sessionManager: {
+				isHistoryLoaded: () => true,
 				getEntries: () => [{ type: "message" }, { type: "message" }],
 			},
 			session: {
@@ -152,6 +154,7 @@ describe("/handoff command", () => {
 		let loaderAtEnsureCall: { stop: () => void } | undefined | "unset" = "unset";
 		const ctx = {
 			sessionManager: {
+				isHistoryLoaded: () => true,
 				getEntries: () => [{ type: "message" }, { type: "message" }],
 			},
 			session: {
@@ -216,6 +219,7 @@ describe("/handoff command", () => {
 		const ensureLoadingAnimation = vi.fn();
 		const ctx = {
 			sessionManager: {
+				isHistoryLoaded: () => true,
 				getEntries: () => [{ type: "message" }, { type: "message" }],
 			},
 			session: {
@@ -273,6 +277,7 @@ describe("/handoff command", () => {
 		const statusContainer = createContainer();
 		const ctx = {
 			sessionManager: {
+				isHistoryLoaded: () => true,
 				getEntries: () => [{ type: "message" }, { type: "message" }],
 			},
 			session: {
@@ -309,6 +314,7 @@ describe("/handoff command", () => {
 		const statusContainer = createContainer();
 		const ctx = {
 			sessionManager: {
+				isHistoryLoaded: () => true,
 				getEntries: () => [{ type: "message" }, { type: "message" }],
 			},
 			session: { isStreaming: true, handoff },
@@ -339,6 +345,7 @@ describe("/handoff command", () => {
 		const showWarning = vi.fn();
 		const ctx = {
 			sessionManager: {
+				isHistoryLoaded: () => true,
 				getEntries: () => [{ type: "message" }, { type: "message" }],
 			},
 			session: { isStreaming: false, isCompacting: true, handoff },
