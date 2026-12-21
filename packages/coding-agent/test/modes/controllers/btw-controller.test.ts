@@ -16,6 +16,10 @@ import { APPROVE_ARM_MS, ApprovalDialogComponent } from "@oh-my-pi/pi-tui/overla
 import { cfgBtwInject } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import * as atomicFile from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
 import {
@@ -227,6 +231,44 @@ describe("BtwController", () => {
 		expect(controller.hasActiveRequest()).toBe(false);
 		pending.resolve({ replyText: "Late answer", assistantMessage: createAssistantMessage("Late answer") });
 		await drainBtwRequest();
+		await controller.dispose();
+	});
+
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"shows %p from a side turn after cancellation and dismissal",
+		async GuardError => {
+			const pending = Promise.withResolvers<RunEphemeralTurnResult>();
+			const ctx = makeCtx(makeFakeSession(() => pending.promise));
+			const controller = new BtwController(ctx);
+			await controller.start("Question?");
+			controller.handleEscape();
+			controller.handleEscape();
+			const error = new GuardError("answer the side question");
+
+			pending.reject(error);
+			await pending.promise.catch(() => {});
+			await drainBtwRequest();
+
+			// The error line truncates long messages; the guard's operation leads the message.
+			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("Cannot answer the side question"));
+			expect(ctx.btwContainer.children).toHaveLength(0);
+			await controller.dispose();
+		},
+	);
+
+	it("keeps ordinary cancellation of a dismissed side turn quiet", async () => {
+		const pending = Promise.withResolvers<RunEphemeralTurnResult>();
+		const ctx = makeCtx(makeFakeSession(() => pending.promise));
+		const controller = new BtwController(ctx);
+		await controller.start("Question?");
+		controller.handleEscape();
+		controller.handleEscape();
+
+		pending.reject(new DOMException("Side question cancelled", "AbortError"));
+		await pending.promise.catch(() => {});
+		await drainBtwRequest();
+
+		expect(ctx.showError).not.toHaveBeenCalled();
 		await controller.dispose();
 	});
 
@@ -1379,6 +1421,29 @@ describe("BtwController inject", () => {
 		// Any other dropped prompt still goes back to the editor.
 		expect(controller.reclaimDroppedPrompt({ text: "a typed prompt" })).toBe(false);
 	});
+
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"shows %p when an inject rejects after its prompt was reclaimed",
+		async GuardError => {
+			const error = new GuardError("inject the side answer");
+			const prompt = vi.fn<InjectPrompt>(async text => {
+				controller.reclaimDroppedPrompt({ text });
+				throw error;
+			});
+			const ctx = makeCtx(makeInjectSession(steeringTurn(), prompt), new Container(), { "btw.inject": true });
+			const controller = new BtwController(ctx);
+			await controller.start("Write a steering prompt to stop it");
+			await drainBtwRequest();
+
+			expect(controller.handleInject()).toBe(true);
+			await drainBtwRequest();
+
+			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("Cannot inject the side answer"));
+			expect(controller.canInject()).toBe(true);
+			expect(shown(ctx)).not.toContain(BTW_INJECTED_LABEL);
+			await controller.dispose();
+		},
+	);
 
 	it("keeps the mark when the send fails after reaching the transcript, so it is never sent twice", async () => {
 		const messages: { role: string }[] = [];

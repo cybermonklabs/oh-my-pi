@@ -6,6 +6,10 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { createSessionDefaults } from "./helpers/session-defaults";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 
 /** A recipient session whose `deliverIrcMessage` runs `deliver`. */
 function fakeSession(
@@ -37,6 +41,36 @@ describe("IRC bus: no state kept for a parked or removed agent", () => {
 		AgentLifecycleManager.resetGlobalForTests();
 		AgentRegistry.resetGlobalForTests();
 	});
+
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"retains %p locally on a failed delivery without adding it to wire JSON",
+		async GuardError => {
+			const error = new GuardError("deliver a peer message");
+			registry.register({
+				id: "0-Sub",
+				displayName: "sub",
+				kind: "sub",
+				parentId: "0-Main",
+				session: fakeSession(async () => {
+					throw error;
+				}),
+			});
+
+			const receipt = await bus.send({ from: "0-Main", to: "0-Sub", body: "late diagnostic" });
+
+			expect(receipt.cause).toBe(error);
+			expect(JSON.parse(JSON.stringify(receipt))).toEqual({
+				to: "0-Sub",
+				outcome: "failed",
+				error: error.message,
+			});
+			expect(structuredClone(receipt)).toEqual({
+				to: "0-Sub",
+				outcome: "failed",
+				error: error.message,
+			});
+		},
+	);
 
 	// Regression: a question revives a parked subagent, which parks again before
 	// the delivery returns; the bus keeps the send's direct mark for the parked

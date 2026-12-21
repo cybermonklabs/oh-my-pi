@@ -10,6 +10,7 @@ import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { storeMaskingOf } from "../secrets/session-store-mask";
 import { discoverAuthStorage } from "../sdk";
 import { SessionManager } from "../session/session-manager";
+import { isHistoryGuardFailure } from "../session/session-history-error";
 import { reserveStructuredSubagentId, runStructuredSubagent } from "../task/structured-subagent";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "../tools";
@@ -40,6 +41,7 @@ export interface CleanseAgentHooks {
 	onStart?(name: string, assignment: CleanseAssignment): void;
 	/** Streaming progress snapshots from a running repair subagent. */
 	onProgress?(name: string, assignment: CleanseAssignment, progress: AgentProgress): void;
+	onFollowUpError?(message: string, cause?: unknown): void;
 	onFinish?(outcome: CleanseAgentOutcome, assignment: CleanseAssignment): void;
 }
 
@@ -189,7 +191,12 @@ export async function createCleanseAgentRuntime(options: {
 					name,
 					success: false,
 					output: "",
-					error: signal?.aborted ? "Cancelled" : error instanceof Error ? error.message : String(error),
+					error:
+						signal?.aborted && !isHistoryGuardFailure(error)
+							? "Cancelled"
+							: error instanceof Error
+								? error.message
+								: String(error),
 				};
 				options.hooks?.onFinish?.(outcome, assignment);
 				return outcome;
@@ -205,7 +212,11 @@ export async function createCleanseAgentRuntime(options: {
 				to: agentId,
 				body: prompt.render(followUpPrompt, { diagnostics: formatDiagnostics(diagnostics) }),
 			});
-			if (receipt.outcome === "failed") return false;
+			if (receipt.outcome === "failed") {
+				if (isHistoryGuardFailure(receipt.cause) && !options.hooks?.onFollowUpError) throw receipt.cause;
+				options.hooks?.onFollowUpError?.(receipt.error ?? "Could not deliver cleanse diagnostics", receipt.cause);
+				return false;
+			}
 			sessionManager.appendCustomEntry("cleanse_follow_up", { worker, count: diagnostics.length });
 			return true;
 		},

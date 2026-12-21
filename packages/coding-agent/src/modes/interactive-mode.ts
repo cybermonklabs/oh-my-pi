@@ -173,7 +173,7 @@ import type { ResolveContext } from "../internal-urls/index";
 import { modelMentionChipLabel, shiftImageMarkers } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
 import { formatQueueShorthand } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import { isTranscriptEntry, type SessionContext } from "../session/session-context";
-import { SessionHistoryNotLoadedError } from "../session/session-history-error";
+import { isHistoryGuardFailure, SessionHistoryNotLoadedError } from "../session/session-history-error";
 import type { SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import type { RefreshSkillsOptions } from "../session/session-tools";
@@ -6510,6 +6510,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				try {
 					await this.#restorePlanPreviousModel(planModeModelState);
 				} catch (rollbackError) {
+					if (isHistoryGuardFailure(rollbackError)) this.showError(rollbackError.message);
 					logger.warn("Failed to restore plan model after plan exit failure", {
 						error: String(rollbackError),
 					});

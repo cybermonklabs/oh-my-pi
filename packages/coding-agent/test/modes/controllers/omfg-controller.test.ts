@@ -6,6 +6,10 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { OmfgController } from "@oh-my-pi/pi-coding-agent/modes/controllers/omfg-controller";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { Container, type TUI } from "@oh-my-pi/pi-tui";
@@ -143,6 +147,104 @@ afterEach(async () => {
 });
 
 describe("OmfgController", () => {
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"shows %p from rule generation after its panel is dismissed",
+		async GuardError => {
+			const turn = Promise.withResolvers<RunEphemeralTurnResult>();
+			const harness = await createHarness({ runEphemeralTurn: () => turn.promise });
+			const controller = new OmfgController(harness.ctx);
+			await controller.start("stop this");
+			controller.handleEscape();
+			const error = new GuardError("generate a rule");
+
+			turn.reject(error);
+			await turn.promise.catch(() => {});
+
+			expect(harness.container.children).toHaveLength(0);
+			expect(harness.ctx.showError).toHaveBeenCalledWith(expect.stringContaining(error.message));
+		},
+	);
+
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"reports %p to the owner without changing a newer rule panel",
+		async GuardError => {
+			const first = Promise.withResolvers<RunEphemeralTurnResult>();
+			const second = Promise.withResolvers<RunEphemeralTurnResult>();
+			const turns = [first.promise, second.promise];
+			const harness = await createHarness({ runEphemeralTurn: () => turns.shift()! });
+			const controller = new OmfgController(harness.ctx);
+			await controller.start("first complaint");
+			await controller.start("newer complaint");
+			const newerPanel = Bun.stripANSI(harness.container.render(300).join("\n"));
+			const error = new GuardError("generate the first rule");
+
+			first.reject(error);
+			await first.promise.catch(() => {});
+
+			expect(harness.ctx.showError).toHaveBeenCalledWith(expect.stringContaining(error.message));
+			expect(Bun.stripANSI(harness.container.render(300).join("\n"))).toBe(newerPanel);
+			controller.dispose();
+			second.reject(new DOMException("Rule generation cancelled", "AbortError"));
+			await second.promise.catch(() => {});
+		},
+	);
+
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"reports %p to the owner when the active rule request is aborted",
+		async GuardError => {
+			const turn = Promise.withResolvers<RunEphemeralTurnResult>();
+			let signal: AbortSignal | undefined;
+			const harness = await createHarness({
+				runEphemeralTurn: args => {
+					signal = args.signal;
+					return turn.promise;
+				},
+			});
+			const controller = new OmfgController(harness.ctx);
+			await controller.start("stop this");
+			Object.defineProperty(signal!, "aborted", { value: true });
+			const error = new GuardError("generate a rule");
+
+			turn.reject(error);
+			await turn.promise.catch(() => {});
+
+			expect(harness.ctx.showError).toHaveBeenCalledWith(expect.stringContaining(error.message));
+			expect(Bun.stripANSI(harness.container.render(300).join("\n"))).not.toContain(error.message);
+			controller.dispose();
+		},
+	);
+
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"keeps %p visible in the active rule panel",
+		async GuardError => {
+			const turn = Promise.withResolvers<RunEphemeralTurnResult>();
+			const harness = await createHarness({ runEphemeralTurn: () => turn.promise });
+			const controller = new OmfgController(harness.ctx);
+			await controller.start("stop this");
+			const error = new GuardError("generate a rule");
+
+			turn.reject(error);
+			await turn.promise.catch(() => {});
+
+			expect(Bun.stripANSI(harness.container.render(300).join("\n"))).toContain(error.message);
+			controller.dispose();
+		},
+	);
+
+	it("keeps ordinary cancellation of a dismissed rule panel quiet", async () => {
+		const turn = Promise.withResolvers<RunEphemeralTurnResult>();
+		const harness = await createHarness({ runEphemeralTurn: () => turn.promise });
+		const controller = new OmfgController(harness.ctx);
+		await controller.start("stop this");
+		controller.handleEscape();
+
+		turn.reject(new DOMException("Rule generation cancelled", "AbortError"));
+		await turn.promise.catch(() => {});
+
+		expect(harness.ctx.showError).not.toHaveBeenCalled();
+		expect(harness.container.children).toHaveLength(0);
+	});
+
 	it("guards empty complaints and missing models before model calls", async () => {
 		const runEphemeralTurn = vi.fn<RunEphemeralTurn>(async () => ({
 			replyText: "n/a",

@@ -5,6 +5,7 @@ import { logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import composerPredictionPrompt from "../../prompts/system/composer-prediction-user.md" with { type: "text" };
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { isAdvisorCard } from "../../session/queued-messages";
+import { isHistoryGuardFailure } from "../../session/session-history-error";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictions } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import {
@@ -73,7 +74,10 @@ interface Prediction {
 	rank: number | undefined;
 }
 
-type PredictionContext = Pick<InteractiveModeContext, "settings" | "viewSession" | "focusedAgentId" | "editor" | "ui">;
+type PredictionContext = Pick<
+	InteractiveModeContext,
+	"settings" | "viewSession" | "focusedAgentId" | "editor" | "ui" | "showError"
+>;
 
 /**
  * Normalize a prediction reply to the single line the composer shows, or
@@ -250,8 +254,13 @@ export class ComposerPredictionController {
 			outcome = this.#offer(source, abort, choices);
 			if (outcome === "offered") offered = choices?.length;
 		} catch (error) {
-			outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
-			if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
+			if (isHistoryGuardFailure(error)) {
+				outcome = "error";
+				this.#ctx.showError(`Composer prediction failed: ${error.message}`);
+			} else {
+				outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
+				if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
+			}
 		} finally {
 			if (this.#abort === abort) this.#abort = undefined;
 		}

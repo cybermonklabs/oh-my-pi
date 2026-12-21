@@ -4,17 +4,38 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as cleanseAgent from "@oh-my-pi/pi-coding-agent/cleanse/agent";
 import * as cleanseCheckers from "@oh-my-pi/pi-coding-agent/cleanse/checkers";
-import { runCleanseCommand } from "@oh-my-pi/pi-coding-agent/cleanse/index";
+import { runCleanse, runCleanseCommand, type CleanseRunUi } from "@oh-my-pi/pi-coding-agent/cleanse/index";
 import { runCleanseLoop } from "@oh-my-pi/pi-coding-agent/cleanse/loop";
 import { type CleanseParserKind, parseCleanseDiagnostics } from "@oh-my-pi/pi-coding-agent/cleanse/parsers";
 import type {
 	CleanseAgentOutcome,
 	CleanseAssignment,
+	CleanseCommandResult,
 	CleanseDiagnostic,
 	CleanseDiagnosticReport,
 } from "@oh-my-pi/pi-coding-agent/cleanse/types";
 import { createProgressReporter } from "@oh-my-pi/pi-coding-agent/cli/progress-reporter";
 import { resolveCliArgv } from "@oh-my-pi/pi-coding-agent/cli-commands";
+import * as cleanseCore from "@oh-my-pi/pi-coding-agent/cleanse/index";
+import { CleanseCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/cleanse-command-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
+import { Container } from "@oh-my-pi/pi-tui";
+import { createCleanseStatusBoard } from "@oh-my-pi/pi-tui/apps/cleanse-board";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import * as modelResolver from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
+import * as structured from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import type { StructuredSubagentResult } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-tui/tools/irc";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -257,6 +278,244 @@ describe("cleanse progress", () => {
 });
 
 describe("cleanse orchestration", () => {
+	test.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"reports %p from a failed local receipt and keeps remote receipt errors serializable",
+		async GuardError => {
+			const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cleanse-receipt-"));
+			const auth = createInMemoryAuthStorage();
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			vi.spyOn(Settings, "init").mockResolvedValue(Settings.isolated());
+			vi.spyOn(sdk, "discoverAuthStorage").mockResolvedValue(auth);
+			vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined);
+			vi.spyOn(modelResolver, "resolveCliModel").mockReturnValue({ model, warning: undefined, error: undefined });
+			vi.spyOn(structured, "reserveStructuredSubagentId").mockResolvedValue("CleanseA1");
+			const worker = Promise.withResolvers<StructuredSubagentResult>();
+			const started = Promise.withResolvers<void>();
+			vi.spyOn(structured, "runStructuredSubagent").mockImplementation(() => {
+				started.resolve();
+				return worker.promise;
+			});
+			const error = new GuardError("deliver late cleanse diagnostics");
+			const local: IrcDeliveryReceipt = { to: "CleanseA1", outcome: "failed", error: error.message };
+			Object.defineProperty(local, "cause", { value: error });
+			const receipt = vi.spyOn(IrcBus.global(), "send").mockResolvedValue(local);
+			const failures: Array<{ message: string; cause?: unknown }> = [];
+			const runtime = await cleanseAgent.createCleanseAgentRuntime({
+				cwd: directory,
+				model: "anthropic/claude-sonnet-4-5",
+				hooks: { onFollowUpError: (message, cause) => failures.push({ message, cause }) },
+			});
+			const repairing = runtime.dispatchWorker(
+				{ index: 0, groups: [], weight: 0 },
+				{ worker: 1, peers: [], checkers: [] },
+			);
+			await started.promise;
+			try {
+				expect(await runtime.followUp(1, fileDiagnostics("a.rs", 1))).toBe(false);
+				receipt.mockResolvedValueOnce(structuredClone(local));
+				expect(await runtime.followUp(1, fileDiagnostics("a.rs", 1))).toBe(false);
+
+				expect(failures).toEqual([
+					{ message: error.message, cause: error },
+					{ message: error.message, cause: undefined },
+				]);
+			} finally {
+				worker.reject(new Error("Worker stopped"));
+				await repairing;
+				await runtime.close();
+				auth.close();
+				IrcBus.resetGlobalForTests();
+				await fs.rm(directory, { recursive: true, force: true });
+			}
+		},
+	);
+
+	test.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"reports %p from a late diagnostic send and requeues the diagnostic",
+		async GuardError => {
+			const workerStarted = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const late = { ...fileDiagnostics("a.rs", 1)[0]!, line: 99, message: "late problem" };
+			const error = new GuardError("send a late cleanse diagnostic");
+			const failures: Array<{ text: string; cause?: unknown }> = [];
+			const assignments: CleanseAssignment[] = [];
+			const checker: cleanseCheckers.CleanseCheckerDescriptor = {
+				id: "test",
+				label: "test checker",
+				language: "custom",
+				cwd: "/repo",
+				command: "check",
+			};
+			let verified = false;
+			const suite = {
+				checkers: [checker],
+				selected: [checker],
+				skipped: [],
+				select() {},
+				async run(options) {
+					if (verified) return report([]);
+					verified = true;
+					options?.events?.onDiagnostics?.(checker, fileDiagnostics("a.rs", 1));
+					await workerStarted.promise;
+					options?.events?.onDiagnostics?.(checker, [late]);
+					release.resolve();
+					return report([...fileDiagnostics("a.rs", 1), late]);
+				},
+			} satisfies cleanseCheckers.CleanseDiagnosticSuite;
+			vi.spyOn(cleanseCheckers, "discoverCleanseDiagnosticSuite").mockResolvedValue(suite);
+			vi.spyOn(cleanseAgent, "createCleanseAgentRuntime").mockResolvedValue({
+				model: "test/model",
+				sessionFile: "/tmp/cleanse-test.jsonl",
+				discoverCheckers: async () => [],
+				async dispatchWorker(assignment, { worker }) {
+					assignments.push(assignment);
+					if (worker === 1) {
+						workerStarted.resolve();
+						await release.promise;
+					}
+					return { name: `CleanseA${worker}`, success: true, output: "" };
+				},
+				followUp: async () => {
+					throw error;
+				},
+				close: async () => {},
+			});
+			const ui: CleanseRunUi = {
+				board: createCleanseStatusBoard({ isTTY: false, write: () => true }, { isTTY: false, write: () => true }),
+				print: () => {},
+				printError: (text, cause) => failures.push({ text, cause }),
+			};
+
+			await runCleanse({ all: true, maxAgents: 1 }, ui, new AbortController().signal);
+
+			expect(failures).toEqual([{ text: expect.stringContaining(error.message), cause: error }]);
+			expect(assignments[1]?.groups[0]?.diagnostics).toMatchObject([{ line: 99, message: "late problem" }]);
+		},
+	);
+
+	test.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"prints %p and a cloned receipt after abort, but keeps ordinary local cancellation quiet",
+		async GuardError => {
+			const abort = new AbortController();
+			const error = new GuardError("deliver late cleanse diagnostics");
+			const failures: Array<{ text: string; cause?: unknown }> = [];
+			vi.spyOn(cleanseAgent, "createCleanseAgentRuntime").mockImplementation(async options => {
+				abort.abort();
+				options.hooks?.onFollowUpError?.(error.message, error);
+				const receipt = structuredClone({ to: "CleanseA1", outcome: "failed", error: error.message });
+				options.hooks?.onFollowUpError?.(receipt.error);
+				options.hooks?.onFollowUpError?.("ordinary abort", new DOMException("Cancelled", "AbortError"));
+				throw new DOMException("Cancelled", "AbortError");
+			});
+
+			await runCleanse(
+				{ request: "fix diagnostics" },
+				{
+					board: createCleanseStatusBoard(
+						{ isTTY: false, write: () => true },
+						{ isTTY: false, write: () => true },
+					),
+					print: () => {},
+					printError: (text, cause) => failures.push({ text, cause }),
+				},
+				abort.signal,
+			);
+
+			expect(failures.filter(failure => failure.cause !== undefined)).toEqual([
+				{ text: error.message, cause: error },
+				{ text: error.message, cause: error.message },
+			]);
+			expect(failures.some(failure => failure.text === "ordinary abort")).toBe(false);
+		},
+	);
+
+	test.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"retains %p from the loop follow-up seam after requeue",
+		async GuardError => {
+			const release = Promise.withResolvers<void>();
+			const error = new GuardError("send a late cleanse diagnostic");
+			const assignments: CleanseAssignment[] = [];
+			const late = { ...fileDiagnostics("a.rs", 1)[0]!, line: 99, message: "late problem" };
+
+			await expect(
+				runCleanseLoop(
+					{ maxAgents: 1 },
+					{
+						collect: async onDiagnostics => {
+							onDiagnostics(fileDiagnostics("a.rs", 1));
+							onDiagnostics([late]);
+							release.resolve();
+							return report([...fileDiagnostics("a.rs", 1), late]);
+						},
+						verify: async () => report([]),
+						dispatch: async (assignment, worker) => {
+							assignments.push(assignment);
+							await release.promise;
+							return { name: `CleanseA${worker}`, success: true, output: "" };
+						},
+						followUp: async () => {
+							throw error;
+						},
+					},
+				),
+			).rejects.toBe(error);
+			expect(assignments[1]?.groups[0]?.diagnostics).toMatchObject([{ line: 99, message: "late problem" }]);
+		},
+	);
+
+	test.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"reports %p through the owner after the cleanse panel is disposed",
+		async GuardError => {
+			await initTheme(false);
+			const result = Promise.withResolvers<CleanseCommandResult>();
+			const error = new GuardError("run cleanse");
+			const showError = vi.fn();
+			vi.spyOn(cleanseCore, "runCleanse").mockImplementation(() => result.promise);
+			const container = new Container();
+			const controller = new CleanseCommandController({
+				ui: { requestRender: () => {} },
+				cleanseContainer: container,
+				showError,
+			} as unknown as InteractiveModeContext);
+			const running = controller.start("--all");
+			controller.dispose();
+
+			result.reject(error);
+			await running;
+
+			expect(showError).toHaveBeenCalledWith(expect.stringContaining(error.message));
+			expect(container.children).toHaveLength(0);
+		},
+	);
+
+	test.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"prints %p to the owner instead of a disposed cleanse panel",
+		async GuardError => {
+			await initTheme(false);
+			const done = Promise.withResolvers<void>();
+			const error = new GuardError("send late cleanse diagnostics");
+			const showError = vi.fn();
+			vi.spyOn(cleanseCore, "runCleanse").mockImplementation(async (_options, ui) => {
+				await done.promise;
+				ui.printError(error.message, error);
+				return { exitCode: 130, status: "cancelled", report: report([]) };
+			});
+			const container = new Container();
+			const controller = new CleanseCommandController({
+				ui: { requestRender: () => {} },
+				cleanseContainer: container,
+				showError,
+			} as unknown as InteractiveModeContext);
+			const running = controller.start("--all");
+			controller.dispose();
+			done.resolve();
+			await running;
+
+			expect(showError).toHaveBeenCalledWith(error.message);
+			expect(container.children).toHaveLength(0);
+		},
+	);
+
 	test("dispatches streamed diagnostics while checkers are still running", async () => {
 		const firstDispatch = Promise.withResolvers<void>();
 		let collectSettled = false;

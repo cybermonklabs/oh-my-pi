@@ -4,6 +4,7 @@ import { invalidate as invalidateCapabilityCache } from "../../capability";
 import type { Rule } from "../../capability/rule";
 import omfgUserPrompt from "../../prompts/system/omfg-user.md" with { type: "text" };
 import { TtsrToolInspector } from "../../session/ttsr-outputs";
+import { isHistoryGuardFailure } from "../../session/session-history-error";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { OmfgPanelComponent } from "@oh-my-pi/pi-tui/overlays/omfg-panel";
 import type { InteractiveModeContext } from "../types";
@@ -129,6 +130,12 @@ export class OmfgController {
 				});
 			}
 		} catch (error) {
+			if (
+				isHistoryGuardFailure(error) &&
+				(!this.#isActiveRequest(request) || request.abortController.signal.aborted)
+			) {
+				this.ctx.showError(error.message);
+			}
 			if (!this.#isActiveRequest(request)) {
 				return;
 			}

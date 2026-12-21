@@ -14,6 +14,10 @@ import { type KeyId, matchesKey } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 
 type FakeEditor = {
 	onEscape?: () => void;
@@ -415,6 +419,26 @@ describe("InputController keybinding setup", () => {
 		expect(spies.prompt).not.toHaveBeenCalled();
 		expect(editor.getText()).toBe("draft that should survive retry");
 	});
+
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"shows %p when the fire-and-forget retry action fails",
+		async GuardError => {
+			const { InputController, ctx, editor, spies } = await createContext();
+			const error = new GuardError("retry the last turn");
+			spies.retry.mockRejectedValueOnce(error);
+			const controller = new InputController(ctx);
+			controller.setupKeyHandlers();
+			editor.setText("unsent draft");
+
+			editor.onRetry?.();
+			await Promise.resolve();
+			await Promise.resolve();
+
+			expect(spies.showError).toHaveBeenCalledWith(expect.stringContaining(error.message));
+			expect(ctx.showStatus).not.toHaveBeenCalledWith("Nothing to retry");
+			expect(editor.getText()).toBe("unsent draft");
+		},
+	);
 
 	it("retries the focused view session instead of the main session", async () => {
 		const { InputController, ctx, editor, spies } = await createContext();

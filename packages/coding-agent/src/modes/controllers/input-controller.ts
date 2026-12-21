@@ -1968,10 +1968,14 @@ export class InputController {
 			this.ctx.showStatus("/retry is host-only during a collab session");
 			return;
 		}
-		const didRetry = await this.ctx.viewSession.retry();
-		// Composer text is an unsent draft, not the request retry() resends.
-		if (!didRetry) {
-			this.ctx.showStatus("Nothing to retry");
+		try {
+			const didRetry = await this.ctx.viewSession.retry();
+			// Composer text is an unsent draft, not the request retry() resends.
+			if (!didRetry) {
+				this.ctx.showStatus("Nothing to retry");
+			}
+		} catch (error) {
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		}
 	}
 
@@ -2390,6 +2394,8 @@ export class InputController {
 		this.#submissionDispatches.add(done.promise);
 		try {
 			await dispatch();
+		} catch (error) {
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		} finally {
 			this.#submissionDispatches.delete(done.promise);
 			done.resolve();

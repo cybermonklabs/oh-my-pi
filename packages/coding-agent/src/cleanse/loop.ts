@@ -1,3 +1,4 @@
+import { isHistoryGuardFailure } from "../session/session-history-error";
 import { groupDiagnosticsByFile } from "./balance";
 import { diagnosticKey } from "./checkers";
 import type {
@@ -88,6 +89,7 @@ export async function runCleanseLoop(
 	let dispatched = 0;
 	/** Infrastructure failure from the dispatch seam (subagent errors settle as outcomes instead). */
 	let dispatchFailure: unknown;
+	let followUpFailure: unknown;
 
 	/** Queue one deduplicated diagnostic: held for its owner or pending for a fresh worker. */
 	const route = (diagnostic: CleanseDiagnostic, touched: Set<OwnerEntry>): void => {
@@ -121,7 +123,10 @@ export async function runCleanseLoop(
 		entry.sending = true;
 		const send = dependencies
 			.followUp(entry.worker, batch)
-			.catch(() => false)
+			.catch(error => {
+				if (isHistoryGuardFailure(error)) followUpFailure ??= error;
+				return false;
+			})
 			.then(delivered => {
 				entry.sending = false;
 				followUps.delete(send);
@@ -241,6 +246,7 @@ export async function runCleanseLoop(
 	}
 	if (collectFailure) throw collectFailure;
 	if (dispatchFailure && !signal?.aborted) throw dispatchFailure;
+	if (followUpFailure) throw followUpFailure;
 
 	if (signal?.aborted) {
 		return { status: "cancelled", workers: dispatched, report, outcomes };

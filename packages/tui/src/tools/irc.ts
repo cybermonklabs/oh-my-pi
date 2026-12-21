@@ -40,6 +40,8 @@ export interface IrcDeliveryReceipt {
 	to: string;
 	outcome: "injected" | "woken" | "revived" | "failed";
 	error?: string;
+	/** Original local failure; non-enumerable, so peer/wire reports retain only `error`. */
+	readonly cause?: unknown;
 }
 /** Status ordering for peer rosters in child prompts. */
 export const LIST_STATUS_ORDER: Record<string, number> = { running: 0, idle: 1, parked: 2 };

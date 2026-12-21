@@ -6,13 +6,11 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { cfgBareExitOnEmptySession, cfgBareSlashCommands } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { isQueuedMessageList, splitQueuedMessages } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 
-// Drives the real editor submit handler through the builtin slash dispatch
-// path. Before #3148 only a handful of commands recorded their text (each
-// added it inside its own handler); everything else returned `true` from
-// executeBuiltinSlashCommand and the controller returned before any
-// addToHistory call. The fix centralizes recording after dispatch, with a
-// secret filter (shouldSkipHistory) for credential-bearing commands.
 function makeCtx(isStreaming = false, messages: AgentMessage[] = []) {
 	const addToHistory = vi.fn();
 	const handleMCPCommand = vi.fn(async () => {});
@@ -115,6 +113,26 @@ function controllerFor(ctx: InteractiveModeContext) {
 }
 
 describe("input controller — slash command history (#3148)", () => {
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"shows %p from an Enter-submitted retry without rejecting the editor callback",
+		async GuardError => {
+			const { ctx, editor } = makeCtx();
+			const error = new GuardError("retry the last turn");
+			Object.assign(ctx.session, {
+				retry: async () => {
+					throw error;
+				},
+			});
+			const controller = controllerFor(ctx);
+
+			await expect(editor.onSubmit?.("/retry")).resolves.toBeUndefined();
+			await controller.waitForSubmissionDispatches();
+
+			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining(error.message));
+			expect(ctx.showStatus).not.toHaveBeenCalledWith("Nothing to retry");
+		},
+	);
+
 	it("records a plain handled command (/hotkeys) that has no per-handler history call", async () => {
 		const { ctx, editor, addToHistory } = makeCtx();
 		controllerFor(ctx);

@@ -8,6 +8,10 @@ import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import type { CustomTool } from "../src/extensibility/custom-tools/types";
@@ -444,6 +448,32 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		expect(xdev.tools.has(mountedTool.name)).toBe(true);
 		expect(resolveXdevTool(xdev, mountedTool.name)).toBeDefined();
 	});
+
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"shows %p from a failed plan-exit model rollback and retains the original rejection",
+		async GuardError => {
+			const settings = Settings.isolated({ "plan.defaultOnStartup": true, "compaction.enabled": false });
+			settings.setModelRole("plan", "anthropic/claude-haiku-4-5:high");
+			const created = createHarness(settings);
+			await created.init({ suppressWelcomeIntro: true });
+			const showError = vi.spyOn(created, "showError");
+			const restoreModel = session!.setModelTemporary.bind(session);
+			const originalError = new Error("model restore failed after switch");
+			const guardError = new GuardError("roll back the plan model");
+			vi.spyOn(session!, "setModelTemporary")
+				.mockImplementationOnce(async (...args) => {
+					await restoreModel(...args);
+					throw originalError;
+				})
+				.mockRejectedValueOnce(guardError);
+
+			await expect(created.handlePlanModeCommand()).rejects.toThrow(originalError.message);
+
+			expect(showError).toHaveBeenCalledWith(expect.stringContaining(guardError.message));
+			expect(created.planModeEnabled).toBe(true);
+			expect(session!.getPlanModeState()?.enabled).toBe(true);
+		},
+	);
 
 	it("clears old plan UI state when target-session reconciliation restore fails", async () => {
 		const writeTool = makeTool("write");

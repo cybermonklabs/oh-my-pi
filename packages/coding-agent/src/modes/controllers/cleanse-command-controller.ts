@@ -10,6 +10,7 @@ import type { CleanseCheckerDescriptor } from "../../cleanse/checkers";
 import type { CleanseTargetChoice } from "@oh-my-pi/pi-tui/apps/cleanse-picker";
 import { CleansePanelComponent } from "@oh-my-pi/pi-tui/overlays/cleanse-panel";
 import type { InteractiveModeContext } from "../types";
+import { isHistoryGuardFailure } from "../../session/session-history-error";
 
 interface CleanseRun {
 	panel: CleansePanelComponent;
@@ -98,7 +99,10 @@ export class CleanseCommandController {
 				{
 					board: run.panel,
 					print: text => run.panel.log(text),
-					printError: text => run.panel.logError(text),
+					printError: (text, cause) => {
+						if (this.#active === run) run.panel.logError(text);
+						else if (cause !== undefined) this.ctx.showError(text);
+					},
 					pickTarget: checkers => this.#pickTarget(checkers),
 					promptRequest: () => this.#promptRequest(),
 				},
@@ -109,7 +113,10 @@ export class CleanseCommandController {
 			// A picker-level cancel settles without any output worth keeping.
 			if (result.status === "cancelled" && result.report.checks.length === 0) this.#close(run);
 		} catch (error) {
-			if (this.#active !== run) return;
+			if (this.#active !== run) {
+				if (isHistoryGuardFailure(error)) this.ctx.showError(error.message);
+				return;
+			}
 			run.panel.markError(error instanceof Error ? error.message : String(error));
 		} finally {
 			if (this.#active === run) run.settled = true;

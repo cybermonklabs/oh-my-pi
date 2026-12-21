@@ -440,11 +440,13 @@ export class IrcBus implements IrcBusApi {
 			} catch (error) {
 				// Not revivable / released / revive failed. Do not buffer: a permanent
 				// failure must not inflate unread counts or pretend delivery is pending.
-				return {
+				const receipt: IrcDeliveryReceipt = {
 					to: message.to,
 					outcome: "failed",
 					error: error instanceof Error ? error.message : String(error),
 				};
+				Object.defineProperty(receipt, "cause", { value: error });
+				return receipt;
 			}
 		}
 
@@ -474,11 +476,13 @@ export class IrcBus implements IrcBusApi {
 			// seen it. A recipient forgotten during this delivery and not live
 			// again keeps no mailbox (see forgetAgent), so nothing is buffered.
 			if (!flight.toForgotten || isLive(this.#registry.get(message.to))) this.#enqueue(message);
-			return {
+			const receipt: IrcDeliveryReceipt = {
 				to: message.to,
 				outcome: "failed",
 				error: error instanceof Error ? error.message : String(error),
 			};
+			Object.defineProperty(receipt, "cause", { value: error });
+			return receipt;
 		}
 	}
 

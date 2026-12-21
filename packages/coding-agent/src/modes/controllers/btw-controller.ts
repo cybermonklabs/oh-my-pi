@@ -22,6 +22,7 @@ import { sanitizeErrorLine } from "@oh-my-pi/pi-tui/chrome/error-block";
 import { appKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
 import type { DroppedPrompt, SideConversationNotices } from "../../session/agent-session-types";
+import { isHistoryGuardFailure } from "../../session/session-history-error";
 import { cfgBtwInject } from "../settings";
 import type { InteractiveModeContext } from "../types";
 
@@ -379,7 +380,10 @@ export class BtwController {
 						if (!admitted && !reclaimed) settle(false);
 					},
 					(error: unknown) => {
-						if (reclaimed) return;
+						if (reclaimed) {
+							if (isHistoryGuardFailure(error)) this.ctx.showError(sanitizeErrorLine(error.message));
+							return;
+						}
 						const message = toError(error).message;
 						// Already in the steer queue or the transcript: it was sent, so keep the mark.
 						if (queued || lastUserMessage() !== userBefore) this.ctx.showError(sanitizeErrorLine(message));
@@ -869,7 +873,14 @@ export class BtwController {
 				} else this.#clearCompletedState();
 			}
 		} catch (error) {
-			if (getBtwLatestTurn(request.record).status !== "running") return;
+			const running = getBtwLatestTurn(request.record).status === "running";
+			if (
+				isHistoryGuardFailure(error) &&
+				(!running || request.abortController.signal.aborted || !this.#isActiveRequest(request))
+			) {
+				this.ctx.showError(sanitizeErrorLine(error.message));
+			}
+			if (!running) return;
 			const cancelled = request.abortController.signal.aborted;
 			const message = error instanceof Error ? error.message : String(error);
 			this.#updateRequest(request, {

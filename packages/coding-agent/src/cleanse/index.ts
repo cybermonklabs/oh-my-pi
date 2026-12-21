@@ -17,6 +17,7 @@ import {
 } from "./checkers";
 import { runCleanseLoop } from "./loop";
 import type { CleanseCommandResult, CleanseDiagnosticReport, CleanseLoopResult } from "./types";
+import { isHistoryGuardFailure } from "../session/session-history-error";
 
 const DEFAULT_MODEL = "@smol";
 const DISPLAY_FILE_LIMIT = 50;
@@ -38,7 +39,7 @@ export interface CleanseRunUi {
 	/** Permanent user-facing summary line. */
 	print(text: string): void;
 	/** Permanent failure/cancellation line. */
-	printError(text: string): void;
+	printError(text: string, cause?: unknown): void;
 	/** Choose between discovered checkers; omit to run every checker without prompting. */
 	pickTarget?(checkers: readonly CleanseCheckerDescriptor[]): Promise<CleanseTargetChoice>;
 	/** Free-form request prompt when no runnable checker was discovered; `null` cancels. */
@@ -68,6 +69,11 @@ export async function runCleanse(
 		onStart: (name, assignment) => board.agentStarted(name, assignment),
 		onProgress: (name, _assignment, progress) => board.agentProgress(name, progress),
 		onFinish: (outcome, assignment) => board.agentFinished(outcome, assignment),
+		onFollowUpError(message, cause) {
+			if (!signal.aborted || cause === undefined || isHistoryGuardFailure(cause)) {
+				ui.printError(message, cause ?? message);
+			}
+		},
 	};
 	const checkerEvents: CleanseCheckerRunEvents = {
 		onCheckerStart: checker => board.checkerStarted(checker),
@@ -174,13 +180,20 @@ export async function runCleanse(
 					);
 				},
 				followUp: async (worker, diagnostics) => {
-					const delivered = (await runtime?.followUp(worker, diagnostics)) ?? false;
-					if (delivered) {
-						board.log(
-							`CleanseA${worker} ← ${diagnostics.length} follow-up diagnostic${diagnostics.length === 1 ? "" : "s"}`,
-						);
+					try {
+						const delivered = (await runtime?.followUp(worker, diagnostics)) ?? false;
+						if (delivered) {
+							board.log(
+								`CleanseA${worker} ← ${diagnostics.length} follow-up diagnostic${diagnostics.length === 1 ? "" : "s"}`,
+							);
+						}
+						return delivered;
+					} catch (error) {
+						if (!signal.aborted || isHistoryGuardFailure(error)) {
+							ui.printError(error instanceof Error ? error.message : String(error), error);
+						}
+						return false;
 					}
-					return delivered;
 				},
 				onCollected(report) {
 					if (report.diagnostics.length === 0) return;
@@ -220,7 +233,7 @@ export async function runCleanse(
 		printRemaining(ui, loopResult.report);
 		return { exitCode: 1, status: "unresolved", report: loopResult.report, sessionFile: runtime?.sessionFile };
 	} catch (error) {
-		if (!signal.aborted) throw error;
+		if (!signal.aborted || isHistoryGuardFailure(error)) throw error;
 		const report: CleanseDiagnosticReport = loopResult?.report ?? { checks: [], diagnostics: [], skipped: [] };
 		board.close();
 		ui.printError("Cleanse cancelled.");

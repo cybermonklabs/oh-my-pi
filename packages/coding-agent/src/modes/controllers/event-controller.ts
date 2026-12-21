@@ -46,6 +46,7 @@ import { getSymbolTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "../../modes/types";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import type { AgentSessionEvent, ToolCallRunMark } from "../../session/agent-session";
+import { isHistoryGuardFailure } from "../../session/session-history-error";
 import {
 	isSilentAbort,
 	isUserInvokedSkillPrompt,
@@ -2962,6 +2963,7 @@ export class EventController {
 				}
 			});
 		} catch (error) {
+			if (isHistoryGuardFailure(error)) this.ctx.showError(error.message);
 			logger.warn("Ending the background-job wait failed", { error: String(error) });
 		}
 	}

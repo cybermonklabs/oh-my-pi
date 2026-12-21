@@ -20,6 +20,10 @@ import { SetupWizardComponent } from "@oh-my-pi/pi-tui/setup/wizard-overlay";
 import { setTerminalGlyphProtocol } from "@oh-my-pi/pi-tui/terminal-capabilities";
 import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 
 import { cfgSetupVersion, cfgSymbolPreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
 
@@ -209,6 +213,70 @@ describe("setup wizard model selection", () => {
 		controller.handleInput?.("\r");
 		return finished.promise;
 	}
+
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"reports %p to the owner when model setup is disposed during a save",
+		async GuardError => {
+			await initTheme(false);
+			const save = Promise.withResolvers<{ switched: boolean }>();
+			const errors: string[] = [];
+			let finished = false;
+			const host = bindSceneHost({
+				ctx: {
+					settings: Settings.isolated(),
+					session: {
+						modelRegistry: {
+							getAvailable: () => [CUSTOM_MODEL],
+							getAll: () => [CUSTOM_MODEL],
+							refresh: async () => {},
+						},
+						setModel: () => save.promise,
+						effectiveServiceTier: () => undefined,
+					},
+					ui: { terminal: { rows: 30 } },
+					showError: (message: string) => errors.push(message),
+				},
+				requestRender: () => {},
+				finish: () => {
+					finished = true;
+				},
+				setFocus: () => {},
+				restoreFocus: () => {},
+			} as unknown as SetupApplicationSceneHost);
+			const controller = ALL_SCENES.find(scene => scene.id === "model")!.mount(host);
+			await controller.onMount?.();
+			expect(controller.render?.(120).join("\n")).toContain("minimax-m3");
+			controller.handleInput?.("\r");
+			controller.dispose?.();
+			const error = new GuardError("save the setup model");
+
+			save.reject(error);
+			await save.promise.catch(() => {});
+			await Promise.resolve();
+
+			expect(errors).toEqual([expect.stringContaining(error.message)]);
+			expect(finished).toBe(false);
+		},
+	);
+
+	it("keeps ordinary cancellation quiet after model setup is disposed", async () => {
+		const error = new DOMException("Setup cancelled", "AbortError");
+		const showError = vi.fn();
+		const host = createSetupHost({
+			settings: Settings.isolated(),
+			session: {
+				setModel: async () => {
+					throw error;
+				},
+				effectiveServiceTier: () => undefined,
+			},
+			showError,
+		} as unknown as InteractiveModeContext);
+
+		await expect(host.selectModel(CUSTOM_MODEL, "spark/minimax-m3")).rejects.toBe(error);
+
+		expect(showError).not.toHaveBeenCalled();
+	});
 
 	it("discovers and saves an uncached custom model as the global default", async () => {
 		const settings = Settings.isolated();

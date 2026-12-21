@@ -20,6 +20,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/controllers/composer-prediction-controller";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 
 beforeAll(async () => {
 	await initTheme(false);
@@ -113,6 +117,7 @@ function harness(options: HarnessOptions = {}) {
 		},
 	};
 	let renders = 0;
+	const errors: string[] = [];
 	// The composer, wired to the controller the way interactive mode wires it.
 	const editor = new CustomEditor(getEditorTheme());
 	editor.setText(options.draft ?? "");
@@ -125,6 +130,7 @@ function harness(options: HarnessOptions = {}) {
 		focusedAgentId: options.focusedAgentId,
 		editor,
 		ui: { requestRender: () => renders++ },
+		showError: (message: string) => errors.push(message),
 	} as unknown as ConstructorParameters<typeof ComposerPredictionController>[0];
 	const controller = new ComposerPredictionController(ctx, {
 		deadlineMs: options.deadlineMs,
@@ -159,6 +165,7 @@ function harness(options: HarnessOptions = {}) {
 		firstLeafId,
 		reply,
 		fail,
+		errors,
 		/** The user replaces the composer draft. */
 		type: (text: string) => editor.setText(text),
 		/** Paint one composer frame. */
@@ -289,6 +296,34 @@ describe("ComposerPredictionController", () => {
 		expect(controller.choices).toBeUndefined();
 		await reply(2, "latest prediction");
 		expect(controller.choices).toEqual(["latest prediction"]);
+	});
+
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"shows %p from a prediction even after cancellation",
+		async GuardError => {
+			for (const cancelled of [false, true]) {
+				const { controller, fail, errors } = harness();
+				const error = new GuardError("predict the next message");
+				controller.request();
+				if (cancelled) controller.cancel();
+
+				await fail(0, error);
+
+				expect(errors).toEqual([expect.stringContaining(error.message)]);
+				expect(controller.choices).toBeUndefined();
+			}
+		},
+	);
+
+	it("keeps ordinary background prediction cancellation quiet", async () => {
+		const { controller, fail, errors } = harness();
+		controller.request();
+		controller.cancel();
+
+		await fail(0, new DOMException("Prediction cancelled", "AbortError"));
+
+		expect(errors).toEqual([]);
+		expect(controller.choices).toBeUndefined();
 	});
 });
 

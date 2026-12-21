@@ -30,6 +30,10 @@ import { TERMINAL } from "@oh-my-pi/pi-tui";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 
 type AgentEnd = Extract<AgentSessionEvent, { type: "agent_end" }>;
 
@@ -110,6 +114,38 @@ async function nextMacrotask(): Promise<void> {
 }
 
 describe("EventController — run waiting only on background jobs", () => {
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"shows %p when aborting a background wait fails",
+		async GuardError => {
+			const { ctx, drain, abort } = makeWaitingContext(["bg_1"]);
+			const controller = new EventController(ctx);
+			await controller.handleEvent(asyncWaitEnd());
+			const error = new GuardError("stop waiting for background work");
+			abort.mockRejectedValueOnce(error);
+
+			await controller.stopAwaitingAsyncWork();
+
+			expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining(error.message));
+			expect(controller.isAwaitingAsyncWork()).toBe(false);
+			drain();
+			await nextMacrotask();
+		},
+	);
+
+	it("keeps ordinary abort failures quiet while retiring the background wait", async () => {
+		const { ctx, drain, abort } = makeWaitingContext(["bg_1"]);
+		const controller = new EventController(ctx);
+		await controller.handleEvent(asyncWaitEnd());
+		abort.mockRejectedValueOnce(new DOMException("Cancelled", "AbortError"));
+
+		await controller.stopAwaitingAsyncWork();
+
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(controller.isAwaitingAsyncWork()).toBe(false);
+		drain();
+		await nextMacrotask();
+	});
+
 	it("names the waited-on jobs on the working row, then hands the row back to a woken run", async () => {
 		const { ctx } = makeWaitingContext(["bg_1", "bg_2"]);
 		const setWorkingMessage = vi.spyOn(ctx, "setWorkingMessage");
