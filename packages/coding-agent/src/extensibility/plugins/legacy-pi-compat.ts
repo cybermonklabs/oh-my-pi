@@ -6258,8 +6258,10 @@ function isKeyOfLoad(load: LegacyPiLoad, specifier: string): boolean {
  * request's own, which Bun gives with each call, and `site` an `import()`'s
  * place in the text Bun runs. A key the load made gets itself, a graph file of
  * the load its key, a host-served package its host copy, a typed import the
- * load's key for it ({@link typedImportKey}) and `node:module` the load's own;
- * null is Bun's own resolution.
+ * load's key for it ({@link typedImportKey}), `node:module` the load's own and
+ * an owned `require` of a file outside the graph the record that a `require`
+ * of its plain path from code that no load owns binds
+ * ({@link unownedRequireAnswer}); null is Bun's own resolution.
  */
 function resolveForLoad(
 	load: LegacyPiLoad,
@@ -6273,7 +6275,8 @@ function resolveForLoad(
 	const importerPath = realpathOrSelf(splitLoadKey(referrer).sourcePath);
 	if (user !== null) {
 		const target = realpathOrSelf(user);
-		return load.graph.modules.has(target) ? { key: loadRecordKey(load, target) } : null;
+		if (load.graph.modules.has(target)) return { key: loadRecordKey(load, target) };
+		return mode === "require" ? unownedRequireAnswer(target) : null;
 	}
 	if (isKeyOfLoad(load, specifier)) return { key: specifier };
 	if (isNodeModuleName(specifier)) return type === null ? { boundModule: true } : null;
@@ -6338,8 +6341,10 @@ function resolveImportInLoad(
 /**
  * The key of the graph file that an owned `require` from `basePath` in `load`
  * reaches, as the loader resolves a `require()` target
- * ({@link resolveExtensionCommonJsRequire}). A key the load pinned never gets
- * here ({@link isKeyOfLoad}), and the loader splits no other specifier.
+ * ({@link resolveExtensionCommonJsRequire}); for a target outside the graph,
+ * the record that a `require` of its plain path from code that no load owns
+ * binds ({@link unownedRequireAnswer}). A key the load pinned never gets here
+ * ({@link isKeyOfLoad}), and the loader splits no other specifier.
  */
 function resolveRequireInLoad(load: LegacyPiLoad, specifier: string, basePath: string): Resolved | null {
 	let target: string | null;
@@ -6350,7 +6355,18 @@ function resolveRequireInLoad(load: LegacyPiLoad, specifier: string, basePath: s
 	}
 	if (target === null || !path.isAbsolute(target)) return null;
 	const physical = realpathOrSelf(target);
-	return load.graph.modules.has(physical) ? { key: loadRecordKey(load, physical) } : null;
+	return load.graph.modules.has(physical) ? { key: loadRecordKey(load, physical) } : unownedRequireAnswer(physical);
+}
+
+/**
+ * Where an owned `require` of `target`, a file outside its load's graph, goes:
+ * Bun's own `require` asks the plain table's `record` only for a `require` that
+ * no load owns, so this answers the key that `record` gives for a path the
+ * plain table holds ({@link unownedRecordKey}), and null, Bun's own load of
+ * the path, for any other.
+ */
+function unownedRequireAnswer(target: string): Resolved | null {
+	return keptGraphModules.has(target) && !isCanonicalHostFile(target) ? unownedRecordKey(target) : null;
 }
 
 /**
