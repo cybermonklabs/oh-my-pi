@@ -5456,12 +5456,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const captureSettings = requestSettings();
 				const optIn = cfgCaptureProviderRequests.provenance(captureSettings);
 				const destinationSource = cfgProviderCaptureDestination.provenance(captureSettings);
-				const destination = destinationSource === "global" || destinationSource === "overlay"
-					? cfgProviderCaptureDestination.get(captureSettings)
-					: undefined;
-				const capture = (optIn === "global" || optIn === "overlay") && cfgCaptureProviderRequests.get(captureSettings)
-					? new ProviderRequestCaptureTurn(sessionManager, destination ?? "")
-					: undefined;
+				const destination =
+					destinationSource === "global" || destinationSource === "overlay"
+						? cfgProviderCaptureDestination.get(captureSettings)
+						: undefined;
+				const capture =
+					(optIn === "global" || optIn === "overlay") && cfgCaptureProviderRequests.get(captureSettings)
+						? new ProviderRequestCaptureTurn(sessionManager, destination ?? "")
+						: undefined;
 				requestCaptureTurn = capture;
 				const markDispatched = () => {
 					capture?.beginAttempt();
