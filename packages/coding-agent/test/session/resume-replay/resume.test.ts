@@ -355,14 +355,14 @@ test.skipIf(!manifestFile)(
 			} catch (error) {
 				if (!isEnoent(error)) throw error;
 			}
-			const verdict = verdictForReceipts({ manifest, receipts, baselineReceipts, generatedReceipt });
+			const verdictInput = { manifest, receipts, baselineReceipts, generatedReceipt };
+			const verdict = verdictForReceipts(verdictInput);
 			if ((await savedSources(root, manifest)) !== sourceDigest) throw new Error("replay-source-changed");
 			const ended = await replayRunIdentity({ control, developmentSubset: subset, legionRoot });
 			if (JSON.stringify(ended) !== JSON.stringify(identity)) throw new Error("replay-tree-changed");
-			await Bun.write(
-				path.join(root, "verdict.json"),
-				JSON.stringify(subset ? { developmentSubset: subset, ...verdict } : verdict),
-			);
+			// report.sh (run.sh's last step) works the verdict out again from this file, so it holds all the verdict read.
+			await Bun.write(path.join(root, "replay-input.json"), JSON.stringify(verdictInput));
+			await Bun.write(path.join(root, "verdict.json"), JSON.stringify(verdict));
 			if (control !== "") {
 				expect(verdict.control?.other).toEqual([]);
 				expect(verdict.control?.counted).toBe(true);

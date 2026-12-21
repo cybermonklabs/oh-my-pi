@@ -1506,6 +1506,7 @@ export function verdictForReceipts(input: ReplayReceiptInput): ReplayVerdict {
 	if (control && control.predictedCount === 0) failures.push({ code: "control-predicted-code-missing", stop: -1 });
 	else if (control && control.other.length > 0) failures.push({ code: "control-failed-other", stop: -1 });
 	return {
+		...(subset && { developmentSubset: subset }),
 		status: failures.length ? "fail" : decisionRequired ? "decision-required" : "pass",
 		failures,
 		eligibleCompactions: eligible.length,

@@ -686,6 +686,8 @@ export interface ReplayCompactionProof {
 }
 
 export interface ReplayVerdict {
+	/** The stops a development run replayed; absent where it replayed every eligible stop. */
+	developmentSubset?: number[];
 	status: "pass" | "fail" | "decision-required";
 	failures: ReplayFailure[];
 	eligibleCompactions: number;

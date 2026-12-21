@@ -1217,6 +1217,39 @@ describe("replay verdict admission", () => {
 			digest: expect.stringMatching(/^[0-9a-f]{64}$/),
 		});
 	});
+	it("reports a development control run's saved input and verdict through the real CLI", async () => {
+		const input = await fixture();
+		const run: ReplayRunIdentity = { ...finalRun(), control: "range-from-zero", developmentSubset: [1] };
+		const clean = await evaluateReplayStop({ ...input, stop: 1, run: finalRun() });
+		const { receiptDigest: _bound, ...body } = {
+			...(await evaluateReplayStop({ ...input, stop: 1, run })),
+			failures: [{ code: "database-part-outside-permission", stop: 1, way: "partial" as const, call: "read:7" }],
+		};
+		const saved = {
+			manifest: input.manifest,
+			receipts: [{ ...body, receiptDigest: sha256(JSON.stringify(body)) }],
+			baselineReceipts: [clean],
+			generatedReceipt: generatedReceipt(input.manifest, run, []),
+		};
+		const verdict = verdictForReceipts(saved);
+		expect(verdict).toMatchObject({ developmentSubset: [1], status: "fail", control: { counted: true } });
+		await Bun.write(path.join(input.manifest.runDir, "replay-input.json"), JSON.stringify(saved));
+		await Bun.write(path.join(input.manifest.runDir, "verdict.json"), JSON.stringify(verdict));
+		const child = Bun.spawn(["sh", path.join(import.meta.dir, "report.sh"), input.manifest.runDir], {
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const output = await new Response(child.stdout).text();
+		expect(await new Response(child.stderr).text()).toBe("");
+		// A control run's own codes are among its verdict's failures, so its report exits as a failed verdict does.
+		expect(await child.exited).toBe(1);
+		expect(JSON.parse(output.split("\n")[0]!)).toMatchObject({
+			kind: "verdict",
+			status: "fail",
+			digest: sha256(JSON.stringify(verdict)),
+			control: { counted: true },
+		});
+	});
 	it("does not let a smoke result qualify as the ten-stop acceptance check", async () => {
 		const input = await fixture();
 		input.manifest.purpose = "acceptance";
