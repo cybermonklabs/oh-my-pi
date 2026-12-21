@@ -34,6 +34,7 @@ import { assertBunCanImport } from "../module-path";
 import {
 	bunLoader,
 	type Contents,
+	type ImportSite,
 	type LoadTable,
 	nativeOnlyResolveHook,
 	type Resolved,
@@ -6146,14 +6147,24 @@ interface LegacyPiLoad {
 	readonly ownerKey: string;
 	/** What the load's table keeps of the texts that Bun runs under each of its keys ({@link recordLoadText}). */
 	readonly texts: Map<string, LoadText>;
+	/** The bare and `#imports` imports of each ES graph file, as the load's walk found them ({@link walkPackageImports}). */
+	readonly packageImports: ReadonlyMap<string, WalkPackageImports>;
 }
 
 /** What a load's table keeps of the texts that Bun runs under one of its keys. */
 interface LoadText {
-	/** The analysis of the newest text, whose literal imports `table.resolve` reads ({@link resolveImportInLoad}). */
-	analysis: ExtensionSourceAnalysis | null;
 	/** The stack-trace positions of each text's owned `process.getBuiltinModule` calls, by its number. */
 	readonly sites: Map<number, ReadonlySet<string>>;
+}
+
+/**
+ * A graph file's bare and `#imports` imports, as static discovery finds them:
+ * the specifiers of its static imports, and the stack-trace position of each
+ * literal `import()` call, which Bun gives `table.resolve` as the call's site.
+ */
+interface WalkPackageImports {
+	readonly statics: ReadonlySet<string>;
+	readonly literalCalls: ReadonlySet<string>;
 }
 
 const legacyPiLoads = new Map<string, LegacyPiLoad>();
@@ -6233,10 +6244,11 @@ function isKeyOfLoad(load: LegacyPiLoad, specifier: string): boolean {
  * `table.resolve` of `load`: where an import in the own text of one of its
  * modules goes, or, for an owned `require` ({@link requireOwned}), where that
  * `require` goes, once the user's resolve hooks answered `user`; `mode` is the
- * request's own, which Bun gives with each call. A key the load made gets
- * itself, a graph file of the load its key, a host-served package its host
- * copy, a typed import the load's key for it ({@link typedImportKey}) and
- * `node:module` the load's own; null is Bun's own resolution.
+ * request's own, which Bun gives with each call, and `site` an `import()`'s
+ * place in the text Bun runs. A key the load made gets itself, a graph file of
+ * the load its key, a host-served package its host copy, a typed import the
+ * load's key for it ({@link typedImportKey}) and `node:module` the load's own;
+ * null is Bun's own resolution.
  */
 function resolveForLoad(
 	load: LegacyPiLoad,
@@ -6245,6 +6257,7 @@ function resolveForLoad(
 	type: string | null,
 	user: string | null,
 	mode: ResolveMode,
+	site: ImportSite | null,
 ): Resolved | null {
 	const importerPath = realpathOrSelf(splitLoadKey(referrer).sourcePath);
 	if (user !== null) {
@@ -6258,7 +6271,7 @@ function resolveForLoad(
 	if (hostCopy !== null) return hostCopyAnswer(hostCopy, load);
 	return mode === "require"
 		? resolveRequireInLoad(load, specifier, importerPath)
-		: resolveImportInLoad(load, specifier, importerPath, type);
+		: resolveImportInLoad(load, specifier, importerPath, type, site);
 }
 
 /**
@@ -6267,27 +6280,29 @@ function resolveForLoad(
  * key for a typed import of the file ({@link typedImportKey}). A bare or
  * `#imports` target outside the graph keeps the loader's own resolution; a
  * relative non-source target of a tagged importer gets the key that a typed
- * import of it gets.
+ * import of it gets. A package root with no `exports` map gets its `module`
+ * target for a static import and for an `import()` whose site is a literal
+ * call that the load's walk found, and its native target for any other
+ * `import()`: one with no site is taken for the importer's static import of
+ * the same specifier where the walk found one.
  */
 function resolveImportInLoad(
 	load: LegacyPiLoad,
 	specifier: string,
 	importerPath: string,
 	type: string | null,
+	site: ImportSite | null,
 ): Resolved | null {
 	if (type !== null && NATIVE_ASSET_TYPES.has(type)) {
 		const target = nativeAssetTarget(specifier, importerPath);
 		if (target) return keyed(typedImportKey(load, target));
 	}
 	if (specifier.startsWith("#") || isBareExtensionDependencySpecifier(specifier)) {
-		// Bun does not say whether an import() was literal, so the importer's own
-		// text does: a computed one takes the native target of a package root.
+		const walked = load.packageImports.get(importerPath);
 		const literal =
-			load.texts
-				.get(loadRecordKey(load, importerPath))
-				?.analysis?.references.some(
-					reference => reference.kind === "import" && reference.specifier === specifier,
-				) ?? true;
+			site === null
+				? walked?.statics.has(specifier) === true
+				: walked?.literalCalls.has(`${site.line}:${site.column}`) === true;
 		const target = resolveGraphImport(specifier, importerPath, literal ? "module-first" : "native");
 		return target === null ? null : keyed(keyInLoad(load, realpathOrSelf(target)));
 	}
@@ -6367,7 +6382,7 @@ function loadForLoad(load: LegacyPiLoad, key: string, user: Contents | null, tex
 
 /**
  * Keep what `load`'s table needs of text number `text` of `key`, the text Bun
- * runs: its analysis, the positions of its owned calls and its default shape.
+ * runs: the positions of its owned calls and its default shape.
  */
 function recordLoadText(load: LegacyPiLoad, key: string, text: number, source: string): void {
 	const { sourcePath } = splitLoadKey(key);
@@ -6379,10 +6394,9 @@ function recordLoadText(load: LegacyPiLoad, key: string, text: number, source: s
 	}
 	let kept = load.texts.get(key);
 	if (!kept) {
-		kept = { analysis, sites: new Map() };
+		kept = { sites: new Map() };
 		load.texts.set(key, kept);
 	}
-	kept.analysis = analysis;
 	kept.sites.set(text, analysis ? ownedCallSites(source, sourcePath, analysis.builtinGetterCalls) : new Set());
 	if (!servedDefaultExports.has(key)) {
 		try {
@@ -6394,17 +6408,30 @@ function recordLoadText(load: LegacyPiLoad, key: string, text: number, source: s
 }
 
 /**
+ * The `line:column` that a stack trace shows for code at `offset` of
+ * `source`: a 1-based line and a 1-based column in UTF-16 units of the file's
+ * text, which a byte-order mark does not move.
+ */
+function stackTracePosition(source: string, offset: number): string {
+	let line = 1;
+	let lineStart = source.charCodeAt(0) === 0xfeff ? 1 : 0;
+	for (const lineBreak of source.slice(0, offset).matchAll(/\r\n?|[\n\u2028\u2029]/g)) {
+		line++;
+		lineStart = lineBreak.index + lineBreak[0].length;
+	}
+	return `${line}:${offset - lineStart + 1}`;
+}
+
+/**
  * The `line:column` that a stack trace shows for each owned call of `source`:
  * JavaScriptCore puts a call's position at its `(`, which Bun maps back through
- * its transpile's source map to the segment before it ({@link calleeSegmentOffset}),
- * as a 1-based line and a 1-based column in UTF-16 units of the file's text.
+ * its transpile's source map to the segment before it ({@link calleeSegmentOffset}).
  */
 function ownedCallSites(source: string, importerPath: string, calls: readonly SourceSpan[]): Set<string> {
 	const sites = new Set<string>();
 	if (calls.length === 0) return sites;
 	const { parseExpression }: typeof BabelParser = require("@babel/parser");
 	const plugins = parserPlugins(importerPath);
-	const bom = source.charCodeAt(0) === 0xfeff ? 1 : 0;
 	for (const call of calls) {
 		let parsed: StructuralAstNode | null;
 		try {
@@ -6415,16 +6442,48 @@ function ownedCallSites(source: string, importerPath: string, calls: readonly So
 		const callee = parsed && isCallNode(parsed) ? asAstNode(parsed.callee) : null;
 		const segment = callee ? calleeSegmentOffset(callee) : null;
 		if (segment === null) continue;
-		const offset = call.start + segment;
-		let line = 1;
-		let lineStart = bom;
-		for (const lineBreak of source.slice(0, offset).matchAll(/\r\n?|[\n\u2028\u2029]/g)) {
-			line++;
-			lineStart = lineBreak.index + lineBreak[0].length;
-		}
-		sites.add(`${line}:${offset - lineStart + 1}`);
+		sites.add(stackTracePosition(source, call.start + segment));
 	}
 	return sites;
+}
+
+/**
+ * The bare and `#imports` imports of an ES graph file that the walk read as
+ * `source` and analysed as `analysis`: the specifiers of its static imports,
+ * and the stack-trace position of each literal `import()` call. JavaScriptCore
+ * puts an `import()` call's position at its `(`, which Bun maps back to the
+ * call's `import` keyword, where the parser starts the call. Null for a file
+ * with neither.
+ */
+function walkPackageImports(
+	source: string,
+	importerPath: string,
+	analysis: ExtensionSourceAnalysis,
+): WalkPackageImports | null {
+	const statics = new Set<string>();
+	const literalStarts = new Set<number>();
+	for (const { kind, specifier, start, dynamic } of analysis.references) {
+		if (kind !== "import" || (!specifier.startsWith("#") && !isBareExtensionDependencySpecifier(specifier))) continue;
+		if (dynamic) literalStarts.add(start);
+		else statics.add(specifier);
+	}
+	const literalCalls = new Set<string>();
+	if (literalStarts.size > 0) {
+		// The stored analysis keeps each literal's span, not its call's.
+		const calls = collectScopedAstNodes(
+			parseExtensionSource(source, importerPath),
+			node =>
+				node.type === "ImportExpression" ||
+				(node.type === "CallExpression" && asAstNode(node.callee)?.type === "Import"),
+		);
+		for (const { node } of calls) {
+			const literal = asAstNode(node.type === "ImportExpression" ? node.source : nodeArgument(node, 0));
+			if (typeof node.start === "number" && typeof literal?.start === "number" && literalStarts.has(literal.start)) {
+				literalCalls.add(stackTracePosition(source, node.start));
+			}
+		}
+	}
+	return statics.size === 0 && literalCalls.size === 0 ? null : { statics, literalCalls };
 }
 
 /**
@@ -6507,7 +6566,8 @@ function registerLoadTable(load: LegacyPiLoad): void {
 	const table: LoadTable = {
 		queries: [`${TAGGED_LOAD_QUERY}=${load.rank}`, `${CONTEXT_LOAD_QUERY}=${load.rank}`],
 		boundModule: boundModuleOf(load),
-		resolve: (specifier, referrer, type, user, mode) => resolveForLoad(load, specifier, referrer, type, user, mode),
+		resolve: (specifier, referrer, type, user, mode, site) =>
+			resolveForLoad(load, specifier, referrer, type, user, mode, site),
 		load: (key, user, text) => loadForLoad(load, key, user, text),
 		require: key => loadBoundRequire(splitLoadKey(key).sourcePath, load),
 		compiled: (key, text, source, ..._reach) => recordLoadText(load, key, text, source),
@@ -7605,10 +7665,13 @@ async function prepareLegacyPiLoad(
 	const graph = await collectExtensionModules(entryRealPath);
 	const { modules, commonJsModules, files } = graph;
 	const ownKinds = new Map<string, ExtensionModuleKind | undefined>();
-	for (const modulePath of modules.keys()) {
+	const packageImports = new Map<string, WalkPackageImports>();
+	for (const [modulePath, source] of modules) {
 		if (!commonJsModules.has(modulePath)) {
 			const ownKind = await ownModuleKind(graph.sources, modulePath);
 			ownKinds.set(modulePath, ownKind === undefined ? undefined : "esm");
+			const imports = walkPackageImports(source, modulePath, await graph.sources.analyze(modulePath));
+			if (imports) packageImports.set(modulePath, imports);
 		}
 	}
 	const load: LegacyPiLoad = {
@@ -7619,6 +7682,7 @@ async function prepareLegacyPiLoad(
 		commonJs: createCommonJsContext(),
 		ownerKey: withLoadKey(stripWindowsExtendedLengthPathPrefix(entryRealPath), null, rank),
 		texts: new Map(),
+		packageImports,
 	};
 	for (const [modulePath, { references, bindings }] of commonJsModules) {
 		const pinned = pinGraphCommonJsSource(

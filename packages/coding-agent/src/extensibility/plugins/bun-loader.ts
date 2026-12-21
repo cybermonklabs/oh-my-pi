@@ -7,7 +7,7 @@
  */
 import type * as BunLoader from "bun:loader";
 
-export type { Contents, LoadTable, Resolved, ResolveMode } from "bun:loader";
+export type { Contents, ImportSite, LoadTable, Resolved, ResolveMode } from "bun:loader";
 
 /** Every capability of `bun:loader` that the extension loader needs. */
 const REQUIRED_CAPABILITIES = [

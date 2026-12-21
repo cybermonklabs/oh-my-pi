@@ -64,6 +64,12 @@ declare module "bun:loader" {
 	 */
 	export type ResolveMode = "require" | "import";
 
+	/**
+	 * Where an `import()` is in a text that a load numbered: the text's number, as `load` numbers texts, and the line
+	 * and column that a stack trace shows for the frame that calls it, as {@link LoadTable.builtin} is asked.
+	 */
+	export type ImportSite = { text: number; line: number; column: number };
+
 	/** One load's answers for the modules that Bun runs under its keys: a key is a path, `?` and one of `queries`. */
 	export interface LoadTable {
 		/** Every query of the load's keys; Bun copies them at `registerLoad`. */
@@ -73,9 +79,13 @@ declare module "bun:loader" {
 		/**
 		 * Where a request of a load goes: an import in the own text of a module under one of `queries`, or a
 		 * {@link requireWithOwner} request of its owner, given the path that the user's `file` `onResolve` hooks
-		 * returned (`user`; null when none matched). `referrer` is the importing module's plain path, or the base of the
-		 * owned `require`; `type` is an import's `type` attribute and `mode` the request's own. Null is Bun's own
-		 * resolution.
+		 * returned (`user`; null when none matched). `specifier` is what the importing text wrote; for an `import()`
+		 * with no `site`, or of a computed specifier, it is the string the call passed. `referrer` is the importing
+		 * module's plain path, or the base of the owned `require`; `type` is an import's `type` attribute and `mode` the
+		 * request's own. `site` is the {@link ImportSite} of an `import()` whose calling frame runs a text of the
+		 * importing module that this load numbered; null for a static import, a `require` and any other `import()`.
+		 * Bun can place a call at a string or a comment before its `import` keyword that itself holds text such as
+		 * `import (//`. Null is Bun's own resolution.
 		 */
 		resolve(
 			specifier: string,
@@ -83,6 +93,7 @@ declare module "bun:loader" {
 			type: string | null,
 			user: string | null,
 			mode: ResolveMode,
+			site: ImportSite | null,
 		): Resolved | null;
 		/**
 		 * What Bun loads for `key`, given the settled decision of the user's `file` hooks for the key's plain path,
