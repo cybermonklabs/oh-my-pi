@@ -81,11 +81,12 @@ export async function executeSend(
 			// roster covers every writer change from before this send, so an
 			// agent that just ended is offered as parked.
 			await lookOnceMore(registry, () => registry.get(to), { sessionFile: sessionFileHint, storage });
-			// The re-scan of this root that offers it outlasted the lookup's
-			// bound: say so, rather than that no such agent exists.
+			// A re-scan of this root that may add it outlasted the lookup's
+			// bound: say that, and neither that no such agent exists nor that
+			// the re-scan will add it.
 			if (root !== undefined && !registry.get(to) && rosterRestorePending(registry, root, to))
 				return coordinationErrorResult(
-					`${to} ended moments ago, and the roster is still restoring its transcript; send again in a moment.`,
+					`No agent "${to}" is in the roster yet, and a roster re-scan that may add it is still running; send again in a moment.`,
 					{ op: "send", from: senderId, to },
 				);
 		}

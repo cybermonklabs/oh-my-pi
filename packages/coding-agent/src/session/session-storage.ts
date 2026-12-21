@@ -1279,7 +1279,8 @@ function notifyWriterClaimChange(): void {
 		try {
 			listener();
 		} catch (err) {
-			logger.debug("Session writer change listener failed", { error: toError(err).message });
+			// A lost report leaves another thread's roster blind to this change.
+			logger.warn("Session writer change listener failed", { error: toError(err).message });
 		}
 	}
 }
