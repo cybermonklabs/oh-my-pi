@@ -93,6 +93,8 @@ function storedFile(file: string): string[] {
 /**
  * A {@link RefusingSqlClient} whose every statement runs `turnsPerStatement` event-loop turns after it is asked,
  * as a networked store answers after other work has run: how many turns a send spans is the store's, not the code's.
+ * The SQLite store sends its transactions as statements through `unsafe` (`BEGIN IMMEDIATE` … `COMMIT`) and calls
+ * `transaction()` for none, so the statements inside them wait too.
  */
 class SlowSqlClient extends RefusingSqlClient {
 	turnsPerStatement = 0;
