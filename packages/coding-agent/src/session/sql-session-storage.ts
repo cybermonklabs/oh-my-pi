@@ -187,8 +187,9 @@ export interface SqlSessionStorageOptions {
 	maxBlobBytes?: number;
 	/**
 	 * Claim the sessions this process writes (`claimSession`,
-	 * `acquireSessionClaim`, `sessionClaimLost`), so a second live process
-	 * that opens one moves to a sibling instead of writing the same journal.
+	 * `acquireSessionClaim`, `sessionClaimLost`), so a second live process, or
+	 * a second store of this process on the same database, that opens one
+	 * moves to a sibling instead of writing the same journal.
 	 * On PostgreSQL and MySQL a claim is a row of {@link leaseTable} that a
 	 * heartbeat keeps fresh and that every content write checks in its own
 	 * transaction; on a SQLite file it is an OS lock the kernel drops when
@@ -3880,21 +3881,25 @@ interface LeaseClaim {
 	validUntil: number;
 	/** How long the claim statement waits for another transaction's lock of the lease row (see {@link LEASE_CLAIM_LOCK_BOUND_MS}). */
 	readonly lockBoundMs: number;
-	/** A SQLite claim's OS lock, shared with every store of this process on that database file. */
+	/** A SQLite claim's OS lock: this store's alone among the stores of this process (see {@link sqliteLocks}). */
 	readonly lock: SqliteLock | undefined;
 	/** The release of this session's previous claim, in flight when this one was made: its delete lands first. */
 	readonly after: Promise<void> | undefined;
 	readonly listeners: Set<() => void>;
 }
 
-/** One OS lock of a SQLite session claim, counted across this process's stores. */
+/** One OS lock of a SQLite session claim, which one store of this process holds. */
 interface SqliteLock {
 	readonly key: string;
 	readonly lease: FileLockHandle;
-	holders: number;
 }
 
-/** SQLite claims' OS locks by database file and session id, shared by every store of this process. */
+/**
+ * The OS locks of the SQLite claims this process holds, by database file
+ * identity and session id. The kernel lock refuses only another process, so
+ * a claim of another store of this process meets the holder's entry here and
+ * is refused as another process's claim is.
+ */
 const sqliteLocks = new Map<string, SqliteLock>();
 
 /**
@@ -4207,9 +4212,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * Register a claim of `sessionId` at `file` and start its claim statement
-	 * unless this store already claimed the session; `null` when a SQLite
-	 * claim's OS lock is held by another process. `onLost` is called when the
-	 * claim is found lost, at once when it already is.
+	 * unless this store already claimed the session; `null` when another
+	 * process, or another store of this process, holds a SQLite claim's OS
+	 * lock. `onLost` is called when the claim is found lost, at once when it
+	 * already is.
 	 */
 	claim(
 		sessionId: string,
@@ -4270,10 +4276,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Claim `sessionId` at `file` and wait for the answer: the claim when it
 	 * is held, `null` when `file` holds another session or another holder has
 	 * the session. On a SQLite file, whose claim is an OS lock, the claim of
-	 * a lock another process holds keeps trying it until
-	 * {@link SQLITE_CLAIM_RELEASE_WINDOW_MS} after the claim began, so a
-	 * holder that lets the session go meanwhile does not move it: the store
-	 * tries again every {@link SQLITE_CLAIM_RETRY_MS}, never past `waitMs`.
+	 * a lock another process, or another store of this process, holds keeps
+	 * trying it until {@link SQLITE_CLAIM_RELEASE_WINDOW_MS} after the claim
+	 * began, so a holder that lets the session go meanwhile does not move it:
+	 * the store tries again every {@link SQLITE_CLAIM_RETRY_MS}, never past
+	 * `waitMs`.
 	 * A SQLite claim waits about that long at
 	 * most, and `onWait` never hears a holder there, since the lock names
 	 * none. Elsewhere, with `waitMs`, a holder's lease is read again every
@@ -4301,7 +4308,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const lockBound = options.waitMs === undefined ? LEASE_CLAIM_LOCK_BOUND_MS : deadline - performance.now();
 			const claim = this.claim(sessionId, file, options.onLost, lockBound);
 			if (!claim) {
-				// Only a SQLite claim's OS lock refuses here: another process holds it, and may be letting it go.
+				// Only a SQLite claim's OS lock refuses here: another process or another store of this one holds it, and
+				// may be letting it go.
 				const left = lockDeadline - performance.now();
 				if (left <= 0) return null;
 				await Bun.sleep(Math.min(SQLITE_CLAIM_RETRY_MS, left));
@@ -4565,29 +4573,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 	}
 
-	/** Take the SQLite OS lock of `sessionId`, or share this process's; `null` while another process holds it. */
+	/** Take the SQLite OS lock of `sessionId`; `null` while another store of this process or another process holds it. */
 	#takeSqliteLock(sessionId: string): SqliteLock | null {
 		const key = `${sqliteFileIdentity(this.#sqliteFile ?? "", false)}\n${sessionId}`;
-		let lock = sqliteLocks.get(key);
-		if (!lock) {
-			let lease: FileLockHandle | null;
-			try {
-				lease = tryAcquireSessionLease(key);
-			} catch (err) {
-				// As a file claim that cannot be probed: counts as held, guards nothing.
-				logger.debug("SqlSessionStorage could not take a session lock", { sessionId, error: toError(err).message });
-				lease = { release: () => {} };
-			}
-			if (!lease) return null;
-			lock = { key, lease, holders: 0 };
-			sqliteLocks.set(key, lock);
+		// This store takes a lock only for a session it has no claim of, so an entry is another store's.
+		if (sqliteLocks.has(key)) return null;
+		let lease: FileLockHandle | null;
+		try {
+			lease = tryAcquireSessionLease(key);
+		} catch (err) {
+			// As a file claim that cannot be probed: counts as held, and keeps out only this process's other stores.
+			logger.debug("SqlSessionStorage could not take a session lock", { sessionId, error: toError(err).message });
+			lease = { release: () => {} };
 		}
-		lock.holders++;
+		if (!lease) return null;
+		const lock = { key, lease };
+		sqliteLocks.set(key, lock);
 		return lock;
 	}
 
 	#releaseSqliteLock(lock: SqliteLock): void {
-		if (--lock.holders > 0) return;
 		if (sqliteLocks.get(lock.key) === lock) sqliteLocks.delete(lock.key);
 		lock.lease.release();
 	}
