@@ -1245,12 +1245,13 @@ async function waitForRosterCovering(
 }
 
 /**
- * Whether the re-scan of `rootSessionFile`'s roster that is pending now is to
+ * Whether the re-scan of `rootSessionFile`'s roster that is pending now may
  * offer `id`: `id` has no ref, that roster refused its transcript while a
  * holder elsewhere (another process, or another thread of this one) ran it,
  * the transcript is still there and free now, and the re-scan has not
- * settled. A lookup that missed `id` past its bound can then say to try
- * again, rather than that no such agent exists.
+ * settled. The re-scan still decides whether it offers it (a transcript
+ * with only a header is not offered). A lookup that missed `id` past its
+ * bound can then say to try again, rather than that no such agent exists.
  */
 export function rosterRestorePending(registry: AgentRegistryApi, rootSessionFile: string, id: string): boolean {
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
