@@ -53,6 +53,7 @@ function createCwdContext(sourceDir: string, isStreaming = false, showImages = t
 		session: {
 			isStreaming,
 			executeBash,
+			relocateSession: <T>(relocation: () => Promise<T>): Promise<T> => relocation(),
 			moveSession: vi.fn(async (cwd: string) => {
 				state.cwd = cwd;
 				state.artifactCwd = cwd;

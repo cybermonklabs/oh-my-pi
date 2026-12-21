@@ -1863,23 +1863,28 @@ export class CommandController {
 		if (this.ctx.sessionManager.isHistoryLoaded?.() === false) await this.ctx.sessionManager.loadHistory();
 
 		const previousState = this.ctx.sessionManager.captureState();
-		try {
-			await this.ctx.session.moveSession(resolvedPath);
-		} catch (err) {
-			this.ctx.showError(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
-			return false;
-		}
-		let applied = false;
-		try {
-			applied = await this.ctx.applyCwdChange(resolvedPath);
-		} catch (error) {
-			await this.#restoreAfterMoveFailure(previousState, error);
-			return false;
-		}
-		if (!applied) {
-			await this.#restoreAfterMoveFailure(previousState);
-			return false;
-		}
+		// One relocation through the rollback below: nothing new writes under the session's directory until it settles.
+		const moved = await this.ctx.session.relocateSession(async () => {
+			try {
+				await this.ctx.session.moveSession(resolvedPath);
+			} catch (err) {
+				this.ctx.showError(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
+				return false;
+			}
+			let applied = false;
+			try {
+				applied = await this.ctx.applyCwdChange(resolvedPath);
+			} catch (error) {
+				await this.#restoreAfterMoveFailure(previousState, error);
+				return false;
+			}
+			if (!applied) {
+				await this.#restoreAfterMoveFailure(previousState);
+				return false;
+			}
+			return true;
+		});
+		if (!moved) return false;
 
 		this.ctx.updateEditorBorderColor();
 		await this.ctx.reloadTodos();

@@ -38,6 +38,7 @@ import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-h
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { type SessionStorage, sessionTreeStorage } from "../session/session-storage";
+import { startSubagentRun } from "../session/subagent-start-gate";
 import { listTranscriptTree } from "../session/session-transcript-tree";
 import { AUTO_THINKING, type TaskEffort } from "@oh-my-pi/pi-tui/thinking";
 import type { AcceptedModelAlias, ToolSession } from "../tools";
@@ -1138,7 +1139,18 @@ function describeSalvagedWork(result: SingleResult): string {
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
-	const lease = await leaseArtifacts(request.session, request.invocationKind);
+	// Every new subagent run takes its directory here: a move of the session's directory holds it until the move is
+	// over, and from here to its end it is a live child of the session, which refuses such a move.
+	const endRun = request.session.sessionManager
+		? await startSubagentRun(request.session.sessionManager, request.signal)
+		: undefined;
+	let lease: ArtifactLease;
+	try {
+		lease = await leaseArtifacts(request.session, request.invocationKind);
+	} catch (error) {
+		endRun?.();
+		throw error;
+	}
 	const cleanupArtifacts = (): Promise<void> => removeTemporaryLease(lease);
 	// A seance's temporary artifacts end with its agent, but this run's end
 	// still publishes its result there: a release of the agent as its run
@@ -1294,6 +1306,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			{ cause: error, result: settled },
 		);
 	} finally {
+		endRun?.();
 		// The merge and the nested-patch apply are over: a held peer message may
 		// now wake a turn in the worktree.
 		releaseIrcWakes?.();
