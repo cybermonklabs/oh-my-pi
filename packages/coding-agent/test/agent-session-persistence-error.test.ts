@@ -1,13 +1,19 @@
-import { afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, RETRY_REPLACED_TURN_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
@@ -259,5 +265,148 @@ describe("AgentSession persistence failure context", () => {
 				message => message.role === "custom" && message.customType === "session-persistence-error",
 			),
 		).toBe(false);
+	});
+});
+
+describe("AgentSession message_end persistence history failures", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	/** The error notices of one prompt whose assistant message's write throws `kind`'s error. */
+	async function promptWithFailedWrite(kind: "fence" | "revoked", emissionFails: boolean) {
+		const mock = createMockModel({ provider: "openai", id: "gpt-test", responses: [{ content: ["acknowledged"] }] });
+		const sessionManager = SessionManager.inMemory("/cwd");
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("openai", "test-key");
+		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false });
+		const modelRegistry = new ModelRegistry(authStorage);
+		const extensionRunner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			"/cwd",
+			sessionManager,
+			modelRegistry,
+			undefined,
+			settings,
+		);
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const session = new AgentSession({ agent, sessionManager, settings, modelRegistry, extensionRunner });
+		const error =
+			kind === "fence"
+				? new SessionHistoryNotLoadedError("store the assistant message")
+				: new HistoryGuardRevokedError("store the assistant message");
+		const append = sessionManager.appendMessage.bind(sessionManager);
+		vi.spyOn(sessionManager, "appendMessage").mockImplementation(message => {
+			if (message.role === "assistant") throw error;
+			return append(message);
+		});
+		if (emissionFails) {
+			vi.spyOn(extensionRunner, "hasHandlers").mockImplementation(type => type === "message_end");
+			vi.spyOn(extensionRunner, "emit").mockImplementation(async event => {
+				if (event.type === "message_end" && event.message.role === "assistant") throw new Error("emission failed");
+				return undefined as never;
+			});
+		}
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.level === "error") notices.push(event.message);
+		});
+		try {
+			await session.prompt("continue the task").catch(() => {});
+			await session.waitForIdle();
+			return { error, notices };
+		} finally {
+			await session.dispose();
+			authStorage.close();
+		}
+	}
+
+	// If this regresses, agent-core's fire-and-forget event delivery only logs the session handler's rejection.
+	it.each(["fence", "revoked"] as const)("reports a %s from the message's write at the event boundary", async kind => {
+		const { error, notices } = await promptWithFailedWrite(kind, false);
+		expect(notices).toEqual([`Handling the agent's message_end event failed: ${error.message}`]);
+	});
+
+	// If this regresses, a fence or an ended guard the message's write meets is only logged while the emission's
+	// error is thrown.
+	it.each(["fence", "revoked"] as const)(
+		"reports a %s from the message's write beside a failed emission",
+		async kind => {
+			const { error, notices } = await promptWithFailedWrite(kind, true);
+			expect(notices).toEqual([`Persisting a message failed: ${error.message}`]);
+		},
+	);
+});
+
+describe("AgentSession retry records meeting a history failure", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	// If this regresses, the record of a turn the retry dropped from the live context fails with only a debug log.
+	it.each(["fence", "revoked"] as const)("reports a %s from recording the turn a retry dropped", async kind => {
+		const mock = createMockModel({
+			provider: "openai",
+			id: "gpt-test",
+			responses: [
+				{
+					// A visible text block would make the failed turn replay-unsafe, and the retry would not run.
+					content: [{ type: "thinking", thinking: "Transient failure." }],
+					stopReason: "error",
+					errorMessage: "503 service unavailable: overloaded_error",
+				},
+				{ content: ["recovered"] },
+			],
+		});
+		const sessionManager = SessionManager.inMemory("/cwd");
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("openai", "test-key");
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": true,
+			"retry.maxRetries": 2,
+			"retry.baseDelayMs": 1,
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager,
+			settings,
+			modelRegistry: new ModelRegistry(authStorage),
+		});
+		const error =
+			kind === "fence"
+				? new SessionHistoryNotLoadedError("record a retried turn")
+				: new HistoryGuardRevokedError("record a retried turn");
+		const append = sessionManager.appendCustomEntry.bind(sessionManager);
+		vi.spyOn(sessionManager, "appendCustomEntry").mockImplementation((customType, data) => {
+			if (customType === RETRY_REPLACED_TURN_ENTRY_TYPE) throw error;
+			return append(customType, data);
+		});
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.level === "error") notices.push(event.message);
+		});
+		try {
+			await session.prompt("continue the task");
+			await session.waitForIdle();
+
+			expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			expect(notices).toEqual([`Recording a dropped turn failed: ${error.message}`]);
+		} finally {
+			await session.dispose();
+			authStorage.close();
+		}
 	});
 });

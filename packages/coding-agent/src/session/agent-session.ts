@@ -3799,6 +3799,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			appendSessionMessage: message => this.#appendSessionMessage(message),
 			persistedAssistantEntryId: message => (message as PersistedAssistantMessage)[kPersistedSessionEntryId],
 			sessionMessageAlreadyPersisted: message => this.#sessionMessageAlreadyPersisted(message),
+			reportDetachedHistoryFailure: (work, error) => this.#reportDetachedHistoryFailure(work, error),
 			resolveActiveEditMode: () => this.#tools.resolveActiveEditMode(),
 			syncAfterModelChange: (previousEditMode, previousModel, options) =>
 				this.#tools.syncAfterModelChange(previousEditMode, previousModel, options),
@@ -4246,6 +4247,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			persistAppendedMessage: message => this.#persistAppendedMessage(message),
 			recordDroppedTurn: message => {
 				this.#recovery.recordDroppedTurn(message).catch(error => {
+					if (isHistoryGuardFailure(error)) {
+						this.#reportDetachedHistoryFailure("Recording a dropped turn", error);
+						return;
+					}
 					logger.warn("Recording a dropped turn failed", { error: String(error) });
 				});
 			},
@@ -6505,7 +6510,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const processing = this.#dispatchAgentEvent(event);
 		this.#inFlightEventHandlers.add(processing);
-		void processing.finally(() => this.#inFlightEventHandlers.delete(processing)).catch(() => {});
+		void processing
+			.finally(() => this.#inFlightEventHandlers.delete(processing))
+			.catch(error => {
+				// agent-core delivers events fire-and-forget and only logs a handler's rejection.
+				if (isHistoryGuardFailure(error)) {
+					this.#reportDetachedHistoryFailure(`Handling the agent's ${event.type} event`, error);
+				}
+			});
 		return processing;
 	};
 
@@ -7449,9 +7461,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					try {
 						await messageEndPersistence;
 					} catch (persistenceError) {
-						logger.warn("Failed to persist message after session event emission failed", {
-							error: String(persistenceError),
-						});
+						if (isHistoryGuardFailure(persistenceError)) {
+							this.#reportDetachedHistoryFailure("Persisting a message", persistenceError);
+						} else {
+							logger.warn("Failed to persist message after session event emission failed", {
+								error: String(persistenceError),
+							});
+						}
 					}
 				}
 				throw error;

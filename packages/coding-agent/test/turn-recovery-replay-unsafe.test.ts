@@ -116,6 +116,9 @@ function createHost(
 		waitForSessionMessagePersistence: async () => {},
 		appendSessionMessage: () => {},
 		sessionMessageAlreadyPersisted: () => false,
+		reportDetachedHistoryFailure: (_work, error) => {
+			throw error;
+		},
 		resolveActiveEditMode: () => "hashline",
 		syncAfterModelChange: async () => {},
 		resetCurrentResponsesProviderSession: () => {},

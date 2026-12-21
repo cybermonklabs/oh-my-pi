@@ -17,7 +17,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, RETRY_REPLACED_TURN_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	HistoryGuardRevokedError,
 	SessionHistoryNotLoadedError,
@@ -280,56 +280,76 @@ describe("TTSR reminders on bridged tool calls", () => {
 	});
 });
 
-describe("TTSR appended-message persistence", () => {
+describe("TTSR session writes meeting a history failure", () => {
+	/**
+	 * One prompt whose first reply trips a text rule, so TTSR interrupts it and continues with the rule injected,
+	 * while the writes `spy` selects throw `kind`'s error.
+	 */
+	async function interruptWithFailedWrite(
+		kind: "fence" | "revoked",
+		contextMode: "keep" | "discard",
+		spy: (manager: SessionManager, error: Error) => void,
+	) {
+		using dir = TempDir.createSync("@pi-ttsr-persistence-guard-");
+		const manager = SessionManager.inMemory(dir.path());
+		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false });
+		const mock = createMockModel({ responses: [{ content: ["FORBIDDEN_TOKEN"] }, { content: ["Done"] }] });
+		const ttsrManager = new TtsrManager({ enabled: true, contextMode, interruptMode: "always", repeatMode: "once" });
+		ttsrManager.addRule({ ...RULE, interruptMode: "always", scope: ["text"] });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [] },
+			streamFn: mock.stream,
+			convertToLlm,
+		});
+		const session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry, ttsrManager });
+		const error =
+			kind === "fence"
+				? new SessionHistoryNotLoadedError("record a TTSR write")
+				: new HistoryGuardRevokedError("record a TTSR write");
+		spy(manager, error);
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.level === "error") notices.push(event.message);
+		});
+		try {
+			await session.prompt("Describe the token.");
+			await session.waitForIdle();
+			const injected = agent.state.messages.some(
+				message => message.role === "custom" && message.customType === "ttsr-injection",
+			);
+			return { error, notices, injected };
+		} finally {
+			vi.restoreAllMocks();
+			await session.dispose();
+		}
+	}
+
 	it.each(["fence", "revoked"] as const)(
 		"reports a %s instead of losing the appended injection's failure",
 		async kind => {
-			using dir = TempDir.createSync("@pi-ttsr-persistence-guard-");
-			const manager = SessionManager.inMemory(dir.path());
-			const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false });
-			const mock = createMockModel({ responses: [{ content: ["FORBIDDEN_TOKEN"] }, { content: ["Done"] }] });
-			const ttsrManager = new TtsrManager({
-				enabled: true,
-				contextMode: "keep",
-				interruptMode: "always",
-				repeatMode: "once",
+			const { error, notices, injected } = await interruptWithFailedWrite(kind, "keep", (manager, failure) => {
+				const append = manager.appendCustomMessageEntry.bind(manager);
+				vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation((...args) => {
+					if (args[0] === "ttsr-injection") throw failure;
+					return append(...args);
+				});
 			});
-			ttsrManager.addRule({ ...RULE, interruptMode: "always", scope: ["text"] });
-			const agent = new Agent({
-				getApiKey: () => "test-key",
-				initialState: { model: mock.model, systemPrompt: ["Test"], tools: [] },
-				streamFn: mock.stream,
-				convertToLlm,
-			});
-			const session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry, ttsrManager });
-			const error =
-				kind === "fence"
-					? new SessionHistoryNotLoadedError("persist an appended injection")
-					: new HistoryGuardRevokedError("persist an appended injection");
-			const append = manager.appendCustomMessageEntry.bind(manager);
-			const failure = vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation((...args) => {
-				if (args[0] === "ttsr-injection") throw error;
-				return append(...args);
-			});
-			const notices: string[] = [];
-			session.subscribe(event => {
-				if (event.type === "notice" && event.level === "error") notices.push(event.message);
-			});
-			try {
-				await session.prompt("Describe the token.");
-				await session.waitForIdle();
-
-				expect(
-					agent.state.messages.some(
-						message => message.role === "custom" && message.customType === "ttsr-injection",
-					),
-				).toBe(true);
-				expect(notices).toHaveLength(1);
-				expect(notices[0]).toContain(error.message);
-			} finally {
-				failure.mockRestore();
-				await session.dispose();
-			}
+			expect(injected).toBe(true);
+			expect(notices).toEqual([`Persisting an appended message failed: ${error.message}`]);
 		},
 	);
+
+	// If this regresses, the record that the live context dropped the interrupted turn fails with only a log line.
+	it.each(["fence", "revoked"] as const)("reports a %s from recording the dropped interrupted turn", async kind => {
+		const { error, notices, injected } = await interruptWithFailedWrite(kind, "discard", (manager, failure) => {
+			const append = manager.appendCustomEntry.bind(manager);
+			vi.spyOn(manager, "appendCustomEntry").mockImplementation((customType, data) => {
+				if (customType === RETRY_REPLACED_TURN_ENTRY_TYPE) throw failure;
+				return append(customType, data);
+			});
+		});
+		expect(injected).toBe(true);
+		expect(notices).toEqual([`Recording a dropped turn failed: ${error.message}`]);
+	});
 });

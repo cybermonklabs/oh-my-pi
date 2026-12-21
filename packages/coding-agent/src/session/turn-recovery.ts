@@ -115,7 +115,11 @@ import { describeUsageFallback } from "./retry-fallback-reason";
 import { readResumeRecord } from "./resume-record";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
-import { SessionHistoryNotLoadedError } from "./session-history-error";
+import {
+	type HistoryGuardRevokedError,
+	isHistoryGuardFailure,
+	SessionHistoryNotLoadedError,
+} from "./session-history-error";
 import type { HistoryGuard, SessionManager } from "./session-manager";
 import { decodeReducerState } from "./session-reducers";
 import { isUserQueuedMessage } from "./queued-messages";
@@ -577,6 +581,8 @@ export interface TurnRecoveryHost {
 	appendSessionMessage(message: AssistantMessage): void;
 	persistedAssistantEntryId(message: AssistantMessage): string | undefined;
 	sessionMessageAlreadyPersisted(message: AssistantMessage): boolean;
+	/** Shows a fence or an ended guard that recovery work no caller awaits met, as the error it is. */
+	reportDetachedHistoryFailure(work: string, error: SessionHistoryNotLoadedError | HistoryGuardRevokedError): void;
 	/** Edit mode resolved for the active model and settings, captured before a fallback swap. */
 	resolveActiveEditMode(): EditModeSetting;
 	/**
@@ -4878,9 +4884,11 @@ export class TurnRecovery {
 			this.removeAssistantMessageFromActiveContext(message, "auto-retry");
 			// No later live request holds the turn, and a retry that ends without an answer (cancelled during the
 			// wait, or failed locally) records nothing on it: record the drop now, without delaying the wait.
-			this.recordDroppedTurn(message).catch(error =>
-				logger.debug("Recording a turn auto-retry dropped failed", { error: String(error) }),
-			);
+			this.recordDroppedTurn(message).catch(error => {
+				if (isHistoryGuardFailure(error))
+					this.#host.reportDetachedHistoryFailure("Recording a dropped turn", error);
+				else logger.debug("Recording a turn auto-retry dropped failed", { error: String(error) });
+			});
 		}
 
 		// A thinking/response loop retried into identical context loops again. Inject a
@@ -4948,18 +4956,26 @@ export class TurnRecovery {
 			shouldContinue: () => this.#retryAttempt > 0 && !retryAbortController.signal.aborted,
 			onSkip: () => {
 				if (!retryAbortController.signal.aborted || this.#retryAbortController !== retryAbortController) return;
-				void this.#endCancelledRetry(message, this.#retryCancelStopsTurn).catch(error =>
+				void this.#endCancelledRetry(message, this.#retryCancelStopsTurn).catch(error => {
+					if (isHistoryGuardFailure(error)) {
+						this.#host.reportDetachedHistoryFailure("Closing a cancelled retry", error);
+						return;
+					}
 					logger.error("Closing a retry saga after its continuation was skipped threw", {
 						error: error instanceof Error ? error.message : String(error),
-					}),
-				);
+					});
+				});
 			},
 			onError: error =>
-				void this.#failRetryAfterLocalContinueError(message, error).catch(failure =>
+				void this.#failRetryAfterLocalContinueError(message, error).catch(failure => {
+					if (isHistoryGuardFailure(failure)) {
+						this.#host.reportDetachedHistoryFailure("Closing a retry", failure);
+						return;
+					}
 					logger.error("Closing a retry saga after a failed local continuation threw", {
 						error: failure instanceof Error ? failure.message : String(failure),
-					}),
-				),
+					});
+				}),
 		});
 	}
 
