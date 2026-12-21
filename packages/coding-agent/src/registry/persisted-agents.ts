@@ -734,6 +734,32 @@ const kPersistedRosterHolds = Symbol("persistedRosterHolds");
 let rosterScanStarts = 0;
 /** Roster scan bodies this registry ended, every root's, failed ones too: a lookup that missed while one ended looks again. */
 const kPersistedRosterScanEnds = Symbol("persistedRosterScanEnds");
+/**
+ * Where a registry's persisted roster lives when another thread keeps it: a
+ * subagent worker's proxy of the main thread's registry names the main
+ * thread here. Roster calls on such a registry go to that thread, which
+ * scans for every thread and holds the only latch, so a worker never walks
+ * the tree itself, and its first subagent start answers from the roster the
+ * main thread already holds. The owner reads the tree through its own
+ * default storage: a worker run is always file-backed.
+ */
+export const kPersistedRosterOwner = Symbol("persistedRosterOwner");
+
+/** What a lookup on a roster reads before its first look ({@link lookOnceMore}). */
+export interface RosterLookupMark {
+	/** The roster thread's {@link sessionWriterClaimGeneration}. */
+	since: number;
+	/** The roster registry's scan ends. */
+	scansEnded: number;
+}
+
+/** The roster calls a registry's owner thread answers ({@link kPersistedRosterOwner}). */
+export interface PersistedRosterOwner {
+	ensure(sessionFileHint: string | null): Promise<string | undefined>;
+	lookupMark(): RosterLookupMark;
+	lookupWait(scope: { sessionFile: string; id?: string }, mark: RosterLookupMark, waitMs: number): Promise<boolean>;
+	refreshWait(): Promise<boolean>;
+}
 
 interface PersistedRosterLatch {
 	/** Settles when the root's roster scan finishes (success or logged failure). */
@@ -824,6 +850,7 @@ interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
 	[kPersistedRosterLastCall]?: number;
 	[kPersistedRosterHolds]?: Set<() => void>;
 	[kPersistedRosterScanEnds]?: number;
+	[kPersistedRosterOwner]?: PersistedRosterOwner;
 }
 
 /**
@@ -943,6 +970,9 @@ export async function ensurePersistedRoster(
 	sessionFileHint?: string | null,
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<string | undefined> {
+	const owner = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterOwner];
+	// Another thread keeps this roster: its latch answers, and nothing scans here.
+	if (owner) return owner.ensure(sessionFileHint ?? null);
 	(registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLastCall] = performance.now();
 	// A scan whose body starts after this count moved read everything this
 	// call could ask about.
@@ -1058,6 +1088,8 @@ export async function ensurePersistedRoster(
  */
 export async function waitForPersistedRosterRefresh(registry: AgentRegistryApi): Promise<boolean> {
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
+	const owner = taggedRegistry[kPersistedRosterOwner];
+	if (owner) return owner.refreshWait();
 	const running = taggedRegistry[kPersistedRosterRefreshes];
 	if (!running || running.size === 0) return false;
 	// A caller waits: a held re-scan starts now, so the wait is one re-scan.
@@ -1118,15 +1150,49 @@ export async function lookOnceMore<T>(
 	look: () => T | undefined | Promise<T | undefined>,
 	scope: RosterLookupScope,
 ): Promise<T | undefined> {
-	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
-	const since = sessionWriterClaimGeneration();
-	const scansEnded = taggedRegistry[kPersistedRosterScanEnds] ?? 0;
+	const owner = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterOwner];
+	const mark = owner ? owner.lookupMark() : rosterLookupMark(registry);
 	const deadline = performance.now() + lookupWaitMs;
 	const found = await look();
 	if (found !== undefined || !scope.sessionFile) return found;
-	const waited = await waitForRosterCovering(registry, scope, scope.sessionFile, since, deadline);
-	if (!waited && (taggedRegistry[kPersistedRosterScanEnds] ?? 0) === scansEnded) return found;
-	return look();
+	const lookup = { sessionFile: scope.sessionFile, id: scope.id };
+	const waitMs = Math.max(0, deadline - performance.now());
+	const again = owner
+		? await owner.lookupWait(lookup, mark, waitMs)
+		: await rosterLookupWait(registry, { ...lookup, storage: scope.storage }, mark, waitMs);
+	return again ? look() : found;
+}
+
+/** `registry`'s {@link RosterLookupMark} now: what a lookup reads before its first look. */
+export function rosterLookupMark(registry: AgentRegistryApi): RosterLookupMark {
+	return {
+		since: sessionWriterClaimGeneration(),
+		scansEnded: (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterScanEnds] ?? 0,
+	};
+}
+
+/**
+ * After a first look marked at `mark` missed: wait for the re-scans that could
+ * answer it, at most `waitMs` (without a bound for `scope.id`'s freed refused
+ * transcript), and say whether to look once more: when it waited, or when a
+ * scan of `registry` ended since the mark.
+ */
+export async function rosterLookupWait(
+	registry: AgentRegistryApi,
+	scope: RosterLookupScope & { sessionFile: string },
+	mark: RosterLookupMark,
+	waitMs: number,
+): Promise<boolean> {
+	const waited = await waitForRosterCovering(
+		registry,
+		scope,
+		scope.sessionFile,
+		mark.since,
+		performance.now() + waitMs,
+	);
+	return (
+		waited || ((registry as RegistryWithPersistedRosterLatches)[kPersistedRosterScanEnds] ?? 0) !== mark.scansEnded
+	);
 }
 
 /**
