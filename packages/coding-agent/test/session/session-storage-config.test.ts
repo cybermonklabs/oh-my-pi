@@ -14,6 +14,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveResumeTarget } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -21,6 +22,7 @@ import {
 	isSessionStoreOutage,
 	MemorySessionStorage,
 	SessionLeaseLostError,
+	type SessionStorage,
 	sessionHeaderIdInPrefix,
 	sessionLeaseId,
 	setDefaultSessionStorage,
@@ -68,6 +70,84 @@ function fakeUsage(input: number, output: number): Usage {
 		totalTokens: input + output,
 		cost: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	};
+}
+
+function assistantTexts(entries: readonly SessionEntry[]): string[] {
+	return entries.flatMap(entry =>
+		entry.type === "message" && entry.message.role === "assistant"
+			? entry.message.content.flatMap(part => (part.type === "text" ? [part.text] : []))
+			: [],
+	);
+}
+
+/**
+ * Run one session through `storage` under `dir` (create, two appends, a title, a whole rewrite, an append, close;
+ * reopen, an append, a whole rewrite, an append, close; open again), and expect it to keep every entry once, in one
+ * file at its own path, with no persistence failure and no move to a sibling.
+ */
+async function expectSessionKeptWhole(storage: SessionStorage, dir: string): Promise<void> {
+	const sessionDir = path.join(dir, "sessions");
+	const failures: string[] = [];
+	const watched = (manager: SessionManager): SessionManager => {
+		manager.onPersistenceError(error => failures.push(`failed: ${error.message}`));
+		manager.onPersistenceNotice(notice => failures.push(`moved (${notice.reason}) to ${notice.to}`));
+		return manager;
+	};
+	const say = (manager: SessionManager, text: string): void => {
+		manager.appendMessage({
+			role: "assistant",
+			provider: "anthropic",
+			model: "test",
+			content: [{ type: "text", text }],
+			usage: fakeUsage(1, 1),
+			api: "anthropic-messages",
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+	};
+
+	const created = watched(SessionManager.create(dir, sessionDir, storage));
+	say(created, "one");
+	say(created, "two");
+	await created.flush();
+	expect(await created.setSessionName("provider session", "user")).toBe(true);
+	await created.rewriteEntries();
+	say(created, "three");
+	await created.flush();
+	const file = created.getSessionFile();
+	if (!file) throw new Error("expected a persisted session path");
+	await created.close();
+
+	const reopened = watched(await SessionManager.open(file, sessionDir, storage));
+	expect(assistantTexts(reopened.getEntries())).toEqual(["one", "two", "three"]);
+	say(reopened, "four");
+	await reopened.flush();
+	await reopened.rewriteEntries();
+	say(reopened, "five");
+	await reopened.flush();
+	expect(reopened.getSessionFile()).toBe(file);
+	await reopened.close();
+	expect(failures).toEqual([]);
+
+	const resumed = await SessionManager.open(file, sessionDir, storage);
+	expect(resumed.getSessionName()).toBe("provider session");
+	expect(assistantTexts(resumed.getEntries())).toEqual(["one", "two", "three", "four", "five"]);
+	const resumedIds = resumed.getEntries().map(entry => entry.id);
+	await resumed.close();
+	// One file holds the session, each of its lines whole, each entry once.
+	expect(fs.readdirSync(sessionDir).filter(name => name.endsWith(".jsonl"))).toEqual([path.basename(file)]);
+	const records: unknown[] = fs
+		.readFileSync(file, "utf8")
+		.split("\n")
+		.filter(line => line !== "")
+		.map(line => JSON.parse(line));
+	const ids = records.flatMap(record =>
+		record !== null && typeof record === "object" && "id" in record && typeof record.id === "string"
+			? [record.id]
+			: [],
+	);
+	expect(new Set(ids).size).toBe(ids.length);
+	expect(ids).toEqual(expect.arrayContaining(resumedIds));
 }
 
 async function rejection(promise: Promise<unknown>): Promise<SessionStorageConfigError> {
@@ -449,6 +529,75 @@ describe("resolveSessionStorage", () => {
 			}),
 		);
 		expect(error.message).toContain("OMP_SESSION_STORAGE_MODULE");
+	});
+
+	it("a provider that takes only the required methods' plain options keeps every entry through appends, a title, a whole rewrite, close and reopen", async () => {
+		const dir = makeTempDir("@pi-storage-provider-plain-");
+		const modulePath = path.join(dir, "plain.mjs");
+		// The provider passes on only the options a store must honour (an expected size, a commit guard, the writer's
+		// flags and error callback) and offers none of the optional methods, so no write reports the file it left and
+		// the store names no files: every file the session manager expects comes from its own count of what it wrote.
+		await Bun.write(
+			modulePath,
+			`
+			export default host => {
+				const files = new host.FileSessionStorage();
+				const store = {};
+				for (const method of ["ensureDirSync", "existsSync", "statSync", "listFilesSync", "listDirsSync", "exists",
+					"readText", "readTextSlices", "writeText", "unlink", "drain"]) {
+					store[method] = (...args) => files[method](...args);
+				}
+				store.writeTextSync = (file, content, options) =>
+					files.writeTextSync(file, content, options && { expectedSize: options.expectedSize });
+				store.writeTextAtomic = (file, content, options) =>
+					files.writeTextAtomic(file, content, options && {
+						expectedSize: options.expectedSize,
+						commitGuard: options.commitGuard,
+					});
+				store.openWriter = (file, options) =>
+					files.openWriter(file, options && { flags: options.flags, onError: options.onError });
+				store.updateSessionTitle = (file, update) => files.updateSessionTitle(file, update);
+				store.rename = (from, to) => files.rename(from, to);
+				store.deleteSessionWithArtifacts = file => files.deleteSessionWithArtifacts(file);
+				return store;
+			};
+		`,
+		);
+		const storage = await resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
+		});
+		expect(storage.identifySync).toBeUndefined();
+		await expectSessionKeptWhole(storage, dir);
+	});
+
+	it("a provider that passes every argument on to the host's file storage, without its identifySync, keeps every entry in one file through a reopen", async () => {
+		const dir = makeTempDir("@pi-storage-provider-pass-through-");
+		const modulePath = path.join(dir, "pass-through.mjs");
+		// The file storage behind it checks and reports file identity, but the provider offers no identifySync, so the
+		// session manager reads every file as a store that names no files would: what it expects after a read holds
+		// the empty identity, which no file has.
+		await Bun.write(
+			modulePath,
+			`
+			export default host => {
+				const files = new host.FileSessionStorage();
+				const store = {};
+				for (const method of ["ensureDirSync", "existsSync", "statSync", "listFilesSync", "listDirsSync", "exists",
+					"readText", "readTextSlices", "writeText", "writeTextSync", "writeTextAtomic", "openWriter",
+					"updateSessionTitle", "rename", "unlink", "deleteSessionWithArtifacts", "drain"]) {
+					store[method] = (...args) => files[method](...args);
+				}
+				return store;
+			};
+		`,
+		);
+		const storage = await resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
+		});
+		expect(storage.identifySync).toBeUndefined();
+		await expectSessionKeptWhole(storage, dir);
 	});
 
 	it("session.storage: sql opens the database the setting's file names and round-trips a session through the default seam", async () => {
