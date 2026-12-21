@@ -274,9 +274,20 @@ describe("the park of a kept-alive subagent reopened from its newest compaction"
 		}
 	}
 
+	/** The ids of the message entries the transcript at `file` holds, in file order. */
+	function storedMessageIds(file: string): unknown[] {
+		return fs
+			.readFileSync(file, "utf8")
+			.trimEnd()
+			.split("\n")
+			.map((line): { type?: unknown; id?: unknown } => JSON.parse(line))
+			.filter(record => record.type === "message")
+			.map(record => record.id);
+	}
+
 	/**
 	 * A subagent `id` registered and idle whose session is read from its newest compaction's cut on, as a revive opens
-	 * a transcript past the size a resume reads whole. Returns how many messages lie before that cut's kept entries.
+	 * a transcript past the size a resume reads whole. Returns the ids of the messages its transcript holds.
 	 */
 	async function reopenedFromCompaction(id: string) {
 		const writer = SessionManager.create(tempDir.path(), tempDir.join("sessions"), new FileSessionStorage(), {
@@ -320,7 +331,7 @@ describe("the park of a kept-alive subagent reopened from its newest compaction"
 			sessionFile: file,
 			status: "idle",
 		});
-		return { ref, sessionManager, storage, file, messages: padded.length + 3 };
+		return { ref, sessionManager, storage, file, messages: storedMessageIds(file) };
 	}
 
 	/** Adopt `id` with a short idle timeout and wait until that timeout's park is over, or has failed. */
@@ -335,7 +346,7 @@ describe("the park of a kept-alive subagent reopened from its newest compaction"
 		const id = "0-Reopened";
 		const { ref, sessionManager } = await reopenedFromCompaction(id);
 		const historyLoaded = sessionManager.isHistoryLoaded();
-		const reads = SessionManager.historyFallbacks[PARK_OWED_REWRITE_READ] ?? 0;
+		const historyLoads = SessionManager.transcriptLoads.history;
 
 		await parkAtIdleTimeout(id);
 
@@ -343,8 +354,8 @@ describe("the park of a kept-alive subagent reopened from its newest compaction"
 			historyLoaded,
 			status: ref.status,
 			parkError: ref.parkError,
-			reads: (SessionManager.historyFallbacks[PARK_OWED_REWRITE_READ] ?? 0) - reads,
-		}).toEqual({ historyLoaded: false, status: "parked", parkError: undefined, reads: 0 });
+			historyLoads: SessionManager.transcriptLoads.history - historyLoads,
+		}).toEqual({ historyLoaded: false, status: "parked", parkError: undefined, historyLoads: 0 });
 	});
 
 	it("writes whole a change it owes, reading the entries before the cut once, counted, and parks it", async () => {
@@ -377,14 +388,14 @@ describe("the park of a kept-alive subagent reopened from its newest compaction"
 			parkError: ref.parkError,
 			reads: (SessionManager.historyFallbacks[PARK_OWED_REWRITE_READ] ?? 0) - reads,
 			header: records.find(record => record.type === "session"),
-			whole: records.filter(record => record.type === "message").length >= messages,
+			messages: storedMessageIds(file),
 		}).toEqual({
 			owing: { historyLoaded: false, owed: true },
 			status: "parked",
 			parkError: undefined,
 			reads: 1,
 			header: expect.objectContaining({ taskPromptCacheKey: "task-key" }),
-			whole: true,
+			messages,
 		});
 	});
 });

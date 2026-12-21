@@ -105,6 +105,17 @@ export class WarmReviveInputsMissingError extends Error {
 	}
 }
 
+/**
+ * A release hook ({@link AdoptOptions.onRelease}) that did not finish in time, whose cleanup is still owed where it
+ * runs. A release reports it as it reports a failed dispose ({@link AgentReleaseOptions.rethrowDisposeFailure}).
+ */
+export class ReleaseCleanupOwedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "ReleaseCleanupOwedError";
+	}
+}
+
 const AGENT_RELEASE_GRACE_MS = 5000;
 
 async function persistAgentTombstone(sessionFile: string, storage: SessionStorage): Promise<void> {
@@ -287,9 +298,9 @@ export interface AgentReleaseOptions {
 	 */
 	dispose?: AgentSessionDisposeOptions;
 	/**
-	 * The caller surfaces a failure to the user or the parent that asked for the release: a dispose that rejects is
-	 * rethrown once the agent has ended. Without it the failure goes on the agent's record
-	 * ({@link AgentRef.parkError}) and to the error log.
+	 * The caller surfaces a failure to the user or the parent that asked for the release: a dispose that rejects, or a
+	 * release hook still owed ({@link ReleaseCleanupOwedError}), is rethrown once the agent has ended. Without it the
+	 * failure goes on the agent's record ({@link AgentRef.parkError}) and to the error log.
 	 */
 	rethrowDisposeFailure?: boolean;
 }
@@ -1138,10 +1149,20 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				try {
 					await onRelease?.();
 				} catch (error) {
-					logger.warn("AgentLifecycleManager.release: owned resource cleanup failed", {
-						id,
-						error: String(error),
-					});
+					if (!(error instanceof ReleaseCleanupOwedError)) {
+						logger.warn("AgentLifecycleManager.release: owned resource cleanup failed", {
+							id,
+							error: String(error),
+						});
+					} else if (options?.rethrowDisposeFailure) {
+						disposeFailure ??= { error };
+					} else {
+						this.#registry.setParkError(id, error.message, ref);
+						logger.error("AgentLifecycleManager.release: the release cleanup is still owed", {
+							id,
+							error: error.message,
+						});
+					}
 				}
 			}
 			if (unmarked) {

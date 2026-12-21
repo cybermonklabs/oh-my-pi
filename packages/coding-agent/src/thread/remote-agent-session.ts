@@ -136,13 +136,27 @@ import {
  * How long a park waits for the home worker to write what a session owes ({@link RemoteAgentSession.writeOwedTranscript}).
  * A park in flight holds off a release of the agent, so a worker that never answers must not hold it for good.
  */
-const OWED_TRANSCRIPT_WRITE_TIMEOUT_MS = 60_000;
+const OWED_TRANSCRIPT_WRITE_TIMEOUT_DEFAULT_MS = 60_000;
+let owedTranscriptWriteTimeoutMs = OWED_TRANSCRIPT_WRITE_TIMEOUT_DEFAULT_MS;
 
-/** How long a park or a release waits for the home worker to dispose a session ({@link RemoteAgentSession.dispose}). */
+/** Sets how long a park waits for the home worker's owed write; `undefined` restores the default. */
+export function setOwedTranscriptWriteTimeoutForTests(ms: number | undefined): void {
+	owedTranscriptWriteTimeoutMs = ms ?? OWED_TRANSCRIPT_WRITE_TIMEOUT_DEFAULT_MS;
+}
+
+/**
+ * How long main waits for a worker to dispose a session ({@link RemoteAgentSession.dispose}), or to run a release hook
+ * the worker holds.
+ */
 const REMOTE_DISPOSE_TIMEOUT_DEFAULT_MS = 60_000;
 let remoteDisposeTimeoutMs = REMOTE_DISPOSE_TIMEOUT_DEFAULT_MS;
 
-/** Sets how long a remote dispose waits for its worker; `undefined` restores the default. */
+/** How long main waits for a worker to dispose a session or to run a release hook it holds. */
+export function remoteDisposeTimeout(): number {
+	return remoteDisposeTimeoutMs;
+}
+
+/** Sets {@link remoteDisposeTimeout}; `undefined` restores the default. */
 export function setRemoteDisposeTimeoutForTests(ms: number | undefined): void {
 	remoteDisposeTimeoutMs = ms ?? REMOTE_DISPOSE_TIMEOUT_DEFAULT_MS;
 }
@@ -263,9 +277,10 @@ export interface RemoteAgentSessionInit {
 	readonly asyncJobManager?: AsyncJobManagerApi | null;
 	/**
 	 * Give up on the session after its dispose got no answer in time: the mirror closes as lost, and the worker stops
-	 * when it hosts nothing else.
+	 * when it hosts nothing else. Returns the stopped worker's end, which settles once its thread let go of what it
+	 * held; `undefined` when the worker goes on.
 	 */
-	readonly abandon?: (reason: string) => void;
+	readonly abandon?: (reason: string) => Promise<void> | undefined;
 }
 
 /** Content-addressed blob store shared by every session of this process (the worker writes to the same directory). */
@@ -446,10 +461,15 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #listeners = new Set<AgentSessionEventListener>();
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
 	#closed: string | undefined;
-	/** Why the home worker was lost while the session was open: its close never ran there. */
+	/**
+	 * Why the session's close is not to be counted on: its worker died with it open or before its dispose settled, or
+	 * a dispose of it got no answer in time and was abandoned, which may leave the worker running with the session.
+	 */
 	#lost: string | undefined;
+	/** Settles as the home's dispose of the session did, once the home reported it began one. */
+	#homeDispose: PromiseWithResolvers<void> | undefined;
 	#disposeCall: Promise<void> | undefined;
-	readonly #abandon: ((reason: string) => void) | undefined;
+	readonly #abandon: ((reason: string) => Promise<void> | undefined) | undefined;
 
 	constructor(init: RemoteAgentSessionInit) {
 		this.instanceKey = init.key;
@@ -1065,20 +1085,25 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	/**
 	 * Have the home worker write what the session's transcript owes while it stays open. A worker that is gone, or that
-	 * does not answer within {@link OWED_TRANSCRIPT_WRITE_TIMEOUT_MS}, fails it: nothing proves the change was written.
+	 * does not answer within {@link OWED_TRANSCRIPT_WRITE_TIMEOUT_DEFAULT_MS}, fails it: nothing proves the change was
+	 * written. A session whose home began its own dispose writes nothing here: that dispose's close writes what it
+	 * owes, and {@link dispose} reports how it ended.
 	 */
 	writeOwedTranscript(): Promise<void> {
+		if (this.#homeDispose) return Promise.resolve();
+		const timeoutMs = owedTranscriptWriteTimeoutMs;
 		return withTimeout(
 			this.#command("writeOwedTranscript"),
-			OWED_TRANSCRIPT_WRITE_TIMEOUT_MS,
-			`Subagent worker ${this.home} did not write what the session owes within ${OWED_TRANSCRIPT_WRITE_TIMEOUT_MS}ms`,
+			timeoutMs,
+			`Subagent worker ${this.home} did not write what the session owes within ${timeoutMs}ms`,
 		);
 	}
 
 	/**
-	 * Dispose on the home worker; repeated calls share the outcome. A session its home closed itself counts as
-	 * disposed. One whose close cannot have completed fails: its worker was lost with it open or before it answered,
-	 * or did not answer within the bound, after which the session is abandoned ({@link RemoteAgentSessionInit.abandon}).
+	 * Dispose on the home worker; repeated calls share the outcome. A session whose home began its own dispose waits for
+	 * that dispose to settle and ends as it did. One whose close cannot have completed fails: its worker was lost with it
+	 * open or before the close settled, or did not answer within the bound, after which the session is abandoned
+	 * ({@link RemoteAgentSessionInit.abandon}); a worker stopped for that has let go of what it held once this fails.
 	 */
 	dispose(options?: AgentSessionDisposeOptions): Promise<void> {
 		this.#disposeCall ??= this.#disposeOnHome(options);
@@ -1086,16 +1111,17 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	async #disposeOnHome(options?: AgentSessionDisposeOptions): Promise<void> {
-		if (this.#lost !== undefined) throw this.#workerLostError(this.#lost);
-		if (this.#closed !== undefined || !this.#host) return;
+		const homeDispose = this.#homeDispose;
+		if (!homeDispose && this.#lost !== undefined) throw this.#workerLostError(this.#lost);
+		if (!homeDispose && (this.#closed !== undefined || !this.#host)) return;
 		const timeoutMs = remoteDisposeTimeoutMs;
 		const timedOut = new Error(
 			`Subagent worker ${this.home} did not dispose agent session ${this.agentId ?? this.instanceKey} within ${timeoutMs}ms`,
 		);
 		try {
-			await withTimeout(this.#host.remote.call("dispose", options), timeoutMs, timedOut);
+			await withTimeout(homeDispose?.promise ?? this.#command("dispose", options), timeoutMs, timedOut);
 		} catch (error) {
-			if (error === timedOut) this.#abandon?.(timedOut.message);
+			if (error === timedOut) await this.#abandon?.(timedOut.message);
 			else if (error instanceof RpcClosedError) throw this.#workerLostError(error.message);
 			throw error;
 		}
@@ -1218,18 +1244,31 @@ export class RemoteAgentSession implements AgentViewSession {
 		}
 	}
 
+	/** Bridge only: the home's own dispose of the session settled; `error` is how its close failed. */
+	homeDisposed(error: string | undefined): void {
+		if (error === undefined) this.#homeDispose?.resolve();
+		else this.#homeDispose?.reject(new Error(error));
+	}
+
 	/**
-	 * Bridge only: the home closed the session, or the worker was lost with it open (`lost`). The mirror keeps its
-	 * last data, reports idle to run-state subscribers that saw it running,
+	 * Bridge only: the home began disposing the session, or the worker was lost (`lost`) with it open or before that
+	 * dispose settled. The mirror keeps its last data, reports idle to run-state subscribers that saw it running,
 	 * and drops every listener and what it kept to pair the deltas it no longer applies.
 	 */
 	close(reason: string, lost = false): void {
+		if (lost) {
+			this.#lost ??= reason;
+			this.#homeDispose?.reject(this.#workerLostError(reason));
+		} else if (this.#closed === undefined) {
+			this.#homeDispose = Promise.withResolvers<void>();
+			// Settled whether or not a dispose of this mirror waits on it.
+			this.#homeDispose.promise.catch(() => {});
+		}
 		if (this.#closed !== undefined) return;
 		const wasRunning = this.#state.runStartedAt !== undefined;
 		this.#state = { ...this.#state, isStreaming: false, runStartedAt: undefined, streamMessage: null };
 		if (wasRunning) this.applyRunState("idle");
 		this.#closed = reason;
-		if (lost) this.#lost = reason;
 		this.#settledQueued.clear();
 		this.#withdrawnQueued.clear();
 		this.#unpairedMessages.clear();

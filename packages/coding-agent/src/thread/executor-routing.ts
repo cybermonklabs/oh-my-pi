@@ -131,7 +131,7 @@ export async function runSubprocessPlaced(
 	options: SubagentRunOptions,
 	runHere: (options: SubagentRunOptions) => Promise<SingleResult>,
 ): Promise<SingleResult> {
-	const placed = pool.place();
+	const placed = pool.place(options.id);
 	let request: SubagentRunRequest | undefined;
 	try {
 		request = placed.worker ? subagentRunRequest(bridgeIntegrationOptions(options)) : undefined;
@@ -188,7 +188,7 @@ export async function runFollowUpTurnOnHome(
 	const worker = existingSubagentWorkerPool()?.forThread(session.home);
 	if (!worker?.alive) return lostRunResult(followUpRun(options), workerGone(worker, session.home), startTime);
 	// A running turn occupies its worker for placement like a fresh run.
-	const endRun = worker.beginRun();
+	const endRun = worker.beginRun(options.id);
 	try {
 		return await callOnWorker(
 			worker,

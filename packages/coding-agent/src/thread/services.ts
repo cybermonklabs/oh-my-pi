@@ -25,6 +25,8 @@ export interface WorkerPeer {
 	readonly ended?: Promise<void>;
 	/** Runs in flight plus resident holds ({@link retain}): 0 when the worker hosts nothing. */
 	readonly load?: number;
+	/** Runs of agent `agentId` in flight here, of those counted in {@link load}. */
+	runsOf?(agentId: string): number;
 	/** Stop the worker: its link closes and exit hooks run with `reason`. */
 	terminate?(reason: string): void;
 }

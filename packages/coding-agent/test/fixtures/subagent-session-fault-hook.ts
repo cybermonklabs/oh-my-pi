@@ -4,29 +4,51 @@
 //   this worker's file storage refuses the next `refusals` whole writes, or, with `crash`, stops the worker at the next.
 // - "compact": the session's transcript grows past the size a resume reads from its newest compaction's cut, and ends
 //   with a compaction, so a revive reads it from that cut on.
-// - "history": nothing; the answer says whether the session holds the entries before its newest compaction's cut.
+// - "history": the session's appends reach its file; the answer says whether it holds the entries before its newest
+//   compaction's cut.
 // - "owe-header": a header change the session owes, whose rewrite could not read the entries before the cut.
-// - "dispose": main's next dispose of the session hangs, or stops the worker (`crash`).
+// - "dispose": main's next dispose of the session hangs, stops the worker (`crash`), or hangs and soon blocks this
+//   thread for STALL_MS (`stall`), as a thread busy in a native call is, so a terminate takes effect only after it.
+// - "owed-write": main's later calls of the session's owed write (`writeOwedTranscript`) get no answer.
+// - "hold-write": the next whole write waits for "release-write", then fails, as does every whole write after it
+//   (`refuse`), or stops the worker (`crash`).
+// - "self-dispose": this worker begins its own dispose of the session.
+// - "adopt-hung-release": this worker adopts agent `id` with a release hook that never answers, as a run on this
+//   worker adopts its agent with the cleanup it holds (an isolated run's merge).
+// Every answer also counts main's calls of that owed write, and of the session's dispose, for `file` so far.
 // Tests import this module's types only: importing it would patch their own thread.
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
+import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import { FileSessionStorage } from "../../src/session/session-storage";
 import { SESSION_HOST_SERVE } from "../../src/thread/session-publisher";
 
 export const SUBAGENT_SESSION_FAULT_CHANNEL = "omp-test-subagent-session-fault";
+/** How long a "stall" dispose fault blocks the worker's thread. */
+export const STALL_MS = 1_500;
 
 export type SubagentSessionFault =
 	| { kind: "owe-edit"; file: string; edit: string; refusals: number; crash?: boolean }
 	| { kind: "compact"; file: string }
 	| { kind: "history"; file: string }
 	| { kind: "owe-header"; file: string; key: string }
-	| { kind: "dispose"; file: string; fault: "hang" | "crash" };
+	| { kind: "dispose"; file: string; fault: "hang" | "crash" | "stall" }
+	| { kind: "owed-write"; file: string }
+	| { kind: "hold-write"; file: string; after: "refuse" | "crash" }
+	| { kind: "release-write"; file: string }
+	| { kind: "self-dispose"; file: string }
+	| { kind: "adopt-hung-release"; file: string; id: string };
 
 export interface SubagentSessionFaultAnswer {
 	/** The session owes a rewrite a close writes (`SessionManager.closeOwesRewrite`). */
 	owed?: boolean;
 	/** The session holds every entry of its transcript (`SessionManager.isHistoryLoaded`). */
 	historyLoaded?: boolean;
+	/** How many times main asked this worker to write what the session owes. */
+	owedWrites: number;
+	/** How many times main asked this worker to dispose the session. */
+	disposes: number;
 }
 
 const managers: WeakRef<SessionManager>[] = [];
@@ -41,10 +63,31 @@ function managerOf(file: string): SessionManager | undefined {
 	return managers.map(ref => ref.deref()).findLast(held => held?.getSessionFile() === file);
 }
 
+const sessions: WeakRef<AgentSession>[] = [];
+const addDisposer = AgentSession.prototype.addDisposer;
+AgentSession.prototype.addDisposer = function (this: AgentSession, ...args) {
+	if (!sessions.some(ref => ref.deref() === this)) sessions.push(new WeakRef(this));
+	return addDisposer.apply(this, args);
+};
+
+/** The newest session of `file`. */
+function sessionOf(file: string): AgentSession | undefined {
+	return sessions.map(ref => ref.deref()).findLast(held => held?.sessionManager.getSessionFile() === file);
+}
+
 let refusals = 0;
 let crashAtWrite = false;
+let heldWrite: { released: Promise<void>; after: "refuse" | "crash" } | undefined;
+let releaseHeldWrite: (() => void) | undefined;
 const writeLinesAtomic = FileSessionStorage.prototype.writeLinesAtomic;
 FileSessionStorage.prototype.writeLinesAtomic = async function (this: FileSessionStorage, ...args) {
+	const held = heldWrite;
+	if (held) {
+		heldWrite = undefined;
+		await held.released;
+		if (held.after === "crash") return crash("a held whole write");
+		refusals = Number.POSITIVE_INFINITY;
+	}
 	if (crashAtWrite) return crash("a whole write");
 	if (refusals > 0) {
 		refusals--;
@@ -53,13 +96,27 @@ FileSessionStorage.prototype.writeLinesAtomic = async function (this: FileSessio
 	return writeLinesAtomic.apply(this, args);
 };
 
-const disposeFaults = new Map<string, "hang" | "crash">();
+const disposeFaults = new Map<string, "hang" | "crash" | "stall">();
+const disposeCalls = new Map<string, number>();
 const dispose = SESSION_HOST_SERVE.dispose;
 SESSION_HOST_SERVE.dispose = (publisher, ...args) => {
-	const fault = disposeFaults.get(publisher.session.sessionManager.getSessionFile() ?? "");
+	const file = publisher.session.sessionManager.getSessionFile() ?? "";
+	disposeCalls.set(file, (disposeCalls.get(file) ?? 0) + 1);
+	const fault = disposeFaults.get(file);
 	if (fault === "crash") return crash("a dispose");
-	if (fault === "hang") return Promise.withResolvers<void>().promise;
+	if (fault === "stall") setTimeout(() => Bun.sleepSync(STALL_MS), 100);
+	if (fault === "hang" || fault === "stall") return Promise.withResolvers<void>().promise;
 	return dispose(publisher, ...args);
+};
+
+const owedWriteHangs = new Set<string>();
+const owedWriteCalls = new Map<string, number>();
+const writeOwedTranscript = SESSION_HOST_SERVE.writeOwedTranscript;
+SESSION_HOST_SERVE.writeOwedTranscript = publisher => {
+	const file = publisher.session.sessionManager.getSessionFile() ?? "";
+	owedWriteCalls.set(file, (owedWriteCalls.get(file) ?? 0) + 1);
+	if (owedWriteHangs.has(file)) return Promise.withResolvers<void>().promise;
+	return writeOwedTranscript(publisher);
 };
 
 /** Stop this worker with an uncaught error; what it was doing never settles. */
@@ -103,13 +160,14 @@ function assistant(text: string): AssistantMessage {
 	};
 }
 
-async function apply(manager: SessionManager, fault: SubagentSessionFault): Promise<void> {
+async function apply(fault: SubagentSessionFault): Promise<void> {
+	const manager = managerOf(fault.file);
 	switch (fault.kind) {
 		case "owe-edit": {
 			const answer = manager
-				.getEntries()
+				?.getEntries()
 				.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
-			if (!answer) return;
+			if (!manager || !answer) return;
 			manager.updateEntryBody(answer.id, entry => {
 				if (entry.type === "message" && entry.message.role === "assistant") {
 					entry.message.content = [{ type: "text", text: fault.edit }];
@@ -122,6 +180,7 @@ async function apply(manager: SessionManager, fault: SubagentSessionFault): Prom
 			return;
 		}
 		case "compact": {
+			if (!manager) return;
 			const padded: string[] = [];
 			for (let n = 0; n < 320; n++) {
 				padded.push(
@@ -139,13 +198,39 @@ async function apply(manager: SessionManager, fault: SubagentSessionFault): Prom
 			return;
 		}
 		case "history":
+			await manager?.flush().catch(() => {});
 			return;
 		case "owe-header":
+			if (!manager) return;
 			failNextRead(manager.getStorage() as FileSessionStorage);
 			await manager.setTaskPromptCacheKey(fault.key).catch(() => {});
 			return;
 		case "dispose":
 			disposeFaults.set(fault.file, fault.fault);
+			return;
+		case "owed-write":
+			owedWriteHangs.add(fault.file);
+			return;
+		case "hold-write": {
+			const gate = Promise.withResolvers<void>();
+			heldWrite = { released: gate.promise, after: fault.after };
+			releaseHeldWrite = gate.resolve;
+			return;
+		}
+		case "release-write":
+			releaseHeldWrite?.();
+			releaseHeldWrite = undefined;
+			return;
+		case "self-dispose":
+			void sessionOf(fault.file)
+				?.dispose()
+				.catch(() => {});
+			return;
+		case "adopt-hung-release":
+			AgentLifecycleManager.global().adopt(fault.id, {
+				idleTtlMs: 0,
+				onRelease: () => Promise.withResolvers<void>().promise,
+			});
 			return;
 	}
 }
@@ -154,11 +239,13 @@ const channel = new BroadcastChannel(SUBAGENT_SESSION_FAULT_CHANNEL);
 channel.addEventListener("message", event => {
 	const fault = (event as MessageEvent<SubagentSessionFault>).data;
 	void (async () => {
+		await apply(fault);
 		const manager = managerOf(fault.file);
-		if (manager) await apply(manager, fault);
 		channel.postMessage({
 			owed: manager?.closeOwesRewrite(),
 			historyLoaded: manager?.isHistoryLoaded(),
+			owedWrites: owedWriteCalls.get(fault.file) ?? 0,
+			disposes: disposeCalls.get(fault.file) ?? 0,
 		} satisfies SubagentSessionFaultAnswer);
 	})();
 });

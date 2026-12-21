@@ -29,12 +29,13 @@
  * Worker side: proxies installed with `installGlobal`, the bridge handed to
  * peer handles, and a `SessionPublisher` for every session constructed here.
  */
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../../irc/bus";
 import {
 	type AdoptOptions,
 	AgentLifecycleManager,
 	type AgentReviveState,
+	ReleaseCleanupOwedError,
 	WarmReviveInputsMissingError,
 } from "../../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type RegisterInput, type RegistryListener } from "../../registry/agent-registry";
@@ -43,7 +44,7 @@ import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { FileSessionStorage } from "../../session/session-storage";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
-import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
+import { RemoteAgentSession, remoteDisposeTimeout, SessionHostClient } from "../remote-agent-session";
 import { registerRpcError, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import { holdRemoteSession, onLocalSessionRegistered, releaseRemoteSession } from "../session-directory";
@@ -134,6 +135,11 @@ function dropOnWorker(adoption: WorkerAdoption): void {
 export class MainSessionBridge {
 	readonly #peer: WorkerPeer;
 	readonly #open = new Map<string, OpenSession>();
+	/**
+	 * Mirrors of sessions whose dispose began here and has not settled: the close may still fail, or the worker die
+	 * first, and each ends the mirror's dispose as it ends.
+	 */
+	readonly #closing = new Map<string, RemoteAgentSession>();
 	readonly #subscriptions = new Set<() => void>();
 	/** The lifecycles this worker adopted agents into, where its exit forgets their warm revives. */
 	readonly #lifecycles = new Set<AgentLifecycleManager>();
@@ -174,7 +180,7 @@ export class MainSessionBridge {
 			messages: opened.messages,
 			modelRegistry: opened.modelRegistry,
 			asyncJobManager: opened.asyncJobManager,
-			abandon: reason => this.abandon(opened.key, reason),
+			abandon: reason => this.abandon(opened.key, reason, opened.agentId),
 		});
 		holdRemoteSession(opened.key, session);
 		this.#open.set(opened.key, { session, release: this.#peer.retain?.() ?? (() => {}) });
@@ -182,8 +188,9 @@ export class MainSessionBridge {
 	}
 
 	/**
-	 * A publisher closed its session (dispose began), or the worker died with it open (`lost`): a session it held open
-	 * never closed.
+	 * A publisher closed its session (dispose began), or the session's close is not to be counted on (`lost`): the
+	 * worker died with it open or before its dispose settled, or a dispose of it got no answer in time
+	 * ({@link abandon}), which may leave the worker running with the session.
 	 */
 	closed(key: string, reason = "disposed", lost = false): void {
 		const open = this.#open.get(key);
@@ -191,17 +198,33 @@ export class MainSessionBridge {
 		this.#open.delete(key);
 		releaseRemoteSession(key);
 		open.session.close(reason, lost);
+		if (!lost) this.#closing.set(key, open.session);
 		open.release();
 	}
 
+	/** The dispose a publisher's `closed` announced settled; `error` is how its close failed. */
+	disposed(key: string, error: string | undefined): void {
+		const session = this.#closing.get(key);
+		if (!session) return;
+		this.#closing.delete(key);
+		session.homeDisposed(error);
+	}
+
 	/**
-	 * A dispose of `key` got no answer in time: drop its mirror as lost. The worker's thread may still hold the
-	 * session's journal, so it is stopped, but only while it hosts nothing else: a pooled worker's other sessions may be
-	 * mid-turn, and stopping it would end them.
+	 * A dispose of `key`, the session of agent `agentId`, got no answer in time: drop its mirror as lost. The worker's
+	 * thread may still hold the session's journal, so it is stopped, but only while it hosts no other session or run
+	 * (the agent's own run, which the dispose ends, does not count): a pooled worker's other sessions may be mid-turn,
+	 * and stopping it would end them. Returns the stopped worker's end, which settles once its thread let go of what
+	 * it held; a kept worker still holds the session.
 	 */
-	abandon(key: string, reason: string): void {
+	abandon(key: string, reason: string, agentId?: string): Promise<void> | undefined {
 		this.closed(key, reason, true);
-		if (this.#peer.load === 0) this.#peer.terminate?.(reason);
+		this.#closing.delete(key);
+		const load = this.#peer.load;
+		const ownRuns = agentId === undefined ? 0 : (this.#peer.runsOf?.(agentId) ?? 0);
+		if (load === undefined || load - ownRuns > 0 || !this.#peer.terminate) return undefined;
+		this.#peer.terminate(reason);
+		return this.#peer.ended;
 	}
 
 	/**
@@ -231,11 +254,12 @@ export class MainSessionBridge {
 	/**
 	 * Main's form of an adoption this worker sent for `id` into `lifecycle`: in place of the worker's revive table
 	 * functions, plain data naming this worker and the agent's table entry, revived by {@link reviveOnWorker} and
-	 * dropped by {@link dropOnWorker}.
+	 * dropped by {@link dropOnWorker}; and its release hook, which runs on this worker, bounded ({@link #heldCleanup}).
 	 */
 	adopted(lifecycle: AgentLifecycleManager, id: string, opts: AdoptOptions): AdoptOptions {
+		const onRelease = opts.onRelease && this.#heldCleanup(id, opts.onRelease);
 		const sent = opts.revive;
-		if (!sent) return opts;
+		if (!sent) return { ...opts, onRelease };
 		if (typeof sent === "function" || !sent.dropped || !isParkedReviveEntry(sent.state)) {
 			throw new Error(`Subagent worker ${this.#peer.threadId} adopted ${id} without an entry of its revive table`);
 		}
@@ -247,7 +271,27 @@ export class MainSessionBridge {
 			dropped: dropOnWorker,
 			state: { threadId: this.#peer.threadId, agentId: id, token: sent.state.token },
 		};
-		return { ...opts, revive };
+		return { ...opts, revive, onRelease };
+	}
+
+	/**
+	 * A release hook of `id` that this worker holds, bounded as a dispose of its sessions is: a release waits for the
+	 * hook, so a worker that does not answer would hold the release, and the counts it ends, for good. On the bound the
+	 * hook fails with {@link ReleaseCleanupOwedError}, the cleanup still owed on the worker, which is kept: it may host
+	 * other live sessions.
+	 */
+	#heldCleanup(id: string, onRelease: () => Promise<void>): () => Promise<void> {
+		const threadId = this.#peer.threadId;
+		return () => {
+			const timeoutMs = remoteDisposeTimeout();
+			return withTimeout(
+				onRelease(),
+				timeoutMs,
+				new ReleaseCleanupOwedError(
+					`Subagent worker ${threadId} did not finish the release cleanup of ${id} within ${timeoutMs}ms; the worker still owes it`,
+				),
+			);
+		};
 	}
 
 	/** Revive `expected` from this worker's revive table, holding the worker (and its idle shutdown off) meanwhile. */
@@ -320,6 +364,8 @@ export class MainSessionBridge {
 		}
 		const why = `worker ${this.#peer.threadId} exited: ${reason}`;
 		for (const key of [...this.#open.keys()]) this.closed(key, why, true);
+		for (const session of this.#closing.values()) session.close(why, true);
+		this.#closing.clear();
 	}
 }
 
@@ -336,6 +382,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		claimQueued: (bridge, key, ids) => bridge.session(key)?.claimQueued(ids) ?? [],
 		entries: (bridge, key, delta) => bridge.session(key)?.applyEntries(delta),
 		closed: (bridge, key) => bridge.closed(key),
+		disposed: (bridge, key, error) => bridge.disposed(key, error),
 		read: (_bridge, session, fields) => readSessionFields(session, fields),
 		readMessages: (_bridge, session) => toWireData(session.messages),
 		hasQueuedIrcFrom: (_bridge, session, from) => session.hasQueuedIrcFrom(from),

@@ -9910,13 +9910,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * double-drain the owned `AsyncJobManager` (issue #4080).
 	 */
 	#disposeCall?: Promise<void>;
+	/** The dispose call, once one is asked for; wrapped so that its own failure stays the caller's to handle. */
+	readonly #disposeAsked = Promise.withResolvers<{ call: Promise<void> }>();
 	dispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		// A disposed session finishes nothing: whatever it was asking about will
 		// never be answered, so no surface may report it as still owed. Said here
 		// too for a caller that disposes without the wrapper's `beginDispose`.
 		this.#settledEverything = true;
-		if (!this.#disposeCall) this.#disposeCall = this.#doDispose(options);
+		if (!this.#disposeCall) {
+			this.#disposeCall = this.#doDispose(options);
+			this.#disposeAsked.resolve({ call: this.#disposeCall });
+		}
 		return this.#disposeCall;
+	}
+
+	/**
+	 * Settles as {@link dispose} settles, once a dispose of this session was asked for; pending until then. A thread
+	 * that hosts the session for another reports from here how the session's close ended.
+	 */
+	get disposeSettled(): Promise<void> {
+		return this.#disposeAsked.promise.then(({ call }) => call);
 	}
 
 	/** Ends the jobs this session owns as it is disposed, the way `ownedJobsEnd` says ({@link OwnedJobsEnd}). */

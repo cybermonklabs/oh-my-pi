@@ -363,7 +363,10 @@ export type SessionBridgeProtocol = {
 	 */
 	claimQueued: RpcMethod<[key: string, ids: string[]], string[]>;
 	entries: RpcMethod<[key: string, delta: SessionEntriesDelta], void>;
+	/** The session began disposing. */
 	closed: RpcMethod<[key: string], void>;
+	/** The dispose `closed` announced has settled: `error` is its failure, `undefined` a close that completed. */
+	disposed: RpcMethod<[key: string, error: string | undefined], void>;
 	read: RpcMethod<[session: AgentSessionHandle, fields: readonly PeerStateField[]], Partial<SessionMirrorState>>;
 	readMessages: RpcMethod<[session: AgentSessionHandle], AgentMessage[]>;
 	hasQueuedIrcFrom: RpcMethod<[session: AgentSessionHandle, from: string], boolean>;

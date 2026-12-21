@@ -294,7 +294,10 @@ export class SessionPublisher {
 		this.#viewSources = undefined;
 	}
 
-	/** Post `closed` and stop observing the session. Idempotent. */
+	/**
+	 * Post `closed` and stop observing the session, then post `disposed` once the session's dispose has settled: its
+	 * close may still write, or fail, after `closed`. Idempotent.
+	 */
 	close(): void {
 		if (this.#closed) return;
 		this.flush();
@@ -304,6 +307,11 @@ export class SessionPublisher {
 		this.#unsubscribeRunState();
 		this.#unsubscribeIrcWakeHolds();
 		this.#bridge.remote.notify("closed", this.#key);
+		this.session.disposeSettled.then(
+			() => this.#bridge.remote.notify("disposed", this.#key, undefined),
+			(error: unknown) =>
+				this.#bridge.remote.notify("disposed", this.#key, error instanceof Error ? error.message : String(error)),
+		);
 	}
 
 	/** Coalesce a publish into the end of the current microtask. */

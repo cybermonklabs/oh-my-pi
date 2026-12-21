@@ -136,6 +136,8 @@ export class SubagentWorker implements WorkerPeer {
 	readonly #handshake = Promise.withResolvers<void>();
 	readonly #ended = Promise.withResolvers<void>();
 	#runs = 0;
+	/** Runs in flight here by the agent they run, of those counted with one ({@link beginRun}). */
+	readonly #runsByAgent = new Map<string, number>();
 	#holds = 0;
 	#booted = false;
 	#exitReason: string | undefined;
@@ -235,14 +237,28 @@ export class SubagentWorker implements WorkerPeer {
 		});
 	}
 
-	/** Count one run in flight here (see {@link retain} for what holding implies); the end fn is idempotent. */
-	beginRun(): () => void {
+	/**
+	 * Count one run in flight here (see {@link retain} for what holding implies), of agent `agentId` when given; the
+	 * end fn is idempotent.
+	 */
+	beginRun(agentId?: string): () => void {
 		this.#runs++;
+		if (agentId !== undefined) this.#runsByAgent.set(agentId, (this.#runsByAgent.get(agentId) ?? 0) + 1);
 		this.#loadChanged();
 		return once(() => {
 			this.#runs--;
+			if (agentId !== undefined) {
+				const left = (this.#runsByAgent.get(agentId) ?? 1) - 1;
+				if (left > 0) this.#runsByAgent.set(agentId, left);
+				else this.#runsByAgent.delete(agentId);
+			}
 			this.#loadChanged();
 		});
+	}
+
+	/** Runs of agent `agentId` in flight here ({@link beginRun}). */
+	runsOf(agentId: string): number {
+		return this.#runsByAgent.get(agentId) ?? 0;
 	}
 
 	/** Stop the worker; the link closes and exit hooks run with `reason`. Idempotent. */
@@ -402,13 +418,14 @@ export class SubagentWorkerPool {
 	 * slots, the one with the fewest runs in flight, starting a worker for an empty slot.
 	 * Ties go to an existing worker over the main thread (which also drives the TUI), and to
 	 * the main thread over starting a worker. A worker placement's worker may still be
-	 * starting; {@link settle} waits for it.
+	 * starting; {@link settle} waits for it. A run of agent `agentId` is counted as that agent's
+	 * ({@link SubagentWorker.runsOf}).
 	 */
-	place(): SubagentPlacement {
+	place(agentId?: string): SubagentPlacement {
 		if (this.#disposed) throw new Error("Subagent worker pool is disposed");
 		const worker = this.#select();
 		const placement: SubagentPlacement = worker
-			? { worker, release: worker.beginRun() }
+			? { worker, release: worker.beginRun(agentId) }
 			: { worker: undefined, release: this.beginMainRun() };
 		this.#logPlacement(worker?.threadId ?? "main");
 		return placement;
