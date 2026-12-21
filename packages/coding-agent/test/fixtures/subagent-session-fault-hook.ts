@@ -3,6 +3,9 @@
 // - "owe-edit": the session owes the rewrite of an in-place edit, as a store that refused the rewrite leaves it; then
 //   this worker's file storage refuses the next `refusals` whole writes, or, with `crash`, stops the worker at the
 //   whole write of `file` that the session's owed write (`writeOwedTranscript`, a park's pre-write) makes.
+// - "rewrite-crash": the session rewrites its entries whole (`rewriteEntries`, a write the session makes on its own,
+//   not the owed write), and this worker stops at that rewrite's whole write of `file`. Nothing answers: the worker
+//   is gone.
 // - "compact": the session's transcript grows past the size a resume reads from its newest compaction's cut, and ends
 //   with a compaction, so a revive reads it from that cut on.
 // - "history": the session's appends reach its file; the answer says whether it holds the entries before its newest
@@ -47,7 +50,8 @@ export type SubagentSessionFault =
 	| { kind: "self-dispose"; file: string }
 	| { kind: "begin-dispose"; file: string }
 	| { kind: "block"; file: string; stallMs: number }
-	| { kind: "adopt-hung-release"; file: string; id: string; crash?: boolean };
+	| { kind: "adopt-hung-release"; file: string; id: string; crash?: boolean }
+	| { kind: "rewrite-crash"; file: string };
 
 export interface SubagentSessionFaultAnswer {
 	/** The session owes a rewrite a close writes (`SessionManager.closeOwesRewrite`). */
@@ -89,6 +93,8 @@ let refusals = 0;
 const owedWriteCrashes = new Set<string>();
 /** The transcript whose whole write stops this worker: one in {@link owedWriteCrashes}, while its owed write runs. */
 let crashAtWriteOf: string | undefined;
+/** The transcript whose whole write stops this worker while its "rewrite-crash" rewrite runs. */
+let crashAtRewriteOf: string | undefined;
 let heldWrite: { released: Promise<void>; after: "refuse" | "crash" | "write" } | undefined;
 let releaseHeldWrite: (() => void) | undefined;
 const writeLinesAtomic = FileSessionStorage.prototype.writeLinesAtomic;
@@ -101,6 +107,7 @@ FileSessionStorage.prototype.writeLinesAtomic = async function (this: FileSessio
 		if (held.after === "refuse") refusals = Number.POSITIVE_INFINITY;
 	}
 	if (crashAtWriteOf !== undefined && args[0] === crashAtWriteOf) return crash("an owed write's whole write");
+	if (crashAtRewriteOf !== undefined && args[0] === crashAtRewriteOf) return crash("a rewrite's whole write");
 	if (refusals > 0) {
 		refusals--;
 		throw Object.assign(new Error("ENOSPC: synthetic publish failure"), { code: "ENOSPC" });
@@ -250,6 +257,11 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 			void sessionOf(fault.file)
 				?.dispose()
 				.catch(() => {});
+			return;
+		case "rewrite-crash":
+			if (!manager) return;
+			crashAtRewriteOf = fault.file;
+			await manager.rewriteEntries();
 			return;
 		case "begin-dispose":
 			sessionOf(fault.file)?.beginDispose();

@@ -102,6 +102,7 @@ export function captureSessionState(session: AgentSession): SessionMirrorState {
 		sessionAgents: read.sessionAgents(session),
 		hindsightActive: read.hindsightActive(session),
 		effectiveExtensionRoots: read.effectiveExtensionRoots(session),
+		transcriptOwed: session.sessionManager.closeOwesRewrite(),
 	};
 }
 
@@ -211,6 +212,7 @@ export class SessionPublisher {
 	readonly #unsubscribe: () => void;
 	readonly #unsubscribeRunState: () => void;
 	readonly #unsubscribeIrcWakeHolds: () => void;
+	readonly #unsubscribeOwed: () => void;
 
 	constructor(session: AgentSession, bridge: SessionBridgeClient) {
 		this.session = session;
@@ -243,6 +245,8 @@ export class SessionPublisher {
 		this.#unsubscribeRunState = session.subscribeRunState(state => this.#onRunState(state));
 		// `ircWakesPending` gates main's idle parking and changes without an event.
 		this.#unsubscribeIrcWakeHolds = session.subscribeIrcWakeHolds(() => this.schedule());
+		// `transcriptOwed` tells main a stop of this worker loses a change, and changes without an event.
+		this.#unsubscribeOwed = session.sessionManager.onOwedChange(() => this.schedule());
 		session.addDisposer(() => this.close());
 	}
 
@@ -306,6 +310,7 @@ export class SessionPublisher {
 		this.#unsubscribe();
 		this.#unsubscribeRunState();
 		this.#unsubscribeIrcWakeHolds();
+		this.#unsubscribeOwed();
 		this.#bridge.remote.notify("closed", this.#key);
 		this.session.disposeSettled.then(
 			() => this.#bridge.remote.notify("disposed", this.#key, undefined),

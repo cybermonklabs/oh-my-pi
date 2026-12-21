@@ -2315,4 +2315,62 @@ describe("subagent runs routed into pooled workers", () => {
 		},
 		TEST_TIMEOUT_MS,
 	);
+
+	/**
+	 * Agent `id`, run on a worker, whose session owes the rewrite of an in-place edit the store refused, and what main
+	 * then knows: the mirror's command round trip comes back after every notice the worker sent before it.
+	 */
+	async function owingOnWorker(id: string) {
+		useSessionFaultWorkers();
+		const ran = await ranOnWorker(id);
+		const { owed } = await sessionFault({ kind: "owe-edit", file: ran.file, edit: OWED_EDIT, refusals: 0 });
+		await ran.mirror.sessionManager.flush();
+		return { ...ran, owed };
+	}
+
+	/** How agent `ref` ended once its worker's exit parked it, and whether its transcript took the owed edit. */
+	async function endedAfterExit(ref: AgentRef, file: string) {
+		await waitFor(() => ref.status === "parked");
+		return {
+			status: ref.status,
+			parkError: ref.parkError,
+			edited: (await Bun.file(file).text()).includes(OWED_EDIT),
+		};
+	}
+
+	it(
+		"records the change a worker-homed subagent's session owed as not confirmed written when its worker stops during another whole write of the session",
+		async () => {
+			const { ref, file, home, worker, owed } = await owingOnWorker("RewriteCrash");
+
+			postSessionFault({ kind: "rewrite-crash", file });
+			await worker.ended;
+
+			expect({ owed, ...(await endedAfterExit(ref, file)) }).toEqual({
+				owed: true,
+				status: "parked",
+				parkError: `Subagent worker ${home} exited before the session wrote a change it owed its transcript; the change is not confirmed written`,
+				edited: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"records the change a worker-homed subagent's session owed as not confirmed written when its worker stops with nothing in flight",
+		async () => {
+			const { ref, file, home, worker, owed } = await owingOnWorker("IdleStop");
+
+			worker.terminate("stopped by the test");
+			await worker.ended;
+
+			expect({ owed, ...(await endedAfterExit(ref, file)) }).toEqual({
+				owed: true,
+				status: "parked",
+				parkError: `Subagent worker ${home} exited before the session wrote a change it owed its transcript; the change is not confirmed written`,
+				edited: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
 });

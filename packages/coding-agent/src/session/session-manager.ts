@@ -2640,6 +2640,8 @@ export class SessionManager {
 	 * for it under another.
 	 */
 	#sessionFileChangedCallbacks = new Set<() => void>();
+	/** Observers of {@link onOwedChange}. */
+	#owedChangeCallbacks = new Set<() => void>();
 	/** Every notice raised so far, replayed to each later subscriber. */
 	#persistenceNotices: SessionPersistenceNotice[] = [];
 	/**
@@ -2904,6 +2906,20 @@ export class SessionManager {
 	#notifySessionFileChanged(previousSessionFile: string | undefined): void {
 		if (this.#sessionFile === previousSessionFile) return;
 		for (const observer of this.#sessionFileChangedCallbacks) this.#invokePersistenceObserver(observer, undefined);
+	}
+
+	/**
+	 * Observe a change no append carries becoming owed, or a body that carries it landing: what
+	 * {@link closeOwesRewrite} answers may have changed. The callback runs synchronously, inside the write path, so it
+	 * must only note the change. Returns the unsubscribe.
+	 */
+	onOwedChange(callback: () => void): () => void {
+		this.#owedChangeCallbacks.add(callback);
+		return () => this.#owedChangeCallbacks.delete(callback);
+	}
+
+	#notifyOwedChange(): void {
+		for (const observer of this.#owedChangeCallbacks) this.#invokePersistenceObserver(observer, undefined);
 	}
 
 	/**
@@ -3696,7 +3712,9 @@ export class SessionManager {
 
 	/** The wanted file changed in a way only a full rewrite carries: the next one is owed. */
 	#oweRewrite(): void {
+		const owed = this.#changeOwed;
 		this.#wantedRevision++;
+		if (!owed) this.#notifyOwedChange();
 	}
 
 	/**
@@ -3751,8 +3769,10 @@ export class SessionManager {
 	#adopt(next: ExpectedFile, how: AdoptHow, holds: number | undefined): boolean {
 		if (!this.#holdsPath(next.path)) return false;
 		if (!this.#expected.adopt(next, how)) return false;
+		const owed = this.#changeOwed;
 		this.#heldRevision = holds;
 		if (holds !== undefined && holds > this.#landedRevision) this.#landedRevision = holds;
+		if (this.#changeOwed !== owed) this.#notifyOwedChange();
 		return true;
 	}
 

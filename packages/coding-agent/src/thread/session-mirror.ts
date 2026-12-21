@@ -88,13 +88,21 @@ export interface SessionMirrorState {
 	sessionAgents: AgentDefinition[];
 	hindsightActive: boolean;
 	effectiveExtensionRoots: EffectiveExtensionRoots;
+	/**
+	 * The session owes its transcript a change no append carries, which only a whole write lands
+	 * (`SessionManager.closeOwesRewrite`): a home that stops now leaves it unwritten.
+	 */
+	transcriptOwed: boolean;
 }
 
 /** One field of {@link SessionMirrorState}. */
 export type SessionStateField = keyof SessionMirrorState;
 
-/** Fields a worker can read on a session homed elsewhere (queued senders are only mirrored, never polled). */
-export type PeerStateField = Exclude<SessionStateField, "ircQueuedFrom">;
+/**
+ * Fields a worker can read on a session homed elsewhere (queued senders and owed writes are only mirrored, never
+ * polled).
+ */
+export type PeerStateField = Exclude<SessionStateField, "ircQueuedFrom" | "transcriptOwed">;
 
 /** Change to a mirrored message list. */
 export type SessionMessagesDelta =

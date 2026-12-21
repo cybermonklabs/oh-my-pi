@@ -214,6 +214,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		sessionAgents: [],
 		hindsightActive: false,
 		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
+		transcriptOwed: false,
 	};
 }
 
@@ -615,6 +616,14 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get hindsightActive(): boolean {
 		return this.#state.hindsightActive;
+	}
+
+	/**
+	 * The session owes its transcript a change only a whole write lands, as its home last reported
+	 * ({@link SessionMirrorState.transcriptOwed}).
+	 */
+	get transcriptOwed(): boolean {
+		return this.#state.transcriptOwed;
 	}
 
 	/**

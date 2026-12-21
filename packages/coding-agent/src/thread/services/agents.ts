@@ -21,7 +21,9 @@
  *   the launch reservations it took are released, every registry ref holding
  *   a session homed there is detached and turns `parked` (session file on
  *   disk) or `aborted`, and the mirrors close, so in-flight commands reject
- *   with an error naming the worker. The thread
+ *   with an error naming the worker. A ref whose session owed its transcript
+ *   a change only a whole write lands (as its publisher last reported) keeps
+ *   that failure on its record: the change is not confirmed written. The thread
  *   holds each such agent's journal until it has stopped, so the lifecycle
  *   holds a ref with a session file as a park in flight until then
  *   (`AgentLifecycleManager.parkUntil`), and a revive waits for it.
@@ -374,6 +376,16 @@ export class MainSessionBridge {
 			// before the ref turns parked, so even a listener that revives at that change waits.
 			if (ended && ref.sessionFile && mainLifecycle instanceof AgentLifecycleManager) {
 				mainLifecycle.parkUntil(ref, ended, `Subagent worker ${threadId}`, session.sessionManager.getSessionId());
+			}
+			// A change the session owed, which only a whole write lands, went with the worker: no park is clean then.
+			if (session.transcriptOwed) {
+				const failure = `Subagent worker ${threadId} exited before the session wrote a change it owed its transcript; the change is not confirmed written`;
+				registry.setParkError(ref.id, failure, ref);
+				logger.error("Subagent worker exited with a change its session owed unwritten", {
+					id: ref.id,
+					error: failure,
+					reason,
+				});
 			}
 			registry.detachSession(ref.id, ref);
 			if (ref.status !== "aborted") registry.setStatus(ref.id, ref.sessionFile ? "parked" : "aborted", ref);
