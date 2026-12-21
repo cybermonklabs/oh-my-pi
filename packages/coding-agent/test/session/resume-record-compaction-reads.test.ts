@@ -43,6 +43,7 @@ import {
 	streamedAnswer,
 } from "../helpers/anthropic-gateway";
 import { mockOpenAIGatewayFetch, openAIGatewayModelsYml } from "../helpers/openai-gateway";
+import { ONE_PIXEL_PNG } from "../helpers/skill-image-vision";
 import { maintenanceOver } from "./maintenance-host";
 import {
 	ANTHROPIC_NATIVE_KEPT_NONE,
@@ -115,7 +116,8 @@ function pad(manager: SessionManager, file: string, bytes: number, provider: str
  * {@link deterministic}: a compaction after 300 KiB of requests and replies, `beforeCut`'s appends, 1,100 KiB more
  * (replies only with `repliesOnly`), the newest compaction of the shape `newest` names, then `after` (8) requests and
  * replies of about 2.4 KB each (again replies only with `repliesOnly`), which a compaction that keeps 2,000 tokens
- * partly summarizes, then `tail`'s appends.
+ * partly summarizes, then `tail`'s appends. Its ids start at `ids` (0), so a second session written with another
+ * start holds other ids.
  */
 async function generate(
 	dir: string,
@@ -126,10 +128,11 @@ async function generate(
 		after?: number;
 		repliesOnly?: boolean;
 		tail?: (manager: SessionManager) => void;
+		ids?: number;
 	},
 ): Promise<Fixture> {
 	const provider = options.provider ?? "anthropic";
-	const undo = deterministic();
+	const undo = deterministic(options.ids);
 	try {
 		const manager = SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
 		manager.appendModelChange(`${provider}/claude-opus-5-5`);
@@ -1429,17 +1432,24 @@ describe("a refused route after a partial resume", () => {
 
 	// If this regresses, a session read from an OpenAI-native compaction fails on the history fence where its router
 	// judges the fit of a Claude fallback, whose context is the history behind that compaction: a turn whose OpenAI
-	// route cools ends without walking ("walk"), or the request's rate-limit check (`retry.rateLimitWalksChain`) fails
-	// the request before it goes out ("rate-limit check"), where a full open walks, or sends. Once the history is read,
-	// a compaction pass reads nothing more.
+	// route cools ends without walking ("walk"), the request's rate-limit check (`retry.rateLimitWalksChain`) fails the
+	// request before it goes out ("rate-limit check"), or a prompt's images, fitted for the route its run will most
+	// likely take while the OpenAI route cools, fail the prompt before it starts, attached ("image attachment") or named
+	// by an `@` mention ("image mention"), where a full open walks, or sends. Once the history is read, a compaction pass
+	// reads nothing more.
 	it.each([
-		{ check: "walk", walksChain: false },
-		{ check: "rate-limit check", walksChain: true },
-	])(
+		{ check: "walk" },
+		{ check: "rate-limit check" },
+		{ check: "image attachment" },
+		{ check: "image mention" },
+	] as const)(
 		"reads the history once where the router weighs a route that cannot replay the newest compaction ($check), as a full open does",
-		async ({ walksChain }) => {
+		async ({ check }) => {
+			const walksChain = check === "rate-limit check";
+			const imagePrompt = check === "image attachment" || check === "image mention";
 			using dir = TempDir.createSync("@omp-resume-turn-walk-");
 			const f = await generate(dir.path(), { newest: "openai-native", provider: "gateway-openai" });
+			await Bun.write(`${dir.path()}/shot.png`, Buffer.from(ONE_PIXEL_PNG, "base64"));
 			await Bun.write(`${dir.path()}/refusal-models.yml`, REFUSAL_MODELS_YML);
 			vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
 			const authStorage = createInMemoryAuthStorage();
@@ -1469,6 +1479,8 @@ describe("a refused route after a partial resume", () => {
 						expect(manager.isHistoryLoaded()).toBe(full);
 						resumeLater();
 						modelRegistry.clearSuppressedSelectors();
+						// While the OpenAI route cools, the route an image prompt's run will most likely take is Claude.
+						if (imagePrompt) modelRegistry.suppressSelector(gatewayRoute, Date.now() + 60_000, "cooldown");
 						const requested: string[] = [];
 						const mocks = new Map<string, MockModel>();
 						const mockFor = (model: Model): MockModel => {
@@ -1517,9 +1529,19 @@ describe("a refused route after a partial resume", () => {
 						const before = countersNow();
 						session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry });
 						try {
-							await session.prompt("Review this change");
+							if (check === "image attachment") {
+								await session.prompt("Describe this image", {
+									images: [{ type: "image", data: ONE_PIXEL_PNG, mimeType: "image/png" }],
+								});
+							} else if (check === "image mention") {
+								await session.prompt("Describe @shot.png");
+							} else {
+								await session.prompt("Review this change");
+							}
 							await session.waitForIdle();
-							expect(requested).toEqual(walksChain ? [gatewayRoute] : [gatewayRoute, sonnetRoute]);
+							expect(requested).toEqual(
+								imagePrompt ? [sonnetRoute] : walksChain ? [gatewayRoute] : [gatewayRoute, sonnetRoute],
+							);
 							const reads = readsSince(before);
 							const afterWalk = countersNow();
 							const answer = await session.compact().then(
@@ -1555,6 +1577,104 @@ describe("a refused route after a partial resume", () => {
 		},
 		120_000,
 	);
+});
+
+describe("a route choice around a session switch after a partial resume", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	// If this regresses, a side turn (`/btw`, an extension's ephemeral turn) whose route choice reads the history of
+	// one session read from its newest compaction, while a switch to another such session lands, fails on the fence of
+	// the session the switch opened, instead of reading that session's history too and ending with the side turn's own
+	// retryable refusal of a switched session.
+	it("reads the history of the session a switch opened during a route choice's history read", async () => {
+		using dir = TempDir.createSync("@omp-resume-route-switch-");
+		const first = await generate(dir.path(), { newest: "openai-native", provider: "gateway-openai" });
+		const second = await generate(dir.path(), { newest: "openai-native", provider: "gateway-openai", ids: 0x800000 });
+		await Bun.write(`${dir.path()}/refusal-models.yml`, REFUSAL_MODELS_YML);
+		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+		const modelRegistry = new ModelRegistry(authStorage, `${dir.path()}/refusal-models.yml`);
+		const gateway = modelRegistry.find("gateway-openai", "openai/gpt-6.1-sol");
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!gateway || !sonnet) throw new Error("Expected the gateway route and the bundled Sonnet");
+		const gatewayRoute = `${gateway.provider}/${gateway.id}`;
+		const sonnetRoute = `${sonnet.provider}/${sonnet.id}`;
+		const undo = deterministic(REOPEN_IDS);
+		const manager = await SessionManager.open(first.file, first.dir, new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			expect(manager.isHistoryLoaded()).toBe(false);
+			resumeLater();
+			modelRegistry.clearSuppressedSelectors();
+			modelRegistry.suppressSelector(gatewayRoute, Date.now() + 60_000, "cooldown");
+			const requested: string[] = [];
+			const sideModel = (model: Model): MockModel =>
+				createMockModel({
+					provider: model.provider,
+					id: model.id,
+					handler: () => {
+						requested.push(`${model.provider}/${model.id}`);
+						return { content: ["answered by Claude"] };
+					},
+				});
+			const agent = new Agent({
+				getApiKey: model => `${model.provider}-test-key`,
+				initialState: { model: gateway, systemPrompt: ["Test"], tools: [], messages: [] },
+			});
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { [gatewayRoute]: [sonnetRoute] },
+			});
+			settings.setModelRole("default", gatewayRoute);
+			// The first history read (the side turn's) waits until the switch has landed.
+			const loadHistory = manager.loadHistory.bind(manager);
+			const reading = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let held = false;
+			vi.spyOn(manager, "loadHistory").mockImplementation(reason => {
+				const load = loadHistory(reason);
+				if (held) return load;
+				held = true;
+				reading.resolve();
+				return release.promise.then(() => load);
+			});
+			const before = countersNow();
+			const session = new AgentSession({
+				agent,
+				sessionManager: manager,
+				settings,
+				modelRegistry,
+				sideStreamFn: (model, context, options) => streamSimple(sideModel(model), context, options),
+			});
+			try {
+				const turn = session.runEphemeralTurn({ promptText: "A side question", tools: false }).then(
+					result => result.replyText,
+					(error: Error) => `${error.name}: ${error.message}`,
+				);
+				await reading.promise;
+				expect(await session.switchSession(second.file, { keepModel: true })).toBe(true);
+				expect(manager.isHistoryLoaded()).toBe(false);
+				release.resolve();
+				const fence = new SessionHistoryNotLoadedError(
+					`read core.model-context (no compaction ${sonnet.id} can replay)`,
+				);
+				expect({ reply: await turn, requested, reads: readsSince(before) }).toEqual({
+					reply: "Error: Active session changed during ephemeral turn; retry.",
+					requested: [],
+					reads: { loads: 2, fallbacks: { [fence.message]: 2 }, fences: 2 },
+				});
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await manager.close();
+			authStorage.close();
+			undo();
+		}
+	}, 120_000);
 });
 
 describe("a model selection after a partial resume", () => {

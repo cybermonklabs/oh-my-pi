@@ -13001,7 +13001,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const attachmentSourceNotices = this.#createAttachmentSourceNotices(options?.images, submittedAt);
 		// The images go to the run this prompt starts, whose hook chooses for the requested model: they are fitted, and
 		// described when that route reads no images, for the route that run will most likely take, not the last run's.
-		const imageRoute = options?.images?.length ? this.#likelyRoute()?.model : undefined;
+		// Weighing a fallback reads the context it reads, which can lie before the cut of a resumed session.
+		const imageRoute = options?.images?.length
+			? (await this.sessionManager.withHistory(() => this.#likelyRoute()))?.model
+			: undefined;
 		const normalizedImages = await this.#normalizeImagesForModel(options?.images, imageRoute);
 		if (admission?.withdrawn) return false;
 		// Normalization can outlast idle routing. Register before a second
@@ -14373,11 +14376,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					fileMentionMessages.push(await this.#normalizeAgentMessageImages(fileMentionMessage));
 					// `@image.png` mentions are attachments too: a text-only model gets the
 					// same vision-description companion as `options.images`, decided for the
-					// route the run this prompt starts will most likely take.
+					// route the run this prompt starts will most likely take, read as the attachments' is.
 					const mentionImages = fileMentionMessage.files.flatMap(file => (file.image ? [file.image] : []));
 					const descriptionNotice =
 						mentionImages.length > 0
-							? await this.#buildImageDescriptionNotice(mentionImages, undefined, this.#likelyRoute()?.model)
+							? await this.#buildImageDescriptionNotice(
+									mentionImages,
+									undefined,
+									(await this.sessionManager.withHistory(() => this.#likelyRoute()))?.model,
+								)
 							: undefined;
 					if (descriptionNotice) fileMentionMessages.push(descriptionNotice);
 				}

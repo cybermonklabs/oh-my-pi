@@ -3244,13 +3244,16 @@ export class TurnRecovery {
 	 * asked again.
 	 */
 	async chooseRoute<T extends RouteCandidate>(request: RouteRequest<T>): Promise<RouteAnswer<T>> {
-		try {
-			return await this.#host.modelRouter().choose(request);
-		} catch (error) {
-			const manager = this.#host.sessionManager;
-			if (!(error instanceof SessionHistoryNotLoadedError) || manager.isHistoryLoaded?.() !== false) throw error;
-			await manager.loadHistory(error.message);
-			return this.#host.modelRouter().choose(request);
+		// A side turn's choice runs beside a session switch, which can land while the entries are read: a fit check that
+		// then meets the fence of the session the switch opened reads that session's entries too.
+		for (;;) {
+			try {
+				return await this.#host.modelRouter().choose(request);
+			} catch (error) {
+				const manager = this.#host.sessionManager;
+				if (!(error instanceof SessionHistoryNotLoadedError) || manager.isHistoryLoaded?.() !== false) throw error;
+				await manager.loadHistory(error.message);
+			}
 		}
 	}
 
