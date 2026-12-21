@@ -8855,6 +8855,8 @@ export class SessionManager {
 		this.#artifactManagerSessionFile = null;
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 		this.#resetJournalProvenance();
+		// Storage holds none of the fork until the write below lands.
+		this.#noteUnsaved(false);
 
 		await this.#rewriteAtomically();
 		this.#notifySessionFileChanged(oldSessionFile);
