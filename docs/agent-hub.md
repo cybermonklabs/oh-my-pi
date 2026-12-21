@@ -56,7 +56,7 @@ Metrics depend on the progress or persisted usage data available for that agent.
 | `x`                         | Abort a running turn if necessary, then kill and release the selected agent. |
 | `Esc`                       | Clear an active filter first, then close the narrow inspector or the Hub.    |
 
-An idle agent whose park could not write what its session still owes stays `idle` and live, with a "Park failed" fact in the inspector, and its next idle timeout tries the park again; `agent://<id>` and `history://` show the same failure until a good park or run clears it.
+An idle agent whose park could not write what its session still owes stays `idle` and live, with a "Park failed" fact in the inspector, and its next idle timeout tries the park again; `agent://<id>` and `history://` show the same failure until a good park or run clears it. A `parked` agent shows the same fact when its session's close failed, or its worker died or did not answer before the close settled.
 
 `parked` and killed (`aborted`) agents can be revived: the transcript is on disk, so a killed agent comes back as a fresh instance with its full history. `x` is immediate; it stops the agent until something revives or messages it.
 

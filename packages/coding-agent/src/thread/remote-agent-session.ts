@@ -1261,7 +1261,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#homeDispose?.reject(this.#workerLostError(reason));
 		} else if (this.#closed === undefined) {
 			this.#homeDispose = Promise.withResolvers<void>();
-			// Settled whether or not a dispose of this mirror waits on it.
+			// No dispose of this mirror may ever wait on it, so its failure must not surface as unhandled.
 			this.#homeDispose.promise.catch(() => {});
 		}
 		if (this.#closed !== undefined) return;
