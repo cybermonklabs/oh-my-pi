@@ -638,6 +638,11 @@ describe("resolveSessionStorage", () => {
 		await expectSessionKeptWhole(await loadPassThroughProvider(dir), dir);
 	});
 
+	it("a provider that passes on every argument but the reports, without identifySync, keeps every entry in one file through a reopen", async () => {
+		const dir = makeTempDir("@pi-storage-provider-reportless-");
+		await expectSessionKeptWhole(await loadPassThroughProvider(dir, true), dir);
+	});
+
 	it("a provider that passes every argument on to the host's file storage, without its identifySync, keeps the session through a move to another directory", async () => {
 		const dir = makeTempDir("@pi-storage-provider-move-");
 		const storage = await loadPassThroughProvider(dir);
