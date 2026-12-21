@@ -102,6 +102,17 @@ export interface SessionFileIdentity {
 }
 
 /**
+ * Whether `storage` names its files ({@link SessionStorage.identifySync}), the one test for whether a caller sends it
+ * a file's identity as a precondition (`expectedIdentity`, a writer's or a move's `expected`). A store without it
+ * gets size-only preconditions: what a caller expects there holds the empty identity, which matches no file, so a
+ * wrapper that passes every argument on to a store that names its files, without passing on `identifySync`, would
+ * otherwise refuse each write after a read.
+ */
+export function namesFiles(storage: SessionStorage): boolean {
+	return storage.identifySync !== undefined;
+}
+
+/**
  * Where an {@link ExpectedFile} came from, which decides how a manager may take it ({@link ExpectedFileSlot.adopt}):
  * `write`, a storage call that changed the file and measured what it left, under its publish lock on file storage;
  * `read`, a whole read whose stats before and after it agree; `unknown`, anything that proves no file (a stat by
@@ -297,16 +308,22 @@ export class ExpectedFileSlot {
 	}
 
 	/**
-	 * The precondition of a whole write of `path`: the value's size and identity, or, with none for that path, no file;
-	 * the write's report goes to `received` as this owner's.
+	 * The precondition of a whole write of `path` to `storage`: the value's size, with its identity where the storage
+	 * names its files ({@link namesFiles}), or, with none for that path, no file; the write's report goes to
+	 * `received` as this owner's.
 	 */
-	writeOptions(path: string, received: (next: ExpectedFile) => void): SessionStorageWriteOptions {
+	writeOptions(
+		storage: SessionStorage,
+		path: string,
+		received: (next: ExpectedFile) => void,
+	): SessionStorageWriteOptions {
 		const expected = this.at(path);
-		return {
+		const options: SessionStorageWriteOptions = {
 			expectedSize: expected ? expected.size : null,
-			expectedIdentity: expected?.identity ?? "",
 			onPublished: this.receiver(received),
 		};
+		if (namesFiles(storage)) options.expectedIdentity = expected?.identity ?? "";
+		return options;
 	}
 
 	/** A report callback for a storage call of this slot's owner: it hands `received` the value the call produced, as this owner's. */
@@ -381,8 +398,8 @@ export interface SessionStorageWriteOptions {
 	expectedSize?: number | null;
 	/**
 	 * With a numeric `expectedSize`, the identity ({@link SessionStorage.identifySync}) the target must have: a file
-	 * another process renamed over the path can measure the expected size. `""` matches no file. A store that names
-	 * no files ignores it.
+	 * another process renamed over the path can measure the expected size. `""` matches no file. Callers send it only
+	 * to a store that names its files ({@link namesFiles}).
 	 */
 	expectedIdentity?: string;
 	/**
@@ -1140,7 +1157,8 @@ export interface SessionStorage {
 	/**
 	 * Move `path` to `nextPath`. With `options`, file storage moves only the file they expect, under the publish
 	 * locks of both paths, and reports it at the destination; a rename across filesystems fails with `EXDEV` as it
-	 * does without them (see {@link FileSessionStorage.moveAcrossDevices}).
+	 * does without them (see {@link FileSessionStorage.moveAcrossDevices}). Callers send `options` only to a store
+	 * that names its files ({@link namesFiles}).
 	 */
 	rename(path: string, nextPath: string, options?: SessionStorageMoveOptions): Promise<void>;
 	/**
@@ -1256,7 +1274,8 @@ export interface SessionStorage {
 	 * append left, measured under that lock. Opening the writer changes the file only to make one at a path that holds
 	 * none, or to truncate the one there (`w`); it does so under the same lock, only where `expected` allows it (no file
 	 * expected there, or for a truncate the very file expected), else it throws {@link SessionWriteConflictError} and
-	 * changes nothing, and `onAppended` gets the empty file it left. A store that names no files ignores both.
+	 * changes nothing, and `onAppended` gets the empty file it left. Callers send `expected` only to a store that names
+	 * its files ({@link namesFiles}); a store that names no files ignores both.
 	 */
 	openWriter(
 		path: string,

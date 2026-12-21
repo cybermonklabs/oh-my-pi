@@ -29,6 +29,7 @@ import {
 	artifactsTreeStems,
 	type ExpectedFile,
 	LINE_STREAM_CHUNK,
+	namesFiles,
 	retryRacedRead,
 	SessionWriteConflictError,
 	type SessionStorage,
@@ -177,10 +178,13 @@ export async function copyTranscript(storage: SessionStorage, from: string, to: 
 	}
 	const title = titleUpdateFromSlot(parseTitleSlotFromContent(copy.head));
 	if (title) {
-		await storage.updateSessionTitle(to, title, {
-			expectedSize: copy.file.size,
-			expectedIdentity: copy.file.identity,
-		});
+		// A store that names no files gets no precondition: without `expected` its writer reports no append, so the
+		// copy holds no size of `to` to expect.
+		await storage.updateSessionTitle(
+			to,
+			title,
+			namesFiles(storage) ? { expectedSize: copy.file.size, expectedIdentity: copy.file.identity } : undefined,
+		);
 	}
 	return true;
 }
@@ -200,7 +204,7 @@ async function copyTranscriptPass(
 	const open = (): SessionStorageWriter =>
 		storage.openWriter(to, {
 			flags: "w",
-			expected: () => file,
+			expected: namesFiles(storage) ? () => file : undefined,
 			onAppended: next => {
 				file = next;
 			},
@@ -247,7 +251,7 @@ async function copyTranscriptPass(
  * put at the path stays.
  */
 async function removeCopy(storage: SessionStorage, copy: ExpectedFile): Promise<void> {
-	if (!storage.identifySync) {
+	if (!namesFiles(storage)) {
 		await storage.unlink(copy.path);
 		return;
 	}

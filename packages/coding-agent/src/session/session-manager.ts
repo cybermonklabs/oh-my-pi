@@ -255,6 +255,7 @@ import {
 	isSessionStoreOutage,
 	isSessionStoreWriteRefusal,
 	MemorySessionStorage,
+	namesFiles,
 	type ReadWitness,
 	readWitness,
 	retryRacedRead,
@@ -3810,7 +3811,7 @@ export class SessionManager {
 		const epoch = this.#diskEpoch;
 		let deferred = this.#deferredPublishGen;
 		let published: ExpectedFile | undefined;
-		const options = this.#expected.writeOptions(target, next => {
+		const options = this.#expected.writeOptions(this.#storage, target, next => {
 			published = next;
 			this.#adopt(next, "own", this.#revisionOf(body, target));
 		});
@@ -4811,9 +4812,9 @@ export class SessionManager {
 		const writerFile = this.#sessionFile;
 		this.#writer = this.#storage.openWriter(writerFile, {
 			flags: "a",
-			// Read under the writer's publish lock: the frontier check before it cannot see a file renamed over the
-			// path between that check and the append.
-			expected: () => this.#expected.at(writerFile),
+			// On a store that names its files, read under the writer's publish lock: the frontier check before it cannot
+			// see a file renamed over the path between that check and the append.
+			expected: namesFiles(this.#storage) ? () => this.#expected.at(writerFile) : undefined,
 			// The file the append left, measured under that lock: what it held, and the appended bytes.
 			onAppended: this.#expected.receiver(next => {
 				this.#adopt(next, "own", this.#heldRevision);
@@ -6540,7 +6541,7 @@ export class SessionManager {
 					await this.#storage.updateSessionTitle(
 						sessionFile,
 						maskTitleUpdate(update, this.storeMask()),
-						this.#expected.writeOptions(sessionFile, next => {
+						this.#expected.writeOptions(this.#storage, sessionFile, next => {
 							this.#adopt(next, "own", this.#heldRevision);
 						}),
 					);
@@ -8818,7 +8819,7 @@ export class SessionManager {
 			};
 			try {
 				if (this.#storage.renameNoReplace) await this.#storage.renameNoReplace(from, to);
-				else await this.#storage.rename(from, to, options);
+				else await this.#storage.rename(from, to, namesFiles(this.#storage) ? options : undefined);
 			} catch (error) {
 				const storage = this.#storage;
 				if (!(storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV") throw error;
