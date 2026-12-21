@@ -113,6 +113,17 @@ function open(file: string, storage: SessionStorage): Promise<SessionManager> {
 	return SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
 }
 
+/** File storage that runs `race` just before each synchronous whole publish to `raced`. */
+class RacedSyncPublishes extends FileSessionStorage {
+	race: (() => void) | undefined;
+	raced: string | undefined;
+
+	override writeLinesSync(fpath: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
+		if (fpath === this.raced) this.race?.();
+		super.writeLinesSync(fpath, lines, options);
+	}
+}
+
 describe("conflict recovery of a session file another writer appended to", () => {
 	it.each([
 		{ path: "an atomic rewrite, reading the stored chunk stream", storages: fileStorages, tornTail: false },
@@ -223,6 +234,53 @@ describe("conflict recovery of a session file another writer appended to", () =>
 			const stored = parseSessionContent(storage.readTextSync(file)).entries.map(entry => entry.id);
 			expect(stored).toEqual(expect.arrayContaining([...adopted, ourTurn]));
 		}
+		await ours.close();
+	});
+
+	it("moves to a sibling as contested after three reads when another writer appends before every synchronous rewrite, leaving the file as that writer left it", async () => {
+		using dir = TempDir.createSync("@omp-conflict-raced-");
+		const file = await paddedSession(dir);
+		// A torn record: the next append replaces the whole file synchronously.
+		fs.appendFileSync(file, TORN_LINE);
+		const storage = new RacedSyncPublishes();
+		const ours = await open(file, storage);
+		const notices: SessionPersistenceNotice[] = [];
+		const errors: Error[] = [];
+		ours.onPersistenceNotice(notice => notices.push(notice));
+		ours.onPersistenceError(error => errors.push(error));
+		let parentId = ours.getLeafId();
+		let races = 0;
+		let left = "";
+		storage.raced = file;
+		storage.race = () => {
+			// Well past the bound of three reads: a write that never moves off fails here instead of spinning.
+			if (races === 8) return;
+			const id = `r${races++}`;
+			const turn = { type: "message", id, parentId, timestamp: TIMESTAMP, message: userTurn(`racing turn ${id}`) };
+			fs.appendFileSync(file, `${JSON.stringify(turn)}\n`);
+			parentId = id;
+			left = fs.readFileSync(file, "utf8");
+		};
+		const reads = conflictReads();
+
+		ours.appendMessage(userTurn("our turn after the conflict"));
+		await ours.flush();
+
+		const sibling = ours.getSessionFile();
+		if (!sibling) throw new Error("Expected a session file");
+		expect({
+			races,
+			reads: conflictReads() - reads,
+			notices,
+			errors,
+			unchanged: fs.readFileSync(file, "utf8") === left,
+		}).toEqual({
+			races: 4,
+			reads: 3,
+			notices: [{ reason: "contested", from: file, to: sibling }],
+			errors: [],
+			unchanged: true,
+		});
 		await ours.close();
 	});
 });
@@ -457,6 +515,30 @@ describe("conflict recovery of a session file another writer renamed over at the
 		await ours.close();
 	});
 
+	it("reads the file back when another writer renamed a file over it after the append checked the frontier, before it read the entries appended past it", async () => {
+		using dir = TempDir.createSync("@omp-conflict-replaced-");
+		const file = await paddedSession(dir);
+		const storage = new ReplacedAfterIdentify();
+		const ours = await open(file, storage);
+		const theirs = await open(file, new FileSessionStorage());
+		theirs.appendMessage(userTurn("their turn"));
+		await theirs.close();
+		// Their whole rewrite changes an earlier turn and keeps its length. It lands after the frontier check and before
+		// the read past the frontier starts, so that read sees one file throughout, not the one this session expects.
+		storage.replace = () =>
+			renameOver(file, fs.readFileSync(file, "utf8").replace('"content":"first"', '"content":"FIRST"'));
+		const reads = conflictReads();
+
+		ours.appendMessage(userTurn("our turn"));
+		await ours.flush();
+
+		expect({ replaced: storage.replace === undefined, reads: conflictReads() - reads }).toEqual({
+			replaced: true,
+			reads: 1,
+		});
+		await ours.close();
+	});
+
 	it("takes no witness from a load whose file another writer renamed over before the stat after the read", async () => {
 		using dir = TempDir.createSync("@omp-conflict-replaced-");
 		const file = await paddedSession(dir);
@@ -612,6 +694,47 @@ describe("conflict recovery of a session file another writer renamed over at the
 			source: false,
 		});
 		await ours.close();
+	});
+
+	it("reads the destination back when another writer renamed a file of the size it expects over it right after a move across filesystems linked its copy there", async () => {
+		using dir = TempDir.createSync("@omp-conflict-replaced-");
+		const file = await paddedSession(dir);
+		const original = fs.readFileSync(file, "utf8");
+		const theirs = await open(file, new FileSessionStorage());
+		const theirTurn = theirs.appendMessage(userTurn("their turn"));
+		await theirs.close();
+		const replacement = shrunkToLoadedSize(file, Buffer.byteLength(original));
+		renameOver(file, original);
+		const ours = await open(file, new CrossDeviceStorage());
+		const cwd = movedDirectory(dir);
+		const destination = path.join(cwd, path.basename(file));
+		let replaced = false;
+		const link = fs.linkSync;
+		// Inside the move's locked step, before its report: the destination then names another file than the copy.
+		vi.spyOn(fs, "linkSync").mockImplementation((existing, target) => {
+			link(existing, target);
+			if (String(target) !== destination || replaced) return;
+			replaced = true;
+			renameOver(destination, replacement);
+		});
+		const reads = conflictReads();
+		try {
+			await ours.moveTo(cwd, cwd);
+		} finally {
+			vi.restoreAllMocks();
+		}
+		const ourTurn = ours.appendMessage(userTurn("our turn"));
+		await ours.flush();
+		const held = ours.getEntry(theirTurn) !== undefined;
+		await ours.close();
+
+		expect({
+			replaced,
+			reads: conflictReads() - reads,
+			sessionFile: ours.getSessionFile(),
+			held,
+			stored: [theirTurn, ourTurn].filter(id => recordedIds(destination).includes(id)).length,
+		}).toEqual({ replaced: true, reads: 1, sessionFile: destination, held: true, stored: 2 });
 	});
 
 	it("refuses a move across filesystems at its bound of recoveries and leaves the source as the other writer left it", async () => {
@@ -770,6 +893,36 @@ class ReplacedAfterRangeRead extends FileSessionStorage {
 		this.replace = undefined;
 		replace?.();
 		return text;
+	}
+}
+
+/** File storage that runs `replace` once, right after its next identification of a file measured it. */
+class ReplacedAfterIdentify extends FileSessionStorage {
+	replace: (() => void) | undefined;
+
+	override identifySync(fpath: string): SessionFileIdentity {
+		const identity = super.identifySync(fpath);
+		const replace = this.replace;
+		this.replace = undefined;
+		replace?.();
+		return identity;
+	}
+}
+
+/** File storage that runs `replace` once, right after its next chunked read yielded the file's last bytes. */
+class ReplacedAfterChunkedRead extends FileSessionStorage {
+	replace: (() => void) | undefined;
+
+	override async *readChunks(
+		fpath: string,
+		fromByte = 0,
+		view?: "stored",
+		maxBytes?: number,
+	): AsyncGenerator<Uint8Array> {
+		yield* view === "stored" ? super.readChunks(fpath, fromByte, view, maxBytes) : super.readChunks(fpath, fromByte);
+		const replace = this.replace;
+		this.replace = undefined;
+		replace?.();
 	}
 }
 
@@ -1394,6 +1547,39 @@ describe("a session's own writes keep the file its next write expects", () => {
 		}
 	});
 
+	it("does not send a held transcript over a file of the same size another writer renamed over it while the send read it", async () => {
+		using dir = TempDir.createSync("@omp-own-writes-");
+		const file = await paddedSession(dir);
+		const storage = new ReplacedAfterChunkedRead();
+		const manager = await open(file, storage);
+		const disk = installFullDisk(fpath => fpath === file);
+		try {
+			manager.appendMessage(assistant("an answer the store refuses"));
+			await expect(manager.close()).rejects.toThrow();
+			disk.full = false;
+			let replacement = "";
+			// After the send read the bytes the close left, before the read's closing stat.
+			storage.replace = () => {
+				replacement = fs.readFileSync(file, "utf8").replace('"content":"first"', '"content":"FIRST"');
+				renameOver(file, replacement);
+			};
+			// A close that lands sends each transcript the store refused.
+			const other = SessionManager.create(dir.path(), dir.join("other"), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			other.appendMessage(assistant("another session's answer lands"));
+			await other.close();
+
+			expect({
+				replaced: storage.replace === undefined,
+				kept: fs.readFileSync(file, "utf8") === replacement,
+				holds: manager.holdsTranscript(),
+			}).toEqual({ replaced: true, kept: true, holds: false });
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
+
 	it("reads nothing back at the writes after the send of a transcript its refused close held", async () => {
 		using dir = TempDir.createSync("@omp-own-writes-");
 		const file = await paddedSession(dir);
@@ -1720,6 +1906,52 @@ describe("what a session keeps of another writer's bytes while its own whole rew
 
 		expect({ during, after }).toEqual({ during: "unadopted", after: "current" });
 	});
+
+	it("reports a file its frontier does not describe as unadopted while its own whole rewrite runs, though no other writer changed it", async () => {
+		using dir = TempDir.createSync("@omp-own-rewrite-");
+		const file = await paddedSession(dir);
+		// A torn record: the load records nothing the file durably holds, so no frontier answers for it.
+		fs.appendFileSync(file, TORN_LINE);
+		const storage = new GatedAtomicStorage();
+		const ours = await open(file, storage);
+		const rewriting = ours.rewriteEntries();
+		await storage.reached.promise;
+
+		const during = ours.adoptEntriesWrittenElsewhere();
+		const inFlight = ours.ownWholeWriteSettled() !== undefined;
+		storage.release.resolve();
+		await rewriting;
+		const after = ours.adoptEntriesWrittenElsewhere();
+		await ours.close();
+
+		expect({ during, inFlight, after }).toEqual({ during: "unadopted", inFlight: true, after: "current" });
+	});
+});
+
+describe("what a session reports of a file another writer changed while no write of its own runs", () => {
+	it.each([
+		{ change: "a torn record appended to it", write: (file: string) => fs.appendFileSync(file, TORN_LINE) },
+		{
+			change: "another file of its size renamed over it",
+			write: (file: string) =>
+				renameOver(file, fs.readFileSync(file, "utf8").replace('"content":"first"', '"content":"FIRST"')),
+		},
+		{ change: "its deletion", write: (file: string) => fs.unlinkSync(file) },
+	])(
+		"reports a file another writer changed as unadopted while no write of its own runs, after $change",
+		async ({ write }) => {
+			using dir = TempDir.createSync("@omp-changed-elsewhere-");
+			const file = await paddedSession(dir);
+			const ours = await open(file, new FileSessionStorage());
+			write(file);
+
+			const answer = ours.adoptEntriesWrittenElsewhere();
+			const inFlight = ours.ownWholeWriteSettled();
+			await ours.close();
+
+			expect({ answer, inFlight }).toEqual({ answer: "unadopted", inFlight: undefined });
+		},
+	);
 });
 
 describe("a session file deleted after the append's frontier check, before its writer writes", () => {
