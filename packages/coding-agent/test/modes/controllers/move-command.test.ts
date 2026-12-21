@@ -6,6 +6,7 @@ import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/c
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import * as sessionWorktree from "@oh-my-pi/pi-coding-agent/session/session-worktree";
+import { holdSubagentStarts, startSubagentRun } from "@oh-my-pi/pi-coding-agent/session/subagent-start-gate";
 import { Container } from "@oh-my-pi/pi-tui";
 
 function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void>) {
@@ -231,6 +232,44 @@ describe("CommandController /move", () => {
 			expect(ctx.updateEditorBorderColor).not.toHaveBeenCalled();
 			expect(ctx.reloadTodos).not.toHaveBeenCalled();
 			expect(ctx.ui.requestRender).not.toHaveBeenCalled();
+		} finally {
+			await fs.rm(sourceDir, { recursive: true, force: true });
+			await fs.rm(targetDir, { recursive: true, force: true });
+		}
+	});
+
+	it("rolls a failed move back inside the relocation, so a subagent started during the rollback waits for its end", async () => {
+		const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-move-source-"));
+		const targetDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-move-target-"));
+		try {
+			const { ctx } = createMoveContext(sourceDir);
+			const events: string[] = [];
+			let spawned: Promise<void> | undefined;
+			// As AgentSession.relocateSession: the session's new subagent runs wait until the relocation is over.
+			ctx.session.relocateSession = async <T>(relocation: () => Promise<T>): Promise<T> => {
+				const release = holdSubagentStarts(ctx.sessionManager);
+				try {
+					return await relocation();
+				} finally {
+					events.push("relocation over");
+					release();
+				}
+			};
+			const rollback = ctx.sessionManager.rollbackMove.bind(ctx.sessionManager);
+			ctx.sessionManager.rollbackMove = async snapshot => {
+				events.push("rollback");
+				spawned = startSubagentRun(ctx.sessionManager).then(endRun => {
+					events.push("subagent started");
+					endRun();
+				});
+				await rollback(snapshot);
+			};
+			ctx.applyCwdChange = vi.fn(async () => false);
+
+			await new CommandController(ctx).handleMoveCommand(targetDir);
+			await spawned;
+
+			expect(events).toEqual(["rollback", "relocation over", "subagent started"]);
 		} finally {
 			await fs.rm(sourceDir, { recursive: true, force: true });
 			await fs.rm(targetDir, { recursive: true, force: true });

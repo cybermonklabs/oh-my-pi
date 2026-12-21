@@ -4,6 +4,7 @@
  * transcript under that directory; a subagent the session starts while the move runs waits for its end and then
  * writes under the directory the session has; an idle session moves its parked transcripts as before.
  */
+import { SQL } from "bun";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
@@ -15,9 +16,12 @@ import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentLifecycleManager, type LiveAgentTarget } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import * as startGate from "@oh-my-pi/pi-coding-agent/session/subagent-start-gate";
 import * as taskDiscovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -77,6 +81,8 @@ describe("moving a session whose subagents write under its directory", () => {
 	});
 
 	afterEach(async () => {
+		await AgentLifecycleManager.global().dispose();
+		AgentLifecycleManager.resetGlobalForTests();
 		for (const session of sessions.splice(0).reverse()) await session.dispose();
 		vi.restoreAllMocks();
 		AgentRegistry.resetGlobalForTests();
@@ -85,29 +91,93 @@ describe("moving a session whose subagents write under its directory", () => {
 		await fsp.rm(dir, { recursive: true, force: true });
 	});
 
-	/** A session on disk in `cwdA`, with a turn, and the agent session that runs it. */
-	async function liveSession(): Promise<{
-		manager: SessionManager;
-		session: AgentSession;
-		file: string;
-		stem: string;
-	}> {
-		const manager = SessionManager.create(cwdA);
-		manager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
-		manager.appendMessage(makeAssistantMessage());
-		await manager.flush();
+	/** The agent session that runs `manager`. */
+	function agentSession(manager: SessionManager): AgentSession {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("expected a bundled model");
-		const session = new AgentSession({
+		return new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [] } }),
 			sessionManager: manager,
 			settings: Settings.isolated(),
 			modelRegistry: new ModelRegistry(createInMemoryAuthStorage(), path.join(dir, "models.yml")),
 		});
+	}
+
+	/** A session in `cwdA` on `storage` (the default one when none is given), with a turn, and the agent session that runs it. */
+	async function liveSession(storage?: SessionStorage): Promise<{
+		manager: SessionManager;
+		session: AgentSession;
+		file: string;
+		stem: string;
+	}> {
+		const manager = SessionManager.create(cwdA, undefined, storage);
+		manager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		manager.appendMessage(makeAssistantMessage());
+		await manager.flush();
+		const session = agentSession(manager);
 		sessions.push(session);
 		const file = manager.getSessionFile();
 		if (!file) throw new Error("expected a session file");
 		return { manager, session, file, stem: file.slice(0, -".jsonl".length) };
+	}
+
+	/**
+	 * {@link liveSession} stored as SQLite rows, as `session.storage: sql` keeps it, where no transcript is a file and
+	 * nothing (no roster scan) has loaded its artifacts directory, and its agent session registered as the main agent,
+	 * as the SDK registers it.
+	 */
+	async function sqlSession() {
+		const client = new SQL(`sqlite:${path.join(dir, "sessions.db")}`);
+		cleanup.defer(() => client.end());
+		const storage = await SqlSessionStorage.create({ client });
+		const live = await liveSession(storage);
+		AgentRegistry.global().register({
+			id: MAIN_AGENT_ID,
+			displayName: "main",
+			kind: "main",
+			session: live.session,
+			sessionFile: live.file,
+			status: "idle",
+		});
+		return { ...live, storage };
+	}
+
+	/**
+	 * Each subagent's run ends, with no model, as a kept-alive subagent's first run ends: its transcript on the session's
+	 * store holds a finished turn, and its session stays live and idle, adopted by the agent lifecycle.
+	 */
+	function keepSubagentsAlive(): void {
+		vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => {
+			const manager = await SessionManager.open(
+				path.join(options.artifactsDir ?? "", `${options.id}.jsonl`),
+				undefined,
+				options.sessionStorage,
+				{ initialCwd: cwdA, suppressBreadcrumb: true },
+			);
+			manager.appendMessage({ role: "user", content: "the child's turn", timestamp: 1 });
+			manager.appendMessage(makeAssistantMessage());
+			await manager.flush();
+			const child = agentSession(manager);
+			AgentRegistry.global().register({
+				id: options.id,
+				displayName: options.id,
+				kind: "sub",
+				parentId: MAIN_AGENT_ID,
+				session: child,
+				sessionFile: manager.getSessionFile(),
+				status: "running",
+			});
+			await taskExecutor.finalizeSubagentLifecycle({
+				id: options.id,
+				session: child,
+				aborted: false,
+				keepAlive: true,
+				isolated: false,
+				agentIdleTtlMs: 0,
+				reviveSession: null,
+			});
+			return singleResult(options);
+		});
 	}
 
 	/** The tool session the session's subagents start from, as the SDK builds it. */
@@ -265,5 +335,133 @@ describe("moving a session whose subagents write under its directory", () => {
 			childMoved:
 				fs.existsSync(movedChild) && fs.readFileSync(movedChild, "utf8").includes("the parked child's turn"),
 		}).toEqual({ cwd: cwdB, oldThere: false, oldStemThere: false, childMoved: true });
+	});
+
+	it("moves a session stored as SQL rows, whose artifacts nothing loaded, with its parked subagent transcript", async () => {
+		const { manager, session, file, stem, storage } = await sqlSession();
+		const parked = await SessionManager.open(path.join(stem, "Parked.jsonl"), undefined, storage, {
+			initialCwd: cwdA,
+			suppressBreadcrumb: true,
+		});
+		parked.appendMessage({ role: "user", content: "the parked child's turn", timestamp: 1 });
+		parked.appendMessage(makeAssistantMessage());
+		await parked.flush();
+		await parked.close();
+
+		await session.moveSession(cwdB);
+
+		const moved = manager.getSessionFile() ?? file;
+		const movedStem = moved.slice(0, -".jsonl".length);
+		expect({
+			cwd: manager.getCwd(),
+			sessionAt: [await storage.exists(file), await storage.exists(moved)],
+			childAt: [
+				await storage.exists(path.join(stem, "Parked.jsonl")),
+				await storage.exists(path.join(movedStem, "Parked.jsonl")),
+			],
+		}).toEqual({ cwd: cwdB, sessionAt: [false, true], childAt: [false, true] });
+	});
+
+	it("moves a session stored as SQL rows that has no subagent transcript", async () => {
+		const { manager, session, file, storage } = await sqlSession();
+
+		await session.moveSession(cwdB);
+
+		const moved = manager.getSessionFile() ?? file;
+		expect({ cwd: manager.getCwd(), sessionAt: [await storage.exists(file), await storage.exists(moved)] }).toEqual({
+			cwd: cwdB,
+			sessionAt: [false, true],
+		});
+	});
+
+	it("refuses to move while a kept-alive subagent stored as SQL rows is live past its first run, and moves nothing", async () => {
+		const { manager, session, file, stem, storage } = await sqlSession();
+		keepSubagentsAlive();
+		await spawn(manager, "Kept");
+		const childFile = path.join(stem, "Kept.jsonl");
+
+		const error = await session.moveSession(cwdB).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+
+		expect({
+			refusal: error instanceof SessionMoveRefusedError ? error.message : error,
+			sessionFile: manager.getSessionFile(),
+			childWrites: AgentRegistry.global().get("Kept")?.session?.sessionManager?.getSessionFile(),
+			childRowThere: await storage.exists(childFile),
+		}).toEqual({
+			refusal: expect.stringContaining("a subagent of it is running"),
+			sessionFile: file,
+			childWrites: childFile,
+			childRowThere: true,
+		});
+	});
+
+	it("holds a message to a kept-alive subagent live past its first run until a relocation of the session is over", async () => {
+		const { manager, session } = await sqlSession();
+		keepSubagentsAlive();
+		await spawn(manager, "Kept");
+		const live = AgentRegistry.global().get("Kept")?.session;
+		const heldAtGate = Promise.withResolvers<"held at the gate">();
+		const held = startGate.subagentStartsHeld;
+		vi.spyOn(startGate, "subagentStartsHeld").mockImplementation(owner => {
+			const over = held(owner);
+			if (over) heldAtGate.resolve("held at the gate");
+			return over;
+		});
+		let reached: Promise<LiveAgentTarget> | undefined;
+		let duringRelocation: string | undefined;
+
+		await session.relocateSession(async () => {
+			const lookup = AgentLifecycleManager.global().ensureLiveTarget("Kept");
+			reached = lookup;
+			// The lookup either finds the relocation's hold at the start gate, and waits there, or hands the live session out.
+			duringRelocation = await Promise.race([heldAtGate.promise, lookup.then(() => "handed out")]);
+		});
+		const target = await reached;
+
+		expect({ duringRelocation, sameSession: target?.session === live, revived: target?.revived }).toEqual({
+			duringRelocation: "held at the gate",
+			sameSession: true,
+			revived: false,
+		});
+	});
+
+	it("counts a kept-alive subagent stored as SQL rows as live until its park has disposed its session, then moves it", async () => {
+		const { manager, session, stem, storage } = await sqlSession();
+		keepSubagentsAlive();
+		await spawn(manager, "Kept");
+		const child = AgentRegistry.global().get("Kept")?.session;
+		if (!child) throw new Error("expected the subagent to stay live");
+		const disposing = Promise.withResolvers<void>();
+		const disposeMay = Promise.withResolvers<void>();
+		const dispose = child.dispose.bind(child);
+		vi.spyOn(child, "dispose").mockImplementation(async options => {
+			disposing.resolve();
+			await disposeMay.promise;
+			await dispose(options);
+		});
+
+		const parking = AgentLifecycleManager.global().park("Kept");
+		await disposing.promise;
+		const whileDisposing = await session.moveSession(cwdB).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+		disposeMay.resolve();
+		await parking;
+		await session.moveSession(cwdB);
+		const moved = manager.getSessionFile()?.slice(0, -".jsonl".length) ?? stem;
+
+		expect({
+			refusedWhileDisposing: whileDisposing instanceof SessionMoveRefusedError,
+			status: AgentRegistry.global().get("Kept")?.status,
+			cwd: manager.getCwd(),
+			childAt: [
+				await storage.exists(path.join(stem, "Kept.jsonl")),
+				await storage.exists(path.join(moved, "Kept.jsonl")),
+			],
+		}).toEqual({ refusedWhileDisposing: true, status: "parked", cwd: cwdB, childAt: [false, true] });
 	});
 });

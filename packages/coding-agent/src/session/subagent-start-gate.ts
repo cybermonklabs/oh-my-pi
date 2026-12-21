@@ -43,7 +43,8 @@ export function subagentStartsHeld(session: object): Promise<void> | undefined {
 
 /**
  * Count a run of the session `session` manages as under way until the returned end is called. Only for a caller that
- * found no hold ({@link subagentStartsHeld}) with nothing awaited since; {@link startSubagentRun} waits and counts.
+ * found no hold ({@link subagentStartsHeld}) with nothing awaited since, or whose run another count still holds (a
+ * kept-alive agent past its first run); {@link startSubagentRun} waits and counts.
  */
 export function countSubagentRun(session: object): () => void {
 	runs.set(session, (runs.get(session) ?? 0) + 1);

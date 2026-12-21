@@ -203,9 +203,9 @@ function heldReviveState(revive: AdoptedReviver): unknown {
 
 /**
  * The session manager of the top-most live session above `ref`: the session whose directory holds `ref`'s transcript,
- * whose move holds a revive of `ref` ({@link subagentStartsHeld}) and counts it while it is live.
+ * whose move holds a turn of `ref` ({@link subagentStartsHeld}) and counts `ref` while it is live.
  */
-function reviveGateOwner(registry: AgentRegistryApi, ref: AgentRef): object | undefined {
+function startGateOwner(registry: AgentRegistryApi, ref: AgentRef): object | undefined {
 	let owner: object | undefined;
 	for (const id of agentAncestors(registry, ref)) owner = registry.get(id)?.session?.sessionManager ?? owner;
 	return owner;
@@ -384,8 +384,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		this.#adopted.clear();
 		this.#revivals.clear();
-		for (const endRun of this.#revivedRuns.values()) endRun();
-		this.#revivedRuns.clear();
+		for (const endRun of this.#liveRuns.values()) endRun();
+		this.#liveRuns.clear();
 		this.#reopens.clear();
 		this.#parks.clear();
 		this.#persistedReviverFactory = undefined;
@@ -402,8 +402,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	readonly #parks = new Map<string, ParkInFlight>();
 	/** In-flight revives, bound to the parked ref that initiated them, so concurrent {@link ensureLive} calls coalesce. */
 	readonly #revivals = new Map<string, RevivingAgent>();
-	/** The end of the run each revive counted ({@link countSubagentRun}), by the ref it brought back. */
-	readonly #revivedRuns = new Map<AgentRef, () => void>();
+	/**
+	 * The end of the run each live agent counts ({@link countSubagentRun}) on the session above it, by its ref: from its
+	 * adoption past its first run, or from its revive, until the park or the release that disposes its session is over.
+	 */
+	readonly #liveRuns = new Map<AgentRef, () => void>();
 	/** In-flight reopens of killed refs, bound to the killed ref, so concurrent {@link ensureLive} calls coalesce. */
 	readonly #reopens = new Map<string, ReopeningAgent>();
 	/**
@@ -477,6 +480,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		dropReviver(existing);
 		this.#adopted.set(id, adopted);
 		this.#armTimer(id, adopted);
+		// Its first run counts it as a live child of the session above it (runStructuredSubagent) until that run ends,
+		// so a move holding that session now refuses, and this count needs no wait at the start gate. Kept alive past
+		// that run, it writes its transcript there at any later turn: it counts on, with no break, until it parks or goes.
+		const gate = ref.session && !this.#liveRuns.has(ref) ? startGateOwner(this.#registry, ref) : undefined;
+		if (gate) this.#liveRuns.set(ref, countSubagentRun(gate));
 	}
 
 	/**
@@ -678,6 +686,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				// Only clear if we are still the in-flight entry: a later park replaces
 				// us only after we resolved, a parkUntil also while we run.
 				if (this.#parks.get(id) === park) this.#parks.delete(id);
+				if (park.detached) this.#endLiveRun(ref);
 			}
 		})();
 
@@ -712,6 +721,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		this.#parks.set(id, park);
 		void park.promise.then(() => {
 			if (this.#parks.get(id) === park) this.#parks.delete(id);
+			this.#endLiveRun(ref);
 		});
 	}
 
@@ -789,16 +799,17 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// holding the transcript and refuse to join it.
 		const inflight = this.#revivals.get(id);
 		if (inflight?.ref === ref) return { session: await inflight.promise, agentId: ref.id, revived: true };
-		if (ref.session) return { session: ref.session, agentId: ref.id, revived: false };
-		// A revive starts a turn of a child under the directory of the session above it, so it passes the subagent start
-		// gate as a new run does (runStructuredSubagent): a move of that directory holds it until the move is over, and
-		// the ref is read again then, at the path the move gave its transcript (AgentRegistryApi.relocateTranscripts).
-		const gate = reviveGateOwner(this.#registry, ref);
+		// A turn of a child, a live one or one a revive brings back, writes under the directory of the session above it,
+		// so it passes the subagent start gate as a new run does (runStructuredSubagent): a move of that directory holds
+		// it until the move is over, and the ref is read again then, at the path the move gave its transcript
+		// (AgentRegistryApi.relocateTranscripts).
+		const gate = startGateOwner(this.#registry, ref);
 		const held = gate && subagentStartsHeld(gate);
 		if (held) {
 			await held;
 			return this.ensureLiveTarget(id, coldRevive);
 		}
+		if (ref.session) return { session: ref.session, agentId: ref.id, revived: false };
 		// A ref whose journal a live agent loop writes is not revivable, however
 		// it got here (a scan that ran before the session went live, a kill and
 		// re-registration, a collab mirror): rebuilding it would run a second
@@ -808,7 +819,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (holder !== "free") return this.#liveJournalTarget(ref.id, ref.sessionFile, holder);
 		}
 		// Until the agent it brings back parks, is killed or goes, it is a live child of that session, which refuses a
-		// move: on file storage its transcript's claim, which the move's check reads, comes only with its first write.
+		// move: a transcript's claim, which the move's check reads, comes on file storage only with its first write,
+		// and a store of rows has none the check reads.
 		const endRun = gate ? countSubagentRun(gate) : undefined;
 		const revival = this.#resolveAndRevive(id, ref, coldRevive);
 		const pending: RevivingAgent = { ref, promise: revival };
@@ -817,8 +829,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			const session = await revival;
 			const live = this.#registry.get(id);
 			if (endRun && live?.session === session) {
-				this.#revivedRuns.get(live)?.();
-				this.#revivedRuns.set(live, endRun);
+				this.#liveRuns.get(live)?.();
+				this.#liveRuns.set(live, endRun);
 			} else {
 				endRun?.();
 			}
@@ -1102,8 +1114,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		} finally {
 			// A revive may start again once no release of this ref is left.
 			const releases = (this.#releasing.get(ref) ?? 1) - 1;
-			if (releases > 0) this.#releasing.set(ref, releases);
-			else this.#releasing.delete(ref);
+			if (releases > 0) {
+				this.#releasing.set(ref, releases);
+			} else {
+				this.#releasing.delete(ref);
+				this.#endLiveRun(ref);
+			}
 			// Waiters for the agent settle once no release of its id is left.
 			if (!this.isReleasing(id)) {
 				this.#releaseWaiters.get(id)?.resolve();
@@ -1252,14 +1268,16 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	}
 
 	#onRegistryEvent(event: RegistryEvent): void {
-		const endRun = this.#revivedRuns.get(event.ref);
+		// A park or a release marks the agent parked, killed or gone before it disposes its session, whose dispose still
+		// writes its transcript: that park or release ends the count once it is over.
+		const park = this.#parks.get(event.ref.id);
+		const disposing = (park?.ref === event.ref && park.detached) || this.#releasing.has(event.ref);
 		if (
-			endRun &&
+			!disposing &&
 			(event.type === "removed" ||
 				(event.type === "status_changed" && (event.ref.status === "parked" || event.ref.status === "aborted")))
 		) {
-			this.#revivedRuns.delete(event.ref);
-			endRun();
+			this.#endLiveRun(event.ref);
 		}
 		const adopted = this.#adopted.get(event.ref.id);
 		if (!adopted || adopted.ref !== event.ref) return;
@@ -1280,6 +1298,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (this.#parks.has(event.ref.id)) return;
 			this.#armTimer(event.ref.id, adopted);
 		}
+	}
+
+	/** End the run `ref` counts as a live agent ({@link #liveRuns}), if it counts one. */
+	#endLiveRun(ref: AgentRef): void {
+		const endRun = this.#liveRuns.get(ref);
+		this.#liveRuns.delete(ref);
+		endRun?.();
 	}
 }
 

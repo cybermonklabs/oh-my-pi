@@ -633,6 +633,7 @@ import {
 	type SessionManager,
 	SessionMoveRefusedError,
 } from "./session-manager";
+import { artifactsTreeScope } from "./session-storage";
 import { liveTranscriptUnder } from "./session-transcript-tree";
 import { holdSubagentStarts, subagentRunsUnderway } from "./subagent-start-gate";
 import { movesConversation } from "./session-listing";
@@ -18297,7 +18298,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
 		this.#assertVibeSessionTransitionAllowed("move the session");
 		await this.relocateSession(async () => {
-			this.#assertNoLiveChild();
+			await this.#assertNoLiveChild();
 			await this.sessionManager.moveTo(newCwd, targetSessionDir);
 		});
 	}
@@ -18331,11 +18332,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Refuse a move while a subagent of the session runs, or a live session writes a transcript under its directory. */
-	#assertNoLiveChild(): void {
+	async #assertNoLiveChild(): Promise<void> {
 		const sessionFile = this.sessionManager.getSessionFile();
 		if (!sessionFile?.endsWith(".jsonl")) return;
 		const dir = sessionFile.slice(0, -".jsonl".length);
-		const live = liveTranscriptUnder(this.sessionManager.getStorage(), dir);
+		const storage = this.sessionManager.getStorage();
+		// A key-indexed store lists a directory only once it loaded it, as the session's roster scan does. The hold
+		// keeps new runs out while this waits, and every run under way is counted already.
+		await storage.load?.(artifactsTreeScope(dir));
+		const live = liveTranscriptUnder(storage, dir);
 		if (live !== undefined) {
 			throw new SessionMoveRefusedError(
 				`Cannot move session "${sessionFile}": a live session writes its subagent transcript "${live}". Nothing was moved.`,

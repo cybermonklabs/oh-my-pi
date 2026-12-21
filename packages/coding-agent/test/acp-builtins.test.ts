@@ -16,6 +16,7 @@ import type { AgentSession, AsyncJobTree } from "@oh-my-pi/pi-coding-agent/sessi
 import type { AgentSessionDisposeOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { SessionDumpArchive } from "@oh-my-pi/pi-coding-agent/session/session-dump-format";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { holdSubagentStarts, startSubagentRun } from "@oh-my-pi/pi-coding-agent/session/subagent-start-gate";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { getProjectDir, removeWithRetries, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
@@ -1785,6 +1786,48 @@ describe("/move preflight flush", () => {
 		} finally {
 			reloadForCwd.mockRestore();
 			dispose.mockRestore();
+			setProjectDir(originalProjectDir);
+			await fs.rm(targetDir, { recursive: true, force: true });
+		}
+	});
+	it("rolls a failed headless /move back inside the relocation, so a subagent started during the rollback waits for its end", async () => {
+		const targetDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-move-rollback-"));
+		const originalProjectDir = getProjectDir();
+		const { fakeSessionManager, runtime, session } = createRuntime();
+		const events: string[] = [];
+		let spawned: Promise<void> | undefined;
+		// As AgentSession.relocateSession: the session's new subagent runs wait until the relocation is over.
+		session.relocateSession = async <T>(relocation: () => Promise<T>): Promise<T> => {
+			const release = holdSubagentStarts(fakeSessionManager);
+			try {
+				return await relocation();
+			} finally {
+				events.push("relocation over");
+				release();
+			}
+		};
+		const rollback = fakeSessionManager.rollbackMove.bind(fakeSessionManager);
+		fakeSessionManager.rollbackMove = async snapshot => {
+			events.push("rollback");
+			spawned = startSubagentRun(fakeSessionManager).then(endRun => {
+				events.push("subagent started");
+				endRun();
+			});
+			await rollback(snapshot);
+		};
+		const reloadForCwd = spyOn(runtime.settings, "reloadForCwd").mockRejectedValueOnce(
+			new Error("workspace reload failed"),
+		);
+		try {
+			await executeAcpBuiltinSlashCommand(`/move ${targetDir}`, runtime);
+			await spawned;
+
+			expect({ cwd: fakeSessionManager.getCwd(), events }).toEqual({
+				cwd: "/tmp/project",
+				events: ["rollback", "relocation over", "subagent started"],
+			});
+		} finally {
+			reloadForCwd.mockRestore();
 			setProjectDir(originalProjectDir);
 			await fs.rm(targetDir, { recursive: true, force: true });
 		}

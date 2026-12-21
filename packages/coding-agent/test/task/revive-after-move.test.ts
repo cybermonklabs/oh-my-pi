@@ -14,6 +14,8 @@ import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
+import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -22,6 +24,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as transcriptTree from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import * as startGate from "@oh-my-pi/pi-coding-agent/session/subagent-start-gate";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
@@ -89,8 +92,23 @@ afterEach(async () => {
 	await removeWithRetries(root);
 });
 
-/** A subagent transcript `id` under `stem`: its contract, a request, and either an answer or a cut-off `read` call. */
-async function childTranscript(stem: string, id: string, cwd: string, mainFile: string, cutOff: boolean) {
+/** What a subagent's `session_init` holds besides its prompt and task. */
+interface ChildContract {
+	tools: string[];
+	outputSchema?: unknown;
+}
+
+/**
+ * A subagent transcript `id` under `stem` with `contract`, a request, and either an answer or a cut-off `read` call.
+ */
+async function childTranscript(
+	stem: string,
+	id: string,
+	cwd: string,
+	mainFile: string,
+	cutOff: boolean,
+	contract: ChildContract = { tools: ["read"] },
+) {
 	const child = await SessionManager.open(path.join(stem, `${id}.jsonl`), undefined, undefined, {
 		initialCwd: cwd,
 		parentSession: mainFile,
@@ -99,7 +117,7 @@ async function childTranscript(stem: string, id: string, cwd: string, mainFile: 
 	child.appendSessionInit({
 		systemPrompt: ["test"],
 		task: "report what notes.txt says",
-		tools: ["read"],
+		...contract,
 		agent: "task",
 		resolvedModel: "mock/mock-model",
 	});
@@ -120,10 +138,11 @@ async function childTranscript(stem: string, id: string, cwd: string, mainFile: 
 }
 
 /**
- * A session on disk in `work` with a parked subagent `Parked` and one a crash cut off (`Cut`), the agent session that
- * runs it, and the roster that knows both children as parked, revivable from their transcripts.
+ * A session on disk in `work` with a parked subagent `Parked` and one a crash cut off (`Cut`, with `cutContract`), the
+ * agent session that runs it, and the roster that knows both children as parked, revivable from their transcripts. The
+ * model answers through `yield` with `{ answer: "the notes" }` where the agent has that tool, else with "ok".
  */
-async function sessionWithParkedChildren() {
+async function sessionWithParkedChildren(cutContract?: ChildContract) {
 	const cwd = path.join(root, "home", "work");
 	const movedCwd = path.join(root, "home", "moved");
 	await fsp.mkdir(cwd, { recursive: true });
@@ -132,7 +151,17 @@ async function sessionWithParkedChildren() {
 	cleanups.push(() => authStorage.close());
 	authStorage.keys.setRuntime("mock", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage, path.join(root, "models.yml"));
-	const model = createMockModel({ id: "mock-model", handler: () => ({ content: ["ok"] }) });
+	const model = createMockModel({
+		id: "mock-model",
+		handler: context =>
+			(context.tools ?? []).some(tool => tool.name === "yield")
+				? {
+						content: [
+							{ type: "toolCall", name: "yield", arguments: { type: "result", data: { answer: "the notes" } } },
+						],
+					}
+				: { content: ["ok"] },
+	});
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model]);
 	const settings = Settings.isolated({
 		"task.agentIdleTtlMs": 0,
@@ -150,7 +179,7 @@ async function sessionWithParkedChildren() {
 	if (!mainFile) throw new Error("Expected a persisted session file");
 	const stem = mainFile.slice(0, -".jsonl".length);
 	await childTranscript(stem, "Parked", cwd, mainFile, false);
-	await childTranscript(stem, "Cut", cwd, mainFile, true);
+	await childTranscript(stem, "Cut", cwd, mainFile, true, cutContract);
 	const { session } = await createAgentSession({
 		cwd,
 		agentDir: path.join(root, "home", ".omp", "agent"),
@@ -265,11 +294,17 @@ it("revives a parked agent a message reaches while /move holds the session once 
 	const moved = manager.getSessionFile()?.slice(0, -".jsonl".length);
 	if (!moved || moved === stem) throw new Error("Expected the session to move");
 	const revivedAt = AgentRegistry.global().get("Parked")?.session?.sessionManager?.getSessionFile();
+	const runsWhileLive = startGate.subagentRunsUnderway(manager);
+	// On file storage the revived agent's transcript lease refuses a move too. With the transcript check seeing no
+	// live session, as on a store of rows, only the count can refuse it.
+	const transcriptCheck = vi.spyOn(transcriptTree, "liveTranscriptUnder").mockReturnValue(undefined);
 	const whileLive = await session.moveSession(elsewhere).then(
 		() => undefined,
 		(err: unknown) => err,
 	);
+	transcriptCheck.mockRestore();
 	await AgentLifecycleManager.global().park("Parked");
+	const runsAfterPark = startGate.subagentRunsUnderway(manager);
 	const afterPark = await session.moveSession(elsewhere).then(
 		() => undefined,
 		(err: unknown) => err,
@@ -278,13 +313,15 @@ it("revives a parked agent a message reaches while /move holds the session once 
 	expect({
 		revivedAt,
 		sourceLeft: fs.existsSync(path.join(stem, "Parked.jsonl")),
-		refusedWhileLive: whileLive instanceof SessionMoveRefusedError,
+		runs: [runsWhileLive, runsAfterPark],
+		whileLive: whileLive instanceof SessionMoveRefusedError ? whileLive.message : whileLive,
 		afterPark,
 		cwd: manager.getCwd(),
 	}).toEqual({
 		revivedAt: path.join(moved, "Parked.jsonl"),
 		sourceLeft: false,
-		refusedWhileLive: true,
+		runs: [1, 0],
+		whileLive: expect.stringContaining("a subagent of it is running"),
 		afterPark: undefined,
 		cwd: elsewhere,
 	});
@@ -315,5 +352,48 @@ it("revives a subagent --restore relaunched, whose start waited out a /move, fro
 	expect({ relaunched, revived: await revived.promise }).toEqual({
 		relaunched: ["Cut"],
 		revived: path.join(moved, "Cut.jsonl"),
+	});
+}, 30_000);
+
+it("publishes the result of a subagent --restore relaunched, whose start waited out a /move, beside its moved transcript", async () => {
+	const { session, manager, settings, movedCwd, stem } = await sessionWithParkedChildren({
+		tools: ["read", "yield"],
+		outputSchema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] },
+	});
+	const restoring = {
+		sessionManager: manager,
+		asyncJobManager: jobs,
+		settings,
+		restoreInterruptedTurn: async () => false,
+	} as unknown as AgentSession;
+
+	const relaunched = await session.relocateSession(async () => {
+		const outcome = await restoreSession(restoring);
+		await session.moveSession(movedCwd);
+		return outcome.subagents;
+	});
+	await jobs.getJob("Cut")?.promise;
+	const movedFile = manager.getSessionFile();
+	if (!movedFile || movedFile.slice(0, -".jsonl".length) === stem) throw new Error("Expected the session to move");
+	const moved = movedFile.slice(0, -".jsonl".length);
+	const answer = await new AgentProtocolHandler().resolve(parseInternalUrl("agent://Cut/answer"), {
+		sessionFile: movedFile,
+	});
+
+	expect({
+		relaunched,
+		job: jobs.getJob("Cut")?.status,
+		besideTranscript: fs
+			.readdirSync(moved)
+			.filter(name => name.startsWith("Cut."))
+			.sort(),
+		underSource: fs.existsSync(stem) ? fs.readdirSync(stem) : [],
+		agentUrl: answer.content,
+	}).toEqual({
+		relaunched: ["Cut"],
+		job: "completed",
+		besideTranscript: ["Cut.json", "Cut.jsonl", "Cut.md"],
+		underSource: [],
+		agentUrl: "the notes",
 	});
 }, 30_000);

@@ -256,7 +256,6 @@ function registerRelaunch(
 	init: Relaunch["init"],
 	restoreSkipped: RestoreSkippedCalls,
 ): void {
-	const sessionFileOfRef = ref.sessionFile;
 	const agentName = persistedAgentName(ref.displayName, init);
 	const structured = init.tools.includes("yield");
 	// The spawn's own wake inputs where the record stores them, its wake limit never looser than the live
@@ -269,6 +268,8 @@ function registerRelaunch(
 			// A relaunch goes on under the session's directory as a new subagent run does (runStructuredSubagent): a move
 			// of that directory holds it until the move is over, and until it ends it is a live child, which refuses one.
 			const endRun = await startSubagentRun(session.sessionManager, signal);
+			// Read once the gate let the run through: a move it waited out carried the transcript, and the record with it.
+			const sessionFile = AgentRegistry.global().get(id)?.sessionFile;
 			try {
 				const result = await runSubagentFollowUpTurn({
 					id,
@@ -286,7 +287,7 @@ function registerRelaunch(
 					signal,
 					eventBus: options.eventBus,
 					subagentEventBus: options.subagentEventBus,
-					artifactsDir: path.dirname(sessionFileOfRef),
+					artifactsDir: sessionFile ? path.dirname(sessionFile) : undefined,
 					storeMaskCwd: session.settings.getCwd(),
 					maxRuntimeMs: tighterLimit(wake?.maxRuntimeMs, cfgTaskMaxRuntimeMs.get(session.settings)),
 					...softRequestBudgetFor(agentName, session.settings),
