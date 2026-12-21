@@ -2288,7 +2288,7 @@ describe("subagent runs routed into pooled workers", () => {
 			);
 			const fresh = AgentRegistry.global().get("Reused");
 			if (!fresh) throw new Error("expected the fresh agent's record");
-			await waitFor(() => fresh.status === "parked").catch(() => undefined);
+			await waitFor(() => fresh.status === "parked", 2 * OWED_PARK_TTL_MS).catch(() => undefined);
 			const parked = { status: fresh.status, parkError: fresh.parkError, session: fresh.session };
 			const receipt = await Promise.race([
 				IrcBus.global()
