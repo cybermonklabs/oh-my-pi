@@ -228,8 +228,12 @@ describe("failed session transitions", () => {
 		["/new, when the advisor recorders cannot drain", failRecorderDrain, startNew],
 		["/new, when the flush fails", failFlush, startNew],
 		["/resume of another session, when the flush fails", failFlush, resumeOther],
-	])("saves the next turn in the session that stays after a failed %s", async (_, failing, transition) => {
-		const session = createSession();
+	])("continues and saves the conversation that stays after a failed %s", async (_, failing, transition) => {
+		const { session, mock } = createTestSession({
+			mock: NOTED,
+			sessionManager: "persisted",
+			agent: { convertToLlm },
+		});
 		await session.prompt("before the failure");
 		await session.waitForIdle();
 		const file = session.sessionFile!;
@@ -244,5 +248,6 @@ describe("failed session transitions", () => {
 		const saved = (await SessionManager.open(file)).buildSessionContext();
 		expect(saved.messages.map(message => message.role)).toEqual(["user", "assistant", "user", "assistant"]);
 		expect(mentions(saved, "after the failure")).toBe(1);
+		expect(mentions(mock.calls.at(-1)!.context, "before the failure")).toBe(1);
 	});
 });
