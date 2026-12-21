@@ -76,6 +76,8 @@ describe("async speculative compaction", () => {
 			methodOrder?: CompactionMethod[];
 			experimental?: boolean;
 			recoveryTools?: boolean;
+			requiresVisibleCompaction?: () => boolean;
+			abort?: SessionMaintenanceHost["abort"];
 			obfuscateTextForProvider?: (text: string | undefined) => string | undefined;
 			obfuscatePreparationForProvider?: <T>(preparation: T) => T;
 			convertToLlmForSideRequest?: (messages: AgentMessage[]) => never;
@@ -110,6 +112,9 @@ describe("async speculative compaction", () => {
 				throw new Error("The compact seam should be used instead of the side stream");
 			},
 			providerSessionState: new Map(),
+			requiresVisibleCompaction: options.requiresVisibleCompaction,
+			buildVisibleCompactionContext: async () =>
+				sessionManager.buildSessionContext({ model, allowOpenAiNativeCompactionReplay: false }),
 			preferWebsockets: () => undefined,
 			model: () => model,
 			thinkingLevel: () => undefined,
@@ -166,7 +171,7 @@ describe("async speculative compaction", () => {
 			runRecoveryCompactionWithRollback: async () => ({ continuationScheduled: false }),
 			parseRetryAfterMsFromError: () => undefined,
 			setModelTemporary: async () => {},
-			abort: async () => {},
+			abort: options.abort ?? (async () => {}),
 			abortHandoff: () => {},
 			// No route cools here: a summary request's route is the first model it names that was not tried.
 			chooseSideRoute: async (models: readonly Model[], _signal: AbortSignal, tried: ReadonlySet<string>) =>
@@ -234,6 +239,82 @@ describe("async speculative compaction", () => {
 		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
 		expect(events.filter(event => event === "notes-reminder")).toHaveLength(3);
 		expect(network).not.toHaveBeenCalled();
+	});
+
+	it("rolls over past a native boundary when abort clears a pending system prompt replacement", async () => {
+		const bundled = getBundledModel("openai", "gpt-5");
+		if (!bundled) throw new Error("Expected built-in OpenAI model");
+		model = { ...bundled, contextWindow: CONTEXT_WINDOW };
+		const lastUser = sessionManager
+			.getBranch()
+			.findLast(entry => entry.type === "message" && entry.message.role === "user");
+		if (!lastUser) throw new Error("Expected a retained user message");
+		const nativeItem = { type: "compaction", encrypted_content: "old-opaque-state" };
+		sessionManager.appendCompaction("Native placeholder", undefined, lastUser.id, THRESHOLD, {
+			preserveData: {
+				openaiRemoteCompaction: {
+					provider: model.provider,
+					replacementHistory: [nativeItem],
+					compactionItem: nativeItem,
+				},
+			},
+		});
+		let pendingReplacement = false;
+		maintenance = createMaintenance({
+			experimental: true,
+			methodOrder: ["remote"],
+			requiresVisibleCompaction: () => pendingReplacement,
+			abort: async () => {
+				pendingReplacement = false;
+			},
+		});
+
+		await expect(maintenance.compact()).rejects.toThrow("already rolled over");
+		pendingReplacement = true;
+		await maintenance.compact();
+
+		expect(sessionManager.getEntries().findLast(entry => entry.type === "compaction")).toMatchObject({
+			details: { kind: "experimental-context-rollover", version: 1 },
+		});
+		expect(JSON.stringify(agent.state.messages)).not.toContain("old-opaque-state");
+	});
+
+	it.each(["pre-prompt", "idle"])("measures visible history before %s compaction", async phase => {
+		const bundled = getBundledModel("openai", "gpt-5");
+		if (!bundled) throw new Error("Expected built-in OpenAI model");
+		model = { ...bundled, contextWindow: 24_000 };
+		authStorage.keys.setRuntime("openai", "test-key");
+		const kept = sessionManager.appendMessage(userMessage("latest request"));
+		const nativeItem = { type: "compaction", encrypted_content: "old-opaque-state" };
+		sessionManager.appendCompaction("Native placeholder", undefined, kept, 0, {
+			preserveData: {
+				openaiRemoteCompaction: {
+					provider: model.provider,
+					replacementHistory: [
+						{ role: "user", content: [{ type: "input_text", text: "cached fragment ".repeat(100) }] },
+						nativeItem,
+					],
+					compactionItem: nativeItem,
+				},
+			},
+		});
+		maintenance = createMaintenance({ asyncEnabled: false, requiresVisibleCompaction: () => true });
+		agent.replaceMessages(sessionManager.buildSessionContext({ model }).messages);
+		const summary = "visible history summary ".repeat(300);
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary,
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: 0,
+			details: {},
+		}));
+
+		if (phase === "pre-prompt") await maintenance.runPrePromptCompactionIfNeeded([userMessage("new request")]);
+		else await maintenance.runAutoCompaction("idle", false);
+
+		expect(sessionManager.getEntries().findLast(entry => entry.type === "compaction")).toMatchObject({
+			method: "soft",
+			summary,
+		});
 	});
 
 	it("keeps legacy speculation when experimental recovery tools are unavailable", async () => {

@@ -12588,9 +12588,10 @@ export class SessionManager {
 	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
 	 * the full-history display transcript, from the current leaf path. Of a
-	 * session read from its newest compaction on, the walk of the path meets
-	 * the fence at the cut ({@link SessionHistoryNotLoadedError}) until
-	 * {@link loadHistory} has read the entries before it.
+	 * session read from its newest compaction on, a build that needs history
+	 * before the open cut throws {@link SessionHistoryNotLoadedError}. Use
+	 * {@link withHistory} to load that history and retry. For a request-only
+	 * replay policy, pass `measureOnly: true` to leave the agent's cold cut alone.
 	 */
 	buildSessionContext(options?: SessionContextBuildOptions): SessionContext {
 		// Entries the new cut keeps become whole before the build reads them;
@@ -12664,6 +12665,40 @@ export class SessionManager {
 
 	getHeader(): SessionHeader | null {
 		return this.#header;
+	}
+
+	async stopRequestCapture(
+		sessionId: string,
+		reason: NonNullable<SessionHeader["requestCaptureStop"]>,
+	): Promise<void> {
+		if (this.#header.id !== sessionId || this.#header.requestCaptureStop) return;
+		this.#header.requestCaptureStop = reason;
+		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+		this.#rewriteRequired = true;
+		await this.#rewriteAtomically();
+	}
+
+	holdsRequestCaptureLease(sessionId: string): boolean {
+		const claim = this.#sessionClaim;
+		if (this.#sessionId !== sessionId || claim?.sessionId !== sessionId || !claim.release) return false;
+		if (this.#storage instanceof FileSessionStorage) {
+			return (
+				this.#sessionFile !== undefined &&
+				this.#storage.hasVerifiedCaptureWriter(sessionId, this.#sessionFile, claim.release)
+			);
+		}
+		return !this.#storage.sessionClaimLost?.(this.#leaseId());
+	}
+
+	async pinRequestCaptureDestination(sessionId: string, destination: string): Promise<boolean> {
+		if (this.#sessionId !== sessionId || !this.holdsRequestCaptureLease(sessionId)) return false;
+		if (this.#header.requestCaptureDestination) return this.#header.requestCaptureDestination === destination;
+		this.#header.requestCaptureDestination = destination;
+		if (this.#shouldHaveSessionFile()) {
+			this.#rewriteRequired = true;
+			await this.#rewriteAtomically();
+		}
+		return this.holdsRequestCaptureLease(sessionId);
 	}
 
 	static getInheritedProviderPromptCacheKey(header: SessionHeader | undefined): string | undefined {

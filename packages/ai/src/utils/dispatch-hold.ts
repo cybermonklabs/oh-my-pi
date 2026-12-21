@@ -1,6 +1,6 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import type { DispatchHold } from "../types";
+import type { DispatchHold, Model } from "../types";
 import { raceWithSignal } from "./abort";
 
 /**
@@ -118,6 +118,24 @@ export function reportDispatch(hold: DispatchHold | readonly DispatchHold[] | un
 			logger.warn("Dispatch hold's onDispatch threw after its request went out", {
 				error: error instanceof Error ? error.message : String(error),
 			});
+		}
+	}
+}
+
+export function observeWireRequest(
+	hold: DispatchHold | readonly DispatchHold[] | undefined,
+	transport: "http" | "websocket",
+	model: Model,
+	url: string | URL | Request,
+	headers: RequestInit["headers"],
+	body: RequestInit["body"],
+): void {
+	const holds = hold === undefined ? NO_HOLDS : typeof hold === "function" ? [hold] : hold;
+	for (const held of holds) {
+		try {
+			held.onWireRequest?.(transport, model, url, headers, body);
+		} catch {
+			// A capture observer must neither block dispatch nor log a raw request.
 		}
 	}
 }

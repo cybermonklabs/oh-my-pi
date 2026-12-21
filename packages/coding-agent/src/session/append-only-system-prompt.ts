@@ -1,9 +1,11 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { normalizeSystemPrompts } from "@oh-my-pi/pi-ai/utils";
 import { isRecord, isStringList, prompt } from "@oh-my-pi/pi-utils";
 import promptChangeTemplate from "../prompts/system/system-prompt-change.md" with { type: "text" };
 import { MARKER_PREFIX } from "../secrets/session-store-matcher";
 import { type CustomMessage, SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE } from "./messages";
+import { branchFactsReducer } from "./open-facts";
 import {
 	diffPromptSections,
 	isPromptSectionKind,
@@ -64,6 +66,7 @@ interface PromptRecord {
 	modelKey: unknown;
 	digest: string;
 	built: unknown;
+	reasoningBoundary: unknown;
 }
 
 /** The fields of a `system-prompt` record whose blocks hash to its digest, or whose blocks are masked. */
@@ -71,11 +74,11 @@ function promptRecord(entry: SessionEntry): PromptRecord | undefined {
 	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE) return undefined;
 	const data = entry.data;
 	if (!isRecord(data)) return undefined;
-	const { modelKey, blocks, digest, built } = data;
+	const { modelKey, blocks, digest, built, reasoningBoundary } = data;
 	if (typeof digest !== "string" || !isStringList(blocks)) return undefined;
 	// A masked record no longer hashes to the live prompt's digest. Replay its stored blocks.
 	if (systemPromptDigest(blocks) !== digest && !blocks.some(block => block.includes(MARKER_PREFIX))) return undefined;
-	return { modelKey, digest, built };
+	return { modelKey, digest, built, reasoningBoundary };
 }
 
 /**
@@ -207,6 +210,7 @@ export class AppendOnlySystemPrompt {
 				if (typeof record.modelKey === "string") {
 					scan.leading.set(record.modelKey, scan.scanned);
 					if (isStringList(record.built)) scan.built.set(record.modelKey, scan.scanned);
+					else scan.built.delete(record.modelKey);
 				} else {
 					scan.legacy.set(record.digest, scan.scanned);
 				}
@@ -236,6 +240,49 @@ export class AppendOnlySystemPrompt {
 		return recordList(branch, scan.leading.get(promptCacheModelKey(model, undefined)), "blocks");
 	}
 
+	replaces(model: Model, built: string[], optedIn: boolean, messages: readonly AgentMessage[]): boolean {
+		if (!optedIn) return false;
+		const { scan, branch } = this.#readBranch();
+		const key = promptCacheModelKey(model, undefined);
+		const previous =
+			recordList(branch, scan.built.get(key), "built") ?? recordList(branch, scan.leading.get(key), "blocks");
+		// A compaction can retire the leading record but leave old assistant turns in the request.
+		if (!previous)
+			return messages.some(
+				message =>
+					message.role === "assistant" ||
+					(message.role === "compactionSummary" && message.providerPayload?.type === "openaiResponsesHistory"),
+			);
+		const normalized = normalizeSystemPrompts(built);
+		const mask = this.session.storeMask();
+		const masked = (block: string) => mask?.maskText(block) ?? block;
+		return (
+			previous.length !== normalized.length ||
+			normalized.some((block, i) => masked(block) !== masked(previous[i]!)) ||
+			this.change(model, normalized, messages) !== undefined
+		);
+	}
+
+	replacement(modelKey: string): { position: number; through: number } | undefined {
+		const { scan, branch } = this.#readBranch();
+		const position = scan.leading.get(modelKey);
+		if (position === undefined) return undefined;
+		const boundary = promptRecord(branch[position]!)?.reasoningBoundary;
+		return isRecord(boundary) && typeof boundary.through === "number"
+			? { position, through: boundary.through }
+			: undefined;
+	}
+
+	reasoningBoundary(model: Model) {
+		const boundaries = this.session.readReducer(branchFactsReducer).responsesReasoningBoundaries;
+		const route = promptCacheModelKey(model, undefined);
+		return boundaries !== undefined && Object.hasOwn(boundaries, route) ? boundaries[route] : undefined;
+	}
+
+	hasReasoningBoundary(model: Model): boolean {
+		return this.reasoningBoundary(model) !== undefined;
+	}
+
 	/** Whether the current epoch holds an append-only record of any model's leading items. */
 	keepsPrompt(): boolean {
 		return this.#readEpoch().keyed;
@@ -245,15 +292,21 @@ export class AppendOnlySystemPrompt {
 	 * Record the leading developer items a main request sent, once the provider accepted it, with `built`, the same
 	 * items before any payload hook, when the hook changed them.
 	 */
-	record(model: Model, blocks: string[], built: string[]): void {
+	record(
+		model: Model,
+		blocks: string[],
+		built: string[],
+		reasoningBoundary?: { through: number; epoch: string },
+	): void {
 		const modelKey = promptCacheModelKey(model, undefined);
-		if (this.#readBranch().scan.leading.has(modelKey)) return;
+		if (reasoningBoundary === undefined && this.#readBranch().scan.leading.has(modelKey)) return;
 		const unchanged = built.length === blocks.length && built.every((block, index) => block === blocks[index]);
 		this.session.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, {
 			modelKey,
 			digest: systemPromptDigest(blocks),
 			blocks,
 			...(unchanged ? {} : { built }),
+			...(reasoningBoundary === undefined ? {} : { reasoningBoundary }),
 		});
 	}
 
@@ -275,7 +328,9 @@ export class AppendOnlySystemPrompt {
 		const told = new Map(
 			promptSections(base.map(masked), { includeFrame: true }).map(section => [promptSectionKey(section), section]),
 		);
+		const cutoff = this.replacement(modelKey)?.through;
 		for (const message of messages) {
+			if (cutoff !== undefined && message.timestamp <= cutoff) continue;
 			const details = promptChangeDetails(message);
 			if (details?.modelKey !== modelKey || details.epoch !== epoch) continue;
 			for (const section of details.changes) {

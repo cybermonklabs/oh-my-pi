@@ -2,7 +2,7 @@ import type { IncomingMessage } from "node:http";
 import * as AIError from "../error";
 import { assertModelCallAllowed } from "../model-call-guard";
 import type { Api, DispatchHold, Model, RawSseEvent } from "../types";
-import { dispatchWhenOpen, reportDispatch } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, observeWireRequest, reportDispatch } from "../utils/dispatch-hold";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import {
@@ -462,8 +462,17 @@ export class ResponsesWebSocketConnection {
 				await dispatchWhenOpen(exchange.hold, signal, () => {
 					assertModelCallAllowed(model);
 					onOwned?.();
-					this.sendControl(frame);
-					reportDispatch(exchange.hold);
+					this.sendControl(frame, payload => {
+						reportDispatch(exchange.hold);
+						observeWireRequest(
+							exchange.hold,
+							"websocket",
+							model,
+							this.#options.url,
+							this.#options.headers,
+							payload,
+						);
+					});
 				});
 			}
 			let sawFirstEvent = false;
@@ -556,7 +565,7 @@ export class ResponsesWebSocketConnection {
 	 * close the gate on a frame that goes out anyway, and it would hear of a
 	 * frame the socket then refused. A send that throws tells it nothing.
 	 */
-	sendControl(frame: Record<string, unknown>, onSent?: () => void): void {
+	sendControl(frame: Record<string, unknown>, onSent?: (payload: string) => void): void {
 		const payload = JSON.stringify(frame);
 		const socket = this.#socket;
 		if (!socket || socket.readyState !== WebSocket.OPEN || this.#closedError) {
@@ -577,7 +586,7 @@ export class ResponsesWebSocketConnection {
 					{ cause: error },
 				);
 			}
-			onSent?.();
+			onSent?.(payload);
 			notifyFrame(this.#streamObserver, frame, payload, "→");
 		} finally {
 			this.#reportsAfterSend = undefined;

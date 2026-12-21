@@ -81,6 +81,7 @@ type PositionName =
 	| "supersededBy"
 	| "inputTransformation"
 	| "requestControls"
+	| "requestCapture"
 	| "requestControlTools"
 	| "requestControlEffort"
 	| "toolResultMetadata"
@@ -242,6 +243,8 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 			"seanceSource",
 			"providerPromptCacheKey",
 			"taskPromptCacheKey",
+			"requestCaptureStop",
+			"requestCaptureDestination",
 		],
 		stringArrays: ["additionalDirectories", "previousSessionFiles"],
 	},
@@ -299,6 +302,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 						stopDetails: "stopDetails",
 						retryRecovery: "retryRecovery",
 						requestControls: "requestControls",
+						requestCapture: "requestCapture",
 					},
 					elements: { inputTransformations: "inputTransformation" },
 				},
@@ -337,6 +341,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	inputTransformation: { strings: ["type", "path", "reason"] },
 	/** KR4: an assistant message's `requestControls`. */
 	requestControls: { objects: { tools: "requestControlTools", effort: "requestControlEffort" } },
+	requestCapture: { strings: ["status", "turnId", "manifest", "reason"] },
 	/** KR4. */
 	requestControlTools: { stringArrays: ["declared", "deferred", "active"] },
 	/** KR4. */

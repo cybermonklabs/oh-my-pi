@@ -2081,6 +2081,8 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
 		 */
 		replay: boolean;
 		filterReasoning: boolean;
+		reasoningCutoff?: number;
+		reasoningEpoch?: string;
 	};
 	includeThinkingSignatures?: boolean;
 	developerStringContent?: boolean;
@@ -2339,8 +2341,6 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		undefined,
 		filteredCompat,
 	);
-	const filterReasoning = <T extends { type?: string }>(items: T[]): T[] =>
-		options.nativeHistory?.filterReasoning ? items.filter(item => item?.type !== "reasoning") : items;
 	const includeThinkingSignatures = options.includeThinkingSignatures ?? options.nativeHistory?.replay ?? true;
 	// Harmony-server models (gpt-5.x) reject requests whose input data reproduces
 	// reserved control-token spellings; escape the transport copy of untrusted
@@ -2350,6 +2350,16 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 
 	let msgIndex = 0;
 	for (const msg of transformedMessages) {
+		const cutoff = options.nativeHistory?.reasoningCutoff;
+		const beforeBoundary = cutoff !== undefined && msg.timestamp <= cutoff;
+		const epoch = options.nativeHistory?.reasoningEpoch;
+		const previousPrefix =
+			epoch !== undefined && msg.role === "assistant" ? msg.responsesReasoningEpoch !== epoch : beforeBoundary;
+		const filterReasoning = <T extends { type?: string }>(items: T[]): T[] =>
+			previousPrefix || options.nativeHistory?.filterReasoning
+				? items.filter(item => item?.type !== "reasoning")
+				: items;
+		if (previousPrefix && msg.role === "developer" && (msg.promptChange || msg.additionalTools)) continue;
 		if (msg.role === "user" || msg.role === "developer") {
 			if (msg.role === "developer" && msg.additionalTools && options.convertAdditionalTools) {
 				const tools = options.convertAdditionalTools(msg.additionalTools);
@@ -2361,15 +2371,17 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 			const historyItems = options.nativeHistory
 				? getOpenAIResponsesHistoryItems(providerPayload, options.model.provider)
 				: undefined;
-			const shouldReplayPayloadItems =
-				options.nativeHistory?.replay ||
-				(historyItems?.some(item => {
-					if (!item || typeof item !== "object") return false;
-					const candidate = item as { type?: unknown };
-					return candidate.type === "compaction" || candidate.type === "compaction_summary";
-				}) ??
-					false);
-			if (historyItems && shouldReplayPayloadItems) {
+			const hasCompaction = historyItems?.some(item => {
+				if (!item || typeof item !== "object") return false;
+				const candidate = item as { type?: unknown };
+				return candidate.type === "compaction" || candidate.type === "compaction_summary";
+			});
+			// A provider's opaque compaction has no local policy provenance. Use its visible summary after a restart.
+			if (
+				historyItems &&
+				(options.nativeHistory?.replay || hasCompaction) &&
+				!(hasCompaction && epoch !== undefined)
+			) {
 				const sanitizedItems = sanitizeOpenAIResponsesHistoryItemsForReplay(filterReasoning(historyItems), {
 					supportsImageDetailOriginal,
 					supportsComputerUse: options.model.supportsComputerUse === true,
@@ -2469,8 +2481,8 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 					const sanitizedHistoryItems = ensureRequiredResponsesReasoningReplay(
 						turnItems,
 						assistantMsg.stopReason,
-						options.requiresReasoningReplayForAllTurns ?? false,
-						options.requiresReasoningReplayForToolCalls ?? false,
+						!previousPrefix && (options.requiresReasoningReplayForAllTurns ?? false),
+						!previousPrefix && (options.requiresReasoningReplayForToolCalls ?? false),
 					);
 					// Model-owned replay items can carry reserved control-token
 					// spellings as data (the model writing *about* Harmony); escape the
@@ -2500,14 +2512,14 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				options.model,
 				msgIndex,
 				knownCallIds,
-				suppressHiddenEmptyFallback ? false : includeThinkingSignatures,
+				!suppressHiddenEmptyFallback && !previousPrefix && includeThinkingSignatures,
 				customCallIds,
 				options.preserveAssistantMessageIds,
 				supportsCustomToolCalls,
 				customToolWireNameMap,
 				computerCallIds,
-				options.requiresReasoningReplayForAllTurns ?? false,
-				options.requiresReasoningReplayForToolCalls ?? false,
+				!previousPrefix && (options.requiresReasoningReplayForAllTurns ?? false),
+				!previousPrefix && (options.requiresReasoningReplayForToolCalls ?? false),
 				options.toolNaming,
 			);
 			const outputItems = suppressHiddenEmptyFallback

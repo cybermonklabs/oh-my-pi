@@ -10,6 +10,7 @@ import {
 	completedRewindFromEntry,
 	isSuccessfulCheckpointEntry,
 } from "./checkpoint-entries";
+import { SYSTEM_PROMPT_CUSTOM_TYPE } from "./append-only-system-prompt";
 import { setOwnField } from "./cold-entries";
 import { approvedPlanFileOf, isEvalActivityEntry } from "./cold-message";
 import { GOAL_MODE_CONTEXT_MESSAGE_TYPE, PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "./messages";
@@ -198,6 +199,7 @@ export interface BranchFactsState {
 	planApproval?: string;
 	modelCandidates?: ModelCandidates;
 	messages: number;
+	responsesReasoningBoundaries?: Record<string, { through: number; epoch: string }>;
 	checkpoint: RestoredCheckpoint;
 }
 
@@ -221,6 +223,7 @@ export interface BranchFactsAnswer {
 	planApproval: string | undefined;
 	/** `readModelCandidatesEntry`. */
 	modelCandidates: ModelCandidates | undefined;
+	responsesReasoningBoundaries: BranchFactsState["responsesReasoningBoundaries"];
 	/** `AgentSession.#rehydrateCheckpointRewindState`. */
 	checkpoint: RestoredCheckpoint;
 }
@@ -228,7 +231,7 @@ export interface BranchFactsAnswer {
 /** The readers at open of facts over the branch, as one fold. */
 export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAnswer> = {
 	id: "core.branch-facts",
-	version: 1,
+	version: 2,
 	scope: "path",
 	retains:
 		"per provider the newest credential pin, the newest model change and assigned role, the newest model candidates, " +
@@ -280,6 +283,25 @@ export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAns
 					if (approved !== null) state.planApproval = approved;
 				}
 				break;
+			case "reset_boundary":
+				delete state.responsesReasoningBoundaries;
+				break;
+			case "custom":
+				if (
+					entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE &&
+					isRecord(entry.data) &&
+					isRecord(entry.data.reasoningBoundary) &&
+					typeof entry.data.modelKey === "string" &&
+					typeof entry.data.reasoningBoundary.through === "number" &&
+					Number.isFinite(entry.data.reasoningBoundary.through) &&
+					typeof entry.data.reasoningBoundary.epoch === "string"
+				) {
+					setOwnField((state.responsesReasoningBoundaries ??= {}), entry.data.modelKey, {
+						through: entry.data.reasoningBoundary.through,
+						epoch: entry.data.reasoningBoundary.epoch,
+					});
+				}
+				break;
 		}
 		if (entry.type === "custom" && entry.customType === MODEL_CANDIDATES_ENTRY_TYPE) {
 			state.modelCandidates = readModelCandidatesEntry([entry]);
@@ -323,6 +345,7 @@ export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAns
 		hasServiceTierEntry: state.serviceTierChange,
 		planApproval: state.planApproval,
 		modelCandidates: state.modelCandidates,
+		responsesReasoningBoundaries: state.responsesReasoningBoundaries,
 		checkpoint: state.checkpoint,
 	}),
 	validate: (state): state is BranchFactsState =>

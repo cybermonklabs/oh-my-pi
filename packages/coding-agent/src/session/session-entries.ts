@@ -52,6 +52,9 @@ export interface SessionHeader {
 	titleSource?: SessionTitleSource;
 	timestamp: string;
 	cwd: string;
+	/** A credential match or uncertain upload persists across resume. */
+	requestCaptureStop?: "credential-match" | "capture-write-uncertain";
+	requestCaptureDestination?: string;
 	/**
 	 * Additional workspace directories beyond `cwd` (multi-root workspace).
 	 * Absolute, normalized, deduplicated. Absent on legacy single-cwd sessions.

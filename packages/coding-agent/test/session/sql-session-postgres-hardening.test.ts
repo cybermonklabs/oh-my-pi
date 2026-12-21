@@ -17,6 +17,9 @@ import { resolveSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session
 import { pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
+	postgresWriteIdleCapMs,
+	SESSION_LEASE_EXPIRY_MS,
+	SESSION_LEASE_HEARTBEAT_MS,
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
 	type SqlSessionStorageResult,
@@ -102,8 +105,14 @@ interface FakeServer {
 const NONE: ReadonlySet<string> = new Set();
 /** The opening of a read transaction. */
 const READ_OPENING = pgOpening("read", NONE);
-/** The openings the store may begin a transaction with; each locks `search_path` to `pg_catalog, pg_temp`. */
-const OPENINGS: readonly string[] = [pgOpening("write", NONE), READ_OPENING];
+const DEFAULT_CAP = postgresWriteIdleCapMs({
+	expiryMs: SESSION_LEASE_EXPIRY_MS,
+	heartbeatMs: SESSION_LEASE_HEARTBEAT_MS,
+});
+const FAST_LEASE = { expiryMs: 2000, heartbeatMs: 20 };
+const FAST_WRITE_OPENING = pgOpening("write", NONE, postgresWriteIdleCapMs(FAST_LEASE));
+/** The claiming stores' openings; each locks `search_path` to `pg_catalog, pg_temp`. */
+const CLAIM_OPENINGS = [pgOpening("write", NONE, DEFAULT_CAP), FAST_WRITE_OPENING, READ_OPENING];
 /**
  * An append's check of the read-only default, after its opening: on a read-only default the session keeps it casts
  * the store's mark to an integer, which fails (SQLSTATE 22P02), before the append's fence runs.
@@ -113,7 +122,7 @@ const READ_ONLY_CHECK =
 	"THEN 'omp_read_only_default' ELSE '0' END AS integer) FROM pg_catalog.pg_settings " +
 	"WHERE name = 'default_transaction_read_only'";
 /** How an append's first round trip begins: the write opening, then the read-only check, in one simple query. */
-const APPEND_BEGUN = `${pgOpening("write", NONE)}; ${READ_ONLY_CHECK}`;
+const APPEND_BEGUN = `${FAST_WRITE_OPENING}; ${READ_ONLY_CHECK}`;
 
 /** Whether `sql` is an append's first round trip: {@link APPEND_BEGUN}, and for a claim the fence after it. */
 function opensAppend(sql: string): boolean {
@@ -176,6 +185,7 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 				? [{ oid: "1", kind: "i", name: `public.${LEASE_TABLE}_holder`, on_table: `public.${LEASE_TABLE}` }]
 				: [];
 		}
+		if (sql.startsWith("SELECT pg_catalog.pg_try_advisory_xact_lock(")) return [{ locked: true }];
 		if (sql.includes("RETURNING holder")) return values?.includes(OTHER_ID) ? [] : [{ holder: "fake" }];
 		if (sql.startsWith("SELECT host, pid,")) return [{ host: "elsewhere", pid: 1, stale: 0 }];
 		// No other holder's fresh lease of a session the store did not claim; its own row of one it did.
@@ -247,7 +257,7 @@ const BARE_RELATION_VALUE = new RegExp(`^(${SESSION_TABLE}(_parts)?|${LEASE_TABL
  * connection), a statement of a transaction before its opening (which locks
  * `search_path`), and a table, or a relation argument, without its schema.
  */
-function unlockedStatements(sent: readonly Sent[]): string[] {
+function unlockedStatements(sent: readonly Sent[], openings: readonly string[]): string[] {
 	const problems: string[] = [];
 	const byTransaction = new Map<number, Sent[]>();
 	for (const statement of sent) {
@@ -260,7 +270,7 @@ function unlockedStatements(sent: readonly Sent[]): string[] {
 		byTransaction.set(statement.transaction, statements);
 	}
 	for (const statements of byTransaction.values()) {
-		const opened = statements.findIndex(statement => OPENINGS.includes(statement.sql) || opensAppend(statement.sql));
+		const opened = statements.findIndex(statement => openings.includes(statement.sql) || opensAppend(statement.sql));
 		for (const [index, statement] of statements.entries()) {
 			if (opened < 0 || index < opened) problems.push(`before the opening: ${statement.sql}`);
 		}
@@ -291,7 +301,7 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 				sizes: { [file]: Buffer.byteLength(transcript(ID, "full write")) },
 			}),
 			claims: true,
-			lease: { expiryMs: 2000, heartbeatMs: 20 },
+			lease: FAST_LEASE,
 		});
 		// A store loads no row when it opens; every row, as a store that loaded them when it opened did.
 		await storage.refresh();
@@ -352,7 +362,7 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 			/^WITH size AS MATERIALIZED \(SELECT byte_len FROM "public"\.\S+ WHERE path = \$1 /,
 		];
 		expect(kinds.filter(kind => !sent.some(statement => kind.test(statement.sql))).map(String)).toEqual([]);
-		expect(unlockedStatements(sent)).toEqual([]);
+		expect(unlockedStatements(sent, CLAIM_OPENINGS)).toEqual([]);
 		// The holder token is a bound parameter: every comparison with it names a placeholder, but in an append's
 		// first round trip, a simple query that binds no value, where it comes after the opening as a literal of its
 		// own form, 32 lower-case hex digits.
@@ -402,7 +412,7 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 		}
 		const one = { connections: 1, sent: ["the read opening", "the read", "COMMIT"] };
 		expect(rounds).toEqual({ readText: one, readTextSlices: one, readTextFrom: one, refresh: one });
-		expect(unlockedStatements(sent)).toEqual([]);
+		expect(unlockedStatements(sent, [pgOpening("write", NONE), READ_OPENING])).toEqual([]);
 	});
 
 	it("refuses to open on a table whose column has a type the store did not declare", async () => {
@@ -682,7 +692,11 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL, on the wire", () => {
 				row => row.name,
 			),
 		);
-		const openings = new Set([pgOpening("write", names), pgOpening("read", names), pgOpening("read", new Set())]);
+		const openings = new Set([
+			pgOpening("write", names, DEFAULT_CAP),
+			pgOpening("read", names),
+			pgOpening("read", new Set()),
+		]);
 		await admin.unsafe(`CREATE DATABASE ${database}`);
 		try {
 			const dsnFile = dir.join("dsn");

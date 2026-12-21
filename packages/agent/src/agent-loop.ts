@@ -3030,6 +3030,7 @@ async function prepareProviderCall(
 		if (!deferDeclarations && llmContext.tools) config.sentToolDefinitions.record(llmContext.tools);
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext);
 	}
+	if (context.replaceSystemPromptPrefix) llmContext.replaceSystemPromptPrefix = true;
 	return {
 		model,
 		reasoning,
