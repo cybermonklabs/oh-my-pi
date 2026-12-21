@@ -155,7 +155,7 @@ import {
 	type SessionReducerWindowPlan,
 } from "./session-reducers";
 import type { SessionManager, SessionReducerBranchSnapshot } from "./session-manager";
-import { SessionHistoryNotLoadedError } from "./session-history-error";
+import { isHistoryGuardFailure, SessionHistoryNotLoadedError } from "./session-history-error";
 import {
 	type HeldSettingRecord,
 	isHeldSettingRecords,
@@ -8157,6 +8157,7 @@ export class SessionTools {
 				},
 			};
 		} catch (err) {
+			if (isHistoryGuardFailure(err)) throw err;
 			logger.debug("Memory backend beforeAgentStartPrompt failed", {
 				backend: backend.id,
 				error: String(err),

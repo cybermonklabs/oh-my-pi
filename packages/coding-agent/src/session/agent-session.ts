@@ -623,7 +623,11 @@ import {
 	type SessionMaintenanceHost,
 } from "./session-maintenance";
 import { classifyTitleDrift } from "./title-drift-classifier";
-import { isHistoryGuardFailure } from "./session-history-error";
+import {
+	type HistoryGuardRevokedError,
+	isHistoryGuardFailure,
+	type SessionHistoryNotLoadedError,
+} from "./session-history-error";
 import {
 	cleanupEmptyMoveSession,
 	copySessionArtifacts,
@@ -5801,11 +5805,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * model of `model`'s chain, chosen by each candidate's context, and that route's context is compared with the
 	 * serving route's. A model that cannot replay the newest compaction reads its context here, so of a session read
 	 * from that compaction on, the fence is met before the writes ({@link SessionProviderBoundary.prepareModelSelection}).
+	 * The chain is the one the write's route read walks: at `effort.level` where the write sets the effort before that
+	 * read, else at the session's effort.
 	 */
-	#prepareModelSelection(guard: HistoryGuard, model: Model): string | undefined {
+	#prepareModelSelection(
+		guard: HistoryGuard,
+		model: Model,
+		effort?: { level: ThinkingLevel | undefined },
+	): string | undefined {
 		return this.#providerBoundary.prepareModelSelection(guard, [
 			this.model,
-			...this.#recovery.routeCandidates(model).map(candidate => candidate.model),
+			...this.#recovery.routeCandidates(model, effort).map(candidate => candidate.model),
 		]);
 	}
 
@@ -6929,7 +6939,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					(this.#sessionGeneration !== sessionGeneration &&
 						(await this.#sessionGenerationChanged(sessionGeneration))) ||
 					!ownsJournal() ||
-					!this.#sessionMessageAlreadyPersisted(assistant)
+					!(await this.sessionManager.withHistory(() => this.#sessionMessageAlreadyPersisted(assistant)))
 				)
 					return;
 				for (const message of deferred) {
@@ -6938,6 +6948,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			})
 			.catch(error => {
+				if (isHistoryGuardFailure(error)) {
+					this.#reportDetachedHistoryFailure("Persisting tool results that ended while disconnected", error);
+					return;
+				}
 				logger.warn("Persisting disconnected tool results failed", { error: String(error) });
 			});
 	}
@@ -8123,9 +8137,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				options.onSkip?.("stale-generation");
 				return;
 			}
-			await task(signal);
+			try {
+				await task(signal);
+			} catch (error) {
+				if (!isHistoryGuardFailure(error)) throw error;
+				this.#reportDetachedHistoryFailure("Work after the turn", error);
+			}
 		})();
 		this.#trackPostPromptTask(scheduled);
+	}
+
+	/**
+	 * No caller awaits `work` (a task or a continuation a prompt leaves behind, a write chained on the persistence
+	 * tail, a title request), so a fence or an ended guard it meets is reported as the error it is.
+	 */
+	#reportDetachedHistoryFailure(work: string, error: SessionHistoryNotLoadedError | HistoryGuardRevokedError): void {
+		this.emitNotice("error", `${work} failed: ${error.message}`, "session");
 	}
 
 	#skipAgentContinue(reason: AgentContinueSkipReason, request: ScheduledAgentContinueRequest): void {
@@ -8153,7 +8180,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#skipAgentContinue("should-continue-false", request);
 		} else if (outcome.status === "failed") {
 			this.#recordDroppedContinuation(request.stopState, request.generation);
-			request.options.onError?.(outcome.error);
+			if (request.options.onError) request.options.onError(outcome.error);
+			else if (isHistoryGuardFailure(outcome.error)) {
+				this.#reportDetachedHistoryFailure("Work after the turn", outcome.error);
+			}
 		}
 	}
 
@@ -14057,7 +14087,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const result = this.#tools
 					.trackModelSwitch(async () => {
 						const restored = await this.sessionManager.withHistoryBeforeWrite(
-							guard => this.#prepareModelSelection(guard, previousModel),
+							guard => this.#prepareModelSelection(guard, previousModel, { level }),
 							guard => {
 								if (!ownsSelection()) return undefined;
 								const editMode = this.#tools.resolveActiveEditMode();
@@ -17856,16 +17886,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#deferredTitle = undefined;
 				},
 				(err: unknown) => {
+					if (this.#titleGenerationInFlightFor === sessionId) this.#titleGenerationInFlightFor = undefined;
+					if (isHistoryGuardFailure(err)) {
+						this.#reportDetachedHistoryFailure("Title generation", err);
+						return;
+					}
 					logger.debug("title-generator: fork failed", {
 						sessionId,
 						ms: Math.round(performance.now() - started),
 						error: err instanceof Error ? err.message : String(err),
 					});
-					if (this.#titleGenerationInFlightFor === sessionId) this.#titleGenerationInFlightFor = undefined;
 					this.#fallBackFromTitleFork(input, signal);
 				},
 			)
 			.catch(err => {
+				if (isHistoryGuardFailure(err)) {
+					this.#reportDetachedHistoryFailure("Title generation", err);
+					return;
+				}
 				logger.warn("title-generator: uncaught fork title error", {
 					sessionId,
 					error: err instanceof Error ? err.message : String(err),

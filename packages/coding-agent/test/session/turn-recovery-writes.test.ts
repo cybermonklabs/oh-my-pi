@@ -10,6 +10,10 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { GEMINI_HEADER_RUNAWAY_THRESHOLD } from "@oh-my-pi/pi-ai/utils/thinking-loop";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { activeBranch } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { LoopGuards, type StreamGuardsHost } from "@oh-my-pi/pi-coding-agent/session/stream-guards";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
@@ -46,14 +50,15 @@ describe("a durable turn drop", () => {
 });
 
 describe("the Gemini planning-runaway guard", () => {
-	// If this regresses, a prompt that moves on while the guard's drop awaits still gets the guard's reminder written
-	// to the session and a continuation of the run it no longer belongs to.
-	it("writes no reminder and continues nothing once its prompt moved on during the drop", async () => {
-		const model = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" }).model;
-		let generation = 0;
+	const model = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" }).model;
+
+	/**
+	 * Streams a planning runaway into the guards of a host whose drop of the interrupted turn and continuation are
+	 * `members`; gives the recovery task the guard schedules and what the host's agent and session were written.
+	 */
+	function runaway(members: Pick<StreamGuardsHost, "continueAgent" | "discardAssistantTurn" | "promptGeneration">) {
 		const tasks: Array<(signal: AbortSignal) => Promise<void>> = [];
 		const written: unknown[] = [];
-		let continued = 0;
 		const target: AssistantMessage = {
 			...assistant("", model.provider, model.id),
 			content: [{ type: "thinking", thinking: "" }],
@@ -72,18 +77,10 @@ describe("the Gemini planning-runaway guard", () => {
 			} as unknown as SessionManager,
 			model: () => model,
 			isDisposed: () => false,
-			promptGeneration: () => generation,
 			promptSequence: () => 0,
 			emitNotice: () => {},
 			schedulePostPromptTask: task => tasks.push(task),
-			continueAgent: async () => {
-				continued++;
-			},
-			discardAssistantTurn: async () => {
-				// A new prompt starts while the drop reads the session's older entries.
-				generation++;
-				return true;
-			},
+			...members,
 		} satisfies StreamGuardsHost;
 		const guards = new LoopGuards(host);
 		guards.onAssistantEvent(target, {
@@ -96,8 +93,44 @@ describe("the Gemini planning-runaway guard", () => {
 			guards.onAssistantEvent(target, { type: "thinking_delta", contentIndex: 0, delta, partial: target });
 		}
 		expect(tasks).toHaveLength(1);
-		await tasks[0]!(new AbortController().signal);
+		return { task: tasks[0]!, written };
+	}
+
+	// If this regresses, a prompt that moves on while the guard's drop awaits still gets the guard's reminder written
+	// to the session and a continuation of the run it no longer belongs to.
+	it("writes no reminder and continues nothing once its prompt moved on during the drop", async () => {
+		let generation = 0;
+		let continued = 0;
+		const { task, written } = runaway({
+			promptGeneration: () => generation,
+			continueAgent: async () => {
+				continued++;
+			},
+			discardAssistantTurn: async () => {
+				// A new prompt starts while the drop reads the session's older entries.
+				generation++;
+				return true;
+			},
+		});
+		await task(new AbortController().signal);
 		expect(written).toEqual([]);
 		expect(continued).toBe(0);
+	});
+
+	// If this regresses, a reminder whose continuation met the history fence outside its counted guard, or was handed an
+	// ended guard, logs a warning and the failure reaches nobody.
+	it.each([
+		["a fence met outside its counted guard", () => new SessionHistoryNotLoadedError("serve the requested model")],
+		["an ended history guard", () => new HistoryGuardRevokedError("serve the requested model")],
+	] as const)("passes %s from its continuation on to the post-prompt boundary", async (_name, failure) => {
+		const error = failure();
+		const { task } = runaway({
+			promptGeneration: () => 0,
+			continueAgent: async () => {
+				throw error;
+			},
+			discardAssistantTurn: async () => true,
+		});
+		await expect(task(new AbortController().signal)).rejects.toBe(error);
 	});
 });

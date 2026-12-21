@@ -2208,6 +2208,7 @@ export class SessionMaintenance {
 			const err = toError(error);
 			if (error instanceof ManualCompactionNoOpError) rejectedAsNoOp = true;
 			if (
+				!isHistoryGuardFailure(error) &&
 				methodAttempted &&
 				!compactionCommitted &&
 				!compactionAbortController.signal.aborted &&
@@ -2903,11 +2904,16 @@ export class SessionMaintenance {
 		const nativeKey = model && this.#nativeSpeculationKey(model);
 		this.#speculation = run;
 		run.promise = this.#runSpeculation(run, contextTokens).catch(error => {
+			if (this.#speculation === run) this.#speculation = undefined;
+			// No caller awaits a speculation, so a fence or an ended guard is reported as the error it is.
+			if (isHistoryGuardFailure(error)) {
+				this.#host.emitNotice("error", `Speculative compaction failed: ${error.message}`, "compaction");
+				return;
+			}
 			logger.debug("Speculative compaction failed", {
 				method,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			if (this.#speculation === run) this.#speculation = undefined;
 			// Keyed by the live model even when a compaction-model candidate made the
 			// failing request: every consumer checks the live model, and a false hit
 			// only moves this cycle to the next configured method. Errors with no
@@ -4351,6 +4357,7 @@ export class SessionMaintenance {
 			});
 			return true;
 		} catch (error) {
+			if (isHistoryGuardFailure(error)) throw error;
 			logger.warn("Context promotion failed", {
 				from: `${currentModel.provider}/${currentModel.id}`,
 				to: `${targetModel.provider}/${targetModel.id}`,
@@ -4545,6 +4552,7 @@ export class SessionMaintenance {
 					},
 				);
 			} catch (error) {
+				if (isHistoryGuardFailure(error)) throw error;
 				// OpenAI's refusal (also one wrapped in a native failure, or one at a 401/403) skips this walk's other
 				// OpenAI and unknown-family routes, so the refused history is not sent again.
 				const refused = walk.note(candidate, error);
@@ -6217,6 +6225,8 @@ export class SessionMaintenance {
 		const autoCompactionSignal = autoCompactionAbortController.signal;
 
 		let compactionCommitted = false;
+		// Set once this pass emitted its end and handed the compaction to the next method's pass.
+		let passEnded = false;
 		try {
 			// Emit start AFTER the controller is installed so isCompacting is already true
 			// for any listener — and for input routed during this emit's event-loop yield:
@@ -6529,6 +6539,7 @@ export class SessionMaintenance {
 						},
 						options.detachPostCommit === true,
 					);
+					passEnded = true;
 					return await this.runAutoCompaction(
 						reason,
 						willRetry,
@@ -6740,6 +6751,7 @@ export class SessionMaintenance {
 						},
 						options.detachPostCommit === true,
 					);
+					passEnded = true;
 					return await this.runAutoCompaction(
 						reason,
 						willRetry,
@@ -6891,7 +6903,7 @@ export class SessionMaintenance {
 							);
 							break;
 						} catch (error) {
-							if (autoCompactionSignal.aborted) {
+							if (autoCompactionSignal.aborted || isHistoryGuardFailure(error)) {
 								throw error;
 							}
 							// OpenAI's refusal ends this request on this route, whatever else its text says (a gateway
@@ -7121,6 +7133,7 @@ export class SessionMaintenance {
 					options.detachPostCommit === true,
 				);
 				if (laterMethodUsable) {
+					passEnded = true;
 					return await this.runAutoCompaction(
 						reason,
 						willRetry,
@@ -7162,6 +7175,29 @@ export class SessionMaintenance {
 				},
 			});
 		} catch (error) {
+			const errorMessage = error instanceof Error ? error.message : "compaction failed";
+			const contextErrorMessage =
+				reason === "overflow"
+					? `Context overflow recovery failed: ${errorMessage}`
+					: reason === "incomplete"
+						? `Incomplete response recovery failed: ${errorMessage}`
+						: `Auto-compaction failed: ${errorMessage}`;
+			if (isHistoryGuardFailure(error)) {
+				if (!passEnded) {
+					await this.#emitLifecycleEvent(
+						{
+							type: "auto_compaction_end",
+							action,
+							result: undefined,
+							aborted: false,
+							willRetry: false,
+							errorMessage: contextErrorMessage,
+						},
+						options.detachPostCommit === true,
+					);
+				}
+				throw error;
+			}
 			if (autoCompactionSignal.aborted) {
 				await this.#emitLifecycleEvent(
 					{
@@ -7175,13 +7211,6 @@ export class SessionMaintenance {
 				);
 				return COMPACTION_CHECK_NONE;
 			}
-			const errorMessage = error instanceof Error ? error.message : "compaction failed";
-			const contextErrorMessage =
-				reason === "overflow"
-					? `Context overflow recovery failed: ${errorMessage}`
-					: reason === "incomplete"
-						? `Incomplete response recovery failed: ${errorMessage}`
-						: `Auto-compaction failed: ${errorMessage}`;
 			if (!compactionCommitted && methodIndex + 1 < methods.length) {
 				logger.warn("Automatic compaction method failed; trying next preference", {
 					method,

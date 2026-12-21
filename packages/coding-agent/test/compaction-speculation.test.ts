@@ -16,7 +16,10 @@ import {
 import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -101,6 +104,8 @@ describe("async speculative compaction", () => {
 				focus: string,
 				options?: { autoTriggered?: boolean; signal?: AbortSignal },
 			) => Promise<{ document: string } | undefined>;
+			settings?: Record<string, unknown>;
+			host?: Partial<SessionMaintenanceHost>;
 		} = {},
 	): SessionMaintenance {
 		agent = new Agent({
@@ -114,6 +119,7 @@ describe("async speculative compaction", () => {
 			"compaction.keepRecentTokens": 1,
 			"compaction.autoContinue": false,
 			"compaction.experimentalContextManagement": options.experimental ?? false,
+			...options.settings,
 		});
 		maintenanceSettings = settings;
 		const host = {
@@ -192,6 +198,7 @@ describe("async speculative compaction", () => {
 				models.find(model => !tried.has(formatModelStringWithRouting(model))),
 			sideRouteServes: async (models: readonly Model[], _signal: AbortSignal, tried: ReadonlySet<string>) =>
 				models.some(model => !tried.has(formatModelStringWithRouting(model))),
+			...options.host,
 		} as unknown as SessionMaintenanceHost;
 		return new SessionMaintenance(host);
 	}
@@ -1457,6 +1464,157 @@ describe("async speculative compaction", () => {
 		expect(entry?.type === "compaction" ? entry.tokensAfter : undefined).toBe(
 			agent.tokenizer.countMessages(convertToLlm(agent.state.messages), { excludeEncryptedReasoning: true }),
 		);
+	});
+
+	// A read of the cut that met the fence outside its counted guard, or a read handed an ended guard, is a defect,
+	// never an answer: the side-route choice of a compaction passes it on, and no catch on its way turns it into another
+	// method, a fallback, a refused promotion or a debug log.
+	describe.each([
+		["a fence met outside its counted guard", () => new SessionHistoryNotLoadedError("choose a side route")],
+		["an ended history guard", () => new HistoryGuardRevokedError("choose a side route")],
+	] as const)("%s at the side-route boundary", (_name, failure) => {
+		let error: Error;
+		let notices: { level: string; message: string; source?: string }[];
+		let sideRouteChoices: number;
+		const emitNotice: SessionMaintenanceHost["emitNotice"] = (level, message, source) => {
+			notices.push({ level, message, source });
+		};
+		const failingSideRoute: SessionMaintenanceHost["chooseSideRoute"] = async () => {
+			sideRouteChoices++;
+			throw error;
+		};
+		const spyOnSnapcompact = () =>
+			vi.spyOn(snapcompactModule, "compact").mockImplementation(async preparation => ({
+				summary: "snapcompact archive",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+			}));
+
+		beforeEach(() => {
+			error = failure();
+			notices = [];
+			sideRouteChoices = 0;
+		});
+
+		// If this regresses, `/compact` reports the failure as the soft method's, runs snapcompact and returns its
+		// archive as the compaction's success.
+		it("fails a manual compaction with it, trying no other method", async () => {
+			maintenance = createMaintenance({
+				methodOrder: ["soft", "snapcompact"],
+				host: { chooseSideRoute: failingSideRoute, emitNotice },
+			});
+			const snapcompact = spyOnSnapcompact();
+
+			await expect(maintenance.compact()).rejects.toBe(error);
+			expect(sideRouteChoices).toBe(1);
+			expect(snapcompact).not.toHaveBeenCalled();
+			expect(notices).toEqual([]);
+		});
+
+		// If this regresses, a threshold pass moves on to snapcompact and commits its archive.
+		it("fails an automatic compaction with it, trying no other method", async () => {
+			maintenance = createMaintenance({
+				methodOrder: ["soft", "snapcompact"],
+				host: { chooseSideRoute: failingSideRoute, emitNotice },
+			});
+			const snapcompact = spyOnSnapcompact();
+
+			await expect(
+				maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 }),
+			).rejects.toBe(error);
+			expect(sideRouteChoices).toBe(1);
+			expect(snapcompact).not.toHaveBeenCalled();
+			expect(events.filter(type => type === "auto_compaction_end")).toHaveLength(1);
+		});
+
+		// If this regresses, a pass aborted while its side-route choice fails ends as a cancelled pass with no result.
+		it("fails an automatic compaction aborted at that failure with it", async () => {
+			maintenance = createMaintenance({
+				methodOrder: ["soft", "snapcompact"],
+				host: {
+					chooseSideRoute: async () => {
+						maintenance.abortCompaction();
+						throw error;
+					},
+					emitNotice,
+				},
+			});
+			const snapcompact = spyOnSnapcompact();
+
+			await expect(
+				maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 }),
+			).rejects.toBe(error);
+			expect(snapcompact).not.toHaveBeenCalled();
+		});
+
+		// If this regresses, a threshold pass whose summary request meets it (the request's provider context reads the
+		// journal under a counted guard) sends the summary to the next route and commits that route's summary.
+		it("fails an automatic compaction whose summary request meets it, trying no other route", async () => {
+			maintenance = createMaintenance({ host: { emitNotice } });
+			const compactSpy = vi
+				.spyOn(compactionModule, "compact")
+				.mockRejectedValueOnce(error)
+				.mockImplementation(async preparation => ({
+					summary: "next route's summary",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				}));
+
+			await expect(
+				maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 }),
+			).rejects.toBe(error);
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+			expect(sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(false);
+		});
+
+		// If this regresses, a promotion whose model selection fails logs a warning and the prompt compacts instead.
+		it("fails a context promotion with it, compacting nothing", async () => {
+			const target = modelRegistry
+				.getAvailable()
+				.find(
+					candidate =>
+						candidate.provider === "anthropic" &&
+						candidate.id !== model.id &&
+						(candidate.contextWindow ?? 0) > CONTEXT_WINDOW,
+				);
+			if (!target) throw new Error("Expected a built-in Anthropic model with a larger window");
+			model = { ...model, contextPromotionTarget: `${target.provider}/${target.id}` };
+			const setModelTemporary = vi.fn(async () => {
+				throw error;
+			});
+			// The side route answers: what the promotion's failure leads to, a compaction, would succeed.
+			maintenance = createMaintenance({
+				settings: { "contextPromotion.enabled": true },
+				host: { emitNotice, setModelTemporary },
+			});
+			const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "threshold summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+
+			await expect(
+				maintenance.runPrePromptCompactionIfNeeded([userMessage("pending ".repeat(40_000))]),
+			).rejects.toBe(error);
+			expect(setModelTemporary).toHaveBeenCalledTimes(1);
+			expect(compactSpy).not.toHaveBeenCalled();
+		});
+
+		// If this regresses, a background speculation's failure reaches only a debug log.
+		it("reports a speculative compaction's failure as an error notice", async () => {
+			maintenance = createMaintenance({ host: { chooseSideRoute: failingSideRoute, emitNotice } });
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await maintenance.speculationCompletion;
+
+			expect(sideRouteChoices).toBe(1);
+			expect(maintenance.speculationState).toBe("idle");
+			expect(notices).toEqual([
+				{ level: "error", message: `Speculative compaction failed: ${error.message}`, source: "compaction" },
+			]);
+		});
 	});
 });
 

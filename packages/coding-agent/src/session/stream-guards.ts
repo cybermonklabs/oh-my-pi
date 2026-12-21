@@ -13,6 +13,7 @@ import type { Settings } from "../config/settings";
 import geminiToolReminderTemplate from "../prompts/system/gemini-tool-call-reminder.md" with { type: "text" };
 import streamingEditRecoveryTemplate from "../prompts/system/streaming-edit-recovery.md" with { type: "text" };
 import type { CustomMessage } from "./messages";
+import { isHistoryGuardFailure } from "./session-history-error";
 import type { SessionManager } from "./session-manager";
 import {
 	renderToolCallLoopRedirect,
@@ -60,6 +61,7 @@ export interface StreamGuardsHost {
 	/** Monotonic per-prompt counter; changes on each user/agent prompt start. */
 	promptSequence(): number;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
+	/** Runs `task` after the prompt; a fence or an ended guard it rejects with is reported as an error notice. */
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>): void;
 	/** Continues the agent loop as a run of the session's own, which ends what that run prepared with it. */
 	continueAgent(): Promise<void>;
@@ -200,6 +202,7 @@ export class StreamingEditGuard {
 			try {
 				await this.#host.continueAgent();
 			} catch (error) {
+				if (isHistoryGuardFailure(error)) throw error;
 				logger.warn("streaming edit recovery continue failed", { error: String(error) });
 			}
 		});
@@ -332,6 +335,7 @@ export class LoopGuards {
 			try {
 				await this.#host.continueAgent();
 			} catch (error) {
+				if (isHistoryGuardFailure(error)) throw error;
 				logger.warn("gemini tool-call reminder continue failed", { error: String(error) });
 			}
 		});

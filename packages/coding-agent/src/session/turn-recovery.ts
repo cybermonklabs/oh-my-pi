@@ -3063,10 +3063,14 @@ export class TurnRecovery {
 	 * A route appears once (routes compare as strings, `@upstream` included). With model fallback off (or
 	 * disabled for the session), `requested` and its Standard model alone. While the session serves on a
 	 * fallback of `requested`, its requested model, that candidate is a return (`returning`): a walk-only
-	 * cooldown holds it.
+	 * cooldown holds it. A chain keyed at an effort is walked at the session's effort, or at `effort.level`, the
+	 * effort a model selection's write is about to set.
 	 */
-	routeCandidates(requested: Model): RouteCandidate[] {
-		const requestedSelector = formatRetryFallbackSelector(requested, this.#host.thinkingLevel());
+	routeCandidates(requested: Model, effort?: { level: ThinkingLevel | undefined }): RouteCandidate[] {
+		const requestedSelector = formatRetryFallbackSelector(
+			requested,
+			effort ? effort.level : this.#host.thinkingLevel(),
+		);
 		const first: RouteCandidate = { model: requested, spelling: requestedSelector, requested: true };
 		const sessionRequested = this.#host.requestedModel();
 		if (

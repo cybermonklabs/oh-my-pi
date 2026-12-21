@@ -1896,10 +1896,16 @@ describe("a prewalk withdrawal after a partial resume", () => {
 
 	// If this regresses, withdrawing a tagged follow-up that an abort left queued, while the session is idle, restores
 	// the handed-off model through a route choice that meets the history fence after the requested model was written:
-	// the restored model's change is never stored, and a reopen goes back to the planning model.
-	it.each(["a session prompt", "an agent prompt"] as const)(
-		"restores the handed-off model's route, model change and view as a full open does, reading the history once first, for the next run started by %s",
-		async start => {
+	// the restored model's change is never stored, and a reopen goes back to the planning model. A chain keyed at the
+	// handed-off effort is reached only at the effort the withdrawal restores, so the read before the writes judges the
+	// routes at that effort.
+	it.each([
+		["a session prompt", "the route"],
+		["an agent prompt", "the route"],
+		["a session prompt", "the route at the restored effort"],
+	] as const)(
+		"restores the handed-off model's route, model change and view as a full open does, reading the history once first, for the next run started by %s, its chain keyed by %s",
+		async (start, chainKey) => {
 			using dir = TempDir.createSync("@omp-resume-prewalk-withdraw-");
 			const f = await generate(dir.path(), { newest: "openai-native", provider: "gateway-openai" });
 			await Bun.write(`${dir.path()}/refusal-models.yml`, REFUSAL_MODELS_YML);
@@ -2056,7 +2062,9 @@ describe("a prewalk withdrawal after a partial resume", () => {
 							// While idle, the target starts cooling, and its chain reaches Claude, which cannot replay the
 							// newest compaction.
 							modelRegistry.suppressSelector(targetRoute, Date.now() + 60_000, "cooldown");
-							cfgRetryFallbackChains.set(settings, { [targetRoute]: [sonnetRoute] });
+							cfgRetryFallbackChains.set(settings, {
+								[chainKey === "the route" ? targetRoute : `${targetRoute}:low`]: [sonnetRoute],
+							});
 							const leafBefore = manager.getLeafId();
 							const before = countersNow();
 							const withdrawn = session

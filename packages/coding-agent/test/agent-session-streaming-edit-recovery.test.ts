@@ -23,6 +23,10 @@ import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/ex
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
@@ -138,9 +142,13 @@ describe("AgentSession streaming edit preview recovery", () => {
 
 	/**
 	 * Prompts a session in `dir` whose model streams an `edit` call whose final preview fails, then answers with text
-	 * once re-driven; gives the session, the context of each model call and the notices it emitted.
+	 * once re-driven; gives the session, the context of each model call and the notices it emitted. With
+	 * `continueFailure`, the recovery's continuation of the agent rejects with it instead.
 	 */
-	async function promptPreviewFailure(dir: string): Promise<{
+	async function promptPreviewFailure(
+		dir: string,
+		continueFailure?: Error,
+	): Promise<{
 		active: AgentSession;
 		contexts: Context[];
 		notices: Array<Extract<AgentSessionEvent, { type: "notice" }>>;
@@ -196,6 +204,7 @@ describe("AgentSession streaming edit preview recovery", () => {
 			toolRegistry: new Map([["edit", agentEditTool]]),
 		});
 		session = active;
+		if (continueFailure) vi.spyOn(agent, "continue").mockRejectedValueOnce(continueFailure);
 		const notices: Array<Extract<AgentSessionEvent, { type: "notice" }>> = [];
 		active.subscribe(event => {
 			if (event.type === "notice") notices.push(event);
@@ -258,6 +267,30 @@ describe("AgentSession streaming edit preview recovery", () => {
 			await removeWithRetries(dir);
 		}
 	}, 20_000);
+
+	// If this regresses, a recovery whose continuation met the history fence outside its counted guard, or was handed an
+	// ended guard, ends in a warning in the log, and the person sees the turn stop with no error.
+	it.each([
+		["a fence met outside its counted guard", () => new SessionHistoryNotLoadedError("serve the requested model")],
+		["an ended history guard", () => new HistoryGuardRevokedError("serve the requested model")],
+	] as const)(
+		"reports %s from the recovery's continuation as an error notice",
+		async (_name, failure) => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "streaming-edit-recovery-guard-"));
+			try {
+				const error = failure();
+				const { contexts, notices } = await promptPreviewFailure(dir, error);
+
+				expect(contexts).toHaveLength(1);
+				expect(
+					notices.filter(notice => notice.level === "error").map(({ message, source }) => ({ message, source })),
+				).toEqual([{ message: `Work after the turn failed: ${error.message}`, source: "session" }]);
+			} finally {
+				await removeWithRetries(dir);
+			}
+		},
+		20_000,
+	);
 
 	it("stores the recovery prompt under the timestamp it was sent with", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "streaming-edit-recovery-"));

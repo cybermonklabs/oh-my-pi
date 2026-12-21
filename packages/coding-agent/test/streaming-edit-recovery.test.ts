@@ -2,11 +2,16 @@ import { describe, expect, test } from "bun:test";
 import type { Agent, AgentEvent } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { StreamingEditGuard } from "@oh-my-pi/pi-coding-agent/session/stream-guards";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 interface RecoveryHarnessOptions {
 	settings?: Settings;
+	continueAgent?: () => Promise<void>;
 }
 
 interface RecoveryHarness {
@@ -70,6 +75,7 @@ function createHarness(opts: RecoveryHarnessOptions = {}): RecoveryHarness {
 		},
 		continueAgent: async () => {
 			continueCount++;
+			await opts.continueAgent?.();
 		},
 		discardAssistantTurn: async () => true,
 	});
@@ -108,6 +114,24 @@ describe("streaming edit recovery", () => {
 		expect(harness.continueCount()).toBe(1);
 		const info = harness.notices.find(notice => notice.level === "info");
 		expect(info?.message).toContain("attempt 1/2");
+	});
+
+	// If this regresses, a recovery whose continuation met the history fence outside its counted guard, or was handed an
+	// ended guard, logs a warning and the failure reaches nobody.
+	test.each([
+		["a fence met outside its counted guard", () => new SessionHistoryNotLoadedError("serve the requested model")],
+		["an ended history guard", () => new HistoryGuardRevokedError("serve the requested model")],
+	] as const)("passes %s from its continuation on to the post-prompt boundary", async (_name, failure) => {
+		const error = failure();
+		const harness = createHarness({
+			continueAgent: async () => {
+				throw error;
+			},
+		});
+		harness.guard.maybeAbort(streamingEditFailure({ path: "src/broken.ts", error: "bad anchors" }));
+
+		await expect(runRecoveryTask({ harness })).rejects.toBe(error);
+		expect(harness.continueCount()).toBe(1);
 	});
 
 	test("skips recovery after the prompt is superseded", async () => {
