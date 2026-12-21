@@ -344,7 +344,7 @@ If export is not a function, that path fails with a structured error and loading
 ### Keys and diagnostics
 
 - Tagged records use `?mtime=<rank>`. All other context-owned source records use `?omp-context=<rank>`, with the same rank. Builtin adapters use `?omp-node-module=<rank>`. Until a load's entry import settles, an ES graph file that no longer holds the text the load's walk read, or can no longer be read, runs that text. Otherwise Bun reads each ES graph file itself, and one that can no longer be read fails its import with Bun's own read error.
-- Context keys appear in `require.cache`, `import.meta.url`, Bun messages and stack traces, including generated CommonJS frames. Graph CommonJS `require.cache` views hide ES records.
+- Context keys appear in `require.cache` and `import.meta.url`. For a file that Bun runs as code, they also appear in Bun's stack frames and `sourceURL`, including generated CommonJS frames, as the importing file that a `ResolveMessage` names (its `imported from …` or `Require stack` text, `referrer` and `requireStack`), and in the `position.file` of a `BuildMessage` from Bun's own parse. Every other Bun message names a file as native Bun's does: a read error names the path that Bun reads, and a message about an asset that Bun does not run as code, such as a JSON or TOML file, names its plain path or the specifier that the import wrote. Graph CommonJS `require.cache` views hide ES records.
 - Physical `__filename`, `__dirname` and `fileURLToPath(import.meta.url)` results stay unchanged. Bare, relative, `#imports`, package-self, `import.meta.resolve` and `createRequire(import.meta.url)` resolution keep their physical bases.
 
 ### Discovery and `require` ownership
