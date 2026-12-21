@@ -37,6 +37,8 @@ async function withWorker(body: (worker: WorkerHarness) => Promise<void>): Promi
 	const { browser, wsEndpoint, userDataDir } = await launch.launchHeadlessBrowser({ headless: true });
 	const ready = Promise.withResolvers<WorkerOutbound>();
 	const closed = Promise.withResolvers<void>();
+	// The worker's close waits for its page to close, which never happens in a browser that has ended.
+	browser.once("disconnected", () => closed.resolve());
 	const resultResolvers = new Map<string, (result: RunResult) => void>();
 	let receive: (message: WorkerInbound | WorkerOutbound) => void = () => {
 		throw new Error("Worker transport is not initialized");
@@ -350,6 +352,56 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser operation cancellation", () => {
 				retryError: expect.stringContaining("this handle was invalidated after handle.hover() timed out"),
 				cacheError: expect.stringContaining("Unknown element id 1"),
 			});
+		});
+	}, 45_000);
+});
+
+describe.skipIf(!CHROMIUM_AVAILABLE)("browser run on a page that may be dead", () => {
+	it("refuses a run that reaches the worker before its page's crash report, without navigating the page", async () => {
+		await withWorker(async worker => {
+			const setup = await worker.run("setup", `await page.goto(${JSON.stringify(PAGE)});`);
+			if (!setup.ok) throw new Error(setup.error.message);
+			const client = worker.page.mainFrame().client;
+			const emit = client.emit.bind(client);
+			const send = client.send.bind(client);
+			const reported = Promise.withResolvers<void>();
+			// A busy thread leaves the report unread until it next reads the page's connection: hold it until the
+			// first answer to a command of the run.
+			let read: (() => void) | undefined;
+			const sent: string[] = [];
+			vi.spyOn(client, "emit").mockImplementation((type, event) => {
+				if (type !== "Inspector.targetCrashed" || read) return emit(type, event);
+				read = () => void emit(type, event);
+				reported.resolve();
+				return true;
+			});
+			// Page.crash never answers: the renderer it would answer from is gone.
+			void send("Page.crash").catch(() => undefined);
+			await reported.promise;
+			vi.spyOn(client, "send").mockImplementation((method, ...params) => {
+				sent.push(method);
+				const answer = send(method, ...params);
+				void answer.then(read, read);
+				return answer;
+			});
+			const refused = await worker.run("after-crash", `await tab.goto(${JSON.stringify(PAGE)});`);
+			expect(refused.ok ? "ran" : refused.error.message).toContain("crashed before this run");
+			expect(sent).not.toContain("Page.navigate");
+		});
+	}, 45_000);
+
+	it("times out a run whose browser never answers, so that its tab is reattached", async () => {
+		await withWorker(async worker => {
+			const sendSpy = vi
+				.spyOn(worker.page.mainFrame().client, "send")
+				.mockImplementation(() => Promise.withResolvers<never>().promise);
+			try {
+				const result = await worker.run("unanswered", "return 1;", 300);
+				// The supervisor knows a timeout by these words.
+				expect(result.ok ? "ran" : result.error.message).toStartWith("Browser code execution timed out after ");
+			} finally {
+				sendSpy.mockRestore();
+			}
 		});
 	}, 45_000);
 });

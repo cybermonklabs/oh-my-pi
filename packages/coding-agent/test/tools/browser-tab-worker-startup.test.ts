@@ -837,8 +837,18 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 
 	it("fails the call in flight when the renderer crashes under it", async () => {
 		await withTab({}, async (name, url) => {
-			const stalled = failure(name, "return await page.evaluate(() => new Promise(() => {}));");
-			await crashRenderer(url);
+			// The crash waits for the call's code to run in the page: an earlier one is a crash before the call.
+			const { client, crashed } = await watchRenderer(headless(), url);
+			const inFlight = Promise.withResolvers<void>();
+			client.once("Runtime.consoleAPICalled", () => inFlight.resolve());
+			await client.send("Runtime.enable");
+			const stalled = failure(
+				name,
+				'return await page.evaluate(() => { console.log("in flight"); return new Promise(() => {}); });',
+			);
+			await inFlight.promise;
+			void client.send("Page.crash").catch(() => undefined);
+			await crashed;
 			const failed = await stalled;
 			expect(failed).toContain("Browser tab's renderer crashed during this run");
 			expect(failed).toContain(RELOADED);

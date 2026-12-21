@@ -2742,19 +2742,24 @@ export class WorkerCore {
 		}
 	}
 
-	async #run(msg: Extract<WorkerInbound, { type: "run" }>): Promise<void> {
+	/** Answer a run the page cannot take: its renderer crashed, or Chrome detached omp from it, before the run. */
+	#refusedBeforeRun(id: string): boolean {
+		let error: ToolError;
 		if (this.#crashed) {
-			const error = new RendererCrashedError(
+			error = new RendererCrashedError(
 				"Browser tab's renderer had crashed before this run, so its code did not run",
 			);
-			this.#sendResult({ id: msg.id, ok: false, error: errorPayload(error) });
-			return;
+		} else if (this.#debuggerDetached !== undefined) {
+			error = new DebuggerDetachedError(this.#debuggerDetached, "before", this.#debuggerDetachedUrl);
+		} else {
+			return false;
 		}
-		if (this.#debuggerDetached !== undefined) {
-			const error = new DebuggerDetachedError(this.#debuggerDetached, "before", this.#debuggerDetachedUrl);
-			this.#sendResult({ id: msg.id, ok: false, error: errorPayload(error) });
-			return;
-		}
+		this.#sendResult({ id, ok: false, error: errorPayload(error) });
+		return true;
+	}
+
+	async #run(msg: Extract<WorkerInbound, { type: "run" }>): Promise<void> {
+		if (this.#refusedBeforeRun(msg.id)) return;
 		const lostBefore = this.#active ? undefined : this.#lostPageReason();
 		if (lostBefore !== undefined) {
 			this.#sendResult({
@@ -2797,6 +2802,26 @@ export class WorkerCore {
 			codeStarted: false,
 		};
 		this.#active = active;
+		// A busy worker thread can read this run before the crash (or detach) report that came ahead of it on the
+		// page's connection. A navigation sent to a page that has just crashed can end the whole browser. Chromium
+		// answers `Inspector.enable` itself and reports a crash first, so after the reply the check below knows. A
+		// failed send and an abort are left to the run, which reports them.
+		await untilAborted(signal, () => this.#requirePage().mainFrame().client.send("Inspector.enable")).catch(
+			() => undefined,
+		);
+		if (this.#refusedBeforeRun(msg.id)) {
+			this.#active = null;
+			return;
+		}
+		// The supervisor reattaches the tab of a run that reports a timeout, not of one that reports a bare abort.
+		if (timeoutSignal.aborted) {
+			this.#active = null;
+			const error = new ToolError(
+				`Browser code execution timed out after ${msg.timeoutMs}ms (stalled on Inspector.enable, before the code started)`,
+			);
+			this.#sendResult({ id: msg.id, ok: false, error: errorPayload(error) });
+			return;
+		}
 		this.#unanswered = active;
 		this.#sendCursorAppearance(msg.session);
 		this.#downloads?.setRunActive(true);
