@@ -2373,4 +2373,23 @@ describe("subagent runs routed into pooled workers", () => {
 		},
 		TEST_TIMEOUT_MS,
 	);
+
+	it(
+		"records the change a worker-homed subagent's session owed as not confirmed written when its worker stops in the first whole write of an edit it just made",
+		async () => {
+			useSessionFaultWorkers();
+			const { ref, file, home, worker } = await ranOnWorker("EditCrash");
+
+			// No write fails first: the session owes the edit from the edit itself until the rewrite it stops in.
+			postSessionFault({ kind: "rewrite-crash", file, edit: OWED_EDIT });
+			await worker.ended;
+
+			expect(await endedAfterExit(ref, file)).toEqual({
+				status: "parked",
+				parkError: `Subagent worker ${home} exited before the session wrote a change it owed its transcript; the change is not confirmed written`,
+				edited: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
 });

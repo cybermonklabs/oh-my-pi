@@ -4,7 +4,8 @@
 //   this worker's file storage refuses the next `refusals` whole writes, or, with `crash`, stops the worker at the
 //   whole write of `file` that the session's owed write (`writeOwedTranscript`, a park's pre-write) makes.
 // - "rewrite-crash": the session rewrites its entries whole (`rewriteEntries`, a write the session makes on its own,
-//   not the owed write), and this worker stops at that rewrite's whole write of `file`. Nothing answers: the worker
+//   not the owed write), and this worker stops at that rewrite's whole write of `file`. With `edit`, the session first
+//   edits its last answer in place to `edit`, which that rewrite is the first to carry. Nothing answers: the worker
 //   is gone.
 // - "compact": the session's transcript grows past the size a resume reads from its newest compaction's cut, and ends
 //   with a compaction, so a revive reads it from that cut on.
@@ -51,7 +52,7 @@ export type SubagentSessionFault =
 	| { kind: "begin-dispose"; file: string }
 	| { kind: "block"; file: string; stallMs: number }
 	| { kind: "adopt-hung-release"; file: string; id: string; crash?: boolean }
-	| { kind: "rewrite-crash"; file: string };
+	| { kind: "rewrite-crash"; file: string; edit?: string };
 
 export interface SubagentSessionFaultAnswer {
 	/** The session owes a rewrite a close writes (`SessionManager.closeOwesRewrite`). */
@@ -192,19 +193,25 @@ function assistant(text: string): AssistantMessage {
 	};
 }
 
+/** Edit the last answer `manager` holds in place to `text`, which only a whole write carries; false with no answer. */
+function editLastAnswer(manager: SessionManager, text: string): boolean {
+	const answer = manager
+		.getEntries()
+		.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+	if (!answer) return false;
+	manager.updateEntryBody(answer.id, entry => {
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			entry.message.content = [{ type: "text", text }];
+		}
+	});
+	return true;
+}
+
 async function apply(fault: SubagentSessionFault): Promise<void> {
 	const manager = managerOf(fault.file);
 	switch (fault.kind) {
 		case "owe-edit": {
-			const answer = manager
-				?.getEntries()
-				.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
-			if (!manager || !answer) return;
-			manager.updateEntryBody(answer.id, entry => {
-				if (entry.type === "message" && entry.message.role === "assistant") {
-					entry.message.content = [{ type: "text", text: fault.edit }];
-				}
-			});
+			if (!manager || !editLastAnswer(manager, fault.edit)) return;
 			refusals = 1;
 			await manager.rewriteEntries().catch(() => {});
 			refusals = fault.refusals;
@@ -260,6 +267,7 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 			return;
 		case "rewrite-crash":
 			if (!manager) return;
+			if (fault.edit !== undefined) editLastAnswer(manager, fault.edit);
 			crashAtRewriteOf = fault.file;
 			await manager.rewriteEntries();
 			return;
