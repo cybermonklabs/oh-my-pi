@@ -1,0 +1,93 @@
+# finished_run_cleanup_keeps_queued_runs_abort_token on Linux at can1357/oh-my-pi's 022f05f5, with and
+# without the change that is proposed there: once as it is, and three times with the test's own thread
+# held by the preload of row 679's control. A push starts it, because GitHub dispatches only a workflow
+# file that ran before. The branch is 255e0972 with this file and .github/evidence-r679/ (the patch,
+# hold-waker.c).
+name: evidence, a finished run's cleanup at upstream (Linux)
+
+on:
+  push:
+    branches: [legion/INFRA-8093-evidence-r679]
+
+permissions:
+  contents: read
+
+# The tests run with passwordless sudo and could read the job's token.
+cache-mode: none
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: finished_run_cleanup (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BASE: 022f05f52cfd3a3806e356b32be47909061ff249
+      FILE: crates/shell/src/shell/tests/session.rs
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: fork
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: can1357/oh-my-pi
+          ref: 022f05f52cfd3a3806e356b32be47909061ff249
+          path: upstream
+          persist-credentials: false
+      - name: Toolchain (rust-toolchain.toml's channel, minimal profile) and the preload
+        run: |
+          [ "$(git -C upstream rev-parse HEAD)" = "$BASE" ]
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' upstream/rust-toolchain.toml | head -n 1)
+          rustup toolchain install "$ch" --profile minimal --component rustfmt --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+          cc -shared -fPIC -O1 -o "$RUNNER_TEMP/hold-waker.so" fork/.github/evidence-r679/hold-waker.c -ldl
+          echo "EVIDENCE: $(uname -sr), $(nproc) processors, $ch, base $BASE, preload $(sha256sum < fork/.github/evidence-r679/hold-waker.c | cut -c1-8)"
+      - name: Build the library's tests at the base, then with the change
+        working-directory: upstream
+        run: |
+          build() { # base|head: the library's test binary as $RUNNER_TEMP/<side>
+            cargo test -p omp-shell --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/$1.json"
+            cp "$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "omp_shell" and .profile.test) | .executable' "$RUNNER_TEMP/$1.json")" "$RUNNER_TEMP/$1"
+            echo "EVIDENCE $1: $FILE is blob $(git hash-object "$FILE"), binary $(sha256sum < "$RUNNER_TEMP/$1" | cut -c1-8)"
+          }
+          build base
+          git apply ../fork/.github/evidence-r679/r679-up.patch
+          [ "$(git diff --name-only)" = "$FILE" ]
+          rustfmt --edition 2024 --check "$FILE"
+          build head
+      # A failure that is wanted does not end this step. The hold after the directory's comes when the
+      # poll has started the command and has not yet looked at the run: "ran: there" in it says that the
+      # command was done by then.
+      - name: The test, as it is and with its thread held
+        working-directory: upstream/crates/shell
+        timeout-minutes: 10
+        run: |
+          wrong=0 name=shell::tests::session::finished_run_cleanup_keeps_queued_runs_abort_token
+          one() { # base|head plain|held.N WANTED-RESULT WANTED-TEXT WANTED-MARK
+            local log=$RUNNER_TEMP/$1.$2.log marks=$RUNNER_TEMP/$1.$2.marks held=() result verdict="AS EXPECTED"
+            [ "$2" = plain ] || held=(LD_PRELOAD="$RUNNER_TEMP/hold-waker.so" HOLD_THREAD=shell::tests::s HOLD_MS=500 HOLD_LOG="$marks")
+            env "${held[@]}" timeout 120 "$RUNNER_TEMP/$1" --exact "$name" > "$log" 2>&1 || true
+            touch "$marks"
+            result=$(sed -n 's/^test result: \([^;]*; [0-9]* failed\).*/\1/p' "$log")
+            if [ "$result" != "$3" ] || ! grep -qF -- "$4" "$log" || ! grep -q -- "$5" <(grep -A 1 'made its directory' "$marks" || echo no hold); then
+              verdict="NOT AS EXPECTED" wrong=1
+            fi
+            echo "EVIDENCE $1, $2: ${result:-no result} | $verdict"
+            sed -n '/panicked at/,/^note:/p' "$log"
+            cat "$marks"
+          }
+          passes="ok. 1 passed; 0 failed" fails="FAILED. 0 passed; 1 failed"
+          one base plain "$passes" "$name" "no hold"
+          one head plain "$passes" "$name" "no hold"
+          for n in 1 2 3; do
+            one base "held.$n" "$fails" "first run is in flight" "a futex wake; ran: there\|driver; ran: there"
+            one head "held.$n" "$passes" "$name" "a futex wake; ran: not there\|driver; ran: not there"
+          done
+          exit $wrong
