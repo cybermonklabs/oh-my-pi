@@ -140,6 +140,8 @@ function createHarness(): Harness {
 		updateEditorBorderColor: vi.fn(),
 		settings: { get: () => false },
 		session: sessionMock,
+		// The session mock's appends emit no events, so nothing is painted before the controller's own paint.
+		eventController: { hasPaintedCustomMessage: () => false, mountRunningJobs: () => {} },
 		viewSession: {
 			buildTranscriptSessionContext: () => buildSessionContext(entries),
 			sessionManager: { getEntries: () => entries, getConversationTip: () => undefined },

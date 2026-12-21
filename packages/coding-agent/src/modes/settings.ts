@@ -895,6 +895,14 @@ export const cfgDisplayCollapseCompacted = register({
 	},
 });
 
+export const cfgDisplayHistoryReplayMessages = register({
+	id: "display.historyReplayMessages",
+	type: "number",
+	default: 1000,
+	description:
+		"With compacted history shown inline, how many stored messages before the live transcript a redraw writes to scrollback again (default 1000), starting at a turn's first message. Set to 0 to write the whole history, which on a long session blocks input for as long as reading it back takes.",
+});
+
 export const cfgShowHardwareCursor = register({
 	id: "showHardwareCursor",
 	type: "boolean",

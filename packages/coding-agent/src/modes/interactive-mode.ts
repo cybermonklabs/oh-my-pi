@@ -1620,13 +1620,19 @@ export class InteractiveMode implements InteractiveModeContext {
 				? { registry, unsubscribe: registry.subscribe(() => this.ui.requestRender()) }
 				: undefined;
 		}
-		// The HUD's and status line's job counts are read at render: a job that
-		// settles without a result delivery (cancelled, a watched task job) would
-		// otherwise stay counted as running until something else repaints.
+		// The HUD's and status line's job counts are read at render, and the strip's rows were mounted from a job
+		// snapshot: a job that settles without a result delivery (cancelled, a watched task job, one consumed by
+		// `wait`) would otherwise stay shown as running until something else repaints or rebuilds.
 		if (this.#jobSettleListener?.manager !== manager) {
 			this.#jobSettleListener?.unsubscribe();
 			this.#jobSettleListener = manager
-				? { manager, unsubscribe: manager.onJobSettled(() => this.ui.requestRender()) }
+				? {
+						manager,
+						unsubscribe: manager.onJobSettled(() => {
+							this.#eventController.settleJobRows();
+							this.ui.requestRender();
+						}),
+					}
 				: undefined;
 		}
 	}
@@ -5164,6 +5170,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			const index = liveComponents.indexOf(resolved as unknown as Component);
 			if (index >= 0) liveComponents.splice(index, 1);
 		}
+		// Every call still in `livePendingTools` keeps its live card across the rebuild, also one the replay does
+		// not draw (still executing, or behind the cut), so the strip after the tail mounts no second card for it.
+		for (const toolCallId of livePendingTools.keys()) preservedLiveToolCallIds.add(toolCallId);
 		// Prune the settled-component cache to the messages this rebuild will
 		// actually render. Message objects stay strongly reachable through
 		// session entries for the whole session, so entries for compacted-away

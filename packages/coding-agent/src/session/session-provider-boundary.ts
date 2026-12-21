@@ -192,6 +192,7 @@ export class SessionProviderBoundary {
 				includeTranscriptEntryIds: options?.includeTranscriptEntryIds,
 				keptCompactionDividers: options?.keptCompactionDividers,
 				liveFromEntryId: options?.liveFromEntryId,
+				transcriptFromEntryId: options?.transcriptFromEntryId,
 				inFlightToolCallIds: keepLive ? this.#host.runToolCallIds() : undefined,
 			}),
 			this.#host.obfuscator(),

@@ -28,6 +28,7 @@ import { isBlobRef } from "./blob-store";
 import {
 	approvedPlanFileOf,
 	COLD_APPROVED_PLAN_FILE,
+	COLD_CUSTOM_MESSAGE_KIND,
 	COLD_ENTRY_MARKS,
 	COLD_EVAL_CALL,
 	COLD_OWNER,
@@ -35,6 +36,7 @@ import {
 	COLD_STORED_PROMPT_DIGEST,
 	type ColdEntryMarkSlots,
 	type ColdMessageSlots,
+	customMessageKind,
 	isEvalActivityEntry,
 } from "./cold-message";
 import { belongsCold, type ColdBoundary, coldKindOf } from "./cold-entry-policy";
@@ -510,8 +512,8 @@ export function convertToColdEntry(
 	const former = slots[COLD_FORMER];
 	const record = former && store.holds(former, data) ? former : store.append(data);
 	delete slots[COLD_FORMER];
-	// Decided while every value is still in memory; see COLD_ROLLOVER_REQUEST, COLD_APPROVED_PLAN_FILE,
-	// COLD_EVAL_CALL and COLD_STORED_PROMPT_DIGEST.
+	// Decided while every value is still in memory; see COLD_ROLLOVER_REQUEST, COLD_CUSTOM_MESSAGE_KIND,
+	// COLD_APPROVED_PLAN_FILE, COLD_EVAL_CALL and COLD_STORED_PROMPT_DIGEST.
 	if (entry.type === "custom_message") setHiddenSlot(entry, COLD_ROLLOVER_REQUEST, isRolloverRequestEntry(entry));
 	else if (entry.type === "mode_change") setHiddenSlot(entry, COLD_APPROVED_PLAN_FILE, approvedPlanFileOf(entry));
 	else if (entry.type === "message" && isRecord(message) && message.role === "assistant") {
@@ -519,6 +521,8 @@ export function convertToColdEntry(
 	} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE) {
 		setHiddenSlot(entry, COLD_STORED_PROMPT_DIGEST, storedPromptOfEntry(entry)?.digest ?? null);
 	}
+	const customKind = customMessageKind(entry);
+	if (customKind !== undefined) setHiddenSlot(entry, COLD_CUSTOM_MESSAGE_KIND, customKind);
 	setRecordSlots(entry, record);
 	for (const key of entryKeys) Object.defineProperty(entry, key, entryFieldAccessor(key));
 	if (shell && messageKeys.length > 0) {

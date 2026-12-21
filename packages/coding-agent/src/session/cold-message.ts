@@ -1,5 +1,12 @@
+import {
+	type CustomMessage,
+	isUserTurnInitiator,
+	LAUNCH_COMPLETION_MESSAGE_TYPE,
+	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
+	SKILL_PROMPT_MESSAGE_TYPE,
+} from "@oh-my-pi/pi-tui/chat/messages";
 import { isEvalActivity } from "../eval/state";
-import type { ModeChangeEntry, SessionMessageEntry } from "./session-entries";
+import type { ModeChangeEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
 
 /**
  * The mark a cold session entry's message carries (`convertToColdEntry` in
@@ -42,6 +49,65 @@ export interface ColdCustomMessageSlots {
 export function coldRolloverRequestMark(entry: object): boolean | undefined {
 	const slots: ColdCustomMessageSlots = entry;
 	return slots[COLD_ROLLOVER_REQUEST];
+}
+
+/**
+ * Custom message types `UiHelpers.addMessageToChat` wraps in a presented block, so the transcript presenters draw
+ * them (see `TranscriptBlock`'s `message` blocks).
+ */
+const PRESENTED_CUSTOM_TYPES: ReadonlySet<string> = new Set([
+	"async-result",
+	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
+	LAUNCH_COMPLETION_MESSAGE_TYPE,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	"advisor",
+]);
+/** A bit of {@link COLD_CUSTOM_MESSAGE_KIND}: the message opens a turn a person's request makes ({@link isUserTurnInitiator}). */
+const OPENS_USER_TURN = 1;
+/** A bit of {@link COLD_CUSTOM_MESSAGE_KIND}: the transcript presenters draw the message ({@link PRESENTED_CUSTOM_TYPES}). */
+const PRESENTED = 2;
+
+/**
+ * The mark a cold entry holding a custom message carries (a `custom_message` entry, or a `message` entry of a custom
+ * or hook message): what the walks over the stored history ask of the message's type and attribution, as bits
+ * decided as the entry went cold ({@link customMessageKind}). An extension names its own types, of any length, and a
+ * long type, or one that reads as a blob reference, stays in the store, so without the mark the replay's turn
+ * boundary and the presented-block lookup would read each such entry's record back on every walk.
+ */
+export const COLD_CUSTOM_MESSAGE_KIND = Symbol("omp.coldCustomMessageKind");
+
+/** The hidden slot of a cold entry holding a custom message. */
+export interface ColdCustomMessageKindSlots {
+	[COLD_CUSTOM_MESSAGE_KIND]?: number;
+}
+
+/**
+ * The {@link COLD_CUSTOM_MESSAGE_KIND} bits of the custom message `entry` holds, from its mark while cold, so no
+ * record is read; undefined for an entry holding none.
+ */
+export function customMessageKind(entry: SessionEntry): number | undefined {
+	const slots: ColdCustomMessageKindSlots = entry as object;
+	const marked = slots[COLD_CUSTOM_MESSAGE_KIND];
+	if (marked !== undefined) return marked;
+	let message: Pick<CustomMessage, "customType" | "attribution">;
+	if (entry.type === "custom_message") message = entry;
+	else if (entry.type === "message" && (entry.message.role === "custom" || entry.message.role === "hookMessage")) {
+		message = entry.message;
+	} else return undefined;
+	return (
+		(isUserTurnInitiator(message) ? OPENS_USER_TURN : 0) |
+		(PRESENTED_CUSTOM_TYPES.has(message.customType) ? PRESENTED : 0)
+	);
+}
+
+/** Whether `entry` holds a custom message that opens a turn a person's request makes ({@link customMessageKind}). */
+export function opensUserTurnAsCustomMessage(entry: SessionEntry): boolean {
+	return ((customMessageKind(entry) ?? 0) & OPENS_USER_TURN) !== 0;
+}
+
+/** Whether `entry` holds a custom message the transcript presenters draw ({@link customMessageKind}). */
+export function holdsPresentedCustomMessage(entry: SessionEntry): boolean {
+	return ((customMessageKind(entry) ?? 0) & PRESENTED) !== 0;
 }
 
 /**
@@ -136,6 +202,7 @@ export function coldStoredPromptDigestMark(entry: object): string | null | undef
 
 /** The hidden slots of every mark a cold entry can carry ({@link COLD_ENTRY_MARKS}). */
 export type ColdEntryMarkSlots = ColdCustomMessageSlots &
+	ColdCustomMessageKindSlots &
 	ColdModeChangeSlots &
 	ColdAssistantEntrySlots &
 	ColdStoredPromptSlots;
@@ -147,6 +214,7 @@ export type ColdEntryMarkSlots = ColdCustomMessageSlots &
  */
 export const COLD_ENTRY_MARKS: readonly (keyof ColdEntryMarkSlots)[] = [
 	COLD_ROLLOVER_REQUEST,
+	COLD_CUSTOM_MESSAGE_KIND,
 	COLD_APPROVED_PLAN_FILE,
 	COLD_EVAL_CALL,
 	COLD_STORED_PROMPT_DIGEST,

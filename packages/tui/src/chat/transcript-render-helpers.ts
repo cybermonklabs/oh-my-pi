@@ -90,6 +90,39 @@ export function buildAsyncResultBlock(message: CustomOrHookMessage): ToolActivit
 	return new ToolActivityContainer(new TranscriptStatusBlock(rows));
 }
 
+/** A running background job, as the session's job snapshot gives it. */
+export interface RunningJobFacts {
+	readonly type: string;
+	readonly label: string;
+	readonly intent?: string;
+	readonly startTime: number;
+}
+
+/**
+ * The rows for running background jobs that the transcript draws no live card
+ * for: one "Background job running" row per job, with its type, label, start
+ * time and intent.
+ */
+export function buildRunningJobsBlock(jobs: readonly RunningJobFacts[]): ToolActivityContainer {
+	const rows = jobs.map((job): TranscriptStatusRow => {
+		const since = `since ${new Date(job.startTime).toLocaleTimeString()}`;
+		return {
+			parts: [
+				{ text: `${theme.status.running} Background job running`, color: "accent" },
+				{ text: `[${job.type}]`, color: "dim" },
+				{ text: job.label, color: "accent" },
+				{ text: since, color: "dim" },
+				job.intent ? { text: job.intent, color: "muted" } : undefined,
+			],
+			native: {
+				tone: "info",
+				message: [span("Background job running"), ...facts([job.type, job.label, since, job.intent])],
+			},
+		};
+	});
+	return new ToolActivityContainer(new TranscriptStatusBlock(rows));
+}
+
 /** Hosts an extension renderer; relays `display.hideToolActivity` to the nested built-in fallback block. */
 class AsyncResultCard extends CustomMessageComponent {
 	readonly #block: ToolActivityContainer;

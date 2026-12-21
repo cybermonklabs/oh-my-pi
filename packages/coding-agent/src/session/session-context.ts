@@ -300,6 +300,14 @@ export interface BuildSessionContextOptions {
 	 */
 	liveFromEntryId?: string;
 	/**
+	 * In a full transcript, emit no message before this entry: the history
+	 * replay of a long session writes only its newest stored history, since
+	 * reading every entry back from the store blocks the event loop for as long
+	 * as the session is large. Unset, or naming no entry on the path, the
+	 * transcript starts at the path's first entry.
+	 */
+	transcriptFromEntryId?: string;
+	/**
 	 * Tool calls the live agent loop is still executing. They count as paired, so a
 	 * mid-turn rebuild keeps the in-flight assistant turn; the loop appends their results.
 	 */
@@ -327,7 +335,11 @@ export interface BuildSessionContextOptions {
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
 export interface TranscriptSessionContextOptions extends Pick<
 	BuildSessionContextOptions,
-	"collapseCompactedHistory" | "includeTranscriptEntryIds" | "keptCompactionDividers" | "liveFromEntryId"
+	| "collapseCompactedHistory"
+	| "includeTranscriptEntryIds"
+	| "keptCompactionDividers"
+	| "liveFromEntryId"
+	| "transcriptFromEntryId"
 > {
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
@@ -770,7 +782,15 @@ export function buildSessionContext(
 		// not erase prior history here — each renders inline (as a divider in the
 		// TUI) at the point it fired, with any snapcompact frames re-attached so
 		// the component can report them.
-		for (let index = 0; index < path.length; index++) {
+		const from =
+			options.transcriptFromEntryId === undefined
+				? 0
+				: Math.max(
+						0,
+						path.findIndex(entry => entry.id === options.transcriptFromEntryId),
+					);
+		for (let index = 0; index < from; index++) handleEntryResetTracking(path[index]);
+		for (let index = from; index < path.length; index++) {
 			const entry = path[index];
 			handleEntryResetTracking(entry);
 			if (entry.type === "compaction") pushCompactionDivider(index);

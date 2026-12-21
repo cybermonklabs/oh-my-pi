@@ -270,23 +270,65 @@ const EMPTY_TRAILERS: readonly Component[] = [];
 const JOB_CARD_TOOLS: Record<string, "always" | "native"> = { task: "always", bash: "native", eval: "native" };
 
 /**
+ * Whether a running background job of `toolName` keeps a card parked
+ * ({@link ToolExecutionHandle.parkAsBackground}) so its later frames keep
+ * filling it until a `completed`/`failed` frame settles it. Detached `task`
+ * spawns always do; backgrounded `bash`/`eval` jobs only under native
+ * rendering, where the terminal transcript keeps them frozen instead.
+ */
+export function jobCardParks(toolName: string): boolean {
+	const mode = JOB_CARD_TOOLS[toolName];
+	return mode === "always" || (mode === "native" && isNativeRendering());
+}
+
+/**
  * Whether a call that returned with `details.async.state === "running"` stays
- * parked ({@link ToolExecutionHandle.parkAsBackground}) so its job's later
- * frames keep filling the card until a `completed`/`failed` frame settles it.
- * Detached `task` spawns always do; backgrounded `bash`/`eval` jobs only under
- * native rendering, where the terminal transcript keeps them frozen instead.
- * Shared by the live event controller and the transcript rebuild.
+ * parked for its job ({@link jobCardParks}). Shared by the live event
+ * controller and the transcript rebuild.
  */
 export function parksAsBackground(toolName: string, details: unknown): boolean {
-	const mode = JOB_CARD_TOOLS[toolName];
-	if (mode === undefined || (mode === "native" && !isNativeRendering())) return false;
-	return asyncJobState(details) === "running";
+	return jobCardParks(toolName) && asyncJobState(details) === "running";
 }
 
 /** The background job state a tool result reports (`details.async.state`: running, completed, failed, cancelled). */
 export function asyncJobState(details: unknown): string | undefined {
 	if (!isRecord(details) || !isRecord(details.async)) return undefined;
 	return typeof details.async.state === "string" ? details.async.state : undefined;
+}
+
+/**
+ * Whether a background job call's `details`, its stored result or a frame, name `job`: by the job they record
+ * (`details.async.jobId`), or by one of their spawns' agents (`details.progress[].id`), which a batch's other jobs
+ * run as.
+ */
+export function detailsNameJob(details: unknown, job: { readonly id: string; readonly agentId?: string }): boolean {
+	if (!isRecord(details)) return false;
+	if (isRecord(details.async) && details.async.jobId === job.id) return true;
+	return (
+		job.agentId !== undefined &&
+		Array.isArray(details.progress) &&
+		details.progress.some(spawn => isRecord(spawn) && spawn.id === job.agentId)
+	);
+}
+
+/**
+ * The calls of `unsettled` that ended while their session saw none of their events, as a session away from its
+ * agent sees none: each one the agent no longer executes (`executing`) whose kept frame (`frameOf`) names no job of
+ * `running`.
+ */
+export function callsSettledUnseen(
+	unsettled: Iterable<string>,
+	frameOf: (toolCallId: string) => { readonly partialResult?: { readonly details?: unknown } } | undefined,
+	executing: ReadonlySet<string>,
+	running: readonly { readonly id: string; readonly agentId?: string }[],
+): string[] {
+	const settled: string[] = [];
+	for (const toolCallId of unsettled) {
+		if (executing.has(toolCallId)) continue;
+		const details = frameOf(toolCallId)?.partialResult?.details;
+		if (!running.some(job => detailsNameJob(details, job))) settled.push(toolCallId);
+	}
+	return settled;
 }
 
 /** Whether a frame is a background job's last one: it completed, failed or was cancelled. */
