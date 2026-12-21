@@ -1179,10 +1179,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				logger.error(`AgentLifecycleManager.release: ${what}`, { id, error: reason });
 			};
 			const park = this.#parks.get(id);
-			// Prefer cancel when the session is still live so release owns dispose.
-			if (park?.ref === ref && !park.detached) park.cancel();
-			const late = await this.#waitParks(id, ref);
-			if (late) fail(late, "the agent's stopped worker thread has not ended");
+			if (park && park.ref === ref) {
+				// Prefer cancel when the session is still live so release owns dispose.
+				if (!park.detached) park.cancel();
+				const late = await this.#waitParks(id, ref);
+				if (late) fail(late, "the agent's stopped worker thread has not ended");
+			}
 
 			const live = this.#registry.get(id) === ref ? ref.session : null;
 			if (options?.tombstone) {
