@@ -2,7 +2,7 @@
  * Session switches can be requested while an earlier one is pending (e.g. while its owner is asked whether to
  * change directory); a refused switch restores the session it started from. Overlapping switches must leave a
  * state one of them chose, and a message must reach only the live session's transcript, once, without hanging.
- * A switch that fails must leave the session it started from live and saved.
+ * A transition that fails must leave the session it started from live and saved.
  */
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -257,15 +257,17 @@ describe("overlapping session switches", () => {
 	}, 30_000);
 });
 
-it("saves the next turn in the session that stays after a failed switch to another session", async () => {
-	const session = createSession();
+it.each<[string, (session: AgentSession) => Promise<unknown>]>([
+	["/new", session => session.newSession()],
+	["switch to another session", async session => session.switchSession(await createSessionFile("other"))],
+])("continues and saves the conversation that stays when the flush fails in a %s", async (_, transition) => {
+	const { session, mock } = createTestSession({ mock: NOTED, sessionManager: "persisted", agent: { convertToLlm } });
 	await session.prompt("before the failure");
 	await session.waitForIdle();
 	const file = session.sessionFile!;
-	const other = await createSessionFile("other");
 	spyOn(session.sessionManager, "flush").mockRejectedValueOnce(new Error("no space left on device"));
 
-	await expect(session.switchSession(other)).rejects.toThrow("no space left on device");
+	await expect(transition(session)).rejects.toThrow("no space left on device");
 	await session.prompt("after the failure");
 	await session.waitForIdle();
 	await session.sessionManager.flush();
@@ -274,4 +276,5 @@ it("saves the next turn in the session that stays after a failed switch to anoth
 	const saved = (await SessionManager.open(file)).buildSessionContext();
 	expect(saved.messages.map(message => message.role)).toEqual(["user", "assistant", "user", "assistant"]);
 	expect(mentions(saved, "after the failure")).toBe(1);
+	expect(mentions(mock.calls.at(-1)!.context, "before the failure")).toBe(1);
 });

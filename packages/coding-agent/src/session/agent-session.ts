@@ -20084,6 +20084,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				advisorRecordersDetached = true;
 				await this.#advisors.drainAndDetachRecorders();
+				const droppedSessionFile = options?.drop ? previousSessionFile : undefined;
+				// A failed flush must leave the conversation and its queued input as they are.
+				if (!droppedSessionFile) await this.sessionManager.flush();
 				this.#releaseQueuedInputReservations();
 				this.#sessionGeneration = ++this.#sessionGenerationSequence;
 				this.agent.reset();
@@ -20096,14 +20099,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#preparedRun = undefined;
 				this.#clearPendingNextTurnMessages();
 				this.tokenRate.reset();
-				if (options?.drop && previousSessionFile) {
+				if (droppedSessionFile) {
 					try {
-						await this.sessionManager.dropSession(previousSessionFile);
+						await this.sessionManager.dropSession(droppedSessionFile);
 					} catch (err) {
 						logger.error("Failed to delete session during /delete", { err });
 					}
-				} else {
-					await this.sessionManager.flush();
 				}
 				const header = this.sessionManager.getHeader();
 				try {

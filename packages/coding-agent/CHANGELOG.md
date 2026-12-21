@@ -1036,7 +1036,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 - Failures, cancellations and pipeline timeouts from any diagnostic server now remain visible as incomplete, including late reports with no findings ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 - A successful explicit `lsp` diagnostics call supersedes a file's older late diagnostics; later late diagnostics do not repeat the findings it showed, and still report an error it no longer showed when a write brings it back ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 - Retired advisor edit/write tool slates no longer keep session-change callbacks on the primary session, and advisor tool-name discovery registers none ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
-- When a switch to another session fails, for example on a full disk, the session you stay in keeps being saved.
+- When a switch to another session fails, for example on a full disk, the session you stay in keeps being saved. When `/new` cannot save the session, the model keeps the conversation.
 
 ### Security
 
