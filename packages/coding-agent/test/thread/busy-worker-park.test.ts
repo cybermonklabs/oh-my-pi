@@ -6,6 +6,7 @@
  * crash ends it, and the MCP tools a subagent revived across such a crash comes back with.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -44,6 +45,7 @@ import {
 import { EventBus } from "../../src/utils/event-bus";
 import { LOADED_TOOL, LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
 import type { SubagentHeapRequest, SubagentHeapWritten } from "../fixtures/subagent-heap-hook";
+import type { SubagentStall } from "../fixtures/subagent-stall-hook";
 import type { SubagentUnpublishedScope } from "../fixtures/subagent-unpublished-hook";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { Cleanups, runEach } from "../helpers/cleanup";
@@ -326,14 +328,11 @@ async function workerSnapshot(threadId: string, file: string, control?: string):
 
 /** Block the one live worker's thread for `ms` (see the stall hook); resolves once it is blocked. */
 async function stallWorker(ms: number): Promise<void> {
+	const marker = path.join(root, "stalled");
 	const channel = new BroadcastChannel(STALL_CHANNEL);
 	try {
-		const stalled = Promise.withResolvers<void>();
-		channel.onmessage = event => {
-			if (event.data === "stalled") stalled.resolve();
-		};
-		channel.postMessage(ms);
-		await stalled.promise;
+		channel.postMessage({ ms, marker } satisfies SubagentStall);
+		await waitFor(() => existsSync(marker));
 	} finally {
 		channel.close();
 	}

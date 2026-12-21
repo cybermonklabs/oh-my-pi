@@ -1,7 +1,8 @@
 // Evaluated before the real entry. Faults a test posts on the channel for the subagent homed on this worker whose
 // transcript is `file`, each answered on the channel:
 // - "owe-edit": the session owes the rewrite of an in-place edit, as a store that refused the rewrite leaves it; then
-//   this worker's file storage refuses the next `refusals` whole writes, or, with `crash`, stops the worker at the next.
+//   this worker's file storage refuses the next `refusals` whole writes, or, with `crash`, stops the worker at the
+//   whole write of `file` that the session's owed write (`writeOwedTranscript`, a park's pre-write) makes.
 // - "compact": the session's transcript grows past the size a resume reads from its newest compaction's cut, and ends
 //   with a compaction, so a revive reads it from that cut on.
 // - "history": the session's appends reach its file; the answer says whether it holds the entries before its newest
@@ -84,7 +85,10 @@ function sessionOf(file: string): AgentSession | undefined {
 }
 
 let refusals = 0;
-let crashAtWrite = false;
+/** Transcripts whose owed write stops this worker at its whole write ("owe-edit" with `crash`). */
+const owedWriteCrashes = new Set<string>();
+/** The transcript whose whole write stops this worker: one in {@link owedWriteCrashes}, while its owed write runs. */
+let crashAtWriteOf: string | undefined;
 let heldWrite: { released: Promise<void>; after: "refuse" | "crash" | "write" } | undefined;
 let releaseHeldWrite: (() => void) | undefined;
 const writeLinesAtomic = FileSessionStorage.prototype.writeLinesAtomic;
@@ -96,7 +100,7 @@ FileSessionStorage.prototype.writeLinesAtomic = async function (this: FileSessio
 		if (held.after === "crash") return crash("a held whole write");
 		if (held.after === "refuse") refusals = Number.POSITIVE_INFINITY;
 	}
-	if (crashAtWrite) return crash("a whole write");
+	if (crashAtWriteOf !== undefined && args[0] === crashAtWriteOf) return crash("an owed write's whole write");
 	if (refusals > 0) {
 		refusals--;
 		throw Object.assign(new Error("ENOSPC: synthetic publish failure"), { code: "ENOSPC" });
@@ -124,7 +128,11 @@ SESSION_HOST_SERVE.writeOwedTranscript = publisher => {
 	const file = publisher.session.sessionManager.getSessionFile() ?? "";
 	owedWriteCalls.set(file, (owedWriteCalls.get(file) ?? 0) + 1);
 	if (owedWriteHangs.has(file)) return Promise.withResolvers<void>().promise;
-	return writeOwedTranscript(publisher);
+	if (!owedWriteCrashes.has(file)) return writeOwedTranscript(publisher);
+	crashAtWriteOf = file;
+	return Promise.resolve(writeOwedTranscript(publisher)).finally(() => {
+		crashAtWriteOf = undefined;
+	});
 };
 
 /**
@@ -193,7 +201,7 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 			refusals = 1;
 			await manager.rewriteEntries().catch(() => {});
 			refusals = fault.refusals;
-			crashAtWrite = fault.crash === true;
+			if (fault.crash) owedWriteCrashes.add(fault.file);
 			return;
 		}
 		case "compact": {

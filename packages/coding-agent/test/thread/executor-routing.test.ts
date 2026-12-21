@@ -46,6 +46,7 @@ import { EventBus } from "../../src/utils/event-bus";
 import type { ToolSession } from "../../src/tools";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import type { SubagentSessionFault, SubagentSessionFaultAnswer } from "../fixtures/subagent-session-fault-hook";
+import type { SubagentStall } from "../fixtures/subagent-stall-hook";
 
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 const MODEL = "fake/fake-model";
@@ -330,14 +331,11 @@ function useStallableWorkers(): void {
 
 /** Block the one live worker's thread for `ms` (see the stall hook); resolves once it is blocked. */
 async function stallWorkers(ms: number): Promise<void> {
+	const marker = path.join(root, "stalled");
 	const channel = new BroadcastChannel(STALL_CHANNEL);
 	try {
-		const stalled = Promise.withResolvers<void>();
-		channel.onmessage = event => {
-			if (event.data === "stalled") stalled.resolve();
-		};
-		channel.postMessage(ms);
-		await stalled.promise;
+		channel.postMessage({ ms, marker } satisfies SubagentStall);
+		await waitFor(() => existsSync(marker));
 	} finally {
 		channel.close();
 	}
