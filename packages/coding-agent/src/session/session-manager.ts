@@ -8765,8 +8765,8 @@ export class SessionManager {
 
 	/**
 	 * Move a session transcript through the storage that holds it, as the file this manager expects at `from`, which
-	 * file storage checks under the source's publish lock and reports at `to`: the report is adopted as this manager's
-	 * own file there ({@link #adopt}). A file backend cannot rename across devices, so it falls back to a copy
+	 * file storage checks under the publish locks of both paths and reports at `to`: the report is adopted as this
+	 * manager's own file there ({@link #adopt}). A file backend cannot rename across devices, so it falls back to a copy
 	 * ({@link FileSessionStorage.moveAcrossDevices}); a `"move"` records that in the relocation, so appends that land
 	 * while the copy runs reach the destination too. Another file at the source is refused with
 	 * `SessionWriteConflictError` (`replaced`), and a source that changed during each of

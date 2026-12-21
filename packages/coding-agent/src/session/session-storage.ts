@@ -1120,9 +1120,9 @@ export interface SessionStorage {
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
 	writeLinesAtomic?(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void>;
 	/**
-	 * Move `path` to `nextPath`. With `options`, file storage moves only the file they expect, under the source's
-	 * publish lock, and reports it at the destination; a rename across filesystems fails with `EXDEV` as it does
-	 * without them (see {@link FileSessionStorage.moveAcrossDevices}).
+	 * Move `path` to `nextPath`. With `options`, file storage moves only the file they expect, under the publish
+	 * locks of both paths, and reports it at the destination; a rename across filesystems fails with `EXDEV` as it
+	 * does without them (see {@link FileSessionStorage.moveAcrossDevices}).
 	 */
 	rename(path: string, nextPath: string, options?: SessionStorageMoveOptions): Promise<void>;
 	/**
@@ -1446,6 +1446,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 * the path other than the one the session expects (`expected`, compared with
 	 * a by-name stat, as storage takes every identity) is neither followed nor
 	 * written: the append throws {@link SessionWriteConflictError} (`replaced`).
+	 * With `expected`, a path that holds no file throws it too: the held
+	 * descriptor's file is then in no path, and an append to it saves nothing.
 	 *
 	 * Returns the size of the descriptor the next write appends to: while the
 	 * path still names the held file, the one path identity read serves both the
@@ -1455,13 +1457,16 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		this.#appendingTo = undefined;
 		const held = this.#heldFile();
 		const live = statPathByHandle(this.#fpath);
-		if (!live) return fs.fstatSync(this.#fd).size;
+		if (!live) {
+			if (this.#expected) throw new SessionWriteConflictError(this.#fpath, this.#expected()?.size ?? null, null);
+			return fs.fstatSync(this.#fd).size;
+		}
 		if (this.#expected) {
 			let named: fs.BigIntStats;
 			try {
 				named = fs.statSync(this.#fpath, { bigint: true });
 			} catch (err) {
-				if (isEnoent(err)) return fs.fstatSync(this.#fd).size;
+				if (isEnoent(err)) throw new SessionWriteConflictError(this.#fpath, this.#expected()?.size ?? null, null);
 				throw err;
 			}
 			const expected = this.#expected();
@@ -1490,13 +1495,15 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 
 	/**
 	 * Whether the descriptor the last append wrote through is still the file the
-	 * session path names. A vanished path counts as landed: nothing replaced it,
-	 * and `#reopenIfReplaced` would append to the same descriptor again.
+	 * session path names. Without `expected`, a vanished path counts as landed:
+	 * nothing replaced it, and `#reopenIfReplaced` would append to the same
+	 * descriptor again. With it, a vanished path did not keep the line, and the
+	 * append again refuses it.
 	 */
 	#holdsLivePath(): boolean {
 		const held = this.#heldFile();
 		const live = statPathByHandle(this.#fpath);
-		if (!live) return true;
+		if (!live) return !this.#expected;
 		return live.ino === held.ino && live.dev === held.dev;
 	}
 
@@ -3049,7 +3056,7 @@ export class FileSessionStorage implements SessionStorage {
 			options.onMoved(mintExpectedFile("write", to, Number(source.size), fileIdentity(source), expected.titleSlot));
 		};
 		try {
-			this.#withVacatingPublishLock(sessionPublishTarget(from), move);
+			this.#withMoveLocks(from, to, move);
 		} catch (err) {
 			throw toError(err);
 		}
@@ -3073,7 +3080,12 @@ export class FileSessionStorage implements SessionStorage {
 				const size = Number(source.size);
 				throw new SessionWriteConflictError(from, size, size, true);
 			},
-			lock: step => this.#withMoveLocks(from, to, step),
+			lock: step => {
+				// The link would refuse a file at `to`; refused first, the move takes no lock and leaves no gate sidecar
+				// beside a file it never touched.
+				if (fs.lstatSync(to, { throwIfNoEntry: false })) throw eexist(to);
+				this.#withMoveLocks(from, to, step);
+			},
 			moved: staged =>
 				options.onMoved(
 					mintExpectedFile("write", to, Number(staged.size), fileIdentity(staged), options.expected().titleSlot),
@@ -3082,34 +3094,37 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Run `step`, which links a copy at `to` and removes `from`, or undoes the link, under the publish locks of both
-	 * paths ({@link #withVacatingPublishLock}), taken in the order of their publish targets: two moves between the same
-	 * paths take them alike, and a writer takes only one, so no two of them wait on each other. A file already at `to`
-	 * refuses the move before its lock is taken, as the link would, so the refusal leaves no gate sidecar beside a file
-	 * the move never touched.
+	 * Run `step`, a move of the file at `from` to `to` (a rename, or a copy's link at `to` and the removal of `from`
+	 * or the link's undoing), under the publish locks of both paths ({@link #withVacatingPublishLock}), taken in the
+	 * order of their publish targets: two moves between the same paths take them alike, and a writer takes only one,
+	 * so no two of them wait on each other. Paths that resolve to one file take its lock once.
 	 */
 	#withMoveLocks(from: string, to: string, step: () => void): void {
-		if (fs.lstatSync(to, { throwIfNoEntry: false })) throw eexist(to);
 		const source = sessionPublishTarget(from);
 		const destination = sessionPublishTarget(to);
+		if (source === destination) return this.#withVacatingPublishLock(source, step);
 		const [first, second] = source < destination ? [source, destination] : [destination, source];
 		this.#withVacatingPublishLock(first, () => this.#withVacatingPublishLock(second, step));
 	}
 
 	/**
 	 * {@link #withPublishLock} for a `step` that can leave no file at `fpath`: a move away from it, a move to it that is
-	 * undone, a delete. The gate sidecar of a path that holds no file once the step ran, or threw, is removed while
-	 * the gate is still held, so the step leaves the directory without a sidecar of a file that is not there. Only a
-	 * writer of `fpath`, where no file is any more, can be waiting on that sidecar, and the lockfile layer still keeps
-	 * it apart from a writer that makes the sidecar again.
+	 * undone or refused, a delete. The gate sidecar is removed while the gate is still held when the path holds no
+	 * file once the step ran, or threw, and when the step threw and this call made the sidecar: the step leaves no
+	 * sidecar of a file that is not there, nor beside a file it was refused and never changed. Only a writer of a path
+	 * that holds no file, or one that began waiting on the sidecar this call made, can be waiting on it, and the
+	 * lockfile layer still keeps that writer apart from one that makes the sidecar again.
 	 */
 	#withVacatingPublishLock(fpath: string, step: () => void): void {
 		const gatePath = this.#osGatePath(this.#publishLockPath(fpath));
+		const madeHere = !fs.existsSync(gatePath);
 		this.#withPublishLock(fpath, () => {
+			let stepped = false;
 			try {
 				step();
+				stepped = true;
 			} finally {
-				if (!fs.existsSync(fpath)) {
+				if (!fs.existsSync(fpath) || (madeHere && !stepped)) {
 					try {
 						fs.unlinkSync(gatePath);
 					} catch {

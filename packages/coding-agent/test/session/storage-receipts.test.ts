@@ -10,7 +10,10 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import {
+	IndexedSessionStorage,
+	type SessionStorageFullRead,
+} from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import {
 	absentExpectedFile,
 	type ExpectedFile,
@@ -152,6 +155,52 @@ describe("file storage reports each change of a session file under the publish l
 				titleSlot: true,
 			},
 		]);
+	});
+
+	it("moves a file on one filesystem only while no writer of the destination holds its publish lock", async () => {
+		const from = path.join(dir, "from.jsonl");
+		const to = path.join(dir, "to.jsonl");
+		const expected = written(from, BODY);
+		const moved: ExpectedFile[] = [];
+		let move: Promise<unknown> | undefined;
+		const renameSync = other.renameSync.bind(other);
+		vi.spyOn(other, "renameSync").mockImplementation((source, target) => {
+			// The session moves its file to the destination while the other writer publishes there, under its lock.
+			move ??= storage.rename(from, to, { expected: () => expected, onMoved: next => moved.push(next) }).then(
+				() => "moved",
+				(error: unknown) => error,
+			);
+			renameSync(source, target);
+		});
+		other.writeTextSync(to, "theirs\n");
+		vi.restoreAllMocks();
+		const outcome = await move;
+
+		// The session's file is still at one of the paths: a move inside the publish loses it to that publish's rename.
+		expect([readIfPresent(from), readIfPresent(to)]).toContain(BODY);
+		expect(outcome).toBeInstanceOf(SessionLockError);
+		expect(moved).toEqual([]);
+		expect(readIfPresent(to)).toBe("theirs\n");
+	});
+
+	it("writes no title into a file of the expected size, with a title slot of its own, that another writer renamed over the session's", async () => {
+		const file = path.join(dir, "titled.jsonl");
+		const expected = written(file, BODY);
+		const theirs = `${serializeTitleSlot({ title: "theirs", updatedAt: TIMESTAMP })}${"t".repeat(Buffer.byteLength(HEADER) - 1)}\n`;
+		const staged = path.join(dir, "theirs.jsonl");
+		fs.writeFileSync(staged, theirs);
+		fs.renameSync(staged, file);
+		const reports: ExpectedFile[] = [];
+
+		const titled = storage.updateSessionTitle(
+			file,
+			{ title: "ours", updatedAt: TIMESTAMP },
+			{ expectedSize: expected.size, expectedIdentity: expected.identity, onPublished: next => reports.push(next) },
+		);
+
+		await expect(titled).rejects.toBeInstanceOf(SessionWriteConflictError);
+		expect(readIfPresent(file)).toBe(theirs);
+		expect(reports).toEqual([]);
 	});
 
 	it("creates the file a writer opens on a path that holds none, and reports the empty file it made", async () => {
@@ -303,9 +352,13 @@ new HeldPublish().writeTextSync(${JSON.stringify(file)}, ${JSON.stringify(BODY)}
 	});
 });
 
-/** A {@link MemoryBackend} that can hold its next full write once it started, refuse it, or store it and then fail. */
+/**
+ * A {@link MemoryBackend} that can hold its next full write once it started, refuse it, or store it and then fail,
+ * and hold its next whole read once it read the stored text.
+ */
 class ControlledWriteBackend extends MemoryBackend {
 	#held: { started: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
+	#heldRead: { read: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
 	next: "refuse" | "store-then-fail" | undefined;
 
 	/** Hold the next full write until `release()`; `started` resolves once it reached the backend. */
@@ -313,6 +366,24 @@ class ControlledWriteBackend extends MemoryBackend {
 		const held = { started: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
 		this.#held = held;
 		return { started: held.started.promise, release: () => held.release.resolve() };
+	}
+
+	/** Hold the next whole read until `release()`, with what it read; `read` resolves once it read. */
+	holdNextRead(): { read: Promise<void>; release: () => void } {
+		const held = { read: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+		this.#heldRead = held;
+		return { read: held.read.promise, release: () => held.release.resolve() };
+	}
+
+	override async readFull(file: string): Promise<SessionStorageFullRead | null> {
+		const read = await super.readFull(file);
+		const held = this.#heldRead;
+		if (held) {
+			this.#heldRead = undefined;
+			held.read.resolve();
+			await held.release.promise;
+		}
+		return read;
 	}
 
 	override async writeFull(file: string, content: string): Promise<void> {
@@ -390,5 +461,37 @@ describe("indexed storage reports a whole write once its backend confirms it", (
 		expect(reports.map(fields)).toEqual([
 			{ origin: "write", path: file, size: Buffer.byteLength(BODY), identity: "", titleSlot: true },
 		]);
+	});
+
+	it("reports no file a failed atomic write's read-back proved once a later write of the path confirmed", async () => {
+		const { backend, storage } = await indexed();
+		await storage.writeTextAtomic(file, HEADER, { expectedSize: null });
+		// A manager's expected file: the last file a write of its own reported.
+		let expected: ExpectedFile | undefined;
+		const report = (next: ExpectedFile): void => {
+			expected = next;
+		};
+		backend.next = "store-then-fail";
+		const readBack = backend.holdNextRead();
+		const atomic = storage.writeTextAtomic(file, BODY, {
+			expectedSize: Buffer.byteLength(HEADER),
+			onPublished: report,
+		});
+		// The atomic write's read-back has read its body; a later synchronous write lands before the read-back ends.
+		await readBack.read;
+		const later = `${BODY}{"type":"message"}\n`;
+		storage.writeTextSync(file, later, { expectedSize: Buffer.byteLength(BODY), onPublished: report });
+		await storage.confirmWrites(file);
+		readBack.release();
+		await atomic;
+
+		expect(backend.sessions.get(file)).toBe(later);
+		expect(expected && fields(expected)).toEqual({
+			origin: "write",
+			path: file,
+			size: Buffer.byteLength(later),
+			identity: "",
+			titleSlot: true,
+		});
 	});
 });

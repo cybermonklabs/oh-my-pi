@@ -2095,7 +2095,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Publish the body `prepare` makes once the guards pass, then settle the
 	 * optimistic index frame and report the file the write left: a failed
-	 * publish whose body the backend holds anyway counts as landed. The write
+	 * publish whose body the backend holds anyway counts as landed, and is
+	 * reported only while no later write of the path was issued. The write
 	 * takes its place among the path's asynchronous writes when it is called
 	 * ({@link #reserveAsyncWrite}) and prepares its body at once, while the
 	 * writes called before it settle; a write called after it waits until it
@@ -2169,6 +2170,12 @@ export class IndexedSessionStorage implements SessionStorage {
 					this.#failFrame(path, mtimeMs);
 					throw error;
 				}
+				this.#dropFrame(path, mtimeMs);
+				// The read-back ran outside the path's write order, so a write of the path issued meanwhile (its own
+				// index entry, by a time of its own) is newer than this body, and its own report names what the path
+				// holds: this one would replace it with an older file.
+				if (this.#index.get(path)?.mtimeMs === mtimeMs) this.#reportConfirmed(path, ready, options);
+				return;
 			}
 			this.#dropFrame(path, mtimeMs);
 			if (!refused) this.#reportConfirmed(path, ready, options);
