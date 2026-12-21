@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..dad57e8d17 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -4159,7 +4159,6 @@ export class SessionManager {
+ 			const witness = readWitness(this.#storage, contested);
+ 			const chunks = transcriptByteChunksSync(contested, this.#storage);
+ 			if (!chunks) return undefined;
+-			this.#countRecoveryRead(budget);
+ 			const scan = this.#foreignEntryScan();
+ 			let titleSlot: boolean;
+ 			try {

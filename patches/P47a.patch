@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/utils/atomic-file.ts b/packages/coding-agent/src/utils/atomic-file.ts
+index 4660a95f49..ee7c6069e8 100644
+--- a/packages/coding-agent/src/utils/atomic-file.ts
++++ b/packages/coding-agent/src/utils/atomic-file.ts
+@@ -202,8 +202,8 @@ export async function moveFileAcrossDevices(
+ 				) {
+ 					return;
+ 				}
+-				const staged = fs.statSync(staging, { bigint: true });
+ 				fs.linkSync(staging, destination);
++				const staged = fs.statSync(destination, { bigint: true });
+ 				try {
+ 					fs.unlinkSync(source);
+ 				} catch (error) {

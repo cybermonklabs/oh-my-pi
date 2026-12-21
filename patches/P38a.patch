@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..6fce8b7095 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -5836,7 +5836,7 @@ export class SessionManager {
+ 						else this.#storage.writeTextSync(targetPath, Array.from(body.lines).join(""), write.options);
+ 						break;
+ 					} catch (err) {
+-						const retryPath = this.#recoverFromWriteConflictSync(err, budget);
++						const retryPath = this.#recoverFromWriteConflictSync(err, { spent: 0 });
+ 						if (retryPath) {
+ 							targetPath = retryPath;
+ 							this.#settleWholeWrite(writeToken, false);
