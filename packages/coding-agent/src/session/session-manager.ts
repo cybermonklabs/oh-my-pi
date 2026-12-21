@@ -12674,7 +12674,7 @@ export class SessionManager {
 		if (this.#header.id !== sessionId || this.#header.requestCaptureStop) return;
 		this.#header.requestCaptureStop = reason;
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
-		this.#rewriteRequired = true;
+		this.#oweRewrite();
 		await this.#rewriteAtomically();
 	}
 
@@ -12695,7 +12695,7 @@ export class SessionManager {
 		if (this.#header.requestCaptureDestination) return this.#header.requestCaptureDestination === destination;
 		this.#header.requestCaptureDestination = destination;
 		if (this.#shouldHaveSessionFile()) {
-			this.#rewriteRequired = true;
+			this.#oweRewrite();
 			await this.#rewriteAtomically();
 		}
 		return this.holdsRequestCaptureLease(sessionId);
