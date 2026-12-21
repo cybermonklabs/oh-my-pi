@@ -2307,13 +2307,20 @@ mod tests {
 
 	/// [`has_reader`] for a test that holds [`crate::tests::SPAWNS`] itself.
 	fn reader_there(path: &Path) -> bool {
+		writer_if_read(path).is_some()
+	}
+
+	/// A writer of the FIFO at `path`, opened without waiting; `None` when the
+	/// FIFO has no reader (`ENXIO`), as while a helper is on its way to its
+	/// `open(2)`.
+	fn writer_if_read(path: &Path) -> Option<fs::File> {
 		match fs::OpenOptions::new()
 			.write(true)
 			.custom_flags(libc::O_NONBLOCK)
 			.open(path)
 		{
-			Ok(_) => true,
-			Err(e) if e.raw_os_error() == Some(libc::ENXIO) => false,
+			Ok(writer) => Some(writer),
+			Err(e) if e.raw_os_error() == Some(libc::ENXIO) => None,
 			Err(e) => panic!("{e}"),
 		}
 	}
@@ -2604,15 +2611,10 @@ mod tests {
 		}
 		// The stuck helper holds a read end, so this open does not wait.
 		let mut writer = loop {
-			match fs::OpenOptions::new()
-				.write(true)
-				.custom_flags(libc::O_NONBLOCK)
-				.open(&path)
-			{
-				Ok(writer) => break writer,
-				Err(e) if e.raw_os_error() == Some(libc::ENXIO) => thread::yield_now(),
-				Err(e) => panic!("{e}"),
+			if let Some(writer) = writer_if_read(&path) {
+				break writer;
 			}
+			thread::yield_now();
 		};
 		writer.write_all(b"ab").unwrap();
 		drop(writer);
@@ -2967,18 +2969,18 @@ mod tests {
 		drop(opened);
 		let made = seam::own_table_drop_of(&path);
 		// The drop could not release the helper: a writer does, once the mode
-		// lets one open.
+		// lets one open and the helper is in `open(2)`. A helper that finds its
+		// open left at its last check never gets there and ends by itself, so
+		// the test tries for as long as the helper lives.
 		fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-		let _writer = fs::OpenOptions::new()
-			.write(true)
-			.custom_flags(libc::O_NONBLOCK)
-			.open(&path);
+		let mut writer = None;
 		let deadline = std::time::Instant::now() + LIMIT;
 		while Arc::strong_count(&shared) > 1 {
 			assert!(
 				std::time::Instant::now() < deadline,
 				"the left helper had not ended after {LIMIT:?}"
 			);
+			writer = writer.or_else(|| writer_if_read(&path));
 			thread::sleep(Duration::from_millis(5));
 		}
 		assert!(!made, "a drop whose end every table refuses made a table of its own");
@@ -3040,11 +3042,9 @@ mod tests {
 		unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const old) };
 		if !released {
 			// A writer ends the left helper's open, so the process can end.
-			let _writer = fs::OpenOptions::new()
-				.write(true)
-				.custom_flags(libc::O_NONBLOCK)
-				.open(&second);
+			let mut writer = None;
 			while Arc::strong_count(&waiting_shared) > 1 {
+				writer = writer.or_else(|| writer_if_read(&second));
 				thread::yield_now();
 			}
 		}
@@ -3214,15 +3214,10 @@ mod tests {
 		// The stuck helper opens its read end after it set `opening`: until
 		// then a write open that does not wait fails with ENXIO.
 		let mut writer = loop {
-			match fs::OpenOptions::new()
-				.write(true)
-				.custom_flags(libc::O_NONBLOCK)
-				.open(&path)
-			{
-				Ok(writer) => break writer,
-				Err(e) if e.raw_os_error() == Some(libc::ENXIO) => thread::yield_now(),
-				Err(e) => panic!("{e}"),
+			if let Some(writer) = writer_if_read(&path) {
+				break writer;
 			}
+			thread::yield_now();
 		};
 		writer.write_all(b"ab").unwrap();
 		drop(writer);
@@ -3518,15 +3513,10 @@ mod tests {
 		let shared = Arc::clone(&opened.shared);
 		// Be the writer the helper waits for, once it waits.
 		let writer = loop {
-			match fs::OpenOptions::new()
-				.write(true)
-				.custom_flags(libc::O_NONBLOCK)
-				.open(&path)
-			{
-				Ok(writer) => break writer,
-				Err(e) if e.raw_os_error() == Some(libc::ENXIO) => thread::yield_now(),
-				Err(e) => panic!("{e}"),
+			if let Some(writer) = writer_if_read(&path) {
+				break writer;
 			}
+			thread::yield_now();
 		};
 		while shared.slot.lock().result.is_none() {
 			thread::yield_now();
