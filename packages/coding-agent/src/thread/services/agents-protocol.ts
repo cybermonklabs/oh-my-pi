@@ -70,8 +70,8 @@ export type AgentRegistryProtocol = {
 	rosterEnsure: RpcMethod<[sessionFileHint: string | null], string | undefined>;
 	rosterLookupMark: RpcMethod<[], RosterLookupMark>;
 	rosterLookupWait: RpcMethod<[scope: { sessionFile: string }, mark: RosterLookupMark, waitMs: number], boolean>;
-	rosterRestorePending: RpcMethod<[id: string], boolean>;
-	/** A journal writer on the worker started, stopped or moved: main's roster is old. */
+	rosterRestorePending: RpcMethod<[rootSessionFile: string, id: string], boolean>;
+	/** A journal writer on the worker stopped or moved: main's roster is old. */
 	rosterWriterChanged: RpcMethod<[], void>;
 };
 

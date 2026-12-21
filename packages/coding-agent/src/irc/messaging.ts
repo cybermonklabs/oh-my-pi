@@ -76,14 +76,14 @@ export async function executeSend(
 	if (!isBroadcast && sessionFileHint) {
 		const recipient = registry.get(to);
 		if (!recipient || recipient.status === "parked") {
-			await ensurePersistedRoster(registry, sessionFileHint, storage);
+			const root = await ensurePersistedRoster(registry, sessionFileHint, storage);
 			// The recipient's ref is what delivery needs: a miss waits until the
 			// roster covers every writer change from before this send, so an
 			// agent that just ended is offered as parked.
 			await lookOnceMore(registry, () => registry.get(to), { sessionFile: sessionFileHint, storage });
-			// The re-scan that offers it outlasted the lookup's bound: say so,
-			// rather than that no such agent exists.
-			if (!registry.get(to) && rosterRestorePending(registry, to))
+			// The re-scan of this root that offers it outlasted the lookup's
+			// bound: say so, rather than that no such agent exists.
+			if (root !== undefined && !registry.get(to) && rosterRestorePending(registry, root, to))
 				return coordinationErrorResult(
 					`${to} ended moments ago, and the roster is still restoring its transcript; send again in a moment.`,
 					{ op: "send", from: senderId, to },

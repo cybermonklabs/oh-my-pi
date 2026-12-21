@@ -15,6 +15,8 @@ import {
 	defaultSessionStorage,
 	FileSessionStorage,
 	MemorySessionStorage,
+	onSessionWriterRelease,
+	sessionJournalLiveness,
 	setDefaultSessionStorage,
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -197,7 +199,7 @@ describe("a subagent worker's roster", () => {
 		expect(found?.sessionFile).toBe(freshFile);
 	}, 30_000);
 
-	it("reports each journal writer change on a worker to the main thread before the change returns", async () => {
+	it("reports each journal writer that stops on a worker to the main thread before the release returns", async () => {
 		using tempDir = TempDir.createSync("@omp-worker-roster-report-");
 		const dir = tempDir.path();
 		const file = await writeTranscript(dir, "Lane", dir);
@@ -208,8 +210,32 @@ describe("a subagent worker's roster", () => {
 			throwIfMissing: true,
 		});
 		manager.claimForWriting();
-		expect(calls.filter(method => method === "rosterWriterChanged").length).toBe(1);
+		expect(calls.filter(method => method === "rosterWriterChanged").length).toBe(0);
 		await manager.close();
-		expect(calls.filter(method => method === "rosterWriterChanged").length).toBe(2);
+		expect(calls.filter(method => method === "rosterWriterChanged").length).toBe(1);
+	}, 30_000);
+
+	it("keeps a journal's lease whole when reporting its writer change fails", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-report-fails-");
+		const dir = tempDir.path();
+		const file = await writeTranscript(dir, "Lane", dir);
+		const stop = onSessionWriterRelease(() => {
+			throw new Error("link closed");
+		});
+		try {
+			const manager = await SessionManager.open(file, dir, new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+			manager.claimForWriting();
+			expect(sessionJournalLiveness(file)).toBe("here");
+			await manager.close();
+			const id = await readSessionHeaderId(file);
+			const lease = id === undefined ? null : tryAcquireSessionLease(id);
+			expect(lease).not.toBeNull();
+			lease?.release();
+		} finally {
+			stop();
+		}
 	}, 30_000);
 });
