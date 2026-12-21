@@ -471,37 +471,22 @@ describe("typed imports under a load's keys", () => {
 				...types.map(type => `	${type}: () => ${typedImport(`${type}.txt`, type)}.then(m => m.url),`),
 				"};",
 			].join("\n"),
-			"s.js": urlSource,
-			"s.jsx": urlSource,
-			"s.ts": urlSource,
-			"s.tsx": urlSource,
-			"other.js": urlSource,
-			"g.ts": urlSource,
 			"index.ts": [
 				...types.map(type => `import * as ${type}Static from "./${type}-static.ts";`),
 				'import * as dep from "dep";',
-				'import * as g from "./g.ts";',
 				"export const url = import.meta.url;",
 				'const frame = reach => reach.then(() => null, error => String(error.stack).split("\\n")[1].trim());',
 				"export const outcomes = async () => ({",
-				"	txt: {",
 				...types.map(type =>
 					[
-						`		${type}: {`,
-						`			static: ${type}Static.url,`,
-						`			dynamic: (await ${typedImport(`${type}.txt`, type)}).url,`,
-						`			dependency: await dep.urls.${type}(),`,
-						`			thrown: await frame(${typedImport(`${type}-throws.txt`, type)}),`,
-						"		},",
+						`	${type}: {`,
+						`		static: ${type}Static.url,`,
+						`		dynamic: (await ${typedImport(`${type}.txt`, type)}).url,`,
+						`		dependency: await dep.urls.${type}(),`,
+						`		thrown: await frame(${typedImport(`${type}-throws.txt`, type)}),`,
+						"	},",
 					].join("\n"),
 				),
-				"	},",
-				"	graphFiles: {",
-				...types.map(type => `		${type}: (await ${typedImport(`s.${type}`, type)}).url,`),
-				`		jsAsTs: (await ${typedImport("other.js", "ts")}).url,`,
-				`		text: (await ${typedImport("g.ts", "text")}).default,`,
-				"		code: g.url,",
-				"	},",
 				"});",
 				ENTRY_DEFAULT_EXPORT,
 			].join("\n"),
@@ -522,31 +507,74 @@ describe("typed imports under a load's keys", () => {
 			const dir = await writePackage(files);
 			const mod = await load(path.join(dir, "index.ts"), options);
 			assert(typeof mod.outcomes === "function");
-			received[mode] = { ...(await mod.outcomes()), gKeys: keysOf(path.join(dir, "g.ts")) };
+			received[mode] = await mod.outcomes();
+			const key = `?${query}=${rankOf(mod.url)}`;
+			const url = (file: string): string => `${Bun.pathToFileURL(path.join(dir, file)).href}${key}`;
+			expected[mode] = Object.fromEntries(
+				types.map(type => [
+					type,
+					{
+						static: url(`${type}.txt`),
+						dynamic: url(`${type}.txt`),
+						dependency: url(`node_modules/dep/${type}.txt`),
+						thrown: `at ${path.join(dir, `${type}-throws.txt`)}${key}:2:11`,
+					},
+				]),
+			);
+		}
+		expect(received.default, "a default load").toEqual(expected.default);
+		expect(received["reload: false"], "a reload: false load").toEqual(expected["reload: false"]);
+	});
+
+	it("gives a graph file that a graph file imports with a JavaScript-family type, s.js, s.jsx, s.ts and s.tsx each with its own type and a .js file with type ts, the load's key as its import.meta.url, and a graph g.ts that is imported as code and as text the load's key for its code, its own text for the text import, and that one key in require.cache, P?mtime=<rank> in a default load and P?omp-context=<rank> in a reload: false load", async () => {
+		const types = ["js", "jsx", "ts", "tsx"] as const;
+		const urlSource = "export const url = import.meta.url;\n";
+		const typedImport = (file: string, type: string): string => `import("./${file}", { with: { type: "${type}" } })`;
+		const files: Record<string, string> = {
+			"package.json": PACKAGE_JSON,
+			"s.js": urlSource,
+			"s.jsx": urlSource,
+			"s.ts": urlSource,
+			"s.tsx": urlSource,
+			"other.js": urlSource,
+			"g.ts": urlSource,
+			"index.ts": [
+				'import * as g from "./g.ts";',
+				"export const url = import.meta.url;",
+				"export const outcomes = async () => ({",
+				...types.map(type => `	${type}: (await ${typedImport(`s.${type}`, type)}).url,`),
+				`	jsAsTs: (await ${typedImport("other.js", "ts")}).url,`,
+				`	text: (await ${typedImport("g.ts", "text")}).default,`,
+				"	code: g.url,",
+				"});",
+				ENTRY_DEFAULT_EXPORT,
+			].join("\n"),
+		};
+		const received: Record<string, unknown> = {};
+		const expected: Record<string, unknown> = {};
+		const receivedKeys: Record<string, string[]> = {};
+		const expectedKeys: Record<string, string[]> = {};
+		for (const [mode, options, query] of [
+			["default", undefined, "mtime"],
+			["reload: false", { reload: false }, "omp-context"],
+		] as const) {
+			const dir = await writePackage(files);
+			const mod = await load(path.join(dir, "index.ts"), options);
+			assert(typeof mod.outcomes === "function");
+			received[mode] = await mod.outcomes();
+			receivedKeys[mode] = keysOf(path.join(dir, "g.ts"));
 			const key = `?${query}=${rankOf(mod.url)}`;
 			const url = (file: string): string => `${Bun.pathToFileURL(path.join(dir, file)).href}${key}`;
 			expected[mode] = {
-				txt: Object.fromEntries(
-					types.map(type => [
-						type,
-						{
-							static: url(`${type}.txt`),
-							dynamic: url(`${type}.txt`),
-							dependency: url(`node_modules/dep/${type}.txt`),
-							thrown: `at ${path.join(dir, `${type}-throws.txt`)}${key}:2:11`,
-						},
-					]),
-				),
-				graphFiles: {
-					...Object.fromEntries(types.map(type => [type, url(`s.${type}`)])),
-					jsAsTs: url("other.js"),
-					text: urlSource,
-					code: url("g.ts"),
-				},
-				gKeys: [`${path.join(dir, "g.ts")}${key}`],
+				...Object.fromEntries(types.map(type => [type, url(`s.${type}`)])),
+				jsAsTs: url("other.js"),
+				text: urlSource,
+				code: url("g.ts"),
 			};
+			expectedKeys[mode] = [`${path.join(dir, "g.ts")}${key}`];
 		}
 		expect(received).toEqual(expected);
+		expect(receivedKeys, "g.ts's require.cache keys").toEqual(expectedKeys);
 	});
 
 	it("runs a file outside the load's graph that a graph CommonJS file imports with a JavaScript-family type, such as a .txt file imported with type js, under P?omp-context=<rank> in a reload: false load as under P?mtime=<rank> in a default load, and its import.meta.url shows that key", async () => {
