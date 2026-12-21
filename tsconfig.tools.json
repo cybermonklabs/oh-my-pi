@@ -1,8 +1,0 @@
-{
-	"extends": "./tsconfig.base.json",
-	"compilerOptions": {
-		"allowImportingTsExtensions": true
-	},
-	"include": ["scripts"],
-	"exclude": ["node_modules"]
-}

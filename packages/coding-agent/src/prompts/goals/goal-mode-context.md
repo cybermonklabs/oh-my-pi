@@ -1,2 +1,0 @@
-{% slot goalContext %}
-{% slot todoContext %}

@@ -1,0 +1,111 @@
+# Answers to a review: two tests with the fact they wait for taken away (Linux), and what the end of a session does to
+# a `sudo` it left running (macOS on both sides of a change, Linux on main). A push starts it.
+name: evidence, answers to a review
+
+on:
+  push:
+    branches: [legion/INFRA-8093-evidence-new10]
+
+permissions:
+  contents: read
+
+# The probe runs with passwordless sudo and could read the job's token.
+cache-mode: none
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  rust:
+    name: "test of #${{ matrix.pr }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { pr: 24779, commit: 4899c8d85907e49a73e4bd16a5ada4aaf6abf270 }
+          - { pr: 24780, commit: e5d75a3ced42e96f67b4ea6ad0385923f52b74e6 }
+    env: { CARGO_PROFILE_DEV_DEBUG: "0", CARGO_TERM_COLOR: never }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: kit, sparse-checkout: .github/evidence-new10, persist-credentials: false }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: tree, ref: "${{ matrix.commit }}", fetch-depth: 2, persist-credentials: false }
+      - name: Toolchain (rust-toolchain.toml's channel)
+        run: |
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' tree/rust-toolchain.toml | head -n 1)
+          rustup toolchain install "$ch" --profile minimal --component rustfmt --component clippy --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+      - name: The EVIDENCE lines
+        run: bash kit/.github/evidence-new10/rust.sh ${{ matrix.pr }} tree
+  mac:
+    name: sudo left running, ${{ matrix.tree }} (macos-15-intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tree: changed, commit: ef77ca243c00c600fc180e55710170db9f7c969b }
+          - { tree: main, commit: 022f05f52cfd3a3806e356b32be47909061ff249 }
+    env: { PROBE_TREE: "${{ matrix.tree }}", CARGO_TERM_COLOR: never }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: kit, sparse-checkout: .github/evidence-new10, persist-credentials: false }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: tree, ref: "${{ matrix.commit }}", persist-credentials: false }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.5.0 }
+      - name: Toolchain (rust-toolchain.toml's channel)
+        run: |
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' tree/rust-toolchain.toml | head -n 1)
+          rustup toolchain install "$ch" --profile minimal --component rustfmt --component clippy --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+      - name: Packages and the addon of this tree
+        working-directory: tree
+        run: |
+          bun install --frozen-lockfile
+          bun run build:native
+          echo "EVIDENCE darwin $PROBE_TREE: $(git rev-parse HEAD), macOS $(sw_vers -productVersion) $(uname -m), $(sudo -V | head -n 1)"
+      - name: The probe
+        working-directory: tree/packages/coding-agent
+        run: |
+          cp ../../../kit/.github/evidence-new10/sudo-probe.test.ts test/
+          bun test ./test/sudo-probe.test.ts
+      - name: The two files that read the changed record
+        if: ${{ !cancelled() && matrix.tree == 'changed' }}
+        working-directory: tree
+        run: |
+          rm packages/coding-agent/test/sudo-probe.test.ts
+          (cd packages/coding-agent && bun test ./test/agent-session-leftover-processes.test.ts) 2>&1 | tee "$RUNNER_TEMP/left.log" || true
+          echo "EVIDENCE darwin leftover file: $(grep -E '^ *[0-9]+ (pass|fail|skip)' "$RUNNER_TEMP/left.log" | tr -s ' \n' ' ')"
+          cargo test -p omp-builtins --lib -- proc_snapshot 2>&1 | tee "$RUNNER_TEMP/snap.log" || true
+          echo "EVIDENCE darwin proc_snapshot: $(grep '^test result' "$RUNNER_TEMP/snap.log"); $(grep 'hangup' "$RUNNER_TEMP/snap.log")"
+  linux:
+    name: sudo left running, main (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env: { PROBE_TREE: main }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: kit, sparse-checkout: .github/evidence-new10, persist-credentials: false }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: tree, ref: e9a492a637c83cf7dbb722b24f888af8b4cf7609, persist-credentials: false }
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.5.0 }
+      - name: Packages, and the native addon published for the tree's version
+        working-directory: tree
+        run: |
+          bun install --frozen-lockfile
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/natives.tgz" https://registry.npmjs.org/@oh-my-pi/pi-natives-linux-x64/-/pi-natives-linux-x64-19.8.15.tgz
+          sum=$(openssl dgst -sha512 -binary "$RUNNER_TEMP/natives.tgz" | openssl base64 -A)
+          [ "$sum" = "NebQ7T0Ui3uKQLTZqx4W23kykhrJ8N9397HLHA4VfYQDjblNlkyKGz+xkWvm/ckA3tDgPJe0LxLkFqzcqQ1eoQ==" ]
+          tar -xzf "$RUNNER_TEMP/natives.tgz" -C packages/natives/native --strip-components=1 package/pi_natives.linux-x64.node
+          echo "EVIDENCE linux main: $(git rev-parse HEAD), $(sudo -V | head -n 1)"
+      - name: The probe
+        working-directory: tree/packages/coding-agent
+        run: |
+          cp ../../../kit/.github/evidence-new10/sudo-probe.test.ts test/
+          bun test ./test/sudo-probe.test.ts
