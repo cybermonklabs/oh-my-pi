@@ -595,7 +595,7 @@ export async function cancelAgentRegistration(
 		}
 		// A kill: the agent's own jobs stop with it, so their subagents end and `--restore` leaves them.
 		if (lifecycle) {
-			await lifecycle.release(id, undefined, { dispose: { ownedJobsEnd: "stop" } });
+			await lifecycle.release(id, undefined, { dispose: { ownedJobsEnd: "stop" }, rethrowDisposeFailure: true });
 		} else {
 			await ref.session?.dispose({ ownedJobsEnd: "stop" });
 			registry?.unregister(id);

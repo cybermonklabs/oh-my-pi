@@ -1495,6 +1495,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			}
 			facts.push({ k: "Current", v: value });
 		}
+		if (ref.parkError) facts.push({ k: "Park failed", v: [span(sanitizeDisplaySingleLine(ref.parkError), "error")] });
 		facts.push({ k: "Usage", v: metrics ? metricsText(metrics) : [span("usage —", "dim")] });
 		facts.push({
 			k: "Lineage",
@@ -2177,6 +2178,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		add(
 			`${statusText(ref.status, ref.status)}${theme.fg("dim", `${theme.sep.dot}${lifecycleDetails.join(theme.sep.dot)}`)}`,
 		);
+		if (ref.parkError) add(theme.fg("error", `park failed: ${sanitizeDisplaySingleLine(ref.parkError)}`));
 		const modelDetails: string[] = [];
 		const modelRole = progress?.modelRole ?? ref.history?.modelRole;
 		if (modelRole && this.#getRoleInfo) modelDetails.push(formatRoleBadge(modelRole, this.#getRoleInfo(modelRole)));
@@ -2680,7 +2682,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 				if (ref.status === "running" && ref.session) {
 					await ref.session.abort({ reason: USER_INTERRUPT_LABEL });
 				}
-				await this.#lifecycle().release(ref.id, ref, { tombstone: true });
+				await this.#lifecycle().release(ref.id, ref, { tombstone: true, rethrowDisposeFailure: true });
 			} catch (error) {
 				logger.warn("Agent hub: kill failed", { id: ref.id, error: String(error) });
 				this.#notice = error instanceof Error ? error.message : String(error);

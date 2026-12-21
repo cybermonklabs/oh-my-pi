@@ -9887,6 +9887,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Write what the transcript owes while the session stays open: the entries storage is missing, and the whole
+	 * rewrite a change the store refused still owes. A park runs it before its dispose, which closes the session only
+	 * after it has torn the rest down.
+	 */
+	async writeOwedTranscript(): Promise<void> {
+		await this.sessionManager.flush();
+		if (!this.sessionManager.captureState().owedNothing) await this.sessionManager.rewriteEntries();
+	}
+
+	/**
 	 * Remove all listeners, flush pending writes, and disconnect from agent.
 	 * Call this when completely done with the session.
 	 *
@@ -18331,7 +18341,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Refuse a move while a subagent of the session runs, or a live session writes a transcript under its directory. */
+	/**
+	 * Refuse a move while a subagent run of the session writes under its directory, or a live session writes a
+	 * transcript there: one whose lease the transcript reads (a file in this or another process), or one this process
+	 * registers live (a `/tan` clone, or any agent on a store of rows, which has no such lease).
+	 */
 	async #assertNoLiveChild(): Promise<void> {
 		const sessionFile = this.sessionManager.getSessionFile();
 		if (!sessionFile?.endsWith(".jsonl")) return;
@@ -18346,9 +18360,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				`Cannot move session "${sessionFile}": a live session writes its subagent transcript "${live}". Nothing was moved.`,
 			);
 		}
-		if (subagentRunsUnderway(this.sessionManager) > 0) {
+		if (subagentRunsUnderway(this.sessionManager, dir) > 0) {
 			throw new SessionMoveRefusedError(
 				`Cannot move session "${sessionFile}": a subagent of it is running and writes under "${dir}". Nothing was moved.`,
+			);
+		}
+		const under = `${path.resolve(dir)}${path.sep}`;
+		for (const ref of AgentRegistry.global().list()) {
+			// The relocation detached the advisors' recorders: they write nothing until it is over.
+			if (ref.kind === "advisor" || !ref.session || !ref.sessionFile) continue;
+			if (!path.resolve(ref.sessionFile).startsWith(under)) continue;
+			throw new SessionMoveRefusedError(
+				`Cannot move session "${sessionFile}": the live agent "${ref.id}" writes its transcript "${ref.sessionFile}" under it. Nothing was moved.`,
 			);
 		}
 	}

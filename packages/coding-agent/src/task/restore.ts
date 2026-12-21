@@ -267,7 +267,14 @@ function registerRelaunch(
 		async ({ signal }) => {
 			// A relaunch goes on under the session's directory as a new subagent run does (runStructuredSubagent): a move
 			// of that directory holds it until the move is over, and until it ends it is a live child, which refuses one.
-			const endRun = await startSubagentRun(session.sessionManager, signal);
+			const endRun = await startSubagentRun(
+				session.sessionManager,
+				() => {
+					const file = AgentRegistry.global().get(id)?.sessionFile;
+					return file ? path.dirname(file) : undefined;
+				},
+				signal,
+			);
 			// Read once the gate let the run through: a move it waited out carried the transcript, and the record with it.
 			const sessionFile = AgentRegistry.global().get(id)?.sessionFile;
 			try {

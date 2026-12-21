@@ -294,9 +294,13 @@ it("revives a parked agent a message reaches while /move holds the session once 
 	const moved = manager.getSessionFile()?.slice(0, -".jsonl".length);
 	if (!moved || moved === stem) throw new Error("Expected the session to move");
 	const revivedAt = AgentRegistry.global().get("Parked")?.session?.sessionManager?.getSessionFile();
-	const runsWhileLive = startGate.subagentRunsUnderway(manager);
-	// On file storage the revived agent's transcript lease refuses a move too. With the transcript check seeing no
-	// live session, as on a store of rows, only the count can refuse it.
+	const runsWhileLive = startGate.subagentRunsUnderway(manager, moved);
+	const byLease = await session.moveSession(elsewhere).then(
+		() => undefined,
+		(err: unknown) => err,
+	);
+	// On file storage the revived agent's transcript lease refuses a move (`byLease`). With the transcript check seeing
+	// no live session, as on a store of rows, the count refuses it before the registry's live record does.
 	const transcriptCheck = vi.spyOn(transcriptTree, "liveTranscriptUnder").mockReturnValue(undefined);
 	const whileLive = await session.moveSession(elsewhere).then(
 		() => undefined,
@@ -304,7 +308,7 @@ it("revives a parked agent a message reaches while /move holds the session once 
 	);
 	transcriptCheck.mockRestore();
 	await AgentLifecycleManager.global().park("Parked");
-	const runsAfterPark = startGate.subagentRunsUnderway(manager);
+	const runsAfterPark = startGate.subagentRunsUnderway(manager, moved);
 	const afterPark = await session.moveSession(elsewhere).then(
 		() => undefined,
 		(err: unknown) => err,
@@ -314,6 +318,7 @@ it("revives a parked agent a message reaches while /move holds the session once 
 		revivedAt,
 		sourceLeft: fs.existsSync(path.join(stem, "Parked.jsonl")),
 		runs: [runsWhileLive, runsAfterPark],
+		byLease: byLease instanceof SessionMoveRefusedError ? byLease.message : byLease,
 		whileLive: whileLive instanceof SessionMoveRefusedError ? whileLive.message : whileLive,
 		afterPark,
 		cwd: manager.getCwd(),
@@ -321,6 +326,7 @@ it("revives a parked agent a message reaches while /move holds the session once 
 		revivedAt: path.join(moved, "Parked.jsonl"),
 		sourceLeft: false,
 		runs: [1, 0],
+		byLease: expect.stringContaining("a live session writes its subagent transcript"),
 		whileLive: expect.stringContaining("a subagent of it is running"),
 		afterPark: undefined,
 		cwd: elsewhere,

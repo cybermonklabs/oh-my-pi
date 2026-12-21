@@ -114,6 +114,11 @@ export interface AgentRef {
 	history?: AgentHistorySummary;
 	/** Run lifecycle milestones (launch is {@link createdAt}). */
 	lifecycle?: AgentRunLifecycle;
+	/**
+	 * Why the agent's last park or release could not close its session cleanly: its owed transcript write failed (the
+	 * agent stays live and its next idle TTL parks it again), or its dispose rejected. The next good park or run clears it.
+	 */
+	parkError?: string;
 }
 
 export type AgentRefExpectation = AgentRef | AgentSessionHandle;
@@ -382,8 +387,10 @@ export interface AgentRegistryApi {
 	markResultAccepted(id: string, expected?: AgentRefExpectation, responseAt?: number): boolean;
 	/** Record that the current run's drive ended, whatever its outcome. */
 	markRunEnded(id: string, expected?: AgentRefExpectation): boolean;
-	/** Start a new run on an existing ref: drop the previous run's milestones. */
+	/** Start a new run on an existing ref: drop the previous run's milestones and its park failure. */
 	startRun(id: string, expected?: AgentRefExpectation): boolean;
+	/** Set (or with `undefined` clear) {@link AgentRef.parkError} of `id` when it still matches `expected`. */
+	setParkError(id: string, error: string | undefined, expected?: AgentRefExpectation): boolean;
 	/** Accepted-but-running refs whose run already finished. */
 	staleAcceptedRuns(): AgentRef[];
 	/** Record a short activity gist for the work-aware roster. */
@@ -624,6 +631,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			// turn must not carry the previous run's response/acceptance into
 			// the new run, or a later yield-less turn would look accepted.
 			ref.lifecycle = undefined;
+			ref.parkError = undefined;
 		} else if (leftRunning) {
 			ref.lifecycle = { ...ref.lifecycle, terminalAt: ref.lastActivity };
 		}
@@ -684,8 +692,8 @@ export class AgentRegistry implements AgentRegistryApi {
 
 	/**
 	 * Start a new run (a follow-up turn) on an existing ref: drop the previous
-	 * run's milestones (its acceptance, its ended drive), as re-entering
-	 * `running` does, but without a status change. The run announces itself
+	 * run's milestones (its acceptance, its ended drive) and its park failure, as
+	 * re-entering `running` does, but without a status change. The run announces itself
 	 * before its first turn starts; between those, the idle ref must read as this
 	 * run's, not as the previous run that ended or was accepted.
 	 *
@@ -695,8 +703,18 @@ export class AgentRegistry implements AgentRegistryApi {
 	startRun(id: string, expected?: AgentRefExpectation): boolean {
 		const ref = this.#refs.get(id);
 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
-		if (ref.lifecycle === undefined) return true;
+		if (ref.lifecycle === undefined && ref.parkError === undefined) return true;
 		ref.lifecycle = undefined;
+		ref.parkError = undefined;
+		this.#emit({ type: "metadata_changed", ref });
+		return true;
+	}
+
+	setParkError(id: string, error: string | undefined, expected?: AgentRefExpectation): boolean {
+		const ref = this.#refs.get(id);
+		if (!ref || !this.#matchesExpected(ref, expected)) return false;
+		if (ref.parkError === error) return true;
+		ref.parkError = error;
 		this.#emit({ type: "metadata_changed", ref });
 		return true;
 	}

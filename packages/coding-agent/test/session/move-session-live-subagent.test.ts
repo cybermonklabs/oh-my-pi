@@ -464,4 +464,66 @@ describe("moving a session whose subagents write under its directory", () => {
 			],
 		}).toEqual({ refusedWhileDisposing: true, status: "parked", cwd: cwdB, childAt: [false, true] });
 	});
+
+	it("refuses to move while a live session this process registers writes its transcript under it as SQL rows, as a /tan clone does, and moves nothing", async () => {
+		const { manager, session, file, stem, storage } = await sqlSession();
+		// A /tan clone: forked under the session's directory, registered with its live session, and neither started
+		// through the start gate nor adopted by the agent lifecycle.
+		const cloneFile = path.join(stem, "Tan-1.jsonl");
+		const clone = await SessionManager.open(cloneFile, undefined, storage, {
+			initialCwd: cwdA,
+			suppressBreadcrumb: true,
+		});
+		clone.appendMessage({ role: "user", content: "the clone's turn", timestamp: 1 });
+		clone.appendMessage(makeAssistantMessage());
+		await clone.flush();
+		const cloneSession = agentSession(clone);
+		sessions.push(cloneSession);
+		AgentRegistry.global().register({
+			id: "Tan-1",
+			displayName: "Tan-1",
+			kind: "sub",
+			session: cloneSession,
+			sessionFile: cloneFile,
+			status: "running",
+		});
+
+		const error = await session.moveSession(cwdB).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+
+		expect({
+			refusal: error instanceof SessionMoveRefusedError ? error.message : error,
+			sessionFile: manager.getSessionFile(),
+			rows: [await storage.exists(file), await storage.exists(cloneFile)],
+		}).toEqual({
+			refusal: expect.stringContaining('the live agent "Tan-1"'),
+			sessionFile: file,
+			rows: [true, true],
+		});
+	});
+
+	it("moves the session it switched to while a kept-alive subagent of the session it left is still live", async () => {
+		const { manager, session, stem, storage } = await sqlSession();
+		keepSubagentsAlive();
+		await spawn(manager, "Kept");
+		await session.newSession();
+		manager.appendMessage({ role: "user", content: "the new session's turn", timestamp: 2 });
+		manager.appendMessage(makeAssistantMessage());
+		await manager.flush();
+		const switched = manager.getSessionFile();
+
+		const error = await session.moveSession(cwdB).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+
+		expect({
+			error,
+			moved: manager.getSessionFile() !== switched,
+			cwd: manager.getCwd(),
+			leftChildRow: await storage.exists(path.join(stem, "Kept.jsonl")),
+		}).toEqual({ error: undefined, moved: true, cwd: cwdB, leftChildRow: true });
+	});
 });

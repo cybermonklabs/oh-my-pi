@@ -173,6 +173,11 @@ export interface AgentSessionHandle {
 	}): Promise<void>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
+	/**
+	 * Write what the transcript owes while the session stays open; rejects with the store's failure. A session homed on
+	 * another thread has none: its park closes it as its dispose does.
+	 */
+	writeOwedTranscript?(): Promise<void>;
 	/** Dispose the session and release its resources. */
 	dispose(options?: AgentSessionDisposeOptions): Promise<void>;
 }

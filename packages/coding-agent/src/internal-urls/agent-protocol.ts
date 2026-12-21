@@ -29,6 +29,7 @@ import { ensurePersistedRoster, lookOnceMore } from "../registry/persisted-agent
 import { executeSend, isIrcEnabled } from "../irc/messaging";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
+import agentParkFailedTemplate from "../prompts/tools/agent-url-park-failed.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import { defaultSessionStorage, type SessionStorage, sessionTreeStorage } from "../session/session-storage";
@@ -258,6 +259,15 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			})}${rawContent}`;
 			notes.push(`Superseded: ${outputId} is running a newer turn`);
 		}
+		const target = registry.get(outputId);
+		if (!extraction && target?.parkError !== undefined) {
+			content = `${prompt.render(agentParkFailedTemplate, {
+				id: outputId,
+				error: target.parkError,
+				live: Boolean(target.session),
+			})}${content}`;
+			notes.push(`Park failed: ${target.parkError}`);
+		}
 		let contentType: InternalResource["contentType"] = "text/markdown";
 
 		let extractedFrom = scan.foundPath;
@@ -339,7 +349,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		}
 		const sections = yieldSections(messages);
 		const lastText = lastAssistantText(messages);
-		const content = `${prompt.render(agentProgressTemplate, {
+		const parkFailure =
+			ref.parkError === undefined
+				? ""
+				: prompt.render(agentParkFailedTemplate, { id: ref.id, error: ref.parkError, live: Boolean(ref.session) });
+		const content = `${parkFailure}${prompt.render(agentProgressTemplate, {
 			id: ref.id,
 			status: ref.status,
 			sections,

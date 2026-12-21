@@ -65,7 +65,7 @@ import { generateTaskName, sanitizeAgentId } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { ovnfsWorkspace } from "./ovnfs";
 import { resolveSpawnPolicy } from "./spawn-policy";
-import { releaseAfterRunEnd } from "./run-end-release";
+import { type RunEndRelease, releaseAfterRunEnd } from "./run-end-release";
 import { spawnRootSessionId } from "./root-session";
 import { isBundledSeance, prepareSeance, type PreparedSeanceSession } from "./seance";
 import { SEANCE_AGENT_NAME } from "./seance-policy";
@@ -836,6 +836,30 @@ async function removeTemporaryLease(lease: ArtifactLease): Promise<void> {
 	lease.unregister?.();
 }
 
+/** The release hook of a temporary lease, and what the run's end has it remove. */
+interface TemporaryLeaseRelease {
+	readonly hook: RunEndRelease;
+	/** Have the agent's release remove the lease, after `lateCleanup` (the run's own late cleanup) is over. */
+	removeAtRelease(lateCleanup: Promise<void> | undefined): void;
+}
+
+/**
+ * The release hook ({@link releaseAfterRunEnd}) of the temporary lease `lease`: a seance's lease goes with its agent,
+ * another run's only once that run's end asks for it. Built apart from {@link runStructuredSubagent}: a kept-alive
+ * agent's adoption holds the hook for as long as the agent lives, and a closure made there would share the scope that
+ * holds the spawning session.
+ */
+function temporaryLeaseRelease(lease: ArtifactLease, seance: boolean): TemporaryLeaseRelease {
+	let remove: (() => Promise<void>) | undefined = seance ? () => removeTemporaryLease(lease) : undefined;
+	return {
+		hook: releaseAfterRunEnd(() => remove?.() ?? Promise.resolve()),
+		removeAtRelease: lateCleanup => {
+			remove = () =>
+				lateCleanup ? lateCleanup.then(() => removeTemporaryLease(lease)) : removeTemporaryLease(lease);
+		},
+	};
+}
+
 /**
  * Agents are rediscovered on every spawn, but the session's skill list is
  * fixed at startup. Rediscover skills once when an agent autoloads a skill the
@@ -1143,7 +1167,11 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 	// Every new subagent run takes its directory here: a move of the session's directory holds it until the move is
 	// over, and from here to its end it is a live child of the session, which refuses such a move.
 	const endRun = request.session.sessionManager
-		? await startSubagentRun(request.session.sessionManager, request.signal)
+		? await startSubagentRun(
+				request.session.sessionManager,
+				() => request.session.getSessionFile()?.slice(0, -6),
+				request.signal,
+			)
 		: undefined;
 	let lease: ArtifactLease;
 	try {
@@ -1158,12 +1186,10 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 	// finishes removes them only once this run has ended. Another run's go at
 	// its end, unless its agent is kept alive past it: that agent writes its
 	// transcript there at any later turn, so they go with its release then.
-	let removeAtRelease: (() => Promise<void>) | undefined;
-	const artifactsRelease = lease.temporary
-		? releaseAfterRunEnd(
-				policy.preparedSession !== undefined ? cleanupArtifacts : () => removeAtRelease?.() ?? Promise.resolve(),
-			)
+	const leaseRelease = lease.temporary
+		? temporaryLeaseRelease(lease, policy.preparedSession !== undefined)
 		: undefined;
+	const artifactsRelease = leaseRelease?.hook;
 	let agentId: string | undefined;
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
@@ -1343,7 +1369,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
 			const shouldCleanup = lease.temporary && !shouldRetainArtifacts;
 			if (shouldCleanup && !released && agentId !== undefined && AgentLifecycleManager.global().has(agentId)) {
-				removeAtRelease = removeArtifacts;
+				leaseRelease?.removeAtRelease(lateCleanup);
 			} else if (shouldCleanup) {
 				if (lateCleanup) {
 					trackLateCleanup(removeArtifacts(), { resource: "artifacts", artifactsDir: lease.artifactsDir });

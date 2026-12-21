@@ -258,7 +258,7 @@ describe("CommandController /move", () => {
 			const rollback = ctx.sessionManager.rollbackMove.bind(ctx.sessionManager);
 			ctx.sessionManager.rollbackMove = async snapshot => {
 				events.push("rollback");
-				spawned = startSubagentRun(ctx.sessionManager).then(endRun => {
+				spawned = startSubagentRun(ctx.sessionManager, () => sourceDir).then(endRun => {
 					events.push("subagent started");
 					endRun();
 				});

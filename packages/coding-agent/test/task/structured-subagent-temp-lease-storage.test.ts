@@ -245,6 +245,9 @@ describe("temporary subagent artifacts lease of a kept-alive subagent", () => {
 		if (!manager || !AgentRegistry.global().get(execution.result.id)?.session) {
 			throw new Error("expected the subagent to stay live");
 		}
+		// Read before the later turn, whose write would make the transcript again where a removal took it.
+		const firstTurnAfterRun =
+			fs.existsSync(transcript) && fs.readFileSync(transcript, "utf8").includes("the first turn");
 		manager.appendMessage({ role: "user", content: "a later turn", timestamp: 2 });
 		const flushed = await manager.flush().then(
 			() => true,
@@ -255,10 +258,17 @@ describe("temporary subagent artifacts lease of a kept-alive subagent", () => {
 		await AgentLifecycleManager.global().release(execution.result.id);
 
 		expect({
+			firstTurnAfterRun,
 			flushed,
 			laterTurnSaved,
 			leaseWhileLive,
 			leaseAfterRelease: fs.existsSync(path.dirname(transcript)),
-		}).toEqual({ flushed: true, laterTurnSaved: true, leaseWhileLive: true, leaseAfterRelease: false });
+		}).toEqual({
+			firstTurnAfterRun: true,
+			flushed: true,
+			laterTurnSaved: true,
+			leaseWhileLive: true,
+			leaseAfterRelease: false,
+		});
 	});
 });

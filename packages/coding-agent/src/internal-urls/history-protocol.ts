@@ -568,7 +568,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	): Promise<string> {
 		const entries: IndexEntry[] = refs.map(ref => ({
 			id: ref.id,
-			status: ref.status,
+			status: ref.parkError === undefined ? ref.status : `${ref.status} (park failed: read agent://${ref.id})`,
 			kind: ref.kind,
 			parent: ref.parentId ?? "—",
 			lastActivity: formatAgo(ref.lastActivity),

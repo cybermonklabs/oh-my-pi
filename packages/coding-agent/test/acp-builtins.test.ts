@@ -1809,7 +1809,7 @@ describe("/move preflight flush", () => {
 		const rollback = fakeSessionManager.rollbackMove.bind(fakeSessionManager);
 		fakeSessionManager.rollbackMove = async snapshot => {
 			events.push("rollback");
-			spawned = startSubagentRun(fakeSessionManager).then(endRun => {
+			spawned = startSubagentRun(fakeSessionManager, () => fakeSessionManager.getCwd()).then(endRun => {
 				events.push("subagent started");
 				endRun();
 			});

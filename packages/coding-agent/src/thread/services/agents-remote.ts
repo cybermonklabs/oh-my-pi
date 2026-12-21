@@ -165,6 +165,10 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		return this.#remote.callSync("startRun", id, expected);
 	}
 
+	setParkError(id: string, error: string | undefined, expected?: AgentRefExpectation): boolean {
+		return this.#remote.callSync("setParkError", id, error, expected);
+	}
+
 	staleAcceptedRuns(): AgentRef[] {
 		return this.#remote.callSync("staleAcceptedRuns");
 	}

@@ -286,6 +286,12 @@ export interface AgentReleaseOptions {
 	 * other release that names none cuts them off.
 	 */
 	dispose?: AgentSessionDisposeOptions;
+	/**
+	 * The caller surfaces a failure to the user or the parent that asked for the release: a dispose that rejects is
+	 * rethrown once the agent has ended. Without it the failure goes on the agent's record
+	 * ({@link AgentRef.parkError}) and to the error log.
+	 */
+	rethrowDisposeFailure?: boolean;
 }
 
 /** How {@link AgentLifecycleApi.dispose} and {@link AgentLifecycleApi.releaseUnder} release the agents they end. */
@@ -484,7 +490,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// so a move holding that session now refuses, and this count needs no wait at the start gate. Kept alive past
 		// that run, it writes its transcript there at any later turn: it counts on, with no break, until it parks or goes.
 		const gate = ref.session && !this.#liveRuns.has(ref) ? startGateOwner(this.#registry, ref) : undefined;
-		if (gate) this.#liveRuns.set(ref, countSubagentRun(gate));
+		if (gate) {
+			this.#liveRuns.set(ref, countSubagentRun(gate, ref.sessionFile ? path.dirname(ref.sessionFile) : undefined));
+		}
 	}
 
 	/**
@@ -668,6 +676,28 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					logger.debug("AgentLifecycleManager.park: cost snapshot failed", { id, error: String(error) });
 				}
 
+				// The session writes what it owes while it is whole: its dispose closes it only once it has torn the
+				// rest down, so a close that fails there leaves no live agent to keep. A write the store refuses keeps
+				// the agent live and adopted, with the failure on its record, and its next idle TTL tries again.
+				if (session.writeOwedTranscript) {
+					try {
+						await session.writeOwedTranscript();
+					} catch (error) {
+						const reason = error instanceof Error ? error.message : String(error);
+						this.#registry.setParkError(id, reason, ref);
+						logger.error("AgentLifecycleManager.park: the session could not write what it owes; it stays live", {
+							id,
+							error: reason,
+						});
+						if (this.#adopted.get(id) === adopted) this.#armTimer(id, adopted);
+						return;
+					}
+					if (cancelled) return;
+					const current = this.#registry.get(id);
+					if (current !== ref || current.session !== session || this.#adopted.get(id)?.ref !== ref) return;
+				}
+				this.#registry.setParkError(id, undefined, ref);
+
 				// Commit: detach + parked *before* dispose so callers never see a
 				// dying session via ref.session / idle status.
 				park.detached = true;
@@ -680,7 +710,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					// them. Only the process teardown cuts them off.
 					await session.dispose({ ownedJobsEnd: "stop" });
 				} catch (error) {
-					logger.warn("AgentLifecycleManager.park: session dispose failed", { id, error: String(error) });
+					const reason = error instanceof Error ? error.message : String(error);
+					this.#registry.setParkError(id, reason, ref);
+					logger.error("AgentLifecycleManager.park: session dispose failed", { id, error: reason });
 				}
 			} finally {
 				// Only clear if we are still the in-flight entry: a later park replaces
@@ -821,7 +853,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// Until the agent it brings back parks, is killed or goes, it is a live child of that session, which refuses a
 		// move: a transcript's claim, which the move's check reads, comes on file storage only with its first write,
 		// and a store of rows has none the check reads.
-		const endRun = gate ? countSubagentRun(gate) : undefined;
+		const endRun = gate
+			? countSubagentRun(gate, ref.sessionFile ? path.dirname(ref.sessionFile) : undefined)
+			: undefined;
 		const revival = this.#resolveAndRevive(id, ref, coldRevive);
 		const pending: RevivingAgent = { ref, promise: revival };
 		this.#revivals.set(id, pending);
@@ -1065,6 +1099,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				}
 			}
 			let unmarked: { sessionFile: string; storage: SessionStorage; error: unknown } | undefined;
+			let disposeFailure: { error: unknown } | undefined;
 			try {
 				if (options?.tombstone && ref.sessionFile) {
 					// The live session's storage, else the one the ref was registered or
@@ -1091,7 +1126,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 							options?.tombstone ? { ownedJobsEnd: "stop", ...options.dispose } : options?.dispose,
 						);
 					} catch (error) {
-						logger.warn("AgentLifecycleManager.release: session dispose failed", { id, error: String(error) });
+						if (options?.rethrowDisposeFailure) {
+							disposeFailure = { error };
+						} else {
+							const reason = error instanceof Error ? error.message : String(error);
+							this.#registry.setParkError(id, reason, ref);
+							logger.error("AgentLifecycleManager.release: session dispose failed", { id, error: reason });
+						}
 					}
 				}
 				try {
@@ -1110,6 +1151,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				await persistAgentTombstone(unmarked.sessionFile, unmarked.storage);
 			}
 			if (!options?.tombstone) this.#registry.unregister(id, ref);
+			if (disposeFailure) throw disposeFailure.error;
 			return true;
 		} finally {
 			// A revive may start again once no release of this ref is left.

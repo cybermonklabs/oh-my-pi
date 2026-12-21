@@ -234,3 +234,22 @@ test("a follow-up turn does not age the previous turn's snapshot across the idle
 		hub.dispose();
 	}
 });
+
+test("the inspector names why the selected agent's last park failed", () => {
+	const hub = createHub([agent("Worker", 1_000, { parkError: "ENOSPC: synthetic publish failure" })]);
+	try {
+		const pending: NativeChild[] = [hub.describe(genericCx)];
+		let facts: unknown;
+		for (let child = pending.pop(); child; child = pending.pop()) {
+			if (!("k" in child)) continue;
+			if (child.k === "kv" && child.key === "facts") facts = child.p?.items;
+			pending.push(...(child.c ?? []));
+		}
+		const parkFailed = (facts as Array<{ k: string; v: unknown }> | undefined)?.find(
+			item => item.k === "Park failed",
+		);
+		expect(JSON.stringify(parkFailed?.v)).toContain("ENOSPC: synthetic publish failure");
+	} finally {
+		hub.dispose();
+	}
+});

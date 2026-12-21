@@ -370,6 +370,7 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		markResultAccepted: (registry, id, expected, responseAt) => registry.markResultAccepted(id, expected, responseAt),
 		markRunEnded: (registry, id, expected) => registry.markRunEnded(id, expected),
 		startRun: (registry, id, expected) => registry.startRun(id, expected),
+		setParkError: (registry, id, error, expected) => registry.setParkError(id, error, expected),
 		staleAcceptedRuns: registry => registry.staleAcceptedRuns(),
 		setActivity: (registry, id, activity) => registry.setActivity(id, activity),
 		attachSession: (registry, id, session, sessionFile, expected) =>

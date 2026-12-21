@@ -621,7 +621,11 @@ export class WorkPool {
 						// A kept-alive worker's later turn takes its directory here, as a new run does in
 						// runStructuredSubagent: a move of the session's directory holds it until the move is over.
 						const endRun = this.session.sessionManager
-							? await startSubagentRun(this.session.sessionManager, signal)
+							? await startSubagentRun(
+									this.session.sessionManager,
+									() => this.session.getSessionFile()?.slice(0, -6),
+									signal,
+								)
 							: undefined;
 						try {
 							result = await runSubagentFollowUpTurn({

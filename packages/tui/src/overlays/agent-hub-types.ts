@@ -62,6 +62,8 @@ export interface AgentRecordLike {
 		nestedPatchPaths?: string[];
 	};
 	lifecycle?: { responseAt?: number; acceptedAt?: number; terminalAt?: number };
+	/** Why the agent's last park or release could not close its session cleanly; see the registry's `AgentRef.parkError`. */
+	parkError?: string;
 }
 /** Registry operations needed to display a live roster. */
 export interface AgentHubRegistry<TRecord extends AgentRecordLike = AgentRecordLike> {
@@ -72,7 +74,7 @@ export interface AgentHubRegistry<TRecord extends AgentRecordLike = AgentRecordL
 /** Lifecycle actions exposed by the host. */
 export interface AgentLifecycleLike<TRecord extends AgentRecordLike = AgentRecordLike> {
 	ensureLive(id: string): Promise<{ prompt(text: string, options: { streamingBehavior: "steer" }): Promise<unknown> }>;
-	release(id: string, expected: TRecord, options: { tombstone: true }): Promise<boolean>;
+	release(id: string, expected: TRecord, options: { tombstone: true; rethrowDisposeFailure: true }): Promise<boolean>;
 }
 /** Unread-message counts supplied by the host IRC bus. */
 export interface IrcBusLike {

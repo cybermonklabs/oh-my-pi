@@ -2,7 +2,10 @@
  * A session's disposal seals its session manager before the final close, and a close still writes the rewrite the
  * session owes for a change no append carries (an in-place edit whose rewrite the store refused). Through
  * `AgentSession.dispose()` and through the idle-TTL park of an adopted subagent, the edit reaches the file; when the
- * close's own write of it fails too, `dispose()` rejects with that failure.
+ * close's own write of it fails too, `dispose()` rejects with that failure. A park writes what the session owes before
+ * it disposes it: a write the store refuses keeps the agent live, with the failure on its record, until a later idle
+ * TTL parks it. A release that the user or the parent asked for rethrows a failed dispose to them; any other release
+ * records it on the agent and logs it.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -18,7 +21,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { assistant } from "../helpers/refusing-session-stores";
 
@@ -129,5 +132,115 @@ describe("a session disposed while it owes the rewrite of an in-place edit", () 
 		await expect(session.dispose()).rejects.toThrow("ENOSPC");
 
 		expect(fs.readFileSync(file, "utf8")).not.toContain(EDITED);
+	});
+
+	it("keeps an adopted subagent whose park cannot write what it owes live, with the failure on its record, and parks it at a later idle TTL once the store writes again", async () => {
+		const id = "0-OwedSub";
+		const { session, storage, file } = await owingSession(id);
+		const registry = AgentRegistry.global();
+		const ref = registry.register({
+			id,
+			displayName: "task",
+			kind: "sub",
+			session,
+			sessionFile: file,
+			status: "idle",
+		});
+		const failed = Promise.withResolvers<void>();
+		const parked = Promise.withResolvers<void>();
+		const unsubscribe = registry.onChange(event => {
+			if (event.ref.id !== id) return;
+			if (event.ref.parkError !== undefined) failed.resolve();
+			if (event.type === "status_changed" && event.ref.status === "parked") parked.resolve();
+		});
+		// The store refuses the park's first write of the owed rewrite, then writes again.
+		storage.failures = 1;
+		let afterFailure: Record<string, unknown> = {};
+		try {
+			AgentLifecycleManager.global().adopt(id, { idleTtlMs: 5 });
+			await failed.promise;
+			afterFailure = {
+				status: ref.status,
+				live: ref.session === session,
+				parkError: ref.parkError,
+				edited: fs.readFileSync(file, "utf8").includes(EDITED),
+			};
+			await parked.promise;
+			await AgentLifecycleManager.global().park(id);
+		} finally {
+			unsubscribe();
+		}
+
+		expect({
+			afterFailure,
+			afterPark: {
+				status: ref.status,
+				parkError: ref.parkError,
+				edited: fs.readFileSync(file, "utf8").includes(EDITED),
+			},
+		}).toEqual({
+			afterFailure: { status: "idle", live: true, parkError: expect.stringContaining("ENOSPC"), edited: false },
+			afterPark: { status: "parked", parkError: undefined, edited: true },
+		});
+	});
+
+	it("ends an agent the user or the parent kills when its dispose fails, and rethrows the failure to that caller", async () => {
+		const id = "0-KilledSub";
+		const { session, storage, file } = await owingSession(id);
+		const registry = AgentRegistry.global();
+		const ref = registry.register({
+			id,
+			displayName: "task",
+			kind: "sub",
+			session,
+			sessionFile: file,
+			status: "idle",
+		});
+		AgentLifecycleManager.global().adopt(id, { idleTtlMs: 0 });
+		storage.failures = 1;
+
+		const release = AgentLifecycleManager.global().release(id, ref, { tombstone: true, rethrowDisposeFailure: true });
+
+		await expect(release).rejects.toThrow("ENOSPC");
+		expect({ status: ref.status, live: ref.session, parkError: ref.parkError }).toEqual({
+			status: "aborted",
+			live: null,
+			parkError: undefined,
+		});
+	});
+
+	it("ends an agent a release nobody waits on ends when its dispose fails, with the failure on its record and in the error log", async () => {
+		const id = "0-ReleasedSub";
+		const { session, storage, file } = await owingSession(id);
+		const registry = AgentRegistry.global();
+		const ref = registry.register({
+			id,
+			displayName: "task",
+			kind: "sub",
+			session,
+			sessionFile: file,
+			status: "idle",
+		});
+		AgentLifecycleManager.global().adopt(id, { idleTtlMs: 0 });
+		storage.failures = 1;
+		const errors = vi.spyOn(logger, "error");
+
+		const released = await AgentLifecycleManager.global().release(id, ref, { tombstone: true });
+
+		expect({
+			released,
+			status: ref.status,
+			live: ref.session,
+			parkError: ref.parkError,
+			logged: errors.mock.calls.some(
+				([message]) => message === "AgentLifecycleManager.release: session dispose failed",
+			),
+		}).toEqual({
+			released: true,
+			status: "aborted",
+			live: null,
+			parkError: expect.stringContaining("ENOSPC"),
+			logged: true,
+		});
 	});
 });
