@@ -140,10 +140,10 @@ const CLAIM_LOCK = /^SELECT pg_catalog\.pg_advisory_xact_lock\(\d+, /;
 const CLAIM = /^INSERT INTO "public"\.omp_session_leases .* RETURNING holder$/;
 const FENCE_BOUND = "SET LOCAL lock_timeout = 2000";
 const FENCE_RESET = "SET LOCAL lock_timeout TO DEFAULT";
-const HELD = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2 FOR SHARE$/;
+const HELD = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2 FOR KEY SHARE$/;
 /** An append's fence, in its first round trip, with the session id and the holder token written in as literals. */
 const HELD_LITERAL =
-	/^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = '[0-9a-f-]{36}' AND holder = '[0-9a-f]{32}' FOR SHARE$/;
+	/^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = '[0-9a-f-]{36}' AND holder = '[0-9a-f]{32}' FOR KEY SHARE$/;
 const FENCE_LOCK = /^SELECT pg_catalog\.pg_advisory_xact_lock_shared\(\d+, /;
 const FOREIGN = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder <> \$2 /;
 const RELEASE_BOUND = "SET LOCAL statement_timeout = 2000";
@@ -360,12 +360,11 @@ function answer(
 		);
 	}
 	if (sql === READ_ONLY_SETTINGS) return reply([{ ...server.readOnly }]);
-	// The fake backend's idle timeout default is zero, so set_config returns the specified cap as text.
-	const cap =
-		/^SELECT pg_catalog\.set_config\('idle_in_transaction_session_timeout', CAST\(CASE .* ELSE (\d+) END AS pg_catalog\.text\), true\) FROM /.exec(
-			sql,
-		)?.[1];
-	if (cap !== undefined) return reply([{ set_config: cap }]);
+	// This fake has PostgreSQL's zero idle timeout default and its signed 32-bit millisecond maximum.
+	const cap = sql.startsWith("SELECT pg_catalog.set_config('idle_in_transaction_session_timeout',")
+		? /ELSE (\d+) END AS cap FROM /.exec(sql)?.[1]
+		: undefined;
+	if (cap !== undefined) return reply([{ set_config: String(Math.min(Number(cap), 2_147_483_647)) }]);
 	if (sql === READ_ONLY_CHECK) {
 		if (server.readOnly.setting === "on" && server.readOnly.reset_val === "on") {
 			throw Object.assign(new Error(`invalid input syntax for type integer: "${READ_ONLY_MARK}"`), {
@@ -594,7 +593,9 @@ function answer(
 	if (sql.startsWith(`SELECT holder FROM ${LEASES} `)) {
 		// An append's fence comes in its first round trip, a simple query, its session id and holder as literals.
 		const [sid, holder] = values === undefined ? [...sql.matchAll(/'([^']*)'/g)].map(match => match[1]) : bound;
-		if (sql.endsWith(" FOR SHARE")) return reply(server.claimed.has(String(sid)) ? [{ holder: String(holder) }] : []);
+		if (HELD.test(sql) || HELD_LITERAL.test(sql)) {
+			return reply(server.claimed.has(String(sid)) ? [{ holder: String(holder) }] : []);
+		}
 		return reply(server.foreign.has(String(sid)) ? [{ holder: "another holder" }] : []);
 	}
 	if (sql.startsWith("SELECT host, pid, CASE ")) {
@@ -1476,6 +1477,7 @@ describe("the lease", () => {
 			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
 			FENCE_BOUND,
+			expect.stringMatching(FENCE_LOCK),
 			expect.stringMatching(HELD),
 			FENCE_RESET,
 			expect.stringMatching(TITLE_UPDATE),
@@ -1509,7 +1511,11 @@ describe("the lease", () => {
 		const [first, ...rest] = sqls(append);
 		const begun = `${CLAIM_WRITE_OPENING}; ${READ_ONLY_CHECK}; ${FENCE_BOUND}; `;
 		expect(first?.startsWith(begun)).toBe(true);
-		expect(first?.slice(begun.length).split("; ")).toEqual([expect.stringMatching(HELD_LITERAL), FENCE_RESET]);
+		expect(first?.slice(begun.length).split("; ")).toEqual([
+			expect.stringMatching(FENCE_LOCK),
+			expect.stringMatching(HELD_LITERAL),
+			FENCE_RESET,
+		]);
 		expect(first).toContain(`session_id = '${ID}'`);
 		expect(rest).toEqual([expect.stringMatching(APPEND), "COMMIT"]);
 		expect(append?.messages[0]?.values).toBeUndefined();

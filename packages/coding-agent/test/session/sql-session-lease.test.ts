@@ -57,7 +57,7 @@ const LOCK_SLACK_MS = 3500;
 
 /**
  * Session {@link ID} claimed by a store whose next write stalls inside its
- * transaction, right after its fence share-locked the lease row, until
+ * transaction, right after its fence locked the lease row, until
  * `holdMs` passed or `finish()` runs; with `stale`, the lease was aged past
  * its expiry first, so the holder looks dead to the database clock.
  */

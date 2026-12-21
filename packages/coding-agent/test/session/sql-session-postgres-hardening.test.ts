@@ -345,7 +345,7 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 			/^SELECT a\.attname AS name/,
 			/^SELECT 'trigger' AS kind/,
 			/RETURNING holder$/,
-			/^SELECT holder FROM \S+ WHERE session_id = \$1 AND holder = \$2 FOR SHARE$/,
+			/^SELECT holder FROM \S+ WHERE session_id = \$1 AND holder = \$2 FOR KEY SHARE$/,
 			/^SELECT holder FROM \S+ WHERE session_id = \$1 AND holder <> \$2 AND NOT \(heartbeat_at < .* OR heartbeat_at > /,
 			/SET heartbeat_at = /,
 			/^SELECT host, pid,/,

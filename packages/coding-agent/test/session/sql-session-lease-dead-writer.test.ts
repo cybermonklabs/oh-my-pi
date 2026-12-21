@@ -1,7 +1,7 @@
 /**
- * On PostgreSQL a process that dies between the round trips of an append can leave its write open
- * on the server. The fence's share lock then stops every claim, however stale the dead holder's
- * heartbeat. The idle timeout frees that lock so a restarted process can claim the session within
+ * On PostgreSQL a process that dies during an append can leave its write open on the server.
+ * The fence's locks stop every claim, however stale the dead holder's heartbeat.
+ * The idle timeout frees those locks so a restarted process can claim the session within
  * its open's wait. A live holder keeps the session even if its own stalled append times out.
  */
 import { describe, expect, it } from "bun:test";
@@ -9,6 +9,7 @@ import * as path from "node:path";
 import type {
 	SqlSessionStorage,
 	SqlSessionStorageClient,
+	SqlSessionStorageResult,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
@@ -22,6 +23,7 @@ import {
 	reserveWrapped,
 	ROW_LEASE_BACKENDS,
 	transcript,
+	until,
 	userTurn,
 } from "./sql-session-lease-fixture";
 
@@ -30,6 +32,7 @@ import {
 
 const ID = "01a1f000-0000-7000-8000-000000000d01";
 const SHORT = { expiryMs: 3000, heartbeatMs: 500 };
+const STALL_LEASE = { expiryMs: 6000, heartbeatMs: 1000 };
 /** An open's wait under {@link SHORT}, as `SESSION_OPEN_CLAIM_WAIT_MS` is one expiry and 5 s. */
 const OPEN_WAIT_MS = SHORT.expiryMs + 5000;
 const GONE = "the holder's process is gone";
@@ -40,7 +43,9 @@ function sessionFile(db: LeaseDb): string {
 
 /** The append combines the opening and held-writer fence in its first round trip. */
 function appendFence(db: LeaseDb): RegExp {
-	return new RegExp(`^BEGIN .*FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = .* FOR SHARE`);
+	return new RegExp(
+		`^BEGIN .*FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = .* FOR (?:KEY )?SHARE`,
+	);
 }
 
 async function append(holder: SqlSessionStorage, file: string, id: string): Promise<void> {
@@ -54,14 +59,61 @@ async function append(holder: SqlSessionStorage, file: string, id: string): Prom
 	}
 }
 
-async function waitForFence(fenced: Promise<void>, written: Promise<unknown>): Promise<void> {
+async function withContentLock(
+	db: LeaseDb,
+	file: string,
+	run: (pid: number, unlock: () => Promise<void>) => Promise<void>,
+): Promise<void> {
+	await using locker = new SQL(db.dsn, { max: 1 });
+	const locked = Promise.withResolvers<number>();
+	const release = Promise.withResolvers<void>();
+	const held = locker.begin(async tx => {
+		const [row] = (await tx.unsafe(`SELECT pg_backend_pid() AS pid FROM ${db.table} WHERE path = $1 FOR UPDATE`, [
+			file,
+		])) as Array<{ pid: number }>;
+		if (!row) throw new Error("the append's content row does not exist");
+		locked.resolve(row.pid);
+		await release.promise;
+	});
+	held.catch((err: unknown) => locked.reject(err));
+	const unlock = async () => {
+		release.resolve();
+		await held;
+	};
+	try {
+		await run(await locked.promise, unlock);
+	} finally {
+		await unlock();
+	}
+}
+
+function waitForContentLock(db: LeaseDb, lockerPid: number, written: Promise<unknown>): Promise<void> {
+	return waitForAppend(
+		until(
+			async () =>
+				(
+					await db.sql(
+						"SELECT 1 FROM pg_catalog.pg_stat_activity WHERE query LIKE 'WITH size AS MATERIALIZED%' " +
+							"AND pg_catalog.strpos(query, @1) > 0 AND @2 = ANY(pg_catalog.pg_blocking_pids(pid))",
+						[db.table, lockerPid],
+					)
+				).length === 1,
+			5000,
+			{ what: "the server to block the append on the fixture's content row" },
+		),
+		written,
+		"the content row lock",
+	);
+}
+
+async function waitForAppend(reached: Promise<void>, written: Promise<unknown>, step: string): Promise<void> {
 	const deadline = Promise.withResolvers<never>();
-	const timer = setTimeout(() => deadline.reject(new Error("the append did not reach its fence")), 5000);
+	const timer = setTimeout(() => deadline.reject(new Error(`the append did not reach ${step}`)), 5000);
 	try {
 		await Promise.race([
-			fenced,
+			reached,
 			written.then(result => {
-				throw new Error("the append completed before reaching its fence", { cause: result });
+				throw new Error(`the append completed before reaching ${step}`, { cause: result });
 			}),
 			deadline.promise,
 		]);
@@ -73,22 +125,31 @@ async function waitForFence(fenced: Promise<void>, written: Promise<unknown>): P
 /** A client whose process dies part-way through a write (see {@link dyingClient}). */
 interface DyingClient {
 	readonly client: SqlSessionStorageClient;
-	/** Resolves once the process died: the fence's answer arrived, and nothing more leaves it. */
+	/** Resolves when the process stops sending statements and receiving answers. */
 	readonly died: Promise<void>;
+	/** Simulate losing a process regardless of which statement is in flight. */
+	die(): void;
+	/** Stop new heartbeat updates and wait for already-sent updates to answer. */
+	stopHeartbeats(): Promise<void>;
 	/** End every wait with an error, and fail every later call at once, so the test can close the store. */
 	bury(): void;
 }
 
 /**
- * `client`, whose process dies once a statement that `fence` matches has been answered: every later
- * statement, reservation and transaction of it waits forever, its connections stay open, and nothing more
- * reaches the database, as when a VM is killed between a write's round trips.
+ * A dead client stops sending statements and receiving answers, but its connections stay open. An
+ * optional match kills it as soon as that statement answers; `die()` can also stop it mid-statement.
  */
-function dyingClient(client: SqlSessionStorageClient, fence: RegExp): DyingClient {
+function dyingClient(client: SqlSessionStorageClient, fence?: RegExp): DyingClient {
 	let dead = false;
 	let buried = false;
 	const died = Promise.withResolvers<void>();
 	const graves: Array<(error: Error) => void> = [];
+	const updates = new Set<Promise<SqlSessionStorageResult>>();
+	let stopBeating = false;
+	const die = () => {
+		dead = true;
+		died.resolve();
+	};
 	const hang = <T>(): Promise<T> => {
 		if (buried) return Promise.reject(new Error(GONE));
 		const grave = Promise.withResolvers<T>();
@@ -98,12 +159,18 @@ function dyingClient(client: SqlSessionStorageClient, fence: RegExp): DyingClien
 	const dying = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		async unsafe(query, values) {
 			if (dead) return hang();
-			const result = await executor.unsafe(query, values);
-			if (fence.test(query)) {
-				dead = true;
-				died.resolve();
+			const heartbeat = query.startsWith("UPDATE ") && query.includes(" SET heartbeat_at = ");
+			if (heartbeat && stopBeating) throw new Error("heartbeat stopped by the test");
+			const answer = executor.unsafe(query, values);
+			if (heartbeat) updates.add(answer);
+			try {
+				const result = await answer;
+				if (dead) return hang();
+				if (fence?.test(query)) die();
+				return result;
+			} finally {
+				if (heartbeat) updates.delete(answer);
 			}
-			return result;
 		},
 	});
 	const { reserve } = reserveWrapped(client, dying);
@@ -116,6 +183,11 @@ function dyingClient(client: SqlSessionStorageClient, fence: RegExp): DyingClien
 			...(reserve ? { reserve: () => (dead ? hang() : reserve()) } : {}),
 		},
 		died: died.promise,
+		die,
+		async stopHeartbeats() {
+			stopBeating = true;
+			await Promise.allSettled(updates);
+		},
 		bury() {
 			buried = true;
 			for (const reject of graves.splice(0)) reject(new Error(GONE));
@@ -145,9 +217,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 				const restarted = await db.open({ lease: SHORT, load: false });
 				// Reproduce a stale lease and an idle transaction at the same instant. Waiting for
 				// natural expiry would let the fixed server drop the lock before this probe.
+				// The aging UPDATE also waits for any heartbeat transaction that has answered but not committed.
+				await dying.stopHeartbeats();
 				await db.ageLease(ID, SHORT.expiryMs + 1);
 				written = append(holder, file, "lost append").catch((err: unknown) => err);
-				await waitForFence(dying.died, written);
+				await waitForAppend(dying.died, written, "the lease fence");
 				const [before] = await db.leases(ID);
 				expect(before?.ageMs).toBeGreaterThan(SHORT.expiryMs);
 				await expect(
@@ -202,7 +276,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 
 		it("keeps a live holder's lease when the server ends its stalled append", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
-			const lease = { expiryMs: 6000, heartbeatMs: 1000 };
+			const lease = STALL_LEASE;
 			const fence = appendFence(db);
 			let gate: GatedClient | undefined;
 			const holder = await db.open({
@@ -225,7 +299,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 				(err: unknown) => err,
 			);
 			try {
-				await waitForFence(gate.paused(), written);
+				await waitForAppend(gate.paused(), written, "the lease fence");
 				const taken = claimant.acquireSessionClaim?.(ID, file, { waitMs: 8000 });
 				await Bun.sleep(6000);
 				gate.open();
@@ -247,6 +321,115 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 				await written;
 				release?.();
 			}
+		}, 60_000);
+
+		it("keeps a live holder's lease through a content row wait followed by idle time before commit", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const file = sessionFile(db);
+			const claimant = await db.open({ lease: STALL_LEASE, load: false });
+			let gate: GatedClient | undefined;
+			const holder = await db.open({
+				lease: STALL_LEASE,
+				wrap: client => {
+					gate = gatedClient(client, /^WITH size AS MATERIALIZED/);
+					return gate.client;
+				},
+			});
+			if (!gate) throw new Error("the holder's client was not wrapped");
+			const stalled = gate;
+			const release = await holder.acquireSessionClaim?.(ID, file);
+			expect(release).toBeFunction();
+			await holder.writeText(file, transcript(ID, "seed for the blocked append"));
+			const [before] = await db.leases(ID);
+			await withContentLock(db, file, async (pid, unlock) => {
+				stalled.close();
+				const written = append(holder, file, "blocked then idle").then(
+					() => null,
+					(err: unknown) => err,
+				);
+				const contender = Promise.withResolvers<(() => void) | null | undefined>();
+				contender.promise.catch(() => undefined);
+				try {
+					await waitForContentLock(db, pid, written);
+					contender.resolve(claimant.acquireSessionClaim?.(ID, file, { waitMs: 8000 }));
+					await Bun.sleep(3000);
+					await unlock();
+					await waitForAppend(stalled.paused(), written, "the idle time before commit");
+					await Bun.sleep(5000);
+					const claim = await contender.promise;
+					const [after] = await db.leases(ID);
+					expect({
+						claim: typeof claim === "function" ? "taken" : claim,
+						holderKept: after?.holder === before?.holder && (after?.ageMs ?? Infinity) < STALL_LEASE.expiryMs,
+					}).toEqual({ claim: null, holderKept: true });
+					stalled.open();
+					expect(await written).toBeInstanceOf(Error);
+				} finally {
+					stalled.open();
+					await unlock();
+					await written;
+					contender.resolve(undefined);
+					(await contender.promise.catch(() => undefined))?.();
+					release?.();
+				}
+			});
+		}, 60_000);
+
+		it("reclaims the session after a dead writer's blocked append finishes and goes idle", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const file = sessionFile(db);
+			const restarted = await db.open({ lease: STALL_LEASE, load: false });
+			let dying: DyingClient | undefined;
+			const holder = await db.open({
+				lease: STALL_LEASE,
+				wrap: client => {
+					dying = dyingClient(client);
+					return dying.client;
+				},
+			});
+			if (!dying) throw new Error("the holder's client was not wrapped");
+			const doomed = dying;
+			expect(await holder.acquireSessionClaim?.(ID, file)).toBeFunction();
+			await holder.writeText(file, transcript(ID, "seed for the dead blocked writer"));
+			const [before] = await db.leases(ID);
+			await withContentLock(db, file, async (pid, unlock) => {
+				const written = append(holder, file, "lost behind the content lock").catch((err: unknown) => err);
+				try {
+					await waitForContentLock(db, pid, written);
+					doomed.die();
+					const waitMs = STALL_LEASE.expiryMs + 5000;
+					const started = performance.now();
+					const taking = restarted.acquireSessionClaim?.(ID, file, { waitMs });
+					taking?.catch(() => undefined);
+					await Bun.sleep(3000);
+					await unlock();
+					const claim = await taking;
+					const [after] = await db.leases(ID);
+					expect({
+						taken: typeof claim,
+						withinWait: performance.now() - started < waitMs,
+						newHolder: after !== undefined && after.holder !== before?.holder,
+					}).toEqual({ taken: "function", withinWait: true, newHolder: true });
+					expect((await db.row(file))?.content).not.toContain("lost behind the content lock");
+					claim?.();
+				} finally {
+					doomed.bury();
+					await unlock();
+					await written;
+				}
+			});
+		}, 60_000);
+
+		it("opens and writes when the lease interval exceeds PostgreSQL's maximum idle timeout", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const holder = await db.open({ lease: { expiryMs: 30 * 24 * 3600 * 1000, heartbeatMs: 10_000 } });
+			const file = sessionFile(db);
+			const release = await holder.acquireSessionClaim?.(ID, file);
+			expect(release).toBeFunction();
+			const data = transcript(ID, "stored with a 30-day lease");
+			await holder.writeText(file, data);
+			expect((await db.row(file))?.content).toBe(data);
+			release?.();
 		}, 60_000);
 
 		// The two connections must reach backends that keep their own login defaults.

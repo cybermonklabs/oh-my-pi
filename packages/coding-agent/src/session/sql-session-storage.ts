@@ -228,10 +228,11 @@ export const SESSION_LEASE_EXPIRY_MS = 30_000;
 export const SESSION_LEASE_HEARTBEAT_MS = 10_000;
 
 /**
- * Bound an idle write that holds the lease fence. Its share lock blocks the holder's own
- * heartbeats. Allow one heartbeat interval between the last good beat and the stall, and
- * one for the first scheduled beat after PostgreSQL ends the write, so the live holder
- * can refresh before its lease expires. If two intervals do not fit, leave one.
+ * Bound how long a dead writer's idle transaction can keep its fence locks.
+ * Keep the lease-based deadline short enough to free those locks before the
+ * lease normally expires, even when the last beat preceded the failure by an
+ * interval. Leave another interval of slack when the lease timings allow it.
+ * Live heartbeats do not wait for these locks.
  */
 export function postgresWriteIdleCapMs({ expiryMs, heartbeatMs }: { expiryMs: number; heartbeatMs: number }): number {
 	const withTwoIntervals = expiryMs - 2 * heartbeatMs;
@@ -821,19 +822,18 @@ interface LeaseQueries {
 	 * PostgreSQL's session lock beside the lease row, keyed by the lease
 	 * table and `@sid` (two tables are two claim domains, so the same session
 	 * id in each takes a different lock): taken exclusively by a claim before
-	 * its statement, shared by a write's fence of a session this store holds
-	 * no claim on. A missing row cannot be locked, so without it a claim's
-	 * insert would not wait for such a write in flight (MySQL's share lock of
-	 * the missing row takes its gap instead, per table already). The key is a
-	 * 32-bit hash: a collision only makes two leases take turns.
+	 * its statement, shared by every write's fence before reading the lease.
+	 * The shared lock makes a claim wait even when there is no row to lock
+	 * (MySQL's share lock takes the gap instead). The key is a 32-bit hash:
+	 * a collision only makes two leases take turns.
 	 */
 	claimLock: Statement | undefined;
 	fenceLock: Statement | undefined;
 	/**
-	 * PostgreSQL's database fence: `@holder`'s lease row of `@sid`,
-	 * share-locked for the rest of the write's transaction, so a takeover's
-	 * update waits for the write to commit and then sees it. MySQL's is
-	 * `nowait`'s `held`.
+	 * PostgreSQL's held fence: read `@holder`'s row of `@sid` under
+	 * `FOR KEY SHARE`, after taking the shared advisory lock. This prevents
+	 * release or sweep from deleting the row but does not block heartbeat
+	 * updates. MySQL's fence is `nowait`'s `held`.
 	 */
 	held: Statement;
 	/**
@@ -845,8 +845,8 @@ interface LeaseQueries {
 	/**
 	 * PostgreSQL: a write's fence statements as an append sends them, in the
 	 * simple query that opens its transaction, which carries no bound value:
-	 * {@link held} for a session this store claimed, else {@link fenceLock}
-	 * then {@link foreign}, with the session id and the holder written in as
+	 * {@link fenceLock} followed by {@link held} or {@link foreign}, with
+	 * the session id and the holder written in as
 	 * string literals. Only the store's own identifiers go in, each checked
 	 * first against its form: `sid` a canonical session id
 	 * (`CANONICAL_SESSION_ID_RE`) and `holder` a holder token
@@ -1229,10 +1229,9 @@ const LEASE_SWEEP_MARKER = "#omp-lease-sweep";
 /** How long a sweep waits for another transaction's lock of its marker row (another store's sweep) before it gives the sweep up. */
 const LEASE_SWEEP_LOCK_BOUND_MS = 2000;
 /**
- * How long a claim statement waits for another transaction's lock of the
- * lease row (the holder's write in flight, share-locked by its fence) when
- * its caller set no wait: PostgreSQL's `lock_timeout` for the claim's
- * transaction; on MySQL and MariaDB how long the claim retries its `NOWAIT`
+ * How long a claim waits on a write in flight if its caller set no wait:
+ * PostgreSQL uses `lock_timeout` for the claim's transaction (including the
+ * advisory lock); on MySQL and MariaDB the claim retries its `NOWAIT`
  * lock of the row, and on MariaDB its insert's `SET STATEMENT
  * innodb_lock_wait_timeout`, in whole seconds. MySQL bounds no `INSERT`: a
  * claim's insert of a new row behind a write in flight from a store that
@@ -1252,8 +1251,8 @@ const LEASE_CLAIM_LOCK_BOUND_MS = 5000;
 const LEASE_FENCE_LOCK_BOUND_MS = 2000;
 /**
  * The PostgreSQL heartbeat's local lock wait and idle-in-transaction bounds.
- * Both leave 1.5 s before a fenced write marks its claim lost, so the server
- * ends a heartbeat that cannot commit before its locks can consume that fence.
+ * A heartbeat gives up promptly behind a conflicting claim, release or
+ * sweep, and cannot keep a row locked if it stalls before COMMIT.
  */
 const LEASE_HEARTBEAT_TRANSACTION_BOUND_MS = 500;
 /** How often a whole transaction whose MySQL or MariaDB `NOWAIT` lock read was refused runs again within its bound. */
@@ -3055,6 +3054,8 @@ function buildLeaseQueries(
 	const lockRow = `SELECT holder, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale FROM ${leases} WHERE session_id = @sid`;
 	const heldRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder = @holder`;
 	const foreignRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder <> @holder AND NOT ${stale("heartbeat_at")}`;
+	const sharedLock = sessionLock("pg_advisory_xact_lock_shared");
+	const heldFence = `${heldRow} FOR KEY SHARE`;
 	// The sweep's marker is due once its heartbeat is over one sweep interval old, or that far ahead of the clock.
 	const sweepDue = (column: string) =>
 		`(${column} < ${now} - ${LEASE_SWEEP_INTERVAL_MS} OR ${column} > ${now} + ${LEASE_SWEEP_INTERVAL_MS})`;
@@ -3103,8 +3104,8 @@ function buildLeaseQueries(
 			sql(`SELECT session_id FROM ${leases} WHERE holder = @holder AND session_id IN (${sessions(count)})`),
 		release: sql(`DELETE FROM ${leases} WHERE session_id = @sid AND holder = @holder`),
 		claimLock: mysql ? undefined : sql(sessionLock("pg_advisory_xact_lock")),
-		fenceLock: mysql ? undefined : sql(sessionLock("pg_advisory_xact_lock_shared")),
-		held: sql(`${heldRow} FOR SHARE`),
+		fenceLock: mysql ? undefined : sql(sharedLock),
+		held: sql(mysql ? `${heldRow} FOR SHARE` : heldFence),
 		foreign: sql(foreignRow),
 		fenceText: mysql
 			? undefined
@@ -3112,9 +3113,7 @@ function buildLeaseQueries(
 					if (!CANONICAL_SESSION_ID_RE.test(sid) || !HOLDER_RE.test(holder)) return undefined;
 					const literal = (template: string): string =>
 						template.replaceAll("@sid", `'${sid}'`).replaceAll("@holder", `'${holder}'`);
-					return claimed
-						? [literal(`${heldRow} FOR SHARE`)]
-						: [literal(sessionLock("pg_advisory_xact_lock_shared")), literal(foreignRow)];
+					return [literal(sharedLock), literal(claimed ? heldFence : foreignRow)];
 				},
 		// MySQL 8 and MariaDB refuse a NOWAIT locking read at once instead of waiting; the store retries it within its
 		// bound. MySQL 8 spells the share lock FOR SHARE NOWAIT, MariaDB LOCK IN SHARE MODE NOWAIT.
@@ -4374,10 +4373,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * frees the session at once.
 	 *
 	 * The release callback itself never waits. `SessionManager.close()` gives
-	 * its claim up before it drains, so writes are still queued, and some in
-	 * flight hold the lease row share-locked: a delete it waited for at once
-	 * would wait on this process's own open transactions, and a delete made
-	 * before the queued writes ran would have the fence refuse them.
+	 * its claim up before it drains. A delete would wait on writes in flight
+	 * that lock the lease row, and a delete before the queued writes ran
+	 * would have the fence refuse them.
 	 */
 	release(
 		claim: LeaseClaim,
@@ -4731,10 +4729,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * `SET LOCAL` (see {@link LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}), so no
 	 * session setting crosses a transaction-mode pool, and the update binds
 	 * the holder token and the session ids. Its row locks can last through the
-	 * runner's COMMIT round trip, but the server ends a stalled transaction
-	 * 1.5 s before a fence would mark its claim lost. A heartbeat whose
-	 * transaction or COMMIT answer is lost (the server ended a stalled one, and
-	 * the runner closed its connection) is a failed beat: it leaves every claim
+	 * runner's COMMIT round trip but do not conflict with a held fence's
+	 * `FOR KEY SHARE`. A heartbeat whose transaction or COMMIT answer is lost
+	 * (the server ended a stalled one and the runner closed its connection)
+	 * is a failed beat: it leaves every claim
 	 * as it is until another database answer proves it held or lost, and the
 	 * next beat runs on a new connection.
 	 */
@@ -4969,13 +4967,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Run `work` in a write transaction behind the database fence, the first
 	 * statements of the transaction: refuse the write unless this store's
 	 * lease row of each claim is still there, and, for a session this store
-	 * holds no claim on, unless no other holder's lease of it is fresh. A
-	 * claimed row stays share-locked until the write commits, so a takeover's
-	 * update of it waits for the write, and its new holder sees it. A session
-	 * this store holds no claim on is share-locked too: on MySQL its missing
-	 * row's gap, on PostgreSQL the session's advisory lock (see `fenceLock`),
-	 * so a claim of it waits for the write and the write never lands after the
-	 * claim. A fence waits at most {@link LEASE_FENCE_LOCK_BOUND_MS} for
+	 * holds no claim on, unless no other holder's lease of it is fresh. On
+	 * PostgreSQL every fence holds a shared advisory lock until the write
+	 * ends, so a claim waits for the write and sees what it committed. A
+	 * held fence also takes `FOR KEY SHARE` to prevent deletion of the lease
+	 * row without blocking heartbeats. On MySQL the fence share-locks the
+	 * row or the gap where it would be, so claims still wait for the write.
+	 * A fence waits at most {@link LEASE_FENCE_LOCK_BOUND_MS} for
 	 * another transaction's lock (a takeover in flight), then refuses the
 	 * write: another process holds the session. On MySQL and MariaDB a fence
 	 * read refused by another transaction's lock throws the whole transaction
@@ -5030,10 +5028,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const { claim, sessionId } = fence;
 			const values = { sid: sessionId, holder: this.#holder };
 			try {
+				if (lease.fenceLock) await run(transaction, lease.fenceLock, values);
 				if (claim) {
 					if ((await this.#lockingRead(transaction, "held", values)).length > 0) continue;
 				} else {
-					if (lease.fenceLock) await run(transaction, lease.fenceLock, values);
 					if ((await this.#lockingRead(transaction, "foreign", values)).length === 0) continue;
 				}
 			} catch (err) {
@@ -5378,9 +5376,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 *    WRITE` otherwise, then `SET LOCAL` of every session setting the
 	 *    store's statements depend on (see `sql-session-postgres-settings.ts`;
 	 *    a store that claims sessions sets a write's
-	 *    `idle_in_transaction_session_timeout` at the lesser of its lease-based
-	 *    cap and the backend's own positive default), then `SAVEPOINT
-	 *    omp_session_work`. These local settings end with the transaction, so
+	 *    `idle_in_transaction_session_timeout` at the least of its lease-based
+	 *    cap, the backend's positive default, and the setting's maximum),
+	 *    then `SAVEPOINT omp_session_work`. These local settings end with the transaction, so
 	 *    the store leaves nothing on the connection either.
 	 *    Every later step runs in the savepoint: an error there aborts only
 	 *    it, so the opening's settings hold until the `ROLLBACK` below.
