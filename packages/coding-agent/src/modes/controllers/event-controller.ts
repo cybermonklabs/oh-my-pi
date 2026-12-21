@@ -29,7 +29,9 @@ import { isNativeRendering, nativePacing } from "@oh-my-pi/pi-tui/native/state";
 import { textContent } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import {
 	asyncJobState,
+	detailsNameJob,
 	isSettledJobFrame,
+	jobCardParks,
 	parksAsBackground,
 	settleWithJobFrame,
 	ToolExecutionComponent,
@@ -78,6 +80,7 @@ import {
 import {
 	assistantHasVisibleContent,
 	assistantUsageIsBilled,
+	buildRunningJobsBlock,
 	splitAssistantMessageToolTimeline,
 } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
@@ -89,6 +92,7 @@ import { createToolCallBlock } from "./tool-call-block";
 import {
 	cfgCompletionNotify,
 	cfgDisplayCacheMissMarker,
+	cfgDisplayCollapseCompacted,
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
 	cfgDisplaySmoothStreaming,
@@ -204,6 +208,15 @@ function renderArgsWithIntent(args: unknown, intent: string | undefined): unknow
 	return { ...args, [INTENT_FIELD]: intent };
 }
 
+/**
+ * Whether the transcript writes compacted history to scrollback before a capped live tail, the view the strip of
+ * running jobs serves ({@link EventController.mountRunningJobs}): the collapsed and native views keep drawing no card
+ * for a running job whose call they do not hold, as they always have.
+ */
+function showsStoredHistory(): boolean {
+	return !cfgDisplayCollapseCompacted.get(settings) && !isNativeRendering();
+}
+
 export class EventController {
 	#lastReadGroup: ReadToolGroupComponent | undefined = undefined;
 	/** Timestamp of the current turn's user prompt; drives the usage row's prompt→yield delta. */
@@ -220,9 +233,18 @@ export class EventController {
 	// reads collapses into one group even across completion boundaries.
 	#lastVisibleBlockCount = 0;
 	#renderedCustomMessages = new Set<string>();
+	/** The custom messages painted from their own `message_start` or IRC event, by object: two messages can share a signature. */
+	#paintedCustomMessages = new WeakSet<object>();
 	#lastIntent: string | undefined = undefined;
 	/** Returned calls parked for their background job's frames ({@link parksAsBackground}). */
 	#backgroundCallIds = new Set<string>();
+	/** The strip's cards after the live tail, by call id: running jobs whose call has no live card ({@link mountRunningJobs}). */
+	#jobCards = new Map<string, ToolExecutionHandle>();
+	/** The strip's rows, by job id: running jobs no frame named at the rebuild ({@link mountRunningJobs}). */
+	#jobRows = new Map<
+		string,
+		{ readonly job: { readonly id: string; readonly agentId?: string }; readonly row: Component }
+	>();
 	/**
 	 * A job's settled frame ({@link isSettledJobFrame}) that landed while its
 	 * call was still executing, keyed by call id: a fast job can settle before
@@ -1232,6 +1254,7 @@ export class EventController {
 		this.#resetReadGroup();
 		this.#lastVisibleBlockCount = 0;
 		this.#renderedCustomMessages.clear();
+		this.#paintedCustomMessages = new WeakSet();
 		this.#lastIntent = undefined;
 		this.#toolTimelineComponents.clear();
 		this.#streamedToolCallIdByIndex.clear();
@@ -1243,6 +1266,8 @@ export class EventController {
 		this.#postToolAssistantComponents.clear();
 		this.#toolReplyBlocks.clear();
 		this.#backgroundCallIds.clear();
+		this.#jobCards.clear();
+		this.#jobRows.clear();
 		this.#settledBeforeReturn.clear();
 		this.#blockingPrompts.clear();
 		this.#waitingToolCalls.clear();
@@ -1458,6 +1483,7 @@ export class EventController {
 				return;
 			}
 			this.#renderedCustomMessages.add(signature);
+			this.#paintedCustomMessages.add(event.message);
 			this.#resetReadGroup();
 			// A directly-invoked `/skill:` or writable-collab custom prompt is the
 			// run's initiating message (user attribution): seed the prompt→yield
@@ -1584,6 +1610,11 @@ export class EventController {
 		}
 	}
 
+	/** Whether the transcript shows `message` already, painted from its own `message_start` or IRC event. */
+	hasPaintedCustomMessage(message: object): boolean {
+		return this.#paintedCustomMessages.has(message);
+	}
+
 	async #handleIrcMessage(event: Extract<AgentSessionEvent, { type: "irc_message" }>): Promise<void> {
 		if (!event.message.display) return;
 		const signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
@@ -1591,6 +1622,7 @@ export class EventController {
 			return;
 		}
 		this.#renderedCustomMessages.add(signature);
+		this.#paintedCustomMessages.add(event.message);
 		this.#resetReadGroup();
 		const components = this.ctx.addMessageToChat(event.message);
 		this.#scheduleIrcExpiry(signature, components);
@@ -2407,7 +2439,112 @@ export class EventController {
 				component.updateResult({ ...event.partialResult, isError }, true, event.toolCallId);
 			}
 			this.ctx.ui.requestRender();
+			return;
 		}
+		const card = this.#jobCards.get(event.toolCallId);
+		if (card === undefined) {
+			// A first frame for a job a row shows takes the row's place, also the job's last one.
+			const replacesRow = this.#takeJobRows(event.partialResult.details);
+			const mounted = showsStoredHistory() && this.#mountJobCard(event, replacesRow);
+			if (mounted || replacesRow) this.ctx.ui.requestRender();
+			return;
+		}
+		if (isSettledJobFrame(event.partialResult.details)) {
+			settleWithJobFrame(card, event.partialResult, event.toolCallId);
+			this.#jobCards.delete(event.toolCallId);
+		} else {
+			card.updateResult(event.partialResult, true, event.toolCallId);
+		}
+		this.ctx.ui.requestRender();
+	}
+
+	/**
+	 * Mounts the strip after a live tail just drawn in the full-history view: a parked card for each background job
+	 * the job snapshot runs whose kept frame names a call no live component owns (the tail drew no card for it, and
+	 * `tail.preserved` keeps none), built from that frame alone, and a row for each running job of a parking tool
+	 * that neither a kept frame nor a stored result the tail holds (`tail.jobDetails`) names, from the job snapshot.
+	 * It reads only the unsettled frames and no stored entry, so a rebuild costs as much as the running calls and
+	 * jobs, whatever the age of their calls. A card or row mounted since the previous strip, by a frame that landed
+	 * while the tail was being drawn, is taken out first.
+	 */
+	mountRunningJobs(tail: { readonly preserved?: ReadonlySet<string>; readonly jobDetails: readonly unknown[] }): void {
+		for (const card of this.#jobCards.values()) this.ctx.chatContainer.removeChild(card);
+		for (const { row } of this.#jobRows.values()) this.ctx.chatContainer.removeChild(row);
+		this.#jobCards.clear();
+		this.#jobRows.clear();
+		if (!showsStoredHistory()) return;
+		const session = this.ctx.viewSession;
+		const running = session.getAsyncJobSnapshot?.()?.running ?? [];
+		const frames = session.unsettledToolExecutionUpdates?.() ?? [];
+		for (const frame of frames) {
+			if (this.ctx.pendingTools.has(frame.toolCallId) || tail.preserved?.has(frame.toolCallId)) continue;
+			// A view of a session homed on a worker keeps the frames it was sent, and the worker sends none for a job
+			// that ended while its session was away from its agent (a compaction), so the snapshot decides.
+			if (running.some(job => detailsNameJob(frame.partialResult?.details, job))) this.#mountJobCard(frame);
+		}
+		const named = [...frames.map(frame => frame.partialResult?.details), ...tail.jobDetails];
+		for (const job of running) {
+			if (!jobCardParks(job.type) || named.some(details => detailsNameJob(details, job))) continue;
+			const row = buildRunningJobsBlock([job]);
+			this.ctx.chatContainer.addChild(row);
+			this.#jobRows.set(job.id, { job, row });
+		}
+	}
+
+	/**
+	 * Takes out the rows of the jobs that no longer run, once every event already sent has been handled
+	 * ({@link runSerialized}): a job's last frame, sent before the job settles, takes its row first. Called as each
+	 * job settles, since a job consumed in the foreground (`wait`) or cancelled delivers no result, and a job with no
+	 * frame sends nothing else that names it.
+	 */
+	settleJobRows(): void {
+		if (this.#jobRows.size === 0) return;
+		void this.runSerialized(async () => {
+			const running = new Set((this.ctx.viewSession.getAsyncJobSnapshot?.()?.running ?? []).map(job => job.id));
+			const ended = [...this.#jobRows.keys()].filter(id => !running.has(id));
+			if (ended.length > 0 && this.#takeJobRows(undefined, ended)) this.ctx.ui.requestRender();
+		});
+	}
+
+	/** Takes out the rows of the jobs `details` name, or `jobIds` lists; whether it took any. */
+	#takeJobRows(details: unknown, jobIds?: readonly string[]): boolean {
+		let took = false;
+		for (const [id, { job, row }] of this.#jobRows) {
+			if (!(jobIds?.includes(id) ?? detailsNameJob(details, job))) continue;
+			this.ctx.chatContainer.removeChild(row);
+			this.#jobRows.delete(id);
+			took = true;
+		}
+		return took;
+	}
+
+	/**
+	 * Mounts a strip card for `frame`, a frame of a call with no live card: parked for a running job, or settled
+	 * for a job's last frame where it replaces the job's row (`replacesRow`). Whether it mounted one.
+	 */
+	#mountJobCard(frame: Extract<AgentSessionEvent, { type: "tool_execution_update" }>, replacesRow = false): boolean {
+		const details = frame.partialResult?.details;
+		const running = parksAsBackground(frame.toolName, details);
+		if (!running && !(replacesRow && isSettledJobFrame(details))) return false;
+		const tool = this.ctx.viewSession.getToolByName(frame.toolName);
+		const component = createToolCallBlock(this.ctx, {
+			name: toolRenderName(frame.toolName, tool),
+			args: frame.args,
+			tool,
+			id: frame.toolCallId,
+			cwd: this.ctx.viewSession.sessionManager.getCwd(),
+		});
+		component.setArgsComplete(frame.toolCallId);
+		component.setExpanded(this.ctx.toolOutputExpanded);
+		this.ctx.chatContainer.addChild(component);
+		if (!running) {
+			settleWithJobFrame(component, frame.partialResult, frame.toolCallId);
+			return true;
+		}
+		component.updateResult(frame.partialResult, true, frame.toolCallId);
+		component.parkAsBackground();
+		this.#jobCards.set(frame.toolCallId, component);
+		return true;
 	}
 
 	#settleHeldCompletionIfPresent(toolCallId: string, component: ToolExecutionHandle): void {

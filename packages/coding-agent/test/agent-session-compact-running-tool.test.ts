@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentEvent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager, type AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -30,8 +31,14 @@ describe("session transitions while a tool runs", () => {
 		tempDir.removeSync();
 	});
 
-	/** Start a turn whose only tool call settles when the turn is aborted, like `wait` on a long job. */
-	async function startRunningTool(toolName = "wait") {
+	/**
+	 * Start a turn whose only tool call reports progress and settles when the turn is aborted, like `wait` on a long
+	 * job. `duringCompaction` runs inside a compaction, while the session is away from its agent.
+	 */
+	async function startRunningTool(
+		toolName = "wait",
+		options: { asyncJobManager?: AsyncJobManagerApi; duringCompaction?: () => Promise<void> } = {},
+	) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic model");
 		const toolStarted = Promise.withResolvers<void>();
@@ -40,7 +47,8 @@ describe("session transitions while a tool runs", () => {
 			label: "Wait",
 			description: "Waits until aborted",
 			parameters: type({}),
-			execute: async (_id, _params, signal) => {
+			execute: async (_id, _params, signal, onUpdate) => {
+				onUpdate?.({ content: [{ type: "text", text: "waiting" }], details: {} });
 				toolStarted.resolve();
 				const aborted = Promise.withResolvers<void>();
 				signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
@@ -61,15 +69,18 @@ describe("session transitions while a tool runs", () => {
 		const runtime = new ExtensionRuntime();
 		const extension = await loadExtensionFromFactory(
 			pi => {
-				pi.on("session_before_compact", async event => ({
-					compaction: {
-						summary: "compacted",
-						shortSummary: undefined,
-						firstKeptEntryId: event.preparation.firstKeptEntryId,
-						tokensBefore: event.preparation.tokensBefore,
-						details: {},
-					},
-				}));
+				pi.on("session_before_compact", async event => {
+					await options.duringCompaction?.();
+					return {
+						compaction: {
+							summary: "compacted",
+							shortSummary: undefined,
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+							details: {},
+						},
+					};
+				});
 			},
 			tempDir.path(),
 			new EventBus(),
@@ -89,6 +100,7 @@ describe("session transitions while a tool runs", () => {
 			modelRegistry,
 			toolRegistry: new Map([[waitTool.name, waitTool]]),
 			extensionRunner: new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry),
+			asyncJobManager: options.asyncJobManager,
 		});
 
 		const prompt = session.prompt("wait for the job");
@@ -133,6 +145,54 @@ describe("session transitions while a tool runs", () => {
 		await sessionManager.flush();
 
 		expect(await persistedCallEntries(sessionFile)).toEqual(["assistant"]);
+	});
+
+	it("drops the frames of a call the compaction aborted and of a job that ended during it, and keeps a running job's", async () => {
+		const manager = new AsyncJobManager({});
+		const job = (label: string) => {
+			const done = Promise.withResolvers<string>();
+			return { id: manager.register("task", label, () => done.promise), done };
+		};
+		const ending = job("ENDING");
+		const running = job("RUNNING");
+		const frame = (toolCallId: string, jobId: string, state: "running" | "completed"): AgentEvent => ({
+			type: "tool_execution_update",
+			toolCallId,
+			toolName: "task",
+			args: {},
+			partialResult: {
+				content: [{ type: "text", text: `Task ${state}` }],
+				details: { async: { state, jobId, type: "task" } },
+			},
+		});
+		const { active, prompt } = await startRunningTool("wait", {
+			asyncJobManager: manager,
+			duringCompaction: async () => {
+				session?.agent.emitExternalEvent(frame("ending-call", ending.id, "completed"));
+				ending.done.resolve("done");
+				await manager.getJob(ending.id)?.promise;
+			},
+		});
+		try {
+			const kept = () => active.activeToolExecutionUpdates().map(update => update.toolCallId);
+			const unsettled = () => active.unsettledToolExecutionUpdates().map(update => update.toolCallId);
+			// The loop hands a tool's progress to the session from its event stream, after the tool reported it.
+			const deadline = Date.now() + 5_000;
+			while (!kept().includes(CALL_ID) && Date.now() < deadline) await Bun.sleep(5);
+			active.agent.emitExternalEvent(frame("ending-call", ending.id, "running"));
+			active.agent.emitExternalEvent(frame("running-call", running.id, "running"));
+			const before = unsettled();
+			await active.compact();
+			await prompt;
+			expect({ before, after: unsettled(), kept: kept() }).toEqual({
+				before: [CALL_ID, "ending-call", "running-call"],
+				after: ["running-call"],
+				kept: ["running-call"],
+			});
+		} finally {
+			running.done.resolve("done");
+			await manager.dispose();
+		}
 	});
 
 	it("keeps the interrupted tool's result in the old session on /new", async () => {

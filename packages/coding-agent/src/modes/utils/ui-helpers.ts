@@ -48,10 +48,11 @@ import {
 import { ReplyWriteComponent, replyDisplayMessage, toolResultReplies } from "@oh-my-pi/pi-tui/chat/reply-write";
 import { SkillMessageComponent } from "@oh-my-pi/pi-tui/chat/skill-message";
 import { StrippedToolCallsPlaceholder } from "@oh-my-pi/pi-tui/chat/stripped-tool-calls-placeholder";
-import { imageContent, isUserRequestEntry, textContent } from "@oh-my-pi/pi-tui/chat/transcript-entry";
+import { imageContent, textContent } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import { messageBlock, PresentedBlock } from "@oh-my-pi/pi-tui/chat/transcript-presentation";
 import { ToolActivityContainer } from "@oh-my-pi/pi-tui/chrome/tool-activity";
 import {
+	detailsNameJob,
 	isSettledJobFrame,
 	parksAsBackground,
 	settleWithJobFrame,
@@ -81,6 +82,7 @@ import type {
 	ShowStatusOptions,
 } from "../../modes/types";
 import { extractVisibleAssistantText } from "../rpc/rpc-live";
+import { holdsPresentedCustomMessage, opensUserTurnAsCustomMessage } from "../../session/cold-message";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
 import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
@@ -118,11 +120,23 @@ import {
 	cfgComposerRecallClearedDrafts,
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
+	cfgDisplayHistoryReplayMessages,
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
 	cfgTerminalShowImages,
 } from "../settings";
 import { cfgReadToolResultPreview } from "../../tools/settings";
+
+/**
+ * Whether `entry` opens a turn the history replay and the live tail cut at: a turn start
+ * ({@link isTurnStartEntry}) a person's request makes, which a custom message is only as a
+ * user-initiated turn ({@link opensUserTurnAsCustomMessage}). It reads only the fields an older entry
+ * keeps in memory (its type, a message's role) and a custom message's kind from its mark, so a walk
+ * over a long history reads no record back from the session store.
+ */
+function opensUserTurn(entry: SessionEntry): boolean {
+	return isTurnStartEntry(entry) && (entry.type !== "custom_message" || opensUserTurnAsCustomMessage(entry));
+}
 
 const TRANSCRIPT_RENDER_CHUNK_MESSAGES = 32;
 const TRANSCRIPT_RENDER_CHUNK_MS = 8;
@@ -151,18 +165,6 @@ const HISTORICAL_OPEN_BLOCK_LIMIT = 256;
  * durable in the session file and reach the display on the next rebuild.
  */
 const TRANSCRIPT_REPLAY_MAX_ATTEMPTS = 5;
-/**
- * Custom message types {@link UiHelpers.addMessageToChat} wraps in a
- * {@link PresentedBlock}, so the transcript presenters draw them (see
- * `TranscriptBlock`'s `message` blocks).
- */
-const PRESENTED_CUSTOM_TYPES: ReadonlySet<string> = new Set([
-	"async-result",
-	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
-	LAUNCH_COMPLETION_MESSAGE_TYPE,
-	SKILL_PROMPT_MESSAGE_TYPE,
-	"advisor",
-]);
 /**
  * Stands in for a prompt in the stored history that a reply in the live tail
  * reacts to: the reply drops its reaction, which the history replay draws on
@@ -592,11 +594,15 @@ export class UiHelpers {
 		}
 	}
 
-	/** Reconstruct and retire the prefix independently of the live component tree. */
+	/**
+	 * Reconstruct and retire the prefix independently of the live component tree. `limit` bounds the
+	 * stored messages it reads back ({@link #historyReplayStart}); 0 replays the whole history.
+	 */
 	#createHistoricalReplay(
 		tail: SessionContext,
 		generation: number,
 		onFailure?: (error: unknown) => void,
+		limit: number = cfgDisplayHistoryReplayMessages.get(settings),
 	): HistoricalReplay {
 		const session = this.ctx.viewSession;
 		const container = new TranscriptContainer();
@@ -618,7 +624,7 @@ export class UiHelpers {
 		const historicalSession = new Proxy(session, {
 			get(target, key) {
 				if (key === "isStreaming") return false;
-				if (key === "activeToolExecutionUpdates") return () => [];
+				if (key === "toolExecutionUpdate") return () => undefined;
 				if (key === "getAsyncJobSnapshot") return () => ({ running: [] });
 				if (sessionFields.has(key)) return sessionFields.get(key);
 				const value = Reflect.get(target, key, target);
@@ -691,6 +697,7 @@ export class UiHelpers {
 				collapseCompactedHistory: false,
 				includeTranscriptEntryIds: true,
 				keepInFlightToolCalls: session.isStreaming,
+				transcriptFromEntryId: this.#historyReplayStart(tail, limit),
 			});
 			const end = prefixEnd(full);
 			if (end === undefined || end < 0)
@@ -858,6 +865,28 @@ export class UiHelpers {
 		return resetAt >= 0 ? resetAt : tail.messages.length === 0 ? branch.length : 0;
 	}
 
+	/**
+	 * The entry the history replay before `tail` starts at when its stored history holds more than
+	 * `limit` messages: the first entry of the newest turn that leaves at least `limit` messages before
+	 * the tail, so the replay opens on a prompt. `undefined` replays the whole history (no limit, or no
+	 * more history than it). The walk reads only fields an older entry keeps in memory ({@link opensUserTurn});
+	 * a message body is read back from the store only for the entries the replay then writes.
+	 */
+	#historyReplayStart(tail: SessionContext, limit: number): string | undefined {
+		if (!(limit > 0)) return undefined;
+		const branch = this.ctx.viewSession.sessionManager.getBranch?.() ?? [];
+		const end = this.#storedHistoryEnd(tail, branch);
+		let messages = 0;
+		for (let index = end - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (entry.type === "message" || entry.type === "custom_message") messages++;
+			if (messages >= limit && opensUserTurn(entry)) {
+				return entry.id;
+			}
+		}
+		return undefined;
+	}
+
 	/** Whether an entry of the stored history the configured replay writes matches. */
 	#storedHistoryHas(match: (entry: SessionEntry) => boolean): boolean {
 		const tail = this.#historicalTail;
@@ -886,17 +915,18 @@ export class UiHelpers {
 	 * block when `undefined`). The journal holds three kinds: a tool call, found
 	 * by its result's `toolCallId`; a `!`/`$` run; and a custom message of a type
 	 * {@link addMessageToChat} wraps in a presented block
-	 * ({@link PRESENTED_CUSTOM_TYPES}), recorded as a `message` entry or, when
+	 * ({@link holdsPresentedCustomMessage}), recorded as a `message` entry or, when
 	 * sent while idle, a `custom_message` entry. The last two are named by their
 	 * decimal timestamp. The walk reads only fields cold entries keep in memory
-	 * (`role`, `toolCallId`, `customType`, the message and entry timestamps), so
-	 * it reads no record back; a custom message not displayed still counts.
+	 * (`role`, `toolCallId`, the message and entry timestamps) and a custom
+	 * message's kind from its mark, so it reads no record back; a custom message
+	 * not displayed still counts.
 	 */
 	storedHistoryHoldsPresentedBlock(ids?: ReadonlySet<string>): boolean {
 		const named = (timestamp: number) => ids === undefined || ids.has(String(timestamp));
 		return this.#storedHistoryHas(entry => {
 			if (entry.type === "custom_message") {
-				return PRESENTED_CUSTOM_TYPES.has(entry.customType) && named(new Date(entry.timestamp).getTime());
+				return holdsPresentedCustomMessage(entry) && named(new Date(entry.timestamp).getTime());
 			}
 			if (entry.type !== "message") return false;
 			const message = entry.message;
@@ -905,7 +935,7 @@ export class UiHelpers {
 					return ids === undefined || ids.has(message.toolCallId);
 				case "custom":
 				case "hookMessage":
-					return PRESENTED_CUSTOM_TYPES.has(message.customType) && named(message.timestamp);
+					return holdsPresentedCustomMessage(entry) && named(message.timestamp);
 				case "bashExecution":
 				case "pythonExecution":
 					return named(message.timestamp);
@@ -916,75 +946,26 @@ export class UiHelpers {
 	}
 
 	/**
-	 * Where the turn of the earliest call before `tail`'s first entry whose
-	 * background job still runs starts (its prompt, the boundary the kept region
-	 * trims to; the call's own reply without one), or `undefined`. Outside the
-	 * native view only a `task` call parks for its job ({@link parksAsBackground}),
-	 * so the walk reads back the details of those results alone, and nothing
-	 * while no job runs.
-	 */
-	#earliestRunningJobTurnBehind(tail: SessionContext): string | undefined {
-		const session = this.ctx.viewSession;
-		const running = new Set((session.getAsyncJobSnapshot?.()?.running ?? []).map(job => job.id));
-		const framed = new Set((session.activeToolExecutionUpdates?.() ?? []).map(update => update.toolCallId));
-		if (running.size === 0 && framed.size === 0) return undefined;
-		const branch = session.sessionManager.getBranch?.() ?? [];
-		const end = this.#storedHistoryEnd(tail, branch);
-		let turnStartId: string | undefined;
-		let assistantId: string | undefined;
-		for (let index = 0; index < end; index++) {
-			const entry = branch[index]!;
-			if (isTurnStartEntry(entry) && (entry.type !== "custom_message" || isUserRequestEntry(entry))) {
-				turnStartId = entry.id;
-				assistantId = undefined;
-				continue;
-			}
-			if (entry.type !== "message") continue;
-			const message = entry.message;
-			if (message.role === "assistant") assistantId ??= entry.id;
-			if (message.role !== "toolResult" || message.toolName !== "task" || assistantId === undefined) continue;
-			if (!parksAsBackground(message.toolName, message.details)) continue;
-			const jobId = (message.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
-			if (framed.has(message.toolCallId) || (jobId !== undefined && running.has(jobId))) {
-				return turnStartId ?? assistantId;
-			}
-		}
-		return undefined;
-	}
-
-	/**
 	 * The transcript the live chat renders. With `showHistory` it is the tail
-	 * after the stored history the replay writes: from the latest compaction's
-	 * kept region, or from the earliest call behind it whose background job
-	 * still runs, so that card stays live and its job's later frames settle it
-	 * in place, as the release kept it parked; once the job has ended, the next
-	 * rebuild puts the call back behind the cut. Without, the collapsed or whole
-	 * transcript as `collapseCompacted` says.
+	 * after the stored history the replay writes, from the latest compaction's
+	 * kept region, whatever background jobs run: a running job whose call lies
+	 * behind the cut keeps its card in the strip after the tail
+	 * ({@link mountRunningJobCard}). Without, the collapsed or whole transcript
+	 * as `collapseCompacted` says.
 	 */
 	buildLiveTranscriptContext(
 		showHistory: boolean,
 		options: { collapseCompacted: boolean; keepInFlightToolCalls?: boolean },
 	): SessionContext {
-		const build = (liveFromEntryId?: string) =>
-			this.ctx.viewSession.buildTranscriptSessionContext({
-				collapseCompactedHistory: options.collapseCompacted || showHistory,
-				...(options.keepInFlightToolCalls !== undefined
-					? { keepInFlightToolCalls: options.keepInFlightToolCalls }
-					: {}),
-				...(showHistory
-					? {
-							includeTranscriptEntryIds: true,
-							keptCompactionDividers: true,
-							...(liveFromEntryId !== undefined ? { liveFromEntryId } : {}),
-						}
-					: {}),
-			});
-		const tail = build();
-		if (!showHistory) return tail;
-		const liveFrom = this.#earliestRunningJobTurnBehind(tail);
-		const live = liveFrom === undefined ? tail : build(liveFrom);
-		this.#noteStoredPromptReaction(live);
-		return live;
+		const tail = this.ctx.viewSession.buildTranscriptSessionContext({
+			collapseCompactedHistory: options.collapseCompacted || showHistory,
+			...(options.keepInFlightToolCalls !== undefined
+				? { keepInFlightToolCalls: options.keepInFlightToolCalls }
+				: {}),
+			...(showHistory ? { includeTranscriptEntryIds: true, keptCompactionDividers: true } : {}),
+		});
+		if (showHistory) this.#noteStoredPromptReaction(tail);
+		return tail;
 	}
 
 	/**
@@ -1063,7 +1044,6 @@ export class UiHelpers {
 	): Generator<ReadonlySet<Component> | null, void, void> {
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		this.ctx.pendingTools.clear();
-		const activeToolExecutionUpdates = this.ctx.viewSession.activeToolExecutionUpdates?.() ?? [];
 		const runningAsyncJobs = this.ctx.viewSession.getAsyncJobSnapshot?.()?.running ?? [];
 		// Reseed the cache-invalidation baseline: this rebuild re-derives every
 		// turn's marker from usage, and the last turn becomes the live baseline.
@@ -1166,6 +1146,9 @@ export class UiHelpers {
 		// (not finalized) so replayed and live frames still route to the card;
 		// the ids are handed back to the controller after the loop (#10447).
 		const backgroundCallIds = new Set<string>();
+		// The stored results of the live tail's job calls still running by their own account: a running job one of
+		// them names has its card in the tail, so the strip after it draws no row for that job.
+		const tailJobDetails: unknown[] = [];
 		// The blocks later messages can still change or remove; a historical
 		// replay retires only the blocks above the earliest of them. A pending
 		// usage row and a read result without a group append below every block,
@@ -1373,6 +1356,9 @@ export class UiHelpers {
 					? turnElapsedMs(turnStartedAt, message)
 					: undefined;
 			} else if (message.role === "toolResult") {
+				if (!options.historical && parksAsBackground(message.toolName, message.details)) {
+					tailJobDetails.push(message.details);
+				}
 				if (options.preservedLiveToolCallIds?.has(message.toolCallId)) continue;
 				const pendingReadComponent = this.ctx.pendingTools.get(message.toolCallId);
 				// Mirror the call side: resolve the wire toolName through the registry
@@ -1432,13 +1418,17 @@ export class UiHelpers {
 				// Match tool results to pending tool components
 				const component = this.ctx.pendingTools.get(message.toolCallId);
 				if (component) {
-					const jobId = (message.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
-					const frame = activeToolExecutionUpdates.find(
-						event => event.toolCallId === message.toolCallId,
-					)?.partialResult;
+					const frame = this.ctx.viewSession.toolExecutionUpdate?.(message.toolCallId)?.partialResult;
+					// Only the live tail parks a card: on its job's kept frame, or on its stored result while a job
+					// it names runs. The history replay writes the call's stored state, settled by a final frame, and
+					// the strip after the tail holds the live card of a running job whose call it does not draw
+					// ({@link EventController.mountRunningJobs}).
 					const isBackground =
 						parksAsBackground(message.toolName, message.details) &&
-						(frame !== undefined || runningAsyncJobs.some(job => job.id === jobId));
+						(frame !== undefined
+							? options.historical !== true || isSettledJobFrame(frame.details)
+							: options.historical !== true &&
+								runningAsyncJobs.some(job => detailsNameJob(message.details, job)));
 					const settled = isBackground && isSettledJobFrame(frame?.details);
 					// A background job call's persisted result is only its "still running"
 					// snapshot; the job's latest frame supersedes it. Until that frame
@@ -1540,6 +1530,12 @@ export class UiHelpers {
 		// (#10447). Membership is re-checked against `pendingTools`.
 		if (backgroundCallIds.size > 0) {
 			this.ctx.eventController?.markBackgroundCalls(backgroundCallIds);
+		}
+		if (!options.historical) {
+			this.ctx.eventController?.mountRunningJobs({
+				preserved: options.preservedLiveToolCallIds,
+				jobDetails: tailJobDetails,
+			});
 		}
 		// The idle recap is journaled only in history.db, never in the session file, so a replay
 		// (resume, /restart, rebuild) would drop it. Re-show the newest one while the conversation
@@ -1692,9 +1688,14 @@ export class UiHelpers {
 		const generation = this.#replayGeneration;
 		const epoch = this.#liveTailEpoch;
 		let failure: unknown;
-		const replay = this.#createHistoricalReplay(tail, generation, error => {
-			failure = error ?? new Error("History replay failed");
-		});
+		const replay = this.#createHistoricalReplay(
+			tail,
+			generation,
+			error => {
+				failure = error ?? new Error("History replay failed");
+			},
+			0,
+		);
 		const rows: string[] = [];
 		try {
 			for (;;) {

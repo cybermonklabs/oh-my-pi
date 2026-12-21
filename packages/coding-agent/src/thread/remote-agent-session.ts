@@ -43,6 +43,7 @@
  */
 import { type AgentMessage, type AgentTool, ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import { callsSettledUnseen, isSettledJobFrame } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
@@ -200,6 +201,7 @@ function emptyViewState(): SessionViewState {
 		builtInTools: [],
 		pendingToolResults: [],
 		runToolCallIds: [],
+		toolCallsSettledUnseen: 0,
 		systemPrompt: [],
 		skills: [],
 		rules: null,
@@ -408,6 +410,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	#builtInTools = new Set<string>();
 	#runToolCallIds = new Set<string>();
 	readonly #activeUpdates = new Map<string, ToolExecutionUpdateEvent>();
+	/** The calls of {@link #activeUpdates} whose newest update is no background job's last frame. */
+	readonly #unsettledUpdates = new Set<string>();
 	#entries: SessionEntry[] = [];
 	readonly #entryIndex = new SessionEntryIndex();
 	/**
@@ -691,6 +695,21 @@ export class RemoteAgentSession implements AgentViewSession {
 		return [...this.#activeUpdates.values()];
 	}
 
+	unsettledToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[] {
+		return [...this.#unsettledUpdates].flatMap(id => this.#activeUpdates.get(id) ?? []);
+	}
+
+	toolExecutionUpdate(toolCallId: string): ToolExecutionUpdateEvent | undefined {
+		return this.#activeUpdates.get(toolCallId);
+	}
+
+	/** Keeps `update` as its call's newest, and whether the call is still unsettled. */
+	#keepUpdate(update: ToolExecutionUpdateEvent): void {
+		this.#activeUpdates.set(update.toolCallId, update);
+		if (isSettledJobFrame(update.partialResult?.details)) this.#unsettledUpdates.delete(update.toolCallId);
+		else this.#unsettledUpdates.add(update.toolCallId);
+	}
+
 	settleInFlightMessagePersistence(): Promise<void> {
 		if (this.#closed !== undefined) return Promise.resolve();
 		return this.#command("settleInFlightMessagePersistence");
@@ -705,6 +724,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			includeTranscriptEntryIds: options?.includeTranscriptEntryIds,
 			keptCompactionDividers: options?.keptCompactionDividers,
 			liveFromEntryId: options?.liveFromEntryId,
+			transcriptFromEntryId: options?.transcriptFromEntryId,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
 		});
@@ -1081,7 +1101,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#view = state;
 		this.#pruneSettled(state.restorableQueue);
 		this.#activeUpdates.clear();
-		for (const update of state.activeToolExecutionUpdates) this.#activeUpdates.set(update.toolCallId, update);
+		this.#unsettledUpdates.clear();
+		for (const update of state.activeToolExecutionUpdates) this.#keepUpdate(update);
 		if (entries) this.applyEntries(entries);
 		this.#entryIndex.setLeaf(state.leafId);
 		this.#syncViewDerived(state);
@@ -1094,7 +1115,26 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#view = { ...this.#view, ...patch };
 		if (patch.restorableQueue) this.#pruneSettled(patch.restorableQueue);
 		if (patch.leafId !== undefined) this.#entryIndex.setLeaf(patch.leafId);
+		if (patch.toolCallsSettledUnseen !== undefined) this.#settleUnseenUpdates();
 		this.#syncViewDerived(patch);
+	}
+
+	/**
+	 * Drops the frames the worker session dropped as it came back to its agent: the forwarded stream carried none of
+	 * the events it missed, so this mirror holds the same stale frames, which the same rule finds from the worker's
+	 * executing calls (sent in the state patch before this view patch) and the job manager both sides read.
+	 */
+	#settleUnseenUpdates(): void {
+		const settled = callsSettledUnseen(
+			this.#unsettledUpdates,
+			id => this.#activeUpdates.get(id),
+			this.#pendingToolCalls,
+			this.getAsyncJobSnapshot()?.running ?? [],
+		);
+		for (const id of settled) {
+			this.#unsettledUpdates.delete(id);
+			this.#activeUpdates.delete(id);
+		}
 	}
 
 	/** Bridge only: apply an entry-list change; locally appended entries give way to the worker's. */
@@ -1206,10 +1246,11 @@ export class RemoteAgentSession implements AgentViewSession {
 				}
 				return;
 			case "tool_execution_update":
-				this.#activeUpdates.set(event.toolCallId, event);
+				this.#keepUpdate(event);
 				return;
 			case "tool_execution_end":
 				this.#activeUpdates.delete(event.toolCallId);
+				this.#unsettledUpdates.delete(event.toolCallId);
 				return;
 		}
 	}
