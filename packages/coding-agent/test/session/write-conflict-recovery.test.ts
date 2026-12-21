@@ -1831,3 +1831,57 @@ describe("a close after an OMP_SESSION_EXCLUSIVE=1 stop that left a rewrite owed
 		}
 	});
 });
+
+describe("a close that owes an in-place edit after a recovery took in another writer's append", () => {
+	for (const closeWrite of ["lands", "fails"] as const) {
+		it(`${closeWrite === "lands" ? "writes the edit whole" : "rejects when its own write of the edit fails too"} at close, after the rewrite's retry failed`, async () => {
+			using dir = TempDir.createSync("@omp-close-owed-foreign-");
+			const file = await paddedSession(dir);
+			const storage = new FileSessionStorage();
+			const ours = await open(file, storage);
+			const theirs = await open(file, new FileSessionStorage());
+			const theirTurn = theirs.appendMessage(userTurn("their turn"));
+			await theirs.close();
+			const pad = ours.getEntries().find(entry => entry.type === "custom" && entry.customType === "a-pad")!;
+			ours.updateEntryBody(pad.id, entry => {
+				if (entry.type === "custom") entry.data = { pad: "edited in place" };
+			});
+			// The rewrite meets their append and takes it in with the file, whose body this manager no longer knows
+			// whole; its retry fails, and so does close's write when `closeWrite` says so.
+			const publish = storage.writeLinesAtomic.bind(storage);
+			let publishes = 0;
+			vi.spyOn(storage, "writeLinesAtomic").mockImplementation(async (fpath, lines, options) => {
+				publishes++;
+				if (publishes === 2 || (publishes === 3 && closeWrite === "fails")) {
+					throw Object.assign(new Error("EIO: synthetic publish failure"), { code: "EIO" });
+				}
+				return publish(fpath, lines, options);
+			});
+			const rewrite = await ours.rewriteEntries().then(
+				() => "resolved",
+				(error: unknown) => (error instanceof Error ? error.message : "rejected"),
+			);
+			const tookTheirs = ours.getEntry(theirTurn) !== undefined;
+			const closed = await ours.close().then(
+				() => "resolved",
+				() => "rejected",
+			);
+
+			expect({
+				rewrite,
+				tookTheirs,
+				publishes,
+				closed,
+				edited: fs.readFileSync(file, "utf8").includes("edited in place"),
+				storedTheirs: recordedIds(file).includes(theirTurn),
+			}).toEqual({
+				rewrite: "EIO: synthetic publish failure",
+				tookTheirs: true,
+				publishes: 3,
+				closed: closeWrite === "lands" ? "resolved" : "rejected",
+				edited: closeWrite === "lands",
+				storedTheirs: true,
+			});
+		});
+	}
+});

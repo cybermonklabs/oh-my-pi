@@ -2412,6 +2412,12 @@ export class SessionManager {
 	 */
 	#heldRevision: number | undefined;
 	/**
+	 * The highest {@link #wantedRevision} a body of this manager's that landed carried, or a read proved a file holds
+	 * ({@link #adopt}): a change counted past it is one no file holds yet ({@link #changeOwed}), also after the file
+	 * turned into one whose whole body this manager does not know.
+	 */
+	#landedRevision = 0;
+	/**
 	 * {@link #heldRevision} and {@link #wantedRevision} when the only rewrite owed was the one a load owes: a
 	 * migration, a torn or malformed record, or a sanitize ({@link #oweLoadRewrite}).
 	 */
@@ -3669,6 +3675,14 @@ export class SessionManager {
 		return this.#heldRevision !== this.#wantedRevision || this.#expected.at(this.#sessionFile) === undefined;
 	}
 
+	/**
+	 * A change no append carries (an in-place edit, a header or title change its slot could not take, a restore, a
+	 * republish a recovery owes) is counted past every revision a body of this manager's that landed carried.
+	 */
+	get #changeOwed(): boolean {
+		return this.#wantedRevision > this.#landedRevision;
+	}
+
 	/** The session file starts with a title slot, which a title change then writes in place. */
 	get #hasTitleSlot(): boolean {
 		return this.#expected.at(this.#sessionFile)?.titleSlot === true;
@@ -3696,20 +3710,20 @@ export class SessionManager {
 	}
 
 	/**
-	 * Whether a close must write the wanted state whole: the file holds a body of this manager's
-	 * ({@link #fileIsCurrent}) that lacks a change no append carries (an in-place edit, a title its slot could not
-	 * take, a restore), which nothing writes once the session is closed. A file that never landed, or holds a body this
-	 * manager does not know whole, needs a republish, which a close does not make, as it makes none for missing
-	 * entries. The rewrite a load alone owes waits: the next load owes it again, so closing a session that was only
-	 * read writes nothing, and never moves one another process holds to a sibling.
+	 * Whether a close must write the wanted state whole: a change no append carries is owed ({@link #changeOwed}),
+	 * which nothing writes once the session is closed, whether or not the file still holds a body of this manager's (a
+	 * recovery that took in another writer's entries, or a restore that dropped some, leaves one it does not know
+	 * whole). A file that never landed, with no change owed, waits for the next writer as missing entries do. The
+	 * rewrite a load alone owes waits: the next load owes it again, so closing a session that was only read writes
+	 * nothing, and never moves one another process holds to a sibling.
 	 */
 	#closeOwesRewrite(): boolean {
 		return (
 			this.#sessionFile !== undefined &&
 			!this.#entriesReleased &&
 			!this.#exclusiveStop &&
-			this.#fileIsCurrent &&
-			this.#rewriteRequired &&
+			this.#shouldHaveSessionFile() &&
+			this.#changeOwed &&
 			!this.#owesLoadRewriteOnly()
 		);
 	}
@@ -3732,6 +3746,7 @@ export class SessionManager {
 		if (!this.#holdsPath(next.path)) return false;
 		if (!this.#expected.adopt(next, how)) return false;
 		this.#heldRevision = holds;
+		if (holds !== undefined && holds > this.#landedRevision) this.#landedRevision = holds;
 		return true;
 	}
 
@@ -10047,25 +10062,25 @@ export class SessionManager {
 		}
 		const owedRewrite = this.#closeOwesRewrite();
 		const owedFile = this.#sessionFile;
+		const owedError = new Error("A rewrite of the session was still owed when the session closed.");
+		let owedFailure: Error | undefined;
 		if (owedRewrite && owedFile) {
-			const operationError =
-				this.#diskFailure ?? new Error("A rewrite of the session was still owed when the session closed.");
+			const operationError = this.#diskFailure ?? owedError;
 			await this.#scheduleDiskWork(async () => {
 				// The body is the whole file: the entries before the newest compaction's cut are read first.
 				if (this.#history) await this.loadHistory(CLOSE_OWED_REWRITE_READ);
 				await this.#publishAuthoritativeBody(owedFile, operationError);
-			}).catch(() => undefined);
+			}).catch((error: unknown) => {
+				owedFailure = toError(error);
+			});
 		}
 		// A move the terminal publish made copies the artifacts to the sibling in the background: let it land.
 		await this.#pendingArtifactCopy?.done;
 		await this.#rejectIfStopLeftEntriesUnsaved();
-		// After a terminal release the entries are gone, so a latched failure
-		// cannot be shown harmless; an owed rewrite that did not land loses the changes only it carries.
-		if (
-			this.#diskFailure &&
-			(this.#entriesReleased || !this.#allEntriesHandedToStorage() || (owedRewrite && this.#rewriteRequired))
-		)
-			throw this.#diskFailure;
+		// After a terminal release the entries are gone, so a latched failure cannot be shown harmless.
+		if (this.#diskFailure && (this.#entriesReleased || !this.#allEntriesHandedToStorage())) throw this.#diskFailure;
+		// An owed rewrite that did not land loses the changes only it carries.
+		if (owedRewrite && this.#changeOwed) throw this.#diskFailure ?? owedFailure ?? owedError;
 	}
 
 	/** Drop this manager's hold on its cold store, closing the store when no other manager holds it. */
