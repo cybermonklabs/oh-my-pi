@@ -1675,8 +1675,8 @@ describe("subagent runs routed into pooled workers", () => {
 				}),
 				() => 0,
 			);
-			// The worker's thread blocks just after the dispose arrives, as a thread busy in a native call does, so the
-			// stop the timed-out dispose asks for takes effect only once that block is over.
+			// The worker's thread blocks as the dispose arrives, as a thread busy in a native call does, so the stop the
+			// timed-out dispose asks for takes effect only once that block is over.
 			await sessionFault({ kind: "dispose", file, fault: "stall" });
 
 			await lifecycle.park("StalledDispose");
@@ -1750,7 +1750,8 @@ describe("subagent runs routed into pooled workers", () => {
 			const worker = pool.forThread(home);
 			if (!worker) throw new Error("home worker missing");
 			cleanups.push(() => worker.terminate("test done"));
-			await sessionFault({ kind: "dispose", file, fault: "hang" });
+			// The worker's thread blocks as the dispose arrives: the agent's own run cannot end meanwhile.
+			await sessionFault({ kind: "dispose", file, fault: "stall" });
 
 			const killed = await outcome(
 				AgentLifecycleManager.global().release("OwnRun", undefined, {

@@ -7,8 +7,9 @@
 // - "history": the session's appends reach its file; the answer says whether it holds the entries before its newest
 //   compaction's cut.
 // - "owe-header": a header change the session owes, whose rewrite could not read the entries before the cut.
-// - "dispose": main's next dispose of the session hangs, stops the worker (`crash`), or hangs and soon blocks this
-//   thread for STALL_MS (`stall`), as a thread busy in a native call is, so a terminate takes effect only after it.
+// - "dispose": main's next dispose of the session hangs, stops the worker (`crash`), or blocks this thread for
+//   STALL_MS as it arrives and then hangs (`stall`), as a thread busy in a native call is: it answers nothing
+//   meanwhile, and a terminate takes effect only after the block.
 // - "owed-write": main's later calls of the session's owed write (`writeOwedTranscript`) get no answer.
 // - "hold-write": the next whole write waits for "release-write", then fails, as does every whole write after it
 //   (`refuse`), or stops the worker (`crash`).
@@ -104,7 +105,7 @@ SESSION_HOST_SERVE.dispose = (publisher, ...args) => {
 	disposeCalls.set(file, (disposeCalls.get(file) ?? 0) + 1);
 	const fault = disposeFaults.get(file);
 	if (fault === "crash") return crash("a dispose");
-	if (fault === "stall") setTimeout(() => Bun.sleepSync(STALL_MS), 100);
+	if (fault === "stall") Bun.sleepSync(STALL_MS);
 	if (fault === "hang" || fault === "stall") return Promise.withResolvers<void>().promise;
 	return dispose(publisher, ...args);
 };
