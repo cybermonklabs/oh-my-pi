@@ -1,0 +1,16 @@
+# Group E (CensusControls2). The tests named below are the test change of this group; removeCopy.patch, P64.patch and P63d-f.patch are made against the group's source change (session-transcript-tree.ts, session-manager.ts) and apply once it is committed.
+P16	/legion/scratch/tmp/controls/patches/P16.patch	test/session/sql-move-superseded-rewrite.test.ts	records nothing for a rewrite that a publish queued during a move superseded	
+P17	/legion/scratch/tmp/controls/patches/P17.patch	test/session-manager-durable-frontier.test.ts	counts as gone on indexed storage when its remove landed and its artifact cleanup then failed	
+P35	/legion/scratch/tmp/controls/patches/P35.patch	test/session/handover-reconcile.test.ts	reads the file back at the first write and keeps the other writer's entry	
+P63d	/legion/scratch/tmp/controls/patches/P63d.patch	test/session-manager-durable-frontier.test.ts	makes 0 whole write when it owes no change	
+P63e	/legion/scratch/tmp/controls/patches/P63e.patch	test/session-manager-durable-frontier.test.ts	makes 1 whole write when it owes a header change	
+P63f	/legion/scratch/tmp/controls/patches/P63f.patch	test/session/sql-close-owed-rewrite.test.ts	rejects a close whose owed whole write fails, with that failure	
+P64	/legion/scratch/tmp/controls/patches/P64.patch	test/session-manager-durable-frontier.test.ts	reads that file back and leaves both writers' entries in it|rejects when it cannot write the session whole there	
+removeCopy	/legion/scratch/tmp/controls/patches/removeCopy.patch	test/session/session-transcript-tree.test.ts	removes its own partial copy when an append fails, and leaves nothing beside it	
+# Gap evidence, not a control: both close tests PASSED under the patch (owedFailure equals #diskFailure wherever it is set).
+# GAP P63-owedFailure	/legion/scratch/tmp/controls/patches/P63-owedFailure-gap.patch	test/session/sql-close-owed-rewrite.test.ts	rejects a close whose owed whole write fails, with that failure	
+# Test-code controls, reported runs only (each patch edits test code, not production code).
+# TESTCODE resume-same-skip	/legion/scratch/tmp/controls/patches/resume-same-skip-testcode.patch	test/session/resume-tail-same.test.ts	where keeps, memory off	
+# TESTCODE verdict-input	/legion/scratch/tmp/controls/patches/verdict-input-testcode.patch	test/session/resume-replay/verdict.test.ts	reports a development control run's saved input and verdict through the real CLI	
+P64b	/legion/scratch/tmp/controls/patches/P64b.patch	test/session/resume-tail-guard.test.ts	rejects recovery after peer rewrite and leaves the stored bytes and live identity unchanged	
+P64c	/legion/scratch/tmp/controls/patches/P64c.patch	test/session/resume-tail-store-mask.test.ts	keeps a stable-mask record through elision, a compaction stamp, usage completion, migrated entries and both carried-entry sources	

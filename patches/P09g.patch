@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..7839865690 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -9033,8 +9033,7 @@ export class SessionManager {
+ 								if (relocating) relocating.phase = "source";
+ 								// Another file at the source, or one that kept changing through every copy, is another
+ 								// writer's to the move: the next write reads it back, never this move's cleanup.
+-								sourceContested ||=
+-									err instanceof SessionWriteConflictError || err instanceof SessionMoveRefusedError;
++								sourceContested ||= err instanceof SessionWriteConflictError;
+ 								// A copy that refused another file at the source copies again once that file is read back;
+ 								// past the bound of recoveries, or a file that is not this session, the move is refused.
+ 								if ((await this.#recoverFromWriteConflict(err, budget, false, true)) !== oldSessionFile)

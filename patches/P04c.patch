@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..9c346a626d 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -2694,11 +2694,6 @@ export class FileSessionStorage implements SessionStorage {
+ 		this.#withPublishLock(target, () => {
+ 			const actual = this.#assertExpected(target, options);
+ 			if (!actual) throw new SessionWriteConflictError(fpath, options.expectedSize ?? null, null);
+-			// A file without a slot starts with its header where the slot would go.
+-			if (!fileStartsWithTitleSlot(target)) {
+-				const size = Number(actual.size);
+-				throw new SessionWriteConflictError(fpath, size, size, true);
+-			}
+ 			writeTitleSlotInPlace(target, slot);
+ 			options.onPublished?.(mintExpectedFile("write", fpath, Number(actual.size), fileIdentity(actual), true));
+ 		});

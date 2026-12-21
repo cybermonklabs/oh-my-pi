@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -10065,7 +10065,7 @@
+ 		// or was handed holds no entry of its own another writer could drop.
+ 		let replacedFailure: Error | undefined;
+ 		const conflict =
+-			this.#ownWriteUnchecked && !this.#entriesReleased && !this.#exclusiveStop
++			!this.#entriesReleased && !this.#exclusiveStop
+ 				? this.#replacedSessionFileConflict()
+ 				: undefined;
+ 		if (conflict) {

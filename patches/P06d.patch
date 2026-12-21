@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..229a30cece 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -1503,7 +1503,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
+ 	#holdsLivePath(): boolean {
+ 		const held = this.#heldFile();
+ 		const live = statPathByHandle(this.#fpath);
+-		if (!live) return !this.#expected;
++		if (!live) return true;
+ 		return live.ino === held.ino && live.dev === held.dev;
+ 	}
+ 

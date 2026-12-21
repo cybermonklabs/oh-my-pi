@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -10080,8 +10080,6 @@
+ 				replacedFailure = toError(error);
+ 			});
+ 		}
+-		// The file now holds every entry this manager wrote: a later close reads nothing back unless it writes again.
+-		if (!replacedFailure) this.#ownWriteUnchecked = false;
+ 		const owesTerminalWrite =
+ 			((this.#diskFailure || this.#closeOwesPublish) && this.#storage.defersSyncPublish) || this.#owesMoveOff();
+ 		if (

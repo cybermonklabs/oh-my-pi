@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..83884a66d0 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -3075,10 +3075,6 @@ export class FileSessionStorage implements SessionStorage {
+ 		await moveFileAcrossDevices(from, to, {
+ 			checkSource: (source, attempt) => {
+ 				if (attempt > options.maxCopies) throw new SessionMoveUnstableError(from, options.maxCopies);
+-				const { identity } = options.expected();
+-				if (identity !== "" && fileIdentity(source) === identity) return;
+-				const size = Number(source.size);
+-				throw new SessionWriteConflictError(from, size, size, true);
+ 			},
+ 			lock: step => {
+ 				// The link would refuse a file at `to`; refused first, the move takes no lock and leaves no gate sidecar
