@@ -363,13 +363,29 @@ it("revives a subagent --restore relaunched, whose start waited out a /move, fro
 }, 30_000);
 
 it("publishes the result of a subagent --restore relaunched, whose start waited out a /move, beside its moved transcript", async () => {
+	// Every result a job manager hands an owner's delivery sink, as `<owner>:<job id>`.
+	const delivered: string[] = [];
+	const registerSink = AsyncJobManager.prototype.registerDeliverySink;
+	vi.spyOn(AsyncJobManager.prototype, "registerDeliverySink").mockImplementation(
+		function (this: AsyncJobManager, ownerId, sink) {
+			return registerSink.call(this, ownerId, (jobId, text, job) => {
+				delivered.push(`${ownerId}:${jobId}`);
+				return sink(jobId, text, job);
+			});
+		},
+	);
+	const registered = vi.spyOn(AsyncJobManager.prototype, "register");
 	const { session, manager, settings, movedCwd, stem } = await sessionWithParkedChildren({
 		tools: ["read", "yield"],
 		outputSchema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] },
 	});
+	// A restore registers its relaunches with the restored session's own job manager, where that session takes its
+	// subagents' results: every root session owns one.
+	const parentJobs = session.asyncJobManager;
+	if (!parentJobs) throw new Error("expected the parent session's job manager");
 	const restoring = {
 		sessionManager: manager,
-		asyncJobManager: jobs,
+		asyncJobManager: parentJobs,
 		settings,
 		restoreInterruptedTurn: async () => false,
 	} as unknown as AgentSession;
@@ -380,9 +396,10 @@ it("publishes the result of a subagent --restore relaunched, whose start waited 
 		await session.moveSession(movedCwd);
 		return outcome.subagents;
 	});
-	await jobs.getJob("Cut")?.promise;
+	await parentJobs.getJob("Cut")?.promise;
 	// What the relaunched session still finishes of its turn after the job settled, a wake turn's finalize included.
 	await AgentRegistry.global().get("Cut")?.session?.waitForIrcReplies();
+	await parentJobs.drainDeliveries({ timeoutMs: 5_000 });
 	const movedFile = manager.getSessionFile();
 	if (!movedFile || movedFile.slice(0, -".jsonl".length) === stem) throw new Error("Expected the session to move");
 	const moved = movedFile.slice(0, -".jsonl".length);
@@ -392,16 +409,18 @@ it("publishes the result of a subagent --restore relaunched, whose start waited 
 
 	expect({
 		relaunched,
-		job: jobs.getJob("Cut")?.status,
+		job: parentJobs.getJob("Cut")?.status,
 		besideTranscript: fs
 			.readdirSync(moved)
 			.filter(name => name.startsWith("Cut."))
 			.sort(),
 		underSource: fs.existsSync(stem) ? fs.readdirSync(stem) : [],
 		agentUrl: answer.content,
-		// The relaunched turn's own monitor publishes its result once; a wake-turn observer of the same turn would
-		// publish it again, after the job settled.
+		// The relaunched turn's own monitor publishes its result once: one write of its outputs, one result job and one
+		// delivery to the parent. A wake-turn observer of the same turn would publish it again after the job settled.
 		sidecarWrites: writes.mock.calls.filter(([file]) => path.basename(file) === "Cut.json").length,
+		resultJobs: registered.mock.calls.filter(([, label]) => label === "Cut").length,
+		delivered,
 	}).toEqual({
 		relaunched: ["Cut"],
 		job: "completed",
@@ -409,5 +428,7 @@ it("publishes the result of a subagent --restore relaunched, whose start waited 
 		underSource: [],
 		agentUrl: "the notes",
 		sidecarWrites: 1,
+		resultJobs: 1,
+		delivered: ["Main:Cut"],
 	});
 }, 30_000);
