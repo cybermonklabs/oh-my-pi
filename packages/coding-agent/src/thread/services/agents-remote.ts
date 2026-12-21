@@ -40,6 +40,7 @@ import type {
 	RegistryEvent,
 	RegistryListener,
 } from "../../registry/agent-registry";
+import { kPersistedRosterOwner, type PersistedRosterOwner } from "../../registry/persisted-agents";
 import type { IrcBusApi, IrcWaitFilter } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { RemoteObject } from "../rpc";
@@ -118,11 +119,23 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 	readonly awaits: AgentAwaitsApi;
 	readonly #remote: RemoteObject<AgentRegistryProtocol>;
 	readonly #listeners: ForwardedListeners<[RegistryEvent]>;
+	/**
+	 * Main keeps the persisted roster for every thread: a roster call here
+	 * answers from main's latch, and this thread never scans the tree. Set in
+	 * the constructor, so the module's load order cannot meet the key early.
+	 */
+	declare readonly [kPersistedRosterOwner]: PersistedRosterOwner;
 
 	constructor(remote: RemoteObject<AgentRegistryProtocol>) {
 		this.#remote = remote;
 		this.awaits = new RemoteAgentAwaits(remote);
 		this.#listeners = new ForwardedListeners("agent-registry", forward => remote.callSync("subscribe", forward));
+		this[kPersistedRosterOwner] = {
+			ensure: sessionFileHint => remote.call("rosterEnsure", sessionFileHint),
+			lookupMark: () => remote.callSync("rosterLookupMark"),
+			lookupWait: (scope, mark, waitMs) => remote.call("rosterLookupWait", scope, mark, waitMs),
+			refreshWait: () => remote.call("rosterRefreshWait"),
+		};
 	}
 
 	register(input: RegisterInput): AgentRef {

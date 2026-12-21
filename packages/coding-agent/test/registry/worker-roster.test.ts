@@ -1,0 +1,155 @@
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+// The SDK first, as the session runtime loads it: the thread services below import it back.
+import "@oh-my-pi/pi-coding-agent/sdk";
+import {
+	ensurePersistedRoster,
+	lookOnceMore,
+	waitForPersistedRosterRefresh,
+} from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage, tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import { serveRegistry } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
+import type { AgentRegistryProtocol } from "@oh-my-pi/pi-coding-agent/thread/services/agents-protocol";
+import { RemoteAgentRegistry } from "@oh-my-pi/pi-coding-agent/thread/services/agents-remote";
+import { TempDir } from "@oh-my-pi/pi-utils";
+
+/** A transcript a roster scan accepts: header, persisted contract, one turn. */
+async function writeTranscript(sessionDir: string, name: string, cwd: string): Promise<string> {
+	fs.mkdirSync(sessionDir, { recursive: true });
+	const manager = SessionManager.create(cwd, sessionDir, new FileSessionStorage());
+	await manager.ensureOnDisk();
+	manager.appendSessionInit({ systemPrompt: ["lane prompt"], task: "lane task", tools: ["read"] });
+	manager.appendMessage({ role: "user", content: "earlier work", timestamp: Date.now() });
+	const created = manager.getSessionFile();
+	if (!created) throw new Error("Expected a persisted session file");
+	await manager.close();
+	const target = path.join(sessionDir, `${name}.jsonl`);
+	fs.renameSync(created, target);
+	return target;
+}
+
+/**
+ * The shape of the 2026-12-21 tree: 3,485 subagent transcripts in 438
+ * directories under the root's artifacts dir (437 parents with seven children
+ * each, and six more). Each copy gets its own session id.
+ */
+async function buildLargeTree(tempDir: TempDir): Promise<{ rootFile: string; count: number }> {
+	const dir = tempDir.path();
+	const rootFile = await writeTranscript(dir, "root", dir);
+	const artifacts = path.join(dir, "root");
+	const template = await writeTranscript(path.join(dir, "template"), "T", dir);
+	const text = fs.readFileSync(template, "utf8");
+	const templateId = await readSessionHeaderId(template);
+	if (!templateId) throw new Error("Expected a session id in the template");
+	let count = 0;
+	const copy = (file: string): void => {
+		fs.writeFileSync(
+			file,
+			text.replaceAll(templateId, `${templateId.slice(0, -6)}${String(count).padStart(6, "0")}`),
+		);
+		count++;
+	};
+	fs.mkdirSync(artifacts, { recursive: true });
+	for (let parent = 0; count < 3_485; parent++) {
+		const name = `P${parent}`;
+		copy(path.join(artifacts, `${name}.jsonl`));
+		const children = path.join(artifacts, name);
+		fs.mkdirSync(children);
+		for (let child = 0; child < 7 && count < 3_485; child++) copy(path.join(children, `${name}.C${child}.jsonl`));
+	}
+	return { rootFile, count };
+}
+
+/** A worker thread's proxy of `main`, its calls served in place by main's side of the link. */
+function workerProxyOf(main: AgentRegistry): RemoteAgentRegistry {
+	const serve = serveRegistry({} as never) as unknown as Record<
+		string,
+		(target: AgentRegistry, ...args: unknown[]) => unknown
+	>;
+	const invoke = (method: string, args: unknown[]): unknown => serve[method](main, ...args);
+	const remote = {
+		id: 1,
+		call: async (method: string, ...args: unknown[]) => invoke(method, args),
+		callSync: (method: string, ...args: unknown[]) => invoke(method, args),
+		notify: (method: string, ...args: unknown[]) => {
+			invoke(method, args);
+		},
+	} as unknown as RemoteObject<AgentRegistryProtocol>;
+	return new RemoteAgentRegistry(remote);
+}
+
+/** Counts the listings of `dir`: one per roster scan that reaches it. */
+function countListings(dir: string): { count(): number; restore(): void } {
+	let listings = 0;
+	const real = FileSessionStorage.prototype.listFilesSync;
+	const list = spyOn(FileSessionStorage.prototype, "listFilesSync").mockImplementation(function (
+		this: FileSessionStorage,
+		...args: Parameters<typeof real>
+	) {
+		if (args[0] === dir) listings++;
+		return Reflect.apply(real, this, args);
+	} as typeof real);
+	return { count: () => listings, restore: () => list.mockRestore() };
+}
+
+function rosterIds(registry: AgentRegistryApi): string[] {
+	return registry
+		.list()
+		.map(ref => ref.id)
+		.sort();
+}
+
+describe("a subagent worker's roster", () => {
+	let main: AgentRegistry;
+
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		main = AgentRegistry.global() as AgentRegistry;
+	});
+
+	afterEach(async () => {
+		await waitForPersistedRosterRefresh(main);
+	});
+
+	it("answers a worker's first start on a 3,485-transcript tree without a scan, with the main thread's roster", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-first-");
+		const { rootFile, count } = await buildLargeTree(tempDir);
+		expect(count).toBe(3_485);
+		await ensurePersistedRoster(main, rootFile);
+		const mainRoster = rosterIds(main);
+		expect(mainRoster.length).toBe(3_485);
+		const worker = workerProxyOf(main);
+		const listings = countListings(rootFile.slice(0, -".jsonl".length));
+		try {
+			expect(await ensurePersistedRoster(worker, rootFile)).toBe(rootFile);
+			expect(listings.count()).toBe(0);
+			expect(rosterIds(worker)).toEqual(mainRoster);
+		} finally {
+			listings.restore();
+		}
+	}, 120_000);
+
+	it("finds, from a worker, an agent that just ended in another thread, through the main thread's re-scan", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-lookup-");
+		const dir = tempDir.path();
+		const rootFile = await writeTranscript(dir, "root", dir);
+		const siblingFile = await writeTranscript(path.join(dir, "root"), "Sibling", dir);
+		const siblingId = await readSessionHeaderId(siblingFile);
+		const lease = siblingId === undefined ? null : tryAcquireSessionLease(siblingId);
+		if (!lease) throw new Error("Expected to take the sibling's lease");
+		try {
+			await ensurePersistedRoster(main, rootFile);
+			expect(main.get("Sibling")).toBeUndefined();
+		} finally {
+			lease.release();
+		}
+		const worker = workerProxyOf(main);
+		const found = await lookOnceMore(worker, () => worker.get("Sibling"), { sessionFile: rootFile, id: "Sibling" });
+		expect(found?.sessionFile).toBe(siblingFile);
+	}, 30_000);
+});

@@ -38,6 +38,12 @@ import {
 	WarmReviveInputsMissingError,
 } from "../../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type RegisterInput, type RegistryListener } from "../../registry/agent-registry";
+import {
+	ensurePersistedRoster,
+	rosterLookupMark,
+	rosterLookupWait,
+	waitForPersistedRosterRefresh,
+} from "../../registry/persisted-agents";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { FileSessionStorage } from "../../session/session-storage";
@@ -386,6 +392,10 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		awaitsHold: (registry, waiter, awaited, options) => bridge.track(registry.awaits.hold(waiter, awaited, options)),
 		awaitsBlocksOn: (registry, agent, target, sentAt) => registry.awaits.blocksOn(agent, target, sentAt),
 		awaitsSubscribe: (registry, listener) => bridge.forward(listener, forward => registry.awaits.onChange(forward)),
+		rosterEnsure: (registry, sessionFileHint) => ensurePersistedRoster(registry, sessionFileHint),
+		rosterLookupMark: registry => rosterLookupMark(registry),
+		rosterLookupWait: (registry, scope, mark, waitMs) => rosterLookupWait(registry, scope, mark, waitMs),
+		rosterRefreshWait: registry => waitForPersistedRosterRefresh(registry),
 	};
 }
 
