@@ -599,7 +599,7 @@ import { type BranchPromptCacheObservation, promptCacheReducer } from "./prompt-
 import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "@oh-my-pi/pi-tui/status-line/host";
 import { isUserRequestEntry, transcriptEntryMessage, userTurnDraft } from "@oh-my-pi/pi-tui/chat/transcript-entry";
-import { isSettledJobFrame } from "@oh-my-pi/pi-tui/chat/tool-execution";
+import { callsSettledUnseen, isSettledJobFrame } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
 import {
 	formatSessionDumpText,
@@ -1616,6 +1616,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastAppendOnlyResolution?: { enable: boolean; providerId: string | undefined };
 	#eventListeners: AgentSessionEventListener[] = [];
 	#activeToolExecutionUpdates = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
+	/** The calls of {@link #activeToolExecutionUpdates} whose newest update is no background job's last frame. */
+	#unsettledToolCalls = new Set<string>();
+	#toolCallsSettledUnseen = 0;
 	/**
 	 * Each call this session has run, by id: which run of that id is the current one, and whether
 	 * it is over. A surface that was looking elsewhere saw none of these events, so on the way
@@ -6380,8 +6383,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// terminal frame. Keep the latest update for future focus rebuilds;
 			// logical session transitions clear the cache.
 			this.#activeToolExecutionUpdates.set(event.toolCallId, keptToolExecutionUpdate(event));
+			if (isSettledJobFrame(event.partialResult?.details)) this.#unsettledToolCalls.delete(event.toolCallId);
+			else this.#unsettledToolCalls.add(event.toolCallId);
 		} else if (event.type === "tool_execution_end") {
 			this.#activeToolExecutionUpdates.delete(event.toolCallId);
+			this.#unsettledToolCalls.delete(event.toolCallId);
 			// A `tool_execution_end` carries no run identity, so a duplicate of an
 			// earlier end is indistinguishable from the current run's own end: a
 			// host that replays or reorders these frames can settle a run that is
@@ -9329,6 +9335,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * The updates of {@link activeToolExecutionUpdates} whose call is not settled: still executing, or returned with
+	 * a background job still running. A returned call keeps its settled frame for the session's life, so a reader of
+	 * the running ones alone reads this, which grows only with the calls still running.
+	 */
+	unsettledToolExecutionUpdates(): readonly Extract<AgentSessionEvent, { type: "tool_execution_update" }>[] {
+		return [...this.#unsettledToolCalls].flatMap(id => this.#activeToolExecutionUpdates.get(id) ?? []);
+	}
+
+	/** The update of {@link activeToolExecutionUpdates} kept for `toolCallId`, if any. */
+	toolExecutionUpdate(toolCallId: string): Extract<AgentSessionEvent, { type: "tool_execution_update" }> | undefined {
+		return this.#activeToolExecutionUpdates.get(toolCallId);
+	}
+
+	/**
 	 * Which run of `toolCallId` this session is on, and whether it is over — a mark a surface
 	 * keeps beside anything it records about that call and compares on the way back. The same
 	 * mark means the same run, still open, and nothing else does: a run that ended, a later run
@@ -9907,9 +9927,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#reconnectToAgent(): void {
 		if (this.#unsubscribeAgent) return; // Already connected
 		this.#disconnectedMessageCount = undefined;
+		this.#settleUnseenToolCalls();
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.#wakeQueueDrainWaiters();
+	}
+
+	/**
+	 * Drops the kept frame of each unsettled call that settled while this session was away from its agent
+	 * ({@link #disconnectFromAgent}), which saw neither its end nor its job's last frame ({@link callsSettledUnseen}).
+	 * A manual compaction disconnects before it aborts the turn, and keeps these caches. A mirror of this session saw
+	 * none of those events either: it drops the same frames when {@link toolCallsSettledUnseen} moves.
+	 */
+	#settleUnseenToolCalls(): void {
+		if (this.#unsettledToolCalls.size === 0) return;
+		const settled = callsSettledUnseen(
+			this.#unsettledToolCalls,
+			id => this.#activeToolExecutionUpdates.get(id),
+			this.agent.state.pendingToolCalls,
+			this.getAsyncJobSnapshot()?.running ?? [],
+		);
+		if (settled.length === 0) return;
+		for (const id of settled) {
+			this.#unsettledToolCalls.delete(id);
+			this.#activeToolExecutionUpdates.delete(id);
+		}
+		this.#toolCallsSettledUnseen++;
+	}
+
+	/** How many times this session dropped the frames of calls that settled unseen ({@link #settleUnseenToolCalls}). */
+	get toolCallsSettledUnseen(): number {
+		return this.#toolCallsSettledUnseen;
 	}
 
 	#activeProviderSessionId(sessionId?: string): string {
@@ -12300,6 +12348,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// still-cached background-task snapshot from the old conversation must not
 		// survive to be replayed by a focus rebuild in the reset session (#10447).
 		this.#activeToolExecutionUpdates.clear();
+		this.#unsettledToolCalls.clear();
 		this.#toolCallRuns.clear();
 	}
 

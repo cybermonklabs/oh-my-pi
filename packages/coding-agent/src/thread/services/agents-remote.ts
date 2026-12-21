@@ -40,8 +40,10 @@ import type {
 	RegistryEvent,
 	RegistryListener,
 } from "../../registry/agent-registry";
+import { kPersistedRosterOwner, type PersistedRosterOwner } from "../../registry/persisted-agents";
 import type { IrcBusApi, IrcWaitFilter } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import { onSessionWriterRelease } from "../../session/session-storage";
 import type { RemoteObject } from "../rpc";
 import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol, UnansweredSend } from "./agents-protocol";
 
@@ -118,11 +120,33 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 	readonly awaits: AgentAwaitsApi;
 	readonly #remote: RemoteObject<AgentRegistryProtocol>;
 	readonly #listeners: ForwardedListeners<[RegistryEvent]>;
+	/** Stops reporting this thread's writer changes to main ({@link Symbol.dispose}). */
+	readonly #stopWriterReports: () => void;
+	/**
+	 * Main keeps the persisted roster for every thread: a roster call here
+	 * answers from main's latch, and this thread never scans the tree. Set in
+	 * the constructor, so the module's load order cannot meet the key early.
+	 */
+	declare readonly [kPersistedRosterOwner]: PersistedRosterOwner;
 
 	constructor(remote: RemoteObject<AgentRegistryProtocol>) {
 		this.#remote = remote;
 		this.awaits = new RemoteAgentAwaits(remote);
 		this.#listeners = new ForwardedListeners("agent-registry", forward => remote.callSync("subscribe", forward));
+		this[kPersistedRosterOwner] = {
+			ensure: sessionFileHint => remote.call("rosterEnsure", sessionFileHint),
+			lookupMark: () => remote.callSync("rosterLookupMark"),
+			lookupWait: (scope, mark, waitMs) => remote.call("rosterLookupWait", scope, mark, waitMs),
+			restorePending: (rootSessionFile, id) => remote.callSync("rosterRestorePending", rootSessionFile, id),
+		};
+		// Main's roster cannot see this thread's journal leases: report each
+		// writer that stops or moves, once the lease is settled.
+		this.#stopWriterReports = onSessionWriterRelease(() => remote.callSync("rosterWriterChanged"));
+	}
+
+	/** Stops reporting this thread's journal writer changes to main. */
+	[Symbol.dispose](): void {
+		this.#stopWriterReports();
 	}
 
 	register(input: RegisterInput): AgentRef {

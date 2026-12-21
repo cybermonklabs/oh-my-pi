@@ -135,24 +135,30 @@ async function createHarness() {
 	await ctx.renderInitialMessages({ preserveExistingChat: true });
 	expect(ctx.initialChatRendered).toBe(true);
 
+	/** Starts an extension send of `content`; resolves once the controller's display callback has run. */
+	const start = (display: boolean, options: { deliverAs?: "nextTurn" }, content: string): Promise<boolean> => {
+		const before = created.sendCustomMessage.bind(created);
+		let sent: Promise<boolean> | undefined;
+		created.sendCustomMessage = ((...args: Parameters<typeof before>) => {
+			sent = before(...args);
+			return sent;
+		}) as typeof created.sendCustomMessage;
+		actions!.sendMessage(
+			{ customType: "example.notice", content, display, attribution: "agent" },
+			{ ...options, triggerTurn: false },
+		);
+		created.sendCustomMessage = before;
+		// The controller's `.then(applyCustomMessageDisplay)` was registered on this
+		// promise before the caller's, so it has run once the caller's await resumes.
+		return sent!;
+	};
 	return {
 		ctx,
 		rebuild,
 		history,
-		send: async (display: boolean) => {
-			const before = created.sendCustomMessage.bind(created);
-			let sent: Promise<boolean> | undefined;
-			created.sendCustomMessage = ((...args: Parameters<typeof before>) => {
-				sent = before(...args);
-				return sent;
-			}) as typeof created.sendCustomMessage;
-			actions!.sendMessage(
-				{ customType: "example.notice", content: MARKER, display, attribution: "agent" },
-				{ deliverAs: "nextTurn", triggerTurn: false },
-			);
-			// The controller's `.then(applyCustomMessageDisplay)` was registered on this
-			// promise before this continuation, so it has run once the await resumes.
-			await sent;
+		start,
+		send: async (display: boolean, options: { deliverAs?: "nextTurn" } = { deliverAs: "nextTurn" }) => {
+			await start(display, options, MARKER);
 		},
 		rendered: () => Bun.stripANSI(ctx.chatContainer.render(120).join("\n")),
 	};
@@ -186,5 +192,48 @@ describe("issue #12183 idle display:true custom message", () => {
 		expect(h.rebuild).not.toHaveBeenCalled();
 		expect(h.ctx.chatContainer.children).toEqual(before);
 		expect(h.rendered()).not.toContain(MARKER);
+	});
+
+	test("an idle send with no deliverAs is painted once from its message_start, with no rebuild", async () => {
+		const h = await createHarness();
+		const before = [...h.ctx.chatContainer.children];
+
+		await h.send(true, {});
+
+		expect(h.rebuild).not.toHaveBeenCalled();
+		const after = h.ctx.chatContainer.children;
+		for (let i = 0; i < before.length; i++) expect(after[i]).toBe(before[i]!);
+		const rendered = h.rendered();
+		expect(rendered.split(MARKER).length - 1).toBe(1);
+		expect(rendered.indexOf("FINAL_REPLY")).toBeLessThan(rendered.indexOf(MARKER));
+	});
+
+	test("a silent send beside a painted send of the same type still shows: the controller rebuilds", async () => {
+		const h = await createHarness();
+
+		await Promise.all([
+			h.start(true, { deliverAs: "nextTurn" }, "SILENT-NOTICE"),
+			h.start(true, {}, "PAINTED-NOTICE"),
+		]);
+
+		expect(h.rebuild).toHaveBeenCalled();
+	});
+
+	test("a silent send stamped in the same millisecond as a painted one of its type is painted too", async () => {
+		const h = await createHarness();
+		const now = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+		try {
+			await h.start(true, {}, "PAINTED-NOTICE");
+			await h.start(true, { deliverAs: "nextTurn" }, "SILENT-NOTICE");
+		} finally {
+			now.mockRestore();
+		}
+
+		const rendered = h.rendered();
+		expect({
+			painted: rendered.split("PAINTED-NOTICE").length - 1,
+			silent: rendered.split("SILENT-NOTICE").length - 1,
+			rebuilt: h.rebuild.mock.calls.length,
+		}).toEqual({ painted: 1, silent: 1, rebuilt: 0 });
 	});
 });

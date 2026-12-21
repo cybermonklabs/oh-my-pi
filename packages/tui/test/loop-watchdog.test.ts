@@ -83,7 +83,7 @@ describe("LoopWatchdog", () => {
 		expect(warnSpy).not.toHaveBeenCalled();
 	});
 
-	test("dedupes a sustained block: two consecutive late ticks log only once", () => {
+	test("dedupes a run of short blocks: two consecutive late ticks under a second log only once", () => {
 		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const { wd, setNow, fireTick } = harness();
 
@@ -100,6 +100,22 @@ describe("LoopWatchdog", () => {
 		fireTick();
 
 		expect(warnSpy).toHaveBeenCalledTimes(1);
+	});
+
+	test("logs a block of a second or more that follows another block with no on-time tick between", () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const { wd, setNow, fireTick } = harness({ sleepMs: 120_000 });
+
+		wd.start(); // deadline at 250
+		setNow(1_950); // a 1.7 s block, logged; next deadline 2,200
+		fireTick();
+		setNow(34_700); // a 32.5 s block that starts before that deadline
+		fireTick();
+
+		expect(warnSpy.mock.calls).toEqual([
+			["ui.loop-blocked", { blockedMs: 1_700, cpuMs: expect.any(Number), phase: "unknown" }],
+			["ui.loop-blocked", { blockedMs: 32_500, cpuMs: expect.any(Number), phase: "unknown" }],
+		]);
 	});
 
 	test("treats a long missed interval as system sleep, not an event-loop block", () => {

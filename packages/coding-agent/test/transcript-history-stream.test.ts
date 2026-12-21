@@ -1,6 +1,9 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
+import { AsyncJobManager, type AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -12,7 +15,8 @@ import {
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ImageProtocol, setTerminalImageProtocol, TERMINAL } from "@oh-my-pi/pi-tui";
 import { UserMessageComponent } from "@oh-my-pi/pi-tui/chat/user-message";
 import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
@@ -82,6 +86,117 @@ describe("full transcript history replay", () => {
 		}
 	});
 
+	it("replays only the newest stored turns past display.historyReplayMessages, and the debug transcript keeps all", async () => {
+		resetSettingsForTest();
+		await Settings.init({
+			inMemory: true,
+			overrides: { "display.collapseCompacted": false, "display.historyReplayMessages": 20 },
+		});
+		const test = await createTestSession({ inMemory: true });
+		for (let index = 0; index < 90; index++) {
+			test.sessionManager.appendMessage(userMsg(`HISTORY-${index}`));
+			test.sessionManager.appendMessage(assistantMsg(`REPLY-${index}`));
+		}
+		test.sessionManager.appendCompaction("summary", undefined, "", 100);
+		test.sessionManager.appendMessage(userMsg("LIVE-TAIL"));
+		const terminal = new VirtualTerminal(100, 24);
+		const mode = new InteractiveMode(
+			test.session,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			new Composer({ terminal }),
+		);
+		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+		const status = vi.spyOn(mode, "showStatus").mockImplementation(() => {});
+		let dumpPath: string | undefined;
+		const written = () => terminal.getScrollBuffer().map(Bun.stripANSI).join("\n");
+		try {
+			await mode.init({ suppressWelcomeIntro: true, clearInitialTerminalHistory: true });
+			await mode.renderInitialMessages();
+			await terminal.waitForRender(() => written().includes("REPLY-89"));
+			// Twenty messages back from the tail is the prompt of turn 80: the replay opens there.
+			expect(written()).toContain("HISTORY-80");
+			expect(written()).not.toContain("HISTORY-79");
+			expect(written()).not.toContain("REPLY-79");
+			let resets = 0;
+			const unsubscribe = mode.ui.addPaintListener(paint => {
+				if (paint.reset) resets++;
+			});
+			mode.rebuildChatFromMessages();
+			await terminal.waitForRender(() => resets > 0 && written().includes("REPLY-89"));
+			expect(written().match(/HISTORY-80\b/g)).toHaveLength(1);
+			expect(written()).not.toContain("HISTORY-79");
+			unsubscribe();
+			await mode.handleDebugTranscriptCommand();
+			dumpPath = (status.mock.calls.at(-1)?.[0] ?? "").match(/^Debug transcript written to:\n(.+)$/)?.[1];
+			if (!dumpPath) throw new Error("debug transcript path missing");
+			const text = await Bun.file(dumpPath).text();
+			expect(text).toContain("HISTORY-0");
+			expect(text).toContain("LIVE-TAIL");
+		} finally {
+			mode.stop();
+			await test.cleanup();
+			if (dumpPath) await fs.unlink(dumpPath);
+		}
+	});
+
+	it("finds where a capped replay opens without reading back the bodies of the agent notices it passes", async () => {
+		resetSettingsForTest();
+		await Settings.init({
+			inMemory: true,
+			overrides: { "display.collapseCompacted": false, "display.historyReplayMessages": 20 },
+		});
+		const test = await createTestSession({ inMemory: true });
+		test.sessionManager.appendMessage(userMsg("OLD-PROMPT"));
+		// Forty agent notices in one turn, each body read back from the session store on access, as an older
+		// entry's is: the cap falls among them, so the replay opens at the turn's prompt, twenty notices further back.
+		const bodyReads: number[] = [];
+		for (let index = 0; index < 40; index++) {
+			test.sessionManager.appendCustomMessageEntry("example.notice", `NOTICE-${index}`, true);
+			const entry = test.sessionManager.getEntries().at(-1)!;
+			const content = "content" in entry ? entry.content : undefined;
+			bodyReads.push(0);
+			Object.defineProperty(entry, "content", {
+				enumerable: true,
+				get: () => {
+					bodyReads[index]!++;
+					return content;
+				},
+			});
+		}
+		test.sessionManager.appendCompaction("summary", undefined, "", 100);
+		test.sessionManager.appendMessage(userMsg("LIVE-TAIL"));
+		const terminal = new VirtualTerminal(100, 24);
+		const mode = new InteractiveMode(
+			test.session,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			new Composer({ terminal }),
+		);
+		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+		const written = () => terminal.getScrollBuffer().map(Bun.stripANSI).join("\n");
+		try {
+			await mode.init({ suppressWelcomeIntro: true, clearInitialTerminalHistory: true });
+			bodyReads.fill(0);
+			await mode.renderInitialMessages();
+			await terminal.waitForRender(() => written().includes("NOTICE-39"));
+			// The oldest notice, which the search passes, is read as often as the newest, which it never reaches.
+			expect({ opens: written().includes("OLD-PROMPT"), oldest: bodyReads[0] }).toEqual({
+				opens: true,
+				oldest: bodyReads[39],
+			});
+		} finally {
+			mode.stop();
+			await test.cleanup();
+		}
+	});
+
 	/**
 	 * A session of `count` messages (after `history`) before a compaction, then `tail` and a last
 	 * message, shown in interactive mode on a terminal whose output queue can back up. `journal`
@@ -98,6 +213,10 @@ describe("full transcript history replay", () => {
 			tail?: Message[];
 			settings?: Record<string, unknown>;
 			beforeInit?: (mode: InteractiveMode, agentSession: AgentSession, cwd: string) => void;
+			/** The session's store, in place of a new one in memory. */
+			sessionManager?: SessionManager;
+			/** The job manager the session's background jobs run in. */
+			asyncJobManager?: AsyncJobManagerApi;
 		} = {},
 	) {
 		resetSettingsForTest();
@@ -105,7 +224,10 @@ describe("full transcript history replay", () => {
 			inMemory: true,
 			overrides: { "display.collapseCompacted": false, ...options.settings },
 		});
-		const test = await createTestSession({ inMemory: true });
+		const test = await createTestSession({
+			...(options.sessionManager ? { sessionManager: options.sessionManager } : { inMemory: true }),
+			asyncJobManager: options.asyncJobManager,
+		});
 		options.journal?.(test.sessionManager);
 		for (const message of options.history ?? []) test.sessionManager.appendMessage(message);
 		for (let index = 0; index < count; index++) test.sessionManager.appendMessage(userMsg(`QUEUED-${index}`));
@@ -1421,52 +1543,496 @@ describe("full transcript history replay", () => {
 		};
 	}
 
-	it("keeps a call whose background job still runs live when a rebuild would move it behind the cut", async () => {
-		// The job starts before the compaction, which keeps nothing before it.
-		const session = await slowTerminalSession(40, { history: [userMsg("JOB-PROMPT"), ...backgroundTaskTurn()] });
-		const snapshot = (running: boolean) => ({
-			running: running
-				? [{ id: "job-bg", type: "task", status: "running", label: "Bg", startTime: Date.now() }]
-				: [],
-			recent: [],
-			delivery: { queued: 0, delivering: false, pendingJobIds: [] },
-		});
-		const jobs = vi.spyOn(session.agentSession, "getAsyncJobSnapshot").mockReturnValue(snapshot(true) as never);
-		const live = (): string => Bun.stripANSI(session.mode.chatContainer.render(120).join("\n"));
-		const frame = (state: "running" | "completed", marker: string) =>
-			session.mode.eventController.handleEvent({
-				type: "tool_execution_update",
-				toolCallId: "task-bg",
+	/** The frame job `job-bg`'s call `task-bg` reports in `state`, its agent's current tool argument `marker`. */
+	function jobFrame(
+		state: "running" | "completed",
+		marker: string,
+		details: unknown = backgroundTaskDetails(state, marker),
+	): Extract<AgentSessionEvent, { type: "tool_execution_update" }> {
+		return {
+			type: "tool_execution_update",
+			toolCallId: "task-bg",
+			toolName: "task",
+			args: { tasks: [{ name: "Bg", agent: "task", task: "background work" }] },
+			partialResult: { content: [{ type: "text", text: `Background task Bg: ${marker}` }], details },
+		};
+	}
+
+	/** Task details of a batch call: job `job-1` of agent `Bg` and, beside it, agent `Bg-2`, in `state`. */
+	function batchDetails(state: "running" | "completed", marker: string) {
+		const details = backgroundTaskDetails(state, marker);
+		return {
+			...details,
+			progress: [details.progress[0], { ...details.progress[0], index: 1, id: "Bg-2" }],
+			async: { state, jobId: "job-1", type: "task" },
+		};
+	}
+
+	/** Larger than any value an entry before a compaction's cut keeps in memory. */
+	const COLD_BODY = "x".repeat(4096);
+	/** Turns of the cold history, each a prompt, a background task call and its result. */
+	const COLD_TURNS = 2000;
+
+	/**
+	 * A session reopened from a file whose history, as `write` writes it, lies behind a compaction's cut, so that
+	 * the cold store reads each of its values back on access; at least `cold` of its entries are cold.
+	 */
+	async function coldHistory(
+		dir: string,
+		write: (sessionManager: SessionManager) => void,
+		cold: number,
+	): Promise<SessionManager> {
+		const writer = SessionManager.create(dir, path.join(dir, "sessions"));
+		write(writer);
+		writer.appendMessage(userMsg("KEPT"));
+		writer.appendCompaction("summary", undefined, writer.getEntries().at(-1)!.id, 100);
+		await writer.close();
+		const file = writer.getSessionFile();
+		if (file === undefined) throw new Error("the cold history has no session file");
+		const sessionManager = await SessionManager.open(file);
+		await sessionManager.loadHistory();
+		if (sessionManager.coldStoreStats().coldEntries < cold) throw new Error("the history is not cold");
+		return sessionManager;
+	}
+
+	/**
+	 * Writes {@link COLD_TURNS} turns that each made a background task call whose job has ended, with the entries
+	 * `job` writes before the turn at `at`.
+	 */
+	function endedTaskTurns(writer: SessionManager, job: (sessionManager: SessionManager) => void, at: number): void {
+		for (let index = 0; index <= COLD_TURNS; index++) {
+			if (index === at) job(writer);
+			if (index === COLD_TURNS) break;
+			const id = `task-old-${index}`;
+			writer.appendMessage(userMsg(`OLD-${index} ${COLD_BODY}`));
+			writer.appendMessage({
+				...assistantMsg(""),
+				content: [{ type: "toolCall", id, name: "task", arguments: { tasks: [] } }],
+				stopReason: "toolUse",
+			});
+			const details = backgroundTaskDetails("running", COLD_BODY);
+			writer.appendMessage({
+				role: "toolResult",
+				toolCallId: id,
 				toolName: "task",
-				args: { tasks: [{ name: "Bg", agent: "task", task: "background work" }] },
-				partialResult: {
-					content: [{ type: "text", text: `Background task Bg: ${marker}` }],
-					details: backgroundTaskDetails(state, marker),
+				content: [{ type: "text", text: "Spawned" }],
+				details: {
+					...details,
+					progress: [{ ...details.progress[0], id: `Old-${index}` }],
+					async: { state: "running", jobId: `job-old-${index}`, type: "task" },
 				},
-			} as AgentSessionEvent);
+				isError: false,
+				timestamp: Date.now(),
+			});
+		}
+	}
+
+	interface RunningJob {
+		readonly id: string;
+		readonly type: string;
+		readonly agentId?: string;
+		readonly label?: string;
+	}
+
+	/** Writes the prompt `JOB-PROMPT` and `backgroundTaskTurn`'s call and result. */
+	function promptedJobTurn(sessionManager: SessionManager): void {
+		sessionManager.appendMessage(userMsg("JOB-PROMPT"));
+		for (const message of backgroundTaskTurn()) sessionManager.appendMessage(message);
+	}
+
+	/**
+	 * A terminal session over the {@link endedTaskTurns} of {@link coldHistory} that replays at most its 40 newest
+	 * stored messages, shown while `jobs` run (by default the job of `backgroundTaskTurn`'s call), with `frames`
+	 * (by default one running frame of that call) sent through the session before it is shown. `reads()` counts the
+	 * records the cold store has read back; `rebuild()` returns the live chat's text after a rebuild; `frame()` sends
+	 * a later frame through the session and waits until the live chat shows what `shown` looks for.
+	 */
+	async function coldJobSession(options: {
+		job?: (sessionManager: SessionManager) => void;
+		at?: number;
+		tail?: Message[];
+		jobs?: readonly RunningJob[];
+		frames?: Extract<AgentSessionEvent, { type: "tool_execution_update" }>[];
+	}) {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cold-jobs-"));
+		const sessionManager = await coldHistory(
+			dir,
+			writer => endedTaskTurns(writer, options.job ?? promptedJobTurn, options.at ?? COLD_TURNS),
+			COLD_TURNS * 2,
+		);
+		const state = { jobs: options.jobs ?? [{ id: "job-bg", type: "task", agentId: "Bg" }] };
+		const session = await slowTerminalSession(40, {
+			sessionManager,
+			tail: options.tail,
+			settings: { "display.historyReplayMessages": 40 },
+			beforeInit: (_mode, agentSession) => {
+				vi.spyOn(agentSession, "getAsyncJobSnapshot").mockImplementation(
+					() =>
+						({
+							running: state.jobs.map(job => ({ status: "running", label: job.id, startTime: 0, ...job })),
+							recent: [],
+							delivery: { queued: 0, delivering: false, pendingJobIds: [] },
+						}) as never,
+				);
+				for (const frame of options.frames ?? [jobFrame("running", "frame-marker")]) {
+					agentSession.agent.emitExternalEvent(frame);
+				}
+			},
+		});
+		const chat = (): string => Bun.stripANSI(session.mode.chatContainer.render(120).join("\n"));
+		return {
+			session,
+			state,
+			chat,
+			reads: (): number => sessionManager.coldStoreStats().materializations,
+			rebuild: (): string => {
+				session.mode.rebuildChatFromMessages();
+				return chat();
+			},
+			frame: async (
+				frame: Extract<AgentSessionEvent, { type: "tool_execution_update" }>,
+				shown: (live: string) => boolean,
+			): Promise<void> => {
+				session.agentSession.agent.emitExternalEvent(frame);
+				await session.until(() => shown(chat()));
+			},
+			dispose: async (): Promise<void> => {
+				await session.dispose();
+				await fs.rm(dir, { recursive: true, force: true });
+			},
+		};
+	}
+
+	for (const [where, job] of [
+		["after its prompt", promptedJobTurn],
+		[
+			"past an agent notice inside its turn",
+			(sessionManager: SessionManager) => {
+				sessionManager.appendMessage(userMsg("JOB-PROMPT"));
+				sessionManager.appendCustomMessageEntry("example.notice", "AGENT-NOTICE", true);
+				for (const message of backgroundTaskTurn()) sessionManager.appendMessage(message);
+			},
+		],
+		[
+			"before a notice that carries an older stamp",
+			(sessionManager: SessionManager) => {
+				promptedJobTurn(sessionManager);
+				sessionManager.appendCustomMessageEntry("example.notice", "LATE-NOTICE", true);
+				sessionManager.getEntries().at(-1)!.timestamp = new Date(Date.now() - 600_000).toISOString();
+			},
+		],
+	] as const) {
+		it(`keeps a running job's card after the live tail, its call behind the cut ${where}`, async () => {
+			const cold = await coldJobSession({ job });
+			try {
+				const before = cold.reads();
+				const live = cold.rebuild();
+				const rebuilt = { prompt: live.includes("JOB-PROMPT"), card: live.includes("frame-marker") };
+				const reads = cold.reads() - before;
+				// The job's frames fill the card, and its last one settles it in place.
+				await cold.frame(jobFrame("running", "progress-marker"), chat => chat.includes("progress-marker"));
+				const progress = cold.chat().includes("progress-marker");
+				await cold.frame(jobFrame("completed", "done-marker"), chat => chat.includes("done-marker"));
+				const done = cold.chat().includes("done-marker");
+				// Once the job has ended, the next rebuild draws its call only in the history.
+				cold.state.jobs = [];
+				const ended = cold.rebuild().includes("done-marker");
+				expect({ rebuilt, reads, progress, done, ended }).toEqual({
+					rebuilt: { prompt: false, card: true },
+					reads: 0,
+					progress: true,
+					done: true,
+					ended: false,
+				});
+			} finally {
+				await cold.dispose();
+			}
+		}, 60_000);
+	}
+
+	it("mounts no second card for a running job whose call the live tail parks", async () => {
+		const cold = await coldJobSession({ job: () => {}, tail: [userMsg("JOB-PROMPT"), ...backgroundTaskTurn()] });
 		try {
-			// The rebuild while the job runs keeps its call, and the turn it is in, live.
-			await settledTranscript(session);
-			const afterRebuild = { live: live().includes("JOB-PROMPT"), parked: session.mode.pendingTools.has("task-bg") };
-			// The job's frames settle the card in place.
-			await frame("running", "progress-marker");
-			const progress = live().includes("progress-marker");
-			await frame("completed", "done-marker");
+			const before = cold.reads();
+			const live = cold.rebuild();
 			expect({
-				afterRebuild,
-				progress,
-				done: live().includes("done-marker"),
-				parkedAfterEnd: session.mode.pendingTools.has("task-bg"),
-			}).toEqual({ afterRebuild: { live: true, parked: true }, progress: true, done: true, parkedAfterEnd: false });
-			// Once the job has ended, the next rebuild puts the call back behind the cut.
-			jobs.mockReturnValue(snapshot(false) as never);
-			await settledTranscript(session);
-			expect({ live: live().includes("JOB-PROMPT"), rows: session.rows() }).toEqual({
-				live: false,
-				rows: session.expected,
+				cards: live.match(/frame-marker/g)?.length ?? 0,
+				parked: cold.session.mode.pendingTools.has("task-bg"),
+				reads: cold.reads() - before,
+			}).toEqual({ cards: 1, parked: true, reads: 0 });
+		} finally {
+			await cold.dispose();
+		}
+	}, 60_000);
+
+	for (const [what, job, row] of [
+		["a bash job", { id: "bash-1", type: "bash" }, false],
+		["an eval agent's job", { id: "eval-1", type: "task", agentId: "eval-agent", label: "EVAL-AGENT-JOB" }, true],
+		["a workpool's job", { id: "pool-1", type: "task", agentId: "pool-3", label: "WORKPOOL-JOB" }, true],
+	] as const) {
+		it(`reads no record behind the cut while ${what} runs with no frame`, async () => {
+			const cold = await coldJobSession({ jobs: [job], frames: [] });
+			try {
+				const before = cold.reads();
+				const live = cold.rebuild();
+				expect({ row: live.includes("Background job running"), reads: cold.reads() - before }).toEqual({
+					row,
+					reads: 0,
+				});
+			} finally {
+				await cold.dispose();
+			}
+		}, 60_000);
+	}
+
+	for (const [which, jobs] of [
+		["beside the one its result records", [{ id: "job-1", type: "task", agentId: "Bg" }]],
+		["after the one its result records has ended", []],
+	] as const) {
+		it(`keeps a batch's card updating for the job of its second agent, ${which}`, async () => {
+			const cold = await coldJobSession({
+				jobs: [...jobs, { id: "job-2", type: "task", agentId: "Bg-2" }],
+				frames: [jobFrame("running", "batch-marker", batchDetails("running", "batch-marker"))],
+			});
+			try {
+				const before = cold.reads();
+				const live = cold.rebuild();
+				const reads = cold.reads() - before;
+				await cold.frame(jobFrame("running", "later-marker", batchDetails("running", "later-marker")), chat =>
+					chat.includes("later-marker"),
+				);
+				expect({
+					card: live.includes("batch-marker"),
+					row: live.includes("Background job running"),
+					reads,
+					later: cold.chat().includes("later-marker"),
+				}).toEqual({ card: true, row: false, reads: 0, later: true });
+			} finally {
+				await cold.dispose();
+			}
+		}, 60_000);
+	}
+
+	/** A frame of the call `task-bg` that names the job `eval-1`, which a row shows when no frame names it. */
+	function evalJobFrame(state: "running" | "completed", marker: string) {
+		return jobFrame(state, marker, {
+			...backgroundTaskDetails(state, marker),
+			async: { state, jobId: "eval-1", type: "task" },
+		});
+	}
+	const EVAL_JOB = { id: "eval-1", type: "task", agentId: "eval-agent", label: "EVAL-AGENT-JOB" } as const;
+
+	for (const [first, state] of [
+		["its running frame", "running"],
+		["its last frame", "completed"],
+	] as const) {
+		it(`replaces a running job's row with its card when the job's first frame is ${first}`, async () => {
+			const cold = await coldJobSession({ jobs: [EVAL_JOB], frames: [] });
+			try {
+				const rowBefore = cold.rebuild().includes("EVAL-AGENT-JOB");
+				await cold.frame(evalJobFrame(state, "eval-marker"), chat => chat.includes("eval-marker"));
+				expect({
+					rowBefore,
+					row: cold.chat().includes("EVAL-AGENT-JOB"),
+					card: cold.chat().includes("eval-marker"),
+				}).toEqual({
+					rowBefore: true,
+					row: false,
+					card: true,
+				});
+			} finally {
+				await cold.dispose();
+			}
+		}, 60_000);
+	}
+
+	for (const [ending, cancelled] of [
+		["completes with no result delivered, as a job a `wait` consumes does", false],
+		["is cancelled", true],
+	] as const) {
+		it(`takes a running job's row out when the job ${ending}`, async () => {
+			const manager = new AsyncJobManager({});
+			const done = Promise.withResolvers<string>();
+			// A session with no agent id registers no delivery sink, so the job's result reaches no transcript.
+			const id = manager.register(
+				"task",
+				"ROW-JOB",
+				({ signal }) =>
+					new Promise<string>((resolve, reject) => {
+						void done.promise.then(resolve);
+						signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
+					}),
+			);
+			const session = await slowTerminalSession(0, {
+				asyncJobManager: manager,
+				settings: { "display.historyReplayMessages": 40 },
+			});
+			const chat = (): string => Bun.stripANSI(session.mode.chatContainer.render(120).join("\n"));
+			try {
+				await settledTranscript(session);
+				const rowBefore = chat().includes("Background job running");
+				if (cancelled) manager.cancel(id);
+				else done.resolve("done");
+				await session.until(() => !chat().includes("Background job running"));
+				expect({ rowBefore, row: chat().includes("Background job running") }).toEqual({
+					rowBefore: true,
+					row: false,
+				});
+			} finally {
+				await session.dispose();
+				await manager.dispose();
+			}
+		}, 60_000);
+	}
+
+	it("reads no settled frame when it rebuilds, however many the session keeps", async () => {
+		const settled = Array.from({ length: 2_000 }, (_, index) => ({
+			...jobFrame("completed", `settled-${index}`),
+			toolCallId: `task-settled-${index}`,
+		}));
+		const cold = await coldJobSession({ jobs: [], frames: settled });
+		try {
+			let frameReads = 0;
+			for (const frame of cold.session.agentSession.activeToolExecutionUpdates()) {
+				const result = frame.partialResult;
+				Object.defineProperty(frame, "partialResult", {
+					get: () => {
+						frameReads++;
+						return result;
+					},
+				});
+			}
+			const live = cold.rebuild();
+			expect({
+				kept: cold.session.agentSession.activeToolExecutionUpdates().length,
+				frameReads,
+				card: live.includes("settled-"),
+			}).toEqual({ kept: 2_000, frameReads: 0, card: false });
+		} finally {
+			await cold.dispose();
+		}
+	}, 60_000);
+
+	it("mounts no card for a running frame whose job no longer runs", async () => {
+		const cold = await coldJobSession({ jobs: [] });
+		try {
+			expect(cold.rebuild().includes("frame-marker")).toBe(false);
+		} finally {
+			await cold.dispose();
+		}
+	}, 60_000);
+
+	it("finds where a capped replay opens past custom messages, and whether one is presented, keeping no long type in memory and reading none back", async () => {
+		/**
+		 * A settled replay of 2,000 cold notices of type `customType`: the records it reads back, the records a
+		 * search of the stored history for a presented block then reads, and the code units of the notices' types
+		 * the cold entries keep in memory.
+		 */
+		const replay = async (customType: string) => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-cold-types-"));
+			const sessionManager = await coldHistory(
+				dir,
+				writer => {
+					writer.appendMessage(userMsg(`OLD-PROMPT ${COLD_BODY}`));
+					// A session is written to its file once it holds a reply.
+					writer.appendMessage(assistantMsg(`OLD-REPLY ${COLD_BODY}`));
+					for (let index = 0; index < COLD_TURNS; index++) {
+						writer.appendCustomMessageEntry(customType, `NOTICE-${index} ${COLD_BODY}`, true);
+					}
+				},
+				COLD_TURNS,
+			);
+			const session = await slowTerminalSession(0, {
+				sessionManager,
+				settings: { "display.historyReplayMessages": 40 },
+			});
+			try {
+				const before = sessionManager.coldStoreStats().materializations;
+				await settledTranscript(session);
+				const settledAt = sessionManager.coldStoreStats().materializations;
+				session.mode.refreshTranscriptPresentation(new Set(["no-such-block"]));
+				let keptTypeUnits = 0;
+				for (const entry of sessionManager.getEntries()) {
+					if (!isColdEntry(entry)) continue;
+					const kept: unknown = Object.getOwnPropertyDescriptor(entry, "customType")?.value;
+					if (typeof kept === "string") keptTypeUnits += kept.length;
+				}
+				return {
+					reads: settledAt - before,
+					presentedReads: sessionManager.coldStoreStats().materializations - settledAt,
+					keptTypeUnits,
+				};
+			} finally {
+				await session.dispose();
+				await fs.rm(dir, { recursive: true, force: true });
+			}
+		};
+		const short = await replay("n".repeat(12));
+		expect({
+			long: await replay("n".repeat(100)),
+			blob: await replay(`blob:sha256:${"0".repeat(64)}`),
+			shortReadsSome: short.reads > 0,
+		}).toEqual({
+			long: { reads: short.reads, presentedReads: 0, keptTypeUnits: 0 },
+			blob: { reads: short.reads, presentedReads: 0, keptTypeUnits: 0 },
+			shortReadsSome: true,
+		});
+	}, 180_000);
+
+	it("keeps the card of a job whose call is 2,000 turns back after a replay of only its capped history", async () => {
+		const cold = await coldJobSession({ at: 0 });
+		try {
+			const before = cold.reads();
+			const live = cold.rebuild();
+			const reads = cold.reads() - before;
+			await settledTranscript(cold.session);
+			expect({
+				prompt: live.includes("JOB-PROMPT"),
+				card: live.includes("frame-marker"),
+				reads,
+				written: cold.session.terminal.getScrollBuffer().some(row => row.includes("JOB-PROMPT")),
+				replayedCard: cold.chat().includes("frame-marker"),
+			}).toEqual({ prompt: false, card: true, reads: 0, written: false, replayedCard: true });
+		} finally {
+			await cold.dispose();
+		}
+	}, 60_000);
+
+	it("draws a running job's card from its frame whatever an in-place update writes into its stored result", async () => {
+		const cold = await coldJobSession({
+			jobs: [{ id: "job-2", type: "task", agentId: "Bg-2" }],
+			frames: [jobFrame("running", "batch-marker", batchDetails("running", "batch-marker"))],
+		});
+		try {
+			const shown = (live: string) => ({
+				card: live.includes("batch-marker"),
+				row: live.includes("Background job running"),
+			});
+			const first = shown(cold.rebuild());
+			const sessionManager = cold.session.agentSession.sessionManager;
+			const result = sessionManager
+				.getBranch()
+				.findLast(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "toolResult" &&
+						entry.message.toolCallId === "task-bg",
+				);
+			if (result === undefined) throw new Error("the job's call has no stored result");
+			sessionManager.updateEntryBody(result.id, entry => {
+				if (entry.type === "message" && entry.message.role === "toolResult") {
+					entry.message.details = backgroundTaskDetails("running", "stored");
+				}
+			});
+			const before = cold.reads();
+			const second = shown(cold.rebuild());
+			expect({ first, second, reads: cold.reads() - before }).toEqual({
+				first: { card: true, row: false },
+				second: { card: true, row: false },
+				reads: 0,
 			});
 		} finally {
-			await session.dispose();
+			await cold.dispose();
 		}
 	}, 60_000);
 

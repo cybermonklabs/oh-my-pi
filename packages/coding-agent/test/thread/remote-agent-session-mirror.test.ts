@@ -306,3 +306,28 @@ describe("worker session mirror: one object for a message both lists hold", () =
 		expect(sharedAt(remote)).toEqual([true, false, true, false, false]);
 	}, 30_000);
 });
+
+describe("worker session mirror: the transcript a replay reads", () => {
+	it("starts the transcript at the entry the replay names, as a local session does", () => {
+		// If this regresses, focusing a large worker-homed session replays its whole history on main.
+		const remote = openMirror();
+		const prompts: UserMessage[] = Array.from({ length: 4 }, (_, index) => ({
+			role: "user",
+			content: `prompt ${index}`,
+			timestamp: BASE + index,
+		}));
+		remote.applyMessages({ kind: "append", messages: note(prompts) });
+		remote.applyEntries({
+			kind: "append",
+			entries: note(
+				prompts.map((prompt, index) => messageEntry(`e${index}`, index === 0 ? null : `e${index - 1}`, prompt)),
+			),
+		});
+		const transcript = (transcriptFromEntryId?: string) =>
+			remote.buildTranscriptSessionContext({ transcriptFromEntryId }).messages.map(textOf);
+		expect({ whole: transcript(), fromE2: transcript("e2") }).toEqual({
+			whole: ["prompt 0", "prompt 1", "prompt 2", "prompt 3"],
+			fromE2: ["prompt 2", "prompt 3"],
+		});
+	});
+});
