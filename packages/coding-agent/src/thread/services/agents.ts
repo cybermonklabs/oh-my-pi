@@ -311,6 +311,11 @@ export class MainSessionBridge {
 			registry.detachSession(ref.id, ref);
 			if (ref.status !== "aborted") registry.setStatus(ref.id, ref.sessionFile ? "parked" : "aborted", ref);
 		}
+		// Every journal the worker held is free once the thread has stopped, also
+		// one it took and never reported: the main thread's roster is old then.
+		const rosterOld = () => noteRemoteWriterChange(registry);
+		if (ended) void ended.then(rosterOld, rosterOld);
+		else rosterOld();
 		const why = `worker ${this.#peer.threadId} exited: ${reason}`;
 		for (const key of [...this.#open.keys()]) this.closed(key, why);
 	}
