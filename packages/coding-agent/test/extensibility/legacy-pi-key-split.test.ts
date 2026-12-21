@@ -388,19 +388,15 @@ describe("a specifier that a source writes with a load query", () => {
 		expect(hostRequire.cache[`${a}?mtime=1`]?.exports).toBe(other);
 	});
 
-	it("requires ./a.cjs?v=1?mtime=<rank> and imports ./a.mjs?v=1?mtime=<rank> and ?omp-context=<rank> from a graph file and from host code as native Bun does", async () => {
+	it("requires ./a.cjs?v=1?mtime=<rank> from a graph CommonJS file as native Bun does, apart from the load's record", async () => {
 		const dir = await writeTree({
 			"package.json": PACKAGE_JSON,
-			"a.cjs": [logEvaluation("written.a.cjs", "__filename"), "module.exports = { obj: {} };"].join("\n"),
-			"a.mjs": [logEvaluation("written.a.mjs", "import.meta.url"), "export const obj = {};"].join("\n"),
+			"a.cjs": "module.exports = { obj: {} };",
 			"c.cjs": 'module.exports = { a: require("./a.cjs"), req: specifier => require(specifier) };',
-			"e.ts": "export const imp = specifier => import(specifier);",
 			"index.ts": [
 				'import c from "./c.cjs";',
-				'import * as e from "./e.ts";',
-				'import { obj } from "./a.mjs";',
 				"export const url = import.meta.url;",
-				"export { c, e, obj };",
+				"export { c };",
 				ENTRY_DEFAULT_EXPORT,
 			].join("\n"),
 		});
@@ -410,16 +406,60 @@ describe("a specifier that a source writes with a load query", () => {
 		const required = call(c, "req", `./a.cjs?v=1?mtime=${rank}`);
 		expect(required, "a.cjs under the written key, apart from the load's record").not.toBe(c.a);
 		expect(hostRequire.cache[`${path.join(dir, "a.cjs")}?v=1?mtime=${rank}`]?.exports).toBe(required);
-		const seen: string[] = [];
-		for (const query of [`v=1?mtime=${rank}`, `v=1?omp-context=${rank}`]) {
+	});
+
+	/**
+	 * A load whose entry imports a.mjs, which logs its URL as `id`, and whose graph file e.ts imports a specifier at
+	 * run time; with the load's rank and the two written queries that end in it.
+	 */
+	async function importingLoad(id: string) {
+		const dir = await writeTree({
+			"package.json": PACKAGE_JSON,
+			"a.mjs": [logEvaluation(id, "import.meta.url"), "export const obj = {};"].join("\n"),
+			"e.ts": "export const imp = specifier => import(specifier);",
+			"index.ts": [
+				'import * as e from "./e.ts";',
+				'import { obj } from "./a.mjs";',
+				"export const url = import.meta.url;",
+				"export { e, obj };",
+				ENTRY_DEFAULT_EXPORT,
+			].join("\n"),
+		});
+		const mod = await load(path.join(dir, "index.ts"));
+		const rank = rankOf(mod.url);
+		return { dir, mod, rank, queries: [`v=1?mtime=${rank}`, `v=1?omp-context=${rank}`] };
+	}
+
+	it("imports ./a.mjs?v=1?mtime=<rank> and ./a.mjs?v=1?omp-context=<rank> from a graph file as native Bun does, apart from the load's record", async () => {
+		const { mod, rank, queries } = await importingLoad("graph.a.mjs");
+		for (const query of queries) {
 			const fromGraph = await call(record(mod, "e"), "imp", `./a.mjs?${query}`);
-			const fromHost: unknown = await import(`${path.join(dir, "a.mjs")}?${query}`);
-			assert(isRecord(fromGraph) && isRecord(fromHost));
+			assert(isRecord(fromGraph));
 			expect(fromGraph.obj, `./a.mjs?${query} from a graph file`).not.toBe(mod.obj);
-			expect(fromHost, `a.mjs?${query} from host code, the same record`).toBe(fromGraph);
-			seen.push(`?${query}`);
 		}
-		expect(evaluations("written.a.mjs").map(logged => new URL(logged).search)).toEqual([`?mtime=${rank}`, ...seen]);
+		expect(evaluations("graph.a.mjs").map(logged => new URL(logged).search)).toEqual([
+			`?mtime=${rank}`,
+			...queries.map(query => `?${query}`),
+		]);
+	});
+
+	it("imports <dir>/a.mjs?v=1?mtime=<rank> and <dir>/a.mjs?v=1?omp-context=<rank> from host code while the load lives as native Bun does, apart from the load's record, and gets the record of each that a graph file's import gets", async () => {
+		const { dir, mod, rank, queries } = await importingLoad("host.a.mjs");
+		const fromHost: unknown[] = [];
+		for (const query of queries) {
+			const imported: unknown = await import(`${path.join(dir, "a.mjs")}?${query}`);
+			assert(isRecord(imported));
+			expect(imported.obj, `a.mjs?${query} from host code`).not.toBe(mod.obj);
+			fromHost.push(imported);
+		}
+		expect(evaluations("host.a.mjs").map(logged => new URL(logged).search)).toEqual([
+			`?mtime=${rank}`,
+			...queries.map(query => `?${query}`),
+		]);
+		for (const [index, query] of queries.entries()) {
+			const fromGraph = await call(record(mod, "e"), "imp", `./a.mjs?${query}`);
+			expect(fromHost[index], `a.mjs?${query} from host code, the same record`).toBe(fromGraph);
+		}
 	});
 
 	it("imports ./a.mjs?v=1?mtime=7 and ?omp-context=7 and requires ./a.cjs?v=1?mtime=7 from host code before the load starts, as native Bun does", async () => {
