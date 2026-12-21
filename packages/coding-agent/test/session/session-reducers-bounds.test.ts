@@ -13,6 +13,7 @@
 import { afterAll, describe, expect, it, setSystemTime } from "bun:test";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { persistRetainedThrough } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
+import { SYSTEM_PROMPT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { requestedModelId } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import {
 	MEMORY_RECALL_MESSAGE_TYPE,
@@ -361,6 +362,28 @@ describe("a record built on the previous record stores the bytes a build from ev
 			s => s.appendCustomEntry("model-candidates", { role: "default", primary: "anthropic/x", chain: [] }),
 		);
 		expect(composed).toBe(anew);
+	});
+});
+
+describe("the branch facts' Responses reasoning boundaries", () => {
+	it("are kept by the record, so a read from it answers a boundary recorded before the cut as the full read does", () => {
+		const s = SessionManager.inMemory();
+		s.appendModelChange("openai/gpt-5.2");
+		s.appendMessage(user("before the replacement"));
+		s.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, {
+			modelKey: "openai/gpt-5.2",
+			digest: "replaced",
+			blocks: ["policy"],
+			reasoningBoundary: { through: NOW, epoch: "epoch-one" },
+		});
+		const compactionId = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 10);
+
+		const read = readFromRecord(s, compactionId, branchFactsReducer, undefined);
+
+		expect(read.responsesReasoningBoundaries).toEqual({ "openai/gpt-5.2": { through: NOW, epoch: "epoch-one" } });
+		expect(read).toEqual(
+			fullReadSessionReducer(branchFactsReducer, s.getEntries(), s.getBranch(), Date.now(), undefined),
+		);
 	});
 });
 

@@ -235,8 +235,8 @@ export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAns
 	scope: "path",
 	retains:
 		"per provider the newest credential pin, the newest model change and assigned role, the newest model candidates, " +
-		"plan approval and checkpoint, the message count, and whether the branch holds eval activity, a thinking level " +
-		"change and a service tier change",
+		"plan approval and checkpoint, the message count, per model the newest Responses reasoning boundary since the " +
+		"newest /clear, and whether the branch holds eval activity, a thinking level change and a service tier change",
 	init: () => ({
 		pins: {},
 		evalHistory: false,
@@ -330,6 +330,7 @@ export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAns
 		planApproval: state.planApproval,
 		modelCandidates: state.modelCandidates,
 		messages: state.messages,
+		responsesReasoningBoundaries: state.responsesReasoningBoundaries,
 		checkpoint: state.checkpoint,
 	}),
 	read: state => ({
