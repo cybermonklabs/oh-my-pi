@@ -413,4 +413,99 @@ describe("typed imports under a load's keys", () => {
 		const plain = path.join(root, "qx/pi-coding-agent/src/index.ts");
 		expect(__hostCopyAnswerForTests(plain)).toEqual({ key: plain });
 	});
+
+	it("runs a file outside the load's graph that a graph file imports with a JavaScript-family type, such as a .txt file imported with type js, under P?mtime=<rank> in a default load and under P?omp-context=<rank> in a reload: false load, and its import.meta.url shows that key", async () => {
+		const types = ["js", "jsx", "ts", "tsx"] as const;
+		const urlSource = "export const url = import.meta.url;\n";
+		const typedImport = (file: string, type: string): string => `import("./${file}", { with: { type: "${type}" } })`;
+		const files: Record<string, string> = {
+			"package.json": PACKAGE_JSON,
+			"node_modules/dep/package.json": JSON.stringify({
+				name: "dep",
+				version: "1.0.0",
+				type: "module",
+				exports: "./index.js",
+			}),
+			"node_modules/dep/index.js": [
+				"export const urls = {",
+				...types.map(type => `	${type}: () => ${typedImport(`${type}.txt`, type)}.then(m => m.url),`),
+				"};",
+			].join("\n"),
+			"s.js": urlSource,
+			"s.jsx": urlSource,
+			"s.ts": urlSource,
+			"s.tsx": urlSource,
+			"other.js": urlSource,
+			"g.ts": urlSource,
+			"index.ts": [
+				...types.map(type => `import * as ${type}Static from "./${type}-static.ts";`),
+				'import * as dep from "dep";',
+				'import * as g from "./g.ts";',
+				"export const url = import.meta.url;",
+				'const frame = reach => reach.then(() => null, error => String(error.stack).split("\\n")[1].trim());',
+				"export const outcomes = async () => ({",
+				"	txt: {",
+				...types.map(type =>
+					[
+						`		${type}: {`,
+						`			static: ${type}Static.url,`,
+						`			dynamic: (await ${typedImport(`${type}.txt`, type)}).url,`,
+						`			dependency: await dep.urls.${type}(),`,
+						`			thrown: await frame(${typedImport(`${type}-throws.txt`, type)}),`,
+						"		},",
+					].join("\n"),
+				),
+				"	},",
+				"	graphFiles: {",
+				...types.map(type => `		${type}: (await ${typedImport(`s.${type}`, type)}).url,`),
+				`		jsAsTs: (await ${typedImport("other.js", "ts")}).url,`,
+				`		text: (await ${typedImport("g.ts", "text")}).default,`,
+				"		code: g.url,",
+				"	},",
+				"});",
+				ENTRY_DEFAULT_EXPORT,
+			].join("\n"),
+		};
+		for (const type of types) {
+			files[`${type}.txt`] = urlSource;
+			files[`${type}-throws.txt`] = `${urlSource}throw new Error("${type}-throws.txt throws");\n`;
+			files[`${type}-static.ts`] =
+				`import * as s from "./${type}.txt" with { type: "${type}" };\nexport const url = s.url;\n`;
+			files[`node_modules/dep/${type}.txt`] = urlSource;
+		}
+		const received: Record<string, unknown> = {};
+		const expected: Record<string, unknown> = {};
+		for (const [mode, options, query] of [
+			["default", undefined, "mtime"],
+			["reload: false", { reload: false }, "omp-context"],
+		] as const) {
+			const dir = await writePackage(files);
+			const mod = await load(path.join(dir, "index.ts"), options);
+			assert(typeof mod.outcomes === "function");
+			received[mode] = { ...(await mod.outcomes()), gKeys: keysOf(path.join(dir, "g.ts")) };
+			const key = `?${query}=${rankOf(mod.url)}`;
+			const url = (file: string): string => `${Bun.pathToFileURL(path.join(dir, file)).href}${key}`;
+			expected[mode] = {
+				txt: Object.fromEntries(
+					types.map(type => [
+						type,
+						{
+							static: url(`${type}.txt`),
+							dynamic: url(`${type}.txt`),
+							dependency: url(`node_modules/dep/${type}.txt`),
+							thrown: `at ${path.join(dir, `${type}-throws.txt`)}${key}:2:11`,
+						},
+					]),
+				),
+				graphFiles: {
+					...Object.fromEntries(types.map(type => [type, url(`s.${type}`)])),
+					jsAsTs: url("other.js"),
+					text: urlSource,
+					code: url("g.ts"),
+				},
+				gKeys: [`${path.join(dir, "g.ts")}${key}`],
+			};
+		}
+		expect(received).toEqual(expected);
+	});
 });
