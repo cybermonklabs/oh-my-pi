@@ -40,6 +40,69 @@ export function isHistoryGuardFailure(
 	return error instanceof SessionHistoryNotLoadedError || error instanceof HistoryGuardRevokedError;
 }
 
+/** Either typed history-guard failure. */
+export type HistoryGuardFailure = SessionHistoryNotLoadedError | HistoryGuardRevokedError;
+
+/** Where a guard failure goes once the owner that would have reported it has ended. */
+export type HistoryFailureSink = (work: string, error: HistoryGuardFailure) => void;
+
+const reportedFailures = new WeakSet<Error>();
+
+// ACP's stdout carries its protocol and print mode's carries its answer, so the default is stderr.
+const writeToStderr: HistoryFailureSink = (work, error) => {
+	process.stderr.write(`${work} failed: ${error.message}\n`);
+};
+
+let orphanedFailureSink: HistoryFailureSink = writeToStderr;
+
+/**
+ * Records that `error` reached a route that reports it (an error notice, a client error, a rejected caller promise,
+ * a failed result), so the ledger's flush does not send it to the sink again. Answers whether it is a guard failure.
+ */
+export function markHistoryFailureReported(error: unknown): error is HistoryGuardFailure {
+	if (!isHistoryGuardFailure(error)) return false;
+	reportedFailures.add(error);
+	return true;
+}
+
+/** Whether a route already reported `error` ({@link markHistoryFailureReported}). */
+export function isHistoryFailureReported(error: HistoryGuardFailure): boolean {
+	return reportedFailures.has(error);
+}
+
+/**
+ * Installs the process's sink for guard failures whose owner has ended, in place of stderr, and answers the function
+ * that puts the earlier sink back.
+ */
+export function setOrphanedHistoryFailureSink(sink: HistoryFailureSink): () => void {
+	const previous = orphanedFailureSink;
+	orphanedFailureSink = sink;
+	return () => {
+		if (orphanedFailureSink === sink) orphanedFailureSink = previous;
+	};
+}
+
+/** Reports a guard failure of `work` whose owner has ended, through the process's sink. */
+export function reportOrphanedHistoryFailure(work: string, error: HistoryGuardFailure): void {
+	reportedFailures.add(error);
+	orphanedFailureSink(work, error);
+}
+
+/**
+ * Watches `promise`, which a race, a timeout, a disposal or a caller that does not await it can abandon: a guard
+ * failure it settles with goes to `report`, and is marked reported. The promise and its awaiters are unchanged.
+ */
+export function observeHistoryFailure(
+	promise: PromiseLike<unknown>,
+	report: (error: HistoryGuardFailure) => void,
+): void {
+	void Promise.resolve(promise).catch((error: unknown) => {
+		if (!isHistoryGuardFailure(error)) return;
+		report(error);
+		reportedFailures.add(error);
+	});
+}
+
 /** The two members of a session {@link abortDetached} calls. */
 interface DetachedAbortSession<Options> {
 	abort(options?: Options): Promise<void>;
@@ -53,7 +116,7 @@ interface DetachedAbortSession<Options> {
  */
 export function abortDetached<Options>(session: DetachedAbortSession<Options>, options?: Options): Promise<void> {
 	return session.abort(options).catch((error: unknown) => {
-		if (!isHistoryGuardFailure(error)) throw error;
+		if (!markHistoryFailureReported(error)) throw error;
 		session.emitNotice("error", `Aborting the turn failed: ${error.message}`, "session");
 	});
 }
