@@ -325,6 +325,11 @@ export const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
 const MAX_WRITE_CONFLICT_RECOVERIES = 3;
 /** The {@link SessionManager.historyFallbacks} reason of a write-conflict recovery's read of the whole session file. */
 export const WRITE_CONFLICT_READ = "a write found the session file changed by another writer";
+/**
+ * The {@link SessionManager.historyFallbacks} reason of the read of the entries before the newest compaction's cut
+ * that a close makes to write whole a rewrite the session still owes.
+ */
+export const CLOSE_OWED_REWRITE_READ = "a close wrote whole a rewrite the session still owed";
 
 /**
  * What one write's conflict recovery spent of {@link MAX_WRITE_CONFLICT_RECOVERIES}: each whole read of the session
@@ -2406,6 +2411,11 @@ export class SessionManager {
 	 * manager does not know.
 	 */
 	#heldRevision: number | undefined;
+	/**
+	 * {@link #heldRevision} and {@link #wantedRevision} when the only rewrite owed was the one a load owes: a
+	 * migration, a torn or malformed record, or a sanitize ({@link #oweLoadRewrite}).
+	 */
+	#loadOwed: { held: number | undefined; wanted: number } | undefined;
 	/** What the session file durably holds; appends extend it and anything else republishes. */
 	#durable: DurableFrontier | undefined;
 	/** Outstanding confirmations of appends a deferring backend accepted. */
@@ -3653,7 +3663,7 @@ export class SessionManager {
 
 	/**
 	 * The session file does not carry every change {@link #wantedRevision} counts. Appends never wait for it: the next
-	 * full rewrite carries it.
+	 * full rewrite carries it, and a close makes one while it is owed ({@link #closeOwesRewrite}).
 	 */
 	get #rewriteRequired(): boolean {
 		return this.#heldRevision !== this.#wantedRevision || this.#expected.at(this.#sessionFile) === undefined;
@@ -3667,6 +3677,39 @@ export class SessionManager {
 	/** The wanted file changed in a way only a full rewrite carries: the next one is owed. */
 	#oweRewrite(): void {
 		this.#wantedRevision++;
+	}
+
+	/**
+	 * A load's migration, torn or malformed record, or sanitize owes the next full rewrite ({@link #oweRewrite}); it is
+	 * the only rewrite owed while nothing else was.
+	 */
+	#oweLoadRewrite(): void {
+		const loadOnly = !this.#rewriteRequired || this.#owesLoadRewriteOnly();
+		this.#oweRewrite();
+		if (loadOnly) this.#loadOwed = { held: this.#heldRevision, wanted: this.#wantedRevision };
+	}
+
+	/** Whether the only rewrite owed is the one a load owes ({@link #oweLoadRewrite}). */
+	#owesLoadRewriteOnly(): boolean {
+		const owed = this.#loadOwed;
+		return owed !== undefined && owed.held === this.#heldRevision && owed.wanted === this.#wantedRevision;
+	}
+
+	/**
+	 * Whether a close must write the wanted state whole: a rewrite is owed for a change no append carries (an in-place
+	 * edit, a title its slot could not take, a restore), which nothing writes once the session is closed. The rewrite a
+	 * load alone owes waits: the next load owes it again, so closing a session that was only read writes nothing, and
+	 * never moves one another process holds to a sibling.
+	 */
+	#closeOwesRewrite(): boolean {
+		return (
+			this.#sessionFile !== undefined &&
+			!this.#entriesReleased &&
+			!this.#exclusiveStop &&
+			this.#shouldHaveSessionFile() &&
+			this.#rewriteRequired &&
+			!this.#owesLoadRewriteOnly()
+		);
 	}
 
 	/** Whether this manager writes `file`: its session file, or either end of the move in progress. */
@@ -7653,7 +7696,7 @@ export class SessionManager {
 		// record or a sanitize owes the next full rewrite.
 		const loadedFile = witness.end(sourceSize, titleSlot !== undefined);
 		this.#adoptMeasured(loadedFile, this.#wantedRevision);
-		if (loaded.migrated || loaded.malformedRecords > 0 || loaded.sanitized) this.#oweRewrite();
+		if (loaded.migrated || loaded.malformedRecords > 0 || loaded.sanitized) this.#oweLoadRewrite();
 		this.#oversizedLines = loaded.oversizedLines;
 		this.#additionalDirectories = header.additionalDirectories ?? [];
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
@@ -8051,7 +8094,7 @@ export class SessionManager {
 		if (republish) this.#durable = undefined;
 		if (republish || sanitized) {
 			this.#bodyRevision++;
-			this.#oweRewrite();
+			this.#oweLoadRewrite();
 		}
 		warnRepairedUsage(older.repairedUsage);
 	}
@@ -9542,13 +9585,14 @@ export class SessionManager {
 	}
 
 	/**
-	 * Write the entries storage is missing, then close the append writer and,
+	 * Write the entries storage is missing and, while a rewrite is still owed for a change no append carries, the
+	 * wanted state whole ({@link #closeOwesRewrite}); then close the append writer and,
 	 * unless a clone still holds it, the store of older entry bodies, so its
 	 * descriptor and disk are freed now rather than at a collection. A manager
 	 * that does not persist only lets go of the store. Close a
 	 * manager last: an older entry of it cannot be read once its store is
 	 * closed. Rejects only while storage is still not proven to hold every
-	 * entry, and after an `OMP_SESSION_EXCLUSIVE=1` stop with the stop
+	 * entry or that whole write failed, and after an `OMP_SESSION_EXCLUSIVE=1` stop with the stop
 	 * ({@link SessionExclusiveStopError}) while it does not. While a
 	 * {@link dropSession} deletes the current file, this waits for the delete
 	 * to settle first. A close that rejects while the store refuses this
@@ -9987,12 +10031,27 @@ export class SessionManager {
 				this.#closeOwesPublish = false;
 			}).catch(() => undefined);
 		}
+		const owedRewrite = this.#closeOwesRewrite();
+		const owedFile = this.#sessionFile;
+		if (owedRewrite && owedFile) {
+			const operationError =
+				this.#diskFailure ?? new Error("A rewrite of the session was still owed when the session closed.");
+			await this.#scheduleDiskWork(async () => {
+				// The body is the whole file: the entries before the newest compaction's cut are read first.
+				if (this.#history) await this.loadHistory(CLOSE_OWED_REWRITE_READ);
+				await this.#publishAuthoritativeBody(owedFile, operationError);
+			}).catch(() => undefined);
+		}
 		// A move the terminal publish made copies the artifacts to the sibling in the background: let it land.
 		await this.#pendingArtifactCopy?.done;
 		await this.#rejectIfStopLeftEntriesUnsaved();
 		// After a terminal release the entries are gone, so a latched failure
-		// cannot be shown harmless.
-		if (this.#diskFailure && (this.#entriesReleased || !this.#allEntriesHandedToStorage())) throw this.#diskFailure;
+		// cannot be shown harmless; an owed rewrite that did not land loses the changes only it carries.
+		if (
+			this.#diskFailure &&
+			(this.#entriesReleased || !this.#allEntriesHandedToStorage() || (owedRewrite && this.#rewriteRequired))
+		)
+			throw this.#diskFailure;
 	}
 
 	/** Drop this manager's hold on its cold store, closing the store when no other manager holds it. */
@@ -12071,7 +12130,7 @@ export class SessionManager {
 	 * Rewrite the session file after in-place entry updates (e.g. pruning old tool
 	 * outputs). Use sparingly. It persists content changes only; re-parenting
 	 * entries in place is not supported. A failed rewrite leaves later appends
-	 * incremental, and its edits reach the file with the next full rewrite.
+	 * incremental, and its edits reach the file with the next full rewrite, which {@link close} makes at the latest.
 	 * Field updates that {@link patchEntries} can describe go through it instead.
 	 */
 	async rewriteEntries(): Promise<void> {
