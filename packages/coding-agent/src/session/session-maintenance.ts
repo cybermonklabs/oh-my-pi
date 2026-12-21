@@ -200,6 +200,7 @@ const ARMED_SPECULATION_CHECK = "check an armed speculation against the entries 
 const PAYLOAD_DELIVERED_REPLY = "look for a delivered reply before the cut after a payload rejection";
 const SHAKE_WHOLE_BRANCH = "shake the whole branch";
 const DROP_IMAGES_WHOLE_BRANCH = "drop images from the whole branch";
+const VISIBLE_COMPACTION_CHECK = "check whether compaction must stay visible-only against the entries before the cut";
 
 /**
  * The model-context reducer's state with `entries`, a part of the branch that runs to its leaf, in place of the
@@ -585,7 +586,11 @@ export interface SessionMaintenanceHost {
 	 * fits. Omitted: the active model alone.
 	 */
 	routeReaders?(): readonly Model[];
-	/** A pending replacement or a re-anchored branch cannot replay old opaque history in compaction. */
+	/**
+	 * A pending replacement or a re-anchored branch cannot replay old opaque history in compaction. Of a session read
+	 * from its newest compaction on, the read throws {@link SessionHistoryNotLoadedError} where it needs an entry
+	 * before the cut.
+	 */
 	requiresVisibleCompaction?(): boolean;
 	providerSessionState: Map<string, ProviderSessionState>;
 	/** Codex-only request preference from the live session setting. */
@@ -869,8 +874,36 @@ export class SessionMaintenance {
 		return this.#host.model();
 	}
 
-	#requiresVisibleCompaction(): boolean {
-		return this.#host.requiresVisibleCompaction?.() === true;
+	/**
+	 * Whether compaction must stay visible-only ({@link SessionMaintenanceHost.requiresVisibleCompaction}), or undefined
+	 * where that read meets the history fence of a session read from its newest compaction on.
+	 */
+	#visibleCompactionRequiredNow(): boolean | undefined {
+		try {
+			return this.#host.requiresVisibleCompaction?.() === true;
+		} catch (error) {
+			if (!(error instanceof SessionHistoryNotLoadedError) || this.#host.sessionManager.isHistoryLoaded())
+				throw error;
+			return undefined;
+		}
+	}
+
+	/**
+	 * {@link #visibleCompactionRequiredNow}'s answer, or, where its read meets the fence, a promise of the answer read
+	 * again after the entries before the cut ({@link VISIBLE_COMPACTION_CHECK}): a caller whose read answers waits for
+	 * nothing.
+	 */
+	#requiresVisibleCompaction(): boolean | Promise<boolean> {
+		return this.#visibleCompactionRequiredNow() ?? this.#requiresVisibleCompactionAfterHistory();
+	}
+
+	async #requiresVisibleCompactionAfterHistory(): Promise<boolean> {
+		// A switch to another session during a read leaves that session's entries before its cut to read.
+		for (;;) {
+			await this.#host.sessionManager.loadHistory(VISIBLE_COMPACTION_CHECK);
+			const required = this.#visibleCompactionRequiredNow();
+			if (required !== undefined) return required;
+		}
 	}
 
 	#compactionDispatchHold(
@@ -879,25 +912,34 @@ export class SessionMaintenance {
 	): NonNullable<SummaryOptions["beforeDispatch"]> {
 		if (settings.remoteEnabled === false) return agentPauseGate.dispatchHold(signal);
 		// A speculative or paused send can outlive the policy it was prepared under.
-		const check = () =>
-			this.#requiresVisibleCompaction()
+		const check = (): Promise<void> | undefined => {
+			const required = this.#requiresVisibleCompaction();
+			if (required instanceof Promise) return required.then(check);
+			return required
 				? Promise.reject(new Error("Remote compaction cannot replay history across a system prompt replacement."))
 				: undefined;
+		};
+		// A probe that meets the fence reads closed, so the transport asks the check again, which reads the history.
 		return agentPauseGate.dispatchHold(
 			signal,
-			Object.assign(check, { isClosed: () => this.#requiresVisibleCompaction() }),
+			Object.assign(check, { isClosed: () => this.#visibleCompactionRequiredNow() !== false }),
 		);
 	}
 
 	/**
-	 * Compaction policy for the active model. A route that cannot read a native result rules out remote compaction.
-	 * A system prompt replacement also rules it out: soft compaction re-expands the opaque boundary and summarizes
-	 * the original messages as text instead of replaying provider-native state.
+	 * Compaction policy for the active model without the visible-only requirement ({@link #requiresVisibleCompaction}),
+	 * whose read can need the entries before the cut: exact in every field but the method order and the remote
+	 * settings, which a caller that reads them resolves under that requirement ({@link #resolveCompactionSettings}).
 	 */
 	get #compactionSettings(): CompactionSettings & Pick<EngineCompactionSettings, "remoteEnabled"> {
-		return this.#resolveCompactionSettings(this.#requiresVisibleCompaction());
+		return this.#resolveCompactionSettings(false);
 	}
 
+	/**
+	 * Compaction policy for the active model. A route that cannot read a native result rules out remote compaction.
+	 * A system prompt replacement also rules it out (`visibleOnly`): soft compaction re-expands the opaque boundary and
+	 * summarizes the original messages as text instead of replaying provider-native state.
+	 */
 	#resolveCompactionSettings(
 		visibleOnly: boolean,
 	): CompactionSettings & Pick<EngineCompactionSettings, "remoteEnabled"> {
@@ -1702,7 +1744,7 @@ export class SessionMaintenance {
 		methodOffset = 0,
 		retryController?: AbortController,
 		onCommitted?: () => void,
-		visibleOnly = this.#requiresVisibleCompaction(),
+		visibleOnly: boolean | undefined = this.#visibleCompactionRequiredNow(),
 	): Promise<CompactionResult> {
 		const ownsCompactionController = retryController === undefined;
 		if (
@@ -1773,6 +1815,9 @@ export class SessionMaintenance {
 		this.cancelSpeculation();
 
 		try {
+			// A read at the call that met the fence is answered here, before the abort below can clear an unaccepted
+			// replacement.
+			visibleOnly ??= await this.#requiresVisibleCompactionAfterHistory();
 			if (ownsCompactionController) {
 				// A manual compaction aborts the live turn, tool loop included. Without a
 				// resume the agent sits idle on a half-finished loop (an autoresearch run,
@@ -1800,7 +1845,10 @@ export class SessionMaintenance {
 				throw new Error("No model selected");
 			}
 			// Aborting the live turn above can clear its unaccepted replacement.
-			visibleOnly ||= this.#requiresVisibleCompaction();
+			if (!visibleOnly) {
+				const required = this.#requiresVisibleCompaction();
+				visibleOnly = required instanceof Promise ? await required : required;
+			}
 			if (
 				this.#usesExperimentalContextManagement() &&
 				!options?.mode &&
@@ -2263,7 +2311,7 @@ export class SessionMaintenance {
 		onCommitted: () => void,
 		visibleOnly: boolean,
 	): Promise<CompactionResult> {
-		const settings = this.#resolveCompactionSettings(visibleOnly || this.#requiresVisibleCompaction());
+		const settings = this.#resolveCompactionSettings(visibleOnly);
 		const entries = await this.#compactionBranch(settings, model, true);
 		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
 		if (!preparation)
@@ -2810,6 +2858,11 @@ export class SessionMaintenance {
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
 		if (contextTokens >= thresholdTokens) return; // real maintenance owns it now
 		if (thresholdTokens - contextTokens > resolveSpeculationLeadTokens(thresholdTokens)) return;
+		// The method and the armed run's check follow the visible-only requirement. A start cannot wait to read the
+		// entries before the cut where that read needs them: the threshold pass decides then, reading them.
+		const visibleOnly = this.#visibleCompactionRequiredNow();
+		if (visibleOnly === undefined) return;
+		const methodSettings = this.#resolveCompactionSettings(visibleOnly);
 		const current = this.#speculation;
 		if (current) {
 			if (!current.armed) return; // one run at a time
@@ -2822,14 +2875,14 @@ export class SessionMaintenance {
 			// same check, and the threshold pass decides, reading them.
 			if (
 				(growth <= refreshBudget || isRecord(current.armed.result.preserveData?.anthropicCompaction)) &&
-				this.#armedSpeculationValid(current.armed, contextTokens) !== false
+				this.#armedSpeculationValid(current.armed, methodSettings, contextTokens) !== false
 			)
 				return;
 			this.cancelSpeculation();
 		}
 		const model = this.#model;
 		if (!model) return;
-		const method = resolveSpeculationMethod(model, settings, {
+		const method = resolveSpeculationMethod(model, methodSettings, {
 			skipRemote: this.#nativeSpeculationFailed(model),
 		});
 		if (!method) return;
@@ -2912,7 +2965,12 @@ export class SessionMaintenance {
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return false;
 		const model = this.#model;
 		if (!model) return false;
-		const method = resolveSpeculationMethod(model, settings, {
+		// A deferral cannot wait to read the entries before the cut where the visible-only requirement's read needs
+		// them: the blocking pass decides then, reading them.
+		const visibleOnly = this.#visibleCompactionRequiredNow();
+		if (visibleOnly === undefined) return false;
+		const methodSettings = this.#resolveCompactionSettings(visibleOnly);
+		const method = resolveSpeculationMethod(model, methodSettings, {
 			skipRemote: this.#nativeSpeculationFailed(model),
 		});
 		if (!method) return false;
@@ -2925,7 +2983,7 @@ export class SessionMaintenance {
 		const run = this.#speculation;
 		if (run) {
 			if (run.armed) {
-				if (this.#armedSpeculationValid(run.armed, contextTokens) === false) {
+				if (this.#armedSpeculationValid(run.armed, methodSettings, contextTokens) === false) {
 					this.cancelSpeculation();
 					return false;
 				}
@@ -2945,7 +3003,8 @@ export class SessionMaintenance {
 		};
 		const model = this.#model;
 		if (!model) return clear();
-		const settings = this.#compactionSettings;
+		const required = this.#requiresVisibleCompaction();
+		const settings = this.#resolveCompactionSettings(required instanceof Promise ? await required : required);
 		if (method === "remote" && !resolveCompactionMethodOrder(settings.methodOrder).includes(method)) return clear();
 		const effectiveSettings = resolveMethodSettings(settings, method);
 		const branch = await this.#compactionBranch(effectiveSettings, model);
@@ -3044,9 +3103,9 @@ export class SessionMaintenance {
 	 */
 	#armedSpeculationValid(
 		armed: ArmedSpeculation,
+		settings: CompactionSettings,
 		triggerContextTokens?: number,
 		pendingContextTokens?: number,
-		settings = this.#compactionSettings,
 	): boolean | undefined {
 		const model = this.#model;
 		if (!model) return false;
@@ -3160,7 +3219,7 @@ export class SessionMaintenance {
 		}
 		if (settings.asyncEnabled === false) return undefined;
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return undefined;
-		const valid = this.#armedSpeculationValid(run.armed, triggerContextTokens, pendingContextTokens, settings);
+		const valid = this.#armedSpeculationValid(run.armed, settings, triggerContextTokens, pendingContextTokens);
 		if (valid === undefined) {
 			return this.#claimArmedSpeculationAfterHistory(
 				run.armed,
@@ -3196,7 +3255,7 @@ export class SessionMaintenance {
 			});
 			return "aborted";
 		}
-		return this.#armedSpeculationValid(armed, triggerContextTokens, pendingContextTokens, settings)
+		return this.#armedSpeculationValid(armed, settings, triggerContextTokens, pendingContextTokens)
 			? armed
 			: this.#discardArmedSpeculation(armed);
 	}
@@ -3382,7 +3441,8 @@ export class SessionMaintenance {
 		if (!model) return;
 		const contextWindow = this.#compactionWindow;
 		if (contextWindow <= 0) return;
-		const visibleOnly = this.#requiresVisibleCompaction();
+		const required = this.#requiresVisibleCompaction();
+		const visibleOnly = required instanceof Promise ? await required : required;
 		const compactionSettings = this.#resolveCompactionSettings(visibleOnly);
 		let visibleContextTokens: number | undefined;
 		let pendingTokens: number | undefined;
@@ -3486,7 +3546,10 @@ export class SessionMaintenance {
 		const model = this.#model;
 		const contextWindow = this.#compactionWindow;
 		if (contextWindow <= 0) return;
-		const compactionSettings = this.#compactionSettings;
+		const required = this.#requiresVisibleCompaction();
+		const compactionSettings = this.#resolveCompactionSettings(
+			required instanceof Promise ? await required : required,
+		);
 		const experimentalNewContextRequest =
 			this.#usesExperimentalContextManagement() && this.#host.takeExperimentalContextRolloverRequest(context);
 
@@ -3766,7 +3829,10 @@ export class SessionMaintenance {
 		// already complaining about (#11482).
 		// (Named distinctly from the `compactionSettings` used further down in
 		// this function's later, unrelated threshold check.)
-		const payloadCompactionSettings = this.#compactionSettings;
+		const payloadRequired = this.#requiresVisibleCompaction();
+		const payloadCompactionSettings = this.#resolveCompactionSettings(
+			payloadRequired instanceof Promise ? await payloadRequired : payloadRequired,
+		);
 		const payloadModel = this.#model;
 		const compactionAvailable =
 			payloadCompactionSettings.enabled &&
@@ -5250,7 +5316,10 @@ export class SessionMaintenance {
 	 */
 	async fitContextToRoute(model: Model): Promise<boolean> {
 		if (this.contextFitsModel(model)) return true;
-		const methods = resolveCompactionMethodOrder(this.#compactionSettings.methodOrder);
+		const required = this.#requiresVisibleCompaction();
+		const methods = resolveCompactionMethodOrder(
+			this.#resolveCompactionSettings(required instanceof Promise ? await required : required).methodOrder,
+		);
 		let methodIndex = 0;
 		while (methodIndex < methods.length) {
 			const compactionBefore = getLatestCompactionEntry(this.#host.sessionManager.getLoadedBranch());
@@ -5999,7 +6068,10 @@ export class SessionMaintenance {
 		} = {},
 		visibleOnly = false,
 	): Promise<CompactionCheckResult> {
-		visibleOnly ||= this.#requiresVisibleCompaction();
+		if (!visibleOnly) {
+			const required = this.#requiresVisibleCompaction();
+			visibleOnly = required instanceof Promise ? await required : required;
+		}
 		const compactionSettings = this.#resolveCompactionSettings(visibleOnly);
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.

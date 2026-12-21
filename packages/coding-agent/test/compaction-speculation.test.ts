@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Model, UserMessage } from "@oh-my-pi/pi-ai";
@@ -8,19 +9,32 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import {
+	AppendOnlySystemPrompt,
+	SYSTEM_PROMPT_CUSTOM_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
+import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { promptCacheModelKey } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { FullReadStorage } from "./session/resume-tail-fixture";
 
 import {
 	cfgCompaction,
 	cfgCompactionAsyncEnabled,
 	cfgCompactionMethodOrder,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+
+const VISIBLE_RESUME_PADDING = "test.visible-resume.padding";
+registerCarryRule(VISIBLE_RESUME_PADDING, "none");
 
 const CONTEXT_WINDOW = 100_000;
 const THRESHOLD = 50_000;
@@ -239,6 +253,257 @@ describe("async speculative compaction", () => {
 		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
 		expect(events.filter(event => event === "notes-reminder")).toHaveLength(3);
 		expect(network).not.toHaveBeenCalled();
+	});
+
+	/**
+	 * Of a session resumed from its newest compaction, the requirement for visible-only compaction is read from what the
+	 * open holds: the branch facts' record for a replacement's reasoning boundary from before the cut, and the prompt
+	 * records from the cut on. Where that read meets the history fence, the entries before the cut are read once, and
+	 * the requirement is read again. Either way a remote compaction the requirement rules out is not taken from an
+	 * armed speculation and not sent, as after a full open.
+	 */
+	describe("in a session resumed from its newest compaction", () => {
+		const VISIBLE_COMPACTION_CHECK =
+			"check whether compaction must stay visible-only against the entries before the cut";
+		const REFUSED = "Remote compaction cannot replay history across a system prompt replacement.";
+		const tempDirs: TempDir[] = [];
+		const opened: SessionManager[] = [];
+		/** Whether a prepared run opts in to replacing the system prompt prefix. */
+		let replacementPrepared = false;
+
+		afterEach(async () => {
+			replacementPrepared = false;
+			for (const manager of opened.splice(0)) await manager.close().catch(() => undefined);
+			await Promise.all(tempDirs.splice(0).map(dir => dir.remove()));
+		});
+
+		/** The record a provider-accepted system prompt replacement leaves: its leading blocks and reasoning boundary. */
+		function appendReplacementRecord(manager: SessionManager): void {
+			manager.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, {
+				modelKey: promptCacheModelKey(model, undefined),
+				digest: "replaced",
+				blocks: ["replaced policy"],
+				reasoningBoundary: { through: Date.now(), epoch: "replacement-epoch" },
+			});
+		}
+
+		/**
+		 * An OpenAI session on file storage whose resume reads it from its newest compaction on: a large conversation
+		 * before the compaction's cut, a replacement's record there with `boundaryBeforeCut`, the compaction (an
+		 * OpenAI-native one with `native`), and summarizable turns after it. Its bytes let each open start from them.
+		 */
+		async function writeSession(options: {
+			boundaryBeforeCut?: boolean;
+			native?: boolean;
+		}): Promise<{ file: string; dir: string; bytes: Uint8Array }> {
+			const bundled = getBundledModel("openai", "gpt-5");
+			if (!bundled) throw new Error("Expected built-in OpenAI model");
+			model = { ...bundled, contextWindow: CONTEXT_WINDOW };
+			authStorage.keys.setRuntime("openai", "test-key");
+			const root = TempDir.createSync("@pi-visible-resume-");
+			tempDirs.push(root);
+			const dir = path.join(root.path(), "sessions");
+			const writer = SessionManager.create(root.path(), dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+			await writer.ensureOnDisk();
+			// Uncarried padding puts the cut past the tail window, so the reopen reads from the compaction on.
+			for (let index = 0; index < 4; index++) {
+				writer.appendCustomEntry(VISIBLE_RESUME_PADDING, { value: "x".repeat(400_000) });
+			}
+			writer.appendMessage(userMessage("conversation"));
+			writer.appendMessage(assistantMessage("response", model));
+			if (options.boundaryBeforeCut) appendReplacementRecord(writer);
+			const kept = writer.appendMessage(userMessage("kept request"));
+			await writer.flush();
+			const nativeItem = { type: "compaction", encrypted_content: "opaque" };
+			writer.appendCompaction("earlier summary", undefined, kept, 10_000, {
+				preserveData: options.native
+					? {
+							openaiRemoteCompaction: {
+								provider: model.provider,
+								replacementHistory: [nativeItem],
+								compactionItem: nativeItem,
+							},
+						}
+					: undefined,
+			});
+			writer.appendMessage(assistantMessage("after the cut ".repeat(200), model));
+			writer.appendMessage(userMessage("next request ".repeat(200)));
+			writer.appendMessage(assistantMessage("final response", model));
+			await writer.close();
+			const file = writer.getSessionFile();
+			if (!file) throw new Error("Expected a persisted session file");
+			return { file, dir, bytes: await Bun.file(file).bytes() };
+		}
+
+		/** What {@link SessionManager.historyFallbacks} counted since `before`, by reason. */
+		function fallbacksSince(before: Record<string, number>): Record<string, number> {
+			const counted: Record<string, number> = {};
+			for (const [reason, count] of Object.entries(SessionManager.historyFallbacks)) {
+				const moved = count - (before[reason] ?? 0);
+				if (moved > 0) counted[reason] = moved;
+			}
+			return counted;
+		}
+
+		/**
+		 * `run` on `session` opened from its newest compaction on, then on `session` opened whole
+		 * ({@link FullReadStorage}), each from its stored bytes, with the history loads counted while it ran. The host's
+		 * requirement is the append-only prompt's over the reopened session: the prompt records from the epoch on for a
+		 * prepared replacement ({@link replacementPrepared}), and the branch facts for a replacement's reasoning boundary.
+		 */
+		async function onBothOpens<T>(
+			session: { file: string; dir: string; bytes: Uint8Array },
+			asyncEnabled: boolean,
+			run: () => Promise<T>,
+		): Promise<{ result: T; fallbacks: Record<string, number> }[]> {
+			const runs: { result: T; fallbacks: Record<string, number> }[] = [];
+			for (const full of [false, true]) {
+				await Bun.write(session.file, session.bytes);
+				sessionManager = await SessionManager.open(
+					session.file,
+					session.dir,
+					full ? new FullReadStorage() : new FileSessionStorage(),
+					{ suppressBreadcrumb: true },
+				);
+				opened.push(sessionManager);
+				expect(sessionManager.isHistoryLoaded()).toBe(full);
+				replacementPrepared = false;
+				const prompt = new AppendOnlySystemPrompt(sessionManager);
+				const priorTurns = [assistantMessage("earlier turn", model)];
+				maintenance = createMaintenance({
+					asyncEnabled,
+					methodOrder: ["remote"],
+					requiresVisibleCompaction: () =>
+						prompt.replaces(model, ["replaced policy"], replacementPrepared, priorTurns) ||
+						prompt.hasReasoningBoundary(model),
+				});
+				const before = { ...SessionManager.historyFallbacks };
+				const result = await run();
+				runs.push({ result, fallbacks: fallbacksSince(before) });
+				vi.restoreAllMocks();
+				await sessionManager.close();
+			}
+			return runs;
+		}
+
+		/**
+		 * Builds the context for an Anthropic model, which cannot replay the newest, OpenAI-native compaction. Of a
+		 * session read from that compaction on, the build meets the history fence, and the cut stays computed for that
+		 * model, so a read of the entries from the cut on meets the fence too.
+		 */
+		function buildContextForAnthropic(): void {
+			try {
+				sessionManager.buildSessionContext({ model: defaultModel });
+			} catch (error) {
+				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			}
+		}
+
+		/** Whether a read of the entries from the cut on meets the history fence. */
+		function fromCutFenced(): boolean {
+			try {
+				sessionManager.getBranchFromCut();
+				return false;
+			} catch (error) {
+				if (error instanceof SessionHistoryNotLoadedError) return true;
+				throw error;
+			}
+		}
+
+		function latestCompaction(): { summary?: string; method?: string } {
+			const entry = sessionManager.getLoadedBranch().findLast(item => item.type === "compaction");
+			return entry?.type === "compaction" ? { summary: entry.summary, method: entry.method } : {};
+		}
+
+		// If this regresses, a resumed session compacts remotely across a provider-accepted replacement whose reasoning
+		// boundary lies before the cut, where a full open compacts locally, or it reads the whole session to decide.
+		it("decides from the cut, reading no history, that a reasoning boundary before it rules out remote compaction, as a full open does", async () => {
+			const session = await writeSession({ boundaryBeforeCut: true });
+			const runs = await onBothOpens(session, false, async () => {
+				const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+					summary: "local summary",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				}));
+				await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 });
+				return {
+					remoteRequested: compactSpy.mock.calls.map(([preparation]) => preparation.settings.remoteEnabled),
+					committed: latestCompaction(),
+					historyLoaded: sessionManager.isHistoryLoaded(),
+				};
+			});
+
+			const local = { remoteRequested: [false], committed: { summary: "local summary", method: "soft" } };
+			expect(runs).toEqual([
+				{ result: { ...local, historyLoaded: false }, fallbacks: {} },
+				{ result: { ...local, historyLoaded: true }, fallbacks: {} },
+			]);
+		});
+
+		// If this regresses, a resumed session's pass fails on the history fence, or decides without the entries before
+		// the cut and applies a remote result across a prepared replacement, where a full open discards it.
+		it("reads the history once where the pass's check meets the fence, then discards a remote result armed before a replacement, as a full open does", async () => {
+			const session = await writeSession({ native: true });
+			const runs = await onBothOpens(session, true, async () => {
+				let invocation = 0;
+				const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+					summary: `summary ${++invocation}`,
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				}));
+				maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+				await waitForState("armed");
+				replacementPrepared = true;
+				buildContextForAnthropic();
+				const fenced = fromCutFenced();
+				await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 });
+				return {
+					fenced,
+					remoteRequested: compactSpy.mock.calls.map(([preparation]) => preparation.settings.remoteEnabled),
+					committed: latestCompaction(),
+				};
+			});
+
+			const discarded = { remoteRequested: [true, false], committed: { summary: "summary 2", method: "soft" } };
+			expect(runs).toEqual([
+				{ result: { ...discarded, fenced: true }, fallbacks: { [VISIBLE_COMPACTION_CHECK]: 1 } },
+				{ result: { ...discarded, fenced: false }, fallbacks: {} },
+			]);
+		});
+
+		// If this regresses, a resumed session's remote request fails on the history fence, or goes out across a
+		// replacement prepared while the pass built it, where a full open refuses it. The probe the transport reads at the
+		// send reads closed on the fence, and the hold then reads the history.
+		it("reads the history once where the dispatch check meets the fence, then refuses the remote request, as a full open does", async () => {
+			const session = await writeSession({ native: true });
+			const runs = await onBothOpens(session, false, async () => {
+				const dispatches: { fenced: boolean; closed?: boolean; remote?: boolean; outcome: string }[] = [];
+				vi.spyOn(compactionModule, "compact").mockImplementation(
+					async (preparation, _model, _apiKey, _instructions, _signal, options) => {
+						replacementPrepared = true;
+						buildContextForAnthropic();
+						const fenced = fromCutFenced();
+						const closed = options?.beforeDispatch?.isClosed?.();
+						const outcome = await Promise.resolve(options?.beforeDispatch?.()).then(
+							() => "sent",
+							(error: Error) => error.message,
+						);
+						dispatches.push({ fenced, closed, remote: preparation.settings.remoteEnabled, outcome });
+						throw new Error("the test sends nothing");
+					},
+				);
+				await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 });
+				return dispatches[0];
+			});
+
+			const refused = { closed: true, remote: true, outcome: REFUSED };
+			expect(runs).toEqual([
+				{ result: { ...refused, fenced: true }, fallbacks: { [VISIBLE_COMPACTION_CHECK]: 1 } },
+				{ result: { ...refused, fenced: false }, fallbacks: {} },
+			]);
+		});
 	});
 
 	it("rolls over past a native boundary when abort clears a pending system prompt replacement", async () => {
