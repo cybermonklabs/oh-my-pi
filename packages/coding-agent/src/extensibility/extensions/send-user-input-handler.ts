@@ -24,6 +24,7 @@ import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../
 import { resolveRpcSkillInvocation, runRpcSkillCommand } from "../../modes/rpc/rpc-skill-invocation";
 import type { AgentSession } from "../../session/agent-session";
 import type { PromptOptions } from "../../session/agent-session-types";
+import { isHistoryGuardFailure } from "../../session/session-history-error";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import type { SlashCommandHost } from "../../slash-commands/types";
@@ -118,6 +119,7 @@ export async function sendSessionUserInput(
 		const result = await submitUserInput(session, text, route, host);
 		return admission?.withdrawn ? { handled: "withdrawn" } : result;
 	} catch (error) {
+		if (isHistoryGuardFailure(error)) throw error;
 		if (admission?.withdrawn) return { handled: "withdrawn" };
 		throw error;
 	} finally {

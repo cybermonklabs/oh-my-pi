@@ -9,6 +9,10 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { startCompletionProbe } from "@oh-my-pi/pi-coding-agent/task/completion-probe";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -63,6 +67,8 @@ interface ProbeScene {
 	replyAgeMs?: number;
 	/** Runs once the session exists, before the schedule starts: arms the request shape and changes it. */
 	prepare?: (session: AgentSession) => void;
+	/** What the probe's side request throws, in place of its reply. */
+	probeFailure?: Error;
 }
 
 async function flushMicrotasks(): Promise<void> {
@@ -167,10 +173,13 @@ describe("completion probe and the agent's prompt cache", () => {
 		});
 		scene.prepare?.(session);
 		session.agent.state.isStreaming = true;
-		const probe = vi.spyOn(session, "runEphemeralTurn").mockResolvedValue({
-			replyText: '{"pct": 40, "stage": "reading"}',
-			assistantMessage: reply(target, usage({})),
-		});
+		const probe = vi.spyOn(session, "runEphemeralTurn");
+		if (scene.probeFailure) probe.mockRejectedValue(scene.probeFailure);
+		else
+			probe.mockResolvedValue({
+				replyText: '{"pct": 40, "stage": "reading"}',
+				assistantMessage: reply(target, usage({})),
+			});
 		const controller = new AbortController();
 		const counts: number[] = [];
 		try {
@@ -191,6 +200,27 @@ describe("completion probe and the agent's prompt cache", () => {
 	}
 
 	const long = { settings: { "providers.cacheRetention": "long" } };
+
+	// If this regresses, a history failure of the detached probe is logged at debug level and reaches nobody.
+	it.each([
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const)("shows %s from the probe's side request as an error notice", async (_name, Failure) => {
+		const notices: Array<{ level: string; message: string }> = [];
+		const failure = new Failure("choose the completion probe route");
+		const counts = await probesSent(declared, usage({ cacheWrite: 40_000, cttl: { ephemeral5m: 40_000 } }), [2], {
+			probeFailure: failure,
+			prepare: session => {
+				session.subscribe(event => {
+					if (event.type === "notice") notices.push(event);
+				});
+			},
+		});
+		expect(counts).toEqual([1]);
+		expect(notices).toEqual([
+			expect.objectContaining({ level: "error", message: expect.stringContaining(failure.message) }),
+		]);
+	});
 
 	it("sends no probe once the agent's cache entry has outlived its declared lifetime", async () => {
 		// A probe past the entry's life wrote the whole context again for one line of progress.

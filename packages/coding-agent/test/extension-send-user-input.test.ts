@@ -20,6 +20,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type {
 	ExtensionAPI,
 	InputEvent,
@@ -42,6 +43,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { MODEL_MENTION_ENTRY_TYPE, readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { IMAGE_ATTACHMENT_DESCRIPTION_TYPE } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import { lookupBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
@@ -622,6 +627,42 @@ describe("pi.sendUserInput", () => {
 			releaseLater.resolve();
 			await Promise.allSettled([first, pending, following]);
 			normalize.mockRestore();
+		}
+	});
+
+	// If this regresses, a history failure of a withdrawn input answers the bridge with `withdrawn`, as if the person
+	// had taken the input back, and the failure reaches nobody.
+	it.each([
+		{
+			name: "a fence met outside its counted guard",
+			failure: new SessionHistoryNotLoadedError("prepare the input"),
+			rejected: true,
+		},
+		{ name: "an ended history guard", failure: new HistoryGuardRevokedError("prepare the input"), rejected: true },
+		{ name: "an ordinary setup failure", failure: new Error("Opening setup stopped"), rejected: false },
+	])("answers a withdrawn input that met $name", async ({ failure, rejected }) => {
+		const { session } = await start();
+		let finished = false;
+		const admission = {
+			withdrawn: true,
+			track: () => {},
+			finish: () => {
+				finished = true;
+			},
+		};
+		const create = spyOn(session, "createQueuedInputAdmission").mockReturnValue(admission as never);
+		const prompt = spyOn(session, "prompt").mockImplementation(async (_text, options) => {
+			options?.prepareInput?.(false);
+			throw failure;
+		});
+		try {
+			const sending = sendSessionUserInput(session, TARGET, { tag: TAG });
+			if (rejected) await expect(sending).rejects.toBe(failure);
+			else expect(await sending).toEqual({ handled: "withdrawn" });
+			expect(finished).toBe(true);
+		} finally {
+			prompt.mockRestore();
+			create.mockRestore();
 		}
 	});
 

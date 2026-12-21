@@ -13,10 +13,14 @@ import {
 	PromptDroppedError,
 	type PromptOptions,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { type AgentDefinition, TASK_SUBAGENT_EVENT_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { drive } from "../helpers/fake-clock";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
@@ -147,6 +151,12 @@ const baseAgent: AgentDefinition = {
 	source: "bundled",
 };
 
+/** Both history-guard failures a catch on a guarded read's path must pass on. */
+const GUARD_FAILURES = [
+	["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+	["an ended history guard", HistoryGuardRevokedError],
+] as const;
+
 describe("runSubprocess incremental yield loops", () => {
 	let tempDir: TempDir;
 
@@ -247,6 +257,209 @@ describe("runSubprocess incremental yield loops", () => {
 			isError: false,
 		} as AgentSessionEvent);
 	}
+
+	/** `count` text-only assistant turns, each counted as one request against the soft budget. */
+	function emitWorkingTurns(
+		count: number,
+		emit: (event: AgentSessionEvent) => void,
+		pushMessage: (message: unknown) => void,
+	) {
+		for (let i = 0; i < count; i++) {
+			const message = {
+				role: "assistant" as const,
+				content: [{ type: "text" as const, text: `working ${i}` }],
+				stopReason: "stop" as const,
+			};
+			pushMessage(message);
+			emit({ type: "message_end", message } as AgentSessionEvent);
+		}
+	}
+
+	// If this regresses, a history failure that rejects the prompt a budget stop paused is taken for the stop's own
+	// abort, and the run goes on to a forced final yield that reports success.
+	it.each(GUARD_FAILURES)("reports %s instead of recovering a budget-stopped prompt", async (_name, Failure) => {
+		const failure = new Failure("dispatch the task");
+		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
+			if (promptIndex > 1) return emitTerminalYieldTurn("INCORRECT SUCCESS", emit, pushMessage);
+			emitWorkingTurns(3, emit, pushMessage);
+			throw failure;
+		});
+		mockCreateAgentSession(handle.session);
+		const result = await drive(runSubprocess(baseOptions("GuardBudget", 2)));
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain(failure.message);
+		expect(result.aborted).toBe(false);
+		expect(handle.prompts).toHaveLength(1);
+	});
+
+	// If this regresses, a history failure that follows the terminal yield's abort loses its race to that abort, and the
+	// yield goes to the parent as a success.
+	it.each(GUARD_FAILURES)("reports %s after a terminal yield has already aborted the turn", async (_name, Failure) => {
+		const failure = new Failure("finish the yielded task");
+		const handle = createMockSession(async ({ emit, pushMessage }) => {
+			// The turn is under way when it yields, as a real one is: the drive waits on it by then.
+			await Promise.resolve();
+			emitTerminalYieldTurn("SALVAGE", emit, pushMessage);
+			throw failure;
+		});
+		mockCreateAgentSession(handle.session);
+		const result = await drive(runSubprocess(baseOptions("GuardYield", 0)));
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain(failure.message);
+		expect(result.aborted).toBe(false);
+		expect(result.output).toContain("SALVAGE");
+	});
+
+	// If this regresses, an aborting `yield` turns the history failure that followed it into a cancelled run.
+	it.each(GUARD_FAILURES)("fails the run on %s after an aborting yield", async (_name, Failure) => {
+		const failure = new Failure("finish the aborted yield");
+		const handle = createMockSession(async ({ emit }) => {
+			await Promise.resolve();
+			emit({
+				type: "tool_execution_end",
+				toolCallId: "aborted-yield",
+				toolName: "yield",
+				result: { content: [], details: { status: "aborted", error: "blocked" } },
+				isError: false,
+			} as AgentSessionEvent);
+			throw failure;
+		});
+		mockCreateAgentSession(handle.session);
+		const result = await drive(runSubprocess(baseOptions("GuardAbortedYield", 0)));
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain(failure.message);
+		expect(result.aborted).toBe(false);
+	});
+
+	// If this regresses, a history failure of a yield reminder is logged and the ladder sends the next reminder.
+	it.each(GUARD_FAILURES)("reports %s from a yield reminder without retrying it", async (_name, Failure) => {
+		const failure = new Failure("dispatch the reminder");
+		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
+			if (promptIndex === 2) throw failure;
+			if (promptIndex > 2) emitTerminalYieldTurn("INCORRECT SUCCESS", emit, pushMessage);
+		});
+		mockCreateAgentSession(handle.session);
+		const result = await drive(runSubprocess(baseOptions("GuardReminder", 0)));
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain(failure.message);
+		expect(handle.prompts).toHaveLength(2);
+	});
+
+	// If this regresses, a history failure of the async-pending notice is logged and the parked yield is delivered
+	// once the jobs settle.
+	it.each(GUARD_FAILURES)(
+		"reports %s from the async-pending notice despite a parked yield",
+		async (_name, Failure) => {
+			const failure = new Failure("dispatch the pending notice");
+			const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
+				if (promptIndex > 1) throw failure;
+				emitTerminalYieldTurn("PARKED", emit, pushMessage);
+			});
+			handle.asyncPending.value = true;
+			mockCreateAgentSession(handle.session);
+			const result = await drive(runSubprocess(baseOptions("GuardPending", 0)));
+			expect(result.exitCode).toBe(1);
+			expect(result.error).toContain(failure.message);
+			expect(handle.prompts).toHaveLength(2);
+		},
+	);
+
+	// If this regresses, a cancellation already pending hides the autoload's history failure: the run reads as
+	// cancelled and its error is dropped.
+	it.each(GUARD_FAILURES)("reports %s from skill autoload while a cancellation is pending", async (_name, Failure) => {
+		const failure = new Failure("autoload the task skill");
+		const controller = new AbortController();
+		const filePath = tempDir.join("SKILL.md");
+		await Bun.write(filePath, "Review the supplied code.");
+		const skill = {
+			name: "review",
+			description: "Review",
+			filePath,
+			baseDir: tempDir.path(),
+			source: "project" as const,
+		};
+		const handle = createMockSession(() => {});
+		Object.assign(handle.session, { skills: [skill] });
+		handle.session.sendCustomMessage = async () => {
+			controller.abort();
+			throw failure;
+		};
+		mockCreateAgentSession(handle.session);
+		const result = await drive(
+			runSubprocess({ ...baseOptions("GuardAutoload", 0), signal: controller.signal, autoloadSkills: [skill] }),
+		);
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain(failure.message);
+		expect(result.aborted).toBe(false);
+		expect(handle.prompts).toHaveLength(0);
+	});
+
+	// If this regresses, a history failure of the session's abort after a terminal yield is logged at debug level and
+	// the parent receives the yield as a success.
+	it.each(GUARD_FAILURES)("reports %s from the run's abort instead of accepting the yield", async (_name, Failure) => {
+		const failure = new Failure("persist aborted tool results");
+		const eventBus = new EventBus();
+		const notices: unknown[] = [];
+		eventBus.on(TASK_SUBAGENT_EVENT_CHANNEL, frame => {
+			if (isRecord(frame) && isRecord(frame.event) && frame.event.type === "notice") notices.push(frame.event);
+		});
+		const handle = createMockSession(({ emit, pushMessage }) => emitTerminalYieldTurn("SALVAGE", emit, pushMessage));
+		handle.session.abort = async () => {
+			throw failure;
+		};
+		mockCreateAgentSession(handle.session);
+		const result = await drive(runSubprocess({ ...baseOptions("GuardAbort", 0), eventBus }));
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain(failure.message);
+		expect(result.aborted).toBe(false);
+		expect(result.output).toContain("SALVAGE");
+		expect(notices).toEqual([
+			expect.objectContaining({ level: "error", message: expect.stringContaining(failure.message) }),
+		]);
+	});
+
+	// If this regresses, the session abort that pauses a budget-stopped or async-parked turn logs its history failure
+	// at debug level and the run finishes as a success.
+	it.each(
+		(["budget stop", "yield turn-stop"] as const).flatMap(stop =>
+			GUARD_FAILURES.map(([name, Failure]) => ({ stop, name, Failure, budget: stop === "budget stop" ? 2 : 0 })),
+		),
+	)("reports $name from the $stop's session abort", async ({ stop, Failure, budget }) => {
+		const failure = new Failure("persist the paused turn");
+		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
+			if (stop === "yield turn-stop") {
+				handle.asyncPending.value = true;
+				emitTerminalYieldTurn("PARKED", emit, pushMessage);
+			} else if (promptIndex === 1) emitWorkingTurns(3, emit, pushMessage);
+			else emitTerminalYieldTurn("INCORRECT SUCCESS", emit, pushMessage);
+		});
+		handle.session.abort = async () => {
+			throw failure;
+		};
+		mockCreateAgentSession(handle.session);
+		const result = await drive(runSubprocess(baseOptions("GuardStop", budget)));
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain(failure.message);
+		expect(result.aborted).toBe(false);
+	});
+
+	// If this regresses, the detached budget notice logs its history failure as a warning and the run goes on.
+	it.each(GUARD_FAILURES)("reports %s from the detached budget notice", async (_name, Failure) => {
+		const failure = new Failure("steer the task");
+		const handle = createMockSession(async ({ promptIndex, emit, pushMessage }) => {
+			if (promptIndex > 1) return emitTerminalYieldTurn("INCORRECT SUCCESS", emit, pushMessage);
+			emitWorkingTurns(2, emit, pushMessage);
+			for (let i = 0; i < 12; i++) await Promise.resolve();
+		});
+		handle.session.sendUserMessage = async () => {
+			throw failure;
+		};
+		mockCreateAgentSession(handle.session);
+		const result = await drive(runSubprocess(baseOptions("GuardSteer", 2)));
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain(failure.message);
+		expect(result.aborted).toBe(false);
+	});
 
 	it("retries a dropped assignment before sending any yield reminder", async () => {
 		const id = "DroppedScout";

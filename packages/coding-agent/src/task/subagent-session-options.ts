@@ -20,6 +20,7 @@ import type { OverlayLayers, Settings } from "../config/settings";
 import type { ExtensionPathEntry, PreparedExtension } from "../extensibility/extensions/types";
 import type { MCPToolScope } from "../mcp/manager";
 import { initializeExtensions } from "../modes/runtime-init";
+import { isHistoryGuardFailure } from "../session/session-history-error";
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
@@ -475,7 +476,11 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 	// action trips the fail-closed gate and blocks every tool, `yield` included (issue #8824).
 	await settle(
 		initializeExtensions(session, {
-			reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
+			reportSendError: (action, err) => {
+				const { message } = err;
+				if (isHistoryGuardFailure(err)) session.emitNotice("error", `Extension send failed: ${message}`, action);
+				else logger.error("Extension send failed", { action, error: message });
+			},
 			reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),
 			trackExtensionSend: launch ? send => launch.trackExtensionSend(send) : undefined,
 			filterActiveTools: withoutParentOwnedTools,

@@ -14,6 +14,10 @@ import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	attachIrcWakeTurnMonitor,
@@ -808,6 +812,70 @@ describe("runSubprocess soft request budget", () => {
 		// Verify lifecycle ended as aborted
 		const lastFrame = lifecycleFrames.at(-1);
 		expect(lastFrame?.status).toBe("aborted");
+	});
+
+	// If this regresses, a wake turn that yielded and then ended on a history failure settles as completed: the
+	// failure is dropped because the turn had already yielded.
+	it.each([
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const)("fails a yielded wake turn that ended on %s", async (_name, Failure) => {
+		const id = `WakeGuard${Failure.name}`;
+		const eventBus = new EventBus();
+		const lifecycleFrames: Array<{ status?: string }> = [];
+		eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, frame => {
+			lifecycleFrames.push(frame as { status?: string });
+		});
+		const handle = createMockSession(() => {});
+		AgentRegistry.global().register({
+			id: "PeerAgent",
+			displayName: "PeerAgent",
+			kind: "sub",
+			session: null,
+			status: "idle",
+		});
+		registerRunning(id, handle.session);
+		attachIrcWakeTurnMonitor(handle.session, { id, agent: baseAgent, eventBus, storeMaskCwd: "/tmp" });
+		const finishTurn = handle.wakeObserver()?.([
+			{
+				role: "custom",
+				customType: "irc:incoming",
+				content: "summarize",
+				display: true,
+				details: { id: "msg-guard", from: "PeerAgent", message: "summarize" },
+				attribution: "agent",
+				timestamp: Date.now(),
+			},
+		]);
+		if (!finishTurn) throw new Error("Expected the wake observer to watch the turn");
+		const yieldMessage = {
+			role: "assistant" as const,
+			content: [
+				{
+					type: "toolCall" as const,
+					id: "tool-wake-yield",
+					name: "yield",
+					arguments: { data: { report: "done" } },
+				},
+			],
+			stopReason: "toolUse" as const,
+		};
+		handle.pushMessage(yieldMessage);
+		handle.emit({ type: "message_end", message: yieldMessage } as unknown as AgentSessionEvent);
+		handle.emit({
+			type: "tool_execution_end",
+			toolCallId: "tool-wake-yield",
+			toolName: "yield",
+			result: {
+				content: [{ type: "text", text: "Result submitted." }],
+				details: { status: "success", data: { report: "done" } },
+			},
+			isError: false,
+		} as AgentSessionEvent);
+
+		await finishTurn(new Failure("finish the wake turn"));
+
+		expect(lifecycleFrames.at(-1)?.status).toBe("failed");
 	});
 });
 

@@ -30,6 +30,7 @@ import type { Settings } from "../config/settings";
 import completionProbePrompt from "../prompts/system/subagent-completion-probe.md" with { type: "text" };
 import sideChannelNoToolsReminder from "../prompts/system/side-channel-no-tools.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { isHistoryGuardFailure } from "../session/session-history-error";
 import { cfgTaskCompletionProbe } from "./settings";
 
 /**
@@ -291,6 +292,10 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 			previous = { percent: estimate.percent, stage: estimate.stage, at: Date.now() };
 			options.onEstimate(estimate, assistantMessage.usage?.cost?.total ?? 0);
 		} catch (error) {
+			if (isHistoryGuardFailure(error)) {
+				session.emitNotice("error", `Subagent completion probe failed: ${error.message}`, "task-completion-probe");
+				return;
+			}
 			if (!signal.aborted) {
 				logger.debug("Subagent completion probe failed", {
 					error: error instanceof Error ? error.message : String(error),

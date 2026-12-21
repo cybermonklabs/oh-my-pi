@@ -18,9 +18,14 @@ import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibili
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { type AgentDefinition, TASK_SUBAGENT_EVENT_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
 const baseAgent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
@@ -96,6 +101,83 @@ function mockSession(opts: {
 describe("runSubprocess deferred cleanup outcome (issue #9670)", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
+	});
+
+	/** Runs a one-shot subagent that yields and whose session disposal settles as `dispose` does. */
+	async function yieldAndDispose(id: string, dispose: () => Promise<void>, cleanupGraceMs?: number) {
+		const eventBus = new EventBus();
+		const notices: unknown[] = [];
+		eventBus.on(TASK_SUBAGENT_EVENT_CHANNEL, frame => {
+			if (isRecord(frame) && isRecord(frame.event) && frame.event.type === "notice") notices.push(frame.event);
+		});
+		const session = mockSession({
+			onPrompt: emit =>
+				emit({
+					type: "tool_execution_end",
+					toolCallId: "yield",
+					toolName: "yield",
+					result: { content: [], details: { status: "success", data: "done" } },
+					isError: false,
+				}),
+			dispose,
+		});
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
+			session,
+			extensionsResult: {} as unknown as LoadExtensionsResult,
+			setToolUIContext: () => {},
+			eventBus: new EventBus(),
+		} as CreateAgentSessionResult);
+		let deferredCleanup: Promise<void> | undefined;
+		const result = await runSubprocess({
+			cwd: "/tmp",
+			agent: baseAgent,
+			task: "do the work",
+			index: 0,
+			id,
+			keepAlive: false,
+			eventBus,
+			cleanupGraceMs,
+			onCleanupDeferred: completion => {
+				deferredCleanup = completion;
+			},
+		});
+		return { result, notices, deferredCleanup: () => deferredCleanup };
+	}
+
+	const guardFailures = [
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const;
+
+	// If this regresses, a history failure of the session's disposal is logged as a warning and the yield stands as
+	// a success.
+	it.each(guardFailures)("fails the run on %s from disposal inside the cleanup deadline", async (_name, Failure) => {
+		const failure = new Failure("dispose the finished task");
+		const { result } = await yieldAndDispose(`guard-dispose-${Failure.name}`, async () => {
+			throw failure;
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain(failure.message);
+		expect(result.aborted).toBe(false);
+	});
+
+	// If this regresses, a disposal that outlives the cleanup deadline drops its history failure: the run's result
+	// already went out, so the parent's subagent event stream is the only place left to show it.
+	it.each(guardFailures)("shows %s from disposal that finishes after the cleanup deadline", async (_name, Failure) => {
+		const failure = new Failure("dispose the deferred task");
+		const disposal = Promise.withResolvers<void>();
+		const { result, notices, deferredCleanup } = await yieldAndDispose(
+			`guard-deferred-dispose-${Failure.name}`,
+			() => disposal.promise,
+			0,
+		);
+		expect(result.exitCode).toBe(0);
+		expect(notices).toEqual([]);
+		disposal.reject(failure);
+		await deferredCleanup();
+		expect(notices).toEqual([
+			expect.objectContaining({ level: "error", message: expect.stringContaining(failure.message) }),
+		]);
 	});
 
 	it("keeps a genuinely aborted run aborted when its cleanup is deferred", async () => {

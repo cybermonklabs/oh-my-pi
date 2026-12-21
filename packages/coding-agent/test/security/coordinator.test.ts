@@ -27,6 +27,7 @@ import {
 import type { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionDisposeOptions } from "../../src/session/agent-session-types";
 import { SessionManager } from "../../src/session/session-manager";
+import { HistoryGuardRevokedError, SessionHistoryNotLoadedError } from "../../src/session/session-history-error";
 
 const MOCK_SOURCE_ID = "security-coordinator-test";
 let temporaryRoot = "";
@@ -217,6 +218,74 @@ describe("native security coordinator", () => {
 			initialCwd: repositoryRoot,
 		});
 		expect(reopened.getSessionId()).toBeTruthy();
+	});
+
+	/** A coordinator whose scan session publishes the fixture, then fails its turn and its disposal as given. */
+	function publishingCoordinator(turnFailure: Error, disposeFailure?: Error) {
+		const mock = createMockModel({ id: "security-mock", provider: "openai-codex" });
+		const coordinator = new SecurityCoordinator(
+			{ cwd: repositoryRoot, settings, authStorage, modelRegistry, activeModel: mock.model },
+			{
+				openStore: storeFactory,
+				gitAdapter,
+				createSession: async input => ({
+					prompt: async () => {
+						await input.publicationTool.execute(
+							"publish",
+							FIXTURE_PUBLICATION,
+							undefined,
+							undefined,
+							{} as never,
+						);
+						throw turnFailure;
+					},
+					waitForIdle: async () => {},
+					hasPendingAsyncWork: () => false,
+					settleAsyncWork: async () => {},
+					abort: async () => {},
+					dispose: async () => {
+						await input.sessionManager.close();
+						if (disposeFailure) throw disposeFailure;
+					},
+				}),
+			},
+		);
+		return { coordinator, mock };
+	}
+
+	// If this regresses, a history failure after `security_publish` answers the caller with a plain completed scan.
+	test.each([
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const)("fails the operation on %s after publication and keeps the published bundle", async (_name, Failure) => {
+		const failure = new Failure("finish the published security turn");
+		const { coordinator, mock } = publishingCoordinator(failure);
+		const plan = await coordinator.preflight({ credentialId, model: mock.model });
+		const started = await coordinator.start({ planId: plan.id });
+		expect(await coordinator.wait(started.operationId)).toMatchObject({
+			phase: "failed",
+			error: failure.message,
+			findingCount: 1,
+		});
+		const bundle = await (await storeFactory()).getBundle(started.scanId);
+		expect(bundle?.scan.status).toBe("completed");
+		expect(bundle?.findings).toHaveLength(1);
+	});
+
+	// If this regresses, the scan session's disposal failure is dropped, or replaces the scan's own failure.
+	test.each([
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const)("adds %s from the scan session's disposal after the scan's own failure", async (_name, Failure) => {
+		const failure = new Failure("dispose the security session");
+		const earlier = new HistoryGuardRevokedError("finish the published security turn");
+		const { coordinator, mock } = publishingCoordinator(earlier, failure);
+		const plan = await coordinator.preflight({ credentialId, model: mock.model });
+		const started = await coordinator.start({ planId: plan.id });
+		const terminal = await coordinator.wait(started.operationId);
+		expect(terminal.phase).toBe("failed");
+		expect(terminal.error).toBe(`${earlier.message}\n${failure.message}`);
+		expect((await (await storeFactory()).getBundle(started.scanId))?.scan.status).toBe("completed");
 	});
 
 	test("waits for background security-reviewer workers before ending the scan", async () => {

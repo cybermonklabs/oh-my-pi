@@ -116,6 +116,7 @@ import {
 } from "../session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { SessionManager } from "../session/session-manager";
+import { isHistoryGuardFailure } from "../session/session-history-error";
 import { maskStoredData } from "../session/session-entry-mask";
 import { artifactKey, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import { truncateTail } from "@oh-my-pi/pi-tui/tools/streaming-output";
@@ -1422,6 +1423,11 @@ interface SubagentRunMonitor {
 	isAbortedRun(): boolean;
 	requestAbort(reason: AbortReason): void;
 	failWithError(message: string): void;
+	/**
+	 * Fails the run with a history-guard failure of work the run does not await, and shows it to the parent's subagent
+	 * observers: that work can settle after the run's result went out, or after its session stopped forwarding events.
+	 */
+	reportGuardFailure(work: string, error: Error): void;
 	abortActiveSession(): Promise<void>;
 	waitForActiveSessionAbort(): Promise<void>;
 	resolveSignalAbortReason(): string;
@@ -1588,6 +1594,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					? { cutOff: true }
 					: undefined;
 		activeSessionAbortPromise ??= session.abort(options).catch(error => {
+			if (isHistoryGuardFailure(error)) {
+				reportGuardFailure("Subagent abort", error);
+				return;
+			}
 			logger.debug("Subagent session abort cleanup failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
@@ -1651,6 +1661,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		const session = activeSession;
 		budgetStopAbortPromise = session
 			? session.abort().catch(error => {
+					if (isHistoryGuardFailure(error)) {
+						reportGuardFailure("Subagent budget-stop abort", error);
+						return;
+					}
 					logger.debug("Subagent budget-stop abort failed", {
 						error: error instanceof Error ? error.message : String(error),
 					});
@@ -1676,6 +1690,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		const session = activeSession;
 		yieldTurnStopPromise = session
 			? session.abort().catch(error => {
+					if (isHistoryGuardFailure(error)) {
+						reportGuardFailure("Subagent yield turn-stop abort", error);
+						return;
+					}
 					logger.debug("Subagent yield turn-stop abort failed", {
 						error: error instanceof Error ? error.message : String(error),
 					});
@@ -1895,6 +1913,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_EVENT_CHANNEL, payload);
 	};
 
+	const reportGuardFailure = (work: string, error: Error): void => {
+		const message = `${work} failed: ${error.message}`;
+		emitSubagentEvent({ type: "notice", level: "error", message, source: "task" });
+		failWithError(message);
+	};
+
 	const recordExtractedToolData = (toolName: string, data: unknown): void => {
 		progress.extractedToolData = progress.extractedToolData || {};
 		const existing = progress.extractedToolData[toolName] || [];
@@ -1970,6 +1994,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		void Promise.resolve()
 			.then(() => steerSession.sendUserMessage(notice, { deliverAs: "steer", attribution: "agent" }))
 			.catch(err => {
+				if (isHistoryGuardFailure(err)) {
+					reportGuardFailure("Subagent budget steer", err);
+					return;
+				}
 				logger.warn("Subagent budget steer failed", {
 					error: err instanceof Error ? err.message : String(err),
 				});
@@ -2502,6 +2530,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			abortReason === undefined,
 		requestAbort,
 		failWithError,
+		reportGuardFailure,
 		abortActiveSession,
 		waitForActiveSessionAbort,
 		resolveSignalAbortReason,
@@ -2569,6 +2598,7 @@ interface DriveOutcome {
  * the caller can mark the registry ref accepted.
  */
 function resultDelivered(outcome: DriveOutcome, monitor: SubagentRunMonitor, structured: boolean): boolean {
+	if (monitor.terminalError() !== undefined) return false;
 	if (structured) return monitor.yieldCalled();
 	return outcome.exitCode === 0 && !outcome.aborted && monitor.lastReportTurnText() !== undefined;
 }
@@ -2581,7 +2611,7 @@ class PromptDispatchError extends Error {}
 
 /** Failures no retry, reminder or notice turn can recover: they end the run. */
 function endsRun(err: unknown): boolean {
-	return err instanceof PromptDispatchError || err instanceof CostCapError;
+	return err instanceof PromptDispatchError || err instanceof CostCapError || isHistoryGuardFailure(err);
 }
 
 /**
@@ -2640,6 +2670,9 @@ async function driveSessionToResult(
 		}
 	};
 	const awaitAbortable = async <T>(promise: Promise<T>): Promise<T> => {
+		void promise.catch(error => {
+			if (isHistoryGuardFailure(error)) monitor.failWithError(error.message);
+		});
 		checkAbort();
 		const { promise: abortPromise, reject } = Promise.withResolvers<never>();
 		const onAbort = () => {
@@ -2946,11 +2979,12 @@ async function driveSessionToResult(
 				"Background job results arrived after the subagent's last yield; it did not submit a refreshed yield covering them.";
 		}
 	} catch (err) {
-		if (abortSignal.aborted && monitor.yieldCalled() && !monitor.runtimeLimitExceeded()) {
+		if (isHistoryGuardFailure(err)) monitor.failWithError(err.message);
+		if (abortSignal.aborted && monitor.yieldCalled() && !monitor.runtimeLimitExceeded() && !monitor.terminalError()) {
 			exitCode = 0;
 		} else {
 			exitCode = 1;
-			if (!abortSignal.aborted) {
+			if (!abortSignal.aborted || isHistoryGuardFailure(err)) {
 				// A cost-cap refusal is a reason for the parent, not a crash to diagnose.
 				error =
 					err instanceof CostCapError
@@ -3096,6 +3130,16 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	} finally {
 		popLoopPhase();
 	}
+	// A failure that ended the run fails it whatever the yield said; the result keeps the yield's output.
+	const terminalError = monitor.terminalError();
+	if (terminalError !== undefined) {
+		finalized.exitCode = 1;
+		if (!finalized.stderr.includes(terminalError)) {
+			finalized.stderr = stderr.includes(terminalError)
+				? stderr
+				: [finalized.stderr, terminalError].filter(Boolean).join("\n");
+		}
+	}
 	rawOutput = finalized.rawOutput;
 	exitCode = finalized.exitCode;
 	stderr = finalized.stderr;
@@ -3211,7 +3255,8 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		exitCode = 1;
 	}
 	const wasAborted =
-		runtimeLimitExceeded || Boolean(done.aborted) || abortedViaYield || (!hasYield && Boolean(signal?.aborted));
+		terminalError === undefined &&
+		(runtimeLimitExceeded || Boolean(done.aborted) || abortedViaYield || (!hasYield && Boolean(signal?.aborted)));
 	const finalAbortReason = wasAborted
 		? runtimeLimitExceeded
 			? monitor.resolveAbortReasonText()
@@ -3670,7 +3715,11 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				lastAssistant?.stopReason === "error"
 					? attributeSubagentError(errorDisplayText(lastAssistant), lastAssistant)
 					: undefined;
-			const thrown = providerError === undefined && turnError !== undefined && !yielded ? turnError : undefined;
+			const thrown =
+				providerError === undefined && turnError !== undefined && (!yielded || isHistoryGuardFailure(turnError))
+					? turnError
+					: undefined;
+			if (isHistoryGuardFailure(thrown)) turnMonitor.failWithError(thrown.message);
 			const error =
 				providerError ??
 				(thrown instanceof Error
@@ -3838,6 +3887,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
  * the run: a kept-alive, revivable agent stays interrogable and resumable
  * (IRC wake / revival) from its transcript. Terminal teardown is reserved for
  * explicit kills and agents nothing can revive.
+ * Rejects with a history-guard failure of the session's disposal once the rest of the teardown has run.
  */
 export async function finalizeSubagentLifecycle(args: {
 	id: string;
@@ -3858,6 +3908,7 @@ export async function finalizeSubagentLifecycle(args: {
 	const ref = registry.get(args.id);
 	const ownsRef = Boolean(ref && ref.session === args.session);
 	const cleanupDeadlineAt = args.cleanupDeadlineAt ?? Date.now() + 5000;
+	let disposalGuardFailure: Error | undefined;
 	const disposeSession = async (options?: AgentSessionDisposeOptions): Promise<void> => {
 		// On a graceful finish (e.g. a `yield`) the advisor's review of the final
 		// turn was enqueued at turn end but may still be draining. Give it a
@@ -3877,6 +3928,10 @@ export async function finalizeSubagentLifecycle(args: {
 				args.onCleanupDeferred?.(disposal);
 				return;
 			}
+			if (isHistoryGuardFailure(error)) {
+				disposalGuardFailure = error;
+				return;
+			}
 			logger.warn("Subagent session cleanup failed", {
 				id: args.id,
 				error: error instanceof Error ? error.message : String(error),
@@ -3889,6 +3944,8 @@ export async function finalizeSubagentLifecycle(args: {
 		} catch (error) {
 			logger.warn("Subagent lifecycle resource cleanup failed", { id: args.id, error: String(error) });
 		}
+		// Each disposing path ends here: its rejection reaches the caller once the rest of the teardown has run.
+		if (disposalGuardFailure) throw disposalGuardFailure;
 	};
 
 	// An aborted run leaves a consistent session with its transcript on disk, so
@@ -5077,7 +5134,12 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					// Abort raced session startup. The session may still resolve later
 					// holding live LSP/MCP child processes — dispose it when it does so
 					// a cancelled subagent cannot leak them.
-					const disposal = creation.then(created => created.session.dispose());
+					const disposal = creation.then(async created => {
+						await created.session.dispose().catch(error => {
+							if (!isHistoryGuardFailure(error)) throw error;
+							monitor.reportGuardFailure("Subagent session cleanup", error);
+						});
+					});
 					if (preparedSession) {
 						pendingSessionDisposal = disposal.then(
 							() => {},
@@ -5259,6 +5321,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				},
 				trackExtensionSend: send => {
 					pendingExtensionMessages.push(send.catch(() => {}));
+					void send.catch(error => {
+						if (isHistoryGuardFailure(error)) monitor.failWithError(error.message);
+					});
 				},
 				// `discoverStartupSkillPaths()` rebuilds `session.agent.state.systemPrompt`
 				// when a `resources_discover` handler contributed a directory, and a
@@ -5360,8 +5425,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// Another agent holds the id: the reservation or session creation refused it before this launch wrote
 			// anything keyed by it.
 			if (err instanceof AgentIdOwnedError) refused = true;
+			if (isHistoryGuardFailure(err)) monitor.failWithError(err.message);
 			exitCode = 1;
-			if (!abortSignal.aborted) {
+			if (!abortSignal.aborted || isHistoryGuardFailure(err)) {
 				error = err instanceof Error ? err.stack || err.message : String(err);
 			}
 		} finally {
@@ -5373,7 +5439,12 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			const lateCleanups: Promise<void>[] = [];
 			let deferredSessionShutdown: Promise<void> | undefined;
 			const deferCleanup = (completion: Promise<void>): void => {
-				lateCleanups.push(completion);
+				lateCleanups.push(
+					completion.catch(error => {
+						if (!isHistoryGuardFailure(error)) throw error;
+						monitor.reportGuardFailure("Subagent cleanup", error);
+					}),
+				);
 				// The run's terminal outcome (a successful `yield`, or a genuine
 				// abort) is already settled; `aborted` reflects the authoritative
 				// run status after the abort-signal reconciliation below. Late
@@ -5461,6 +5532,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 						deferredSessionShutdown = completion;
 						deferCleanup(completion);
 					},
+				}).catch(error => {
+					if (!isHistoryGuardFailure(error)) throw error;
+					monitor.reportGuardFailure("Subagent session cleanup", error);
 				});
 			}
 			if (jobManager) {
@@ -5498,6 +5572,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				} catch (cleanupError) {
 					if (Date.now() >= cleanupDeadlineAt) {
 						deferCleanup(disposal);
+					} else if (isHistoryGuardFailure(cleanupError)) {
+						monitor.reportGuardFailure("Incomplete subagent session disposal", cleanupError);
 					} else {
 						logger.warn("Incomplete subagent session disposal failed", {
 							id,
@@ -5519,6 +5595,10 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 						if (ownedSessionFile) await manager.dropSession(ownedSessionFile);
 					}
 				})().catch(cleanupError => {
+					if (isHistoryGuardFailure(cleanupError)) {
+						monitor.reportGuardFailure("Incomplete prepared session fork cleanup", cleanupError);
+						return;
+					}
 					logger.warn("Failed to remove incomplete prepared session fork", {
 						id,
 						sessionFile: openedSessionManager?.getSessionFile(),

@@ -18,6 +18,7 @@ import type { AgentSessionDisposeOptions } from "../session/agent-session-types"
 import type { AuthStorage } from "../session/auth-storage";
 import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { SessionManager } from "../session/session-manager";
+import { isHistoryGuardFailure } from "../session/session-history-error";
 import { createSecurityAuthResolver, selectSecurityAuth } from "./auth";
 import type {
 	SecurityCoverage,
@@ -693,6 +694,11 @@ export class SecurityCoordinator {
 			this.#update(record, "partial", partial.scan.error);
 			await store.putBundle(partial);
 		} catch (error) {
+			if (publishedBundle && isHistoryGuardFailure(error)) {
+				record.snapshot.findingCount = publishedBundle.findings.length;
+				this.#update(record, "failed", error.message);
+				return;
+			}
 			if (publishedBundle) {
 				// The canonical bundle is already persisted by security_publish; a late
 				// failure (metrics/output-directory write) degrades, not invalidates it.
@@ -720,9 +726,16 @@ export class SecurityCoordinator {
 			await store.putBundle(terminal);
 		} finally {
 			// The host session goes on ({@link AgentSessionDisposeOptions.ownedJobsEnd}).
-			await session?.dispose({ ownedJobsEnd: "stop" }).catch(() => undefined);
+			const cleanupFailure = await session?.dispose({ ownedJobsEnd: "stop" }).then(
+				() => undefined,
+				(error: unknown) => (isHistoryGuardFailure(error) ? error : undefined),
+			);
 			await executionTarget?.cleanup().catch(() => undefined);
 			ACTIVE_SECURITY_OPERATIONS.delete(record.snapshot.operationId);
+			// The scan's own error stays first; a cleanup failure after it is added, never put in its place.
+			if (cleanupFailure) {
+				this.#update(record, "failed", [record.snapshot.error, cleanupFailure.message].filter(Boolean).join("\n"));
+			}
 		}
 	}
 }

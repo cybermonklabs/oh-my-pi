@@ -12,6 +12,10 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
+import {
 	finalizeSubprocessOutput,
 	runSubagentFollowUpTurn,
 	runSubprocess,
@@ -75,6 +79,8 @@ function createMockSession(
 		},
 		getActiveToolNames: () => ["read", "yield"],
 		getEnabledToolNames: () => ["read", "yield"],
+		emitNotice: (level: "info" | "warning" | "error", message: string, source?: string) =>
+			emit({ type: "notice", level, message, source }),
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
 			listeners.push(listener);
 			return () => {
@@ -131,6 +137,71 @@ describe("runSubprocess yield reminders", () => {
 		} as unknown as import("@oh-my-pi/pi-coding-agent/config/model-registry").ModelRegistry,
 		enableLsp: false,
 	};
+
+	// If this regresses, an extension's send that meets a history failure is only logged by the task reporter, and the
+	// subagent's run finishes as a success: the held `sendMessage` resolved for its handler, and a context
+	// `sendUserMessage` is fire-and-forget.
+	it.each(
+		(["held startup sendMessage", "detached sendUserMessage"] as const).flatMap(send =>
+			[
+				["a fence met outside its counted guard", SessionHistoryNotLoadedError] as const,
+				["an ended history guard", HistoryGuardRevokedError] as const,
+			].map(([name, Failure]) => ({ send, name, Failure })),
+		),
+	)("reports $name from an extension's $send", async ({ send, Failure }) => {
+		const failure = new Failure("send the extension message");
+		let actions: ExtensionActions | undefined;
+		const notices: AgentSessionEvent[] = [];
+		// The run yields a result, so only the send's failure can fail it.
+		const session = createMockSession(async ({ emit }) => {
+			if (send === "detached sendUserMessage") void actions?.sendUserMessage("extension input");
+			emit({
+				type: "tool_execution_end",
+				toolCallId: "tool-guard-extension",
+				toolName: "yield",
+				result: {
+					content: [{ type: "text", text: "Result submitted." }],
+					details: { status: "success", data: { ok: true } },
+				},
+				isError: false,
+			});
+			for (let i = 0; i < 12; i++) await Promise.resolve();
+		});
+		const mutableSession = session as unknown as {
+			extensionRunner: NonNullable<AgentSession["extensionRunner"]>;
+			sendCustomMessage: AgentSession["sendCustomMessage"];
+			sendUserMessage: AgentSession["sendUserMessage"];
+		};
+		mutableSession.sendCustomMessage = async () => {
+			throw failure;
+		};
+		mutableSession.sendUserMessage = async () => {
+			throw failure;
+		};
+		mutableSession.extensionRunner = {
+			sends: new ExtensionSendQueue(),
+			initialize: (installed: ExtensionActions) => {
+				actions = installed;
+			},
+			onError: () => {},
+			emit: async (event: { type: string }) => {
+				if (event.type === "session_start" && send === "held startup sendMessage") {
+					await actions?.sendMessage({ customType: "guard-test", content: "extension input", display: true });
+				}
+				return undefined;
+			},
+		} as unknown as NonNullable<AgentSession["extensionRunner"]>;
+		session.subscribe(event => notices.push(event));
+		mockCreateAgentSession(session);
+		const id = `guard-extension-${send.startsWith("held") ? "held" : "detached"}-${Failure.name}`;
+		const result = await runSubprocess({ ...baseOptions, id });
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain(failure.message);
+		expect(result.aborted).toBe(false);
+		expect(notices).toContainEqual(
+			expect.objectContaining({ type: "notice", level: "error", message: expect.stringContaining(failure.message) }),
+		);
+	});
 
 	it("waits for session_start extension user messages before prompting the subagent", async () => {
 		let extensionSendUserMessage: ExtensionActions["sendUserMessage"] | undefined;
