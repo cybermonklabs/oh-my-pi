@@ -10,6 +10,7 @@
 
 ### Added
 
+- Added `Agent.addBeforeRunGate(gate)`: a run asks each gate before it starts (`prompt`, `continue`), and a gate that answers a promise holds the run until it settles, so the run starts on the state that work leaves; a gate with nothing pending answers `undefined` and the run starts in the same step. A `prompt` or `continue` that waited throws `AgentBusyError` when another run started meanwhile
 - Added `Agent.onEmptyQueuedMessageDequeue`: called when a dequeue that ran the before-dequeue hooks ends without a batch to prepare (queue cleared while hooks awaited, gate vetoed every message, or run aborted), so state left by those hooks ends with the batch
 - `Agent.withdrawUndeliveredQueuedMessages` can remove matching messages before an abort while leaving other inputs with the run. A filtered withdrawal leaves live steering with the run once the socket sends it. Removing one message from the opening queue batch leaves the rest eligible for the same continuation.
 - Added `BeforeToolCallResult.deadlineMs`, a per-call execution deadline: the loop starts its clock when the tool starts executing, stops it while the tool holds it (the new `ToolCallContext.holdDeadline`, for a wait such as an approval prompt), and when it passes aborts the call's signal, stops waiting for the tool even if the tool ignores the signal, reports one error result for the call, drops the tool's later result, updates and passive context, and makes the next model request. `ToolCallDeadline` is exported for hosts that dispatch calls outside the loop
