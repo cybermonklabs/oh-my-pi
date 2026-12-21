@@ -5057,8 +5057,7 @@ function pinSpecifiers(references: readonly ResolvedSpecifierReference[], tags: 
 		const tag = tags.resolved(reference.kind, reference.resolved);
 		const rank = contextRankFor(tags, reference.resolved);
 		const keepsSpecifier = isAbsoluteOrFileUrlSpecifier(reference.specifier) && !tag && !rank;
-		const keyed = tags.context.graph.questionFreePaths.get(realpathOrSelf(reference.resolved)) ?? reference.resolved;
-		const code = keepsSpecifier ? reference.specifier : toGraphRequireSpecifier(keyed, tag, rank);
+		const code = keepsSpecifier ? reference.specifier : toGraphRequireSpecifier(reference.resolved, tag, rank);
 		if (reference.runtimeImport && assetPath) {
 			const replacement = runtimeImportPrefix(code, assetPath, assetRank);
 			pins.push({
@@ -5254,12 +5253,6 @@ interface GraphFiles {
 	readonly modules: ReadonlySet<string>;
 	readonly commonJs: ReadonlySet<string>;
 	readonly own: ReadonlySet<string>;
-	/**
-	 * For each file whose real path holds `?`, the `?`-free path through which
-	 * the walk first reached it: Bun cuts a key at its first `?`, so the load
-	 * keys the file, and the file shows its path, by this one path.
-	 */
-	readonly questionFreePaths: ReadonlyMap<string, string>;
 }
 
 // These ledgers govern only plain paths, never the identity of a graph record.
@@ -5279,18 +5272,9 @@ function bunRequireCacheOf(): NodeJS.Require["cache"] {
 /** Default shape belongs to a record key, including while its TLA is pending. */
 const servedDefaultExports = new Map<string, boolean>();
 
-/** The key of the file at `sourcePath`, any path of it, in `load` ({@link GraphFiles.questionFreePaths}). */
 function loadRecordKey(load: LegacyPiLoad, sourcePath: string): string {
 	const physical = realpathOrSelf(sourcePath);
-	const tag = load.taggedModules.has(physical) ? load.rank : null;
-	const questionFree = load.graph.questionFreePaths.get(physical);
-	if (questionFree) return withLoadKey(stripWindowsExtendedLengthPathPrefix(questionFree), tag, load.rank);
-	return toGraphImportSpecifier(physical, tag, load.rank);
-}
-
-/** The real path of the file that the path of a key of `load` names, a `?`-free path's included. */
-function keyedSourcePath(load: LegacyPiLoad | undefined, keyPath: string): string {
-	return load?.graph.questionFreePaths.size && !load.graph.modules.has(keyPath) ? realpathOrSelf(keyPath) : keyPath;
+	return toGraphImportSpecifier(physical, load.taggedModules.has(physical) ? load.rank : null, load.rank);
 }
 
 function plainPathRecord(realPath: string): NodeJS.Module | undefined {
@@ -5447,9 +5431,8 @@ function getCommonJsRequireCache(cache: NodeJS.Dict<NodeJS.Module>): NodeJS.Dict
 		if (typeof key !== "string") return false;
 		const alias = plainPathAliases.get(key);
 		if (alias) return !alias.graph.commonJs.has(key);
-		const { sourcePath: keyPath, rank } = splitLoadKey(key);
+		const { sourcePath, rank } = splitLoadKey(key);
 		const owner = rank ? legacyPiLoads.get(rank) : undefined;
-		const sourcePath = keyedSourcePath(owner, keyPath);
 		if (owner?.graph.modules.has(sourcePath)) return !owner.graph.commonJs.has(sourcePath);
 		return isEsModuleRecord(cache[key]) && !isCommonJsPlainPathRecord(sourcePath, cache[key]);
 	};
@@ -5647,10 +5630,9 @@ function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad, imported
 
 /** Public bridge registration stays first-wins across host module instances. */
 function evaluateGraphCommonJsByPath(modulePath: string): unknown {
-	const { sourcePath: keyPath, rank } = splitLoadKey(modulePath);
-	const owner = rank ? legacyPiLoads.get(rank) : selectUnownedLoad(keyPath);
-	const sourcePath = keyedSourcePath(owner, keyPath);
-	if (!owner || !owner.graph.commonJs.has(sourcePath)) return createRequire(keyPath)(keyPath);
+	const { sourcePath, rank } = splitLoadKey(modulePath);
+	const owner = rank ? legacyPiLoads.get(rank) : selectUnownedLoad(sourcePath);
+	if (!owner || !owner.graph.commonJs.has(sourcePath)) return createRequire(sourcePath)(sourcePath);
 	return evaluateGraphCommonJs(sourcePath, owner);
 }
 
@@ -5741,10 +5723,9 @@ function requireOwned(
 	rest: readonly unknown[],
 ): unknown {
 	const loadKey = (key: string): unknown => {
-		const { sourcePath: keyPath, rank } = splitLoadKey(key);
+		const { sourcePath, rank } = splitLoadKey(key);
 		const owner = rank === null ? undefined : legacyPiLoads.get(rank);
-		const sourcePath = keyedSourcePath(owner, keyPath);
-		if (!owner?.graph.commonJs.has(sourcePath)) return requireUnderKeyOf(key, keyPath);
+		if (!owner?.graph.commonJs.has(sourcePath)) return requireUnderKeyOf(key, sourcePath);
 		const moduleExports = evaluateGraphCommonJs(sourcePath, owner);
 		// An owned require reaches no hook, so it publishes the record itself:
 		// a real CJS record, not a namespace which would invoke export getters
@@ -6523,8 +6504,7 @@ interface ServedGraphModule {
 
 function servedGraphModule(servedPath: string): ServedGraphModule {
 	const { sourcePath, rank } = splitLoadKey(servedPath);
-	const load = rank === null ? undefined : legacyPiLoads.get(rank);
-	return { servedPath, sourcePath: keyedSourcePath(load, sourcePath), rank, load };
+	return { servedPath, sourcePath, rank, load: rank === null ? undefined : legacyPiLoads.get(rank) };
 }
 
 /** Both selection branches exclude preparations which have not published. */
@@ -6780,44 +6760,6 @@ async function rejectInvalidGraphSources(
 }
 
 /**
- * A `?`-free path of `target`, a file whose real path holds `?`, as a reach of
- * `specifier` from `origin` spells it: the path its resolution gave; the path
- * that the specifier spells from `origin`'s own `?`-free path, or the file
- * there that Bun's resolution picked; or `target`'s place beside `origin`
- * through that `?`-free path. Null when none of them leads to `target`.
- */
-function questionFreePathOf(
-	target: string,
-	candidate: string,
-	specifier: string,
-	origin: string,
-	originQuestionFree: string | undefined,
-): string | null {
-	const base = path.dirname(originQuestionFree ?? origin);
-	const paths = [candidate];
-	const spelled = RELATIVE_SPECIFIER.test(specifier)
-		? path.resolve(base, specifier)
-		: isAbsoluteOrFileUrlSpecifier(specifier)
-			? specifier.startsWith("file:")
-				? url.fileURLToPath(specifier)
-				: specifier
-			: null;
-	if (spelled !== null) {
-		// Bun's resolution adds an extension or an index file, or picks `.ts`
-		// for `.js`, in the directory that the specifier spells.
-		const name = path.basename(target);
-		paths.push(spelled, path.join(spelled, name), path.join(path.dirname(spelled), name));
-	}
-	if (originQuestionFree) paths.push(path.resolve(base, path.relative(path.dirname(origin), target)));
-	return (
-		paths.find(
-			candidatePath =>
-				!stripWindowsExtendedLengthPathPrefix(candidatePath).includes("?") && realpathOrSelf(candidatePath) === target,
-		) ?? null
-	);
-}
-
-/**
  * Discover literal reaches privately. Resolution origin, own reachability,
  * kind merging and tag closure are separate facts. Potential host reaches
  * wait until relative/# ownership converges, including CJS package closure.
@@ -6828,7 +6770,6 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 	const commonJsPaths = new Set<string>();
 	const escapingRequires = new Set<string>();
 	const edges = new Map<string, ExtensionGraphEdge[]>();
-	const questionFreePaths = new Map<string, string>();
 	const borrowedEdges = new Map<string, Array<readonly [string, ExtensionGraphEdge]>>();
 	const pendingHosts = new Map<
 		string,
@@ -6998,10 +6939,6 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 			}
 			if (!candidate || !hasSourceModuleExtension(candidate)) continue;
 			const target = realpathOrSelf(candidate);
-			if (stripWindowsExtendedLengthPathPrefix(target).includes("?") && !questionFreePaths.has(target)) {
-				const reached = questionFreePathOf(target, candidate, specifier, origin, questionFreePaths.get(origin));
-				if (reached) questionFreePaths.set(target, reached);
-			}
 			const edge: ExtensionGraphEdge = {
 				target,
 				kind: reference.kind,
@@ -7109,10 +7046,7 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 	);
 	const finalEdges = mergedEdges();
 	const own = extensionOwnModules(entryRealPath, modules, finalEdges);
-	for (const target of questionFreePaths.keys()) {
-		if (!modules.has(target)) questionFreePaths.delete(target);
-	}
-	const files: GraphFiles = { modules: new Set(modules.keys()), commonJs: commonJsPaths, own, questionFreePaths };
+	const files: GraphFiles = { modules: new Set(modules.keys()), commonJs: commonJsPaths, own };
 	const commonJsModules = new Map<string, GraphCommonJsModule>();
 	for (const modulePath of commonJsPaths) {
 		const analysis = await sources.analyze(modulePath);
@@ -7210,7 +7144,7 @@ async function prepareGraphCommonJsModule(
 	const packageRoot = findPackageRoot(modulePath);
 	const manifest = packageRoot ? readPackageManifest(packageRoot) : null;
 	const packageRelativePath = packageRoot ? path.relative(packageRoot, modulePath).split(path.sep).join("/") : null;
-	let targetPath = metadata.targetPath;
+	let targetPath = modulePath;
 	let body = pinned;
 	if (packageRoot && manifest?.name === "linkedom" && packageRelativePath === "commonjs/canvas.cjs") {
 		targetPath = path.join(packageRoot, "commonjs", "canvas-shim.cjs");
@@ -7640,7 +7574,7 @@ async function prepareLegacyPiLoad(
 		);
 		const metadata: CommonJsModuleMetadata = {
 			key: loadRecordKey(load, modulePath),
-			targetPath: files.questionFreePaths.get(modulePath) ?? modulePath,
+			targetPath: modulePath,
 			specifierTargets: pinned.specifierTargets,
 			nativeEmpty: bindings.kindFacts.nativeEmpty,
 		};
