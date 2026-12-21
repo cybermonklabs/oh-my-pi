@@ -8453,11 +8453,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const inFlightEpoch = this.#beginInFlight();
 				const coalescedSources = new Map([[options.source, options.hasQueuedInput]]);
 				let observation: TurnObservation | undefined;
-				const onStart = this.#ircWakeTurnObserver
-					? () => {
-							observation = this.#startTurnObservation(options.turnRecords ?? []);
-						}
-					: undefined;
+				// A continue while the task executor drives a run here (it holds IRC wakes meanwhile, as an
+				// `omp --restore` relaunch's retried turn does) is that run's turn, which its monitor finalizes:
+				// observing it too would publish its result a second time. Only a bare continuation is observed.
+				const onStart =
+					this.#ircWakeTurnObserver && this.#ircWakeHolds === 0
+						? () => {
+								observation = this.#startTurnObservation(options.turnRecords ?? []);
+							}
+						: undefined;
 				const promise = this.#runAgentContinue(signal, request, coalescedSources, onStart);
 				const attempt: ActiveAgentContinue = {
 					schedulerToken: request.schedulerToken,

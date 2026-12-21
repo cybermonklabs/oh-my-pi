@@ -23,6 +23,7 @@ import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persis
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import * as artifactsModule from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as transcriptTree from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import * as startGate from "@oh-my-pi/pi-coding-agent/session/subagent-start-gate";
@@ -372,6 +373,7 @@ it("publishes the result of a subagent --restore relaunched, whose start waited 
 		settings,
 		restoreInterruptedTurn: async () => false,
 	} as unknown as AgentSession;
+	const writes = vi.spyOn(artifactsModule, "writeArtifact");
 
 	const relaunched = await session.relocateSession(async () => {
 		const outcome = await restoreSession(restoring);
@@ -379,6 +381,8 @@ it("publishes the result of a subagent --restore relaunched, whose start waited 
 		return outcome.subagents;
 	});
 	await jobs.getJob("Cut")?.promise;
+	// What the relaunched session still finishes of its turn after the job settled, a wake turn's finalize included.
+	await AgentRegistry.global().get("Cut")?.session?.waitForIrcReplies();
 	const movedFile = manager.getSessionFile();
 	if (!movedFile || movedFile.slice(0, -".jsonl".length) === stem) throw new Error("Expected the session to move");
 	const moved = movedFile.slice(0, -".jsonl".length);
@@ -395,11 +399,15 @@ it("publishes the result of a subagent --restore relaunched, whose start waited 
 			.sort(),
 		underSource: fs.existsSync(stem) ? fs.readdirSync(stem) : [],
 		agentUrl: answer.content,
+		// The relaunched turn's own monitor publishes its result once; a wake-turn observer of the same turn would
+		// publish it again, after the job settled.
+		sidecarWrites: writes.mock.calls.filter(([file]) => path.basename(file) === "Cut.json").length,
 	}).toEqual({
 		relaunched: ["Cut"],
 		job: "completed",
 		besideTranscript: ["Cut.json", "Cut.jsonl", "Cut.md"],
 		underSource: [],
 		agentUrl: "the notes",
+		sidecarWrites: 1,
 	});
 }, 30_000);
