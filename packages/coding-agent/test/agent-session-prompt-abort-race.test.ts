@@ -7,7 +7,8 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { MockHandler, MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import * as fileMentions from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { createExtensionSession, createTestSession, disposeTestSessions, onDispose } from "./helpers/t-agent-session-7";
 
@@ -274,5 +275,137 @@ describe("AgentSession prompt admission racing abort", () => {
 		await running;
 		await session.waitForIdle();
 		expect(mock.calls.length).toBe(1);
+	});
+});
+
+describe("next-turn context of a prompt that is not sent", () => {
+	const send = (session: AgentSession, content: string, triggerTurn = false) =>
+		session.sendCustomMessage(
+			{ customType: "notes", content, display: false },
+			{ deliverAs: "nextTurn", triggerTurn },
+		);
+
+	/** A session past its first turn, with "earlier context" queued during that turn; `setup` holds the next prompt's start. */
+	async function queueContext(triggerTurn = false) {
+		const turn = hold();
+		const setup = hold();
+		let starts = 0;
+		const harness = await createExtensionSession(
+			pi =>
+				pi.on("before_agent_start", async () => {
+					if (++starts === 2) await setup.wait();
+				}),
+			{
+				agent: { convertToLlm },
+				mock: { responses: [turn.respond], handler: { content: ["later turn"] } },
+				settings: { "todo.enabled": false },
+			},
+		);
+		const running = harness.session.prompt("first");
+		await turn.reached;
+		await send(harness.session, "earlier context", triggerTurn);
+		turn.release();
+		/** The queued context the last request carried, in order. */
+		const carried = () =>
+			harness.mock.calls
+				.at(-1)!
+				.context.messages.flatMap(message => JSON.stringify(message).match(/(?:earlier|later) context/g) ?? []);
+		return { ...harness, running, setup, carried };
+	}
+
+	it.each([
+		["the user stops the prompt during setup", false],
+		["the user stops the hidden turn it started during setup", true],
+	])("goes once with the next prompt, ahead of later context, when %s", async (_, triggerTurn) => {
+		const { session, mock, running, setup, carried } = await queueContext(triggerTurn);
+		if (!triggerTurn) await running;
+		const stopped = triggerTurn ? running : session.prompt("stopped");
+		await setup.reached;
+		await send(session, "later context");
+		const aborting = session.abort(interrupt);
+		setup.release();
+		await Promise.all([aborting, stopped]);
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+
+		await session.prompt("next");
+		expect(carried()).toEqual(["earlier context", "later context"]);
+		await session.prompt("one more");
+		expect(carried()).toEqual(["earlier context", "later context"]);
+	});
+
+	it("goes with a prompt sent before the stopped setup unwinds", async () => {
+		const { session, running, setup, carried } = await queueContext();
+		await running;
+		const stopped = session.prompt("stopped");
+		await setup.reached;
+		await session.abort(interrupt);
+
+		await session.prompt("next");
+		expect(carried()).toEqual(["earlier context"]);
+		setup.release();
+		await stopped;
+		await session.prompt("one more");
+		expect(carried()).toEqual(["earlier context"]);
+	});
+
+	it("goes with the next prompt when setup throws", async () => {
+		const { session, running, setup, carried } = await queueContext();
+		await running;
+		setup.release();
+		vi.spyOn(fileMentions, "generateFileMentionMessages").mockRejectedValueOnce(new Error("unreadable"));
+		await expect(session.prompt("read @notes.txt")).rejects.toThrow("unreadable");
+
+		await session.prompt("next");
+		expect(carried()).toEqual(["earlier context"]);
+	});
+
+	it("is sent once when the stopped prompt already waits behind a hidden turn", async () => {
+		const { session, agent, mock, running, setup, carried } = await queueContext();
+		await running;
+		const hiddenTurn = hold();
+		mock.push(hiddenTurn.respond);
+		const stopped = session.prompt("stopped");
+		await setup.reached;
+		await send(session, "later context", true);
+		await hiddenTurn.reached;
+
+		const waiting = Promise.withResolvers<void>();
+		const prompt = agent.prompt.bind(agent) as (...args: unknown[]) => Promise<void>;
+		vi.spyOn(agent, "prompt").mockImplementation((...args: unknown[]) => {
+			waiting.resolve();
+			return prompt(...args);
+		});
+		setup.release();
+		await waiting.promise;
+		const aborting = session.abort(interrupt);
+		hiddenTurn.release();
+		await Promise.all([aborting, stopped]);
+		await session.waitForIdle();
+
+		await session.prompt("next");
+		expect(carried().toSorted()).toEqual(["earlier context", "later context"]);
+	});
+
+	it.each([
+		["during its setup", false],
+		["before its setup", true],
+	])("stays out of a new conversation when /new starts %s", async (_, newFirst) => {
+		const { session, running, setup, carried } = await queueContext();
+		await running;
+		const flush = hold();
+		if (newFirst) vi.spyOn(session.sessionManager, "flush").mockImplementationOnce(flush.wait);
+		const renewed = newFirst ? session.newSession() : undefined;
+		if (newFirst) await flush.reached;
+		const stopped = session.prompt("stopped");
+		await setup.reached;
+		flush.release();
+		await (renewed ?? session.newSession());
+		await session.abort(interrupt);
+		setup.release();
+		await stopped;
+
+		await session.prompt("next");
+		expect(carried()).toEqual([]);
 	});
 });

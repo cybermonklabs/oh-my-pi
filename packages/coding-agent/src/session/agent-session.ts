@@ -1193,6 +1193,8 @@ type AgentContinueOutcome =
  * nothing.
  */
 type PromptDispatchOutcome = { sessionClaimed: boolean };
+/** Next-turn messages a prompt took for its first request, and the conversation it took them from. */
+type NextTurnTake = { messages: CustomMessage[]; sessionGeneration: number };
 
 type CustomPromptOptions = Pick<
 	PromptOptions,
@@ -1550,6 +1552,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	#pendingNextTurnMessagesValue: CustomMessage[] = [];
+	/** What prompts still in setup took from {@link #pendingNextTurnMessages}, in the order they took it. */
+	readonly #nextTurnTakes = new Set<NextTurnTake>();
 	/** Rows kept out of context that arrived while a run was live; drawn and saved once it ends or the next prompt starts. */
 	#pendingExcludedRows: CustomMessage[] = [];
 	#scheduledHiddenNextTurnGenerationValue: number | undefined = undefined;
@@ -1571,6 +1575,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#scheduledHiddenNextTurnGenerationValue === generation) return;
 		this.#scheduledHiddenNextTurnGenerationValue = generation;
 		this.#wakeQueueDrainWaiters();
+	}
+
+	/** Moves every queued next-turn message into `take`, in order. */
+	#takeNextTurnMessages(take: NextTurnTake): void {
+		take.messages.push(...this.#pendingNextTurnMessages);
+		this.#pendingNextTurnMessages = [];
+		this.#nextTurnTakes.add(take);
+	}
+
+	/** Puts unsent takes back ahead of what was queued since. One from a conversation that has ended is dropped. */
+	#returnNextTurnTakes(takes: readonly NextTurnTake[]): void {
+		const returned: CustomMessage[] = [];
+		for (const take of takes) {
+			this.#nextTurnTakes.delete(take);
+			if (take.sessionGeneration === this.#sessionGeneration) returned.push(...take.messages);
+			take.messages = [];
+		}
+		if (returned.length > 0) this.#pendingNextTurnMessages = [...returned, ...this.#pendingNextTurnMessages];
 	}
 
 	#pushPendingNextTurnMessage(message: CustomMessage): void {
@@ -12641,6 +12663,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
+			/** Next-turn messages the caller already took for this prompt; they go back when it is not sent. */
+			nextTurnTake?: NextTurnTake;
 			/** The client prompt's own run (`#prompt`): its claim admits parked steers. */
 			clientOwned?: boolean;
 		},
@@ -12656,6 +12680,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSequence++;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
+		const nextTurnTake = options?.nextTurnTake ?? { messages: [], sessionGeneration: this.#sessionGeneration };
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
@@ -12783,10 +12808,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			messages.push(message);
 			// Inject any pending "nextTurn" messages as context alongside the user message
-			for (const msg of this.#pendingNextTurnMessages) {
-				messages.push(msg);
-			}
-			this.#pendingNextTurnMessages = [];
+			messages.push(...this.#pendingNextTurnMessages);
+			this.#takeNextTurnMessages(nextTurnTake);
 
 			// Auto-read @filepath mentions
 			const fileMentions = extractFileMentions(expandedText);
@@ -12979,6 +13002,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#promptPreludes.set(prelude, true);
 				}
 			}
+			// Waiting behind another run outlives an abort, which must not give these to the next prompt as well.
+			this.#nextTurnTakes.delete(nextTurnTake);
 			try {
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
 					// `agent.prompt` claims streaming synchronously before its
@@ -12987,6 +13012,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// autonomous run). A client prompt's claim wakes steers
 					// parked on the dispatch so they admit into the run they
 					// targeted.
+					nextTurnTake.messages = [];
 					if (options?.clientOwned) {
 						this.#clientRunClaimed = true;
 						this.#wakeDispatchLiveWaiters();
@@ -13010,6 +13036,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// against zero.
 			this.#endInFlight(inFlightEpoch);
 			if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
+			this.#returnNextTurnTakes([nextTurnTake]);
 		}
 	}
 
@@ -14008,24 +14035,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 
-		const queuedMessages = [...this.#pendingNextTurnMessages];
-		this.#pendingNextTurnMessages = [];
-		const message = queuedMessages[queuedMessages.length - 1];
-		if (!message) {
-			return;
-		}
-
-		const prependMessages = queuedMessages.slice(0, -1);
-		const textContent = this.#getCustomMessageTextContent(message);
-		try {
-			await this.#promptWithMessage(message, textContent, {
-				prependMessages,
-				skipPostPromptRecoveryWait: true,
-			});
-		} catch (error) {
-			this.#pendingNextTurnMessages = [...queuedMessages, ...this.#pendingNextTurnMessages];
-			throw error;
-		}
+		const nextTurnTake: NextTurnTake = { messages: [], sessionGeneration: this.#sessionGeneration };
+		this.#takeNextTurnMessages(nextTurnTake);
+		const prependMessages = nextTurnTake.messages.slice(0, -1);
+		const message = nextTurnTake.messages[prependMessages.length];
+		await this.#promptWithMessage(message, this.#getCustomMessageTextContent(message), {
+			prependMessages,
+			nextTurnTake,
+			skipPostPromptRecoveryWait: true,
+		});
 	}
 
 	#getCustomMessageTextContent(message: Pick<CustomMessage, "content">): string {
@@ -15727,6 +15745,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
 			this.#promptSetupAbortController?.abort(options?.reason);
+			// A setup can unwind long after this abort, and the next prompt must not miss what it took.
+			this.#returnNextTurnTakes([...this.#nextTurnTakes]);
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			let manualCompactionCleanup: Promise<void> | undefined;
 			if (options?.preserveCompaction) {
