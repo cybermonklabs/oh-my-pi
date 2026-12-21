@@ -13,7 +13,7 @@ import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { MCPToolGrant } from "../mcp/manager";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
-import type { SessionStorage } from "../session/session-storage";
+import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
 
@@ -258,6 +258,15 @@ export function refSessionStorage(ref: AgentRef): SessionStorage | undefined {
 	return refStorages.get(ref);
 }
 
+/** Whether the transcript at `from` is now at `to`: gone from `from` and there at `to`. A store that cannot answer for a path shows no move. */
+function transcriptMoved(storage: SessionStorage, from: string, to: string): boolean {
+	try {
+		return !storage.existsSync(from) && storage.existsSync(to);
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Whether messaging `ref` resumes it: a live `idle` agent, or a `parked` or
  * killed one whose transcript is on disk. Task summaries use it to tell the
@@ -392,6 +401,13 @@ export interface AgentRegistryApi {
 	unregister(id: string, expected?: AgentRefExpectation): boolean;
 	/** Bind `name` to the live agent `targetId` running the journal at `sessionFile`, so {@link get} reaches it. */
 	bindLiveName(name: string, targetId: string, sessionFile: string): boolean;
+	/**
+	 * Point every ref with no live session whose transcript a move of a session's directory carried from under
+	 * `fromDir` to the same relative path under `toDir` at that path: only one whose transcript is gone from its path
+	 * and present at the new one. A transcript a merge left at the source (its name taken at the destination) keeps
+	 * its ref there. A ref with a live session follows its own session ({@link attachSession}).
+	 */
+	relocateTranscripts(fromDir: string, toDir: string): void;
 	/** The current ref for `id`. */
 	get(id: string): AgentRef | undefined;
 	/** Every registered ref. */
@@ -777,6 +793,19 @@ export class AgentRegistry implements AgentRegistryApi {
 		if (!target?.session || target.sessionFile !== sessionFile) return false;
 		this.#aliases.set(name, { targetId, sessionFile });
 		return true;
+	}
+
+	relocateTranscripts(fromDir: string, toDir: string): void {
+		const from = `${path.resolve(fromDir)}${path.sep}`;
+		for (const ref of this.#refs.values()) {
+			if (ref.session || !ref.sessionFile) continue;
+			const file = path.resolve(ref.sessionFile);
+			if (!file.startsWith(from)) continue;
+			const moved = path.join(toDir, file.slice(from.length));
+			if (!transcriptMoved(refSessionStorage(ref) ?? defaultSessionStorage(), ref.sessionFile, moved)) continue;
+			ref.sessionFile = moved;
+			this.#emit({ type: "metadata_changed", ref });
+		}
 	}
 
 	get(id: string): AgentRef | undefined {

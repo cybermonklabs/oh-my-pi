@@ -50,6 +50,7 @@ import { activeBranch, type SessionEntry } from "../session/session-entries";
 import { DISCARDED_ENTRY_BRANCH_MARKER, extractSessionInit, type SessionManager } from "../session/session-manager";
 import type { SessionStorage } from "../session/session-storage";
 import { collectSubSessions, type SubSession } from "../session/sub-sessions";
+import { startSubagentRun } from "../session/subagent-start-gate";
 import { RETRY_CANCELLED, toolReplayAnchor } from "../session/turn-recovery";
 import type { EventBus } from "../utils/event-bus";
 import { yieldEndsRun } from "../tools/yield";
@@ -265,33 +266,40 @@ function registerRelaunch(
 		"task",
 		id,
 		async ({ signal }) => {
-			const result = await runSubagentFollowUpTurn({
-				id,
-				agent: wake?.agent ?? persistedAgentDefinition(ref.displayName, init),
-				message: init.task,
-				restore: true,
-				restoreSkipped,
-				index: wake?.index,
-				description: wake?.description,
-				parentToolCallId: wake?.parentToolCallId,
-				structured,
-				workPoolYieldItems: init.workPoolYieldItems,
-				outputSchema: init.outputSchema,
-				outputSchemaMode: init.outputSchemaMode,
-				signal,
-				eventBus: options.eventBus,
-				subagentEventBus: options.subagentEventBus,
-				artifactsDir: path.dirname(sessionFileOfRef),
-				storeMaskCwd: session.settings.getCwd(),
-				maxRuntimeMs: tighterLimit(wake?.maxRuntimeMs, cfgTaskMaxRuntimeMs.get(session.settings)),
-				...softRequestBudgetFor(agentName, session.settings),
-			});
-			const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
-			const structuredOutput = result.structuredOutput;
-			if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
-				throw new AsyncJobError(text, structuredOutput);
+			// A relaunch goes on under the session's directory as a new subagent run does (runStructuredSubagent): a move
+			// of that directory holds it until the move is over, and until it ends it is a live child, which refuses one.
+			const endRun = await startSubagentRun(session.sessionManager, signal);
+			try {
+				const result = await runSubagentFollowUpTurn({
+					id,
+					agent: wake?.agent ?? persistedAgentDefinition(ref.displayName, init),
+					message: init.task,
+					restore: true,
+					restoreSkipped,
+					index: wake?.index,
+					description: wake?.description,
+					parentToolCallId: wake?.parentToolCallId,
+					structured,
+					workPoolYieldItems: init.workPoolYieldItems,
+					outputSchema: init.outputSchema,
+					outputSchemaMode: init.outputSchemaMode,
+					signal,
+					eventBus: options.eventBus,
+					subagentEventBus: options.subagentEventBus,
+					artifactsDir: path.dirname(sessionFileOfRef),
+					storeMaskCwd: session.settings.getCwd(),
+					maxRuntimeMs: tighterLimit(wake?.maxRuntimeMs, cfgTaskMaxRuntimeMs.get(session.settings)),
+					...softRequestBudgetFor(agentName, session.settings),
+				});
+				const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+				const structuredOutput = result.structuredOutput;
+				if (result.aborted || result.exitCode !== 0 || result.error !== undefined) {
+					throw new AsyncJobError(text, structuredOutput);
+				}
+				return structuredOutput ? { text, structured: structuredOutput } : text;
+			} finally {
+				endRun();
 			}
-			return structuredOutput ? { text, structured: structuredOutput } : text;
 		},
 		{ id, agentId: id, ownerId: ref.parentId },
 	);

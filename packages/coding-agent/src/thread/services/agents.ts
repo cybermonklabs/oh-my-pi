@@ -377,6 +377,7 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		detachSession: (registry, id, expected) => registry.detachSession(id, expected),
 		unregister: (registry, id, expected) => registry.unregister(id, expected),
 		bindLiveName: (registry, name, targetId, sessionFile) => registry.bindLiveName(name, targetId, sessionFile),
+		relocateTranscripts: (registry, fromDir, toDir) => registry.relocateTranscripts(fromDir, toDir),
 		get: (registry, id) => registry.get(id),
 		list: registry => registry.list(),
 		listVisibleTo: (registry, id) => registry.listVisibleTo(id),

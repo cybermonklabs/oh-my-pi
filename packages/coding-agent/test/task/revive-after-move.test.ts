@@ -1,0 +1,260 @@
+/**
+ * A `/move` takes a session's directory with every parked subagent transcript in it. A parked subagent revived after
+ * the move, by name or by an `omp --restore` relaunch that waited out the move, comes back from its transcript at the
+ * path the move gave it.
+ */
+import { afterEach, beforeEach, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
+import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+
+const MOCK_API_SOURCE = "test/revive-after-move";
+const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+const USAGE = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+let savedEnv: Record<string, string | undefined> = {};
+let root: string;
+let jobs: AsyncJobManager;
+const cleanups: Array<() => unknown> = [];
+
+function restoreEnvValue(key: string, value: string | undefined): void {
+	if (value === undefined) {
+		delete process.env[key];
+		delete Bun.env[key];
+		return;
+	}
+	process.env[key] = value;
+	Bun.env[key] = value;
+}
+
+beforeEach(async () => {
+	savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
+	root = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-revive-after-move-"));
+	const home = path.join(root, "home");
+	await fsp.mkdir(home, { recursive: true });
+	restoreEnvValue("HOME", home);
+	vi.spyOn(os, "homedir").mockReturnValue(home);
+	setAgentDir(path.join(home, ".omp", "agent"));
+	AgentRegistry.resetGlobalForTests();
+	AgentLifecycleManager.resetGlobalForTests();
+	registerMockApi(MOCK_API_SOURCE);
+	jobs = new AsyncJobManager({ maxRunningJobs: 4 });
+	AsyncJobManager.setInstance(jobs);
+});
+
+afterEach(async () => {
+	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	await AgentLifecycleManager.global().dispose();
+	AgentLifecycleManager.resetGlobalForTests();
+	AgentRegistry.resetGlobalForTests();
+	AsyncJobManager.setInstance(undefined);
+	await jobs.dispose({ timeoutMs: 1_000 });
+	unregisterCustomApis(MOCK_API_SOURCE);
+	vi.restoreAllMocks();
+	for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
+	__resetDirsFromEnvForTests();
+	AgentStorage.close();
+	closeModelCache();
+	await removeWithRetries(root);
+});
+
+/** A subagent transcript `id` under `stem`: its contract, a request, and either an answer or a cut-off `read` call. */
+async function childTranscript(stem: string, id: string, cwd: string, mainFile: string, cutOff: boolean) {
+	const child = await SessionManager.open(path.join(stem, `${id}.jsonl`), undefined, undefined, {
+		initialCwd: cwd,
+		parentSession: mainFile,
+		suppressBreadcrumb: true,
+	});
+	child.appendSessionInit({
+		systemPrompt: ["test"],
+		task: "report what notes.txt says",
+		tools: ["read"],
+		agent: "task",
+		resolvedModel: "mock/mock-model",
+	});
+	child.appendMessage({ role: "user", content: "report what notes.txt says", timestamp: Date.now() });
+	child.appendMessage({
+		role: "assistant",
+		content: cutOff
+			? [{ type: "toolCall", id: "call_read", name: "read", arguments: { path: "notes.txt" } }]
+			: [{ type: "text", text: "the notes" }],
+		api: "mock",
+		provider: "mock",
+		model: "mock-model",
+		usage: USAGE,
+		stopReason: cutOff ? "toolUse" : "stop",
+		timestamp: Date.now(),
+	});
+	await child.close();
+}
+
+/**
+ * A session on disk in `work` with a parked subagent `Parked` and one a crash cut off (`Cut`), the agent session that
+ * runs it, and the roster that knows both children as parked, revivable from their transcripts.
+ */
+async function sessionWithParkedChildren() {
+	const cwd = path.join(root, "home", "work");
+	const movedCwd = path.join(root, "home", "moved");
+	await fsp.mkdir(cwd, { recursive: true });
+	await fsp.mkdir(movedCwd, { recursive: true });
+	const authStorage = createInMemoryAuthStorage();
+	cleanups.push(() => authStorage.close());
+	authStorage.keys.setRuntime("mock", "test-key");
+	const modelRegistry = new ModelRegistry(authStorage, path.join(root, "models.yml"));
+	const model = createMockModel({ id: "mock-model", handler: () => ({ content: ["ok"] }) });
+	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model]);
+	const settings = Settings.isolated({
+		"task.agentIdleTtlMs": 0,
+		"compaction.enabled": false,
+		"retry.enabled": false,
+		"todo.enabled": false,
+		"todo.reminders": false,
+		"advisor.enabled": false,
+		modelRoles: { default: "mock/mock-model" },
+	});
+	const manager = SessionManager.create(cwd, path.join(root, "sessions"));
+	manager.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
+	await manager.ensureOnDisk();
+	const mainFile = manager.getSessionFile();
+	if (!mainFile) throw new Error("Expected a persisted session file");
+	const stem = mainFile.slice(0, -".jsonl".length);
+	await childTranscript(stem, "Parked", cwd, mainFile, false);
+	await childTranscript(stem, "Cut", cwd, mainFile, true);
+	const { session } = await createAgentSession({
+		cwd,
+		agentDir: path.join(root, "home", ".omp", "agent"),
+		authStorage,
+		modelRegistry,
+		model,
+		sessionManager: manager,
+		settings,
+		toolNames: [],
+		disableExtensionDiscovery: true,
+		skills: [],
+		contextFiles: [],
+		promptTemplates: [],
+		slashCommands: [],
+		rules: [],
+		enableMCP: false,
+		enableLsp: false,
+		skipPythonPreflight: true,
+	});
+	cleanups.push(() => session.dispose());
+	await ensurePersistedRoster(AgentRegistry.global(), mainFile);
+	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
+		createPersistedSubagentReviverFactory({ session, authStorage, modelRegistry, settings, enableLsp: false }),
+		() => 0,
+	);
+	return { session, manager, settings, movedCwd, stem };
+}
+
+/** The transcript the live session of subagent `id` writes, once a revive brought it back; or the revive's failure. */
+async function revivedFile(id: string): Promise<string | undefined | Error> {
+	try {
+		const live = await AgentLifecycleManager.global().ensureLive(id);
+		return live.sessionManager?.getSessionFile();
+	} catch (error) {
+		return error instanceof Error ? error : new Error(String(error));
+	}
+}
+
+it("revives a parked subagent after /move from its transcript at the path the move gave it", async () => {
+	const { session, manager, movedCwd, stem } = await sessionWithParkedChildren();
+	expect(AgentRegistry.global().get("Parked")?.sessionFile).toBe(path.join(stem, "Parked.jsonl"));
+
+	await session.moveSession(movedCwd);
+	const moved = manager.getSessionFile()?.slice(0, -".jsonl".length);
+	if (!moved || moved === stem) throw new Error("Expected the session to move");
+	const movedChild = path.join(moved, "Parked.jsonl");
+
+	expect({
+		onDisk: fs.existsSync(movedChild),
+		record: AgentRegistry.global().get("Parked")?.sessionFile,
+		revived: await revivedFile("Parked"),
+	}).toEqual({ onDisk: true, record: movedChild, revived: movedChild });
+}, 30_000);
+
+it("keeps the record of a transcript a merge left at the source, and revives it from there", async () => {
+	const { session, manager, movedCwd, stem } = await sessionWithParkedChildren();
+	const mainFile = manager.getSessionFile();
+	if (!mainFile) throw new Error("Expected a persisted session file");
+	// The session moves into a directory that already holds its directory's name with another `Parked.jsonl` in it:
+	// the move merges, and leaves this session's `Parked.jsonl` at the source.
+	const targetDir = path.join(root, "moved-sessions");
+	const destination = path.join(targetDir, path.basename(stem));
+	await childTranscript(destination, "Parked", movedCwd, path.join(targetDir, path.basename(mainFile)), false);
+	const otherParked = fs.readFileSync(path.join(destination, "Parked.jsonl"), "utf8");
+	const stranded = path.join(stem, "Parked.jsonl");
+
+	await session.moveSession(movedCwd, targetDir);
+	expect(manager.getSessionFile()).toBe(path.join(targetDir, path.basename(mainFile)));
+
+	expect({
+		strandedThere: fs.existsSync(stranded),
+		destinationKept: fs.readFileSync(path.join(destination, "Parked.jsonl"), "utf8") === otherParked,
+		parkedRecord: AgentRegistry.global().get("Parked")?.sessionFile,
+		cutRecord: AgentRegistry.global().get("Cut")?.sessionFile,
+		revived: await revivedFile("Parked"),
+	}).toEqual({
+		strandedThere: true,
+		destinationKept: true,
+		parkedRecord: stranded,
+		cutRecord: path.join(destination, "Cut.jsonl"),
+		revived: stranded,
+	});
+}, 30_000);
+
+it("revives a subagent --restore relaunched, whose start waited out a /move, from its moved transcript", async () => {
+	const { session, manager, settings, movedCwd } = await sessionWithParkedChildren();
+	const revived = Promise.withResolvers<string | undefined | Error>();
+	vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options => {
+		revived.resolve(await revivedFile(options.id));
+		return { index: 0, id: options.id, exitCode: 0, output: "the notes" } as SingleResult;
+	});
+	const restoring = {
+		sessionManager: manager,
+		asyncJobManager: jobs,
+		settings,
+		restoreInterruptedTurn: async () => false,
+	} as unknown as AgentSession;
+
+	const relaunched = await session.relocateSession(async () => {
+		const outcome = await restoreSession(restoring);
+		await session.moveSession(movedCwd);
+		return outcome.subagents;
+	});
+	const moved = manager.getSessionFile()?.slice(0, -".jsonl".length);
+	if (!moved) throw new Error("Expected the session to move");
+
+	expect({ relaunched, revived: await revived.promise }).toEqual({
+		relaunched: ["Cut"],
+		revived: path.join(moved, "Cut.jsonl"),
+	});
+}, 30_000);

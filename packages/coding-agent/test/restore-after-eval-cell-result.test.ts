@@ -27,7 +27,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { endsOnCredentialUnavailableTurn, hasRestorableTurn } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
@@ -584,12 +584,17 @@ describe("omp --restore after the parent forked or moved its session while its w
 	}, 60_000);
 
 	it("leaves the worker in the moved session: a later stop records the discards at its new path", async () => {
-		// If this regresses, a stop after `/move` appends to the path the pool was made at, which the move emptied:
-		// nothing is written, and the moved session's `--restore` relaunches the worker that ended on its key.
+		// If this regresses, a stop after a move of the session's file appends to the path the pool was made at, which
+		// the move emptied: nothing is written, and the moved session's `--restore` relaunches the worker that ended on
+		// its key.
 		const { parent, parentFile, pool } = await parentWithRunningPool();
 		const movedCwd = root.join("home", "moved");
 		await fs.mkdir(movedCwd, { recursive: true });
-		await parent.moveSession(movedCwd, root.join("moved-sessions"));
+		// `/move` refuses while the pool's worker runs under the session's directory, and moves nothing.
+		await expect(parent.moveSession(movedCwd, root.join("moved-sessions"))).rejects.toThrow(SessionMoveRefusedError);
+		expect(parent.sessionManager.getSessionFile()).toBe(parentFile);
+		// openRelocated and the --continue re-root still rename the session's file through moveTo, with no such refusal.
+		await parent.sessionManager.moveTo(movedCwd, root.join("moved-sessions"));
 		const movedFile = parent.sessionManager.getSessionFile();
 		if (!movedFile) throw new Error("Expected the moved session's file");
 		expect(movedFile).not.toBe(parentFile);
@@ -830,7 +835,8 @@ describe("omp --restore after the parent went through several sessions while its
 		const { parent, parentFile, pool } = await parentWithRunningPool();
 		const movedCwd = root.join("home", "moved");
 		await fs.mkdir(movedCwd, { recursive: true });
-		await parent.moveSession(movedCwd, root.join("moved-sessions"));
+		// A move `/move` refuses while the pool runs; openRelocated and the --continue re-root rename through moveTo.
+		await parent.sessionManager.moveTo(movedCwd, root.join("moved-sessions"));
 		const movedFile = parent.sessionManager.getSessionFile();
 		if (!movedFile || movedFile === parentFile) throw new Error("Expected the moved session's file");
 		const forkB = await forkWhole(parent, movedFile);

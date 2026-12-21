@@ -194,6 +194,10 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		return this.#remote.callSync("bindLiveName", name, targetId, sessionFile);
 	}
 
+	relocateTranscripts(fromDir: string, toDir: string): void {
+		this.#remote.callSync("relocateTranscripts", fromDir, toDir);
+	}
+
 	get(id: string): AgentRef | undefined {
 		return this.#remote.callSync("get", id);
 	}

@@ -6218,9 +6218,24 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// construction it would both hide the agent under the name of the
 		// transcript it just adopted and keep the name of the one it left pointing
 		// at it. Follow the manager, which reports every one of those paths.
+		let followedSessionFile = sessionManager.getSessionFile();
 		sessionManager.onSessionFileChanged(() => {
 			if (session.isDisposed) return;
-			agentRegistry.attachSession(resolvedAgentId, session, sessionManager.getSessionFile() ?? null, session);
+			const left = followedSessionFile;
+			const current = sessionManager.getSessionFile();
+			followedSessionFile = current;
+			agentRegistry.attachSession(resolvedAgentId, session, current ?? null, session);
+			// A move takes the session's directory, and the transcripts of its parked subagents in it, along: their refs
+			// follow, so a revive reopens each where it is now. Only a move records the file it left among the header's
+			// previous files; a switch, a fork or a new session leaves the transcripts where they were.
+			if (
+				left?.endsWith(".jsonl") &&
+				current?.endsWith(".jsonl") &&
+				left !== current &&
+				sessionManager.getHeader()?.previousSessionFiles?.includes(path.resolve(left))
+			) {
+				agentRegistry.relocateTranscripts(left.slice(0, -".jsonl".length), current.slice(0, -".jsonl".length));
+			}
 		});
 		// MCP notification bridge cleanup — assigned when the bridge is wired below,
 		// invoked from the dispose wrapper AND registered as a postmortem so both

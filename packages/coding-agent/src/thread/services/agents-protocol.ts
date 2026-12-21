@@ -55,6 +55,7 @@ export type AgentRegistryProtocol = {
 	detachSession: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	unregister: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	bindLiveName: RpcMethod<[name: string, targetId: string, sessionFile: string], boolean>;
+	relocateTranscripts: RpcMethod<[fromDir: string, toDir: string], void>;
 	get: RpcMethod<[id: string], AgentRef | undefined>;
 	list: RpcMethod<[], AgentRef[]>;
 	listVisibleTo: RpcMethod<[id: string], AgentRef[]>;
