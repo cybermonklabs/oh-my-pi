@@ -233,6 +233,12 @@ describe("Command Code provider support", () => {
 		const jevRows = proxied.models.filter(model => model.id === "typesafe/jev");
 		expect(jevRows).toHaveLength(1);
 		expect(jevRows[0]).toMatchObject({ api: "typesafe", kind: "judge", baseUrl: "https://proxy.example/provider" });
+		const proxyKey = "user_test";
+		const unlisted = await discoverAll(["deepseek/deepseek-v4-flash"], {
+			apiKey: proxyKey,
+			baseUrl: "https://proxy.example/provider/v1",
+		});
+		expect(unlisted.models.map(model => model.id)).toEqual(["deepseek/deepseek-v4-flash"]);
 	});
 
 	test("returns null from a failed discovery instead of the jev seed alone", async () => {

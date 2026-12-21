@@ -88,6 +88,10 @@ export function getDefaultModelDiscoveryBaseUrl(providerId: string): string | un
 	switch (providerId) {
 		case "charm-hyper":
 			return CHARM_HYPER_API_BASE_URL;
+		case "coreweave":
+			return "https://api.inference.wandb.ai/v1";
+		case "gmi-cloud":
+			return "https://api.gmi-serving.com/v1";
 		case "meta":
 		case "muse-code":
 			return "https://api.meta.ai/v1";
@@ -149,6 +153,11 @@ function jwtCredentialSubject(apiKey: string): string | undefined {
 	}
 }
 
+/** A blank URL selects no override. Leave nonblank values to the provider's URL normalizer. */
+export function configuredBaseUrl(value: string | undefined): string | undefined {
+	return value?.trim() ? value : undefined;
+}
+
 /** Resolve the cache namespace used by a provider's model-manager options without constructing those options. */
 export function resolveModelCacheProviderId(providerId: string, options: ModelCacheProviderIdOptions = {}): string {
 	switch (providerId) {
@@ -192,7 +201,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// account subject instead of the rotating JWT; v5 drops rows that still
 			// mark the account default `isProviderDefault`, which startup now honors.
 			// v6 refetches rosters written while rich variants were gated on GetUsableModels slugs, which hid models Cursor serves (GLM 5.3, Grok 4.7).
-			const baseUrl = (options.baseUrl ?? CURSOR_DEFAULT_BASE_URL).replace(/\/+$/, "");
+			const baseUrl = (configuredBaseUrl(options.baseUrl) ?? CURSOR_DEFAULT_BASE_URL).replace(/\/+$/, "");
 			const apiKey = options.apiKey ?? "";
 			const scope = `${jwtCredentialSubject(apiKey) ?? apiKey}\u0000${baseUrl}`;
 			return `cursor:rich-models-v6:${Bun.hash(scope).toString(36)}`;
@@ -222,7 +231,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// including ids the current plan cannot call. OAuth access tokens rotate on
 			// refresh, so the scope is the token's account subject, not the token.
 			// Both regional deployments share this scoping; the baseUrl differs.
-			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
+			const baseUrl = configuredBaseUrl(options.baseUrl) ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			const apiKey = options.apiKey ?? "";
 			const scope = `${jwtCredentialSubject(apiKey) ?? apiKey}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
@@ -237,7 +246,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "bifrost":
 		case "refuseless":
 		case "verda": {
-			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
+			const baseUrl = configuredBaseUrl(options.baseUrl) ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
 		}
@@ -270,7 +279,9 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			return `modal:models-v1:${Bun.hash(scope).toString(36)}`;
 		}
 		case "litellm": {
-			const baseUrl = (options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!).trim().replace(/\/+$/, "");
+			const baseUrl = (configuredBaseUrl(options.baseUrl) ?? getDefaultModelDiscoveryBaseUrl(providerId)!)
+				.trim()
+				.replace(/\/+$/, "");
 			// The selectable roster is issued per virtual key; old rich-only
 			// snapshots must not survive the switch to scoped discovery. Bump the
 			// version whenever the LiteLLM mappers change, or warm caches keep
@@ -283,7 +294,18 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `litellm:scoped-v4:${Bun.hash(scope).toString(36)}`;
 		}
-		case "gmi-cloud":
+		case "coreweave":
+		case "gmi-cloud": {
+			// Discovery is authoritative, so a warm cache answers for its whole TTL
+			// without asking: the namespace follows the configured endpoint, or a
+			// gateway's list would stand in for the vendor's after `baseUrl` moves.
+			// endpoint-v1 also leaves the unscoped `coreweave` and
+			// `gmi-cloud:models-v1` rows unread.
+			const baseUrl = (configuredBaseUrl(options.baseUrl) ?? getDefaultModelDiscoveryBaseUrl(providerId)!)
+				.trim()
+				.replace(/\/+$/, "");
+			return `${providerId}:endpoint-v1:${Bun.hash(baseUrl).toString(36)}`;
+		}
 		case "siliconflow":
 		case "siliconflow-cn":
 			// models-v1 moves rows enriched before cross-provider reference
@@ -293,8 +315,8 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "opencode-zen": {
 			// v3: gateway-first rows cached before stencil enrichment carry null
 			// limits and `reasoning: false`; use a fresh namespace so they refetch.
-			const configuredBaseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
-			const trimmedBaseUrl = configuredBaseUrl.endsWith("/") ? configuredBaseUrl.slice(0, -1) : configuredBaseUrl;
+			const configured = configuredBaseUrl(options.baseUrl) ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
+			const trimmedBaseUrl = configured.endsWith("/") ? configured.slice(0, -1) : configured;
 			const discoveryBaseUrl = trimmedBaseUrl.endsWith("/v1") ? trimmedBaseUrl : `${trimmedBaseUrl}/v1`;
 			const scope = `${options.apiKey ?? ""}\u0000${discoveryBaseUrl}`;
 			return `${providerId}:models-v3:${Bun.hash(scope).toString(36)}`;
@@ -313,7 +335,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// so they refetch instead of serving the poisoned rows. Listing ids
 			// cannot cover this class — any enterprise-only sibling can carry
 			// another provider's routing — so version the namespace instead.
-			const baseUrl = options.baseUrl ?? PERSONAL_GITHUB_COPILOT_BASE_URL;
+			const baseUrl = configuredBaseUrl(options.baseUrl) ?? PERSONAL_GITHUB_COPILOT_BASE_URL;
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `github-copilot:models-v2:${Bun.hash(scope).toString(36)}`;
 		}
@@ -324,14 +346,14 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// `/models` is filtered by the workspace guardrails and discovery is
 			// authoritative, so the namespace follows the key and endpoint: a
 			// keyless or wider-key roster never serves a guardrailed key.
-			const baseUrl = (options.baseUrl ?? "https://openrouter.ai/api/v1").replace(/\/+$/g, "");
+			const baseUrl = (configuredBaseUrl(options.baseUrl) ?? "https://openrouter.ai/api/v1").replace(/\/+$/g, "");
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `openrouter:pseudo-api:${Bun.hash(scope).toString(36)}`;
 		}
 		case "vllm": {
 			// v2: qwen3.8 rows cached before the reasoning/template-effort upgrade
 			// carry `reasoning: false` and must be refetched.
-			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
+			const baseUrl = configuredBaseUrl(options.baseUrl) ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
 			return `vllm:models-v2:${Bun.hash(baseUrl).toString(36)}`;
 		}
 		case "devin":
@@ -343,6 +365,14 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// v4: rows cached before discovery dropped Fusion pairings and folded
 			// `-fast` lanes into `priorityLane` list 1000+ duplicate rows.
 			return "devin:models-v4";
+		case "cloudflare-workers-ai":
+		case "liquid":
+		case "local":
+		case "nace":
+		case "web":
+			// Seed rows with no endpoint of their own (local inference, web search,
+			// judges): their managers write one namespace at any endpoint.
+			return providerId;
 		default: {
 			const baseUrl = options.baseUrl?.trim().replace(/\/+$/, "");
 			// Only redirected generated providers get an endpoint-scoped namespace.

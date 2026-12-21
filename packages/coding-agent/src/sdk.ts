@@ -3876,10 +3876,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (!restoreSessionModel()) {
 				// Give cold saved providers and exact migration targets a scoped
 				// discovery pass before deciding whether the retired selector migrates.
+				// A built-in provider at a LiteLLM gateway counts here, at a cold
+				// startup resume only: its gateway list is the only account of some
+				// of its models.
 				const candidateProviders = sessionModelDiscoveryProviders(
 					modelRegistry,
 					retryCandidates,
 					disabledProviderIds(settings),
+					{ gatewayProviders: true },
 				);
 				for (const selector of retryCandidates) {
 					for (const provider of retiredSessionModelMigrationProviders(modelRegistry, settings, selector)) {

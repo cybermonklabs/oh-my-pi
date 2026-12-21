@@ -20,7 +20,16 @@ import {
 	NO_RECURRING_TARIFF,
 	parseDatedCostCards,
 } from "./pricing";
-import { type Api, type EffectiveTokenCost, MODEL_KINDS, type Model, type ModelCost, type ModelSpec } from "./types";
+import { withoutReasoning } from "./provider-models/advertised-reasoning";
+import {
+	type Api,
+	type EffectiveTokenCost,
+	type EndpointDescription,
+	MODEL_KINDS,
+	type Model,
+	type ModelCost,
+	type ModelSpec,
+} from "./types";
 import { cleanModelName } from "./utils";
 
 function numberField(source: object, key: string): number | undefined {
@@ -361,6 +370,25 @@ export function applyCatalogCorrections(
 }
 
 /**
+ * Lay what the model's own endpoint said (`Model.endpointDescription`) over the
+ * corrected row: a correction fills what a vendor's list omits, and this
+ * endpoint said it. An output cap past the window cannot be served.
+ */
+function applyEndpointDescription(model: Model<Api>, described: EndpointDescription | undefined): void {
+	if (described === undefined) return;
+	if (described.contextWindow !== undefined) model.contextWindow = described.contextWindow;
+	if (described.maxTokens !== undefined) model.maxTokens = described.maxTokens;
+	if (model.contextWindow !== null && model.maxTokens !== null && model.maxTokens > model.contextWindow) {
+		model.maxTokens = model.contextWindow;
+	}
+	if (described.input !== undefined) model.input = described.input;
+	if (described.reasoning === false) {
+		model.reasoning = false;
+		model.thinking = undefined;
+	}
+}
+
+/**
  * Direct first-party OpenAI Responses endpoints (api.openai.com, Azure OpenAI
  * deployments). Gates GA computer-use detection; identity supplies the model
  * generation.
@@ -452,7 +480,12 @@ export function nextBuildPriceChange(cost: ModelCost, now: number): number {
  * custom, and override specs.
  */
 export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi> {
-	const policy = resolveModelPolicy(spec);
+	// An endpoint's stated lack of reasoning sets the wire flags as well as the
+	// surface (applyEndpointDescription), on every build: kept out of the spec's
+	// own compat, it leaves with the description when a configured `reasoning` removes it.
+	const policy = resolveModelPolicy(
+		spec.endpointDescription?.reasoning === false ? (withoutReasoning(spec) as ModelSpec<TApi>) : spec,
+	);
 	const supportsComputerUseConfig = explicitComputerUseConfig(spec);
 	const model: Model<TApi> = {
 		...spec,
@@ -471,6 +504,7 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 	};
 	applyCatalogAssignments(model, policy.catalog);
 	applyCatalogCorrections(model, policy.catalog);
+	applyEndpointDescription(model, spec.endpointDescription);
 	if (spec.priorityLane !== undefined) {
 		// The lane bills under its own listed id's rules (cache-write rate,
 		// long-context tier, dated cards), as its standalone row did.
