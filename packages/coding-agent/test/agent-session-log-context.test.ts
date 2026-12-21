@@ -9,7 +9,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
-import { COLLECT_DEADLINE_MS, collected } from "./helpers/gc";
+import { collected } from "./helpers/gc";
 
 interface LogRecord {
 	message: string;
@@ -189,8 +189,8 @@ it("keeps only the session manager in the log context a released session leaves,
 	cleanups.push(() => dir.remove());
 	const released = await releasedSessionLogContext(dir.path());
 
-	expect(await collected(released.session, COLLECT_DEADLINE_MS)).toBe(true);
-	expect(await collected(released.onResponse, COLLECT_DEADLINE_MS)).toBe(true);
+	expect(await collected(released.session)).toBe(true);
+	expect(await collected(released.onResponse)).toBe(true);
 	// Read last, so the log context stays live through the collections above.
 	expect(released.logContext?.sessionId).toBe(released.sessionId);
 }, 60_000);

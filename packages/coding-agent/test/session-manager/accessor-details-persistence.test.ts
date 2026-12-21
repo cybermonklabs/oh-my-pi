@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { makeAssistantMessage } from "./helpers";
+import { liveAfterGc } from "../helpers/gc";
 
 /**
  * Shape of `@mendable/firecrawl-js` `SearchData`: plain own fields plus a
@@ -139,23 +140,6 @@ function storedCustomEntries(session: SessionManager, storage: MemorySessionStor
 		.map(line => JSON.parse(line))
 		.filter(line => line.type === "custom")
 		.map(({ id: _id, parentId: _parentId, timestamp: _timestamp, runtime: _runtime, ...fields }) => fields);
-}
-
-/**
- * How many of `refs` still reach their target after collections across a few event-loop turns. Bun's conservative
- * stack scan can pin the most recently dropped object in a stale native stack slot, so callers tolerate one.
- */
-async function liveAfterGc(refs: WeakRef<object>[]): Promise<number> {
-	let live = refs.length;
-	for (let turn = 0; turn < 20; turn++) {
-		Bun.gc(true);
-		live = refs.filter(ref => ref.deref() !== undefined).length;
-		if (live === 0) break;
-		// A WeakRef keeps its target alive until the task that made or read it ends: a zero-length sleep yields one
-		// task so the next collection can clear it (no wall-clock wait; fake timers cannot end a task).
-		await Bun.sleep(0);
-	}
-	return live;
 }
 
 describe("persistence scans a getter interrupts", () => {

@@ -22,7 +22,7 @@ import {
 import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
-import { COLLECT_DEADLINE_MS, collected } from "./helpers/gc";
+import { collected } from "./helpers/gc";
 
 /** Bound on one idle drain, session transition, or fixture release on this small session file. */
 const SETTLE_TIMEOUT_MS = 5_000;
@@ -781,8 +781,8 @@ describe("AgentSession per-turn prune persistence", () => {
 			];
 
 			for (const [name, end] of endings) {
-				// A turn (SETTLE_TIMEOUT_MS, 5 s), the ending (DISPOSE_TIMEOUT_MS, 20 s), then collection
-				// (COLLECT_DEADLINE_MS, 15 s): 45 s covers them.
+				// A turn (SETTLE_TIMEOUT_MS, 5 s), the ending (DISPOSE_TIMEOUT_MS, 20 s), then collection: 45 s covers
+				// them.
 				it(`releases the summarized-away call the stale pass looked up on ${name}`, async () => {
 					const call = await lookUpSummarizedAwayCall();
 
@@ -790,12 +790,12 @@ describe("AgentSession per-turn prune persistence", () => {
 					expect(ended).toBe(true);
 
 					// Checked right after the ending, before a later pass could replace what the session cached.
-					expect(await collected(call, COLLECT_DEADLINE_MS)).toBe(true);
+					expect(await collected(call)).toBe(true);
 				}, 45_000);
 			}
 
-			// A turn (SETTLE_TIMEOUT_MS, 5 s), the failed `/new` (DISPOSE_TIMEOUT_MS, 20 s), then collection
-			// (COLLECT_DEADLINE_MS, 15 s): 45 s covers them.
+			// A turn (SETTLE_TIMEOUT_MS, 5 s), the failed `/new` (DISPOSE_TIMEOUT_MS, 20 s), then collection: 45 s
+			// covers them.
 			it("releases the summarized-away call the stale pass looked up when /new fails to save its new journal", async () => {
 				const call = await lookUpSummarizedAwayCall();
 				const failure = new Error("injected journal write failure");
@@ -817,7 +817,7 @@ describe("AgentSession per-turn prune persistence", () => {
 				// The manager dropped the old conversation, then failed to write the new journal.
 				expect(outcome).toBe(failure);
 				expect(sessionManager.getBranch()).toEqual([]);
-				expect(await collected(call, COLLECT_DEADLINE_MS)).toBe(true);
+				expect(await collected(call)).toBe(true);
 			}, 45_000);
 
 			// Two turns and `/clear` between them, each within SETTLE_TIMEOUT_MS (5 s): 20 s covers them.

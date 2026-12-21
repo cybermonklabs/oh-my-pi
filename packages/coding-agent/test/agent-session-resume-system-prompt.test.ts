@@ -30,7 +30,7 @@ import {
 	textOf,
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
-import { COLLECT_DEADLINE_MS, collected } from "./helpers/gc";
+import { collected } from "./helpers/gc";
 
 /**
  * What one process builds its prompt from: a context file whose text differs between runs, the operator's role text,
@@ -288,7 +288,7 @@ describe("system prompt of a resumed session", () => {
 				const branch = sessionManager.getBranchView();
 				const blocks = weakStoredBlocks(branch);
 				compactFromNewestPrompt(session, sessionManager);
-				blocksCollected = await collected(blocks, COLLECT_DEADLINE_MS);
+				blocksCollected = await collected(blocks);
 				// Read after the collection, so the branch the lookup scanned and the record on it stay alive through it.
 				coldRecords = storedPromptRecords(branch).map(isColdEntry);
 				await session.prompt("after the compaction");

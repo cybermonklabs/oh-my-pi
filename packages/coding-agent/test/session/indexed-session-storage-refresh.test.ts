@@ -21,8 +21,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
-import { COLLECT_DEADLINE_MS } from "../helpers/gc";
-import { countHeapStringsMatching, takeV8HeapSnapshot } from "../helpers/heap-snapshot";
+import { collectGarbage, countHeapStringsMatching, takeV8HeapSnapshot } from "../helpers/heap-snapshot";
 
 /** A shared backend whose index read can be held open, as a slow database query would be. */
 class SharedBackend implements SessionStorageBackend {
@@ -281,29 +280,17 @@ function markedStringCount(markerId: string): number {
 	});
 }
 
-/**
- * {@link markedStringCount} after a full collection, polled as `collected` in gc.ts polls a WeakRef: until at most
- * {@link TOLERATED_MARKED_STRINGS} are left, or {@link COLLECT_DEADLINE_MS} passed, which outlasts the seconds JSC's
- * JIT work can keep a dropped string.
- */
-async function settledMarkedStringCount(markerId: string): Promise<number> {
-	const deadline = Date.now() + COLLECT_DEADLINE_MS;
-	for (;;) {
-		// A string the current task dropped stays alive until that task ends.
-		await Bun.sleep(0);
-		Bun.gc(true);
-		const count = markedStringCount(markerId);
-		if (count <= TOLERATED_MARKED_STRINGS || Date.now() > deadline) return count;
-		// A real wait: what lets JSC drop a string its JIT work held is time passing, which no fake clock gives.
-		await Bun.sleep(100);
-	}
+/** {@link markedStringCount} after full collections. */
+async function collectedMarkedStringCount(markerId: string): Promise<number> {
+	await collectGarbage();
+	return markedStringCount(markerId);
 }
 
 /**
- * The timeout of a count case: up to five legs that each poll for {@link COLLECT_DEADLINE_MS} while the index keeps
- * titles, and two deadlines to spare for the snapshots and the control's count.
+ * The timeout of a count case: up to five legs and the control, each counted after full collections and a snapshot,
+ * which take seconds on a loaded runner.
  */
-const COUNT_CASE_TIMEOUT = 7 * COLLECT_DEADLINE_MS;
+const COUNT_CASE_TIMEOUT = 60_000;
 
 /** A step of a count case: it makes, writes or changes the case's sessions, each title carrying the case's marker. */
 type IndexStep = (storage: IndexedSessionStorage, caseId: string) => void | Promise<void>;
@@ -394,9 +381,9 @@ async function markedStringsAfter(
 	for (const [leg, step] of Object.entries(steps)) {
 		await step(storage, caseId);
 		await storage.drain();
-		counts[leg] = await settledMarkedStringCount(caseId);
+		counts[leg] = await collectedMarkedStringCount(caseId);
 	}
-	const control = await settledMarkedStringCount(controlId);
+	const control = await collectedMarkedStringCount(controlId);
 	if (process.env.INDEX_COUNT_LOG) {
 		process.stderr.write(`marked strings per leg: ${JSON.stringify(counts)}, control: ${control}\n`);
 	}

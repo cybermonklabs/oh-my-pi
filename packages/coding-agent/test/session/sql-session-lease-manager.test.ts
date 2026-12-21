@@ -218,13 +218,6 @@ type PathMarker = readonly [head: string, tag: string];
 
 const randomTag = (): string => Math.random().toString(36).slice(2, 12);
 
-/**
- * How long a heap count of a path waits for a transient holder of its string to let it go: JSC can keep a string past
- * a few full collections (a database client holds its last query's parameters until its next query), while a path
- * the store's claim records still hold stays counted for the whole wait.
- */
-const SETTLE_MS = 5_000;
-
 /** Whether `text` holds the path part `marker` names, found without joining its halves: a joined copy would be counted. */
 function namesPath(text: string, [head, tag]: PathMarker): boolean {
 	for (let at = text.indexOf(tag, head.length); at >= 0; at = text.indexOf(tag, at + 1)) {
@@ -233,23 +226,11 @@ function namesPath(text: string, [head, tag]: PathMarker): boolean {
 	return false;
 }
 
-/**
- * How many strings of the heap name each marker's path, after full collections: once each count is at most its
- * `atMost`, or {@link SETTLE_MS} passed.
- */
-async function settledPathCounts(bounds: ReadonlyArray<{ marker: PathMarker; atMost: number }>): Promise<number[]> {
-	for (const deadline = Date.now() + SETTLE_MS; ;) {
-		await collectGarbage();
-		const heap = takeV8HeapSnapshot();
-		const counts = bounds.map(({ marker, atMost }) => ({
-			count: countHeapStringsMatching(heap, text => namesPath(text, marker)),
-			atMost,
-		}));
-		if (counts.every(({ count, atMost }) => count <= atMost) || Date.now() >= deadline) {
-			return counts.map(({ count }) => count);
-		}
-		await Bun.sleep(100);
-	}
+/** How many strings of the heap name each of `markers`' paths, after full collections. */
+async function pathCounts(markers: readonly PathMarker[]): Promise<number[]> {
+	await collectGarbage();
+	const heap = takeV8HeapSnapshot();
+	return markers.map(marker => countHeapStringsMatching(heap, text => namesPath(text, marker)));
 }
 
 /** The row of `target` and its parts, removed straight from the database. */
@@ -872,11 +853,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await runClosedSubagents(db, storage, stem, closed, 5);
 				const moved = await moveSubagentPaths(db, storage, stem, movedClosed, movedHeld);
 				release = moved.release;
-				const [closedPathsHeld, movedClosedPathsHeld, movedHeldPaths] = await settledPathCounts([
-					{ marker: closed, atMost: 0 },
-					{ marker: movedClosed, atMost: 0 },
-					// The held path stays covered: its count has no bound to wait for.
-					{ marker: movedHeld, atMost: Number.POSITIVE_INFINITY },
+				const [closedPathsHeld, movedClosedPathsHeld, movedHeldPaths] = await pathCounts([
+					closed,
+					movedClosed,
+					movedHeld,
 				]);
 
 				expect({
@@ -944,7 +924,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				// the moved path: on SQLite, where no write is fenced, this count is what shows the path left it.
 				await removeRows(db, moved());
 				await storage.refresh();
-				[movedPathsHeld] = await settledPathCounts([{ marker: movedTo, atMost: 0 }]);
+				[movedPathsHeld] = await pathCounts([movedTo]);
 			} finally {
 				pause.mockRestore();
 				settled.resolve();

@@ -1,8 +1,8 @@
 /**
  * A parent session that stays open while many subagent sessions under its artifacts directory open, write and close
  * keeps nothing of theirs in the store's view, with no whole `refresh()` anywhere: each closed subagent's path is no
- * longer loaded (`isLoaded` answers false, so a later synchronous call needs a load again), and once transient holders
- * let go no string on the heap names it, so a parent that runs thousands of subagents does not grow with them. The
+ * longer loaded (`isLoaded` answers false, so a later synchronous call needs a load again), and after full collections
+ * no string on the heap names it, so a parent that runs thousands of subagents does not grow with them. The
  * parent's own file stays loaded. A path two sessions of the process opened stays loaded until both closed: after the
  * first closes, the store still holds it as loaded and a synchronous read answers before the second writes, and the
  * second writes it with no `SessionIndexScopeError`; after the second closes, it is gone.
@@ -22,11 +22,6 @@ import { openLeaseDb, STILL, transcript, userTurn } from "./sql-session-lease-fi
 const ID = "01a1f100-0000-7000-8000-0000000000c1";
 /** How many subagent sessions open, write and close under the parent. */
 const SUBAGENTS = 20;
-/**
- * How long a heap count waits for a transient holder of a path's string to let it go: a database client holds its
- * last query's parameters until its next query, while a path the store still holds stays counted for the whole wait.
- */
-const SETTLE_MS = 5_000;
 
 const STORES = [
 	{ name: "sqlite", kind: "sqlite", url: "sqlite" },
@@ -102,15 +97,10 @@ function loadedSubagents(storage: SessionStorage, stem: string, marker: PathMark
 	return loaded;
 }
 
-/** How many strings of the heap name `marker`'s paths, after full collections: once none does, or {@link SETTLE_MS} passed. */
-async function settledPathCount(marker: PathMarker): Promise<number> {
-	for (const deadline = Date.now() + SETTLE_MS; ;) {
-		await collectGarbage();
-		const count = countHeapStringsMatching(takeV8HeapSnapshot(), text => namesPath(text, marker));
-		if (count === 0 || Date.now() >= deadline) return count;
-		// A real wait: a transient holder lets go on its own schedule, which no fake timer drives.
-		await Bun.sleep(100);
-	}
+/** How many strings of the heap name `marker`'s paths, after full collections. */
+async function pathCount(marker: PathMarker): Promise<number> {
+	await collectGarbage();
+	return countHeapStringsMatching(takeV8HeapSnapshot(), text => namesPath(text, marker));
 }
 
 /**
@@ -169,7 +159,7 @@ for (const store of STORES) {
 					const loaded = loadedSubagents(storage, stem, marker);
 					expect({
 						loaded,
-						heap: await settledPathCount(marker),
+						heap: await pathCount(marker),
 						parentLoaded: storage.isLoaded?.(parentFile),
 					}).toEqual({ loaded: 0, heap: 0, parentLoaded: true });
 				} finally {
@@ -190,7 +180,7 @@ for (const store of STORES) {
 				const stem = path.join(root, "sessions", "-project-", `2026-11-17T00-00-00-000Z_${ID}`);
 				const marker: PathMarker = ["shared-subagent-", Math.random().toString(36).slice(2, 12)];
 				const outcome = await shareOnePath(storage, stem, marker);
-				expect({ ...outcome, heap: await settledPathCount(marker) }).toEqual({
+				expect({ ...outcome, heap: await pathCount(marker) }).toEqual({
 					afterFirstClose: { stillLoaded: true, exists: true, sameFile: true, written: true },
 					loadedAfterBoth: false,
 					heap: 0,

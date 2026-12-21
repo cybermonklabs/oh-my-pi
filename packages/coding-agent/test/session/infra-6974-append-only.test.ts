@@ -34,7 +34,7 @@ import {
 	toolCallAnswer,
 } from "../helpers/anthropic-gateway";
 import { asGlobalFetch } from "../helpers/fetch-mock";
-import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
+import { collected } from "../helpers/gc";
 import {
 	apiOpenAIModelsYml,
 	appendOnlyGatewayModelsYml,
@@ -2228,10 +2228,9 @@ for (const target of APPEND_ONLY_TARGETS) {
 							).toBe(true);
 						}
 						for (const record of records) {
-							expect(
-								await collected(record.blocks, COLLECT_DEADLINE_MS),
-								"a cold record's prompt blocks stayed in memory",
-							).toBe(true);
+							expect(await collected(record.blocks), "a cold record's prompt blocks stayed in memory").toBe(
+								true,
+							);
 						}
 						// Back on GPT-6.2 with a changed build: the request leads with it, not the earlier epoch's record.
 						await session.setModel(findModel(registry, target.model));
@@ -2325,7 +2324,7 @@ for (const target of APPEND_ONLY_TARGETS) {
 						}
 						for (const record of records) {
 							expect(
-								await collected(record.blocks, COLLECT_DEADLINE_MS),
+								await collected(record.blocks),
 								"a prompt record the session left behind kept its blocks in memory",
 							).toBe(true);
 						}

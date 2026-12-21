@@ -23,9 +23,14 @@ export interface V8HeapSnapshot {
 
 /**
  * Run several full GC cycles, each from a fresh macrotask turn so bindings
- * from the previous turn and pending microtasks can be collected.
+ * from the previous turn and pending microtasks can be collected. JSC's
+ * optimizing compiles in flight hold the values their function ran with past
+ * full collections, for seconds on a loaded runner; `Bun.shrink()` has the VM,
+ * once this task ends, wait for every compile and drop all compiled code, so
+ * the cycles leave only what the program holds.
  */
 export async function collectGarbage(rounds = 4): Promise<void> {
+	Bun.shrink();
 	for (let round = 0; round < rounds; round++) {
 		await Bun.sleep(0);
 		Bun.gc(true);

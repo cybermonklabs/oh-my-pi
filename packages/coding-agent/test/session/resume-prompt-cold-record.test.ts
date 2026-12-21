@@ -59,7 +59,7 @@ import {
 } from "../helpers/memory-window-store";
 import { RELOAD_CALLS, reloadOverlay } from "../helpers/agent-session-setup";
 import { answer, type MessagesRequest, textOf, withoutCacheControl } from "../helpers/anthropic-gateway";
-import { COLLECT_DEADLINE_MS, collected, liveAfterGc } from "../helpers/gc";
+import { collected, liveAfterGc } from "../helpers/gc";
 import { readFromRecord } from "./reducer-readers";
 import {
 	assistant,
@@ -457,7 +457,7 @@ describe("stored prompts after a resume-record partial open", () => {
 		expect(manager.isHistoryLoaded()).toBe(false);
 		try {
 			const blocks = await weakResumedBlocks(manager, fixture.digest);
-			expect(await collected(blocks, COLLECT_DEADLINE_MS)).toBe(true);
+			expect(await collected(blocks)).toBe(true);
 			// The live reducer cache remains reachable across collection and still answers from the record.
 			expect((await readStoredPrompt(manager, fixture.digest))?.digest).toBe(fixture.digest);
 		} catch (error) {
@@ -482,7 +482,7 @@ describe("stored prompts after a resume-record partial open", () => {
 			opened.session.agent.replaceMessages(opened.session.buildDisplaySessionContext().messages);
 			await manager.flush();
 			expect(isColdEntry(manager.getEntry(stored.id)!)).toBe(true);
-			expect(await collected(stored.blocks, COLLECT_DEADLINE_MS)).toBe(true);
+			expect(await collected(stored.blocks)).toBe(true);
 			const reads = manager.coldStoreStats().materializations;
 			expect(manager.readReducer(promptRecordsReducer, { record: stored.digest }).storedPromptRecord?.id).toBe(
 				stored.id,
@@ -853,7 +853,7 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 						if (branch !== undefined) expect(manager.getBranchView()).toBe(branch);
 						expect(isColdEntry(manager.getEntry(stored.id)!)).toBe(true);
 						// Nothing reads the scan before collection: the cold entry alone lets go.
-						expect(await collected(stored.blocks, COLLECT_DEADLINE_MS)).toBe(true);
+						expect(await collected(stored.blocks)).toBe(true);
 						// Read only now, the scan owner stayed live until collection settled.
 						expect(prompt.epoch).toBe(compaction);
 						expect(prompt.keepsPrompt()).toBe(false);
@@ -901,7 +901,7 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 						await manager.flush();
 						expect(isColdEntry(manager.getEntry(stored.id)!)).toBe(true);
 						// Nothing reads the scan before collection: the cold entry alone lets go of the blocks.
-						expect(await collected(stored.blocks, COLLECT_DEADLINE_MS)).toBe(true);
+						expect(await collected(stored.blocks)).toBe(true);
 						// Read only now, the scan owner stayed live until collection settled; the new branch holds no record.
 						expect(prompt.leading(model)).toBeUndefined();
 						expect(manager.isHistoryLoaded()).toBe(loaded);
@@ -945,7 +945,7 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 					manager.createBranchedSession(fork);
 					expect(manager.getEntries().map(entry => entry.id)).not.toContain(stored.id);
 					// Nothing reads the scan before collection: the replaced entry set alone lets go of the blocks.
-					expect(await collected(stored.blocks, COLLECT_DEADLINE_MS)).toBe(true);
+					expect(await collected(stored.blocks)).toBe(true);
 					// Read only now, the scan owner stayed live until collection settled; the new session holds no record.
 					expect(prompt.leading(model)).toBeUndefined();
 				} finally {
@@ -1019,7 +1019,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 					expect(SessionManager.transcriptLoads.partial).toBe(before + 1);
 					expect(manager.isHistoryLoaded()).toBe(false);
 					const blocks = await weakResumedBlocks(manager, fixture.digest);
-					expect(await collected(blocks, COLLECT_DEADLINE_MS)).toBe(true);
+					expect(await collected(blocks)).toBe(true);
 					// The live reducer cache remains reachable across collection and still answers from the record.
 					expect((await readStoredPrompt(manager, fixture.digest))?.digest).toBe(fixture.digest);
 				} catch (error) {
@@ -1044,7 +1044,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 					opened.session.agent.replaceMessages(opened.session.buildDisplaySessionContext().messages);
 					await manager.flush();
 					expect(isColdEntry(manager.getEntry(stored.id)!)).toBe(true);
-					expect(await collected(stored.blocks, COLLECT_DEADLINE_MS)).toBe(true);
+					expect(await collected(stored.blocks)).toBe(true);
 					const reads = manager.coldStoreStats().materializations;
 					expect(manager.readReducer(promptRecordsReducer, { record: stored.digest }).storedPromptRecord?.id).toBe(
 						stored.id,
@@ -3338,7 +3338,7 @@ async function unusedPromptRestoreAnswers(
 			await manager.flush();
 			const cold = prompts.unused.map(id => isColdEntry(manager.getEntry(id)!));
 			const released: boolean[] = [];
-			if (!full) for (const body of prompts.bodies) released.push(await collected(body, COLLECT_DEADLINE_MS));
+			if (!full) for (const body of prompts.bodies) released.push(await collected(body));
 			// Still pending: the restore has read no stored prompt, folded no capture and sent nothing.
 			const pending = {
 				ranges: ranges.mock.calls.length,

@@ -1403,8 +1403,8 @@ const WARMUP_CHILDREN = 8;
 const MEASURED_CHILDREN = 32;
 /**
  * Lists a census may count that no parked child keeps: an object let go just before a census can stay reachable for a
- * few seconds (see `COLLECT_DEADLINE_MS` in `test/helpers/gc.ts`). A copy for each child adds {@link MEASURED_CHILDREN}
- * lists.
+ * few seconds while a compile in flight holds it (see `collectGarbage` in `test/helpers/heap-snapshot.ts`). A copy for
+ * each child adds {@link MEASURED_CHILDREN} lists.
  */
 const TRANSIENT_LISTS = MEASURED_CHILDREN / 4;
 

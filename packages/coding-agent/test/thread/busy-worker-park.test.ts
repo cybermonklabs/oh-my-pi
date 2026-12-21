@@ -49,7 +49,6 @@ import type { SubagentStall } from "../fixtures/subagent-stall-hook";
 import type { SubagentUnpublishedScope } from "../fixtures/subagent-unpublished-hook";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { Cleanups, runEach } from "../helpers/cleanup";
-import { COLLECT_DEADLINE_MS } from "../helpers/gc";
 import { createSessionDefaults } from "../helpers/session-defaults";
 import {
 	collectGarbage,
@@ -633,25 +632,6 @@ function lookAtParked(thread: string, graph: HeapGraph, agentId: string): Parked
 	};
 }
 
-/**
- * `look` at the heap snapshot `snapshot` takes, taken again after a pause while a string still carries the payload,
- * as the index count cases poll their marked strings: until none does, or {@link COLLECT_DEADLINE_MS} passed, which
- * outlasts the seconds JSC's JIT work can keep a dropped string. Each look keeps only what it found, so no parsed
- * snapshot is alive at the next; and this frame holds no string of the parked subagent's, which the walk would find.
- */
-async function settledLook(
-	snapshot: () => Promise<V8HeapSnapshot>,
-	look: (graph: HeapGraph) => ParkedLook,
-): Promise<ParkedLook> {
-	const deadline = Date.now() + COLLECT_DEADLINE_MS;
-	for (;;) {
-		const found = look(new HeapGraph(await snapshot()));
-		if (found.payload.length === 0 || Date.now() > deadline) return found;
-		// A real wait: what lets JSC drop a string its JIT work held is time passing, which no fake clock gives.
-		await Bun.sleep(100);
-	}
-}
-
 /** A heap snapshot of this thread, after full collections. */
 async function mainSnapshot(): Promise<V8HeapSnapshot> {
 	await collectGarbage();
@@ -1095,11 +1075,12 @@ async function parkBesideBusy(): Promise<ParkedBesideBusy> {
 	// The one string carrying the control marker in each heap: held here through main's snapshots, and by each
 	// snapshot request to the worker through that snapshot.
 	const control = `Control ${controlMarker()}`;
-	const main = await settledLook(mainSnapshot, graph => lookAtParked("main", graph, "Parked"));
+	const main = lookAtParked("main", new HeapGraph(await mainSnapshot()), "Parked");
 	const file = path.join(root, "worker.heapsnapshot");
-	const inWorker = await settledLook(
-		() => workerSnapshot(worker.threadId, file, control),
-		graph => lookAtParked("worker", graph, "Parked"),
+	const inWorker = lookAtParked(
+		"worker",
+		new HeapGraph(await workerSnapshot(worker.threadId, file, control)),
+		"Parked",
 	);
 	const stillHosting = worker.alive && AgentRegistry.global().get("Busy")?.status === "running";
 	// Read after every snapshot, so that this frame held the control string through each; `control: 1` checks it.
