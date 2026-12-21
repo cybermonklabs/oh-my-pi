@@ -187,8 +187,33 @@ export function makeFactsTrigramIndex(db: Database): void {
 }
 
 /**
+ * `beam_meta` key written in the transaction that rebuilds `fts_facts` from `facts`. A store without it can hold
+ * postings of rows an `INSERT OR REPLACE` removed, since a replace runs no delete trigger.
+ */
+const FACTS_INDEX_REBUILT = "fts_facts_rebuilt";
+
+/**
+ * Rebuilds `fts_facts` once per store, without waiting for the write lock: under another connection's lock, on a
+ * store that cannot be written, or when the rebuild fails, nothing is recorded and a later open tries again. A store
+ * that recorded the rebuild is only read.
+ */
+function rebuildFactsIndexOnce(db: Database): void {
+	using recorded = db.prepare<unknown, [string]>("SELECT 1 FROM beam_meta WHERE key = ?");
+	if (recorded.get(FACTS_INDEX_REBUILT) !== null) return;
+	try {
+		writeIfUnlocked(db, () => {
+			if (recorded.get(FACTS_INDEX_REBUILT) !== null) return;
+			db.run("INSERT INTO fts_facts(fts_facts) VALUES ('rebuild')");
+			db.run("INSERT INTO beam_meta (key, value) VALUES (?, '1')", [FACTS_INDEX_REBUILT]);
+		});
+	} catch (error) {
+		logger.warn("mnemopi: facts full-text index rebuild failed; a later open retries it", { error: String(error) });
+	}
+}
+
+/**
  * Creates and migrates a bank's BEAM tables; a current bank is only read (`initializeSqliteSchema`). The indexes that
- * only speed reads are made after that step, without waiting for the write lock.
+ * only speed reads, and the one-time rebuild of `fts_facts`, run after that step, without waiting for the write lock.
  */
 export function initBeam(db: Database): void {
 	initializeSqliteSchema(db, () => applyBeamSchema(db));
@@ -231,6 +256,7 @@ export function initBeam(db: Database): void {
 			: []),
 	]);
 	makeFactsTrigramIndex(db);
+	rebuildFactsIndexOnce(db);
 }
 
 function applyBeamSchema(db: Database): void {
@@ -650,6 +676,7 @@ function applyBeamSchema(db: Database): void {
 			VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
 		END`,
 	]);
+	db.run("CREATE TABLE IF NOT EXISTS beam_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
 
 	for (const table of ["working_memory", "episodic_memory"] as const) {
 		addColumnIfMissing(db, table, "event_date", "TEXT DEFAULT NULL");
