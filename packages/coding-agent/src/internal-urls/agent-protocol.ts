@@ -394,7 +394,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const seance = Boolean(context?.session?.seanceSourceArtifactsDir);
 		let scan: OutputScan | undefined;
-		const scope = { sessionFile: context?.sessionFile, storage: context?.storage };
+		const scope = { sessionFile: context?.sessionFile, storage: context?.storage, id };
 		await lookOnceMore(
 			AgentRegistry.global(),
 			async () => {
