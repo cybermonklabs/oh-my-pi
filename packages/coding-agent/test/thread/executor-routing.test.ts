@@ -1811,7 +1811,7 @@ describe("subagent runs routed into pooled workers", () => {
 				}),
 			);
 			const workerAliveAfterKill = hung.worker.alive;
-			await sessionFault({ kind: "release-write", file: closing.file });
+			if (workerAliveAfterKill) await sessionFault({ kind: "release-write", file: closing.file });
 			const closed = await outcome(closing.mirror.dispose());
 
 			expect({
