@@ -9,15 +9,15 @@
 // - "owe-header": a header change the session owes, whose rewrite could not read the entries before the cut.
 // - "dispose": main's next dispose of the session hangs, stops the worker (`crash`), or blocks this thread for
 //   `stallMs` (STALL_MS unless given) as it arrives and then hangs (`stall`), as a thread busy in a native call is: it
-//   answers nothing meanwhile, and a terminate takes effect only after the block. It posts `{ stalled: file }` as the
-//   block starts.
+//   answers nothing meanwhile, and a terminate takes effect only after the block. It creates `<file>.stalled` once the
+//   block has started.
 // - "owed-write": main's later calls of the session's owed write (`writeOwedTranscript`) get no answer.
 // - "hold-write": the next whole write waits for "release-write", then fails, as does every whole write after it
 //   (`refuse`), stops the worker (`crash`), or goes through (`write`).
 // - "self-dispose": this worker begins its own dispose of the session.
 // - "begin-dispose": this worker marks the session disposing (`beginDispose`) and asks for no dispose.
-// - "block": this thread blocks for `stallMs` now, as a thread busy in a native call is, posting `{ stalled: file }`
-//   first.
+// - "block": this thread blocks for `stallMs` now, as a thread busy in a native call is, creating `<file>.stalled` once
+//   the block has started.
 // - "adopt-hung-release": this worker adopts agent `id` with a release hook that never answers, as a run on this
 //   worker adopts its agent with the cleanup it holds (an isolated run's merge); with `crash`, the hook stops the
 //   worker instead.
@@ -112,10 +112,7 @@ SESSION_HOST_SERVE.dispose = (publisher, ...args) => {
 	disposeCalls.set(file, (disposeCalls.get(file) ?? 0) + 1);
 	const armed = disposeFaults.get(file);
 	if (armed?.fault === "crash") return crash("a dispose");
-	if (armed?.fault === "stall") {
-		channel.postMessage({ stalled: file });
-		Bun.sleepSync(armed.stallMs);
-	}
+	if (armed?.fault === "stall") block(file, armed.stallMs);
 	if (armed) return Promise.withResolvers<void>().promise;
 	return dispose(publisher, ...args);
 };
@@ -129,6 +126,15 @@ SESSION_HOST_SERVE.writeOwedTranscript = publisher => {
 	if (owedWriteHangs.has(file)) return Promise.withResolvers<void>().promise;
 	return writeOwedTranscript(publisher);
 };
+
+/**
+ * Block this thread for `ms` in a native call, and create `<file>.stalled` once it is blocked. A terminate asked for
+ * before a thread enters a blocking call skips that call, so the notice comes from inside the block: the child process
+ * the call waits on creates the file.
+ */
+function block(file: string, ms: number): void {
+	Bun.spawnSync(["sh", "-c", ': > "$0" && exec sleep "$1"', `${file}.stalled`, String(ms / 1_000)]);
+}
 
 /** Stop this worker with an uncaught error; what it was doing never settles. */
 function crash(during: string): Promise<never> {
@@ -241,8 +247,7 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 			sessionOf(fault.file)?.beginDispose();
 			return;
 		case "block":
-			channel.postMessage({ stalled: fault.file });
-			Bun.sleepSync(fault.stallMs);
+			block(fault.file, fault.stallMs);
 			return;
 		case "adopt-hung-release":
 			AgentLifecycleManager.global().adopt(fault.id, {

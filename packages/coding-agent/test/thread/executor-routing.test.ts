@@ -5,6 +5,7 @@
  * `models.yml` (the worker mirror re-reads it, so no spies reach into the worker).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1856,18 +1857,12 @@ describe("subagent runs routed into pooled workers", () => {
 		TEST_TIMEOUT_MS,
 	);
 
-	/** Resolves once the worker's thread blocks in a "stall" dispose of the session at `file`. */
+	/**
+	 * Resolves once the worker's thread is blocked in a "stall" dispose or a "block" of the session at `file`: the
+	 * session fault hook creates the marker from inside the block, so a stop asked for after it cannot skip the block.
+	 */
 	function untilStalled(file: string): Promise<void> {
-		const channel = new BroadcastChannel(SESSION_FAULT_CHANNEL);
-		const stalled = Promise.withResolvers<void>();
-		channel.onmessage = event => {
-			const data: unknown = event.data;
-			if (typeof data === "object" && data !== null && "stalled" in data && data.stalled === file) {
-				channel.close();
-				stalled.resolve();
-			}
-		};
-		return stalled.promise;
+		return waitFor(() => existsSync(`${file}.stalled`));
 	}
 
 	it(
