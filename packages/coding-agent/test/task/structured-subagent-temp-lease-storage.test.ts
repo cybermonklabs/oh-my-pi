@@ -4,15 +4,23 @@
  * its own children's (`<lease>/<Id>/<Id.Sub>.jsonl`) go to the session
  * storage. Under `session.storage: sql` those are rows, not files, so removing
  * the lease directory alone leaves them in the database forever. Cleanup must
- * remove the transcripts from the storage as well as the local directory.
+ * remove the transcripts from the storage as well as the local directory, and
+ * a subagent kept alive past its run keeps its lease until it is released.
  */
 import { SQL } from "bun";
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
@@ -28,6 +36,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 /** The tables of the SQLite file at `databasePath`: none until a store's open has run its DDL. */
 function sqliteTables(databasePath: string): string[] {
@@ -171,5 +180,85 @@ describe("temporary subagent artifacts lease", () => {
 		expect(transcripts.filter(file => storage.existsSync(file))).toEqual([]);
 		expect(fs.existsSync(artifactsDir)).toBe(false);
 		await storage.drain();
+	});
+});
+
+describe("temporary subagent artifacts lease of a kept-alive subagent", () => {
+	afterEach(async () => {
+		await AgentLifecycleManager.global().dispose();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+	});
+
+	it("keeps the lease, where a later turn of the subagent saves, until the subagent is released", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [AGENT], projectAgentsDir: null });
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("expected a bundled model");
+		let transcript = "";
+		let childManager: SessionManager | undefined;
+		// The run ends, with no model, as a kept-alive subagent's run ends: its session stays live and idle, adopted
+		// by the agent lifecycle with the run's release hook.
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			transcript = path.join(options.artifactsDir ?? "", `${options.id}.jsonl`);
+			const manager = await SessionManager.open(transcript, undefined, options.sessionStorage, {
+				initialCwd: "/tmp",
+				suppressBreadcrumb: true,
+			});
+			manager.appendMessage({ role: "user", content: "the first turn", timestamp: 1 });
+			await manager.flush();
+			childManager = manager;
+			const child = new AgentSession({
+				agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [] } }),
+				sessionManager: manager,
+				settings: Settings.isolated(),
+				modelRegistry: new ModelRegistry(createInMemoryAuthStorage()),
+			});
+			AgentRegistry.global().register({
+				id: options.id,
+				displayName: options.id,
+				kind: "sub",
+				session: child,
+				sessionFile: transcript,
+				status: "running",
+			});
+			await executorModule.finalizeSubagentLifecycle({
+				id: options.id,
+				session: child,
+				aborted: false,
+				keepAlive: true,
+				isolated: false,
+				agentIdleTtlMs: 0,
+				reviveSession: null,
+				onRelease: options.onRelease,
+			});
+			return result(options.id);
+		});
+
+		const execution = await runStructuredSubagent({
+			session: sessionWithoutFile(),
+			invocationKind: "task",
+			assignment: "Inspect the target.",
+			agent: "worker",
+			detached: false,
+		});
+		const manager = childManager;
+		if (!manager || !AgentRegistry.global().get(execution.result.id)?.session) {
+			throw new Error("expected the subagent to stay live");
+		}
+		manager.appendMessage({ role: "user", content: "a later turn", timestamp: 2 });
+		const flushed = await manager.flush().then(
+			() => true,
+			() => false,
+		);
+		const laterTurnSaved = fs.existsSync(transcript) && fs.readFileSync(transcript, "utf8").includes("a later turn");
+		const leaseWhileLive = fs.existsSync(path.dirname(transcript));
+		await AgentLifecycleManager.global().release(execution.result.id);
+
+		expect({
+			flushed,
+			laterTurnSaved,
+			leaseWhileLive,
+			leaseAfterRelease: fs.existsSync(path.dirname(transcript)),
+		}).toEqual({ flushed: true, laterTurnSaved: true, leaseWhileLive: true, leaseAfterRelease: false });
 	});
 });

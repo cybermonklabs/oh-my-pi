@@ -36,6 +36,7 @@ import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" wit
 import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.md" with { type: "text" };
 import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-hint.md" with { type: "text" };
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { type SessionStorage, sessionTreeStorage } from "../session/session-storage";
 import { startSubagentRun } from "../session/subagent-start-gate";
@@ -1154,9 +1155,16 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 	const cleanupArtifacts = (): Promise<void> => removeTemporaryLease(lease);
 	// A seance's temporary artifacts end with its agent, but this run's end
 	// still publishes its result there: a release of the agent as its run
-	// finishes removes them only once this run has ended.
-	const artifactsRelease =
-		policy.preparedSession !== undefined && lease.temporary ? releaseAfterRunEnd(cleanupArtifacts) : undefined;
+	// finishes removes them only once this run has ended. Another run's go at
+	// its end, unless its agent is kept alive past it: that agent writes its
+	// transcript there at any later turn, so they go with its release then.
+	let removeAtRelease: (() => Promise<void>) | undefined;
+	const artifactsRelease = lease.temporary
+		? releaseAfterRunEnd(
+				policy.preparedSession !== undefined ? cleanupArtifacts : () => removeAtRelease?.() ?? Promise.resolve(),
+			)
+		: undefined;
+	let agentId: string | undefined;
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
 	let requiresRecoveryArtifacts = false;
@@ -1179,6 +1187,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			...request.identity,
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
+		agentId = id;
 		if (policy.preparedSession === undefined) await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
 		baseOptions.onCleanupDeferred = completion => {
@@ -1314,7 +1323,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		// asked for before now removes them from here, and that removal is the
 		// only one.
 		const released = artifactsRelease?.end();
-		if (released) {
+		if (released && policy.preparedSession !== undefined) {
 			await released.catch(error => {
 				logger.warn("Seance artifacts release failed", {
 					artifactsDir: lease.artifactsDir,
@@ -1333,7 +1342,9 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 					(completedSuccessfully || hasValidStructuredOutput)) ||
 				(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
 			const shouldCleanup = lease.temporary && !shouldRetainArtifacts;
-			if (shouldCleanup) {
+			if (shouldCleanup && !released && agentId !== undefined && AgentLifecycleManager.global().has(agentId)) {
+				removeAtRelease = removeArtifacts;
+			} else if (shouldCleanup) {
 				if (lateCleanup) {
 					trackLateCleanup(removeArtifacts(), { resource: "artifacts", artifactsDir: lease.artifactsDir });
 				} else {
