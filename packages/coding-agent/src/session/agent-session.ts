@@ -4491,7 +4491,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sideStreamFn: this.#sideStreamFn,
 			chooseSideRoute: (models, signal, tried, walk) => this.#chooseSideRoute(models, signal, tried, walk),
 			sideRouteServes: async (models, signal, tried, walk) =>
-				(await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal })).kind === "model",
+				(await this.#recovery.chooseRoute({ ...this.#sideRouteRequest(models, tried, walk), signal })).kind ===
+				"model",
 			// Every model a run of this session may be served by: the chain-wide compaction reads it.
 			routeReaders: () => {
 				const requested = this.#requestedModel ?? this.model;
@@ -4738,6 +4739,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(installModelCooldownGuard(this.#modelRegistry, this.#modelCallScope));
 		// Restore provider fallback state before conversion, independently of input preparation and recording.
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#providerFallbacks.sync()));
+		// The request's rate-limit check (`hasRateLimitFallback`, read as its options are built) judges each fallback's
+		// fit by the context that fallback reads. Of a session read from its newest compaction on, a fallback that cannot
+		// replay that compaction reads it from before the cut: the entries before the cut are read here first.
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook(async () => {
+				const model = this.model;
+				if (model && !this.sessionManager.isHistoryLoaded()) {
+					await this.sessionManager.withHistory(() => this.#recovery.hasRateLimitFallback(model));
+				}
+			}),
+		);
 		this.agent.setRouteHook(
 			request => this.#chooseRoute(request),
 			change => this.#installRoute(change),
@@ -5503,7 +5515,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		walk: RefusalWalk = new RefusalWalk(),
 	): Promise<Model | undefined> {
 		for (;;) {
-			const answer = await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal });
+			const answer = await this.#recovery.chooseRoute({ ...this.#sideRouteRequest(models, tried, walk), signal });
 			switch (answer.kind) {
 				case "model":
 					return answer.candidate.model;
@@ -5602,7 +5614,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		for (;;) {
 			const requested = this.#requestedModel ?? serving;
-			const answer = await this.#router.choose({ ...this.#recovery.routeRequest(requested), signal });
+			const answer = await this.#recovery.chooseRoute({ ...this.#recovery.routeRequest(requested), signal });
 			if (answer.kind !== "aborted" && (this.#requestedModel ?? serving) !== requested) continue;
 			if (answer.kind !== "wait" && answer.kind !== "aborted") {
 				this.#requestedRoutePending = false;
@@ -5751,7 +5763,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		isCurrent?: () => boolean,
 	): Promise<void> {
 		if (!this.sessionManager.isHistoryLoaded()) {
-			await this.sessionManager.withHistory(() => this.#providerBoundary.readsOtherCompaction(this.model, model));
+			await this.sessionManager.withHistory(() => {
+				this.#providerBoundary.readsOtherCompaction(this.model, model);
+				// The selection serves the route the router would choose for `model` now, which can be another model of
+				// its chain; that choice reads each candidate's context to judge its fit.
+				const route = this.#likelyRoute(model);
+				if (route) this.#providerBoundary.readsOtherCompaction(this.model, route.model);
+			});
 			if (isCurrent?.() === false) return;
 		}
 		const { revision, route } = this.#selectModelWithProviderSessionReset(model, onModelSelected);
@@ -5791,12 +5809,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The route the next run will most likely take: the router's answer for the requested model at once
-	 * (`ModelRouter.chooseNow`, no key read), else the requested model; undefined while the session requests none.
-	 * That run's hook makes the full choice.
+	 * The route the next run will most likely take for `requested` (the requested model unless a selection is about to
+	 * write another): the router's answer for it at once (`ModelRouter.chooseNow`, no key read), else `requested`;
+	 * undefined while the session requests none. That run's hook makes the full choice.
 	 */
-	#likelyRoute(): RouteCandidate | undefined {
-		const requested = this.#requestedModel;
+	#likelyRoute(requested = this.#requestedModel): RouteCandidate | undefined {
 		if (!requested) return undefined;
 		const answer = this.#router.chooseNow(this.#recovery.routeRequest(requested));
 		return answer.kind === "model" ? answer.candidate : { model: requested };
@@ -5811,11 +5828,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #serveRequestedModel(): Promise<boolean> {
 		if (!this.sessionManager.isHistoryLoaded()) {
-			const candidate = this.#likelyRoute();
-			if (candidate)
-				await this.sessionManager.withHistory(() =>
-					this.#providerBoundary.readsOtherCompaction(this.model, candidate.model),
-				);
+			await this.sessionManager.withHistory(() => {
+				const candidate = this.#likelyRoute();
+				if (candidate) this.#providerBoundary.readsOtherCompaction(this.model, candidate.model);
+			});
 		}
 		const previousModel = this.model;
 		const previousEditMode = this.#tools.resolveActiveEditMode();
@@ -8392,7 +8408,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (candidates[0] && this.#router.cooldownOf(candidates[0])) return undefined;
 		const generation = this.#promptGeneration;
 		const revision = this.#modelSelectionRevision;
-		const answer = await this.#router.choose({ ...request, candidates, signal });
+		const answer = await this.#recovery.chooseRoute({ ...request, candidates, signal });
 		if (
 			answer.kind !== "model" ||
 			formatModelStringWithRouting(answer.candidate.model) !== requestedRoute ||

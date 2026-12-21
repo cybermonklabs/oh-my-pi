@@ -3237,6 +3237,24 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * The router's answer for `request`. A request {@link routeRequest} builds judges a candidate's fit by the context
+	 * that candidate reads: of a session read from its newest compaction on, one that cannot replay that compaction
+	 * reads it from before the cut and meets the fence ({@link SessionHistoryNotLoadedError}). The entries before the
+	 * cut are then read, counted under the fence's reason as `SessionManager.withHistory` counts it, and the router is
+	 * asked again.
+	 */
+	async chooseRoute<T extends RouteCandidate>(request: RouteRequest<T>): Promise<RouteAnswer<T>> {
+		try {
+			return await this.#host.modelRouter().choose(request);
+		} catch (error) {
+			const manager = this.#host.sessionManager;
+			if (!(error instanceof SessionHistoryNotLoadedError) || manager.isHistoryLoaded?.() !== false) throw error;
+			await manager.loadHistory(error.message);
+			return this.#host.modelRouter().choose(request);
+		}
+	}
+
+	/**
 	 * Continues a turn whose model call was refused by the model-cooldown guard. The failed reply remains
 	 * in the session file, then leaves the active context with its synthetic tool results. The retry saga's
 	 * route hook chooses an available route or waits within `retry.maxDelayMs`.
@@ -3249,9 +3267,11 @@ export class TurnRecovery {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled) return false;
 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
-		const open = await this.#host
-			.modelRouter()
-			.choose({ ...this.routeRequest(this.#host.requestedModel() ?? serving), admits: undefined, key: false });
+		const open = await this.chooseRoute({
+			...this.routeRequest(this.#host.requestedModel() ?? serving),
+			admits: undefined,
+			key: false,
+		});
 		if (open.kind === "none" || open.kind === "aborted") return false;
 
 		const generation = this.#host.promptGeneration();
@@ -3621,7 +3641,7 @@ export class TurnRecovery {
 		// model call passes over a depleted or reserve fallback, and the model in use.
 		const currentRoute = formatModelStringWithRouting(currentModel);
 		const request = this.routeRequest(this.#host.requestedModel() ?? currentModel);
-		const fallback = await this.#host.modelRouter().choose({
+		const fallback = await this.chooseRoute({
 			...request,
 			excludes: candidate =>
 				formatModelStringWithRouting(candidate.model) === currentRoute || request.excludes?.(candidate) === true,
@@ -3697,7 +3717,7 @@ export class TurnRecovery {
 	async hasRouteWithoutKeyOf(keyless: Model, signal: AbortSignal): Promise<boolean> {
 		const request = this.routeRequest(this.#host.requestedModel() ?? keyless);
 		const keylessRoute = formatModelStringWithRouting(keyless);
-		const answer = await this.#host.modelRouter().choose({
+		const answer = await this.chooseRoute({
 			...request,
 			excludes: candidate =>
 				formatModelStringWithRouting(candidate.model) === keylessRoute || request.excludes?.(candidate) === true,
@@ -3907,7 +3927,7 @@ export class TurnRecovery {
 			const refusalKeepsCredit =
 				refusalCreditLive &&
 				(
-					await this.#host.modelRouter().choose({
+					await this.chooseRoute({
 						...request,
 						candidates,
 						excludes: candidate => !canRedeem(candidate.model) || otherwiseExcluded(candidate),
@@ -3929,7 +3949,7 @@ export class TurnRecovery {
 						block.type === "redactedThinking",
 				);
 			const admits = request.admits;
-			answer = await this.#host.modelRouter().choose({
+			answer = await this.chooseRoute({
 				...request,
 				candidates,
 				excludes: candidate => otherwiseExcluded(candidate) || held(candidate.model),

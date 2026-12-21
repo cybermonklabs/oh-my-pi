@@ -1426,6 +1426,206 @@ describe("a refused route after a partial resume", () => {
 		expect(full.result).toContain('"discardedEntryId"');
 		expect(partial.result).toBe(full.result);
 	}, 120_000);
+
+	// If this regresses, a session read from an OpenAI-native compaction fails on the history fence where its router
+	// judges the fit of a Claude fallback, whose context is the history behind that compaction: a turn whose OpenAI
+	// route cools ends without walking ("walk"), or the request's rate-limit check (`retry.rateLimitWalksChain`) fails
+	// the request before it goes out ("rate-limit check"), where a full open walks, or sends. Once the history is read,
+	// a compaction pass reads nothing more.
+	it.each([
+		{ check: "walk", walksChain: false },
+		{ check: "rate-limit check", walksChain: true },
+	])(
+		"reads the history once where the router weighs a route that cannot replay the newest compaction ($check), as a full open does",
+		async ({ walksChain }) => {
+			using dir = TempDir.createSync("@omp-resume-turn-walk-");
+			const f = await generate(dir.path(), { newest: "openai-native", provider: "gateway-openai" });
+			await Bun.write(`${dir.path()}/refusal-models.yml`, REFUSAL_MODELS_YML);
+			vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
+			const authStorage = createInMemoryAuthStorage();
+			authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+			const modelRegistry = new ModelRegistry(authStorage, `${dir.path()}/refusal-models.yml`);
+			const gateway = modelRegistry.find("gateway-openai", "openai/gpt-6.1-sol");
+			const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!gateway || !sonnet) throw new Error("Expected the gateway route and the bundled Sonnet");
+			const gatewayRoute = `${gateway.provider}/${gateway.id}`;
+			const sonnetRoute = `${sonnet.provider}/${sonnet.id}`;
+			const runs: {
+				reads: Reads;
+				loaded: boolean;
+				result: string;
+				fromCut: number;
+				compaction: Reads & { answer: string };
+			}[] = [];
+			try {
+				for (const [storage, full] of [
+					[new FileSessionStorage(), false],
+					[new FullReadStorage(), true],
+				] as const) {
+					await Bun.write(f.file, f.bytes);
+					const undo = deterministic(REOPEN_IDS);
+					const manager = await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true });
+					try {
+						expect(manager.isHistoryLoaded()).toBe(full);
+						resumeLater();
+						modelRegistry.clearSuppressedSelectors();
+						const requested: string[] = [];
+						const mocks = new Map<string, MockModel>();
+						const mockFor = (model: Model): MockModel => {
+							const route = `${model.provider}/${model.id}`;
+							let mock = mocks.get(route);
+							if (!mock) {
+								mock = createMockModel({
+									provider: model.provider,
+									id: model.id,
+									handler: () => {
+										requested.push(route);
+										if (model.identity.class !== "openai") return { content: ["answered by Claude"] };
+										if (walksChain) return { content: ["answered by GPT"] };
+										const untilMs = Date.now() + 60_000;
+										modelRegistry.suppressSelector(route, untilMs, "cooldown");
+										return {
+											stopReason: "error",
+											errorMessage: modelCooldownHoldMessage(route, untilMs, "cooldown"),
+										};
+									},
+								});
+								mocks.set(route, mock);
+							}
+							return mock;
+						};
+						let session: AgentSession | undefined = undefined;
+						const agent = new Agent({
+							getApiKey: model => `${model.provider}-test-key`,
+							initialState: { model: gateway, systemPrompt: ["Test"], tools: [], messages: [] },
+							// As the SDK's stream function does, the request's options read the rate-limit check.
+							streamFn: (model, context, options) => {
+								session?.hasRateLimitFallback(model);
+								return streamSimple(mockFor(model), context, options);
+							},
+						});
+						const settings = Settings.isolated({
+							"compaction.enabled": false,
+							"retry.baseDelayMs": 1,
+							"retry.maxRetries": 3,
+							"retry.modelFallback": true,
+							"retry.fallbackChains": { [gatewayRoute]: [sonnetRoute] },
+							"retry.rateLimitWalksChain": walksChain,
+							"retry.rateLimitFallbackMaxContextTokens": 10_000_000,
+						});
+						settings.setModelRole("default", gatewayRoute);
+						const before = countersNow();
+						session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry });
+						try {
+							await session.prompt("Review this change");
+							await session.waitForIdle();
+							expect(requested).toEqual(walksChain ? [gatewayRoute] : [gatewayRoute, sonnetRoute]);
+							const reads = readsSince(before);
+							const afterWalk = countersNow();
+							const answer = await session.compact().then(
+								result => result.summary,
+								(error: Error) => error.message,
+							);
+							runs.push({
+								reads,
+								loaded: manager.isHistoryLoaded(),
+								result: turnOutcome(manager, requested),
+								fromCut: manager.getBranchFromCut().length,
+								compaction: { ...readsSince(afterWalk), answer },
+							});
+						} finally {
+							await session.dispose();
+						}
+					} finally {
+						await manager.close();
+						undo();
+					}
+				}
+			} finally {
+				authStorage.close();
+			}
+			const [partial, full] = runs as [(typeof runs)[number], (typeof runs)[number]];
+			const fence = new SessionHistoryNotLoadedError(
+				`read core.model-context (no compaction ${sonnet.id} can replay)`,
+			);
+			expect(full.reads).toEqual(FULL_READS);
+			expect(full.result).toContain(walksChain ? "answered by GPT" : "answered by Claude");
+			expect(partial).toEqual({ ...full, reads: { loads: 1, fallbacks: { [fence.message]: 1 }, fences: 1 } });
+			expect(partial.compaction).toMatchObject(NO_READS);
+		},
+		120_000,
+	);
+});
+
+describe("a model selection after a partial resume", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	// If this regresses, choosing a model whose router serves a fallback that cannot replay the newest compaction (a
+	// cooling OpenAI model's chain reaching Claude after an OpenAI-native compaction) fails on the history fence before
+	// it rebuilds the context, and leaves the session served by Claude on the OpenAI model's context with the history
+	// unread, where a full open rebuilds the context Claude reads.
+	it("reads the history once before it serves a fallback route that cannot replay the newest compaction, as a full open serves it", async () => {
+		using dir = TempDir.createSync("@omp-resume-model-selection-");
+		const f = await generate(dir.path(), { newest: "openai-native", provider: "gateway-openai" });
+		await Bun.write(`${dir.path()}/refusal-models.yml`, REFUSAL_MODELS_YML);
+		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+		const modelRegistry = new ModelRegistry(authStorage, `${dir.path()}/refusal-models.yml`);
+		const gateway = modelRegistry.find("gateway-openai", "openai/gpt-6.1-sol");
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!gateway || !sonnet) throw new Error("Expected the gateway route and the bundled Sonnet");
+		const gatewayRoute = `${gateway.provider}/${gateway.id}`;
+		const sonnetRoute = `${sonnet.provider}/${sonnet.id}`;
+		const runs: { reads: Reads; served: string; loaded: boolean; messages: string }[] = [];
+		try {
+			for (const [storage, full] of [
+				[new FileSessionStorage(), false],
+				[new FullReadStorage(), true],
+			] as const) {
+				await Bun.write(f.file, f.bytes);
+				const undo = deterministic(REOPEN_IDS);
+				const manager = await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true });
+				try {
+					expect(manager.isHistoryLoaded()).toBe(full);
+					modelRegistry.clearSuppressedSelectors();
+					const agent = new Agent({
+						getApiKey: model => `${model.provider}-test-key`,
+						initialState: { model: gateway, systemPrompt: ["Test"], tools: [], messages: [] },
+					});
+					const settings = Settings.isolated({
+						"compaction.enabled": false,
+						"retry.modelFallback": true,
+						"retry.fallbackChains": { [gatewayRoute]: [sonnetRoute] },
+					});
+					settings.setModelRole("default", gatewayRoute);
+					const session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry });
+					try {
+						modelRegistry.suppressSelector(gatewayRoute, Date.now() + 60_000, "cooldown");
+						const before = countersNow();
+						await session.setModel(gateway);
+						runs.push({
+							reads: readsSince(before),
+							served: `${session.model?.provider}/${session.model?.id}`,
+							loaded: manager.isHistoryLoaded(),
+							messages: JSON.stringify(session.messages),
+						});
+					} finally {
+						await session.dispose();
+					}
+				} finally {
+					await manager.close();
+					undo();
+				}
+			}
+		} finally {
+			authStorage.close();
+		}
+		const [partial, full] = runs as [(typeof runs)[number], (typeof runs)[number]];
+		const fence = new SessionHistoryNotLoadedError(`read core.model-context (no compaction ${sonnet.id} can replay)`);
+		expect(full).toMatchObject({ reads: FULL_READS, served: sonnetRoute, loaded: true });
+		expect(partial).toEqual({ ...full, reads: { loads: 1, fallbacks: { [fence.message]: 1 }, fences: 1 } });
+	}, 120_000);
 });
 
 describe("context notes after a partial resume", () => {
