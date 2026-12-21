@@ -477,12 +477,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				async () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					let gate: GatedClient | undefined;
-					// On PostgreSQL the fence's timeout setting precedes its first lock. For an append it
-					// goes in the opening's simple query, so the gate stops that entire round trip.
-					const fence =
-						adapter === "postgres"
-							? /(?:^|; )SET LOCAL lock_timeout = 2000(?:$|; )/
-							: new RegExp(`^SELECT holder FROM ${db.leaseTable} WHERE session_id = .* AND holder = `);
+					// The held fence locks the row with this read. A PostgreSQL append sends it in
+					// the opening's simple query, so the gate stops that entire round trip.
+					const fence = new RegExp(
+						`(?:^|; )SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `,
+					);
 					const owner = await db.open({
 						lease: STILL,
 						wrap: client => {

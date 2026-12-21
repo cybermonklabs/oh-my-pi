@@ -140,10 +140,10 @@ const CLAIM_LOCK = /^SELECT pg_catalog\.pg_try_advisory_xact_lock\(\d+, .* AS lo
 const CLAIM = /^INSERT INTO "public"\.omp_session_leases .* RETURNING holder$/;
 const FENCE_BOUND = "SET LOCAL lock_timeout = 2000";
 const FENCE_RESET = "SET LOCAL lock_timeout TO DEFAULT";
-const HELD = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2 FOR KEY SHARE$/;
+const HELD = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2 FOR SHARE$/;
 /** An append's fence, in its first round trip, with the session id and the holder token written in as literals. */
 const HELD_LITERAL =
-	/^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = '[0-9a-f-]{36}' AND holder = '[0-9a-f]{32}' FOR KEY SHARE$/;
+	/^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = '[0-9a-f-]{36}' AND holder = '[0-9a-f]{32}' FOR SHARE$/;
 const FENCE_LOCK = /^SELECT pg_catalog\.pg_advisory_xact_lock_shared\(\d+, /;
 const FOREIGN = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder <> \$2 /;
 const RELEASE_BOUND = "SET LOCAL statement_timeout = 2000";
@@ -1496,7 +1496,6 @@ describe("the lease", () => {
 			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
 			FENCE_BOUND,
-			expect.stringMatching(FENCE_LOCK),
 			expect.stringMatching(HELD),
 			FENCE_RESET,
 			expect.stringMatching(TITLE_UPDATE),
@@ -1530,11 +1529,7 @@ describe("the lease", () => {
 		const [first, ...rest] = sqls(append);
 		const begun = `${CLAIM_WRITE_OPENING}; ${READ_ONLY_CHECK}; ${FENCE_BOUND}; `;
 		expect(first?.startsWith(begun)).toBe(true);
-		expect(first?.slice(begun.length).split("; ")).toEqual([
-			expect.stringMatching(FENCE_LOCK),
-			expect.stringMatching(HELD_LITERAL),
-			FENCE_RESET,
-		]);
+		expect(first?.slice(begun.length).split("; ")).toEqual([expect.stringMatching(HELD_LITERAL), FENCE_RESET]);
 		expect(first).toContain(`session_id = '${ID}'`);
 		expect(rest).toEqual([expect.stringMatching(APPEND), "COMMIT"]);
 		expect(append?.messages[0]?.values).toBeUndefined();

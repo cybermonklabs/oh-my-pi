@@ -14,6 +14,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import {
+	DB_NOW,
 	cliDatabase,
 	type GatedClient,
 	gatedClient,
@@ -57,6 +58,45 @@ async function append(holder: SqlSessionStorage, file: string, id: string): Prom
 	} finally {
 		await writer.close().catch(() => undefined);
 	}
+}
+
+/** The release claimant takes the blocking session advisory lock before its stale-or-own upsert. */
+async function claimAsLegacy(db: LeaseDb, expiryMs: number): Promise<boolean> {
+	await using client = new SQL(db.dsn, { max: 1, connection: { application_name: db.leaseTable } });
+	return client.begin(async transaction => {
+		const table = `"public".${db.leaseTable}`;
+		const now = DB_NOW.postgres;
+		await transaction.unsafe("SET LOCAL lock_timeout = 6000");
+		await transaction.unsafe(
+			"SELECT pg_catalog.pg_advisory_xact_lock(7302512, pg_catalog.hashtext(pg_catalog.textcat($1, $2)))",
+			[`${table}:`, ID],
+		);
+		const rows = await transaction.unsafe(
+			`INSERT INTO ${table} (session_id, holder, host, pid, acquired_at, heartbeat_at) ` +
+				`VALUES ($1, $2, $3, $4, ${now}, ${now}) ON CONFLICT (session_id) DO UPDATE ` +
+				"SET holder = excluded.holder, host = excluded.host, pid = excluded.pid, " +
+				`acquired_at = CASE WHEN ${table}.holder = excluded.holder THEN ${table}.acquired_at ` +
+				"ELSE excluded.acquired_at END, heartbeat_at = excluded.heartbeat_at " +
+				`WHERE (${table}.heartbeat_at < ${now} - $5 OR ${table}.heartbeat_at > ${now} + $5) ` +
+				`OR ${table}.holder = excluded.holder RETURNING holder`,
+			[ID, crypto.randomUUID().replaceAll("-", ""), "legacy", process.pid, expiryMs],
+		);
+		return rows.length > 0;
+	});
+}
+
+async function claimBlockedByRoot(db: LeaseDb): Promise<boolean> {
+	return (
+		(
+			await db.sql(
+				"SELECT 1 FROM pg_catalog.pg_stat_activity WHERE wait_event_type = 'Lock' " +
+					"AND (query LIKE 'SELECT pg_catalog.pg_advisory_xact_lock(%' OR " +
+					"(query LIKE 'INSERT INTO %' AND query LIKE '%RETURNING holder')) " +
+					"AND (application_name = @1 OR pg_catalog.strpos(query, @1) > 0)",
+				[db.leaseTable],
+			)
+		).length > 0
+	);
 }
 
 async function withContentLock(
@@ -371,21 +411,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 				await waitForAppend(gate.paused(), rootWrite, "the root lease fence");
 				taking = contender.acquireSessionClaim?.(ID, file, { waitMs: 4000 });
 				taking?.catch(() => undefined);
-				// The old claim queues an advisory lock. The new claim answers false and retries.
-				// In either case start the child only after the contender has met the root's lock.
-				await until(
-					async () =>
-						refusedLock ||
-						(
-							await db.sql(
-								"SELECT 1 FROM pg_catalog.pg_stat_activity WHERE wait_event = 'advisory' " +
-									"AND query LIKE 'SELECT pg_catalog.pg_advisory_xact_lock(%' AND pg_catalog.strpos(query, @1) > 0",
-								[db.leaseTable],
-							)
-						).length > 0,
-					3000,
-					{ what: "the contender to reach the root's held lock" },
-				);
+				// A claimant can be refused by the advisory lock or wait on the lease row.
+				await until(() => refusedLock || claimBlockedByRoot(db), 3000, {
+					what: "the contender to reach the root's held lock",
+				});
 				await holder.writeText(child, data);
 				expect((await db.row(child))?.content).toBe(data);
 				expect(holder.sessionClaimLost?.(ID)).toBe(false);
@@ -394,7 +423,16 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 					ID,
 				]);
 				expect(after?.holder).toBe(before?.holder);
-				expect(Number(after?.heartbeat_at)).toBeGreaterThan(Number(before?.heartbeat_at));
+				gate.open();
+				expect(await rootWrite).toBeNull();
+				await until(
+					async () => {
+						const [beat] = await db.sql(`SELECT heartbeat_at FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
+						return Number(beat?.heartbeat_at) > Number(before?.heartbeat_at);
+					},
+					3000,
+					{ what: "the holder to renew after the root append" },
+				);
 			} finally {
 				gate.open();
 				await rootWrite;
@@ -404,56 +442,51 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 			expect(await rootWrite).toBeNull();
 		}, 60_000);
 
-		it("keeps a live holder's lease through a content row wait followed by idle time before commit", async () => {
+		it("commits a child transcript while a legacy claimant waits behind the root append", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const file = sessionFile(db);
-			const claimant = await db.open({ lease: STALL_LEASE, load: false });
+			const child = path.join(file.slice(0, -".jsonl".length), "child.jsonl");
+			const data = transcript("01a1f000-0000-7000-8000-000000000d02", "child during a legacy claim");
+			const lease = { expiryMs: 12_000, heartbeatMs: 1000 };
 			let gate: GatedClient | undefined;
 			const holder = await db.open({
-				lease: STALL_LEASE,
+				lease,
 				wrap: client => {
-					gate = gatedClient(client, /^WITH size AS MATERIALIZED/);
+					gate = gatedClient(client, appendFence(db));
 					return gate.client;
 				},
 			});
 			if (!gate) throw new Error("the holder's client was not wrapped");
-			const stalled = gate;
 			const release = await holder.acquireSessionClaim?.(ID, file);
 			expect(release).toBeFunction();
-			await holder.writeText(file, transcript(ID, "seed for the blocked append"));
+			await holder.writeText(file, transcript(ID, "root before the append"));
 			const [before] = await db.leases(ID);
-			await withContentLock(db, file, async (pid, unlock) => {
-				stalled.close();
-				const written = append(holder, file, "blocked then idle").then(
-					() => null,
-					(err: unknown) => err,
-				);
-				const contender = Promise.withResolvers<(() => void) | null | undefined>();
-				contender.promise.catch(() => undefined);
-				try {
-					await waitForContentLock(db, pid, written);
-					contender.resolve(claimant.acquireSessionClaim?.(ID, file, { waitMs: 8000 }));
-					await Bun.sleep(3000);
-					await unlock();
-					await waitForAppend(stalled.paused(), written, "the idle time before commit");
-					await Bun.sleep(5000);
-					const claim = await contender.promise;
-					const [after] = await db.leases(ID);
-					expect({
-						claim: typeof claim === "function" ? "taken" : claim,
-						holderKept: after?.holder === before?.holder && (after?.ageMs ?? Infinity) < STALL_LEASE.expiryMs,
-					}).toEqual({ claim: null, holderKept: true });
-					stalled.open();
-					expect(await written).toBeInstanceOf(Error);
-				} finally {
-					stalled.open();
-					await unlock();
-					await written;
-					contender.resolve(undefined);
-					(await contender.promise.catch(() => undefined))?.();
-					release?.();
-				}
-			});
+			gate.close();
+			const rootWrite = append(holder, file, "root after the gate").then(
+				() => null,
+				(err: unknown) => err,
+			);
+			let taking: Promise<boolean> | undefined;
+			try {
+				await waitForAppend(gate.paused(), rootWrite, "the root lease fence");
+				taking = claimAsLegacy(db, lease.expiryMs);
+				taking.catch(() => undefined);
+				await until(() => claimBlockedByRoot(db), 3000, { what: "the legacy claimant to wait on the root" });
+				await holder.writeText(child, data);
+				expect((await db.row(child))?.content).toBe(data);
+				expect(holder.sessionClaimLost?.(ID)).toBe(false);
+				gate.open();
+				expect(await rootWrite).toBeNull();
+				expect(await taking).toBe(false);
+				const [after] = await db.leases(ID);
+				expect(after?.holder).toBe(before?.holder);
+				expect((after?.ageMs ?? Infinity) < lease.expiryMs).toBe(true);
+			} finally {
+				gate.open();
+				await rootWrite;
+				await taking?.catch(() => undefined);
+				release?.();
+			}
 		}, 60_000);
 
 		it("reclaims the session after a dead writer's blocked append finishes and goes idle", async () => {
