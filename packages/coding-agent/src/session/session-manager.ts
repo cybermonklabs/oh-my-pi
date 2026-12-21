@@ -2642,6 +2642,8 @@ export class SessionManager {
 	#sessionFileChangedCallbacks = new Set<() => void>();
 	/** Observers of {@link onOwedChange}. */
 	#owedChangeCallbacks = new Set<() => void>();
+	/** What {@link closeOwesRewrite} answered when {@link onOwedChange} observers last heard of it. */
+	#owedNoticed = false;
 	/** Every notice raised so far, replayed to each later subscriber. */
 	#persistenceNotices: SessionPersistenceNotice[] = [];
 	/**
@@ -2906,19 +2908,27 @@ export class SessionManager {
 	#notifySessionFileChanged(previousSessionFile: string | undefined): void {
 		if (this.#sessionFile === previousSessionFile) return;
 		for (const observer of this.#sessionFileChangedCallbacks) this.#invokePersistenceObserver(observer, undefined);
+		this.#recheckOwed();
 	}
 
 	/**
-	 * Observe a change no append carries becoming owed, or a body that carries it landing: what
-	 * {@link closeOwesRewrite} answers may have changed. The callback runs synchronously, inside the write path, so it
-	 * must only note the change. Returns the unsubscribe.
+	 * Observe a change of what {@link closeOwesRewrite} answers. The callback runs synchronously, inside the write path,
+	 * so it must only note the change. Returns the unsubscribe.
 	 */
 	onOwedChange(callback: () => void): () => void {
 		this.#owedChangeCallbacks.add(callback);
 		return () => this.#owedChangeCallbacks.delete(callback);
 	}
 
-	#notifyOwedChange(): void {
+	/**
+	 * Tell {@link onOwedChange} observers when what {@link closeOwesRewrite} answers differs from what they last heard.
+	 * Called after every change of what it reads; a debt only a load owes ({@link #oweLoadRewrite}) leaves the answer
+	 * false while a change no append carries is already counted, so no single input's transition stands for it.
+	 */
+	#recheckOwed(): void {
+		const owes = this.#closeOwesRewrite();
+		if (owes === this.#owedNoticed) return;
+		this.#owedNoticed = owes;
 		for (const observer of this.#owedChangeCallbacks) this.#invokePersistenceObserver(observer, undefined);
 	}
 
@@ -3538,6 +3548,7 @@ export class SessionManager {
 			dropped: false,
 		};
 		this.seal();
+		this.#recheckOwed();
 		void (async () => {
 			try {
 				const lookup =
@@ -3712,9 +3723,8 @@ export class SessionManager {
 
 	/** The wanted file changed in a way only a full rewrite carries: the next one is owed. */
 	#oweRewrite(): void {
-		const owed = this.#changeOwed;
 		this.#wantedRevision++;
-		if (!owed) this.#notifyOwedChange();
+		this.#recheckOwed();
 	}
 
 	/**
@@ -3723,8 +3733,9 @@ export class SessionManager {
 	 */
 	#oweLoadRewrite(): void {
 		const loadOnly = !this.#rewriteRequired || this.#owesLoadRewriteOnly();
-		this.#oweRewrite();
+		this.#wantedRevision++;
 		if (loadOnly) this.#loadOwed = { held: this.#heldRevision, wanted: this.#wantedRevision };
+		this.#recheckOwed();
 	}
 
 	/** Whether the only rewrite owed is the one a load owes ({@link #oweLoadRewrite}). */
@@ -3742,13 +3753,14 @@ export class SessionManager {
 	 * nothing, and never moves one another process holds to a sibling.
 	 */
 	#closeOwesRewrite(): boolean {
+		// The history scan last: a manager with nothing owed answers on every append without it.
 		return (
 			this.#sessionFile !== undefined &&
 			!this.#entriesReleased &&
 			!this.#exclusiveStop &&
-			this.#shouldHaveSessionFile() &&
 			this.#changeOwed &&
-			!this.#owesLoadRewriteOnly()
+			!this.#owesLoadRewriteOnly() &&
+			this.#shouldHaveSessionFile()
 		);
 	}
 
@@ -3769,10 +3781,9 @@ export class SessionManager {
 	#adopt(next: ExpectedFile, how: AdoptHow, holds: number | undefined): boolean {
 		if (!this.#holdsPath(next.path)) return false;
 		if (!this.#expected.adopt(next, how)) return false;
-		const owed = this.#changeOwed;
 		this.#heldRevision = holds;
 		if (holds !== undefined && holds > this.#landedRevision) this.#landedRevision = holds;
-		if (this.#changeOwed !== owed) this.#notifyOwedChange();
+		this.#recheckOwed();
 		return true;
 	}
 
@@ -6849,6 +6860,7 @@ export class SessionManager {
 		this.#entries.push(entry);
 		const leafBefore = this.#index.leafId();
 		this.#index.insert(entry);
+		if (isAssistantEntry(entry)) this.#recheckOwed();
 		// An insert that selects an off-branch entry moves the leaf as `#setLeaf` does.
 		if (this.#index.leafId() !== leafBefore && entry.parentId !== leafBefore) this.#coldCutStale = true;
 		// A compaction moves the cut once the agent's context is rebuilt from it
@@ -8623,6 +8635,7 @@ export class SessionManager {
 		if (this.#sessionFile !== sessionFile) return;
 		this.#adoptDeleted(sessionFile);
 		this.#sessionFile = undefined;
+		this.#recheckOwed();
 		this.#durable = undefined;
 		this.#refusedSessionSwitch = undefined;
 		this.#clearDiskError();
@@ -9282,6 +9295,7 @@ export class SessionManager {
 	async ensureOnDisk(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		this.#forceFileCreation = true;
+		this.#recheckOwed();
 		if (!this.#hasUnsavedEntries()) return;
 		await this.#rewriteAtomically();
 	}
@@ -10184,6 +10198,7 @@ export class SessionManager {
 		this.#inMemoryArtifacts = null;
 		this.#closeWriterEventually();
 		this.#entriesReleased = true;
+		this.#recheckOwed();
 		// With its entries gone there is nothing left to send.
 		this.#unhold();
 		this.#releaseHeldPaths();

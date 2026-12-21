@@ -8,9 +8,11 @@
 //   edits its last answer in place to `edit`, which that rewrite is the first to carry. Nothing answers: the worker
 //   is gone.
 // - "compact": the session's transcript grows past the size a resume reads from its newest compaction's cut, and ends
-//   with a compaction, so a revive reads it from that cut on.
+//   with a compaction, so a revive reads it from that cut on. With `copilotReply`, the entries before the cut start
+//   with a GitHub Copilot reply holding replay history, which a read of them strips and so owes a rewrite.
 // - "history": the session's appends reach its file; the answer says whether it holds the entries before its newest
 //   compaction's cut.
+// - "load-history": the session reads the entries before its newest compaction's cut.
 // - "owe-header": a header change the session owes, whose rewrite could not read the entries before the cut.
 // - "dispose": main's next dispose of the session hangs, stops the worker (`crash`), or blocks this thread for
 //   `stallMs` (STALL_MS unless given) as it arrives and then hangs (`stall`), as a thread busy in a native call is: it
@@ -41,8 +43,9 @@ export const STALL_MS = 1_500;
 
 export type SubagentSessionFault =
 	| { kind: "owe-edit"; file: string; edit: string; refusals: number; crash?: boolean }
-	| { kind: "compact"; file: string }
+	| { kind: "compact"; file: string; copilotReply?: boolean }
 	| { kind: "history"; file: string }
+	| { kind: "load-history"; file: string }
 	| { kind: "owe-header"; file: string; key: string }
 	| { kind: "dispose"; file: string; fault: "hang" | "crash" | "stall"; stallMs?: number }
 	| { kind: "owed-write"; file: string }
@@ -59,6 +62,8 @@ export interface SubagentSessionFaultAnswer {
 	owed?: boolean;
 	/** The session holds every entry of its transcript (`SessionManager.isHistoryLoaded`). */
 	historyLoaded?: boolean;
+	/** "load-history" only: the session's file does not hold what it wants written, a debt only a load owes included. */
+	debt?: boolean;
 	/** How many times main asked this worker to write what the session owes. */
 	owedWrites: number;
 	/** How many times main asked this worker to dispose the session. */
@@ -220,6 +225,13 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 		}
 		case "compact": {
 			if (!manager) return;
+			if (fault.copilotReply) {
+				manager.appendMessage({
+					...assistant("a Copilot answer"),
+					provider: "github-copilot",
+					providerPayload: { type: "openaiResponsesHistory", items: [] },
+				});
+			}
 			const padded: string[] = [];
 			for (let n = 0; n < 320; n++) {
 				padded.push(
@@ -238,6 +250,9 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 		}
 		case "history":
 			await manager?.flush().catch(() => {});
+			return;
+		case "load-history":
+			await manager?.loadHistory();
 			return;
 		case "owe-header":
 			if (!manager) return;
@@ -295,6 +310,7 @@ channel.addEventListener("message", event => {
 		channel.postMessage({
 			owed: manager?.closeOwesRewrite(),
 			historyLoaded: manager?.isHistoryLoaded(),
+			debt: fault.kind === "load-history" && manager ? !manager.captureState().owedNothing : undefined,
 			owedWrites: owedWriteCalls.get(fault.file) ?? 0,
 			disposes: disposeCalls.get(fault.file) ?? 0,
 		} satisfies SubagentSessionFaultAnswer);

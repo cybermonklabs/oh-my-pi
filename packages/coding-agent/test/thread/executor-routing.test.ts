@@ -2392,4 +2392,45 @@ describe("subagent runs routed into pooled workers", () => {
 		},
 		TEST_TIMEOUT_MS,
 	);
+
+	it(
+		"records an edit as not confirmed written when the session owed only the rewrite a load owes before it, and its worker stops in the edit's rewrite",
+		async () => {
+			useSessionFaultWorkers();
+			const { ref, file } = await ranOnWorker("LoadDebt");
+			await sessionFault({ kind: "compact", file, copilotReply: true });
+			await AgentLifecycleManager.global().park("LoadDebt");
+			const again = await runSubagentFollowUpTurn({
+				id: "LoadDebt",
+				agent: AGENT,
+				message: "again",
+				structured: false,
+				storeMaskCwd: cwd,
+			});
+			const revived = mirrorOf(ref.session);
+			const home = pool.forThread(revived.home);
+			if (!home) throw new Error("home worker missing");
+			const loaded = await sessionFault({ kind: "load-history", file });
+			await revived.sessionManager.flush();
+			const seenBeforeEdit = revived.transcriptOwed;
+
+			postSessionFault({ kind: "rewrite-crash", file, edit: OWED_EDIT });
+			await home.ended;
+
+			expect({
+				again: again.output,
+				loaded: { owed: loaded.owed, debt: loaded.debt, historyLoaded: loaded.historyLoaded },
+				seenBeforeEdit,
+				...(await endedAfterExit(ref, file)),
+			}).toEqual({
+				again: "pong",
+				loaded: { owed: false, debt: true, historyLoaded: true },
+				seenBeforeEdit: false,
+				status: "parked",
+				parkError: `Subagent worker ${revived.home} exited before the session wrote a change it owed its transcript; the change is not confirmed written`,
+				edited: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
 });
