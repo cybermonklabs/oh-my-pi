@@ -386,6 +386,8 @@ const COMPOSITION_SEEDS = Number(process.env.OMP_TEST_COMPOSITION_SEEDS ?? 400);
 const COMPOSITION_FIRST_SEED = Number(process.env.OMP_TEST_COMPOSITION_FIRST_SEED ?? 1);
 /** Ten seconds a session, and ten minutes at least: a flooded or long session alone takes minutes. */
 const COMPOSITION_TIMEOUT = Math.max(COMPOSITION_SEEDS * 10_000, 600_000);
+/** By leg, the sessions where a resumed open's `pi-envoy.card-reads` read once differed from a full open's. */
+const CARD_READS_REGRESSION_SEEDS = { hindsight: [55, 259], off: [136, 199, 202, 212, 238, 259, 306] } as const;
 /** A file a person attached, which a record carries for two hours: two of them pass the record's cap together. */
 const POD_ATTACHMENT_TYPE = "composition.pod-attachment";
 const POD_ATTACHMENT_BODY = "attached file ".repeat(10_000);
@@ -3258,12 +3260,12 @@ describe("a record built on the previous record", () => {
 	});
 
 	/**
-	 * `COMPOSITION_SEEDS` generated sessions from `COMPOSITION_FIRST_SEED` on, with Hindsight on as the pods run it or
-	 * with memory off, and with the plugins `OMP_TEST_RESUME_EXTENSIONS` names loaded: every check of
-	 * {@link hindsightSession} holds, and every case, bound, touch of a dropped key and doubt shape the check names
-	 * occurs.
+	 * `COMPOSITION_SEEDS` generated sessions from `COMPOSITION_FIRST_SEED` on, or the sessions of `regression` alone,
+	 * with Hindsight on as the pods run it or with memory off, and with the plugins `OMP_TEST_RESUME_EXTENSIONS` names
+	 * loaded: every check of {@link hindsightSession} holds, and, over the whole range, every case, bound, touch of a
+	 * dropped key and doubt shape the check names occurs.
 	 */
-	async function compositionLeg(hindsight: boolean): Promise<void> {
+	async function compositionLeg(hindsight: boolean, regression?: readonly number[]): Promise<void> {
 		registerCarryRule(AGENT_EVENT_TYPE, "none");
 		registerCarryRule(POD_ATTACHMENT_TYPE, "all", { maxAgeMs: 2 * HOUR });
 		registerCarryRule(POD_PIN_TYPE, "all");
@@ -3375,8 +3377,10 @@ describe("a record built on the previous record", () => {
 		const rollover = await rolloverWriter();
 		const leg: Leg = { hindsight, probe, cases, failures, bounds, plugins, checks, rollover };
 		try {
-			const last = COMPOSITION_FIRST_SEED + COMPOSITION_SEEDS - 1;
-			for (let seed = COMPOSITION_FIRST_SEED; seed <= last && failures.length < 12; seed++) {
+			const seeds =
+				regression ?? Array.from({ length: COMPOSITION_SEEDS }, (_, index) => COMPOSITION_FIRST_SEED + index);
+			for (const seed of seeds) {
+				if (failures.length >= 12) break;
 				await hindsightSession(seed, leg);
 				// The spy keeps each call's arguments, every entry a build folded: drop them with the session.
 				spy.mockClear();
@@ -3419,6 +3423,8 @@ describe("a record built on the previous record", () => {
 				unread: PLUGIN_REDUCERS.filter(id => !((checks.readsByReducer[id] ?? 0) > 0)),
 			}).toEqual({ loaded: PLUGIN_REDUCERS, unread: [] });
 		}
+		// The checks below hold over the whole range only: a few sessions meet some of its cases and bounds alone.
+		if (regression) return;
 		// Each bounded reducer drops something before some cut, but those whose bound drops nothing and, with memory
 		// off, the memory reducers, which no record of a backend feeds; and opens read from a record.
 		expect({
@@ -3472,6 +3478,32 @@ describe("a record built on the previous record", () => {
 	// Without the plugins each leg checks only the core rows: the run's summary counts their rows as skipped.
 	if (RESUME_EXTENSIONS.length === 0) {
 		for (const title of Object.values(legTitles)) it.skip(`${title}: ${PLUGIN_ROWS_SKIPPED}`, () => {});
+	}
+
+	const regressionTitles = {
+		hindsight: `over the sessions with Hindsight appended where a resumed card-reads read once differed (seeds ${CARD_READS_REGRESSION_SEEDS.hindsight.join(", ")}), resumes each as a full open reads`,
+		off: `over the sessions with memory off where a resumed card-reads read once differed (seeds ${CARD_READS_REGRESSION_SEEDS.off.join(", ")}), resumes each as a full open reads`,
+	};
+
+	// Only the plugins' reads check what these sessions once failed.
+	if (RESUME_EXTENSIONS.length > 0) {
+		it(
+			regressionTitles.hindsight,
+			async () => {
+				await compositionLeg(true, CARD_READS_REGRESSION_SEEDS.hindsight);
+			},
+			COMPOSITION_TIMEOUT,
+		);
+
+		it(
+			regressionTitles.off,
+			async () => {
+				await compositionLeg(false, CARD_READS_REGRESSION_SEEDS.off);
+			},
+			COMPOSITION_TIMEOUT,
+		);
+	} else {
+		for (const title of Object.values(regressionTitles)) it.skip(`${title}: ${PLUGIN_ROWS_SKIPPED}`, () => {});
 	}
 });
 
