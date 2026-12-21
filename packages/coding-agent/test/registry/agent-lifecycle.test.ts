@@ -1403,7 +1403,6 @@ describe("AgentLifecycleManager", () => {
 			await disposed.promise;
 			throw new ThreadNotEndedError("thread one has not stopped", "thread one", first.promise);
 		});
-		// The park hands on the session id of the transcript the stopped thread holds.
 		Object.assign(stub.session, { sessionManager: { getSessionId: () => `${id}-session` } });
 		const revived = makeSessionStub();
 		const ref = registerIdleSub(id, stub.session);
@@ -1462,7 +1461,6 @@ describe("AgentLifecycleManager", () => {
 		}
 	});
 
-	/** Write a transcript at `sessionFile` whose header names session `sessionId`. */
 	async function transcript(sessionFile: string, sessionId: string): Promise<string> {
 		await Bun.write(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: "/tmp" })}\n`);
 		return sessionFile;
@@ -1492,7 +1490,6 @@ describe("AgentLifecycleManager", () => {
 		return earlier;
 	}
 
-	/** A later agent `id`, parked at `sessionFile`, which revives to `revived`. */
 	function laterParked(
 		manager: AgentLifecycleManager,
 		id: string,

@@ -252,7 +252,6 @@ function startGateOwner(registry: AgentRegistryApi, ref: AgentRef): object | und
 	return owner;
 }
 
-/** The storage that holds `ref`'s transcript: its live session's, else the one it was registered with, else the default. */
 function transcriptStorage(ref: AgentRef): SessionStorage {
 	return ref.session?.sessionManager.getStorage?.() ?? refSessionStorage(ref) ?? defaultSessionStorage();
 }

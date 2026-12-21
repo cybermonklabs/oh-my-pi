@@ -2438,7 +2438,7 @@ describe("subagent runs routed into pooled workers", () => {
 
 	/**
 	 * Agent `id`, run on the one worker of the session fault hook, mid-way through a follow-up turn whose model request
-	 * hangs: main last saw its session running. A dispose gets no answer past 500ms.
+	 * hangs: main last saw its session running.
 	 */
 	async function midTurnOnWorker(id: string) {
 		setRemoteDisposeTimeoutForTests(500);

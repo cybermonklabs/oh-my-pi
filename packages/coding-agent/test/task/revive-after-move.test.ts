@@ -363,7 +363,6 @@ it("revives a subagent --restore relaunched, whose start waited out a /move, fro
 }, 30_000);
 
 it("publishes the result of a subagent --restore relaunched, whose start waited out a /move, beside its moved transcript", async () => {
-	// Every result a job manager hands an owner's delivery sink, as `<owner>:<job id>`.
 	const delivered: string[] = [];
 	const registerSink = AsyncJobManager.prototype.registerDeliverySink;
 	vi.spyOn(AsyncJobManager.prototype, "registerDeliverySink").mockImplementation(

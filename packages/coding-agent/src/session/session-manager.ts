@@ -2640,7 +2640,6 @@ export class SessionManager {
 	 * for it under another.
 	 */
 	#sessionFileChangedCallbacks = new Set<() => void>();
-	/** Observers of {@link onOwedChange}. */
 	#owedChangeCallbacks = new Set<() => void>();
 	/** What {@link closeOwesRewrite} answered when {@link onOwedChange} observers last heard of it. */
 	#owedNoticed = false;
