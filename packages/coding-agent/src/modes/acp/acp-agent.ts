@@ -73,9 +73,11 @@ import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "
 import type { UsageStatistics } from "../../session/session-entries";
 import {
 	abortDetached,
-	type HistoryGuardRevokedError,
+	type HistoryGuardFailure,
 	isHistoryGuardFailure,
-	type SessionHistoryNotLoadedError,
+	markHistoryFailureReported,
+	observeHistoryFailure,
+	reportOrphanedHistoryFailure,
 } from "../../session/session-history-error";
 import {
 	listProjectsByCwd,
@@ -207,6 +209,12 @@ type PromptQueueState = {
  */
 type PromptDispatchCancellation = { cancelled: boolean };
 
+/** A history-guard failure to report, with the work that met it. */
+type GuardFailureReport = { work: string; error: HistoryGuardFailure };
+
+/** What the client must see: a guard failure, or a session error notice that reports one as its `cause`. */
+type ErrorReport = GuardFailureReport | { notice: string; cause: HistoryGuardFailure };
+
 type PromptTurnState = {
 	abortController: AbortController;
 	cancelRequested: boolean;
@@ -236,7 +244,7 @@ type PromptTurnState = {
 	 * History-guard failures of work this prompt does not own (an extension send it may or may not await), reported
 	 * when the prompt ends unless the prompt itself ends with the same error.
 	 */
-	guardFailures: Array<{ work: string; error: SessionHistoryNotLoadedError | HistoryGuardRevokedError }>;
+	guardFailures: GuardFailureReport[];
 };
 
 /**
@@ -411,7 +419,9 @@ type ManagedSessionRecord = {
 	// clients (Zed) cannot drop them as notifications for an unknown session.
 	// `oauthCapable` marks http/sse servers, the only ones `/mcp reauth` can repair.
 	pendingMcpStartupChunks: Array<{ name: string; message: string; oauthCapable: boolean }>;
-	pendingGuardFailures: string[];
+	// Error reports made before the client knows the session id: sent once it does (activation, close), or to stderr
+	// once it never will (disposal).
+	pendingErrorReports: ErrorReport[];
 	promptTurn: PromptTurnState | undefined;
 	promptQueue: PromptQueueState;
 	// Cancellation carriers for client prompts accepted on the wire whose
@@ -430,6 +440,8 @@ type ManagedSessionRecord = {
 	lifetimeUpdatesReady: boolean;
 	pendingCompactionNotifications: AcpCompactionNotification[] | undefined;
 	closedError: RequestError | undefined;
+	// Disposal started. With neither `lifetimeUpdatesReady` nor `closedError`, the client never learned of the session.
+	disposed: boolean;
 	promptEventHandlers: Set<Promise<void>>;
 	extensionUserMessageTasks: Set<Promise<void>>;
 };
@@ -1370,7 +1382,13 @@ export class AcpAgent implements Agent {
 				// guard above cannot fire and a client prompt lands on AgentSession's busy
 				// guard. Type that failure for the wire instead of letting transport.ts wrap
 				// it as a generic -32603 internal error.
+				const promptTurn = record.promptTurn;
 				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
+					// A cancel can settle the turn before its run fails: no response is left to carry the run's failure.
+					if (promptTurn.settled) {
+						this.#reportGuardFailure(record, "ACP prompt", error);
+						return;
+					}
 					this.#finishPrompt(
 						record,
 						undefined,
@@ -1458,20 +1476,39 @@ export class AcpAgent implements Agent {
 			promptTurn.guardFailures.push({ work, error });
 			return;
 		}
-		this.#deliverGuardFailure(record, `${work} failed: ${error.message}`);
+		this.#deliverErrorReport(record, { work, error });
 	}
 
-	/** Sends `message` to the client, queued until the client knows the session id, or to stderr once no client can receive it. */
-	#deliverGuardFailure(record: ManagedSessionRecord | undefined, message: string): void {
-		if (!record || this.#connection.signal.aborted || this.#disposePromise) {
-			process.stderr.write(`${message}\n`);
-			return;
+	/**
+	 * Sends `report` to the client, held until the client knows the session id, or to stderr once no client can receive
+	 * it. Its guard failure counts as reported only once the frame is sent or the line written.
+	 */
+	#deliverErrorReport(record: ManagedSessionRecord | undefined, report: ErrorReport): void {
+		const failure = "notice" in report ? report.cause : report.error;
+		if (record && !this.#connection.signal.aborted && !this.#disposePromise) {
+			if (record.lifetimeUpdatesReady || record.closedError) {
+				const text = "notice" in report ? report.notice : `${report.work} failed: ${report.error.message}`;
+				const delivery = this.#emitCommandOutput(record, text).then(() => {
+					markHistoryFailureReported(failure);
+				});
+				this.#trackLifetimeDelivery(record, "error_report", delivery);
+				return;
+			}
+			if (!record.disposed) {
+				record.pendingErrorReports.push(report);
+				return;
+			}
 		}
-		if (record.lifetimeUpdatesReady || record.closedError) {
-			this.#trackLifetimeDelivery(record, "guard_failure", this.#emitCommandOutput(record, message));
-			return;
+		if ("notice" in report) {
+			process.stderr.write(`${report.notice}\n`);
+			markHistoryFailureReported(failure);
+		} else {
+			reportOrphanedHistoryFailure(report.work, report.error);
 		}
-		record.pendingGuardFailures.push(message);
+	}
+
+	#drainErrorReports(record: ManagedSessionRecord): void {
+		for (const report of record.pendingErrorReports.splice(0)) this.#deliverErrorReport(record, report);
 	}
 
 	async #waitForExtensionUserMessages(
@@ -1701,17 +1738,25 @@ export class AcpAgent implements Agent {
 			this.#cancelCleanupTimeoutMs,
 		);
 		try {
-			await Promise.race([record.session.abort({ reason: USER_INTERRUPT_LABEL }), timeoutGate.promise]);
+			await Promise.race([this.#abortForCancel(record), timeoutGate.promise]);
 		} catch (error: unknown) {
 			logger.warn("ACP cancel cleanup timed out; closing session", {
 				acpSessionId: record.protocolSessionId,
 				error,
 			});
-			this.#reportGuardFailure(record, "ACP cancellation", error);
 			await this.#closeManagedSession(record.protocolSessionId, record);
 		} finally {
 			clearTimeout(timer);
 		}
+	}
+
+	/** Starts a cancel's abort. Its guard failure is reported even once the cleanup timeout won and nothing awaits it. */
+	#abortForCancel(record: ManagedSessionRecord): Promise<void> {
+		const abort = record.session.abort({ reason: USER_INTERRUPT_LABEL });
+		observeHistoryFailure(abort, "ACP cancellation", error =>
+			this.#reportGuardFailure(record, "ACP cancellation", error),
+		);
+		return abort;
 	}
 
 	/**
@@ -1746,9 +1791,10 @@ export class AcpAgent implements Agent {
 			);
 		});
 		try {
-			await Promise.race([record.session.abort({ reason: USER_INTERRUPT_LABEL }), timeout]);
+			await Promise.race([this.#abortForCancel(record), timeout]);
 		} catch (error) {
-			this.#reportGuardFailure(record, "ACP cancellation", error);
+			// The abort reports its guard failure itself; the barrier's waiters (a queued prompt) learn that the session closes.
+			if (isHistoryGuardFailure(error)) throw RequestError.resourceNotFound(record.protocolSessionId);
 			throw error;
 		} finally {
 			if (timer) clearTimeout(timer);
@@ -2092,7 +2138,7 @@ export class AcpAgent implements Agent {
 			mcpManager: undefined,
 			mcpRefreshChain: undefined,
 			pendingMcpStartupChunks: [],
-			pendingGuardFailures: [],
+			pendingErrorReports: [],
 			promptTurn: undefined,
 			promptQueue: { promise: Promise.resolve(), release: undefined },
 			liveMessageId: undefined,
@@ -2100,6 +2146,7 @@ export class AcpAgent implements Agent {
 			toolArgsById: new Map(),
 			extensionsConfigured: false,
 			closedError: undefined,
+			disposed: false,
 			promptEventHandlers: new Set(),
 			pendingPromptDispatches: [],
 			extensionUserMessageTasks: new Set(),
@@ -2132,6 +2179,12 @@ export class AcpAgent implements Agent {
 					tokensBefore: event.result?.tokensBefore,
 				},
 			};
+		} else if (event.type === "notice") {
+			const cause = "cause" in event ? event.cause : undefined;
+			if (event.level === "error" && isHistoryGuardFailure(cause)) {
+				this.#deliverErrorReport(record, { notice: event.message, cause });
+			}
+			return;
 		} else {
 			if (
 				record.lifetimeUpdatesReady &&
@@ -2160,9 +2213,7 @@ export class AcpAgent implements Agent {
 		const pending = record.pendingCompactionNotifications;
 		record.pendingCompactionNotifications = undefined;
 		for (const notification of pending ?? []) this.#deliverCompactionNotification(record, notification);
-		for (const message of record.pendingGuardFailures.splice(0)) {
-			this.#trackLifetimeDelivery(record, "guard_failure", this.#emitCommandOutput(record, message));
-		}
+		this.#drainErrorReports(record);
 	}
 
 	#trackLifetimeDelivery(record: ManagedSessionRecord, eventType: string, delivery: Promise<void>): void {
@@ -2437,10 +2488,10 @@ export class AcpAgent implements Agent {
 			record.promptTurn = undefined;
 		}
 		for (const failure of promptTurn.guardFailures) {
-			if (failure.error !== error)
-				this.#deliverGuardFailure(record, `${failure.work} failed: ${failure.error.message}`);
+			if (failure.error !== error) this.#deliverErrorReport(record, failure);
 		}
 		if (error !== undefined) {
+			markHistoryFailureReported(error);
 			promptTurn.reject(error);
 			return;
 		}
@@ -3679,9 +3730,7 @@ export class AcpAgent implements Agent {
 	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
 		record.closedError ??= RequestError.resourceNotFound(sessionId);
 		this.#sessions.delete(sessionId);
-		for (const message of record.pendingGuardFailures.splice(0)) {
-			this.#trackLifetimeDelivery(record, "guard_failure", this.#emitCommandOutput(record, message));
-		}
+		this.#drainErrorReports(record);
 		await this.#cancelPromptForClose(record);
 		await this.#disposeSessionRecord(record, ACP_SESSION_DROP_DISPOSE);
 	}
@@ -3700,6 +3749,8 @@ export class AcpAgent implements Agent {
 	}
 
 	async #disposeSessionRecord(record: ManagedSessionRecord, options: AgentSessionDisposeOptions): Promise<void> {
+		record.disposed = true;
+		this.#drainErrorReports(record);
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
 		record.pendingCompactionNotifications = undefined;
@@ -3715,7 +3766,7 @@ export class AcpAgent implements Agent {
 			await record.session.dispose(options);
 		} catch (error) {
 			logger.warn("Failed to dispose ACP session", { error });
-			this.#reportGuardFailure(record.closedError ? record : undefined, "ACP session disposal", error);
+			this.#reportGuardFailure(record, "ACP session disposal", error);
 		}
 	}
 
