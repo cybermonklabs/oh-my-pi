@@ -50,11 +50,14 @@ function assistantMessage(text: string) {
 	};
 }
 
-it("records nothing at the path a lost lease left when a rewrite there returns after the sibling's publish", async () => {
+/**
+ * A session on claims-on SQLite storage with one turn stored, its file, and the claim's `onLost`, which a heartbeat that
+ * finds another holder calls.
+ */
+async function claimedSession() {
 	const db = await openLeaseDb("sqlite", "sqlite");
 	cleanup.defer(() => db[Symbol.asyncDispose]());
 	const storage = await db.open();
-	// A heartbeat that finds another holder reports the loss through the claim's `onLost`.
 	const losses: Array<() => void> = [];
 	const claimSession = storage.claimSession?.bind(storage);
 	if (!claimSession) throw new Error("expected a store that claims sessions");
@@ -69,6 +72,11 @@ it("records nothing at the path a lost lease left when a rewrite there returns a
 	const source = manager.getSessionFile();
 	const loseLease = losses.at(-1);
 	if (!source || !loseLease) throw new Error("expected a claimed session file");
+	return { db, storage, manager, source, loseLease };
+}
+
+it("records nothing at the path a lost lease left when a rewrite there returns after the sibling's publish", async () => {
+	const { db, storage, manager, source, loseLease } = await claimedSession();
 
 	// The rewrite lands and reports; its call returns only when the test lets it, as a reply that came late does.
 	const writeLinesAtomic = storage.writeLinesAtomic.bind(storage);
@@ -120,5 +128,23 @@ it("records nothing at the path a lost lease left when a rewrite there returns a
 		.map(line => JSON.parse(line) as unknown);
 	expect(storedRecords).toEqual(JSON.parse(JSON.stringify([manager.getHeader(), ...manager.getEntries()])));
 	expect(manager.getExpectedFile()).toMatchObject({ path: sibling, size: Buffer.byteLength(stored) });
+	await manager.close();
+});
+
+it("expects no file at the sibling a lost lease moves the session to until the sibling's own publish confirms", async () => {
+	const { db, storage, manager, source, loseLease } = await claimedSession();
+
+	loseLease();
+	const sibling = manager.getSessionFile();
+	if (!sibling || sibling === source) throw new Error("expected the session to move to a sibling");
+	// The sibling's whole publish is queued: until the store confirms it, its first write must find no file there.
+	const queued = manager.getExpectedFile();
+	await storage.confirmWrites(sibling);
+	const confirmed = manager.getExpectedFile();
+
+	expect({ queued, confirmed }).toMatchObject({
+		queued: { path: sibling, size: null },
+		confirmed: { path: sibling, size: (await db.row(sibling))?.byteLen },
+	});
 	await manager.close();
 });

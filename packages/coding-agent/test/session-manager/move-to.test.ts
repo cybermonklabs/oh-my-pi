@@ -250,6 +250,56 @@ describe("SessionManager.moveTo", () => {
 		await session.close();
 	});
 
+	it("keeps the session's file when its rollback renames it back while another writer publishes at the old path", async () => {
+		const session = SessionManager.create(cwdA, path.join(testAgentDir, "custom"));
+		await session.ensureOnDisk();
+		const oldFile = session.getSessionFile()!;
+		const oldArtifacts = oldFile.slice(0, -6);
+		await fsp.mkdir(oldArtifacts);
+		await Bun.write(path.join(oldArtifacts, "1.bash.log"), "saved output");
+		const destinationDir = path.join(testAgentDir, "destination");
+		const destinationFile = path.join(destinationDir, path.basename(oldFile));
+		const rename = fs.promises.rename.bind(fs.promises);
+		const artifactSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+			if (from.toString() === oldArtifacts) {
+				throw Object.assign(new Error("artifact move denied"), { code: "EACCES" });
+			}
+			return rename(from, to);
+		});
+		// The rollback's rename back to the old path starts while another writer publishes a file of its own there,
+		// under that path's publish lock: a rename inside that publish is lost to the publish's own rename.
+		const other = new FileSessionStorage();
+		const sessionRenameSpy = spyOn(FileSessionStorage.prototype, "rename").mockImplementation(
+			function (this: FileSessionStorage, source, target, options) {
+				if (path.resolve(source) !== path.resolve(destinationFile))
+					return storageRename.call(this, source, target, options);
+				let rollback: Promise<void> | undefined;
+				const publish = other.renameSync.bind(other);
+				const publishSpy = spyOn(other, "renameSync").mockImplementation((staged, published) => {
+					rollback ??= storageRename.call(this, source, target, options);
+					publish(staged, published);
+				});
+				other.writeTextSync(oldFile, "theirs\n");
+				publishSpy.mockRestore();
+				return rollback ?? Promise.reject(new Error("the other writer published nothing"));
+			},
+		);
+		try {
+			await expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow();
+		} finally {
+			sessionRenameSpy.mockRestore();
+			artifactSpy.mockRestore();
+		}
+
+		expect({
+			kept: [oldFile, destinationFile].some(
+				file => fs.existsSync(file) && fs.readFileSync(file, "utf8").includes(session.getSessionId()),
+			),
+			theirs: fs.readFileSync(oldFile, "utf8"),
+		}).toEqual({ kept: true, theirs: "theirs\n" });
+		await session.close().catch(() => undefined);
+	});
+
 	it("retains the source when cross-device source cleanup fails", async () => {
 		const session = SessionManager.create(cwdA, path.join(testAgentDir, "custom"));
 		await session.ensureOnDisk();

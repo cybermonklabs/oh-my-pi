@@ -1616,6 +1616,33 @@ describe("a session's own writes keep the file its next write expects", () => {
 		}
 	});
 
+	it("sends a held transcript over another writer's byte-identical copy of the file its refused close left, renamed over it before the send read it", async () => {
+		using dir = TempDir.createSync("@omp-own-writes-");
+		const file = await paddedSession(dir);
+		const manager = await open(file, new FileSessionStorage());
+		const disk = installFullDisk(fpath => fpath === file);
+		try {
+			const answer = manager.appendMessage(assistant("an answer the store refuses"));
+			await expect(manager.close()).rejects.toThrow();
+			disk.full = false;
+			// The store holds the transcript as the close left it, in another file than the one the close measured.
+			renameOver(file, fs.readFileSync(file, "utf8"));
+			// A close that lands sends each transcript the store refused.
+			const other = SessionManager.create(dir.path(), dir.join("other"), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			other.appendMessage(assistant("another session's answer lands"));
+			await other.close();
+
+			expect({ holds: manager.holdsTranscript(), stored: recordedIds(file).includes(answer) }).toEqual({
+				holds: false,
+				stored: true,
+			});
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
+
 	it("reads nothing back at the writes after the republish of a write-conflict recovery", async () => {
 		using dir = TempDir.createSync("@omp-own-writes-");
 		const file = await paddedSession(dir);
@@ -1665,6 +1692,36 @@ describe("a session's own writes keep the file its next write expects", () => {
 			reads: conflictReads() - reads,
 			stored: recordedIds(manager.getSessionFile()!).includes(appended),
 		}).toEqual({ reads: 0, stored: true });
+	});
+
+	it("reads nothing back at the writes after ensureOnDisk() made the first write of a new session", async () => {
+		using dir = TempDir.createSync("@omp-own-writes-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		// A user turn alone does not create the file; ensureOnDisk() does.
+		manager.appendMessage(userTurn("before the session has a file"));
+		const file = manager.getSessionFile()!;
+		const reads = conflictReads();
+		await manager.ensureOnDisk();
+		const created = fs.existsSync(file);
+		const appended = manager.appendMessage(userTurn("appended after"));
+		await manager.flush();
+		const atAppend = conflictReads() - reads;
+		await manager.rewriteEntries();
+		await manager.close();
+
+		expect({
+			created,
+			atAppend,
+			reads: conflictReads() - reads,
+			stored: recordedIds(file).includes(appended),
+		}).toEqual({
+			created: true,
+			atAppend: 0,
+			reads: 0,
+			stored: true,
+		});
 	});
 
 	it("owes no republish after a rollback when nothing it wrote landed since the capture, so a same-content file renamed over the path is kept", async () => {
@@ -2118,4 +2175,39 @@ describe("a close that owes an in-place edit after a recovery took in another wr
 			});
 		});
 	}
+});
+
+describe("a title change the store refuses in its slot and in the whole rewrite that stands in for it", () => {
+	it("writes the title into the slot at close", async () => {
+		using dir = TempDir.createSync("@omp-title-refused-");
+		const file = await paddedSession(dir);
+		const storage = new FileSessionStorage();
+		const ours = await open(file, storage);
+		const refused: string[] = [];
+		const failure = (call: string): Error => {
+			refused.push(call);
+			return Object.assign(new Error(`EIO: synthetic ${call} failure`), { code: "EIO" });
+		};
+		// The title change's entry is appended; its write into the slot and the whole rewrite after it fail.
+		vi.spyOn(storage, "updateSessionTitle").mockImplementation(async () => {
+			throw failure("updateSessionTitle");
+		});
+		const publish = storage.writeLinesAtomic.bind(storage);
+		vi.spyOn(storage, "writeLinesAtomic").mockImplementation(async (fpath, lines, options) => {
+			if (!refused.includes("writeLinesAtomic")) throw failure("writeLinesAtomic");
+			return publish(fpath, lines, options);
+		});
+		await ours.setSessionName("renamed while the store refuses", "user").catch(() => undefined);
+		const closed = await ours.close().then(
+			() => "resolved",
+			() => "rejected",
+		);
+		const slot = JSON.parse(fs.readFileSync(file, "utf8").split("\n")[0]!) as { type?: string; title?: string };
+
+		expect({ refused, closed, slot: { type: slot.type, title: slot.title } }).toEqual({
+			refused: ["updateSessionTitle", "writeLinesAtomic"],
+			closed: "resolved",
+			slot: { type: "title", title: "renamed while the store refuses" },
+		});
+	});
 });

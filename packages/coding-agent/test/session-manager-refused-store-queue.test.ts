@@ -14,7 +14,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager, WRITE_CONFLICT_READ } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage, type SqlSessionStorageResult } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -123,6 +123,39 @@ describe("a session the store refused is sent again once another session's write
 		// The child appended nothing since the store came back.
 		expect(storedFile(file)).toEqual(heldIds(child));
 		await child.close();
+	});
+
+	it("a live session whose first write the store refused reads nothing back at its own writes after another session's close sends it", async () => {
+		const dir = tempDir();
+		const { disk, childDir } = subagentDisk(dir);
+		// A new session writes no file before its first answer.
+		const child = SessionManager.create(dir.path(), childDir);
+		const file = child.getSessionFile() as string;
+		disk.full = true;
+		// The answer makes the file's first write: a whole publish, which the store refuses.
+		child.appendMessage({ role: "user", content: "First: question", timestamp: Date.now() });
+		child.appendMessage(assistant("First: refused answer"));
+		const refused = !fs.existsSync(file);
+
+		disk.full = false;
+		const reads = SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0;
+		const parent = SessionManager.create(dir.path(), dir.join("main"));
+		parent.appendMessage(assistant("the parent's write lands"));
+		await parent.close();
+		const sent = storedFile(file).join() === heldIds(child).join();
+		child.appendMessage(assistant("First: answered after the send"));
+		await child.flush();
+		await child.rewriteEntries();
+		const held = heldIds(child).join();
+		const counted = (SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0) - reads;
+		await child.close();
+
+		expect({ refused, sent, reads: counted, stored: storedFile(file).join() === held }).toEqual({
+			refused: true,
+			sent: true,
+			reads: 0,
+			stored: true,
+		});
 	});
 
 	for (const refusal of ["read-only", "connection"] as const) {

@@ -683,6 +683,45 @@ describe("indexed entries that missed the backend while whole-journal publishes 
 	});
 });
 
+describe("an indexed whole publish the backend rejected", () => {
+	it("expects the file the store answers for afterwards, not the one its last confirmed write left", async () => {
+		const { backend, storage, manager, sessionFile } = await seededIndexedSession();
+		const snapshot = manager.captureState();
+		manager.appendMessage({ role: "user", content: "rolled back", timestamp: Date.now() });
+		await settle(manager, storage);
+		const confirmed = manager.getExpectedFile();
+		// The restore leaves no frontier for the restored entries, so the next turn goes out as a queued whole publish.
+		manager.restoreState(snapshot);
+		backend.failWrites = 1;
+		const before = backend.fullWriteCalls;
+		// The session reports the rejected publish once it has settled what it expects after it.
+		const reported = Promise.withResolvers<Error>();
+		manager.onPersistenceError(error => reported.resolve(error));
+		manager.appendMessage({ role: "user", content: "after the restore", timestamp: Date.now() });
+		await reported.promise;
+		const rejected = manager.getExpectedFile();
+		const storedSize = Buffer.byteLength(backend.files.get(sessionFile) ?? "", "utf8");
+		const publishes = backend.fullWriteCalls - before;
+
+		manager.appendMessage({ role: "user", content: "once the store accepts", timestamp: Date.now() });
+		await settle(manager, storage);
+		await manager.close();
+		const reopened = await reopenIndexed(backend, sessionFile);
+
+		expect({
+			confirmed: confirmed?.origin,
+			publishes,
+			rejected: { origin: rejected?.origin, size: rejected?.size, storedTime: typeof rejected?.storedTime },
+			turns: userTurnsOf(reopened.getBranch()),
+		}).toEqual({
+			confirmed: "write",
+			publishes: 1,
+			rejected: { origin: "read", size: storedSize, storedTime: "number" },
+			turns: ["before", "after the restore", "once the store accepts"],
+		});
+	});
+});
+
 describe("an indexed session started while the previous session's publish is still on the wire", () => {
 	it("keeps saving its turns after the previous session's publish confirms, while whole-journal publishes fail", async () => {
 		const backend = new FakeBackend();
