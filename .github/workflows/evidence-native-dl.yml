@@ -1,0 +1,90 @@
+# Does a page's download replace a file of the user in a WebKit tab, or in a Tern tab? omp's own browser tool at
+# 30a31728 on an Apple silicon Mac. Builds nothing. A push starts it, because GitHub dispatches only a workflow file
+# that ran before.
+name: evidence, downloads in WebKit and Tern tabs
+
+on:
+  push:
+    branches: [legion/INFRA-8093-evidence-native-dl]
+
+permissions:
+  contents: read
+
+# Both jobs run programs that are not ours.
+cache-mode: none
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tab:
+    name: ${{ matrix.kind }} tab (macos-15)
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [webkit, tern]
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      KIND: ${{ matrix.kind }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: kit
+          sparse-checkout: .github/evidence-native-dl
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 30a31728361e203c4042ebcd146f13985b7bc9be
+          path: fork
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: omp's packages, and the native addon published for the tree's version
+        working-directory: fork
+        run: |
+          bun install --frozen-lockfile
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/natives.tgz" https://registry.npmjs.org/@oh-my-pi/pi-natives-darwin-arm64/-/pi-natives-darwin-arm64-19.4.8.tgz
+          sum=$(openssl dgst -sha512 -binary "$RUNNER_TEMP/natives.tgz" | openssl base64 -A)
+          [ "$sum" = "szXZKbeXlxBoJReLzCtat6xnJtR6+NORDlHJFoHRPX65r4z7KIyhPM0GLr6bJamzDDCRtLw/vDdc1KjqL1FRfw==" ]
+          tar -xzf "$RUNNER_TEMP/natives.tgz" -C packages/natives/native --strip-components=1 package/pi_natives.darwin-arm64.node
+          cp ../kit/.github/evidence-native-dl/native-dl.ts packages/coding-agent/native-dl.ts
+          mkdir "$RUNNER_TEMP/cases"
+          sw_vers
+          echo "omp $(git rev-parse HEAD), bun $(bun --version)"
+      - name: The WebKit engine, and the cases
+        if: ${{ matrix.kind == 'webkit' }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/abkit.tgz" https://dl.stencil.so/builds/abkit/20261228-024435-a34e843/abkit-0.2.11-darwin-arm64.tar.gz
+          echo "cf7ec081eb2f3bdf7656fcbdfc41512a80f1dcd5add4cc3d7ce586817f5da3ca  $RUNNER_TEMP/abkit.tgz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/abkit.tgz" -C "$RUNNER_TEMP"
+          # A named engine is one that omp does not update.
+          export PI_BROWSER_WEBKIT_PATH="$RUNNER_TEMP/abkit"
+          echo "abkit 0.2.11, build 20261228-024435-a34e843: $(ls "$PI_BROWSER_WEBKIT_PATH" | paste -sd' ' -)"
+          bash kit/.github/evidence-native-dl/cases.sh "$PWD/fork" webkit "$RUNNER_TEMP"
+      - name: Tern, and the cases in a pane of its window
+        if: ${{ matrix.kind == 'tern' }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tern.zip" https://github.com/stencil-hq/tern/releases/download/v1.0.6/Tern-1.0.6-macos-arm64.zip
+          echo "80d427a65dc0b1ed3717a0f040043d5da18e40c4a926d5a2285198f06b7d2484  $RUNNER_TEMP/tern.zip" | shasum -a 256 -c -
+          ditto -x -k "$RUNNER_TEMP/tern.zip" "$RUNNER_TEMP"
+          tern="$RUNNER_TEMP/Tern.app/Contents/MacOS/tern"
+          codesign --verify --deep --strict "$RUNNER_TEMP/Tern.app" && "$tern" --version
+          # Without ABKit there, Tern draws its pages with the system's WKWebView.
+          ls -d ~/.o2/lib/abkit 2>/dev/null || echo "no ABKit is installed"
+          # The shell of the pane gets its environment from Tern, not from this step.
+          printf '#!/bin/bash\nexport PATH=%q\nexec bash %q %q tern %q\n' "$PATH" "$PWD/kit/.github/evidence-native-dl/cases.sh" "$PWD/fork" "$RUNNER_TEMP" > "$RUNNER_TEMP/pane.sh"
+          "$tern" -e /bin/bash "$RUNNER_TEMP/pane.sh" > "$RUNNER_TEMP/tern.log" 2>&1 &
+          window=$!
+          for _ in $(seq 900); do [ -e "$RUNNER_TEMP/exit" ] && break; kill -0 "$window" 2>/dev/null || break; sleep 1; done
+          cat "$RUNNER_TEMP/cases.log" || echo "EVIDENCE none: the pane never ran the cases"
+          echo "--- Tern's own output"; tail -n 60 "$RUNNER_TEMP/tern.log"
+          echo "--- its processes"; pgrep -fl Tern.app || echo none
+      - name: Every case has its line, and the control saved the page's file
+        if: ${{ !cancelled() }}
+        run: |
+          [ "$(cat "$RUNNER_TEMP/exit")" = 0 ]
+          [ "$(grep -ac '^EVIDENCE {' "$RUNNER_TEMP/cases.log")" = 7 ]
+          grep -a '^EVIDENCE {' "$RUNNER_TEMP/cases.log" | head -n 1 | grep -F '"new":["report.txt"],"requests":1' | grep -F "the page's report, request 1"
