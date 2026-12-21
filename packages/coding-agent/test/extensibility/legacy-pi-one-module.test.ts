@@ -7835,6 +7835,13 @@ describe("one legacy extension load evaluates each source file once", () => {
 						).toBe(record);
 					}
 				}
+				const selectedRecord = esmWalkFirst ? esmRecord : commonJsRecord;
+				for (const [reach, got] of [hostReaches[0], hostReaches[2]]) {
+					expect(
+						got,
+						`${noThirdRecord}: no load that tags shared.js is in flight, so host code's reaches of the plain path must get the record of ${first}'s load, which started first, itself, but ${reach} got ${observedObject(got, named)}; ${observed}`,
+					).toBe(selectedRecord);
+				}
 				for (const [reach, got] of hostReaches.slice(1)) {
 					expect(
 						sharedRecord(got),
@@ -8221,10 +8228,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 				loadUntaggedRecord(path.join(dir, "esm-user.ts")),
 			);
 			// Host code requires, then imports, the plain path again.
-			const { result: hostAgain, added: byHostAgain } = await counting("I111", async () => ({
-				required: hostRequire(shared),
-				imported: await hostImport(shared),
-			}));
+			const { result: required, added: byHostRequire } = await counting("I111", async () => hostRequire(shared));
+			const { result: imported, added: byHostImport } = await counting("I111", () => hostImport(shared));
+			const hostAgain = { required, imported };
 
 			const all = evaluations("I111").slice(start);
 			const heldRecord = held.pending.imported;
@@ -8286,9 +8292,13 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`${noThirdRecord}: host code's require of shared.js's plain path while held.ts's load held evaluated it; ${observed}`,
 			).toEqual([]);
 			expect(
-				byHostAgain,
-				`${packageDependency}: after esm-user.ts's load, whose walk counts shared.js as a package dependency, host code's require of shared.js's plain path must make the plain-path record and evaluate it once, as an ES module, and its import() must evaluate nothing; ${observed}`,
+				byHostRequire,
+				`${packageDependency}: after esm-user.ts's load, whose walk counts shared.js as a package dependency, host code's require of shared.js's plain path must make the plain-path record and evaluate it once, as an ES module; ${observed}`,
 			).toEqual(["es record"]);
+			expect(
+				byHostImport,
+				`${packageDependency}: after esm-user.ts's load, host code's import() of shared.js's plain path must get the plain-path record that its require made, and evaluate nothing; ${observed}`,
+			).toEqual([]);
 			expect([...commonJs.byLoad, ...commonJs.byReaches], "The CommonJS context evaluates once").toHaveLength(1);
 			expect([...esm.byLoad, ...esm.byReaches], "The earlier ES-own context evaluates once").toHaveLength(1);
 			expect(
@@ -8305,7 +8315,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				...esm.byReaches,
 				...byHeld,
 				...byPackageDependencyLoad,
-				...byHostAgain,
+				...byHostRequire,
+				...byHostImport,
 			]);
 			expect(
 				recordKind(hostDuring),
@@ -8315,20 +8326,25 @@ describe("one legacy extension load evaluates each source file once", () => {
 				before.includes(hostDuring),
 				`${unownedTagger}: host code's require of shared.js's plain path while held.ts's load, the one in flight that tags it, held at its await got a record that a reach got before the load started, not that load's; ${observed}`,
 			).toBe(false);
-			const plainRecord = sharedRecord(hostAgain.required);
+			const plainRecord = hostAgain.required;
 			expect(
-				sharedRecord(hostAgain.imported),
-				`${packageDependency}: after esm-user.ts's load, host code's import() of shared.js's plain path got ${described(hostAgain.imported)}, not the plain-path record that its require got; ${observed}`,
+				hostAgain.imported,
+				`${packageDependency}: after esm-user.ts's load, host code's import() of shared.js's plain path got ${described(hostAgain.imported)}, not the plain-path record itself that its require got; ${observed}`,
 			).toBe(plainRecord);
-			for (const [load, record] of [
-				["cjs-reach-user.ts's", hostRecord],
-				["esm-own-user.ts's", sharedRecord(esm.mod.imported)],
-				["held.ts's", sharedRecord(heldRecord)],
-				["esm-user.ts's", sharedRecord(packageDependencyLoad.imported)],
+			for (const [name, record] of [
+				["cjs-reach-user.ts's load's record", sharedRecord(commonJs.mod.imported)],
+				["host code's first record, the untagged CommonJS one", hostRecord],
+				["esm-own-user.ts's load's record", sharedRecord(esm.mod.imported)],
+				["held.ts's load's record", sharedRecord(heldRecord)],
+				["esm-user.ts's load's record", sharedRecord(packageDependencyLoad.imported)],
 			] as const) {
 				expect(
 					plainRecord,
-					`${packageDependency}: after esm-user.ts's load, host code's require of shared.js's plain path got ${load} load's record, not a plain-path record of its own; ${observed}`,
+					`${packageDependency}: after esm-user.ts's load, host code's require of shared.js's plain path got ${name}, not a plain-path record of its own; ${observed}`,
+				).not.toBe(record);
+				expect(
+					sharedRecord(plainRecord),
+					`${packageDependency}: after esm-user.ts's load, host code's require of shared.js's plain path got a module whose default is ${name}, not a plain-path record of its own; ${observed}`,
 				).not.toBe(record);
 			}
 		});
@@ -8439,11 +8455,18 @@ describe("one legacy extension load evaluates each source file once", () => {
 				all.length,
 				`${noThirdRecord}: the two reload: false loads may evaluate shared.js once each at most, and host code's reaches may not evaluate it; ${observed}`,
 			).toBeLessThanOrEqual(2);
-			for (const [reach, value] of hostReaches) {
+			for (const [entry, walked] of [
+				["cjs-reach-user.ts", commonJs],
+				["esm-own-user.ts", esm],
+			] as const) {
 				expect(
-					value,
-					`${noThirdRecord}: host code must get one record of shared.js across all its reaches, but ${reach} got another value than the file's CommonJS module.exports; ${observed}`,
-				).toBe(JSON.stringify(PRIMITIVE_MODULE_EXPORTS));
+					walked.host.required,
+					`${noThirdRecord}: host code must get one record of shared.js across all its reaches, but its require of the plain path after ${entry}'s walk got another value than the file's CommonJS module.exports itself; ${observed}`,
+				).toBe(PRIMITIVE_MODULE_EXPORTS);
+				expect(
+					walked.host.imported.default,
+					`${noThirdRecord}: host code must get one record of shared.js across all its reaches, but its import() of the plain path after ${entry}'s walk got a module whose default is not the file's CommonJS module.exports; ${observed}`,
+				).toBe(PRIMITIVE_MODULE_EXPORTS);
 			}
 			for (const [when, present] of plainEntries) {
 				expect(
@@ -8536,10 +8559,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 				required: callReach(packageUser, "requireShared"),
 			}));
 			// Host code requires, then imports, the plain path again.
-			const { result: hostAgain, added: byHostAgain } = await counting("I113", async () => ({
-				required: hostRequire(shared),
-				imported: await hostImport(shared),
-			}));
+			const { result: required, added: byHostRequire } = await counting("I113", async () => hostRequire(shared));
+			const { result: imported, added: byHostImport } = await counting("I113", () => hostImport(shared));
+			const hostAgain = { required, imported };
 
 			const all = evaluations("I113").slice(start);
 			const heldRecord = held.pending.imported;
@@ -8610,9 +8632,13 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`${noThirdRecord}: host code's require of shared.js's plain path while held.ts's load held evaluated it; ${observed}`,
 			).toEqual([]);
 			expect(
-				byHostAgain,
-				`${packageDependency}: after esm-package-user.ts's load, whose walk counts shared.js as a package dependency, host code's require of shared.js's plain path must make the plain-path record and evaluate it once, as an ES module, and its import() must evaluate nothing; ${observed}`,
+				byHostRequire,
+				`${packageDependency}: after esm-package-user.ts's load, whose walk counts shared.js as a package dependency, host code's require of shared.js's plain path must make the plain-path record and evaluate it once, as an ES module; ${observed}`,
 			).toEqual(["es record"]);
+			expect(
+				byHostImport,
+				`${packageDependency}: after esm-package-user.ts's load, host code's import() of shared.js's plain path must get the plain-path record that its require made, and evaluate nothing; ${observed}`,
+			).toEqual([]);
 			expect([...commonJs.byLoad, ...commonJs.byReaches], "The CommonJS context evaluates once").toHaveLength(1);
 			expect([...esm.byLoad, ...esm.byReaches], "The ES-own context evaluates once").toHaveLength(1);
 			expect(
@@ -8630,7 +8656,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				...byHeld,
 				...byPackageUserLoad,
 				...byPackageUserReaches,
-				...byHostAgain,
+				...byHostRequire,
+				...byHostImport,
 			]);
 			expect(
 				recordKind(hostDuring),
@@ -8656,20 +8683,25 @@ describe("one legacy extension load evaluates each source file once", () => {
 					`${promise}: in esm-package-user.ts's reload: false load, ${reach} got another shared.js record than its static import; ${observed}`,
 				).toBe(sharedRecord(packageUserImported));
 			}
-			const plainRecord = sharedRecord(hostAgain.required);
+			const plainRecord = hostAgain.required;
 			expect(
-				sharedRecord(hostAgain.imported),
-				`${packageDependency}: after esm-package-user.ts's load, host code's import() of shared.js's plain path got ${described(hostAgain.imported)}, not the plain-path record that its require got; ${observed}`,
+				hostAgain.imported,
+				`${packageDependency}: after esm-package-user.ts's load, host code's import() of shared.js's plain path got ${described(hostAgain.imported)}, not the plain-path record itself that its require got; ${observed}`,
 			).toBe(plainRecord);
-			for (const [load, record] of [
-				["cjs-reach-user.ts's", hostRecord],
-				["esm-own-user.ts's", sharedRecord(esm.mod.imported)],
-				["held.ts's", sharedRecord(heldRecord)],
-				["esm-package-user.ts's", sharedRecord(packageUserImported)],
+			for (const [name, record] of [
+				["cjs-reach-user.ts's load's record", sharedRecord(commonJs.mod.imported)],
+				["host code's first record, the untagged CommonJS one", hostRecord],
+				["esm-own-user.ts's load's record", sharedRecord(esm.mod.imported)],
+				["held.ts's load's record", sharedRecord(heldRecord)],
+				["esm-package-user.ts's load's record", sharedRecord(packageUserImported)],
 			] as const) {
 				expect(
 					plainRecord,
-					`${packageDependency}: after esm-package-user.ts's load, host code's require of shared.js's plain path got ${load} load's record, not a plain-path record of its own; ${observed}`,
+					`${packageDependency}: after esm-package-user.ts's load, host code's require of shared.js's plain path got ${name}, not a plain-path record of its own; ${observed}`,
+				).not.toBe(record);
+				expect(
+					sharedRecord(plainRecord),
+					`${packageDependency}: after esm-package-user.ts's load, host code's require of shared.js's plain path got a module whose default is ${name}, not a plain-path record of its own; ${observed}`,
 				).not.toBe(record);
 			}
 		});
