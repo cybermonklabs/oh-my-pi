@@ -466,16 +466,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		}
 
 		/**
-		 * The row below waits on no lock. The write is held before its fence (a
-		 * held claim's fence takes no lock before its read), so the taker's claim
-		 * meets no lock of the write, and the fence then reads the row the taker
-		 * committed; each of these statements took under 50 ms. The row's time
-		 * is two store start-ups, its writes and the tables' drop: at most 0.8 s
-		 * (median 0.3 s) in 90 runs with two trees on one server at a load
-		 * average of 200-385 on 288 cores, and at most 2.4 s in 40 runs beside
-		 * another tree's whole lease file at 312-474. Two of the reviewer's runs
-		 * under parallel load went past bun's 5 s default (MySQL, move), so the
-		 * margin is taken from those: 16 s, over three times 5 s.
+		 * Hold the write before any fence lock so the taker can commit before the
+		 * fence reads the new holder. The margin covers two store start-ups and
+		 * fixture cleanup on a loaded test host.
 		 */
 		const TAKEOVER_MID_WRITE_TIMEOUT_MS = 16_000;
 		for (const write of FENCED_WRITES) {
@@ -484,11 +477,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				async () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					let gate: GatedClient | undefined;
-					// On PostgreSQL an append's fence goes in its first round trip, with its opening: the append is held
-					// there, before that round trip opens its transaction.
-					const fence = new RegExp(
-						`(?:^|; )SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `,
-					);
+					// On PostgreSQL the fence's timeout setting precedes its first lock. For an append it
+					// goes in the opening's simple query, so the gate stops that entire round trip.
+					const fence =
+						adapter === "postgres"
+							? /(?:^|; )SET LOCAL lock_timeout = 2000(?:$|; )/
+							: new RegExp(`^SELECT holder FROM ${db.leaseTable} WHERE session_id = .* AND holder = `);
 					const owner = await db.open({
 						lease: STILL,
 						wrap: client => {
