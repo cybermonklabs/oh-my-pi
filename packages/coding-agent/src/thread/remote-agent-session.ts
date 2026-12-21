@@ -1330,6 +1330,12 @@ export class RemoteAgentSession implements AgentViewSession {
 		}
 	}
 
+	/** Bridge only: the home reports the session at rest after the events it sent before ({@link confirmed}). */
+	applySettled(): void {
+		if (this.#closed !== undefined) return;
+		this.#confirmed = this.#settled();
+	}
+
 	/** Bridge only: report a run-state transition to run-state subscribers. */
 	applyRunState(state: SessionRunState): void {
 		if (this.#closed !== undefined) return;

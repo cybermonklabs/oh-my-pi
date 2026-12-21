@@ -29,6 +29,7 @@
 // - "stop-stall": main's next abort or dispose of the session, whichever comes first, blocks this thread as "dispose"
 //   with `stall` does and then hangs; with `edit`, the session first edits its last answer in place in that same task,
 //   as "block" does.
+// - "relay-observation": the session emits an IRC relay observation, an event that changes nothing it stores.
 // - "adopt-hung-release": this worker adopts agent `id` with a release hook that never answers, as a run on this
 //   worker adopts its agent with the cleanup it holds (an isolated run's merge); with `crash`, the hook stops the
 //   worker instead.
@@ -60,7 +61,8 @@ export type SubagentSessionFault =
 	| { kind: "block"; file: string; stallMs: number; edit?: string }
 	| { kind: "stop-stall"; file: string; stallMs?: number; edit?: string }
 	| { kind: "adopt-hung-release"; file: string; id: string; crash?: boolean }
-	| { kind: "rewrite-crash"; file: string; edit?: string };
+	| { kind: "rewrite-crash"; file: string; edit?: string }
+	| { kind: "relay-observation"; file: string };
 
 export interface SubagentSessionFaultAnswer {
 	/** The session owes a rewrite a close writes (`SessionManager.closeOwesRewrite`). */
@@ -306,6 +308,16 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 			if (fault.edit !== undefined) editLastAnswer(manager, fault.edit);
 			crashAtRewriteOf = fault.file;
 			await manager.rewriteEntries();
+			return;
+		case "relay-observation":
+			sessionOf(fault.file)?.emitIrcRelayObservation({
+				role: "custom",
+				customType: "irc:relay",
+				content: "a relayed answer",
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			});
 			return;
 		case "begin-dispose":
 			sessionOf(fault.file)?.beginDispose();

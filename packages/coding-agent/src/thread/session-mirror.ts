@@ -358,6 +358,8 @@ export type SessionBridgeProtocol = {
 	messages: RpcMethod<[key: string, delta: SessionMessagesDelta], void>;
 	event: RpcMethod<[key: string, event: AgentSessionEvent], void>;
 	runState: RpcMethod<[key: string, state: SessionRunState], void>;
+	/** After the events sent before it, the session is at rest: no run in flight, not streaming, no change owed. */
+	settled: RpcMethod<[key: string], void>;
 	/**
 	 * Watch started: the full view state, and what main's entry list (kept across
 	 * watches) lacks; undefined when it is current.

@@ -213,6 +213,10 @@ export class SessionPublisher {
 	readonly #unsubscribeRunState: () => void;
 	readonly #unsubscribeIrcWakeHolds: () => void;
 	readonly #unsubscribeOwed: () => void;
+	/** The session reports a run in flight ({@link #onRunState}). */
+	#running = false;
+	/** An event went to main since the last {@link flush}, which then tells main whether the session settled. */
+	#eventSinceFlush = false;
 
 	constructor(session: AgentSession, bridge: SessionBridgeClient) {
 		this.session = session;
@@ -271,6 +275,14 @@ export class SessionPublisher {
 			this.#state = next;
 			if (changed) this.#bridge.remote.notify("patch", this.#key, patch);
 			if (this.#watched) this.#publishView();
+			// Main counts an event as a change of the session's until a later notice says it is at rest; a flush whose
+			// state changed nothing sends no patch, so a settled session says so after its events.
+			if (this.#eventSinceFlush) {
+				this.#eventSinceFlush = false;
+				if (!next.isStreaming && !next.transcriptOwed && !this.#running) {
+					this.#bridge.remote.notify("settled", this.#key);
+				}
+			}
 		} catch (error) {
 			logger.warn("SessionPublisher failed to publish state", { key: this.#key, error: String(error) });
 		}
@@ -339,6 +351,10 @@ export class SessionPublisher {
 		if (!tick || this.#scheduled) this.flush();
 		try {
 			this.#bridge.remote.notify("event", this.#key, toWireData(event));
+			if (!tick) {
+				this.#eventSinceFlush = true;
+				this.schedule();
+			}
 		} catch (error) {
 			logger.warn("SessionPublisher failed to forward an event", {
 				key: this.#key,
@@ -377,6 +393,7 @@ export class SessionPublisher {
 
 	#onRunState(state: SessionRunState): void {
 		if (this.#closed) return;
+		this.#running = state === "running";
 		this.flush();
 		this.#bridge.remote.notify("runState", this.#key, state);
 	}

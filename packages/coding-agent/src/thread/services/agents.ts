@@ -439,6 +439,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		messages: (bridge, key, delta) => bridge.session(key)?.applyMessages(delta),
 		event: (bridge, key, event) => bridge.session(key)?.applyEvent(event),
 		runState: (bridge, key, state) => bridge.session(key)?.applyRunState(state),
+		settled: (bridge, key) => bridge.session(key)?.applySettled(),
 		view: (bridge, key, state, entries) => bridge.session(key)?.applyView(state, entries),
 		viewPatch: (bridge, key, patch) => bridge.session(key)?.applyViewPatch(patch),
 		claimQueued: (bridge, key, ids) => bridge.session(key)?.claimQueued(ids) ?? [],

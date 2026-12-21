@@ -2578,4 +2578,45 @@ describe("subagent runs routed into pooled workers", () => {
 		},
 		TEST_TIMEOUT_MS,
 	);
+
+	it(
+		"records no unconfirmed change for a watched worker-homed subagent that settled after a turn and an event that changes nothing, when a kill's dispose stalls",
+		async () => {
+			setRemoteDisposeTimeoutForTests(500);
+			cleanups.push(() => setRemoteDisposeTimeoutForTests(undefined));
+			useSessionFaultWorkers();
+			const { ref, file, home, worker, mirror } = await ranOnWorker("WatchedKill");
+			const events: string[] = [];
+			mirror.subscribe(event => events.push(event.type));
+			const again = await runSubagentFollowUpTurn({
+				id: "WatchedKill",
+				agent: AGENT,
+				message: "again",
+				structured: false,
+				storeMaskCwd: cwd,
+			});
+			await sessionFault({ kind: "relay-observation", file });
+			await mirror.sessionManager.flush();
+			const confirmedBeforeKill = mirror.confirmed;
+			await sessionFault({ kind: "stop-stall", file });
+
+			const killed = await outcome(AgentLifecycleManager.global().release("WatchedKill", ref, { tombstone: true }));
+			await worker.ended;
+
+			expect({
+				again: again.output,
+				watched: events.includes("agent_end") && events.at(-1) === "irc_message",
+				confirmedBeforeKill,
+				killed,
+				parkError: ref.parkError,
+			}).toEqual({
+				again: "pong",
+				watched: true,
+				confirmedBeforeKill: true,
+				killed: "done",
+				parkError: `Subagent worker ${home} did not dispose agent session WatchedKill within 500ms`,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
 });
