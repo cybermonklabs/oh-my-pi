@@ -6,6 +6,10 @@
  * import of the file's plain path selects, which is the first load's. Each `import()` runs from the body while the
  * load evaluates it, and from a function that the body exported, called after both loads; one spells its specifier,
  * one computes it.
+ *
+ * A literal `import()` there of a file outside the graph resolves from the CommonJS file too, and gets what native Bun
+ * gives: with a JSON type, the file's asset that every typed import of it in the load shares; with no type, the file's
+ * untyped record, which the load's ES graph files share.
  */
 import { afterAll, describe, expect, it } from "bun:test";
 import assert from "node:assert/strict";
@@ -88,6 +92,65 @@ function evaluations(dir: string): number {
 	return Array.isArray(log) ? log.filter(entry => entry === dir).length : 0;
 }
 
+/**
+ * A graph CommonJS file whose literal `import()` calls name d.json, a file outside the graph, from the body and from a
+ * function it exported: with a JSON type, with options that only run time reads, and with no type. Each call settles to
+ * the file's value or to the error it rejects with. An ES graph file imports d.json statically with a JSON type, and
+ * another one with no type, so that no module imports it in two forms.
+ */
+const JSON_FILES = {
+	"package.json": JSON.stringify({ name: "commonjs-import-json", type: "module" }),
+	"d.json": '{ "version": 1 }\n',
+	"c.cjs": [
+		'const settle = reach => reach.then(m => m.default, error => error?.constructor?.name + ": " + error?.message);',
+		'const options = { with: { type: "json" } };',
+		'exports.typedAtLoad = settle(import("./d.json", { with: { type: "json" } }));',
+		'exports.typedLater = () => settle(import("./d.json", { with: { type: "json" } }));',
+		'exports.runtimeLater = () => settle(import("./d.json", options));',
+		'exports.untypedAtLoad = settle(import("./d.json"));',
+		'exports.untypedLater = () => settle(import("./d.json"));',
+	].join("\n"),
+	"typed.mjs": 'import typed from "./d.json" with { type: "json" };\nexport { typed };',
+	"untyped.mjs": 'import untyped from "./d.json";\nexport { untyped };',
+	"index.mjs": [
+		'import c from "./c.cjs";',
+		'import { typed } from "./typed.mjs";',
+		'import { untyped } from "./untyped.mjs";',
+		"export async function typedOutcome() {",
+		"	const atLoad = await c.typedAtLoad;",
+		"	const later = await c.typedLater();",
+		"	const runtime = await c.runtimeLater();",
+		"	return { value: atLoad, later: later === atLoad, runtime: runtime === atLoad, static: atLoad === typed };",
+		"}",
+		"export async function untypedOutcome() {",
+		"	const atLoad = await c.untypedAtLoad;",
+		"	const later = await c.untypedLater();",
+		"	return { value: atLoad, later: later === atLoad, static: atLoad === untyped, apart: atLoad !== (await c.typedAtLoad) };",
+		"}",
+		"export default function (pi) { void pi; }",
+	].join("\n"),
+};
+
+/** What the export `outcome` of JSON_FILES' index.mjs gives natively, and in a default and a `reload: false` load. */
+async function jsonOutcomes(outcome: "typedOutcome" | "untypedOutcome"): Promise<Record<string, unknown>> {
+	const twin = await nativeTwin(
+		await writePackage(JSON_FILES),
+		`const mod = await import("./index.mjs");\nconsole.log("OK " + JSON.stringify(await mod.${outcome}()));`,
+	);
+	const loads: Record<string, unknown> = {};
+	for (const [name, options] of [
+		["default", undefined],
+		["reload: false", { reload: false }],
+	] as const) {
+		const mod = await loadLegacyPiModule(path.join(await writePackage(JSON_FILES), "index.mjs"), options);
+		assert(isRecord(mod));
+		const reach = mod[outcome];
+		assert(typeof reach === "function");
+		loads[name] = await reach();
+	}
+	return { native: twin, ...loads };
+}
+
 describe("a relative import() in a graph CommonJS file of a load", () => {
 	it("gets the load's own record of a graph ES file, the static import's, from the body and from a function it exported, evaluated once per load, as native Bun gives one record", async () => {
 		const dir = await writePackage(FILES);
@@ -118,5 +181,21 @@ describe("a relative import() in a graph CommonJS file of a load", () => {
 			second: allSame,
 		});
 		expect(evaluations(dir), "e.mjs runs once in each load").toBe(2);
+	});
+});
+
+describe("a literal import() of a file outside the graph in a graph CommonJS file of a load", () => {
+	it("with a JSON type gets the file's asset, which a second typed import(), a runtime-options import() and an ES graph file's static typed import share, in a default and a reload: false load, as native Bun gives", async () => {
+		const asset = { value: { version: 1 }, later: true, runtime: true, static: true };
+		expect(await jsonOutcomes("typedOutcome")).toEqual({ native: asset, default: asset, "reload: false": asset });
+	});
+
+	it("with no type gets the file's untyped record, which a second import() and an ES graph file's static import share apart from the typed asset, in a default and a reload: false load, as native Bun gives", async () => {
+		const record = { value: { version: 1 }, later: true, static: true, apart: true };
+		expect(await jsonOutcomes("untypedOutcome")).toEqual({
+			native: record,
+			default: record,
+			"reload: false": record,
+		});
 	});
 });

@@ -5017,7 +5017,7 @@ function referencesWithImportedRequires(
  * Resolve the graph specifiers that cannot resolve from the bridge's generated
  * function: relative, absolute, `#imports` and bare `require()` calls, including those
  * through another graph file's `require`, and, for graph-owned CommonJS
- * sources, import specifiers.
+ * sources, import specifiers, also of a target that is no source file.
  */
 function resolveExtensionSpecifierTargets(
 	analysis: Pick<ExtensionSourceAnalysis, "references" | "importedCalls">,
@@ -5033,6 +5033,10 @@ function resolveExtensionSpecifierTargets(
 			resolved = resolveExtensionCommonJsRequire(reference.specifier, reference.base ?? importerPath, sources);
 		} else if (rewriteImports) {
 			resolved = resolveGraphImport(reference.specifier, importerPath);
+			if (resolved === null) {
+				const asset = nativeAssetTarget(reference.specifier, importerPath, null);
+				if (asset !== null && !hasSourceModuleExtension(asset)) resolved = asset;
+			}
 		}
 		if (!resolved) continue;
 		resolvedReferences.push({ ...reference, resolved });
@@ -5045,9 +5049,15 @@ function resolveExtensionSpecifierTargets(
  * family. A target outside the graph whose real path holds `?` keeps Bun's own
  * resolution: a `require()` keeps its written specifier, and an `import()`
  * names the file by its URL, whose `%3F` Bun does not cut as it cuts a path at
- * its first `?`.
+ * its first `?`. A relative `import()` of a file that is no source file, from
+ * a file that the load tags, gets the key that a typed import of the file
+ * gets, as an ES graph file's import gets it ({@link resolveImportInLoad}).
  */
-function pinSpecifiers(references: readonly ResolvedSpecifierReference[], tags: GraphSpecifierTags): SpecifierPin[] {
+function pinSpecifiers(
+	references: readonly ResolvedSpecifierReference[],
+	importerPath: string,
+	tags: GraphSpecifierTags,
+): SpecifierPin[] {
 	const load = tags.context;
 	const pins: SpecifierPin[] = [];
 	for (const reference of references) {
@@ -5063,11 +5073,20 @@ function pinSpecifiers(references: readonly ResolvedSpecifierReference[], tags: 
 		const keepsSpecifier =
 			(isAbsoluteOrFileUrlSpecifier(reference.specifier) && !tag && !rank) ||
 			(outsideAtQuestion && reference.kind === "require");
+		const assetKey =
+			reference.kind === "import" &&
+			physical !== null &&
+			!hasSourceModuleExtension(physical) &&
+			RELATIVE_SPECIFIER.test(reference.specifier) &&
+			!reference.specifier.includes("?") &&
+			load.taggedModules.has(importerPath)
+				? typedImportKey(load, physical)
+				: null;
 		const code = keepsSpecifier
 			? reference.specifier
 			: outsideAtQuestion
 				? toImportSpecifier(reference.resolved)
-				: toGraphRequireSpecifier(reference.resolved, tag, rank);
+				: (assetKey ?? toGraphRequireSpecifier(reference.resolved, tag, rank));
 		if (reference.runtimeImport && physical !== null) {
 			const replacement = runtimeImportPrefix(code, physical, load.rank);
 			pins.push({
@@ -5127,7 +5146,7 @@ function pinGraphCommonJsSource(
 	bindings: CommonJsBindings,
 	tags: GraphSpecifierTags,
 ): PinnedCommonJsSource {
-	const pins = pinSpecifiers(references, tags);
+	const pins = pinSpecifiers(references, modulePath, tags);
 	return {
 		source: applySourceEdits(source, [
 			...pins.flatMap(pin => pin.edits),
