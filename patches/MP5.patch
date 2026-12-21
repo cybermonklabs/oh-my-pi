@@ -1,0 +1,20 @@
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index c6ad251409..54bca48d08 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -18365,15 +18365,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 				`Cannot move session "${sessionFile}": a subagent of it is running and writes under "${dir}". Nothing was moved.`,
+ 			);
+ 		}
+-		const under = `${path.resolve(dir)}${path.sep}`;
+-		for (const ref of AgentRegistry.global().list()) {
+-			// The relocation detached the advisors' recorders: they write nothing until it is over.
+-			if (ref.kind === "advisor" || !ref.session || !ref.sessionFile) continue;
+-			if (!path.resolve(ref.sessionFile).startsWith(under)) continue;
+-			throw new SessionMoveRefusedError(
+-				`Cannot move session "${sessionFile}": the live agent "${ref.id}" writes its transcript "${ref.sessionFile}" under it. Nothing was moved.`,
+-			);
+-		}
+ 	}
+ 
+ 	// =========================================================================

@@ -1,0 +1,21 @@
+--- a/packages/coding-agent/src/thread/remote-agent-session.ts
++++ b/packages/coding-agent/src/thread/remote-agent-session.ts
+@@ -1044,18 +1044,6 @@
+ 		return this.#command("setWorkPoolYieldItems", items);
+ 	}
+ 
+-	/**
+-	 * Have the home worker write what the session's transcript owes while it stays open. A worker that is gone, or that
+-	 * does not answer within {@link OWED_TRANSCRIPT_WRITE_TIMEOUT_MS}, fails it: nothing proves the change was written.
+-	 */
+-	writeOwedTranscript(): Promise<void> {
+-		return withTimeout(
+-			this.#command("writeOwedTranscript"),
+-			OWED_TRANSCRIPT_WRITE_TIMEOUT_MS,
+-			`Subagent worker ${this.home} did not write what the session owes within ${OWED_TRANSCRIPT_WRITE_TIMEOUT_MS}ms`,
+-		);
+-	}
+-
+ 	/** Dispose on the home worker; a session that is already gone counts as disposed. */
+ 	async dispose(options?: AgentSessionDisposeOptions): Promise<void> {
+ 		if (this.#closed !== undefined) return;

@@ -1,0 +1,21 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..70b276225b 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -3812,7 +3812,6 @@ export class SessionManager {
+ 		let published: ExpectedFile | undefined;
+ 		const options = this.#expected.writeOptions(target, next => {
+ 			published = next;
+-			this.#adopt(next, "own", this.#revisionOf(body, target));
+ 		});
+ 		const landed = (proven?: ExpectedFile): ExpectedFile | undefined => {
+ 			const superseded = this.#storage.defersSyncPublish
+@@ -3820,7 +3819,7 @@ export class SessionManager {
+ 				: this.#diskEpoch !== epoch;
+ 			if (superseded || body.stamp.generation !== this.#entriesGeneration) return undefined;
+ 			if (proven) return proven;
+-			if (published) return published;
++			if (published) return this.#adopt(published, "own", this.#revisionOf(body, target)), published;
+ 			const next = this.#expected.unreported(this.#storage, target, body.bytes, true);
+ 			return this.#adopt(next, next.origin === "unknown" ? "unknown" : "own", this.#revisionOf(body, target))
+ 				? next

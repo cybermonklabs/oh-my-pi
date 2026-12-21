@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index ce2785952d..7888b86279 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -109,7 +109,7 @@ export interface SessionFileIdentity {
+  * otherwise refuse each write after a read.
+  */
+ export function namesFiles(storage: SessionStorage): boolean {
+-	return storage.identifySync !== undefined;
++	return true;
+ }
+ 
+ /**

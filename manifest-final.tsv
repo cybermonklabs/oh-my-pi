@@ -44,6 +44,10 @@ P09d	/legion/scratch/tmp/controls/patches/P09d.patch	test/session/write-conflict
 P09e	/legion/scratch/tmp/controls/patches/P09e.patch	test/session/write-conflict-recovery.test.ts	refuses another writer's publish at the source while a move across filesystems removes the source	
 P09f	/legion/scratch/tmp/controls/patches/P09f.patch	test/session/write-conflict-recovery.test.ts	refuses a move across filesystems whose source another writer changes in place during each copy	
 P09g	/legion/scratch/tmp/controls/patches/P09g.patch	test/session/write-conflict-recovery.test.ts	leaves the source as the other writer left it when a move of a session the load could not account for is refused	
+P06f	/legion/scratch/tmp/controls/patches/P06f.patch	test/session/storage-receipts.test.ts	gives a session that appends through its writer the file the append reported	
+P22e	/legion/scratch/tmp/controls/patches/P22e.patch	test/session/authoritative-repair-latch.test.ts	stays latched after later appends land when the repair's own write was refused	
+RESTORE1	/legion/scratch/tmp/controls/patches/RESTORE1.patch	test/session/sql-restore-after-lease-loss.test.ts	writes the session at the file a restore brought it back to after a lost lease, keeping the turn another store appended there \(sqlite\)	
+RESTORE1pg	/legion/scratch/tmp/controls/patches/RESTORE1.patch	test/session/sql-restore-after-lease-loss.test.ts	writes the session at the file a restore brought it back to after a lost lease, keeping the turn another store appended there \(postgres\)	pg
 # group B
 P23	/legion/scratch/tmp/controls/patches/P23.patch	test/session/sql-lease-loss-left-rewrite.test.ts	records nothing at the path a lost lease left when a rewrite there returns after the sibling's publish	
 P24a	/legion/scratch/tmp/controls/patches/P24a.patch	test/session/sql-move-superseded-rewrite.test.ts	records nothing for a rewrite that a publish queued during a move superseded	
@@ -109,10 +113,8 @@ P35	/legion/scratch/tmp/controls/patches/P35.patch	test/session/handover-reconci
 P63d	/legion/scratch/tmp/controls/patches/P63d.patch	test/session-manager-durable-frontier.test.ts	makes 0 whole write when it owes no change	
 P63e	/legion/scratch/tmp/controls/patches/P63e.patch	test/session-manager-durable-frontier.test.ts	makes 1 whole write when it owes a header change	
 P63f	/legion/scratch/tmp/controls/patches/P63f.patch	test/session/sql-close-owed-rewrite.test.ts	rejects a close whose owed whole write fails, with that failure	
-P64	/legion/scratch/tmp/controls/patches/P64.patch	test/session-manager-durable-frontier.test.ts	reads that file back and leaves both writers' entries in it|rejects when it cannot write the session whole there	
 removeCopy	/legion/scratch/tmp/controls/patches/removeCopy.patch	test/session/session-transcript-tree.test.ts	removes its own partial copy when an append fails, and leaves nothing beside it	
-P64b	/legion/scratch/tmp/controls/patches/P64b.patch	test/session/resume-tail-guard.test.ts	rejects recovery after peer rewrite and leaves the stored bytes and live identity unchanged	
-P64c	/legion/scratch/tmp/controls/patches/P64c.patch	test/session/resume-tail-store-mask.test.ts	keeps a stable-mask record through elision, a compaction stamp, usage completion, migrated entries and both carried-entry sources	
+P63g	/legion/scratch/tmp/controls/patches/P63g.patch	test/session/dispose-owed-rewrite.test.ts	writes the edit through AgentSession.dispose|writes the edit through the idle-TTL park|rejects AgentSession.dispose	
 # group F
 P71a	/legion/scratch/tmp/controls/patches/P71a.patch	test/session/move-session-live-subagent.test.ts	refuses to move while a (live session writes|subagent of the session runs)	
 P71b	/legion/scratch/tmp/controls/patches/P71b.patch	test/session/move-session-live-subagent.test.ts	starts a subagent spawned while the move runs under the directory the session has once it is over	
@@ -127,3 +129,9 @@ MP3	/legion/scratch/tmp/controls/patches/MP3.patch	test/session/move-session-liv
 MP4a	/legion/scratch/tmp/controls/patches/MP4a.patch	test/modes/controllers/move-command.test.ts	rolls a failed move back inside the relocation	
 MP4b	/legion/scratch/tmp/controls/patches/MP4b.patch	test/acp-builtins.test.ts	rolls a failed headless /move back inside the relocation	
 N6	/legion/scratch/tmp/controls/patches/N6.patch	test/task/structured-subagent-temp-lease-storage.test.ts	keeps the lease, where a later turn of the subagent saves, until the subagent is released	
+PARK1	/legion/scratch/tmp/controls/patches/PARK1.patch	test/session/dispose-owed-rewrite.test.ts	keeps an adopted subagent whose park cannot write what it owes live	
+MP5	/legion/scratch/tmp/controls/patches/MP5.patch	test/session/move-session-live-subagent.test.ts	refuses to move while a live session this process registers writes its transcript under it as SQL rows	
+MP6	/legion/scratch/tmp/controls/patches/MP6.patch	test/session/move-session-live-subagent.test.ts	moves the session it switched to while a kept-alive subagent of the session it left is still live	
+PARK2	/legion/scratch/tmp/controls/patches/PARK2.patch	test/thread/executor-routing.test.ts	worker-homed subagent (whose park cannot write|whose worker stops while it writes)	
+# group G
+PROV1	/legion/scratch/tmp/controls/patches/PROV1.patch	test/session/session-storage-config.test.ts	a provider that passes every argument on to the host's file storage	

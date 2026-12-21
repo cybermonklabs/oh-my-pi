@@ -11,3 +11,7 @@ MP3	/legion/scratch/tmp/controls/patches/MP3.patch	test/session/move-session-liv
 MP4a	/legion/scratch/tmp/controls/patches/MP4a.patch	test/modes/controllers/move-command.test.ts	rolls a failed move back inside the relocation	
 MP4b	/legion/scratch/tmp/controls/patches/MP4b.patch	test/acp-builtins.test.ts	rolls a failed headless /move back inside the relocation	
 N6	/legion/scratch/tmp/controls/patches/N6.patch	test/task/structured-subagent-temp-lease-storage.test.ts	keeps the lease, where a later turn of the subagent saves, until the subagent is released	
+PARK1	/legion/scratch/tmp/controls/patches/PARK1.patch	test/session/dispose-owed-rewrite.test.ts	keeps an adopted subagent whose park cannot write what it owes live	
+MP5	/legion/scratch/tmp/controls/patches/MP5.patch	test/session/move-session-live-subagent.test.ts	refuses to move while a live session this process registers writes its transcript under it as SQL rows	
+MP6	/legion/scratch/tmp/controls/patches/MP6.patch	test/session/move-session-live-subagent.test.ts	moves the session it switched to while a kept-alive subagent of the session it left is still live	
+PARK2	/legion/scratch/tmp/controls/patches/PARK2.patch	test/thread/executor-routing.test.ts	worker-homed subagent (whose park cannot write|whose worker stops while it writes)	

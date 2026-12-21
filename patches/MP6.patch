@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/subagent-start-gate.ts b/packages/coding-agent/src/session/subagent-start-gate.ts
+index d24355b835..0597de20bb 100644
+--- a/packages/coding-agent/src/session/subagent-start-gate.ts
++++ b/packages/coding-agent/src/session/subagent-start-gate.ts
+@@ -113,7 +113,7 @@ export function subagentRunsUnderway(session: object, dir: string): number {
+ 	const root = path.resolve(dir);
+ 	let underway = 0;
+ 	for (const [written, count] of counts) {
+-		if (written === root || written.startsWith(`${root}${path.sep}`)) underway += count;
++		underway += count;
+ 	}
+ 	return underway;
+ }

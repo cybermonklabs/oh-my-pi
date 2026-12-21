@@ -43,3 +43,7 @@ P09d	/legion/scratch/tmp/controls/patches/P09d.patch	test/session/write-conflict
 P09e	/legion/scratch/tmp/controls/patches/P09e.patch	test/session/write-conflict-recovery.test.ts	refuses another writer's publish at the source while a move across filesystems removes the source	
 P09f	/legion/scratch/tmp/controls/patches/P09f.patch	test/session/write-conflict-recovery.test.ts	refuses a move across filesystems whose source another writer changes in place during each copy	
 P09g	/legion/scratch/tmp/controls/patches/P09g.patch	test/session/write-conflict-recovery.test.ts	leaves the source as the other writer left it when a move of a session the load could not account for is refused	
+P06f	/legion/scratch/tmp/controls/patches/P06f.patch	test/session/storage-receipts.test.ts	gives a session that appends through its writer the file the append reported	
+P22e	/legion/scratch/tmp/controls/patches/P22e.patch	test/session/authoritative-repair-latch.test.ts	stays latched after later appends land when the repair's own write was refused	
+RESTORE1	/legion/scratch/tmp/controls/patches/RESTORE1.patch	test/session/sql-restore-after-lease-loss.test.ts	writes the session at the file a restore brought it back to after a lost lease, keeping the turn another store appended there \(sqlite\)	
+RESTORE1pg	/legion/scratch/tmp/controls/patches/RESTORE1.patch	test/session/sql-restore-after-lease-loss.test.ts	writes the session at the file a restore brought it back to after a lost lease, keeping the turn another store appended there \(postgres\)	pg

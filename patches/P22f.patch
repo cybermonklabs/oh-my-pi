@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index f046faf733..45bba33f2b 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -4701,8 +4701,6 @@ export class SessionManager {
+ 					]);
+ 				}
+ 			} while (this.#atomicRewriteDirty);
+-
+-			this.#clearDiskError();
+ 		} catch (error) {
+ 			if (error instanceof SessionPersistenceIndeterminateError) throw error;
+ 			throw this.#latchIndeterminate(operationError, [toError(error)]);

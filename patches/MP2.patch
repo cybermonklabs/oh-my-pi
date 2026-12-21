@@ -1,8 +1,10 @@
+diff --git a/packages/coding-agent/src/task/restore.ts b/packages/coding-agent/src/task/restore.ts
+index a8fdcc64d1..af5297f333 100644
 --- a/packages/coding-agent/src/task/restore.ts
 +++ b/packages/coding-agent/src/task/restore.ts
-@@ -269,7 +269,7 @@
- 			// of that directory holds it until the move is over, and until it ends it is a live child, which refuses one.
- 			const endRun = await startSubagentRun(session.sessionManager, signal);
+@@ -276,7 +276,7 @@ function registerRelaunch(
+ 				signal,
+ 			);
  			// Read once the gate let the run through: a move it waited out carried the transcript, and the record with it.
 -			const sessionFile = AgentRegistry.global().get(id)?.sessionFile;
 +			const sessionFile = ref.sessionFile;

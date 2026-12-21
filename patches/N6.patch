@@ -1,11 +1,13 @@
+diff --git a/packages/coding-agent/src/task/structured-subagent.ts b/packages/coding-agent/src/task/structured-subagent.ts
+index 626aaccf3b..a9abf93de1 100644
 --- a/packages/coding-agent/src/task/structured-subagent.ts
 +++ b/packages/coding-agent/src/task/structured-subagent.ts
-@@ -1342,7 +1342,7 @@
+@@ -1368,7 +1368,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
  					(completedSuccessfully || hasValidStructuredOutput)) ||
  				(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
  			const shouldCleanup = lease.temporary && !shouldRetainArtifacts;
 -			if (shouldCleanup && !released && agentId !== undefined && AgentLifecycleManager.global().has(agentId)) {
 +			if (shouldCleanup && !released && agentId !== undefined && false) {
- 				removeAtRelease = removeArtifacts;
+ 				leaseRelease?.removeAtRelease(lateCleanup);
  			} else if (shouldCleanup) {
  				if (lateCleanup) {

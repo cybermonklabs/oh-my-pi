@@ -1,0 +1,38 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index f046faf733..a9cd70490f 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -3769,7 +3769,6 @@ export class SessionManager {
+ 	 * ({@link #frontierMatchingSessionFile}). Returns whether it was taken.
+ 	 */
+ 	#adopt(next: ExpectedFile, how: AdoptHow, holds: number | undefined): boolean {
+-		if (!this.#holdsPath(next.path)) return false;
+ 		if (!this.#expected.adopt(next, how)) return false;
+ 		this.#heldRevision = holds;
+ 		this.#ownWriteUnchecked = how === "own";
+@@ -8521,7 +8520,7 @@ export class SessionManager {
+ 		if (sessionFile === undefined || !sameSessionKey(this.#storage, sessionFile, sessionPath)) {
+ 			await this.#drainAndCloseWriter();
+ 			try {
+-				await SessionManager.deleteSessionFile(sessionPath, this.#storage);
++				await SessionManager.deleteSessionFile(sessionPath, this.#storage, this.#deleteOptions());
+ 			} catch (err) {
+ 				if (!isEnoent(err)) throw err;
+ 			}
+@@ -8731,6 +8730,7 @@ export class SessionManager {
+ 	static async deleteSessionFile(
+ 		sessionPath: string,
+ 		storage: SessionStorage = defaultSessionStorage(),
++		options?: SessionStorageDeleteOptions,
+ 	): Promise<void> {
+ 		let release = (): void => {};
+ 		if (storage.acquireSessionClaim) {
+@@ -8746,7 +8746,7 @@ export class SessionManager {
+ 			}
+ 		}
+ 		try {
+-			await storage.deleteSessionWithArtifacts(sessionPath);
++			await storage.deleteSessionWithArtifacts(sessionPath, options);
+ 		} finally {
+ 			release();
+ 		}

@@ -1,11 +1,15 @@
+diff --git a/packages/coding-agent/src/registry/agent-lifecycle.ts b/packages/coding-agent/src/registry/agent-lifecycle.ts
+index 3af8edfdc6..4597bbddbc 100644
 --- a/packages/coding-agent/src/registry/agent-lifecycle.ts
 +++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
-@@ -483,8 +483,6 @@
+@@ -489,10 +489,6 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
  		// Its first run counts it as a live child of the session above it (runStructuredSubagent) until that run ends,
  		// so a move holding that session now refuses, and this count needs no wait at the start gate. Kept alive past
  		// that run, it writes its transcript there at any later turn: it counts on, with no break, until it parks or goes.
 -		const gate = ref.session && !this.#liveRuns.has(ref) ? startGateOwner(this.#registry, ref) : undefined;
--		if (gate) this.#liveRuns.set(ref, countSubagentRun(gate));
+-		if (gate) {
+-			this.#liveRuns.set(ref, countSubagentRun(gate, ref.sessionFile ? path.dirname(ref.sessionFile) : undefined));
+-		}
  	}
  
  	/**

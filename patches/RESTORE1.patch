@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 579850c56c..187724ba2d 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -4271,7 +4271,6 @@ export class SessionManager {
+ 			queued &&
+ 			error instanceof SessionWriteConflictError &&
+ 			this.#sessionFile &&
+-			path.resolve(this.#sessionFile) !== path.resolve(error.path) &&
+ 			this.#movedOffFrom.has(path.resolve(error.path))
+ 		) {
+ 			return this.#sessionFile;

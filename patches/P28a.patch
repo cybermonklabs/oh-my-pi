@@ -1,13 +1,15 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 8599aaa610..72c9578559 100644
 --- a/packages/coding-agent/src/session/session-manager.ts
 +++ b/packages/coding-agent/src/session/session-manager.ts
-@@ -6537,13 +6537,7 @@
+@@ -6540,13 +6540,7 @@ export class SessionManager {
  					return false;
  				}
  				try {
 -					await this.#storage.updateSessionTitle(
 -						sessionFile,
 -						maskTitleUpdate(update, this.storeMask()),
--						this.#expected.writeOptions(sessionFile, next => {
+-						this.#expected.writeOptions(this.#storage, sessionFile, next => {
 -							this.#adopt(next, "own", this.#heldRevision);
 -						}),
 -					);

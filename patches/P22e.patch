@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index f046faf733..fcb1a4e327 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -4651,7 +4651,6 @@ export class SessionManager {
+ 		this.#writer = undefined;
+ 		this.#diskTail = Promise.resolve();
+ 		this.#forceFileCreation = true;
+-		this.#oweRewrite();
+ 		this.#atomicRewriteFenceEpoch = epoch;
+ 		if (!this.#diskFailure) this.#diskFailure = operationError;
+ 		const repair = Promise.withResolvers<void>();

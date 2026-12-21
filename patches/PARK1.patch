@@ -1,0 +1,28 @@
+diff --git a/packages/coding-agent/src/registry/agent-lifecycle.ts b/packages/coding-agent/src/registry/agent-lifecycle.ts
+index 3af8edfdc6..79f0e9a26d 100644
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -679,23 +679,6 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 				// The session writes what it owes while it is whole: its dispose closes it only once it has torn the
+ 				// rest down, so a close that fails there leaves no live agent to keep. A write the store refuses keeps
+ 				// the agent live and adopted, with the failure on its record, and its next idle TTL tries again.
+-				if (session.writeOwedTranscript) {
+-					try {
+-						await session.writeOwedTranscript();
+-					} catch (error) {
+-						const reason = error instanceof Error ? error.message : String(error);
+-						this.#registry.setParkError(id, reason, ref);
+-						logger.error("AgentLifecycleManager.park: the session could not write what it owes; it stays live", {
+-							id,
+-							error: reason,
+-						});
+-						if (this.#adopted.get(id) === adopted) this.#armTimer(id, adopted);
+-						return;
+-					}
+-					if (cancelled) return;
+-					const current = this.#registry.get(id);
+-					if (current !== ref || current.session !== session || this.#adopted.get(id)?.ref !== ref) return;
+-				}
+ 				this.#registry.setParkError(id, undefined, ref);
+ 
+ 				// Commit: detach + parked *before* dispose so callers never see a

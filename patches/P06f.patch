@@ -1,0 +1,17 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..1b0d50e114 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -1571,12 +1571,6 @@ class FileSessionStorageWriter implements SessionStorageWriter {
+ 				this.#publishLock(
+ 					() => {
+ 						this.#writeNow(line, this.#reopenIfReplaced());
+-						const appendedTo = this.#appendingTo;
+-						if (appendedTo && this.#onAppended) {
+-							const size = fs.fstatSync(this.#fd).size;
+-							const { identity, expected } = appendedTo;
+-							this.#onAppended(mintExpectedFile("write", this.#fpath, size, identity, expected.titleSlot));
+-						}
+ 					},
+ 					() => this.#holdsLivePath(),
+ 				);
