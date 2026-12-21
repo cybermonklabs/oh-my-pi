@@ -832,8 +832,11 @@ interface WriterOptions {
 /** File storage whose writers run `replace` once, just before their next append takes the writer's lock. */
 class ReplacedBeforeAppend extends FileSessionStorage {
 	replace: (() => void) | undefined;
+	/** Writers opened so far. */
+	opens = 0;
 
 	override openWriter(fpath: string, options?: WriterOptions): SessionStorageWriter {
+		this.opens++;
 		const writer = super.openWriter(fpath, options);
 		const appendSync = writer.appendSync?.bind(writer);
 		if (appendSync) {
@@ -1719,7 +1722,7 @@ describe("what a session keeps of another writer's bytes while its own whole rew
 	});
 });
 
-describe("a session file deleted between the append's frontier check and its writer's open", () => {
+describe("a session file deleted after the append's frontier check, before its writer writes", () => {
 	it("republishes the whole session instead of latching a failure", async () => {
 		using dir = TempDir.createSync("@omp-deleted-before-open-");
 		const file = await paddedSession(dir);
@@ -1739,6 +1742,35 @@ describe("a session file deleted between the append's frontier check and its wri
 			failure: undefined,
 			stored: held,
 		});
+	});
+
+	it("republishes the whole session when the file is gone under a writer it holds open", async () => {
+		using dir = TempDir.createSync("@omp-deleted-under-open-writer-");
+		const file = await paddedSession(dir);
+		const storage = new ReplacedBeforeAppend();
+		const manager = await open(file, storage);
+		manager.appendMessage(userTurn("appended through the writer"));
+		await manager.flush();
+		const opensBefore = storage.opens;
+		let opensAtDelete: number | undefined;
+		// After the append's frontier check, before its writer takes its lock.
+		storage.replace = () => {
+			opensAtDelete = storage.opens;
+			fs.unlinkSync(file);
+		};
+		manager.appendMessage(userTurn("appended after the delete"));
+		await manager.flush();
+		const failure = manager.getPersistenceFailure();
+		const held = manager.getEntries().map(entry => entry.id);
+		const sessionFile = manager.getSessionFile()!;
+		await manager.close();
+
+		// The first record is the header.
+		expect({
+			deletedUnderOpenWriter: opensBefore > 0 && opensAtDelete === opensBefore,
+			failure,
+			stored: fs.existsSync(sessionFile) ? recordedIds(sessionFile).slice(1) : "no file",
+		}).toEqual({ deletedUnderOpenWriter: true, failure: undefined, stored: held });
 	});
 });
 
