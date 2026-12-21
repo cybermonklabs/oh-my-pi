@@ -1,0 +1,114 @@
+# Upstream's repaired vared_in_a_zpty_command_edits_on_the_pty without its wait for the printed line, on
+# Linux with zsh 5.9: it returns after the one quiet period that the old test had, and must fail. The
+# earlier form of this break kept a second quiet period, which outlasted the script's sleep.
+name: evidence, vared in a zpty without its wait at upstream (Linux)
+
+on:
+  push:
+    branches: [legion/INFRA-8093-evidence-r681d]
+
+permissions:
+  contents: read
+
+# The tests run with passwordless sudo and could read the job's token.
+cache-mode: none
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tests:
+    name: zle_pty, ${{ matrix.tree }} (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tree: upstream, base: 022f05f52cfd3a3806e356b32be47909061ff249 }
+    env:
+      TREE: ${{ matrix.tree }}
+      BASE: ${{ matrix.base }}
+      FILE: crates/shell/tests/zle_pty.rs
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: fork
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ matrix.tree == 'upstream' }}
+        with:
+          ref: ${{ matrix.base }}
+          path: upstream
+          persist-credentials: false
+      - name: The tree is its base and the repair
+        run: |
+          if [ "$TREE" = fork ]; then
+            diff <(git -C fork diff --name-only "$BASE" HEAD) \
+              <(printf '%s\n' .github/evidence-r681b/r681-up.patch .github/workflows/evidence-r681b.yml \
+                crates/shell/tests/pty_support/mod.rs "$FILE")
+          else
+            [ "$(git -C upstream rev-parse HEAD)" = "$BASE" ]
+            git -C upstream apply ../fork/.github/evidence-r681b/r681-up.patch
+          fi
+          echo "EVIDENCE $TREE: $(uname -sr), $(nproc) processors, base $BASE, $FILE is blob $(git hash-object "$TREE/$FILE")"
+      # As in sami-rust-test.yml: upstream's tests take the real zsh from /bin/zsh alone.
+      - name: Build zsh 5.9
+        run: |
+          sudo apt-get -q -o Acquire::Retries=5 update
+          sudo apt-get -q -o Acquire::Retries=5 install -y --no-install-recommends libncurses-dev
+          bash fork/.github/sami/fetch-verified.sh "zsh 5.9" "$RUNNER_TEMP/zsh-5.9.tar.xz" \
+            9b8d1ecedd5b5e81fbf1918e876752a7dd948e05c1a0dba10ab863842d45acd5 \
+            https://downloads.sourceforge.net/project/zsh/zsh/5.9/zsh-5.9.tar.xz \
+            https://deb.debian.org/debian/pool/main/z/zsh/zsh_5.9.orig.tar.xz
+          mkdir -p "$RUNNER_TEMP/zsh-build"
+          tar -xJf "$RUNNER_TEMP/zsh-5.9.tar.xz" -C "$RUNNER_TEMP/zsh-build"
+          cd "$RUNNER_TEMP/zsh-build/zsh-5.9"
+          # The runner has no controlling tty, so configure cannot probe tcsetpgrp.
+          ./configure --prefix="$HOME/zsh-ref" --enable-multibyte --with-tcsetpgrp
+          make -j "$(nproc)"
+          make install.bin install.modules install.fns
+          sudo ln -sfn "$HOME/zsh-ref/bin/zsh" /usr/bin/zsh
+      - name: Check zsh 5.9
+        run: |
+          version=$(/bin/zsh --version)
+          echo "EVIDENCE $TREE: $version"
+          case "$version" in "zsh 5.9 "*) ;; *) exit 1 ;; esac
+          /bin/zsh -fc 'zmodload zsh/zpty && zmodload zsh/zle'
+      - name: Toolchain (rust-toolchain.toml's channel, minimal profile)
+        run: |
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$TREE/rust-toolchain.toml" | head -n 1)
+          rustup toolchain install "$ch" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+      - name: Build the tests
+        id: build
+        working-directory: ${{ matrix.tree }}
+        run: cargo test -p omp-shell --test zle_pty --no-run
+      # Each form is one edit of the test's script. A failure that is wanted does not end this step.
+      - name: The one test with its script altered, with and without the repair
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: ${{ matrix.tree }}
+        timeout-minutes: 15
+        run: |
+          wrong=0 passes="ok. 1 passed; 0 failed" fails="FAILED. 0 passed; 1 failed"
+          cp "$FILE" "$RUNNER_TEMP/with.rs"
+          git show "$BASE:$FILE" > "$RUNNER_TEMP/without.rs"
+          form() { # EDIT with|without WANTED SED: run the test on that file after the edit
+            local result log=$RUNNER_TEMP/form.log
+            sed "$4" "$RUNNER_TEMP/$2.rs" > "$FILE"
+            [ "$(diff "$RUNNER_TEMP/$2.rs" "$FILE" | grep -c '^<')" = 1 ] || { echo "EVIDENCE $TREE, $1, $2 the repair: NOT ONE LINE EDITED"; wrong=1; return; }
+            cargo test -p omp-shell --test zle_pty -- --exact vared_in_a_zpty_command_edits_on_the_pty > "$log" 2>&1 || true
+            result=$(sed -n 's/^test result: //p' "$log")
+            case "$result" in "$3"*) result="$3 | AS EXPECTED" ;; *) result="${result:-no result} | NOT AS EXPECTED"; wrong=1 ;; esac
+            echo "EVIDENCE $TREE, $1, $2 the repair: $result"
+            sed -n '/panicked at/,/^note:/p; /^error/,$p' "$log"
+          }
+          once='s/pty.wait_screen_contains("st=", TIMEOUT)?;/if true { return Ok(()); }/'
+          for _ in 1 2 3; do form "no wait for the printed line" with "$fails" "$once"; done
+          cp "$RUNNER_TEMP/with.rs" "$FILE"
+          exit $wrong

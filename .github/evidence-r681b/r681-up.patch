@@ -1,0 +1,45 @@
+diff --git a/crates/shell/tests/pty_support/mod.rs b/crates/shell/tests/pty_support/mod.rs
+index 7889db8..37b0416 100644
+--- a/crates/shell/tests/pty_support/mod.rs
++++ b/crates/shell/tests/pty_support/mod.rs
+@@ -547,7 +547,9 @@ impl Pty {
+ 	/// Once the shell has read the keys, a request goes to the FIFO. ZLE
+ 	/// serves `zle -F` handlers only while it waits for a key and none is
+ 	/// typed, so the answer comes after the work the keys started (a
+-	/// completion function, a command line) and its output.
++	/// completion function, a command line) and its output. A `zpty` command
++	/// inherits the handler and must remove it first (`zle -F $_zle_sync_fd`),
++	/// or its own line editor can take the request.
+ 	///
+ 	/// # Errors
+ 	///
+diff --git a/crates/shell/tests/zle_pty.rs b/crates/shell/tests/zle_pty.rs
+index 56fa04d..3a42f19 100644
+--- a/crates/shell/tests/zle_pty.rs
++++ b/crates/shell/tests/zle_pty.rs
+@@ -170,10 +170,22 @@ fn vared_edits_a_parameter() {
+ /// shell sleeps meanwhile.
+ #[test]
+ fn vared_in_a_zpty_command_edits_on_the_pty() {
+-	let rc = "zmodload zsh/zpty\ncap() { zpty v 'vared -c x; print -r -- \"got:$x:end\"'; zpty -w \
+-	          v $'typed\\r'; sleep 0.5; zpty -r -m v out '*:end*'; print -r -- st=$? \
++	let rc = "zmodload zsh/zpty\ncap() { zpty v 'vared -c x; print -r -- \"got:${x}:end\"'; zpty \
++	          -w v $'typed\\r'; sleep 0.5; zpty -r -m v out '*:end*'; print -r -- st=$? \
+ 	          ${${out##*got:}%%:end*}; zpty -d v }\n";
+-	same(rc, |pty| keys(pty, "cap\r"));
++	let (ours, real) = match screens(rc, |pty| {
++		keys(pty, "cap\r")?;
++		// The script sleeps for longer than `keys` waits for output.
++		pty.wait_screen_contains("st=", TIMEOUT)?;
++		pty.settle(QUIET, TIMEOUT)
++	}) {
++		Ok(s) => s,
++		Err(e) => panic!("pty session failed: {e}"),
++	};
++	assert!(ours.contains("st=0 typed"), "{ours}");
++	if let Some(real) = real {
++		assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
++	}
+ }
+ 
+ /// A byte read past a key sequence (`^X` bound, `^Xe` not) is pushed back
