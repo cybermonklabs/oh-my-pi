@@ -22436,7 +22436,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		this.#disconnectFromAgent();
+		const disconnectGeneration = this.#disconnectFromAgent();
+		// Whichever session a failure leaves live must still save its messages.
+		using _reconnect = { [Symbol.dispose]: () => this.#reconnectToAgent(disconnectGeneration) };
 		await this.abort({ goalReason: "internal" });
 		await this.#sessionBeforeSwitchReconciler?.();
 

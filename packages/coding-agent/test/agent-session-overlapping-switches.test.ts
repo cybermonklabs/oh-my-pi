@@ -2,6 +2,7 @@
  * Session switches can be requested while an earlier one is pending (e.g. while its owner is asked whether to
  * change directory); a refused switch restores the session it started from. Overlapping switches must leave a
  * state one of them chose, and a message must reach only the live session's transcript, once, without hanging.
+ * A switch that fails must leave the session it started from live and saved.
  */
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -26,7 +27,7 @@ function createSession(): AgentSession {
 	return createTestSession({ mock: NOTED, sessionManager: "persisted", agent: { convertToLlm } }).session;
 }
 
-function mentions(session: AgentSession, text: string): number {
+function mentions(session: Pick<AgentSession, "messages">, text: string): number {
 	return session.messages.filter(message => JSON.stringify(message).includes(text)).length;
 }
 
@@ -254,4 +255,23 @@ describe("overlapping session switches", () => {
 		await expect(starting).rejects.toThrow("disposed before this session transition could run");
 		expect(target.sessionManager.getSessionFile()).toBe(sessionFile);
 	}, 30_000);
+});
+
+it("saves the next turn in the session that stays after a failed switch to another session", async () => {
+	const session = createSession();
+	await session.prompt("before the failure");
+	await session.waitForIdle();
+	const file = session.sessionFile!;
+	const other = await createSessionFile("other");
+	spyOn(session.sessionManager, "flush").mockRejectedValueOnce(new Error("no space left on device"));
+
+	await expect(session.switchSession(other)).rejects.toThrow("no space left on device");
+	await session.prompt("after the failure");
+	await session.waitForIdle();
+	await session.sessionManager.flush();
+
+	expect(session.sessionFile).toBe(file);
+	const saved = (await SessionManager.open(file)).buildSessionContext();
+	expect(saved.messages.map(message => message.role)).toEqual(["user", "assistant", "user", "assistant"]);
+	expect(mentions(saved, "after the failure")).toBe(1);
 });
