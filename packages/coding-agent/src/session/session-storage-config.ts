@@ -154,7 +154,8 @@ const OPTIONAL_STORAGE_METHODS = {
 	confirmWrites: true,
 	existsConfirmedSync: true,
 	writeLinesSync: true,
-	readStoredSize: true,
+	readStoredStat: true,
+	identifySync: true,
 	refresh: true,
 	load: true,
 	isLoaded: true,
@@ -187,6 +188,7 @@ const OPTIONAL_STORAGE_METHODS = {
 	sessionClaimHolder: true,
 	retargetWriterClaim: true,
 	releaseHeldClaims: true,
+	sessionClaimConfirmed: true,
 	deleteSessionWithArtifactsIf: true,
 	waitForAppendAdmission: true,
 } satisfies Record<OptionalStorageMethod, true>;
