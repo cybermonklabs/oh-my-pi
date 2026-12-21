@@ -16,6 +16,7 @@ import {
 	IndexedSessionStorage,
 	type SessionStorageFullRead,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	absentExpectedFile,
 	type ExpectedFile,
@@ -314,6 +315,31 @@ describe("file storage reports each change of a session file under the publish l
 		).toThrow(SessionWriteConflictError);
 		expect(readIfPresent(file)).toBe(theirs);
 		expect(reports).toEqual([]);
+	});
+
+	it("gives a session that appends through its writer the file the append reported: the same file, at its identity and new size", async () => {
+		const manager = SessionManager.create(dir, dir, storage, { suppressBreadcrumb: true });
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected a session file");
+		const before = storage.identifySync(file);
+
+		manager.appendMessage({ role: "user", content: "appended through the writer", timestamp: 1 });
+		await manager.flush();
+		const after = storage.identifySync(file);
+		const expected = manager.getExpectedFile();
+		await manager.close();
+
+		// An append leaves the file the path held there, longer.
+		expect({
+			appended: after.identity === before.identity && after.size > before.size,
+			identified: after.identity !== "",
+			expected: expected && fields(expected),
+		}).toEqual({
+			appended: true,
+			identified: true,
+			expected: { origin: "write", path: file, size: after.size, identity: after.identity, titleSlot: true },
+		});
 	});
 
 	it("creates no file while another writer holds the path's publish lock", () => {
