@@ -25,6 +25,7 @@ import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
 import { isSilentAbort } from "../session/messages";
 import { SessionExclusiveStopError } from "../session/session-manager";
+import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../session/storage-user-warnings";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
@@ -188,9 +189,12 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		}
 		await stdout.drained();
 	});
+	// The storage provider's warnings go to stderr: stdout is the answer (or the JSON stream).
+	const detachStorageWarnings = attachStorageUserWarnings(writeStorageWarningToStderr);
 	try {
 		return await runPrintModeCore(session, options, stdout, () => signalReason !== undefined);
 	} finally {
+		detachStorageWarnings();
 		cancelSignalTeardown();
 	}
 }

@@ -3781,7 +3781,7 @@ function blobSha256(data: Uint8Array): string {
 }
 
 /** This machine's copy of the blob `hash`, when its local blob store holds bytes that hash to it. */
-async function localBlob(hash: string): Promise<Buffer | null> {
+export async function localBlob(hash: string): Promise<Buffer | null> {
 	try {
 		const data = Buffer.from(await Bun.file(path.join(getBlobsDir(), hash)).arrayBuffer());
 		return blobSha256(data) === hash ? data : null;
