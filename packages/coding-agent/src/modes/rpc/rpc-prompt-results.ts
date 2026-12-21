@@ -4,9 +4,9 @@
  * Every accepted `prompt`/`abort_and_prompt` that is not answered synchronously
  * with `data.agentInvoked: false` gets exactly one `prompt_result` frame, emitted
  * once all work the prompt caused has settled: immediately for local-only slash
- * commands and failures, or after the terminal `agent_end` of the run the prompt
- * started or joined. Hosts correlate on the command `id` instead of inferring
- * ownership of an `agent_end` that carries no prompt identity.
+ * commands and failures, or at the yield of the run the prompt started or
+ * joined. Hosts correlate on the command `id` instead of inferring ownership
+ * of an `agent_end` that carries no prompt identity.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -32,13 +32,18 @@ interface RunOutcome {
 interface OpenPrompt {
 	/** `agent_start` count at acceptance; a later start begins a run this prompt may own. */
 	startsAtBegin: number;
-	/** Outcome of the first run started after acceptance, once the agent yielded it. */
+	/** `null` until an owned scheduled run requests admission; absent for legacy correlation. */
+	admission?: { id: string; granted: boolean; started: boolean } | null;
+	queuedInput?: readonly AgentMessage[];
 	ownOutcome?: RunOutcome;
-	/** Settled while another run was live: reported at the next yield that leaves nothing queued. */
 	waiting: boolean;
-	/** The cost gate's latest refusal at acceptance; a newer one refused this prompt before dispatch. */
 	refusalAtBegin: CostCapRefusal | undefined;
 }
+
+type PromptResultSession = SessionSettleState & {
+	readonly queuedInputCount: number;
+	isQueuedPromptPending(input: readonly AgentMessage[]): boolean | undefined;
+};
 
 /**
  * Correlates accepted prompts with the run that carries their work and emits
@@ -49,15 +54,16 @@ interface OpenPrompt {
  * session later (see {@link RpcSessionSettleWatcher}), which `sessionSettled`
  * on the frame reports.
  *
- * A prompt dispatched as a fresh turn owns the first run that starts after it
- * was accepted, so a late `agent_end` from an earlier run never settles it. A
- * prompt queued into a live run (steer/follow-up) resolves while that run
- * streams and reports at the first yield after its message left the queue.
+ * Fresh turns that use admission own the start with their exact attempt ID
+ * and its recovery continuations. Ungated turns own the first run that
+ * starts after acceptance. A prompt queued into a live run (steer/follow-up)
+ * reports at the first yield after its message left the queue.
  */
 export class RpcPromptResults {
 	#agentStarts = 0;
+	#runPromptAdmissionId: string | undefined;
 	#open = new Map<RpcPromptTicket, OpenPrompt>();
-	readonly #session: SessionSettleState;
+	readonly #session: PromptResultSession;
 	readonly #output: (frame: RpcPromptResultFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
 	readonly #costCapRefusal: (() => CostCapRefusal | undefined) | undefined;
@@ -72,7 +78,7 @@ export class RpcPromptResults {
 	 *   dispatch): no `agent_end` follows, so the host re-checks session settlement here.
 	 */
 	constructor(
-		session: SessionSettleState,
+		session: PromptResultSession,
 		output: (frame: RpcPromptResultFrame) => void,
 		scheduledTurn?: RpcScheduledTurnProbe,
 		hooks?: { costCapRefusal?: () => CostCapRefusal | undefined; settledWithoutRun?: () => void },
@@ -95,6 +101,69 @@ export class RpcPromptResults {
 		return ticket;
 	}
 
+	/** Bind a direct prompt before it waits for a turn permit. */
+	bindAdmissionAttempt(ticket: RpcPromptTicket, id: string): void {
+		const open = this.#open.get(ticket);
+		if (!open) return;
+		open.admission = { id, granted: false, started: false };
+		// An unrelated run may already have yielded during dispatch preprocessing.
+		open.ownOutcome = undefined;
+	}
+
+	markQueued(ticket: RpcPromptTicket, input: readonly AgentMessage[]): void {
+		const open = this.#open.get(ticket);
+		if (!open || this.#session.isQueuedPromptPending(input) === undefined) return;
+		open.queuedInput = input;
+		open.ownOutcome = undefined;
+	}
+
+	withdrawQueuedPrompt(input: AgentMessage): void {
+		let withdrawn = false;
+		for (const [ticket, open] of this.#open) {
+			if (!open.queuedInput?.includes(input)) continue;
+			this.#report(ticket, true, { status: "aborted" });
+			withdrawn = true;
+		}
+		if (withdrawn) this.#settledWithoutRun?.();
+	}
+
+	markAdmitted(ticket: RpcPromptTicket): void {
+		const open = this.#open.get(ticket);
+		if (!open?.admission) return;
+		open.admission.granted = true;
+		// A refusal while another run had the permit does not belong to this prompt.
+		open.refusalAtBegin = this.#costCapRefusal?.();
+	}
+
+	/** A builtin scheduled its own gated run; no other run may settle this ticket. */
+	waitForScheduledRun(ticket: RpcPromptTicket): void {
+		const open = this.#open.get(ticket);
+		if (!open) return;
+		if (open.admission && open.ownOutcome) {
+			this.#report(ticket, true, open.ownOutcome);
+			return;
+		}
+		if (open.admission === undefined) {
+			open.admission = null;
+			open.ownOutcome = undefined;
+		}
+		open.waiting = true;
+	}
+
+	/** The scheduled producer stopped without a yield of its own. */
+	settleScheduledRunWithoutYield(ticket: RpcPromptTicket, error?: string): void {
+		const open = this.#open.get(ticket);
+		if (!open) return;
+		const outcome: RunOutcome | undefined =
+			error === undefined
+				? open.admission?.granted
+					? this.#costCapOutcome(open.refusalAtBegin)
+					: undefined
+				: { status: "error", error: { message: error, retryable: false } };
+		this.#report(ticket, true, outcome ?? { status: "aborted" });
+		this.#settledWithoutRun?.();
+	}
+
 	/** Drop a ticket whose command was rejected before it was accepted (no `prompt_result` is owed). */
 	discard(ticket: RpcPromptTicket): void {
 		this.#open.delete(ticket);
@@ -102,20 +171,27 @@ export class RpcPromptResults {
 
 	/**
 	 * The prompt's work reached the agent (dispatched or queued). Reports now if
-	 * its own run already settled, otherwise at the next terminal `agent_end`.
+	 * its own run already yielded, otherwise when that work yields.
 	 */
 	settle(ticket: RpcPromptTicket): void {
 		const open = this.#open.get(ticket);
 		if (!open) return;
 		if (open.ownOutcome) {
 			this.#report(ticket, true, open.ownOutcome);
-		} else if (this.#session.isStreaming || this.#agentStarts > open.startsAtBegin) {
+		} else if (
+			open.queuedInput !== undefined ||
+			(open.admission !== undefined
+				? open.admission?.started
+				: this.#session.isStreaming || this.#agentStarts > open.startsAtBegin)
+		) {
 			// Queued into a live run, or its own run paused for agent-owned follow-up work (e.g. a retry).
 			open.waiting = true;
 		} else {
-			// Idle with no run since acceptance: the cost gate refused the prompt, or an
-			// abort won the race before dispatch.
-			this.#report(ticket, true, this.#costCapOutcome(open.refusalAtBegin) ?? { status: "aborted" });
+			const refusal =
+				open.admission === undefined || open.admission?.granted
+					? this.#costCapOutcome(open.refusalAtBegin)
+					: undefined;
+			this.#report(ticket, true, refusal ?? { status: "aborted" });
 			this.#settledWithoutRun?.();
 		}
 	}
@@ -141,7 +217,9 @@ export class RpcPromptResults {
 			// A prompt with no run started since it was accepted was not detached: a
 			// command still running (for example the extension command that made the
 			// change) keeps its ticket for the run it starts in the new session.
-			else if (this.#agentStarts > open.startsAtBegin) open.ownOutcome ??= { status: "aborted" };
+			else if (open.admission !== undefined ? open.admission?.started : this.#agentStarts > open.startsAtBegin) {
+				open.ownOutcome ??= { status: "aborted" };
+			}
 		}
 	}
 
@@ -150,19 +228,54 @@ export class RpcPromptResults {
 		if (event.type === "agent_start") {
 			this.#agentStarts++;
 			this.#refusalAtRunStart = this.#costCapRefusal?.();
+			const admissionId = event.continuationOfAdmissionAttemptId ?? event.admissionAttemptId;
+			this.#runPromptAdmissionId = admissionId;
+			if (admissionId !== undefined) {
+				for (const open of this.#open.values()) {
+					if (open.admission?.id === admissionId) open.admission.started = true;
+				}
+			}
 			return;
 		}
-		if (event.type !== "agent_end" || this.#open.size === 0) return;
+		if (event.type === "agent_continuation_joined") {
+			for (const open of this.#open.values()) {
+				if (open.admission?.id === event.admissionAttemptId) {
+					open.admission.id = event.continuationOfAdmissionAttemptId;
+				}
+			}
+			return;
+		}
+		if (event.type === "agent_continuation_cancelled") {
+			for (const [ticket, open] of this.#open) {
+				if (open.admission?.id !== event.continuationOfAdmissionAttemptId || !open.admission.started) continue;
+				if (open.waiting) this.#report(ticket, true, { status: "aborted" });
+				else open.ownOutcome ??= { status: "aborted" };
+			}
+			this.#settledWithoutRun?.();
+			return;
+		}
+		if (event.type !== "agent_end") return;
+		const admissionId = this.#runPromptAdmissionId;
+		this.#runPromptAdmissionId = undefined;
+		if (this.#open.size === 0) return;
 		// Older sessions omit `yielded`; only their terminal ends were yields.
 		if (!(event.yielded ?? event.isTerminal !== false)) return;
 		// A request the cost gate refused during this run is its outcome, whatever message ended it.
 		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
-		// A still-queued steer/follow-up has not been read by the agent yet.
-		const queueDrained = this.#session.queuedMessageCount === 0;
+		// An unconsumed batch holds its own result, not a different pending start.
+		const queueDrained = this.#session.queuedInputCount === 0;
 		for (const [ticket, open] of this.#open) {
+			if (open.admission !== undefined) {
+				if (admissionId === undefined || open.admission?.id !== admissionId) continue;
+				if (open.waiting) this.#report(ticket, true, outcome);
+				else open.ownOutcome ??= outcome;
+				continue;
+			}
+			const pending = open.queuedInput && this.#session.isQueuedPromptPending(open.queuedInput);
+			if (pending === true) continue;
 			if (open.waiting) {
-				if (queueDrained) this.#report(ticket, true, outcome);
-			} else if (!open.ownOutcome && this.#agentStarts > open.startsAtBegin) {
+				if (pending === false || queueDrained) this.#report(ticket, true, outcome);
+			} else if (!open.ownOutcome && (pending === false || this.#agentStarts > open.startsAtBegin)) {
 				open.ownOutcome = outcome;
 			}
 		}

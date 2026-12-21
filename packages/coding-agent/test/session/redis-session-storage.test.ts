@@ -14,12 +14,16 @@
  *   visible after an explicit re-scan.
  */
 
-import { beforeEach, describe, expect, it } from "bun:test";
+import { beforeEach, describe, expect, it, spyOn } from "bun:test";
+import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	RedisSessionStorage,
 	type RedisSessionStorageClient,
 } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { checkpointTurnWake, restoreTurnWakes } from "@oh-my-pi/pi-coding-agent/session/turn-admission";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 interface FakeRedisCall {
 	method: string;
@@ -80,22 +84,29 @@ function createFakeRedis(): FakeRedis {
 				checkFailure("set");
 				checkFailure("hset");
 				const [fileKey, metaKey, titleKey] = keys;
-				const [content, filePath, mtimeMs, hasTitle, title] = argv;
+				const [content, filePath, mtimeMs, hasTitle, title, expected] = argv;
+				const current = strings.get(fileKey);
+				const actual = current === undefined ? -1 : Buffer.byteLength(current);
+				if (expected && Number(expected) !== actual) return [0, actual];
 				strings.set(fileKey, content);
 				getHash(metaKey).set(filePath, mtimeMs);
 				if (hasTitle === "1") getHash(titleKey).set(filePath, title);
 				else getHash(titleKey).delete(filePath);
-				return 1;
+				return [1, Buffer.byteLength(content)];
 			}
 			if (script.includes("OMP_APPEND")) {
+				const [fileKey, metaKey] = keys;
+				const [line, filePath, mtimeMs, expected] = argv;
+				const current = strings.get(fileKey);
+				const actual = current === undefined ? -1 : Buffer.byteLength(current);
+				if (expected !== undefined && Number(expected) !== actual) return [0, actual];
 				checkFailure("append");
 				checkFailure("hset");
-				const [fileKey, metaKey] = keys;
-				const [line, filePath, mtimeMs] = argv;
-				const next = (strings.get(fileKey) ?? "") + line;
+				const next = (current ?? "") + line;
 				strings.set(fileKey, next);
 				getHash(metaKey).set(filePath, mtimeMs);
-				return Buffer.byteLength(next, "utf-8");
+				const size = Buffer.byteLength(next);
+				return expected === undefined ? size : [1, size];
 			}
 			if (script.includes("OMP_UPDATE_TITLE")) {
 				checkFailure("hset");
@@ -237,6 +248,128 @@ describe("RedisSessionStorage", () => {
 		expect(redis.hashes.get("omp:sessions:meta")?.get(sessionPath)).toBe(oldMtime);
 		expect(storage.statSync(sessionPath).size).toBe(4);
 		expect(redis.calls.some(call => call.method === "send" && call.args[0] === "EVAL")).toBe(true);
+	});
+
+	it.each(["missing", "wrong-sized"] as const)(
+		"rejects a %s shared Redis journal and sends only the wake record on hot retry",
+		async fault => {
+			await using dir = await TempDir.create("@omp-redis-checked-wake-");
+			const storage = await RedisSessionStorage.create({ client: redis });
+			const manager = SessionManager.create(dir.path(), dir.path(), storage);
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected session file");
+			const key = `omp:sessions:file:${file}`;
+			const message: CustomMessage = {
+				role: "custom",
+				customType: "job-result",
+				content: "Redis checked wake result",
+				display: true,
+				timestamp: 1,
+			};
+			try {
+				const root = manager.appendCustomEntry("independent", "Before the Redis wake ☃");
+				await manager.ensureOnDisk();
+				const previous = await storage.readText(file);
+				const peer = `${JSON.stringify({
+					type: "custom",
+					customType: "peer",
+					data: "Keep the Redis peer record",
+					id: "peer",
+					parentId: root,
+					timestamp: new Date(0).toISOString(),
+				})}\n`;
+				if (fault === "missing") redis.strings.delete(key);
+				else redis.strings.set(key, previous + peer);
+				await expect(checkpointTurnWake(manager, [message])).rejects.toMatchObject({
+					name: "SessionWriteConflictError",
+					actualSize: fault === "missing" ? null : Buffer.byteLength(previous + peer),
+				});
+				expect(message.details).toBeUndefined();
+				expect(restoreTurnWakes(manager)).toEqual([]);
+				const repaired = await storage.readText(file);
+				expect(repaired).toContain("Before the Redis wake ☃");
+				expect(repaired.includes("Keep the Redis peer record")).toBe(fault === "wrong-sized");
+				redis.calls.length = 0;
+
+				await checkpointTurnWake(manager, [message]);
+
+				const writes = redis.calls.filter(call => call.method === "send");
+				expect(writes).toHaveLength(1);
+				const actual = await storage.readText(file);
+				expect(actual.startsWith(repaired)).toBe(true);
+				const record = actual.slice(repaired.length);
+				expect(record.trimEnd().split("\n")).toHaveLength(1);
+				expect(writes[0]?.args[1]).toEqual([
+					expect.stringContaining("OMP_APPEND"),
+					"2",
+					key,
+					"omp:sessions:meta",
+					record,
+					file,
+					expect.any(String),
+					String(Buffer.byteLength(repaired)),
+				]);
+				const reopened = await SessionManager.open(file, dir.path(), storage);
+				try {
+					expect(restoreTurnWakes(reopened)).toHaveLength(1);
+				} finally {
+					await reopened.close();
+				}
+			} finally {
+				await manager.close();
+			}
+		},
+	);
+
+	it("rolls back a Redis checked wake with a lost acknowledgement and keeps a concurrent entry", async () => {
+		await using dir = await TempDir.create("@omp-redis-checked-wake-");
+		const storage = await RedisSessionStorage.create({ client: redis });
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected session file");
+		const message: CustomMessage = {
+			role: "custom",
+			customType: "job-result",
+			content: "Redis unacknowledged wake",
+			display: true,
+			timestamp: 1,
+		};
+		const landed = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const failure = new Error("Redis wake acknowledgement lost");
+		try {
+			const root = manager.appendCustomEntry("independent", "Redis root");
+			await manager.ensureOnDisk();
+			const send = redis.send.bind(redis);
+			spyOn(redis, "send").mockImplementationOnce(async (command, args) => {
+				const result = await send(command, args);
+				if (!args[0]?.includes("OMP_APPEND")) return result;
+				landed.resolve();
+				await release.promise;
+				throw failure;
+			});
+			const checkpoint = checkpointTurnWake(manager, [message]);
+			expect(await Promise.race([landed.promise.then(() => "append"), checkpoint.then(() => "receipt")])).toBe(
+				"append",
+			);
+			expect(message.details).toBeUndefined();
+			const retained = manager.appendCustomEntry("independent", "During Redis wake");
+			release.resolve();
+			await expect(checkpoint).rejects.toBe(failure);
+			expect(await storage.readText(file)).not.toContain("Redis unacknowledged wake");
+			expect(manager.getEntry(retained)?.parentId).toBe(root);
+			await checkpointTurnWake(manager, [message]);
+			const reopened = await SessionManager.open(file, dir.path(), storage);
+			try {
+				expect(restoreTurnWakes(reopened)).toHaveLength(1);
+				expect(reopened.getEntry(retained)).toMatchObject({ data: "During Redis wake", parentId: root });
+			} finally {
+				await reopened.close();
+			}
+		} finally {
+			release.resolve();
+			await manager.close();
+		}
 	});
 
 	it("create() warms the metadata index with STRLEN and never GETs full content", async () => {

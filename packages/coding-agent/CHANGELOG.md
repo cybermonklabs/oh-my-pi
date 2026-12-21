@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extensions can wait before a new run starts, including one triggered by a completed background job, without treating parked input as an active run.
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

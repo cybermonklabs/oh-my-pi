@@ -17,6 +17,7 @@ export const eventDefs = {
 
 	AgentStartEvent: {
 		type: "'agent_start'",
+		"admissionAttemptId?": doc("string", "Matches the optional turn admission handler's attempt ID."),
 		"resumedToolCallIds?": doc(
 			"string[]",
 			"Calls of an unpaired assistant tail a continued run executes before its first model request.",

@@ -1034,8 +1034,9 @@ export class SessionManager {
 	 * `null` outside an active relocation.
 	 */
 	#sessionFileRelocating: { source: string; dest: string; copying?: boolean } | null = null;
-	/** Atomic entry batch currently staged for a full-file commit. */
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
+	/** A failed append can already be on disk; conflict recovery must not adopt it as foreign. */
+	#discardedTailEntries: ReadonlySet<string> | undefined;
 
 	#artifactManager: ArtifactManager | null = null;
 	#artifactManagerSessionFile: string | null = null;
@@ -1189,7 +1190,7 @@ export class SessionManager {
 	 * publishes also report as before: there a conflict can be this manager
 	 * racing its own unconfirmed publish, not another writer.
 	 */
-	#conflictedSessionFile(error: unknown): string | undefined {
+	#conflictedSessionFile(error: unknown, rollingBackTail = false): string | undefined {
 		const sessionFile = this.#sessionFile;
 		if (
 			!(error instanceof SessionWriteConflictError) ||
@@ -1199,7 +1200,7 @@ export class SessionManager {
 			!this.#persist ||
 			this.#released ||
 			this.#sessionFileRelocating ||
-			this.#storage.defersSyncPublish
+			(this.#storage.defersSyncPublish && !rollingBackTail)
 		) {
 			return undefined;
 		}
@@ -1214,7 +1215,7 @@ export class SessionManager {
 		const foreign: SessionEntry[] = [];
 		for (let i = 1; i < entries.length; i++) {
 			const entry = entries[i] as SessionEntry;
-			if (!this.#index.has(entry.id)) foreign.push(entry);
+			if (!this.#index.has(entry.id) && !this.#discardedTailEntries?.has(entry.id)) foreign.push(entry);
 		}
 		return foreign;
 	}
@@ -1277,26 +1278,38 @@ export class SessionManager {
 	}
 
 	/** Asynchronous {@link #recoverFromWriteConflictSync}. */
-	async #recoverFromWriteConflict(error: unknown, recoveries: number): Promise<string | undefined> {
-		const contested = this.#conflictedSessionFile(error);
+	async #recoverFromWriteConflict(
+		error: unknown,
+		recoveries: number,
+		rollingBackTail = false,
+	): Promise<string | undefined> {
+		const contested = this.#conflictedSessionFile(error, rollingBackTail);
 		if (!contested) return undefined;
-		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
+		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) {
+			return rollingBackTail ? undefined : this.#moveOffSessionFile("contested");
+		}
 		const epoch = this.#diskEpoch;
 		let content: string;
 		try {
 			content = await this.#storage.readText(contested);
 		} catch (readError) {
 			// A synchronous rewrite during the read already recovered; retry against its result.
-			if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
-			if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
+			if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) {
+				return rollingBackTail ? undefined : this.#sessionFile;
+			}
+			if (!isEnoent(readError)) return rollingBackTail ? undefined : this.#moveOffSessionFile("replaced");
 			this.#expectedDiskSize = null;
 			return contested;
 		}
-		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
+		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) {
+			return rollingBackTail ? undefined : this.#sessionFile;
+		}
 		const foreign = this.#foreignEntriesIn(content);
-		if (!foreign) return this.#moveOffSessionFile("replaced");
+		if (!foreign) return rollingBackTail ? undefined : this.#moveOffSessionFile("replaced");
 		await resolveBlobRefsInEntries(foreign, this.#blobs);
-		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
+		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) {
+			return rollingBackTail ? undefined : this.#sessionFile;
+		}
 		this.#adoptForeignEntries(foreign, Buffer.byteLength(content, "utf8"));
 		return contested;
 	}
@@ -1508,6 +1521,7 @@ export class SessionManager {
 			this.#rewriteRequired = false;
 			this.#hasTitleSlot = true;
 			this.#clearDiskError();
+			this.#discardedTailEntries = undefined;
 		} catch (error) {
 			if (error instanceof SessionPersistenceIndeterminateError) throw error;
 			throw this.#latchIndeterminate(operationError, [toError(error)]);
@@ -1530,18 +1544,24 @@ export class SessionManager {
 		commitGuard?: () => boolean,
 		recoveries = 0,
 	): Promise<void> {
-		const target =
-			sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()
-				? this.#moveOffSessionFile("open-elsewhere")
-				: sessionFile;
+		const rollingBackTail = this.#discardedTailEntries !== undefined;
+		const ownedElsewhere = sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere();
+		if (ownedElsewhere && rollingBackTail) {
+			throw new Error("Cannot repair an uncertain append after losing session ownership.");
+		}
+		const target = ownedElsewhere ? this.#moveOffSessionFile("open-elsewhere") : sessionFile;
 		const body = this.#serializeBody();
-		const options = { expectedSize: this.#expectedDiskSize, commitGuard };
+		const options = {
+			expectedSize: this.#expectedDiskSize,
+			expectedSizeFromReadback: rollingBackTail && recoveries > 0,
+			commitGuard,
+		};
 		try {
 			await (this.#storage.writeLinesAtomic
 				? this.#storage.writeLinesAtomic(target, body.lines, options)
 				: this.#storage.writeTextAtomic(target, body.lines.join(""), options));
 		} catch (error) {
-			const retryPath = await this.#recoverFromWriteConflict(error, recoveries);
+			const retryPath = await this.#recoverFromWriteConflict(error, recoveries, rollingBackTail);
 			if (retryPath) return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1);
 			const recoveryErrors = [toError(error)];
 			try {
@@ -2828,11 +2848,75 @@ export class SessionManager {
 		return this.#withAtomicPersistenceLock(() => this.#appendEntriesAtomicallyLocked(append));
 	}
 
-	async #appendEntriesAtomicallyLocked<T>(append: () => T): Promise<T> {
+	/**
+	 * Append extension state with confirmation from storage. Prepare and mark
+	 * receipt under the same lock so a repeated call can see the first receipt.
+	 */
+	appendCustomEntryConfirmed(
+		customType: string,
+		prepare: () => { data: unknown; confirm(id: string): void } | undefined,
+	): Promise<void> {
+		return this.#withAtomicPersistenceLock(async () => {
+			const pending = prepare();
+			if (!pending) return;
+			const id = await this.#appendEntriesAtomicallyLocked(
+				() => this.#recordCustomEntry(customType, pending.data),
+				true,
+			);
+			pending.confirm(id);
+		});
+	}
+
+	async #appendAtomicEntryTail(start: number, batch: AtomicEntryBatch, sessionFile: string): Promise<void> {
+		const epoch = this.#diskEpoch;
+		const entries = this.#entries;
+		const append = this.#storage.appendChecked;
+		if (!append) throw new Error("Session storage does not support checked appends.");
+		await this.#scheduleDiskWork(
+			async () => {
+				if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#entries !== entries) {
+					throw new Error("Atomic session append was superseded before commit.");
+				}
+				// Ordinary entries can arrive while the storage write is in flight.
+				// Drain them in journal order before releasing the batch fence.
+				for (let i = start; i < entries.length; i++) {
+					const expectedSize = this.#expectedDiskSize;
+					if (expectedSize === null) throw new Error("Cannot append before the session journal is confirmed.");
+					const line = this.#lineFor(entries[i]);
+					if (
+						i === start &&
+						this.#draftOnlySessionCleanupArmed &&
+						this.#storage.withSessionFileLockSync &&
+						entries.every((entry, index) => index >= start || isDraftOnlyMetadataEntry(entry))
+					) {
+						// An older manager may still be deleting a draft-only file.
+						await this.#storage.withSessionFileLockSync(sessionFile, () =>
+							append.call(this.#storage, sessionFile, line, expectedSize),
+						);
+					} else {
+						await append.call(this.#storage, sessionFile, line, expectedSize);
+					}
+					if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#entries !== entries) {
+						throw new Error("Atomic session append was superseded before commit.");
+					}
+					this.#recordDurableAppend(line);
+				}
+				this.#fileIsCurrent = true;
+				this.#rewriteRequired = false;
+				this.#atomicEntryBatch = undefined;
+				this.#notifyDurableEntries(batch.deferredNotifications);
+			},
+			{ ignoreEpoch: true },
+		);
+	}
+
+	async #appendEntriesAtomicallyLocked<T>(append: () => T, preferTail = false): Promise<T> {
+		if (preferTail && this.#released) throw new Error("Cannot append to a released session.");
 		if (!this.#persist || !this.#sessionFile) return append();
 		if (this.#atomicEntryBatch) throw new Error("Atomic persistence lock ownership was violated.");
 		try {
-			await this.ensureOnDisk();
+			if (preferTail) this.#forceFileCreation = true;
+			else await this.ensureOnDisk();
 			await this.flush();
 		} catch (error) {
 			const operationError = toError(error);
@@ -2840,6 +2924,18 @@ export class SessionManager {
 			this.#notifyDurableEntries();
 			throw error;
 		}
+		if (preferTail && this.#released) throw new Error("Cannot append to a released session.");
+		const tailFile =
+			preferTail &&
+			this.#fileIsCurrent &&
+			!this.#rewriteRequired &&
+			!this.#sessionFileRelocating &&
+			!this.#sessionOwnedElsewhere() &&
+			this.#expectedDiskSize !== null &&
+			this.#storage.appendChecked
+				? this.#sessionFile
+				: undefined;
+		const tailStart = this.#entries.length;
 
 		const batch: AtomicEntryBatch = {
 			collecting: true,
@@ -2857,6 +2953,10 @@ export class SessionManager {
 			} finally {
 				batch.collecting = false;
 			}
+			if (tailFile) {
+				await this.#appendAtomicEntryTail(tailStart, batch, tailFile);
+				return result;
+			}
 			await this.#rewriteAtomically();
 			if (!this.#fileIsCurrent || this.#rewriteRequired) {
 				throw new Error("Atomic session batch was superseded before commit.");
@@ -2867,6 +2967,7 @@ export class SessionManager {
 		} catch (error) {
 			batch.collecting = false;
 			const operationError = toError(error);
+			if (preferTail) this.#discardedTailEntries = batch.entryIds;
 			this.#rollbackAtomicEntryBatch(batch);
 			try {
 				await this.#authoritativelyRewriteCurrentStateLocked(operationError);
@@ -3769,6 +3870,10 @@ export class SessionManager {
 	}
 
 	appendCustomEntry(customType: string, data?: unknown): string {
+		return this.#recordCustomEntry(customType, data);
+	}
+
+	#recordCustomEntry(customType: string, data: unknown): string {
 		const entry: CustomEntry = { type: "custom", customType, data, ...this.#freshEntryFields() };
 		this.#recordEntry(entry);
 		return entry.id;

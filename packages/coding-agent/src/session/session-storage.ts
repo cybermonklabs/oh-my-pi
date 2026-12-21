@@ -150,6 +150,8 @@ export class SessionLockError extends Error {
  */
 export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	commitGuard?: () => boolean;
+	/** Repair read the durable size after an uncertain append; the backend must check it even if the index disagrees. */
+	expectedSizeFromReadback?: boolean;
 }
 
 export interface SessionStorage {
@@ -249,6 +251,12 @@ export interface SessionStorage {
 	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
 	/**
+	 * Append to an existing journal only if its durable byte length equals
+	 * `expectedSize`. The check and write must share the backend's publish
+	 * boundary. Callers use a checked full publish if this is unavailable.
+	 */
+	appendChecked?(path: string, line: string, expectedSize: number): Promise<void>;
+	/**
 	 * Wait for every backing write scheduled by this storage to become durably
 	 * visible. Sync backends (file, memory) return immediately because their
 	 * writes complete in-body; async backends (Redis/SQL via
@@ -290,6 +298,45 @@ function statPathByHandle(filePath: string): fs.BigIntStats | undefined {
 		} catch {
 			// Read-only descriptor; nothing to roll back.
 		}
+	}
+}
+
+/** Append at the end of a held descriptor, rolling back to `originalSize` on failure. */
+function appendFileLine(fd: number, filePath: string, line: string, originalSize: number): void {
+	const buf = Buffer.from(line, "utf-8");
+	let offset = 0;
+	try {
+		while (offset < buf.length) {
+			const written = fs.writeSync(fd, buf, offset, buf.length - offset);
+			if (written === 0) throw new Error("Short write");
+			offset += written;
+		}
+	} catch (writeError) {
+		try {
+			fs.ftruncateSync(fd, originalSize);
+		} catch (rollbackError) {
+			// Windows refuses ftruncate on an O_APPEND handle. Reopen without
+			// O_APPEND and check the identity before rolling back.
+			try {
+				const rollbackFd = fs.openSync(filePath, "r+");
+				try {
+					const original = fs.fstatSync(fd);
+					const current = fs.fstatSync(rollbackFd);
+					if (original.dev !== current.dev || original.ino !== current.ino) {
+						throw new Error("Session file was replaced before append rollback");
+					}
+					fs.ftruncateSync(rollbackFd, originalSize);
+				} finally {
+					fs.closeSync(rollbackFd);
+				}
+			} catch (pathRollbackError) {
+				throw new AggregateError(
+					[toError(writeError), toError(rollbackError), toError(pathRollbackError)],
+					`Session append failed and its partial bytes could not be rolled back: ${toError(writeError).message}`,
+				);
+			}
+		}
+		throw writeError;
 	}
 }
 
@@ -386,49 +433,6 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		return error;
 	}
 
-	/** Append `line` at the end of the held descriptor, rolling back to `originalSize` on failure. */
-	#writeNow(line: string, originalSize: number): void {
-		const buf = Buffer.from(line, "utf-8");
-		let offset = 0;
-		try {
-			while (offset < buf.length) {
-				const written = fs.writeSync(this.#fd, buf, offset, buf.length - offset);
-				if (written === 0) {
-					throw new Error("Short write");
-				}
-				offset += written;
-			}
-		} catch (writeError) {
-			try {
-				fs.ftruncateSync(this.#fd, originalSize);
-			} catch (rollbackError) {
-				// Windows refuses ftruncate on an O_APPEND handle. Reopen without
-				// O_APPEND and verify its identity before rolling back: the path may
-				// now name a different session file after an external replacement.
-				try {
-					const rollbackFd = fs.openSync(this.#fpath, "r+");
-					try {
-						const original = fs.fstatSync(this.#fd);
-						const current = fs.fstatSync(rollbackFd);
-						if (original.dev !== current.dev || original.ino !== current.ino) {
-							throw new Error("Session file was replaced before append rollback");
-						}
-						fs.ftruncateSync(rollbackFd, originalSize);
-					} finally {
-						fs.closeSync(rollbackFd);
-					}
-				} catch (pathRollbackError) {
-					// Keep the write failure visible in the message.
-					throw new AggregateError(
-						[toError(writeError), toError(rollbackError), toError(pathRollbackError)],
-						`Session append failed and its partial bytes could not be rolled back: ${toError(writeError).message}`,
-					);
-				}
-			}
-			throw writeError;
-		}
-	}
-
 	appendSync(line: string): void {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
@@ -441,11 +445,14 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		try {
 			if (this.#publishLock) {
 				this.#publishLock(
-					() => this.#writeNow(line, this.#reopenIfReplaced()),
+					() => {
+						const size = this.#reopenIfReplaced();
+						appendFileLine(this.#fd, this.#fpath, line, size);
+					},
 					() => this.#holdsLivePath(),
 				);
 			} else {
-				this.#writeNow(line, fs.fstatSync(this.#fd).size);
+				appendFileLine(this.#fd, this.#fpath, line, fs.fstatSync(this.#fd).size);
 			}
 		} catch (err) {
 			throw this.#recordError(err);
@@ -1301,6 +1308,34 @@ export class FileSessionStorage implements SessionStorage {
 		});
 	}
 
+	async appendChecked(fpath: string, line: string, expectedSize: number): Promise<void> {
+		// Do not reopen or create a new file after the check. Hold both publish
+		// locks so older binaries cannot replace the journal during the append.
+		this.#withPublishLock(fpath, () => {
+			let fd: number;
+			try {
+				fd = fs.openSync(fpath, fs.constants.O_WRONLY | fs.constants.O_APPEND);
+			} catch (error) {
+				if (isEnoent(error)) throw new SessionWriteConflictError(fpath, expectedSize, null);
+				throw error;
+			}
+			try {
+				const held = fs.fstatSync(fd, { bigint: true });
+				const actualSize = Number(held.size);
+				if (actualSize !== expectedSize) {
+					throw new SessionWriteConflictError(fpath, expectedSize, actualSize);
+				}
+				appendFileLine(fd, fpath, line, actualSize);
+				const live = statPathByHandle(fpath);
+				if (!live || live.dev !== held.dev || live.ino !== held.ino) {
+					throw new SessionWriteConflictError(fpath, expectedSize, live ? Number(live.size) : null);
+				}
+			} finally {
+				fs.closeSync(fd);
+			}
+		});
+	}
+
 	/** Run a synchronous session mutation under its cross-process lock. */
 	withSessionFileLockSync<T>(sessionPath: string, operation: () => T): T {
 		return withFileLockSync(sessionPath, operation);
@@ -1687,6 +1722,15 @@ export class MemorySessionStorage implements SessionStorage {
 		}
 		appendMemoryChunk(entry, chunk);
 		entry.mtimeMs = mtimeMs;
+	}
+
+	async appendChecked(path: string, chunk: string, expectedSize: number): Promise<void> {
+		const entry = this.#files.get(path);
+		if (!entry || entry.size !== expectedSize) {
+			throw new SessionWriteConflictError(path, expectedSize, entry?.size ?? null);
+		}
+		appendMemoryChunk(entry, chunk);
+		entry.mtimeMs = Date.now();
 	}
 
 	statSync(path: string): SessionStorageStat {

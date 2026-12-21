@@ -3,9 +3,10 @@
  * accepts input instead of before the session exists.
  *
  * Only a previous load can tell whether an extension's factory registers state
- * that must exist before the first frame: model providers (startup model
- * resolution), keyboard shortcuts (bound once at editor setup), composer shapes
- * (installed at UI init), file-mutation fallbacks (installed at runner init), or
+ * that must be available at startup: turn admission (a background wake can start
+ * before the first submission), model providers (startup model resolution),
+ * keyboard shortcuts (bound once at editor setup), composer shapes (installed
+ * at UI init), file-mutation fallbacks (installed at runner init), or
  * custom message renderers, assistant reply renderers and link schemes (the
  * first frame replays the transcript with them, and the schemes reach the
  * markdown renderer at UI init). Each load records that verdict in agent.db,
@@ -21,7 +22,7 @@ import type { Extension } from "./types";
 
 // Bumped whenever canBindAfterStartup counts a new registration, so verdicts recorded without it
 // are not trusted.
-const CACHE_PREFIX = "extension_startup:v2:";
+const CACHE_PREFIX = "extension_startup:v3:";
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 interface StartupVerdict {
@@ -58,9 +59,10 @@ function readVerdict(storage: AgentStorageApi, resolvedPath: string): StartupVer
 	}
 }
 
-/** Whether a bound extension registered nothing that has to exist before the first frame. */
+/** Whether a bound extension registered nothing that has to exist at startup. */
 export function canBindAfterStartup(extension: Extension): boolean {
 	return (
+		extension.turnAdmission === undefined &&
 		extension.registersProviders !== true &&
 		extension.shortcuts.size === 0 &&
 		extension.composerShapes.size === 0 &&

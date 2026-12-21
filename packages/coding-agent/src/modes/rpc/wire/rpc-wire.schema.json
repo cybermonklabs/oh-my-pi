@@ -3706,6 +3706,10 @@
 				"type": {
 					"const": "agent_start"
 				},
+				"admissionAttemptId": {
+					"type": "string",
+					"description": "Matches the optional turn admission handler's attempt ID."
+				},
 				"resumedToolCallIds": {
 					"type": "array",
 					"items": {

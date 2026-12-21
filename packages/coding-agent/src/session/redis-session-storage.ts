@@ -68,14 +68,34 @@ end
 return {1, string.len(ARGV[1])}`;
 
 const APPEND_SCRIPT = `-- OMP_APPEND
+local expected = ARGV[4]
+if expected then
+	local actual = -1
+	if redis.call("EXISTS", KEYS[1]) == 1 then
+		actual = redis.call("STRLEN", KEYS[1])
+	end
+	if actual ~= tonumber(expected) then
+		return {0, actual}
+	end
+end
 local size = redis.call("APPEND", KEYS[1], ARGV[1])
 redis.call("HSET", KEYS[2], ARGV[2], ARGV[3])
+if expected then
+	return {1, size}
+end
 return size`;
 
 const UPDATE_TITLE_SCRIPT = `-- OMP_UPDATE_TITLE
 redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
 redis.call("HSET", KEYS[2], ARGV[1], ARGV[3])
 return 1`;
+
+function confirmSizedWrite(path: string, expectedSize: number | null, result: unknown): void {
+	if (Array.isArray(result) && Number(result[0]) === 1) return;
+	const encodedActual = Array.isArray(result) ? Number(result[1]) : Number.NaN;
+	const actualSize = encodedActual === -1 ? null : Number.isFinite(encodedActual) ? encodedActual : null;
+	throw new SessionWriteConflictError(path, expectedSize, actualSize);
+}
 
 function encodeTitleMeta(title: SessionTitleUpdate): string {
 	return JSON.stringify(title);
@@ -206,24 +226,22 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			title ? encodeTitleMeta(title) : "",
 			expectedSize === undefined ? "" : String(expectedSize ?? -1),
 		]);
-		if (expectedSize === undefined) return;
-		const written = Array.isArray(result) && Number(result[0]) === 1;
-		if (written) return;
-		const encodedActual = Array.isArray(result) ? Number(result[1]) : Number.NaN;
-		const actualSize = encodedActual === -1 ? null : Number.isFinite(encodedActual) ? encodedActual : null;
-		throw new SessionWriteConflictError(path, expectedSize, actualSize);
+		if (expectedSize !== undefined) confirmSizedWrite(path, expectedSize, result);
 	}
 
-	async append(path: string, line: string, mtimeMs: number): Promise<void> {
-		await this.#client.send("EVAL", [
-			APPEND_SCRIPT,
-			"2",
-			this.#fileKey(path),
-			this.#metaKey(),
-			line,
-			path,
-			String(mtimeMs),
-		]);
+	append(path: string, line: string, mtimeMs: number): Promise<void> {
+		return this.#append(path, line, mtimeMs);
+	}
+
+	appendChecked(path: string, line: string, mtimeMs: number, expectedSize: number): Promise<void> {
+		return this.#append(path, line, mtimeMs, expectedSize);
+	}
+
+	async #append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void> {
+		const args = [APPEND_SCRIPT, "2", this.#fileKey(path), this.#metaKey(), line, path, String(mtimeMs)];
+		if (expectedSize !== undefined) args.push(String(expectedSize));
+		const result = await this.#client.send("EVAL", args);
+		if (expectedSize !== undefined) confirmSizedWrite(path, expectedSize, result);
 	}
 
 	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {

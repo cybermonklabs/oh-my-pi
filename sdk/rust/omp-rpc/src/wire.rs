@@ -3702,6 +3702,9 @@ impl NotifyType {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentStartEvent {
+	/// Matches the optional turn admission handler's attempt ID.
+	#[serde(rename = "admissionAttemptId", default, skip_serializing_if = "Option::is_none")]
+	pub admission_attempt_id: Option<String>,
 	/// Calls of an unpaired assistant tail a continued run executes before its first model request.
 	#[serde(rename = "resumedToolCallIds", default, skip_serializing_if = "Option::is_none")]
 	pub resumed_tool_call_ids: Option<Vec<String>>,

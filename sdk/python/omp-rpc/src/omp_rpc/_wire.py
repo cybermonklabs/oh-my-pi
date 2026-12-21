@@ -989,6 +989,8 @@ class PromptAck:
 @dataclass(slots=True, frozen=True, kw_only=True)
 class AgentStartEvent:
     type: Literal["agent_start"] = "agent_start"
+    admission_attempt_id: str | None = None
+    """Matches the optional turn admission handler's attempt ID."""
     resumed_tool_call_ids: tuple[str, ...] | None = None
     """Calls of an unpaired assistant tail a continued run executes before its first model request."""
 
@@ -2405,6 +2407,7 @@ def parse_agent_start_event(value: object, path: str = "AgentStartEvent") -> Age
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["agent_start"]]', literal(frozenset({"agent_start"}))), path)
     return AgentStartEvent(
+        admission_attempt_id=optional(payload, "admissionAttemptId", decode_str, path),
         resumed_tool_call_ids=optional(payload, "resumedToolCallIds", array(decode_str), path),
     )
 

@@ -550,7 +550,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			if (runtime.session.isStreaming) {
 				return usage("Wait for the current response to finish or abort it before retrying.", runtime);
 			}
-			const didRetry = await runtime.session.retry();
+			const didRetry = await (runtime.retryAgent ? runtime.retryAgent() : runtime.session.retry());
 			if (!didRetry) {
 				return usage("Nothing to retry.", runtime);
 			}

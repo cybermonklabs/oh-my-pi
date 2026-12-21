@@ -1,15 +1,21 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import type { Model } from "@oh-my-pi/pi-ai";
+import { type Model, registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { checkpointTurnWake } from "@oh-my-pi/pi-coding-agent/session/turn-admission";
+import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import {
 	type Client,
 	ClientSideConnection,
@@ -21,6 +27,7 @@ import {
 	type SessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 
 import { cfgAsyncEnabled, cfgAsyncMaxJobs } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import {
@@ -61,12 +68,15 @@ function emptyWorkspaceTree(cwd: string) {
 class TestClient implements Client {
 	readonly updates: SessionNotification[] = [];
 
+	constructor(private readonly onUpdate?: (notification: SessionNotification) => void) {}
+
 	async requestPermission(_params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
 		return { outcome: { outcome: "selected", optionId: "allow_once" } };
 	}
 
 	async sessionUpdate(params: SessionNotification): Promise<void> {
 		this.updates.push(params);
+		this.onUpdate?.(params);
 	}
 
 	async createTerminal(_params: CreateTerminalRequest): Promise<CreateTerminalResponse> {
@@ -404,6 +414,123 @@ describe("ACP lazy startup", () => {
 			await Promise.allSettled([agentConnection.closed, serverConnection.closed]);
 		}
 	});
+
+	it("holds a restored wake until the ACP client prompts and delivers it once", async () => {
+		using dir = TempDir.createSync("@omp-acp-restored-wake-");
+		const cwd = dir.path();
+		const agentDir = dir.join("agent");
+		const previousDirEnv = {
+			PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+			OMP_PROFILE: process.env.OMP_PROFILE,
+			PI_PROFILE: process.env.PI_PROFILE,
+		};
+		setAgentDir(agentDir);
+
+		const wake = "Completed background job on the previous host";
+		const prompt = "Summarize the job result";
+		const reply = "Build complete";
+		const api = "test-acp-restored-wake";
+		const mock = createMockModel({ id: api, provider: api, handler: () => ({ content: [reply] }) });
+		const model = { ...TEST_MODEL, id: api, api, provider: api };
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime(model.provider, "test-key");
+		registerCustomApi(api, mock.stream, api);
+
+		const clientToAgent = new TransformStream();
+		const agentToClient = new TransformStream();
+		const bootstrapDelivered = Promise.withResolvers<void>();
+		const client = new TestClient(({ update }) => {
+			if (update.sessionUpdate === "session_info_update") bootstrapDelivered.resolve();
+		});
+		const connection = new ClientSideConnection(
+			() => client,
+			ndJsonStream(clientToAgent.writable, agentToClient.readable),
+		);
+		const admissions: string[] = [];
+		let session: AgentSession | undefined;
+		const server = createAcpConnection(ndJsonStream(agentToClient.writable, clientToAgent.readable), async cwd => {
+			const result = await createAgentSession({
+				cwd,
+				agentDir,
+				sessionManager: SessionManager.create(cwd),
+				model,
+				modelRegistry: new ModelRegistry(auth, dir.join("models.yml")),
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				extensions: [
+					pi => {
+						pi.registerTurnAdmission(attempt => {
+							admissions.push(attempt.source);
+						});
+					},
+				],
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				rules: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+			});
+			session = result.session;
+			return result;
+		});
+
+		const stored = SessionManager.create(cwd);
+		const sessionId = stored.getSessionId();
+		try {
+			try {
+				await checkpointTurnWake(stored, [
+					{ role: "custom", customType: "test-job-result", content: wake, display: true, timestamp: 1 },
+				]);
+			} finally {
+				await stored.close();
+			}
+
+			await connection.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			await connection.loadSession({ cwd, sessionId, mcpServers: [] });
+			expect(session?.sessionId).toBe(sessionId);
+			// Before a prompt can emit its own info update, this is the final bootstrap write.
+			// Session close does not join a bootstrap that has already started.
+			await bootstrapDelivered.promise;
+			// Drain any run the reopen scheduled, not just the protocol response.
+			await session?.waitForIdle();
+			expect(mock.calls).toHaveLength(0);
+
+			const result = await connection.prompt({ sessionId, prompt: [{ type: "text", text: prompt }] });
+			await session?.waitForIdle();
+			expect(result.stopReason).toBe("end_turn");
+			expect(admissions).toEqual(["prompt"]);
+			expect(mock.calls).toHaveLength(1);
+			const input = JSON.stringify(mock.calls[0]?.context.messages);
+			expect(input).toContain(prompt);
+			expect(input.split(wake)).toHaveLength(2);
+			const streamed = client.updates
+				.flatMap(({ update }) =>
+					update.sessionUpdate === "agent_message_chunk" && update.content.type === "text"
+						? [update.content.text]
+						: [],
+				)
+				.join("");
+			expect(streamed).toBe(reply);
+		} finally {
+			try {
+				if (session) await connection.closeSession({ sessionId });
+				await closeTransport(clientToAgent.writable);
+				await server.closed;
+				await closeTransport(agentToClient.writable);
+				await connection.closed;
+			} finally {
+				unregisterCustomApis(api);
+				auth.close();
+				AgentStorage.close();
+				closeSessionIndex();
+				for (const [key, value] of Object.entries(previousDirEnv)) restoreEnvValue(key, value);
+				__resetDirsFromEnvForTests();
+			}
+		}
+	}, 15_000);
 
 	it("applies CLI runtime API keys after ACP lazy session creation resolves extension models", async () => {
 		using tempDir = TempDir.createSync("@omp-acp-lazy-api-key-");

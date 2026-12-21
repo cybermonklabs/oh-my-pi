@@ -87,6 +87,10 @@ function stripProviderPayload<T extends AgentMessage>(message: T): T {
  */
 export function printableEvent(event: AgentSessionEvent): unknown {
 	switch (event.type) {
+		case "agent_start": {
+			const { continuationOfAdmissionAttemptId: _continuation, ...output } = event;
+			return output;
+		}
 		case "tool_stream_update":
 			return { type: event.type, toolCallId: event.toolCallId, toolName: event.toolName };
 		case "message_update": {
@@ -381,6 +385,7 @@ async function runPrintModeCore(
 
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
+		if (event.type === "agent_continuation_cancelled" || event.type === "agent_continuation_joined") return;
 		// In JSON mode, output all events
 		if (mode === "json") {
 			stdout.writeLine(`${JSON.stringify(printableEvent(event))}\n`);

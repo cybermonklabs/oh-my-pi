@@ -210,7 +210,14 @@ async function settleUntil(condition: () => boolean, timeoutMs = 5000): Promise<
 /** Prompt-result plumbing for an idle session; frames land in `frames`. */
 function promptResultsFor(id: string, frames: object[] = []) {
 	const results = new RpcPromptResults(
-		{ isStreaming: false, hasAdmittedSubmission: false, queuedMessageCount: 0, hasPendingAsyncWork: () => false },
+		{
+			isStreaming: false,
+			hasAdmittedSubmission: false,
+			queuedMessageCount: 0,
+			queuedInputCount: 0,
+			isQueuedPromptPending: () => undefined,
+			hasPendingAsyncWork: () => false,
+		},
 		frame => frames.push(frame),
 	);
 	return { ticket: results.begin(id), results };
@@ -226,6 +233,8 @@ describe("dispatchRpcSkillPrompt", () => {
 		);
 
 		const dispatchGate = Promise.withResolvers<void>();
+		let permitRequest: unknown;
+		let bindAttempt: unknown;
 		let promptCustomMessageCalls = 0;
 		const result = await dispatchRpcSkillPrompt({
 			...promptResultsFor("cmd-1"),
@@ -237,6 +246,8 @@ describe("dispatchRpcSkillPrompt", () => {
 				],
 				async promptCustomMessage(_message, options) {
 					promptCustomMessageCalls += 1;
+					permitRequest = options?.rpcRequestId;
+					bindAttempt = options?.onAdmissionAttempt;
 					options?.onPromptAdmitted?.();
 					await dispatchGate.promise;
 					return true;
@@ -256,6 +267,8 @@ describe("dispatchRpcSkillPrompt", () => {
 
 		dispatchGate.resolve();
 		await settleUntil(() => promptCustomMessageCalls === 1);
+		expect(permitRequest).toBe("cmd-1");
+		expect(bindAttempt).toEqual(expect.any(Function));
 		expect(promptCustomMessageCalls).toBe(1);
 
 		await removeWithRetries(dir);

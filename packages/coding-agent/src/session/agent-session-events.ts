@@ -12,7 +12,17 @@ import type { CacheWarmingRefreshEnd, CacheWarmingRefreshStart } from "./cache-w
 
 /** Session-specific events that extend the core AgentEvent. */
 export type AgentSessionEvent =
-	| Exclude<AgentEvent, { type: "agent_end" }>
+	| Exclude<AgentEvent, { type: "agent_start" | "agent_end" }>
+	| (Extract<AgentEvent, { type: "agent_start" }> & {
+			admissionAttemptId?: string;
+			continuationOfAdmissionAttemptId?: string;
+	  })
+	| { type: "agent_continuation_cancelled"; continuationOfAdmissionAttemptId: string }
+	| {
+			type: "agent_continuation_joined";
+			admissionAttemptId: string;
+			continuationOfAdmissionAttemptId: string;
+	  }
 	| (Extract<AgentEvent, { type: "agent_end" }> & {
 			/** False when an async delivery will resume the session before its true final settle. */
 			isTerminal?: boolean;

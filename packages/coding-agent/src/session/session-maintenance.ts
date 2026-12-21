@@ -2166,13 +2166,16 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * The active idle or manual compaction's history-replacement barrier, if any.
-	 * Idle turn starters wait for it before reading the agent's messages; the
-	 * common path adds no await. Manual compaction resolves it after reconnecting
-	 * the persistence subscription.
+	 * The active compaction's history-replacement barrier, if any. An admitted
+	 * start also waits for handoff to replace history.
+	 * Manual compaction resolves this barrier after reconnecting persistence.
 	 */
-	waitForContextReplacement(): Promise<void> | undefined {
-		return this.#manualCompactionCleanup ?? this.#idleCompactionCleanup;
+	waitForContextReplacement(includeHandoff = false): Promise<void> | undefined {
+		return (
+			this.#manualCompactionCleanup ??
+			this.#idleCompactionCleanup ??
+			(includeHandoff ? this.#handoffCleanup : undefined)
+		);
 	}
 
 	/**

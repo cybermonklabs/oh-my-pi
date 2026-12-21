@@ -37,6 +37,8 @@ const DEFERRED_TOOL_EXTENSION = (logPath: string) => `
 	}
 `;
 
+const TURN_ADMISSION_EXTENSION = `export default function(pi) { pi.registerTurnAdmission(() => {}); }`;
+
 describe("startup-deferred extensions", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
@@ -91,6 +93,41 @@ describe("startup-deferred extensions", () => {
 		fs.appendFileSync(toolOnly, "\n// edited\n");
 		expect(await partitionStartupExtensions(storage, paths, tempDir.path())).toEqual({
 			eager: [toolOnly, withShortcut, ...drawingPaths, neverLoaded],
+			deferred: [],
+		});
+	});
+
+	it("keeps a source that registers turn admission eager", async () => {
+		const storage = await AgentStorage.open(path.join(tempDir.path(), "agent.db"));
+		const withAdmission = path.join(tempDir.path(), "with-admission.ts");
+		const toolOnly = path.join(tempDir.path(), "tool-only.ts");
+		fs.writeFileSync(withAdmission, TURN_ADMISSION_EXTENSION);
+		fs.writeFileSync(toolOnly, DEFERRED_TOOL_EXTENSION(path.join(tempDir.path(), "unused.log")));
+
+		const paths = [withAdmission, toolOnly];
+		const loaded = await loadExtensions(paths, tempDir.path());
+		expect(loaded.errors).toEqual([]);
+		await recordStartupVerdicts(storage, loaded.extensions);
+
+		expect(await partitionStartupExtensions(storage, paths, tempDir.path())).toEqual({
+			eager: [withAdmission],
+			deferred: [toolOnly],
+		});
+	});
+
+	it("ignores verdicts cached before startup classification counted turn admission", async () => {
+		const storage = await AgentStorage.open(path.join(tempDir.path(), "agent.db"));
+		const withAdmission = path.join(tempDir.path(), "with-admission.ts");
+		fs.writeFileSync(withAdmission, TURN_ADMISSION_EXTENSION);
+		const { size, mtimeMs } = fs.statSync(withAdmission);
+		storage.setCache(
+			`extension_startup:v2:${withAdmission}`,
+			JSON.stringify({ fingerprint: `${size}:${mtimeMs}`, deferrable: true }),
+			Math.floor(Date.now() / 1000) + 60,
+		);
+
+		expect(await partitionStartupExtensions(storage, [withAdmission], tempDir.path())).toEqual({
+			eager: [withAdmission],
 			deferred: [],
 		});
 	});

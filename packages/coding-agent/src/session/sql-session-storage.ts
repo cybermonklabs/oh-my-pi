@@ -78,6 +78,8 @@ interface DialectQueries {
 	replaceIfSize: string;
 	/** Insert if missing; otherwise append the new chunk to existing content. Used for `writeLine`. */
 	upsertAppend: string;
+	/** Append to an existing row only when its UTF-8 byte length matches. */
+	appendIfSize: string;
 	/** Update indexed title metadata without rewriting the JSONL body. */
 	updateTitle: string;
 	/** Delete a single row by path. */
@@ -86,6 +88,8 @@ interface DialectQueries {
 	rename: string;
 	/** Warm the synchronous index without transferring full content. */
 	loadIndex: string;
+	/** Read the shared byte length without transferring the transcript. */
+	readSize: string;
 	/** Read the full content for the async `readText` surface. */
 	readFull: string;
 	/** Read bounded byte windows from the head and tail of the content. */
@@ -154,10 +158,12 @@ function buildQueries(adapter: SqlSessionStorageAdapter, table: string): Dialect
 			upsertAppend:
 				`INSERT INTO ${table} (path, content, mtime_ms) VALUES (?, ?, ?) ` +
 				`ON DUPLICATE KEY UPDATE content = CONCAT(content, ?), mtime_ms = ?`,
+			appendIfSize: `UPDATE ${table} SET content = CONCAT(content, ?), mtime_ms = ? WHERE path = ? AND length(content) = ?`,
 			updateTitle: `UPDATE ${table} SET title = ?, title_source = ?, title_updated_at = ?, mtime_ms = ? WHERE path = ?`,
 			delete: `DELETE FROM ${table} WHERE path = ?`,
 			rename: `UPDATE ${table} SET path = ?, mtime_ms = ? WHERE path = ?`,
 			loadIndex: `SELECT path, mtime_ms, length(content) AS byte_len, title, title_source, title_updated_at FROM ${table}`,
+			readSize: `SELECT length(content) AS byte_len FROM ${table} WHERE path = ?`,
 			readFull: `SELECT content AS content FROM ${table} WHERE path = ?`,
 			readSlices:
 				`SELECT substring(cast(content AS binary), 1, ?) AS head, ` +
@@ -211,10 +217,14 @@ function buildQueries(adapter: SqlSessionStorageAdapter, table: string): Dialect
 			`INSERT INTO ${table} (path, content, mtime_ms) ` +
 			`VALUES (${placeholder(1)}, ${placeholder(2)}, ${placeholder(3)}) ` +
 			`ON CONFLICT (path) DO UPDATE SET content = ${tableQualifier} || excluded.content, mtime_ms = excluded.mtime_ms`,
+		appendIfSize:
+			`UPDATE ${table} SET content = content || ${placeholder(1)}, mtime_ms = ${placeholder(2)} ` +
+			`WHERE path = ${placeholder(3)} AND ${byteLengthExpr} = ${placeholder(4)} RETURNING path`,
 		updateTitle: `UPDATE ${table} SET title = ${placeholder(1)}, title_source = ${placeholder(2)}, title_updated_at = ${placeholder(3)}, mtime_ms = ${placeholder(4)} WHERE path = ${placeholder(5)}`,
 		delete: `DELETE FROM ${table} WHERE path = ${placeholder(1)}`,
 		rename: `UPDATE ${table} SET path = ${placeholder(1)}, mtime_ms = ${placeholder(2)} WHERE path = ${placeholder(3)} RETURNING path`,
 		loadIndex: `SELECT path, mtime_ms, ${byteLengthExpr} AS byte_len, title, title_source, title_updated_at FROM ${table}`,
+		readSize: `SELECT ${byteLengthExpr} AS byte_len FROM ${table} WHERE path = ${placeholder(1)}`,
 		readFull: `SELECT content AS content FROM ${table} WHERE path = ${placeholder(1)}`,
 		readSlices,
 	};
@@ -399,6 +409,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async append(path: string, line: string, mtimeMs: number): Promise<void> {
 		const values = this.#adapter === "mysql" ? [path, line, mtimeMs, line, mtimeMs] : [path, line, mtimeMs];
 		await this.#client.unsafe(this.#q.upsertAppend, values);
+	}
+
+	async appendChecked(path: string, line: string, mtimeMs: number, expectedSize: number): Promise<void> {
+		const result = await this.#client.unsafe(this.#q.appendIfSize, [line, mtimeMs, path, expectedSize]);
+		if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) return;
+
+		const [row] = (await this.#client.unsafe(this.#q.readSize, [path])) as Pick<IndexRow, "byte_len">[];
+		throw new SessionWriteConflictError(path, expectedSize, row ? rowNumber(row.byte_len) : null);
 	}
 
 	async truncate(path: string, mtimeMs: number): Promise<void> {

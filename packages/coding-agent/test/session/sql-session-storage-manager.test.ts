@@ -6,12 +6,14 @@
  * out of the table.
  */
 
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import type { Usage } from "@oh-my-pi/pi-ai";
+import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SqlSessionStorage, type SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { checkpointTurnWake, restoreTurnWakes } from "@oh-my-pi/pi-coding-agent/session/turn-admission";
 import { SQL } from "bun";
 
 // Storage keys are platform paths; `/sessions/...` is only drive-relative on Windows,
@@ -175,6 +177,76 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		expect(await secondStorage.readText(sessionFile)).toContain("durable SQL peer turn");
 		await client.end();
 	});
+
+	it.each(["missing", "wrong-sized"] as const)(
+		"rejects a %s shared SQLite journal and sends only the wake record on hot retry",
+		async fault => {
+			const client = new SQL("sqlite::memory:");
+			const wrapped = new HeldSqlClient(client);
+			const queries = spyOn(wrapped, "unsafe");
+			const storage = await SqlSessionStorage.create({ client: wrapped });
+			const dir = virtualDir("/sessions/checked-sql");
+			const manager = SessionManager.create(dir, dir, storage);
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected session file");
+			const message: CustomMessage = {
+				role: "custom",
+				customType: "job-result",
+				content: "SQLite checked wake result",
+				display: true,
+				timestamp: 1,
+			};
+			try {
+				const root = manager.appendCustomEntry("independent", "Before the SQLite wake ☃");
+				await manager.ensureOnDisk();
+				const previous = await storage.readText(file);
+				const peer = `${JSON.stringify({
+					type: "custom",
+					customType: "peer",
+					data: "Keep the SQLite peer record",
+					id: "peer",
+					parentId: root,
+					timestamp: new Date(0).toISOString(),
+				})}\n`;
+				if (fault === "missing") {
+					await client.unsafe("DELETE FROM omp_session_files WHERE path = ?", [file]);
+				} else {
+					await client.unsafe("UPDATE omp_session_files SET content = content || ? WHERE path = ?", [peer, file]);
+				}
+				const durableBytes = fault === "missing" ? null : Buffer.byteLength(previous + peer);
+				await expect(checkpointTurnWake(manager, [message])).rejects.toMatchObject({
+					name: "SessionWriteConflictError",
+					actualSize: durableBytes,
+				});
+				expect(message.details).toBeUndefined();
+				expect(restoreTurnWakes(manager)).toEqual([]);
+				const repaired = await storage.readText(file);
+				expect(repaired).toContain("Before the SQLite wake ☃");
+				expect(repaired.includes("Keep the SQLite peer record")).toBe(fault === "wrong-sized");
+				queries.mockClear();
+
+				await checkpointTurnWake(manager, [message]);
+
+				const writes = queries.mock.calls.filter(([query]) => /^(UPDATE|INSERT) /.test(query));
+				expect(writes).toHaveLength(1);
+				const actual = await storage.readText(file);
+				expect(actual.startsWith(repaired)).toBe(true);
+				const record = actual.slice(repaired.length);
+				expect(record.trimEnd().split("\n")).toHaveLength(1);
+				expect(writes[0]?.[1]?.[0]).toBe(record);
+				expect(writes[0]?.[1]?.at(-1)).toBe(Buffer.byteLength(repaired));
+				const reopened = await SessionManager.open(file, dir, storage);
+				try {
+					expect(restoreTurnWakes(reopened)).toHaveLength(1);
+				} finally {
+					await reopened.close();
+				}
+			} finally {
+				await manager.close();
+				await client.end();
+			}
+		},
+	);
 	it("recovers a fenced rewrite size conflict with the real SQLite backend", async () => {
 		const client = new SQL("sqlite::memory:");
 		const heldClient = new HeldSqlClient(client);

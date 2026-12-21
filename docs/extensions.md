@@ -117,6 +117,7 @@ Core methods:
 
 - `on(event, handler)`
 - `registerTool`, `registerCommand`, `registerShortcut`, `getShortcutConflict`, `registerFlag`
+- `registerTurnAdmission`
 - `registerMessageRenderer`, `registerAssistantThinkingRenderer`, `registerAssistantTextRenderer`, `registerTranscriptPresenter`, `registerLinkScheme`
 - `registerComposerShape`
 - `setLabel`, `getFlag`
@@ -558,6 +559,28 @@ pi.on("assistant_message", event => ({
 	),
 }));
 ```
+
+`registerTurnAdmission` lets an extension delay the start of a new run without
+holding the session in a streaming state. This covers idle prompts, queued input
+that starts a new run, and wakes such as completed background jobs. It does not
+pause a run, delay messages delivered within that run, or change sessions without
+a registered handler.
+Register the handler in the extension factory, before it returns.
+
+The handler receives `{ id, source, signal, rpcRequestId? }` at the head of the
+queue. Resolve to admit the run or reject to cancel its start. A cancelled
+typed submission returns to its caller; a background result or extension
+message can remain in the session for later delivery. Use `signal` to cancel a
+request and release its permit if the run does not start. When it starts, the
+RPC `agent_start` event includes its `admissionAttemptId`.
+
+A single handler can opt in to `registerTurnAdmission(handler, { tryReserved })`
+when an RPC client has already reserved a start. `tryReserved` must only
+confirm a reservation for the exact request ID; it must not wait for a new
+permit. A confirmed request can run ahead of parked input without taking that
+input. `lookupSignal` cancels only the lookup when the request reaches the
+head; the handler then admits the request normally and can return `"reserved"`
+to confirm the same reservation. `signal` still cancels the entire attempt.
 
 `before_agent_start` prepares policy for an ordinary prompt and for each steering or follow-up batch containing user work when that batch is actually dequeued (`reason: "prompt"`). It is not an enqueue notification: a live batch can fire it without another `agent_start`. Queue peeks, provider retries, tool-only iterations, and synthetic-only queued continuations do not fire it. Explicit synthetic prompts retain their ordinary prompt lifecycle. Reviving a parked subagent (for a wake, a message, or just to focus it) fires it once after `session_start` with `reason: "revive"`, an empty `prompt`, and its result discarded, so an extension can register again what it registered at the subagent's first prompt; handlers doing per-prompt work (recall, classification, logging) should return early for `reason: "revive"`, since the revive waits on them. Wake turns are agent-initiated and do not fire it, while a later ordinary prompt runs it as usual.
 

@@ -1818,6 +1818,37 @@ export interface RegisteredCommand {
 /** Handler function type for events */
 export type ExtensionHandler<E, R = undefined> = (event: E, ctx: ExtensionContext) => Promise<R | void> | R | void;
 
+export interface TurnAdmissionAttempt {
+	readonly id: string;
+	readonly source: string;
+	readonly rpcRequestId?: string;
+	/** Aborted if the attempt is withdrawn before it starts. Return any unused permit on abort. */
+	readonly signal: AbortSignal;
+}
+
+/**
+ * Called at the idle queue head. Resolve to admit the run or reject to return its input.
+ * With a reservation lookup registered, return `"reserved"` to isolate an already-reserved
+ * RPC turn from parked input. This does not change its position.
+ */
+export type TurnAdmissionHandler = (attempt: TurnAdmissionAttempt) => void | "reserved" | Promise<void | "reserved">;
+
+export interface TurnReservationAttempt extends TurnAdmissionAttempt {
+	readonly rpcRequestId: string;
+	/** Cancel just the lookup, not the attempt, when the normal wait takes over. */
+	readonly lookupSignal: AbortSignal;
+}
+
+export interface TurnAdmissionOptions {
+	/**
+	 * Return true only for a permit already reserved for this exact RPC, or false
+	 * if it has no reservation. Do not acquire or wait for a new permit here.
+	 * The normal handler must recognize the same reservation at the queue head.
+	 * This must be the session's only turn admission registration.
+	 */
+	readonly tryReserved?: (attempt: TurnReservationAttempt) => boolean | Promise<boolean>;
+}
+
 /** Service tiers accepted by each provider family. */
 export type ExtensionServiceTier<Family extends ServiceTierFamily> = Family extends "anthropic"
 	? "priority"
@@ -2094,6 +2125,9 @@ export interface ExtensionAPI {
 	 * but never asked.
 	 */
 	registerTranscriptPresenter(presenter: TranscriptPresenter): () => void;
+
+	/** Register during the extension factory. Wait before a new run, not during an active run. */
+	registerTurnAdmission(handler: TurnAdmissionHandler, options?: TurnAdmissionOptions): void;
 
 	/**
 	 * Claim a link scheme (e.g. `"cc-stretch"` for `cc-stretch:…` links). In a plain terminal,
@@ -2488,6 +2522,7 @@ export interface Extension {
 	resolvedPath: string;
 	label?: string;
 	handlers: Map<string, HandlerFn[]>;
+	turnAdmission?: TurnAdmissionOptions & { readonly wait: TurnAdmissionHandler };
 	tools: Map<string, RegisteredTool<any, any>>;
 	toolRegistrationListeners?: Set<ToolRegistrationListener>;
 	assistantThinkingRenderers: AssistantThinkingRenderer[];

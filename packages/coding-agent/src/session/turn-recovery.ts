@@ -49,6 +49,7 @@ import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
 import type {
 	InitialRetryFallbackState,
+	RetryOptions,
 	UsageFallbackConfirmation,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
@@ -295,13 +296,15 @@ export interface TurnRecoveryHost {
 	unexpectedStopAbortSignal?(): AbortSignal;
 	sessionId(): string;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
-	scheduleAgentContinue(options: {
-		source: string;
-		delayMs?: number;
-		generation?: number;
-		shouldContinue?: () => boolean;
-		onError?: (error: unknown) => void;
-	}): void;
+	scheduleAgentContinue(
+		options: RetryOptions & {
+			source: string;
+			delayMs?: number;
+			generation?: number;
+			shouldContinue?: () => boolean;
+			onError?: (error: unknown) => void;
+		},
+	): void;
 	waitForSessionMessagePersistence(message: AssistantMessage): Promise<void>;
 	appendSessionMessage(message: AssistantMessage): void;
 	persistedAssistantEntryId(message: AssistantMessage): string | undefined;
@@ -3247,19 +3250,23 @@ export class TurnRecovery {
 		return true;
 	}
 
-	/** Closes a retry saga whose credential wait or backoff sleep was aborted. */
+	/** A retry refused before the next run must not outlive that run's admission. */
+	async cancelParkedRetry(): Promise<void> {
+		if (this.#retryAttempt !== 0) await this.#endCancelledRetry();
+	}
+
 	async #endCancelledRetry(): Promise<false> {
 		const attempt = this.#retryAttempt;
 		this.#retryAttempt = 0;
 		this.#retryAbortController = undefined;
+		this.#clearPendingRetryErrors();
+		this.resolveRetry();
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_end",
 			success: false,
 			attempt,
 			finalError: "Retry cancelled",
 		});
-		this.#clearPendingRetryErrors();
-		this.resolveRetry();
 		return false;
 	}
 
@@ -3469,8 +3476,9 @@ export class TurnRecovery {
 	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
-	async retry(): Promise<boolean> {
+	async retry(options?: RetryOptions): Promise<boolean> {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
+		const generation = options ? this.#host.promptGeneration() : undefined;
 
 		const messages = this.#host.agent.state.messages;
 		const activeTurnEnd = retryableAssistantTurnEnd(messages);
@@ -3498,12 +3506,16 @@ export class TurnRecovery {
 			const replayStart = toolReplayStart(messages);
 			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
 		}
+		if (generation !== undefined && generation !== this.#host.promptGeneration()) {
+			options?.onSkip?.();
+			return true;
+		}
 
 		// Reset retry budget for a fresh attempt
 		this.#retryAttempt = 0;
 
 		// Re-attempt the turn
-		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });
+		this.#host.scheduleAgentContinue({ ...options, source: "manual-retry", delayMs: 1, generation });
 
 		return true;
 	}

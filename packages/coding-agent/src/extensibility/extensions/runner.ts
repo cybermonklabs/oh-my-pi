@@ -110,6 +110,8 @@ import type {
 	ToolResultEvent,
 	ToolResultEventResult,
 	TranscriptPresenter,
+	TurnAdmissionAttempt,
+	TurnReservationAttempt,
 	UserBashEvent,
 	UserBashEventResult,
 	UserPythonEvent,
@@ -819,6 +821,7 @@ export class ExtensionRunner {
 		/** Builds `ctx.annotations`; supplied by the host that wires the bundled `/annotate` command. */
 		createAnnotations?: ExtensionAnnotationsFactory,
 	) {
+		this.#checkTurnAdmissionRegistration();
 		this.#uiContext = noOpUIContext;
 		this.#getMemoryFn = getMemory;
 		this.#createAnnotations = createAnnotations;
@@ -1185,6 +1188,7 @@ export class ExtensionRunner {
 	 */
 	async addExtensions(added: readonly Extension[]): Promise<void> {
 		if (added.length === 0) return;
+		this.#checkTurnAdmissionRegistration(added);
 		this.extensions.push(...added);
 		this.#loadOrder?.push(...added);
 		// Presenters their factories registered before they joined.
@@ -2575,6 +2579,49 @@ export class ExtensionRunner {
 				await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs, undefined, signal);
 			}
 		}
+	}
+
+	#checkTurnAdmissionRegistration(added?: readonly Extension[]): void {
+		const loaded = this.getLoadedExtensions();
+		const reserved =
+			loaded.find(extension => extension.turnAdmission?.tryReserved) ??
+			added?.find(extension => extension.turnAdmission?.tryReserved);
+		if (!reserved) return;
+		if (
+			loaded.some(extension => extension !== reserved && extension.turnAdmission !== undefined) ||
+			added?.some(extension => extension !== reserved && extension.turnAdmission !== undefined)
+		) {
+			throw new Error(`Turn reservation lookup from ${reserved.path} requires the sole turn admission handler`);
+		}
+	}
+
+	getTurnReservationProbe(): ((attempt: TurnReservationAttempt) => Promise<boolean>) | undefined {
+		for (const extension of this.extensions) {
+			const tryReserved = extension.turnAdmission?.tryReserved;
+			if (tryReserved && !this.#suspendedExtensions.has(extension)) {
+				return async attempt => {
+					attempt.lookupSignal.throwIfAborted();
+					return this.runScoped(() => tryReserved(attempt));
+				};
+			}
+		}
+	}
+
+	hasTurnAdmission(): boolean {
+		return this.extensions.some(ext => ext.turnAdmission !== undefined && !this.#suspendedExtensions.has(ext));
+	}
+
+	async requestTurnAdmission(attempt: TurnAdmissionAttempt): Promise<boolean> {
+		let reserved = false;
+		const loadOrder = (this.#loadOrder ??= this.extensions.slice());
+		for (const ext of loadOrder) {
+			const handler = ext.turnAdmission;
+			if (!handler || this.#suspendedExtensions.has(ext)) continue;
+			attempt.signal.throwIfAborted();
+			const result = await this.runScoped(() => handler.wait(attempt));
+			if (handler.tryReserved && attempt.rpcRequestId !== undefined && result === "reserved") reserved = true;
+		}
+		return reserved;
 	}
 
 	async emitBeforeAgentStart(

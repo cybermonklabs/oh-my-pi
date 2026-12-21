@@ -441,6 +441,10 @@ export interface AgentSessionConfig {
 
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
+	/** Correlation for a prompt submitted by the RPC client. */
+	rpcRequestId?: string;
+	/** Identifies the admission attempt before a direct prompt can wait. */
+	onAdmissionAttempt?: (admissionAttemptId: string) => void;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/**
@@ -502,6 +506,11 @@ export interface PromptOptions {
 	 */
 	followUps?: readonly string[];
 }
+
+export type RetryOptions = Pick<PromptOptions, "rpcRequestId" | "onAdmissionAttempt" | "onPromptAdmitted"> & {
+	onSkip?: () => void;
+	onError?: (error: unknown) => void;
+};
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
  *  before it reached the agent (an abort or usage preflight denial raced turn

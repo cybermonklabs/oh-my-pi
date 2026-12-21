@@ -18,6 +18,11 @@ function createHarness() {
 		isStreaming: false,
 		hasAdmittedSubmission: false,
 		queuedMessageCount: 0,
+		queuedInputCount: 0,
+		pendingInputs: new Set<AgentMessage>(),
+		isQueuedPromptPending(input: readonly AgentMessage[]) {
+			return input.some(message => this.pendingInputs.has(message));
+		},
 		hasPendingAsyncWork: () => false,
 	};
 	const results = new RpcPromptResults(session, frame => frames.push(frame));
@@ -73,6 +78,152 @@ describe("RpcPromptResults", () => {
 		await flushFrames();
 		expect(frames).toEqual([
 			{ type: "prompt_result", id: "req_1", agentInvoked: true, status: "completed", sessionSettled: true },
+		]);
+	});
+
+	test("reports joined input at yield even while an independent wake is parked", async () => {
+		const { frames, session, results } = createHarness();
+		results.observe(agentStart);
+		session.isStreaming = true;
+		session.queuedMessageCount = 2; // One steer, one pending start.
+		session.queuedInputCount = 1;
+		results.settle(results.begin("steered"));
+		session.isStreaming = false;
+		results.observe({ type: "agent_end", messages: [assistant({})], isTerminal: false, yielded: true });
+		await flushFrames();
+		expect(frames).toHaveLength(0);
+		results.observe(agentStart);
+		session.queuedMessageCount = 1; // The run wrote its steer, not the pending start.
+		session.queuedInputCount = 0;
+		results.observe({ type: "agent_end", messages: [assistant({})], isTerminal: false, yielded: true });
+		await flushFrames();
+		expect(frames).toEqual([
+			{ type: "prompt_result", id: "steered", agentInvoked: true, status: "completed", sessionSettled: false },
+		]);
+	});
+
+	test("reports joined input at yield while a separately triggered next-turn message is parked", async () => {
+		const { frames, session, results } = createHarness();
+		results.observe(agentStart);
+		session.isStreaming = true;
+		session.queuedMessageCount = 2;
+		results.settle(results.begin("joined-before-hidden-wake"));
+		session.isStreaming = false;
+		results.observe({ type: "agent_end", messages: [assistant({})], isTerminal: false, yielded: true });
+		await flushFrames();
+		expect(frames).toEqual([
+			{
+				type: "prompt_result",
+				id: "joined-before-hidden-wake",
+				agentInvoked: true,
+				status: "completed",
+				sessionSettled: false,
+			},
+		]);
+	});
+
+	test("a reserved run cannot report the result of a joined input it is holding", async () => {
+		const { frames, session, results } = createHarness();
+		const joinedMessage: AgentMessage = { role: "user", content: "Joined steer", timestamp: 1 };
+		const success: AgentSessionEvent = { type: "agent_end", messages: [assistant({})], yielded: true };
+		results.observe(agentStart);
+		session.isStreaming = true;
+		const joined = results.begin("joined");
+		results.markQueued(joined, [joinedMessage]);
+		session.pendingInputs.add(joinedMessage);
+		results.settle(joined);
+		session.isStreaming = false;
+		session.queuedMessageCount = 1;
+		session.queuedInputCount = 1;
+		results.observe({ ...success, isTerminal: false });
+		await flushFrames();
+		expect(frames).toHaveLength(0);
+
+		const reserved = results.begin("reserved");
+		results.bindAdmissionAttempt(reserved, "permit");
+		session.queuedInputCount = 0;
+		results.observe({ ...agentStart, admissionAttemptId: "permit" });
+		results.settle(reserved);
+		results.observe(success);
+		await flushFrames();
+		expect(frames).toEqual([
+			{ type: "prompt_result", id: "reserved", agentInvoked: true, status: "completed", sessionSettled: false },
+		]);
+
+		session.pendingInputs.delete(joinedMessage);
+		session.queuedMessageCount = 0;
+		results.observe(agentStart);
+		results.observe(success);
+		await flushFrames();
+		expect(frames).toHaveLength(2);
+		expect(frames[1]).toMatchObject({ id: "joined", status: "completed" });
+	});
+
+	test("a stranded unrelated steer cannot delay the result of a delivered joined input", async () => {
+		const { frames, session, results } = createHarness();
+		results.observe(agentStart);
+		session.isStreaming = true;
+		const ticket = results.begin("delivered");
+		results.markQueued(ticket, [{ role: "user", content: "Already delivered", timestamp: 1 }]);
+		results.settle(ticket);
+		session.isStreaming = false;
+		session.queuedInputCount = 1;
+		session.queuedMessageCount = 2; // A different steer and its parked admission.
+		session.pendingInputs.add({ role: "user", content: "Unrelated steer", timestamp: 2 });
+		results.observe({ type: "agent_end", messages: [assistant({})], isTerminal: false, yielded: true });
+		await flushFrames();
+		expect(frames).toEqual([
+			{ type: "prompt_result", id: "delivered", agentInvoked: true, status: "completed", sessionSettled: false },
+		]);
+	});
+
+	test.each([false, true])(
+		"a prompt enqueued after another run yielded keeps its own ticket: %s",
+		async startsLater => {
+			const { frames, session, results } = createHarness();
+			if (!startsLater) results.observe(agentStart);
+			session.isStreaming = true;
+			const ticket = results.begin("late");
+			if (startsLater) results.observe(agentStart);
+			session.isStreaming = false;
+			// Image preparation is still pending when this other run finishes.
+			results.observe(agentEnd([assistant({ stopReason: "error", errorMessage: "unrelated" })]));
+			const input: AgentMessage = { role: "user", content: "Late steer", timestamp: 1 };
+			session.pendingInputs.add(input);
+			session.queuedMessageCount = 2;
+			session.queuedInputCount = 1;
+			results.markQueued(ticket, [input]);
+			results.settle(ticket);
+			await flushFrames();
+			expect(frames).toHaveLength(0);
+
+			results.observe(agentStart);
+			session.pendingInputs.delete(input);
+			session.queuedMessageCount = 0;
+			session.queuedInputCount = 0;
+			results.observe(agentEnd([assistant({})]));
+			await flushFrames();
+			expect(frames).toEqual([
+				{ type: "prompt_result", id: "late", agentInvoked: true, status: "completed", sessionSettled: true },
+			]);
+		},
+	);
+
+	test("stores a known joined input's yield if it arrives before the command response", async () => {
+		const { frames, session, results } = createHarness();
+		results.observe(agentStart);
+		session.isStreaming = true;
+		const ticket = results.begin("fast-delivery");
+		const input: AgentMessage = { role: "user", content: "Fast steer", timestamp: 1 };
+		session.pendingInputs.add(input);
+		results.markQueued(ticket, [input]);
+		session.pendingInputs.delete(input);
+		session.isStreaming = false;
+		results.observe(agentEnd([assistant({})]));
+		results.settle(ticket);
+		await flushFrames();
+		expect(frames).toEqual([
+			{ type: "prompt_result", id: "fast-delivery", agentInvoked: true, status: "completed", sessionSettled: true },
 		]);
 	});
 
@@ -236,7 +387,14 @@ describe("RpcPromptResults", () => {
 	test("writes prompt_result after output queued synchronously with the settle", async () => {
 		const frames: object[] = [];
 		const results = new RpcPromptResults(
-			{ isStreaming: false, hasAdmittedSubmission: false, queuedMessageCount: 0, hasPendingAsyncWork: () => false },
+			{
+				isStreaming: false,
+				hasAdmittedSubmission: false,
+				queuedMessageCount: 0,
+				queuedInputCount: 0,
+				isQueuedPromptPending: () => undefined,
+				hasPendingAsyncWork: () => false,
+			},
 			frame => frames.push(frame),
 		);
 		results.completeLocal(results.begin("req_6"));
@@ -255,6 +413,8 @@ describe("RpcPromptResults", () => {
 			isStreaming: false,
 			hasAdmittedSubmission: false,
 			queuedMessageCount: 0,
+			queuedInputCount: 0,
+			isQueuedPromptPending: () => undefined,
 			hasPendingAsyncWork: () => false,
 		};
 		const gate: { refusal?: CostCapRefusal } = {};

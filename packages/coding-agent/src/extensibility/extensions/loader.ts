@@ -58,6 +58,8 @@ import type {
 	ToolDefinition,
 	ToolInfo,
 	TranscriptPresenter,
+	TurnAdmissionHandler,
+	TurnAdmissionOptions,
 } from "./types";
 
 installLegacyPiSpecifierShim();
@@ -214,6 +216,11 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		config: ProviderConfig;
 		sourceId: string;
 	}> = [];
+	#factoryFinished = false;
+
+	static finishFactory(api: ConcreteExtensionAPI): void {
+		api.#factoryFinished = true;
+	}
 
 	get pi() {
 		return getCodingAgentApi();
@@ -315,6 +322,13 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 			);
 		}
 		this.extension.assistantTextRenderers.push(renderer);
+	}
+
+	registerTurnAdmission(handler: TurnAdmissionHandler, options?: TurnAdmissionOptions): void {
+		if (this.#factoryFinished) {
+			throw new Error("registerTurnAdmission must be called during the extension factory");
+		}
+		this.extension.turnAdmission = { wait: handler, tryReserved: options?.tryReserved };
 	}
 
 	registerTranscriptPresenter(presenter: TranscriptPresenter): () => void {
@@ -476,13 +490,14 @@ function createExtension(extensionPath: string, resolvedPath: string): Extension
  */
 async function runExtensionFactory(
 	factory: ExtensionFactory,
-	api: ExtensionAPI,
+	api: ConcreteExtensionAPI,
 	runtime: IExtensionRuntime,
 ): Promise<void> {
 	const providerRegistrationCheckpoint = [...runtime.pendingProviderRegistrations];
 
 	try {
-		await factory(api);
+		const initialized = factory(api);
+		if (initialized !== undefined) await initialized;
 	} catch (error) {
 		runtime.pendingProviderRegistrations.splice(
 			0,
@@ -490,6 +505,8 @@ async function runExtensionFactory(
 			...providerRegistrationCheckpoint,
 		);
 		throw error;
+	} finally {
+		ConcreteExtensionAPI.finishFactory(api);
 	}
 }
 

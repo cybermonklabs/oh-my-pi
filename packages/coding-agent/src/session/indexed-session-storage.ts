@@ -44,6 +44,8 @@ export interface SessionStorageBackend {
 		expectedSize?: number | null,
 	): Promise<void>;
 	append(path: string, line: string, mtimeMs: number): Promise<void>;
+	/** Append only if the existing journal has the expected durable UTF-8 byte length. */
+	appendChecked?(path: string, line: string, mtimeMs: number, expectedSize: number): Promise<void>;
 	updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void>;
 	truncate(path: string, mtimeMs: number): Promise<void>;
 	remove(paths: string[]): Promise<void>;
@@ -122,6 +124,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * caller tracking a durable byte size must wait for {@link drain}.
 	 */
 	readonly defersSyncPublish = true;
+	readonly appendChecked?: SessionStorage["appendChecked"];
 	readonly #backend: SessionStorageBackend;
 	readonly #index = new Map<string, IndexEntry>();
 	readonly #writers = new Set<IndexedSessionStorageWriter>();
@@ -150,6 +153,15 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	constructor(backend: SessionStorageBackend) {
 		this.#backend = backend;
+		const appendChecked = backend.appendChecked;
+		if (appendChecked) {
+			this.appendChecked = (path, line, expectedSize) => {
+				const append = this._appendForWriter(path, line, expectedSize);
+				return this.#queueAppend(path, append, () =>
+					appendChecked.call(backend, path, line, append.mtimeMs, expectedSize),
+				);
+			};
+		}
 	}
 
 	async initialize(): Promise<void> {
@@ -330,7 +342,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		// awaitPath yield and bumped the epoch. Re-check before touching the
 		// index or enqueueing the backend publish.
 		if (commitGuard && !commitGuard()) return;
-		this.#assertExpectedSize(path, options?.expectedSize);
+		if (!options?.expectedSizeFromReadback) this.#assertExpectedSize(path, options?.expectedSize);
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
 		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
@@ -475,26 +487,26 @@ export class IndexedSessionStorage implements SessionStorage {
 		return tracked;
 	}
 
-	_appendForWriter(path: string, line: string): IndexAppend {
+	_appendForWriter(path: string, line: string, expectedSize?: number): IndexAppend {
 		const mtimeMs = this.#allocMtimeMs();
 		const previous = this.#index.get(path);
-		const size = (previous?.size ?? 0) + byteLength(line);
+		const size = (expectedSize ?? previous?.size ?? 0) + byteLength(line);
 		this.#setIndex(path, size, mtimeMs);
 		return { mtimeMs, previous };
 	}
 
 	_queueAppend(path: string, line: string, append: IndexAppend, getError?: () => Error | undefined): Promise<void> {
+		return this.#queueAppend(path, append, async () => {
+			const error = getError?.();
+			if (error) throw error;
+			await this.#backend.append(path, line, append.mtimeMs);
+		});
+	}
+
+	#queueAppend(path: string, append: IndexAppend, publish: () => Promise<void>): Promise<void> {
 		const { mtimeMs } = append;
 		this.#pushFrame(path, append);
-		const tracked = this.#enqueuePath(
-			path,
-			async () => {
-				const error = getError?.();
-				if (error) throw error;
-				await this.#backend.append(path, line, mtimeMs);
-			},
-			{ trackDrain: true, abortOnPredecessorFailure: true },
-		);
+		const tracked = this.#enqueuePath(path, publish, { trackDrain: true, abortOnPredecessorFailure: true });
 		this.#trackFrame(path, mtimeMs, tracked);
 		return tracked;
 	}

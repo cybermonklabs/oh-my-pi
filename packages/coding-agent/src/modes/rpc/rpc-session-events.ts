@@ -99,6 +99,7 @@ export class RpcSessionEventForwarder {
 	}
 
 	forward(event: AgentSessionEvent): void {
+		if (event.type === "agent_continuation_cancelled" || event.type === "agent_continuation_joined") return;
 		const frame = this.#stamp(event);
 		if (this.#filter && !this.#filter.has(frame.type)) return;
 		if (frame.type === "message_update" && this.#messageUpdates === "delta") {
@@ -112,8 +113,15 @@ export class RpcSessionEventForwarder {
 		this.#output(frame);
 	}
 
-	#stamp(event: AgentSessionEvent): RpcAgentSessionEventFrame {
+	#stamp(
+		event: Exclude<AgentSessionEvent, { type: "agent_continuation_cancelled" | "agent_continuation_joined" }>,
+	): RpcAgentSessionEventFrame {
 		switch (event.type) {
+			case "agent_start": {
+				if (event.continuationOfAdmissionAttemptId === undefined) return event;
+				const { continuationOfAdmissionAttemptId: _continuation, ...wireEvent } = event;
+				return wireEvent;
+			}
 			case "message_start": {
 				const messageId = this.#mintMessageId();
 				this.#openMessageIds.push(messageId);

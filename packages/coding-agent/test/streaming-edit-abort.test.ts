@@ -32,6 +32,9 @@ function createGuard(
 		promptSequence: () => 0,
 		emitNotice() {},
 		schedulePostPromptTask() {},
+		async continueRun() {
+			throw new Error("Unexpected recovery run");
+		},
 		discardAssistantTurn() {},
 	});
 	return { guard, aborts };

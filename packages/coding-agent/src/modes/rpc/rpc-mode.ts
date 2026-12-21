@@ -53,7 +53,7 @@ import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "..
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
-import type { RestoredQueuedMessage } from "../../session/agent-session-types";
+import type { PromptOptions, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { findMostRecentNonEmptySession, findRecentSessionContinuation } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
@@ -264,6 +264,27 @@ export interface RpcSkillInvocation extends SkillPromptInput {
 	queueChipText: string;
 }
 
+type RpcPromptAdmissionOptions = Pick<
+	PromptOptions,
+	"rpcRequestId" | "onAdmissionAttempt" | "onPromptAdmitted" | "onPromptQueued"
+>;
+
+function rpcPromptAdmission(
+	results: RpcPromptResults,
+	ticket: RpcPromptTicket,
+	onPromptAdmitted?: () => void,
+): RpcPromptAdmissionOptions {
+	return {
+		rpcRequestId: ticket.id,
+		onAdmissionAttempt: attemptId => results.bindAdmissionAttempt(ticket, attemptId),
+		onPromptQueued: messages => results.markQueued(ticket, messages),
+		onPromptAdmitted: () => {
+			results.markAdmitted(ticket);
+			onPromptAdmitted?.();
+		},
+	};
+}
+
 /**
  * Fast in-memory pre-check for a skill invocation: settings gate, text shape,
  * and skill lookup. Returns null when the message is not a runnable skill
@@ -290,7 +311,7 @@ export async function runRpcSkillCommand(
 	invocation: RpcSkillInvocation,
 	streamingBehavior: "steer" | "followUp" = "steer",
 	prebuilt?: BuiltSkillPromptMessage,
-	onPromptAdmitted?: () => void,
+	admission?: RpcPromptAdmissionOptions,
 	images?: ImageContent[],
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
@@ -302,7 +323,7 @@ export async function runRpcSkillCommand(
 			details: built.details,
 			attribution: "user",
 		},
-		{ streamingBehavior, queueChipText: invocation.queueChipText, onPromptAdmitted },
+		{ streamingBehavior, queueChipText: invocation.queueChipText, ...admission },
 	);
 }
 
@@ -348,7 +369,7 @@ export async function dispatchRpcSkillPrompt(input: {
 				invocation,
 				input.streamingBehavior ?? "steer",
 				built,
-				onPromptAdmitted,
+				rpcPromptAdmission(input.results, input.ticket, onPromptAdmitted),
 				input.images,
 			),
 		results: input.results,
@@ -1463,6 +1484,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		costCapRefusal: () => session.costCapRefusal,
 		settledWithoutRun: () => void settleWatcher.check(),
 	});
+	session.setQueuedPromptWithdrawn(input => promptResults.withdrawQueuedPrompt(input));
 	const sessionEvents = new RpcSessionEventForwarder(output);
 
 	const pendingExtensionRequests = new RpcPendingExtensionRequests();
@@ -1787,6 +1809,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 		onShutdown: () => {
 			shutdownState.requested = true;
+			session.stopTurnAdmission();
 			dictationBridge.dispose();
 		},
 		trackAgentInvokingMessage: task => {
@@ -1936,6 +1959,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const builtinAbort = new AbortController();
 				builtinCommandAborts.add(builtinAbort);
 				let backgroundedBuiltin = false;
+				let ownsBuiltinRun = false;
 				const builtinResult = await executeAcpBuiltinSlashCommand(text, {
 					session,
 					sessionManager: session.sessionManager,
@@ -1958,6 +1982,19 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							}
 						: undefined,
 					signal: builtinAbort.signal,
+					retryAgent: async () => {
+						if (!session.extensionRunner?.hasTurnAdmission()) return session.retry();
+						const retried = await session.retry({
+							...rpcPromptAdmission(promptResults, ticket),
+							onSkip: () => promptResults.settleScheduledRunWithoutYield(ticket),
+							onError: cause => promptResults.settleScheduledRunWithoutYield(ticket, toError(cause).message),
+						});
+						if (retried) {
+							ownsBuiltinRun = true;
+							promptResults.waitForScheduledRun(ticket);
+						}
+						return retried;
+					},
 					runCommandInBackground: task => {
 						backgroundedBuiltin = true;
 						shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
@@ -1970,18 +2007,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					},
 				});
 				if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
-				if (!isCurrent()) return "cancelled";
+				if (!isCurrent() && !ownsBuiltinRun) return "cancelled";
 				if (builtinResult !== false) {
 					if (!("prompt" in builtinResult)) {
-						if (builtinResult.agentInvoked === true && ticket) {
-							void session.waitForIdle().then(
-								() => promptResults.settle(ticket),
-								(idleError: unknown) =>
-									promptResults.fail(
-										ticket,
-										idleError instanceof Error ? idleError.message : String(idleError),
-									),
-							);
+						if (builtinResult.agentInvoked === true) {
+							if (!ownsBuiltinRun) {
+								void session.waitForIdle().then(
+									() => promptResults.settle(ticket),
+									(idleError: unknown) =>
+										promptResults.fail(
+											ticket,
+											idleError instanceof Error ? idleError.message : String(idleError),
+										),
+								);
+							}
 							return "builtin-agent";
 						}
 						return "local";
@@ -1994,9 +2033,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				ticket,
 				startPrompt: onPromptAdmitted =>
 					session.prompt(text, {
+						...rpcPromptAdmission(promptResults, ticket, onPromptAdmitted),
 						images,
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
-						onPromptAdmitted,
 					}),
 				results: promptResults,
 				onError: onPromptError(command.id, command.type),
@@ -2950,6 +2989,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// the reader and killing the whole process (issue #5194).
 	const held = heldFrames;
 	heldFrames = undefined;
+	session.startRestoredTurnWakes();
 	for (const parsed of held) inputDispatcher.dispatch(parsed);
 	await inputRead;
 
@@ -2959,6 +2999,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	hostToolBridge.close("RPC client disconnected before host tool execution completed");
 	hostUriBridge.clear("RPC client disconnected before host URI request completed");
 	dictationBridge.dispose();
+	session.stopTurnAdmission();
 	await liveBridge.stop();
 	await inputDispatcher.drain();
 	// A backgrounded builtin (e.g. a /mcp reauth browser wait) must not park

@@ -87,6 +87,8 @@ export interface SlashCommandRuntime {
 	 * consistent view after plugin or project-scope changes.
 	 */
 	reloadPlugins: () => Promise<void>;
+	/** Start a manual retry with the host's turn tracking, if it needs its own result. */
+	retryAgent?: () => Promise<boolean>;
 	/**
 	 * Keep the host's prompt turn open until the session goes idle.
 	 *

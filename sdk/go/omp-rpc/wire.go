@@ -3635,6 +3635,8 @@ func (v *NotifyType) UnmarshalJSON(data []byte) error {
 }
 
 type AgentStartEvent struct {
+	// Matches the optional turn admission handler's attempt ID.
+	AdmissionAttemptID *string `json:"admissionAttemptId,omitempty"`
 	// Calls of an unpaired assistant tail a continued run executes before its first model request.
 	ResumedToolCallIds []string `json:"resumedToolCallIds,omitempty"`
 }
@@ -3647,6 +3649,7 @@ func (v *AgentStartEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	var out AgentStartEvent
 	d := fieldDecoder{raw: raw, owner: "AgentStartEvent"}
 	d.constant("type", "agent_start")
+	d.optional("admissionAttemptId", &out.AdmissionAttemptID)
 	d.optional("resumedToolCallIds", &out.ResumedToolCallIds)
 	if d.err != nil {
 		return d.err

@@ -761,7 +761,13 @@ export type RpcDeltaMessageUpdateFrame = Omit<
 
 /** Session event as written to stdout by default: message lifecycle events carry a `messageId`. */
 export type RpcAgentSessionEventFrame =
-	| Exclude<AgentSessionEvent, { type: RpcMessageEventType }>
+	| Exclude<
+			AgentSessionEvent,
+			{
+				type: RpcMessageEventType | "agent_start" | "agent_continuation_cancelled" | "agent_continuation_joined";
+			}
+	  >
+	| Omit<Extract<AgentSessionEvent, { type: "agent_start" }>, "continuationOfAdmissionAttemptId">
 	| RpcMessageEventFrame;
 
 /** Every session event shape RPC mode can write, including the opt-in `messageUpdates: "delta"` projection. */

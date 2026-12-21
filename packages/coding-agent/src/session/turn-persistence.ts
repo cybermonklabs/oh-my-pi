@@ -53,8 +53,19 @@ export function sessionMessagePersistenceKey(message: AgentMessage): string | un
 		case "toolResult":
 			return `toolResult:${message.timestamp}:${message.toolCallId}:${message.toolName}`;
 		case "user":
-		case "developer":
-			return `${message.role}:${message.timestamp}:${message.attribution ?? ""}`;
+		case "developer": {
+			const key = `${message.role}:${message.timestamp}:${message.attribution ?? ""}`;
+			// Equal notifications can belong to separate checkpoints, each of which
+			// is consumed only by its own journaled message.
+			if (
+				message.role === "user" &&
+				"turnAdmissionWake" in message &&
+				typeof message.turnAdmissionWake === "string"
+			) {
+				return `${key}:${message.turnAdmissionWake}`;
+			}
+			return key;
+		}
 		case "fileMention":
 			return `fileMention:${message.timestamp}`;
 		default:
