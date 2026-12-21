@@ -548,4 +548,40 @@ describe("typed imports under a load's keys", () => {
 		}
 		expect(received).toEqual(expected);
 	});
+
+	it("runs a file outside the load's graph that a graph CommonJS file imports with a JavaScript-family type, such as a .txt file imported with type js, under P?omp-context=<rank> in a reload: false load as under P?mtime=<rank> in a default load, and its import.meta.url shows that key", async () => {
+		const types = ["js", "jsx", "ts", "tsx"] as const;
+		const files: Record<string, string> = {
+			"package.json": PACKAGE_JSON,
+			"c.cjs": [
+				'const settle = reach => reach.then(m => m.url, error => error?.constructor?.name + ": " + error?.message);',
+				"exports.urls = async () => ({",
+				...types.map(type => `	${type}: await settle(import("./${type}.txt", { with: { type: "${type}" } })),`),
+				"});",
+			].join("\n"),
+			"index.ts": [
+				'import c from "./c.cjs";',
+				"export const url = import.meta.url;",
+				"export const urls = c.urls;",
+				ENTRY_DEFAULT_EXPORT,
+			].join("\n"),
+		};
+		for (const type of types) files[`${type}.txt`] = "export const url = import.meta.url;\n";
+		const received: Record<string, unknown> = {};
+		const expected: Record<string, unknown> = {};
+		for (const [mode, options, query] of [
+			["default", undefined, "mtime"],
+			["reload: false", { reload: false }, "omp-context"],
+		] as const) {
+			const dir = await writePackage(files);
+			const mod = await load(path.join(dir, "index.ts"), options);
+			assert(typeof mod.urls === "function");
+			received[mode] = await mod.urls();
+			const key = `?${query}=${rankOf(mod.url)}`;
+			expected[mode] = Object.fromEntries(
+				types.map(type => [type, `${Bun.pathToFileURL(path.join(dir, `${type}.txt`)).href}${key}`]),
+			);
+		}
+		expect(received).toEqual(expected);
+	});
 });

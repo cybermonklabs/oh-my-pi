@@ -198,4 +198,53 @@ describe("a literal import() of a file outside the graph in a graph CommonJS fil
 			"reload: false": record,
 		});
 	});
+
+	it("of a missing file, with and without a JSON type, fails with the ResolveMessage that native Bun gives, whose message, referrer and requireStack, where present, name the CommonJS file by its key in the load where native names its plain path, in a default and a reload: false load", async () => {
+		const files = {
+			"package.json": JSON.stringify({ name: "commonjs-import-missing", type: "module" }),
+			"c.cjs": [
+				"const failure = reach => reach.then(() => null, error => {",
+				"	const fields = { class: error?.constructor?.name };",
+				'	for (const key of ["code", "message", "specifier", "referrer", "requireStack", "importKind"]) {',
+				"		if (error?.[key] !== undefined) fields[key] = error[key];",
+				"	}",
+				"	return fields;",
+				"});",
+				'exports.untyped = () => failure(import("./missing.js"));',
+				'exports.typed = () => failure(import("./missing.json", { with: { type: "json" } }));',
+			].join("\n"),
+			"index.mjs": [
+				'import c from "./c.cjs";',
+				"export const url = import.meta.url;",
+				"export const failures = async () => ({ untyped: await c.untyped(), typed: await c.typed() });",
+				"export default function (pi) { void pi; }",
+			].join("\n"),
+		};
+		const named = (failures: unknown, importer: string): unknown =>
+			JSON.parse(JSON.stringify(failures).replaceAll(importer, "<importer>"));
+		const twinDir = await writePackage(files);
+		const twin = named(
+			await nativeTwin(
+				twinDir,
+				'const mod = await import("./index.mjs");\nconsole.log("OK " + JSON.stringify(await mod.failures()));',
+			),
+			path.join(twinDir, "c.cjs"),
+		);
+		expect(twin, "native names the CommonJS file").toMatchObject({
+			untyped: { referrer: "<importer>" },
+			typed: { referrer: "<importer>" },
+		});
+		const loads: Record<string, unknown> = {};
+		for (const [name, options] of [
+			["default", undefined],
+			["reload: false", { reload: false }],
+		] as const) {
+			const dir = await writePackage(files);
+			const mod = await loadLegacyPiModule(path.join(dir, "index.mjs"), options);
+			assert(isRecord(mod) && typeof mod.url === "string" && typeof mod.failures === "function");
+			// The entry and c.cjs, which it imports by a relative path, share the load's query.
+			loads[name] = named(await mod.failures(), `${path.join(dir, "c.cjs")}${new URL(mod.url).search}`);
+		}
+		expect(loads).toEqual({ default: twin, "reload: false": twin });
+	});
 });
