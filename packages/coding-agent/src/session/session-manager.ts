@@ -3696,17 +3696,19 @@ export class SessionManager {
 	}
 
 	/**
-	 * Whether a close must write the wanted state whole: a rewrite is owed for a change no append carries (an in-place
-	 * edit, a title its slot could not take, a restore), which nothing writes once the session is closed. The rewrite a
-	 * load alone owes waits: the next load owes it again, so closing a session that was only read writes nothing, and
-	 * never moves one another process holds to a sibling.
+	 * Whether a close must write the wanted state whole: the file holds a body of this manager's
+	 * ({@link #fileIsCurrent}) that lacks a change no append carries (an in-place edit, a title its slot could not
+	 * take, a restore), which nothing writes once the session is closed. A file that never landed, or holds a body this
+	 * manager does not know whole, needs a republish, which a close does not make, as it makes none for missing
+	 * entries. The rewrite a load alone owes waits: the next load owes it again, so closing a session that was only
+	 * read writes nothing, and never moves one another process holds to a sibling.
 	 */
 	#closeOwesRewrite(): boolean {
 		return (
 			this.#sessionFile !== undefined &&
 			!this.#entriesReleased &&
 			!this.#exclusiveStop &&
-			this.#shouldHaveSessionFile() &&
+			this.#fileIsCurrent &&
 			this.#rewriteRequired &&
 			!this.#owesLoadRewriteOnly()
 		);
@@ -3744,9 +3746,17 @@ export class SessionManager {
 		this.#adopt(absentExpectedFile(file), "unknown", undefined);
 	}
 
-	/** Options of a delete of the session file: what it reports, no file at the path, is adopted inside the call. */
-	#deleteOptions(): SessionStorageDeleteOptions {
-		return { onDeleted: next => this.#adopt(next, "unknown", undefined) };
+	/**
+	 * Options of a delete of the session file: what it reports, no file at the path, is adopted inside the call, and
+	 * `reported` learns that the delete reported the file gone.
+	 */
+	#deleteOptions(reported?: () => void): SessionStorageDeleteOptions {
+		return {
+			onDeleted: next => {
+				this.#adopt(next, "unknown", undefined);
+				reported?.();
+			},
+		};
 	}
 
 	/** After a delete of `file` that landed: no file there, which a storage that reported nothing leaves to adopt. */
@@ -5530,11 +5540,12 @@ export class SessionManager {
 	 * holds and latched; the durable frontier still describes the last
 	 * confirmed body, so the next append extends that body.
 	 *
-	 * `onConfirm` runs only once the backend confirms the queued publish, and
-	 * only while it is the latest (`generation`): a newer deferred publish owns
-	 * the durability record then, and this body is no longer on the backend
-	 * (rvEW). A deferred rewrite must neither record the replacement nor mark
-	 * the manager current before then (hV-oB): an append racing the
+	 * `onConfirm` runs for every confirmation, a superseded publish's too: its
+	 * acknowledgement (`landed()` of {@link #wholeWriteOptions}) records nothing
+	 * once a later deferred publish, which owns the durability record then
+	 * (rvEW), or a restore ran. A deferred rewrite must neither record the
+	 * replacement nor mark the manager current before the backend confirms it
+	 * (hV-oB): an append racing the
 	 * unconfirmed publish would otherwise take the hot path and land a bare
 	 * append on a body the backend may still reject, inflating the CAS token
 	 * past anything durable. A rewrite racing it queues nothing (see
@@ -8437,11 +8448,11 @@ export class SessionManager {
 	 *   on the disk queue lands before the delete; an authoritative repair
 	 *   already in flight is abandoned and waited for.
 	 *   Entries recorded meanwhile stay in memory; rewrites and titles wait.
-	 * - The file counts as gone when the delete succeeds, or when it fails and
-	 *   a stat of the journal then fails with ENOENT (its artifact cleanup, or
-	 *   an indexed backend's remove of the other paths, can fail after the
-	 *   journal was deleted). Any other stat result counts as
-	 *   present. Once gone, the file's persistence ends: the entries stay in
+	 * - The file counts as gone when the delete succeeds, or when it fails
+	 *   after it reported the journal gone under its lock (its artifact
+	 *   cleanup can fail after the journal was deleted). A delete that failed
+	 *   without that report leaves it present, whatever a later stat by name
+	 *   would find. Once gone, the file's persistence ends: the entries stay in
 	 *   memory, this manager never writes that path again, and the next
 	 *   {@link newSession} or {@link setSessionFile} starts from scratch. A
 	 *   failed delete still rethrows.
@@ -8499,8 +8510,14 @@ export class SessionManager {
 				// file being deleted.
 			}
 			let failure: unknown;
+			let unlinked = false;
 			try {
-				await this.#storage.deleteSessionWithArtifacts(sessionPath, this.#deleteOptions());
+				await this.#storage.deleteSessionWithArtifacts(
+					sessionPath,
+					this.#deleteOptions(() => {
+						unlinked = true;
+					}),
+				);
 			} catch (err) {
 				if (!isEnoent(err)) failure = err;
 			}
@@ -8508,9 +8525,10 @@ export class SessionManager {
 				this.#endDroppedSessionFile(sessionFile);
 				return;
 			}
-			// The journal can be gone even though the delete failed (its artifact
-			// cleanup failed after the unlink): that ends persistence too.
-			if (this.#sessionFileGone(sessionFile)) {
+			// The delete's own report decides whether the journal is gone, not a later stat by name, which can find a
+			// file another writer made or removed since. A delete that reported it gone and then failed (its artifact
+			// cleanup) ends persistence too.
+			if (unlinked) {
 				this.#endDroppedSessionFile(sessionFile);
 				throw failure;
 			}
@@ -8546,16 +8564,6 @@ export class SessionManager {
 		} finally {
 			if (this.#pendingDrop === drop) this.#pendingDrop = undefined;
 			drop.settled.resolve();
-		}
-	}
-
-	/** Whether `sessionFile` is known to be absent: its stat fails with ENOENT. Any other stat error counts as present. */
-	#sessionFileGone(sessionFile: string): boolean {
-		try {
-			this.#storage.statSync(sessionFile);
-			return false;
-		} catch (error) {
-			return isEnoent(error);
 		}
 	}
 
@@ -12139,10 +12147,12 @@ export class SessionManager {
 			this.#dropSizeMarks();
 			return;
 		}
-		// The file is written whole: the entries before the newest compaction's cut are read first.
+		// Owed before the read below, which can fail: a refused rewrite still owes it, and close writes it.
+		this.#oweRewrite();
+		// The file is written whole: the entries before the newest compaction's cut are read first, and their size
+		// marks drop with the rest.
 		if (this.#history) await this.loadHistory();
 		this.#dropSizeMarks();
-		this.#oweRewrite();
 		await this.#rewriteAtomically();
 	}
 

@@ -367,8 +367,25 @@ async function fullParity(
 }
 
 /**
- * {@link fullParity} for a file whose compaction `compactionId` may or may not carry its record: a reopen answers as a
- * full read does, partially from the record when there is one, else from a whole read.
+ * What a compaction made after a rollback over a changed body holds: its record, or none, omitted because the restored
+ * journal's provenance was still unverified when the record was built.
+ */
+type RecordOutcome = "kept" | "restored-provenance";
+
+/**
+ * The outcome of a compaction made right after a rollback's next turn. A store that lands each write as it is made
+ * lands that turn's republish of the changed body first, so the compaction keeps its record; one that confirms its
+ * publishes later builds the record while the republish still waits.
+ */
+function afterRollback(storage: SessionStorage): RecordOutcome {
+	return storage.defersSyncPublish ? "restored-provenance" : "kept";
+}
+
+/**
+ * {@link fullParity} for a file whose compaction `compactionId` holds `expected`, with the omissions counted since
+ * `since` (taken just before the compaction was made): a kept record is read partially, with no history load; an
+ * omitted one, counted once under its cause, leaves the reopen reading the file whole. Either way the reopen answers
+ * as a full read does. A record omitted for another cause, or where the leg expects it kept, fails.
  */
 async function recordParity(
 	file: string,
@@ -376,16 +393,42 @@ async function recordParity(
 	dir: TempDir,
 	configuration: Settings,
 	compactionId: string,
+	expected: RecordOutcome,
+	since: Readonly<Record<string, number>>,
 ) {
-	const keptRecord = record((await storage.readText(file))!, compactionId).resume !== undefined;
+	const kept = record((await storage.readText(file))!, compactionId).resume !== undefined;
+	const omitted = Object.fromEntries(
+		Object.entries(SessionManager.storeMaskRecordOmissions)
+			.map(([reason, count]) => [reason, count - (since[reason] ?? 0)] as const)
+			.filter(([, count]) => count !== 0),
+	);
+	expect({ kept, omitted }).toEqual(
+		expected === "kept" ? { kept: true, omitted: {} } : { kept: false, omitted: { [expected]: 1 } },
+	);
 	const loads = { ...SessionManager.transcriptLoads };
-	const reopened = await fullParity(file, storage, dir, configuration, !keptRecord);
-	// A partial open from the record answers with no history load; with no record the reopen reads the file whole.
+	const reopened = await fullParity(file, storage, dir, configuration, !kept);
 	expect({
 		partial: SessionManager.transcriptLoads.partial - loads.partial,
 		history: SessionManager.transcriptLoads.history - loads.history,
-	}).toEqual({ partial: keptRecord ? 1 : 0, history: 0 });
+	}).toEqual({ partial: kept ? 1 : 0, history: 0 });
 	return reopened;
+}
+
+/**
+ * A rollback's omission ends with its republish: `manager`'s next compaction, made once that republish landed, holds
+ * a record that a reopen reads partially and answers from as a full read does.
+ */
+async function nextCompactionKeepsRecord(
+	manager: SessionManager,
+	storage: SessionStorage,
+	dir: TempDir,
+	configuration: Settings,
+) {
+	const kept = manager.appendMessage(user("kept after the republish landed"));
+	const since = { ...SessionManager.storeMaskRecordOmissions };
+	const id = manager.appendCompaction("compaction after the republish landed", undefined, kept, 100);
+	await manager.flush();
+	await recordParity(manager.getSessionFile()!, storage, dir, configuration, id, "kept", since);
 }
 
 for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
@@ -1631,19 +1674,29 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 				manager.restoreState(snapshot);
 				cfgSecretsMaskSessionStore.override(configuration, masked);
 				const kept = manager.appendMessage(user("kept after equal-length rewrite"));
+				const since = { ...SessionManager.storeMaskRecordOmissions };
 				const id = manager.appendCompaction("equal-length stale restore summary", undefined, kept, 100);
 				await manager.flush();
-				await manager.close();
 
 				const stored = (await store.storage.readText(file))!;
 				// With masking off only a whole republish writes the older to-do unmasked again; with it on the value
 				// stays masked anywhere on disk.
 				expect(storedTodoName(stored)).toBe(masked ? GLOBAL_YML_MARKER : EQUAL_LENGTH_SECRET);
 				if (masked) expect(stored).not.toContain(EQUAL_LENGTH_SECRET);
-				const reopened = await recordParity(file, store.storage, dir, configuration, id);
+				const reopened = await recordParity(
+					file,
+					store.storage,
+					dir,
+					configuration,
+					id,
+					afterRollback(store.storage),
+					since,
+				);
 				expect(reopened.readReducer(todoReducer, undefined).phases[0]?.name).toBe(
 					masked ? GLOBAL_YML_MARKER : EQUAL_LENGTH_SECRET,
 				);
+				await nextCompactionKeepsRecord(manager, store.storage, dir, configuration);
+				await manager.close();
 			}, 120_000);
 		}
 
@@ -1857,16 +1910,27 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			await rewriting;
 
 			source.restoreState(capturedDuringRewrite);
+			const since = { ...SessionManager.storeMaskRecordOmissions };
+			// Made before any write after the restore: no republish has landed yet, on any store.
 			const afterId = source.appendCompaction("compaction after rewrite release", undefined, kept, 100);
 			await source.flush();
 			await pendingClone.close();
-			await source.close();
 
 			const stored = (await store.storage.readText(file))!;
 			// The rewrite masked the body after the capture; only a whole republish under masking off unmasks the to-do.
 			expect(storedTodoName(stored)).toBe(EQUAL_LENGTH_SECRET);
-			const reopened = await recordParity(file, store.storage, dir, configuration, afterId);
+			const reopened = await recordParity(
+				file,
+				store.storage,
+				dir,
+				configuration,
+				afterId,
+				"restored-provenance",
+				since,
+			);
 			expect(reopened.readReducer(todoReducer, undefined).phases[0]?.name).toBe(EQUAL_LENGTH_SECRET);
+			await nextCompactionKeepsRecord(source, store.storage, dir, configuration);
+			await source.close();
 		}, 120_000);
 
 		// If this regresses, a compaction appended while this manager's own whole rewrite at another mask epoch is still
@@ -2073,11 +2137,13 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			cfgSecretsMaskSessionStore.override(configuration, false);
 
 			const firstKept = manager.appendMessage(user("kept while provenance is stale"));
+			const since = { ...SessionManager.storeMaskRecordOmissions };
 			const staleId = manager.appendCompaction("stale compaction", undefined, firstKept, 100);
 			await manager.flush();
 			// The masked rewrite changed the body after the capture: the next write republished it whole, unmasked.
 			expect(storedTodoName((await store.storage.readText(file))!)).toBe(EQUAL_LENGTH_SECRET);
-			await recordParity(file, store.storage, dir, configuration, staleId);
+			await recordParity(file, store.storage, dir, configuration, staleId, afterRollback(store.storage), since);
+			await nextCompactionKeepsRecord(manager, store.storage, dir, configuration);
 
 			// Corrective rewrite restores trust without restarting or reopening the manager.
 			cfgSecretsMaskSessionStore.override(configuration, true);

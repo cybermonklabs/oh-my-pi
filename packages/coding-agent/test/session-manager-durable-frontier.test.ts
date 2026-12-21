@@ -20,9 +20,11 @@ import type { SessionEntry, UsageStatistics } from "@oh-my-pi/pi-coding-agent/se
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SESSION_TAIL_APPEND_CHUNK_BYTES, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
+	absentExpectedFile,
 	FileSessionStorage,
 	MemorySessionStorage,
 	SESSION_HEADER_PREFIX_BYTES,
+	type SessionStorageDeleteOptions,
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
@@ -41,8 +43,6 @@ class ControlledRewriteStorage extends FileSessionStorage {
 	failRewrites = false;
 	/** Every in-place title-slot write fails while set. */
 	failTitleSlots = false;
-	/** The next `statSync` throws EACCES. */
-	failNextStat = false;
 	/** Full-journal publishes that reached storage, failed ones included. */
 	fullRewrites = 0;
 	#parked:
@@ -62,12 +62,12 @@ class ControlledRewriteStorage extends FileSessionStorage {
 	}
 
 	/** The storage's delete of `sessionPath`, parked once the file is gone when {@link parkAfterNextUnlink} asked. */
-	async #deleteParkedAfterUnlink(sessionPath: string): Promise<void> {
+	async #deleteParkedAfterUnlink(sessionPath: string, options?: SessionStorageDeleteOptions): Promise<void> {
 		const parked = this.#parkedUnlink;
-		if (!parked) return super.deleteSessionWithArtifacts(sessionPath);
+		if (!parked) return super.deleteSessionWithArtifacts(sessionPath, options);
 		this.#parkedUnlink = undefined;
 		try {
-			await super.deleteSessionWithArtifacts(sessionPath);
+			await super.deleteSessionWithArtifacts(sessionPath, options);
 		} finally {
 			if (!fs.existsSync(sessionPath)) {
 				parked.started.resolve();
@@ -91,14 +91,6 @@ class ControlledRewriteStorage extends FileSessionStorage {
 			await parked.release.promise;
 		}
 		await super.drain();
-	}
-
-	override statSync(fpath: string) {
-		if (this.failNextStat) {
-			this.failNextStat = false;
-			throw Object.assign(new Error("EACCES: synthetic stat failure"), { code: "EACCES" });
-		}
-		return super.statSync(fpath);
 	}
 
 	override async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
@@ -134,13 +126,16 @@ class ControlledRewriteStorage extends FileSessionStorage {
 		return { started: parked.started.promise, release: () => parked.release.resolve() };
 	}
 
-	override async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
+	override async deleteSessionWithArtifacts(
+		sessionPath: string,
+		options?: SessionStorageDeleteOptions,
+	): Promise<void> {
 		const parked = this.#parkedDelete;
-		if (!parked) return this.#deleteParkedAfterUnlink(sessionPath);
+		if (!parked) return this.#deleteParkedAfterUnlink(sessionPath, options);
 		this.#parkedDelete = undefined;
 		parked.started.resolve();
 		await parked.release.promise;
-		if (!parked.fail) return this.#deleteParkedAfterUnlink(sessionPath);
+		if (!parked.fail) return this.#deleteParkedAfterUnlink(sessionPath, options);
 		throw Object.assign(new Error("EACCES: synthetic unlink failure"), { code: "EACCES" });
 	}
 
@@ -390,9 +385,9 @@ class ParkingIndexedStorage extends IndexedSessionStorage {
 }
 
 /**
- * Memory storage whose session delete unlinks the journal; the next delete
- * can park until `release()`, after the unlink, or before it when it then
- * fails with the journal intact. Counts synchronous full writes.
+ * Memory storage whose session delete unlinks the journal and reports it gone, as a real store's delete does; the
+ * next delete can park until `release()`, after the unlink, or before it when it then fails with the journal
+ * intact. Counts synchronous full writes.
  */
 class ParkingMemoryStorage extends MemorySessionStorage {
 	fullWrites = 0;
@@ -420,7 +415,10 @@ class ParkingMemoryStorage extends MemorySessionStorage {
 		super.writeTextSync(path, content, options);
 	}
 
-	override async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
+	override async deleteSessionWithArtifacts(
+		sessionPath: string,
+		options?: SessionStorageDeleteOptions,
+	): Promise<void> {
 		const parked = this.#parked;
 		this.#parked = undefined;
 		if (parked?.fail === "before-unlink") {
@@ -429,6 +427,7 @@ class ParkingMemoryStorage extends MemorySessionStorage {
 			throw Object.assign(new Error("EACCES: synthetic unlink failure"), { code: "EACCES" });
 		}
 		await this.unlink(sessionPath);
+		options?.onDeleted?.(absentExpectedFile(sessionPath));
 		if (!parked) return;
 		parked.started.resolve();
 		await parked.release.promise;
@@ -1036,15 +1035,15 @@ describe("a dropped session file", () => {
 		expect(storage.fullRewrites).toBe(rewritesBefore);
 	});
 
-	it("counts as present when the gone check's stat fails with an error other than ENOENT (C4)", async () => {
+	it("counts as present when the delete failed without reporting the journal gone, though another writer removed it meanwhile (C4)", async () => {
 		const { storage, manager, sessionDir, sessionFile } = await fileSession();
 		const parked = storage.parkNextDeleteToFail();
 		const drop = manager.dropSession(sessionFile);
 		await parked.started;
-		storage.failNextStat = true;
+		// The path holds no file once the delete returns, though the delete removed nothing.
+		fs.rmSync(sessionFile);
 		parked.fail();
 		await expect(drop).rejects.toThrow("EACCES");
-		storage.failNextStat = false;
 
 		expect(manager.getSessionFile()).toBe(sessionFile);
 		manager.appendMessage(userTurn("after the failed delete"));
@@ -1053,6 +1052,31 @@ describe("a dropped session file", () => {
 			"before",
 			"after the failed delete",
 		]);
+	});
+
+	it("counts as gone when the delete reported the journal gone, though another writer made a file at the path before it returned (C4)", async () => {
+		const { storage, manager, sessionFile } = await fileSession();
+		await manager.saveArtifact("payload", "bash");
+		const parked = storage.parkAfterNextUnlink();
+		const rm = spyOn(fsp, "rm").mockRejectedValueOnce(new Error("EBUSY: synthetic rm failure"));
+		const drop = manager.dropSession(sessionFile);
+		await parked.started;
+		const theirs = "another writer's file\n";
+		fs.writeFileSync(sessionFile, theirs);
+		parked.release();
+		try {
+			await expect(drop).rejects.toThrow("failed to remove artifacts directory");
+		} finally {
+			rm.mockRestore();
+		}
+		manager.appendMessage(userTurn("after the drop"));
+		manager.flushSync();
+		await manager.close();
+
+		expect({ sessionFile: manager.getSessionFile(), stored: fs.readFileSync(sessionFile, "utf8") }).toEqual({
+			sessionFile: undefined,
+			stored: theirs,
+		});
 	});
 
 	it("keeps saving turns, titles and edits after a delete that failed with the journal intact (C1)", async () => {

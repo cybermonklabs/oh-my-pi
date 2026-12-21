@@ -20,6 +20,7 @@ import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-l
 import {
 	SessionManager,
 	SessionMoveRefusedError,
+	SessionPersistenceIndeterminateError,
 	type SessionPersistenceNotice,
 	WRITE_CONFLICT_READ,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -1560,7 +1561,7 @@ describe("a session's own writes keep the file its next write expects", () => {
 		});
 	});
 
-	it("keeps its own synchronous write made during a repair's read-back as the file it expects", async () => {
+	it("keeps its own synchronous write made during a repair's read-back as the file it expects, and reports the repair superseded", async () => {
 		using dir = TempDir.createSync("@omp-own-writes-");
 		const file = await paddedSession(dir);
 		const storage = new LostAcknowledgementDuringReadBack();
@@ -1571,18 +1572,28 @@ describe("a session's own writes keep the file its next write expects", () => {
 		};
 		const repair = await manager.recoverPersistenceFromCurrentState().then(
 			() => "settled",
-			(error: unknown) => (error instanceof Error ? error.name : "rejected"),
+			(error: unknown) => error,
 		);
 		const expected = manager.getExpectedFile();
 		const atPath = storage.identifySync(file);
 		await manager.close().catch(() => undefined);
 
+		// The read-back found this manager's newer write, not another body: the repair reports itself superseded, never
+		// a mismatch with durable storage.
 		expect({
 			ran: storage.during === undefined,
-			repair,
+			repair:
+				repair instanceof SessionPersistenceIndeterminateError
+					? repair.recoveryErrors.map(error => error.message)
+					: repair,
 			origin: expected?.origin,
 			sameFile: expected?.identity === atPath.identity && expected?.size === atPath.size,
-		}).toEqual({ ran: true, repair: "SessionPersistenceIndeterminateError", origin: "write", sameFile: true });
+		}).toEqual({
+			ran: true,
+			repair: ["Authoritative session repair was superseded before verification."],
+			origin: "write",
+			sameFile: true,
+		});
 	});
 
 	it("records nothing for a publish its read-back proved after a lost acknowledgement once a synchronous rewrite of its own at that size lands before the record", async () => {
@@ -1728,5 +1739,63 @@ describe("a session file deleted between the append's frontier check and its wri
 			failure: undefined,
 			stored: held,
 		});
+	});
+});
+
+describe("a close after an OMP_SESSION_EXCLUSIVE=1 stop that left a rewrite owed", () => {
+	it("writes nothing over the file another session holds now, and resolves", async () => {
+		using dir = TempDir.createSync("@omp-exclusive-owed-rewrite-");
+		const file = await paddedSession(dir);
+		const storage = new FileSessionStorage();
+		const manager = await open(file, storage);
+		const pad = manager.getEntries().find(entry => entry.type === "custom" && entry.customType === "a-pad")!;
+		const theirs = `${JSON.stringify({
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: "another-session",
+			timestamp: new Date(0).toISOString(),
+			cwd: dir.path(),
+		})}\n`;
+		// Another process's session renamed over the path: the rewrite of the edit below finds the file replaced.
+		renameOver(file, theirs);
+		const exclusive = process.env.OMP_SESSION_EXCLUSIVE;
+		process.env.OMP_SESSION_EXCLUSIVE = "1";
+		// The stop ends the process; here it only records the exit.
+		const exited = Promise.withResolvers<unknown>();
+		const exit = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+			exited.resolve(code);
+		}) as typeof process.exit);
+		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		try {
+			manager.updateEntryBody(pad.id, entry => {
+				if (entry.type === "custom") entry.data = { pad: "edited in place" };
+			});
+			// The rewrite meets the replaced file and stops the session instead of moving it, its edit still owed.
+			await manager.rewriteEntries();
+			const stopped = manager.isExclusiveStopped();
+			const owed = !manager.captureState().owedNothing;
+			const exitCode = stopped ? await exited.promise : undefined;
+			const publishes = vi.spyOn(storage, "writeLinesAtomic");
+			const closed = await manager.close().then(
+				() => "resolved",
+				(error: unknown) => error,
+			);
+
+			expect({
+				stopped,
+				owed,
+				exitCode,
+				closed,
+				closePublishes: publishes.mock.calls.length,
+				stored: fs.readFileSync(file, "utf8"),
+			}).toEqual({ stopped: true, owed: true, exitCode: 1, closed: "resolved", closePublishes: 0, stored: theirs });
+		} finally {
+			// A stop made anywhere above ends the process once its line is out: let that exit reach the spy first.
+			if (manager.isExclusiveStopped()) await exited.promise;
+			exit.mockRestore();
+			stderr.mockRestore();
+			if (exclusive === undefined) delete process.env.OMP_SESSION_EXCLUSIVE;
+			else process.env.OMP_SESSION_EXCLUSIVE = exclusive;
+		}
 	});
 });
