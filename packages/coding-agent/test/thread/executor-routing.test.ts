@@ -1727,7 +1727,8 @@ describe("subagent runs routed into pooled workers", () => {
 				workerAlive,
 				busy: { exitCode: finished.exitCode, error: finished.error, output: finished.output },
 			}).toEqual({
-				killed: `Subagent worker ${home} did not finish the release cleanup of CleanupHang within 300ms; the worker still owes it`,
+				killed:
+					"The release cleanup of CleanupHang did not finish within 300ms; the worker that holds it still owes it",
 				releasing: false,
 				workerAlive: true,
 				busy: { exitCode: 0, error: undefined, output: "pong" },
@@ -2013,7 +2014,7 @@ describe("subagent runs routed into pooled workers", () => {
 			);
 
 			expect(killed).toStartWith(
-				`Subagent worker ${home} exited before it finished the release cleanup of CleanupLost; that cleanup is still owed`,
+				`The worker that holds the release cleanup of CleanupLost exited before it finished; that cleanup is still owed: RPC link main↔${home} closed`,
 			);
 		},
 		TEST_TIMEOUT_MS,
@@ -2255,6 +2256,69 @@ describe("subagent runs routed into pooled workers", () => {
 			hook.resolve();
 
 			expect(await killing).toEqual({ killed: "done", released: 1 });
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"parks and answers a fresh agent that took the id of one whose stopped thread still holds that one's transcript past a bounded release",
+		async () => {
+			setThreadEndTimeoutForTests(300);
+			cleanups.push(() => setThreadEndTimeoutForTests(undefined));
+			useSessionFaultWorkers();
+			const old = await ranOnWorker("Reused");
+			let threadEnded = false;
+			void old.worker.ended.then(() => {
+				threadEnded = true;
+			});
+			await sessionFault({ kind: "dispose", file: old.file, fault: "stall", stallMs: 20_000 });
+			const stalled = untilStalled(old.file);
+			const lifecycle = useColdRevives();
+			const releasing = outcome(lifecycle.release("Reused"));
+			await stalled;
+			old.worker.terminate("stopped by the test");
+			const released = await releasing;
+
+			// Another agent takes the id, on a transcript of its own, and parks once idle.
+			const run = await runSubprocess(
+				runOptions("Reused", "ping", {
+					artifactsDir: path.join(root, "fresh-artifacts"),
+					settings: owedParkSettings(),
+				}),
+			);
+			const fresh = AgentRegistry.global().get("Reused");
+			if (!fresh) throw new Error("expected the fresh agent's record");
+			await waitFor(() => fresh.status === "parked").catch(() => undefined);
+			const parked = { status: fresh.status, parkError: fresh.parkError, session: fresh.session };
+			const receipt = await Promise.race([
+				IrcBus.global()
+					.send({ from: MAIN_AGENT_ID, to: "Reused", body: "hello from main" })
+					.then(sent => sent.outcome),
+				Bun.sleep(3_000).then(() => "still waiting"),
+			]);
+			const settled = {
+				released,
+				run: run.output,
+				fresh: fresh !== old.ref && fresh.sessionFile !== old.file,
+				parked,
+				receipt,
+				oldHeld: lifecycle.isParking("Reused", old.ref),
+				threadEnded,
+			};
+			// Let the wake turn settle, and the old thread end, before teardown.
+			const woken = mirrorOf(AgentRegistry.global().get("Reused")?.session);
+			await waitFor(() => !woken.isStreaming && !woken.ircWakesPending);
+			await old.worker.ended;
+
+			expect(settled).toEqual({
+				released: "done",
+				run: "pong",
+				fresh: true,
+				parked: { status: "parked", parkError: undefined, session: null },
+				receipt: "revived",
+				oldHeld: true,
+				threadEnded: false,
+			});
 		},
 		TEST_TIMEOUT_MS,
 	);

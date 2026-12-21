@@ -258,9 +258,10 @@ export class MainSessionBridge {
 	/**
 	 * Main's form of an adoption this worker sent for `id` into `lifecycle`: in place of the worker's revive table
 	 * functions, plain data naming this worker and the agent's table entry, revived by {@link reviveOnWorker} and
-	 * dropped by {@link dropOnWorker}; and its release hook, bounded when it runs on this worker
-	 * ({@link #heldCleanup}). A hook main sent with the run comes back as main's own function, which the worker does
-	 * not hold: it runs here as a hook adopted on main does.
+	 * dropped by {@link dropOnWorker}; and its release hook, bounded when a worker holds it ({@link #heldCleanup}).
+	 * That is this worker, or, for a nested child, the worker its parent runs on, which sent the hook with the run. A
+	 * hook main sent with the run comes back as main's own function, which no worker holds: it runs here as a hook
+	 * adopted on main does.
 	 */
 	adopted(lifecycle: AgentLifecycleManager, id: string, opts: AdoptOptions): AdoptOptions {
 		const onRelease =
@@ -282,13 +283,14 @@ export class MainSessionBridge {
 	}
 
 	/**
-	 * A release hook of `id` that this worker holds, bounded as a dispose of its sessions is: a release waits for the
-	 * hook, so a worker that does not answer would hold the release, and the counts it ends, for good. On the bound the
-	 * hook fails with {@link ReleaseCleanupOwedError}, the cleanup still owed on the worker, which is kept: it may host
-	 * other live sessions. A worker that exited before the hook finished leaves the cleanup owed too.
+	 * A release hook of `id` that a worker holds, bounded as a dispose of its sessions is: a release waits for the hook,
+	 * so a worker that does not answer would hold the release, and the counts it ends, for good. The hook may be held
+	 * by a worker other than this one (see {@link adopted}), so the failures name none. On the bound the hook fails
+	 * with {@link ReleaseCleanupOwedError}, the cleanup still owed where it runs, and that worker is kept: it may host
+	 * other live sessions. A worker that exited before the hook finished leaves the cleanup owed too, and the closed
+	 * link names it.
 	 */
 	#heldCleanup(id: string, onRelease: () => Promise<void>): () => Promise<void> {
-		const threadId = this.#peer.threadId;
 		return async () => {
 			const timeoutMs = remoteDisposeTimeout();
 			try {
@@ -296,13 +298,13 @@ export class MainSessionBridge {
 					onRelease(),
 					timeoutMs,
 					new ReleaseCleanupOwedError(
-						`Subagent worker ${threadId} did not finish the release cleanup of ${id} within ${timeoutMs}ms; the worker still owes it`,
+						`The release cleanup of ${id} did not finish within ${timeoutMs}ms; the worker that holds it still owes it`,
 					),
 				);
 			} catch (error) {
 				if (!(error instanceof RpcClosedError)) throw error;
 				throw new ReleaseCleanupOwedError(
-					`Subagent worker ${threadId} exited before it finished the release cleanup of ${id}; that cleanup is still owed: ${error.message}`,
+					`The worker that holds the release cleanup of ${id} exited before it finished; that cleanup is still owed: ${error.message}`,
 				);
 			}
 		};
@@ -371,7 +373,7 @@ export class MainSessionBridge {
 			// The thread holds the agent's journal until it has stopped; a revive waits for that. Held
 			// before the ref turns parked, so even a listener that revives at that change waits.
 			if (ended && ref.sessionFile && mainLifecycle instanceof AgentLifecycleManager) {
-				mainLifecycle.parkUntil(ref.id, ref, ended, `Subagent worker ${threadId}`);
+				mainLifecycle.parkUntil(ref, ended, `Subagent worker ${threadId}`);
 			}
 			registry.detachSession(ref.id, ref);
 			if (ref.status !== "aborted") registry.setStatus(ref.id, ref.sessionFile ? "parked" : "aborted", ref);

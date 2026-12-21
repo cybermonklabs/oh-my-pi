@@ -5,6 +5,8 @@ import {
 	type AgentLifecycleApi,
 	AgentLifecycleManager,
 	type PersistedSubagentReviverFactory,
+	setThreadEndTimeoutForTests,
+	ThreadNotEndedError,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
@@ -1381,5 +1383,141 @@ describe("AgentLifecycleManager", () => {
 		await expect(nextLifecycle.ensureLive("Next-Owner")).resolves.toBe(revived.session);
 		expect(registry.get("Next-Owner")).toMatchObject({ status: "idle", session: revived.session });
 		expect(revived.disposeCalls()).toBe(0);
+	});
+
+	/**
+	 * Agent `id`, idle and adopted, whose park is in flight: its dispose waits until `handOff` runs, then fails as a
+	 * dispose whose stopped thread ("thread one") outlasted the thread-end bound, so the park hands the agent on to a
+	 * park that holds it until `first` settles.
+	 */
+	async function parkHandingOff(manager: AgentLifecycleManager, id: string) {
+		const disposed = deferred();
+		const first = deferred();
+		const stub = makeSessionStub(async () => {
+			await disposed.promise;
+			throw new ThreadNotEndedError("thread one has not stopped", "thread one", first.promise);
+		});
+		const revived = makeSessionStub();
+		const ref = registerIdleSub(id, stub.session);
+		manager.adopt(id, { idleTtlMs: 0, revive: async () => revived.session }, ref);
+		const parking = manager.park(id);
+		await flushAsync();
+		return { ref, first, revived, parking, handOff: disposed.resolve };
+	}
+
+	it("holds a revive queued on a park through each park that takes the agent over after it, until the last thread ends", async () => {
+		const manager = new AgentLifecycleManager(registry);
+		const { ref, first, revived, parking, handOff } = await parkHandingOff(manager, "Chain-Revive");
+		let settled = false;
+		const reviving = manager.ensureLive("Chain-Revive").finally(() => {
+			settled = true;
+		});
+
+		handOff();
+		await parking;
+		// A second stopped thread holds the transcript after the first, as a worker's exit holds what it ran.
+		const second = deferred();
+		manager.parkUntil(ref, second.promise, "thread two");
+		first.resolve();
+		await flushAsync();
+		const settledAfterFirst = settled;
+		second.resolve();
+
+		expect({ settledAfterFirst, session: await reviving }).toEqual({
+			settledAfterFirst: false,
+			session: revived.session,
+		});
+	});
+
+	it("settles a kill queued on a park at the thread-end bound of the last park that takes the agent over, naming its thread", async () => {
+		setThreadEndTimeoutForTests(50);
+		try {
+			const manager = new AgentLifecycleManager(registry);
+			const { ref, first, handOff } = await parkHandingOff(manager, "Chain-Kill");
+			const killing = manager
+				.release("Chain-Kill", undefined, { tombstone: true, rethrowDisposeFailure: true })
+				.then(
+					() => "done",
+					(error: unknown) => (error instanceof Error ? error.message : String(error)),
+				);
+
+			handOff();
+			await flushAsync();
+			manager.parkUntil(ref, deferred().promise, "thread two");
+			first.resolve();
+
+			expect(await killing).toBe(
+				"thread two has not stopped within 50ms and still holds the transcript of Chain-Kill",
+			);
+		} finally {
+			setThreadEndTimeoutForTests(undefined);
+		}
+	});
+
+	/** Agent `id` at `sessionFile`, parked and released, whose stopped thread still holds that transcript until `ended`. */
+	function releasedWhileHeld(manager: AgentLifecycleManager, id: string, sessionFile: string, ended: Promise<void>) {
+		const earlier = registry.register({
+			id,
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			sessionFile,
+			status: "parked",
+		});
+		manager.parkUntil(earlier, ended, "the earlier thread");
+		registry.unregister(id, earlier);
+		return earlier;
+	}
+
+	it("parks and revives a later agent of an id on another transcript without waiting for the earlier one's stopped thread", async () => {
+		const manager = new AgentLifecycleManager(registry);
+		const earlier = releasedWhileHeld(manager, "Later-Sub", "/tmp/Later-Sub.jsonl", deferred().promise);
+		const live = makeSessionStub();
+		const revived = makeSessionStub();
+		const later = registerIdleSub("Later-Sub", live.session, "/tmp/elsewhere/Later-Sub.jsonl");
+		manager.adopt("Later-Sub", { idleTtlMs: 0, revive: async () => revived.session }, later);
+
+		await manager.park("Later-Sub");
+		const parked = { status: later.status, parkError: later.parkError, disposed: live.disposeCalls() };
+		const session = await manager.ensureLive("Later-Sub");
+
+		expect({
+			parked,
+			revived: session === revived.session,
+			earlierHeld: manager.isParking("Later-Sub", earlier),
+		}).toEqual({
+			parked: { status: "parked", parkError: undefined, disposed: 1 },
+			revived: true,
+			earlierHeld: true,
+		});
+	});
+
+	it("holds a revive of a later agent of an id on the transcript the earlier one's stopped thread still holds until that thread ends", async () => {
+		const manager = new AgentLifecycleManager(registry);
+		const ended = deferred();
+		releasedWhileHeld(manager, "Same-Sub", "/tmp/Same-Sub.jsonl", ended.promise);
+		const revived = makeSessionStub();
+		const later = registry.register({
+			id: "Same-Sub",
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			sessionFile: "/tmp/Same-Sub.jsonl",
+			status: "parked",
+		});
+		manager.adopt("Same-Sub", { idleTtlMs: 0, revive: async () => revived.session }, later);
+		let settled = false;
+		const reviving = manager.ensureLive("Same-Sub").finally(() => {
+			settled = true;
+		});
+
+		await flushAsync();
+		const settledWhileHeld = settled;
+		ended.resolve();
+
+		expect({ settledWhileHeld, session: await reviving }).toEqual({
+			settledWhileHeld: false,
+			session: revived.session,
+		});
 	});
 });
