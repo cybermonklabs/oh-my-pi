@@ -39,7 +39,6 @@ const METADATA: Record<string, true> = {
 	getSessionName: true,
 	getPersistenceFailure: true,
 	getLeafId: true,
-	getBranchSelectionVersion: true,
 	getHeader: true,
 	getTaskSiblingCandidate: true,
 };
@@ -82,6 +81,7 @@ const REDUCED: Record<string, Read> = {
 	getSessionLocalModelChange: manager => manager.getSessionLocalModelChange(),
 	getConversationTip: manager => manager.getConversationTip(),
 	getLeafEntry: manager => manager.getLeafEntry(),
+	getBranchSelectionVersion: manager => manager.getBranchSelectionVersion(),
 	getBranchFromCut: manager => manager.getBranchFromCut(),
 	// The branch as far back as the manager holds it, never fenced: a partial open holds fewer entries before the cut
 	// by design, and each ends with the branch from the cut.

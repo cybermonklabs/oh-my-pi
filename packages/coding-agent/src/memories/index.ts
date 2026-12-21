@@ -689,6 +689,13 @@ function markPhase2FailureWithFallback(
 }
 
 /**
+ * The coarsest timestamp step of a filesystem a session may live on (FAT
+ * records modification times in 2 s steps); it also covers a kernel's coarse
+ * file clock running behind the wall clock.
+ */
+const FILE_TIMESTAMP_STEP_MS = 2_000;
+
+/**
  * Past sessions in the current session's directory. They are read through the
  * current session's storage, where its sibling sessions live and which keeps
  * them as rows rather than files under `session.storage: sql`; stage 1 later
@@ -701,7 +708,10 @@ function markPhase2FailureWithFallback(
  * so with the memory store `db` a session whose thread row records the file's
  * current modification time, at full precision, and size takes its id and cwd
  * from that row (its cwd in normalized scope form); any other session has its
- * header read.
+ * header read. A stamp taken within {@link FILE_TIMESTAMP_STEP_MS} of the
+ * file's modification time is racy, as git calls an index entry racily clean:
+ * a same-size rewrite in that step leaves both as they were. Such a stamp is
+ * not recorded, so the next start reads that header again.
  *
  * @internal Exported for unit-testing.
  */
@@ -716,6 +726,7 @@ export async function collectThreads(
 	const rolloutPaths = storage.listFilesSync(sessionDir, "*.jsonl");
 	const known = db ? findThreadIdentitiesByRolloutPath(db, rolloutPaths) : undefined;
 	const threads: MemoryThread[] = [];
+	const stampTakenAtMs = Date.now();
 	for (const fullPath of rolloutPaths) {
 		let stat: SessionStorageStat;
 		try {
@@ -735,7 +746,7 @@ export async function collectThreads(
 			rolloutPath: fullPath,
 			cwd,
 			sourceKind: "cli",
-			rolloutMtimeMs: stat.mtimeMs,
+			rolloutMtimeMs: stat.mtimeMs < stampTakenAtMs - FILE_TIMESTAMP_STEP_MS ? stat.mtimeMs : undefined,
 			rolloutSize: stat.size,
 		});
 	}
