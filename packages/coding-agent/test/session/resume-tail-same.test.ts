@@ -716,11 +716,17 @@ describe("a partial resume gives the model and each reader what a full resume gi
 									if (!full) deferred.push(name);
 								}
 							}
+							// Both legs store what the open and its hooks wrote before the first request; a fenced reader's
+							// second open then copies the file as it stands.
+							await manager.flush();
 							if (fenced.size > 0) {
-								await manager.flush();
 								const started = performance.now();
-								Object.assign(readers, await answersAfterLoad(session, memory === "hindsight", fenced));
+								const afterLoad = await answersAfterLoad(session, memory === "hindsight", fenced);
 								loadMs += Math.round(performance.now() - started);
+								// Each fenced reader's placeholder gives way to its answer: one left in place would compare
+								// equal to a reader that answers null on the other leg.
+								expect(Object.keys(afterLoad)).toEqual([...fenced.keys()]);
+								Object.assign(readers, afterLoad);
 							}
 							// The first request and the retain run on the open as the product leaves it, never on one these reads loaded.
 							expect(manager.isHistoryLoaded()).toBe(

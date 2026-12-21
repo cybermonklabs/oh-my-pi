@@ -18,7 +18,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import type { SessionEntry, UsageStatistics } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { SESSION_TAIL_APPEND_CHUNK_BYTES, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	SESSION_TAIL_APPEND_CHUNK_BYTES,
+	SessionManager,
+	SessionPersistenceIndeterminateError,
+	WRITE_CONFLICT_READ,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	absentExpectedFile,
 	FileSessionStorage,
@@ -715,6 +720,119 @@ describe("an entry that missed the journal once storage recovers", () => {
 			mock.restore();
 		}
 		expect(await manager.newSession()).not.toBe(sessionFile);
+	});
+});
+
+describe("a close of a session whose first write failed, while every full rewrite fails", () => {
+	// The file never landed: it waits for the next writer, as missing entries do, unless a change no append carries
+	// is owed, which nothing writes once the session is closed.
+	it.each([
+		{ owed: "no change", closeWrites: 0, apply: async (_manager: SessionManager) => {} },
+		{
+			owed: "a header change",
+			closeWrites: 1,
+			apply: async (manager: SessionManager) => {
+				await manager.addWorkspaceDirectory("/extra-workspace-root").catch(() => undefined);
+			},
+		},
+	])(
+		"makes $closeWrites whole write when it owes $owed, and rejects with the failure",
+		async ({ apply, closeWrites }) => {
+			const root = TempDir.createSync("@pi-durable-frontier-");
+			tempDirs.push(root);
+			const storage = new ControlledRewriteStorage();
+			storage.failRewrites = true;
+			const manager = SessionManager.create(root.path(), path.join(root.path(), "sessions"), storage);
+			managers.push(manager);
+			manager.appendMessage(assistantMessage("seed"));
+			manager.appendMessage(userTurn("before"));
+			await manager.flush().catch(() => undefined);
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a session file path");
+			await apply(manager);
+
+			const rewrites = storage.fullRewrites;
+			const closed = await manager.close().then(
+				() => "resolved",
+				(error: unknown) => (error instanceof Error ? error.message : error),
+			);
+
+			expect({ closeWrites: storage.fullRewrites - rewrites, closed, stored: fs.existsSync(sessionFile) }).toEqual({
+				closeWrites,
+				closed: expect.stringContaining("EROFS: synthetic full rewrite failure"),
+				stored: false,
+			});
+		},
+	);
+});
+
+describe("a close after another writer renamed a file of the same size over the session file", () => {
+	/**
+	 * Another writer's file at `sessionFile`, renamed over it: the session with its last entry, `ours`, replaced by
+	 * one of theirs of the same length. Returns their entry's id.
+	 */
+	function renameTheirsOver(sessionFile: string, ours: string): string {
+		const theirId = "f".repeat(ours.length);
+		const theirs = fs
+			.readFileSync(sessionFile, "utf8")
+			.replace(`"id":"${ours}"`, `"id":"${theirId}"`)
+			.replace('"content":"our turn"', '"content":"THEIRS!!"');
+		const staged = `${sessionFile}.another-writer`;
+		fs.writeFileSync(staged, theirs);
+		fs.renameSync(staged, sessionFile);
+		return theirId;
+	}
+
+	it("reads that file back and leaves both writers' entries in it, with no write of the session's after the rename", async () => {
+		const { manager, sessionFile } = await fileSession();
+		const ours = manager.appendMessage(userTurn("our turn"));
+		await manager.flush();
+		const theirs = renameTheirsOver(sessionFile, ours);
+		const reads = SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0;
+
+		const closed = await manager.close().then(
+			() => "resolved",
+			(error: unknown) => error,
+		);
+
+		const stored = parseSessionContent(fs.readFileSync(sessionFile, "utf8")).entries.map(entry => entry.id);
+		expect({
+			closed,
+			reads: (SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0) - reads,
+			stored: [ours, theirs].map(id => stored.includes(id)),
+		}).toEqual({ closed: "resolved", reads: 1, stored: [true, true] });
+	});
+
+	it("rejects when it cannot write the session whole there", async () => {
+		const { storage, manager, sessionFile } = await fileSession();
+		const ours = manager.appendMessage(userTurn("our turn"));
+		await manager.flush();
+		renameTheirsOver(sessionFile, ours);
+		storage.failRewrites = true;
+
+		const closed = await manager.close().then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(closed).toBeInstanceOf(SessionPersistenceIndeterminateError);
+		expect((closed as SessionPersistenceIndeterminateError).recoveryErrors.map(error => error.message)).toContain(
+			"EROFS: synthetic full rewrite failure",
+		);
+	});
+
+	it("makes no read and no whole write when the file is the one the session expects", async () => {
+		const { storage, manager } = await fileSession();
+		manager.appendMessage(userTurn("our turn"));
+		await manager.flush();
+		const reads = SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0;
+		const rewrites = storage.fullRewrites;
+
+		await manager.close();
+
+		expect({
+			reads: (SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0) - reads,
+			rewrites: storage.fullRewrites - rewrites,
+		}).toEqual({ reads: 0, rewrites: 0 });
 	});
 });
 
@@ -1533,6 +1651,36 @@ describe("a dropped session file on memory and indexed storage (C8)", () => {
 			expect(backend.files.has(sessionFile)).toBe(false);
 		},
 	);
+
+	it("counts as gone on indexed storage when its remove landed and its artifact cleanup then failed: later turns, flush() and close() write nothing to it (C4, C8)", async () => {
+		const { backend, storage, manager, sessionFile } = await indexedSession();
+		const rm = spyOn(fs.promises, "rm").mockRejectedValueOnce(new Error("EBUSY: synthetic rm failure"));
+		try {
+			await expect(manager.dropSession(sessionFile)).rejects.toThrow("failed to remove artifacts directory");
+		} finally {
+			rm.mockRestore();
+		}
+		const writes = backend.writes.get(sessionFile) ?? 0;
+		manager.appendMessage(userTurn("after the drop"));
+		await manager.setSessionName("after the drop", "auto");
+		const flushed = await manager.flush().then(
+			() => "resolved",
+			(error: unknown) => error,
+		);
+		const closed = await manager.close().then(
+			() => "resolved",
+			(error: unknown) => error,
+		);
+		await storage.drain().catch(() => undefined);
+
+		expect({
+			sessionFile: manager.getSessionFile(),
+			flushed,
+			closed,
+			writes: (backend.writes.get(sessionFile) ?? 0) - writes,
+			stored: backend.files.has(sessionFile),
+		}).toEqual({ sessionFile: undefined, flushed: "resolved", closed: "resolved", writes: 0, stored: false });
+	});
 
 	it("keeps saving on indexed storage after its remove failed, publishing the turn and title held meanwhile in one full publish (C1, C4, C6)", async () => {
 		const { backend, storage, manager, sessionFile } = await indexedSession();

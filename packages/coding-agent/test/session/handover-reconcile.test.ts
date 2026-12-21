@@ -4,7 +4,9 @@
  * leaves), and appends after it instead of republishing. Those lines are another writer's bytes: no resume record is
  * built on them until the session's next whole write, so a later open of the session answers as a full read does. A
  * title change made while that write waits for the session's older entries is a change it owes, so it republishes
- * and a reopen shows the title.
+ * and a reopen shows the title. An open from the newest compaction whose file another writer renamed a file of the
+ * same size over before its last stat expects no file it read, so its first write reads the file back and keeps the
+ * other writer's entry.
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -14,6 +16,7 @@ import { SessionManager, WRITE_CONFLICT_READ } from "@oh-my-pi/pi-coding-agent/s
 import {
 	type ExpectedFile,
 	FileSessionStorage,
+	type SessionFileIdentity,
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
 	type WriteTextAtomicOptions,
@@ -77,6 +80,23 @@ class CountingStorage extends FileSessionStorage {
 			await held.release.promise;
 			yield* chunks;
 		})();
+	}
+}
+
+/** {@link CountingStorage} that runs `replace` once, right before its `at`-th identification of a file. */
+class ReplacedBeforeIdentify extends CountingStorage {
+	identified = 0;
+
+	constructor(
+		readonly at: number,
+		readonly replace: () => void,
+	) {
+		super();
+	}
+
+	override identifySync(fpath: string): SessionFileIdentity {
+		if (++this.identified === this.at) this.replace();
+		return super.identifySync(fpath);
 	}
 }
 
@@ -184,5 +204,39 @@ describe("a write after another writer renamed a copy of the same bytes over the
 		await reopened.close();
 
 		expect({ slot, name }).toEqual({ slot: "renamed while the write waits", name: "renamed while the write waits" });
+	}, 60_000);
+});
+
+describe("an open from the newest compaction whose file another writer renamed a file of the same size over before its last stat", () => {
+	it("reads the file back at the first write and keeps the other writer's entry", async () => {
+		using dir = TempDir.createSync("@omp-handover-reconcile-");
+		const file = await generated(dir);
+		const original = fs.readFileSync(file, "utf8");
+		// Their file is the session with its last entry replaced by one of theirs, whose id has the same length.
+		const lastId = parseSessionContent(original).entries.at(-1)!.id;
+		const theirId = "f".repeat(lastId.length);
+		const theirs = original.replace(`"id":"${lastId}"`, `"id":"${theirId}"`);
+		// The open identifies the file before it reads it and once after: their file lands between the reads and the
+		// second.
+		const storage = new ReplacedBeforeIdentify(2, () => {
+			const staged = `${file}.another-writer`;
+			fs.writeFileSync(staged, theirs);
+			fs.renameSync(staged, file);
+		});
+		const manager = await openPartially(file, storage);
+		const opened = { identified: storage.identified, held: manager.getEntry(theirId) !== undefined };
+		const reads = conflictReads();
+
+		const ours = manager.appendMessage(user("after the other writer's file"));
+		await manager.flush();
+		const atWrite = { reads: conflictReads() - reads, held: manager.getEntry(theirId) !== undefined };
+		await manager.close();
+		const stored = parseSessionContent(fs.readFileSync(file, "utf8")).entries.map(entry => entry.id);
+
+		expect({ opened, atWrite, stored: [theirId, ours].map(id => stored.includes(id)) }).toEqual({
+			opened: { identified: 2, held: false },
+			atWrite: { reads: 1, held: true },
+			stored: [true, true],
+		});
 	}, 60_000);
 });

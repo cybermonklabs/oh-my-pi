@@ -16,6 +16,7 @@
  * key under any other spelling of the directory stays where it is. A listing
  * ({@link listTranscriptTree}) walks the directory, as it always has.
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
@@ -241,17 +242,19 @@ async function copyTranscriptPass(
 
 /**
  * Remove the partial copy `copy` names. On a store that names its files only that very file goes: it is moved, under
- * its path's publish lock, to a staging name only this call knows, and removed there; a file another writer put at
- * the path stays.
+ * the publish locks of its path and of a staging name only this call knows, to that staging name and removed there
+ * before the locks are let go, so the move leaves no file, and no lock sidecar, at either name; a file another writer
+ * put at the path stays.
  */
 async function removeCopy(storage: SessionStorage, copy: ExpectedFile): Promise<void> {
 	if (!storage.identifySync) {
 		await storage.unlink(copy.path);
 		return;
 	}
-	const removed = sessionStagingPath(copy.path);
-	await storage.rename(copy.path, removed, { expected: () => copy, onMoved: () => {} });
-	await storage.unlink(removed);
+	await storage.rename(copy.path, sessionStagingPath(copy.path), {
+		expected: () => copy,
+		onMoved: moved => fs.unlinkSync(moved.path),
+	});
 }
 
 /**

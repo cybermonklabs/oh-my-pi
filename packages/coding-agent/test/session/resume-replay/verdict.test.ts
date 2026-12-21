@@ -1217,7 +1217,7 @@ describe("replay verdict admission", () => {
 			digest: expect.stringMatching(/^[0-9a-f]{64}$/),
 		});
 	});
-	it("reports a development control run's saved input and verdict through the real CLI", async () => {
+	it("reports a development control run's saved input and verdict through the real CLI, and refuses that input without its baseline receipts", async () => {
 		const input = await fixture();
 		const run: ReplayRunIdentity = { ...finalRun(), control: "range-from-zero", developmentSubset: [1] };
 		const clean = await evaluateReplayStop({ ...input, stop: 1, run: finalRun() });
@@ -1233,7 +1233,8 @@ describe("replay verdict admission", () => {
 		};
 		const verdict = verdictForReceipts(saved);
 		expect(verdict).toMatchObject({ developmentSubset: [1], status: "fail", control: { counted: true } });
-		await Bun.write(path.join(input.manifest.runDir, "replay-input.json"), JSON.stringify(saved));
+		const inputFile = path.join(input.manifest.runDir, "replay-input.json");
+		await Bun.write(inputFile, JSON.stringify(saved));
 		await Bun.write(path.join(input.manifest.runDir, "verdict.json"), JSON.stringify(verdict));
 		const child = Bun.spawn(["sh", path.join(import.meta.dir, "report.sh"), input.manifest.runDir], {
 			stdout: "pipe",
@@ -1249,6 +1250,19 @@ describe("replay verdict admission", () => {
 			digest: sha256(JSON.stringify(verdict)),
 			control: { counted: true },
 		});
+		// A saved input that leaves out what the saved verdict was decided from is refused, not reported.
+		const { baselineReceipts: _left, ...withoutBaseline } = saved;
+		await Bun.write(inputFile, JSON.stringify(withoutBaseline));
+		const partial = Bun.spawn(["sh", path.join(import.meta.dir, "report.sh"), input.manifest.runDir], {
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		expect(await new Response(partial.stdout).text()).toBe("");
+		expect(JSON.parse(await new Response(partial.stderr).text())).toMatchObject({
+			code: "verdict-input-invalid",
+			digest: sha256("saved-verdict-mismatch"),
+		});
+		expect(await partial.exited).toBe(1);
 	});
 	it("does not let a smoke result qualify as the ten-stop acceptance check", async () => {
 		const input = await fixture();

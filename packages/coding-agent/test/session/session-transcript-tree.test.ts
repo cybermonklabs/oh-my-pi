@@ -209,7 +209,7 @@ describe("a transcript copy changes only the file it made at the destination", (
 		});
 	});
 
-	it("removes its own partial copy when an append fails, and leaves no staged file", async () => {
+	it("removes its own partial copy when an append fails, and leaves nothing beside it: no staged file and no lock sidecar", async () => {
 		await Bun.write(from, transcript("Source title", "from the source"));
 		const failure = Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
 		storage.afterOpen = {
@@ -233,8 +233,7 @@ describe("a transcript copy changes only the file it made at the destination", (
 		expect({
 			error,
 			conflict: error instanceof SessionWriteConflictError,
-			left: fs.existsSync(to),
-			staged: fs.readdirSync(toDir).filter(name => name.endsWith(".tmp")),
-		}).toEqual({ error: failure, conflict: false, left: false, staged: [] });
+			left: fs.readdirSync(toDir),
+		}).toEqual({ error: failure, conflict: false, left: [] });
 	});
 });

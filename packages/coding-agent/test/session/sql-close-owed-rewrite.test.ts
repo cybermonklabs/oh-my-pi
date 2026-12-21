@@ -6,7 +6,10 @@
  */
 import { afterEach, beforeEach, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	SessionManager,
+	SessionPersistenceIndeterminateError,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageTransaction,
@@ -59,17 +62,18 @@ function assistantMessage(text: string) {
 
 /**
  * SQL storage on an in-memory SQLite database whose next full write fails, once `failNextFullWrite()` armed it, as one
- * whose connection dropped does; `wholeWrites()` counts the whole writes the store was asked for.
+ * whose connection dropped does, or with `message`; `wholeWrites()` counts the whole writes the store was asked for.
  */
 async function sqliteStorage() {
 	const client = new SQL("sqlite::memory:");
 	cleanup.defer(() => client.end());
-	let failNext = false;
+	let failNext: string | undefined;
 	const failing = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		async unsafe(query, values) {
-			if (failNext && FULL_WRITE_STATEMENT.test(query)) {
-				failNext = false;
-				throw new Error("connection to the database was lost");
+			if (failNext !== undefined && FULL_WRITE_STATEMENT.test(query)) {
+				const message = failNext;
+				failNext = undefined;
+				throw new Error(message);
 			}
 			return await executor.unsafe(query, values);
 		},
@@ -93,8 +97,8 @@ async function sqliteStorage() {
 	return {
 		client,
 		storage,
-		failNextFullWrite: () => {
-			failNext = true;
+		failNextFullWrite: (message = "connection to the database was lost") => {
+			failNext = message;
 		},
 		wholeWrites: () => wholeWrites,
 	};
@@ -234,12 +238,15 @@ it("rejects a close whose owed whole write fails, with that failure", async () =
 	).toBeInstanceOf(Error);
 	expect(manager.captureState().owedNothing).toBe(false);
 
-	failNextFullWrite();
+	// The close's own write of the edit fails otherwise than the refused rewrite did: close rejects with its failure.
+	failNextFullWrite("database or disk is full");
 	const closed = await manager.close().then(
 		() => undefined,
 		(error: unknown) => error,
 	);
-	expect(closed).toBeInstanceOf(Error);
-	expect(String(closed)).toContain("connection to the database was lost");
+	expect(closed).toBeInstanceOf(SessionPersistenceIndeterminateError);
+	expect((closed as SessionPersistenceIndeterminateError).recoveryErrors.map(error => error.message)).toContain(
+		"database or disk is full",
+	);
 	expect(await readStoredSession(client, SESSION_TABLE, sessionFile)).not.toContain('"text":"answer, pruned"');
 });
