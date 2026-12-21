@@ -12,8 +12,13 @@ import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "@oh-my-pi/p
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
-import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	MemorySessionStorage,
+	type SessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { startNativeLockHolder } from "../helpers/native-lock-holder";
 
 interface SessionStub {
 	session: AgentSession;
@@ -1592,5 +1597,58 @@ describe("AgentLifecycleManager", () => {
 		laterParked(manager, "Indexed-Sub", file, revived.session, new MemorySessionStorage());
 
 		expect(await reviveSoon(manager, "Indexed-Sub")).toBe(revived.session);
+	});
+
+	/**
+	 * A transcript at `sessionFile` whose session's file lease another live process holds, as a stopped worker's thread
+	 * still holds it: a plain-token session id's lease is the lock of the file of that name in the owners directory,
+	 * taken on its `.lock` sibling.
+	 */
+	async function heldElsewhere(dir: string, sessionFile: string) {
+		const sessionId = `held-${crypto.randomUUID()}`;
+		await transcript(sessionFile, sessionId);
+		const owners = process.env.PI_TEST_SESSION_OWNERS_DIR;
+		if (!owners) throw new Error("expected the test run's session owners directory");
+		await fsp.mkdir(owners, { recursive: true, mode: 0o700 });
+		const lock = `${path.join(owners, sessionId)}.lock`;
+		const holder = await startNativeLockHolder(lock, path.join(dir, `${sessionId}.ready`));
+		return {
+			[Symbol.asyncDispose]: async () => {
+				holder.kill();
+				await holder.exited;
+			},
+		};
+	}
+
+	it("refuses to revive an agent whose transcript file another live process holds", async () => {
+		using tempDir = TempDir.createSync("@omp-lifecycle-probe-file-");
+		const manager = new AgentLifecycleManager(registry);
+		const file = path.join(tempDir.path(), "Held-Sub.jsonl");
+		await using _held = await heldElsewhere(tempDir.path(), file);
+		const revived = makeSessionStub();
+		laterParked(manager, "Held-Sub", file, revived.session, new FileSessionStorage());
+
+		expect(
+			await manager.ensureLive("Held-Sub").then(
+				() => "revived",
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			),
+		).toStartWith('Agent "Held-Sub" is the transcript of a session another omp process is running');
+	});
+
+	it("revives an agent on an independent store at the path of a file another live process holds", async () => {
+		using tempDir = TempDir.createSync("@omp-lifecycle-probe-store-");
+		const manager = new AgentLifecycleManager(registry);
+		const file = path.join(tempDir.path(), "Stored-Sub.jsonl");
+		await using _held = await heldElsewhere(tempDir.path(), file);
+		const revived = makeSessionStub();
+		laterParked(manager, "Stored-Sub", file, revived.session, new MemorySessionStorage());
+
+		expect(
+			await manager.ensureLive("Stored-Sub").then(
+				session => session === revived.session,
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			),
+		).toBe(true);
 	});
 });

@@ -253,14 +253,22 @@ function startGateOwner(registry: AgentRegistryApi, ref: AgentRef): object | und
 }
 
 /**
+ * Whether `ref`'s transcript is a file: file storage holds it, by its live session's storage, else the one it was
+ * registered with, else the process default.
+ */
+function transcriptOnFile(ref: AgentRef): boolean {
+	const storage = ref.session?.sessionManager.getStorage?.() ?? refSessionStorage(ref) ?? defaultSessionStorage();
+	return storage instanceof FileSessionStorage;
+}
+
+/**
  * The session id of the transcript `ref` names on file storage, the key a lease on that file has: its live session's,
  * else the one in the file's header, read as the liveness probe reads it ({@link sessionJournalLiveness}). `undefined`
  * for a transcript on a store that keeps keys as given (SQL, Redis, memory), which no file lease covers, whatever its
  * path, and for a file with no header.
  */
 function fileTranscriptSessionId(ref: AgentRef): string | undefined {
-	const storage = ref.session?.sessionManager.getStorage?.() ?? refSessionStorage(ref) ?? defaultSessionStorage();
-	if (!(storage instanceof FileSessionStorage)) return undefined;
+	if (!transcriptOnFile(ref)) return undefined;
 	if (ref.session) return ref.session.sessionManager.getSessionId();
 	return ref.sessionFile ? readSessionHeaderIdSync(ref.sessionFile) : undefined;
 }
@@ -988,8 +996,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// A ref whose journal a live agent loop writes is not revivable, however
 		// it got here (a scan that ran before the session went live, a kill and
 		// re-registration, a collab mirror): rebuilding it would run a second
-		// agent loop on a running session.
-		if (ref.sessionFile) {
+		// agent loop on a running session. Only a file's journal has a lease on
+		// disk: a store that keeps keys as given (SQL, Redis, memory) keeps none
+		// there, and a file at the same path spelling is another transcript. Its
+		// own claim keeps a second writer off the session it names (SQL claims it
+		// at the revived session's first write).
+		if (ref.sessionFile && transcriptOnFile(ref)) {
 			const holder = sessionJournalLiveness(ref.sessionFile);
 			if (holder !== "free") return this.#liveJournalTarget(ref.id, ref.sessionFile, holder);
 		}
