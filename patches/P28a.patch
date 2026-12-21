@@ -1,0 +1,17 @@
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6537,13 +6537,7 @@
+ 					return false;
+ 				}
+ 				try {
+-					await this.#storage.updateSessionTitle(
+-						sessionFile,
+-						maskTitleUpdate(update, this.storeMask()),
+-						this.#expected.writeOptions(sessionFile, next => {
+-							this.#adopt(next, "own", this.#heldRevision);
+-						}),
+-					);
++					await this.#storage.updateSessionTitle(sessionFile, maskTitleUpdate(update, this.storeMask()));
+ 					return false;
+ 				} catch {
+ 					this.#oweRewrite();

@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/indexed-session-storage.ts b/packages/coding-agent/src/session/indexed-session-storage.ts
+index 4b1bf6e469..69d62a6f09 100644
+--- a/packages/coding-agent/src/session/indexed-session-storage.ts
++++ b/packages/coding-agent/src/session/indexed-session-storage.ts
+@@ -2174,7 +2174,6 @@ export class IndexedSessionStorage implements SessionStorage {
+ 				// The read-back ran outside the path's write order, so a write of the path issued meanwhile (its own
+ 				// index entry, by a time of its own) is newer than this body, and its own report names what the path
+ 				// holds: this one would replace it with an older file.
+-				if (this.#index.get(path)?.mtimeMs === mtimeMs) this.#reportConfirmed(path, ready, options);
+ 				return;
+ 			}
+ 			this.#dropFrame(path, mtimeMs);

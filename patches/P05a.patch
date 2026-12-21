@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..1d7af4d807 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -1373,8 +1373,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
+ 			fd = this.#openChecked(flags);
+ 		};
+ 		// Making or truncating the file changes it, so it runs under the lock appends and rewrites take.
+-		if (this.#publishLock) this.#publishLock(open, () => true);
+-		else open();
++		open();
+ 		this.#fd = fd;
+ 		// Register for cleanup if abandoned without close()
+ 		writerRegistry.register(this, this.#fd, this);

@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..29e75cb952 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -3812,7 +3812,6 @@ export class SessionManager {
+ 		let published: ExpectedFile | undefined;
+ 		const options = this.#expected.writeOptions(target, next => {
+ 			published = next;
+-			this.#adopt(next, "own", this.#revisionOf(body, target));
+ 		});
+ 		const landed = (proven?: ExpectedFile): ExpectedFile | undefined => {
+ 			const superseded = this.#storage.defersSyncPublish

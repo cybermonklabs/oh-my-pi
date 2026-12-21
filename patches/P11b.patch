@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..e22e940380 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -8529,9 +8529,7 @@ export class SessionManager {
+ 			try {
+ 				await this.#storage.deleteSessionWithArtifacts(
+ 					sessionPath,
+-					this.#deleteOptions(() => {
+-						unlinked = true;
+-					}),
++					this.#deleteOptions(),
+ 				);
+ 			} catch (err) {
+ 				if (!isEnoent(err)) failure = err;

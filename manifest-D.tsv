@@ -1,0 +1,11 @@
+P38a	/legion/scratch/tmp/controls/patches/P38a.patch	test/session/write-conflict-recovery.test.ts	moves to a sibling as contested after three reads when another writer appends before every synchronous rewrite	
+P38b	/legion/scratch/tmp/controls/patches/P38b.patch	test/session/write-conflict-recovery.test.ts	moves to a sibling as contested after three reads when another writer appends before every synchronous rewrite	
+P40	/legion/scratch/tmp/controls/patches/P40.patch	test/session/write-conflict-recovery.test.ts	reads the file back when another writer renamed a file over it after the append checked the frontier, before it read the entries appended past it	
+P42	/legion/scratch/tmp/controls/patches/P42.patch	test/session/write-conflict-recovery.test.ts	does not send a held transcript over a file of the same size another writer renamed over it while the send read it	
+P47a	/legion/scratch/tmp/controls/patches/P47a.patch	test/session/write-conflict-recovery.test.ts	reads the destination back when another writer renamed a file of the size it expects over it right after a move across filesystems linked its copy there	
+P47b	/legion/scratch/tmp/controls/patches/P47b.patch	test/session/write-conflict-recovery.test.ts	reads nothing back after a move across filesystems on a disk whose by-name stat names a file otherwise than its handle's	
+P66	/legion/scratch/tmp/controls/patches/P66.patch	test/session/write-conflict-recovery.test.ts	reads nothing back as an atomic batch whose publish landed without its acknowledgement rolls back	
+P69a	/legion/scratch/tmp/controls/patches/P69a.patch	test/session/write-conflict-recovery.test.ts	unadopted while no write of its own runs, after a torn record appended to it	
+P69b	/legion/scratch/tmp/controls/patches/P69b.patch	test/session/write-conflict-recovery.test.ts	unadopted while no write of its own runs, after another file of its size renamed over it	
+P69c	/legion/scratch/tmp/controls/patches/P69c.patch	test/session/write-conflict-recovery.test.ts	unadopted while no write of its own runs, after its deletion	
+P69d	/legion/scratch/tmp/controls/patches/P69d.patch	test/session/write-conflict-recovery.test.ts	reports a file its frontier does not describe as unadopted while its own whole rewrite runs, though no other writer changed it	

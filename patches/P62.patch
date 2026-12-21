@@ -1,0 +1,19 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..53df7f78d7 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -3273,12 +3273,12 @@ export class FileSessionStorage implements SessionStorage {
+ 	): Promise<boolean> {
+ 		const deleted = this.withSessionFileLockSync(sessionPath, () => {
+ 			let unlinked = false;
+-			this.#withVacatingPublishLock(sessionPublishTarget(sessionPath), () => {
++			(() => {
+ 				if (!shouldDelete(fs.readFileSync(sessionPath, "utf-8"))) return;
+ 				fs.unlinkSync(sessionPath);
+ 				unlinked = true;
+ 				options?.onDeleted?.(absentExpectedFile(sessionPath));
+-			});
++			})();
+ 			if (!unlinked) return false;
+ 			const artifactsDir = sessionPath.slice(0, -6);
+ 			try {

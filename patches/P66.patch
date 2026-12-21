@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..270f09560e 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6133,7 +6133,6 @@ export class SessionManager {
+ 						if (batch) {
+ 							this.#oversizedLines = new Set(body.oversizedLines);
+ 							this.#durable = undefined;
+-							throw error;
+ 						}
+ 					}
+ 					file = write.landed(file);

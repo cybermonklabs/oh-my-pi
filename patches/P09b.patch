@@ -1,0 +1,17 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..bb83a152bc 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -3072,10 +3072,11 @@ export class FileSessionStorage implements SessionStorage {
+ 	 * over `to` after that link is another file to the caller.
+ 	 */
+ 	async moveAcrossDevices(from: string, to: string, options: SessionStorageMoveOptions & { maxCopies: number }) {
++		const first = options.expected();
+ 		await moveFileAcrossDevices(from, to, {
+ 			checkSource: (source, attempt) => {
+ 				if (attempt > options.maxCopies) throw new SessionMoveUnstableError(from, options.maxCopies);
+-				const { identity } = options.expected();
++				const { identity } = first;
+ 				if (identity !== "" && fileIdentity(source) === identity) return;
+ 				const size = Number(source.size);
+ 				throw new SessionWriteConflictError(from, size, size, true);

@@ -1,0 +1,11 @@
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -821,7 +821,7 @@
+ 		// Until the agent it brings back parks, is killed or goes, it is a live child of that session, which refuses a
+ 		// move: a transcript's claim, which the move's check reads, comes on file storage only with its first write,
+ 		// and a store of rows has none the check reads.
+-		const endRun = gate ? countSubagentRun(gate) : undefined;
++		const endRun: (() => void) | undefined = undefined;
+ 		const revival = this.#resolveAndRevive(id, ref, coldRevive);
+ 		const pending: RevivingAgent = { ref, promise: revival };
+ 		this.#revivals.set(id, pending);

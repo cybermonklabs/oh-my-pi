@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..1c6757e733 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -8543,10 +8543,6 @@ export class SessionManager {
+ 			// The delete's own report decides whether the journal is gone, not a later stat by name, which can find a
+ 			// file another writer made or removed since. A delete that reported it gone and then failed (its artifact
+ 			// cleanup) ends persistence too.
+-			if (unlinked) {
+-				this.#endDroppedSessionFile(sessionFile);
+-				throw failure;
+-			}
+ 			this.#pendingDrop = undefined;
+ 			if (this.#sessionFile === sessionFile) {
+ 				// An indexed remove can fail after deleting the row while its

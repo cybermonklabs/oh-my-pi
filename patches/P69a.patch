@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..bc38229cdc 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -3654,7 +3654,6 @@ export class SessionManager {
+ 		try {
+ 			const stored = storedSizeAndIdentity(this.#storage, sessionFile);
+ 			return (
+-				stored.size !== (expected?.size ?? null) ||
+ 				(stored.identity !== undefined && stored.identity !== expected?.identity)
+ 			);
+ 		} catch {

@@ -1,0 +1,13 @@
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -2319,10 +2319,6 @@
+ 		if (actualSize !== expectedSize) {
+ 			throw new SessionWriteConflictError(fpath, expectedSize, actualSize);
+ 		}
+-		const expectedIdentity = options?.expectedIdentity;
+-		if (actual && expectedIdentity !== undefined && fileIdentity(actual) !== expectedIdentity) {
+-			throw new SessionWriteConflictError(fpath, expectedSize, actualSize, true);
+-		}
+ 		return actual;
+ 	}
+ 

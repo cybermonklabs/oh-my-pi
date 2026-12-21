@@ -1,0 +1,53 @@
+--- a/packages/coding-agent/src/slash-commands/builtin-lifecycle.ts
++++ b/packages/coding-agent/src/slash-commands/builtin-lifecycle.ts
+@@ -113,30 +113,30 @@
+ 		} catch (err) {
+ 			return usage(`Move failed: ${errorMessage(err)}`, runtime);
+ 		}
++		return undefined;
++	});
++	if (failed) return failed;
++	try {
++		setProjectDir(resolvedPath);
++	} catch (err) {
+ 		try {
+-			setProjectDir(resolvedPath);
+-		} catch (err) {
+-			try {
+-				await runtime.sessionManager.rollbackMove(previousState);
+-			} catch (rollbackError) {
+-				return reportFailedRollback(runtime, rollbackError);
+-			}
+-			return usage(`Move failed: ${errorMessage(err)}`, runtime);
++			await runtime.sessionManager.rollbackMove(previousState);
++		} catch (rollbackError) {
++			return reportFailedRollback(runtime, rollbackError);
+ 		}
++		return usage(`Move failed: ${errorMessage(err)}`, runtime);
++	}
++	try {
++		await rescopeHeadlessToCwd(runtime, resolvedPath);
++	} catch (err) {
+ 		try {
+-			await rescopeHeadlessToCwd(runtime, resolvedPath);
+-		} catch (err) {
+-			try {
+-				await runtime.sessionManager.rollbackMove(previousState);
+-				await rescopeHeadlessToCwd(runtime, previousState.cwd);
+-			} catch (rollbackError) {
+-				return reportFailedRollback(runtime, rollbackError);
+-			}
+-			return usage(`Move failed: ${errorMessage(err)}`, runtime);
++			await runtime.sessionManager.rollbackMove(previousState);
++			await rescopeHeadlessToCwd(runtime, previousState.cwd);
++		} catch (rollbackError) {
++			return reportFailedRollback(runtime, rollbackError);
+ 		}
+-		return undefined;
+-	});
+-	if (failed) return failed;
++		return usage(`Move failed: ${errorMessage(err)}`, runtime);
++	}
+ 	await runtime.notifyConfigChanged?.();
+ 	await runtime.notifyTitleChanged?.();
+ 	return undefined;

@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..1859246fca 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -2692,7 +2692,7 @@ export class FileSessionStorage implements SessionStorage {
+ 		}
+ 		const target = sessionPublishTarget(fpath);
+ 		this.#withPublishLock(target, () => {
+-			const actual = this.#assertExpected(target, options);
++			const actual = this.#assertExpected(target, { ...options, expectedIdentity: undefined });
+ 			if (!actual) throw new SessionWriteConflictError(fpath, options.expectedSize ?? null, null);
+ 			// A file without a slot starts with its header where the slot would go.
+ 			if (!fileStartsWithTitleSlot(target)) {

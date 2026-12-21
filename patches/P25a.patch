@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..d2e9f9975d 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6122,7 +6122,7 @@ export class SessionManager {
+ 								sessionFile,
+ 								body,
+ 								batch ? undefined : this.#revisionOf(body, sessionFile),
+-								() => this.#diskEpoch === epoch,
++								() => true,
+ 							);
+ 						} catch {
+ 							// Preserve the publish error when durable state cannot be read back.

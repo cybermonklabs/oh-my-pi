@@ -1,0 +1,20 @@
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -9924,7 +9924,7 @@
+ 				};
+ 				if (storedIsBody(now.state)) {
+ 					this.#adoptMeasured(now.file, this.#revisionOf(body, sessionFile));
+-					this.#heldSent(body, writeToken, this.#nothingWrittenSince(epoch, generation) ? now.file : undefined);
++					this.#heldSent(body, writeToken, now.file);
+ 					published = true;
+ 					return;
+ 				}
+@@ -9947,7 +9947,7 @@
+ 						this.#heldSent(
+ 							body,
+ 							writeToken,
+-							this.#nothingWrittenSince(epoch, generation) ? stored.file : undefined,
++							stored.file,
+ 						);
+ 						published = true;
+ 						return;

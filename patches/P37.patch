@@ -1,0 +1,11 @@
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -4004,7 +4004,7 @@
+ 		this.#index.setLeaf(leaf);
+ 		this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
+ 		const extended = found.extendsFrontier && durable !== undefined && kept.length === found.foreign.length;
+-		const adopted = this.#adoptMeasured(file, holds(extended));
++		const adopted = this.#adoptMeasured(unknownExpectedFile(file), holds(extended));
+ 		// A cold target is made whole without reading its images, and goes back to the store with the values
+ 		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
+ 		const hydrated: SessionEntry[] = [];

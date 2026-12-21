@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..8b7d40ae83 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6068,7 +6068,7 @@ export class SessionManager {
+ 					);
+ 					// Kept only while the file read holds this manager's entries in order and nothing is owed against it,
+ 					// a title or history change made while the rewrite waited included.
+-					if (retryPath === sessionFile && !this.#rewriteRequired && this.#frontierMatchingSessionFile()) {
++					if (retryPath === sessionFile && this.#frontierMatchingSessionFile()) {
+ 						// Its lines are another writer's bytes, which no record built on this manager's lines vouches for.
+ 						this.#provenanceInvalid = true;
+ 						return "reconciled";

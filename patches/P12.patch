@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/session/indexed-session-storage.ts b/packages/coding-agent/src/session/indexed-session-storage.ts
+index 4b1bf6e469..d091c2bad5 100644
+--- a/packages/coding-agent/src/session/indexed-session-storage.ts
++++ b/packages/coding-agent/src/session/indexed-session-storage.ts
+@@ -1500,8 +1500,9 @@ export class IndexedSessionStorage implements SessionStorage {
+ 		});
+ 		this.#trackFrame(path, mtimeMs, write);
+ 		// A write that failed reports nothing: its failure reaches drain and confirmWrites.
++		this.#reportConfirmed(path, body, options);
+ 		void write.then(
+-			() => this.#reportConfirmed(path, body, options),
++			() => {},
+ 			() => {},
+ 		);
+ 		if (body.release) void write.then(body.release, body.release);

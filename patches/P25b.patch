@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..12628ca46b 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6130,11 +6130,6 @@ export class SessionManager {
+ 						// A write of this manager's that ran meanwhile supersedes this one and owns the durability record.
+ 						if (!batch && this.#diskEpoch !== epoch) return "skipped";
+ 						if (!file) throw error;
+-						if (batch) {
+-							this.#oversizedLines = new Set(body.oversizedLines);
+-							this.#durable = undefined;
+-							throw error;
+-						}
+ 					}
+ 					file = write.landed(file);
+ 					if (!file) {

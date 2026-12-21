@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..a933bbceec 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6153,7 +6153,7 @@ export class SessionManager {
+ 								current,
+ 							);
+ 							// Checked again: a write can run between the read's end and the record.
+-							if (read && current()) {
++							if (read) {
+ 								this.#recordPublish(body, sessionFile, writeToken, read);
+ 								if (
+ 									this.#released &&

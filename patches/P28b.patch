@@ -1,0 +1,10 @@
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6546,7 +6546,6 @@
+ 					);
+ 					return false;
+ 				} catch {
+-					this.#oweRewrite();
+ 					return true;
+ 				}
+ 			},

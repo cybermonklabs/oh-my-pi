@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..eef5258610 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -5609,7 +5609,6 @@ export class SessionManager {
+ 					// Another writer changed the file: recover as a write-time conflict does.
+ 					if (generation === this.#deferredPublishGen && this.#recoverQueuedConflict(err, sessionFile)) return;
+ 					try {
+-						this.#adoptStored(sessionFile);
+ 					} catch {
+ 						// Backend unreadable: the next write re-establishes what the file holds.
+ 						this.#oweRewrite();

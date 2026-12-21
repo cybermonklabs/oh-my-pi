@@ -1,0 +1,10 @@
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -253,7 +253,6 @@
+ 				before !== UNREADABLE &&
+ 				after !== null &&
+ 				after !== UNREADABLE &&
+-				after.identity === before.identity &&
+ 				after.size === before.size &&
+ 				after.size === size;
+ 			if (!unchanged) return mintExpectedFile("unknown", path, size, "", titleSlot);

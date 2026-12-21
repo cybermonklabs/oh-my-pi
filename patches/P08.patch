@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..ae1c1071a6 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -3056,7 +3056,7 @@ export class FileSessionStorage implements SessionStorage {
+ 			options.onMoved(mintExpectedFile("write", to, Number(source.size), fileIdentity(source), expected.titleSlot));
+ 		};
+ 		try {
+-			this.#withMoveLocks(from, to, move);
++			this.#withVacatingPublishLock(sessionPublishTarget(from), move);
+ 		} catch (err) {
+ 			throw toError(err);
+ 		}

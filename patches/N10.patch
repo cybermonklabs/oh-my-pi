@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/session/sql-session-storage.ts b/packages/coding-agent/src/session/sql-session-storage.ts
+index 23ac78b22b..3d9d46196b 100644
+--- a/packages/coding-agent/src/session/sql-session-storage.ts
++++ b/packages/coding-agent/src/session/sql-session-storage.ts
+@@ -4577,7 +4577,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 	#takeSqliteLock(sessionId: string): SqliteLock | null {
+ 		const key = `${sqliteFileIdentity(this.#sqliteFile ?? "", false)}\n${sessionId}`;
+ 		// This store takes a lock only for a session it has no claim of, so an entry is another store's.
+-		if (sqliteLocks.has(key)) return null;
++		const shared = sqliteLocks.get(key);
++		if (shared) return shared;
+ 		let lease: FileLockHandle | null;
+ 		try {
+ 			lease = tryAcquireSessionLease(key);

@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/indexed-session-storage.ts b/packages/coding-agent/src/session/indexed-session-storage.ts
+index 4b1bf6e469..b852fd918c 100644
+--- a/packages/coding-agent/src/session/indexed-session-storage.ts
++++ b/packages/coding-agent/src/session/indexed-session-storage.ts
+@@ -2178,7 +2178,6 @@ export class IndexedSessionStorage implements SessionStorage {
+ 				return;
+ 			}
+ 			this.#dropFrame(path, mtimeMs);
+-			if (!refused) this.#reportConfirmed(path, ready, options);
+ 		} finally {
+ 			reservation.release();
+ 			body?.release?.();

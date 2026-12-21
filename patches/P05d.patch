@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..0b891b1fa8 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -1419,7 +1419,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
+ 			fpath,
+ 			found ? SESSION_TRUNCATE_FLAGS : SESSION_CREATE_FLAGS | (flags === "a" ? fs.constants.O_APPEND : 0),
+ 		);
+-		if (!this.#onAppended) return fd;
++		return fd;
+ 		try {
+ 			const left = fs.statSync(fpath, { bigint: true });
+ 			this.#onAppended(mintExpectedFile("write", fpath, Number(left.size), fileIdentity(left), false));

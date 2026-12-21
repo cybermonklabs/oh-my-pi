@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..85d44966c0 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -12169,10 +12169,10 @@ export class SessionManager {
+ 			return;
+ 		}
+ 		// Owed before the read below, which can fail: a refused rewrite still owes it, and close writes it.
+-		this.#oweRewrite();
+ 		// The file is written whole: the entries before the newest compaction's cut are read first, and their size
+ 		// marks drop with the rest.
+ 		if (this.#history) await this.loadHistory();
++		this.#oweRewrite();
+ 		this.#dropSizeMarks();
+ 		await this.#rewriteAtomically();
+ 	}

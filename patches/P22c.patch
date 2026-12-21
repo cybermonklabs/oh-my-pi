@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..e9343a0818 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -2940,7 +2940,6 @@ export class FileSessionStorage implements SessionStorage {
+ 					if (!hasFsCode(err, "EPERM")) throw toError(err);
+ 					if (!this.#replaceSessionFileAfterEpermSync(tempPath, target, err, options?.commitGuard)) return;
+ 				}
+-				this.#reportPublished(fpath, staged, titleSlot(), options);
+ 			});
+ 		} catch (err) {
+ 			this.#discardTemp(tempPath, target);

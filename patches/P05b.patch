@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..435028eaa3 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -1411,8 +1411,6 @@ class FileSessionStorageWriter implements SessionStorageWriter {
+ 				if (expected.identity === "" || fileIdentity(found) !== expected.identity) {
+ 					throw new SessionWriteConflictError(fpath, size, size, true);
+ 				}
+-			} else if (expected !== undefined && expected.size !== null) {
+-				throw new SessionWriteConflictError(fpath, expected.size, null);
+ 			}
+ 		}
+ 		const fd = fs.openSync(

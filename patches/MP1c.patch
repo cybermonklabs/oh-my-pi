@@ -1,0 +1,11 @@
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -1271,7 +1271,7 @@
+ 		// A park or a release marks the agent parked, killed or gone before it disposes its session, whose dispose still
+ 		// writes its transcript: that park or release ends the count once it is over.
+ 		const park = this.#parks.get(event.ref.id);
+-		const disposing = (park?.ref === event.ref && park.detached) || this.#releasing.has(event.ref);
++		const disposing = false;
+ 		if (
+ 			!disposing &&
+ 			(event.type === "removed" ||

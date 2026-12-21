@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..312d763e91 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -3743,7 +3743,6 @@ export class SessionManager {
+ 	 * ({@link #frontierMatchingSessionFile}). Returns whether it was taken.
+ 	 */
+ 	#adopt(next: ExpectedFile, how: AdoptHow, holds: number | undefined): boolean {
+-		if (!this.#holdsPath(next.path)) return false;
+ 		if (!this.#expected.adopt(next, how)) return false;
+ 		this.#heldRevision = holds;
+ 		if (holds !== undefined && holds > this.#landedRevision) this.#landedRevision = holds;

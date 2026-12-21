@@ -1,0 +1,34 @@
+--- a/packages/coding-agent/src/modes/controllers/command-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/command-controller.ts
+@@ -1871,20 +1871,20 @@
+ 				this.ctx.showError(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
+ 				return false;
+ 			}
+-			let applied = false;
+-			try {
+-				applied = await this.ctx.applyCwdChange(resolvedPath);
+-			} catch (error) {
+-				await this.#restoreAfterMoveFailure(previousState, error);
+-				return false;
+-			}
+-			if (!applied) {
+-				await this.#restoreAfterMoveFailure(previousState);
+-				return false;
+-			}
+ 			return true;
+ 		});
+ 		if (!moved) return false;
++		let applied = false;
++		try {
++			applied = await this.ctx.applyCwdChange(resolvedPath);
++		} catch (error) {
++			await this.#restoreAfterMoveFailure(previousState, error);
++			return false;
++		}
++		if (!applied) {
++			await this.#restoreAfterMoveFailure(previousState);
++			return false;
++		}
+ 
+ 		this.ctx.updateEditorBorderColor();
+ 		await this.ctx.reloadTodos();

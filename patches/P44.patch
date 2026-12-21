@@ -1,0 +1,10 @@
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -4460,7 +4460,6 @@
+ 		this.#moveOffOwed = undefined;
+ 		// A switch loading its new file leaves this sibling, not the session moved off (see #activeSwitch).
+ 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: to };
+-		this.#adoptAbsent(to);
+ 		this.#oversizedLines = new Set();
+ 		this.#durable = undefined;
+ 		this.#artifactManager = null;

@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..d1b489d204 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -3086,10 +3086,7 @@ export class FileSessionStorage implements SessionStorage {
+ 				if (fs.lstatSync(to, { throwIfNoEntry: false })) throw eexist(to);
+ 				this.#withMoveLocks(from, to, step);
+ 			},
+-			moved: staged =>
+-				options.onMoved(
+-					mintExpectedFile("write", to, Number(staged.size), fileIdentity(staged), options.expected().titleSlot),
+-				),
++			moved: () => {},
+ 		});
+ 	}
+ 

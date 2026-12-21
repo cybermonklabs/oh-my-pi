@@ -1,0 +1,10 @@
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -18339,7 +18339,6 @@
+ 		const storage = this.sessionManager.getStorage();
+ 		// A key-indexed store lists a directory only once it loaded it, as the session's roster scan does. The hold
+ 		// keeps new runs out while this waits, and every run under way is counted already.
+-		await storage.load?.(artifactsTreeScope(dir));
+ 		const live = liveTranscriptUnder(storage, dir);
+ 		if (live !== undefined) {
+ 			throw new SessionMoveRefusedError(

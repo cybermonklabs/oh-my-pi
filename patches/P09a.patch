@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..e92e787f7e 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -3084,7 +3084,7 @@ export class FileSessionStorage implements SessionStorage {
+ 				// The link would refuse a file at `to`; refused first, the move takes no lock and leaves no gate sidecar
+ 				// beside a file it never touched.
+ 				if (fs.lstatSync(to, { throwIfNoEntry: false })) throw eexist(to);
+-				this.#withMoveLocks(from, to, step);
++				this.#withVacatingPublishLock(sessionPublishTarget(from), step);
+ 			},
+ 			moved: staged =>
+ 				options.onMoved(

@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..6f0b6c64df 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -5813,7 +5813,6 @@ export class SessionManager {
+ 						: undefined;
+ 				if (frontier) {
+ 					// Its lines are another writer's bytes, which no record built on this manager's lines vouches for.
+-					this.#provenanceInvalid = true;
+ 					const refused = this.#appendTailPastFrontier(frontier);
+ 					if (refused) this.#noteDiskFailure(refused);
+ 					return;

@@ -1,0 +1,10 @@
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -9932,7 +9932,6 @@
+ 					return this.#dropHeld(sessionFile, "another writer changed the file");
+ 				// The send replaces the file the read found, and only that one: a read that raced a rename found
+ 				// none, and the send is refused.
+-				this.#adoptMeasured(now.file, undefined);
+ 				const write = this.#wholeWriteOptions(sessionFile, body);
+ 				try {
+ 					await (this.#storage.writeLinesAtomic

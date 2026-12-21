@@ -1,0 +1,14 @@
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -804,11 +804,6 @@
+ 		// it until the move is over, and the ref is read again then, at the path the move gave its transcript
+ 		// (AgentRegistryApi.relocateTranscripts).
+ 		const gate = startGateOwner(this.#registry, ref);
+-		const held = gate && subagentStartsHeld(gate);
+-		if (held) {
+-			await held;
+-			return this.ensureLiveTarget(id, coldRevive);
+-		}
+ 		if (ref.session) return { session: ref.session, agentId: ref.id, revived: false };
+ 		// A ref whose journal a live agent loop writes is not revivable, however
+ 		// it got here (a scan that ran before the session went live, a kill and

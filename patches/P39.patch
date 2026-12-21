@@ -1,0 +1,11 @@
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -4378,7 +4378,7 @@
+ 					return;
+ 				}
+ 				// Awaited, so a flush that waits for this recovery sees the transcript durable.
+-				await this.#rewriteAtomically(true, undefined, budget);
++				await this.#rewriteAtomically(true, undefined);
+ 			})
+ 			.catch((err: unknown) => {
+ 				this.#noteDiskFailure(err);

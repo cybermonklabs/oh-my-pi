@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/indexed-session-storage.ts b/packages/coding-agent/src/session/indexed-session-storage.ts
+index 4b1bf6e469..7ada215bce 100644
+--- a/packages/coding-agent/src/session/indexed-session-storage.ts
++++ b/packages/coding-agent/src/session/indexed-session-storage.ts
+@@ -2281,7 +2281,6 @@ export class IndexedSessionStorage implements SessionStorage {
+ 			try {
+ 				await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), { trackDrain: false });
+ 				for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
+-				options?.onDeleted?.(absentExpectedFile(sessionPath));
+ 			} catch (err) {
+ 				// A failed removal restores every index entry, even when the backend
+ 				// already deleted the content (the reply was lost): the session

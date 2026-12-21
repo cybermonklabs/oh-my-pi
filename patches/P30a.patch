@@ -1,0 +1,10 @@
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -2672,7 +2672,6 @@
+ 					if (!hasFsCode(err, "EPERM")) throw toError(err);
+ 					this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
+ 				}
+-				this.#reportPublished(fpath, staged, titleSlot(), options);
+ 			});
+ 		} catch (err) {
+ 			this.#discardTemp(tempPath, target);

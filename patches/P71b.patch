@@ -1,0 +1,10 @@
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -18322,7 +18322,6 @@
+ 				advisorRecordersDetached = true;
+ 				await this.#advisors.drainAndDetachRecorders();
+ 			}
+-			release = holdSubagentStarts(this.sessionManager);
+ 			return await relocation();
+ 		} finally {
+ 			this.#relocations--;

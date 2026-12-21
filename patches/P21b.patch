@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..441fb7d555 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -5927,7 +5927,7 @@ export class SessionManager {
+ 		// Nothing more goes through a writer of a file the session moves off, as the move would close it.
+ 		if (this.#owesMoveOff()) this.#closeWriterEventually();
+ 		if (this.#historyRewrite) return;
+-		const rewrite: Promise<void> = this.#rewriteAtomically(false, this.#owesMoveOff() ? undefined : reconcileAt)
++		const rewrite: Promise<void> = this.#rewriteAtomically(false, undefined)
+ 			.catch((error: unknown) => {
+ 				this.#noteDiskFailure(error);
+ 			})

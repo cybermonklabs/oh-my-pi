@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index e31ed283a2..d6b96f09c4 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -3304,7 +3304,7 @@ export class FileSessionStorage implements SessionStorage {
+ 	async deleteSessionWithArtifacts(sessionPath: string, options?: SessionStorageDeleteOptions): Promise<void> {
+ 		// A path that holds nothing throws here, before taking its lock would make the session's directory.
+ 		fs.lstatSync(sessionPath);
+-		this.#withVacatingPublishLock(sessionPublishTarget(sessionPath), () => {
++		((step: () => void) => step())(() => {
+ 			fs.unlinkSync(sessionPath);
+ 			options?.onDeleted?.(absentExpectedFile(sessionPath));
+ 		});

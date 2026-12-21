@@ -1,0 +1,11 @@
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -13050,7 +13050,7 @@
+ 			// adopted as the manager's own file, size and all, under the store's publish lock.
+ 			const write = manager.#wholeWriteOptions(sessionFile, body);
+ 			try {
+-				await manager.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), write.options);
++				await manager.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), { expectedSize: null });
+ 			} catch (error) {
+ 				if (!(error instanceof SessionWriteConflictError)) throw error;
+ 				await manager.close();

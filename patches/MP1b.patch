@@ -1,0 +1,18 @@
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -799,6 +799,7 @@
+ 		// holding the transcript and refuse to join it.
+ 		const inflight = this.#revivals.get(id);
+ 		if (inflight?.ref === ref) return { session: await inflight.promise, agentId: ref.id, revived: true };
++		if (ref.session) return { session: ref.session, agentId: ref.id, revived: false };
+ 		// A turn of a child, a live one or one a revive brings back, writes under the directory of the session above it,
+ 		// so it passes the subagent start gate as a new run does (runStructuredSubagent): a move of that directory holds
+ 		// it until the move is over, and the ref is read again then, at the path the move gave its transcript
+@@ -809,7 +810,6 @@
+ 			await held;
+ 			return this.ensureLiveTarget(id, coldRevive);
+ 		}
+-		if (ref.session) return { session: ref.session, agentId: ref.id, revived: false };
+ 		// A ref whose journal a live agent loop writes is not revivable, however
+ 		// it got here (a scan that ran before the session went live, a kill and
+ 		// re-registration, a collab mirror): rebuilding it would run a second

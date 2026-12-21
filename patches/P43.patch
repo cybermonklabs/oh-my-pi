@@ -1,0 +1,10 @@
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -5542,7 +5542,6 @@
+ 		const witness = readWitness(this.#storage, target);
+ 		if (!(await this.#bodyMatchesStorage(target, body))) return undefined;
+ 		const file = witness.end(body.bytes, true);
+-		if (!current()) return undefined;
+ 		this.#adoptMeasured(file, holds);
+ 		return file;
+ 	}

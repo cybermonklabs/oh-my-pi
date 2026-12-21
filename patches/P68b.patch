@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..e44f3b5e82 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -12599,7 +12599,6 @@ export class SessionManager {
+ 		this.#header.taskPromptCacheKey = key;
+ 		this.#header.providerPromptCacheKey = undefined;
+ 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+-		this.#oweRewrite();
+ 		await this.#rewriteAtomically();
+ 	}
+ 
