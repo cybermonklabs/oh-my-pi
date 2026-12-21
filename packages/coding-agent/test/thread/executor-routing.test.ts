@@ -43,6 +43,7 @@ import {
 	setRemoteDisposeTimeoutForTests,
 } from "../../src/thread/remote-agent-session";
 import * as sessionMirror from "../../src/thread/session-mirror";
+import { unsettledSessionsForTests } from "../../src/thread/services/agents";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thread/subagent-worker";
 import { EventBus } from "../../src/utils/event-bus";
 import type { ToolSession } from "../../src/tools";
@@ -2318,6 +2319,111 @@ describe("subagent runs routed into pooled workers", () => {
 		TEST_TIMEOUT_MS,
 	);
 
+	it(
+		"leaves a stopped worker's unsaved change off a fresh agent that took its agent's id past a bounded release and parked before that worker's thread ended",
+		async () => {
+			setThreadEndTimeoutForTests(300);
+			cleanups.push(() => setThreadEndTimeoutForTests(undefined));
+			const old = await owingOnWorker("ReusedUnsaved");
+			let threadEnded = false;
+			void old.worker.ended.then(() => {
+				threadEnded = true;
+			});
+			await sessionFault({ kind: "dispose", file: old.file, fault: "stall", stallMs: 15_000 });
+			const stalled = untilStalled(old.file);
+			const lifecycle = useColdRevives();
+			const releasing = outcome(lifecycle.release("ReusedUnsaved"));
+			await stalled;
+			const unsavedAtStop = old.mirror.holdsUnsavedChange;
+			old.worker.terminate("stopped by the test");
+			const released = await releasing;
+
+			const run = await runSubprocess(
+				runOptions("ReusedUnsaved", "ping", {
+					artifactsDir: path.join(root, "fresh-artifacts"),
+					settings: owedParkSettings(),
+				}),
+			);
+			const fresh = AgentRegistry.global().get("ReusedUnsaved");
+			if (!fresh) throw new Error("expected the fresh agent's record");
+			await waitFor(() => fresh.status === "parked", 2 * OWED_PARK_TTL_MS).catch(() => undefined);
+			const parkedBeforeEnd = { status: fresh.status, parkError: fresh.parkError, threadEnded };
+			await old.worker.ended;
+
+			expect({
+				unsavedAtStop,
+				released,
+				run: run.output,
+				fresh: fresh !== old.ref && fresh.sessionFile !== old.file,
+				parkedBeforeEnd,
+				afterEnd: {
+					current: AgentRegistry.global().get("ReusedUnsaved") === fresh,
+					status: fresh.status,
+					parkError: fresh.parkError,
+				},
+			}).toEqual({
+				unsavedAtStop: true,
+				released: "done",
+				run: "pong",
+				fresh: true,
+				parkedBeforeEnd: { status: "parked", parkError: undefined, threadEnded: false },
+				afterEnd: { current: true, status: "parked", parkError: undefined },
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"lets go of an abandoned mirror once its dispose settles on the worker that kept it, and that worker's exit leaves a later agent of the id clean",
+		async () => {
+			setRemoteDisposeTimeoutForTests(500);
+			cleanups.push(() => setRemoteDisposeTimeoutForTests(undefined));
+			const old = await owingOnWorker("AbandonedMirror");
+			const keeper = await ranOnWorker("KeepsWorker");
+			expect(keeper.home).toBe(old.home);
+			await sessionFault({ kind: "dispose", file: old.file, fault: "hold" });
+			const released = await outcome(AgentLifecycleManager.global().release("AbandonedMirror"));
+			const keptAfterRelease = old.worker.alive && AgentRegistry.global().get("AbandonedMirror") === undefined;
+			// The held dispose now runs, and its close cannot write what the session owes.
+			await sessionFault({ kind: "refuse-writes", file: old.file });
+			await sessionFault({ kind: "release-dispose", file: old.file });
+			const settled = () => !unsettledSessionsForTests(old.home).includes(old.mirror);
+			await waitFor(settled, 10_000).catch(() => undefined);
+			const afterDispose = { settled: settled(), unsaved: old.mirror.holdsUnsavedChange };
+			await sessionFault({ kind: "allow-writes", file: old.file });
+
+			const run = await runSubprocess(
+				runOptions("AbandonedMirror", "ping", {
+					artifactsDir: path.join(root, "later-artifacts"),
+					settings: owedParkSettings(),
+				}),
+			);
+			const later = AgentRegistry.global().get("AbandonedMirror");
+			if (!later) throw new Error("expected the later agent's record");
+			await waitFor(() => later.status === "parked", 2 * OWED_PARK_TTL_MS).catch(() => undefined);
+			const parkedBeforeExit = { status: later.status, parkError: later.parkError };
+			pool.dispose();
+			await old.worker.ended;
+
+			expect({
+				released,
+				keptAfterRelease,
+				afterDispose,
+				run: run.output,
+				parkedBeforeExit,
+				afterExit: { status: later.status, parkError: later.parkError },
+			}).toEqual({
+				released: "done",
+				keptAfterRelease: true,
+				afterDispose: { settled: true, unsaved: true },
+				run: "pong",
+				parkedBeforeExit: { status: "parked", parkError: undefined },
+				afterExit: { status: "parked", parkError: undefined },
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
 	/**
 	 * Agent `id`, run on a worker, whose session owes the rewrite of an in-place edit the store refused, and what main
 	 * then knows: the mirror's command round trip comes back after every notice the worker sent before it.
@@ -2811,6 +2917,101 @@ describe("subagent runs routed into pooled workers", () => {
 					edited: false,
 				},
 				after: { unsavedWhileHeld: true, status: "parked", parkError: undefined, edited: true },
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	/**
+	 * Agent `id`, run on a fresh pool's worker, whose session moves to another working directory, its transcript into
+	 * another directory, while the worker holds the move's whole write before storage takes it.
+	 */
+	async function heldMoveOnWorker(id: string) {
+		useSessionFaultWorkers();
+		const ran = await ranOnWorker(id);
+		await ran.mirror.sessionManager.flush();
+		const unsavedBeforeMove = ran.mirror.holdsUnsavedChange;
+		const cwdBeforeMove = await headerCwd(ran.file);
+		const movedCwd = path.join(root, `${id}-cwd`);
+		const movedDir = path.join(root, `${id}-sessions`);
+		await fs.mkdir(movedCwd, { recursive: true });
+		await sessionFault({ kind: "hold-write", file: ran.file, after: "write" });
+		await sessionFault({ kind: "move", file: ran.file, cwd: movedCwd, dir: movedDir });
+		return {
+			...ran,
+			unsavedBeforeMove,
+			unsavedWhileHeld: ran.mirror.holdsUnsavedChange,
+			cwdBeforeMove,
+			movedCwd,
+			movedFile: path.join(movedDir, path.basename(ran.file)),
+		};
+	}
+
+	/** The working directory the header of the transcript at `file` names. */
+	async function headerCwd(file: string): Promise<unknown> {
+		for (const line of (await Bun.file(file).text()).split("\n")) {
+			if (!line.trim()) continue;
+			const record = JSON.parse(line) as { type?: unknown; cwd?: unknown };
+			if (record.type === "session") return record.cwd;
+		}
+		return undefined;
+	}
+
+	it(
+		"records an ordinary move whose header rewrite storage has not acknowledged as not confirmed written when main stops the pool, and parks clean once storage acknowledged it",
+		async () => {
+			setThreadEndTimeoutForTests(10_000);
+			cleanups.push(() => setThreadEndTimeoutForTests(undefined));
+			const before = await heldMoveOnWorker("MoveBefore");
+			pool.dispose();
+			await before.worker.ended;
+			await waitFor(() => before.ref.status === "parked");
+			const stoppedBefore = {
+				status: before.ref.status,
+				parkError: before.ref.parkError,
+				movedHeaderCwd: await headerCwd(before.movedFile),
+			};
+
+			const after = await heldMoveOnWorker("MoveAfter");
+			await sessionFault({ kind: "release-write", file: after.file });
+			await waitFor(() => !after.mirror.holdsUnsavedChange && after.ref.sessionFile === after.movedFile);
+			pool.dispose();
+			await after.worker.ended;
+			await waitFor(() => after.ref.status === "parked");
+			const stoppedAfter = {
+				status: after.ref.status,
+				parkError: after.ref.parkError,
+				movedHeaderCwd: await headerCwd(after.movedFile),
+			};
+
+			expect({
+				before: {
+					cwdBeforeMove: before.cwdBeforeMove,
+					unsavedBeforeMove: before.unsavedBeforeMove,
+					unsavedWhileHeld: before.unsavedWhileHeld,
+					...stoppedBefore,
+				},
+				after: {
+					unsavedBeforeMove: after.unsavedBeforeMove,
+					unsavedWhileHeld: after.unsavedWhileHeld,
+					...stoppedAfter,
+				},
+			}).toEqual({
+				before: {
+					cwdBeforeMove: cwd,
+					unsavedBeforeMove: false,
+					unsavedWhileHeld: true,
+					status: "parked",
+					parkError: `Subagent worker ${before.home} ${UNSAVED_CHANGE_LOST}`,
+					movedHeaderCwd: cwd,
+				},
+				after: {
+					unsavedBeforeMove: false,
+					unsavedWhileHeld: true,
+					status: "parked",
+					parkError: undefined,
+					movedHeaderCwd: after.movedCwd,
+				},
 			});
 		},
 		TEST_TIMEOUT_MS,

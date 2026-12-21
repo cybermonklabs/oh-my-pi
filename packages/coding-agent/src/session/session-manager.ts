@@ -9258,6 +9258,9 @@ export class SessionManager {
 			);
 			if (rewroteAtDestination) {
 				this.#forceFileCreation = true;
+				// The header changes above reach storage only with this rewrite: owed from the same step, so a stop
+				// before it lands finds the change unsaved.
+				this.#oweRewrite();
 				await this.#rewriteAtomically();
 				// The rewrite can queue appends for entries recorded while it
 				// published. Confirm those too before reporting the move complete.

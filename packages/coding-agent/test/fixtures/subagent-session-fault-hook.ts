@@ -17,7 +17,8 @@
 // - "dispose": main's next dispose of the session hangs, stops the worker (`crash`), or blocks this thread for
 //   `stallMs` (STALL_MS unless given) as it arrives and then hangs (`stall`), as a thread busy in a native call is: it
 //   answers nothing meanwhile, and a terminate takes effect only after the block. It creates `<file>.stalled` once the
-//   block has started.
+//   block has started. With `hold`, the dispose waits for "release-dispose" and then runs.
+// - "release-dispose": the dispose a "dispose" with `hold` holds runs now.
 // - "owed-write": main's later calls of the session's owed write (`writeOwedTranscript`) get no answer.
 // - "hold-write": the next whole write waits for "release-write", then fails, as does every whole write after it
 //   (`refuse`), stops the worker (`crash`), or goes through (`write`).
@@ -33,6 +34,9 @@
 // - "refuse-writes": every later append to `file`, and every later whole write, fails as a full disk does.
 // - "edit-rewrite": the session edits its last answer in place to `edit` and rewrites its entries whole, and the
 //   answer comes without waiting for that rewrite (a "hold-write" holds its whole write).
+// - "move": the session moves (`AgentSession.moveSession`) to `cwd`, its transcript into `dir`, and the answer comes
+//   once the move's whole write began (a "hold-write" holds it) or the move ended.
+// - "allow-writes": the appends and whole writes "refuse-writes" refused go through again.
 // - "adopt-hung-release": this worker adopts agent `id` with a release hook that never answers, as a run on this
 //   worker adopts its agent with the cleanup it holds (an isolated run's merge); with `crash`, the hook stops the
 //   worker instead.
@@ -55,7 +59,8 @@ export type SubagentSessionFault =
 	| { kind: "history"; file: string }
 	| { kind: "load-history"; file: string }
 	| { kind: "owe-header"; file: string; key: string }
-	| { kind: "dispose"; file: string; fault: "hang" | "crash" | "stall"; stallMs?: number }
+	| { kind: "dispose"; file: string; fault: "hang" | "crash" | "stall" | "hold"; stallMs?: number }
+	| { kind: "release-dispose"; file: string }
 	| { kind: "owed-write"; file: string }
 	| { kind: "hold-write"; file: string; after: "refuse" | "crash" | "write" }
 	| { kind: "release-write"; file: string }
@@ -67,7 +72,9 @@ export type SubagentSessionFault =
 	| { kind: "rewrite-crash"; file: string; edit?: string }
 	| { kind: "relay-observation"; file: string }
 	| { kind: "refuse-writes"; file: string }
-	| { kind: "edit-rewrite"; file: string; edit: string };
+	| { kind: "allow-writes"; file: string }
+	| { kind: "edit-rewrite"; file: string; edit: string }
+	| { kind: "move"; file: string; cwd: string; dir: string };
 
 export interface SubagentSessionFaultAnswer {
 	/** The session owes a rewrite a close writes (`SessionManager.closeOwesRewrite`). */
@@ -113,7 +120,9 @@ const owedWriteCrashes = new Set<string>();
 let crashAtWriteOf: string | undefined;
 /** The transcript whose whole write stops this worker while its "rewrite-crash" rewrite runs. */
 let crashAtRewriteOf: string | undefined;
-let heldWrite: { released: Promise<void>; after: "refuse" | "crash" | "write" } | undefined;
+let heldWrite: { released: Promise<void>; reached: () => void; after: "refuse" | "crash" | "write" } | undefined;
+/** Settles once the whole write the last "hold-write" holds began. */
+let heldWriteReached: Promise<void> | undefined;
 let releaseHeldWrite: (() => void) | undefined;
 /** The transcript whose appends fail ("refuse-writes"). */
 let refuseAppendsTo: string | undefined;
@@ -136,6 +145,7 @@ FileSessionStorage.prototype.writeLinesAtomic = async function (this: FileSessio
 	const held = heldWrite;
 	if (held) {
 		heldWrite = undefined;
+		held.reached();
 		await held.released;
 		if (held.after === "crash") return crash("a held whole write");
 		if (held.after === "refuse") refusals = Number.POSITIVE_INFINITY;
@@ -149,14 +159,22 @@ FileSessionStorage.prototype.writeLinesAtomic = async function (this: FileSessio
 	return writeLinesAtomic.apply(this, args);
 };
 
-const disposeFaults = new Map<string, { fault: "hang" | "crash" | "stall"; stallMs: number }>();
+const disposeFaults = new Map<string, { fault: "hang" | "crash" | "stall" | "hold"; stallMs: number }>();
 const disposeCalls = new Map<string, number>();
+/** The disposes a "dispose" with `hold` holds, by transcript. */
+const heldDisposes = new Map<string, PromiseWithResolvers<void>>();
 const dispose = SESSION_HOST_SERVE.dispose;
 SESSION_HOST_SERVE.dispose = (publisher, ...args) => {
 	const file = publisher.session.sessionManager.getSessionFile() ?? "";
 	disposeCalls.set(file, (disposeCalls.get(file) ?? 0) + 1);
 	const armed = disposeFaults.get(file);
 	if (armed?.fault === "crash") return crash("a dispose");
+	if (armed?.fault === "hold") {
+		disposeFaults.delete(file);
+		const held = Promise.withResolvers<void>();
+		heldDisposes.set(file, held);
+		return held.promise.then(() => dispose(publisher, ...args));
+	}
 	if (armed?.fault === "stall") block(file, armed.stallMs);
 	if (armed) return Promise.withResolvers<void>().promise;
 	return stopStall(publisher) ?? dispose(publisher, ...args);
@@ -311,12 +329,18 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 		case "dispose":
 			disposeFaults.set(fault.file, { fault: fault.fault, stallMs: fault.stallMs ?? STALL_MS });
 			return;
+		case "release-dispose":
+			heldDisposes.get(fault.file)?.resolve();
+			heldDisposes.delete(fault.file);
+			return;
 		case "owed-write":
 			owedWriteHangs.add(fault.file);
 			return;
 		case "hold-write": {
 			const gate = Promise.withResolvers<void>();
-			heldWrite = { released: gate.promise, after: fault.after };
+			const reached = Promise.withResolvers<void>();
+			heldWrite = { released: gate.promise, reached: reached.resolve, after: fault.after };
+			heldWriteReached = reached.promise;
 			releaseHeldWrite = gate.resolve;
 			return;
 		}
@@ -339,9 +363,20 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 			refuseAppendsTo = fault.file;
 			refusals = Number.POSITIVE_INFINITY;
 			return;
+		case "allow-writes":
+			refuseAppendsTo = undefined;
+			refusals = 0;
+			return;
 		case "edit-rewrite":
 			if (manager) editAndRewrite(manager, fault.edit);
 			return;
+		case "move": {
+			const moving = sessionOf(fault.file)
+				?.moveSession(fault.cwd, fault.dir)
+				.catch(() => {});
+			if (moving) await Promise.race([moving, heldWriteReached ?? moving]);
+			return;
+		}
 		case "relay-observation":
 			sessionOf(fault.file)?.emitIrcRelayObservation({
 				role: "custom",

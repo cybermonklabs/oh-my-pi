@@ -25,7 +25,9 @@
  *   `SessionOpened.unsavedChange`) says it held a change its storage had not
  *   durably taken, as main reads it at the exit and again once the thread has
  *   ended, keeps that failure on its record: the change is not confirmed
- *   written. That holds for a crash and for every stop main makes. The thread
+ *   written. The record is the ref the session was attached to, while that
+ *   ref is still registered, never a later agent of the same id. That holds
+ *   for a crash and for every stop main makes. The thread
  *   holds each such agent's journal until it has stopped, so the lifecycle
  *   holds a ref with a session file as a park in flight until then
  *   (`AgentLifecycleManager.parkUntil`), and a revive waits for it.
@@ -104,6 +106,12 @@ interface OpenSession {
 	readonly release: () => void;
 }
 
+/** A mirror whose close has not settled on its worker, and the ref it was attached to, the one its word is about. */
+interface UnsettledSession {
+	readonly session: RemoteAgentSession;
+	owner?: { readonly registry: AgentRegistry; readonly ref: AgentRef };
+}
+
 /** Main's adoption of a subagent a worker parked: the worker, and the agent's entry in that worker's revive table. */
 interface WorkerAdoption extends ParkedReviveEntry {
 	readonly threadId: WorkerPeer["threadId"];
@@ -149,8 +157,8 @@ export class MainSessionBridge {
 	 * ends the mirror's dispose as it ends. Each keeps its hold of the worker until then, as its close still writes there.
 	 */
 	readonly #closing = new Map<string, OpenSession>();
-	/** Every mirror opened here whose close has not settled on the worker: what the exit reads the words of. */
-	readonly #unsettled = new Set<RemoteAgentSession>();
+	/** Every mirror opened here whose close has not settled on the worker, by key: what the exit reads the words of. */
+	readonly #unsettled = new Map<string, UnsettledSession>();
 	readonly #subscriptions = new Set<() => void>();
 	/** The lifecycles this worker adopted agents into, where its exit forgets their warm revives. */
 	readonly #lifecycles = new Set<AgentLifecycleManager>();
@@ -197,7 +205,7 @@ export class MainSessionBridge {
 		});
 		holdRemoteSession(opened.key, session);
 		this.#open.set(opened.key, { session, release: this.#peer.retain?.() ?? (() => {}) });
-		this.#unsettled.add(session);
+		this.#unsettled.set(opened.key, { session });
 		if (opened.agentId !== undefined) ownWorkerToolScope(this.#peer.link, opened.state.sessionId, opened.agentId);
 	}
 
@@ -216,14 +224,30 @@ export class MainSessionBridge {
 		else this.#closing.set(key, open);
 	}
 
-	/** The dispose a publisher's `closed` announced settled; `error` is how its close failed. */
+	/** The dispose a publisher's `closed` announced settled, also after an {@link abandon}; `error` is how its close failed. */
 	disposed(key: string, error: string | undefined): void {
+		this.#unsettled.delete(key);
 		const closing = this.#closing.get(key);
 		if (!closing) return;
 		this.#closing.delete(key);
-		this.#unsettled.delete(closing.session);
 		closing.session.homeDisposed(error);
 		closing.release();
+	}
+
+	/**
+	 * `session` became the session of agent `id`'s ref in `registry`: the one ref the mirror's word is about. A later ref
+	 * of that id is another agent, which no word of this mirror's describes.
+	 */
+	attached(registry: AgentRegistry, id: string, session: AgentSessionHandle): void {
+		if (!(session instanceof RemoteAgentSession)) return;
+		const unsettled = this.#unsettled.get(session.instanceKey);
+		const ref = registry.get(id);
+		if (unsettled?.session === session && ref?.session === session) unsettled.owner = { registry, ref };
+	}
+
+	/** The mirrors {@link exit} would read the words of now; for tests. */
+	unsettledForTests(): RemoteAgentSession[] {
+		return [...this.#unsettled.values()].map(({ session }) => session);
 	}
 
 	/**
@@ -382,16 +406,18 @@ export class MainSessionBridge {
 		const mainLifecycle = AgentLifecycleManager.global();
 		const ended = this.#peer.ended;
 		// Read now, before any ref below turns parked, and again once the thread has ended, when no write of it can
-		// still set a word: registered before the parks below, so it runs before a revive that waits for that end.
-		const unsettled = [...this.#unsettled];
+		// still set a word: registered before the parks below, so it runs before a revive that waits for that end. Each
+		// word goes only on the ref its mirror was attached to, while that ref is still registered.
+		const unsettled = [...this.#unsettled.values()];
 		this.#unsettled.clear();
 		const recordUnsaved = (): void => {
 			const failure = `Subagent worker ${threadId} ${UNSAVED_CHANGE_LOST}`;
-			for (const mirror of unsettled) {
-				if (!mirror.holdsUnsavedChange || mirror.agentId === undefined) continue;
-				const ref = registry.get(mirror.agentId);
-				if (!ref || (ref.session !== null && ref.session !== mirror) || ref.parkError === failure) continue;
-				registry.setParkError(ref.id, failure, ref);
+			for (const { session: mirror, owner } of unsettled) {
+				if (!owner || !mirror.holdsUnsavedChange) continue;
+				const { registry: held, ref } = owner;
+				if (held.get(ref.id) !== ref || (ref.session !== null && ref.session !== mirror)) continue;
+				if (ref.parkError === failure) continue;
+				held.setParkError(ref.id, failure, ref);
 				logger.error("Subagent worker exited with a change of its session not confirmed written", {
 					id: ref.id,
 					error: failure,
@@ -487,8 +513,11 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		setParkError: (registry, id, error, expected) => registry.setParkError(id, error, expected),
 		staleAcceptedRuns: registry => registry.staleAcceptedRuns(),
 		setActivity: (registry, id, activity) => registry.setActivity(id, activity),
-		attachSession: (registry, id, session, sessionFile, expected) =>
-			registry.attachSession(id, session, sessionFile, expected),
+		attachSession: (registry, id, session, sessionFile, expected) => {
+			const attached = registry.attachSession(id, session, sessionFile, expected);
+			if (attached) bridge.attached(registry, id, session);
+			return attached;
+		},
 		detachSession: (registry, id, expected) => registry.detachSession(id, expected),
 		unregister: (registry, id, expected) => registry.unregister(id, expected),
 		bindLiveName: (registry, name, targetId, sessionFile) => registry.bindLiveName(name, targetId, sessionFile),
@@ -594,6 +623,11 @@ function onWorkerExit(peer: WorkerPeer, reason: string): void {
 	const bridge = bridges.get(peer.threadId);
 	bridges.delete(peer.threadId);
 	bridge?.exit(reason);
+}
+
+/** The mirrors worker `threadId`'s exit would read the words of now; for tests. */
+export function unsettledSessionsForTests(threadId: WorkerPeer["threadId"]): RemoteAgentSession[] {
+	return bridges.get(threadId)?.unsettledForTests() ?? [];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
