@@ -6290,8 +6290,9 @@ function resolveForLoad(
  * as the graph's imports resolve. A `type` of a native asset gives the load's
  * key for a typed import of the file ({@link typedImportKey}). A bare or
  * `#imports` target outside the graph keeps the loader's own resolution; a
- * relative non-source target of a tagged importer gets the key that a typed
- * import of it gets. A package root with no `exports` map gets its `module`
+ * relative non-source target of an import with any other type, and of an
+ * untyped import from a tagged importer, gets the key that a typed import of
+ * it gets. A package root with no `exports` map gets its `module`
  * target for an `import()` whose site is a literal call of the text that Bun
  * numbered at that site, and for a static import, which has no site, of the
  * importer's newest text; any other import gets its native target.
@@ -6319,7 +6320,7 @@ function resolveImportInLoad(
 	if (RELATIVE_SPECIFIER.test(specifier) && !specifier.includes("?")) {
 		const target = resolveGraphImport(specifier, importerPath);
 		if (target !== null) return load.graph.modules.has(target) ? { key: loadRecordKey(load, target) } : null;
-		if (!load.taggedModules.has(importerPath)) return null;
+		if (type === null && !load.taggedModules.has(importerPath)) return null;
 		try {
 			const asset = Bun.resolveSync(specifier, path.dirname(importerPath));
 			return hasSourceModuleExtension(asset) ? null : keyed(typedImportKey(load, realpathOrSelf(asset)));
