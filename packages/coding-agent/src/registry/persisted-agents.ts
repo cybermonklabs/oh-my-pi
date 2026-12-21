@@ -758,7 +758,7 @@ export interface PersistedRosterOwner {
 	ensure(sessionFileHint: string | null): Promise<string | undefined>;
 	lookupMark(): RosterLookupMark;
 	lookupWait(scope: { sessionFile: string }, mark: RosterLookupMark, waitMs: number): Promise<boolean>;
-	restorePending(id: string): boolean;
+	restorePending(rootSessionFile: string, id: string): boolean;
 }
 
 interface PersistedRosterLatch {
@@ -1245,21 +1245,22 @@ async function waitForRosterCovering(
 }
 
 /**
- * Whether a re-scan of `registry`'s roster is still to offer `id`: a roster
- * refused its transcript while a holder elsewhere (another process, or
- * another thread of this one) ran it, and the transcript is free now. A
- * lookup that missed `id` past its bound can then say to try again, rather
- * than that no such agent exists.
+ * Whether the re-scan of `rootSessionFile`'s roster that is pending now is to
+ * offer `id`: `id` has no ref, that roster refused its transcript while a
+ * holder elsewhere (another process, or another thread of this one) ran it,
+ * the transcript is still there and free now, and the re-scan has not
+ * settled. A lookup that missed `id` past its bound can then say to try
+ * again, rather than that no such agent exists.
  */
-export function rosterRestorePending(registry: AgentRegistryApi, id: string): boolean {
+export function rosterRestorePending(registry: AgentRegistryApi, rootSessionFile: string, id: string): boolean {
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
 	const owner = taggedRegistry[kPersistedRosterOwner];
-	if (owner) return owner.restorePending(id);
-	for (const latch of taggedRegistry[kPersistedRosterLatches]?.values() ?? []) {
-		const sessionFile = latch.suppressed.get(id);
-		if (sessionFile !== undefined && sessionJournalLiveness(sessionFile) === "free") return true;
-	}
-	return false;
+	if (owner) return owner.restorePending(rootSessionFile, id);
+	if (registry.get(id) !== undefined) return false;
+	const latch = taggedRegistry[kPersistedRosterLatches]?.get(rootSessionFile);
+	if (!latch?.refresh) return false;
+	const sessionFile = latch.suppressed.get(id);
+	return sessionFile !== undefined && fs.existsSync(sessionFile) && sessionJournalLiveness(sessionFile) === "free";
 }
 
 /** Whether `promise` settles before `deadline` (`performance.now()` time). */

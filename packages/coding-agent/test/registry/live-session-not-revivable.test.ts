@@ -23,6 +23,7 @@ import {
 import {
 	ensurePersistedRoster,
 	lookOnceMore,
+	rosterRestorePending,
 	registerPersistedSubagents,
 	setRosterLookupWaitForTests,
 	waitForPersistedRosterRefresh,
@@ -1513,6 +1514,63 @@ describe("a session this process is running is not a revivable transcript", () =
 			first.release();
 			replacement.release();
 			churn.mockRestore();
+		}
+	}, 30_000);
+
+	it("says an agent is unknown, not still restoring, when only another root's roster refused that name", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-restore-other-root-");
+		const dir = tempDir.path();
+		const rootA = await writeTranscript(path.join(dir, "a"), "root", dir);
+		const siblingFile = await writeTranscript(path.join(dir, "a", "root"), "Sibling", dir);
+		const rootB = await writeTranscript(path.join(dir, "b"), "root", dir);
+		const sibling = await holdLeaseFromAnotherThread(siblingFile);
+		try {
+			await ensurePersistedRoster(registry, rootA);
+		} finally {
+			sibling.release();
+		}
+		await ensurePersistedRoster(registry, rootB);
+		const result = await executeSend(
+			{ registry, senderId: "Worker", sessionFileHint: rootB },
+			{ to: "Sibling", message: "resume" },
+		);
+		expect(result.isError).toBe(true);
+		expect(result.content[0]).toMatchObject({ text: expect.stringContaining("Unknown agent") });
+		expect(revived).toEqual([]);
+	}, 30_000);
+
+	it("says a name is still restoring only while its freed transcript is there, a re-scan is pending and nothing holds the name", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-restore-candidate-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		const siblingFile = await writeTranscript(path.dirname(tree.laneFile), "Sibling", tree.dir);
+		const sibling = await holdLeaseFromAnotherThread(siblingFile);
+		try {
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		} finally {
+			sibling.release();
+		}
+		expect(rosterRestorePending(registry, tree.rootFile, "Sibling")).toBe(false);
+		gated.hold();
+		try {
+			// The next call starts the re-scan, held before it offers Sibling.
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			expect(rosterRestorePending(registry, tree.rootFile, "Sibling")).toBe(true);
+			registry.register({
+				id: "Sibling",
+				displayName: "Sibling",
+				kind: "sub",
+				parentId: MAIN_AGENT_ID,
+				session: makeFakeSession().session,
+				sessionFile: siblingFile,
+			});
+			expect(rosterRestorePending(registry, tree.rootFile, "Sibling")).toBe(false);
+			expect(registry.unregister("Sibling")).toBe(true);
+			fs.rmSync(siblingFile);
+			expect(rosterRestorePending(registry, tree.rootFile, "Sibling")).toBe(false);
+		} finally {
+			gated.release();
+			await waitForPersistedRosterRefresh(registry);
 		}
 	}, 30_000);
 

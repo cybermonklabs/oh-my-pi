@@ -1242,18 +1242,27 @@ export function sessionWriterClaimGeneration(): number {
 const writerClaimListeners = new Set<() => void>();
 
 /**
- * Call `listener` after each change of {@link sessionWriterClaimGeneration}.
- * A subagent worker forwards them to the main thread, whose roster cannot
- * see this thread's leases. Returns the unsubscribe.
+ * Call `listener` after a holder here stops writing a journal or moves its
+ * writer to another file, once the lease is settled: the changes that can
+ * make a journal free for a roster to offer. A subagent worker forwards them
+ * to the main thread, whose roster cannot see this thread's leases; a journal
+ * a worker starts writing is held for main either way, so a claim is not
+ * reported. A listener that throws is logged and changes nothing here.
+ * Returns the unsubscribe.
  */
-export function onSessionWriterClaimChange(listener: () => void): () => void {
+export function onSessionWriterRelease(listener: () => void): () => void {
 	writerClaimListeners.add(listener);
 	return () => writerClaimListeners.delete(listener);
 }
 
-function bumpWriterClaimGeneration(): void {
-	writerClaimGeneration++;
-	for (const listener of writerClaimListeners) listener();
+function notifyWriterClaimChange(): void {
+	for (const listener of writerClaimListeners) {
+		try {
+			listener();
+		} catch (err) {
+			logger.debug("Session writer change listener failed", { error: toError(err).message });
+		}
+	}
 }
 
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
@@ -2591,28 +2600,33 @@ export class FileSessionStorage implements SessionStorage {
 			// One writer per journal, so one path: it tells a journal this
 			// process is running from a copy of it that shares the session id.
 			claim.writerPath = sessionPath;
-			bumpWriterClaimGeneration();
+			writerClaimGeneration++;
 		}
 		let released = false;
-		return () => {
+		const release = () => {
 			if (released) return;
 			released = true;
 			if (writer) {
 				claim.writers--;
 				if (claim.writers === 0) claim.writerPath = undefined;
-				bumpWriterClaimGeneration();
+				writerClaimGeneration++;
 			}
-			if (--claim.holders > 0) return;
-			sessionLeases.delete(sessionId);
-			claim.lease.release();
+			if (--claim.holders === 0) {
+				sessionLeases.delete(sessionId);
+				claim.lease.release();
+			}
+			// Told once the lease is settled, so a listener cannot hold it.
+			if (writer) notifyWriterClaimChange();
 		};
+		return release;
 	}
 
 	retargetWriterClaim(sessionId: string, sessionPath: string): void {
 		const held = sessionLeases.get(sessionId);
 		if (held && held.writers > 0) {
 			held.writerPath = sessionPath;
-			bumpWriterClaimGeneration();
+			writerClaimGeneration++;
+			notifyWriterClaimChange();
 		}
 	}
 

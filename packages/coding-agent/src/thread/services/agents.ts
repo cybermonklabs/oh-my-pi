@@ -400,7 +400,7 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		rosterLookupMark: registry => rosterLookupMark(registry),
 		rosterLookupWait: (registry, scope, mark, waitMs) =>
 			rosterLookupWait(registry, { ...scope, storage: workerTranscriptStorage }, mark, waitMs),
-		rosterRestorePending: (registry, id) => rosterRestorePending(registry, id),
+		rosterRestorePending: (registry, rootSessionFile, id) => rosterRestorePending(registry, rootSessionFile, id),
 		rosterWriterChanged: registry => noteRemoteWriterChange(registry),
 	};
 }
