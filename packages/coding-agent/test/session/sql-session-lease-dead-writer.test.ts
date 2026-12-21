@@ -323,6 +323,87 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 			}
 		}, 60_000);
 
+		it("commits a child transcript while a contender waits behind the root append's fence", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const file = sessionFile(db);
+			const child = path.join(file.slice(0, -".jsonl".length), "child.jsonl");
+			const data = transcript("01a1f000-0000-7000-8000-000000000d02", "child write under the root lease");
+			const lease = { expiryMs: 12_000, heartbeatMs: 1000 };
+			let refusedLock = false;
+			const contender = await db.open({
+				lease,
+				load: false,
+				wrap: client => ({
+					options: client.options,
+					unsafe: (query, values) => client.unsafe(query, values),
+					transaction: callback => client.transaction(callback),
+					...reserveWrapped(client, connection => ({
+						async unsafe(query, values) {
+							const result = await connection.unsafe(query, values);
+							if (query.startsWith("SELECT pg_catalog.pg_try_advisory_xact_lock(")) {
+								refusedLock ||= (result[0] as { locked: boolean } | undefined)?.locked === false;
+							}
+							return result;
+						},
+					})),
+				}),
+			});
+			let gate: GatedClient | undefined;
+			const holder = await db.open({
+				lease,
+				wrap: client => {
+					gate = gatedClient(client, appendFence(db));
+					return gate.client;
+				},
+			});
+			if (!gate) throw new Error("the holder's client was not wrapped");
+			const release = await holder.acquireSessionClaim?.(ID, file);
+			expect(release).toBeFunction();
+			await holder.writeText(file, transcript(ID, "root before the append"));
+			const [before] = await db.sql(`SELECT holder, heartbeat_at FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
+			gate.close();
+			const rootWrite = append(holder, file, "root after the gate").then(
+				() => null,
+				(err: unknown) => err,
+			);
+			let taking: Promise<(() => void) | null> | undefined;
+			try {
+				await waitForAppend(gate.paused(), rootWrite, "the root lease fence");
+				taking = contender.acquireSessionClaim?.(ID, file, { waitMs: 4000 });
+				taking?.catch(() => undefined);
+				// The old claim queues an advisory lock. The new claim answers false and retries.
+				// In either case start the child only after the contender has met the root's lock.
+				await until(
+					async () =>
+						refusedLock ||
+						(
+							await db.sql(
+								"SELECT 1 FROM pg_catalog.pg_stat_activity WHERE wait_event = 'advisory' " +
+									"AND query LIKE 'SELECT pg_catalog.pg_advisory_xact_lock(%' AND pg_catalog.strpos(query, @1) > 0",
+								[db.leaseTable],
+							)
+						).length > 0,
+					3000,
+					{ what: "the contender to reach the root's held lock" },
+				);
+				await holder.writeText(child, data);
+				expect((await db.row(child))?.content).toBe(data);
+				expect(holder.sessionClaimLost?.(ID)).toBe(false);
+				expect(await taking).toBeNull();
+				const [after] = await db.sql(`SELECT holder, heartbeat_at FROM ${db.leaseTable} WHERE session_id = @1`, [
+					ID,
+				]);
+				expect(after?.holder).toBe(before?.holder);
+				expect(Number(after?.heartbeat_at)).toBeGreaterThan(Number(before?.heartbeat_at));
+			} finally {
+				gate.open();
+				await rootWrite;
+				(await taking?.catch(() => undefined))?.();
+				release?.();
+			}
+			expect(await rootWrite).toBeNull();
+		}, 60_000);
+
 		it("keeps a live holder's lease through a content row wait followed by idle time before commit", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const file = sessionFile(db);

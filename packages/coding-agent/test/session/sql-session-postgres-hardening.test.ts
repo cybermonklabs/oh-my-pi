@@ -185,6 +185,7 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 				? [{ oid: "1", kind: "i", name: `public.${LEASE_TABLE}_holder`, on_table: `public.${LEASE_TABLE}` }]
 				: [];
 		}
+		if (sql.startsWith("SELECT pg_catalog.pg_try_advisory_xact_lock(")) return [{ locked: true }];
 		if (sql.includes("RETURNING holder")) return values?.includes(OTHER_ID) ? [] : [{ holder: "fake" }];
 		if (sql.startsWith("SELECT host, pid,")) return [{ host: "elsewhere", pid: 1, stale: 0 }];
 		// No other holder's fresh lease of a session the store did not claim; its own row of one it did.

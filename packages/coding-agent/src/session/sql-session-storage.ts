@@ -821,11 +821,10 @@ interface LeaseQueries {
 	/**
 	 * PostgreSQL's session lock beside the lease row, keyed by the lease
 	 * table and `@sid` (two tables are two claim domains, so the same session
-	 * id in each takes a different lock): taken exclusively by a claim before
-	 * its statement, shared by every write's fence before reading the lease.
-	 * The shared lock makes a claim wait even when there is no row to lock
-	 * (MySQL's share lock takes the gap instead). The key is a 32-bit hash:
-	 * a collision only makes two leases take turns.
+	 * id in each takes a different lock). Every fence takes it shared. A claim
+	 * tries it exclusively without queuing, so a waiting claim cannot block
+	 * another write's shared request. MySQL takes a row or gap lock instead.
+	 * The key is a 32-bit hash: a collision only makes two leases take turns.
 	 */
 	claimLock: Statement | undefined;
 	fenceLock: Statement | undefined;
@@ -1230,8 +1229,8 @@ const LEASE_SWEEP_MARKER = "#omp-lease-sweep";
 const LEASE_SWEEP_LOCK_BOUND_MS = 2000;
 /**
  * How long a claim waits on a write in flight if its caller set no wait:
- * PostgreSQL uses `lock_timeout` for the claim's transaction (including the
- * advisory lock); on MySQL and MariaDB the claim retries its `NOWAIT`
+ * PostgreSQL retries a busy advisory lock without queuing and bounds the
+ * upsert's row lock with the remaining `lock_timeout`; on MySQL and MariaDB the claim retries its `NOWAIT`
  * lock of the row, and on MariaDB its insert's `SET STATEMENT
  * innodb_lock_wait_timeout`, in whole seconds. MySQL bounds no `INSERT`: a
  * claim's insert of a new row behind a write in flight from a store that
@@ -1255,7 +1254,7 @@ const LEASE_FENCE_LOCK_BOUND_MS = 2000;
  * sweep, and cannot keep a row locked if it stalls before COMMIT.
  */
 const LEASE_HEARTBEAT_TRANSACTION_BOUND_MS = 500;
-/** How often a whole transaction whose MySQL or MariaDB `NOWAIT` lock read was refused runs again within its bound. */
+/** How often a refused lease lock can be tried again in a fresh transaction. */
 const NOWAIT_RETRY_MS = 50;
 /** The first key of PostgreSQL's two-key advisory locks the claim and the fence of a session take (`'omp'`). */
 const PG_SESSION_LOCK_CLASS = 0x6f6d70;
@@ -3103,7 +3102,7 @@ function buildLeaseQueries(
 		heldBy: count =>
 			sql(`SELECT session_id FROM ${leases} WHERE holder = @holder AND session_id IN (${sessions(count)})`),
 		release: sql(`DELETE FROM ${leases} WHERE session_id = @sid AND holder = @holder`),
-		claimLock: mysql ? undefined : sql(sessionLock("pg_advisory_xact_lock")),
+		claimLock: mysql ? undefined : sql(`${sessionLock("pg_try_advisory_xact_lock")} AS locked`),
 		fenceLock: mysql ? undefined : sql(sharedLock),
 		held: sql(mysql ? `${heldRow} FOR SHARE` : heldFence),
 		foreign: sql(foreignRow),
@@ -3888,7 +3887,7 @@ interface LeaseClaim {
 	 * its writes wait for the next answered heartbeat.
 	 */
 	validUntil: number;
-	/** How long the claim statement waits for another transaction's lock of the lease row (see {@link LEASE_CLAIM_LOCK_BOUND_MS}). */
+	/** How long the claim may wait or retry behind another transaction (see {@link LEASE_CLAIM_LOCK_BOUND_MS}). */
 	readonly lockBoundMs: number;
 	/** A SQLite claim's OS lock, shared with every store of this process on that database file. */
 	readonly lock: SqliteLock | undefined;
@@ -4294,9 +4293,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * none. Elsewhere, with `waitMs`, a holder's lease is read again every
 	 * second until it is gone or expired on the database clock, `onWait`
 	 * hearing the holder once, and the session claimed then, all within
-	 * `waitMs`: a claim statement that waited past its lock bound behind
-	 * another process's write is refused, and tried again only while the
-	 * wait lasts. A claim statement that fails for another reason (the
+	 * `waitMs`: while another process writes, PostgreSQL retries the busy
+	 * advisory lock without queuing; a claim behind a lock is refused once
+	 * its bound has passed. A claim statement that fails for another reason (the
 	 * database is unreachable) counts as held, as a file claim that cannot be
 	 * probed does: it never refuses a session, and the first write under it
 	 * runs the statement again.
@@ -4620,9 +4619,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Run `claim`'s statement: `false` when one of its paths holds another
 	 * session (marked `foreign`), else insert the lease row or take it over
 	 * when its heartbeat expired or this store holds it. A SQLite claim holds
-	 * its OS lock already. PostgreSQL claims in one statement, behind the
-	 * session's exclusive advisory lock (see `claimLock`); MySQL locks the row
-	 * in a transaction, since it assigns `ON DUPLICATE KEY UPDATE` values left
+	 * its OS lock already. PostgreSQL tries the session's exclusive advisory
+	 * lock, retries a busy lock in a new transaction, and only runs the upsert
+	 * after acquiring the lock. MySQL locks the row in a transaction, since it assigns `ON DUPLICATE KEY UPDATE` values left
 	 * to right and could not test the old holder after replacing it. Every
 	 * lock wait is bounded (the claim's `lockBoundMs`, see
 	 * {@link LEASE_CLAIM_LOCK_BOUND_MS}): a claim that waited that long behind
@@ -4630,6 +4629,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * session held by that process.
 	 */
 	async #runClaim(claim: LeaseClaim): Promise<boolean> {
+		const deadline = performance.now() + claim.lockBoundMs;
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		await claim.after;
@@ -4648,15 +4648,29 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const lease = this.#q.lease;
 		if (!lease) return true;
 		const values = { sid: claim.sessionId, holder: this.#holder, host: os.hostname(), pid: process.pid };
-		const sentAt = performance.now();
+		let sentAt = performance.now();
 		let held = false;
+		const { claimLock } = lease;
 		try {
-			if (this.#adapter === "postgres") {
-				await this.#postgres("claim", "write", async transaction => {
-					await transaction.unsafe(`SET LOCAL lock_timeout = ${claim.lockBoundMs}`);
-					if (lease.claimLock) await run(transaction, lease.claimLock, values);
-					held = (await run(transaction, lease.claim, values)).length > 0;
-				});
+			if (claimLock) {
+				do {
+					const result = await this.#postgres("claim", "write", async transaction => {
+						const [row] = (await run(transaction, claimLock, values)) as Array<{ locked: boolean }>;
+						if (!row?.locked) return undefined;
+						const left = Math.max(1, Math.ceil(deadline - performance.now()));
+						await transaction.unsafe(`SET LOCAL lock_timeout = ${left}`);
+						sentAt = performance.now();
+						return (await run(transaction, lease.claim, values)).length > 0;
+					});
+					if (result !== undefined) {
+						held = result;
+						break;
+					}
+					// The busy attempt has committed without changing the lease. Sleep without a reservation.
+					const left = deadline - performance.now();
+					if (left <= 0) break;
+					await Bun.sleep(Math.min(NOWAIT_RETRY_MS, left));
+				} while (performance.now() < deadline);
 			} else {
 				for (let attempt = 1; ; attempt++) {
 					try {

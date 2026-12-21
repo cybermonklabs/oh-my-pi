@@ -136,7 +136,7 @@ const LOCK_BLOBS_EXCLUSIVE = /^SELECT sha256 FROM "public"\.omp_session_files_bl
 const INSERT_REF = /^INSERT INTO "public"\.omp_session_files_refs /;
 const REFERENCED = /^SELECT (?:DISTINCT )?sha256 FROM "public"\.omp_session_files_refs WHERE sha256 IN /;
 const CLAIM_BOUND = /^SET LOCAL lock_timeout = \d+$/;
-const CLAIM_LOCK = /^SELECT pg_catalog\.pg_advisory_xact_lock\(\d+, /;
+const CLAIM_LOCK = /^SELECT pg_catalog\.pg_try_advisory_xact_lock\(\d+, .* AS locked$/;
 const CLAIM = /^INSERT INTO "public"\.omp_session_leases .* RETURNING holder$/;
 const FENCE_BOUND = "SET LOCAL lock_timeout = 2000";
 const FENCE_RESET = "SET LOCAL lock_timeout TO DEFAULT";
@@ -263,6 +263,8 @@ interface FakeServer {
 	sessions: Map<string, number>;
 	/** Sessions whose lease this store's claim statement took. */
 	claimed: Set<string>;
+	/** How many exclusive try-locks the fake refuses before granting one. */
+	busyClaims: number;
 	/** Sessions whose lease another holder keeps fresh. */
 	foreign: Set<string>;
 	/** Whether the heartbeat's UPDATE finds the lease rows it refreshes. */
@@ -585,6 +587,11 @@ function answer(
 		return reply([{ path: first }]);
 	}
 
+	if (CLAIM_LOCK.test(sql)) {
+		const locked = server.busyClaims === 0;
+		if (!locked) server.busyClaims--;
+		return reply([{ locked }]);
+	}
 	if (sql.startsWith(`INSERT INTO ${LEASES} `)) {
 		if (server.foreign.has(first)) return reply([]);
 		server.claimed.add(first);
@@ -732,6 +739,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		readOnly: { setting: "off", reset_val: "off" },
 		sessions: new Map(),
 		claimed: new Set(),
+		busyClaims: 0,
 		foreign: new Set(),
 		heartbeatFinds: true,
 		blobs: new Map(),
@@ -1436,16 +1444,27 @@ describe("the open", () => {
 });
 
 describe("the lease", () => {
-	it("a claim sends the opening, then SET LOCAL lock_timeout", async () => {
-		const { fake, storage } = await openOnFake({}, { claims: true });
+	it("ends a busy claim attempt without an upsert, then takes the lock and bounds the upsert on a new connection", async () => {
+		const { fake, storage } = await openOnFake({ busyClaims: 1 }, { claims: true });
 		const release = await storage.acquireSessionClaim?.(ID, FILE);
-		expect(sqls(connectionWith(fake, CLAIM))).toEqual([
-			CLAIM_WRITE_OPENING,
-			READ_ONLY_SETTINGS,
-			expect.stringMatching(CLAIM_BOUND),
-			expect.stringMatching(CLAIM_LOCK),
-			expect.stringMatching(CLAIM),
-			"COMMIT",
+		expect(release).toBeFunction();
+		const attempts = fake.connections.filter(connection =>
+			connection.messages.some(({ sql }) => CLAIM_LOCK.test(sql)),
+		);
+		expect(attempts.map(sqls)).toEqual([
+			[CLAIM_WRITE_OPENING, READ_ONLY_SETTINGS, expect.stringMatching(CLAIM_LOCK), "COMMIT"],
+			[
+				CLAIM_WRITE_OPENING,
+				READ_ONLY_SETTINGS,
+				expect.stringMatching(CLAIM_LOCK),
+				expect.stringMatching(CLAIM_BOUND),
+				expect.stringMatching(CLAIM),
+				"COMMIT",
+			],
+		]);
+		expect(attempts.map(ends)).toEqual([
+			{ releases: 1, closes: 0 },
+			{ releases: 1, closes: 0 },
 		]);
 		release?.();
 	});
