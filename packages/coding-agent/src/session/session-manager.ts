@@ -4214,8 +4214,9 @@ export class SessionManager {
 	 * publishes it first lets this manager's own queued writes to the file settle
 	 * and reloads the store's index, so the content it reads back, and the size
 	 * the retry is checked against, are the store's, never a write of this
-	 * manager still in flight; a conflict on a file this manager already moved
-	 * off retries at the sibling it went on in. A switch waits for a recovery
+	 * manager still in flight; a conflict on a file this manager moved off
+	 * retries at the sibling it writes now, and one on a file a restore brought
+	 * it back to is recovered there. A switch waits for a recovery
 	 * the drain started before it reads the session it leaves
 	 * ({@link #setSessionFile}), and records a move off one makes while it
 	 * loads ({@link #activeSwitch}).
@@ -4244,6 +4245,7 @@ export class SessionManager {
 			queued &&
 			error instanceof SessionWriteConflictError &&
 			this.#sessionFile &&
+			path.resolve(this.#sessionFile) !== path.resolve(error.path) &&
 			this.#movedOffFrom.has(path.resolve(error.path))
 		) {
 			return this.#sessionFile;

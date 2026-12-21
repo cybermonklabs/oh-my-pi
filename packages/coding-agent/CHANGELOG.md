@@ -133,6 +133,7 @@
 
 ### Fixed
 
+- A session on SQL storage with claims that is restored (`restoreState`, which a failed session switch runs) to the file it moved off after losing that file's lease no longer retries a write the store refused there without end, which kept `flush()` and `close()` from ever settling; it reads the file back and writes there, keeping the turns another process appended meanwhile.
 - `/move` on a SQL or other key-indexed session store no longer fails with "Session storage has not loaded …" when nothing had loaded the session's directory before; it loads that directory before it checks for live subagents.
 - A subagent `omp --restore` relaunched after waiting out a `/move` writes its result (`<id>.md` and `<id>.json`) beside its moved transcript; before, it wrote them under the directory the session had before the move, so `agent://` served the earlier result or none.
 - A subagent kept alive under a parent with no session file keeps its temporary transcript directory until it is released; before, the run's end removed the directory under the live subagent, its next turn made it again, and nothing removed it after the release.
