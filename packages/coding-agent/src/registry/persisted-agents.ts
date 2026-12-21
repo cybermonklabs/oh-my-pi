@@ -757,8 +757,8 @@ export interface RosterLookupMark {
 export interface PersistedRosterOwner {
 	ensure(sessionFileHint: string | null): Promise<string | undefined>;
 	lookupMark(): RosterLookupMark;
-	lookupWait(scope: { sessionFile: string; id?: string }, mark: RosterLookupMark, waitMs: number): Promise<boolean>;
-	refreshWait(): Promise<boolean>;
+	lookupWait(scope: { sessionFile: string }, mark: RosterLookupMark, waitMs: number): Promise<boolean>;
+	restorePending(id: string): boolean;
 }
 
 interface PersistedRosterLatch {
@@ -851,6 +851,29 @@ interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
 	[kPersistedRosterHolds]?: Set<() => void>;
 	[kPersistedRosterScanEnds]?: number;
 	[kPersistedRosterOwner]?: PersistedRosterOwner;
+	[kRemoteWriterChanges]?: number;
+}
+
+/** Journal writer changes subagent workers reported to this registry ({@link noteRemoteWriterChange}). */
+const kRemoteWriterChanges = Symbol("remoteWriterChanges");
+
+/**
+ * The writer generation a roster on `registry` is built against: this
+ * thread's ({@link sessionWriterClaimGeneration}) plus every change a
+ * subagent worker reported. A worker's leases live in its own table, so
+ * without its reports this thread would read a worker's new or ended
+ * journal as a change to nothing.
+ */
+function rosterGeneration(registry: AgentRegistryApi): number {
+	return (
+		sessionWriterClaimGeneration() + ((registry as RegistryWithPersistedRosterLatches)[kRemoteWriterChanges] ?? 0)
+	);
+}
+
+/** Records that a subagent worker started, stopped or moved a journal writer: the roster on `registry` is old. */
+export function noteRemoteWriterChange(registry: AgentRegistryApi): void {
+	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
+	taggedRegistry[kRemoteWriterChanges] = (taggedRegistry[kRemoteWriterChanges] ?? 0) + 1;
 }
 
 /**
@@ -868,7 +891,7 @@ interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
  * - `"current"`: nothing changed.
  */
 function latchState(registry: AgentRegistryApi, latch: PersistedRosterLatch): "stale" | "old" | "current" {
-	let old = sessionWriterClaimGeneration() !== latch.claimGeneration;
+	let old = rosterGeneration(registry) !== latch.claimGeneration;
 	for (const [id, sessionFile] of latch.owned) {
 		const ref = registry.get(id);
 		if (ref && ref.sessionFile === sessionFile) continue;
@@ -1088,8 +1111,6 @@ export async function ensurePersistedRoster(
  */
 export async function waitForPersistedRosterRefresh(registry: AgentRegistryApi): Promise<boolean> {
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
-	const owner = taggedRegistry[kPersistedRosterOwner];
-	if (owner) return owner.refreshWait();
 	const running = taggedRegistry[kPersistedRosterRefreshes];
 	if (!running || running.size === 0) return false;
 	// A caller waits: a held re-scan starts now, so the wait is one re-scan.
@@ -1112,13 +1133,6 @@ export function setRosterLookupWaitForTests(ms: number | undefined): void {
 export interface RosterLookupScope {
 	sessionFile?: string | null;
 	storage?: SessionStorage;
-	/**
-	 * The agent id the lookup is for, when it is for one. A miss for an id
-	 * whose transcript the roster refused while a holder elsewhere ran it,
-	 * and which is free now, waits for the re-scan however long it takes:
-	 * that re-scan offers it.
-	 */
-	id?: string;
 }
 
 /**
@@ -1139,8 +1153,8 @@ export interface RosterLookupScope {
  * more, which a roster call starts; a held re-scan ({@link refreshHold})
  * starts at once. Nothing tells a name that never existed from an agent that
  * just ended, so a miss for one also pays that wait after a writer change. A
- * re-scan that never settles is waited for at most {@link LOOKUP_WAIT_DEFAULT_MS},
- * except for a `scope.id` whose refused transcript is free now.
+ * re-scan that never settles is waited for at most {@link LOOKUP_WAIT_DEFAULT_MS};
+ * {@link rosterRestorePending} then says whether the name is still on its way.
  * A miss also looks once more when a scan of this registry ended while the
  * lookup ran: a re-scan that settled mid-look leaves nothing to wait for, but
  * may have registered what that look had already missed.
@@ -1155,7 +1169,7 @@ export async function lookOnceMore<T>(
 	const deadline = performance.now() + lookupWaitMs;
 	const found = await look();
 	if (found !== undefined || !scope.sessionFile) return found;
-	const lookup = { sessionFile: scope.sessionFile, id: scope.id };
+	const lookup = { sessionFile: scope.sessionFile };
 	const waitMs = Math.max(0, deadline - performance.now());
 	const again = owner
 		? await owner.lookupWait(lookup, mark, waitMs)
@@ -1166,16 +1180,15 @@ export async function lookOnceMore<T>(
 /** `registry`'s {@link RosterLookupMark} now: what a lookup reads before its first look. */
 export function rosterLookupMark(registry: AgentRegistryApi): RosterLookupMark {
 	return {
-		since: sessionWriterClaimGeneration(),
+		since: rosterGeneration(registry),
 		scansEnded: (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterScanEnds] ?? 0,
 	};
 }
 
 /**
  * After a first look marked at `mark` missed: wait for the re-scans that could
- * answer it, at most `waitMs` (without a bound for `scope.id`'s freed refused
- * transcript), and say whether to look once more: when it waited, or when a
- * scan of `registry` ended since the mark.
+ * answer it, at most `waitMs`, and say whether to look once more: when it
+ * waited, or when a scan of `registry` ended since the mark.
  */
 export async function rosterLookupWait(
 	registry: AgentRegistryApi,
@@ -1200,8 +1213,7 @@ export async function rosterLookupWait(
  * read the writer generation at `since` or later and freed no journal it
  * refused since: the re-scan running now, and at most one more, which this
  * wait starts when the settled latch is still old and no re-scan runs.
- * Resolves whether it waited; stops at `deadline`, except for the re-scan
- * that offers `scope.id`'s freed transcript.
+ * Resolves whether it waited; stops at `deadline`.
  */
 async function waitForRosterCovering(
 	registry: AgentRegistryApi,
@@ -1227,16 +1239,27 @@ async function waitForRosterCovering(
 		waited = true;
 		// A caller waits: a held re-scan starts now ({@link refreshHold}).
 		latch.releaseRefresh?.();
-		if (scope.id !== undefined && refusedJournalFreedFor(latch, scope.id)) await refresh;
-		else if (!(await settlesBefore(refresh, deadline))) return waited;
+		if (!(await settlesBefore(refresh, deadline))) return waited;
 	}
 	return waited;
 }
 
-/** Whether `id`'s transcript, which `latch`'s scan refused as held by a live session, is free now. */
-function refusedJournalFreedFor(latch: PersistedRosterLatch, id: string): boolean {
-	const sessionFile = latch.suppressed.get(id);
-	return sessionFile !== undefined && sessionJournalLiveness(sessionFile) === "free";
+/**
+ * Whether a re-scan of `registry`'s roster is still to offer `id`: a roster
+ * refused its transcript while a holder elsewhere (another process, or
+ * another thread of this one) ran it, and the transcript is free now. A
+ * lookup that missed `id` past its bound can then say to try again, rather
+ * than that no such agent exists.
+ */
+export function rosterRestorePending(registry: AgentRegistryApi, id: string): boolean {
+	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
+	const owner = taggedRegistry[kPersistedRosterOwner];
+	if (owner) return owner.restorePending(id);
+	for (const latch of taggedRegistry[kPersistedRosterLatches]?.values() ?? []) {
+		const sessionFile = latch.suppressed.get(id);
+		if (sessionFile !== undefined && sessionJournalLiveness(sessionFile) === "free") return true;
+	}
+	return false;
 }
 
 /** Whether `promise` settles before `deadline` (`performance.now()` time). */
@@ -1284,18 +1307,18 @@ function scanRoot(
 	const scan = tail.then(async () => {
 		latch.scanStart = ++rosterScanStarts;
 		try {
-			latch.claimGeneration = sessionWriterClaimGeneration();
+			latch.claimGeneration = rosterGeneration(registry);
 			await registerPersistedSubagents(registry, root, scanOptions);
 			// The scan decides on a free journal before anything else can run, so a
 			// writer here can start, stop or move after it decided on that journal.
 			// When one did, scan once more now, so a caller that waits already gets
 			// the name given to that session; a change during the second scan is
 			// for a later call.
-			if (sessionWriterClaimGeneration() === latch.claimGeneration) return;
+			if (rosterGeneration(registry) === latch.claimGeneration) return;
 			latch.owned.clear();
 			latch.suppressed.clear();
 			latch.live.clear();
-			latch.claimGeneration = sessionWriterClaimGeneration();
+			latch.claimGeneration = rosterGeneration(registry);
 			await registerPersistedSubagents(registry, root, scanOptions);
 		} finally {
 			taggedRegistry[kPersistedRosterScanEnds] = (taggedRegistry[kPersistedRosterScanEnds] ?? 0) + 1;

@@ -1516,7 +1516,7 @@ describe("a session this process is running is not a revivable transcript", () =
 		}
 	}, 30_000);
 
-	it("delivers a message to a subagent another thread ran that just ended, however long the re-scan its end started takes", async () => {
+	it("tells the sender to send again when the re-scan that restores an agent another thread ran outlasts the lookup bound, then delivers", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-refresh-thread-slow-");
 		const tree = await buildTree(tempDir);
 		const gated = gatedStorage();
@@ -1527,20 +1527,27 @@ describe("a session this process is running is not a revivable transcript", () =
 		} finally {
 			sibling.release();
 		}
-		// No wait bound is left: only the name's own freed transcript can keep
-		// the send waiting for the re-scan.
+		// The bound is spent at once, and the re-scan that offers Sibling is held.
 		setRosterLookupWaitForTests(0);
 		gated.hold();
 		try {
-			const started = gated.nextLoad();
-			const sending = executeSend(
+			const first = await unlessHeld(
+				executeSend(
+					{ registry, senderId: "Worker", sessionFileHint: tree.rootFile, storage: gated.storage },
+					{ to: "Sibling", message: "resume" },
+				),
+			);
+			if (first === "held") throw new Error("The send waited past its bound for the held re-scan");
+			expect(first.isError).toBe(true);
+			expect(first.content[0]).toMatchObject({ text: expect.stringContaining("send again") });
+			expect(revived).toEqual([]);
+			gated.release();
+			await waitForPersistedRosterRefresh(registry);
+			const second = await executeSend(
 				{ registry, senderId: "Worker", sessionFileHint: tree.rootFile, storage: gated.storage },
 				{ to: "Sibling", message: "resume" },
 			);
-			await started;
-			gated.release();
-			const result = await sending;
-			expect(result.isError).toBeFalsy();
+			expect(second.isError).toBeFalsy();
 			expect(revived).toEqual(["Sibling"]);
 		} finally {
 			setRosterLookupWaitForTests(undefined);

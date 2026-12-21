@@ -40,9 +40,10 @@ import {
 import { type AgentRef, AgentRegistry, type RegisterInput, type RegistryListener } from "../../registry/agent-registry";
 import {
 	ensurePersistedRoster,
+	noteRemoteWriterChange,
 	rosterLookupMark,
 	rosterLookupWait,
-	waitForPersistedRosterRefresh,
+	rosterRestorePending,
 } from "../../registry/persisted-agents";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
@@ -392,10 +393,15 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		awaitsHold: (registry, waiter, awaited, options) => bridge.track(registry.awaits.hold(waiter, awaited, options)),
 		awaitsBlocksOn: (registry, agent, target, sentAt) => registry.awaits.blocksOn(agent, target, sentAt),
 		awaitsSubscribe: (registry, listener) => bridge.forward(listener, forward => registry.awaits.onChange(forward)),
-		rosterEnsure: (registry, sessionFileHint) => ensurePersistedRoster(registry, sessionFileHint),
+		// A worker's transcripts are files: main reads its roster calls through
+		// the storage it records for every ref a worker registers.
+		rosterEnsure: (registry, sessionFileHint) =>
+			ensurePersistedRoster(registry, sessionFileHint, workerTranscriptStorage),
 		rosterLookupMark: registry => rosterLookupMark(registry),
-		rosterLookupWait: (registry, scope, mark, waitMs) => rosterLookupWait(registry, scope, mark, waitMs),
-		rosterRefreshWait: registry => waitForPersistedRosterRefresh(registry),
+		rosterLookupWait: (registry, scope, mark, waitMs) =>
+			rosterLookupWait(registry, { ...scope, storage: workerTranscriptStorage }, mark, waitMs),
+		rosterRestorePending: (registry, id) => rosterRestorePending(registry, id),
+		rosterWriterChanged: registry => noteRemoteWriterChange(registry),
 	};
 }
 
