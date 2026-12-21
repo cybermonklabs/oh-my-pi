@@ -32,6 +32,7 @@ import {
 	resolveSessionStorage,
 	SessionStorageConfigError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
+import { copyTranscriptTree } from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import { localBlob, SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getBlobsDir, getConfigRootDir, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
@@ -80,6 +81,64 @@ function assistantTexts(entries: readonly SessionEntry[]): string[] {
 	);
 }
 
+function sayText(manager: SessionManager, text: string): void {
+	manager.appendMessage({
+		role: "assistant",
+		provider: "anthropic",
+		model: "test",
+		content: [{ type: "text", text }],
+		usage: fakeUsage(1, 1),
+		api: "anthropic-messages",
+		stopReason: "stop",
+		timestamp: Date.now(),
+	});
+}
+
+/** `manager`, with each persistence failure and each move to a sibling it reports recorded in `failures`. */
+function watchPersistence(manager: SessionManager, failures: string[]): SessionManager {
+	manager.onPersistenceError(error => failures.push(`failed: ${error.message}`));
+	manager.onPersistenceNotice(notice => failures.push(`moved (${notice.reason}) to ${notice.to}`));
+	return manager;
+}
+
+/**
+ * Load, from `dir`, a storage module that passes every argument of the required methods on to the host's file
+ * storage and offers no identifySync. The file storage behind it checks and reports file identity, but the session
+ * manager reads every file as a store that names no files would: what it expects after a read holds the empty
+ * identity, which no file has. With `dropReports` the module drops the report callbacks from each call's options on
+ * the way, as a wrapper that passes on the preconditions but not the reports would.
+ */
+async function loadPassThroughProvider(dir: string, dropReports = false): Promise<SessionStorage> {
+	const modulePath = path.join(dir, dropReports ? "pass-through-reportless.mjs" : "pass-through.mjs");
+	await Bun.write(
+		modulePath,
+		`
+		const dropReports = ${dropReports};
+		const reports = new Set(["onPublished", "onAppended", "onMoved", "onDeleted"]);
+		const passed = value =>
+			dropReports && value !== null && typeof value === "object" && !Array.isArray(value)
+				? Object.fromEntries(Object.entries(value).filter(([key]) => !reports.has(key)))
+				: value;
+		export default host => {
+			const files = new host.FileSessionStorage();
+			const store = {};
+			for (const method of ["ensureDirSync", "existsSync", "statSync", "listFilesSync", "listDirsSync", "exists",
+				"readText", "readTextSlices", "writeText", "writeTextSync", "writeTextAtomic", "openWriter",
+				"updateSessionTitle", "rename", "unlink", "deleteSessionWithArtifacts", "drain"]) {
+				store[method] = (...args) => files[method](...args.map(passed));
+			}
+			return store;
+		};
+	`,
+	);
+	const storage = await resolveSessionStorage({
+		settings: Settings.isolated(),
+		env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
+	});
+	expect(storage.identifySync).toBeUndefined();
+	return storage;
+}
+
 /**
  * Run one session through `storage` under `dir` (create, two appends, a title, a whole rewrite, an append, close;
  * reopen, an append, a whole rewrite, an append, close; open again), and expect it to keep every entry once, in one
@@ -88,42 +147,25 @@ function assistantTexts(entries: readonly SessionEntry[]): string[] {
 async function expectSessionKeptWhole(storage: SessionStorage, dir: string): Promise<void> {
 	const sessionDir = path.join(dir, "sessions");
 	const failures: string[] = [];
-	const watched = (manager: SessionManager): SessionManager => {
-		manager.onPersistenceError(error => failures.push(`failed: ${error.message}`));
-		manager.onPersistenceNotice(notice => failures.push(`moved (${notice.reason}) to ${notice.to}`));
-		return manager;
-	};
-	const say = (manager: SessionManager, text: string): void => {
-		manager.appendMessage({
-			role: "assistant",
-			provider: "anthropic",
-			model: "test",
-			content: [{ type: "text", text }],
-			usage: fakeUsage(1, 1),
-			api: "anthropic-messages",
-			stopReason: "stop",
-			timestamp: Date.now(),
-		});
-	};
 
-	const created = watched(SessionManager.create(dir, sessionDir, storage));
-	say(created, "one");
-	say(created, "two");
+	const created = watchPersistence(SessionManager.create(dir, sessionDir, storage), failures);
+	sayText(created, "one");
+	sayText(created, "two");
 	await created.flush();
 	expect(await created.setSessionName("provider session", "user")).toBe(true);
 	await created.rewriteEntries();
-	say(created, "three");
+	sayText(created, "three");
 	await created.flush();
 	const file = created.getSessionFile();
 	if (!file) throw new Error("expected a persisted session path");
 	await created.close();
 
-	const reopened = watched(await SessionManager.open(file, sessionDir, storage));
+	const reopened = watchPersistence(await SessionManager.open(file, sessionDir, storage), failures);
 	expect(assistantTexts(reopened.getEntries())).toEqual(["one", "two", "three"]);
-	say(reopened, "four");
+	sayText(reopened, "four");
 	await reopened.flush();
 	await reopened.rewriteEntries();
-	say(reopened, "five");
+	sayText(reopened, "five");
 	await reopened.flush();
 	expect(reopened.getSessionFile()).toBe(file);
 	await reopened.close();
@@ -148,6 +190,26 @@ async function expectSessionKeptWhole(storage: SessionStorage, dir: string): Pro
 	);
 	expect(new Set(ids).size).toBe(ids.length);
 	expect(ids).toEqual(expect.arrayContaining(resumedIds));
+}
+
+/**
+ * Make a titled transcript under `dir` through `storage`, copy its directory with {@link copyTranscriptTree}, and
+ * expect the copy to hold the transcript's bytes, its title slot included.
+ */
+async function expectTranscriptCopied(storage: SessionStorage, dir: string): Promise<void> {
+	const fromDir = path.join(dir, "from");
+	const toDir = path.join(dir, "to");
+	const child = SessionManager.create(dir, fromDir, storage);
+	sayText(child, "child one");
+	sayText(child, "child two");
+	await child.flush();
+	expect(await child.setSessionName("child transcript", "user")).toBe(true);
+	const from = child.getSessionFile();
+	if (!from) throw new Error("expected a persisted transcript path");
+	await child.close();
+	const to = path.join(toDir, path.basename(from));
+	expect(await copyTranscriptTree(storage, fromDir, toDir)).toEqual([{ from, to }]);
+	expect(fs.readFileSync(to, "utf8")).toBe(fs.readFileSync(from, "utf8"));
 }
 
 async function rejection(promise: Promise<unknown>): Promise<SessionStorageConfigError> {
@@ -573,31 +635,80 @@ describe("resolveSessionStorage", () => {
 
 	it("a provider that passes every argument on to the host's file storage, without its identifySync, keeps every entry in one file through a reopen", async () => {
 		const dir = makeTempDir("@pi-storage-provider-pass-through-");
-		const modulePath = path.join(dir, "pass-through.mjs");
-		// The file storage behind it checks and reports file identity, but the provider offers no identifySync, so the
-		// session manager reads every file as a store that names no files would: what it expects after a read holds
-		// the empty identity, which no file has.
-		await Bun.write(
-			modulePath,
-			`
-			export default host => {
-				const files = new host.FileSessionStorage();
-				const store = {};
-				for (const method of ["ensureDirSync", "existsSync", "statSync", "listFilesSync", "listDirsSync", "exists",
-					"readText", "readTextSlices", "writeText", "writeTextSync", "writeTextAtomic", "openWriter",
-					"updateSessionTitle", "rename", "unlink", "deleteSessionWithArtifacts", "drain"]) {
-					store[method] = (...args) => files[method](...args);
-				}
-				return store;
+		await expectSessionKeptWhole(await loadPassThroughProvider(dir), dir);
+	});
+
+	it("a provider that passes every argument on to the host's file storage, without its identifySync, keeps the session through a move to another directory", async () => {
+		const dir = makeTempDir("@pi-storage-provider-move-");
+		const storage = await loadPassThroughProvider(dir);
+		const sessionDir = path.join(dir, "sessions");
+		const movedDir = path.join(dir, "moved");
+		const movedCwd = path.join(dir, "elsewhere");
+		fs.mkdirSync(movedCwd);
+		const failures: string[] = [];
+		const created = watchPersistence(SessionManager.create(dir, sessionDir, storage), failures);
+		sayText(created, "one");
+		await created.flush();
+		const file = created.getSessionFile();
+		if (!file) throw new Error("expected a persisted session path");
+		await created.close();
+
+		// Reopened and appended to, the manager expects the file it read and grew, known by its size alone.
+		const reopened = watchPersistence(await SessionManager.open(file, sessionDir, storage), failures);
+		sayText(reopened, "two");
+		await reopened.flush();
+		await reopened.moveTo(movedCwd, movedDir);
+		const moved = path.join(movedDir, path.basename(file));
+		expect(reopened.getSessionFile()).toBe(moved);
+		sayText(reopened, "three");
+		await reopened.flush();
+		await reopened.close();
+		expect(failures).toEqual([]);
+
+		expect(fs.existsSync(file)).toBe(false);
+		expect(fs.readdirSync(movedDir).filter(name => name.endsWith(".jsonl"))).toEqual([path.basename(file)]);
+		const resumed = await SessionManager.open(moved, movedDir, storage);
+		expect(resumed.getCwd()).toBe(movedCwd);
+		expect(assistantTexts(resumed.getEntries())).toEqual(["one", "two", "three"]);
+		await resumed.close();
+	});
+
+	it("a transcript copy through a provider that passes every argument on to the host's file storage, without its identifySync, carries the transcript and its title whole", async () => {
+		const dir = makeTempDir("@pi-storage-provider-copy-");
+		await expectTranscriptCopied(await loadPassThroughProvider(dir), dir);
+	});
+
+	it("a transcript copy through a provider that passes on every argument but the reports, without identifySync, carries the transcript whole", async () => {
+		const dir = makeTempDir("@pi-storage-provider-copy-reportless-");
+		await expectTranscriptCopied(await loadPassThroughProvider(dir, true), dir);
+	});
+
+	it("a transcript copy through a provider without identifySync whose writer fails at its close leaves no partial copy", async () => {
+		const dir = makeTempDir("@pi-storage-provider-copy-fails-");
+		const storage = await loadPassThroughProvider(dir);
+		const fromDir = path.join(dir, "from");
+		const toDir = path.join(dir, "to");
+		const child = SessionManager.create(dir, fromDir, storage);
+		sayText(child, "child one");
+		await child.flush();
+		const from = child.getSessionFile();
+		if (!from) throw new Error("expected a persisted transcript path");
+		await child.close();
+		// The copy's writer closes after its appends landed, so the partial copy at the destination holds bytes.
+		const openWriter = storage.openWriter.bind(storage);
+		storage.openWriter = (file, options) => {
+			const writer = openWriter(file, options);
+			if (path.dirname(file) !== toDir) return writer;
+			const close = writer.close.bind(writer);
+			writer.close = async () => {
+				await close();
+				throw new Error("the store refused the close");
 			};
-		`,
-		);
-		const storage = await resolveSessionStorage({
-			settings: Settings.isolated(),
-			env: { OMP_SESSION_STORAGE: "module", OMP_SESSION_STORAGE_MODULE: modulePath },
-		});
-		expect(storage.identifySync).toBeUndefined();
-		await expectSessionKeptWhole(storage, dir);
+			return writer;
+		};
+		await expect(copyTranscriptTree(storage, fromDir, toDir)).rejects.toThrow("the store refused the close");
+		expect(fs.existsSync(path.join(toDir, path.basename(from)))).toBe(false);
+		expect(fs.readFileSync(from, "utf8")).toContain("child one");
 	});
 
 	it("session.storage: sql opens the database the setting's file names and round-trips a session through the default seam", async () => {
