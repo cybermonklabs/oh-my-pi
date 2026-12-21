@@ -129,6 +129,7 @@
 
 ### Fixed
 
+- A completed assistant reply stays in the journal when the user interrupts while its request capture settles. HTTP capture skips requests whose local send throws before accepting them.
 - On PostgreSQL, a restarted session can reclaim an expired lease after its previous process left a write idle between round trips or before `COMMIT`. Writes use the shorter of the store's idle bound (10 s by default) and the backend's positive default, up to PostgreSQL's maximum. A claim retries a busy session advisory lock until its wait ends instead of joining the lock queue. The idle limit does not cancel a statement still running or waiting for a lock.
 - Oh My Pi reuses SQL connections between lease heartbeats instead of reopening its connection pool for each idle heartbeat.
 - Fixed a background job's live widget keeping the output of every job it ever read: a long `task` job's widget kept each finished child job's output (up to 256 Ki characters per job) after the job list dropped it, also for a subagent on a worker thread, and any line, key or capture a widget kept kept the whole text it was read with
