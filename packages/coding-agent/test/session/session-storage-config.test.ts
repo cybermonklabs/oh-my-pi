@@ -643,6 +643,44 @@ describe("resolveSessionStorage", () => {
 		await expectSessionKeptWhole(await loadPassThroughProvider(dir, true), dir);
 	});
 
+	it("appends through a provider that passes every argument on to the host's file storage, without its identifySync, reach a reopened session's file as appends, never as whole rewrites", async () => {
+		const dir = makeTempDir("@pi-storage-provider-appends-");
+		const storage = await loadPassThroughProvider(dir);
+		const sessionDir = path.join(dir, "sessions");
+		const failures: string[] = [];
+		const created = watchPersistence(SessionManager.create(dir, sessionDir, storage), failures);
+		sayText(created, "one");
+		await created.flush();
+		const file = created.getSessionFile();
+		if (!file) throw new Error("expected a persisted session path");
+		await created.close();
+
+		// An append the writer refuses is written again as the whole file, which keeps the entries: only the count of
+		// whole writes shows that the writer was sent a precondition the file it read cannot meet.
+		let wholeWrites = 0;
+		const writeTextSync = storage.writeTextSync.bind(storage);
+		storage.writeTextSync = (target, content, options) => {
+			wholeWrites++;
+			writeTextSync(target, content, options);
+		};
+		const writeTextAtomic = storage.writeTextAtomic.bind(storage);
+		storage.writeTextAtomic = (target, content, options) => {
+			wholeWrites++;
+			return writeTextAtomic(target, content, options);
+		};
+		const reopened = watchPersistence(await SessionManager.open(file, sessionDir, storage), failures);
+		for (const text of ["two", "three", "four"]) {
+			sayText(reopened, text);
+			await reopened.flush();
+		}
+		expect(wholeWrites).toBe(0);
+		await reopened.close();
+		expect(failures).toEqual([]);
+		const resumed = await SessionManager.open(file, sessionDir, storage);
+		expect(assistantTexts(resumed.getEntries())).toEqual(["one", "two", "three", "four"]);
+		await resumed.close();
+	});
+
 	it("a provider that passes every argument on to the host's file storage, without its identifySync, keeps the session through a move to another directory", async () => {
 		const dir = makeTempDir("@pi-storage-provider-move-");
 		const storage = await loadPassThroughProvider(dir);
