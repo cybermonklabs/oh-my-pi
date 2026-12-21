@@ -1,0 +1,133 @@
+/**
+ * A session's disposal seals its session manager before the final close, and a close still writes the rewrite the
+ * session owes for a change no append carries (an in-place edit whose rewrite the store refused). Through
+ * `AgentSession.dispose()` and through the idle-TTL park of an adopted subagent, the edit reaches the file; when the
+ * close's own write of it fails too, `dispose()` rejects with that failure.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { assistant } from "../helpers/refusing-session-stores";
+
+/** File storage whose next `failures` whole publishes fail as a full disk fails them. */
+class FailingPublishes extends FileSessionStorage {
+	failures = 0;
+
+	override async writeLinesAtomic(fpath: string, lines: Iterable<string>, options?: WriteTextAtomicOptions) {
+		if (this.failures > 0) {
+			this.failures--;
+			throw Object.assign(new Error("ENOSPC: synthetic publish failure"), { code: "ENOSPC" });
+		}
+		await super.writeLinesAtomic(fpath, lines, options);
+	}
+}
+
+const EDITED = "the stored answer, edited in place";
+
+describe("a session disposed while it owes the rewrite of an in-place edit", () => {
+	let tempDir: TempDir;
+	let authStorage: AuthStorage;
+
+	beforeEach(() => {
+		tempDir = TempDir.createSync("@omp-dispose-owed-rewrite-");
+		authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "runtime-key");
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+		authStorage.close();
+		AsyncJobManager.resetForTests();
+		tempDir.removeSync();
+	});
+
+	/**
+	 * A session whose file holds a question and its answer, with the answer then edited in place and the rewrite of
+	 * that edit refused by the store: the edit is owed, and only a whole write carries it.
+	 */
+	async function owingSession(
+		agentId: string,
+	): Promise<{ session: AgentSession; storage: FailingPublishes; file: string }> {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("expected bundled model");
+		const storage = new FailingPublishes();
+		const sessionManager = SessionManager.create(tempDir.path(), tempDir.join("sessions"), storage);
+		sessionManager.appendMessage({ role: "user", content: "the question", timestamp: Date.now() });
+		const answer = sessionManager.appendMessage(assistant("the stored answer"));
+		await sessionManager.flush();
+		const file = sessionManager.getSessionFile();
+		if (!file) throw new Error("expected a session file");
+		sessionManager.updateEntryBody(answer, entry => {
+			if (entry.type === "message" && entry.message.role === "assistant") {
+				entry.message.content = [{ type: "text", text: EDITED }];
+			}
+		});
+		storage.failures = 1;
+		await expect(sessionManager.rewriteEntries()).rejects.toThrow("ENOSPC");
+		expect(sessionManager.captureState().owedNothing).toBe(false);
+		expect(fs.readFileSync(file, "utf8")).not.toContain(EDITED);
+		const session = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [] } }),
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+			agentId,
+		});
+		return { session, storage, file };
+	}
+
+	it("writes the edit through AgentSession.dispose(), which seals the manager before its close", async () => {
+		const { session, file } = await owingSession("Main");
+
+		await expect(session.dispose()).resolves.toBeUndefined();
+
+		expect(fs.readFileSync(file, "utf8")).toContain(EDITED);
+	});
+
+	it("writes the edit through the idle-TTL park of an adopted subagent", async () => {
+		const id = "0-OwedSub";
+		const { session, file } = await owingSession(id);
+		const registry = AgentRegistry.global();
+		registry.register({ id, displayName: "task", kind: "sub", session, sessionFile: file, status: "idle" });
+		const parked = Promise.withResolvers<void>();
+		const unsubscribe = registry.onChange(event => {
+			if (event.type === "status_changed" && event.ref.id === id && event.ref.status === "parked") parked.resolve();
+		});
+		try {
+			AgentLifecycleManager.global().adopt(id, { idleTtlMs: 5 });
+			await parked.promise;
+			// The park in flight settles once its dispose did.
+			await AgentLifecycleManager.global().park(id);
+		} finally {
+			unsubscribe();
+		}
+
+		expect(fs.readFileSync(file, "utf8")).toContain(EDITED);
+	});
+
+	it("rejects AgentSession.dispose() when the close's own write of the edit fails too", async () => {
+		const { session, storage, file } = await owingSession("Main");
+		storage.failures = 1;
+
+		await expect(session.dispose()).rejects.toThrow("ENOSPC");
+
+		expect(fs.readFileSync(file, "utf8")).not.toContain(EDITED);
+	});
+});

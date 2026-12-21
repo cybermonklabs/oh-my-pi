@@ -261,7 +261,6 @@ import {
 	SESSION_DRAFT_NAME,
 	SESSION_HEADER_PREFIX_BYTES,
 	type SessionClaimHolder,
-	type SessionFileIdentity,
 	SessionLeaseLostError,
 	SessionLockError,
 	SessionMoveUnstableError,
@@ -2419,12 +2418,6 @@ export class SessionManager {
 	 */
 	#landedRevision = 0;
 	/**
-	 * Whether the file this manager expects is one its own write left ({@link #adopt} `"own"`), not one it read or was
-	 * handed, and no close has found it still at the path since: only then can another file renamed over it lack entries
-	 * this manager counts saved.
-	 */
-	#ownWriteUnchecked = false;
-	/**
 	 * {@link #heldRevision} and {@link #wantedRevision} when the only rewrite owed was the one a load owes: a
 	 * migration, a torn or malformed record, or a sanitize ({@link #oweLoadRewrite}).
 	 */
@@ -3669,25 +3662,6 @@ export class SessionManager {
 		}
 	}
 
-	/**
-	 * The conflict another file at the session path makes, on a store that names its files, where this manager expects a
-	 * known file: one renamed over it at the size it expects passes every size check, so only a read tells it apart.
-	 */
-	#replacedSessionFileConflict(): SessionWriteConflictError | undefined {
-		const sessionFile = this.#sessionFile;
-		const expected = this.#expected.at(sessionFile);
-		if (!sessionFile || !this.#storage.identifySync || !expected?.identity) return undefined;
-		let stored: SessionFileIdentity;
-		try {
-			stored = this.#storage.identifySync(sessionFile);
-		} catch {
-			// Absent or unreadable: a close recreates no file.
-			return undefined;
-		}
-		if (stored.identity === expected.identity) return undefined;
-		return new SessionWriteConflictError(sessionFile, expected.size, stored.size, true);
-	}
-
 	/** A full body of this manager's reached the session file and nothing has replaced it since; crosses the lazy file-creation gate. */
 	get #fileIsCurrent(): boolean {
 		return this.#heldRevision !== undefined && this.#expected.at(this.#sessionFile) !== undefined;
@@ -3772,7 +3746,6 @@ export class SessionManager {
 		if (!this.#holdsPath(next.path)) return false;
 		if (!this.#expected.adopt(next, how)) return false;
 		this.#heldRevision = holds;
-		this.#ownWriteUnchecked = how === "own";
 		if (holds !== undefined && holds > this.#landedRevision) this.#landedRevision = holds;
 		return true;
 	}
@@ -10058,30 +10031,6 @@ export class SessionManager {
 				() => undefined,
 			);
 		}
-		// Another writer's file renamed over the session file at the size this manager expects passes every size check,
-		// so with no write after it the entries this manager wrote count as saved though the file may lack them. The close
-		// reads it back as a write's conflict recovery does, keeping its entries, and writes the session whole unless the
-		// file holds every entry of this manager's in order; it rejects when either fails. A file this manager only read
-		// or was handed holds no entry of its own another writer could drop.
-		let replacedFailure: Error | undefined;
-		const conflict =
-			this.#ownWriteUnchecked && !this.#entriesReleased && !this.#exclusiveStop
-				? this.#replacedSessionFileConflict()
-				: undefined;
-		if (conflict) {
-			const operationError = new Error("Another writer replaced the session file before the session closed.");
-			await this.#scheduleDiskWork(async () => {
-				const budget: RecoveryBudget = { spent: 0 };
-				const retryPath = await this.#recoverFromWriteConflict(conflict, budget);
-				if (!retryPath) throw conflict;
-				if (retryPath === this.#sessionFile && this.#allEntriesHandedToStorage()) return;
-				await this.#publishAuthoritativeBody(retryPath, operationError, undefined, budget);
-			}).catch((error: unknown) => {
-				replacedFailure = toError(error);
-			});
-		}
-		// The file now holds every entry this manager wrote: a later close reads nothing back unless it writes again.
-		if (!replacedFailure) this.#ownWriteUnchecked = false;
 		const owesTerminalWrite =
 			((this.#diskFailure || this.#closeOwesPublish) && this.#storage.defersSyncPublish) || this.#owesMoveOff();
 		if (
@@ -10128,8 +10077,6 @@ export class SessionManager {
 		// A move the terminal publish made copies the artifacts to the sibling in the background: let it land.
 		await this.#pendingArtifactCopy?.done;
 		await this.#rejectIfStopLeftEntriesUnsaved();
-		// The other writer's file stands where the session's whole write did not land: it lacks what close counted saved.
-		if (replacedFailure) throw replacedFailure;
 		// After a terminal release the entries are gone, so a latched failure cannot be shown harmless.
 		if (this.#diskFailure && (this.#entriesReleased || !this.#allEntriesHandedToStorage())) throw this.#diskFailure;
 		// An owed rewrite that did not land loses the changes only it carries.

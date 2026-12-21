@@ -1439,10 +1439,8 @@ describe("a session's own writes keep the file its next write expects", () => {
 		await clone.close();
 		await manager.close();
 
-		// The original reads the clone's file back before its rewrite, and the clone's close reads that rewrite back,
-		// since it replaced the clone's own write; the clone finds its entries there and writes nothing.
 		expect({ reads: conflictReads() - reads, kept: recordedIds(file).includes(cloneOnly) }).toEqual({
-			reads: 2,
+			reads: 1,
 			kept: true,
 		});
 	});

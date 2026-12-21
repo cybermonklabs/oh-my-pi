@@ -21,7 +21,6 @@ import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-l
 import {
 	SESSION_TAIL_APPEND_CHUNK_BYTES,
 	SessionManager,
-	SessionPersistenceIndeterminateError,
 	WRITE_CONFLICT_READ,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -764,76 +763,6 @@ describe("a close of a session whose first write failed, while every full rewrit
 			});
 		},
 	);
-});
-
-describe("a close after another writer renamed a file of the same size over the session file", () => {
-	/**
-	 * Another writer's file at `sessionFile`, renamed over it: the session with its last entry, `ours`, replaced by
-	 * one of theirs of the same length. Returns their entry's id.
-	 */
-	function renameTheirsOver(sessionFile: string, ours: string): string {
-		const theirId = "f".repeat(ours.length);
-		const theirs = fs
-			.readFileSync(sessionFile, "utf8")
-			.replace(`"id":"${ours}"`, `"id":"${theirId}"`)
-			.replace('"content":"our turn"', '"content":"THEIRS!!"');
-		const staged = `${sessionFile}.another-writer`;
-		fs.writeFileSync(staged, theirs);
-		fs.renameSync(staged, sessionFile);
-		return theirId;
-	}
-
-	it("reads that file back and leaves both writers' entries in it, with no write of the session's after the rename", async () => {
-		const { manager, sessionFile } = await fileSession();
-		const ours = manager.appendMessage(userTurn("our turn"));
-		await manager.flush();
-		const theirs = renameTheirsOver(sessionFile, ours);
-		const reads = SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0;
-
-		const closed = await manager.close().then(
-			() => "resolved",
-			(error: unknown) => error,
-		);
-
-		const stored = parseSessionContent(fs.readFileSync(sessionFile, "utf8")).entries.map(entry => entry.id);
-		expect({
-			closed,
-			reads: (SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0) - reads,
-			stored: [ours, theirs].map(id => stored.includes(id)),
-		}).toEqual({ closed: "resolved", reads: 1, stored: [true, true] });
-	});
-
-	it("rejects when it cannot write the session whole there", async () => {
-		const { storage, manager, sessionFile } = await fileSession();
-		const ours = manager.appendMessage(userTurn("our turn"));
-		await manager.flush();
-		renameTheirsOver(sessionFile, ours);
-		storage.failRewrites = true;
-
-		const closed = await manager.close().then(
-			() => undefined,
-			(error: unknown) => error,
-		);
-		expect(closed).toBeInstanceOf(SessionPersistenceIndeterminateError);
-		expect((closed as SessionPersistenceIndeterminateError).recoveryErrors.map(error => error.message)).toContain(
-			"EROFS: synthetic full rewrite failure",
-		);
-	});
-
-	it("makes no read and no whole write when the file is the one the session expects", async () => {
-		const { storage, manager } = await fileSession();
-		manager.appendMessage(userTurn("our turn"));
-		await manager.flush();
-		const reads = SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0;
-		const rewrites = storage.fullRewrites;
-
-		await manager.close();
-
-		expect({
-			reads: (SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0) - reads,
-			rewrites: storage.fullRewrites - rewrites,
-		}).toEqual({ reads: 0, rewrites: 0 });
-	});
 });
 
 describe("a session file the heal cannot account for", () => {
