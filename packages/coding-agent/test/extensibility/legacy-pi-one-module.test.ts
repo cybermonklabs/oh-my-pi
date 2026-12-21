@@ -2599,10 +2599,10 @@ function primitiveSplitKindOwnFiles(fixtureId: string): Record<string, string> {
  * CommonJS, as it is not the package's "module" entry, but a walk that meets
  * both kinds keeps the ES module kind of a file on a package's ESM branch, as
  * esm-own-user.ts's walk does. Every edge of the walk to shared.js names a
- * package, so the walk counts the file as a package dependency, and a
- * `reload: false` load's rewrite writes the file's plain path in its import;
- * while the file's kind is open and its plain path keeps host code's
- * CommonJS record (keptCommonJsPlainPaths), it writes the file's marked key.
+ * package, so the walk counts the file as a package dependency. As the
+ * load's graph holds the file, a `reload: false` load's rewrite writes the
+ * file's marked key of that load in its import, as for every file that its
+ * graph holds, and needs no keptCommonJsPlainPaths entry for that.
  * The load reaches no file of dual but shared.js, as no row calls importDual.
  */
 function heldSplitKindPackagePathFiles(fixtureId: string): Record<string, string> {
