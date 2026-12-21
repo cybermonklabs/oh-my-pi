@@ -1,8 +1,10 @@
 /**
  * A storage call that changes a session file reports the file it left inside the boundary of that change. File
  * storage makes the change and its report under the publish lock of each path it changes, so no writer that takes
- * that lock lands a file between them; indexed storage reports a whole write once its backend confirmed it, with the
- * size the backend stored, whether the body starts with a title slot, and no file identity.
+ * that lock lands a file between them, and refuses a change the file it expects cannot take (another file at the path,
+ * none, a title with no slot to go in) without changing any file; indexed storage reports a whole write once its
+ * backend confirmed it, with the size the backend stored, whether the body starts with a title slot, and no file
+ * identity.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -203,6 +205,55 @@ describe("file storage reports each change of a session file under the publish l
 		expect(reports).toEqual([]);
 	});
 
+	it("writes no title into the file it expects when another writer rewrote that file in place to start without a title slot", async () => {
+		const file = path.join(dir, "slotless.jsonl");
+		const expected = written(file, BODY);
+		// Rewritten in place at the same size, the file keeps its identity, and its header stands where the slot was.
+		const theirs = `${HEADER}${"t".repeat(Buffer.byteLength(BODY) - Buffer.byteLength(HEADER) - 1)}\n`;
+		fs.writeFileSync(file, theirs);
+		const reports: ExpectedFile[] = [];
+
+		const refusal = await storage
+			.updateSessionTitle(
+				file,
+				{ title: "ours", updatedAt: TIMESTAMP },
+				{
+					expectedSize: expected.size,
+					expectedIdentity: expected.identity,
+					onPublished: next => reports.push(next),
+				},
+			)
+			.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+
+		expect({
+			sameFile: storage.identifySync(file).identity === expected.identity,
+			refused: refusal instanceof SessionWriteConflictError && refusal.replaced,
+			untouched: readIfPresent(file) === theirs,
+			reports,
+		}).toEqual({ sameFile: true, refused: true, untouched: true, reports: [] });
+	});
+
+	it("writes no title while another writer holds the path's publish lock", async () => {
+		const file = path.join(dir, "titled-locked.jsonl");
+		const expected = written(file, BODY);
+		// A publisher of a binary from before the OS gate holds the lockfile alone, and its rename is still to come.
+		fs.writeFileSync(path.join(dir, ".titled-locked.jsonl.lock"), `${process.pid}:${Date.now()}\n`);
+		const reports: ExpectedFile[] = [];
+
+		const titled = storage.updateSessionTitle(
+			file,
+			{ title: "ours", updatedAt: TIMESTAMP },
+			{ expectedSize: expected.size, expectedIdentity: expected.identity, onPublished: next => reports.push(next) },
+		);
+
+		await expect(titled).rejects.toBeInstanceOf(SessionLockError);
+		expect(readIfPresent(file)).toBe(BODY);
+		expect(reports).toEqual([]);
+	});
+
 	it("creates the file a writer opens on a path that holds none, and reports the empty file it made", async () => {
 		const file = path.join(dir, "new.jsonl");
 		const reports: ExpectedFile[] = [];
@@ -308,6 +359,74 @@ new HeldPublish().writeTextSync(${JSON.stringify(file)}, ${JSON.stringify(BODY)}
 
 		expect(exitCode, stderr).toBe(0);
 		expect(readIfPresent(file)).toBe(`${BODY}line\n`);
+	});
+
+	it("appends nothing to the file it holds, and refuses the append, when that file leaves the path between the append's two stats of it", async () => {
+		const file = path.join(dir, "unlinked-between-stats.jsonl");
+		const expected = written(file, BODY);
+		const reports: ExpectedFile[] = [];
+		const writer = storage.openWriter(file, { expected: () => expected, onAppended: next => reports.push(next) });
+		// A descriptor of the test's own still reads the file once no path names it.
+		const held = fs.openSync(file, "r");
+		const statSync = fs.statSync;
+		let deleted = false;
+		// The append's stat through a descriptor found the file; another process deletes it before the stat by name.
+		vi.spyOn(fs, "statSync").mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+			if (!deleted && String(target) === file) {
+				deleted = true;
+				fs.unlinkSync(file);
+			}
+			return statSync(target, options);
+		}) as typeof fs.statSync);
+		let refusal: unknown;
+		try {
+			writer.appendSync?.("line\n");
+		} catch (error) {
+			refusal = error;
+		}
+		vi.restoreAllMocks();
+		const heldSize = fs.fstatSync(held).size;
+		fs.closeSync(held);
+		await writer.close();
+
+		expect({
+			deleted,
+			refused: refusal instanceof SessionWriteConflictError,
+			heldSize,
+			present: fs.existsSync(file),
+			reports,
+		}).toEqual({ deleted: true, refused: true, heldSize: Buffer.byteLength(BODY), present: false, reports: [] });
+	});
+
+	it("refuses an append whose file leaves the path once its line is written, and puts no file at the path", async () => {
+		const file = path.join(dir, "unlinked-after-write.jsonl");
+		const expected = written(file, BODY);
+		const writer = storage.openWriter(file, { expected: () => expected });
+		const writeSync = fs.writeSync;
+		let deleted = false;
+		// Another process deletes the session file just after the append wrote its line through the held descriptor.
+		vi.spyOn(fs, "writeSync").mockImplementation(((...args: Parameters<typeof fs.writeSync>) => {
+			const count = writeSync(...args);
+			if (!deleted) {
+				deleted = true;
+				fs.unlinkSync(file);
+			}
+			return count;
+		}) as typeof fs.writeSync);
+		let refusal: unknown;
+		try {
+			writer.appendSync?.("line\n");
+		} catch (error) {
+			refusal = error;
+		}
+		vi.restoreAllMocks();
+		await writer.close();
+
+		expect({ deleted, refused: refusal instanceof SessionWriteConflictError, present: fs.existsSync(file) }).toEqual({
+			deleted: true,
+			refused: true,
+			present: false,
+		});
 	});
 
 	it("deletes a session file and reports no file there before any writer can land one", async () => {
