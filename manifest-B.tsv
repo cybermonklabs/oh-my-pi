@@ -1,7 +1,19 @@
 P23	/legion/scratch/tmp/controls/patches/P23.patch	test/session/sql-lease-loss-left-rewrite.test.ts	records nothing at the path a lost lease left when a rewrite there returns after the sibling's publish	
 P24a	/legion/scratch/tmp/controls/patches/P24a.patch	test/session/sql-move-superseded-rewrite.test.ts	records nothing for a rewrite that a publish queued during a move superseded	
-P24b	/legion/scratch/tmp/controls/patches/P24b.patch	test/session/session-manager-indexed-durability.test.ts	recovers IndexedSessionStorage after a rejected deferred publish	
 P25a	/legion/scratch/tmp/controls/patches/P25a.patch	test/session/expected-file-injection.test.ts	reads nothing back after an atomic rewrite whose acknowledgement fails, with a synchronous rewrite of its own during the read-back, and reads back	
 P25b	/legion/scratch/tmp/controls/patches/P25b.patch	test/session/write-conflict-recovery.test.ts	reads nothing back as an atomic batch whose publish landed without its acknowledgement rolls back	
 P25c	/legion/scratch/tmp/controls/patches/P25c.patch	test/session/superseded-publish-readback.test.ts	records nothing from that read-back when a synchronous rewrite of its own at the size it read lands before the record	
 P26	/legion/scratch/tmp/controls/patches/P26.patch	test/session/write-conflict-recovery.test.ts	republishes the whole session when the file is gone under a writer it holds open	
+P27	/legion/scratch/tmp/controls/patches/P27.patch	test/session/session-manager-indexed-durability.test.ts	does not advance the durable size before the backend confirms the append	
+P28a	/legion/scratch/tmp/controls/patches/P28a.patch	test/session/expected-file-injection.test.ts	reads nothing back after a title change into the file's slot, and reads back	
+P29b	/legion/scratch/tmp/controls/patches/P29b.patch	test/session/write-conflict-recovery.test.ts	does not send a held transcript over a file of the same size another writer renamed over it after the send read it	
+P30a	/legion/scratch/tmp/controls/patches/P30a.patch	test/session/expected-file-injection.test.ts	reads nothing back after a synchronous rewrite, and reads back	
+P30b	/legion/scratch/tmp/controls/patches/P30b.patch	test/session/expected-file-injection.test.ts	reads nothing back after an atomic rewrite whose acknowledgement returns after a synchronous rewrite of its own at the size it left	
+P31	/legion/scratch/tmp/controls/patches/P31.patch	test/session/expected-file-injection.test.ts	reads nothing back after an atomic rewrite, and reads back	
+P32	/legion/scratch/tmp/controls/patches/P32.patch	test/session/write-conflict-recovery.test.ts	reads nothing back at the writes from the first write of a session created under a launcher's id on	
+P34	/legion/scratch/tmp/controls/patches/P34.patch	test/session/write-conflict-recovery.test.ts	takes no witness from a load whose file another writer renamed over before the stat after the read	
+P37	/legion/scratch/tmp/controls/patches/P37.patch	test/session/write-conflict-recovery.test.ts	reads nothing back at the writes after the republish of a write-conflict recovery	
+P43	/legion/scratch/tmp/controls/patches/P43.patch	test/session/write-conflict-recovery.test.ts	keeps its own synchronous write made during a repair's read-back as the file it expects	
+P46	/legion/scratch/tmp/controls/patches/P46.patch	test/session/storage-receipts.test.ts	moves a file on one filesystem only while no writer of the destination holds its publish lock	
+P48	/legion/scratch/tmp/controls/patches/P48.patch	test/session/storage-receipts.test.ts	moves a file on one filesystem only while no writer of the destination holds its publish lock	
+P29d	/legion/scratch/tmp/controls/patches/P29d.patch	test/session/write-conflict-recovery.test.ts	does not send a held transcript over a file of the same size another writer renamed over it after the send read it	

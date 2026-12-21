@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/test/session/resume-tail-same.test.ts b/packages/coding-agent/test/session/resume-tail-same.test.ts
+--- a/packages/coding-agent/test/session/resume-tail-same.test.ts
++++ b/packages/coding-agent/test/session/resume-tail-same.test.ts
+@@ -267,7 +267,7 @@
+ 		const answers: Record<string, unknown> = {};
+ 		for (const [name, read] of openReaders(second, session, hindsight)) {
+ 			const reason = fenced.get(name);
+-			if (reason === undefined) continue;
++			if (reason === undefined || name === [...fenced.keys()][0]) continue;
+ 			await second.loadHistory(reason);
+ 			answers[name] = await read();
+ 		}

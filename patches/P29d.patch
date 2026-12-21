@@ -1,0 +1,13 @@
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -9936,8 +9936,8 @@
+ 				const write = this.#wholeWriteOptions(sessionFile, body);
+ 				try {
+ 					await (this.#storage.writeLinesAtomic
+-						? this.#storage.writeLinesAtomic(sessionFile, body.lines, write.options)
+-						: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), write.options));
++						? this.#storage.writeLinesAtomic(sessionFile, body.lines, { ...write.options, expectedSize: undefined })
++						: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), { ...write.options, expectedSize: undefined }));
+ 					await this.#storage.drain(sessionFile);
+ 				} catch (error) {
+ 					if (!(error instanceof SessionWriteConflictError)) throw error;

@@ -1,0 +1,13 @@
+P71a	/legion/scratch/tmp/controls/patches/P71a.patch	test/session/move-session-live-subagent.test.ts	refuses to move while a (live session writes|subagent of the session runs)	
+P71b	/legion/scratch/tmp/controls/patches/P71b.patch	test/session/move-session-live-subagent.test.ts	starts a subagent spawned while the move runs under the directory the session has once it is over	
+P71c	/legion/scratch/tmp/controls/patches/P71c.patch	test/session/session-transcript-tree.test.ts	leaves a live session's transcript that appeared at the destination after the copy found it free	
+N9a	/legion/scratch/tmp/controls/patches/N9a.patch	test/task/revive-after-move.test.ts	revives a parked agent a message reaches while /move holds the session	
+N9b	/legion/scratch/tmp/controls/patches/N9b.patch	test/task/revive-after-move.test.ts	revives a parked agent a message reaches while /move holds the session	
+MP1a	/legion/scratch/tmp/controls/patches/MP1a.patch	test/session/move-session-live-subagent.test.ts	refuses to move while a kept-alive subagent stored as SQL rows is live past its first run	
+MP1b	/legion/scratch/tmp/controls/patches/MP1b.patch	test/session/move-session-live-subagent.test.ts	holds a message to a kept-alive subagent live past its first run until a relocation of the session is over	
+MP1c	/legion/scratch/tmp/controls/patches/MP1c.patch	test/session/move-session-live-subagent.test.ts	counts a kept-alive subagent stored as SQL rows as live until its park has disposed its session	
+MP2	/legion/scratch/tmp/controls/patches/MP2.patch	test/task/revive-after-move.test.ts	publishes the result of a subagent --restore relaunched	
+MP3	/legion/scratch/tmp/controls/patches/MP3.patch	test/session/move-session-live-subagent.test.ts	moves a session stored as SQL rows|refuses to move while a kept-alive subagent stored as SQL rows	
+MP4a	/legion/scratch/tmp/controls/patches/MP4a.patch	test/modes/controllers/move-command.test.ts	rolls a failed move back inside the relocation	
+MP4b	/legion/scratch/tmp/controls/patches/MP4b.patch	test/acp-builtins.test.ts	rolls a failed headless /move back inside the relocation	
+N6	/legion/scratch/tmp/controls/patches/N6.patch	test/task/structured-subagent-temp-lease-storage.test.ts	keeps the lease, where a later turn of the subagent saves, until the subagent is released	

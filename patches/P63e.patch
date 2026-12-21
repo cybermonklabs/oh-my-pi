@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -3738,8 +3738,8 @@
+ 			this.#sessionFile !== undefined &&
+ 			!this.#entriesReleased &&
+ 			!this.#exclusiveStop &&
+-			this.#shouldHaveSessionFile() &&
+-			this.#changeOwed &&
++			this.#fileIsCurrent &&
++			this.#rewriteRequired &&
+ 			!this.#owesLoadRewriteOnly()
+ 		);
+ 	}

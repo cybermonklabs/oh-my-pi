@@ -1,0 +1,11 @@
+--- a/packages/coding-agent/src/task/structured-subagent.ts
++++ b/packages/coding-agent/src/task/structured-subagent.ts
+@@ -1342,7 +1342,7 @@
+ 					(completedSuccessfully || hasValidStructuredOutput)) ||
+ 				(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
+ 			const shouldCleanup = lease.temporary && !shouldRetainArtifacts;
+-			if (shouldCleanup && !released && agentId !== undefined && AgentLifecycleManager.global().has(agentId)) {
++			if (shouldCleanup && !released && agentId !== undefined && false) {
+ 				removeAtRelease = removeArtifacts;
+ 			} else if (shouldCleanup) {
+ 				if (lateCleanup) {

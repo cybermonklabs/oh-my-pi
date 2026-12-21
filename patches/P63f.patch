@@ -1,12 +1,10 @@
 diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
-index 5878c3886f..cb04b1fad9 100644
 --- a/packages/coding-agent/src/session/session-manager.ts
 +++ b/packages/coding-agent/src/session/session-manager.ts
-@@ -10079,8 +10079,6 @@ export class SessionManager {
- 		await this.#rejectIfStopLeftEntriesUnsaved();
+@@ -10111,7 +10111,6 @@
  		// After a terminal release the entries are gone, so a latched failure cannot be shown harmless.
  		if (this.#diskFailure && (this.#entriesReleased || !this.#allEntriesHandedToStorage())) throw this.#diskFailure;
--		// An owed rewrite that did not land loses the changes only it carries.
+ 		// An owed rewrite that did not land loses the changes only it carries.
 -		if (owedRewrite && this.#changeOwed) throw this.#diskFailure ?? owedFailure ?? owedError;
  	}
  

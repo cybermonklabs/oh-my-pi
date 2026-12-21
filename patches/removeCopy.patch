@@ -1,0 +1,17 @@
+diff --git a/packages/coding-agent/src/session/session-transcript-tree.ts b/packages/coding-agent/src/session/session-transcript-tree.ts
+--- a/packages/coding-agent/src/session/session-transcript-tree.ts
++++ b/packages/coding-agent/src/session/session-transcript-tree.ts
+@@ -251,10 +251,9 @@
+ 		await storage.unlink(copy.path);
+ 		return;
+ 	}
+-	await storage.rename(copy.path, sessionStagingPath(copy.path), {
+-		expected: () => copy,
+-		onMoved: moved => fs.unlinkSync(moved.path),
+-	});
++	const removed = sessionStagingPath(copy.path);
++	await storage.rename(copy.path, removed, { expected: () => copy, onMoved: () => {} });
++	await storage.unlink(removed);
+ }
+ 
+ /**

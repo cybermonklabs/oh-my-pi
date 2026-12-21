@@ -1,0 +1,19 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -10051,15 +10051,6 @@
+ 		// counted saved though the file lacks them, when no write follows to meet it: the close writes the session whole,
+ 		// which reads that file back as any write's conflict recovery does and keeps its entries, or rejects.
+ 		let replacedFailure: Error | undefined;
+-		const replacedFile = this.#sessionFile;
+-		if (replacedFile && !this.#entriesReleased && !this.#exclusiveStop && this.#sessionFileReplaced()) {
+-			const operationError = new Error("Another writer replaced the session file before the session closed.");
+-			await this.#scheduleDiskWork(async () => {
+-				await this.#publishAuthoritativeBody(replacedFile, operationError);
+-			}).catch((error: unknown) => {
+-				replacedFailure = toError(error);
+-			});
+-		}
+ 		const owesTerminalWrite =
+ 			((this.#diskFailure || this.#closeOwesPublish) && this.#storage.defersSyncPublish) || this.#owesMoveOff();
+ 		if (
