@@ -22,6 +22,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import {
 	ensurePersistedRoster,
+	lookOnceMore,
 	registerPersistedSubagents,
 	setRosterLookupWaitForTests,
 	waitForPersistedRosterRefresh,
@@ -1350,6 +1351,32 @@ describe("a session this process is running is not a revivable transcript", () =
 		const result = await sending;
 		expect(result.isError).toBeFalsy();
 		expect(revived).toEqual(["Sibling"]);
+	}, 30_000);
+
+	it("finds a subagent another thread ran that just ended when the re-scan its end started settles during the first look", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-mid-look-");
+		const tree = await buildTree(tempDir);
+		const siblingFile = await writeTranscript(path.dirname(tree.laneFile), "Sibling", tree.dir);
+		const sibling = await holdLeaseFromAnotherThread(siblingFile);
+		try {
+			await ensurePersistedRoster(registry, tree.rootFile);
+			expect(registry.get("Sibling")).toBeUndefined();
+		} finally {
+			sibling.release();
+		}
+		// The first look misses Sibling, then yields while the re-scan its end
+		// started runs and settles: nothing is left to wait for afterwards.
+		const found = await lookOnceMore(
+			registry,
+			async () => {
+				await ensurePersistedRoster(registry, tree.rootFile);
+				const seen = registry.get("Sibling");
+				await waitForPersistedRosterRefresh(registry);
+				return seen;
+			},
+			{ sessionFile: tree.rootFile },
+		);
+		expect(found?.sessionFile).toBe(siblingFile);
 	}, 30_000);
 
 	it("answers a call that waited for a stale roster once a re-scan that began after the call settles, though it is stale again", async () => {

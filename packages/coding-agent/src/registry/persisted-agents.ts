@@ -732,6 +732,8 @@ const kPersistedRosterLastCall = Symbol("persistedRosterLastCall");
 const kPersistedRosterHolds = Symbol("persistedRosterHolds");
 /** Roster scan bodies started in this thread, every root's: orders a scan against the calls it answers. */
 let rosterScanStarts = 0;
+/** Roster scan bodies ended in this thread, every root's, failed ones too: a lookup that missed while one ended looks again. */
+let rosterScanEnds = 0;
 
 interface PersistedRosterLatch {
 	/** Settles when the root's roster scan finishes (success or logged failure). */
@@ -1103,6 +1105,9 @@ export interface RosterLookupScope {
  * starts at once. Nothing tells a name that never existed from an agent that
  * just ended, so a miss for one also pays that wait after a writer change. A
  * re-scan that never settles is waited for at most {@link LOOKUP_WAIT_DEFAULT_MS}.
+ * A miss also looks once more when a scan ended while the lookup ran: a
+ * re-scan that settled mid-look leaves nothing to wait for, but may have
+ * registered what that look had already missed.
  */
 export async function lookOnceMore<T>(
 	registry: AgentRegistryApi,
@@ -1110,10 +1115,12 @@ export async function lookOnceMore<T>(
 	scope: RosterLookupScope,
 ): Promise<T | undefined> {
 	const since = sessionWriterClaimGeneration();
+	const scansEnded = rosterScanEnds;
 	const deadline = performance.now() + lookupWaitMs;
 	const found = await look();
 	if (found !== undefined || !scope.sessionFile) return found;
-	if (!(await waitForRosterCovering(registry, scope.sessionFile, scope.storage, since, deadline))) return found;
+	const waited = await waitForRosterCovering(registry, scope.sessionFile, scope.storage, since, deadline);
+	if (!waited && rosterScanEnds === scansEnded) return found;
 	return look();
 }
 
@@ -1193,19 +1200,23 @@ function scanRoot(
 	};
 	const scan = tail.then(async () => {
 		latch.scanStart = ++rosterScanStarts;
-		latch.claimGeneration = sessionWriterClaimGeneration();
-		await registerPersistedSubagents(registry, root, scanOptions);
-		// The scan decides on a free journal before anything else can run, so a
-		// writer here can start, stop or move after it decided on that journal.
-		// When one did, scan once more now, so a caller that waits already gets
-		// the name given to that session; a change during the second scan is
-		// for a later call.
-		if (sessionWriterClaimGeneration() === latch.claimGeneration) return;
-		latch.owned.clear();
-		latch.suppressed.clear();
-		latch.live.clear();
-		latch.claimGeneration = sessionWriterClaimGeneration();
-		await registerPersistedSubagents(registry, root, scanOptions);
+		try {
+			latch.claimGeneration = sessionWriterClaimGeneration();
+			await registerPersistedSubagents(registry, root, scanOptions);
+			// The scan decides on a free journal before anything else can run, so a
+			// writer here can start, stop or move after it decided on that journal.
+			// When one did, scan once more now, so a caller that waits already gets
+			// the name given to that session; a change during the second scan is
+			// for a later call.
+			if (sessionWriterClaimGeneration() === latch.claimGeneration) return;
+			latch.owned.clear();
+			latch.suppressed.clear();
+			latch.live.clear();
+			latch.claimGeneration = sessionWriterClaimGeneration();
+			await registerPersistedSubagents(registry, root, scanOptions);
+		} finally {
+			rosterScanEnds++;
+		}
 	});
 	taggedRegistry[kPersistedRosterScanTail] = scan.then(
 		() => {},
