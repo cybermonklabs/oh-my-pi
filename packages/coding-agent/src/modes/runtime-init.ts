@@ -31,6 +31,7 @@ import type { AgentSession } from "../session/agent-session";
 import { ModelCooldownError } from "../session/model-router";
 import type { SlashCommandHost } from "../slash-commands/types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
+import { abortDetached } from "../session/session-history-error";
 
 function toExtensionAgentInfo(ref: AgentRef): ExtensionAgentInfo {
 	return {
@@ -481,7 +482,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		{
 			getModel: () => session.model,
 			isIdle: () => !session.isStreaming,
-			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL }),
+			abort: () => abortDetached(session, { reason: USER_INTERRUPT_LABEL }),
 			hasPendingMessages: () => session.queuedMessageCount > 0,
 			shutdown,
 			getContextUsage: () => session.getContextUsage(),

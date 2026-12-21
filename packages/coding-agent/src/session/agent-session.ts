@@ -624,6 +624,7 @@ import {
 } from "./session-maintenance";
 import { classifyTitleDrift } from "./title-drift-classifier";
 import {
+	abortDetached,
 	type HistoryGuardRevokedError,
 	isHistoryGuardFailure,
 	type SessionHistoryNotLoadedError,
@@ -14887,7 +14888,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}),
 			isIdle: () => !this.isStreaming,
 			abort: () => {
-				void this.abort();
+				void abortDetached(this);
 			},
 			hasPendingMessages: () => this.queuedMessageCount > 0,
 			withdrawQueued: (tags, options) => this.withdrawQueued(tags, options),

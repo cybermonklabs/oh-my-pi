@@ -249,6 +249,7 @@ import {
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
 } from "./session/messages";
+import { abortDetached } from "./session/session-history-error";
 import {
 	capArchiveFrameBytes,
 	dropUnreadableContextImages,
@@ -4158,7 +4159,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			isIdle: () => !session.isStreaming,
 			hasQueuedMessages: () => session.queuedMessageCount > 0,
 			abort: () => {
-				session.abort({ reason: USER_INTERRUPT_LABEL });
+				void abortDetached(session, { reason: USER_INTERRUPT_LABEL });
 			},
 			settings,
 			localProtocolOptions,

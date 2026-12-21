@@ -51,6 +51,7 @@ import { openLocalFileInEditor } from "../local-file-editor";
 import { AgentRegistry } from "../../registry/agent-registry";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
+import { abortDetached } from "../../session/session-history-error";
 import { PINNED_HUD_TOGGLE_ID } from "../../task/output-manager";
 import { pickRecentFocusableAgentId } from "./session-focus-controller";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
@@ -362,7 +363,7 @@ export class InputController {
 	};
 
 	#abortStreamingTurn(): void {
-		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
+		void abortDetached(this.ctx.session, { reason: USER_INTERRUPT_LABEL });
 	}
 
 	setupKeyHandlers(): void {
@@ -2340,7 +2341,7 @@ export class InputController {
 		];
 		const restored = this.#restoreEntriesToEditor(allQueued, options?.currentText);
 		if (options?.abort) {
-			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
+			void abortDetached(this.ctx.session, { reason: USER_INTERRUPT_LABEL });
 			// The abort took queued tagged input (still shown as chips) out of the queues synchronously.
 			this.ctx.updatePendingMessagesDisplay();
 		}

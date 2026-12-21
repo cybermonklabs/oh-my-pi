@@ -5,6 +5,10 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { SpaceHoldGesture } from "@oh-my-pi/pi-tui/space-hold";
 import type { InteractiveModeContext, SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import type { FileSlashCommand } from "@oh-my-pi/pi-coding-agent/extensibility/slash-commands";
@@ -92,7 +96,7 @@ function createContext(): {
 	sessionListeners: Array<(event: { type: string }) => void>;
 } {
 	let editorText = "";
-	const abort = vi.fn();
+	const abort = vi.fn(async () => {});
 	const abortBash = vi.fn();
 	const abortEval = vi.fn();
 	const abortHandoff = vi.fn();
@@ -646,6 +650,29 @@ describe("InputController escape behavior", () => {
 		// The Esc interrupt threads a user-facing reason so the aborted turn and its
 		// synthetic tool results read as a deliberate interrupt, not "Request was aborted".
 		expect(spies.abort).toHaveBeenCalledWith({ reason: USER_INTERRUPT_LABEL });
+	});
+
+	// If this regresses, an Esc whose abort met the history fence, or was handed an ended guard, leaves a rejection no
+	// caller observes, and the person sees no error.
+	it.each([
+		["a fence met outside its counted guard", () => new SessionHistoryNotLoadedError("persist the interrupted turn")],
+		["an ended history guard", () => new HistoryGuardRevokedError("persist the interrupted turn")],
+	] as const)("reports %s from the Esc abort as an error notice", async (_name, failure) => {
+		const { ctx, editor, spies } = createContext();
+		ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
+		const error = failure();
+		spies.abort.mockImplementation(async () => {
+			throw error;
+		});
+		const emitNotice = vi.fn();
+		Object.assign(ctx.session, { emitNotice });
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		editor.onEscape?.();
+		await Promise.allSettled(spies.abort.mock.results.map(result => result.value));
+
+		expect(emitNotice.mock.calls).toEqual([["error", `Aborting the turn failed: ${error.message}`, "session"]]);
 	});
 
 	it("suspends a streaming loop iteration and pauses the loop", () => {

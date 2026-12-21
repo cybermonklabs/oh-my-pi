@@ -72,6 +72,7 @@ import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import type { UsageStatistics } from "../../session/session-entries";
 import {
+	abortDetached,
 	type HistoryGuardRevokedError,
 	isHistoryGuardFailure,
 	type SessionHistoryNotLoadedError,
@@ -2436,7 +2437,8 @@ export class AcpAgent implements Agent {
 			record.promptTurn = undefined;
 		}
 		for (const failure of promptTurn.guardFailures) {
-			if (failure.error !== error) this.#deliverGuardFailure(record, `${failure.work} failed: ${failure.error.message}`);
+			if (failure.error !== error)
+				this.#deliverGuardFailure(record, `${failure.work} failed: ${failure.error.message}`);
 		}
 		if (error !== undefined) {
 			promptTurn.reject(error);
@@ -3500,7 +3502,7 @@ export class AcpAgent implements Agent {
 				getModel: () => record.session.model,
 				isIdle: () => !record.session.isStreaming,
 				abort: () => {
-					void record.session.abort({ reason: USER_INTERRUPT_LABEL });
+					void abortDetached(record.session, { reason: USER_INTERRUPT_LABEL });
 				},
 				hasPendingMessages: () => record.session.queuedMessageCount > 0,
 				shutdown: () => {},

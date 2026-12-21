@@ -39,3 +39,21 @@ export function isHistoryGuardFailure(
 ): error is SessionHistoryNotLoadedError | HistoryGuardRevokedError {
 	return error instanceof SessionHistoryNotLoadedError || error instanceof HistoryGuardRevokedError;
 }
+
+/** The two members of a session {@link abortDetached} calls. */
+interface DetachedAbortSession<Options> {
+	abort(options?: Options): Promise<void>;
+	emitNotice(level: "error", message: string, source?: string): void;
+}
+
+/**
+ * Aborts `session` for a caller that cannot receive the abort's result (an `abort()` whose contract returns nothing,
+ * a key handler): a fence or an ended guard the abort meets is reported as the error it is; any other failure rejects
+ * the returned promise, as the abort's does.
+ */
+export function abortDetached<Options>(session: DetachedAbortSession<Options>, options?: Options): Promise<void> {
+	return session.abort(options).catch((error: unknown) => {
+		if (!isHistoryGuardFailure(error)) throw error;
+		session.emitNotice("error", `Aborting the turn failed: ${error.message}`, "session");
+	});
+}

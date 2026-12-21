@@ -15,6 +15,7 @@ import * as path from "node:path";
 import { getProjectDir, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { createProgressReporter } from "../cli/progress-reporter";
 import type { AgentSession } from "../session/agent-session";
+import { abortDetached } from "../session/session-history-error";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import requestPrompt from "./prompts/request.md" with { type: "text" };
@@ -184,7 +185,7 @@ async function compressFile(input: {
 		agentId: `Compress${input.index + 1}-${nonce}`,
 	});
 	const onAbort = (): void => {
-		void session.abort({ reason: "Compress interrupted" });
+		void abortDetached(session, { reason: "Compress interrupted" });
 	};
 	input.signal?.addEventListener("abort", onAbort, { once: true });
 
