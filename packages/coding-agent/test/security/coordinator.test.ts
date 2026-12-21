@@ -27,7 +27,12 @@ import {
 import type { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionDisposeOptions } from "../../src/session/agent-session-types";
 import { SessionManager } from "../../src/session/session-manager";
-import { HistoryGuardRevokedError, SessionHistoryNotLoadedError } from "../../src/session/session-history-error";
+import {
+	HistoryGuardRevokedError,
+	isHistoryFailureReported,
+	SessionHistoryNotLoadedError,
+	setOrphanedHistoryFailureSink,
+} from "../../src/session/session-history-error";
 
 const MOCK_SOURCE_ID = "security-coordinator-test";
 let temporaryRoot = "";
@@ -253,26 +258,34 @@ describe("native security coordinator", () => {
 		return { coordinator, mock };
 	}
 
-	// If this regresses, a history failure after `security_publish` answers the caller with a plain completed scan.
+	// If this regresses, a history failure after `security_publish` answers the caller with a plain completed scan, or the
+	// stored scan still says completed and a restart reads it so.
 	test.each([
 		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
 		["an ended history guard", HistoryGuardRevokedError],
-	] as const)("fails the operation on %s after publication and keeps the published bundle", async (_name, Failure) => {
-		const failure = new Failure("finish the published security turn");
-		const { coordinator, mock } = publishingCoordinator(failure);
-		const plan = await coordinator.preflight({ credentialId, model: mock.model });
-		const started = await coordinator.start({ planId: plan.id });
-		expect(await coordinator.wait(started.operationId)).toMatchObject({
-			phase: "failed",
-			error: failure.message,
-			findingCount: 1,
-		});
-		const bundle = await (await storeFactory()).getBundle(started.scanId);
-		expect(bundle?.scan.status).toBe("completed");
-		expect(bundle?.findings).toHaveLength(1);
-	});
+	] as const)(
+		"fails the operation on %s after publication, also after a restart, and keeps the published findings",
+		async (_name, Failure) => {
+			const failure = new Failure("finish the published security turn");
+			const { coordinator, mock } = publishingCoordinator(failure);
+			const plan = await coordinator.preflight({ credentialId, model: mock.model });
+			const started = await coordinator.start({ planId: plan.id });
+			const failed = { phase: "failed", error: failure.message, findingCount: 1 };
+			expect(await coordinator.wait(started.operationId)).toMatchObject(failed);
+			const bundle = await (await storeFactory()).getBundle(started.scanId);
+			expect(bundle?.scan).toMatchObject({ status: "failed", error: failure.message });
+			expect(bundle?.findings).toHaveLength(1);
+			const restarted = new SecurityCoordinator(
+				{ cwd: repositoryRoot, settings, authStorage, modelRegistry, activeModel: mock.model },
+				{ openStore: storeFactory, gitAdapter },
+			);
+			expect(await restarted.status(started.operationId)).toMatchObject(failed);
+			expect(isHistoryFailureReported(failure)).toBeTrue();
+		},
+	);
 
-	// If this regresses, the scan session's disposal failure is dropped, or replaces the scan's own failure.
+	// If this regresses, the scan session's disposal failure is dropped, replaces the scan's own failure, or stays out of
+	// the stored scan.
 	test.each([
 		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
 		["an ended history guard", HistoryGuardRevokedError],
@@ -285,7 +298,10 @@ describe("native security coordinator", () => {
 		const terminal = await coordinator.wait(started.operationId);
 		expect(terminal.phase).toBe("failed");
 		expect(terminal.error).toBe(`${earlier.message}\n${failure.message}`);
-		expect((await (await storeFactory()).getBundle(started.scanId))?.scan.status).toBe("completed");
+		const bundle = await (await storeFactory()).getBundle(started.scanId);
+		expect(bundle?.scan).toMatchObject({ status: "failed", error: `${earlier.message}\n${failure.message}` });
+		expect(bundle?.findings).toHaveLength(1);
+		expect([earlier, failure].map(isHistoryFailureReported)).toEqual([true, true]);
 	});
 
 	test("waits for background security-reviewer workers before ending the scan", async () => {
@@ -517,6 +533,137 @@ describe("native security coordinator", () => {
 		expect(bundle?.scan.status).toBe("cancelled");
 		expect(bundle?.findings).toEqual([]);
 	});
+
+	const guardFailures = [
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const;
+
+	/**
+	 * A coordinator whose scan session's turn runs until the session is aborted; `abort` ends the turn as the case
+	 * needs and answers the abort's result.
+	 */
+	function abortableCoordinator(abort: (turn: PromiseWithResolvers<boolean>) => Promise<void>) {
+		const turnStarted = Promise.withResolvers<void>();
+		const turn = Promise.withResolvers<boolean>();
+		const mock = createMockModel({ id: "security-mock", provider: "openai-codex" });
+		const coordinator = new SecurityCoordinator(
+			{ cwd: repositoryRoot, settings, authStorage, modelRegistry, activeModel: mock.model },
+			{
+				openStore: storeFactory,
+				gitAdapter,
+				createSession: async () => ({
+					prompt: () => {
+						turnStarted.resolve();
+						return turn.promise;
+					},
+					waitForIdle: async () => undefined,
+					hasPendingAsyncWork: () => false,
+					settleAsyncWork: async () => undefined,
+					abort: () => abort(turn),
+					dispose: async () => undefined,
+				}),
+			},
+		);
+		/** Starts a scan and cancels it once its turn runs. */
+		const startAndCancel = async () => {
+			const plan = await coordinator.preflight({ credentialId, model: mock.model });
+			const started = await coordinator.start({ planId: plan.id });
+			await turnStarted.promise;
+			expect(await coordinator.cancel(started.operationId)).toBeTrue();
+			return started;
+		};
+		return { coordinator, startAndCancel };
+	}
+
+	/** Collects what reaches the process's sink for guard failures whose owner ended, until `restore`. */
+	function orphanedFailures() {
+		const reports: Array<[string, Error]> = [];
+		const restore = setOrphanedHistoryFailureSink((work, error) => reports.push([work, error]));
+		return { reports, restore };
+	}
+
+	// If this regresses, a cancelled scan whose abort met a fence or an ended guard ends as a plain cancellation, in
+	// memory or in its stored scan.
+	test.each(guardFailures)(
+		"fails a cancelled scan whose abort meets %s before the scan ends",
+		async (_name, Failure) => {
+			const failure = new Failure("persist the security scan's abort");
+			const { coordinator, startAndCancel } = abortableCoordinator(turn => {
+				turn.resolve(false);
+				return Promise.reject(failure);
+			});
+			const orphaned = orphanedFailures();
+			try {
+				const started = await startAndCancel();
+				const error = `Security scan cancelled\n${failure.message}`;
+				expect(await coordinator.wait(started.operationId)).toMatchObject({ phase: "failed", error });
+				expect((await (await storeFactory()).getBundle(started.scanId))?.scan).toMatchObject({
+					status: "failed",
+					error,
+				});
+				expect(orphaned.reports).toEqual([]);
+			} finally {
+				orphaned.restore();
+			}
+		},
+	);
+
+	// If this regresses, an abort that meets a fence or an ended guard after its scan ended reaches nobody.
+	test.each(guardFailures)(
+		"sends %s from an abort that settles after its scan ended to the process sink",
+		async (_name, Failure) => {
+			const failure = new Failure("persist the security scan's abort");
+			const abortEnd = Promise.withResolvers<void>();
+			const { coordinator, startAndCancel } = abortableCoordinator(turn => {
+				turn.resolve(false);
+				return abortEnd.promise;
+			});
+			const orphaned = orphanedFailures();
+			try {
+				const started = await startAndCancel();
+				expect(await coordinator.wait(started.operationId)).toMatchObject({ phase: "cancelled" });
+				abortEnd.reject(failure);
+				await abortEnd.promise.catch(() => undefined);
+				expect(orphaned.reports).toEqual([["Aborting the security scan", failure]]);
+				expect(await coordinator.status(started.operationId)).toMatchObject({
+					phase: "cancelled",
+					error: "Security scan cancelled",
+				});
+			} finally {
+				orphaned.restore();
+			}
+		},
+	);
+
+	// If this regresses, an unpublished scan whose turn met a fence or an ended guard as it was cancelled ends as a
+	// plain cancellation.
+	test.each(guardFailures)(
+		"fails an unpublished scan whose turn meets %s as it is cancelled",
+		async (_name, Failure) => {
+			const failure = new Failure("finish the cancelled security turn");
+			const { coordinator, startAndCancel } = abortableCoordinator(async turn => {
+				turn.reject(failure);
+			});
+			const orphaned = orphanedFailures();
+			try {
+				const started = await startAndCancel();
+				expect(await coordinator.wait(started.operationId)).toMatchObject({
+					phase: "failed",
+					error: failure.message,
+				});
+				expect((await (await storeFactory()).getBundle(started.scanId))?.scan).toMatchObject({
+					status: "failed",
+					error: failure.message,
+				});
+				expect(orphaned.reports).toEqual([]);
+				// Unmarked, the ledger would send it to the sink again at disposal.
+				expect(isHistoryFailureReported(failure)).toBeTrue();
+			} finally {
+				orphaned.restore();
+			}
+		},
+	);
 	test("ends the scan session with a stop of its jobs, as the host session goes on", async () => {
 		// If this regresses to a bare dispose, the scan session's own task jobs abort with the job manager's shutdown
 		// reason, as a process exit ends them, and their subagents record a process exit that did not happen.

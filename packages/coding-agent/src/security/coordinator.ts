@@ -18,7 +18,12 @@ import type { AgentSessionDisposeOptions } from "../session/agent-session-types"
 import type { AuthStorage } from "../session/auth-storage";
 import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { SessionManager } from "../session/session-manager";
-import { isHistoryGuardFailure } from "../session/session-history-error";
+import {
+	type HistoryGuardFailure,
+	markHistoryFailureReported,
+	observeHistoryFailure,
+	reportOrphanedHistoryFailure,
+} from "../session/session-history-error";
 import { createSecurityAuthResolver, selectSecurityAuth } from "./auth";
 import type {
 	SecurityCoverage,
@@ -572,6 +577,16 @@ export class SecurityCoordinator {
 		record.snapshot.error = error;
 	}
 
+	/** Writes the operation's failure into its stored scan, which keeps the findings the scan published. */
+	async #storeFailure(store: SecurityStore, snapshot: SecurityOperationSnapshot): Promise<void> {
+		const bundle = await store.getBundle(snapshot.scanId);
+		if (!bundle) return;
+		bundle.scan.status = "failed";
+		bundle.scan.error = snapshot.error;
+		bundle.scan.completedAt ??= toIsoTimestamp(this.#now);
+		await store.putBundle(bundle);
+	}
+
 	async #run(
 		record: SecurityOperationRecord,
 		plan: SecurityScanPlan,
@@ -583,6 +598,8 @@ export class SecurityCoordinator {
 		let session: SecurityScanSession | undefined;
 		let publishedBundle: SecurityScanBundle | undefined;
 		let executionTarget: PreparedSecurityExecutionTarget | undefined;
+		let abortFailure: HistoryGuardFailure | undefined;
+		let ended = false;
 		try {
 			await store.putBundle(
 				initialBundle(store, plan, record.snapshot.scanId, record.snapshot.operationId, startedAt),
@@ -637,8 +654,16 @@ export class SecurityCoordinator {
 				sessionManager,
 			});
 			record.snapshot.sessionFile = session.sessionFile;
+			const scanSession = session;
 			const abortSession = (): void => {
-				void session?.abort({ reason: "Security scan cancelled" });
+				observeHistoryFailure(
+					scanSession.abort({ reason: "Security scan cancelled" }),
+					"Aborting the security scan",
+					error => {
+						if (ended) reportOrphanedHistoryFailure("Aborting the security scan", error);
+						else abortFailure = error;
+					},
+				);
 			};
 			signal.addEventListener("abort", abortSession, { once: true });
 			try {
@@ -694,9 +719,10 @@ export class SecurityCoordinator {
 			this.#update(record, "partial", partial.scan.error);
 			await store.putBundle(partial);
 		} catch (error) {
-			if (publishedBundle && isHistoryGuardFailure(error)) {
+			if (publishedBundle && markHistoryFailureReported(error)) {
 				record.snapshot.findingCount = publishedBundle.findings.length;
 				this.#update(record, "failed", error.message);
+				await this.#storeFailure(store, record.snapshot);
 				return;
 			}
 			if (publishedBundle) {
@@ -711,7 +737,8 @@ export class SecurityCoordinator {
 				return;
 			}
 			const message = error instanceof Error ? error.message : String(error);
-			const cancelled = signal.aborted;
+			const guardFailure = markHistoryFailureReported(error);
+			const cancelled = signal.aborted && !guardFailure;
 			const terminal = initialBundle(
 				store,
 				plan,
@@ -728,13 +755,17 @@ export class SecurityCoordinator {
 			// The host session goes on ({@link AgentSessionDisposeOptions.ownedJobsEnd}).
 			const cleanupFailure = await session?.dispose({ ownedJobsEnd: "stop" }).then(
 				() => undefined,
-				(error: unknown) => (isHistoryGuardFailure(error) ? error : undefined),
+				(error: unknown) => (markHistoryFailureReported(error) ? error : undefined),
 			);
 			await executionTarget?.cleanup().catch(() => undefined);
 			ACTIVE_SECURITY_OPERATIONS.delete(record.snapshot.operationId);
-			// The scan's own error stays first; a cleanup failure after it is added, never put in its place.
-			if (cleanupFailure) {
-				this.#update(record, "failed", [record.snapshot.error, cleanupFailure.message].filter(Boolean).join("\n"));
+			ended = true;
+			// The scan's own error stays first; a failure of its abort or its cleanup after it is added, never put in its
+			// place.
+			if (abortFailure || cleanupFailure) {
+				const messages = [record.snapshot.error, abortFailure?.message, cleanupFailure?.message];
+				this.#update(record, "failed", messages.filter(Boolean).join("\n"));
+				await this.#storeFailure(store, record.snapshot);
 			}
 		}
 	}

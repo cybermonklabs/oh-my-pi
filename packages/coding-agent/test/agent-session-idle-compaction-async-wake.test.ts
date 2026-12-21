@@ -7,11 +7,14 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { IdleMaintenance, type IdleMaintenanceSession } from "@oh-my-pi/pi-coding-agent/session/idle-maintenance";
 import {
 	HistoryGuardRevokedError,
+	isHistoryFailureReported,
 	SessionHistoryNotLoadedError,
+	setOrphanedHistoryFailureSink,
 } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -287,7 +290,7 @@ describe("idle maintenance history failures", () => {
 		} as unknown as IdleMaintenanceSession;
 		const maintenance = new IdleMaintenance(session, {});
 		listener?.({ type: "agent_end", messages: [reply] });
-		return { maintenance, notices };
+		return { maintenance, notices, session };
 	}
 
 	async function settle(): Promise<void> {
@@ -318,6 +321,7 @@ describe("idle maintenance history failures", () => {
 			expect(notices).toEqual([
 				{ level: "error", message: `Idle compaction failed: ${error.message}`, source: "session" },
 			]);
+			expect(isHistoryFailureReported(error)).toBeTrue();
 		} finally {
 			maintenance.dispose();
 		}
@@ -337,6 +341,7 @@ describe("idle maintenance history failures", () => {
 			expect(notices).toEqual([
 				{ level: "error", message: `Idle recap failed: ${error.message}`, source: "session" },
 			]);
+			expect(isHistoryFailureReported(error)).toBeTrue();
 		} finally {
 			maintenance.dispose();
 		}
@@ -359,6 +364,76 @@ describe("idle maintenance history failures", () => {
 			await settle();
 			expect(idle.notices).toEqual([]);
 		} finally {
+			idle.maintenance.dispose();
+		}
+	});
+
+	const recapSettings = { "recap.enabled": true, "recap.idleSeconds": 1, "compaction.idleEnabled": false };
+
+	/** Collects what reaches the process's sink for guard failures whose owner ended, until `restore`. */
+	function orphanedFailures() {
+		const reports: Array<[string, Error]> = [];
+		const restore = setOrphanedHistoryFailureSink((work, error) => reports.push([work, error]));
+		return { reports, restore };
+	}
+
+	// If this regresses, a recap's fence or ended guard that settles once its owner has ended reaches nobody.
+	describe.each([
+		["the controller is disposed", (maintenance: IdleMaintenance) => maintenance.dispose()],
+		[
+			"the session's disposal begins",
+			(_maintenance: IdleMaintenance, session: IdleMaintenanceSession) =>
+				Object.assign(session, { isDisposed: true }),
+		],
+	] as const)("after %s", (_when, end) => {
+		it.each(failures)("sends %s from the idle recap to the process sink only", async (_name, failure) => {
+			const error = failure();
+			const turn = Promise.withResolvers<EphemeralTurnResult>();
+			const idle = idleOver({ runEphemeralTurn: () => turn.promise }, recapSettings);
+			const orphaned = orphanedFailures();
+			try {
+				await settle();
+				vi.advanceTimersByTime(1_000);
+				await settle();
+				end(idle.maintenance, idle.session);
+				turn.reject(error);
+				await settle();
+				expect({ notices: idle.notices, orphaned: orphaned.reports }).toEqual({
+					notices: [],
+					orphaned: [["Idle recap", error]],
+				});
+			} finally {
+				orphaned.restore();
+				idle.maintenance.dispose();
+			}
+		});
+	});
+
+	// If this regresses, a recap that disposal cancelled is reported as a failure.
+	it("keeps an idle recap that disposal aborted silent", async () => {
+		let signal: AbortSignal | undefined;
+		const turn = Promise.withResolvers<EphemeralTurnResult>();
+		const idle = idleOver(
+			{
+				runEphemeralTurn: options => {
+					signal = options.signal;
+					return turn.promise;
+				},
+			},
+			recapSettings,
+		);
+		const orphaned = orphanedFailures();
+		try {
+			await settle();
+			vi.advanceTimersByTime(1_000);
+			await settle();
+			idle.maintenance.dispose();
+			expect(signal?.aborted).toBeTrue();
+			turn.reject(signal?.reason);
+			await settle();
+			expect({ notices: idle.notices, orphaned: orphaned.reports }).toEqual({ notices: [], orphaned: [] });
+		} finally {
+			orphaned.restore();
 			idle.maintenance.dispose();
 		}
 	});

@@ -24,7 +24,12 @@ import {
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
 } from "./context-settings";
-import { isHistoryGuardFailure } from "./session-history-error";
+import {
+	type HistoryGuardFailure,
+	isHistoryGuardFailure,
+	markHistoryFailureReported,
+	reportOrphanedHistoryFailure,
+} from "./session-history-error";
 import { isSessionSettled, type SessionSettleHost, waitForSessionSettlement } from "./session-settle";
 
 /** Probes the owner of the session supplies. Both are re-read whenever work could start. */
@@ -378,10 +383,13 @@ export class IdleMaintenance {
 		}
 	}
 
-	#reportHistoryFailure(work: string, error: Error): void {
-		if (!this.#disposed && !this.#session.isDisposed) {
-			this.#session.emitNotice("error", `${work} failed: ${error.message}`, "session");
+	#reportHistoryFailure(work: string, error: HistoryGuardFailure): void {
+		if (this.#disposed || this.#session.isDisposed) {
+			reportOrphanedHistoryFailure(work, error);
+			return;
 		}
+		markHistoryFailureReported(error);
+		this.#session.emitNotice("error", `${work} failed: ${error.message}`, "session");
 	}
 
 	/** One kind of work is done. A stretch that owes nothing more is dropped, so later refreshes cost nothing. */
