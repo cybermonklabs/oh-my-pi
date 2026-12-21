@@ -14,6 +14,9 @@ const CAPABILITIES = [
 	"plain-load",
 	"call-site",
 	"resolve-origin",
+	"plain-record",
+	"key-split",
+	"mixed-form",
 ];
 
 interface Outcome {

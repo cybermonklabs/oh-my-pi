@@ -6183,12 +6183,26 @@ function keyInLoad(load: LegacyPiLoad, target: string): string {
 }
 
 /**
+ * Whether `specifier` is, character for character, the key that `load` makes
+ * for a graph file. The loader writes such keys into the texts it pins and
+ * passes them to `import()`; such a key names its file also where the file's
+ * path holds `?`, which a resolution of it would cut at that `?`.
+ */
+function isKeyOfLoad(load: LegacyPiLoad, specifier: string): boolean {
+	const { sourcePath, rank } = splitLoadKey(specifier);
+	if (rank !== load.rank || !path.isAbsolute(sourcePath)) return false;
+	const target = realpathOrSelf(sourcePath);
+	return load.graph.modules.has(target) && loadRecordKey(load, target) === specifier;
+}
+
+/**
  * `table.resolve` of `load`: where an import in the own text of one of its
  * modules goes, or, for an owned `require` ({@link requireOwned}), where that
  * `require` goes, once the user's resolve hooks answered `user`; `mode` is the
- * request's own, which Bun gives with each call. A graph file of the load gets
- * its key, a host-served package its host copy, a native asset its asset key
- * and `node:module` the load's own; null is Bun's own resolution.
+ * request's own, which Bun gives with each call. A key the load made gets
+ * itself, a graph file of the load its key, a host-served package its host
+ * copy, a native asset its asset key and `node:module` the load's own; null is
+ * Bun's own resolution.
  */
 function resolveForLoad(
 	load: LegacyPiLoad,
@@ -6203,6 +6217,7 @@ function resolveForLoad(
 		const target = realpathOrSelf(user);
 		return load.graph.modules.has(target) ? { key: loadRecordKey(load, target) } : null;
 	}
+	if (isKeyOfLoad(load, specifier)) return { key: specifier };
 	if (isNodeModuleName(specifier)) return type === null ? { boundModule: true } : null;
 	if (isBuiltinSpecifier(specifier)) return null;
 	const hostCopy = hostCopyKey(specifier);
@@ -6262,12 +6277,13 @@ function resolveImportInLoad(
 /**
  * The key of the graph file that an owned `require` from `basePath` in `load`
  * reaches, as the loader resolves a `require()` target
- * ({@link resolveExtensionCommonJsRequire}), a pinned key's plain path included.
+ * ({@link resolveExtensionCommonJsRequire}). A key the load pinned never gets
+ * here ({@link isKeyOfLoad}), and the loader splits no other specifier.
  */
 function resolveRequireInLoad(load: LegacyPiLoad, specifier: string, basePath: string): Resolved | null {
 	let target: string | null;
 	try {
-		target = resolveExtensionCommonJsRequire(splitLoadKey(specifier).sourcePath, basePath);
+		target = resolveExtensionCommonJsRequire(specifier, basePath);
 	} catch {
 		return null;
 	}
@@ -6476,8 +6492,10 @@ function registerLoadTable(load: LegacyPiLoad): void {
  * selects ({@link unownedRecordKey}), so those hooks run once, for that key;
  * after them, a path that keeps a record of its own gets it
  * ({@link serveUnownedPlainPath}). An import or `require` from a plain path
- * gets the host copy of a host-served package, the same file for either mode,
- * so the request's mode decides nothing here.
+ * gets the key itself where it names a key that a kept load made, as a
+ * re-export that {@link serveReexport} serves does, and the host copy of a
+ * host-served package, the same file for either mode, so the request's mode
+ * decides nothing here.
  */
 function installPlainTable(): void {
 	const paths = new Set<string>();
@@ -6489,7 +6507,10 @@ function installPlainTable(): void {
 		record: plainPath => unownedRecordKey(plainPath),
 		load: (plainPath, user) => user ?? serveUnownedPlainPath(servedGraphModule(plainPath)),
 		resolve: (specifier, _referrer, _type, user) => {
-			const hostCopy = user === null ? hostCopyKey(specifier) : null;
+			if (user !== null) return null;
+			const owner = servedGraphModule(specifier).load;
+			if (owner && isKeyOfLoad(owner, specifier)) return { key: specifier };
+			const hostCopy = hostCopyKey(specifier);
 			return hostCopy === null ? null : { key: hostCopy };
 		},
 	});
@@ -7670,6 +7691,15 @@ async function prepareLegacyPiLoad(
  * factories acquired by generated or opaque outside code stay native.
  * Bun's plain-path typed-import limitation outside a context remains:
  * graph-owned assets use separate native asset keys.
+ *
+ * A graph file whose real path holds `?` is keyed, shown and resolved by its
+ * real path, since Bun splits a key that a load made at its load query; an
+ * entry whose real path holds `?` is still refused. Bun's own resolve call
+ * for an import from such a file shows a user's `onResolve` hook the file's
+ * real path as importer, but the loader's own `Bun.resolveSync` calls from
+ * the file's directory, in its walk and in `table.resolve`, show the hook
+ * that directory cut at its first `?`, as Bun cuts every importer that is no
+ * key a load made.
  *
  * On a Bun build without the `bun:loader` capabilities every load is refused
  * ({@link bunLoader}). Every record of this module loads through the realm's

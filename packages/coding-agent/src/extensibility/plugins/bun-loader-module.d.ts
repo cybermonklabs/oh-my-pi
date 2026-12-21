@@ -16,6 +16,8 @@ declare module "bun:loader" {
 		| "plain-load"
 		| "call-site"
 		| "resolve-origin"
+		| "plain-record"
+		| "key-split"
 	)[];
 
 	/**
