@@ -780,9 +780,13 @@ export type RpcDeltaMessageUpdateFrame = Omit<
 	assistantMessageEvent: RpcDeltaAssistantMessageEvent;
 };
 
+/** A notice as a frame carries it: its `cause` is not enumerable, so no frame holds it. */
+export type RpcNoticeFrame = Omit<Extract<AgentSessionEvent, { type: "notice" }>, "cause">;
+
 /** Session event as written to stdout by default: message lifecycle events carry a `messageId`. */
 export type RpcAgentSessionEventFrame =
-	| Exclude<AgentSessionEvent, { type: RpcMessageEventType }>
+	| Exclude<AgentSessionEvent, { type: RpcMessageEventType | "notice" }>
+	| RpcNoticeFrame
 	| RpcMessageEventFrame;
 
 /** Every session event shape RPC mode can write, including the opt-in `messageUpdates: "delta"` projection. */

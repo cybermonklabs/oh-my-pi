@@ -28,7 +28,7 @@ import type { AgentSessionEvent } from "../session/agent-session";
 import { CONTEXT_NOTES_ENTRY_TYPE } from "../session/context-notes";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
-import { isHistoryGuardFailure } from "../session/session-history-error";
+import { markHistoryFailureReported } from "../session/session-history-error";
 import { readSessionTextFrom } from "../session/session-storage";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { type CollabFrameRefusedError, generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
@@ -1235,7 +1235,7 @@ export class CollabHost {
 			})
 			.catch(err => {
 				logger.warn("collab guest abort failed", { error: String(err) });
-				if (isHistoryGuardFailure(err))
+				if (markHistoryFailureReported(err))
 					this.#send({ t: "error", message: `abort failed: ${err.message}` }, fromPeer);
 			});
 	}

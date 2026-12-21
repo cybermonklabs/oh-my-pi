@@ -54,6 +54,7 @@ import {
 } from "../../registry/persisted-agents";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import { HistoryGuardRevokedError, SessionHistoryNotLoadedError } from "../../session/session-history-error";
 import { FileSessionStorage } from "../../session/session-storage";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
@@ -102,6 +103,14 @@ function registerSessionErrors(): void {
 	registerRpcError("SessionBusyError", message => Object.assign(new SessionBusyError("continue"), { message }));
 	// A worker's warm reviver throws it to main's lifecycle, which then revives cold.
 	registerRpcError("WarmReviveInputsMissingError", message => new WarmReviveInputsMissingError(message));
+	// A read of a session homed on a worker meets the fence or an ended guard there: main's checks of either class
+	// (`isHistoryGuardFailure`) need the class back. `pastBound`, an own field, crosses with the error's fields.
+	registerRpcError("SessionHistoryNotLoadedError", message =>
+		Object.assign(new SessionHistoryNotLoadedError(""), { message }),
+	);
+	registerRpcError("HistoryGuardRevokedError", message =>
+		Object.assign(new HistoryGuardRevokedError(""), { message }),
+	);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -155,7 +155,11 @@ import {
 	type SessionReducerWindowPlan,
 } from "./session-reducers";
 import type { SessionManager, SessionReducerBranchSnapshot } from "./session-manager";
-import { isHistoryGuardFailure, SessionHistoryNotLoadedError } from "./session-history-error";
+import {
+	isHistoryGuardFailure,
+	markHistoryFailureReported,
+	SessionHistoryNotLoadedError,
+} from "./session-history-error";
 import {
 	type HeldSettingRecord,
 	isHeldSettingRecords,
@@ -4504,6 +4508,7 @@ export class SessionTools {
 			if (!(error instanceof SessionHistoryNotLoadedError) || !error.pastBound || !digest) throw error;
 			const restore = this.#restoreInputs(digest);
 			if (!restore) throw error;
+			markHistoryFailureReported(error);
 			this.#promptApplyPlan = {
 				sessionId: this.#host.sessionManager.getSessionId(),
 				restore,
@@ -4667,6 +4672,7 @@ export class SessionTools {
 			);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			markHistoryFailureReported(error);
 			logger.warn("Stored prompt restore recall transcript unavailable", {
 				reason: "recall-unreadable",
 				label,
@@ -5032,6 +5038,7 @@ export class SessionTools {
 			return recallReducer.read(inputs.recallState, inputs.now, query).recorded[0] === true;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || !error.pastBound) throw error;
+			markHistoryFailureReported(error);
 			throw new FrozenPromptRecallPastBound(error.message, { cause: error });
 		}
 	}

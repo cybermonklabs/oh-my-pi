@@ -224,7 +224,13 @@ import {
 	SessionReducerReads,
 	sessionReducersDigest,
 } from "./session-reducers";
-import { HistoryGuardRevokedError, SessionHistoryNotLoadedError } from "./session-history-error";
+import {
+	type HistoryGuardFailure,
+	HistoryFailureLedger,
+	HistoryGuardRevokedError,
+	markHistoryFailureReported,
+	SessionHistoryNotLoadedError,
+} from "./session-history-error";
 import "./core-reducers";
 import { addEntryUsage, emptyUsageStatistics, entryUsage, taskUsageFrom, usageReducer } from "./session-usage";
 import { branchFactsReducer, type ConversationTip, type SessionFactsAnswer, sessionFactsReducer } from "./open-facts";
@@ -2209,14 +2215,22 @@ export type SessionIdCreation =
  * newest compaction on, a read of the cut that meets the fence there has the entries before the cut read, counted
  * under the fence's reason. Only those guards make one: the type is exported alone, and its private field keeps any
  * other object from passing for it. Each guard ends when its callback settles, and a read handed an ended guard throws
- * {@link HistoryGuardRevokedError}.
+ * {@link HistoryGuardRevokedError}, recorded in the ledger of the manager that made the guard.
  */
 class HistoryGuard {
 	#ended = false;
+	readonly #record: (error: HistoryGuardRevokedError) => void;
+
+	constructor(record: (error: HistoryGuardRevokedError) => void) {
+		this.#record = record;
+	}
 
 	/** Throws {@link HistoryGuardRevokedError} for `operation` once this guard's callback has settled. */
 	assertOpen(operation: string): void {
-		if (this.#ended) throw new HistoryGuardRevokedError(operation);
+		if (!this.#ended) return;
+		const error = new HistoryGuardRevokedError(operation);
+		this.#record(error);
+		throw error;
 	}
 
 	end(): void {
@@ -2225,8 +2239,8 @@ class HistoryGuard {
 }
 export type { HistoryGuard };
 
-function runGuarded<T>(read: (guard: HistoryGuard) => T): T {
-	const guard = new HistoryGuard();
+function runGuarded<T>(read: (guard: HistoryGuard) => T, record: (error: HistoryGuardRevokedError) => void): T {
+	const guard = new HistoryGuard(record);
 	try {
 		return read(guard);
 	} finally {
@@ -6775,7 +6789,9 @@ export class SessionManager {
 		const hits = SessionManager.historyFenceHits;
 		hits.total++;
 		hits.byOperation[operation] = (hits.byOperation[operation] ?? 0) + 1;
-		throw error ?? new SessionHistoryNotLoadedError(operation);
+		const failure = error ?? new SessionHistoryNotLoadedError(operation);
+		this.#recordHistoryFailure("a read past the history fence", failure);
+		throw failure;
 	}
 
 	/** {@link #fence} for `operation` while {@link #history} is not loaded. */
@@ -6785,6 +6801,31 @@ export class SessionManager {
 
 	/** The fence every path walk of a session read from its newest compaction on meets at the cut. */
 	readonly #pathFence: PathFence = { crossed: () => this.#fence("walk a branch past the newest compaction's cut") };
+
+	/** The guard failures this manager threw, until a turn's end or the close sends those no route delivered. */
+	readonly #historyFailures = new HistoryFailureLedger();
+	/** Set by {@link close}: a failure thrown after it goes to the sink once its catch has had its turn. */
+	#historyFailuresOwnerEnded = false;
+	readonly #recordRevokedGuard = (error: HistoryGuardRevokedError): void =>
+		this.#recordHistoryFailure("a read on an ended history guard", error);
+
+	#recordHistoryFailure(where: string, error: HistoryGuardFailure): void {
+		this.#historyFailures.record(`Session ${this.#sessionId}: ${where}`, error);
+		if (this.#historyFailuresOwnerEnded) this.#historyFailures.flushSettled();
+	}
+
+	/**
+	 * At the end of a turn: one macrotask from now, sends each guard failure this manager threw so far that no route
+	 * delivered to the process's sink ({@link HistoryFailureLedger.flushSettled}), and forgets them.
+	 */
+	reportUndeliveredHistoryFailures(): void {
+		this.#historyFailures.flushSettled();
+	}
+
+	/** Sends each guard failure this manager threw that no route delivered to the process's sink now, and forgets all. */
+	flushHistoryFailures(): void {
+		this.#historyFailures.flush();
+	}
 
 	/**
 	 * The ids a new entry must not take: the loaded entries', the origins their copies name (the usage totals counted
@@ -7980,11 +8021,12 @@ export class SessionManager {
 	 */
 	async withHistory<T>(read: (guard: HistoryGuard) => T): Promise<T> {
 		try {
-			return runGuarded(read);
+			return runGuarded(read, this.#recordRevokedGuard);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw error;
+			markHistoryFailureReported(error);
 			await this.loadHistory(error.message);
-			return runGuarded(read);
+			return runGuarded(read, this.#recordRevokedGuard);
 		}
 	}
 
@@ -7995,7 +8037,7 @@ export class SessionManager {
 	 */
 	async withHistoryAsync<T>(read: (guard: HistoryGuard) => Promise<T>): Promise<T> {
 		for (;;) {
-			const guard = new HistoryGuard();
+			const guard = new HistoryGuard(this.#recordRevokedGuard);
 			let failure: unknown;
 			try {
 				return await read(guard);
@@ -8005,6 +8047,7 @@ export class SessionManager {
 				guard.end();
 			}
 			if (!(failure instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw failure;
+			markHistoryFailureReported(failure);
 			await this.loadHistory(failure.message);
 		}
 	}
@@ -8021,13 +8064,14 @@ export class SessionManager {
 	): Promise<T> {
 		let reason: string | undefined;
 		try {
-			reason = runGuarded(prepare);
+			reason = runGuarded(prepare, this.#recordRevokedGuard);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw error;
+			markHistoryFailureReported(error);
 			reason = error.message;
 		}
 		if (reason !== undefined && !this.isHistoryLoaded()) await this.loadHistory(reason);
-		return runGuarded(write);
+		return runGuarded(write, this.#recordRevokedGuard);
 	}
 
 	/**
@@ -9785,9 +9829,19 @@ export class SessionManager {
 	 * to settle first. A close that rejects while the store refuses this
 	 * session's writes keeps the transcript (see {@link #hold}); a close that
 	 * lands sends the sessions the same store refused and waits for those
-	 * sends (see {@link #sendRefusedSessions}).
+	 * sends (see {@link #sendRefusedSessions}). Then, landed or not, each guard failure this manager threw that no
+	 * route delivered goes to the process's sink ({@link HistoryFailureLedger}), as does any thrown after the close.
 	 */
 	async close(): Promise<void> {
+		try {
+			await this.#close();
+		} finally {
+			this.#historyFailuresOwnerEnded = true;
+			this.#historyFailures.flush();
+		}
+	}
+
+	async #close(): Promise<void> {
 		this.#closes++;
 		await this.#pendingDrop?.settled.promise;
 		if (this.#scopeLoad) await this.#scopeSettled();
@@ -10560,6 +10614,7 @@ export class SessionManager {
 			plan = planOf(state, query);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			markHistoryFailureReported(error);
 			return this.#memoryReducerFallback(
 				reducer,
 				query,
@@ -10586,6 +10641,7 @@ export class SessionManager {
 				return reducer.read(state, now, query, read, this.#streamEntries);
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+				markHistoryFailureReported(error);
 				return this.#memoryReducerFallback(
 					reducer,
 					query,
@@ -10757,6 +10813,7 @@ export class SessionManager {
 			} catch (error) {
 				if (error instanceof ReducerStreamMismatch) return fallback(error);
 				if (error instanceof SessionHistoryNotLoadedError && !this.#storage.readChunks) {
+					markHistoryFailureReported(error);
 					return fallback({ kind: "capability", reason: "storage lacks a chunked read from an offset" });
 				}
 				throw error;
@@ -10786,6 +10843,7 @@ export class SessionManager {
 			return answer;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			markHistoryFailureReported(error);
 			return fallback(error);
 		}
 	}
@@ -11219,6 +11277,7 @@ export class SessionManager {
 		operation: string,
 	): Promise<Answer> {
 		if (!refusal.pastBound) throw refusal;
+		markHistoryFailureReported(refusal);
 		const history = snapshot.history;
 		const current = () =>
 			snapshot.provenance === this.#journalProvenance &&
@@ -13822,7 +13881,10 @@ export class SessionManager {
 				header.id,
 			);
 		} catch (error) {
-			if (error instanceof SessionHistoryNotLoadedError) return undefined;
+			if (error instanceof SessionHistoryNotLoadedError) {
+				markHistoryFailureReported(error);
+				return undefined;
+			}
 			throw error;
 		}
 		return {

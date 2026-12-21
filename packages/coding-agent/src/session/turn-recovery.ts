@@ -118,6 +118,7 @@ import type { SessionEntry } from "./session-entries";
 import {
 	type HistoryGuardRevokedError,
 	isHistoryGuardFailure,
+	markHistoryFailureReported,
 	SessionHistoryNotLoadedError,
 } from "./session-history-error";
 import type { HistoryGuard, SessionManager } from "./session-manager";
@@ -1536,6 +1537,7 @@ export class TurnRecovery {
 			return read();
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || manager.isHistoryLoaded?.() !== false) throw error;
+			markHistoryFailureReported(error);
 			const sessionId = manager.getSessionId();
 			await manager.loadHistory(error.message);
 			if (this.#host.sessionManager !== manager || manager.getSessionId() !== sessionId || !current()) {

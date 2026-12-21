@@ -483,7 +483,7 @@ export class RpcGoalController {
 	#reportError(error: unknown): void {
 		reportControllerError(error);
 		if (isHistoryGuardFailure(error)) {
-			this.#session.emitNotice("error", `RPC goal controller failed: ${error.message}`, "goal");
+			this.#session.emitNotice("error", `RPC goal controller failed: ${error.message}`, "goal", error);
 		}
 	}
 }

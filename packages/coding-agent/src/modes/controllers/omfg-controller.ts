@@ -4,7 +4,7 @@ import { invalidate as invalidateCapabilityCache } from "../../capability";
 import type { Rule } from "../../capability/rule";
 import omfgUserPrompt from "../../prompts/system/omfg-user.md" with { type: "text" };
 import { TtsrToolInspector } from "../../session/ttsr-outputs";
-import { isHistoryGuardFailure } from "../../session/session-history-error";
+import { isHistoryGuardFailure, markHistoryFailureReported } from "../../session/session-history-error";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { OmfgPanelComponent } from "@oh-my-pi/pi-tui/overlays/omfg-panel";
 import type { InteractiveModeContext } from "../types";
@@ -134,6 +134,7 @@ export class OmfgController {
 				isHistoryGuardFailure(error) &&
 				(!this.#isActiveRequest(request) || request.abortController.signal.aborted)
 			) {
+				markHistoryFailureReported(error);
 				this.ctx.showError(error.message);
 			}
 			if (!this.#isActiveRequest(request)) {
@@ -144,6 +145,7 @@ export class OmfgController {
 				return;
 			}
 			request.component.markError(error instanceof Error ? error.message : String(error));
+			markHistoryFailureReported(error);
 		}
 	}
 

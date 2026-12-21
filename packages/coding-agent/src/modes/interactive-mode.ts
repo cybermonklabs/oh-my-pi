@@ -173,7 +173,11 @@ import type { ResolveContext } from "../internal-urls/index";
 import { modelMentionChipLabel, shiftImageMarkers } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
 import { formatQueueShorthand } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import { isTranscriptEntry, type SessionContext } from "../session/session-context";
-import { isHistoryGuardFailure, SessionHistoryNotLoadedError } from "../session/session-history-error";
+import {
+	markHistoryFailureReported,
+	SessionHistoryNotLoadedError,
+	setOrphanedHistoryFailureSink,
+} from "../session/session-history-error";
 import type { SessionManager } from "../session/session-manager";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import type { RefreshSkillsOptions } from "../session/session-tools";
@@ -1844,6 +1848,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Extension-registered provider factories, applied in registration order (#4919). */
 	#autocompleteProviderFactories: AutocompleteProviderFactory[] = [];
 	#cleanupUnsubscribe?: () => void;
+	#restoreHistoryFailureSink?: () => void;
 	#signalTeardown?: SessionTeardown;
 	readonly #version: string;
 	/** Header components below the config warnings + welcome (the startup changelog), retained so a live config-warning change can rebuild the header (#10048). */
@@ -2548,6 +2553,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		// behind the approval mutex must prompt on a live signal, not a dead one.
 		this.#dialogLifetime.abort();
 		this.#dialogLifetime = new AbortController();
+		// A guard failure whose owner has ended (a subagent's, a disposed session's, one no route delivered) shows here.
+		this.#restoreHistoryFailureSink?.();
+		this.#restoreHistoryFailureSink = setOrphanedHistoryFailureSink((work, error) =>
+			this.showError(`${work} failed: ${error.message}`),
+		);
 
 		this.keybindings = logger.time("InteractiveMode.init:keybindings", () => KeybindingsManager.create());
 		// Before first paint, so hints the user already learned never flash on.
@@ -5410,6 +5420,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				: getTodoHudVisibility(owner.sessionManager.getBranch(), phases);
 		} catch (error) {
 			if (!manager || !(error instanceof SessionHistoryNotLoadedError)) throw error;
+			markHistoryFailureReported(error);
 			const generation = this.#todoAutoClearGeneration;
 			return manager.loadHistory(error.message).then(
 				() => {
@@ -6510,7 +6521,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				try {
 					await this.#restorePlanPreviousModel(planModeModelState);
 				} catch (rollbackError) {
-					if (isHistoryGuardFailure(rollbackError)) this.showError(rollbackError.message);
+					if (markHistoryFailureReported(rollbackError)) this.showError(rollbackError.message);
 					logger.warn("Failed to restore plan model after plan exit failure", {
 						error: String(rollbackError),
 					});
@@ -8520,6 +8531,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#cleanupUnsubscribe) {
 			this.#cleanupUnsubscribe();
 		}
+		this.#restoreHistoryFailureSink?.();
+		this.#restoreHistoryFailureSink = undefined;
 		// Clear the process-global consent handler so it doesn't outlive this
 		// InteractiveMode instance (e.g. test harnesses, headless re-init).
 		setAutoQaConsentHandler(null, null);
@@ -10242,6 +10255,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			} catch (error) {
 				// A read past the to-do reducer's bound: the read after the settle below reads the older entries first.
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+				markHistoryFailureReported(error);
 			}
 			if (data) {
 				try {

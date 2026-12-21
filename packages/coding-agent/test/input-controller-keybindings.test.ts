@@ -440,6 +440,38 @@ describe("InputController keybinding setup", () => {
 		},
 	);
 
+	// If this regresses, /retry shows every error it meets, where an ordinary one reached its caller before.
+	it("rethrows an ordinary retry failure instead of showing it", async () => {
+		const { InputController, ctx, spies } = await createContext();
+		spies.retry.mockRejectedValueOnce(new Error("provider down"));
+		const controller = new InputController(ctx);
+
+		await expect(controller.handleRetry()).rejects.toThrow("provider down");
+		expect(spies.showError).not.toHaveBeenCalled();
+	});
+
+	// If this regresses, a plan exit whose rollback meets the fence or an ended guard rejects with no observer: fatal.
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"shows %p when the plan-mode key's toggle fails",
+		async GuardError => {
+			const { InputController, ctx, customHandlers, setKeybinding, spies } = await createContext();
+			setKeybinding("app.plan.toggle", ["ctrl+y"]);
+			const error = new GuardError("restore the plan's previous model");
+			(ctx.handlePlanModeCommand as Mock<InteractiveModeContext["handlePlanModeCommand"]>).mockRejectedValueOnce(
+				error,
+			);
+			const controller = new InputController(ctx);
+			controller.setupKeyHandlers();
+
+			customHandlers.get("ctrl+y")?.();
+			await Promise.resolve();
+			await Promise.resolve();
+
+			expect(ctx.handlePlanModeCommand).toHaveBeenCalledTimes(1);
+			expect(spies.showError).toHaveBeenCalledWith(error.message);
+		},
+	);
+
 	it("retries the focused view session instead of the main session", async () => {
 		const { InputController, ctx, editor, spies } = await createContext();
 		const focusedRetry = vi.fn(async () => true);

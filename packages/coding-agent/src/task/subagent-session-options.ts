@@ -478,7 +478,8 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 		initializeExtensions(session, {
 			reportSendError: (action, err) => {
 				const { message } = err;
-				if (isHistoryGuardFailure(err)) session.emitNotice("error", `Extension send failed: ${message}`, action);
+				if (isHistoryGuardFailure(err))
+					session.emitNotice("error", `Extension send failed: ${message}`, action, err);
 				else logger.error("Extension send failed", { action, error: message });
 			},
 			reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),

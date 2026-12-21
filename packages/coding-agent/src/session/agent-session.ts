@@ -4571,7 +4571,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			memoryBackendSession: () => this,
 			emitSessionEvent: (event, options) => this.#emitSessionEvent(event, options),
-			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
+			emitNotice: (level, message, source, cause) => this.emitNotice(level, message, source, cause),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			scheduleCompactionContinuation: options => this.#scheduleCompactionContinuation(options),
 			hasDrainableQueuedMessages: () => this.#hasDrainableQueuedMessages(),
@@ -6285,10 +6285,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * Notices are NOT added to agent state and never reach the LLM — use this
 	 * for out-of-band conditions the user should see but the model shouldn't
-	 * react to (e.g. background queue flush failures).
+	 * react to (e.g. background queue flush failures). `cause`, the error the
+	 * notice reports, rides on the event unenumerated: the host that delivers
+	 * the notice marks a history-guard failure there reported.
 	 */
-	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void {
-		this.#emit({ type: "notice", level, message, source });
+	emitNotice(level: "info" | "warning" | "error", message: string, source?: string, cause?: unknown): void {
+		const event: Extract<AgentSessionEvent, { type: "notice" }> = { type: "notice", level, message, source };
+		if (cause !== undefined) Object.defineProperty(event, "cause", { value: cause });
+		this.#emit(event);
 	}
 
 	#recordToolExecutionStart(event: Extract<AgentEvent, { type: "tool_execution_start" }>): void {
@@ -6614,7 +6618,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// surface keeps showing a working turn that will never finish.
 			const message = toError(error).message;
 			logger.error("agent_end maintenance failed", { error: message });
-			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
+			this.emitNotice(
+				isHistoryGuardFailure(error) ? "error" : "warning",
+				`Post-turn maintenance failed: ${message}`,
+				"agent-end",
+				error,
+			);
 			if (!this.#settledAgentEnds.has(event)) {
 				// A superseded end keeps its own copy; the live array may hold the newer run's messages.
 				const messages = this.#ownsLiveHistory(stopState, promptSequence)
@@ -6638,6 +6647,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resolve();
 			// This turn's end is published: an end it held open settles if nothing else owes it.
 			this.#settleCancelledContinuation();
+			// The turn's routes have had their turn: a guard failure none delivered goes to the process's sink.
+			this.sessionManager.reportUndeliveredHistoryFailures?.();
 		}
 	};
 
@@ -8175,10 +8186,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * No caller receives the failure of `work` (a task or a continuation a prompt leaves behind, a write chained on the
 	 * persistence tail, a title request, a mode reconcile that must not undo the transition it follows), so a fence or an
-	 * ended guard it meets is reported as the error it is.
+	 * ended guard it meets goes out as an error notice whose `cause` it is; the host that delivers the notice marks it.
 	 */
 	#reportDetachedHistoryFailure(work: string, error: SessionHistoryNotLoadedError | HistoryGuardRevokedError): void {
-		this.emitNotice("error", `${work} failed: ${error.message}`, "session");
+		this.emitNotice("error", `${work} failed: ${error.message}`, "session", error);
 	}
 
 	#skipAgentContinue(reason: AgentContinueSkipReason, request: ScheduledAgentContinueRequest): void {
@@ -8206,10 +8217,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#skipAgentContinue("should-continue-false", request);
 		} else if (outcome.status === "failed") {
 			this.#recordDroppedContinuation(request.stopState, request.generation);
-			if (request.options.onError) request.options.onError(outcome.error);
-			else if (isHistoryGuardFailure(outcome.error)) {
+			// An `onError` (the queued-message drain's) handles the drop, not the error: the error is reported either way.
+			if (isHistoryGuardFailure(outcome.error)) {
 				this.#reportDetachedHistoryFailure("Work after the turn", outcome.error);
 			}
+			request.options.onError?.(outcome.error);
 		}
 	}
 
@@ -10226,7 +10238,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// too for a caller that disposes without the wrapper's `beginDispose`.
 		this.#settledEverything = true;
 		if (!this.#disposeCall) {
-			this.#disposeCall = this.#doDispose(options);
+			// The session's close flushed its manager's guard failures; this sends those thrown during the rest of teardown.
+			this.#disposeCall = this.#doDispose(options).finally(() => this.sessionManager.flushHistoryFailures?.());
 			this.#disposeAsked.resolve({ call: this.#disposeCall });
 		}
 		return this.#disposeCall;
@@ -14177,6 +14190,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 								"error",
 								`Prewalk: could not restore ${previousModel.provider}/${previousModel.id}: ${error.message}`,
 								"prewalk",
+								error,
 							);
 							return;
 						}
@@ -14874,7 +14888,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#extensionRunner.runScoped(() => command.handler(args, ctx));
 			return "ran";
 		} catch (err) {
-			// Emit error via extension runner
+			// The prompt's own route reports a fence or an ended guard: an extension error has no listener in ACP.
+			if (isHistoryGuardFailure(err)) throw err;
 			this.#extensionRunner.emitError({
 				extensionPath: `command:${commandName}`,
 				event: "command",
@@ -15019,7 +15034,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// If void/undefined, command handled everything
 			return result ?? "";
 		} catch (err) {
-			// Emit error via extension runner
+			if (isHistoryGuardFailure(err)) throw err;
 			if (this.#extensionRunner) {
 				this.#extensionRunner.emitError({
 					extensionPath: `custom-command:${commandName}`,

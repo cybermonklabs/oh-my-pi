@@ -27,7 +27,7 @@ import {
 	MNEMOPI_RETAIN_CURSOR_ENTRY_TYPE,
 	readMemoryTranscript,
 } from "../hindsight/memory-transcript";
-import { SessionHistoryNotLoadedError } from "../session/session-history-error";
+import { markHistoryFailureReported, SessionHistoryNotLoadedError } from "../session/session-history-error";
 import {
 	firstTurnRecallPastBound,
 	type MemoryRecallChangesDetails,
@@ -829,6 +829,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			persisted = manager.readReducer(recallReducer, { scope }).persisted;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			markHistoryFailureReported(error);
 			if (!(await this.#loadRecallHistory(manager, recallReducer))) return undefined;
 			persisted = manager.readReducer(recallReducer, { scope }).persisted;
 		}
@@ -855,6 +856,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			history = await withLoopPhase("mnemopi.recall", () => readMemoryTranscript(manager, recallTurns));
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			markHistoryFailureReported(error);
 			if (!(await this.#loadRecallHistory(manager, memoryTranscriptReducer))) return undefined;
 			history = await withLoopPhase("mnemopi.recall", () => readMemoryTranscript(manager, recallTurns));
 		}
@@ -939,6 +941,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				return forced || turns - this.lastRetainedTurn >= this.config.retainEveryNTurns;
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+				markHistoryFailureReported(error);
 				return true;
 			}
 		});
@@ -1084,6 +1087,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			persisted = manager.readReducer(recallReducer, { scope }, now).persisted;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			markHistoryFailureReported(error);
 			branch = manager.captureReducerBranch(entry => entry);
 			const refusal = firstTurnRecallPastBound("Mnemopi", recallReducer);
 			persisted = (await manager.readReducerBranchFallback(recallReducer, { scope }, branch, now, refusal, "memory"))
@@ -1113,6 +1117,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 					read = await withLoopPhase("mnemopi.recall", () => readMemoryTranscript(manager, recallTurns));
 				} catch (error) {
 					if (!(error instanceof SessionHistoryNotLoadedError) || !snapshot) throw error;
+					markHistoryFailureReported(error);
 					read = await readSnapshot(snapshot);
 				}
 			}

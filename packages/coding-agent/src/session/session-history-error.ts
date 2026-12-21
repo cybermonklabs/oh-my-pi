@@ -58,8 +58,10 @@ const writeToStderr: HistoryFailureSink = (work, error) => {
 let orphanedFailureSink: HistoryFailureSink = writeToStderr;
 
 /**
- * Records that `error` reached a route that reports it (an error notice, a client error, a rejected caller promise,
- * a failed result), so the ledger's flush does not send it to the sink again. Answers whether it is a guard failure.
+ * Records that a route delivered `error` (shown in the TUI, written to stderr, sent as an RPC or ACP frame to a live
+ * client), or that a catch answered it as its own mechanism (a read of the older entries and a retry), so the ledger's
+ * flush does not send it to the sink. Emitting a notice or an event no host delivers does not count. Answers whether
+ * it is a guard failure.
  */
 export function markHistoryFailureReported(error: unknown): error is HistoryGuardFailure {
 	if (!isHistoryGuardFailure(error)) return false;
@@ -92,8 +94,8 @@ export function reportOrphanedHistoryFailure(work: string, error: HistoryGuardFa
 
 /**
  * Watches `promise`, which a race, a timeout, a disposal or a caller that does not await it can abandon: a guard
- * failure it settles with goes to `report`, whose route marks it reported; any other rejection of `work` is logged.
- * The promise and its awaiters are unchanged.
+ * failure it settles with goes to `report`, which marks it where it delivers it; any other rejection is logged as
+ * `work`'s failure. The promise and its awaiters are unchanged.
  */
 export function observeHistoryFailure(
 	promise: PromiseLike<unknown>,
@@ -101,28 +103,63 @@ export function observeHistoryFailure(
 	report: (error: HistoryGuardFailure) => void,
 ): void {
 	void Promise.resolve(promise).catch((error: unknown) => {
-		if (isHistoryGuardFailure(error)) {
-			report(error);
-			return;
-		}
-		logger.warn(`${work} failed`, { error: error instanceof Error ? error.message : String(error) });
+		if (isHistoryGuardFailure(error)) report(error);
+		else logger.warn(`${work} failed`, { error: String(error) });
 	});
+}
+
+/**
+ * The guard failures one session manager threw, each with where it was thrown, until a flush: a flush sends each one
+ * no route delivered ({@link markHistoryFailureReported}) to the process's sink and forgets every one it read. A catch
+ * that swallows a failure at a site nobody listed then costs a late report, never a lost one.
+ */
+export class HistoryFailureLedger {
+	readonly #failures = new Map<HistoryGuardFailure, string>();
+
+	record(work: string, error: HistoryGuardFailure): void {
+		if (!this.#failures.has(error)) this.#failures.set(error, work);
+	}
+
+	/** Sends every recorded failure no route delivered to the sink, now. */
+	flush(): void {
+		for (const [error, work] of this.#failures) this.#send(error, work);
+	}
+
+	/**
+	 * {@link flush} of the failures recorded so far, one macrotask later, so a catch still unwinding toward the route
+	 * that delivers one has marked it. A failure recorded meanwhile waits for the next flush.
+	 */
+	flushSettled(): void {
+		if (this.#failures.size === 0) return;
+		const due = [...this.#failures.keys()];
+		setImmediate(() => {
+			for (const error of due) {
+				const work = this.#failures.get(error);
+				if (work !== undefined) this.#send(error, work);
+			}
+		});
+	}
+
+	#send(error: HistoryGuardFailure, work: string): void {
+		this.#failures.delete(error);
+		if (!reportedFailures.has(error)) reportOrphanedHistoryFailure(work, error);
+	}
 }
 
 /** The two members of a session {@link abortDetached} calls. */
 interface DetachedAbortSession<Options> {
 	abort(options?: Options): Promise<void>;
-	emitNotice(level: "error", message: string, source?: string): void;
+	emitNotice(level: "error", message: string, source?: string, cause?: unknown): void;
 }
 
 /**
  * Aborts `session` for a caller that cannot receive the abort's result (an `abort()` whose contract returns nothing,
- * a key handler): a fence or an ended guard the abort meets is reported as the error it is; any other failure rejects
- * the returned promise, as the abort's does.
+ * a key handler): a fence or an ended guard the abort meets goes out as an error notice whose `cause` it is, which the
+ * host that delivers the notice marks reported; any other failure rejects the returned promise, as the abort's does.
  */
 export function abortDetached<Options>(session: DetachedAbortSession<Options>, options?: Options): Promise<void> {
 	return session.abort(options).catch((error: unknown) => {
-		if (!markHistoryFailureReported(error)) throw error;
-		session.emitNotice("error", `Aborting the turn failed: ${error.message}`, "session");
+		if (!isHistoryGuardFailure(error)) throw error;
+		session.emitNotice("error", `Aborting the turn failed: ${error.message}`, "session", error);
 	});
 }

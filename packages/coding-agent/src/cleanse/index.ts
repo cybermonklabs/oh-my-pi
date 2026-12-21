@@ -17,7 +17,7 @@ import {
 } from "./checkers";
 import { runCleanseLoop } from "./loop";
 import type { CleanseCommandResult, CleanseDiagnosticReport, CleanseLoopResult } from "./types";
-import { isHistoryGuardFailure } from "../session/session-history-error";
+import { isHistoryGuardFailure, markHistoryFailureReported } from "../session/session-history-error";
 
 const DEFAULT_MODEL = "@smol";
 const DISPLAY_FILE_LIMIT = 50;
@@ -254,7 +254,10 @@ export async function runCleanseCommand(options: CleanseCommandOptions = {}): Pr
 	const ui: CleanseRunUi = {
 		board: createCleanseStatusBoard(),
 		print: text => process.stdout.write(`${text}\n`),
-		printError: text => process.stderr.write(`${text}\n`),
+		printError: (text, cause) => {
+			process.stderr.write(`${text}\n`);
+			markHistoryFailureReported(cause);
+		},
 		pickTarget: interactive ? pickCleanseTarget : undefined,
 		promptRequest: interactive ? promptCleanseRequest : undefined,
 	};

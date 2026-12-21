@@ -18,7 +18,7 @@ import {
 	getBtwLatestTurn,
 } from "../../session/btw-history";
 import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "../../session/btw-turn";
-import { isHistoryGuardFailure } from "../../session/session-history-error";
+import { markHistoryFailureReported } from "../../session/session-history-error";
 import type { RpcBtwDeltaFrame, RpcBtwHistoryRecord, RpcBtwRecordFrame } from "./rpc-types";
 
 type RpcBtwOutputFrame =
@@ -238,7 +238,8 @@ export class RpcBtwController {
 			});
 			this.#finish(running, { answer: replyText, status: "complete", updatedAt: Date.now() }, notices);
 		} catch (error) {
-			if (isHistoryGuardFailure(error) && this.#running !== running) {
+			// A frame below carries it to the client: this notice once the run is no longer current, else its record.
+			if (markHistoryFailureReported(error) && this.#running !== running) {
 				this.#output({
 					type: "notice",
 					level: "error",

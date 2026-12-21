@@ -94,7 +94,17 @@ export type AgentSessionEvent =
 	| { type: "todo_reminder"; todos: TodoItem[]; attempt: number; maxAttempts: number }
 	| { type: "todo_auto_clear" }
 	| { type: "irc_message"; message: CustomMessage }
-	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
+	| {
+			type: "notice";
+			level: "info" | "warning" | "error";
+			message: string;
+			source?: string;
+			/**
+			 * The error the notice reports, non-enumerable so no frame or JSON line carries it. A host that delivers the
+			 * notice marks a history-guard failure here reported (`markHistoryFailureReported`).
+			 */
+			readonly cause?: unknown;
+	  }
 	| {
 			type: "thinking_level_changed";
 			thinkingLevel: ThinkingLevel | undefined;

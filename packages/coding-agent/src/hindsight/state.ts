@@ -14,7 +14,7 @@ import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionEntry, SessionMessageEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
-import { SessionHistoryNotLoadedError } from "../session/session-history-error";
+import { markHistoryFailureReported, SessionHistoryNotLoadedError } from "../session/session-history-error";
 import { SessionReducerWindowCache } from "../session/session-reducers";
 import type { BasePromptRebuildOptions } from "../session/session-tools";
 import { resolveEditMode } from "../utils/edit-mode";
@@ -775,6 +775,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			if (start > 0) return this.#retainFrom(source, entries, from, start, forced, read.userTurns, true);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			markHistoryFailureReported(error);
 		}
 		const ownership = { headerId: sessionManager.getHeader()?.id, sessionFile: sessionManager.getSessionFile() };
 		const full = await sessionManager.readFullRetentionMessages();
@@ -941,6 +942,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			if (userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns) return;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			markHistoryFailureReported(error);
 		}
 		if (this.config.retainMode === "last-turn") {
 			await this.#retainSinceMarker(false);
@@ -1893,6 +1895,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			persisted = manager.readReducer(recallReducer, { scope }).persisted;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			markHistoryFailureReported(error);
 			if (!(await this.#loadRecallHistory(manager, recallReducer))) return undefined;
 			persisted = manager.readReducer(recallReducer, { scope }).persisted;
 		}
@@ -1915,6 +1918,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				history = (await readMemoryTranscript(manager, recallTurns)).recallMessages!;
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+				markHistoryFailureReported(error);
 				if (!(await this.#loadRecallHistory(manager, memoryTranscriptReducer))) return undefined;
 				history = (await readMemoryTranscript(manager, recallTurns)).recallMessages!;
 			}

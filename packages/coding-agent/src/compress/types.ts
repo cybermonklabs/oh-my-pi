@@ -26,8 +26,11 @@ export interface CompressMetrics {
 	ratio: number;
 }
 
-/** Why a run ended. `stalled` means the agent neither resubmitted nor approved. */
-export type CompressStatus = "approved" | "unapproved" | "stalled" | "cancelled";
+/**
+ * Why a run ended. `stalled` means the agent neither resubmitted nor approved; `failed`, that its session met a
+ * history-guard failure (a read past the history fence, or an ended guard), which is never a cancellation.
+ */
+export type CompressStatus = "approved" | "unapproved" | "stalled" | "cancelled" | "failed";
 
 /** Observable completion state for one compressed file. */
 export interface CompressFileResult {

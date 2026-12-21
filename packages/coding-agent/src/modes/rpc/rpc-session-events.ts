@@ -4,6 +4,7 @@
  */
 import type { AssistantMessage, AssistantMessageEvent } from "@oh-my-pi/pi-ai";
 import type { AgentSessionEvent } from "../../session/agent-session";
+import { markHistoryFailureReported } from "../../session/session-history-error";
 import type {
 	RpcAgentSessionEventFrame,
 	RpcDeltaAssistantMessageEvent,
@@ -110,6 +111,7 @@ export class RpcSessionEventForwarder {
 			return;
 		}
 		this.#output(frame);
+		if (event.type === "notice") markHistoryFailureReported(event.cause);
 	}
 
 	#stamp(event: AgentSessionEvent): RpcAgentSessionEventFrame {

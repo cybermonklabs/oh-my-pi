@@ -51,7 +51,7 @@ import { openLocalFileInEditor } from "../local-file-editor";
 import { AgentRegistry } from "../../registry/agent-registry";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
-import { abortDetached } from "../../session/session-history-error";
+import { abortDetached, markHistoryFailureReported } from "../../session/session-history-error";
 import { PINNED_HUD_TOGGLE_ID } from "../../task/output-manager";
 import { pickRecentFocusableAgentId } from "./session-focus-controller";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
@@ -753,7 +753,9 @@ export class InputController {
 		this.registerExtensionShortcuts();
 		const planModeKeys = this.ctx.keybindings.getKeys("app.plan.toggle");
 		for (const key of planModeKeys) {
-			this.ctx.editor.setCustomKeyHandler(key, () => void this.ctx.handlePlanModeCommand());
+			this.ctx.editor.setCustomKeyHandler(key, () => {
+				void this.ctx.handlePlanModeCommand().catch((error: unknown) => this.#showHistoryFailure(error));
+			});
 		}
 
 		for (const key of this.ctx.keybindings.getKeys("app.session.new")) {
@@ -1976,8 +1978,17 @@ export class InputController {
 				this.ctx.showStatus("Nothing to retry");
 			}
 		} catch (error) {
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			this.#showHistoryFailure(error);
 		}
+	}
+
+	/**
+	 * A fire-and-forget action's caller cannot show its failure: a fence or an ended guard is shown, and marked
+	 * delivered; any other error is rethrown, as the action would throw it.
+	 */
+	#showHistoryFailure(error: unknown): void {
+		if (!markHistoryFailureReported(error)) throw error;
+		this.ctx.showError(error.message);
 	}
 
 	/**
@@ -2396,7 +2407,7 @@ export class InputController {
 		try {
 			await dispatch();
 		} catch (error) {
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			this.#showHistoryFailure(error);
 		} finally {
 			this.#submissionDispatches.delete(done.promise);
 			done.resolve();

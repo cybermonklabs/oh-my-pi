@@ -76,6 +76,8 @@ describe("async speculative compaction", () => {
 	let maintenance: SessionMaintenance;
 	let agent: Agent;
 	let events: string[];
+	/** The automatic compaction end events the passes emitted, as emitted. */
+	let compactionEnds: object[];
 
 	function appendSummarizableConversation(): void {
 		const text = "conversation ".repeat(8_000);
@@ -153,6 +155,7 @@ describe("async speculative compaction", () => {
 			memoryBackendSession: () => undefined,
 			emitSessionEvent: async (event: { type: string }) => {
 				events.push(event.type);
+				if (event.type === "auto_compaction_end") compactionEnds.push(event);
 			},
 			emitNotice: () => {},
 			scheduleAgentContinue: () => {},
@@ -226,6 +229,7 @@ describe("async speculative compaction", () => {
 		model = defaultModel;
 		sessionManager = SessionManager.inMemory();
 		events = [];
+		compactionEnds = [];
 		appendSummarizableConversation();
 		maintenance = createMaintenance();
 	});
@@ -1511,8 +1515,9 @@ describe("async speculative compaction", () => {
 			expect(notices).toEqual([]);
 		});
 
-		// If this regresses, a threshold pass moves on to snapcompact and commits its archive.
-		it("fails an automatic compaction with it, trying no other method", async () => {
+		// If this regresses, a threshold pass moves on to snapcompact and commits its archive; or its end event shows
+		// the error its caller reports again ("Post-turn maintenance failed"), so the person sees it twice.
+		it("fails an automatic compaction with it, trying no other method, and ends the pass without showing it", async () => {
 			maintenance = createMaintenance({
 				methodOrder: ["soft", "snapcompact"],
 				host: { chooseSideRoute: failingSideRoute, emitNotice },
@@ -1524,7 +1529,9 @@ describe("async speculative compaction", () => {
 			).rejects.toBe(error);
 			expect(sideRouteChoices).toBe(1);
 			expect(snapcompact).not.toHaveBeenCalled();
-			expect(events.filter(type => type === "auto_compaction_end")).toHaveLength(1);
+			expect(compactionEnds).toHaveLength(1);
+			expect(compactionEnds[0]).toMatchObject({ result: undefined, aborted: false, willRetry: false });
+			expect("errorMessage" in compactionEnds[0]!).toBe(false);
 		});
 
 		// If this regresses, a pass aborted while its side-route choice fails ends as a cancelled pass with no result.

@@ -294,7 +294,12 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 			options.onEstimate(estimate, assistantMessage.usage?.cost?.total ?? 0);
 		} catch (error) {
 			if (isHistoryGuardFailure(error)) {
-				session.emitNotice("error", `Subagent completion probe failed: ${error.message}`, "task-completion-probe");
+				session.emitNotice(
+					"error",
+					`Subagent completion probe failed: ${error.message}`,
+					"task-completion-probe",
+					error,
+				);
 				return;
 			}
 			if (!signal.aborted) {

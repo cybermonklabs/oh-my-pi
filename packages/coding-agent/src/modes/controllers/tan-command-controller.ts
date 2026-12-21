@@ -11,6 +11,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
 import * as sdk from "../../sdk";
 import type { AgentSession } from "../../session/agent-session";
 import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE } from "../../session/messages";
+import { markHistoryFailureReported, observeHistoryFailure } from "../../session/session-history-error";
 import { isHiddenUserCompanion } from "../../session/queued-messages";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
@@ -277,7 +278,11 @@ export class TanCommandController {
 							spawns,
 						});
 						const abortClone = () => {
-							void clone?.abort();
+							if (!clone) return;
+							observeHistoryFailure(clone.abort(), "Aborting the /tan clone", error => {
+								markHistoryFailureReported(error);
+								this.ctx.showError(`Aborting the /tan clone failed: ${error.message}`);
+							});
 						};
 						signal.addEventListener("abort", abortClone, { once: true });
 						// The fork inherits the parent's todo list via session entries;

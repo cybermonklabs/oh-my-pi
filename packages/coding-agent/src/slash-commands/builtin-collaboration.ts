@@ -20,7 +20,7 @@ import { refreshStatusLine } from "./builtin-modes";
 import { CollabQrCodeComponent, collabBrowserLink } from "@oh-my-pi/pi-tui/chrome/collab-qrcode";
 import { commandConsumed, errorMessage, parseSubcommand, usage } from "./helpers/parse";
 import { formatDumpArchiveReport } from "../session/session-dump-format";
-import { isHistoryGuardFailure } from "../session/session-history-error";
+import { markHistoryFailureReported } from "../session/session-history-error";
 import {
 	assertSessionsOnDisk,
 	SessionStorageUnsupportedError,
@@ -281,7 +281,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			try {
 				sidecarPath = await runtime.session.dumpLlmRequestToTmpDir();
 			} catch (error) {
-				if (isHistoryGuardFailure(error)) lines.push("", `LLM request dump failed: ${error.message}`);
+				if (markHistoryFailureReported(error)) lines.push("", `LLM request dump failed: ${error.message}`);
 			}
 			if (sidecarPath)
 				lines.push(

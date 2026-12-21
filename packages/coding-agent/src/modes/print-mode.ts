@@ -24,6 +24,7 @@ import {
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
 import { isSilentAbort } from "../session/messages";
+import { markHistoryFailureReported } from "../session/session-history-error";
 import { SessionExclusiveStopError } from "../session/session-manager";
 import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../session/storage-user-warnings";
 import { flushTelemetryExport } from "../telemetry-export";
@@ -376,6 +377,7 @@ async function runPrintModeCore(
 		// In JSON mode, output all events
 		if (mode === "json") {
 			stdout.writeLine(`${stringifyDeepJson(printableEvent(event), EVENT_JSON)}\n`);
+			if (event.type === "notice") markHistoryFailureReported(event.cause);
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
@@ -387,6 +389,11 @@ async function runPrintModeCore(
 			// say when it crossed its cost thresholds, and a memory failure must not pass
 			// as an answer that used memories.
 			writeStderrLine(event.source === COST_GATE_NOTICE_SOURCE ? event.message : `Warning: ${event.message}`);
+			markHistoryFailureReported(event.cause);
+		} else if (event.type === "notice" && event.level === "error") {
+			// Stdout carries only the answer: an error the session reports beside it goes to stderr.
+			writeStderrLine(`Error: ${event.message}`);
+			markHistoryFailureReported(event.cause);
 		} else if (event.type === "auto_retry_start") {
 			// Text mode shows only `Working...` while a turn runs; a turn stuck retrying
 			// (offline, an outage) must say why instead of looking like a slow answer,

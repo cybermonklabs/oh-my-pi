@@ -143,7 +143,11 @@ import {
 	modelContextReducer,
 } from "./session-context";
 import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
-import { isHistoryGuardFailure, SessionHistoryNotLoadedError } from "./session-history-error";
+import {
+	isHistoryGuardFailure,
+	markHistoryFailureReported,
+	SessionHistoryNotLoadedError,
+} from "./session-history-error";
 import type { HistoryGuard, SessionContextBuildOptions, SessionManager } from "./session-manager";
 import type { SessionReducer } from "./session-reducers";
 import type { ContextAnswer, ContextAnswerReader } from "./session-stats";
@@ -615,7 +619,8 @@ export interface SessionMaintenanceHost {
 	queueExperimentalContextNotesReminder(prompt: string): void;
 	memoryBackendSession(): MemoryBackendOperationContext["session"];
 	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
-	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
+	/** `cause` is the error the notice reports ({@link AgentSession.emitNotice}). */
+	emitNotice(level: "info" | "warning" | "error", message: string, source?: string, cause?: unknown): void;
 	scheduleAgentContinue(options: {
 		source: string;
 		delayMs?: number;
@@ -884,6 +889,7 @@ export class SessionMaintenance {
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || this.#host.sessionManager.isHistoryLoaded())
 				throw error;
+			markHistoryFailureReported(error);
 			return undefined;
 		}
 	}
@@ -1076,6 +1082,7 @@ export class SessionMaintenance {
 	): Promise<string> {
 		const manager = this.#host.sessionManager;
 		if (!(error instanceof SessionHistoryNotLoadedError) || manager.isHistoryLoaded()) throw error;
+		markHistoryFailureReported(error);
 		const sessionId = manager.getSessionId();
 		await manager.loadHistory(error.message);
 		if (signal?.aborted || this.#host.sessionManager !== manager || manager.getSessionId() !== sessionId) {
@@ -2907,7 +2914,7 @@ export class SessionMaintenance {
 			if (this.#speculation === run) this.#speculation = undefined;
 			// No caller awaits a speculation, so a fence or an ended guard is reported as the error it is.
 			if (isHistoryGuardFailure(error)) {
-				this.#host.emitNotice("error", `Speculative compaction failed: ${error.message}`, "compaction");
+				this.#host.emitNotice("error", `Speculative compaction failed: ${error.message}`, "compaction", error);
 				return;
 			}
 			logger.debug("Speculative compaction failed", {
@@ -3148,7 +3155,10 @@ export class SessionMaintenance {
 						: undefined),
 			});
 		} catch (error) {
-			if (error instanceof SessionHistoryNotLoadedError) return undefined;
+			if (error instanceof SessionHistoryNotLoadedError) {
+				markHistoryFailureReported(error);
+				return undefined;
+			}
 			throw error;
 		}
 		const branchCurrentTokens = this.#projectCurrentBranchContextTokens(branch);
@@ -7183,6 +7193,7 @@ export class SessionMaintenance {
 						? `Incomplete response recovery failed: ${errorMessage}`
 						: `Auto-compaction failed: ${errorMessage}`;
 			if (isHistoryGuardFailure(error)) {
+				// The pass's caller reports the error it rethrows, so the end event does not show it as well.
 				if (!passEnded) {
 					await this.#emitLifecycleEvent(
 						{
@@ -7191,7 +7202,6 @@ export class SessionMaintenance {
 							result: undefined,
 							aborted: false,
 							willRetry: false,
-							errorMessage: contextErrorMessage,
 						},
 						options.detachPostCommit === true,
 					);

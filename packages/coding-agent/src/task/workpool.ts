@@ -8,7 +8,7 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "../async/job-manager";
 import { plainTurnAbortReason, turnAbortKind } from "../session/exit-diagnostics";
 import type { CustomMessage } from "../session/messages";
-import { SessionHistoryNotLoadedError } from "../session/session-history-error";
+import { markHistoryFailureReported, SessionHistoryNotLoadedError } from "../session/session-history-error";
 import { SessionManager } from "../session/session-manager";
 import { startSubagentRun } from "../session/subagent-start-gate";
 import type { ToolSession } from "../tools";
@@ -345,6 +345,7 @@ export class WorkPool {
 				if (holdsSpawnRecord()) appendToLive();
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+				markHistoryFailureReported(error);
 				writes.push(
 					live.loadHistory(SPAWN_RECORDS_BEFORE_CUT).then(
 						async () => {

@@ -22,7 +22,7 @@ import { sanitizeErrorLine } from "@oh-my-pi/pi-tui/chrome/error-block";
 import { appKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
 import type { DroppedPrompt, SideConversationNotices } from "../../session/agent-session-types";
-import { isHistoryGuardFailure } from "../../session/session-history-error";
+import { isHistoryGuardFailure, markHistoryFailureReported } from "../../session/session-history-error";
 import { cfgBtwInject } from "../settings";
 import type { InteractiveModeContext } from "../types";
 
@@ -381,7 +381,7 @@ export class BtwController {
 					},
 					(error: unknown) => {
 						if (reclaimed) {
-							if (isHistoryGuardFailure(error)) this.ctx.showError(sanitizeErrorLine(error.message));
+							if (markHistoryFailureReported(error)) this.ctx.showError(sanitizeErrorLine(error.message));
 							return;
 						}
 						const message = toError(error).message;
@@ -878,6 +878,7 @@ export class BtwController {
 				isHistoryGuardFailure(error) &&
 				(!running || request.abortController.signal.aborted || !this.#isActiveRequest(request))
 			) {
+				markHistoryFailureReported(error);
 				this.ctx.showError(sanitizeErrorLine(error.message));
 			}
 			if (!running) return;
@@ -890,7 +891,10 @@ export class BtwController {
 			});
 			if (this.#isActiveRequest(request)) {
 				if (cancelled) request.component.markAborted();
-				else request.component.markError(message);
+				else {
+					request.component.markError(message);
+					markHistoryFailureReported(error);
+				}
 			}
 		}
 		this.#persist(request);

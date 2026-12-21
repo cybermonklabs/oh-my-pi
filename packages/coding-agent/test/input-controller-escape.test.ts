@@ -672,7 +672,10 @@ describe("InputController escape behavior", () => {
 		editor.onEscape?.();
 		await Promise.allSettled(spies.abort.mock.results.map(result => result.value));
 
-		expect(emitNotice.mock.calls).toEqual([["error", `Aborting the turn failed: ${error.message}`, "session"]]);
+		// The notice carries the error as its cause: the host that shows the notice marks it delivered.
+		expect(emitNotice.mock.calls).toEqual([
+			["error", `Aborting the turn failed: ${error.message}`, "session", error],
+		]);
 	});
 
 	it("suspends a streaming loop iteration and pauses the loop", () => {

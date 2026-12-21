@@ -34,7 +34,7 @@ import {
 	type StoredSessionLine,
 	storedSessionLine,
 } from "../session/session-entry-ranges";
-import { SessionHistoryNotLoadedError } from "../session/session-history-error";
+import { markHistoryFailureReported, SessionHistoryNotLoadedError } from "../session/session-history-error";
 import type { SessionManager } from "../session/session-manager";
 import {
 	decodeReducerState,
@@ -1226,7 +1226,10 @@ function residentEntries(
 		});
 		return { entries: [...run, ...tail], from };
 	} catch (error) {
-		if (error instanceof SessionHistoryNotLoadedError) return { entries: tail, from: tailFrom };
+		if (error instanceof SessionHistoryNotLoadedError) {
+			markHistoryFailureReported(error);
+			return { entries: tail, from: tailFrom };
+		}
 		throw error;
 	}
 }

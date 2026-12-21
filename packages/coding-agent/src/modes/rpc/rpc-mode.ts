@@ -99,6 +99,7 @@ import {
 	watchAndReportPromptResult,
 } from "./rpc-prompt-results";
 import { RpcSessionEventForwarder } from "./rpc-session-events";
+import { setOrphanedHistoryFailureSink } from "../../session/session-history-error";
 import { RpcSessionSettleWatcher, watchedScheduledTurnProbe } from "./rpc-session-settle";
 import {
 	type RpcOwnedSubagent,
@@ -1548,6 +1549,22 @@ export function registerRpcPersistenceSurface(
 	};
 }
 
+/**
+ * Send each history-guard failure whose owner has ended (a subagent's, a disposed session's, one no route delivered)
+ * as an error `notice` frame: stdout is the protocol, so the default stderr line would reach no client. Answers the
+ * function that puts the earlier sink back.
+ */
+export function registerRpcHistoryFailureSink(output: (frame: object) => void): () => void {
+	return setOrphanedHistoryFailureSink((work, error) => {
+		output({
+			type: "notice",
+			level: "error",
+			message: `${work} failed: ${error.message}`,
+			source: "session-history",
+		});
+	});
+}
+
 /** The prompt/tool portion of get_state, after its stored prompt has been applied. */
 export async function readRpcPromptState(
 	session: AgentSession,
@@ -2007,6 +2024,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		promptResults.observe(event);
 		settleWatcher.observe(event);
 	});
+	registerRpcHistoryFailureSink(frame => output(frame));
 
 	// Discriminates a store failure from any other dispose rejection below.
 	let persistenceFailure: Error | undefined;
