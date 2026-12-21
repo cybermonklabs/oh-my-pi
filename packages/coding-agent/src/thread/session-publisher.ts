@@ -568,6 +568,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		return removed;
 	},
 	abort: async (publisher, options) => settle(publisher, publisher.session.abort(options)),
+	writeOwedTranscript: async publisher => settle(publisher, publisher.session.writeOwedTranscript()),
 	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),

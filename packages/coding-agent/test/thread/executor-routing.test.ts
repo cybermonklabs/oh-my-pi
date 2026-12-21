@@ -39,6 +39,7 @@ import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thr
 import { EventBus } from "../../src/utils/event-bus";
 import type { ToolSession } from "../../src/tools";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import type { SubagentOwedWriteAnswer, SubagentOwedWriteRequest } from "../fixtures/subagent-owed-write-hook";
 
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 const MODEL = "fake/fake-model";
@@ -329,6 +330,48 @@ async function stallWorkers(ms: number): Promise<void> {
 	} finally {
 		channel.close();
 	}
+}
+
+/** Named in `test/fixtures/subagent-owed-write-hook.ts`, which listens on it in each worker. */
+const OWED_WRITE_CHANNEL = "omp-test-subagent-owed-write";
+/** The idle time before a worker-homed subagent of the owed-write cases parks. */
+const OWED_PARK_TTL_MS = 3_000;
+/** The in-place edit a worker-homed subagent owes the rewrite of. */
+const OWED_EDIT = `omp-test-owed-edit-${SCRIPT_ID}`;
+
+/** Replace the test's pool, before it spawned a worker, with one whose workers the owed-write hook runs in. */
+function useOwedWriteWorkers(): void {
+	pool.dispose();
+	pool = workerPool(new URL("../fixtures/subagent-owed-write-worker.ts", import.meta.url));
+	setSubagentWorkerPoolForTests(pool);
+}
+
+/** Have the one live worker's subagent owe the rewrite of an edit, and its store refuse or stop as `request` says. */
+async function oweRewrite(request: SubagentOwedWriteRequest): Promise<SubagentOwedWriteAnswer> {
+	const channel = new BroadcastChannel(OWED_WRITE_CHANNEL);
+	try {
+		const answer = Promise.withResolvers<SubagentOwedWriteAnswer>();
+		channel.onmessage = event => answer.resolve(event.data);
+		channel.postMessage(request);
+		return await answer.promise;
+	} finally {
+		channel.close();
+	}
+}
+
+/** Settings of a worker-homed subagent that parks after {@link OWED_PARK_TTL_MS} idle. */
+function owedParkSettings(): Settings {
+	return Settings.isolated({
+		"task.agentIdleTtlMs": OWED_PARK_TTL_MS,
+		"task.completionProbe": false,
+		"compaction.enabled": false,
+		"retry.enabled": false,
+		"todo.enabled": false,
+		"todo.reminders": false,
+		"advisor.enabled": false,
+		"async.enabled": true,
+		modelRoles: { default: MODEL },
+	});
 }
 
 beforeEach(async () => {
@@ -1114,6 +1157,80 @@ describe("subagent runs routed into pooled workers", () => {
 				storeMaskCwd: cwd,
 			});
 			expect(again.output).toBe("pong");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"keeps a worker-homed subagent whose park cannot write what it owes live, with the failure on its record, and parks it at a later idle TTL with the edit written",
+		async () => {
+			useOwedWriteWorkers();
+			const run = await runSubprocess(runOptions("OwedRemote", "ping", { settings: owedParkSettings() }));
+			expect(run.output).toBe("pong");
+			const ref = AgentRegistry.global().get("OwedRemote");
+			const file = ref?.sessionFile;
+			if (!ref || !file) throw new Error("expected the subagent's record and transcript");
+			mirrorOf(ref.session);
+			const failed = Promise.withResolvers<void>();
+			const parked = Promise.withResolvers<void>();
+			const unsubscribe = AgentRegistry.global().onChange(event => {
+				if (event.ref !== ref) return;
+				if (ref.parkError !== undefined) failed.resolve();
+				if (event.type === "status_changed" && ref.status === "parked") parked.resolve();
+			});
+			cleanups.push(unsubscribe);
+
+			// The worker's store refuses the park's first write of the owed rewrite, then writes again.
+			const owed = await oweRewrite({ file, edit: OWED_EDIT, refusals: 1 });
+			await failed.promise;
+			const afterFailure = {
+				status: ref.status,
+				live: ref.session !== null,
+				parkError: ref.parkError,
+				edited: (await Bun.file(file).text()).includes(OWED_EDIT),
+			};
+			await parked.promise;
+			await AgentLifecycleManager.global().park("OwedRemote");
+
+			expect({
+				owed,
+				afterFailure,
+				afterPark: {
+					status: ref.status,
+					parkError: ref.parkError,
+					edited: (await Bun.file(file).text()).includes(OWED_EDIT),
+				},
+			}).toEqual({
+				owed: { owed: true },
+				afterFailure: { status: "idle", live: true, parkError: expect.stringContaining("ENOSPC"), edited: false },
+				afterPark: { status: "parked", parkError: undefined, edited: true },
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"records a failed park on a worker-homed subagent whose worker stops while it writes what the session owes",
+		async () => {
+			useOwedWriteWorkers();
+			const run = await runSubprocess(runOptions("OwedCrash", "ping", { settings: owedParkSettings() }));
+			expect(run.output).toBe("pong");
+			const ref = AgentRegistry.global().get("OwedCrash");
+			const file = ref?.sessionFile;
+			if (!ref || !file) throw new Error("expected the subagent's record and transcript");
+			mirrorOf(ref.session);
+
+			// The worker stops at the park's write of the owed rewrite; its end parks the agent, as a crash does.
+			const owed = await oweRewrite({ file, edit: OWED_EDIT, refusals: 0, crash: true });
+			await waitFor(() => ref.status === "parked");
+			await waitFor(() => ref.parkError !== undefined, 5_000).catch(() => undefined);
+
+			expect({
+				owed,
+				status: ref.status,
+				parkError: ref.parkError,
+				edited: (await Bun.file(file).text()).includes(OWED_EDIT),
+			}).toEqual({ owed: { owed: true }, status: "parked", parkError: expect.any(String), edited: false });
 		},
 		TEST_TIMEOUT_MS,
 	);

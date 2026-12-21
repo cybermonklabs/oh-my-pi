@@ -175,7 +175,7 @@ export interface AgentSessionHandle {
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
 	/**
 	 * Write what the transcript owes while the session stays open; rejects with the store's failure. A session homed on
-	 * another thread has none: its park closes it as its dispose does.
+	 * a worker writes it there, and a worker that is gone or does not answer fails it.
 	 */
 	writeOwedTranscript?(): Promise<void>;
 	/** Dispose the session and release its resources. */

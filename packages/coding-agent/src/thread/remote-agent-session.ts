@@ -47,7 +47,7 @@ import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/th
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
-import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
+import { getBlobsDir, logger, withTimeout } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi } from "../async";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
@@ -131,6 +131,12 @@ import {
 	settingsSourceBase,
 	toWireData,
 } from "./session-mirror";
+
+/**
+ * How long a park waits for the home worker to write what a session owes ({@link RemoteAgentSession.writeOwedTranscript}).
+ * A park in flight holds off a release of the agent, so a worker that never answers must not hold it for good.
+ */
+const OWED_TRANSCRIPT_WRITE_TIMEOUT_MS = 60_000;
 
 /** Main-side proxy of a worker's publisher (remote-object kind `"agent-session-host"`). */
 export class SessionHostClient {
@@ -1036,6 +1042,18 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void> {
 		return this.#command("setWorkPoolYieldItems", items);
+	}
+
+	/**
+	 * Have the home worker write what the session's transcript owes while it stays open. A worker that is gone, or that
+	 * does not answer within {@link OWED_TRANSCRIPT_WRITE_TIMEOUT_MS}, fails it: nothing proves the change was written.
+	 */
+	writeOwedTranscript(): Promise<void> {
+		return withTimeout(
+			this.#command("writeOwedTranscript"),
+			OWED_TRANSCRIPT_WRITE_TIMEOUT_MS,
+			`Subagent worker ${this.home} did not write what the session owes within ${OWED_TRANSCRIPT_WRITE_TIMEOUT_MS}ms`,
+		);
 	}
 
 	/** Dispose on the home worker; a session that is already gone counts as disposed. */

@@ -275,6 +275,8 @@ export type SessionHostProtocol = {
 	steer: RpcMethod<[text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	removeQueuedMessage: RpcMethod<[target: QueuedMessageTarget, queue: "steering" | "followUp"], boolean>;
 	abort: RpcMethod<[options?: SessionAbortOptions], void>;
+	/** The session writes what its transcript owes, staying open (`AgentSession.writeOwedTranscript`). */
+	writeOwedTranscript: RpcMethod<[], void>;
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[], void>;
