@@ -16,6 +16,8 @@
 #   - rust-test-tmpdir.sh, and libtest-bound.py (its own selftest) under it.
 #   - release-candidate.sh, publish's checks, by release-candidate-harness.sh
 #     with a stub in place of gh (cases RC-*).
+#   - push-release-tag.sh, the SSH tag transport and credential cleanup, by
+#     push-release-tag-harness.sh with offline transports (ST-ssh-tag-harness).
 #   - sami-build.yml and .github/actions/bun-install: only release_binary
 #     may use the GitHub Actions cache, only release_cache_prune may hold
 #     actions: write and only attest id-token: write, and neither runs
@@ -1590,6 +1592,13 @@ $got"
 			[ "$rc" = 0 ] || printf '%s\n' "$got" | sed 's/^/    | /'
 		done
 	fi
+fi
+
+if [ -z "$only" ] || [[ ST-ssh-tag-harness =~ $only ]]; then
+	out="$(bash "$here/push-release-tag-harness.sh" 2>&1)"
+	rc=$?
+	verdict ST-ssh-tag-harness 0 "$rc" '^push-release-tag harness: 6 passed, 0 failed$' "$out"
+	[ "$rc" = 0 ] || printf '%s\n' "$out" | sed 's/^/    | /'
 fi
 
 # --- the jobs' caches -------------------------------------------------------------

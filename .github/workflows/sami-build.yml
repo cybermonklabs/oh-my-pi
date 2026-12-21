@@ -691,6 +691,7 @@ jobs:
     # name.
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' }}
     runs-on: ubuntu-22.04
+    environment: sami-release-tag
     # One publish at a time: a second push to sami waits for the first, and
     # then its notes check sees the release the first one published. GitHub
     # keeps one waiting run per group; a third push cancels the waiting one,
@@ -739,9 +740,17 @@ jobs:
         env:
           RUN_ID: ${{ steps.candidate.outputs.run_id }}
         run: bash .github/sami/release-candidate.sh verify
-      - uses: sjawhar/.github/.github/actions/sami-release@v1
+      - name: Tag the verified commit over SSH
+        shell: bash
+        env:
+          TAG: ${{ steps.verify.outputs.tag }}
+          SAMI_RELEASE_TAG_SSH_KEY: ${{ secrets.SAMI_RELEASE_TAG_SSH_KEY }}
+        run: bash .github/sami/push-release-tag.sh
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
-          tag: ${{ steps.verify.outputs.tag }}
+          tag_name: ${{ steps.verify.outputs.tag }}
+          name: sami build ${{ steps.verify.outputs.tag }}
+          prerelease: false
           files: ${{ steps.verify.outputs.files }}
           body: |
             Automated build from the sami branch.
