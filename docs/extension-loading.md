@@ -391,6 +391,7 @@ If export is not a function, that path fails with a structured error and loading
 
 - A typed import gets the file's own asset, including `text`, `file` and `json`, under the load's key for it: a graph file's own key in the load, and any other file's `?mtime=<rank>` in a default load or `?omp-context=<rank>` in a `reload: false` load. So each file has one asset of each type in a load, a default reload reads the edited file, each `reload: false` load keeps its own asset, and a repeated call of its entry gets that asset again. Asset reaches do not add code-discovery edges.
 - Static attributes and runtime import options preserve native values, unsupported-type errors and getter order.
+- A file outside the load's graph whose real path holds `?` gets no key: each reach of it gets Bun's own resolution and loading.
 - A typed import of a graph file's plain path from code outside every load gets the file's own asset under the key of the load that the realm's plain table selects for that path.
 
 ### Differences from native Bun
