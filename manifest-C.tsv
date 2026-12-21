@@ -5,19 +5,23 @@ P54	/legion/scratch/tmp/controls/patches/P54.patch	test/session/write-conflict-r
 P55	/legion/scratch/tmp/controls/patches/P55.patch	test/session/sql-lease-loss-left-rewrite.test.ts	records nothing at the path a lost lease left when a rewrite there returns after the sibling's publish	
 P59	/legion/scratch/tmp/controls/patches/P59.patch	test/session/write-conflict-recovery.test.ts	reads nothing back at the writes after a synchronous rewrite$	
 P61	/legion/scratch/tmp/controls/patches/P61.patch	test/session-manager-durable-frontier.test.ts	counts as gone when the delete reported the journal gone	
+# P61b (other path, one rule): dropSession routes a path that is not its own session to the static delete (session-manager.ts:8521, sameSessionKey).
+P61b	/legion/scratch/tmp/controls/patches/P61b.patch	test/session-manager-durable-frontier.test.ts	deletes another session's file and leaves its own as it was	
+# P61c (other path, two guards in one patch): the static delete passes the manager's delete options through (session-manager.ts:8524, :8733, :8749) and #adopt takes a report for any path (session-manager.ts:3772, #holdsPath).
+P61c	/legion/scratch/tmp/controls/patches/P61c.patch	test/session-manager-durable-frontier.test.ts	deletes another session's file and leaves its own as it was	
 P62	/legion/scratch/tmp/controls/patches/P62.patch	test/session/storage-receipts.test.ts	deletes no write another writer landed while a conditional delete read the file	
 P63a	/legion/scratch/tmp/controls/patches/P63a.patch	test/session/write-conflict-recovery.test.ts	writes the edit whole at close, after the rewrite's retry failed	
 P63b	/legion/scratch/tmp/controls/patches/P63b.patch	test/session/write-conflict-recovery.test.ts	rejects when its own write of the edit fails too at close, after the rewrite's retry failed	
+P65	/legion/scratch/tmp/controls/patches/P65.patch	test/session/resume-tail-close-owed-rewrite.test.ts	writes nothing at the close of a partial session whose only debt is the sanitize	
 P67	/legion/scratch/tmp/controls/patches/P67.patch	test/session/resume-tail-close-owed-rewrite.test.ts	writes at close, after one counted read of the entries before the cut, an edit whose rewriteEntries	
+P68a	/legion/scratch/tmp/controls/patches/P68a.patch	test/session/resume-tail-close-owed-rewrite.test.ts	writes at close a workspace root added while the entries before the cut could not be read	
 P68b	/legion/scratch/tmp/controls/patches/P68b.patch	test/session/resume-tail-close-owed-rewrite.test.ts	reads the entries before the cut once, counted, to write at close a rewrite a partial session owes	
 P74a	/legion/scratch/tmp/controls/patches/P74a.patch	test/session/expected-file-injection.test.ts	reads nothing back after an atomic rewrite, and reads back	
 P74b	/legion/scratch/tmp/controls/patches/P74b.patch	test/session/expected-file-injection.test.ts	reads nothing back after an atomic rewrite, and reads back	
 P75a	/legion/scratch/tmp/controls/patches/P75a.patch	test/session/handover-reconcile.test.ts	stores the next compaction without a resume record	
 P75b	/legion/scratch/tmp/controls/patches/P75b.patch	test/session/handover-reconcile.test.ts	stores the next compaction without a resume record	
 N10	/legion/scratch/tmp/controls/patches/N10.patch	test/session/sql-second-store-claims.test.ts	moves the session to a sibling at its first write, and leaves the held session's row as the holder wrote it	
-# Gap evidence, not controls: each named test PASSED under the patch at e355fb52 (out-C/results.txt). Drop the "# GAP " prefix to run one again.
+# Gap evidence, not controls: each named test PASSED under the patch (out-C/results.txt). Drop the "# GAP " prefix to run one again.
 # GAP P51a	/legion/scratch/tmp/controls/patches/P51a.patch	test/session/session-manager-indexed-durability.test.ts	keeps saving its turns after the previous session's publish confirms, while whole-journal publishes fail	
 # GAP P55b	/legion/scratch/tmp/controls/patches/P55b.patch	test/session/resume-tail-guard.test.ts	does not splice an old recovery into a session switched while the proof read is held	
 # GAP P55c	/legion/scratch/tmp/controls/patches/P55c.patch	test/session/resume-tail-guard.test.ts	does not splice an old recovery into a session switched while the proof read is held	
-# GAP P65	/legion/scratch/tmp/controls/patches/P65.patch	test/session/sql-close-owed-rewrite.test.ts	writes nothing at the close of a session that owes only what its load owes	
-# GAP P68a	/legion/scratch/tmp/controls/patches/P68a.patch	test/session/resume-tail-close-owed-rewrite.test.ts	reads the entries before the cut once, counted, to write at close a rewrite a partial session owes	

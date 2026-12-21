@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index f046faf733..d6346d066e 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -8518,7 +8518,7 @@ export class SessionManager {
+ 	async dropSession(sessionPath: string): Promise<void> {
+ 		const sessionFile = this.#sessionFile;
+ 		// Another key, though it resolves to this session's path on a store that keeps keys as given, is another session.
+-		if (sessionFile === undefined || !sameSessionKey(this.#storage, sessionFile, sessionPath)) {
++		if (sessionFile === undefined) {
+ 			await this.#drainAndCloseWriter();
+ 			try {
+ 				await SessionManager.deleteSessionFile(sessionPath, this.#storage);

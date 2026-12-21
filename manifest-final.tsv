@@ -1,0 +1,129 @@
+# group A
+P01	/legion/scratch/tmp/controls/patches/P01.patch	test/session/expected-file-injection.test.ts	reads nothing back after a synchronous rewrite, and reads back	
+P01.2	/legion/scratch/tmp/controls/patches/P01.2.patch	test/session-storage.test.ts	refuses a whole rewrite \(sync\)	
+P02	/legion/scratch/tmp/controls/patches/P02.patch	test/session/expected-file-injection.test.ts	reads nothing back after an atomic rewrite, and reads back	
+P02.2	/legion/scratch/tmp/controls/patches/P02.2.patch	test/session-storage.test.ts	refuses a whole rewrite \(atomic\)	
+P04a	/legion/scratch/tmp/controls/patches/P04a.patch	test/session/storage-receipts.test.ts	writes no title into a file of the expected size, with a title slot of its own	
+P04b	/legion/scratch/tmp/controls/patches/P04b.patch	test/session/expected-file-injection.test.ts	reads nothing back after a title change into the file's slot	
+P05a	/legion/scratch/tmp/controls/patches/P05a.patch	test/session/storage-receipts.test.ts	creates no file while another writer holds the path's publish lock	
+P05b	/legion/scratch/tmp/controls/patches/P05b.patch	test/session/storage-receipts.test.ts	creates no file where the writer's session expects one that is gone	
+P05c	/legion/scratch/tmp/controls/patches/P05c.patch	test/session/storage-receipts.test.ts	truncates no file another writer renamed over the one expected	
+P05d	/legion/scratch/tmp/controls/patches/P05d.patch	test/session/storage-receipts.test.ts	creates the file a writer opens on a path that holds none|truncates the file a writer opens with `w`	
+P06	/legion/scratch/tmp/controls/patches/P06.patch	test/session/write-conflict-recovery.test.ts	republishes the whole session when the file is gone under a writer it holds open	
+P06b	/legion/scratch/tmp/controls/patches/P06b.patch	test/session/expected-file-injection.test.ts	reads nothing back after an append, and reads back	
+P08	/legion/scratch/tmp/controls/patches/P08.patch	test/session/storage-receipts.test.ts	moves a file on one filesystem only while no writer of the destination holds its publish lock	
+P08b	/legion/scratch/tmp/controls/patches/P08b.patch	test/session/expected-file-injection.test.ts	reads nothing back after a move on one filesystem, and reads back	
+P09a	/legion/scratch/tmp/controls/patches/P09a.patch	test/session/storage-receipts.test.ts	undoes a cross-device move whose source cannot be removed	
+P09b	/legion/scratch/tmp/controls/patches/P09b.patch	test/session/storage-receipts.test.ts	moves across devices the file its caller's own write left at the source while a copy ran	
+P09c	/legion/scratch/tmp/controls/patches/P09c.patch	test/session/expected-file-injection.test.ts	reads nothing back after a move across filesystems, and reads back	
+P10	/legion/scratch/tmp/controls/patches/P10.patch	test/session/storage-receipts.test.ts	deletes no write another writer landed while a conditional delete read the file	
+P11a	/legion/scratch/tmp/controls/patches/P11a.patch	test/session-manager-durable-frontier.test.ts	counts as present when the delete failed without reporting the journal gone|counts as gone when the delete reported the journal gone	
+P11b	/legion/scratch/tmp/controls/patches/P11b.patch	test/session-manager-durable-frontier.test.ts	ends persistence after an artifact cleanup failure: later turns|counts as gone when the delete reported the journal gone	
+P11c	/legion/scratch/tmp/controls/patches/P11c.patch	test/session/storage-receipts.test.ts	deletes a session file and reports no file there before any writer can land one	
+P12	/legion/scratch/tmp/controls/patches/P12.patch	test/session/storage-receipts.test.ts	reports a synchronous whole write at its confirmation|reports no synchronous whole write its backend refused	
+P13	/legion/scratch/tmp/controls/patches/P13.patch	test/session/storage-receipts.test.ts	reports no file a failed atomic write's read-back proved once a later write of the path confirmed	
+P13b	/legion/scratch/tmp/controls/patches/P13b.patch	test/session/storage-receipts.test.ts	reports an atomic whole write before it returns	
+P13c	/legion/scratch/tmp/controls/patches/P13c.patch	test/session/storage-receipts.test.ts	reports an atomic whole write its backend stored though the reply was lost	
+P15	/legion/scratch/tmp/controls/patches/P15.patch	test/session/session-manager-indexed-durability.test.ts	does not advance the durable size before the backend confirms the append	
+P20a	/legion/scratch/tmp/controls/patches/P20a.patch	test/session/expected-file-injection.test.ts	reads nothing back after an atomic rewrite whose acknowledgement returns after a synchronous rewrite of its own at the size it left	
+P20b	/legion/scratch/tmp/controls/patches/P20b.patch	test/session/expected-file-injection.test.ts	reads nothing back after an atomic rewrite whose acknowledgement returns after a restore and a later rewrite of its own	
+P20d	/legion/scratch/tmp/controls/patches/P20d.patch	test/session/write-conflict-recovery.test.ts	reads nothing back at the writes after an atomic rewrite a synchronous rewrite superseded before its acknowledgement returned	
+P21a	/legion/scratch/tmp/controls/patches/P21a.patch	test/session/handover-reconcile.test.ts	writes a title changed while that write waits for the older entries into the title slot	
+P21b	/legion/scratch/tmp/controls/patches/P21b.patch	test/session/handover-reconcile.test.ts	appends with no whole publish, stores the next compaction without a resume record, and a later open answers as a full read \(read from the newest compaction\)	
+P22	/legion/scratch/tmp/controls/patches/P22.patch	test/session/write-conflict-recovery.test.ts	keeps its own synchronous write made during a repair's read-back as the file it expects	
+P22c	/legion/scratch/tmp/controls/patches/P22c.patch	test/session/write-conflict-recovery.test.ts	reads nothing back at the writes after an authoritative repair	
+P22d	/legion/scratch/tmp/controls/patches/P22d.patch	test/session/write-conflict-recovery.test.ts	reads nothing back at the writes after a synchronous rewrite superseded an authoritative repair before the repair's acknowledgement returned	
+N1	/legion/scratch/tmp/controls/patches/N1.patch	test/session/storage-receipts.test.ts	reports no file a failed atomic write's read-back proved once a later write of the path confirmed	
+N2	/legion/scratch/tmp/controls/patches/N2.patch	test/session/write-conflict-recovery.test.ts	republishes the whole session when the file is gone under a writer it holds open	
+P04c	/legion/scratch/tmp/controls/patches/P04c.patch	test/session/storage-receipts.test.ts	writes no title into the file it expects when another writer rewrote that file in place	
+P04d	/legion/scratch/tmp/controls/patches/P04d.patch	test/session/storage-receipts.test.ts	writes no title while another writer holds the path's publish lock	
+P06c	/legion/scratch/tmp/controls/patches/P06c.patch	test/session/storage-receipts.test.ts	appends nothing to the file it holds, and refuses the append, when that file leaves the path between	
+P06d	/legion/scratch/tmp/controls/patches/P06d.patch	test/session/storage-receipts.test.ts	refuses an append whose file leaves the path once its line is written	
+P06e	/legion/scratch/tmp/controls/patches/P06e.patch	test/session/append-file-deleted.test.ts	republishes the whole session instead of counting the turn as saved	
+P09d	/legion/scratch/tmp/controls/patches/P09d.patch	test/session/write-conflict-recovery.test.ts	reads the source back when another writer renamed a file of the size it expects over it just before a move copies it across filesystems|refuses a move across filesystems, and changes neither path, when another session's file was renamed over the source just before the copy|refuses a move across filesystems at its bound of recoveries	
+P09e	/legion/scratch/tmp/controls/patches/P09e.patch	test/session/write-conflict-recovery.test.ts	refuses another writer's publish at the source while a move across filesystems removes the source	
+P09f	/legion/scratch/tmp/controls/patches/P09f.patch	test/session/write-conflict-recovery.test.ts	refuses a move across filesystems whose source another writer changes in place during each copy	
+P09g	/legion/scratch/tmp/controls/patches/P09g.patch	test/session/write-conflict-recovery.test.ts	leaves the source as the other writer left it when a move of a session the load could not account for is refused	
+# group B
+P23	/legion/scratch/tmp/controls/patches/P23.patch	test/session/sql-lease-loss-left-rewrite.test.ts	records nothing at the path a lost lease left when a rewrite there returns after the sibling's publish	
+P24a	/legion/scratch/tmp/controls/patches/P24a.patch	test/session/sql-move-superseded-rewrite.test.ts	records nothing for a rewrite that a publish queued during a move superseded	
+P25a	/legion/scratch/tmp/controls/patches/P25a.patch	test/session/expected-file-injection.test.ts	reads nothing back after an atomic rewrite whose acknowledgement fails, with a synchronous rewrite of its own during the read-back, and reads back	
+P25b	/legion/scratch/tmp/controls/patches/P25b.patch	test/session/write-conflict-recovery.test.ts	reads nothing back as an atomic batch whose publish landed without its acknowledgement rolls back	
+P25c	/legion/scratch/tmp/controls/patches/P25c.patch	test/session/superseded-publish-readback.test.ts	records nothing from that read-back when a synchronous rewrite of its own at the size it read lands before the record	
+P26	/legion/scratch/tmp/controls/patches/P26.patch	test/session/write-conflict-recovery.test.ts	republishes the whole session when the file is gone under a writer it holds open	
+P27	/legion/scratch/tmp/controls/patches/P27.patch	test/session/session-manager-indexed-durability.test.ts	does not advance the durable size before the backend confirms the append	
+P28a	/legion/scratch/tmp/controls/patches/P28a.patch	test/session/expected-file-injection.test.ts	reads nothing back after a title change into the file's slot, and reads back	
+P29b	/legion/scratch/tmp/controls/patches/P29b.patch	test/session/write-conflict-recovery.test.ts	does not send a held transcript over a file of the same size another writer renamed over it after the send read it	
+P32	/legion/scratch/tmp/controls/patches/P32.patch	test/session/write-conflict-recovery.test.ts	reads nothing back at the writes from the first write of a session created under a launcher's id on	
+P34	/legion/scratch/tmp/controls/patches/P34.patch	test/session/write-conflict-recovery.test.ts	takes no witness from a load whose file another writer renamed over before the stat after the read	
+P37	/legion/scratch/tmp/controls/patches/P37.patch	test/session/write-conflict-recovery.test.ts	reads nothing back at the writes after the republish of a write-conflict recovery	
+P43	/legion/scratch/tmp/controls/patches/P43.patch	test/session/write-conflict-recovery.test.ts	keeps its own synchronous write made during a repair's read-back as the file it expects	
+P46	/legion/scratch/tmp/controls/patches/P46.patch	test/session/storage-receipts.test.ts	moves a file on one filesystem only while no writer of the destination holds its publish lock	
+P29d	/legion/scratch/tmp/controls/patches/P29d.patch	test/session/write-conflict-recovery.test.ts	does not send a held transcript over a file of the same size another writer renamed over it after the send read it	
+P24b	/legion/scratch/tmp/controls/patches/P24b.patch	test/session/session-manager-indexed-durability.test.ts	expects the file the store answers for afterwards	
+P28b	/legion/scratch/tmp/controls/patches/P28b.patch	test/session/write-conflict-recovery.test.ts	writes the title into the slot at close	
+P29a	/legion/scratch/tmp/controls/patches/P29a.patch	test/session/write-conflict-recovery.test.ts	byte-identical copy of the file its refused close left	
+P30a	/legion/scratch/tmp/controls/patches/P30a.patch	test/session-manager-refused-store-queue.test.ts	a live session whose first write the store refused reads nothing back	
+P31	/legion/scratch/tmp/controls/patches/P31.patch	test/session/write-conflict-recovery.test.ts	made the first write of a new session	
+P39	/legion/scratch/tmp/controls/patches/P39.patch	test/session/sql-queued-recovery-budget.test.ts	moves to a sibling as contested after three reads in all	
+P44	/legion/scratch/tmp/controls/patches/P44.patch	test/session/sql-lease-loss-left-rewrite.test.ts	expects no file at the sibling a lost lease moves the session to	
+P48	/legion/scratch/tmp/controls/patches/P48.patch	test/session-manager/move-to.test.ts	keeps the session's file when its rollback renames it back	
+# group C
+P49	/legion/scratch/tmp/controls/patches/P49.patch	test/session/write-conflict-recovery.test.ts	reads nothing back at the writes after a move rolled back	
+P51b	/legion/scratch/tmp/controls/patches/P51b.patch	test/session/session-manager-indexed-durability.test.ts	keeps saving its turns after the previous session's publish confirms, while whole-journal publishes fail	
+P52	/legion/scratch/tmp/controls/patches/P52.patch	test/session/expected-file-injection.test.ts	reads nothing back after a handover to a clone, at the clone's writes	
+P54	/legion/scratch/tmp/controls/patches/P54.patch	test/session/write-conflict-recovery.test.ts	drops the entry a rollback undoes when a shorter header and that entry left the file at the size the capture found	
+P55	/legion/scratch/tmp/controls/patches/P55.patch	test/session/sql-lease-loss-left-rewrite.test.ts	records nothing at the path a lost lease left when a rewrite there returns after the sibling's publish	
+P59	/legion/scratch/tmp/controls/patches/P59.patch	test/session/write-conflict-recovery.test.ts	reads nothing back at the writes after a synchronous rewrite$	
+P61	/legion/scratch/tmp/controls/patches/P61.patch	test/session-manager-durable-frontier.test.ts	counts as gone when the delete reported the journal gone	
+P61b	/legion/scratch/tmp/controls/patches/P61b.patch	test/session-manager-durable-frontier.test.ts	deletes another session's file and leaves its own as it was	
+P61c	/legion/scratch/tmp/controls/patches/P61c.patch	test/session-manager-durable-frontier.test.ts	deletes another session's file and leaves its own as it was	
+P62	/legion/scratch/tmp/controls/patches/P62.patch	test/session/storage-receipts.test.ts	deletes no write another writer landed while a conditional delete read the file	
+P63a	/legion/scratch/tmp/controls/patches/P63a.patch	test/session/write-conflict-recovery.test.ts	writes the edit whole at close, after the rewrite's retry failed	
+P63b	/legion/scratch/tmp/controls/patches/P63b.patch	test/session/write-conflict-recovery.test.ts	rejects when its own write of the edit fails too at close, after the rewrite's retry failed	
+P65	/legion/scratch/tmp/controls/patches/P65.patch	test/session/resume-tail-close-owed-rewrite.test.ts	writes nothing at the close of a partial session whose only debt is the sanitize	
+P67	/legion/scratch/tmp/controls/patches/P67.patch	test/session/resume-tail-close-owed-rewrite.test.ts	writes at close, after one counted read of the entries before the cut, an edit whose rewriteEntries	
+P68a	/legion/scratch/tmp/controls/patches/P68a.patch	test/session/resume-tail-close-owed-rewrite.test.ts	writes at close a workspace root added while the entries before the cut could not be read	
+P68b	/legion/scratch/tmp/controls/patches/P68b.patch	test/session/resume-tail-close-owed-rewrite.test.ts	reads the entries before the cut once, counted, to write at close a rewrite a partial session owes	
+P74a	/legion/scratch/tmp/controls/patches/P74a.patch	test/session/expected-file-injection.test.ts	reads nothing back after an atomic rewrite, and reads back	
+P74b	/legion/scratch/tmp/controls/patches/P74b.patch	test/session/expected-file-injection.test.ts	reads nothing back after an atomic rewrite, and reads back	
+P75a	/legion/scratch/tmp/controls/patches/P75a.patch	test/session/handover-reconcile.test.ts	stores the next compaction without a resume record	
+P75b	/legion/scratch/tmp/controls/patches/P75b.patch	test/session/handover-reconcile.test.ts	stores the next compaction without a resume record	
+N10	/legion/scratch/tmp/controls/patches/N10.patch	test/session/sql-second-store-claims.test.ts	moves the session to a sibling at its first write, and leaves the held session's row as the holder wrote it	
+# group D
+P38a	/legion/scratch/tmp/controls/patches/P38a.patch	test/session/write-conflict-recovery.test.ts	moves to a sibling as contested after three reads when another writer appends before every synchronous rewrite	
+P38b	/legion/scratch/tmp/controls/patches/P38b.patch	test/session/write-conflict-recovery.test.ts	moves to a sibling as contested after three reads when another writer appends before every synchronous rewrite	
+P40	/legion/scratch/tmp/controls/patches/P40.patch	test/session/write-conflict-recovery.test.ts	reads the file back when another writer renamed a file over it after the append checked the frontier, before it read the entries appended past it	
+P42	/legion/scratch/tmp/controls/patches/P42.patch	test/session/write-conflict-recovery.test.ts	does not send a held transcript over a file of the same size another writer renamed over it while the send read it	
+P47a	/legion/scratch/tmp/controls/patches/P47a.patch	test/session/write-conflict-recovery.test.ts	reads the destination back when another writer renamed a file of the size it expects over it right after a move across filesystems linked its copy there	
+P47b	/legion/scratch/tmp/controls/patches/P47b.patch	test/session/write-conflict-recovery.test.ts	reads nothing back after a move across filesystems on a disk whose by-name stat names a file otherwise than its handle's	
+P66	/legion/scratch/tmp/controls/patches/P66.patch	test/session/write-conflict-recovery.test.ts	reads nothing back as an atomic batch whose publish landed without its acknowledgement rolls back	
+P69a	/legion/scratch/tmp/controls/patches/P69a.patch	test/session/write-conflict-recovery.test.ts	unadopted while no write of its own runs, after a torn record appended to it	
+P69b	/legion/scratch/tmp/controls/patches/P69b.patch	test/session/write-conflict-recovery.test.ts	unadopted while no write of its own runs, after another file of its size renamed over it	
+P69c	/legion/scratch/tmp/controls/patches/P69c.patch	test/session/write-conflict-recovery.test.ts	unadopted while no write of its own runs, after its deletion	
+P69d	/legion/scratch/tmp/controls/patches/P69d.patch	test/session/write-conflict-recovery.test.ts	reports a file its frontier does not describe as unadopted while its own whole rewrite runs, though no other writer changed it	
+# group E
+P16	/legion/scratch/tmp/controls/patches/P16.patch	test/session/sql-move-superseded-rewrite.test.ts	records nothing for a rewrite that a publish queued during a move superseded	
+P17	/legion/scratch/tmp/controls/patches/P17.patch	test/session-manager-durable-frontier.test.ts	counts as gone on indexed storage when its remove landed and its artifact cleanup then failed	
+P35	/legion/scratch/tmp/controls/patches/P35.patch	test/session/handover-reconcile.test.ts	reads the file back at the first write and keeps the other writer's entry	
+P63d	/legion/scratch/tmp/controls/patches/P63d.patch	test/session-manager-durable-frontier.test.ts	makes 0 whole write when it owes no change	
+P63e	/legion/scratch/tmp/controls/patches/P63e.patch	test/session-manager-durable-frontier.test.ts	makes 1 whole write when it owes a header change	
+P63f	/legion/scratch/tmp/controls/patches/P63f.patch	test/session/sql-close-owed-rewrite.test.ts	rejects a close whose owed whole write fails, with that failure	
+P64	/legion/scratch/tmp/controls/patches/P64.patch	test/session-manager-durable-frontier.test.ts	reads that file back and leaves both writers' entries in it|rejects when it cannot write the session whole there	
+removeCopy	/legion/scratch/tmp/controls/patches/removeCopy.patch	test/session/session-transcript-tree.test.ts	removes its own partial copy when an append fails, and leaves nothing beside it	
+P64b	/legion/scratch/tmp/controls/patches/P64b.patch	test/session/resume-tail-guard.test.ts	rejects recovery after peer rewrite and leaves the stored bytes and live identity unchanged	
+P64c	/legion/scratch/tmp/controls/patches/P64c.patch	test/session/resume-tail-store-mask.test.ts	keeps a stable-mask record through elision, a compaction stamp, usage completion, migrated entries and both carried-entry sources	
+# group F
+P71a	/legion/scratch/tmp/controls/patches/P71a.patch	test/session/move-session-live-subagent.test.ts	refuses to move while a (live session writes|subagent of the session runs)	
+P71b	/legion/scratch/tmp/controls/patches/P71b.patch	test/session/move-session-live-subagent.test.ts	starts a subagent spawned while the move runs under the directory the session has once it is over	
+P71c	/legion/scratch/tmp/controls/patches/P71c.patch	test/session/session-transcript-tree.test.ts	leaves a live session's transcript that appeared at the destination after the copy found it free	
+N9a	/legion/scratch/tmp/controls/patches/N9a.patch	test/task/revive-after-move.test.ts	revives a parked agent a message reaches while /move holds the session	
+N9b	/legion/scratch/tmp/controls/patches/N9b.patch	test/task/revive-after-move.test.ts	revives a parked agent a message reaches while /move holds the session	
+MP1a	/legion/scratch/tmp/controls/patches/MP1a.patch	test/session/move-session-live-subagent.test.ts	refuses to move while a kept-alive subagent stored as SQL rows is live past its first run	
+MP1b	/legion/scratch/tmp/controls/patches/MP1b.patch	test/session/move-session-live-subagent.test.ts	holds a message to a kept-alive subagent live past its first run until a relocation of the session is over	
+MP1c	/legion/scratch/tmp/controls/patches/MP1c.patch	test/session/move-session-live-subagent.test.ts	counts a kept-alive subagent stored as SQL rows as live until its park has disposed its session	
+MP2	/legion/scratch/tmp/controls/patches/MP2.patch	test/task/revive-after-move.test.ts	publishes the result of a subagent --restore relaunched	
+MP3	/legion/scratch/tmp/controls/patches/MP3.patch	test/session/move-session-live-subagent.test.ts	moves a session stored as SQL rows|refuses to move while a kept-alive subagent stored as SQL rows	
+MP4a	/legion/scratch/tmp/controls/patches/MP4a.patch	test/modes/controllers/move-command.test.ts	rolls a failed move back inside the relocation	
+MP4b	/legion/scratch/tmp/controls/patches/MP4b.patch	test/acp-builtins.test.ts	rolls a failed headless /move back inside the relocation	
+N6	/legion/scratch/tmp/controls/patches/N6.patch	test/task/structured-subagent-temp-lease-storage.test.ts	keeps the lease, where a later turn of the subagent saves, until the subagent is released	
