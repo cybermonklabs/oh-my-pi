@@ -11,6 +11,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { IdleMaintenance } from "@oh-my-pi/pi-coding-agent/session/idle-maintenance";
+import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import {
@@ -399,6 +400,40 @@ describe("prefix-aware idle compaction routing", () => {
 		expect(session.getPendingColdCompaction()).toBeUndefined();
 		await session.prompt("continue without compacting");
 		expect(shake).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["stands after the cost of a /btw answer was saved", "cost", 0],
+		["ends once a message joined the session", "message", 1],
+	] as const)("a cancelled cold-resume compaction %s", async (_label, joined, compactions) => {
+		const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60_000;
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		sessionManager.appendMessage({ ...userMessage("old task"), timestamp: tenDaysAgo });
+		sessionManager.appendMessage(assistantMessage("old reply", { timestamp: tenDaysAgo + 1_000 }));
+		const { session } = harness.create({
+			sessionManager,
+			settings: {
+				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["shake"],
+				"compaction.idleThresholdTokens": 1,
+				"compaction.idleTimeoutSeconds": 300,
+			},
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		const shake = vi.spyOn(session, "shake").mockResolvedValue({
+			mode: "elide",
+			toolResultsDropped: 1,
+			blocksDropped: 0,
+			tokensFreed: 100,
+		});
+		expect(session.cancelPendingColdCompaction()).toBe(true);
+
+		if (joined === "cost")
+			journalCompletion(sessionManager, { purpose: "btw", readsConversation: true })?.(assistantMessage());
+		else sessionManager.appendMessage(userMessage("a new entry"));
+		await session.prompt("the next message");
+		expect(shake).toHaveBeenCalledTimes(compactions);
 	});
 
 	describe("Spotlight access not yet known", () => {

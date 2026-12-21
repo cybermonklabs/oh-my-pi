@@ -29,6 +29,15 @@ function journaled(manager: SessionManager): ModelUsageEntry[] {
 	return manager.getEntries().filter((entry): entry is ModelUsageEntry => entry.type === "model_usage");
 }
 
+describe("SessionManager.standsAt", () => {
+	it("stands at null only while the session has no entry", () => {
+		const manager = SessionManager.inMemory();
+		expect(manager.standsAt(null)).toBe(true);
+		journalCompletion(manager, { purpose: "btw" })?.(reply("an answer"));
+		expect(manager.standsAt(null)).toBe(false);
+	});
+});
+
 describe("journalCompletion", () => {
 	it("journals a side channel's usage, timing, prompt and reply into session totals", () => {
 		const manager = SessionManager.inMemory();

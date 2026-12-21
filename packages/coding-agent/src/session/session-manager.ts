@@ -5208,14 +5208,14 @@ export class SessionManager {
 
 	/**
 	 * Whether the session still stands at `leafId`, once its leaf. The cost records of side requests made there since
-	 * ({@link appendModelUsage}) move the leaf, not the session.
+	 * ({@link appendModelUsage}) move the leaf, not the session. `null` is the session without entries.
 	 */
-	standsAt(leafId: string): boolean {
+	standsAt(leafId: string | null): boolean {
 		let entry = this.#index.leafEntry();
 		while (entry?.type === "model_usage" && entry.id !== leafId && entry.parentId !== null) {
 			entry = this.#index.get(entry.parentId);
 		}
-		return entry?.id === leafId;
+		return (entry?.id ?? null) === leafId;
 	}
 
 	/**

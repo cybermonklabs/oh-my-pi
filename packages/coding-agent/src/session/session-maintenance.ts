@@ -3801,7 +3801,7 @@ export class SessionMaintenance {
 		if (!suppressed) return false;
 		if (
 			suppressed.sessionId !== this.#host.sessionManager.getSessionId() ||
-			suppressed.leafId !== this.#host.sessionManager.getLeafId()
+			!this.#host.sessionManager.standsAt(suppressed.leafId)
 		) {
 			this.#coldCompactionSuppressed = undefined;
 			return false;
