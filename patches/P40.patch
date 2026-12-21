@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..39d7f67840 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -4116,7 +4116,6 @@ export class SessionManager {
+ 		if (partial.length > 0) return false;
+ 		// The windows were read by path: they extend the file this manager expects only when it is the file read.
+ 		const file = witness.end(storedSize, expected.titleSlot);
+-		if (file.origin !== "read" || file.identity !== expected.identity) return false;
+ 		resolveBlobRefsInEntriesSync(foreign, this.#blobs);
+ 		const held = this.#heldRevision;
+ 		this.#adoptForeignEntries({ foreign, at: shared, shared, extendsFrontier: true }, file, () => held);

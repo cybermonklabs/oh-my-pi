@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..4393f1b8f2 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -8833,11 +8833,6 @@ export class SessionManager {
+ 				}
+ 			}
+ 			landed = true;
+-			if (!moved) {
+-				const { size, titleSlot } = expected();
+-				const next = this.#expected.unreported(this.#storage, to, size, titleSlot);
+-				this.#adopt(next, next.origin === "unknown" ? "unknown" : "own", this.#heldRevision);
+-			}
+ 		} finally {
+ 			// A move that landed, or a rollback that did not, leaves the journal at the destination.
+ 			if (relocating) relocating.phase = landed === (mode === "move") ? "dest" : "source";

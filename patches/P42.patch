@@ -1,0 +1,17 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5878c3886f..6368a9faff 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -9860,7 +9860,11 @@ export class SessionManager {
+ 			const { size, fingerprint, first } = await retryRacedRead(() =>
+ 				readStoredTranscriptPass(sessionFile, this.#storage, parseHeader),
+ 			);
+-			return { state: { kind: "present", size, fingerprint }, first, file: witness.end(size, false) };
++			return {
++				state: { kind: "present", size, fingerprint },
++				first,
++				file: readWitness(this.#storage, sessionFile).end(size, false),
++			};
+ 		} catch (error) {
+ 			if (!isEnoent(error)) return { state: { kind: "unread" } };
+ 			return { state: { kind: "absent" }, file: witness.end(null, false) };
