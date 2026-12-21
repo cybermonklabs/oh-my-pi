@@ -13,6 +13,7 @@
 - The Frustration page's per-model table counts every answered message again; since agent notices began landing before replies, about half went uncounted
 - `omp stats` credits a prompt to the retry that answered it when the session discarded the failed reply; the first sync after upgrading re-reads every session once to repair stored credits
 - `omp stats` writes its one-time cost and agent-type repairs a batch of rows per statement instead of one statement per message or session, and syncing a Spotlight session's needed lines finds each tool call through an index instead of reading every stored needed-lines row
+- From the next upgrade on, the first `omp stats` open finds the rows its cost repairs rewrite through an index instead of reading every stored message. Known limit: the first open of this version still reads every message once to build that index, and holds the write lock while it does (3.3 to 3.6 s at 5.5 million messages with the store in memory, longer when it is read from disk), so another omp process writing stats in that window can pass its 5 s busy timeout
 
 ## [18.18.4] - 2026-11-09
 

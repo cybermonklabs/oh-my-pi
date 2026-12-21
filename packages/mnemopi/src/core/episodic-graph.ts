@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { createIndexesIfUnlocked } from "@oh-my-pi/pi-utils";
 import { closeQuietly, type DatabasePath, openDatabase, transaction } from "../db";
 
 export interface Gist {
@@ -330,6 +331,9 @@ export class EpisodicGraph {
 				created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 			)
 		`);
+		createIndexesIfUnlocked(this.db, [
+			["idx_gists_memory_id", "CREATE INDEX IF NOT EXISTS idx_gists_memory_id ON gists(memory_id)"],
+		]);
 		this.db.run(`
 			CREATE TABLE IF NOT EXISTS facts (
 				fact_id TEXT PRIMARY KEY,
