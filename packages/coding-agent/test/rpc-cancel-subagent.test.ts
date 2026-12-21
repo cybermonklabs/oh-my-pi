@@ -304,6 +304,7 @@ describe("handleRpcCancelSubagent", () => {
 			dispose: async () => {},
 			setIrcWakeTurnObserver: () => {},
 			holdIrcWakes: () => () => {},
+			ownContinuations: () => () => {},
 			trackIrcReply: () => {},
 			subscribeRunState: (listener: (state: "running" | "idle") => void) => {
 				runStateListeners.add(listener);
@@ -548,6 +549,7 @@ describe("handleRpcCancelSubagent", () => {
 			dispose: async () => {},
 			setIrcWakeTurnObserver: () => {},
 			holdIrcWakes: () => () => {},
+			ownContinuations: () => () => {},
 			trackIrcReply: () => {},
 			subscribeRunState: () => () => {},
 			addDisposer: () => {},
@@ -955,6 +957,7 @@ describe("handleRpcCancelSubagent", () => {
 			dispose: async () => {},
 			setIrcWakeTurnObserver: () => {},
 			holdIrcWakes: () => () => {},
+			ownContinuations: () => () => {},
 			trackIrcReply: () => {},
 			isParentIrcSteer: () => false,
 			subscribeRunState: () => () => {},

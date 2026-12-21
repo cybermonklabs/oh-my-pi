@@ -1895,6 +1895,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		| undefined;
 	/** Active {@link holdIrcWakes} holds. */
 	#ircWakeHolds = 0;
+	/** Active {@link ownContinuations} holds: an executor monitor is driving this session's run. */
+	#continuationOwners = 0;
 	/** IRC wakes waiting out a context replacement (see {@link #wakeForIrc}). */
 	#ircWakesAwaitingCompaction = 0;
 	/** {@link subscribeIrcWakeHolds} listeners. */
@@ -8453,11 +8455,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const inFlightEpoch = this.#beginInFlight();
 				const coalescedSources = new Map([[options.source, options.hasQueuedInput]]);
 				let observation: TurnObservation | undefined;
-				// A continue while the task executor drives a run here (it holds IRC wakes meanwhile, as an
-				// `omp --restore` relaunch's retried turn does) is that run's turn, which its monitor finalizes:
-				// observing it too would publish its result a second time. Only a bare continuation is observed.
+				// A task executor monitor drives this session's run ({@link ownContinuations}) and already watches a
+				// continue meanwhile (as an `omp --restore` relaunch's retried turn is): observed here too, its `yield`
+				// would reach the parent a second time. The executor's IRC wake hold outlasts that monitor (it
+				// finalizes, merges and applies first), and a continue then is a bare one, which only this publishes.
 				const onStart =
-					this.#ircWakeTurnObserver && this.#ircWakeHolds === 0
+					this.#ircWakeTurnObserver && this.#continuationOwners === 0
 						? () => {
 								observation = this.#startTurnObservation(options.turnRecords ?? []);
 							}
@@ -19562,6 +19565,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#ircWakeHolds--;
 			this.#resumeStrandedIrcAsides();
 			this.#notifyIrcWakeHolds();
+		};
+	}
+
+	/**
+	 * Has the continuations this session schedules (retries, `omp --restore`'s resumed turn) belong to the task
+	 * executor monitor driving its run, until the returned release: the IRC wake observer opens no observation of its
+	 * own for them. The executor takes it only while that monitor is attached. Returns the release.
+	 */
+	ownContinuations(): () => void {
+		this.#continuationOwners++;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			this.#continuationOwners--;
 		};
 	}
 

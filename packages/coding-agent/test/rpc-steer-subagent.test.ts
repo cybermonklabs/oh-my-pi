@@ -293,6 +293,7 @@ describe("handleRpcSteerSubagent", () => {
 			dispose: async () => {},
 			setIrcWakeTurnObserver: () => {},
 			holdIrcWakes: () => () => {},
+			ownContinuations: () => () => {},
 			trackIrcReply: () => {},
 			subscribeRunState: () => () => {},
 			addDisposer: () => {},

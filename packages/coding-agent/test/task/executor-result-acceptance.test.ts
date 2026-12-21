@@ -192,6 +192,7 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		},
 		trackIrcReply: () => {},
 		holdIrcWakes: () => () => {},
+		ownContinuations: () => () => {},
 		subscribeRunState: () => () => {},
 		isParentIrcSteer: (message: AgentMessage) => parentSteers.has(message),
 		asyncJobManager: options?.asyncJobManager,

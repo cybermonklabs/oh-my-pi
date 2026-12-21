@@ -97,7 +97,12 @@ function resultForLatestPrompt(messages: ReadonlyArray<{ role: string; content: 
 }
 
 /** Starts an idle child with an accepted result and records subsequent parent deliveries. */
-async function spawnKeptAliveChild(options?: { handler?: MockHandler; structured?: boolean; enableIrc?: boolean }) {
+async function spawnKeptAliveChild(options?: {
+	handler?: MockHandler;
+	structured?: boolean;
+	enableIrc?: boolean;
+	deferIrcWakeRelease?: (release: () => void) => void;
+}) {
 	// Under the isolated HOME: project discovery walks up from cwd and stops at os.homedir(). On Windows
 	// os.tmpdir() lives under the real home, so a cwd outside the fake HOME would walk into the real
 	// ~/.omp and load the developer's installed plugins as project plugins.
@@ -159,6 +164,7 @@ async function spawnKeptAliveChild(options?: { handler?: MockHandler; structured
 			enableLsp: false,
 			enableMCP: false,
 			enableIrc: options?.enableIrc ?? false,
+			deferIrcWakeRelease: options?.deferIrcWakeRelease,
 		});
 		expect(result.exitCode).toBe(0);
 	} catch (error) {
@@ -221,6 +227,41 @@ it("a prompt typed while the previous turn awaits owned background work reports 
 		expect(manual[0]).not.toContain("final result");
 		expect(await Bun.file(child.artifact).text()).toContain("final result");
 	} finally {
+		child.close();
+	}
+}, 15_000);
+
+it("publishes the result of a queued continuation that starts after the run's drive, while the run still holds IRC wakes", async () => {
+	let releaseWakes: (() => void) | undefined;
+	const child = await spawnKeptAliveChild({
+		deferIrcWakeRelease: release => {
+			releaseWakes = release;
+		},
+	});
+	try {
+		const heldAfterRun = child.session.ircWakesPending;
+		const requestsBefore = child.mock.calls.length;
+		await child.session.steer("go on", undefined, { attribution: "agent" });
+		for (let waited = 0; child.mock.calls.length <= requestsBefore && waited < 5_000; waited += 10)
+			await Bun.sleep(10);
+		await child.session.waitForIdle();
+		await child.session.waitForIrcReplies();
+		await manager.waitForOwnerJobs(PARENT_ID);
+		await manager.drainDeliveries({ filter: { ownerId: PARENT_ID } });
+
+		expect({
+			heldAfterRun,
+			continued: child.mock.calls.length > requestsBefore,
+			deliveries: child.deliveries.filter(text => text.includes("manual result")).length,
+			artifact: await Bun.file(child.artifact).text(),
+		}).toEqual({
+			heldAfterRun: true,
+			continued: true,
+			deliveries: 1,
+			artifact: expect.stringContaining("manual result"),
+		});
+	} finally {
+		releaseWakes?.();
 		child.close();
 	}
 }, 15_000);
