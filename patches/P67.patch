@@ -1,8 +1,8 @@
 diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
-index 5878c3886f..85d44966c0 100644
+index f046faf733..c9a28508b4 100644
 --- a/packages/coding-agent/src/session/session-manager.ts
 +++ b/packages/coding-agent/src/session/session-manager.ts
-@@ -12169,10 +12169,10 @@ export class SessionManager {
+@@ -12222,10 +12222,10 @@ export class SessionManager {
  			return;
  		}
  		// Owed before the read below, which can fail: a refused rewrite still owes it, and close writes it.

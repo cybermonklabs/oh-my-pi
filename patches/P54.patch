@@ -1,8 +1,8 @@
 diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
-index 5878c3886f..6cfaeb92eb 100644
+index f046faf733..3331b10548 100644
 --- a/packages/coding-agent/src/session/session-manager.ts
 +++ b/packages/coding-agent/src/session/session-manager.ts
-@@ -7215,7 +7215,6 @@ export class SessionManager {
+@@ -7242,7 +7242,6 @@ export class SessionManager {
  		// (a clone's handed file is that body at that instant); a file of that size with another body does not.
  		this.#durable =
  			snapshot.durable &&

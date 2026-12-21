@@ -1,8 +1,8 @@
 diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
-index 5878c3886f..1c6757e733 100644
+index f046faf733..07331fccd3 100644
 --- a/packages/coding-agent/src/session/session-manager.ts
 +++ b/packages/coding-agent/src/session/session-manager.ts
-@@ -8543,10 +8543,6 @@ export class SessionManager {
+@@ -8570,10 +8570,6 @@ export class SessionManager {
  			// The delete's own report decides whether the journal is gone, not a later stat by name, which can find a
  			// file another writer made or removed since. A delete that reported it gone and then failed (its artifact
  			// cleanup) ends persistence too.

@@ -1,8 +1,8 @@
 diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
-index 5878c3886f..87f46c33ea 100644
+index f046faf733..14f65a4294 100644
 --- a/packages/coding-agent/src/session/session-manager.ts
 +++ b/packages/coding-agent/src/session/session-manager.ts
-@@ -10210,7 +10210,6 @@ export class SessionManager {
+@@ -10263,7 +10263,6 @@ export class SessionManager {
  	 */
  	async #persistWorkspaceDirectoriesChange(): Promise<void> {
  		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;

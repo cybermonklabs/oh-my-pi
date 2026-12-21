@@ -1,8 +1,8 @@
 diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
-index 5878c3886f..7cb41ea934 100644
+index f046faf733..76fc830378 100644
 --- a/packages/coding-agent/src/session/session-manager.ts
 +++ b/packages/coding-agent/src/session/session-manager.ts
-@@ -10080,7 +10080,6 @@ export class SessionManager {
+@@ -10133,7 +10133,6 @@ export class SessionManager {
  		// After a terminal release the entries are gone, so a latched failure cannot be shown harmless.
  		if (this.#diskFailure && (this.#entriesReleased || !this.#allEntriesHandedToStorage())) throw this.#diskFailure;
  		// An owed rewrite that did not land loses the changes only it carries.

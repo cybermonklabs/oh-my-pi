@@ -1,8 +1,8 @@
 diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
-index 5878c3886f..962f4e85ee 100644
+index f046faf733..16f42bf901 100644
 --- a/packages/coding-agent/src/session/session-manager.ts
 +++ b/packages/coding-agent/src/session/session-manager.ts
-@@ -7138,7 +7138,7 @@ export class SessionManager {
+@@ -7165,7 +7165,7 @@ export class SessionManager {
  		// Which file is at the path is no state a restore rolls back: the expected one stays while it describes the
  		// restored path, and otherwise only a file storage measured stands for the file there.
  		if (handed) this.#adoptMeasured(handed.file, undefined);

@@ -1,8 +1,8 @@
 diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
-index 5878c3886f..b0cf269c80 100644
+index f046faf733..736ec685ae 100644
 --- a/packages/coding-agent/src/session/session-manager.ts
 +++ b/packages/coding-agent/src/session/session-manager.ts
-@@ -7072,7 +7072,7 @@ export class SessionManager {
+@@ -7099,7 +7099,7 @@ export class SessionManager {
  		clone.#suppressBreadcrumb = true;
  		// The clone is another writer of the journal: it starts from the file this manager expects there, which storage
  		// measured, as one it observed, never as a write of its own.
