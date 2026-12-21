@@ -5,9 +5,13 @@
  * `require` of the same plain path from code that no load owns get one record, in either order, and neither makes a
  * record or evaluates the file again.
  *
- * Each fixture has a graph CommonJS file `c.cjs` of load X whose `read()` requires `b.ts` by a computed specifier, so
- * that b.ts is outside X's graph. Load A holds b.ts, and load T, held in flight at its top-level await, tags it. Each
- * evaluation of b.ts logs the key it runs under.
+ * An import in the own text of a load's file whose target is outside the load's graph gets Bun's own plain-path
+ * record, which belongs to that file: code that no load owns still gets the selected load's record by its later import
+ * and `require`, as by its earlier ones.
+ *
+ * Each fixture has a graph CommonJS file `c.cjs` of load X whose `read()` requires `b.ts` by a computed specifier, and
+ * an `imp()` of x.ts that imports it by a computed specifier, so that b.ts is outside X's graph. Load A holds b.ts,
+ * and load T, held in flight at its top-level await, tags it. Each evaluation of b.ts logs the key it runs under.
  */
 import { afterAll, describe, expect, it } from "bun:test";
 import assert from "node:assert/strict";
@@ -51,7 +55,10 @@ async function writePackage(withLoads: boolean): Promise<string> {
 		"package.json": JSON.stringify({ name: "owned-require-record", type: "module" }),
 		"b.ts": `${state}.evaluations.push(import.meta.url);\nexport const obj = {};\n`,
 		"c.cjs": 'module.exports = { read: () => require(["./b", "ts"].join(".")) };\n',
-		"x.ts": 'export const c = () => require("./c.cjs");\n',
+		"x.ts": [
+			'export const c = () => require("./c.cjs");',
+			'export const imp = () => import(["./b", "ts"].join("."));',
+		].join("\n"),
 	};
 	if (withLoads) {
 		files["a.ts"] = 'import * as b from "./b.ts";\nexport { b };\n';
@@ -76,26 +83,32 @@ function objOf(value: unknown): unknown {
 	return value.obj;
 }
 
-/** X's `c.cjs` `read`, a graph CommonJS file's owned `require` of b.ts, which X's graph does not hold. */
-async function ownedRead(dir: string): Promise<() => unknown> {
+/** X's reaches of b.ts, which X's graph does not hold: a graph CommonJS file's owned `require` and its own `import()`. */
+interface OwnReaches {
+	readonly read: () => unknown;
+	readonly imp: () => Promise<unknown>;
+}
+
+async function loadX(dir: string): Promise<OwnReaches> {
 	const x = await loadLegacyPiModule(path.join(dir, "x.ts"), { reload: false });
-	assert(isRecord(x) && typeof x.c === "function");
+	assert(isRecord(x) && typeof x.c === "function" && typeof x.imp === "function");
 	const c: unknown = x.c();
 	assert(isRecord(c) && typeof c.read === "function");
 	const read = c.read;
-	return () => read();
+	const imp = x.imp;
+	return { read: () => read(), imp: async () => imp() };
 }
 
 /**
  * Loads A (`reload: false`), X (`reload: false`) and T (default, held in flight at its top-level await), so that T
  * tags b.ts while `run` runs; then releases T.
  */
-async function withLoadInFlight(
+async function withLoadInFlight<Outcome>(
 	dir: string,
-	run: (read: () => unknown, tObj: unknown) => Promise<unknown> | unknown,
-): Promise<unknown> {
+	run: (x: OwnReaches, tObj: unknown) => Promise<Outcome> | Outcome,
+): Promise<Outcome> {
 	await loadLegacyPiModule(path.join(dir, "a.ts"), { reload: false });
-	const read = await ownedRead(dir);
+	const x = await loadX(dir);
 	const state = stateOf(dir);
 	const t = loadLegacyPiModule(path.join(dir, "t.ts"));
 	await Promise.race([
@@ -105,11 +118,23 @@ async function withLoadInFlight(
 		}),
 	]);
 	try {
-		return await run(read, objOf(state.pending));
+		return await run(x, objOf(state.pending));
 	} finally {
 		state.release.resolve();
 		await t;
 	}
+}
+
+/** A's record of b.ts: A is the earliest-started load whose graph holds it. */
+async function aObjOf(dir: string): Promise<unknown> {
+	const a = await loadLegacyPiModule(path.join(dir, "a.ts"), { reload: false });
+	assert(isRecord(a));
+	return objOf(a.b);
+}
+
+/** What host code's import and `require` of b.ts's plain path get. */
+async function hostReaches(b: string): Promise<{ imported: unknown; required: unknown }> {
+	return { imported: objOf(await import(b)), required: objOf(hostRequire(b)) };
 }
 
 /** The query of each key that b.ts evaluated under, with its rank dropped, or "plain" for its plain path. */
@@ -125,11 +150,19 @@ function keysAdded(file: string, run: () => void): string[] {
 	return keysOf().filter(key => !before.includes(key));
 }
 
+/** The query of each key of `file` in `require.cache`, with its rank dropped, or "plain" for its plain path, sorted. */
+function keyQueries(file: string): string[] {
+	return Object.keys(hostRequire.cache)
+		.filter(key => key === file || key.startsWith(`${file}?`))
+		.map(key => key.slice(file.length).replace(/=\d+$/, "") || "plain")
+		.sort();
+}
+
 describe("an owned require whose target is outside its load's graph", () => {
 	it("gets, after a require of the plain path from code that no load owns, that require's record, T's while T is in flight and tags the file, and makes no record and evaluates the file no more", async () => {
 		const dir = await writePackage(true);
 		const b = path.join(dir, "b.ts");
-		const outcome = await withLoadInFlight(dir, (read, tObj) => {
+		const outcome = await withLoadInFlight(dir, ({ read }, tObj) => {
 			let unowned: unknown;
 			let owned: unknown;
 			const added = keysAdded(b, () => {
@@ -147,7 +180,7 @@ describe("an owned require whose target is outside its load's graph", () => {
 	it("gets, before a require of the plain path from code that no load owns, the record that require then gets, T's while T is in flight and tags the file, and makes no record and evaluates the file no more", async () => {
 		const dir = await writePackage(true);
 		const b = path.join(dir, "b.ts");
-		const outcome = await withLoadInFlight(dir, (read, tObj) => {
+		const outcome = await withLoadInFlight(dir, ({ read }, tObj) => {
 			let owned: unknown;
 			let unowned: unknown;
 			const added = keysAdded(b, () => {
@@ -164,12 +197,87 @@ describe("an owned require whose target is outside its load's graph", () => {
 
 	it("gets Bun's own record of the plain path, the one a require from code that no load owns gets, where no load holds or tags the file", async () => {
 		const dir = await writePackage(false);
-		const read = await ownedRead(dir);
+		const { read } = await loadX(dir);
 		const owned = objOf(read());
 		const unowned = objOf(hostRequire(path.join(dir, "b.ts")));
 		expect({ same: owned === unowned, evaluations: evaluationKeys(dir) }).toEqual({
 			same: true,
 			evaluations: ["plain"],
+		});
+	});
+});
+
+describe("code that no load owns, after a load's own import of a file outside its graph", () => {
+	it("gets by its import and its require T's record while T is in flight and tags the file, not the plain-path record that X's own import made, and makes no record and evaluates the file no more", async () => {
+		const dir = await writePackage(true);
+		const b = path.join(dir, "b.ts");
+		const outcome = await withLoadInFlight(dir, async ({ imp }, tObj) => {
+			const own = objOf(await imp());
+			const keys = keyQueries(b);
+			const host = await hostReaches(b);
+			return {
+				ownIsT: own === tObj,
+				importedIsT: host.imported === tObj,
+				requiredIsT: host.required === tObj,
+				added: keyQueries(b).filter(key => !keys.includes(key)),
+			};
+		});
+		expect({ outcome, evaluations: evaluationKeys(dir), keys: keyQueries(b) }).toEqual({
+			outcome: { ownIsT: false, importedIsT: true, requiredIsT: true, added: [] },
+			evaluations: ["?omp-context", "?mtime", "plain"],
+			keys: ["?mtime", "?omp-context", "plain"],
+		});
+	});
+
+	it("gets by its import and its require the earliest-started holder's record, A's, once T's flight has ended, not the plain-path record that X's own import made, and evaluates the file no more", async () => {
+		const dir = await writePackage(true);
+		const b = path.join(dir, "b.ts");
+		const own = await withLoadInFlight(dir, async ({ imp }) => objOf(await imp()));
+		const aObj = await aObjOf(dir);
+		const host = await hostReaches(b);
+		expect({
+			ownIsA: own === aObj,
+			importedIsA: host.imported === aObj,
+			requiredIsA: host.required === aObj,
+			evaluations: evaluationKeys(dir),
+			keys: keyQueries(b),
+		}).toEqual({
+			ownIsA: false,
+			importedIsA: true,
+			requiredIsA: true,
+			evaluations: ["?omp-context", "?mtime", "plain"],
+			keys: ["?mtime", "?omp-context", "plain"],
+		});
+	});
+
+	it("keeps T's record by its import and its require while X's own import, after them, still gets its plain-path record, which X gets again once T's flight has ended, and evaluates the file no more", async () => {
+		const dir = await writePackage(true);
+		const b = path.join(dir, "b.ts");
+		const { outcome, own, imp } = await withLoadInFlight(dir, async ({ imp }, tObj) => {
+			const before = await hostReaches(b);
+			const own = objOf(await imp());
+			const after = await hostReaches(b);
+			return {
+				outcome: {
+					beforeIsT: before.imported === tObj && before.required === tObj,
+					ownIsT: own === tObj,
+					afterIsT: after.imported === tObj && after.required === tObj,
+				},
+				own,
+				imp,
+			};
+		});
+		const ownAgain = objOf(await imp());
+		expect({
+			outcome,
+			ownAgainIsOwn: ownAgain === own,
+			evaluations: evaluationKeys(dir),
+			keys: keyQueries(b),
+		}).toEqual({
+			outcome: { beforeIsT: true, ownIsT: false, afterIsT: true },
+			ownAgainIsOwn: true,
+			evaluations: ["?omp-context", "?mtime", "plain"],
+			keys: ["?mtime", "?omp-context", "plain"],
 		});
 	});
 });

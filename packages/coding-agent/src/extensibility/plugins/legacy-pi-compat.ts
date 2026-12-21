@@ -5291,6 +5291,13 @@ const plainForwarders = new Map<string, LegacyPiLoad>();
 const plainPathCommonJsRecords = new Map<string, NodeJS.Module | undefined>();
 const keptCommonJsPlainPaths = new Set<string>();
 const plainPathAliases = new Map<string, LegacyPiLoad>();
+/**
+ * Plain paths whose record Bun's own load made for an import in a load's own
+ * text, outside that load's graph ({@link noteOwnImportFallback}): the record
+ * belongs to the importing file, so code that no load owns keeps getting the
+ * selected load's record ({@link unownedRecordKey}).
+ */
+const ownImportPlainRecords = new Set<string>();
 let bunRequireCache: NodeJS.Require["cache"] | undefined;
 
 function bunRequireCacheOf(): NodeJS.Require["cache"] {
@@ -5338,6 +5345,7 @@ function setPlainPathRecord(realPath: string, record: NodeJS.Module | undefined)
 	servedDefaultExports.delete(key);
 	plainForwarders.delete(realPath);
 	plainPathAliases.delete(realPath);
+	ownImportPlainRecords.delete(realPath);
 	if (record) bunRequireCacheOf()[key] = record;
 	else delete bunRequireCacheOf()[key];
 }
@@ -5412,14 +5420,18 @@ function dropPlainPathRecord(realPath: string): void {
  * publish a different cache record whose exports are the selected context's
  * actual value, not an object-loader namespace around that value. The getter
  * delays execution until the unowned require, and also follows reassignment.
- * Removing a forwarder never removes a context's own record.
+ * Removing a forwarder never removes a context's own record, nor a record that
+ * a load's own import made ({@link ownImportPlainRecords}).
  */
 function reconcilePlainRecords(paths: Iterable<string>): void {
 	for (const realPath of paths) {
 		if (isCanonicalHostFile(realPath)) continue;
 		const selected = packageDependencyModules.has(realPath) ? undefined : selectUnownedLoad(realPath);
 		const forwarded = plainForwarders.get(realPath);
-		if (forwarded && forwarded !== selected) setPlainPathRecord(realPath, undefined);
+		if (forwarded && forwarded !== selected) {
+			if (ownImportPlainRecords.has(realPath)) plainForwarders.delete(realPath);
+			else setPlainPathRecord(realPath, undefined);
+		}
 		const original = plainPathCommonJsRecords.get(realPath);
 		if (!original || packageDependencyModules.has(realPath)) continue;
 		const tagging = inFlightLoadTagging(realPath);
@@ -6292,7 +6304,8 @@ function resolveForLoad(
  * The key of the graph file that an import of `importerPath` in `load` reaches,
  * as the graph's imports resolve. A `type` of a native asset gives the load's
  * key for a typed import of the file ({@link typedImportKey}). A bare or
- * `#imports` target outside the graph keeps the loader's own resolution; a
+ * `#imports` target outside the graph keeps the loader's own resolution, and a
+ * relative or absolute one Bun's own ({@link noteOwnImportFallback}); a
  * relative non-source target of an import with any other type, and of an
  * untyped import from a tagged importer, gets the key that a typed import of
  * it gets. A package root with no `exports` map gets its `module`
@@ -6318,11 +6331,18 @@ function resolveImportInLoad(
 				? newestLoadText(texts)?.packageImports.has(specifier) === true
 				: texts?.get(site.text)?.packageCalls.has(`${site.line}:${site.column}`) === true;
 		const target = resolveGraphImport(specifier, importerPath, literal ? "module-first" : "native");
-		return target === null ? null : keyed(keyInLoad(load, realpathOrSelf(target)));
+		if (target === null) return null;
+		const physical = realpathOrSelf(target);
+		if (!load.graph.modules.has(physical)) noteOwnImportFallback(physical);
+		return keyed(keyInLoad(load, physical));
 	}
 	if (RELATIVE_SPECIFIER.test(specifier) && !specifier.includes("?")) {
 		const target = resolveGraphImport(specifier, importerPath);
-		if (target !== null) return load.graph.modules.has(target) ? { key: loadRecordKey(load, target) } : null;
+		if (target !== null) {
+			if (load.graph.modules.has(target)) return { key: loadRecordKey(load, target) };
+			noteOwnImportFallback(target);
+			return null;
+		}
 		if (type === null && !load.taggedModules.has(importerPath)) return null;
 		try {
 			const asset = Bun.resolveSync(specifier, path.dirname(importerPath));
@@ -6333,9 +6353,24 @@ function resolveImportInLoad(
 	}
 	if (isAbsoluteOrFileUrlSpecifier(specifier)) {
 		const target = resolveAbsoluteOrFileUrlImport(specifier, importerPath);
-		return target !== null && load.graph.modules.has(target) ? { key: loadRecordKey(load, target) } : null;
+		if (target === null) return null;
+		if (load.graph.modules.has(target)) return { key: loadRecordKey(load, target) };
+		noteOwnImportFallback(target);
+		return null;
 	}
 	return null;
+}
+
+/**
+ * Note `target`, a file outside the graph of a load whose own text imports it,
+ * where the plain table holds it and no record of its plain path exists yet:
+ * the import leaves it to Bun's own load, whose record belongs to the importing
+ * file ({@link ownImportPlainRecords}).
+ */
+function noteOwnImportFallback(target: string): void {
+	if (keptGraphModules.has(target) && !isCanonicalHostFile(target) && priorPlainPathRecord(target) === undefined) {
+		ownImportPlainRecords.add(target);
+	}
 }
 
 /**
@@ -7693,7 +7728,8 @@ function servePlainPathRecord(served: ServedGraphModule) {
  * of `plainPath`, which Bun binds for an import and a `require` alike: during
  * a tagging flight, the tagging load's record that the path's forwarding
  * record gives ({@link reconcilePlainRecords}). Null where the path keeps a
- * record of its own: one that exists and that no selection forwarded, the
+ * record of its own: one that exists, that no selection forwarded and that no
+ * load's own import made ({@link ownImportPlainRecords}), the
  * package-dependency exception's, or Bun's own load where no load selects the
  * path.
  */
@@ -7702,7 +7738,7 @@ function unownedRecordKey(plainPath: string): { key: string } | null {
 	if (alias) return { key: loadRecordKey(alias, plainPath) };
 	const record = plainPathRecord(plainPath);
 	const existing = isUnloadedRequireRecord(record) ? undefined : record;
-	if (existing && !plainForwarders.has(plainPath)) return null;
+	if (existing && !plainForwarders.has(plainPath) && !ownImportPlainRecords.has(plainPath)) return null;
 	const selected = selectUnownedLoad(plainPath);
 	if (!selected) return null;
 	if (!existing) plainForwarders.set(plainPath, selected);
