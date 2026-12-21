@@ -2381,6 +2381,7 @@ export class SessionManager {
 		this.#entriesGeneration++;
 	}
 	#index = new SessionEntryIndex();
+	#branchSelectionVersion = 0;
 	/**
 	 * Whether entries before the context cut move to a {@link ColdEntryStore}.
 	 * Every persisted manager does; an in-memory one, or one opened with
@@ -12000,6 +12001,7 @@ export class SessionManager {
 		// the active branch, as the in-memory contract requires.
 		this.#index.detachBranchView();
 		this.#recordEntry(entry);
+		if (options?.preserveActiveLeaf === false) this.#branchSelectionVersion++;
 		return entry.id;
 	}
 
@@ -12480,6 +12482,11 @@ export class SessionManager {
 		return this.#index.leafId();
 	}
 
+	/** Changes when the caller selects another branch, not when it appends a row. */
+	getBranchSelectionVersion(): number {
+		return this.#branchSelectionVersion;
+	}
+
 	getLeafEntry(): SessionEntry | undefined {
 		return this.#index.leafEntry();
 	}
@@ -12831,11 +12838,13 @@ export class SessionManager {
 	 */
 	branch(branchFromId: string): void {
 		if (!this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
+		if (this.#index.leafId() !== branchFromId) this.#branchSelectionVersion++;
 		this.#setLeaf(branchFromId);
 	}
 
 	/** Reset the leaf to null so the next append creates a new root entry. */
 	resetLeaf(): void {
+		if (this.#index.leafId() !== null) this.#branchSelectionVersion++;
 		this.#setLeaf(null);
 	}
 
@@ -12929,6 +12938,7 @@ export class SessionManager {
 	branchWithSummary(branchFromId: string | null, summary: string, details?: unknown, fromExtension?: boolean): string {
 		if (branchFromId !== null && !this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 
+		if (this.#index.leafId() !== branchFromId) this.#branchSelectionVersion++;
 		this.#setLeaf(branchFromId);
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",

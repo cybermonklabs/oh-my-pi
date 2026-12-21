@@ -158,3 +158,40 @@ it("withoutDispatchReport keeps the dispatch hold on POSTs without firing onDisp
 	expect(sent).toBe(2);
 	expect(dispatches).toBe(0);
 });
+
+it("observes the body only after the local fetch accepts the dispatch", async () => {
+	const model = buildModel({
+		id: "capture-at-dispatch",
+		name: "Capture At Dispatch",
+		api: "openai-completions",
+		provider: "capture-test",
+		baseUrl: "https://capture.invalid/v1",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 4096,
+		maxTokens: 1024,
+	});
+	const events: unknown[] = [];
+	let throws = true;
+	const hold = Object.assign(() => {}, {
+		onWireRequest: (_transport: string, _model: unknown, _url: unknown, _headers: unknown, body: unknown) => {
+			events.push(body);
+		},
+	});
+	const send = transportFetch(
+		model,
+		() => {
+			events.push("fetch entered");
+			if (throws) throw new Error("synchronous local failure");
+			return Promise.resolve(new Response("passed to transport"));
+		},
+		hold,
+	);
+	const url = "https://capture.invalid/v1/chat/completions";
+	await expect(send(url, { method: "POST", body: "not sent" })).rejects.toThrow("synchronous local failure");
+	expect(events).toEqual(["fetch entered"]);
+	throws = false;
+	await send(url, { method: "POST", body: "sent" });
+	expect(events).toEqual(["fetch entered", "fetch entered", "sent"]);
+});
