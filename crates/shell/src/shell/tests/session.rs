@@ -3680,15 +3680,23 @@ async fn finished_run_cleanup_keeps_queued_runs_abort_token() {
 	let shell = Arc::new(Shell::new(None));
 	let dir = tempfile::tempdir().expect("temp dir");
 	let marker = dir.path().join("ran");
+	let gate = dir.path().join("gate");
+	// The command waits for the gate, so the run cannot end before the first
+	// poll returns, however loaded the host is.
 	let mut first = pin!(shell.run(
 		ShellRunOptions {
-			command: format!(": > {}", quote_arg(&marker.to_string_lossy())),
+			command: format!(
+				"while [ ! -e {} ]; do sleep 0.01; done; : > {}",
+				quote_arg(&gate.to_string_lossy()),
+				quote_arg(&marker.to_string_lossy())
+			),
 			..Default::default()
 		},
 		None,
 		CancelToken::default(),
 	));
 	assert!(poll_once(&mut first).await.is_none(), "first run is in flight");
+	fs::write(&gate, "").expect("open gate");
 	time::timeout(Duration::from_secs(5), async {
 		while !marker.exists() {
 			time::sleep(Duration::from_millis(10)).await;
@@ -3704,26 +3712,42 @@ async fn finished_run_cleanup_keeps_queued_runs_abort_token() {
 }
 
 /// As above, for a run that is cancelled: its cleanup waits for its command
-/// to wind down, after which the queued run publishes its token.
+/// to wind down, after which the queued run publishes its token. The command
+/// catches TERM and winds down only when the test opens its gate, so the poll
+/// that cancels it finds it still there, however late that poll looks.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelled_run_cleanup_keeps_queued_runs_abort_token() {
 	let _guard = shell_test_lock().lock().await;
-	let shell = Arc::new(Shell::new(None));
-	let sleep = test_executable("sleep");
+	let shell = Arc::new(shell_with_a_long_grace());
+	let root = tempfile::tempdir().expect("scratch directory");
+	let await_gate = crate::testkit::child::AWAIT_GATE;
+	fs::write(
+		root.path().join("held.sh"),
+		format!("trap '{await_gate}; exit 0' TERM\n: > ready\n{await_gate}\n"),
+	)
+	.expect("held script");
+	let mut gate = crate::testkit::child::Gate::new();
+	gate.link(&root.path().join("gate"));
 	let mut cancel_token = CancelToken::default();
 	let cancel_first = cancel_token.emplace_abort_token();
 	let mut first = pin!(shell.run(
-		ShellRunOptions { command: format!("'{}' 30", sleep.display()), ..Default::default() },
+		ShellRunOptions {
+			command: "/bin/sh held.sh 3< gate".into(),
+			cwd: Some(root.path().to_str().expect("utf8 cwd").to_owned()),
+			..Default::default()
+		},
 		None,
 		cancel_token,
 	));
 	assert!(poll_once(&mut first).await.is_none(), "first run is in flight");
+	exists(&root.path().join("ready")).await;
 	let first_pid = wait_for_run_pid(&shell, None).await;
 
 	let second = spawn_sleep_run(&shell);
 	cancel_first.abort(AbortReason::Signal);
 	assert!(poll_once(&mut first).await.is_none(), "first run waits for its command");
+	gate.open();
 	wait_for_run_pid(&shell, Some(first_pid)).await;
 	assert!(first.await.expect("first run").cancelled, "first run was cancelled");
 	assert_abort_ends(&shell, second).await;
