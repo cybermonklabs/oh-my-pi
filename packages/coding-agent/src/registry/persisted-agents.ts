@@ -16,6 +16,7 @@ import {
 	retryRacedRead,
 	type SessionJournalLiveness,
 	sessionJournalLiveness,
+	storedJournalLiveness,
 	SessionReadConflictError,
 	sessionWriterClaimGeneration,
 	type SessionStorage,
@@ -99,7 +100,9 @@ export function liveJournalRefusal(id: string, sessionFile: string, holder: Live
  * address them with. Without them a name the roster deliberately left out
  * reads as a name that never existed, and the sender is told to consult a
  * roster that will never list it. Bounded, and re-checked on read, so an entry
- * whose session has since exited disappears instead of lying.
+ * whose session has since exited disappears instead of lying. Each is a file:
+ * the scan finds no other store's transcript live ({@link storedJournalLiveness}),
+ * so the disk's answer re-checks it, here and in a settled latch's suppressed set.
  */
 const suppressedTranscripts = new Map<string, { sessionFile: string; holder: LiveJournalHolder }>();
 
@@ -1525,7 +1528,7 @@ async function registerPersistedSubagentsFromDir(
 		}
 		if (!shouldContinue()) return;
 		const sessionFile = path.join(dir, name);
-		const entryLiveness = sessionJournalLiveness(sessionFile);
+		const entryLiveness = storedJournalLiveness(sessionFile, storage);
 		if (entryLiveness !== "free") {
 			await takeLiveJournal(name, sessionFile, entryLiveness);
 			continue;
@@ -1554,7 +1557,7 @@ async function registerPersistedSubagentsFromDir(
 				// The metadata read yields, and a session can take this journal
 				// while it does: register on a free answer with nothing awaited
 				// in between, as for a subagent transcript below.
-				const advisorLiveness = sessionJournalLiveness(sessionFile);
+				const advisorLiveness = storedJournalLiveness(sessionFile, storage);
 				if (advisorLiveness !== "free") {
 					await takeLiveJournal(name, sessionFile, advisorLiveness);
 					continue;
@@ -1642,7 +1645,7 @@ async function registerPersistedSubagentsFromDir(
 		// one latches the ref it finds, the other goes on to register a new
 		// one — so ask again here, and decide on a free answer before anything
 		// else can run.
-		const liveness = sessionJournalLiveness(sessionFile);
+		const liveness = storedJournalLiveness(sessionFile, storage);
 		if (liveness !== "free") {
 			await takeLiveJournal(name, sessionFile, liveness);
 			continue;
@@ -1712,7 +1715,7 @@ async function registerPersistedSubagentsFromDir(
 			// latch it, so later scans keep it instead of replacing it. Ask
 			// again, as late as anything is derived from the answer, and
 			// register on a free answer with nothing awaited in between.
-			const registerLiveness = sessionJournalLiveness(sessionFile);
+			const registerLiveness = storedJournalLiveness(sessionFile, storage);
 			if (registerLiveness !== "free") {
 				await takeLiveJournal(name, sessionFile, registerLiveness);
 				continue;

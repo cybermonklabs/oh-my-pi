@@ -32,6 +32,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
+	MemorySessionStorage,
 	type SessionStorage,
 	sessionJournalLiveness,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -2256,5 +2257,30 @@ describe("a session another omp process is running is not a revivable transcript
 
 		expect(registry.get("Lane")).toMatchObject({ status: "parked", sessionFile: tree.laneFile });
 		expect(registry.get("Lane.Sub")).toMatchObject({ status: "parked", sessionFile: subFile, parentId: "Lane" });
+	}, 30_000);
+
+	it("lists and revives a transcript of a store that keeps keys as given at the path of a file another process runs", async () => {
+		using tempDir = TempDir.createSync("@omp-cross-process-other-store-");
+		const tree = await buildTree(tempDir);
+		const holder = await HoldingProcess.run(tempDir, tree.laneFile);
+		try {
+			const storage = new MemorySessionStorage();
+			for (const file of [tree.rootFile, tree.laneFile, tree.parkedFile]) {
+				storage.writeTextSync(file, fs.readFileSync(file, "utf8"));
+			}
+
+			await ensurePersistedRoster(registry, tree.rootFile, storage);
+			const lane = registry.get("Lane");
+			const listed = lane && { status: lane.status, sessionFile: lane.sessionFile };
+			await AgentLifecycleManager.global().ensureLive("Lane");
+
+			expect({ held: sessionJournalLiveness(tree.laneFile), listed, revived }).toEqual({
+				held: "elsewhere",
+				listed: { status: "parked", sessionFile: tree.laneFile },
+				revived: ["Lane"],
+			});
+		} finally {
+			await holder.close();
+		}
 	}, 30_000);
 });

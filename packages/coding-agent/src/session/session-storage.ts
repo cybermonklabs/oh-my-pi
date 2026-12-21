@@ -2077,6 +2077,15 @@ export function sessionJournalLiveness(sessionPath: string): SessionJournalLiven
 }
 
 /**
+ * {@link sessionJournalLiveness} of the transcript at `sessionPath` on `storage`. Only a file's journal has a lease on
+ * disk: a store that keeps keys as given (SQL, Redis, memory) keeps none there, and a file at the same path spelling is
+ * another transcript. Its own claim keeps a second writer off the session it names, so its transcript reads `free`.
+ */
+export function storedJournalLiveness(sessionPath: string, storage: SessionStorage): SessionJournalLiveness {
+	return storage instanceof FileSessionStorage ? sessionJournalLiveness(sessionPath) : "free";
+}
+
+/**
  * The lock path of a session's ownership lease, shared by every acquirer and
  * prober so they cannot disagree on the name. Keyed by the session id from the
  * journal's header, not by the file's path, so every process that reaches the

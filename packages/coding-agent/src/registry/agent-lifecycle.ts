@@ -27,7 +27,7 @@ import * as path from "node:path";
 import { isEnoent, logger, postmortem, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, OwnedJobsEnd } from "../session/agent-session-types";
-import { isSameJournalFile, readSessionHeaderIdSync, sessionJournalLiveness } from "../session/session-storage";
+import { isSameJournalFile, readSessionHeaderIdSync, storedJournalLiveness } from "../session/session-storage";
 import { countSubagentRun, subagentStartsHeld } from "../session/subagent-start-gate";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import {
@@ -252,23 +252,19 @@ function startGateOwner(registry: AgentRegistryApi, ref: AgentRef): object | und
 	return owner;
 }
 
-/**
- * Whether `ref`'s transcript is a file: file storage holds it, by its live session's storage, else the one it was
- * registered with, else the process default.
- */
-function transcriptOnFile(ref: AgentRef): boolean {
-	const storage = ref.session?.sessionManager.getStorage?.() ?? refSessionStorage(ref) ?? defaultSessionStorage();
-	return storage instanceof FileSessionStorage;
+/** The storage that holds `ref`'s transcript: its live session's, else the one it was registered with, else the default. */
+function transcriptStorage(ref: AgentRef): SessionStorage {
+	return ref.session?.sessionManager.getStorage?.() ?? refSessionStorage(ref) ?? defaultSessionStorage();
 }
 
 /**
  * The session id of the transcript `ref` names on file storage, the key a lease on that file has: its live session's,
- * else the one in the file's header, read as the liveness probe reads it ({@link sessionJournalLiveness}). `undefined`
+ * else the one in the file's header, read as the liveness probe reads it ({@link storedJournalLiveness}). `undefined`
  * for a transcript on a store that keeps keys as given (SQL, Redis, memory), which no file lease covers, whatever its
  * path, and for a file with no header.
  */
 function fileTranscriptSessionId(ref: AgentRef): string | undefined {
-	if (!transcriptOnFile(ref)) return undefined;
+	if (!(transcriptStorage(ref) instanceof FileSessionStorage)) return undefined;
 	if (ref.session) return ref.session.sessionManager.getSessionId();
 	return ref.sessionFile ? readSessionHeaderIdSync(ref.sessionFile) : undefined;
 }
@@ -996,13 +992,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// A ref whose journal a live agent loop writes is not revivable, however
 		// it got here (a scan that ran before the session went live, a kill and
 		// re-registration, a collab mirror): rebuilding it would run a second
-		// agent loop on a running session. Only a file's journal has a lease on
-		// disk: a store that keeps keys as given (SQL, Redis, memory) keeps none
-		// there, and a file at the same path spelling is another transcript. Its
-		// own claim keeps a second writer off the session it names (SQL claims it
-		// at the revived session's first write).
-		if (ref.sessionFile && transcriptOnFile(ref)) {
-			const holder = sessionJournalLiveness(ref.sessionFile);
+		// agent loop on a running session. A store that keeps keys as given has
+		// its own claim, which keeps a second writer off the session it names
+		// (SQL claims it at the revived session's first write).
+		if (ref.sessionFile) {
+			const holder = storedJournalLiveness(ref.sessionFile, transcriptStorage(ref));
 			if (holder !== "free") return this.#liveJournalTarget(ref.id, ref.sessionFile, holder);
 		}
 		// Until the agent it brings back parks, is killed or goes, it is a live child of that session, which refuses a
