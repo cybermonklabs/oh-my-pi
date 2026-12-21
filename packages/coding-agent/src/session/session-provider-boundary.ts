@@ -1,7 +1,7 @@
 /** Provider-facing message, image, secret, and stream normalization for a session. */
 
 import type { Agent, AgentMessage, InputMessageReplacements, PreparedInputSettlement } from "@oh-my-pi/pi-agent-core";
-import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
+import { type CompactionPreparation, canReplayRemoteCompaction } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Message, Model, SimpleStreamOptions, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -24,13 +24,14 @@ import { blobExtensionForImageMimeType } from "@oh-my-pi/pi-tui/prompt/image-for
 import { type CustomMessage, convertToLlm } from "./messages";
 import { IMAGE_ATTACHMENT_DESCRIPTION_TYPE } from "./queued-messages";
 import {
+	getLatestCompactionEntry,
 	getReadableCompactionEntry,
 	modelContextReducer,
 	type SessionContext,
 	type TranscriptSessionContextOptions,
 } from "./session-context";
 import type { CostGateApi } from "./cost-gate";
-import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
+import type { HistoryGuard, SessionContextBuildOptions, SessionManager } from "./session-manager";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
@@ -42,6 +43,12 @@ import {
 } from "./settings";
 
 type NormalizableContentBlock = AssistantMessage["content"][number] | TextContent | ImageContent;
+
+/**
+ * The {@link SessionManager.historyFallbacks} reason of a model selection's read of the entries before the cut where
+ * the entries held hold no compaction to judge its routes by.
+ */
+export const MODEL_SELECTION_READ = "a model selection found no compaction among the entries held to judge its routes";
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionProviderBoundaryHost {
@@ -146,7 +153,8 @@ export class SessionProviderBoundary {
 	 * Whether `a` and `b` read the stored context from different compaction boundaries (one cannot replay a
 	 * provider-native compaction the other can), so the context built for one does not serve the other.
 	 */
-	readsOtherCompaction(a: Model | undefined, b: Model | undefined): boolean {
+	readsOtherCompaction(guard: HistoryGuard, a: Model | undefined, b: Model | undefined): boolean {
+		guard.assertOpen("compare the compaction boundaries two models read");
 		const manager = this.#host.sessionManager;
 		if (!manager.isHistoryLoaded()) {
 			manager.readReducer(modelContextReducer, { model: a });
@@ -154,6 +162,27 @@ export class SessionProviderBoundary {
 		}
 		const branch = manager.isHistoryLoaded() ? manager.getBranchView() : manager.getBranchFromCut();
 		return getReadableCompactionEntry(branch, a) !== getReadableCompactionEntry(branch, b);
+	}
+
+	/**
+	 * Before a model selection writes: of a session read from its newest compaction on, reads the context of each
+	 * model of `models` that cannot replay that compaction, so one whose context reaches before the cut meets the
+	 * fence under `guard` now. Which models read is judged from the entries the manager holds, which include that
+	 * compaction: nothing before the cut is read to choose. Entries held with no compaction tell nothing, so it then
+	 * answers {@link MODEL_SELECTION_READ}, the reason to read the entries before the cut.
+	 */
+	prepareModelSelection(guard: HistoryGuard, models: readonly (Model | undefined)[]): string | undefined {
+		guard.assertOpen("prepare the context reads of a model selection");
+		const manager = this.#host.sessionManager;
+		if (manager.isHistoryLoaded()) return undefined;
+		const newest = getLatestCompactionEntry(manager.getLoadedBranch());
+		if (!newest) return MODEL_SELECTION_READ;
+		for (const model of models) {
+			if (model && !canReplayRemoteCompaction(newest.preserveData, model)) {
+				manager.readReducer(modelContextReducer, { model });
+			}
+		}
+		return undefined;
 	}
 
 	/**

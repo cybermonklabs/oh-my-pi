@@ -143,8 +143,8 @@ import {
 	modelContextReducer,
 } from "./session-context";
 import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
-import { SessionHistoryNotLoadedError } from "./session-history-error";
-import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
+import { isHistoryGuardFailure, SessionHistoryNotLoadedError } from "./session-history-error";
+import type { HistoryGuard, SessionContextBuildOptions, SessionManager } from "./session-manager";
 import type { SessionReducer } from "./session-reducers";
 import type { ContextAnswer, ContextAnswerReader } from "./session-stats";
 import type { ShakeMode, ShakeResult } from "./shake-types";
@@ -2558,7 +2558,7 @@ export class SessionMaintenance {
 				preserveData: snapcompact.stripPreservedArchive(result.preserveData),
 			};
 			const safeToContinue = willRetry
-				? this.#compactionCreatedRetryFit()
+				? await this.#compactionCreatedRetryFit()
 				: reason === "idle" || this.#compactionCreatedHeadroom();
 			await this.#emitLifecycleEvent(
 				{
@@ -4381,15 +4381,17 @@ export class SessionMaintenance {
 		// starts before the cut, and the entries before it are read; else the compaction each model reads lies among the
 		// entries held.
 		const manager = this.#host.sessionManager;
-		const readsOtherCompaction = await manager.withHistory(() => {
+		const historyFits = await manager.withHistory(guard => {
 			if (!manager.isHistoryLoaded()) {
 				manager.readReducer(modelContextReducer, { model: candidate });
 				manager.readReducer(modelContextReducer, { model: currentModel });
 			}
 			const branch = manager.getLoadedBranch();
-			return getReadableCompactionEntry(branch, candidate) !== getReadableCompactionEntry(branch, currentModel);
+			const readsOtherCompaction =
+				getReadableCompactionEntry(branch, candidate) !== getReadableCompactionEntry(branch, currentModel);
+			return !readsOtherCompaction || this.contextFitsModel(guard, candidate);
 		});
-		if (readsOtherCompaction && !this.contextFitsModel(candidate)) return undefined;
+		if (!historyFits) return undefined;
 		const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal });
 		if (!apiKey) return undefined;
 		return candidate;
@@ -4484,7 +4486,7 @@ export class SessionMaintenance {
 			try {
 				candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes, walk);
 			} catch (error) {
-				if (signal.aborted) throw error;
+				if (signal.aborted || isHistoryGuardFailure(error)) throw error;
 				cooling = error;
 				break;
 			}
@@ -5200,7 +5202,8 @@ export class SessionMaintenance {
 	 * `BuildSessionContextOptions.model`) is judged on its own rebuilt context,
 	 * so a switch never lands on re-expanded history its window cannot hold.
 	 */
-	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean {
+	contextFitsModel(guard: HistoryGuard, model: Model, excludedMessage?: AssistantMessage): boolean {
+		guard.assertOpen(`judge whether the context fits ${model.id}`);
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return true;
 		const fitBudget = Math.max(
@@ -5315,7 +5318,7 @@ export class SessionMaintenance {
 	 * fits `model`.
 	 */
 	async fitContextToRoute(model: Model): Promise<boolean> {
-		if (this.contextFitsModel(model)) return true;
+		if (await this.#fitsModel(model)) return true;
 		const required = this.#requiresVisibleCompaction();
 		const methods = resolveCompactionMethodOrder(
 			this.#resolveCompactionSettings(required instanceof Promise ? await required : required).methodOrder,
@@ -5331,7 +5334,7 @@ export class SessionMaintenance {
 				methodIndex,
 				routeFit: true,
 			});
-			if (this.contextFitsModel(model)) return true;
+			if (await this.#fitsModel(model)) return true;
 			const compaction = getLatestCompactionEntry(this.#host.sessionManager.getLoadedBranch());
 			const committed = compaction !== compactionBefore;
 			// Nothing from `methodIndex` on changed the history, so a later call finds the same.
@@ -5352,8 +5355,13 @@ export class SessionMaintenance {
 	 * compacted from overflow down to ~150k is retryable even though it sits above
 	 * `0.8 × 170k` (PR #3412 review).
 	 */
-	#compactionCreatedRetryFit(): boolean {
-		return this.#model ? this.contextFitsModel(this.#model) : true;
+	async #compactionCreatedRetryFit(): Promise<boolean> {
+		return this.#model ? this.#fitsModel(this.#model) : true;
+	}
+
+	/** {@link contextFitsModel} under the counted history guard. */
+	#fitsModel(model: Model): Promise<boolean> {
+		return this.#host.sessionManager.withHistory(guard => this.contextFitsModel(guard, model));
 	}
 
 	/**
@@ -5379,7 +5387,7 @@ export class SessionMaintenance {
 	 */
 	async #rescueCompactionDeadEnd(
 		signal: AbortSignal,
-		options: { skipElide: boolean; hasProgress: () => boolean },
+		options: { skipElide: boolean; hasProgress: () => boolean | Promise<boolean> },
 	): Promise<boolean> {
 		if (signal.aborted) return false;
 		// Tier 0 — a snapcompact pass whose just-written frame archive is itself
@@ -5392,7 +5400,7 @@ export class SessionMaintenance {
 			resolveMethodSettings(this.#compactionSettings, "snapcompact"),
 			signal,
 		);
-		if (frameRescue !== undefined && options.hasProgress()) return true;
+		if (frameRescue !== undefined && (await options.hasProgress())) return true;
 		let elided = 0;
 		let elidedTokens = 0;
 		let elideSink = "placeholders";
@@ -5416,7 +5424,7 @@ export class SessionMaintenance {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
-			if (elided > 0 && options.hasProgress()) {
+			if (elided > 0 && (await options.hasProgress())) {
 				this.#host.emitNotice(
 					"info",
 					`Compaction dead-end recovery: ${this.#describeElideRescue(elided, elidedTokens, elideSink)} so maintenance could make progress.`,
@@ -5438,7 +5446,7 @@ export class SessionMaintenance {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
-		if (imagesDropped > 0 && options.hasProgress()) {
+		if (imagesDropped > 0 && (await options.hasProgress())) {
 			const elidedPart = elided > 0 ? `${this.#describeElideRescue(elided, elidedTokens, elideSink)} and ` : "";
 			this.#host.emitNotice(
 				"info",
@@ -6797,7 +6805,7 @@ export class SessionMaintenance {
 					try {
 						candidate = await this.#host.chooseSideRoute(candidates, autoCompactionSignal, triedRoutes, walk);
 					} catch (error) {
-						if (autoCompactionSignal.aborted) throw error;
+						if (autoCompactionSignal.aborted || isHistoryGuardFailure(error)) throw error;
 						lastError ??= error;
 						break;
 					}
@@ -7335,7 +7343,7 @@ export class SessionMaintenance {
 			// won't include) is excluded. Reusing the auto-continue recovery band
 			// here turned recoverable overflows into manual dead-ends (#3412 review),
 			// so use the looser fit budget.
-			retryFits = this.#compactionCreatedRetryFit();
+			retryFits = await this.#compactionCreatedRetryFit();
 			if (!retryFits) {
 				retryFits = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 					skipElide: args.fallbackFromShake,

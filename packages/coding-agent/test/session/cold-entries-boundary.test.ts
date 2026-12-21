@@ -258,7 +258,8 @@ describe("what the cut leaves whole", () => {
 		} as unknown as SessionMaintenanceHost;
 		const hydrationsBefore = manager.coldStoreStats().hydrations;
 
-		expect(new SessionMaintenance(host).contextFitsModel(claude)).toBe(true);
+		const maintenance = new SessionMaintenance(host);
+		expect(await manager.withHistory(guard => maintenance.contextFitsModel(guard, claude))).toBe(true);
 		expect(behindRemote.filter(id => !isColdEntry(entryOf(manager, id)))).toEqual([]);
 		expect(manager.coldStoreStats().hydrations).toBe(hydrationsBefore);
 		expect(coldMessages(manager.buildSessionContext({ model: gpt }).messages)).toEqual([]);

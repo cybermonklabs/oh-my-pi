@@ -715,6 +715,7 @@ export class Agent {
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#appendOnlyContext?: AppendOnlyContextManager;
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
+	#beforeRunGates = new Set<() => Promise<unknown> | undefined>();
 	#beforeModelCallHooks = new Set<
 		(
 			signal: AbortSignal | undefined,
@@ -1501,6 +1502,33 @@ export class Agent {
 		const registration = (signal?: AbortSignal) => hook(signal);
 		this.#beforeQueuedMessageDequeueHooks.add(registration);
 		return () => this.#beforeQueuedMessageDequeueHooks.delete(registration);
+	}
+
+	/**
+	 * Register an independently removable gate that a run asks before it starts (`prompt`, `continue`): a promise it
+	 * answers holds the run until it settles, so the run starts on the state that work leaves (a model selection still
+	 * in flight, say). A gate with nothing pending answers undefined, and the run starts in the same step.
+	 */
+	addBeforeRunGate(gate: () => Promise<unknown> | undefined): () => void {
+		const registration = () => gate();
+		this.#beforeRunGates.add(registration);
+		return () => this.#beforeRunGates.delete(registration);
+	}
+
+	/**
+	 * Waits for the gates of {@link addBeforeRunGate} that answer a promise. Throws {@link AgentBusyError} when a run
+	 * started meanwhile; answers undefined, with no wait, when none is pending.
+	 */
+	#waitForBeforeRunGates(): Promise<void> | undefined {
+		const pending: Promise<unknown>[] = [];
+		for (const gate of this.#beforeRunGates) {
+			const wait = gate();
+			if (wait) pending.push(wait);
+		}
+		if (pending.length === 0) return undefined;
+		return Promise.all(pending).then(() => {
+			if (this.#state.isStreaming) throw new AgentBusyError();
+		});
 	}
 
 	/** Register an independently removable hook that runs immediately before each model call, with the
@@ -2864,6 +2892,8 @@ export class Agent {
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}
+		const gate = this.#waitForBeforeRunGates();
+		if (gate) await gate;
 
 		const model = this.#state.model;
 		if (!model) throw new Error("No model configured");
@@ -2931,6 +2961,8 @@ export class Agent {
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}
+		const gate = this.#waitForBeforeRunGates();
+		if (gate) await gate;
 
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#runningPrompt = promise;

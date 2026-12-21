@@ -18,3 +18,24 @@ export class SessionHistoryNotLoadedError extends Error {
 		this.pastBound = pastBound;
 	}
 }
+
+/**
+ * A read was given a history guard (`HistoryGuard`, session-manager.ts) after the guard's callback settled: a fence
+ * it met there would reach no counted load of the entries before the cut.
+ */
+export class HistoryGuardRevokedError extends Error {
+	constructor(operation: string) {
+		super(`Cannot ${operation}: its history guard ended when the guard's callback settled.`);
+		this.name = "HistoryGuardRevokedError";
+	}
+}
+
+/**
+ * Whether `error` is a read of the cut that met the fence with no counted guard left to catch it, or one handed an
+ * ended guard: a catch that turns other errors into an answer (a route's cooldown, a refused turn) passes these on.
+ */
+export function isHistoryGuardFailure(
+	error: unknown,
+): error is SessionHistoryNotLoadedError | HistoryGuardRevokedError {
+	return error instanceof SessionHistoryNotLoadedError || error instanceof HistoryGuardRevokedError;
+}

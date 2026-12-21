@@ -6,35 +6,39 @@
  * each open starts from the same bytes.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "bun:test";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { compactionStartsOnPath, prepareCompaction } from "@oh-my-pi/pi-agent-core/compaction";
-import { type AssistantMessage, type Model, streamSimple } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, Effort, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { createAgentSession, type CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CONTEXT_NOTES_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/context-notes";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { RETRY_REPLACED_TURN_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { RETRY_REPLACED_TURN_ENTRY_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { modelCooldownHoldMessage } from "@oh-my-pi/pi-coding-agent/session/model-cooldown-guard";
-import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { PREWALK_MODEL_CHANGE_ROLE, type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import type { SessionMaintenance, SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { decodeReducerState, registerSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { unpackOrigins, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { ContextNotesTool } from "@oh-my-pi/pi-coding-agent/tools/context-notes";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { asGlobalFetch } from "../helpers/fetch-mock";
 import {
 	answer,
 	gatewayModelsYml,
@@ -1316,7 +1320,7 @@ describe("turn recovery after a partial resume", () => {
 /** The mock API source of the refused route's models. */
 const REFUSAL_MOCK_API = "test/resume-record-turn-reads";
 
-/** An OpenAI route the turn starts on, answered by a mock-API model. */
+/** An OpenAI route the turn starts on, and a sibling route of the same provider, answered by mock-API models. */
 const REFUSAL_MODELS_YML = `providers:
   gateway-openai:
     api: openai-responses
@@ -1325,6 +1329,10 @@ const REFUSAL_MODELS_YML = `providers:
     models:
       - id: openai/gpt-6.1-sol
         name: gpt-6.1-sol
+        contextWindow: 400000
+        maxTokens: 128000
+      - id: openai/gpt-6-sol
+        name: gpt-6-sol
         contextWindow: 400000
         maxTokens: 128000
 `;
@@ -1511,8 +1519,8 @@ describe("a refused route after a partial resume", () => {
 							getApiKey: model => `${model.provider}-test-key`,
 							initialState: { model: gateway, systemPrompt: ["Test"], tools: [], messages: [] },
 							// As the SDK's stream function does, the request's options read the rate-limit check.
-							streamFn: (model, context, options) => {
-								session?.hasRateLimitFallback(model);
+							streamFn: async (model, context, options) => {
+								await session?.hasRateLimitFallback(model);
 								return streamSimple(mockFor(model), context, options);
 							},
 						});
@@ -1678,6 +1686,8 @@ describe("a route choice around a session switch after a partial resume", () => 
 });
 
 describe("a model selection after a partial resume", () => {
+	beforeAll(() => registerMockApi(REFUSAL_MOCK_API));
+	afterAll(() => unregisterCustomApis(REFUSAL_MOCK_API));
 	afterEach(() => vi.restoreAllMocks());
 
 	// If this regresses, choosing a model whose router serves a fallback that cannot replay the newest compaction (a
@@ -1746,6 +1756,359 @@ describe("a model selection after a partial resume", () => {
 		expect(full).toMatchObject({ reads: FULL_READS, served: sonnetRoute, loaded: true });
 		expect(partial).toEqual({ ...full, reads: { loads: 1, fallbacks: { [fence.message]: 1 }, fences: 1 } });
 	}, 120_000);
+
+	// If this regresses, a selection reads its route before its requested-model change ends the fallback the session
+	// serves on, and stays on that fallback where a walk-only cooldown holds the requested model only as a return; or it
+	// reads that route after the change with the history unread, and a chain route that cannot replay the newest
+	// compaction meets the fence after the requested model was written.
+	it("serves the route its own requested-model change leads to, reading the history before it writes, as a full open serves it", async () => {
+		using dir = TempDir.createSync("@omp-resume-model-reselection-");
+		const f = await generate(dir.path(), { newest: "openai-native", provider: "gateway-openai" });
+		await Bun.write(`${dir.path()}/refusal-models.yml`, REFUSAL_MODELS_YML);
+		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+		const modelRegistry = new ModelRegistry(authStorage, `${dir.path()}/refusal-models.yml`);
+		const gateway = modelRegistry.find("gateway-openai", "openai/gpt-6.1-sol");
+		const sibling = modelRegistry.find("gateway-openai", "openai/gpt-6-sol");
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!gateway || !sibling || !sonnet) throw new Error("Expected both gateway routes and the bundled Sonnet");
+		const routeOf = (model: Model | undefined) => model && `${model.provider}/${model.id}`;
+		const gatewayRoute = `${gateway.provider}/${gateway.id}`;
+		const siblingRoute = `${sibling.provider}/${sibling.id}`;
+		const sonnetRoute = `${sonnet.provider}/${sonnet.id}`;
+		const runs: {
+			reads: Reads;
+			servedBefore: string | undefined;
+			served: string | undefined;
+			requested: string | undefined;
+			change: unknown;
+			messages: string;
+		}[] = [];
+		try {
+			for (const [storage, full] of [
+				[new FileSessionStorage(), false],
+				[new FullReadStorage(), true],
+			] as const) {
+				await Bun.write(f.file, f.bytes);
+				const undo = deterministic(REOPEN_IDS);
+				const manager = await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true });
+				try {
+					expect(manager.isHistoryLoaded()).toBe(full);
+					modelRegistry.clearSuppressedSelectors();
+					const agent = new Agent({
+						getApiKey: model => `${model.provider}-test-key`,
+						initialState: { model: gateway, systemPrompt: ["Test"], tools: [], messages: [] },
+						streamFn: (model, context, options) =>
+							streamSimple(
+								createMockModel({
+									provider: model.provider,
+									id: model.id,
+									handler: () => ({ content: [`answered by ${model.id}`] }),
+								}),
+								context,
+								options,
+							),
+					});
+					const settings = Settings.isolated({
+						"compaction.enabled": false,
+						"retry.modelFallback": true,
+						"retry.fallbackChains": { [gatewayRoute]: [siblingRoute, sonnetRoute] },
+					});
+					settings.setModelRole("default", gatewayRoute);
+					const session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry });
+					try {
+						// A cooldown that holds every request sends the turn to the sibling: the session serves on a fallback.
+						modelRegistry.suppressSelector(gatewayRoute, FIXED_NOW + 1_000, "cooldown");
+						await session.prompt("Review this change");
+						await session.waitForIdle();
+						const servedBefore = routeOf(session.model);
+						// Then a walk-only cooldown holds the gateway only as a return from that fallback.
+						setSystemTime(new Date(FIXED_NOW + 2_000));
+						modelRegistry.suppressSelector(gatewayRoute, FIXED_NOW + 60_000, "usage", true);
+						const before = countersNow();
+						await session.setModel(gateway);
+						const change = manager.getEntries().findLast(entry => entry.type === "model_change");
+						runs.push({
+							reads: readsSince(before),
+							servedBefore,
+							served: routeOf(session.model),
+							requested: routeOf(session.requestedModel),
+							change: change?.type === "model_change" && { model: change.model, role: change.role },
+							// A request's measured duration is the only field two runs never share.
+							messages: JSON.stringify(session.messages, (key, value) =>
+								key === "duration" ? undefined : value,
+							),
+						});
+					} finally {
+						await session.dispose();
+					}
+				} finally {
+					await manager.close();
+					undo();
+				}
+			}
+		} finally {
+			authStorage.close();
+		}
+		const [partial, full] = runs as [(typeof runs)[number], (typeof runs)[number]];
+		const fence = new SessionHistoryNotLoadedError(`read core.model-context (no compaction ${sonnet.id} can replay)`);
+		expect(full).toMatchObject({
+			reads: FULL_READS,
+			servedBefore: siblingRoute,
+			served: gatewayRoute,
+			requested: gatewayRoute,
+			change: { model: gatewayRoute, role: "default" },
+		});
+		expect(partial).toEqual({ ...full, reads: { loads: 1, fallbacks: { [fence.message]: 1 }, fences: 1 } });
+	}, 120_000);
+});
+
+/** The prewalk judge's answers (`/v1/systemone`): the route question each task asks, `direct` once `replies` run out. */
+function stubPrewalkJudge(replies: Array<{ choice: "prewalk" | "primary" | "direct" }>): void {
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async input => {
+			if (!String(input).endsWith("/v1/systemone")) throw new Error(`unexpected request: ${String(input)}`);
+			const choice = replies.shift()?.choice ?? "direct";
+			const probabilities = { prewalk: 0.05, primary: 0.05, direct: 0.05, [choice]: 0.9 };
+			return Response.json({
+				model: "jev",
+				answers: { route: { type: "choice", choice, probabilities, confidence: 0.9 } },
+				usage: { input_tokens: 8, output_tokens: 2 },
+			});
+		}),
+	);
+}
+
+const prewalkToolSchema = type({});
+const prewalkTools: AgentTool[] = ["todo", "write"].map(name => ({
+	name,
+	label: name,
+	description: name,
+	parameters: prewalkToolSchema,
+	async execute() {
+		return { content: [{ type: "text" as const, text: `${name} done` }], details: undefined };
+	},
+}));
+
+describe("a prewalk withdrawal after a partial resume", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	// If this regresses, withdrawing a tagged follow-up that an abort left queued, while the session is idle, restores
+	// the handed-off model through a route choice that meets the history fence after the requested model was written:
+	// the restored model's change is never stored, and a reopen goes back to the planning model.
+	it.each(["a session prompt", "an agent prompt"] as const)(
+		"restores the handed-off model's route, model change and view as a full open does, reading the history once first, for the next run started by %s",
+		async start => {
+			using dir = TempDir.createSync("@omp-resume-prewalk-withdraw-");
+			const f = await generate(dir.path(), { newest: "openai-native", provider: "gateway-openai" });
+			await Bun.write(`${dir.path()}/refusal-models.yml`, REFUSAL_MODELS_YML);
+			vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
+			const authStorage = createInMemoryAuthStorage();
+			authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+			authStorage.keys.setRuntime("typesafe", "ts-key");
+			const modelRegistry = new ModelRegistry(authStorage, `${dir.path()}/refusal-models.yml`);
+			const planning = modelRegistry.find("gateway-openai", "openai/gpt-6.1-sol");
+			const target = modelRegistry.find("gateway-openai", "openai/gpt-6-sol");
+			const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!planning || !target || !sonnet) throw new Error("Expected both gateway routes and the bundled Sonnet");
+			const routeOf = (model: Model | undefined) => model && `${model.provider}/${model.id}`;
+			const planningRoute = `${planning.provider}/${planning.id}`;
+			const targetRoute = `${target.provider}/${target.id}`;
+			const sonnetRoute = `${sonnet.provider}/${sonnet.id}`;
+			const toolCall = (id: string): MockResponse => ({
+				content: [{ type: "toolCall", id, name: id, arguments: {} }],
+				stopReason: "toolUse",
+			});
+			const runs: {
+				reads: Reads;
+				withdrawn: unknown;
+				changes: unknown;
+				notices: string[];
+				requested: string | undefined;
+				served: string | undefined;
+				view: string;
+			}[] = [];
+			try {
+				for (const [storage, full] of [
+					[new FileSessionStorage(), false],
+					[new FullReadStorage(), true],
+				] as const) {
+					await Bun.write(f.file, f.bytes);
+					const undo = deterministic(REOPEN_IDS);
+					const manager = await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true });
+					try {
+						expect(manager.isHistoryLoaded()).toBe(full);
+						modelRegistry.clearSuppressedSelectors();
+						stubPrewalkJudge([{ choice: "prewalk" }]);
+						const mock = createMockModel({
+							responses: [
+								toolCall("todo"),
+								toolCall("write"),
+								{ content: ["task one done"] },
+								{ content: ["independent request done"] },
+								{ content: ["request after the withdrawal done"] },
+							],
+						});
+						const requested: string[] = [];
+						const contexts: string[] = [];
+						const agent = new Agent({
+							getApiKey: model => `${model.provider}-test-key`,
+							initialState: {
+								model: planning,
+								systemPrompt: ["Test"],
+								tools: prewalkTools,
+								messages: [],
+								thinkingLevel: Effort.High,
+							},
+							streamFn: (model, context, options) => {
+								requested.push(`${model.provider}/${model.id}`);
+								contexts.push(
+									JSON.stringify(context.messages, (key, value) => (key === "duration" ? undefined : value)),
+								);
+								return mock.stream(model, context, options);
+							},
+						});
+						const settings = Settings.isolated({
+							"compaction.enabled": false,
+							"prewalk.enabled": false,
+							"prewalk.auto": "on",
+							"retry.modelFallback": true,
+							modelRoles: { judge: "typesafe/jev-1.14.0" },
+						});
+						settings.setModelRole("default", planningRoute);
+						settings.setModelRole("smol", `${targetRoute}:low`);
+						const session = new AgentSession({
+							agent,
+							sessionManager: manager,
+							settings,
+							modelRegistry,
+							toolRegistry: new Map(prewalkTools.map(tool => [tool.name, tool])),
+							thinkingLevel: Effort.High,
+						});
+						const notices: string[] = [];
+						session.subscribe(event => {
+							if (event.type === "notice" && event.source === "prewalk") notices.push(event.message);
+						});
+						try {
+							// Task one plans on the planning model and hands off to the target at its first write.
+							await session.prompt("trace the sync engine, then fix the stale cursor");
+							expect(routeOf(session.model)).toBe(targetRoute);
+							// A tagged follow-up queued behind an independent request returns to the planning model, and its
+							// request is held at its key.
+							const followUp = "start another planning task";
+							const independent = "independent work before a follow-up";
+							const entered = Promise.withResolvers<void>();
+							const release = Promise.withResolvers<void>();
+							const credentialsEntered = Promise.withResolvers<Model>();
+							const credentials = Promise.withResolvers<string>();
+							let holdCredentials = false;
+							const removeGate = session.agent.addBeforeModelCall(async context => {
+								const messages = JSON.stringify(context.messages);
+								if (messages.includes(followUp)) holdCredentials = true;
+								else if (messages.includes(independent)) {
+									entered.resolve();
+									await release.promise;
+								}
+							});
+							session.agent.getApiKey = model => () => {
+								if (!holdCredentials) return `${model.provider}-test-key`;
+								credentialsEntered.resolve(model);
+								return credentials.promise;
+							};
+							const tag = "bridge-msg-1";
+							const running = session.agent.prompt(independent);
+							try {
+								await withTimeout(
+									entered.promise,
+									5_000,
+									"the independent request did not reach its model gate",
+								);
+								expect(await sendSessionUserInput(session, followUp, { tag, deliverAs: "followUp" })).toEqual({
+									handled: "prompt",
+								});
+								release.resolve();
+								const drafted = await withTimeout(
+									credentialsEntered.promise,
+									5_000,
+									"the follow-up did not reach its key",
+								);
+								expect(routeOf(drafted)).toBe(planningRoute);
+								// Aborted before it is sent, and not withdrawn: the follow-up goes back to its queue.
+								const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+								holdCredentials = false;
+								credentials.reject(new DOMException("The run was aborted", "AbortError"));
+								await aborting;
+								await running;
+								await session.waitForIdle();
+							} finally {
+								release.resolve();
+								credentials.resolve(`${planning.provider}-test-key`);
+								removeGate();
+							}
+							// The follow-up is back in its queue, and the session idles on the planning model it returned to.
+							expect(session.isStreaming).toBe(false);
+							expect(
+								session.agent.peekFollowUpQueue().some(message => JSON.stringify(message).includes(followUp)),
+							).toBe(true);
+							expect(routeOf(session.requestedModel)).toBe(planningRoute);
+							notices.length = 0;
+							// While idle, the target starts cooling, and its chain reaches Claude, which cannot replay the
+							// newest compaction.
+							modelRegistry.suppressSelector(targetRoute, Date.now() + 60_000, "cooldown");
+							cfgRetryFallbackChains.set(settings, { [targetRoute]: [sonnetRoute] });
+							const leafBefore = manager.getLeafId();
+							const before = countersNow();
+							const withdrawn = session
+								.withdrawQueued([tag])
+								.withdrawn.map(({ tag, state }) => ({ tag, state }));
+							// The next run starts at once, while the restore can still be reading the history; a synthetic
+							// session prompt starts no prewalk task.
+							if (start === "a session prompt") {
+								await session.prompt("an unrelated request after the withdrawal", { synthetic: true });
+							} else {
+								await session.agent.prompt("an unrelated request after the withdrawal");
+							}
+							await session.waitForIdle();
+							const branch = manager.getLoadedBranch();
+							runs.push({
+								reads: readsSince(before),
+								withdrawn,
+								changes: branch
+									.slice(branch.findIndex(entry => entry.id === leafBefore) + 1)
+									.flatMap(entry => (entry.type === "model_change" ? [[entry.model, entry.role]] : [])),
+								notices,
+								requested: requested.at(-1),
+								served: routeOf(session.model),
+								view: contexts.at(-1) ?? "",
+							});
+						} finally {
+							await session.dispose();
+						}
+					} finally {
+						await manager.close();
+						undo();
+					}
+				}
+			} finally {
+				authStorage.close();
+			}
+			const [partial, full] = runs as [(typeof runs)[number], (typeof runs)[number]];
+			const fence = new SessionHistoryNotLoadedError(
+				`read core.model-context (no compaction ${sonnet.id} can replay)`,
+			);
+			expect(full).toMatchObject({
+				reads: FULL_READS,
+				withdrawn: [{ tag: "bridge-msg-1", state: "queued" }],
+				changes: [[targetRoute, PREWALK_MODEL_CHANGE_ROLE]],
+				notices: [],
+				requested: sonnetRoute,
+				served: sonnetRoute,
+			});
+			expect(partial).toEqual({ ...full, reads: { loads: 1, fallbacks: { [fence.message]: 1 }, fences: 1 } });
+		},
+		120_000,
+	);
 });
 
 describe("context notes after a partial resume", () => {

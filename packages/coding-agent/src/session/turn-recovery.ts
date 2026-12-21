@@ -116,7 +116,7 @@ import { readResumeRecord } from "./resume-record";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
-import type { SessionManager } from "./session-manager";
+import type { HistoryGuard, SessionManager } from "./session-manager";
 import { decodeReducerState } from "./session-reducers";
 import { isUserQueuedMessage } from "./queued-messages";
 import {
@@ -518,7 +518,7 @@ export interface TurnRecoveryHost {
 	 * selection judges the request that will actually be sent. See
 	 * `SessionMaintenance.contextFitsModel`.
 	 */
-	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean;
+	contextFitsModel(guard: HistoryGuard, model: Model, excludedMessage?: AssistantMessage): boolean;
 	/**
 	 * Size of the live context, as the status line reports it: the newest usage
 	 * after the latest compaction plus the estimate of the messages after it.
@@ -3153,15 +3153,19 @@ export class TurnRecovery {
 	 * the replayed thinking is retried, or a model that would forfeit a live refusal credit). With
 	 * `retry.usageAwareFallback` on, a candidate whose usage is spent does not
 	 * serve (`admits`). The agent's route hook, the side requests and the record site all ask this one
-	 * request, so the route the record site counts on is the route the next run takes.
+	 * request, so the route the record site counts on is the route the next run takes. A candidate's fit is
+	 * judged by the context it reads, which of a session read from its newest compaction on can start before
+	 * the cut: the request is asked under `guard`.
 	 */
 	routeRequest(
+		guard: HistoryGuard,
 		requested: Model,
 		failed?: AssistantMessage,
 		// The request walk whose refusal the choice reads: the saga's own for the turn's walk; a side request (a
 		// compaction summary's walk, a handoff) passes its own.
 		refusal: RefusalWalk = this.#refusalWalk,
 	): Omit<RouteRequest<RouteCandidate>, "signal"> {
+		guard.assertOpen(`ask the router for a route of ${requested.id}`);
 		const usageAware = cfgRetryUsageAwareFallback.get(this.#host.settings);
 		const candidates = this.routeCandidates(requested);
 		// A candidate whose window cannot hold the context is passed over while another candidate that can serve
@@ -3179,7 +3183,7 @@ export class TurnRecovery {
 			let fit = fitting.get(route);
 			if (fit === undefined) {
 				// Measured as the next run sends it: without the failed reply the record site drops (`failed`).
-				fit = this.#host.contextFitsModel(model, failed);
+				fit = this.#host.contextFitsModel(guard, model, failed);
 				fitting.set(route, fit);
 			}
 			return fit;
@@ -3237,24 +3241,13 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * The router's answer for `request`. A request {@link routeRequest} builds judges a candidate's fit by the context
-	 * that candidate reads: of a session read from its newest compaction on, one that cannot replay that compaction
-	 * reads it from before the cut and meets the fence ({@link SessionHistoryNotLoadedError}). The entries before the
-	 * cut are then read, counted under the fence's reason as `SessionManager.withHistory` counts it, and the router is
-	 * asked again.
+	 * The router's answer for the request `build` makes under a counted history guard
+	 * (`SessionManager.withHistoryAsync`): a candidate that cannot replay the newest compaction of a session read from
+	 * that compaction on meets the fence when its fit is judged, the entries before the cut are read, counted under
+	 * the fence's reason, and the router is asked again with a request built again.
 	 */
-	async chooseRoute<T extends RouteCandidate>(request: RouteRequest<T>): Promise<RouteAnswer<T>> {
-		// A side turn's choice runs beside a session switch, which can land while the entries are read: a fit check that
-		// then meets the fence of the session the switch opened reads that session's entries too.
-		for (;;) {
-			try {
-				return await this.#host.modelRouter().choose(request);
-			} catch (error) {
-				const manager = this.#host.sessionManager;
-				if (!(error instanceof SessionHistoryNotLoadedError) || manager.isHistoryLoaded?.() !== false) throw error;
-				await manager.loadHistory(error.message);
-			}
-		}
+	chooseRoute<T extends RouteCandidate>(build: (guard: HistoryGuard) => RouteRequest<T>): Promise<RouteAnswer<T>> {
+		return this.#host.sessionManager.withHistoryAsync(guard => this.#host.modelRouter().choose(build(guard)));
 	}
 
 	/**
@@ -3270,11 +3263,11 @@ export class TurnRecovery {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled) return false;
 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
-		const open = await this.chooseRoute({
-			...this.routeRequest(this.#host.requestedModel() ?? serving),
+		const open = await this.chooseRoute(guard => ({
+			...this.routeRequest(guard, this.#host.requestedModel() ?? serving),
 			admits: undefined,
 			key: false,
-		});
+		}));
 		if (open.kind === "none" || open.kind === "aborted") return false;
 
 		const generation = this.#host.promptGeneration();
@@ -3548,31 +3541,35 @@ export class TurnRecovery {
 	 * holds the model, see `rateLimitHoldsModel`), and the router would now move a
 	 * run of the requested model off `model` to a
 	 * route whose key a walk of this saga did not find missing: the walk's
-	 * synchronous checks ({@link routeRequest}, `ModelRouter.chooseNow`). The
+	 * synchronous checks ({@link routeRequest}, `ModelRouter.chooseNow`), asked
+	 * under the counted history guard (`SessionManager.withHistoryAsync`). The
 	 * session then asks the provider not to resend a 429 itself, so the refusal
 	 * reaches the chain walk after one request.
 	 */
-	hasRateLimitFallback(model: Model): boolean {
+	async hasRateLimitFallback(model: Model): Promise<boolean> {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled || !retrySettings.modelFallback || this.#host.modelFallbackDisabled?.()) return false;
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, false)) return false;
 		// A rate limit the turn holds the model on keeps the provider's own resends as its retries.
 		if (!retrySettings.rateLimitWalksChain) return false;
-		if ((this.#host.getContextUsage()?.tokens ?? 0) > retrySettings.rateLimitFallbackMaxContextTokens) return false;
 		const route = formatModelStringWithRouting(model);
-		const request = this.routeRequest(this.#host.requestedModel() ?? model);
-		const answer = this.#host.modelRouter().chooseNow({
-			...request,
-			excludes: candidate => {
-				const candidateRoute = formatModelStringWithRouting(candidate.model);
-				return (
-					candidateRoute === route ||
-					(this.#retryAttempt > 0 && this.#retryWalkKeyless.has(candidateRoute)) ||
-					request.excludes?.(candidate) === true
-				);
-			},
+		return this.#host.sessionManager.withHistoryAsync(async guard => {
+			if ((this.#host.getContextUsage()?.tokens ?? 0) > retrySettings.rateLimitFallbackMaxContextTokens)
+				return false;
+			const request = this.routeRequest(guard, this.#host.requestedModel() ?? model);
+			const answer = this.#host.modelRouter().chooseNow({
+				...request,
+				excludes: candidate => {
+					const candidateRoute = formatModelStringWithRouting(candidate.model);
+					return (
+						candidateRoute === route ||
+						(this.#retryAttempt > 0 && this.#retryWalkKeyless.has(candidateRoute)) ||
+						request.excludes?.(candidate) === true
+					);
+				},
+			});
+			return answer.kind === "model";
 		});
-		return answer.kind === "model";
 	}
 
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
@@ -3643,24 +3640,26 @@ export class TurnRecovery {
 		// Whether another candidate of the requested model's chain can take the turn: the check before a
 		// model call passes over a depleted or reserve fallback, and the model in use.
 		const currentRoute = formatModelStringWithRouting(currentModel);
-		const request = this.routeRequest(this.#host.requestedModel() ?? currentModel);
-		const fallback = await this.chooseRoute({
-			...request,
-			excludes: candidate =>
-				formatModelStringWithRouting(candidate.model) === currentRoute || request.excludes?.(candidate) === true,
-			admits: async (candidate, candidateSignal) => {
-				const candidateHealth = await this.#readCandidateUsage(
-					candidate.model,
-					() => candidateSignal?.aborted === true,
-					candidateSignal,
-				);
-				return (
-					candidateHealth === "stale" ||
-					candidateHealth === undefined ||
-					(candidateHealth.state !== "depleted" && candidateHealth.state !== "reserve")
-				);
-			},
-			signal,
+		const fallback = await this.chooseRoute(guard => {
+			const request = this.routeRequest(guard, this.#host.requestedModel() ?? currentModel);
+			return {
+				...request,
+				excludes: candidate =>
+					formatModelStringWithRouting(candidate.model) === currentRoute || request.excludes?.(candidate) === true,
+				admits: async (candidate, candidateSignal) => {
+					const candidateHealth = await this.#readCandidateUsage(
+						candidate.model,
+						() => candidateSignal?.aborted === true,
+						candidateSignal,
+					);
+					return (
+						candidateHealth === "stale" ||
+						candidateHealth === undefined ||
+						(candidateHealth.state !== "depleted" && candidateHealth.state !== "reserve")
+					);
+				},
+				signal,
+			};
 		});
 		if (signal.aborted || fallback.kind !== "model") return false;
 		const fallbackSelector = fallback.candidate.spelling ?? formatModelStringWithRouting(fallback.candidate.model);
@@ -3718,13 +3717,15 @@ export class TurnRecovery {
 	 * served it counts. Prompt setup reports the missing key only when no candidate can serve.
 	 */
 	async hasRouteWithoutKeyOf(keyless: Model, signal: AbortSignal): Promise<boolean> {
-		const request = this.routeRequest(this.#host.requestedModel() ?? keyless);
 		const keylessRoute = formatModelStringWithRouting(keyless);
-		const answer = await this.chooseRoute({
-			...request,
-			excludes: candidate =>
-				formatModelStringWithRouting(candidate.model) === keylessRoute || request.excludes?.(candidate) === true,
-			signal,
+		const answer = await this.chooseRoute(guard => {
+			const request = this.routeRequest(guard, this.#host.requestedModel() ?? keyless);
+			return {
+				...request,
+				excludes: candidate =>
+					formatModelStringWithRouting(candidate.model) === keylessRoute || request.excludes?.(candidate) === true,
+				signal,
+			};
 		});
 		return answer.kind === "model" || answer.kind === "wait" || answer.kind === "blocked";
 	}
@@ -3879,8 +3880,7 @@ export class TurnRecovery {
 		// The requested model the last walk left is held back only until this walk: the run that walk chose has
 		// taken the turn, and this one may go back to it.
 		this.#heldRoutes.delete(formatModelStringWithRouting(requested));
-		const request = this.routeRequest(requested, options.preserveFailedTurn ? undefined : failed);
-		const candidates = [...request.candidates];
+		const candidates = this.routeCandidates(requested);
 		if (!candidates.some(candidate => formatModelStringWithRouting(candidate.model) !== failedRoute)) {
 			if (options.retriesFailedRoute) return "same";
 			const { failure } = options;
@@ -3919,8 +3919,12 @@ export class TurnRecovery {
 		const controller = new AbortController();
 		this.#retryAbortController?.abort();
 		this.#retryAbortController = controller;
-		const otherwiseExcluded = (candidate: RouteCandidate): boolean =>
-			formatModelStringWithRouting(candidate.model) === failedRoute || request.excludes?.(candidate) === true;
+		const walkRequest = (guard: HistoryGuard) => {
+			const request = this.routeRequest(guard, requested, options.preserveFailedTurn ? undefined : failed);
+			const otherwiseExcluded = (candidate: RouteCandidate): boolean =>
+				formatModelStringWithRouting(candidate.model) === failedRoute || request.excludes?.(candidate) === true;
+			return { request, otherwiseExcluded };
+		};
 		let held: (model: Model) => boolean = () => false;
 		let answer: RouteAnswer<RouteCandidate>;
 		try {
@@ -3930,11 +3934,14 @@ export class TurnRecovery {
 			const refusalKeepsCredit =
 				refusalCreditLive &&
 				(
-					await this.chooseRoute({
-						...request,
-						candidates,
-						excludes: candidate => !canRedeem(candidate.model) || otherwiseExcluded(candidate),
-						signal: controller.signal,
+					await this.chooseRoute(guard => {
+						const { request, otherwiseExcluded } = walkRequest(guard);
+						return {
+							...request,
+							candidates,
+							excludes: candidate => !canRedeem(candidate.model) || otherwiseExcluded(candidate),
+							signal: controller.signal,
+						};
 					})
 				).kind === "model";
 			// Anthropic signatures and redacted blocks are model-bound: while another attempt on the model that
@@ -3951,21 +3958,24 @@ export class TurnRecovery {
 						(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
 						block.type === "redactedThinking",
 				);
-			const admits = request.admits;
-			answer = await this.chooseRoute({
-				...request,
-				candidates,
-				excludes: candidate => otherwiseExcluded(candidate) || held(candidate.model),
-				// A walk that passes over a spent model ends a person's approval of the reserve, as the check before a
-				// model call does when it reads one: the reserve is asked about again.
-				admits:
-					admits &&
-					(async (candidate, candidateSignal) => {
-						const admitted = await admits(candidate, candidateSignal);
-						if (admitted === false) this.#usageReserveApproval = undefined;
-						return admitted;
-					}),
-				signal: controller.signal,
+			answer = await this.chooseRoute(guard => {
+				const { request, otherwiseExcluded } = walkRequest(guard);
+				const admits = request.admits;
+				return {
+					...request,
+					candidates,
+					excludes: candidate => otherwiseExcluded(candidate) || held(candidate.model),
+					// A walk that passes over a spent model ends a person's approval of the reserve, as the check before a
+					// model call does when it reads one: the reserve is asked about again.
+					admits:
+						admits &&
+						(async (candidate, candidateSignal) => {
+							const admitted = await admits(candidate, candidateSignal);
+							if (admitted === false) this.#usageReserveApproval = undefined;
+							return admitted;
+						}),
+					signal: controller.signal,
+				};
 			});
 		} finally {
 			if (this.#retryAbortController === controller) this.#retryAbortController = undefined;

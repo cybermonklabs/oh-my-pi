@@ -1,5 +1,5 @@
 /**
- * Contract: `SessionMaintenance.contextFitsModel(model)` judges the request
+ * Contract: `SessionMaintenance.contextFitsModel(guard, model)` judges the request
  * `model` itself would receive. Native Responses reasoning replays only to the
  * model that produced it, and only while its session replays native history,
  * so a different retry candidate is not charged the active model's replayed
@@ -21,7 +21,8 @@ import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { HistoryGuardRevokedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
+import { type HistoryGuard, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type ContextAnswerReader,
 	SessionStatsTracker,
@@ -74,6 +75,15 @@ function windowFor(budgetTokens: number): number {
 	return Math.ceil(budgetTokens / 0.85);
 }
 
+interface MaintenanceOptions {
+	activeModel?: Model;
+	usageTokens?: number;
+	tracked?: boolean;
+	providerSessionState?: Map<string, ProviderSessionState>;
+	sessionManager?: SessionManager;
+	imagePlaceholder?: (model: Model) => string | undefined;
+}
+
 /**
  * Maintenance over `messages` for a session on `activeModel` (the codex model
  * when omitted). Without `usageTokens` there is no provider usage, so the local
@@ -83,17 +93,10 @@ function windowFor(budgetTokens: number): number {
  * `sessionManager`'s branch instead. `imagePlaceholder` is the agent's image
  * policy (none: every request carries its images).
  */
-function maintenance(
+function maintenanceOver(
 	messages: AgentMessage[],
-	options: {
-		activeModel?: Model;
-		usageTokens?: number;
-		tracked?: boolean;
-		providerSessionState?: Map<string, ProviderSessionState>;
-		sessionManager?: SessionManager;
-		imagePlaceholder?: (model: Model) => string | undefined;
-	} = {},
-): SessionMaintenance {
+	options: MaintenanceOptions = {},
+): { fit: SessionMaintenance; sessionManager: SessionManager } {
 	const activeModel = options.activeModel ?? active;
 	const agent = new Agent({
 		initialState: { model: activeModel, systemPrompt: [], tools: [], messages },
@@ -129,21 +132,30 @@ function maintenance(
 			getContextAnswer: (reader: ContextAnswerReader) => stats.getContextAnswer(reader),
 		}),
 	} as unknown as SessionMaintenanceHost;
-	return new SessionMaintenance(host);
+	return { fit: new SessionMaintenance(host), sessionManager };
+}
+
+/** {@link maintenanceOver}'s fit check, asked under its session's counted history guard. */
+function maintenance(messages: AgentMessage[], options: MaintenanceOptions = {}) {
+	const { fit, sessionManager } = maintenanceOver(messages, options);
+	return {
+		contextFitsModel: (model: Model, failed?: AssistantMessage): Promise<boolean> =>
+			sessionManager.withHistory(guard => fit.contextFitsModel(guard, model, failed)),
+	};
 }
 
 describe("SessionMaintenance.contextFitsModel", () => {
-	it("fits a candidate whose request drops the active model's replayed reasoning", () => {
+	it("fits a candidate whose request drops the active model's replayed reasoning", async () => {
 		const turn = codexTurn("Important conclusion.", 1);
 		expect(convertCodexResponsesMessages(candidate, { messages: [turn] }).some(i => i.type === "reasoning")).toBe(
 			false,
 		);
-		expect(maintenance([turn]).contextFitsModel(candidate)).toBe(true);
+		expect(await maintenance([turn]).contextFitsModel(candidate)).toBe(true);
 		// Control: the producing model replays the 5,000 reasoning tokens, so the same window cannot hold them.
-		expect(maintenance([turn]).contextFitsModel({ ...active, contextWindow: 2_000 })).toBe(false);
+		expect(await maintenance([turn]).contextFitsModel({ ...active, contextWindow: 2_000 })).toBe(false);
 	});
 
-	it("judges a candidate by its own count, not the usage that carried the active model's replayed reasoning", () => {
+	it("judges a candidate by its own count, not the usage that carried the active model's replayed reasoning", async () => {
 		const earlier = codexTurn("Important conclusion.", 1);
 		const retained: AgentMessage[] = [
 			{ role: "user", content: "Question?", timestamp: 0 },
@@ -152,12 +164,14 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		];
 		// The active model's last prompt replayed `earlier`'s 5,000 reasoning tokens.
 		const usageTokens = 5_100;
-		expect(maintenance(retained, { usageTokens }).contextFitsModel(candidate)).toBe(true);
+		expect(await maintenance(retained, { usageTokens }).contextFitsModel(candidate)).toBe(true);
 		// Control: the producing model replays them again, so its 2,000 window still cannot hold them.
-		expect(maintenance(retained, { usageTokens }).contextFitsModel({ ...active, contextWindow: 2_000 })).toBe(false);
+		expect(await maintenance(retained, { usageTokens }).contextFitsModel({ ...active, contextWindow: 2_000 })).toBe(
+			false,
+		);
 	});
 
-	it("judges a candidate by its own count when the active model's replay reported no reasoning tokens", () => {
+	it("judges a candidate by its own count when the active model's replay reported no reasoning tokens", async () => {
 		const unreported: AssistantMessage = {
 			...codexTurn("Important conclusion.", 1),
 			content: [
@@ -173,28 +187,30 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		];
 		// The active model's last prompt carried the replayed reasoning; locally only its ciphertext prices it.
 		const usageTokens = 5_100;
-		expect(maintenance(retained, { usageTokens }).contextFitsModel(candidate)).toBe(true);
-		expect(maintenance(retained, { usageTokens }).contextFitsModel({ ...active, contextWindow: 2_000 })).toBe(false);
+		expect(await maintenance(retained, { usageTokens }).contextFitsModel(candidate)).toBe(true);
+		expect(await maintenance(retained, { usageTokens }).contextFitsModel({ ...active, contextWindow: 2_000 })).toBe(
+			false,
+		);
 	});
 
-	it("does not charge a candidate whose cold session rebuilds its own reasoning out of the request", () => {
+	it("does not charge a candidate whose cold session rebuilds its own reasoning out of the request", async () => {
 		const copilot = { ...getBundledModel<"openai-responses">("github-copilot", "gpt-5.4"), contextWindow: 2_000 };
 		const turn = responsesTurn(copilot, "Important conclusion.", 1);
 		// A connection-bound host starts cold until its first response.
-		expect(maintenance([turn], { providerSessionState: new Map() }).contextFitsModel(copilot)).toBe(true);
+		expect(await maintenance([turn], { providerSessionState: new Map() }).contextFitsModel(copilot)).toBe(true);
 		// Control: a warm session replays the reasoning, which the window cannot hold.
-		expect(maintenance([turn]).contextFitsModel(copilot)).toBe(false);
+		expect(await maintenance([turn]).contextFitsModel(copilot)).toBe(false);
 	});
 
-	it("takes a failed turn off the candidate's floor at the candidate's own count", () => {
+	it("takes a failed turn off the candidate's floor at the candidate's own count", async () => {
 		// 1,900 tokens of retained text (test counts are bytes/4) overflow the
 		// candidate's 1,800-token budget whether or not the failed turn is dropped.
 		const retained: AgentMessage = { role: "user", content: "x".repeat(7_600), timestamp: 0 };
 		const failed = codexTurn("Partial answer.", 1);
-		expect(maintenance([retained, failed]).contextFitsModel(candidate, failed)).toBe(false);
+		expect(await maintenance([retained, failed]).contextFitsModel(candidate, failed)).toBe(false);
 	});
 
-	it("judges a candidate that cannot replay a remote compaction on the history behind it", () => {
+	it("judges a candidate that cannot replay a remote compaction on the history behind it", async () => {
 		const sessionManager = SessionManager.inMemory();
 		sessionManager.appendMessage({ role: "user", content: "x".repeat(16_000), timestamp: 0 });
 		const keptId = sessionManager.appendMessage(codexTurn("Compacted answer.", 1));
@@ -209,12 +225,12 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
 
 		// The codex candidate replays the payload: the small live context fits.
-		expect(maintenance(live, { sessionManager }).contextFitsModel(candidate)).toBe(true);
+		expect(await maintenance(live, { sessionManager }).contextFitsModel(candidate)).toBe(true);
 		// Claude reads the ~4,000-token history behind it, which its window cannot hold.
-		expect(maintenance(live, { sessionManager }).contextFitsModel(claude)).toBe(false);
+		expect(await maintenance(live, { sessionManager }).contextFitsModel(claude)).toBe(false);
 	});
 
-	it("drops only the failed turn from a candidate's rebuilt history, not an earlier reply sharing its millisecond", () => {
+	it("drops only the failed turn from a candidate's rebuilt history, not an earlier reply sharing its millisecond", async () => {
 		const sessionManager = SessionManager.inMemory();
 		sessionManager.appendMessage({ role: "user", content: "Question?", timestamp: 0 });
 		// ~4,000 tokens of earlier reply behind the remote compaction, stamped the same millisecond as the failed turn.
@@ -232,14 +248,14 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		const live = [...sessionManager.buildSessionContext({ model: active }).messages, failed];
 		const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
 
-		expect(maintenance(live, { sessionManager }).contextFitsModel(claude)).toBe(false);
+		expect(await maintenance(live, { sessionManager }).contextFitsModel(claude)).toBe(false);
 		// Leaving the failed turn out still counts the earlier reply Claude would be sent.
-		expect(maintenance(live, { sessionManager }).contextFitsModel(claude, failed)).toBe(false);
+		expect(await maintenance(live, { sessionManager }).contextFitsModel(claude, failed)).toBe(false);
 	});
 
 	// A tool call's arguments are any JSON and a transcript line holds them as deep as `JSON.parse` reads; the rebuilt
 	// history holds the failed turn as a copy (a resume, secret deobfuscation), matched by what it holds.
-	it("drops a failed turn whose arguments nest 50,000 levels from a candidate's rebuilt history by what it holds", () => {
+	it("drops a failed turn whose arguments nest 50,000 levels from a candidate's rebuilt history by what it holds", async () => {
 		const sessionManager = SessionManager.inMemory();
 		sessionManager.appendMessage({ role: "user", content: "Question?", timestamp: 0 });
 		const keptId = sessionManager.appendMessage(codexTurn("Compacted answer.", 1));
@@ -281,11 +297,11 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		const claude = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
 
 		// The failed turn's 400,000 bytes of arguments overflow Claude's window; without it the history fits.
-		expect(maintenance(live, { sessionManager }).contextFitsModel(claude)).toBe(false);
-		expect(maintenance(live, { sessionManager }).contextFitsModel(claude, liveFailed)).toBe(true);
+		expect(await maintenance(live, { sessionManager }).contextFitsModel(claude)).toBe(false);
+		expect(await maintenance(live, { sessionManager }).contextFitsModel(claude, liveFailed)).toBe(true);
 	}, 30_000);
 
-	it("counts the latest answer in the provider usage as the candidate's request replays it", () => {
+	it("counts the latest answer in the provider usage as the candidate's request replays it", async () => {
 		const claudeApi = getBundledModel("anthropic", "claude-opus-5-5");
 		const bedrock = getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-5-5");
 		const sessionManager = SessionManager.inMemory();
@@ -313,19 +329,19 @@ describe("SessionMaintenance.contextFitsModel", () => {
 			timestamp: 2,
 		});
 		// A 14,117-token window less its 15% reserve (2,117) leaves a 12,000-token budget.
-		const fits = (target: Model): boolean =>
+		const fits = (target: Model): Promise<boolean> =>
 			maintenance(sessionManager.buildSessionContext().messages, {
 				activeModel: claudeApi,
 				tracked: true,
 				sessionManager,
 			}).contextFitsModel({ ...target, contextWindow: 14_117 });
 
-		expect(fits(bedrock)).toBe(true);
+		expect(await fits(bedrock)).toBe(true);
 		// Control: the producing model's next request carries the 10,000-token prompt and the 3,000-token answer.
-		expect(fits(claudeApi)).toBe(false);
+		expect(await fits(claudeApi)).toBe(false);
 	});
 
-	it("charges a native server-tool result in the latest answer only to a candidate whose request replays it", () => {
+	it("charges a native server-tool result in the latest answer only to a candidate whose request replays it", async () => {
 		const claudeApi = getBundledModel("anthropic", "claude-opus-5-5");
 		const bedrock = getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-5-5");
 		const sessionManager = SessionManager.inMemory();
@@ -381,7 +397,7 @@ describe("SessionMaintenance.contextFitsModel", () => {
 			),
 		).toEqual([2, 0]);
 		// A 14,117-token window less its 15% reserve (2,117) leaves a 12,000-token budget.
-		const fits = (target: Model): boolean =>
+		const fits = (target: Model): Promise<boolean> =>
 			maintenance(sessionManager.buildSessionContext().messages, {
 				activeModel: claudeApi,
 				tracked: true,
@@ -389,12 +405,12 @@ describe("SessionMaintenance.contextFitsModel", () => {
 			}).contextFitsModel({ ...target, contextWindow: 14_117 });
 
 		// Bedrock's request carries the 10,000-token prompt and the answer's text.
-		expect(fits(bedrock)).toBe(true);
+		expect(await fits(bedrock)).toBe(true);
 		// Control: the producing model's next request also carries the search.
-		expect(fits(claudeApi)).toBe(false);
+		expect(await fits(claudeApi)).toBe(false);
 	});
 
-	it("does not charge a text-only candidate the pixels the active model's usage paid for", () => {
+	it("does not charge a text-only candidate the pixels the active model's usage paid for", async () => {
 		const vision = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const notice = "[image omitted: the active model does not support image input]";
 		// The SDK's policy: a model that cannot read images gets a notice in place of each.
@@ -433,16 +449,16 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		// A text-only fallback is another model than the active one.
 		const textOnly: Model = { ...vision, id: `${vision.id}-text-only`, input: ["text"], contextWindow: 2_000 };
 
-		expect(maintenance(retained, options).contextFitsModel(textOnly)).toBe(true);
+		expect(await maintenance(retained, options).contextFitsModel(textOnly)).toBe(true);
 		// Control: a vision model with the same window is sent the pixels, which its 1,700-token budget cannot hold.
-		expect(maintenance(retained, options).contextFitsModel({ ...vision, contextWindow: 2_000 })).toBe(false);
+		expect(await maintenance(retained, options).contextFitsModel({ ...vision, contextWindow: 2_000 })).toBe(false);
 	});
 
 	// After a switch to a cheaper vision model with no reply since, the status
 	// count still anchored on the dearer model's usage. That figure is neither
 	// model's request: the model that produced the usage is no longer active,
 	// and the active one did not produce it, so each is judged by its own count.
-	it("judges each model by its own count after a switch away from the model that produced the usage", () => {
+	it("judges each model by its own count after a switch away from the model that produced the usage", async () => {
 		const opus = getBundledModel("anthropic", "claude-opus-4-8");
 		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
 		expect(new Tokenizer(opus).imageTokens(null)).toBeGreaterThan(new Tokenizer(sonnet).imageTokens(null));
@@ -479,11 +495,11 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		const fits = (model: Model, budgetTokens: number) =>
 			maintenance(retained, options).contextFitsModel({ ...model, contextWindow: windowFor(budgetTokens) });
 
-		expect(fits(opus, opusTokens + 50)).toBe(true);
-		expect(fits(sonnet, sonnetTokens + 50)).toBe(true);
+		expect(await fits(opus, opusTokens + 50)).toBe(true);
+		expect(await fits(sonnet, sonnetTokens + 50)).toBe(true);
 		// Controls: 100 tokens short, each model's own count still rules it out.
-		expect(fits(opus, opusTokens - 100)).toBe(false);
-		expect(fits(sonnet, sonnetTokens - 100)).toBe(false);
+		expect(await fits(opus, opusTokens - 100)).toBe(false);
+		expect(await fits(sonnet, sonnetTokens - 100)).toBe(false);
 	});
 
 	// The status count prices everything after the usage it anchors on at the
@@ -491,7 +507,7 @@ describe("SessionMaintenance.contextFitsModel", () => {
 	// was sent two screenshots and failed again. Anchored on Sonnet's reply, the
 	// figure priced the screenshots as Opus does and kept Sonnet out of a window
 	// its own count fits.
-	it("judges a candidate that is not the active model by its own count, even when it produced the usage", () => {
+	it("judges a candidate that is not the active model by its own count, even when it produced the usage", async () => {
 		const opus = getBundledModel("anthropic", "claude-opus-4-8");
 		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const screenshot: ImageContent = { type: "image", data: "A".repeat(40_000), mimeType: "image/png" };
@@ -527,11 +543,17 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		const options = { usageTokens, activeModel: opus };
 
 		expect(
-			maintenance(retained, options).contextFitsModel({ ...sonnet, contextWindow: windowFor(sonnetTokens + 50) }),
+			await maintenance(retained, options).contextFitsModel({
+				...sonnet,
+				contextWindow: windowFor(sonnetTokens + 50),
+			}),
 		).toBe(true);
 		// Control: 100 tokens short, Sonnet's own count rules it out.
 		expect(
-			maintenance(retained, options).contextFitsModel({ ...sonnet, contextWindow: windowFor(sonnetTokens - 100) }),
+			await maintenance(retained, options).contextFitsModel({
+				...sonnet,
+				contextWindow: windowFor(sonnetTokens - 100),
+			}),
 		).toBe(false);
 	});
 
@@ -541,7 +563,7 @@ describe("SessionMaintenance.contextFitsModel", () => {
 	// Judged by the local floor, which leaves such reasoning to provider usage,
 	// the candidate was reported to fit a window that the replayed reasoning
 	// overflows.
-	it("charges a Claude candidate that is not the active model the signed reasoning it replays as its own", () => {
+	it("charges a Claude candidate that is not the active model the signed reasoning it replays as its own", async () => {
 		const opus = getBundledModel("anthropic", "claude-opus-5");
 		const sibling = getBundledModel("anthropic", "claude-opus-5-5");
 		const producer = { ...opus, contextWindow: 2_000 };
@@ -572,16 +594,16 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		];
 		const options = { usageTokens: 5_200, activeModel: sibling };
 
-		expect(maintenance(retained, options).contextFitsModel(producer)).toBe(false);
+		expect(await maintenance(retained, options).contextFitsModel(producer)).toBe(false);
 		// Control: a candidate on another API gets the reasoning as visible text, which the same window holds.
-		expect(maintenance(retained, options).contextFitsModel(candidate)).toBe(true);
+		expect(await maintenance(retained, options).contextFitsModel(candidate)).toBe(true);
 	});
 
 	// An Anthropic model on the same provider is sent the active model's native
 	// server-tool blocks unchanged; another provider drops them. The local
 	// floor leaves those blocks to provider usage, so a large search result was
 	// free and the fallback request overflowed the candidate's window.
-	it("charges a same-provider Anthropic candidate the server-tool results it replays", () => {
+	it("charges a same-provider Anthropic candidate the server-tool results it replays", async () => {
 		const opus = getBundledModel("anthropic", "claude-opus-4-8");
 		const sonnet = { ...getBundledModel("anthropic", "claude-sonnet-4-5"), contextWindow: 2_000 };
 		const search: AssistantMessage = {
@@ -628,8 +650,35 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		];
 		const options = { usageTokens: 2_200, activeModel: opus };
 
-		expect(maintenance(retained, options).contextFitsModel(sonnet)).toBe(false);
+		expect(await maintenance(retained, options).contextFitsModel(sonnet)).toBe(false);
 		// Control: a candidate on another provider is not sent the blocks, so the same window holds the rest.
-		expect(maintenance(retained, options).contextFitsModel(candidate)).toBe(true);
+		expect(await maintenance(retained, options).contextFitsModel(candidate)).toBe(true);
+	});
+
+	// A guard kept past the callback it was given to would let a later fit check read the cut with no counted load
+	// behind it: the check refuses it instead.
+	it("refuses a history guard kept past the callback it was given to", async () => {
+		const { fit, sessionManager } = maintenanceOver([codexTurn("Important conclusion.", 1)]);
+		let kept: HistoryGuard | undefined;
+		let keptAsync: HistoryGuard | undefined;
+		expect(
+			await sessionManager.withHistory(guard => {
+				kept = guard;
+				return fit.contextFitsModel(guard, candidate);
+			}),
+		).toBe(true);
+		// The guard of an awaiting read lasts until that read settles, not past it.
+		expect(
+			await sessionManager.withHistoryAsync(async guard => {
+				keptAsync = guard;
+				await Promise.resolve();
+				return fit.contextFitsModel(guard, candidate);
+			}),
+		).toBe(true);
+		if (!kept || !keptAsync) throw new Error("Expected both guards to be handed out");
+		const syncGuard = kept;
+		const asyncGuard = keptAsync;
+		expect(() => fit.contextFitsModel(syncGuard, candidate)).toThrow(HistoryGuardRevokedError);
+		expect(() => fit.contextFitsModel(asyncGuard, candidate)).toThrow(HistoryGuardRevokedError);
 	});
 });

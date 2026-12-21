@@ -5402,16 +5402,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			...cfgSampling.get(settings),
 			getToolContext: tc => toolContextStore.getContext(tc),
 			getApiKey: effectiveGetApiKey,
-			streamFn: (streamModel, context, streamOptions) => {
+			streamFn: async (streamModel, context, streamOptions) => {
 				mainRequest = undefined;
 				requestCaptureTurn = undefined;
 				options.assertDispatchModel?.(streamModel);
+				// With another route for this model, a rate limit reaches turn recovery after one request instead of the
+				// provider resending it. Asked first, so the cap check below stays the last step before the dispatch.
+				const rateLimitFallback = await session?.hasRateLimitFallback(streamModel);
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
 				const refusal = currentCostGate()?.check();
 				if (refusal) {
 					session.reportCostCapRefusal(refusal);
-					return Promise.reject(new CostCapError(refusal));
+					throw new CostCapError(refusal);
 				}
 				if (notifyFirstChatDispatch) {
 					const cb = notifyFirstChatDispatch;
@@ -5436,9 +5439,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					forceReasoningOff: externalThinking || streamOptions?.forceReasoningOff,
 					// The warmer's tool-choice rule reads the model the request goes out as in this format.
 					kimiApiFormat: resolveKimiApiFormat(settings, streamOptions?.kimiApiFormat),
-					// With another route for this model, a rate limit reaches turn recovery
-					// after one request instead of the provider resending it.
-					...(session?.hasRateLimitFallback(streamModel) ? { retryRateLimits: false } : {}),
+					...(rateLimitFallback ? { retryRateLimits: false } : {}),
 				};
 				const request = {
 					provider: streamModel.provider,

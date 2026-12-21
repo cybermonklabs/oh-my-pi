@@ -224,7 +224,7 @@ import {
 	SessionReducerReads,
 	sessionReducersDigest,
 } from "./session-reducers";
-import { SessionHistoryNotLoadedError } from "./session-history-error";
+import { HistoryGuardRevokedError, SessionHistoryNotLoadedError } from "./session-history-error";
 import "./core-reducers";
 import { addEntryUsage, emptyUsageStatistics, entryUsage, taskUsageFrom, usageReducer } from "./session-usage";
 import { branchFactsReducer, type ConversationTip, type SessionFactsAnswer, sessionFactsReducer } from "./open-facts";
@@ -2202,6 +2202,37 @@ export type SessionIdCreation =
 	| { status: "created"; manager: SessionManager }
 	| { status: "held" }
 	| { status: "owned-elsewhere" };
+
+/**
+ * Proof that a read runs under a counted history guard ({@link SessionManager.withHistory},
+ * {@link SessionManager.withHistoryAsync}, {@link SessionManager.withHistoryBeforeWrite}): of a session read from its
+ * newest compaction on, a read of the cut that meets the fence there has the entries before the cut read, counted
+ * under the fence's reason. Only those guards make one: the type is exported alone, and its private field keeps any
+ * other object from passing for it. Each guard ends when its callback settles, and a read handed an ended guard throws
+ * {@link HistoryGuardRevokedError}.
+ */
+class HistoryGuard {
+	#ended = false;
+
+	/** Throws {@link HistoryGuardRevokedError} for `operation` once this guard's callback has settled. */
+	assertOpen(operation: string): void {
+		if (this.#ended) throw new HistoryGuardRevokedError(operation);
+	}
+
+	end(): void {
+		this.#ended = true;
+	}
+}
+export type { HistoryGuard };
+
+function runGuarded<T>(read: (guard: HistoryGuard) => T): T {
+	const guard = new HistoryGuard();
+	try {
+		return read(guard);
+	} finally {
+		guard.end();
+	}
+}
 
 /**
  * Stores and navigates an append-only conversation journal.
@@ -7943,15 +7974,60 @@ export class SessionManager {
 		}
 	}
 
-	/** Retry only a side-effect-free reader after it asks for history outside the loaded tail. */
-	async withHistory<T>(read: () => T): Promise<T> {
+	/**
+	 * Retry only a side-effect-free reader after it asks for history outside the loaded tail. `read` gets a guard that
+	 * ends when it returns, so a read it hands on to settle later throws {@link HistoryGuardRevokedError}.
+	 */
+	async withHistory<T>(read: (guard: HistoryGuard) => T): Promise<T> {
 		try {
-			return read();
+			return runGuarded(read);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw error;
 			await this.loadHistory(error.message);
-			return read();
+			return runGuarded(read);
 		}
+	}
+
+	/**
+	 * {@link withHistory} for a side-effect-free reader that awaits: its guard lasts until the read settles. A session
+	 * switch can land while the entries are read and bring in another session read from its newest compaction on,
+	 * whose fence the next read meets: that session's entries are read the same way.
+	 */
+	async withHistoryAsync<T>(read: (guard: HistoryGuard) => Promise<T>): Promise<T> {
+		for (;;) {
+			const guard = new HistoryGuard();
+			let failure: unknown;
+			try {
+				return await read(guard);
+			} catch (error) {
+				failure = error;
+			} finally {
+				guard.end();
+			}
+			if (!(failure instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw failure;
+			await this.loadHistory(failure.message);
+		}
+	}
+
+	/**
+	 * Runs `write` once, with a guard, after `prepare` has read the history `write` needs. `prepare` is a side-effect-free
+	 * read that meets the fence, or answers a reason to read the entries before the cut; either load is counted.
+	 * `write` changes state before it reads, so a run again after a load would change it twice: a fence `write` still
+	 * meets reaches the caller.
+	 */
+	async withHistoryBeforeWrite<T>(
+		prepare: (guard: HistoryGuard) => string | undefined,
+		write: (guard: HistoryGuard) => T,
+	): Promise<T> {
+		let reason: string | undefined;
+		try {
+			reason = runGuarded(prepare);
+		} catch (error) {
+			if (!(error instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw error;
+			reason = error.message;
+		}
+		if (reason !== undefined && !this.isHistoryLoaded()) await this.loadHistory(reason);
+		return runGuarded(write);
 	}
 
 	/**
