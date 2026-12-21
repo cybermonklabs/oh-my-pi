@@ -413,7 +413,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 				const ref = registry.get(agentId);
 				return ref && ref.kind !== "advisor" ? ref : undefined;
 			},
-			{ sessionFile: context?.sessionFile, storage: context?.storage, id: agentId },
+			{ sessionFile: context?.sessionFile, storage: context?.storage },
 		);
 		if (exact) return { ...roster, ref: exact };
 		if (roster.onlyPreferred) return { ...roster, ref: undefined };

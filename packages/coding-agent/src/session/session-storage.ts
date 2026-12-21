@@ -1239,6 +1239,23 @@ export function sessionWriterClaimGeneration(): number {
 	return writerClaimGeneration;
 }
 
+const writerClaimListeners = new Set<() => void>();
+
+/**
+ * Call `listener` after each change of {@link sessionWriterClaimGeneration}.
+ * A subagent worker forwards them to the main thread, whose roster cannot
+ * see this thread's leases. Returns the unsubscribe.
+ */
+export function onSessionWriterClaimChange(listener: () => void): () => void {
+	writerClaimListeners.add(listener);
+	return () => writerClaimListeners.delete(listener);
+}
+
+function bumpWriterClaimGeneration(): void {
+	writerClaimGeneration++;
+	for (const listener of writerClaimListeners) listener();
+}
+
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 
 /**
@@ -2574,7 +2591,7 @@ export class FileSessionStorage implements SessionStorage {
 			// One writer per journal, so one path: it tells a journal this
 			// process is running from a copy of it that shares the session id.
 			claim.writerPath = sessionPath;
-			writerClaimGeneration++;
+			bumpWriterClaimGeneration();
 		}
 		let released = false;
 		return () => {
@@ -2583,7 +2600,7 @@ export class FileSessionStorage implements SessionStorage {
 			if (writer) {
 				claim.writers--;
 				if (claim.writers === 0) claim.writerPath = undefined;
-				writerClaimGeneration++;
+				bumpWriterClaimGeneration();
 			}
 			if (--claim.holders > 0) return;
 			sessionLeases.delete(sessionId);
@@ -2595,7 +2612,7 @@ export class FileSessionStorage implements SessionStorage {
 		const held = sessionLeases.get(sessionId);
 		if (held && held.writers > 0) {
 			held.writerPath = sessionPath;
-			writerClaimGeneration++;
+			bumpWriterClaimGeneration();
 		}
 	}
 

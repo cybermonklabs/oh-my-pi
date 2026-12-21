@@ -4,7 +4,7 @@ import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
 import type { Settings } from "../config/settings";
 import { IrcBus } from "./bus";
 import type { AgentRegistryApi } from "../registry/agent-registry";
-import { ensurePersistedRoster, lookOnceMore } from "../registry/persisted-agents";
+import { ensurePersistedRoster, lookOnceMore, rosterRestorePending } from "../registry/persisted-agents";
 import type { SessionStorage } from "../session/session-storage";
 import { canSpawnAtDepth } from "../task/types";
 
@@ -80,7 +80,14 @@ export async function executeSend(
 			// The recipient's ref is what delivery needs: a miss waits until the
 			// roster covers every writer change from before this send, so an
 			// agent that just ended is offered as parked.
-			await lookOnceMore(registry, () => registry.get(to), { sessionFile: sessionFileHint, storage, id: to });
+			await lookOnceMore(registry, () => registry.get(to), { sessionFile: sessionFileHint, storage });
+			// The re-scan that offers it outlasted the lookup's bound: say so,
+			// rather than that no such agent exists.
+			if (!registry.get(to) && rosterRestorePending(registry, to))
+				return coordinationErrorResult(
+					`${to} ended moments ago, and the roster is still restoring its transcript; send again in a moment.`,
+					{ op: "send", from: senderId, to },
+				);
 		}
 	}
 

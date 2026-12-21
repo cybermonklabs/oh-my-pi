@@ -11,7 +11,13 @@ import {
 } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage, tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	MemorySessionStorage,
+	setDefaultSessionStorage,
+	tryAcquireSessionLease,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
 import { serveRegistry } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
 import type { AgentRegistryProtocol } from "@oh-my-pi/pi-coding-agent/thread/services/agents-protocol";
@@ -65,13 +71,19 @@ async function buildLargeTree(tempDir: TempDir): Promise<{ rootFile: string; cou
 	return { rootFile, count };
 }
 
-/** A worker thread's proxy of `main`, its calls served in place by main's side of the link. */
-function workerProxyOf(main: AgentRegistry): RemoteAgentRegistry {
+/**
+ * A worker thread's proxy of `main`, its calls served in place by main's side
+ * of the link; `calls` records each method the proxy calls.
+ */
+function workerProxyOf(main: AgentRegistry, calls: string[] = []): RemoteAgentRegistry {
 	const serve = serveRegistry({} as never) as unknown as Record<
 		string,
 		(target: AgentRegistry, ...args: unknown[]) => unknown
 	>;
-	const invoke = (method: string, args: unknown[]): unknown => serve[method](main, ...args);
+	const invoke = (method: string, args: unknown[]): unknown => {
+		calls.push(method);
+		return serve[method](main, ...args);
+	};
 	const remote = {
 		id: 1,
 		call: async (method: string, ...args: unknown[]) => invoke(method, args),
@@ -149,7 +161,55 @@ describe("a subagent worker's roster", () => {
 			lease.release();
 		}
 		const worker = workerProxyOf(main);
-		const found = await lookOnceMore(worker, () => worker.get("Sibling"), { sessionFile: rootFile, id: "Sibling" });
+		const found = await lookOnceMore(worker, () => worker.get("Sibling"), { sessionFile: rootFile });
 		expect(found?.sessionFile).toBe(siblingFile);
+	}, 30_000);
+
+	it("resolves a worker's roster root in the worker transcripts' files, whatever main's default storage is", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-storage-");
+		const dir = tempDir.path();
+		const rootFile = await writeTranscript(dir, "root", dir);
+		const siblingFile = await writeTranscript(path.join(dir, "root"), "Sibling", dir);
+		const mainDefault = defaultSessionStorage();
+		setDefaultSessionStorage(new MemorySessionStorage());
+		try {
+			expect(await ensurePersistedRoster(workerProxyOf(main), siblingFile)).toBe(rootFile);
+		} finally {
+			setDefaultSessionStorage(mainDefault);
+		}
+	}, 30_000);
+
+	it("finds a transcript a worker wrote after the main thread's last scan, once the worker reports its writer change", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-writer-");
+		const dir = tempDir.path();
+		const rootFile = await writeTranscript(dir, "root", dir);
+		const template = await writeTranscript(path.join(dir, "template"), "T", dir);
+		await ensurePersistedRoster(main, rootFile);
+		// The worker's journal appears and its run ends there; its leases live in
+		// the worker's own table, so this thread's writer generation never moves.
+		const freshFile = path.join(dir, "root", "Fresh.jsonl");
+		fs.mkdirSync(path.dirname(freshFile), { recursive: true });
+		fs.copyFileSync(template, freshFile);
+		const serve = serveRegistry({} as never) as unknown as Record<string, (target: AgentRegistry) => unknown>;
+		serve.rosterWriterChanged(main);
+		const worker = workerProxyOf(main);
+		const found = await lookOnceMore(worker, () => worker.get("Fresh"), { sessionFile: rootFile });
+		expect(found?.sessionFile).toBe(freshFile);
+	}, 30_000);
+
+	it("reports each journal writer change on a worker to the main thread before the change returns", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-report-");
+		const dir = tempDir.path();
+		const file = await writeTranscript(dir, "Lane", dir);
+		const calls: string[] = [];
+		workerProxyOf(main, calls);
+		const manager = await SessionManager.open(file, dir, new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		manager.claimForWriting();
+		expect(calls.filter(method => method === "rosterWriterChanged").length).toBe(1);
+		await manager.close();
+		expect(calls.filter(method => method === "rosterWriterChanged").length).toBe(2);
 	}, 30_000);
 });

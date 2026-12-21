@@ -69,11 +69,10 @@ export type AgentRegistryProtocol = {
 	/** The persisted roster main keeps for every thread (`PersistedRosterOwner`). */
 	rosterEnsure: RpcMethod<[sessionFileHint: string | null], string | undefined>;
 	rosterLookupMark: RpcMethod<[], RosterLookupMark>;
-	rosterLookupWait: RpcMethod<
-		[scope: { sessionFile: string; id?: string }, mark: RosterLookupMark, waitMs: number],
-		boolean
-	>;
-	rosterRefreshWait: RpcMethod<[], boolean>;
+	rosterLookupWait: RpcMethod<[scope: { sessionFile: string }, mark: RosterLookupMark, waitMs: number], boolean>;
+	rosterRestorePending: RpcMethod<[id: string], boolean>;
+	/** A journal writer on the worker started, stopped or moved: main's roster is old. */
+	rosterWriterChanged: RpcMethod<[], void>;
 };
 
 /** `AgentLifecycleApi` over the link (the persisted reviver factory and the process exit's teardown stay main-only). */

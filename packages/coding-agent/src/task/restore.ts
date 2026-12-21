@@ -204,7 +204,7 @@ async function restoreSubagents(
 		}
 		// A subagent that ended just before is absent until a roster re-scan that
 		// covers its end offers it as parked: a miss waits for that re-scan.
-		const ref = await lookOnceMore(registry, () => registry.get(id), { sessionFile, storage: options.storage, id });
+		const ref = await lookOnceMore(registry, () => registry.get(id), { sessionFile, storage: options.storage });
 		const init = extractSessionInit(sub.entries);
 		if (!ref?.sessionFile || ref.kind !== "sub" || !init || init.isolated) {
 			logger.debug("Interrupted subagent cannot be revived; not restored", { id });

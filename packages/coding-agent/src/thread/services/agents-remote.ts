@@ -43,6 +43,7 @@ import type {
 import { kPersistedRosterOwner, type PersistedRosterOwner } from "../../registry/persisted-agents";
 import type { IrcBusApi, IrcWaitFilter } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import { onSessionWriterClaimChange } from "../../session/session-storage";
 import type { RemoteObject } from "../rpc";
 import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol, UnansweredSend } from "./agents-protocol";
 
@@ -134,8 +135,11 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 			ensure: sessionFileHint => remote.call("rosterEnsure", sessionFileHint),
 			lookupMark: () => remote.callSync("rosterLookupMark"),
 			lookupWait: (scope, mark, waitMs) => remote.call("rosterLookupWait", scope, mark, waitMs),
-			refreshWait: () => remote.call("rosterRefreshWait"),
+			restorePending: id => remote.callSync("rosterRestorePending", id),
 		};
+		// Main's roster cannot see this thread's journal leases: report each
+		// writer change before the claim or release that made it returns.
+		onSessionWriterClaimChange(() => remote.callSync("rosterWriterChanged"));
 	}
 
 	register(input: RegisterInput): AgentRef {
