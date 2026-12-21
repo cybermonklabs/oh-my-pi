@@ -1169,7 +1169,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			await withTimeout(this.#homeDisposeCall(homeDispose, options), timeoutMs, timedOut);
 		} catch (error) {
 			if (error === timedOut) {
-				const unconfirmed = !this.#confirmed;
+				const unconfirmed = !this.confirmed;
 				const ended = this.#abandon?.(timedOut.message);
 				const failure = unconfirmed ? new Error(`${timedOut.message}, and ${STOPPED_UNCONFIRMED}`) : timedOut;
 				if (ended) throw await this.#afterThreadEnd(ended, failure);
