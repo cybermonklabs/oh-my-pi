@@ -29,6 +29,7 @@ import {
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
@@ -150,21 +151,14 @@ async function writeTranscript(sessionDir: string, name: string, cwd: string): P
 	return target;
 }
 
-/** The session id a transcript's header names: the key of its ownership lease. */
-function sessionIdOf(sessionFile: string): string {
-	const entries = Bun.JSONL.parse(fs.readFileSync(sessionFile, "utf8")) as Array<{ type?: string; id?: string }>;
-	const id = entries.find(entry => entry.type === "session")?.id;
-	if (!id) throw new Error(`Expected a session header in ${sessionFile}`);
-	return id;
-}
-
 /**
  * Hold a transcript's ownership lease the way another thread of this process
  * does, a subagent worker: that thread keeps its leases in its own table, so
  * this thread sees the journal held, by no session of its own.
  */
-function holdLeaseFromAnotherThread(sessionFile: string): { release(): void } {
-	const lease = tryAcquireSessionLease(sessionIdOf(sessionFile));
+async function holdLeaseFromAnotherThread(sessionFile: string): Promise<{ release(): void }> {
+	const id = await readSessionHeaderId(sessionFile);
+	const lease = id === undefined ? null : tryAcquireSessionLease(id);
 	if (!lease) throw new Error(`Expected to take the lease of ${sessionFile}`);
 	return lease;
 }
@@ -1312,7 +1306,7 @@ describe("a session this process is running is not a revivable transcript", () =
 		const tree = await buildTree(tempDir);
 		const gated = gatedStorage();
 		const siblingFile = await writeTranscript(path.dirname(tree.laneFile), "Sibling", tree.dir);
-		const sibling = holdLeaseFromAnotherThread(siblingFile);
+		const sibling = await holdLeaseFromAnotherThread(siblingFile);
 		try {
 			expect(sessionJournalLiveness(siblingFile)).toBe("elsewhere");
 			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
@@ -1337,7 +1331,7 @@ describe("a session this process is running is not a revivable transcript", () =
 		const tree = await buildTree(tempDir);
 		const gated = gatedStorage();
 		const siblingFile = await writeTranscript(path.dirname(tree.laneFile), "Sibling", tree.dir);
-		const sibling = holdLeaseFromAnotherThread(siblingFile);
+		const sibling = await holdLeaseFromAnotherThread(siblingFile);
 		try {
 			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
 			expect(registry.get("Sibling")).toBeUndefined();
@@ -1379,8 +1373,8 @@ describe("a session this process is running is not a revivable transcript", () =
 			const started = gated.nextLoad();
 			const first = ensurePersistedRoster(registry, tree.rootFile, gated.storage);
 			await started;
-			// Two calls come while that re-scan runs: it read the registry before
-			// they came, so they wait for one more, which reads it after them.
+			// Two calls come while that re-scan runs: its body started before
+			// they came, so they wait for one more, whose body starts after them.
 			const second = ensurePersistedRoster(registry, tree.rootFile, gated.storage);
 			const third = ensurePersistedRoster(registry, tree.rootFile, gated.storage);
 			gated.release();
@@ -1391,6 +1385,50 @@ describe("a session this process is running is not a revivable transcript", () =
 			gated.release();
 			churn.mockRestore();
 			listings.restore();
+		}
+	}, 30_000);
+
+	it("answers a stale call once the re-scan it waited for ends, though other roots' calls evicted the latch meanwhile", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-stale-evicted-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		// 31 other roots fill the latch cache (32 latches) behind this root's,
+		// which stays the oldest.
+		const others = await Promise.all(
+			Array.from({ length: 32 }, (_, i) => writeTranscript(tempDir.join(`other-${i}`), "root", tree.dir)),
+		);
+		for (const other of others.slice(0, 31)) await ensurePersistedRoster(registry, other);
+		// A storage whose root probe answers at once: a call through it evicts
+		// within one drain of the microtask queue.
+		const probesAtOnce: SessionStorage = new FileSessionStorage();
+		probesAtOnce.exists = async () => false;
+		const writer = await unrelatedWriter(tempDir, "Writer", tree.dir);
+		const listings = countRootListings(tree.rootFile);
+		try {
+			gated.hold();
+			const started = gated.nextLoad();
+			// A writer change makes the roster old: this call starts a held re-scan.
+			writer.claimForWriting();
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			// A restored ref going away makes it stale: this call joins that re-scan.
+			expect(registry.unregister("Parked")).toBe(true);
+			const stale = ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			await started;
+			// A 33rd root evicts this root's latch, the oldest settled one, while
+			// the re-scan runs, so the latch the re-scan fills is dropped.
+			const evicting = ensurePersistedRoster(registry, others[31], probesAtOnce);
+			const drained = Promise.withResolvers<void>();
+			setImmediate(drained.resolve);
+			await drained.promise;
+			gated.release();
+			expect(await unlessHeld(stale)).toBe(tree.rootFile);
+			await evicting;
+			expect(listings.count()).toBe(1);
+		} finally {
+			gated.release();
+			listings.restore();
+			await writer.close();
 		}
 	}, 30_000);
 

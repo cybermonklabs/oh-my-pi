@@ -797,6 +797,12 @@ interface PersistedRosterLatch {
 	refresh?: Promise<void>;
 	/** Starts {@link refresh} now if it is still held ({@link refreshHold}). */
 	releaseRefresh?: () => void;
+	/**
+	 * The latch {@link refresh} fills, once its scan is queued. A call that
+	 * waited for the re-scan reads it when other roots' calls evicted this
+	 * latch meanwhile, so the filled latch never replaced it.
+	 */
+	refreshed?: PersistedRosterLatch;
 }
 
 /** An `owned` entry whose journal a roster scan met running in this process. */
@@ -966,7 +972,12 @@ export async function ensurePersistedRoster(
 		// peers and let the next call retry.
 		if (!existing.settled) return root;
 		// A re-scan replaced this latch while the call waited: judge that one.
-		if (latches.get(root) !== existing) continue;
+		// Other roots' calls evicted it once it settled: a scan that started
+		// after the call came still answers it, cached or not.
+		if (latches.get(root) !== existing) {
+			if (existing.scanStart > calledAt && !latches.has(root)) return root;
+			continue;
+		}
 		// A settled latch is reusable only while every parked ref its scan
 		// restored still matches registry identity/session. Another root's
 		// scan can replace a shared id globally while this root's latch sits
@@ -995,6 +1006,10 @@ export async function ensurePersistedRoster(
 		if (existing.refresh) {
 			existing.releaseRefresh?.();
 			await existing.refresh;
+			// The re-scan answers this call even when other roots' calls
+			// evicted this latch meanwhile, so the latch it filled was dropped.
+			const refreshed = existing.refreshed;
+			if (refreshed?.settled && refreshed.scanStart > calledAt && latches.get(root) !== refreshed) return root;
 			continue;
 		}
 		latches.delete(root);
@@ -1256,6 +1271,7 @@ function refreshInBackground(
 	const refresh = hold.ready.then(() => {
 		old.releaseRefresh = undefined;
 		const { latch, scan } = scanRoot(registry, root, storage);
+		old.refreshed = latch;
 		latch.pending = scan.then(
 			() => {
 				latch.settled = true;
