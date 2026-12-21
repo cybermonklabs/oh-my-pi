@@ -1470,6 +1470,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#autocompleteProviderFactories: AutocompleteProviderFactory[] = [];
 	#cleanupUnsubscribe?: () => void;
 	#signalTeardown?: SessionTeardown;
+	/** The last run's draft while startup takes it from disk: neither the file nor the composer holds it yet. */
+	#draftInTransit: Promise<string | null> | undefined;
 	readonly #version: string;
 	/** Kept so a live config-warning change can rebuild the header (#10048). */
 	#headerAfter: (() => JSXNode) | undefined;
@@ -2548,7 +2550,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.session.beginDispose();
 				this.statusLine.dispose();
 			},
-			saveDraft: text => this.sessionManager.saveDraft(text),
+			saveDraft: async text => {
+				const inTransit = await this.#draftInTransit?.catch(() => null);
+				await this.sessionManager.saveDraft((inTransit ?? "") + text);
+			},
 			disposeSession: async reason => {
 				await this.#btwController.dispose();
 				await this.session.dispose({
@@ -2736,9 +2741,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		// reconciler: plan-approval handoffs and loop resets must never be dragged back into plan mode.
 		await this.#applyPlanModeDefault();
 
-		// One-shot restore of the unsent draft; text typed during startup stays after it.
+		// One-shot restore of the unsent draft; text typed during startup stays after it. Once a teardown has begun, the
+		// draft on disk is the one it saved for the next launch.
 		try {
-			const draft = await logger.time("InteractiveMode.init:draft", () => this.sessionManager.consumeDraft());
+			if (!this.session.isDisposed)
+				this.#draftInTransit = logger.time("InteractiveMode.init:draft", () => this.sessionManager.consumeDraft());
+			const draft = await this.#draftInTransit;
+			this.#draftInTransit = undefined;
 			if (draft) {
 				const { composer } = this;
 				composer.setRichText(
