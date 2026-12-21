@@ -3887,7 +3887,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
  * the run: a kept-alive, revivable agent stays interrogable and resumable
  * (IRC wake / revival) from its transcript. Terminal teardown is reserved for
  * explicit kills and agents nothing can revive.
- * Rejects with a history-guard failure of the session's disposal once the rest of the teardown has run.
+ * Rejects with the first history-guard failure of the session's release or disposal once the rest of the teardown has
+ * run.
  */
 export async function finalizeSubagentLifecycle(args: {
 	id: string;
@@ -3929,7 +3930,7 @@ export async function finalizeSubagentLifecycle(args: {
 				return;
 			}
 			if (isHistoryGuardFailure(error)) {
-				disposalGuardFailure = error;
+				disposalGuardFailure ??= error;
 				return;
 			}
 			logger.warn("Subagent session cleanup failed", {
@@ -3969,10 +3970,14 @@ export async function finalizeSubagentLifecycle(args: {
 				try {
 					await AgentLifecycleManager.global().release(args.id, ref, { dispose: shutdownDispose });
 				} catch (error) {
-					logger.warn("runSubagent: failed to release session during manager shutdown", {
-						id: args.id,
-						error: String(error),
-					});
+					if (isHistoryGuardFailure(error)) {
+						disposalGuardFailure ??= error;
+					} else {
+						logger.warn("runSubagent: failed to release session during manager shutdown", {
+							id: args.id,
+							error: String(error),
+						});
+					}
 					await disposeSession(shutdownDispose);
 					registry.unregister(args.id, ref);
 				}
@@ -3983,7 +3988,11 @@ export async function finalizeSubagentLifecycle(args: {
 				try {
 					await AgentLifecycleManager.global().release(args.id, ref, { tombstone: true });
 				} catch (error) {
-					logger.warn("runSubagent: failed to persist kill tombstone", { id: args.id, error: String(error) });
+					if (isHistoryGuardFailure(error)) {
+						disposalGuardFailure ??= error;
+					} else {
+						logger.warn("runSubagent: failed to persist kill tombstone", { id: args.id, error: String(error) });
+					}
 					registry.setStatus(args.id, "aborted", ref);
 					registry.detachSession(args.id, ref);
 					await disposeSession(stopDispose);
