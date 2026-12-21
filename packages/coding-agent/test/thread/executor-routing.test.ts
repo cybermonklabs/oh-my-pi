@@ -18,7 +18,7 @@ import { ModelRegistry } from "../../src/config/model-registry";
 import { importExtensionModule } from "../../src/extensibility/extensions/loader";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
-import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
+import { AgentLifecycleManager, setThreadEndTimeoutForTests } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
@@ -1783,6 +1783,253 @@ describe("subagent runs routed into pooled workers", () => {
 			const { disposes } = await sessionFault({ kind: "history", file });
 
 			expect({ shared: first === second, disposes }).toEqual({ shared: true, disposes: 1 });
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"keeps a worker whose dispose of one session gets no answer while another session there is still closing, whose close then completes",
+		async () => {
+			setRemoteDisposeTimeoutForTests(500);
+			cleanups.push(() => setRemoteDisposeTimeoutForTests(undefined));
+			useSessionFaultWorkers();
+			const hung = await ranOnWorker("HungDispose");
+			const closing = await ranOnWorker("StillClosing");
+			expect(closing.home).toBe(hung.home);
+			cleanups.push(() => hung.worker.terminate("test done"));
+			// The closing session's close owes a whole write, which waits until the test lets it go.
+			await sessionFault({ kind: "owe-edit", file: closing.file, edit: OWED_EDIT, refusals: 0 });
+			await sessionFault({ kind: "hold-write", file: closing.file, after: "write" });
+			await sessionFault({ kind: "self-dispose", file: closing.file });
+			await waitFor(() => closing.mirror.closed);
+			await sessionFault({ kind: "dispose", file: hung.file, fault: "hang" });
+
+			const killed = await outcome(
+				AgentLifecycleManager.global().release("HungDispose", undefined, {
+					tombstone: true,
+					rethrowDisposeFailure: true,
+				}),
+			);
+			const workerAliveAfterKill = hung.worker.alive;
+			await sessionFault({ kind: "release-write", file: closing.file });
+			const closed = await outcome(closing.mirror.dispose());
+
+			expect({
+				killed,
+				workerAliveAfterKill,
+				closed,
+				edited: (await Bun.file(closing.file).text()).includes(OWED_EDIT),
+			}).toEqual({
+				killed: `Subagent worker ${hung.home} did not dispose agent session HungDispose within 500ms`,
+				workerAliveAfterKill: true,
+				closed: "done",
+				edited: true,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"has the worker dispose a session it only marked disposing when main parks it, beside another session it keeps",
+		async () => {
+			setRemoteDisposeTimeoutForTests(2_000);
+			cleanups.push(() => setRemoteDisposeTimeoutForTests(undefined));
+			useSessionFaultWorkers();
+			const marked = await ranOnWorker("MarkedDisposing");
+			const beside = await ranOnWorker("BesideMarked");
+			expect(beside.home).toBe(marked.home);
+			await sessionFault({ kind: "begin-dispose", file: marked.file });
+			await waitFor(() => marked.mirror.closed);
+
+			await AgentLifecycleManager.global().park("MarkedDisposing");
+			const { disposes } = await sessionFault({ kind: "history", file: marked.file });
+
+			expect({
+				status: marked.ref.status,
+				parkError: marked.ref.parkError,
+				disposes,
+				workerAlive: marked.worker.alive,
+			}).toEqual({ status: "parked", parkError: undefined, disposes: 1, workerAlive: true });
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	/** Resolves once the worker's thread blocks in a "stall" dispose of the session at `file`. */
+	function untilStalled(file: string): Promise<void> {
+		const channel = new BroadcastChannel(SESSION_FAULT_CHANNEL);
+		const stalled = Promise.withResolvers<void>();
+		channel.onmessage = event => {
+			const data: unknown = event.data;
+			if (typeof data === "object" && data !== null && "stalled" in data && data.stalled === file) {
+				channel.close();
+				stalled.resolve();
+			}
+		};
+		return stalled.promise;
+	}
+
+	it(
+		"revives an agent whose worker was stopped while blocked in its dispose only once the stopped thread let go of its transcript",
+		async () => {
+			useSessionFaultWorkers();
+			const { ref, file, home, worker } = await ranOnWorker("StoppedInDispose");
+			const lifecycle = AgentLifecycleManager.global();
+			lifecycle.setPersistedSubagentReviverFactory(
+				createPersistedSubagentReviverFactory({
+					session: rootSession(),
+					authStorage,
+					modelRegistry,
+					settings,
+					enableLsp: false,
+					eventBus,
+				}),
+				() => 0,
+			);
+			await sessionFault({ kind: "dispose", file, fault: "stall" });
+			const stalled = untilStalled(file);
+
+			// The park detached the agent before its dispose, so the worker's exit parks nothing to wait on.
+			const parking = lifecycle.park("StoppedInDispose");
+			await stalled;
+			worker.terminate("stopped by the test");
+			await parking;
+			const parkError = ref.parkError;
+			const revived = await lifecycle.ensureLive("StoppedInDispose").then(
+				session => ({ home: mirrorOf(session).home }),
+				(error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }),
+			);
+
+			expect({ parkError, revived, sessionFile: ref.sessionFile }).toEqual({
+				parkError: expect.stringContaining(
+					`Subagent worker ${home} was lost before agent session StoppedInDispose closed`,
+				),
+				revived: { home: expect.not.stringMatching(new RegExp(`^${home}$`)) },
+				sessionFile: file,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	/** Let the lifecycle revive agents cold through the persisted factory, as main.ts does. */
+	function useColdRevives(): AgentLifecycleManager {
+		const lifecycle = AgentLifecycleManager.global();
+		if (!(lifecycle instanceof AgentLifecycleManager)) throw new Error("expected main's lifecycle");
+		lifecycle.setPersistedSubagentReviverFactory(
+			createPersistedSubagentReviverFactory({
+				session: rootSession(),
+				authStorage,
+				modelRegistry,
+				settings,
+				enableLsp: false,
+				eventBus,
+			}),
+			() => 0,
+		);
+		return lifecycle;
+	}
+
+	it(
+		"settles a kill whose worker was stopped while blocked in its dispose at the thread-end bound, naming the thread, and revives the agent once that thread ends",
+		async () => {
+			setThreadEndTimeoutForTests(300);
+			cleanups.push(() => setThreadEndTimeoutForTests(undefined));
+			useSessionFaultWorkers();
+			const { file, home, worker } = await ranOnWorker("StoppedPastBound");
+			const lifecycle = useColdRevives();
+			await sessionFault({ kind: "dispose", file, fault: "stall", stallMs: 5_000 });
+			const stalled = untilStalled(file);
+
+			const killing = outcome(
+				lifecycle.release("StoppedPastBound", undefined, { tombstone: true, rethrowDisposeFailure: true }),
+			);
+			await stalled;
+			worker.terminate("stopped by the test");
+			const killed = await Promise.race([killing, Bun.sleep(3_000).then(() => "still waiting")]);
+			const revived = await lifecycle.ensureLive("StoppedPastBound").then(
+				session => ({ home: mirrorOf(session).home }),
+				(error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }),
+			);
+
+			expect({ killed, revived }).toEqual({
+				killed: expect.stringMatching(
+					new RegExp(
+						`^Subagent worker ${home} was lost before agent session StoppedPastBound closed: .*; its thread has not stopped within 300ms and still holds the session's transcript$`,
+					),
+				),
+				revived: { home: expect.not.stringMatching(new RegExp(`^${home}$`)) },
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"settles a kill that waits on a worker that died with the agent's session open at the thread-end bound, naming the thread",
+		async () => {
+			setThreadEndTimeoutForTests(300);
+			cleanups.push(() => setThreadEndTimeoutForTests(undefined));
+			useSessionFaultWorkers();
+			const { ref, file, home, worker } = await ranOnWorker("DiedOpen");
+			const stalled = untilStalled(file);
+			postSessionFault({ kind: "block", file, stallMs: 5_000 });
+			await stalled;
+			// Its exit parks the agent, still attached, behind the thread's end.
+			worker.terminate("stopped by the test");
+			expect(ref.status).toBe("parked");
+
+			const killed = await Promise.race([
+				outcome(
+					AgentLifecycleManager.global().release("DiedOpen", undefined, {
+						tombstone: true,
+						rethrowDisposeFailure: true,
+					}),
+				),
+				Bun.sleep(3_000).then(() => "still waiting"),
+			]);
+			// The thread still ends, here rather than in the teardown, which waits for it.
+			await worker.ended;
+
+			expect(killed).toBe(
+				`Subagent worker ${home} has not stopped within 300ms and still holds the transcript of DiedOpen`,
+			);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"rethrows to a kill the release cleanup a worker that died during it still owes",
+		async () => {
+			useSessionFaultWorkers();
+			const { file, mirror, home } = await ranOnWorker("CleanupLost");
+			await sessionFault({ kind: "adopt-hung-release", file, id: "CleanupLost", crash: true });
+			// The worker sent its adoption before this reply, over the same link: main holds it once the reply is in.
+			await mirror.sessionManager.flush();
+
+			const killed = await outcome(
+				AgentLifecycleManager.global().release("CleanupLost", undefined, {
+					tombstone: true,
+					rethrowDisposeFailure: true,
+				}),
+			);
+
+			expect(killed).toStartWith(
+				`Subagent worker ${home} exited before it finished the release cleanup of CleanupLost; that cleanup is still owed`,
+			);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"resolves main's first dispose of a session whose worker's own dispose completed before it, after that worker stopped",
+		async () => {
+			useSessionFaultWorkers();
+			const { file, mirror, worker } = await ranOnWorker("DisposedBefore");
+			await sessionFault({ kind: "self-dispose", file });
+			// A closing session holds its worker until the worker's `disposed` notice of it arrives.
+			await waitFor(() => mirror.closed && worker.load === 0);
+			worker.terminate("stopped by the test");
+			await worker.ended;
+
+			expect(await outcome(mirror.dispose())).toBe("done");
 		},
 		TEST_TIMEOUT_MS,
 	);

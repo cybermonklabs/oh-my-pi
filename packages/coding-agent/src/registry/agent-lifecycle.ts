@@ -24,7 +24,7 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEnoent, logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, postmortem, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, OwnedJobsEnd } from "../session/agent-session-types";
 import { isSameJournalFile, sessionJournalLiveness } from "../session/session-storage";
@@ -113,6 +113,36 @@ export class ReleaseCleanupOwedError extends Error {
 	constructor(message: string) {
 		super(message);
 		this.name = "ReleaseCleanupOwedError";
+	}
+}
+
+/** How long a park, release or kill waits for a stopped worker's thread to end ({@link ThreadNotEndedError}). */
+const THREAD_END_TIMEOUT_DEFAULT_MS = 60_000;
+let threadEndTimeoutMs = THREAD_END_TIMEOUT_DEFAULT_MS;
+
+/** How long a park, release or kill waits for a stopped worker's thread to end. */
+export function threadEndTimeout(): number {
+	return threadEndTimeoutMs;
+}
+
+/** Sets {@link threadEndTimeout}; `undefined` restores the default. */
+export function setThreadEndTimeoutForTests(ms: number | undefined): void {
+	threadEndTimeoutMs = ms ?? THREAD_END_TIMEOUT_DEFAULT_MS;
+}
+
+/**
+ * A stopped worker's thread (`thread`) did not end within {@link threadEndTimeout}, and still holds what it held, an
+ * agent's transcript among them. The park, release or kill that waited for it fails with this, and the agent is held
+ * behind {@link AgentLifecycleManager.parkUntil} until `ended`, so only a revive waits for the thread.
+ */
+export class ThreadNotEndedError extends Error {
+	constructor(
+		message: string,
+		readonly thread: string,
+		readonly ended: Promise<void>,
+	) {
+		super(message);
+		this.name = "ThreadNotEndedError";
 	}
 }
 
@@ -270,6 +300,8 @@ interface ParkInFlight {
 	cancelled: boolean;
 	/** True once the live session has been detached and status is parked. */
 	detached: boolean;
+	/** The stopped thread a {@link AgentLifecycleManager.parkUntil} waits on, as a failure names it. */
+	thread?: string;
 }
 
 interface RevivingAgent {
@@ -724,6 +756,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					const reason = error instanceof Error ? error.message : String(error);
 					this.#registry.setParkError(id, reason, ref);
 					logger.error("AgentLifecycleManager.park: session dispose failed", { id, error: reason });
+					if (error instanceof ThreadNotEndedError) this.parkUntil(id, ref, error.ended, error.thread);
 				}
 			} finally {
 				// Only clear if we are still the in-flight entry: a later park replaces
@@ -747,9 +780,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * probes the journal, or claims it, while the dead thread holds it: the
 	 * probe would refuse the transcript as another process's live session, and
 	 * the claim would move the revived session to a new file. A park already in
-	 * flight for `id` ends first. Main thread only.
+	 * flight for `id` ends first. `thread` names the stopped thread, as a
+	 * {@link release} that gives up waiting on it within {@link threadEndTimeout}
+	 * reports it. Main thread only.
 	 */
-	parkUntil(id: string, ref: AgentRef, ended: Promise<void>): void {
+	parkUntil(id: string, ref: AgentRef, ended: Promise<void>, thread?: string): void {
 		const prior = this.#parks.get(id);
 		const park: ParkInFlight = {
 			ref,
@@ -760,12 +795,38 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			cancel: () => false,
 			cancelled: false,
 			detached: true,
+			thread,
 		};
 		this.#parks.set(id, park);
 		void park.promise.then(() => {
 			if (this.#parks.get(id) === park) this.#parks.delete(id);
 			this.#endLiveRun(ref);
 		});
+	}
+
+	/**
+	 * Wait for `park`. One that waits on a stopped thread ({@link parkUntil}) is waited for only within
+	 * {@link threadEndTimeout}; then this returns the failure that names the thread, and the park goes on holding the
+	 * agent of `id` until the thread ends, so only a revive waits for it.
+	 */
+	async #waitPark(park: ParkInFlight, id: string): Promise<ThreadNotEndedError | undefined> {
+		if (park.thread === undefined) {
+			await park.promise;
+			return undefined;
+		}
+		const timeoutMs = threadEndTimeout();
+		const late = new ThreadNotEndedError(
+			`${park.thread} has not stopped within ${timeoutMs}ms and still holds the transcript of ${id}`,
+			park.thread,
+			park.promise,
+		);
+		try {
+			await withTimeout(park.promise, timeoutMs, late);
+			return undefined;
+		} catch (error) {
+			if (error === late) return late;
+			throw error;
+		}
 	}
 
 	/**
@@ -1084,11 +1145,24 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				dropReviver(adopted);
 			}
 
+			let disposeFailure: { error: unknown } | undefined;
+			// The caller that surfaces failures gets the first one; otherwise each goes on the agent's record and to the
+			// error log.
+			const fail = (error: unknown, what: string): void => {
+				if (options?.rethrowDisposeFailure) {
+					disposeFailure ??= { error };
+					return;
+				}
+				const reason = error instanceof Error ? error.message : String(error);
+				this.#registry.setParkError(id, reason, ref);
+				logger.error(`AgentLifecycleManager.release: ${what}`, { id, error: reason });
+			};
 			const park = this.#parks.get(id);
 			if (park && park.ref === ref) {
 				// Prefer cancel when the session is still live so release owns dispose.
 				if (!park.detached) park.cancel();
-				await park.promise;
+				const late = await this.#waitPark(park, id);
+				if (late) fail(late, "the agent's stopped worker thread has not ended");
 			}
 
 			const live = this.#registry.get(id) === ref ? ref.session : null;
@@ -1110,7 +1184,6 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				}
 			}
 			let unmarked: { sessionFile: string; storage: SessionStorage; error: unknown } | undefined;
-			let disposeFailure: { error: unknown } | undefined;
 			try {
 				if (options?.tombstone && ref.sessionFile) {
 					// The live session's storage, else the one the ref was registered or
@@ -1137,30 +1210,19 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 							options?.tombstone ? { ownedJobsEnd: "stop", ...options.dispose } : options?.dispose,
 						);
 					} catch (error) {
-						if (options?.rethrowDisposeFailure) {
-							disposeFailure = { error };
-						} else {
-							const reason = error instanceof Error ? error.message : String(error);
-							this.#registry.setParkError(id, reason, ref);
-							logger.error("AgentLifecycleManager.release: session dispose failed", { id, error: reason });
-						}
+						fail(error, "session dispose failed");
+						if (error instanceof ThreadNotEndedError) this.parkUntil(id, ref, error.ended, error.thread);
 					}
 				}
 				try {
 					await onRelease?.();
 				} catch (error) {
-					if (!(error instanceof ReleaseCleanupOwedError)) {
+					if (error instanceof ReleaseCleanupOwedError) {
+						fail(error, "the release cleanup is still owed");
+					} else {
 						logger.warn("AgentLifecycleManager.release: owned resource cleanup failed", {
 							id,
 							error: String(error),
-						});
-					} else if (options?.rethrowDisposeFailure) {
-						disposeFailure ??= { error };
-					} else {
-						this.#registry.setParkError(id, error.message, ref);
-						logger.error("AgentLifecycleManager.release: the release cleanup is still owed", {
-							id,
-							error: error.message,
 						});
 					}
 				}

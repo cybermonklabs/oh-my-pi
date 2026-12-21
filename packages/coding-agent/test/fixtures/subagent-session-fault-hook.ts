@@ -8,14 +8,19 @@
 //   compaction's cut.
 // - "owe-header": a header change the session owes, whose rewrite could not read the entries before the cut.
 // - "dispose": main's next dispose of the session hangs, stops the worker (`crash`), or blocks this thread for
-//   STALL_MS as it arrives and then hangs (`stall`), as a thread busy in a native call is: it answers nothing
-//   meanwhile, and a terminate takes effect only after the block.
+//   `stallMs` (STALL_MS unless given) as it arrives and then hangs (`stall`), as a thread busy in a native call is: it
+//   answers nothing meanwhile, and a terminate takes effect only after the block. It posts `{ stalled: file }` as the
+//   block starts.
 // - "owed-write": main's later calls of the session's owed write (`writeOwedTranscript`) get no answer.
 // - "hold-write": the next whole write waits for "release-write", then fails, as does every whole write after it
-//   (`refuse`), or stops the worker (`crash`).
+//   (`refuse`), stops the worker (`crash`), or goes through (`write`).
 // - "self-dispose": this worker begins its own dispose of the session.
+// - "begin-dispose": this worker marks the session disposing (`beginDispose`) and asks for no dispose.
+// - "block": this thread blocks for `stallMs` now, as a thread busy in a native call is, posting `{ stalled: file }`
+//   first.
 // - "adopt-hung-release": this worker adopts agent `id` with a release hook that never answers, as a run on this
-//   worker adopts its agent with the cleanup it holds (an isolated run's merge).
+//   worker adopts its agent with the cleanup it holds (an isolated run's merge); with `crash`, the hook stops the
+//   worker instead.
 // Every answer also counts main's calls of that owed write, and of the session's dispose, for `file` so far.
 // Tests import this module's types only: importing it would patch their own thread.
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -26,7 +31,7 @@ import { FileSessionStorage } from "../../src/session/session-storage";
 import { SESSION_HOST_SERVE } from "../../src/thread/session-publisher";
 
 export const SUBAGENT_SESSION_FAULT_CHANNEL = "omp-test-subagent-session-fault";
-/** How long a "stall" dispose fault blocks the worker's thread. */
+/** How long a "stall" dispose fault blocks the worker's thread unless the fault gives `stallMs`. */
 export const STALL_MS = 1_500;
 
 export type SubagentSessionFault =
@@ -34,12 +39,14 @@ export type SubagentSessionFault =
 	| { kind: "compact"; file: string }
 	| { kind: "history"; file: string }
 	| { kind: "owe-header"; file: string; key: string }
-	| { kind: "dispose"; file: string; fault: "hang" | "crash" | "stall" }
+	| { kind: "dispose"; file: string; fault: "hang" | "crash" | "stall"; stallMs?: number }
 	| { kind: "owed-write"; file: string }
-	| { kind: "hold-write"; file: string; after: "refuse" | "crash" }
+	| { kind: "hold-write"; file: string; after: "refuse" | "crash" | "write" }
 	| { kind: "release-write"; file: string }
 	| { kind: "self-dispose"; file: string }
-	| { kind: "adopt-hung-release"; file: string; id: string };
+	| { kind: "begin-dispose"; file: string }
+	| { kind: "block"; file: string; stallMs: number }
+	| { kind: "adopt-hung-release"; file: string; id: string; crash?: boolean };
 
 export interface SubagentSessionFaultAnswer {
 	/** The session owes a rewrite a close writes (`SessionManager.closeOwesRewrite`). */
@@ -78,7 +85,7 @@ function sessionOf(file: string): AgentSession | undefined {
 
 let refusals = 0;
 let crashAtWrite = false;
-let heldWrite: { released: Promise<void>; after: "refuse" | "crash" } | undefined;
+let heldWrite: { released: Promise<void>; after: "refuse" | "crash" | "write" } | undefined;
 let releaseHeldWrite: (() => void) | undefined;
 const writeLinesAtomic = FileSessionStorage.prototype.writeLinesAtomic;
 FileSessionStorage.prototype.writeLinesAtomic = async function (this: FileSessionStorage, ...args) {
@@ -87,7 +94,7 @@ FileSessionStorage.prototype.writeLinesAtomic = async function (this: FileSessio
 		heldWrite = undefined;
 		await held.released;
 		if (held.after === "crash") return crash("a held whole write");
-		refusals = Number.POSITIVE_INFINITY;
+		if (held.after === "refuse") refusals = Number.POSITIVE_INFINITY;
 	}
 	if (crashAtWrite) return crash("a whole write");
 	if (refusals > 0) {
@@ -97,16 +104,19 @@ FileSessionStorage.prototype.writeLinesAtomic = async function (this: FileSessio
 	return writeLinesAtomic.apply(this, args);
 };
 
-const disposeFaults = new Map<string, "hang" | "crash" | "stall">();
+const disposeFaults = new Map<string, { fault: "hang" | "crash" | "stall"; stallMs: number }>();
 const disposeCalls = new Map<string, number>();
 const dispose = SESSION_HOST_SERVE.dispose;
 SESSION_HOST_SERVE.dispose = (publisher, ...args) => {
 	const file = publisher.session.sessionManager.getSessionFile() ?? "";
 	disposeCalls.set(file, (disposeCalls.get(file) ?? 0) + 1);
-	const fault = disposeFaults.get(file);
-	if (fault === "crash") return crash("a dispose");
-	if (fault === "stall") Bun.sleepSync(STALL_MS);
-	if (fault === "hang" || fault === "stall") return Promise.withResolvers<void>().promise;
+	const armed = disposeFaults.get(file);
+	if (armed?.fault === "crash") return crash("a dispose");
+	if (armed?.fault === "stall") {
+		channel.postMessage({ stalled: file });
+		Bun.sleepSync(armed.stallMs);
+	}
+	if (armed) return Promise.withResolvers<void>().promise;
 	return dispose(publisher, ...args);
 };
 
@@ -207,7 +217,7 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 			await manager.setTaskPromptCacheKey(fault.key).catch(() => {});
 			return;
 		case "dispose":
-			disposeFaults.set(fault.file, fault.fault);
+			disposeFaults.set(fault.file, { fault: fault.fault, stallMs: fault.stallMs ?? STALL_MS });
 			return;
 		case "owed-write":
 			owedWriteHangs.add(fault.file);
@@ -227,10 +237,17 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 				?.dispose()
 				.catch(() => {});
 			return;
+		case "begin-dispose":
+			sessionOf(fault.file)?.beginDispose();
+			return;
+		case "block":
+			channel.postMessage({ stalled: fault.file });
+			Bun.sleepSync(fault.stallMs);
+			return;
 		case "adopt-hung-release":
 			AgentLifecycleManager.global().adopt(fault.id, {
 				idleTtlMs: 0,
-				onRelease: () => Promise.withResolvers<void>().promise,
+				onRelease: () => (fault.crash ? crash("a release hook") : Promise.withResolvers<void>().promise),
 			});
 			return;
 	}

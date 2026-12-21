@@ -57,6 +57,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
+import { ThreadNotEndedError, threadEndTimeout } from "../registry/agent-lifecycle";
 import { AgentRegistry, agentAncestors, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { settingsStoreMask } from "../secrets/session-store-mask";
 import type { AgentSession } from "../session/agent-session";
@@ -281,6 +282,11 @@ export interface RemoteAgentSessionInit {
 	 * held; `undefined` when the worker goes on.
 	 */
 	readonly abandon?: (reason: string) => Promise<void> | undefined;
+	/**
+	 * The home worker's end: settles once its thread has stopped and let go of what it held (the session's journal
+	 * among them), after a crash or a stop.
+	 */
+	readonly homeEnded?: () => Promise<void> | undefined;
 }
 
 /** Content-addressed blob store shared by every session of this process (the worker writes to the same directory). */
@@ -470,6 +476,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	#homeDispose: PromiseWithResolvers<void> | undefined;
 	#disposeCall: Promise<void> | undefined;
 	readonly #abandon: ((reason: string) => Promise<void> | undefined) | undefined;
+	readonly #homeEnded: (() => Promise<void> | undefined) | undefined;
 
 	constructor(init: RemoteAgentSessionInit) {
 		this.instanceKey = init.key;
@@ -479,6 +486,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#modelRegistry = init.modelRegistry ?? undefined;
 		this.#asyncJobs = init.asyncJobManager ?? undefined;
 		this.#abandon = init.abandon;
+		this.#homeEnded = init.homeEnded;
 		this.#state = init.state;
 		this.#pendingToolCalls = new Set(init.state.pendingToolCalls);
 		this.#messages = init.messages;
@@ -1100,8 +1108,9 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/**
-	 * Dispose on the home worker; repeated calls share the outcome. A session whose home began its own dispose waits for
-	 * that dispose to settle and ends as it did. One whose close cannot have completed fails: its worker was lost with it
+	 * Dispose on the home worker; repeated calls share the outcome. A session whose home began disposing it ends as
+	 * that dispose did, and the home is still asked to dispose it: that joins a dispose already running, or starts the
+	 * one a `beginDispose` alone left owed. One whose close cannot have completed fails: its worker was lost with it
 	 * open or before the close settled, or did not answer within the bound, after which the session is abandoned
 	 * ({@link RemoteAgentSessionInit.abandon}); a worker stopped for that has let go of what it held once this fails.
 	 */
@@ -1112,19 +1121,65 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	async #disposeOnHome(options?: AgentSessionDisposeOptions): Promise<void> {
 		const homeDispose = this.#homeDispose;
-		if (!homeDispose && this.#lost !== undefined) throw this.#workerLostError(this.#lost);
+		if (!homeDispose && this.#lost !== undefined) throw await this.#lostOnHome(this.#lost);
 		if (!homeDispose && (this.#closed !== undefined || !this.#host)) return;
 		const timeoutMs = remoteDisposeTimeoutMs;
 		const timedOut = new Error(
 			`Subagent worker ${this.home} did not dispose agent session ${this.agentId ?? this.instanceKey} within ${timeoutMs}ms`,
 		);
 		try {
-			await withTimeout(homeDispose?.promise ?? this.#command("dispose", options), timeoutMs, timedOut);
+			await withTimeout(this.#homeDisposeCall(homeDispose, options), timeoutMs, timedOut);
 		} catch (error) {
-			if (error === timedOut) await this.#abandon?.(timedOut.message);
-			else if (error instanceof RpcClosedError) throw this.#workerLostError(error.message);
+			if (error === timedOut) {
+				const ended = this.#abandon?.(timedOut.message);
+				if (ended) throw await this.#afterThreadEnd(ended, timedOut);
+			} else if (error instanceof RpcClosedError) throw await this.#lostOnHome(error.message);
+			else if (this.#lost !== undefined) throw await this.#lostOnHome(this.#lost);
 			throw error;
 		}
+	}
+
+	/**
+	 * The failure of a dispose its worker was lost in, once the worker's thread has stopped: a revive or a move that
+	 * follows the dispose then finds the session's journal let go, as it does after the worker's exit parks an agent.
+	 */
+	async #lostOnHome(reason: string): Promise<Error> {
+		const ended = this.#homeEnded?.();
+		const lost = this.#workerLostError(reason);
+		return ended ? this.#afterThreadEnd(ended, lost) : lost;
+	}
+
+	/**
+	 * `failure`, once the stopped worker's thread has ended (`ended`), or within {@link threadEndTimeout} the failure
+	 * that names that thread, which still holds the session's transcript: the lifecycle then holds the agent until
+	 * `ended`, so only a revive waits for it.
+	 */
+	async #afterThreadEnd(ended: Promise<void>, failure: Error): Promise<Error> {
+		const timeoutMs = threadEndTimeout();
+		const thread = `Subagent worker ${this.home}`;
+		const late = new ThreadNotEndedError(
+			`${failure.message}; its thread has not stopped within ${timeoutMs}ms and still holds the session's transcript`,
+			thread,
+			ended,
+		);
+		try {
+			await withTimeout(ended, timeoutMs, late);
+			return failure;
+		} catch (error) {
+			if (error === late) return late;
+			throw error;
+		}
+	}
+
+	/**
+	 * Have the home dispose the session. Once the home reported it began a dispose, the outcome it reports
+	 * ({@link homeDisposed}) or the worker's loss settles this, whichever comes first, beside the answer to the call:
+	 * the call goes straight to the host the mirror keeps, which still serves `dispose` after `closed`.
+	 */
+	#homeDisposeCall(homeDispose: PromiseWithResolvers<void> | undefined, options?: AgentSessionDisposeOptions) {
+		if (!homeDispose) return this.#command("dispose", options);
+		if (!this.#host) return homeDispose.promise;
+		return Promise.race([homeDispose.promise, this.#host.remote.call("dispose", options)]);
 	}
 
 	#workerLostError(reason: string): Error {
@@ -1261,7 +1316,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#homeDispose?.reject(this.#workerLostError(reason));
 		} else if (this.#closed === undefined) {
 			this.#homeDispose = Promise.withResolvers<void>();
-			// No dispose of this mirror may ever wait on it, so its failure must not surface as unhandled.
+			// A dispose may never come to wait on it, so its failure must not surface as unhandled.
 			this.#homeDispose.promise.catch(() => {});
 		}
 		if (this.#closed !== undefined) return;

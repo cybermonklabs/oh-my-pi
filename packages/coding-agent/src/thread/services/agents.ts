@@ -45,7 +45,7 @@ import { FileSessionStorage } from "../../session/session-storage";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, remoteDisposeTimeout, SessionHostClient } from "../remote-agent-session";
-import { registerRpcError, type RpcServe } from "../rpc";
+import { RpcClosedError, registerRpcError, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import { holdRemoteSession, onLocalSessionRegistered, releaseRemoteSession } from "../session-directory";
 import {
@@ -136,10 +136,10 @@ export class MainSessionBridge {
 	readonly #peer: WorkerPeer;
 	readonly #open = new Map<string, OpenSession>();
 	/**
-	 * Mirrors of sessions whose dispose began here and has not settled: the close may still fail, or the worker die
-	 * first, and each ends the mirror's dispose as it ends.
+	 * Sessions whose dispose began here and has not settled: the close may still fail, or the worker die first, and each
+	 * ends the mirror's dispose as it ends. Each keeps its hold of the worker until then, as its close still writes there.
 	 */
-	readonly #closing = new Map<string, RemoteAgentSession>();
+	readonly #closing = new Map<string, OpenSession>();
 	readonly #subscriptions = new Set<() => void>();
 	/** The lifecycles this worker adopted agents into, where its exit forgets their warm revives. */
 	readonly #lifecycles = new Set<AgentLifecycleManager>();
@@ -181,6 +181,7 @@ export class MainSessionBridge {
 			modelRegistry: opened.modelRegistry,
 			asyncJobManager: opened.asyncJobManager,
 			abandon: reason => this.abandon(opened.key, reason, opened.agentId),
+			homeEnded: () => this.#peer.ended,
 		});
 		holdRemoteSession(opened.key, session);
 		this.#open.set(opened.key, { session, release: this.#peer.retain?.() ?? (() => {}) });
@@ -198,28 +199,31 @@ export class MainSessionBridge {
 		this.#open.delete(key);
 		releaseRemoteSession(key);
 		open.session.close(reason, lost);
-		if (!lost) this.#closing.set(key, open.session);
-		open.release();
+		if (lost) open.release();
+		else this.#closing.set(key, open);
 	}
 
 	/** The dispose a publisher's `closed` announced settled; `error` is how its close failed. */
 	disposed(key: string, error: string | undefined): void {
-		const session = this.#closing.get(key);
-		if (!session) return;
+		const closing = this.#closing.get(key);
+		if (!closing) return;
 		this.#closing.delete(key);
-		session.homeDisposed(error);
+		closing.session.homeDisposed(error);
+		closing.release();
 	}
 
 	/**
 	 * A dispose of `key`, the session of agent `agentId`, got no answer in time: drop its mirror as lost. The worker's
 	 * thread may still hold the session's journal, so it is stopped, but only while it hosts no other session or run
-	 * (the agent's own run, which the dispose ends, does not count): a pooled worker's other sessions may be mid-turn,
-	 * and stopping it would end them. Returns the stopped worker's end, which settles once its thread let go of what
-	 * it held; a kept worker still holds the session.
+	 * (the agent's own hold and run, which the dispose ends, do not count): a pooled worker's other sessions may be
+	 * mid-turn, or still closing and writing their transcripts, and stopping it would end them. Returns the stopped
+	 * worker's end, which settles once its thread let go of what it held; a kept worker still holds the session.
 	 */
 	abandon(key: string, reason: string, agentId?: string): Promise<void> | undefined {
 		this.closed(key, reason, true);
+		const closing = this.#closing.get(key);
 		this.#closing.delete(key);
+		closing?.release();
 		const load = this.#peer.load;
 		const ownRuns = agentId === undefined ? 0 : (this.#peer.runsOf?.(agentId) ?? 0);
 		if (load === undefined || load - ownRuns > 0 || !this.#peer.terminate) return undefined;
@@ -278,19 +282,26 @@ export class MainSessionBridge {
 	 * A release hook of `id` that this worker holds, bounded as a dispose of its sessions is: a release waits for the
 	 * hook, so a worker that does not answer would hold the release, and the counts it ends, for good. On the bound the
 	 * hook fails with {@link ReleaseCleanupOwedError}, the cleanup still owed on the worker, which is kept: it may host
-	 * other live sessions.
+	 * other live sessions. A worker that exited before the hook finished leaves the cleanup owed too.
 	 */
 	#heldCleanup(id: string, onRelease: () => Promise<void>): () => Promise<void> {
 		const threadId = this.#peer.threadId;
-		return () => {
+		return async () => {
 			const timeoutMs = remoteDisposeTimeout();
-			return withTimeout(
-				onRelease(),
-				timeoutMs,
-				new ReleaseCleanupOwedError(
-					`Subagent worker ${threadId} did not finish the release cleanup of ${id} within ${timeoutMs}ms; the worker still owes it`,
-				),
-			);
+			try {
+				await withTimeout(
+					onRelease(),
+					timeoutMs,
+					new ReleaseCleanupOwedError(
+						`Subagent worker ${threadId} did not finish the release cleanup of ${id} within ${timeoutMs}ms; the worker still owes it`,
+					),
+				);
+			} catch (error) {
+				if (!(error instanceof RpcClosedError)) throw error;
+				throw new ReleaseCleanupOwedError(
+					`Subagent worker ${threadId} exited before it finished the release cleanup of ${id}; that cleanup is still owed: ${error.message}`,
+				);
+			}
 		};
 	}
 
@@ -357,14 +368,17 @@ export class MainSessionBridge {
 			// The thread holds the agent's journal until it has stopped; a revive waits for that. Held
 			// before the ref turns parked, so even a listener that revives at that change waits.
 			if (ended && ref.sessionFile && mainLifecycle instanceof AgentLifecycleManager) {
-				mainLifecycle.parkUntil(ref.id, ref, ended);
+				mainLifecycle.parkUntil(ref.id, ref, ended, `Subagent worker ${threadId}`);
 			}
 			registry.detachSession(ref.id, ref);
 			if (ref.status !== "aborted") registry.setStatus(ref.id, ref.sessionFile ? "parked" : "aborted", ref);
 		}
 		const why = `worker ${this.#peer.threadId} exited: ${reason}`;
 		for (const key of [...this.#open.keys()]) this.closed(key, why, true);
-		for (const session of this.#closing.values()) session.close(why, true);
+		for (const closing of this.#closing.values()) {
+			closing.session.close(why, true);
+			closing.release();
+		}
 		this.#closing.clear();
 	}
 }
