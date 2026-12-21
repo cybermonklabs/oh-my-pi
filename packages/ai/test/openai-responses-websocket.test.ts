@@ -58,12 +58,15 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		const fixture = endpoint();
 		const retained: unknown[] = [];
 		const beforeDispatch = Object.assign(() => {}, {
-			onWireRequest: (_transport: string, _model: Model, _url: unknown, _headers: unknown, body: unknown) => retained.push(body),
+			onWireRequest: (_transport: string, _model: Model, _url: unknown, _headers: unknown, body: unknown) =>
+				retained.push(body),
 		});
 		for (const text of ["first frame", "second frame"]) {
 			const context: Context = { messages: [{ role: "user", content: text, timestamp: 1 }] };
 			const result = await streamOpenAIResponses(fixture.model, context, {
-				...fixture.options, preferWebsockets: true, beforeDispatch,
+				...fixture.options,
+				preferWebsockets: true,
+				beforeDispatch,
 			}).result();
 			expect(result.stopReason).toBe("stop");
 		}
