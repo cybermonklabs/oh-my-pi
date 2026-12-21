@@ -730,6 +730,8 @@ const kPersistedRosterRefreshes = Symbol("persistedRosterRefreshes");
 const kPersistedRosterLastCall = Symbol("persistedRosterLastCall");
 /** Releases for the background re-scans still held before they start. */
 const kPersistedRosterHolds = Symbol("persistedRosterHolds");
+/** Roster scan bodies started in this thread, every root's: orders a scan against the calls it answers. */
+let rosterScanStarts = 0;
 
 interface PersistedRosterLatch {
 	/** Settles when the root's roster scan finishes (success or logged failure). */
@@ -780,6 +782,12 @@ interface PersistedRosterLatch {
 	 * at once, and a re-scan runs in the background ({@link refresh}).
 	 */
 	claimGeneration: number;
+	/**
+	 * The {@link rosterScanStarts} count this latch's scan took when its body
+	 * started: a roster call that came before then is answered by this scan,
+	 * whatever has changed since.
+	 */
+	scanStart: number;
 	/**
 	 * The background re-scan a writer change started while this latch keeps
 	 * answering, from its hold to its end; the latch it fills replaces this
@@ -916,7 +924,10 @@ export function isCurrentSessionRosterRef(
  * refused, makes the latch's roster old without invalidating it: the call
  * gets that roster at once, and a full re-scan runs in the background, one at
  * a time per root, so a later call sees what it found rather than reason
- * about which ref that writer touched. The latch
+ * about which ref that writer touched. A call that must wait for a re-scan
+ * waits for none past the first that started after the call came: that scan
+ * answers it even when its roster is stale again by the time it settles, so
+ * a stream of changes cannot hold one call through scan after scan. The latch
  * cache is bounded by forgetting settled roots oldest-first, so a switch back
  * to an old root re-scans only once its latch was pruned. IO failure degrades
  * roster counts, never task startup, and remains retryable.
@@ -927,6 +938,9 @@ export async function ensurePersistedRoster(
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<string | undefined> {
 	(registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLastCall] = performance.now();
+	// A scan whose body starts after this count moved read everything this
+	// call could ask about.
+	const calledAt = rosterScanStarts;
 	let root: string | undefined;
 	try {
 		root = await resolveRootSessionFile(registry, storage, sessionFileHint);
@@ -971,6 +985,9 @@ export async function ensurePersistedRoster(
 			refreshInBackground(registry, latches, root, existing, storage);
 			return root;
 		}
+		// This scan started after the call came, so it answers the call: what
+		// changed since is a later call's to wait for.
+		if (existing.scanStart > calledAt) return root;
 		// A re-scan of this root already runs or is held, and a scan queued now
 		// would only start after it: start it now, wait for it, and judge the
 		// latch it leaves, which already answers for what changed before that
@@ -1149,6 +1166,7 @@ function scanRoot(
 		live: new Map(),
 		// Read when the scan body starts, after any other root's scan ahead of it.
 		claimGeneration: 0,
+		scanStart: 0,
 	};
 	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
 	const scanOptions = {
@@ -1159,6 +1177,7 @@ function scanRoot(
 		storage,
 	};
 	const scan = tail.then(async () => {
+		latch.scanStart = ++rosterScanStarts;
 		latch.claimGeneration = sessionWriterClaimGeneration();
 		await registerPersistedSubagents(registry, root, scanOptions);
 		// The scan decides on a free journal before anything else can run, so a

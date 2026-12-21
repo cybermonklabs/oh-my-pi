@@ -1358,6 +1358,42 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(revived).toEqual(["Sibling"]);
 	}, 30_000);
 
+	it("answers a call that waited for a stale roster once a re-scan that began after the call settles, though it is stale again", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-stale-bound-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		expect(registry.get("Parked")).toMatchObject({ status: "parked", session: null });
+		// Each scan's restored `Parked` goes away right after the scan registers
+		// it, so every scan settles on a stale roster.
+		const realRegisterIfAvailable = registry.registerIfAvailable.bind(registry);
+		const churn = spyOn(registry, "registerIfAvailable").mockImplementation((input, expected) => {
+			const ref = realRegisterIfAvailable(input, expected);
+			if (ref && input.id === "Parked") queueMicrotask(() => registry.unregister("Parked", ref));
+			return ref;
+		});
+		const listings = countRootListings(tree.rootFile);
+		try {
+			expect(registry.unregister("Parked")).toBe(true);
+			gated.hold();
+			const started = gated.nextLoad();
+			const first = ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			await started;
+			// Two calls come while that re-scan runs: it read the registry before
+			// they came, so they wait for one more, which reads it after them.
+			const second = ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			const third = ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			gated.release();
+			const answers = await unlessHeld(Promise.all([first, second, third]));
+			expect(answers).toEqual([tree.rootFile, tree.rootFile, tree.rootFile]);
+			expect(listings.count()).toBe(2);
+		} finally {
+			gated.release();
+			churn.mockRestore();
+			listings.restore();
+		}
+	}, 30_000);
+
 	it("delivers a message to a revived worker that just ended, sent while the re-scan its end started runs", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-refresh-revived-end-");
 		const tree = await buildTree(tempDir);
