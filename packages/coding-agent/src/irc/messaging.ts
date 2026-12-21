@@ -86,7 +86,7 @@ export async function executeSend(
 			// the re-scan will add it.
 			if (root !== undefined && !registry.get(to) && rosterRestorePending(registry, root, to))
 				return coordinationErrorResult(
-					`No agent "${to}" is in the roster yet, and a roster re-scan that may add it is still running; send again in a moment.`,
+					`No agent "${to}" is in the roster yet, and a roster re-scan that may add it is pending; send again in a moment.`,
 					{ op: "send", from: senderId, to },
 				);
 		}
