@@ -6183,6 +6183,22 @@ function keyInLoad(load: LegacyPiLoad, target: string): string {
 }
 
 /**
+ * The answer for the host copy `hostCopy` of a host-served specifier: its
+ * bundled virtual module, its key in `load` where the load's graph holds it,
+ * else the file.
+ */
+function hostCopyAnswer(hostCopy: string, load: LegacyPiLoad | null): { key: string } {
+	if (isBundledVirtualSpecifier(hostCopy)) return { key: hostCopy };
+	if (load?.graph.modules.has(hostCopy)) return { key: loadRecordKey(load, hostCopy) };
+	return { key: hostCopy };
+}
+
+/** Test seam: the plain table's answer for the host copy `hostCopy` ({@link hostCopyAnswer}). */
+export function __hostCopyAnswerForTests(hostCopy: string): { key: string } | null {
+	return hostCopyAnswer(hostCopy, null);
+}
+
+/**
  * Whether `specifier` is, character for character, the key that `load` makes
  * for a graph file. The loader writes such keys into the texts it pins and
  * passes them to `import()`; such a key names its file also where the file's
@@ -6221,7 +6237,7 @@ function resolveForLoad(
 	if (isNodeModuleName(specifier)) return type === null ? { boundModule: true } : null;
 	if (isBuiltinSpecifier(specifier)) return null;
 	const hostCopy = hostCopyKey(specifier);
-	if (hostCopy !== null) return { key: isBundledVirtualSpecifier(hostCopy) ? hostCopy : keyInLoad(load, hostCopy) };
+	if (hostCopy !== null) return hostCopyAnswer(hostCopy, load);
 	return mode === "require"
 		? resolveRequireInLoad(load, specifier, importerPath)
 		: resolveImportInLoad(load, specifier, importerPath, type);
@@ -6511,7 +6527,7 @@ function installPlainTable(): void {
 			const owner = servedGraphModule(specifier).load;
 			if (owner && isKeyOfLoad(owner, specifier)) return { key: specifier };
 			const hostCopy = hostCopyKey(specifier);
-			return hostCopy === null ? null : { key: hostCopy };
+			return hostCopy === null ? null : hostCopyAnswer(hostCopy, null);
 		},
 	});
 }
