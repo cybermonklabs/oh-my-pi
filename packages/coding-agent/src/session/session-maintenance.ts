@@ -3162,7 +3162,12 @@ export class SessionMaintenance {
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return undefined;
 		const valid = this.#armedSpeculationValid(run.armed, triggerContextTokens, pendingContextTokens, settings);
 		if (valid === undefined) {
-			return this.#claimArmedSpeculationAfterHistory(run.armed, settings, triggerContextTokens, pendingContextTokens);
+			return this.#claimArmedSpeculationAfterHistory(
+				run.armed,
+				settings,
+				triggerContextTokens,
+				pendingContextTokens,
+			);
 		}
 		return valid ? run.armed : this.#discardArmedSpeculation(run.armed);
 	}
