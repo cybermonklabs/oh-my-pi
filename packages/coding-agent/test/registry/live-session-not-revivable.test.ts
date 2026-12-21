@@ -34,6 +34,7 @@ import {
 	FileSessionStorage,
 	type SessionStorage,
 	sessionJournalLiveness,
+	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -147,6 +148,25 @@ async function writeTranscript(sessionDir: string, name: string, cwd: string): P
 	const target = path.join(sessionDir, `${name}.jsonl`);
 	fs.renameSync(created, target);
 	return target;
+}
+
+/** The session id a transcript's header names: the key of its ownership lease. */
+function sessionIdOf(sessionFile: string): string {
+	const entries = Bun.JSONL.parse(fs.readFileSync(sessionFile, "utf8")) as Array<{ type?: string; id?: string }>;
+	const id = entries.find(entry => entry.type === "session")?.id;
+	if (!id) throw new Error(`Expected a session header in ${sessionFile}`);
+	return id;
+}
+
+/**
+ * Hold a transcript's ownership lease the way another thread of this process
+ * does, a subagent worker: that thread keeps its leases in its own table, so
+ * this thread sees the journal held, by no session of its own.
+ */
+function holdLeaseFromAnotherThread(sessionFile: string): { release(): void } {
+	const lease = tryAcquireSessionLease(sessionIdOf(sessionFile));
+	if (!lease) throw new Error(`Expected to take the lease of ${sessionFile}`);
+	return lease;
 }
 
 /**
@@ -560,7 +580,9 @@ describe("a session this process is running is not a revivable transcript", () =
 
 		for (const manager of openManagers.splice(0)) await manager.close();
 		registry.unregister(MAIN_AGENT_ID);
+		// The call answers at once; the re-scan the freed copy starts restores it.
 		await ensurePersistedRoster(registry, tree.laneFile);
+		await waitForPersistedRosterRefresh(registry);
 
 		expect(registry.get("Copy")).toMatchObject({ status: "parked", session: null, sessionFile: copyFile });
 	});
@@ -1283,6 +1305,57 @@ describe("a session this process is running is not a revivable transcript", () =
 		await waitForPersistedRosterRefresh(registry);
 		expect(answer).toBe(tree.rootFile);
 		expect(registry.get("Fresh")).toMatchObject({ status: "parked", session: null, sessionFile: freshFile });
+	}, 30_000);
+
+	it("makes no call wait for a re-scan when a subagent another thread of this process ran ends", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-thread-end-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		const siblingFile = await writeTranscript(path.dirname(tree.laneFile), "Sibling", tree.dir);
+		const sibling = holdLeaseFromAnotherThread(siblingFile);
+		try {
+			expect(sessionJournalLiveness(siblingFile)).toBe("elsewhere");
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			expect(registry.get("Sibling")).toBeUndefined();
+		} finally {
+			// It ends: the other thread gives its lease back.
+			sibling.release();
+		}
+		// The next call answers while the re-scan that follows is held.
+		gated.hold();
+		const call = ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		const answer = await unlessHeld(call);
+		gated.release();
+		await call;
+		await waitForPersistedRosterRefresh(registry);
+		expect(answer).toBe(tree.rootFile);
+		expect(registry.get("Sibling")).toMatchObject({ status: "parked", session: null, sessionFile: siblingFile });
+	}, 30_000);
+
+	it("delivers a message to a subagent another thread ran that just ended, sent while the re-scan its end started is held", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-thread-send-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		const siblingFile = await writeTranscript(path.dirname(tree.laneFile), "Sibling", tree.dir);
+		const sibling = holdLeaseFromAnotherThread(siblingFile);
+		try {
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			expect(registry.get("Sibling")).toBeUndefined();
+		} finally {
+			sibling.release();
+		}
+		// The send misses Sibling and waits for the re-scan that offers it.
+		gated.hold();
+		const sending = executeSend(
+			{ registry, senderId: "Worker", sessionFileHint: tree.rootFile, storage: gated.storage },
+			{ to: "Sibling", message: "resume" },
+		);
+		const started = gated.nextLoad();
+		gated.release();
+		await started;
+		const result = await sending;
+		expect(result.isError).toBeFalsy();
+		expect(revived).toEqual(["Sibling"]);
 	}, 30_000);
 
 	it("delivers a message to a revived worker that just ended, sent while the re-scan its end started runs", async () => {
@@ -2231,7 +2304,9 @@ describe("a session another omp process is running is not a revivable transcript
 		expect(registry.get("Lane")).toBeUndefined();
 
 		await holder.close();
+		// The call answers at once; the re-scan the exit starts restores Lane.
 		await ensurePersistedRoster(registry, tree.parkedFile);
+		await waitForPersistedRosterRefresh(registry);
 
 		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null, sessionFile: tree.laneFile });
 		const receipt = await bus.send({ from: MAIN_AGENT_ID, to: "Lane", body: "resume" });
@@ -2253,6 +2328,7 @@ describe("a session another omp process is running is not a revivable transcript
 
 		await holder.close();
 		await ensurePersistedRoster(registry, tree.parkedFile);
+		await waitForPersistedRosterRefresh(registry);
 
 		expect(registry.get("Lane")).toMatchObject({ status: "parked", sessionFile: tree.laneFile });
 		expect(registry.get("Lane.Sub")).toMatchObject({ status: "parked", sessionFile: subFile, parentId: "Lane" });

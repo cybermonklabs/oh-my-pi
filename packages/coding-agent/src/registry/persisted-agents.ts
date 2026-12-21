@@ -752,7 +752,11 @@ interface PersistedRosterLatch {
 	 * refused to offer because a live session holds that journal. They are in
 	 * no registry, so `owned` cannot speak for them, and a settled latch that
 	 * ignored them would keep a sibling pane's transcript out of the roster
-	 * for the rest of this process's life — long after that pane exited.
+	 * for the rest of this process's life — long after that pane exited. One
+	 * of them freed makes the latch old, not stale: its holder ended, in
+	 * another process or in another thread of this one (a subagent worker
+	 * keeps its leases in its own table, so this thread meets them as
+	 * `elsewhere`), and nothing here moved the writer generation.
 	 */
 	suppressed: Map<string, string>;
 	/**
@@ -811,14 +815,15 @@ interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
 /**
  * What a settled latch still answers for.
  * - `"stale"`: a parked ref its scan restored no longer matches registry
- *   identity/session, or a transcript it refused is no longer held by a live
- *   session. The caller waits for a re-scan that restores this root's own
- *   transcripts. Refs the scan did not restore are not this root's to police.
+ *   identity/session. The caller waits for a re-scan that restores this
+ *   root's own transcripts. Refs the scan did not restore are not this
+ *   root's to police.
  * - `"old"`: only a journal writer here started, stopped or moved since its
- *   scan started, or an agent the scan met running here ended and nothing
- *   else took its name. The latch's roster is the one a latch that ignored
- *   those would still answer, so the caller gets it at once while a re-scan
- *   runs; a lookup that misses a name waits for that re-scan.
+ *   scan started, an agent the scan met running here ended and nothing else
+ *   took its name, or a journal the scan refused as held is free now. The
+ *   latch's roster is the one a latch that ignored those would still answer,
+ *   so the caller gets it at once while a re-scan runs; a lookup that misses
+ *   a name waits for that re-scan.
  * - `"current"`: nothing changed.
  */
 function latchState(registry: AgentRegistryApi, latch: PersistedRosterLatch): "stale" | "old" | "current" {
@@ -837,10 +842,15 @@ function latchState(registry: AgentRegistryApi, latch: PersistedRosterLatch): "s
 		if (ref !== undefined && !isOwnParkedRef(ref, live)) return "stale";
 		old = true;
 	}
+	return old || refusedJournalFreed(latch) ? "old" : "current";
+}
+
+/** Whether a journal `latch`'s scan refused as held by a live session is free now. */
+function refusedJournalFreed(latch: PersistedRosterLatch): boolean {
 	for (const sessionFile of latch.suppressed.values()) {
-		if (sessionJournalLiveness(sessionFile) === "free") return "stale";
+		if (sessionJournalLiveness(sessionFile) === "free") return true;
 	}
-	return old ? "old" : "current";
+	return false;
 }
 
 async function resolveRootSessionFile(
@@ -902,10 +912,11 @@ export function isCurrentSessionRosterRef(
  * released ref) invalidates the latch, so returning to this root re-scans
  * through the tail and restores its own transcripts instead of leaving the
  * other root's refs in this roster. A holder here that starts, stops or moves
- * a journal writer makes the latch's roster old without invalidating it: the
- * call gets that roster at once, and a full re-scan runs in the background,
- * one at a time per root, so a later call sees what it found rather than
- * reason about which ref that writer touched. The latch
+ * a journal writer, or the end of a holder elsewhere of a journal the scan
+ * refused, makes the latch's roster old without invalidating it: the call
+ * gets that roster at once, and a full re-scan runs in the background, one at
+ * a time per root, so a later call sees what it found rather than reason
+ * about which ref that writer touched. The latch
  * cache is bounded by forgetting settled roots oldest-first, so a switch back
  * to an old root re-scans only once its latch was pruned. IO failure degrades
  * roster counts, never task startup, and remains retryable.
@@ -943,18 +954,17 @@ export async function ensurePersistedRoster(
 		// A re-scan replaced this latch while the call waited: judge that one.
 		if (latches.get(root) !== existing) continue;
 		// A settled latch is reusable only while every parked ref its scan
-		// restored still matches registry identity/session, and every
-		// transcript it refused is still held by a live session. Another
-		// root's scan can replace a shared id globally while this root's latch
-		// sits settled; reusing the latch then would leave this root's roster
-		// pointing at the other root's transcripts, or keep offering nothing
-		// for a pane that has since exited. On any such change, drop the latch
-		// and refresh this root through the same serialized scan tail so its
-		// own transcripts win again. A journal writer change alone leaves the
-		// roster as a latch that ignored writers would answer it, so this call
-		// returns it and the re-scan runs in the background. The decision is
-		// made on what the registry and the journals say now, with nothing
-		// awaited between reading them and returning.
+		// restored still matches registry identity/session. Another root's
+		// scan can replace a shared id globally while this root's latch sits
+		// settled; reusing the latch then would leave this root's roster
+		// pointing at the other root's transcripts. On such a change, drop the
+		// latch and refresh this root through the same serialized scan tail so
+		// its own transcripts win again. A journal writer change alone, or a
+		// refused journal now free, leaves the roster as a latch that ignored
+		// writers would answer it, so this call returns it and the re-scan
+		// runs in the background. The decision is made on what the registry
+		// and the journals say now, with nothing awaited between reading them
+		// and returning.
 		const state = latchState(registry, existing);
 		if (state === "current") return root;
 		if (state === "old") {
@@ -1045,8 +1055,9 @@ export interface RosterLookupScope {
 /**
  * Look for what a roster lookup needs. When it is missing, wait until the
  * caller root's settled roster covers every journal writer change from before
- * this lookup began, then look once more. With the roster already covering
- * them, the miss stands at once.
+ * this lookup began, and every end of a holder elsewhere (another process, or
+ * another thread of this one) of a journal it refused, then look once more.
+ * With the roster already covering them, the miss stands at once.
  *
  * `look` answers `undefined` only when the thing is missing from a search that
  * covered where it lives. A ref proves a search only for its own paths: the
@@ -1076,9 +1087,10 @@ export async function lookOnceMore<T>(
 
 /**
  * Wait until the roster of `sessionFile`'s root has settled on a scan that
- * read the writer generation at `since` or later: the re-scan running now, and
- * at most one more, which the roster call here starts when the settled latch
- * is still old. Resolves whether it waited; stops at `deadline`.
+ * read the writer generation at `since` or later and freed no journal it
+ * refused since: the re-scan running now, and at most one more, which the
+ * roster call here starts when the settled latch is still old. Resolves
+ * whether it waited; stops at `deadline`.
  */
 async function waitForRosterCovering(
 	registry: AgentRegistryApi,
@@ -1093,7 +1105,10 @@ async function waitForRosterCovering(
 		const latch = root
 			? (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLatches]?.get(root)
 			: undefined;
-		if (!latch?.settled || latch.claimGeneration >= since || !latch.refresh) return waited;
+		if (!latch?.settled || !latch.refresh) return waited;
+		// A holder elsewhere of a journal the scan refused moves no writer
+		// generation here when it ends; the freed journal says it instead.
+		if (latch.claimGeneration >= since && !refusedJournalFreed(latch)) return waited;
 		waited = true;
 		// A caller waits: a held re-scan starts now ({@link refreshHold}).
 		latch.releaseRefresh?.();
