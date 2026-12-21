@@ -29,6 +29,7 @@ import { hasRestorableTurn, INTERRUPTED_TURN_ERROR } from "../../src/session/exi
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 import { MemorySessionStorage } from "../../src/session/session-storage";
+import { subagentRunsUnderway } from "../../src/session/subagent-start-gate";
 import { createEvalCustomTools } from "../../src/task/eval-tools";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
@@ -2030,6 +2031,225 @@ describe("subagent runs routed into pooled workers", () => {
 			await worker.ended;
 
 			expect(await outcome(mirror.dispose())).toBe("done");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	/** Where a revive of `id` landed: its session's home worker, or why it failed. */
+	function revivedHome(lifecycle: AgentLifecycleManager, id: string): Promise<{ home: string } | { error: string }> {
+		return lifecycle.ensureLive(id).then(
+			session => ({ home: mirrorOf(session).home }),
+			(error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }),
+		);
+	}
+
+	/**
+	 * Park agent `id`, run on a worker, whose dispose blocks that worker's thread for 5 s, past a thread-end bound of
+	 * 300 ms, and stop the worker as its thread blocks. Returns the park, which has not yet handed the agent on to the
+	 * stopped thread: that hand-off sets the agent's park failure.
+	 */
+	async function parkStalledPastBound(id: string) {
+		setThreadEndTimeoutForTests(300);
+		cleanups.push(() => setThreadEndTimeoutForTests(undefined));
+		useSessionFaultWorkers();
+		const ran = await ranOnWorker(id);
+		const lifecycle = useColdRevives();
+		await sessionFault({ kind: "dispose", file: ran.file, fault: "stall", stallMs: 5_000 });
+		const stalled = untilStalled(ran.file);
+		const parking = lifecycle.park(id);
+		await stalled;
+		ran.worker.terminate("stopped by the test");
+		return { ...ran, lifecycle, parking };
+	}
+
+	it(
+		"settles a park whose dispose outlasts the thread-end bound with the failure naming the thread, and revives the agent once that thread ends",
+		async () => {
+			const { ref, file, home, lifecycle, parking } = await parkStalledPastBound("ParkPastBound");
+			const parked = await Promise.race([outcome(parking), Bun.sleep(3_000).then(() => "still waiting")]);
+			const parkError = ref.parkError;
+			const revived = await revivedHome(lifecycle, "ParkPastBound");
+
+			expect({ parked, parkError, revived, sessionFile: ref.sessionFile }).toEqual({
+				parked: "done",
+				parkError: expect.stringMatching(
+					new RegExp(
+						`^Subagent worker ${home} was lost before agent session ParkPastBound closed: .*; its thread has not stopped within 300ms and still holds the session's transcript$`,
+					),
+				),
+				revived: { home: expect.not.stringMatching(new RegExp(`^${home}$`)) },
+				sessionFile: file,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"revives an agent asked for while its park still disposes, past that park's hand-off to the stopped thread, once the thread ends",
+		async () => {
+			const { ref, file, home, lifecycle, parking } = await parkStalledPastBound("ReviveDuringPark");
+			const queuedBeforeHandOff = ref.parkError === undefined;
+			const reviving = revivedHome(lifecycle, "ReviveDuringPark");
+			await parking;
+
+			expect({ queuedBeforeHandOff, revived: await reviving, sessionFile: ref.sessionFile }).toEqual({
+				queuedBeforeHandOff: true,
+				revived: { home: expect.not.stringMatching(new RegExp(`^${home}$`)) },
+				sessionFile: file,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"settles a kill asked for while the agent's park still disposes at the thread-end bound past that park's hand-off, naming the thread",
+		async () => {
+			const { ref, home, worker, lifecycle } = await parkStalledPastBound("KillDuringPark");
+			const queuedBeforeHandOff = ref.parkError === undefined;
+			const killed = await Promise.race([
+				outcome(lifecycle.release("KillDuringPark", undefined, { tombstone: true, rethrowDisposeFailure: true })),
+				Bun.sleep(3_000).then(() => "still waiting"),
+			]);
+			await worker.ended;
+
+			expect({ queuedBeforeHandOff, killed }).toEqual({
+				queuedBeforeHandOff: true,
+				killed: `Subagent worker ${home} has not stopped within 300ms and still holds the transcript of KillDuringPark`,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"settles a second park of an agent whose stopped thread outlasts the thread-end bound within that bound, naming the thread",
+		async () => {
+			const { ref, home, worker, lifecycle, parking } = await parkStalledPastBound("ParkAgain");
+			let threadEnded = false;
+			void worker.ended.then(() => {
+				threadEnded = true;
+			});
+			await parking;
+			const errors = vi.spyOn(logger, "error");
+			cleanups.push(() => errors.mockRestore());
+			const parked = await Promise.race([
+				outcome(lifecycle.park("ParkAgain")),
+				Bun.sleep(3_000).then(() => "still waiting"),
+			]);
+			const settled = {
+				parked,
+				parkError: ref.parkError,
+				logged: errors.mock.calls.some(
+					([message]) => message === "AgentLifecycleManager.park: the agent's stopped worker thread has not ended",
+				),
+				threadEnded,
+			};
+			await worker.ended;
+
+			expect(settled).toEqual({
+				parked: "done",
+				parkError: `Subagent worker ${home} has not stopped within 300ms and still holds the transcript of ParkAgain`,
+				logged: true,
+				threadEnded: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"records on the agent and in the error log, without rethrowing, a kill whose worker was stopped while blocked in its dispose past the thread-end bound, and ends the agent's live count at the bound",
+		async () => {
+			setThreadEndTimeoutForTests(300);
+			cleanups.push(() => setThreadEndTimeoutForTests(undefined));
+			useSessionFaultWorkers();
+			// A live session above the agent counts it as a live child, as /move reads it.
+			const root = rootSession();
+			AgentRegistry.global().register({
+				id: MAIN_AGENT_ID,
+				displayName: "main",
+				kind: "main",
+				session: root,
+				status: "running",
+			});
+			const run = await runSubprocess(runOptions("CountedPastBound", "ping", { parentAgentId: MAIN_AGENT_ID }));
+			expect(run.output).toBe("pong");
+			const ref = AgentRegistry.global().get("CountedPastBound");
+			const file = ref?.sessionFile;
+			if (!ref || !file) throw new Error("expected the subagent's record and transcript");
+			const home = mirrorOf(ref.session).home;
+			const worker = pool.forThread(home);
+			if (!worker) throw new Error("home worker missing");
+			const runsWhileLive = subagentRunsUnderway(root.sessionManager, path.dirname(file));
+			let threadEnded = false;
+			void worker.ended.then(() => {
+				threadEnded = true;
+			});
+			await sessionFault({ kind: "dispose", file, fault: "stall", stallMs: 5_000 });
+			const stalled = untilStalled(file);
+			const errors = vi.spyOn(logger, "error");
+			cleanups.push(() => errors.mockRestore());
+
+			const killing = outcome(
+				AgentLifecycleManager.global().release("CountedPastBound", undefined, { tombstone: true }),
+			);
+			await stalled;
+			worker.terminate("stopped by the test");
+			const killed = await Promise.race([killing, Bun.sleep(3_000).then(() => "still waiting")]);
+			const settled = {
+				killed,
+				parkError: ref.parkError,
+				logged: errors.mock.calls.some(
+					([message]) => message === "AgentLifecycleManager.release: session dispose failed",
+				),
+				runs: [runsWhileLive, subagentRunsUnderway(root.sessionManager, path.dirname(file))],
+				threadEnded,
+			};
+			await worker.ended;
+
+			expect(settled).toEqual({
+				killed: "done",
+				parkError: expect.stringMatching(
+					new RegExp(
+						`^Subagent worker ${home} was lost before agent session CountedPastBound closed: .*; its thread has not stopped within 300ms and still holds the session's transcript$`,
+					),
+				),
+				logged: true,
+				runs: [1, 0],
+				threadEnded: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"runs on main, unbounded and blaming no worker, a release hook main sent with a run its worker adopted",
+		async () => {
+			setRemoteDisposeTimeoutForTests(300);
+			cleanups.push(() => setRemoteDisposeTimeoutForTests(undefined));
+			const hook = Promise.withResolvers<void>();
+			let released = 0;
+			const run = await runSubprocess(
+				runOptions("MainHook", "ping", {
+					onRelease: async () => {
+						await hook.promise;
+						released++;
+					},
+				}),
+			);
+			expect(run.output).toBe("pong");
+			// The worker adopted the agent, with the hook main sent.
+			mirrorOf(AgentRegistry.global().get("MainHook")?.session);
+
+			const killing = AgentLifecycleManager.global()
+				.release("MainHook", undefined, { tombstone: true, rethrowDisposeFailure: true })
+				.then(
+					() => ({ killed: "done", released }),
+					(error: unknown) => ({ killed: error instanceof Error ? error.message : String(error), released }),
+				);
+			// Past the bound a hook the worker held would get.
+			await Bun.sleep(1_000);
+			hook.resolve();
+
+			expect(await killing).toEqual({ killed: "done", released: 1 });
 		},
 		TEST_TIMEOUT_MS,
 	);

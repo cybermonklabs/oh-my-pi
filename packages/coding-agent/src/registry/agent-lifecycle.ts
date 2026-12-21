@@ -660,11 +660,24 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * The session is detached (and status flipped to `parked`) *before*
 	 * `session.dispose()` so concurrent {@link ensureLive}/peer sends never
 	 * observe or inject into a disposing session. A concurrent ensureLive that
-	 * arrives before detach cancels the park and keeps the live session.
+	 * arrives before detach cancels the park and keeps the live session. A park
+	 * already in flight is waited for as a release waits for it, a stopped
+	 * thread only within {@link threadEndTimeout}; one that outlasts that goes
+	 * on the agent's record.
 	 */
 	async park(id: string): Promise<void> {
 		const existing = this.#parks.get(id);
-		if (existing) return existing.promise;
+		if (existing) {
+			const late = await this.#waitParks(id, existing.ref);
+			if (late) {
+				this.#registry.setParkError(id, late.message, existing.ref);
+				logger.error("AgentLifecycleManager.park: the agent's stopped worker thread has not ended", {
+					id,
+					error: late.message,
+				});
+			}
+			return;
+		}
 
 		const adopted = this.#adopted.get(id);
 		if (!adopted) return;
@@ -780,9 +793,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * probes the journal, or claims it, while the dead thread holds it: the
 	 * probe would refuse the transcript as another process's live session, and
 	 * the claim would move the revived session to a new file. A park already in
-	 * flight for `id` ends first. `thread` names the stopped thread, as a
-	 * {@link release} that gives up waiting on it within {@link threadEndTimeout}
-	 * reports it. Main thread only.
+	 * flight for `id` ends first. `thread` names the stopped thread, as a park
+	 * or a {@link release} that gives up waiting on it within
+	 * {@link threadEndTimeout} reports it. Main thread only.
 	 */
 	parkUntil(id: string, ref: AgentRef, ended: Promise<void>, thread?: string): void {
 		const prior = this.#parks.get(id);
@@ -805,28 +818,34 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	}
 
 	/**
-	 * Wait for `park`. One that waits on a stopped thread ({@link parkUntil}) is waited for only within
-	 * {@link threadEndTimeout}; then this returns the failure that names the thread, and the park goes on holding the
-	 * agent of `id` until the thread ends, so only a revive waits for it.
+	 * Wait for the park of `ref` (agent `id`) in flight and for each that takes its place meanwhile: a park whose
+	 * dispose left the stopped thread holding the transcript hands the agent on to one that holds it until that thread
+	 * ends ({@link parkUntil}). A park, a release or a kill waits on a stopped thread only within
+	 * {@link threadEndTimeout}; then this returns the failure that names the thread, and that park goes on holding the
+	 * agent, so only a revive waits for the thread.
 	 */
-	async #waitPark(park: ParkInFlight, id: string): Promise<ThreadNotEndedError | undefined> {
-		if (park.thread === undefined) {
-			await park.promise;
-			return undefined;
-		}
+	async #waitParks(id: string, ref: AgentRef): Promise<ThreadNotEndedError | undefined> {
 		const timeoutMs = threadEndTimeout();
-		const late = new ThreadNotEndedError(
-			`${park.thread} has not stopped within ${timeoutMs}ms and still holds the transcript of ${id}`,
-			park.thread,
-			park.promise,
-		);
-		try {
-			await withTimeout(park.promise, timeoutMs, late);
-			return undefined;
-		} catch (error) {
-			if (error === late) return late;
-			throw error;
+		for (let park = this.#parks.get(id); park?.ref === ref;) {
+			if (park.thread === undefined) {
+				await park.promise;
+			} else {
+				const late = new ThreadNotEndedError(
+					`${park.thread} has not stopped within ${timeoutMs}ms and still holds the transcript of ${id}`,
+					park.thread,
+					park.promise,
+				);
+				try {
+					await withTimeout(park.promise, timeoutMs, late);
+				} catch (error) {
+					if (error === late) return late;
+					throw error;
+				}
+			}
+			const next = this.#parks.get(id);
+			park = next === park ? undefined : next;
 		}
+		return undefined;
 	}
 
 	/**
@@ -873,10 +892,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					return { session: kept.session, agentId: kept.id, revived: false };
 				}
 			} else {
-				// Already committed to detach (or no live session): wait for park,
-				// then fall through to the revive path.
+				// Already committed to detach (or no live session): wait for park.
 				await park.promise;
 			}
+			// Look again before the revive: a park whose dispose left the stopped thread holding the transcript handed
+			// the agent on to a park that holds it until that thread ends (parkUntil).
+			return this.ensureLiveTarget(id, coldRevive);
 		}
 
 		let ref = this.#registry.get(id);
@@ -1158,12 +1179,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				logger.error(`AgentLifecycleManager.release: ${what}`, { id, error: reason });
 			};
 			const park = this.#parks.get(id);
-			if (park && park.ref === ref) {
-				// Prefer cancel when the session is still live so release owns dispose.
-				if (!park.detached) park.cancel();
-				const late = await this.#waitPark(park, id);
-				if (late) fail(late, "the agent's stopped worker thread has not ended");
-			}
+			// Prefer cancel when the session is still live so release owns dispose.
+			if (park?.ref === ref && !park.detached) park.cancel();
+			const late = await this.#waitParks(id, ref);
+			if (late) fail(late, "the agent's stopped worker thread has not ended");
 
 			const live = this.#registry.get(id) === ref ? ref.session : null;
 			if (options?.tombstone) {

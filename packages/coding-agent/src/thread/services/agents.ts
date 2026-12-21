@@ -45,7 +45,7 @@ import { FileSessionStorage } from "../../session/session-storage";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, remoteDisposeTimeout, SessionHostClient } from "../remote-agent-session";
-import { RpcClosedError, registerRpcError, type RpcServe } from "../rpc";
+import { isRpcProxy, RpcClosedError, registerRpcError, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import { holdRemoteSession, onLocalSessionRegistered, releaseRemoteSession } from "../session-directory";
 import {
@@ -258,10 +258,13 @@ export class MainSessionBridge {
 	/**
 	 * Main's form of an adoption this worker sent for `id` into `lifecycle`: in place of the worker's revive table
 	 * functions, plain data naming this worker and the agent's table entry, revived by {@link reviveOnWorker} and
-	 * dropped by {@link dropOnWorker}; and its release hook, which runs on this worker, bounded ({@link #heldCleanup}).
+	 * dropped by {@link dropOnWorker}; and its release hook, bounded when it runs on this worker
+	 * ({@link #heldCleanup}). A hook main sent with the run comes back as main's own function, which the worker does
+	 * not hold: it runs here as a hook adopted on main does.
 	 */
 	adopted(lifecycle: AgentLifecycleManager, id: string, opts: AdoptOptions): AdoptOptions {
-		const onRelease = opts.onRelease && this.#heldCleanup(id, opts.onRelease);
+		const onRelease =
+			opts.onRelease && (isRpcProxy(opts.onRelease) ? this.#heldCleanup(id, opts.onRelease) : opts.onRelease);
 		const sent = opts.revive;
 		if (!sent) return { ...opts, onRelease };
 		if (typeof sent === "function" || !sent.dropped || !isParkedReviveEntry(sent.state)) {

@@ -1112,7 +1112,9 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * that dispose did, and the home is still asked to dispose it: that joins a dispose already running, or starts the
 	 * one a `beginDispose` alone left owed. One whose close cannot have completed fails: its worker was lost with it
 	 * open or before the close settled, or did not answer within the bound, after which the session is abandoned
-	 * ({@link RemoteAgentSessionInit.abandon}); a worker stopped for that has let go of what it held once this fails.
+	 * ({@link RemoteAgentSessionInit.abandon}). A worker stopped for that, or lost, has let go of what it held once this
+	 * fails, unless its thread did not end within {@link threadEndTimeout}: then this fails with the
+	 * {@link ThreadNotEndedError} that names that thread, which still holds the session's transcript.
 	 */
 	dispose(options?: AgentSessionDisposeOptions): Promise<void> {
 		this.#disposeCall ??= this.#disposeOnHome(options);
