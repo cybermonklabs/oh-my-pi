@@ -4,8 +4,13 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
-import { factRecall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
-import { hashUnhashedContent, initBeam, workingContentHash } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
+import { FACT_SESSION_READ_CAP, factRecall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
+import {
+	hashUnhashedContent,
+	initBeam,
+	makeFactsTrigramIndex,
+	workingContentHash,
+} from "@oh-my-pi/pi-mnemopi/core/beam/schema";
 import {
 	exportToDict,
 	forgetWorking,
@@ -25,7 +30,7 @@ import {
 import type { BeamEvent, BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
 import { EpisodicGraph } from "@oh-my-pi/pi-mnemopi/core/episodic-graph";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
-import { openDatabase } from "@oh-my-pi/pi-mnemopi/db";
+import { openDatabase, transaction } from "@oh-my-pi/pi-mnemopi/db";
 import { logger } from "@oh-my-pi/pi-utils";
 
 const states: BeamMemoryState[] = [];
@@ -807,6 +812,54 @@ describe("reads by a short token or an id with no entry", () => {
 	});
 });
 
+describe("fact recall's substring fallback on a bank where other sessions hold the token", () => {
+	/** The facts `factRecall`'s fallback should keep: a scan of the session's facts with the `LIKE` test, in rowid order. */
+	function scanned(beam: BeamMemoryState, token: string, limit: number): string[] {
+		const pattern = `%${token}%`;
+		return beam.db
+			.query<{ fact_id: string }, [string, string, string, string, number]>(
+				"SELECT fact_id FROM facts WHERE (subject LIKE ? OR predicate LIKE ? OR object LIKE ?) AND session_id = ? ORDER BY rowid LIMIT ?",
+			)
+			.all(pattern, pattern, pattern, beam.sessionId, limit)
+			.map(row => row.fact_id);
+	}
+
+	// If this regresses, a small session's substring recall walks every posting of the token in the
+	// whole bank, slower than the full scan it replaced, or a large session's reads all its facts.
+	it("reads a small session through the session index and a session over the cap through the trigram index", () => {
+		const small = makeState("session-a");
+		const insert = small.db.prepare(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object) VALUES (?, ?, 'team', 'runs', ?)",
+		);
+		small.db.transaction(() => {
+			for (let i = 0; i < FACT_SESSION_READ_CAP + 10; i++)
+				insert.run(`fact-b-${i}`, "session-b", `weekly rollouts ${i}`);
+			insert.run("fact-a-match", "session-a", "nightly rollouts");
+			for (let i = 0; i < 20; i++) insert.run(`fact-a-${i}`, "session-a", `canary builds ${i}`);
+		})();
+		const large: BeamMemoryState = { ...small, sessionId: "session-b" };
+		const trigramRead = (detail: string) => /\bfts_facts_trigram VIRTUAL TABLE\b/.test(detail);
+
+		let smallFacts: string[] = [];
+		const smallPlans = plansNaming(small, "facts", () => {
+			smallFacts = factRecall(small, "rollout", 5).map(fact => fact.id);
+		});
+		let largeFacts: string[] = [];
+		const largePlans = plansNaming(large, "facts", () => {
+			largeFacts = factRecall(large, "rollout", 5).map(fact => fact.id);
+		});
+
+		expect(
+			smallPlans.some(detail => /^SEARCH facts USING (COVERING )?INDEX idx_facts_session_id\b/.test(detail)),
+		).toBe(true);
+		expect(smallPlans.filter(trigramRead)).toEqual([]);
+		expect(smallFacts).toEqual(scanned(small, "rollout", 5));
+		expect(largePlans.some(trigramRead)).toBe(true);
+		expect(largePlans.filter(detail => /^SCAN facts\b/.test(detail))).toEqual([]);
+		expect(largeFacts).toEqual(scanned(large, "rollout", 5));
+	});
+});
+
 describe("fact-id read path (issue #4725)", () => {
 	function insertFact(
 		beam: BeamMemoryState,
@@ -871,6 +924,163 @@ describe("fact-id read path (issue #4725)", () => {
 		expect(forgetWorking(beam, "fact-missing")).toBe(false);
 		expect(forgetWorking(beam, "shared-id")).toBe(true);
 		expect(get(beam, "shared-id")?.memory_store).toBe("fact");
+	});
+});
+
+describe("a fact stored again", () => {
+	// If this regresses, storing a fact id again leaves postings in the full-text indexes of `facts`
+	// for text its row no longer holds: FTS5's integrity check fails, and a search of either index
+	// finds the fact by words it no longer holds.
+	it("keeps both full-text indexes of facts in step with the stored row", () => {
+		const beam = makeState();
+		const graph = new EpisodicGraph({ db: beam.db, dbPath: ":memory:" });
+		const fact = {
+			id: "fact_mem-1_0",
+			subject: "service",
+			predicate: "uses",
+			object: "amber lantern",
+			timestamp: "2026-05-30T00:00:00.000Z",
+			confidence: 0.9,
+		};
+		graph.storeFact(fact, "mem-1", beam.sessionId);
+		graph.storeFact({ ...fact, object: "violet kettle" }, "mem-1", beam.sessionId);
+
+		const { rowid } = beam.db.query("SELECT rowid FROM facts WHERE fact_id = ?").get(fact.id) as { rowid: number };
+		for (const index of ["fts_facts", "fts_facts_trigram"]) {
+			expect(() => beam.db.run(`INSERT INTO ${index}(${index}, rank) VALUES ('integrity-check', 1)`)).not.toThrow();
+			const matches = (phrase: string): number[] =>
+				(beam.db.query(`SELECT rowid FROM ${index} WHERE ${index} MATCH ?`).all(phrase) as { rowid: number }[]).map(
+					row => row.rowid,
+				);
+			expect(matches('"amber"')).toEqual([]);
+			expect(matches('"violet"')).toEqual([rowid]);
+		}
+	});
+
+	// If this regresses, a store of a fact that fails inside a caller's transaction, which goes on
+	// and commits, has deleted the fact it was to replace.
+	it("keeps the stored fact when storing it again fails inside a caller's transaction", () => {
+		const beam = makeState();
+		const graph = new EpisodicGraph({ db: beam.db, dbPath: ":memory:" });
+		const fact = {
+			id: "fact_mem-1_0",
+			subject: "service",
+			predicate: "uses",
+			object: "amber lantern",
+			timestamp: "2026-05-30T00:00:00.000Z",
+			confidence: 0.9,
+		};
+		graph.storeFact(fact, "mem-1", beam.sessionId);
+		transaction(beam.db, () => {
+			expect(() =>
+				graph.storeFact({ ...fact, subject: null as unknown as string }, "mem-1", beam.sessionId),
+			).toThrow(/NOT NULL/);
+		});
+
+		expect(graph.getFact(fact.id)?.object).toBe("amber lantern");
+	});
+});
+
+describe("a trigram index that holds postings of replaced facts", () => {
+	/** The trigram index's definition before it kept no per-row sizes. */
+	const EARLIER_TRIGRAM_DDL =
+		"CREATE VIRTUAL TABLE fts_facts_trigram USING fts5(subject, predicate, object, content='facts', tokenize='trigram case_sensitive 0')";
+
+	function trigramIntegrityCheck(db: Database): void {
+		db.run("INSERT INTO fts_facts_trigram(fts_facts_trigram, rank) VALUES ('integrity-check', 1)");
+	}
+
+	function trigramMatches(db: Database, word: string): number[] {
+		return db
+			.query<{ rowid: number }, [string]>("SELECT rowid FROM fts_facts_trigram WHERE fts_facts_trigram MATCH ?")
+			.all(`"${word}"`)
+			.map(row => row.rowid);
+	}
+
+	/** The index as the earlier definition and a fact stored again with a replace left it; returns the fact's rowid. */
+	function makeStale(db: Database): number {
+		db.run("DROP TABLE fts_facts_trigram");
+		db.run(EARLIER_TRIGRAM_DDL);
+		db.run("INSERT INTO fts_facts_trigram(fts_facts_trigram) VALUES ('rebuild')");
+		const store = db.prepare(
+			"INSERT OR REPLACE INTO facts (fact_id, session_id, subject, predicate, object) VALUES ('fact-1', 'session-a', 'service', 'uses', ?)",
+		);
+		store.run("amber lantern");
+		store.run("violet kettle");
+		expect(() => trigramIntegrityCheck(db)).toThrow();
+		return db.query<{ rowid: number }, []>("SELECT rowid FROM facts WHERE fact_id = 'fact-1'").get()?.rowid ?? -1;
+	}
+
+	function expectRepaired(db: Database, rowid: number): void {
+		expect(() => trigramIntegrityCheck(db)).not.toThrow();
+		expect(trigramMatches(db, "amber")).toEqual([]);
+		expect(trigramMatches(db, "violet")).toEqual([rowid]);
+	}
+
+	// If this regresses, a store opened by the release whose `storeFact` replaced rows keeps their
+	// postings in the trigram index for good.
+	it("is made again at the next open", () => {
+		const beam = makeState("session-a");
+		const rowid = makeStale(beam.db);
+
+		initBeam(beam.db);
+
+		expectRepaired(beam.db, rowid);
+	});
+
+	// If this regresses, the open waits on another process's write for the rebuild, or never makes it.
+	it("is made again without waiting for another process's write lock, and once the lock is free", () => {
+		const dir = mkdtempSync(join(tmpdir(), "mnemopi-trigram-repair-"));
+		const db = openDatabase(join(dir, "mnemopi.db"));
+		try {
+			initBeam(db);
+			const rowid = makeStale(db);
+			const writer = new Database(join(dir, "mnemopi.db"));
+			writer.run("BEGIN IMMEDIATE");
+			try {
+				const started = performance.now();
+				makeFactsTrigramIndex(db);
+				expect(performance.now() - started).toBeLessThan(1_000);
+				// The integrity check is a write, so under the held lock only a read shows the index left as it was.
+				expect(db.query("SELECT sql FROM sqlite_master WHERE name = 'fts_facts_trigram'").get()).toEqual({
+					sql: EARLIER_TRIGRAM_DDL,
+				});
+			} finally {
+				writer.run("ROLLBACK");
+				writer.close();
+			}
+			makeFactsTrigramIndex(db);
+			expectRepaired(db, rowid);
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	// If this regresses, a store whose rebuild fails (here: the disk is full) no longer opens.
+	it("leaves the store as it was when the rebuild fails, and is made again later", () => {
+		const beam = makeState("session-a");
+		const rowid = makeStale(beam.db);
+		// Rows the index lacks, so its rebuild needs pages the store does not have yet.
+		beam.db.run("DROP TRIGGER facts_trigram_ai");
+		const insert = beam.db.prepare(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object) VALUES (?, 'session-a', 'team', 'keeps', ?)",
+		);
+		beam.db.transaction(() => {
+			for (let i = 0; i < 2_000; i++) insert.run(`unindexed-${i}`, `pewter compass ${i}`);
+		})();
+		beam.db.run(`CREATE TRIGGER facts_trigram_ai AFTER INSERT ON facts BEGIN
+			INSERT INTO fts_facts_trigram(rowid, subject, predicate, object) VALUES (new.rowid, new.subject, new.predicate, new.object);
+		END`);
+		const { page_count } = beam.db.query<{ page_count: number }, []>("PRAGMA page_count").get() ?? { page_count: 0 };
+		beam.db.run(`PRAGMA max_page_count = ${page_count}`);
+
+		expect(() => makeFactsTrigramIndex(beam.db)).not.toThrow();
+		expect(() => trigramIntegrityCheck(beam.db)).toThrow();
+
+		beam.db.run("PRAGMA max_page_count = 1073741823");
+		makeFactsTrigramIndex(beam.db);
+		expectRepaired(beam.db, rowid);
 	});
 });
 

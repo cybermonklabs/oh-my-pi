@@ -422,12 +422,18 @@ export class EpisodicGraph {
 		return row === null ? null : rowToGist(row);
 	}
 	storeFact(fact: Fact, memoryId: string, sessionId = "default"): void {
-		this.db.run(
-			`INSERT OR REPLACE INTO facts
-				(fact_id, session_id, subject, predicate, object, timestamp, source_msg_id, confidence)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			[fact.id, sessionId, fact.subject, fact.predicate, fact.object, fact.timestamp, memoryId, fact.confidence],
-		);
+		// What `INSERT OR REPLACE` would do, as a delete and an insert: a replace runs no delete
+		// trigger, and the full-text indexes of `facts` would keep the replaced row's postings. Bun's
+		// transaction is a savepoint inside a caller's, so a failed insert also undoes the delete.
+		this.db.transaction(() => {
+			this.db.run("DELETE FROM facts WHERE fact_id = ?", [fact.id]);
+			this.db.run(
+				`INSERT INTO facts
+					(fact_id, session_id, subject, predicate, object, timestamp, source_msg_id, confidence)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				[fact.id, sessionId, fact.subject, fact.predicate, fact.object, fact.timestamp, memoryId, fact.confidence],
+			);
+		})();
 	}
 	getFact(id: string): Fact | null {
 		const row = this.db.query("SELECT * FROM facts WHERE fact_id = ?").get(id) as FactRow | null;
