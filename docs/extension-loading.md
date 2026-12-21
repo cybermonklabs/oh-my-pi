@@ -387,12 +387,11 @@ If export is not a function, that path fails with a structured error and loading
 - After entry settlement, a first lazy reach reads disk, then later reaches reuse its record.
 - An owned require during pending top-level await gets Bun's native refusal without a second evaluation. After settlement, it gets the context's record.
 
-### Native assets and Bun 1.4.5 plain-path typed-import limit
+### Native assets
 
-- Graph-owned asset imports use `?omp-native-import=<type>` for Bun's native asset interpretation, including `text`, `file` and `json`. Asset reaches do not add code-discovery edges.
+- A typed import gets the file's own asset, including `text`, `file` and `json`, under the load's key for it: a graph file's own key in the load, and any other file's `?mtime=<rank>` in a default load or `?omp-context=<rank>` in a `reload: false` load. So each file has one asset of each type in a load, a default reload reads the edited file, each `reload: false` load keeps its own asset, and a repeated call of its entry gets that asset again. Asset reaches do not add code-discovery edges.
 - Static attributes and runtime import options preserve native values, unsupported-type errors and getter order.
-- Default reloads append `&mtime=<rank>` for fresh assets, including assets reached from package dependencies. `reload: false` retains its first native asset record, including native live-handle behavior.
-- On Bun 1.4.5, an outside-load plain-path typed import of a graph file receives the code module, not the asset, unless a user `file` hook decided the load: the realm's plain table answers that import without its type. This is a Bun limitation, not graph-owned asset behavior.
+- A typed import of a graph file's plain path from code outside every load gets the file's own asset under the key of the load that the realm's plain table selects for that path.
 
 ### Differences from native Bun
 

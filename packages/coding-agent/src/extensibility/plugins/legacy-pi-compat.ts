@@ -92,8 +92,8 @@ interface ExtensionSpecifierReference {
 	 * The `type` import attribute that the source spells for an import, where
 	 * it names an interpretation by which Bun runs no code of the file
 	 * ({@link NATIVE_ASSET_TYPES}): a native asset reach, which no walk follows
-	 * as an edge, and whose rewrite gives Bun the file under a key that no
-	 * source hook serves ({@link nativeAssetSpecifier}).
+	 * as an edge, and whose rewrite gives Bun the file under the load's key for
+	 * a typed import ({@link typedImportKey}).
 	 */
 	readonly assetType?: string;
 	/**
@@ -3548,17 +3548,10 @@ function toImportSpecifier(resolvedPath: string): string {
 const TAGGED_LOAD_QUERY = "mtime";
 const CONTEXT_LOAD_QUERY = "omp-context";
 
-/**
- * The query of a native asset key ({@link nativeAssetSpecifier}). No load's
- * table holds it, so Bun reads the file as the import's `type` attribute says,
- * as it reads a file that no load serves.
- */
-const NATIVE_ASSET_QUERY = "omp-native-import";
-
-/** A context's builtin module adapter, separate from all code and asset keys. */
+/** A context's builtin module adapter, separate from all code keys. */
 const NODE_MODULE_QUERY = "omp-node-module";
 
-/** Code keys name exactly one prepared context; native assets have a separate query. */
+/** Code keys name exactly one prepared context. */
 const LOAD_KEY_QUERY = new RegExp(`\\?(?:${TAGGED_LOAD_QUERY}|${CONTEXT_LOAD_QUERY})=(\\d+)$`);
 
 function withLoadKey(value: string, tag: string | null, contextRank?: string): string {
@@ -3570,14 +3563,18 @@ function withLoadKey(value: string, tag: string | null, contextRank?: string): s
 }
 
 /**
- * The key by which a native asset reach of `resolvedPath` imports it as
- * `assetType`: the raw path, whose query Bun keeps (a `file:` URL loses it),
- * with the asset query of that type and the importer's load tag, so that a
- * later load reads the file as it is then.
+ * The key under which `load` gives a typed import of the file at the real
+ * path `target` the file's own asset, which Bun serves for a typed request of
+ * a key without asking the load: a graph file's own key in the load, and any
+ * other file's `P?mtime=<rank>` in a default load or `P?omp-context=<rank>` in
+ * a `reload: false` load, so that every typed import of the file in the load
+ * shares one asset of each type, a reload reads the file as it is then, and
+ * each load keeps its own.
  */
-function nativeAssetSpecifier(resolvedPath: string, assetType: string, tag: string | null): string {
-	const query = `${NATIVE_ASSET_QUERY}=${assetType}${tag ? `&${TAGGED_LOAD_QUERY}=${tag}` : ""}`;
-	return `${stripWindowsExtendedLengthPathPrefix(resolvedPath)}?${query}`;
+function typedImportKey(load: LegacyPiLoad, target: string): string {
+	if (load.graph.modules.has(target)) return loadRecordKey(load, target);
+	const physical = stripWindowsExtendedLengthPathPrefix(target);
+	return load.mode === "default" ? withLoadKey(physical, load.rank) : withLoadKey(physical, null, load.rank);
 }
 
 /** A physical asset target is separate from code discovery, whatever its extension. */
@@ -3610,11 +3607,11 @@ function nativeAssetTarget(
  * to its options argument, which stays in place with its own edits
  * ({@link runtimeImportEdits}): a call of {@link importWithRuntimeOptions}
  * with the code specifier that the rewrite gives the import, the file, the
- * importer's load tag, and a function whose `import()` stays in the module,
+ * importer's load rank, and a function whose `import()` stays in the module,
  * so that Bun resolves the code specifier from the module.
  */
-function runtimeImportPrefix(codeSpecifier: string, assetPath: string, tag: string | null): string {
-	const args = [codeSpecifier, stripWindowsExtendedLengthPathPrefix(assetPath), tag].map(value =>
+function runtimeImportPrefix(codeSpecifier: string, assetPath: string, rank: string): string {
+	const args = [codeSpecifier, stripWindowsExtendedLengthPathPrefix(assetPath), rank].map(value =>
 		JSON.stringify(value),
 	);
 	return `globalThis.${IMPORT_WITH_OPTIONS_GLOBAL}(${args.join(", ")}, (specifier, options) => import(specifier, options), (`;
@@ -3649,8 +3646,6 @@ const RELATIVE_SPECIFIER = /^\.\.?(?:\/|$)/;
 interface GraphSpecifierTags {
 	resolved(kind: ExtensionSpecifierReference["kind"], resolvedPath: string): string | null;
 	readonly context: LegacyPiLoad;
-	/** Default reloads refresh assets even when their importer has a context key. */
-	readonly asset: string | null;
 }
 
 function contextRankFor(tags: GraphSpecifierTags, resolvedPath: string): string | undefined {
@@ -3661,7 +3656,6 @@ function graphSpecifierTags(load: LegacyPiLoad): GraphSpecifierTags {
 	return {
 		resolved: (_kind, target) => (load.taggedModules.has(realpathOrSelf(target)) ? load.rank : null),
 		context: load,
-		asset: load.mode === "default" ? load.rank : null,
 	};
 }
 
@@ -5045,12 +5039,12 @@ function resolveExtensionSpecifierTargets(
 
 /** Pin literal reaches by target, independently of their importing file's key family. */
 function pinSpecifiers(references: readonly ResolvedSpecifierReference[], tags: GraphSpecifierTags): SpecifierPin[] {
+	const load = tags.context;
 	const pins: SpecifierPin[] = [];
-	const assetRank = tags.asset;
 	for (const reference of references) {
-		const assetPath = isNativeAssetTarget(reference.resolved) ? reference.resolved : null;
-		if (reference.assetType !== undefined && assetPath) {
-			const replacement = nativeAssetSpecifier(assetPath, reference.assetType, assetRank);
+		const physical = isNativeAssetTarget(reference.resolved) ? realpathOrSelf(reference.resolved) : null;
+		if (reference.assetType !== undefined && physical !== null) {
+			const replacement = typedImportKey(load, physical);
 			pins.push({ key: specifierTargetKey(reference), replacement, edits: [specifierEdit(reference, replacement)] });
 			continue;
 		}
@@ -5058,8 +5052,8 @@ function pinSpecifiers(references: readonly ResolvedSpecifierReference[], tags: 
 		const rank = contextRankFor(tags, reference.resolved);
 		const keepsSpecifier = isAbsoluteOrFileUrlSpecifier(reference.specifier) && !tag && !rank;
 		const code = keepsSpecifier ? reference.specifier : toGraphRequireSpecifier(reference.resolved, tag, rank);
-		if (reference.runtimeImport && assetPath) {
-			const replacement = runtimeImportPrefix(code, assetPath, assetRank);
+		if (reference.runtimeImport && physical !== null) {
+			const replacement = runtimeImportPrefix(code, physical, load.rank);
 			pins.push({
 				key: specifierTargetKey(reference, RUNTIME_IMPORT_MODE),
 				replacement,
@@ -5849,17 +5843,18 @@ function loadBoundRequire(modulePath: string, load: LegacyPiLoad): NodeJS.Requir
  * once, as Bun's `import()` does: their `with`, then its own keys, the
  * descriptor of each string key, and each enumerable key's value in order up
  * to the first that is no string. It then imports through the module's own
- * `import()` (`load`), with a copy of what it read: the native asset key of
- * `assetPath` ({@link nativeAssetSpecifier}) for a `type` that
- * {@link NATIVE_ASSET_TYPES} holds, else `codeSpecifier`, so that code keeps
- * the record of the module's other imports of the file. Bun checks the copy
- * as it checks options, so it refuses invalid options with its own error, and
- * no getter of the options runs twice.
+ * `import()` (`load`), with a copy of what it read: for a `type` that
+ * {@link NATIVE_ASSET_TYPES} holds, the key of `assetPath` for a typed import
+ * in the load of `rank` ({@link typedImportKey}), or the file's URL where no
+ * load of that rank is held; else `codeSpecifier`, so that code keeps the record
+ * of the module's other imports of the file. Bun checks the copy as it checks
+ * options, so it refuses invalid options with its own error, and no getter of
+ * the options runs twice.
  */
 function importWithRuntimeOptions(
 	codeSpecifier: string,
 	assetPath: string,
-	tag: string | null,
+	rank: string | null,
 	load: (specifier: string, options?: unknown) => Promise<unknown>,
 	options: unknown,
 ): Promise<unknown> {
@@ -5880,9 +5875,9 @@ function importWithRuntimeOptions(
 			if (typeof value !== "string") return load(codeSpecifier, { with: read });
 		}
 		const type = read.type;
-		return typeof type === "string" && NATIVE_ASSET_TYPES.has(type)
-			? load(nativeAssetSpecifier(assetPath, type, tag), { with: read })
-			: load(codeSpecifier, { with: read });
+		if (typeof type !== "string" || !NATIVE_ASSET_TYPES.has(type)) return load(codeSpecifier, { with: read });
+		const owner = rank === null ? undefined : legacyPiLoads.get(rank);
+		return load(owner ? typedImportKey(owner, assetPath) : toImportSpecifier(assetPath), { with: read });
 	} catch (error) {
 		return Promise.reject(error);
 	}
@@ -6039,13 +6034,7 @@ function importComputed(
 			return nativeImport(text, options);
 		}
 		if (physical !== null && isNativeAssetTarget(physical)) {
-			return importWithRuntimeOptions(
-				code,
-				physical,
-				owner.mode === "default" ? owner.rank : null,
-				nativeImport,
-				options,
-			);
+			return importWithRuntimeOptions(code, physical, owner.rank, nativeImport, options);
 		}
 		return nativeImport(code, options);
 	} catch (error) {
@@ -6199,16 +6188,19 @@ export function __hostCopyAnswerForTests(hostCopy: string): { key: string } | nu
 }
 
 /**
- * Whether `specifier` is, character for character, the key that `load` makes
- * for a graph file. The loader writes such keys into the texts it pins and
- * passes them to `import()`; such a key names its file also where the file's
- * path holds `?`, which a resolution of it would cut at that `?`.
+ * Whether `specifier` is, character for character, a key that `load` makes for
+ * a file: a graph file's key in the load, or another file's key for a typed
+ * import ({@link typedImportKey}). The loader writes such keys into the texts
+ * it pins and passes them to `import()`; such a key names its file also where
+ * the file's path holds `?`, which a resolution of it would cut at that `?`.
  */
 function isKeyOfLoad(load: LegacyPiLoad, specifier: string): boolean {
 	const { sourcePath, rank } = splitLoadKey(specifier);
-	if (rank !== load.rank || !path.isAbsolute(sourcePath)) return false;
-	const target = realpathOrSelf(sourcePath);
-	return load.graph.modules.has(target) && loadRecordKey(load, target) === specifier;
+	return (
+		rank === load.rank &&
+		path.isAbsolute(sourcePath) &&
+		typedImportKey(load, realpathOrSelf(sourcePath)) === specifier
+	);
 }
 
 /**
@@ -6217,8 +6209,8 @@ function isKeyOfLoad(load: LegacyPiLoad, specifier: string): boolean {
  * `require` goes, once the user's resolve hooks answered `user`; `mode` is the
  * request's own, which Bun gives with each call. A key the load made gets
  * itself, a graph file of the load its key, a host-served package its host
- * copy, a native asset its asset key and `node:module` the load's own; null is
- * Bun's own resolution.
+ * copy, a typed import the load's key for it ({@link typedImportKey}) and
+ * `node:module` the load's own; null is Bun's own resolution.
  */
 function resolveForLoad(
 	load: LegacyPiLoad,
@@ -6245,10 +6237,11 @@ function resolveForLoad(
 
 /**
  * The key of the graph file that an import of `importerPath` in `load` reaches,
- * as the graph's imports resolve. A `type` of a native asset gives the asset's
- * key, which carries the load's tag on a default reload. A bare or `#imports`
- * target outside the graph keeps the loader's own resolution; a relative
- * non-source target of a tagged importer carries the load's tag.
+ * as the graph's imports resolve. A `type` of a native asset gives the load's
+ * key for a typed import of the file ({@link typedImportKey}). A bare or
+ * `#imports` target outside the graph keeps the loader's own resolution; a
+ * relative non-source target of a tagged importer gets the key that a typed
+ * import of it gets.
  */
 function resolveImportInLoad(
 	load: LegacyPiLoad,
@@ -6258,7 +6251,7 @@ function resolveImportInLoad(
 ): Resolved | null {
 	if (type !== null && NATIVE_ASSET_TYPES.has(type)) {
 		const target = nativeAssetTarget(specifier, importerPath);
-		if (target) return { key: nativeAssetSpecifier(target, type, load.mode === "default" ? load.rank : null) };
+		if (target) return { key: typedImportKey(load, target) };
 	}
 	if (specifier.startsWith("#") || isBareExtensionDependencySpecifier(specifier)) {
 		// Bun does not say whether an import() was literal, so the importer's own
@@ -6278,7 +6271,7 @@ function resolveImportInLoad(
 		if (!load.taggedModules.has(importerPath)) return null;
 		try {
 			const asset = Bun.resolveSync(specifier, path.dirname(importerPath));
-			return hasSourceModuleExtension(asset) ? null : { key: withLoadKey(asset, load.rank) };
+			return hasSourceModuleExtension(asset) ? null : { key: typedImportKey(load, realpathOrSelf(asset)) };
 		} catch {
 			return null;
 		}
@@ -7705,8 +7698,9 @@ async function prepareLegacyPiLoad(
  *
  * Only the listed source-visible builtin acquisitions are bound. Fresh
  * factories acquired by generated or opaque outside code stay native.
- * Bun's plain-path typed-import limitation outside a context remains:
- * graph-owned assets use separate native asset keys.
+ * A typed import gets the file's own asset under the load's key for it
+ * ({@link typedImportKey}): a graph file's key, and any other file's
+ * P?mtime=<rank> or, in a reload:false load, P?omp-context=<rank>.
  *
  * A graph file whose real path holds `?` is keyed, shown and resolved by its
  * real path, since Bun splits a key that a load made at its load query; an
