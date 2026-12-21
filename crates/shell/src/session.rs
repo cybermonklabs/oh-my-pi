@@ -1237,6 +1237,10 @@ mod tests {
 	use crate::sys::StdFs;
 
 	fn session() -> Session {
+		session_with_grace(crate::host::TERM_GRACE)
+	}
+
+	fn session_with_grace(term_grace: Duration) -> Session {
 		let env = std::env::vars_os()
 			.map(|(k, v)| (BString::from(k.as_bytes()), BString::from(v.as_bytes())))
 			.collect();
@@ -1249,7 +1253,7 @@ mod tests {
 			runtime: tokio::runtime::Handle::current(),
 			extras: None,
 			output_decoding: None,
-			term_grace: crate::host::TERM_GRACE,
+			term_grace,
 		})
 		.unwrap()
 	}
@@ -2487,13 +2491,8 @@ mod tests {
 		assert_eq!(sh(&mut s, "echo ok").await.stdout, "ok\n");
 	}
 
-	/// A cancel the TERM trap catches is escalated to KILL. The cancel comes
-	/// once the script says its trap is set: a cancel that reaches the run
-	/// before the `trap` command ends it by the TERM itself (143), and a
-	/// fixed 200 ms delay lost that race on a loaded machine.
-	#[tokio::test(flavor = "multi_thread")]
-	async fn trapped_term_escalates_to_kill() {
-		let mut s = session();
+	/// Run `command` and cancel it once it prints `armed`.
+	async fn cancel_once_armed(session: &mut Session, command: &str) -> RunOutcome {
 		let cancel = CancellationToken::new();
 		let (reader, writer) = io::pipe().unwrap();
 		let stdio = RunStdio {
@@ -2507,16 +2506,47 @@ mod tests {
 			trigger.cancel();
 			line
 		});
+		let outcome = session.run(command, stdio, cancel).await.unwrap();
+		assert_eq!(armed.join().unwrap(), "armed\n", "the cancel came once the command was armed");
+		assert!(outcome.cancelled);
+		outcome
+	}
+
+	/// A cancel the TERM trap catches is escalated to KILL. The cancel comes
+	/// once the script says its trap is set: a cancel that reaches the run
+	/// before the `trap` command ends it by the TERM itself (143), and a
+	/// fixed 200 ms delay lost that race on a loaded machine.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn trapped_term_escalates_to_kill() {
+		let mut s = session();
 		// The TERM trap loops for ever, so only the KILL ends the run (137); a
 		// cancel that never escalated would hang the test until the runner's
 		// bound.
-		let outcome = s
-			.run("trap 'while :; do :; done' TERM; echo armed; while :; do :; done", stdio, cancel)
-			.await
-			.unwrap();
-		assert_eq!(armed.join().unwrap(), "armed\n", "the cancel came once the trap was set");
-		assert!(outcome.cancelled);
+		let outcome = cancel_once_armed(
+			&mut s,
+			"trap 'while :; do :; done' TERM; echo armed; while :; do :; done",
+		)
+		.await;
 		assert_eq!(outcome.status, 137);
+	}
+
+	/// A cancel's TERM ends a `read` of input that is always ready
+	/// (`/dev/zero`), where no read ever waits (143). The KILL would come only
+	/// after the runner's bound, so a read that kept its turn hangs the test
+	/// until then.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn cancel_stops_an_endless_read() {
+		let mut s = session_with_grace(crate::testkit::child::LIFETIME);
+		let outcome = cancel_once_armed(&mut s, "echo armed; read x < /dev/zero").await;
+		assert_eq!(outcome.status, 143);
+	}
+
+	/// The same for `read -n 1`, which ends a part at each NUL it drops.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn cancel_stops_a_read_whose_parts_never_wait() {
+		let mut s = session_with_grace(crate::testkit::child::LIFETIME);
+		let outcome = cancel_once_armed(&mut s, "echo armed; read -n 1 x < /dev/zero").await;
+		assert_eq!(outcome.status, 143);
 	}
 
 	#[test]
