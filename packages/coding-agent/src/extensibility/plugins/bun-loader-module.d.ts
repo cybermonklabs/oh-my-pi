@@ -121,6 +121,13 @@ declare module "bun:loader" {
 	export interface PlainTable {
 		/** Exactly the plain paths Bun asks about; Bun copies them at `setPlainTable`. */
 		readonly paths: ReadonlySet<string>;
+		/**
+		 * The record that an import or `require` of one of `paths` binds, asked after the user's `file` `onResolve`
+		 * hooks and before any `onLoad` hook: a key, whose record Bun binds for both modes and makes through the key's
+		 * table when it does not exist yet; null continues Bun's own load of the path. `mode` is the request's own and
+		 * `type` an import's `type` attribute. A table without `record` leaves every reach to `load`.
+		 */
+		record?(path: string, mode: ResolveMode, type: string | null): { key: string } | null;
 		/** What Bun loads for one of `paths`, given the settled decision of the user's `file` hooks, unchanged. */
 		load(path: string, user: Contents | null): Contents | null;
 		/**
