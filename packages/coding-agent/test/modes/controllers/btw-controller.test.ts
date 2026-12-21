@@ -185,6 +185,7 @@ function makeCtx(session: Session, settings: Readonly<Record<string, unknown>> =
 		setShowImages: showImages.set,
 		sessionManager: {
 			getLeafId: () => leafId,
+			standsAt: (id: string) => id === leafId,
 			getBranch: () => [],
 			getSessionId: () => sessionId,
 			getArtifactsDir: () => undefined,

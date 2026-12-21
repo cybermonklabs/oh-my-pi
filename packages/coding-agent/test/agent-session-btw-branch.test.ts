@@ -1,15 +1,19 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
 	ExtensionHandler,
 	SessionBeforeBranchEvent,
 	SessionBeforeBranchResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { initTheme } from "../src/ui/theme/service";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestImageDescriptions } from "./helpers/image-description";
+import { createModeTerminal } from "./helpers/mode-terminal";
 import {
 	createExtensionSession,
 	createTestRegistry,
@@ -59,7 +63,10 @@ interface BtwOptions {
 	onBranch?: ExtensionHandler<SessionBeforeBranchEvent, SessionBeforeBranchResult>;
 }
 
-/** A seeded session (persisted unless `inMemory`) whose text-only requests get images described as "A red square.". */
+/**
+ * A seeded session (persisted unless `inMemory`) whose text-only requests get images described as "A red square.";
+ * a `/btw` question gets the answer "aside".
+ */
 async function btwSession({ inMemory, model, onBranch }: BtwOptions = {}) {
 	const registry = createTestRegistry();
 	const settings = Settings.isolated({ "compaction.enabled": false });
@@ -76,6 +83,7 @@ async function btwSession({ inMemory, model, onBranch }: BtwOptions = {}) {
 		registry,
 		sessionManager: inMemory ? undefined : "persisted",
 		agent: { transformProviderContext: descriptions.transform },
+		config: { sideStreamFn: createMockModel({ responses: [{ content: ["aside"] }] }).stream },
 	};
 	const { session, mock } = onBranch
 		? await createExtensionSession(pi => pi.on("session_before_branch", onBranch), options)
@@ -140,6 +148,49 @@ it.each([
 	expect(question.includes('"type":"image"')).toBe(!textOnly);
 	expect(question.includes("A red square.")).toBe(textOnly);
 	expect(visionCalls).toHaveLength(textOnly ? 1 : 0);
+});
+
+/** The mode of a seeded session whose `/btw why?` was answered. */
+async function answeredMode() {
+	onDispose(resetSettingsForTest);
+	await Settings.init({ inMemory: true, cwd: harnessDir().path() });
+	initTheme();
+	const { session, originalFile } = await btwSession();
+	const term = createModeTerminal();
+	onDispose(() => term.dispose());
+	const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
+	onDispose(() => {
+		mode.stop();
+		return mode.shell.stop();
+	});
+	expect(await mode.handleBtwCommand("why?")).toBe(true);
+	await term.waitFor(() => mode.canCopyBtw());
+	return { mode, session, originalFile };
+}
+
+it("branches a /btw answer whose own cost was recorded since it was asked", async () => {
+	const { mode, session, originalFile } = await answeredMode();
+	expect(session.sessionManager.getLeafEntry()).toMatchObject({ type: "model_usage", purpose: "btw" });
+
+	expect(await mode.handleBtwBranchKey()).toBe(true);
+
+	expect(session.sessionFile).not.toBe(originalFile);
+	expect(session.messages.slice(-3)).toMatchObject([
+		{ role: "assistant", content: [{ type: "text", text: "seed response" }] },
+		{ role: "user", content: [{ type: "text", text: "why?" }] },
+		{ role: "assistant", content: [{ type: "text", text: "aside" }] },
+	]);
+});
+
+it.each<[string, (session: AgentSession) => void]>([
+	["a message", s => s.sessionManager.appendMessage({ role: "user", content: "later", timestamp: Date.now() })],
+	["a model change", s => s.sessionManager.appendModelChange("anthropic/claude-sonnet-4-5")],
+])("refuses to branch a /btw answer once %s joined the session", async (_label, moveOn) => {
+	const { mode, session, originalFile } = await answeredMode();
+	moveOn(session);
+
+	expect(await mode.handleBtwBranchKey()).toBe(false);
+	expect(session.sessionFile).toBe(originalFile);
 });
 
 it("does not record a late advisor turn into a /btw branch", async () => {
