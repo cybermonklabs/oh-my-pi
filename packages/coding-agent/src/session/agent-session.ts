@@ -16033,7 +16033,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#resetPromptMaintenanceState();
 			}
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
-			// `agent.prompt` claims the agent with no await before it, so the next run to start is this turn's.
+			// No other run starts before `agent.prompt` claims the agent: one that waited on a before-run gate refuses to
+			// start once another has, so the next run to start is this turn's.
 			const firstRun = this.#runCount + 1;
 			const run = this.agent.prompt(preparedMessages.length > 0 ? [message, ...preparedMessages] : message);
 			dispatched();

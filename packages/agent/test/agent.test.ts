@@ -437,6 +437,22 @@ describe("Agent", () => {
 		expect(agent.state.isStreaming).toBe(false);
 	});
 
+	it("starts one run when two prompts waited on the same before-run gate", async () => {
+		const mock = createMockModel({ responses: [{ content: ["first"] }, { content: ["second"] }] });
+		const agent = new Agent({ initialState: { model: mock.model, systemPrompt: ["Test"] }, streamFn: mock.stream });
+		const restore = Promise.withResolvers<void>();
+		agent.addBeforeRunGate(() => restore.promise);
+
+		const first = agent.prompt("first");
+		const second = agent.prompt("second");
+		restore.resolve();
+		const outcomes = await Promise.allSettled([first, second]);
+
+		expect(outcomes.map(outcome => outcome.status)).toEqual(["fulfilled", "rejected"]);
+		expect((outcomes[1] as PromiseRejectedResult).reason).toBeInstanceOf(AgentBusyError);
+		expect(mock.calls).toHaveLength(1);
+	});
+
 	it("resolves a predecessor idle waiter when agent_end starts a successor", async () => {
 		const secondStarted = Promise.withResolvers<void>();
 		const releaseSecond = Promise.withResolvers<void>();

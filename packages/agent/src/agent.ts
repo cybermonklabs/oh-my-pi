@@ -1516,19 +1516,17 @@ export class Agent {
 	}
 
 	/**
-	 * Waits for the gates of {@link addBeforeRunGate} that answer a promise. Throws {@link AgentBusyError} when a run
-	 * started meanwhile; answers undefined, with no wait, when none is pending.
+	 * Waits for the gates of {@link addBeforeRunGate} that answer a promise; answers undefined, with no wait, when none
+	 * is pending. Callers check for a run started meanwhile after their own await: two calls waiting on one gate are
+	 * both resumed before either starts its run, so a check inside this wait would pass for both.
 	 */
-	#waitForBeforeRunGates(): Promise<void> | undefined {
+	#waitForBeforeRunGates(): Promise<unknown> | undefined {
 		const pending: Promise<unknown>[] = [];
 		for (const gate of this.#beforeRunGates) {
 			const wait = gate();
 			if (wait) pending.push(wait);
 		}
-		if (pending.length === 0) return undefined;
-		return Promise.all(pending).then(() => {
-			if (this.#state.isStreaming) throw new AgentBusyError();
-		});
+		return pending.length === 0 ? undefined : Promise.all(pending);
 	}
 
 	/** Register an independently removable hook that runs immediately before each model call, with the
@@ -2893,7 +2891,10 @@ export class Agent {
 			throw new AgentBusyError();
 		}
 		const gate = this.#waitForBeforeRunGates();
-		if (gate) await gate;
+		if (gate) {
+			await gate;
+			if (this.#state.isStreaming) throw new AgentBusyError();
+		}
 
 		const model = this.#state.model;
 		if (!model) throw new Error("No model configured");
@@ -2962,7 +2963,10 @@ export class Agent {
 			throw new AgentBusyError();
 		}
 		const gate = this.#waitForBeforeRunGates();
-		if (gate) await gate;
+		if (gate) {
+			await gate;
+			if (this.#state.isStreaming) throw new AgentBusyError();
+		}
 
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#runningPrompt = promise;
