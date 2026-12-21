@@ -174,20 +174,34 @@ export class MainSessionBridge {
 			messages: opened.messages,
 			modelRegistry: opened.modelRegistry,
 			asyncJobManager: opened.asyncJobManager,
+			abandon: reason => this.abandon(opened.key, reason),
 		});
 		holdRemoteSession(opened.key, session);
 		this.#open.set(opened.key, { session, release: this.#peer.retain?.() ?? (() => {}) });
 		if (opened.agentId !== undefined) ownWorkerToolScope(this.#peer.link, opened.state.sessionId, opened.agentId);
 	}
 
-	/** A publisher closed its session (dispose began). */
-	closed(key: string, reason = "disposed"): void {
+	/**
+	 * A publisher closed its session (dispose began), or the worker died with it open (`lost`): a session it held open
+	 * never closed.
+	 */
+	closed(key: string, reason = "disposed", lost = false): void {
 		const open = this.#open.get(key);
 		if (!open) return;
 		this.#open.delete(key);
 		releaseRemoteSession(key);
-		open.session.close(reason);
+		open.session.close(reason, lost);
 		open.release();
+	}
+
+	/**
+	 * A dispose of `key` got no answer in time: drop its mirror as lost. The worker's thread may still hold the
+	 * session's journal, so it is stopped, but only while it hosts nothing else: a pooled worker's other sessions may be
+	 * mid-turn, and stopping it would end them.
+	 */
+	abandon(key: string, reason: string): void {
+		this.closed(key, reason, true);
+		if (this.#peer.load === 0) this.#peer.terminate?.(reason);
 	}
 
 	/**
@@ -305,7 +319,7 @@ export class MainSessionBridge {
 			if (ref.status !== "aborted") registry.setStatus(ref.id, ref.sessionFile ? "parked" : "aborted", ref);
 		}
 		const why = `worker ${this.#peer.threadId} exited: ${reason}`;
-		for (const key of [...this.#open.keys()]) this.closed(key, why);
+		for (const key of [...this.#open.keys()]) this.closed(key, why, true);
 	}
 }
 

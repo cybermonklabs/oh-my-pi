@@ -19,7 +19,7 @@ import { importExtensionModule } from "../../src/extensibility/extensions/loader
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
-import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
+import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
 import { AgentStorage } from "../../src/session/agent-storage";
@@ -33,13 +33,13 @@ import { createEvalCustomTools } from "../../src/task/eval-tools";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
-import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
+import { RemoteAgentSession, setRemoteDisposeTimeoutForTests } from "../../src/thread/remote-agent-session";
 import * as sessionMirror from "../../src/thread/session-mirror";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thread/subagent-worker";
 import { EventBus } from "../../src/utils/event-bus";
 import type { ToolSession } from "../../src/tools";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import type { SubagentOwedWriteAnswer, SubagentOwedWriteRequest } from "../fixtures/subagent-owed-write-hook";
+import type { SubagentSessionFault, SubagentSessionFaultAnswer } from "../fixtures/subagent-session-fault-hook";
 
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 const MODEL = "fake/fake-model";
@@ -170,6 +170,11 @@ class FakeModelServer {
 	/** Resolves once a {@link HANG_TASK} request is being held. */
 	hung(): Promise<void> {
 		return this.#hungRequest.promise;
+	}
+
+	/** Answer every {@link HANG_TASK} request being held, as any other request is answered. */
+	releaseHangs(): void {
+		for (const release of this.#hangs.splice(0)) release();
 	}
 
 	async writeModelsYml(agentDir: string): Promise<string> {
@@ -332,27 +337,27 @@ async function stallWorkers(ms: number): Promise<void> {
 	}
 }
 
-/** Named in `test/fixtures/subagent-owed-write-hook.ts`, which listens on it in each worker. */
-const OWED_WRITE_CHANNEL = "omp-test-subagent-owed-write";
+/** Named in `test/fixtures/subagent-session-fault-hook.ts`, which listens on it in each worker. */
+const SESSION_FAULT_CHANNEL = "omp-test-subagent-session-fault";
 /** The idle time before a worker-homed subagent of the owed-write cases parks. */
 const OWED_PARK_TTL_MS = 3_000;
 /** The in-place edit a worker-homed subagent owes the rewrite of. */
 const OWED_EDIT = `omp-test-owed-edit-${SCRIPT_ID}`;
 
-/** Replace the test's pool, before it spawned a worker, with one whose workers the owed-write hook runs in. */
-function useOwedWriteWorkers(): void {
+/** Replace the test's pool, before it spawned a worker, with one whose workers the session fault hook runs in. */
+function useSessionFaultWorkers(): void {
 	pool.dispose();
-	pool = workerPool(new URL("../fixtures/subagent-owed-write-worker.ts", import.meta.url));
+	pool = workerPool(new URL("../fixtures/subagent-session-fault-worker.ts", import.meta.url));
 	setSubagentWorkerPoolForTests(pool);
 }
 
-/** Have the one live worker's subagent owe the rewrite of an edit, and its store refuse or stop as `request` says. */
-async function oweRewrite(request: SubagentOwedWriteRequest): Promise<SubagentOwedWriteAnswer> {
-	const channel = new BroadcastChannel(OWED_WRITE_CHANNEL);
+/** Have the one live worker apply `fault` to the subagent it hosts; see the session fault hook. */
+async function sessionFault(fault: SubagentSessionFault): Promise<SubagentSessionFaultAnswer> {
+	const channel = new BroadcastChannel(SESSION_FAULT_CHANNEL);
 	try {
-		const answer = Promise.withResolvers<SubagentOwedWriteAnswer>();
+		const answer = Promise.withResolvers<SubagentSessionFaultAnswer>();
 		channel.onmessage = event => answer.resolve(event.data);
-		channel.postMessage(request);
+		channel.postMessage(fault);
 		return await answer.promise;
 	} finally {
 		channel.close();
@@ -1164,7 +1169,7 @@ describe("subagent runs routed into pooled workers", () => {
 	it(
 		"keeps a worker-homed subagent whose park cannot write what it owes live, with the failure on its record, and parks it at a later idle TTL with the edit written",
 		async () => {
-			useOwedWriteWorkers();
+			useSessionFaultWorkers();
 			const run = await runSubprocess(runOptions("OwedRemote", "ping", { settings: owedParkSettings() }));
 			expect(run.output).toBe("pong");
 			const ref = AgentRegistry.global().get("OwedRemote");
@@ -1181,7 +1186,7 @@ describe("subagent runs routed into pooled workers", () => {
 			cleanups.push(unsubscribe);
 
 			// The worker's store refuses the park's first write of the owed rewrite, then writes again.
-			const owed = await oweRewrite({ file, edit: OWED_EDIT, refusals: 1 });
+			const { owed } = await sessionFault({ kind: "owe-edit", file, edit: OWED_EDIT, refusals: 1 });
 			await failed.promise;
 			const afterFailure = {
 				status: ref.status,
@@ -1201,7 +1206,7 @@ describe("subagent runs routed into pooled workers", () => {
 					edited: (await Bun.file(file).text()).includes(OWED_EDIT),
 				},
 			}).toEqual({
-				owed: { owed: true },
+				owed: true,
 				afterFailure: { status: "idle", live: true, parkError: expect.stringContaining("ENOSPC"), edited: false },
 				afterPark: { status: "parked", parkError: undefined, edited: true },
 			});
@@ -1212,7 +1217,7 @@ describe("subagent runs routed into pooled workers", () => {
 	it(
 		"records a failed park on a worker-homed subagent whose worker stops while it writes what the session owes",
 		async () => {
-			useOwedWriteWorkers();
+			useSessionFaultWorkers();
 			const run = await runSubprocess(runOptions("OwedCrash", "ping", { settings: owedParkSettings() }));
 			expect(run.output).toBe("pong");
 			const ref = AgentRegistry.global().get("OwedCrash");
@@ -1221,7 +1226,7 @@ describe("subagent runs routed into pooled workers", () => {
 			mirrorOf(ref.session);
 
 			// The worker stops at the park's write of the owed rewrite; its end parks the agent, as a crash does.
-			const owed = await oweRewrite({ file, edit: OWED_EDIT, refusals: 0, crash: true });
+			const { owed } = await sessionFault({ kind: "owe-edit", file, edit: OWED_EDIT, refusals: 0, crash: true });
 			await waitFor(() => ref.status === "parked");
 			await waitFor(() => ref.parkError !== undefined, 5_000).catch(() => undefined);
 
@@ -1230,7 +1235,218 @@ describe("subagent runs routed into pooled workers", () => {
 				status: ref.status,
 				parkError: ref.parkError,
 				edited: (await Bun.file(file).text()).includes(OWED_EDIT),
-			}).toEqual({ owed: { owed: true }, status: "parked", parkError: expect.any(String), edited: false });
+			}).toEqual({ owed: true, status: "parked", parkError: expect.any(String), edited: false });
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"parks a worker-homed subagent with the failure on its record and in the error log when its worker is lost while it disposes the session after a good pre-write",
+		async () => {
+			useSessionFaultWorkers();
+			const run = await runSubprocess(runOptions("DisposeLost", "ping"));
+			expect(run.output).toBe("pong");
+			const ref = AgentRegistry.global().get("DisposeLost");
+			const file = ref?.sessionFile;
+			if (!ref || !file) throw new Error("expected the subagent's record and transcript");
+			const home = mirrorOf(ref.session).home;
+			await sessionFault({ kind: "dispose", file, fault: "crash" });
+			const errors = vi.spyOn(logger, "error");
+			cleanups.push(() => errors.mockRestore());
+
+			await AgentLifecycleManager.global().park("DisposeLost");
+
+			expect({
+				status: ref.status,
+				parkError: ref.parkError,
+				logged: errors.mock.calls.some(
+					([message]) => message === "AgentLifecycleManager.park: session dispose failed",
+				),
+			}).toEqual({
+				status: "parked",
+				parkError: expect.stringContaining(
+					`Subagent worker ${home} was lost before agent session DisposeLost closed`,
+				),
+				logged: true,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"rethrows to the caller of a kill the dispose of a worker-homed subagent whose worker is lost during it",
+		async () => {
+			useSessionFaultWorkers();
+			const run = await runSubprocess(runOptions("KillLost", "ping"));
+			expect(run.output).toBe("pong");
+			const ref = AgentRegistry.global().get("KillLost");
+			const file = ref?.sessionFile;
+			if (!ref || !file) throw new Error("expected the subagent's record and transcript");
+			const home = mirrorOf(ref.session).home;
+			await sessionFault({ kind: "dispose", file, fault: "crash" });
+
+			const killed = await AgentLifecycleManager.global()
+				.release("KillLost", undefined, { tombstone: true, rethrowDisposeFailure: true })
+				.then(
+					() => "released",
+					(error: unknown) => (error instanceof Error ? error.message : String(error)),
+				);
+
+			expect({ killed, status: ref.status, live: ref.session !== null }).toEqual({
+				killed: expect.stringContaining(`Subagent worker ${home} was lost before agent session KillLost closed`),
+				status: "aborted",
+				live: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"settles a kill whose worker never answers the dispose within the bound, rethrows the failure, and stops the worker that hosts nothing else",
+		async () => {
+			setRemoteDisposeTimeoutForTests(500);
+			cleanups.push(() => setRemoteDisposeTimeoutForTests(undefined));
+			useSessionFaultWorkers();
+			const run = await runSubprocess(runOptions("KillHung", "ping"));
+			expect(run.output).toBe("pong");
+			const ref = AgentRegistry.global().get("KillHung");
+			const file = ref?.sessionFile;
+			if (!ref || !file) throw new Error("expected the subagent's record and transcript");
+			const home = mirrorOf(ref.session).home;
+			const worker = pool.forThread(home);
+			if (!worker) throw new Error("home worker missing");
+			cleanups.push(() => worker.terminate("test done"));
+			await sessionFault({ kind: "dispose", file, fault: "hang" });
+
+			const killed = await Promise.race([
+				AgentLifecycleManager.global()
+					.release("KillHung", undefined, { tombstone: true, rethrowDisposeFailure: true })
+					.then(
+						() => "released",
+						(error: unknown) => (error instanceof Error ? error.message : String(error)),
+					),
+				Bun.sleep(10_000).then(() => "still waiting"),
+			]);
+
+			expect({ killed, status: ref.status, live: ref.session !== null, workerAlive: worker.alive }).toEqual({
+				killed: `Subagent worker ${home} did not dispose agent session KillHung within 500ms`,
+				status: "aborted",
+				live: false,
+				workerAlive: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"keeps a worker whose dispose of one session gets no answer while it hosts another session's turn, and that turn finishes",
+		async () => {
+			setRemoteDisposeTimeoutForTests(500);
+			cleanups.push(() => setRemoteDisposeTimeoutForTests(undefined));
+			useSessionFaultWorkers();
+			const first = await runSubprocess(runOptions("SharedIdle", "ping"));
+			expect(first.output).toBe("pong");
+			const ref = AgentRegistry.global().get("SharedIdle");
+			const file = ref?.sessionFile;
+			if (!ref || !file) throw new Error("expected the subagent's record and transcript");
+			const home = mirrorOf(ref.session).home;
+			const worker = pool.forThread(home);
+			if (!worker) throw new Error("home worker missing");
+			const busy = runSubprocess(runOptions("SharedBusy", HANG_TASK));
+			await server.hung();
+			expect(mirrorOf(AgentRegistry.global().get("SharedBusy")?.session).home).toBe(home);
+			await sessionFault({ kind: "dispose", file, fault: "hang" });
+
+			const killed = await AgentLifecycleManager.global()
+				.release("SharedIdle", undefined, { tombstone: true, rethrowDisposeFailure: true })
+				.then(
+					() => "released",
+					(error: unknown) => (error instanceof Error ? error.message : String(error)),
+				);
+			const workerAliveAfterKill = worker.alive;
+			server.releaseHangs();
+			const finished = await busy;
+
+			expect({
+				killed,
+				workerAliveAfterKill,
+				busy: { exitCode: finished.exitCode, error: finished.error, output: finished.output },
+			}).toEqual({
+				killed: `Subagent worker ${home} did not dispose agent session SharedIdle within 500ms`,
+				workerAliveAfterKill: true,
+				busy: { exitCode: 0, error: undefined, output: "pong" },
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	/** Run `id` in a worker, grow its transcript to end in a compaction, park it, and revive it with a follow-up turn. */
+	async function revivedFromCompaction(id: string): Promise<{ ref: AgentRef; file: string }> {
+		useSessionFaultWorkers();
+		const run = await runSubprocess(runOptions(id, "ping", { settings: owedParkSettings() }));
+		expect(run.output).toBe("pong");
+		const ref = AgentRegistry.global().get(id);
+		const file = ref?.sessionFile;
+		if (!ref || !file) throw new Error("expected the subagent's record and transcript");
+		await sessionFault({ kind: "compact", file });
+		await AgentLifecycleManager.global().park(id);
+		expect(ref.status).toBe("parked");
+		const again = await runSubagentFollowUpTurn({
+			id,
+			agent: AGENT,
+			message: "again",
+			structured: false,
+			storeMaskCwd: cwd,
+		});
+		expect(again.output).toBe("pong");
+		return { ref, file };
+	}
+
+	it(
+		"parks at its idle timeout, with no park failure, a worker-homed subagent revived from its newest compaction that owes nothing",
+		async () => {
+			const { ref, file } = await revivedFromCompaction("CompactedIdle");
+			const { historyLoaded } = await sessionFault({ kind: "history", file });
+
+			await waitFor(() => ref.status === "parked" || ref.parkError !== undefined);
+			await AgentLifecycleManager.global().park("CompactedIdle");
+
+			expect({ historyLoaded, status: ref.status, parkError: ref.parkError }).toEqual({
+				historyLoaded: false,
+				status: "parked",
+				parkError: undefined,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"writes whole a header change a worker-homed subagent revived from its newest compaction owes, and parks it at its idle timeout",
+		async () => {
+			const { ref, file } = await revivedFromCompaction("CompactedOwed");
+			const key = `omp-test-task-key-${SCRIPT_ID}`;
+			const owed = await sessionFault({ kind: "owe-header", file, key });
+
+			await waitFor(() => ref.status === "parked" || ref.parkError !== undefined);
+			await AgentLifecycleManager.global().park("CompactedOwed");
+			const records: Array<{ type?: unknown }> = (await Bun.file(file).text())
+				.trimEnd()
+				.split("\n")
+				.map(line => JSON.parse(line));
+
+			expect({
+				owed,
+				status: ref.status,
+				parkError: ref.parkError,
+				header: records.find(record => record.type === "session"),
+				messages: records.filter(record => record.type === "message").length > 320,
+			}).toEqual({
+				owed: { owed: true, historyLoaded: false },
+				status: "parked",
+				parkError: undefined,
+				header: expect.objectContaining({ taskPromptCacheKey: key }),
+				messages: true,
+			});
 		},
 		TEST_TIMEOUT_MS,
 	);

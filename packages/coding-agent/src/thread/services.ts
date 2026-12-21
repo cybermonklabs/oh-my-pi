@@ -23,6 +23,10 @@ export interface WorkerPeer {
 	 * took (a session's ownership lease) reads as held until this settles.
 	 */
 	readonly ended?: Promise<void>;
+	/** Runs in flight plus resident holds ({@link retain}): 0 when the worker hosts nothing. */
+	readonly load?: number;
+	/** Stop the worker: its link closes and exit hooks run with `reason`. */
+	terminate?(reason: string): void;
 }
 
 /** One bridged concern; every hook is optional. */

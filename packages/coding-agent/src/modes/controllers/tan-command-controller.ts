@@ -397,8 +397,13 @@ export class TanCommandController {
 								});
 							} else {
 								agentRegistry.setStatus(cloneId, "parked");
-								await clone.dispose({ ownedJobsEnd: "stop" });
-								agentRegistry.detachSession(cloneId);
+								// A parked ref keeps its session until detached, and a /move of the parent refuses
+								// while one under its directory has a session: a dispose that rejects still ends it.
+								try {
+									await clone.dispose({ ownedJobsEnd: "stop" });
+								} finally {
+									agentRegistry.detachSession(cloneId);
+								}
 							}
 						}
 					}

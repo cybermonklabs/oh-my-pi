@@ -666,7 +666,8 @@ describe("agent bridging across subagent workers", () => {
 		expect(lifecycle.has("Parked")).toBe(true);
 		await expect(lifecycle.ensureLive("Parked")).rejects.toThrow("no reviver registered");
 		await expect(remote.prompt("again")).rejects.toThrow(worker.threadId);
-		await remote.dispose();
+		// The worker died with the session open, so its close never ran: a dispose reports that, naming the worker.
+		await expect(remote.dispose()).rejects.toThrow(`Subagent worker ${worker.threadId} was lost`);
 	}, 60_000);
 
 	it("parks a worker-homed session and warm-revives it through the worker's reviver", async () => {

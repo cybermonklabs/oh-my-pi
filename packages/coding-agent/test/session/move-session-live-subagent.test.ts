@@ -16,8 +16,12 @@ import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
+import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentLifecycleManager, type LiveAgentTarget } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
+import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -525,5 +529,105 @@ describe("moving a session whose subagents write under its directory", () => {
 			cwd: manager.getCwd(),
 			leftChildRow: await storage.exists(path.join(stem, "Kept.jsonl")),
 		}).toEqual({ error: undefined, moved: true, cwd: cwdB, leftChildRow: true });
+	});
+
+	it("moves the session after a finished /tan clone whose dispose rejected", async () => {
+		const { manager, session, file, stem } = await liveSession();
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("expected a bundled model");
+		// The clone's own transcript and session are stand-ins: this case is about the registry record /tan keeps.
+		vi.spyOn(SessionManager, "forkFrom").mockImplementation(
+			async (_parent, _cwd, _dir, _storage, options) =>
+				({
+					getSessionFile: () => options?.sessionFile,
+					getSessionId: () => "clone-session",
+					appendCustomEntry: () => "entry",
+				}) as unknown as SessionManager,
+		);
+		const clone = {
+			agent: { appendMessage: () => {}, state: { messages: [] } },
+			systemPrompt: ["test"],
+			setTodoPhases: () => {},
+			getEnabledToolNames: () => [],
+			getMountedXdevToolNames: () => [],
+			setActiveToolPresentation: async () => {},
+			subscribe: () => () => {},
+			prompt: async () => {},
+			waitForIdle: async () => {},
+			hasPendingAsyncWork: () => false,
+			settleAsyncWork: async () => {},
+			getLastAssistantMessage: () => makeAssistantMessage(),
+			abort: async () => {},
+			dispose: async () => {
+				throw new Error("the clone's close failed");
+			},
+		};
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			const id = options?.agentId;
+			if (!id) throw new Error("expected the clone's agent id");
+			AgentRegistry.global().register({
+				id,
+				displayName: "tan",
+				kind: "sub",
+				session: clone as unknown as AgentSession,
+				sessionFile: path.join(stem, `${id}.jsonl`),
+				status: "running",
+			});
+			return { session: clone } as unknown as CreateAgentSessionResult;
+		});
+		let run:
+			| ((ctx: { jobId: string; signal: AbortSignal; reportProgress: () => Promise<void> }) => Promise<string>)
+			| undefined;
+		const ctx = {
+			session: {
+				applyPendingPrompt: async () => {},
+				isStreaming: false,
+				agent: {},
+				model,
+				asyncJobManager: {
+					register: (_type: string, _label: string, job: typeof run) => {
+						run = job;
+						return "job-1";
+					},
+				},
+				sessionId: "parent-session",
+				configuredThinkingLevel: () => undefined,
+				systemPrompt: ["test"],
+				getActiveToolNames: () => [],
+				getEnabledToolNames: () => [],
+				getMountedXdevToolNames: () => [],
+				modelRegistry: { authStorage: createInMemoryAuthStorage() },
+				getAgentId: () => MAIN_AGENT_ID,
+				sendCustomMessage: async () => {},
+			},
+			sessionManager: manager,
+			settings: Settings.isolated(),
+			showStatus: () => {},
+			showWarning: () => {},
+			showError: () => {},
+			rebuildChatFromMessages: () => {},
+		} as unknown as InteractiveModeContext;
+		expect(await new TanCommandController(ctx).start("side work")).toBe(true);
+		if (!run) throw new Error("expected the tan's job");
+		const ended = await run({
+			jobId: "job-1",
+			signal: new AbortController().signal,
+			reportProgress: async () => {},
+		}).then(
+			() => undefined,
+			(err: unknown) => (err instanceof Error ? err.message : err),
+		);
+
+		const error = await session.moveSession(cwdB).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+
+		expect({ ended, error, moved: manager.getSessionFile() !== file, cwd: manager.getCwd() }).toEqual({
+			ended: "the clone's close failed",
+			error: undefined,
+			moved: true,
+			cwd: cwdB,
+		});
 	});
 });

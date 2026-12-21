@@ -331,6 +331,11 @@ export const WRITE_CONFLICT_READ = "a write found the session file changed by an
  * that a close makes to write whole a rewrite the session still owes.
  */
 export const CLOSE_OWED_REWRITE_READ = "a close wrote whole a rewrite the session still owed";
+/**
+ * The {@link SessionManager.historyFallbacks} reason of the read of the entries before the newest compaction's cut
+ * that a park makes to write whole a rewrite the session still owes before it closes the session.
+ */
+export const PARK_OWED_REWRITE_READ = "a park wrote whole a rewrite the session still owed";
 
 /**
  * What one write's conflict recovery spent of {@link MAX_WRITE_CONFLICT_RECOVERIES}: each whole read of the session
@@ -7853,6 +7858,14 @@ export class SessionManager {
 	 */
 	isHistoryLoaded(): boolean {
 		return this.#history === undefined;
+	}
+
+	/**
+	 * Whether a close would write the wanted state whole ({@link #closeOwesRewrite}). It reads only what the manager
+	 * holds, so it answers for a session a resume read from its newest compaction on, as {@link captureState} does not.
+	 */
+	closeOwesRewrite(): boolean {
+		return this.#closeOwesRewrite();
 	}
 
 	/** Admit the stored states only after the host has bound its final extension declarations. */

@@ -627,6 +627,7 @@ import {
 	copySessionArtifacts,
 	extractSessionInit,
 	newestCopiedEntryId,
+	PARK_OWED_REWRITE_READ,
 	type PersistedSessionInit,
 	type SessionContextBuildOptions,
 	SessionExclusiveStopError,
@@ -9888,12 +9889,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Write what the transcript owes while the session stays open: the entries storage is missing, and the whole
-	 * rewrite a change the store refused still owes. A park runs it before its dispose, which closes the session only
-	 * after it has torn the rest down.
+	 * rewrite a close would write. A park runs it before its dispose, which closes the session only after it has torn
+	 * the rest down. A rewrite only a load owes writes nothing, as a close writes nothing for it.
 	 */
 	async writeOwedTranscript(): Promise<void> {
 		await this.sessionManager.flush();
-		if (!this.sessionManager.captureState().owedNothing) await this.sessionManager.rewriteEntries();
+		if (!this.sessionManager.closeOwesRewrite()) return;
+		await this.sessionManager.loadHistory(PARK_OWED_REWRITE_READ);
+		await this.sessionManager.rewriteEntries();
 	}
 
 	/**

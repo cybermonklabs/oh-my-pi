@@ -19,7 +19,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { PARK_OWED_REWRITE_READ, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -241,6 +241,150 @@ describe("a session disposed while it owes the rewrite of an in-place edit", () 
 			live: null,
 			parkError: expect.stringContaining("ENOSPC"),
 			logged: true,
+		});
+	});
+});
+
+describe("the park of a kept-alive subagent reopened from its newest compaction", () => {
+	let tempDir: TempDir;
+	let authStorage: AuthStorage;
+
+	beforeEach(() => {
+		tempDir = TempDir.createSync("@omp-park-partial-session-");
+		authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "runtime-key");
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+		authStorage.close();
+		AsyncJobManager.resetForTests();
+		tempDir.removeSync();
+	});
+
+	async function waitFor(check: () => boolean, timeoutMs = 10_000): Promise<void> {
+		const deadline = Date.now() + timeoutMs;
+		while (!check()) {
+			if (Date.now() > deadline) throw new Error("condition not met in time");
+			await Bun.sleep(5);
+		}
+	}
+
+	/**
+	 * A subagent `id` registered and idle whose session is read from its newest compaction's cut on, as a revive opens
+	 * a transcript past the size a resume reads whole. Returns how many messages lie before that cut's kept entries.
+	 */
+	async function reopenedFromCompaction(id: string) {
+		const writer = SessionManager.create(tempDir.path(), tempDir.join("sessions"), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		writer.appendMessage({ role: "user", content: "the first request", timestamp: Date.now() });
+		await writer.ensureOnDisk();
+		const file = writer.getSessionFile();
+		if (!file) throw new Error("expected a session file");
+		const padded: string[] = [];
+		for (let n = 0; fs.statSync(file).size < 1100 * 1024; n++) {
+			padded.push(
+				writer.appendMessage(
+					n % 2 === 0
+						? { role: "user", content: `request ${n} ${"r".repeat(3800)}`, timestamp: Date.now() }
+						: assistant(`answer ${n} ${"a".repeat(3700)}`),
+				),
+			);
+		}
+		writer.appendCompaction("summary", undefined, padded.at(-10)!, 1000);
+		writer.appendMessage({ role: "user", content: "the last request", timestamp: Date.now() });
+		writer.appendMessage(assistant("the last answer"));
+		await writer.close();
+
+		const storage = new FileSessionStorage();
+		const sessionManager = await SessionManager.open(file, tempDir.path(), storage, { suppressBreadcrumb: true });
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("expected bundled model");
+		const session = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["test"], tools: [] } }),
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+			agentId: id,
+		});
+		const ref = AgentRegistry.global().register({
+			id,
+			displayName: "task",
+			kind: "sub",
+			session,
+			sessionFile: file,
+			status: "idle",
+		});
+		return { ref, sessionManager, storage, file, messages: padded.length + 3 };
+	}
+
+	/** Adopt `id` with a short idle timeout and wait until that timeout's park is over, or has failed. */
+	async function parkAtIdleTimeout(id: string): Promise<void> {
+		AgentLifecycleManager.global().adopt(id, { idleTtlMs: 5 });
+		const ref = AgentRegistry.global().get(id);
+		await waitFor(() => ref?.status === "parked" || ref?.parkError !== undefined);
+		await AgentLifecycleManager.global().park(id);
+	}
+
+	it("parks it with no park failure, reading nothing before the cut, when it owes nothing", async () => {
+		const id = "0-Reopened";
+		const { ref, sessionManager } = await reopenedFromCompaction(id);
+		const historyLoaded = sessionManager.isHistoryLoaded();
+		const reads = SessionManager.historyFallbacks[PARK_OWED_REWRITE_READ] ?? 0;
+
+		await parkAtIdleTimeout(id);
+
+		expect({
+			historyLoaded,
+			status: ref.status,
+			parkError: ref.parkError,
+			reads: (SessionManager.historyFallbacks[PARK_OWED_REWRITE_READ] ?? 0) - reads,
+		}).toEqual({ historyLoaded: false, status: "parked", parkError: undefined, reads: 0 });
+	});
+
+	it("writes whole a change it owes, reading the entries before the cut once, counted, and parks it", async () => {
+		const id = "0-ReopenedOwing";
+		const { ref, sessionManager, storage, file, messages } = await reopenedFromCompaction(id);
+		// The header change owes a whole rewrite, which reads the entries before the cut first; that read fails once.
+		const readChunks = storage.readChunks.bind(storage);
+		let failNext = true;
+		vi.spyOn(storage, "readChunks").mockImplementation(((...args: Parameters<typeof readChunks>) => {
+			if (failNext) {
+				failNext = false;
+				throw new Error("EIO: i/o error, read");
+			}
+			return readChunks(...args);
+		}) as typeof readChunks);
+		await expect(sessionManager.setTaskPromptCacheKey("task-key")).rejects.toThrow();
+		const owing = { historyLoaded: sessionManager.isHistoryLoaded(), owed: sessionManager.closeOwesRewrite() };
+		const reads = SessionManager.historyFallbacks[PARK_OWED_REWRITE_READ] ?? 0;
+
+		await parkAtIdleTimeout(id);
+		const records: Array<{ type?: unknown }> = fs
+			.readFileSync(file, "utf8")
+			.trimEnd()
+			.split("\n")
+			.map(line => JSON.parse(line));
+
+		expect({
+			owing,
+			status: ref.status,
+			parkError: ref.parkError,
+			reads: (SessionManager.historyFallbacks[PARK_OWED_REWRITE_READ] ?? 0) - reads,
+			header: records.find(record => record.type === "session"),
+			whole: records.filter(record => record.type === "message").length >= messages,
+		}).toEqual({
+			owing: { historyLoaded: false, owed: true },
+			status: "parked",
+			parkError: undefined,
+			reads: 1,
+			header: expect.objectContaining({ taskPromptCacheKey: "task-key" }),
+			whole: true,
 		});
 	});
 });

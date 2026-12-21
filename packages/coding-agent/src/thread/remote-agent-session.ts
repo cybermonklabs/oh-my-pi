@@ -138,6 +138,15 @@ import {
  */
 const OWED_TRANSCRIPT_WRITE_TIMEOUT_MS = 60_000;
 
+/** How long a park or a release waits for the home worker to dispose a session ({@link RemoteAgentSession.dispose}). */
+const REMOTE_DISPOSE_TIMEOUT_DEFAULT_MS = 60_000;
+let remoteDisposeTimeoutMs = REMOTE_DISPOSE_TIMEOUT_DEFAULT_MS;
+
+/** Sets how long a remote dispose waits for its worker; `undefined` restores the default. */
+export function setRemoteDisposeTimeoutForTests(ms: number | undefined): void {
+	remoteDisposeTimeoutMs = ms ?? REMOTE_DISPOSE_TIMEOUT_DEFAULT_MS;
+}
+
 /** Main-side proxy of a worker's publisher (remote-object kind `"agent-session-host"`). */
 export class SessionHostClient {
 	constructor(readonly remote: RemoteObject<SessionHostProtocol>) {}
@@ -252,6 +261,11 @@ export interface RemoteAgentSessionInit {
 	readonly modelRegistry?: ModelRegistry | null;
 	/** Main job manager the worker session registers its async jobs with. */
 	readonly asyncJobManager?: AsyncJobManagerApi | null;
+	/**
+	 * Give up on the session after its dispose got no answer in time: the mirror closes as lost, and the worker stops
+	 * when it hosts nothing else.
+	 */
+	readonly abandon?: (reason: string) => void;
 }
 
 /** Content-addressed blob store shared by every session of this process (the worker writes to the same directory). */
@@ -432,6 +446,10 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #listeners = new Set<AgentSessionEventListener>();
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
 	#closed: string | undefined;
+	/** Why the home worker was lost while the session was open: its close never ran there. */
+	#lost: string | undefined;
+	#disposeCall: Promise<void> | undefined;
+	readonly #abandon: ((reason: string) => void) | undefined;
 
 	constructor(init: RemoteAgentSessionInit) {
 		this.instanceKey = init.key;
@@ -440,6 +458,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#host = init.host;
 		this.#modelRegistry = init.modelRegistry ?? undefined;
 		this.#asyncJobs = init.asyncJobManager ?? undefined;
+		this.#abandon = init.abandon;
 		this.#state = init.state;
 		this.#pendingToolCalls = new Set(init.state.pendingToolCalls);
 		this.#messages = init.messages;
@@ -1056,14 +1075,36 @@ export class RemoteAgentSession implements AgentViewSession {
 		);
 	}
 
-	/** Dispose on the home worker; a session that is already gone counts as disposed. */
-	async dispose(options?: AgentSessionDisposeOptions): Promise<void> {
-		if (this.#closed !== undefined) return;
+	/**
+	 * Dispose on the home worker; repeated calls share the outcome. A session its home closed itself counts as
+	 * disposed. One whose close cannot have completed fails: its worker was lost with it open or before it answered,
+	 * or did not answer within the bound, after which the session is abandoned ({@link RemoteAgentSessionInit.abandon}).
+	 */
+	dispose(options?: AgentSessionDisposeOptions): Promise<void> {
+		this.#disposeCall ??= this.#disposeOnHome(options);
+		return this.#disposeCall;
+	}
+
+	async #disposeOnHome(options?: AgentSessionDisposeOptions): Promise<void> {
+		if (this.#lost !== undefined) throw this.#workerLostError(this.#lost);
+		if (this.#closed !== undefined || !this.#host) return;
+		const timeoutMs = remoteDisposeTimeoutMs;
+		const timedOut = new Error(
+			`Subagent worker ${this.home} did not dispose agent session ${this.agentId ?? this.instanceKey} within ${timeoutMs}ms`,
+		);
 		try {
-			await this.#command("dispose", options);
+			await withTimeout(this.#host.remote.call("dispose", options), timeoutMs, timedOut);
 		} catch (error) {
-			if (!(error instanceof RpcClosedError)) throw error;
+			if (error === timedOut) this.#abandon?.(timedOut.message);
+			else if (error instanceof RpcClosedError) throw this.#workerLostError(error.message);
+			throw error;
 		}
+	}
+
+	#workerLostError(reason: string): Error {
+		return new Error(
+			`Subagent worker ${this.home} was lost before agent session ${this.agentId ?? this.instanceKey} closed: ${reason}`,
+		);
 	}
 
 	/** Bridge only: merge a state patch from the publisher. */
@@ -1178,16 +1219,17 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/**
-	 * Bridge only: the home closed the session or died. The mirror keeps its
+	 * Bridge only: the home closed the session, or the worker was lost with it open (`lost`). The mirror keeps its
 	 * last data, reports idle to run-state subscribers that saw it running,
 	 * and drops every listener and what it kept to pair the deltas it no longer applies.
 	 */
-	close(reason: string): void {
+	close(reason: string, lost = false): void {
 		if (this.#closed !== undefined) return;
 		const wasRunning = this.#state.runStartedAt !== undefined;
 		this.#state = { ...this.#state, isStreaming: false, runStartedAt: undefined, streamMessage: null };
 		if (wasRunning) this.applyRunState("idle");
 		this.#closed = reason;
+		if (lost) this.#lost = reason;
 		this.#settledQueued.clear();
 		this.#withdrawnQueued.clear();
 		this.#unpairedMessages.clear();
