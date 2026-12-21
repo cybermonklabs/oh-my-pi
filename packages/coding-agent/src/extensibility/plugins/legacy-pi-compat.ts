@@ -7710,7 +7710,12 @@ function serveGraphCommonJsModule(
 	return objectModule;
 }
 
-/** Unknown keyed reaches use the plain record, without adopting it into a context. */
+/**
+ * Unknown keyed reaches use the plain record, without adopting it into a
+ * context; where there is none, the record of the load that R1's rule for
+ * unowned calls selects, which the plain table's `record` answer gives code
+ * outside every load without making a plain-path record ({@link unownedRecordKey}).
+ */
 function servePlainPathRecord(served: ServedGraphModule) {
 	const record = priorPlainPathRecord(served.sourcePath);
 	if (record && isCommonJsPlainPathRecord(served.sourcePath, record)) {
@@ -7719,6 +7724,7 @@ function servePlainPathRecord(served: ServedGraphModule) {
 	if (!record) {
 		const selected = selectUnownedLoad(served.sourcePath);
 		if (selected?.graph.commonJs.has(served.sourcePath)) return serveGraphCommonJsModule(served, selected, false);
+		if (selected) return serveReexport(served, loadRecordKey(selected, served.sourcePath));
 	}
 	return serveReexport(served, toImportSpecifier(served.sourcePath), served.sourcePath);
 }
