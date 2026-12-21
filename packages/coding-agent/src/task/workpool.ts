@@ -10,6 +10,7 @@ import { plainTurnAbortReason, turnAbortKind } from "../session/exit-diagnostics
 import type { CustomMessage } from "../session/messages";
 import { SessionHistoryNotLoadedError } from "../session/session-history-error";
 import { SessionManager } from "../session/session-manager";
+import { startSubagentRun } from "../session/subagent-start-gate";
 import type { ToolSession } from "../tools";
 import { isIrcEnabled } from "../irc/messaging";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
@@ -617,24 +618,33 @@ export class WorkPool {
 						for (const entryId of await recordEvalAgentJobs(this.session, [agent.id], "owed", callIds)) {
 							this.#spawnEntryIds.add(entryId);
 						}
-						result = await runSubagentFollowUpTurn({
-							id: agent.id,
-							agent: this.policy.agent,
-							message,
-							outputSchema,
-							outputSchemaMode: "strict",
-							outputSchemaSource: "caller",
-							workPoolYieldItems,
-							signal,
-							onProgress,
-							eventBus: this.session.eventBus,
-							subagentEventBus: this.session.subagentEventBus,
-							artifactsDir: this.session.getSessionFile()?.slice(0, -6),
-							storeMaskCwd: this.session.settings.getCwd(),
-							maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
-							completionProbe: isCompletionProbeEnabled(this.session.settings, this.session.taskDepth ?? 0),
-							...softRequestBudgetFor(this.policy.agent.name, this.session.settings),
-						});
+						// A kept-alive worker's later turn takes its directory here, as a new run does in
+						// runStructuredSubagent: a move of the session's directory holds it until the move is over.
+						const endRun = this.session.sessionManager
+							? await startSubagentRun(this.session.sessionManager, signal)
+							: undefined;
+						try {
+							result = await runSubagentFollowUpTurn({
+								id: agent.id,
+								agent: this.policy.agent,
+								message,
+								outputSchema,
+								outputSchemaMode: "strict",
+								outputSchemaSource: "caller",
+								workPoolYieldItems,
+								signal,
+								onProgress,
+								eventBus: this.session.eventBus,
+								subagentEventBus: this.session.subagentEventBus,
+								artifactsDir: this.session.getSessionFile()?.slice(0, -6),
+								storeMaskCwd: this.session.settings.getCwd(),
+								maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
+								completionProbe: isCompletionProbeEnabled(this.session.settings, this.session.taskDepth ?? 0),
+								...softRequestBudgetFor(this.policy.agent.name, this.session.settings),
+							});
+						} finally {
+							endRun?.();
+						}
 					}
 				} catch (error) {
 					const output = error instanceof Error ? error.message : String(error);

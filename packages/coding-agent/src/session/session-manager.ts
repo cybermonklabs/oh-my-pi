@@ -9040,6 +9040,12 @@ export class SessionManager {
 						}
 					}
 
+					// The directory and the transcripts in it move by plain renames, under no transcript's publish lock.
+					// A /move (AgentSession.moveSession) reaches here only once no live session wrote a transcript
+					// under the old directory and no subagent run of this session was under way, and it holds new
+					// runs of this process until it and any rollback of it are over. A move that is no /move (openRelocated,
+					// the continue re-root), and a writer another process starts after that check, can still have a
+					// transcript moved from under it.
 					if (artifactDirChanged) {
 						let artifactStat: fs.Stats | null = null;
 						try {

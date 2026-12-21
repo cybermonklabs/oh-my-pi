@@ -106,32 +106,37 @@ async function relocateHeadlessSession(
 	}
 	if (runtime.sessionManager.isHistoryLoaded?.() === false) await runtime.sessionManager.loadHistory();
 	const previousState = runtime.sessionManager.captureState();
-	try {
-		await runtime.session.moveSession(resolvedPath);
-	} catch (err) {
-		return usage(`Move failed: ${errorMessage(err)}`, runtime);
-	}
-	try {
-		setProjectDir(resolvedPath);
-	} catch (err) {
+	// One relocation through any rollback below: nothing new writes under the session's directory until it settles.
+	const failed = await runtime.session.relocateSession(async (): Promise<SlashCommandResult | undefined> => {
 		try {
-			await runtime.sessionManager.rollbackMove(previousState);
-		} catch (rollbackError) {
-			return reportFailedRollback(runtime, rollbackError);
+			await runtime.session.moveSession(resolvedPath);
+		} catch (err) {
+			return usage(`Move failed: ${errorMessage(err)}`, runtime);
 		}
-		return usage(`Move failed: ${errorMessage(err)}`, runtime);
-	}
-	try {
-		await rescopeHeadlessToCwd(runtime, resolvedPath);
-	} catch (err) {
 		try {
-			await runtime.sessionManager.rollbackMove(previousState);
-			await rescopeHeadlessToCwd(runtime, previousState.cwd);
-		} catch (rollbackError) {
-			return reportFailedRollback(runtime, rollbackError);
+			setProjectDir(resolvedPath);
+		} catch (err) {
+			try {
+				await runtime.sessionManager.rollbackMove(previousState);
+			} catch (rollbackError) {
+				return reportFailedRollback(runtime, rollbackError);
+			}
+			return usage(`Move failed: ${errorMessage(err)}`, runtime);
 		}
-		return usage(`Move failed: ${errorMessage(err)}`, runtime);
-	}
+		try {
+			await rescopeHeadlessToCwd(runtime, resolvedPath);
+		} catch (err) {
+			try {
+				await runtime.sessionManager.rollbackMove(previousState);
+				await rescopeHeadlessToCwd(runtime, previousState.cwd);
+			} catch (rollbackError) {
+				return reportFailedRollback(runtime, rollbackError);
+			}
+			return usage(`Move failed: ${errorMessage(err)}`, runtime);
+		}
+		return undefined;
+	});
+	if (failed) return failed;
 	await runtime.notifyConfigChanged?.();
 	await runtime.notifyTitleChanged?.();
 	return undefined;

@@ -631,7 +631,10 @@ import {
 	type SessionContextBuildOptions,
 	SessionExclusiveStopError,
 	type SessionManager,
+	SessionMoveRefusedError,
 } from "./session-manager";
+import { liveTranscriptUnder } from "./session-transcript-tree";
+import { holdSubagentStarts, subagentRunsUnderway } from "./subagent-start-gate";
 import { movesConversation } from "./session-listing";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
@@ -18286,10 +18289,63 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Move the active session and artifacts after enforcing mode transition invariants. */
+	/**
+	 * Move the active session and artifacts after enforcing mode transition invariants. The move takes the session's
+	 * directory and every subagent transcript under it, so it is refused before anything moves while a subagent of the
+	 * session runs or a live session writes a transcript there. It runs as one {@link relocateSession}.
+	 */
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
 		this.#assertVibeSessionTransitionAllowed("move the session");
-		await this.sessionManager.moveTo(newCwd, targetSessionDir);
+		await this.relocateSession(async () => {
+			this.#assertNoLiveChild();
+			await this.sessionManager.moveTo(newCwd, targetSessionDir);
+		});
+	}
+
+	#relocations = 0;
+
+	/**
+	 * Run `relocation`, a {@link moveSession} and the `rollbackMove` of it its caller may make, while nothing new
+	 * writes under the session's directory: the advisors record nothing until it is over, and a subagent the session
+	 * starts meanwhile waits for its end, then writes under the directory the session has then
+	 * ({@link holdSubagentStarts}). Relocations nest.
+	 */
+	async relocateSession<T>(relocation: () => Promise<T>): Promise<T> {
+		const outermost = this.#relocations++ === 0;
+		let advisorRecordersDetached = false;
+		let release: (() => void) | undefined;
+		try {
+			// The advisors settle before the hold: an advisor is a full agent, and a subagent it started would wait
+			// for the hold while the drain waits for the advisor.
+			if (outermost) {
+				advisorRecordersDetached = true;
+				await this.#advisors.drainAndDetachRecorders();
+			}
+			release = holdSubagentStarts(this.sessionManager);
+			return await relocation();
+		} finally {
+			this.#relocations--;
+			release?.();
+			if (advisorRecordersDetached && !this.#isDisposed) this.#advisors.reattachRecorderFeeds();
+		}
+	}
+
+	/** Refuse a move while a subagent of the session runs, or a live session writes a transcript under its directory. */
+	#assertNoLiveChild(): void {
+		const sessionFile = this.sessionManager.getSessionFile();
+		if (!sessionFile?.endsWith(".jsonl")) return;
+		const dir = sessionFile.slice(0, -".jsonl".length);
+		const live = liveTranscriptUnder(this.sessionManager.getStorage(), dir);
+		if (live !== undefined) {
+			throw new SessionMoveRefusedError(
+				`Cannot move session "${sessionFile}": a live session writes its subagent transcript "${live}". Nothing was moved.`,
+			);
+		}
+		if (subagentRunsUnderway(this.sessionManager) > 0) {
+			throw new SessionMoveRefusedError(
+				`Cannot move session "${sessionFile}": a subagent of it is running and writes under "${dir}". Nothing was moved.`,
+			);
+		}
 	}
 
 	// =========================================================================

@@ -36,7 +36,11 @@ function createMoveContext(sourceDir: string, settingsFlush?: () => Promise<void
 		return moved;
 	});
 	const ctx = {
-		session: { isStreaming: false, moveSession },
+		session: {
+			isStreaming: false,
+			moveSession,
+			relocateSession: <T>(relocation: () => Promise<T>): Promise<T> => relocation(),
+		},
 		sessionManager: {
 			getCwd: () => state.cwd,
 			captureState,

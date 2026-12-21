@@ -57,6 +57,7 @@ interface FakeAcpBuiltinSession {
 	newSession(opts?: { drop?: boolean; parentSession?: string }): Promise<boolean>;
 	switchSession(sessionPath: string): Promise<boolean>;
 	moveSession(newCwd: string, targetSessionDir?: string): Promise<void>;
+	relocateSession<T>(relocation: () => Promise<T>): Promise<T>;
 	markMovedFromEmptySessionFile(sessionFile: string): void;
 	fork(): Promise<boolean>;
 	handoff(instr?: string): Promise<{ document: string; savedPath?: string } | undefined>;
@@ -142,6 +143,9 @@ function createRuntime() {
 			await fakeSessionManager.flush();
 			await fakeSessionManager.setSessionFile(this._switchedTo);
 			return true;
+		},
+		relocateSession<T>(relocation: () => Promise<T>): Promise<T> {
+			return relocation();
 		},
 		async moveSession(newCwd: string, _targetSessionDir?: string) {
 			if (!fakeSessionManager) throw new Error("fake session manager not initialized");

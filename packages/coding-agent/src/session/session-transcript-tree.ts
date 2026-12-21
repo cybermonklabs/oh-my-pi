@@ -21,14 +21,19 @@ import { isEnoent } from "@oh-my-pi/pi-utils";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { transcriptByteChunks } from "./session-loader";
 import {
+	absentExpectedFile,
 	artifactsKeyPrefix,
 	artifactsTreeKeys,
 	artifactsTreeScope,
 	artifactsTreeStems,
+	type ExpectedFile,
 	LINE_STREAM_CHUNK,
 	retryRacedRead,
+	SessionWriteConflictError,
 	type SessionStorage,
 	type SessionStorageWriter,
+	sessionJournalLiveness,
+	sessionStagingPath,
 } from "./session-storage";
 import { parseTitleSlotFromContent, titleUpdateFromSlot } from "./session-title-slot";
 
@@ -52,6 +57,18 @@ export function listTranscriptTree(storage: SessionStorage, dir: string, pattern
 	};
 	walk(dir);
 	return found;
+}
+
+/**
+ * A transcript under `dir`, at any depth, that a live session writes, in this process or in another omp process
+ * ({@link sessionJournalLiveness}: `here` or `elsewhere`); `undefined` when none does. A copy of a journal another
+ * session here writes (`copy`) and a parked transcript (`free`) are not live.
+ */
+export function liveTranscriptUnder(storage: SessionStorage, dir: string): string | undefined {
+	return listTranscriptTree(storage, dir).find(file => {
+		const liveness = sessionJournalLiveness(file);
+		return liveness === "here" || liveness === "elsewhere";
+	});
 }
 
 /** A transcript a tree operation placed, as `from` → `to`. */
@@ -97,7 +114,8 @@ function treePlacements(
  * the session's draft row goes too. Never replaces: a file already at the
  * destination (one the filesystem copy of the artifacts directory already
  * placed, one written there since, or one an earlier placement of this copy
- * took) wins. Returns the files it copied.
+ * took) wins, also one another writer put there while that transcript was
+ * copied ({@link copyTranscript}). Returns the files it copied.
  */
 export async function copyTranscriptTree(
 	storage: SessionStorage,
@@ -112,8 +130,13 @@ export async function copyTranscriptTree(
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
 	for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
 		if (await storage.exists(to)) continue;
-		// Removed since the listing: nothing left to copy.
-		if (!(await copyTranscript(storage, from, to))) continue;
+		try {
+			// Removed since the listing: nothing left to copy.
+			if (!(await copyTranscript(storage, from, to))) continue;
+		} catch (err) {
+			if (err instanceof SessionWriteConflictError) continue;
+			throw err;
+		}
 		copied.push({ from, to });
 	}
 	return copied;
@@ -131,27 +154,56 @@ export async function copyTranscriptTree(
  * copy and throws. A full rewrite or delete of `from` between two chunks
  * removes the partial copy and copies `from` again from its start, as often
  * as {@link retryRacedRead} allows.
+ *
+ * On a store that names its files the copy changes only the file it made: it
+ * makes `to` only where no file is, appends, sets the title and removes a
+ * partial copy each under the path's publish lock and only while the file
+ * there is the one its own last change left. A file another writer holds at
+ * `to` (a session that opened it, such as an advisor recording into a sibling
+ * whose artifacts copy is still running) is left as it is, and the copy throws
+ * {@link SessionWriteConflictError}.
  */
 export async function copyTranscript(storage: SessionStorage, from: string, to: string): Promise<boolean> {
-	let head: string;
+	let copy: { head: string; file: ExpectedFile };
 	// A key-indexed store opens a writer only on a path it loaded: the destination is loaded by its key first.
 	await storage.load?.({ paths: [to] });
 	try {
 		// Each pass removes its partial copy when it fails, so a rerun after a race starts from nothing at `to`.
-		head = await retryRacedRead(() => copyTranscriptPass(storage, from, to));
+		copy = await retryRacedRead(() => copyTranscriptPass(storage, from, to));
 	} catch (err) {
 		if (isEnoent(err)) return false;
 		throw err;
 	}
-	const title = titleUpdateFromSlot(parseTitleSlotFromContent(head));
-	if (title) await storage.updateSessionTitle(to, title);
+	const title = titleUpdateFromSlot(parseTitleSlotFromContent(copy.head));
+	if (title) {
+		await storage.updateSessionTitle(to, title, {
+			expectedSize: copy.file.size,
+			expectedIdentity: copy.file.identity,
+		});
+	}
 	return true;
 }
 
-/** One pass of {@link copyTranscript}: the head of `from` it copied; on any failure it removes the partial copy and throws. */
-async function copyTranscriptPass(storage: SessionStorage, from: string, to: string): Promise<string> {
+/**
+ * One pass of {@link copyTranscript}: the head of `from` it copied and the file its last change left at `to`; on any
+ * failure it removes the partial copy and throws.
+ */
+async function copyTranscriptPass(
+	storage: SessionStorage,
+	from: string,
+	to: string,
+): Promise<{ head: string; file: ExpectedFile }> {
 	const decoder = new TextDecoder();
 	let writer: SessionStorageWriter | undefined;
+	let file = absentExpectedFile(to);
+	const open = (): SessionStorageWriter =>
+		storage.openWriter(to, {
+			flags: "w",
+			expected: () => file,
+			onAppended: next => {
+				file = next;
+			},
+		});
 	let head = "";
 	let batch = "";
 	// Just past the batch's last newline, 0 while it holds none. Only each new chunk is searched for it, so a line
@@ -159,7 +211,7 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, to: str
 	let cut = 0;
 	try {
 		for await (const chunk of transcriptByteChunks(from, storage)) {
-			writer ??= storage.openWriter(to, { flags: "w" });
+			writer ??= open();
 			const text = decoder.decode(chunk, { stream: true });
 			if (head.length < SESSION_TITLE_SLOT_BYTES) head += text.slice(0, SESSION_TITLE_SLOT_BYTES - head.length);
 			const newline = text.lastIndexOf("\n");
@@ -173,18 +225,33 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, to: str
 			batch = batch.slice(cut);
 			cut = 0;
 		}
-		writer ??= storage.openWriter(to, { flags: "w" });
+		writer ??= open();
 		batch += decoder.decode();
 		if (batch) await writer.append(batch);
 		await writer.close();
-		return head;
+		return { head, file };
 	} catch (err) {
 		if (writer) {
 			await writer.close().catch(() => {});
-			await storage.unlink(to).catch(() => {});
+			await removeCopy(storage, file).catch(() => {});
 		}
 		throw err;
 	}
+}
+
+/**
+ * Remove the partial copy `copy` names. On a store that names its files only that very file goes: it is moved, under
+ * its path's publish lock, to a staging name only this call knows, and removed there; a file another writer put at
+ * the path stays.
+ */
+async function removeCopy(storage: SessionStorage, copy: ExpectedFile): Promise<void> {
+	if (!storage.identifySync) {
+		await storage.unlink(copy.path);
+		return;
+	}
+	const removed = sessionStagingPath(copy.path);
+	await storage.rename(copy.path, removed, { expected: () => copy, onMoved: () => {} });
+	await storage.unlink(removed);
 }
 
 /**
