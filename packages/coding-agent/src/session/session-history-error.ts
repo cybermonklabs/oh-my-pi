@@ -1,3 +1,5 @@
+import { logger } from "@oh-my-pi/pi-utils";
+
 /**
  * A read needs history that its stored reducer state or loaded entries do not retain. The caller must obtain the
  * complete history and retry; it must never answer by folding only the loaded tail from init.
@@ -90,16 +92,20 @@ export function reportOrphanedHistoryFailure(work: string, error: HistoryGuardFa
 
 /**
  * Watches `promise`, which a race, a timeout, a disposal or a caller that does not await it can abandon: a guard
- * failure it settles with goes to `report`, and is marked reported. The promise and its awaiters are unchanged.
+ * failure it settles with goes to `report`, whose route marks it reported; any other rejection of `work` is logged.
+ * The promise and its awaiters are unchanged.
  */
 export function observeHistoryFailure(
 	promise: PromiseLike<unknown>,
+	work: string,
 	report: (error: HistoryGuardFailure) => void,
 ): void {
 	void Promise.resolve(promise).catch((error: unknown) => {
-		if (!isHistoryGuardFailure(error)) return;
-		report(error);
-		reportedFailures.add(error);
+		if (isHistoryGuardFailure(error)) {
+			report(error);
+			return;
+		}
+		logger.warn(`${work} failed`, { error: error instanceof Error ? error.message : String(error) });
 	});
 }
 

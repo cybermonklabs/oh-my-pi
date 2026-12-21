@@ -27,6 +27,7 @@ import * as path from "node:path";
 import { isEnoent, logger, postmortem, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, OwnedJobsEnd } from "../session/agent-session-types";
+import { type HistoryGuardFailure, isHistoryGuardFailure } from "../session/session-history-error";
 import { isSameJournalFile, readSessionHeaderIdSync, storedJournalLiveness } from "../session/session-storage";
 import { countSubagentRun, subagentStartsHeld } from "../session/subagent-start-gate";
 import { trackLateCleanup } from "../utils/late-cleanup";
@@ -353,6 +354,12 @@ export interface AgentReleaseOptions {
 	 * failure goes on the agent's record ({@link AgentRef.parkError}) and to the error log.
 	 */
 	rethrowDisposeFailure?: boolean;
+	/**
+	 * Takes a history-guard failure the live session's dispose meets, in place of the agent's record and the error log:
+	 * the caller reports it to the run's owner. It is handed over as the dispose fails, so a later failure the release
+	 * throws (a kill marker it could not write) does not hide it. Any other dispose failure goes as the options above say.
+	 */
+	onDisposeGuardFailure?: (error: HistoryGuardFailure) => void;
 }
 
 /** How {@link AgentLifecycleApi.dispose} and {@link AgentLifecycleApi.releaseUnder} release the agents they end. */
@@ -1286,7 +1293,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 							options?.tombstone ? { ownedJobsEnd: "stop", ...options.dispose } : options?.dispose,
 						);
 					} catch (error) {
-						fail(error, "session dispose failed");
+						if (options?.onDisposeGuardFailure && isHistoryGuardFailure(error)) {
+							options.onDisposeGuardFailure(error);
+						} else {
+							fail(error, "session dispose failed");
+						}
 						if (error instanceof ThreadNotEndedError) {
 							this.parkUntil(ref, error.ended, error.thread, live.sessionManager.getSessionId());
 						}

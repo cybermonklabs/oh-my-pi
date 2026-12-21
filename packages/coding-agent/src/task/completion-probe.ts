@@ -230,7 +230,8 @@ function inflightToolCalls(session: AgentSession): InflightToolCall[] {
  * {@link PROBE_EXPIRY_MARGIN_MS}, or no lifetime is known ({@link AgentSession.promptCacheExpiresAt});
  * the progress line keeps its last estimate. That cache is the serving route's, so a probe the
  * router would send to another route (a requested model whose cooldown ended) sends nothing
- * (`servingRouteOnly`). Failures are logged. Every skip still advances the schedule.
+ * (`servingRouteOnly`). A history-guard failure is shown as an error notice on the session; other
+ * failures are logged. Every skip still advances the schedule.
  */
 export function startCompletionProbe(options: CompletionProbeOptions): void {
 	const { signal } = options;

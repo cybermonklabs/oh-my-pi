@@ -19,8 +19,10 @@ import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
+	type HistoryGuardFailure,
 	HistoryGuardRevokedError,
 	SessionHistoryNotLoadedError,
+	setOrphanedHistoryFailureSink,
 } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { type AgentDefinition, TASK_SUBAGENT_EVENT_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
@@ -162,23 +164,35 @@ describe("runSubprocess deferred cleanup outcome (issue #9670)", () => {
 	});
 
 	// If this regresses, a disposal that outlives the cleanup deadline drops its history failure: the run's result
-	// already went out, so the parent's subagent event stream is the only place left to show it.
-	it.each(guardFailures)("shows %s from disposal that finishes after the cleanup deadline", async (_name, Failure) => {
-		const failure = new Failure("dispose the deferred task");
-		const disposal = Promise.withResolvers<void>();
-		const { result, notices, deferredCleanup } = await yieldAndDispose(
-			`guard-deferred-dispose-${Failure.name}`,
-			() => disposal.promise,
-			0,
-		);
-		expect(result.exitCode).toBe(0);
-		expect(notices).toEqual([]);
-		disposal.reject(failure);
-		await deferredCleanup();
-		expect(notices).toEqual([
-			expect.objectContaining({ level: "error", message: expect.stringContaining(failure.message) }),
-		]);
-	});
+	// already went out, so the process's sink for orphaned guard failures is the place left to report it.
+	it.each(guardFailures)(
+		"reports %s from disposal that finishes after the cleanup deadline",
+		async (_name, Failure) => {
+			const failure = new Failure("dispose the deferred task");
+			const sunk: HistoryGuardFailure[] = [];
+			const restoreSink = setOrphanedHistoryFailureSink((_work, error) => {
+				sunk.push(error);
+			});
+			try {
+				const disposal = Promise.withResolvers<void>();
+				const { result, notices, deferredCleanup } = await yieldAndDispose(
+					`guard-deferred-dispose-${Failure.name}`,
+					() => disposal.promise,
+					0,
+				);
+				expect(result.exitCode).toBe(0);
+				expect(notices).toEqual([]);
+				disposal.reject(failure);
+				await deferredCleanup();
+				expect(sunk).toEqual([failure]);
+				expect(notices).toEqual([
+					expect.objectContaining({ level: "error", message: expect.stringContaining(failure.message) }),
+				]);
+			} finally {
+				restoreSink();
+			}
+		},
+	);
 
 	it("keeps a genuinely aborted run aborted when its cleanup is deferred", async () => {
 		const controller = new AbortController();

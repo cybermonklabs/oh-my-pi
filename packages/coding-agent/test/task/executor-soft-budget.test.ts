@@ -814,8 +814,9 @@ describe("runSubprocess soft request budget", () => {
 		expect(lastFrame?.status).toBe("aborted");
 	});
 
-	// If this regresses, a wake turn that yielded and then ended on a history failure settles as completed: the
-	// failure is dropped because the turn had already yielded.
+	// If this regresses, a wake turn that yielded and then ended on a history failure settles as completed, or the
+	// registry takes its failed yield as the agent's accepted result: the failure is dropped because the turn had
+	// already yielded.
 	it.each([
 		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
 		["an ended history guard", HistoryGuardRevokedError],
@@ -876,6 +877,7 @@ describe("runSubprocess soft request budget", () => {
 		await finishTurn(new Failure("finish the wake turn"));
 
 		expect(lifecycleFrames.at(-1)?.status).toBe("failed");
+		expect(AgentRegistry.global().get(id)?.lifecycle?.acceptedAt).toBeUndefined();
 	});
 });
 
