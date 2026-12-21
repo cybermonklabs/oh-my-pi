@@ -84,7 +84,7 @@ export function endpoint(
 		httpResponse?: (body: Record<string, unknown>, index: number) => Response | undefined;
 	},
 ) {
-	const requests: Array<{ connection: number; body: Record<string, unknown> }> = [];
+	const requests: Array<{ connection: number; body: Record<string, unknown>; wireText: string }> = [];
 	const upgrades: Array<{ path: string; headers: Headers }> = [];
 	const httpRequests: Array<Record<string, unknown>> = [];
 	const sockets = new Map<number, ResponsesSocket>();
@@ -141,8 +141,9 @@ export function endpoint(
 				sockets.set(socket.data.id, socket);
 			},
 			message(socket, message) {
-				const body = JSON.parse(String(message)) as Record<string, unknown>;
-				requests.push({ connection: socket.data.id, body });
+				const wireText = String(message);
+				const body = JSON.parse(wireText) as Record<string, unknown>;
+				requests.push({ connection: socket.data.id, body, wireText });
 				if (behavior) behavior(socket, body, requests.length);
 				else send(socket, textEvents("WS", `resp_${requests.length}`));
 				notify();

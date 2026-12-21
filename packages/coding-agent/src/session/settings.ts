@@ -29,6 +29,18 @@ import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
 import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
 
+export const cfgCaptureProviderRequests = register({
+	id: "session.captureProviderRequests",
+	type: "boolean",
+	default: false,
+});
+
+export const cfgProviderCaptureDestination = register({
+	id: "session.providerCaptureDestination",
+	type: "string",
+	default: undefined,
+});
+
 const EMPTY_NUMBER_RECORD: Record<string, number> = {};
 const EMPTY_STRING_ARRAYS_RECORD: Record<string, string[]> = {};
 const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait"];

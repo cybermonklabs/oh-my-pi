@@ -48,7 +48,7 @@ import {
 	pgOpening,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import type { SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { postgresWriteIdleCapMs, SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getAgentDir, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { type ReservedSQL, SQL } from "bun";
 import {
@@ -1481,7 +1481,7 @@ describe("SQL session store under a session setting another client left on Postg
 						"the log read",
 					);
 					const names = needServer().names;
-					const write = pgOpening("write", names);
+					const write = pgOpening("write", names, postgresWriteIdleCapMs(LEASE));
 					const read = pgOpening("read", names);
 					// The open's first transaction, the probe, sends the read opening with no conditional statement.
 					const verdict = checkServerLog(log, pids, [write, read, pgOpening("read", new Set())], LEFT_MARKER);

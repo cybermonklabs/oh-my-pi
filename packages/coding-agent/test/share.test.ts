@@ -13,6 +13,7 @@ import {
 	shareSession,
 } from "../src/export/share";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
+import { SYSTEM_PROMPT_CUSTOM_TYPE, systemPromptDigest } from "../src/session/append-only-system-prompt";
 import { isColdEntry } from "../src/session/cold-entries";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "../src/session/exit-diagnostics";
 import {
@@ -202,6 +203,88 @@ describe("sealToFit", () => {
 });
 
 describe("buildShareSnapshot", () => {
+	test.each(["plain", "obfuscated"])(
+		"omits persisted Responses reasoning provenance from the %s share",
+		async mode => {
+			using dir = TempDir.createSync("@omp-share-reasoning-epoch-");
+			const file = path.join(dir.path(), "session.jsonl");
+			const timestamp = "2026-06-12T00:00:00.000Z";
+			const epoch = "sk-test-local-reasoning-epoch-DO-NOT-SHARE";
+			const boundaryEpoch = "sk-test-local-reasoning-boundary-DO-NOT-SHARE";
+			const header: SessionHeader = {
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: "reasoning-epoch",
+				timestamp,
+				cwd: dir.path(),
+			};
+			const entry: SessionEntry = {
+				type: "message",
+				id: "e1",
+				parentId: null,
+				timestamp,
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "visible answer" }],
+					api: "openai-responses",
+					provider: "openai",
+					model: "gpt-test",
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					responsesReasoningEpoch: epoch,
+					timestamp: 1,
+				},
+			};
+			const blocks = ["saved system prompt"];
+			const promptData = { modelKey: "openai/gpt-test", blocks, digest: systemPromptDigest(blocks) };
+			const promptEntry: SessionEntry = {
+				type: "custom",
+				customType: SYSTEM_PROMPT_CUSTOM_TYPE,
+				id: "e2",
+				parentId: entry.id,
+				timestamp,
+				data: { ...promptData, reasoningBoundary: { through: 1, epoch: boundaryEpoch } },
+			};
+			await Bun.write(file, `${[header, entry, promptEntry].map(record => JSON.stringify(record)).join("\n")}\n`);
+			const sm = await SessionManager.open(file);
+			try {
+				const persisted = await Bun.file(file).text();
+				expect(persisted).toContain(epoch);
+				expect(persisted).toContain(boundaryEpoch);
+				expect(sm.getEntries()).toMatchObject([entry, promptEntry]);
+				const obfuscator =
+					mode === "obfuscated"
+						? new SecretObfuscator([{ type: "plain", content: "unrelated-secret" }])
+						: undefined;
+				const snapshot = buildShareSnapshot(sm, { obfuscator });
+				const serialized = JSON.stringify(snapshot);
+				expect(serialized).not.toContain(epoch);
+				expect(serialized).not.toContain("responsesReasoningEpoch");
+				expect(serialized).not.toContain(boundaryEpoch);
+				expect(serialized).not.toContain("reasoningBoundary");
+				expect(snapshot.entries).toMatchObject([
+					{ id: entry.id, message: { role: "assistant", content: [{ type: "text", text: "visible answer" }] } },
+					{
+						id: promptEntry.id,
+						customType: SYSTEM_PROMPT_CUSTOM_TYPE,
+						...(mode === "plain" ? { data: promptData } : {}),
+					},
+				]);
+				expect(sm.getEntries()).toMatchObject([entry, promptEntry]);
+				expect(await Bun.file(file).text()).toBe(persisted);
+			} finally {
+				await sm.close();
+			}
+		},
+	);
+
 	test("redacts secrets through the obfuscator and leaves the original untouched", () => {
 		const entries = [messageEntry("e1", null, "the token is hunter2-XYZZY, keep safe")];
 		const sm = {

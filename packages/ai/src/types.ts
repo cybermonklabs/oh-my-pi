@@ -557,7 +557,17 @@ export interface DispatchHold {
 	 * is logged and does not fail the request.
 	 */
 	onDispatch?: () => void;
+	/** Observe the exact body handed to the sender for this dispatch, not nested requests. */
+	onWireRequest?: WireRequestObserver;
 }
+
+export type WireRequestObserver = (
+	transport: "http" | "websocket",
+	model: Model,
+	url: string | URL | Request,
+	headers: RequestInit["headers"],
+	body: RequestInit["body"],
+) => void;
 
 /**
  * A caller's wrapper around the transport this layer builds, for a caller that
@@ -1509,8 +1519,14 @@ export interface ContextSnapshot {
 	lastMessageTimestamp?: number;
 }
 
+export type ProviderRequestCapture =
+	| { status: "CAPTURED"; turnId: string; manifest: string }
+	| { status: "UNCAPTURED"; reason: string };
+
 export interface AssistantMessage {
 	role: "assistant";
+	/** Reference to an opt-in exact wire capture, or why the turn was not captured. */
+	requestCapture?: ProviderRequestCapture;
 	content: (
 		| TextContent
 		| ThinkingContent
@@ -1628,6 +1644,8 @@ export interface AssistantMessage {
 	requestControls?: AnthropicRequestControls;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
+	/** Local provenance of a Responses reply after a deliberate prompt-prefix replacement. */
+	responsesReasoningEpoch?: string;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */
 	fallbackCreditHandle?: AnthropicFallbackCreditHandle;
 	timestamp: number; // Unix timestamp in milliseconds
@@ -1985,6 +2003,8 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 
 export interface Context {
 	systemPrompt?: string[];
+	/** A prepared main request explicitly opted into replacing the leading Responses policy. */
+	replaceSystemPromptPrefix?: boolean;
 	messages: Message[];
 	tools?: Tool[];
 	/** Definitions of tools the transcript's latest Anthropic request declared but that are no longer in `tools`; only the Anthropic provider reads it. */
