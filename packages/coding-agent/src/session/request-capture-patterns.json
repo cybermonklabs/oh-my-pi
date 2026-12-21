@@ -1,0 +1,42 @@
+{
+	"version": 1,
+	"maxEscapeDepth": 4,
+	"secretKey": "^(?:[A-Za-z0-9_-]*(?:passw(?:or)?d|secret|token|api[_-]?key|authorization|credential)|sig|signature)$",
+	"safeReference": "^(?:\\[REDACTED:[a-z_]+\\]|\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[A-Za-z_][A-Za-z0-9_]*\\}|\\$\\{\\{\\s*secrets\\.[A-Za-z_][A-Za-z0-9_]*\\s*\\}\\})$",
+	"patterns": [
+		["api_key", "sk-(?:(?:ant|proj|svcacct)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})", ""],
+		["github_token", "gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}", ""],
+		["slack_token", "xox[abprs]-[A-Za-z0-9-]{10,}", ""],
+		["aws_key", "(?:AKIA|ASIA)[0-9A-Z]{16}", ""],
+		["google_key", "AIza[0-9A-Za-z_-]{35}", ""],
+		["tailscale_key", "tskey-[A-Za-z0-9-]{16,}", ""],
+		["gitlab_token", "glpat-[A-Za-z0-9_-]{20,}", ""],
+		["hf_token", "hf_[A-Za-z0-9]{30,}", ""],
+		["jwt", "eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}", ""],
+		["private_key", "-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", ""],
+		["azure_signature", "(?<![A-Za-z0-9])sig=[A-Za-z0-9%+/=]{16,}|AccountKey=[A-Za-z0-9+/=]{20,}", "i"],
+		[
+			"authorization",
+			"\\bBearer\\s+[A-Za-z0-9._~+/=-]{12,}|Authorization[\"']?\\s*[:=]\\s*[\"']?(?:token|basic|bearer)\\s+[A-Za-z0-9._~+/=-]+",
+			"i"
+		],
+		["url_credentials", "://[^\\s/@:]*:(?!\\[REDACTED:)[^\\s/@]+@", ""],
+		[
+			"environment_secret",
+			"\\b(?:[A-Z][A-Z0-9_]*_(?:TOKEN|KEY|SECRET|PASSWORD)|AWS_ACCESS_KEY_ID)\\s*[=:]\\s*(?![\"']?(?:\\[REDACTED:|\\$[({A-Za-z_]))[^\\s\"']+",
+			""
+		],
+		[
+			"password",
+			"(?:\\bpassword\\s*[=:]|--password[ \\t]+)\\s*(?![\"']?(?:\\[REDACTED:|\\$[({A-Za-z_]))[^\\s\"']+",
+			"i"
+		],
+		[
+			"named_secret",
+			"(?:\\\"[A-Za-z0-9_-]*(?:passw(?:or)?d|secret|token|api[_-]?key)\\\"\\s*:\\s*\\\"|^[ \\t]*(?:-[ \\t]+)?[\"']?[A-Za-z0-9_-]*(?:passw(?:or)?d|secret|token|api[_-]?key)[\"']?[ \\t]*:[ \\t]*[\"']?|\\bX-[A-Za-z0-9-]*-(?:Key|Token)[\"']?\\s*:\\s*[\"']?)(?!\\[REDACTED:|\\$[({A-Za-z_])[^\\s\"'|>]+",
+			"im"
+		],
+		["personal_token", "dsp_(?=[A-Za-z0-9_-]{0,42}[A-Z])[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]", ""],
+		["messaging_seed", "S[UAONCX]A[A-P][A-Z2-7]{53}[AEIMQUY4]", ""]
+	]
+}

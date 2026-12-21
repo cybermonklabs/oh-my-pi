@@ -11287,6 +11287,40 @@ export class SessionManager {
 		return this.#header;
 	}
 
+	async stopRequestCapture(
+		sessionId: string,
+		reason: NonNullable<SessionHeader["requestCaptureStop"]>,
+	): Promise<void> {
+		if (this.#header.id !== sessionId || this.#header.requestCaptureStop) return;
+		this.#header.requestCaptureStop = reason;
+		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+		this.#rewriteRequired = true;
+		await this.#rewriteAtomically();
+	}
+
+	holdsRequestCaptureLease(sessionId: string): boolean {
+		const claim = this.#sessionClaim;
+		if (this.#sessionId !== sessionId || claim?.sessionId !== sessionId || !claim.release) return false;
+		if (this.#storage instanceof FileSessionStorage) {
+			return (
+				this.#sessionFile !== undefined &&
+				this.#storage.hasVerifiedCaptureWriter(sessionId, this.#sessionFile, claim.release)
+			);
+		}
+		return !this.#storage.sessionClaimLost?.(this.#leaseId());
+	}
+
+	async pinRequestCaptureDestination(sessionId: string, destination: string): Promise<boolean> {
+		if (this.#sessionId !== sessionId || !this.holdsRequestCaptureLease(sessionId)) return false;
+		if (this.#header.requestCaptureDestination) return this.#header.requestCaptureDestination === destination;
+		this.#header.requestCaptureDestination = destination;
+		if (this.#shouldHaveSessionFile()) {
+			this.#rewriteRequired = true;
+			await this.#rewriteAtomically();
+		}
+		return this.holdsRequestCaptureLease(sessionId);
+	}
+
 	static getInheritedProviderPromptCacheKey(header: SessionHeader | undefined): string | undefined {
 		return header?.taskPromptCacheKey !== undefined ? undefined : (header?.providerPromptCacheKey ?? header?.id);
 	}

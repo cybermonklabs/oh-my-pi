@@ -3,7 +3,7 @@ import { assertModelCallAllowed } from "../model-call-guard";
 import { coworkFetch } from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, DispatchHold, FetchImpl, Model, TransportWrapper } from "../types";
-import { dispatchWhenOpen, reportDispatch } from "./dispatch-hold";
+import { dispatchWhenOpen, observeWireRequest, reportDispatch } from "./dispatch-hold";
 import { preResponseGuard } from "./idle-iterator";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
@@ -272,7 +272,12 @@ function buildTransportFetch(
 				// request is handed to the fetch, not once the call returns: a fetch answers asynchronously, and
 				// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
 				// after the send, not ours.
-				if (method === "POST" && !skipDispatchReport) reportDispatch(holds);
+				if (method === "POST" && !skipDispatchReport) {
+					reportDispatch(holds);
+					if (holds.length > 0) {
+						observeWireRequest(holds, "http", model, input, wireInit?.headers, wireInit?.body);
+					}
+				}
 				return base(input, wireInit);
 			},
 			// Authorized after the last wait, so what goes out was authorized

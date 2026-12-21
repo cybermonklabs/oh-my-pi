@@ -1243,6 +1243,7 @@ interface SessionLease {
 }
 
 const sessionLeases = new Map<string, SessionLease>();
+const unverifiedSessionRelease = () => {};
 
 /** Bumped each time a holder here starts or stops writing a journal, or moves its writer to another file. */
 let writerClaimGeneration = 0;
@@ -2579,7 +2580,7 @@ export class FileSessionStorage implements SessionStorage {
 				lease = tryAcquireSessionLease(sessionId);
 			} catch (err) {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
-				return () => {};
+				return unverifiedSessionRelease;
 			}
 			if (!lease) return null;
 			held = { lease, holders: 0, writers: 0 };
@@ -2607,6 +2608,17 @@ export class FileSessionStorage implements SessionStorage {
 			sessionLeases.delete(sessionId);
 			claim.lease.release();
 		};
+	}
+
+	/** A fail-open journal claim is not an ownership fence for remote capture writes. */
+	hasVerifiedCaptureWriter(sessionId: string, sessionPath: string, release: () => void): boolean {
+		const held = sessionLeases.get(sessionId);
+		return (
+			release !== unverifiedSessionRelease &&
+			held?.writers === 1 &&
+			held.writerPath !== undefined &&
+			isSameJournalFile(held.writerPath, sessionPath)
+		);
 	}
 
 	retargetWriterClaim(sessionId: string, sessionPath: string): void {

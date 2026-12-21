@@ -97,6 +97,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { type Effort, runInModelCallScope, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
 import { AuthBrokerRemovalNotRecordedError } from "@oh-my-pi/pi-ai/auth-broker/remote-store";
+import { settleRequestCapture } from "./provider-request-capture";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import type { OpenAIResponsesPrefixStore } from "@oh-my-pi/pi-ai/providers/openai-responses-prefix";
@@ -691,6 +692,7 @@ import { TtsrCoordinator, type TtsrCoordinatorHost } from "./ttsr-coordinator";
 import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/settings";
 import { cfgBrowserEnabled, cfgBrowserFreezeOnTurnEnd, cfgBrowserIdleCloseSec } from "../tools/browser/settings";
 import {
+	cfgCaptureProviderRequests,
 	cfgClaudeResets,
 	cfgClaudeResetsAutoRedeem,
 	cfgCodexResets,
@@ -6664,7 +6666,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const cache = this.#persistedMessageKeys;
 		const wasFresh = cache !== undefined && cache.anchor === this.#persistedMessageKeysAnchor();
 		// A digest entry carries no persistence key, so the memo stays valid across it.
-		if (message.role === "assistant") this.#tools.recordReplyPrompt(message);
+		if (message.role === "assistant") {
+			const optIn = cfgCaptureProviderRequests.provenance(this.settings);
+			if (
+				!message.requestCapture &&
+				(optIn === "global" || optIn === "overlay") &&
+				cfgCaptureProviderRequests.get(this.settings)
+			) {
+				message.requestCapture = { status: "UNCAPTURED", reason: "no-capture" };
+			}
+			this.#tools.recordReplyPrompt(message);
+		}
 		const entryId = this.sessionManager.appendMessage(message);
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
@@ -6693,6 +6705,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const assistantMsg = message as AssistantMessage & { [kRequestImagePlaceholder]?: string | null };
 			if (this.#recovery.isClassifierRefusal(assistantMsg)) return;
 			if (isEmptyErrorTurn(assistantMsg)) return;
+			await settleRequestCapture(assistantMsg);
+			if (this.#promptGeneration !== generation) return;
 			if (assistantMsg.stopReason !== "aborted" && assistantMsg.stopReason !== "error" && assistantMsg.usage) {
 				const requestImagePlaceholder = assistantMsg[kRequestImagePlaceholder];
 				assistantMsg.contextSnapshot = {

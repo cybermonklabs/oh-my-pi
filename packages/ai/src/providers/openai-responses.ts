@@ -835,6 +835,7 @@ const streamOpenAIResponsesOnce = (
 						},
 						dispatchHold.isClosed ? { isClosed: () => dispatchHold.isClosed!() } : {},
 						dispatchHold.onDispatch ? { onDispatch: () => dispatchHold.onDispatch!() } : {},
+						dispatchHold.onWireRequest ? { onWireRequest: dispatchHold.onWireRequest } : {},
 					)
 				: undefined;
 			const closeCountAtStart = providerSessionState?.closeCount;
