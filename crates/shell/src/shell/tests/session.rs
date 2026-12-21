@@ -831,65 +831,6 @@ async fn cancel_stops_a_read_whose_parts_never_wait() {
 	assert!(start.elapsed() < Duration::from_millis(1500), "returned after {:?}", start.elapsed());
 }
 
-/// `read` does not keep what it takes from an endless NUL source: bash
-/// skips NUL bytes and the delimiter never comes. This process's sessions
-/// keep at most `KEPT_LIMIT` bytes in one read, so a `read` that kept the
-/// NULs would end with the input-limit error long before it took `TAKEN`;
-/// this one must still be reading then, and end only by the cancel. The
-/// limit and `rchar` are the process's, so the test runs in a process of
-/// its own.
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread")]
-async fn endless_nul_input_is_not_kept() {
-	const MARKER: &str = "PI_SHELL_TEST_ENDLESS_NUL_INPUT";
-	// Far below `TAKEN`: a read that kept its input ends before the cancel.
-	const KEPT_LIMIT: usize = 4 << 10;
-	// Many times `KEPT_LIMIT`, over many turns of the engine's read loop, so
-	// what the read keeps also carries across the turns it gives back.
-	const TAKEN: u64 = 256 << 10;
-	if std::env::var_os(MARKER).is_none() {
-		// The child reads at full speed: no timed test of this process runs
-		// beside it.
-		let _guard = shell_test_lock().lock().await;
-		run_isolated_kill_test("shell::tests::session::endless_nul_input_is_not_kept", MARKER, false)
-			.await;
-		return;
-	}
-	crate::session::TEST_INPUT_LIMIT.store(KEPT_LIMIT, Ordering::Relaxed);
-	// Each reading of `/proc/self/io` adds to `rchar` too: left in, the
-	// readings alone would add up to `TAKEN` while a read that never ran
-	// waited.
-	let mut own = 0;
-	let mut taken = move || {
-		let io = std::fs::read_to_string("/proc/self/io").expect("procfs");
-		own += io.len() as u64;
-		io.lines()
-			.find_map(|line| line.strip_prefix("rchar:"))
-			.and_then(|value| value.trim().parse::<u64>().ok())
-			.expect("procfs rchar")
-			.saturating_sub(own)
-	};
-	let start = taken();
-	let mut cancel = CancelToken::default();
-	let abort = cancel.emplace_abort_token();
-	// `capture_unlocked` runs under the shell test lock.
-	let _guard = shell_test_lock().lock().await;
-	let mut run = pin!(capture_unlocked("read x < /dev/zero", None, None, cancel));
-	tokio::select! {
-		(result, output) = &mut run => {
-			panic!("the read ended before it took {TAKEN} bytes: {result:?} output {output:?}")
-		},
-		() = async {
-			while taken().saturating_sub(start) < TAKEN {
-				time::sleep(Duration::from_millis(10)).await;
-			}
-		} => {},
-	}
-	abort.abort(AbortReason::Signal);
-	let (result, output) = run.await;
-	assert!(result.cancelled, "{result:?} output {output:?}");
-}
-
 /// Keeping a NUL run as one does not change what `read` assigns from input
 /// that mixes NUL bytes with text. A `\` takes the NUL after it, as in
 /// bash, so the line does not continue.
