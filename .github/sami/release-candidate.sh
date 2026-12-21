@@ -229,8 +229,7 @@ verify() {
 		got="$(sha256sum -- "$pub/${archives[$i]##*/}" | cut -d ' ' -f 1)"
 		[ "$got" = "${sums[$i]}" ] || fail "the copy of ${archives[$i]##*/} has sha256 $got, not ${sums[$i]}"
 	done
-	# sami-release pastes its body into a double-quoted shell echo, so the
-	# notes must not carry quotes, backquotes, dollars or backslashes.
+	# Keep the existing release-note normalization before writing the workflow output.
 	delim="CARRY_NOTES_$(od -An -N 16 -t x1 /dev/urandom | tr -d ' \n')"
 	{
 		echo "tag=${tags[0]}"
