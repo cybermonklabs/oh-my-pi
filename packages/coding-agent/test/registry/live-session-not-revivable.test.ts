@@ -1459,6 +1459,140 @@ describe("a session this process is running is not a revivable transcript", () =
 		}
 	}, 30_000);
 
+	it("answers a call with the scan that started after it, though a later call replaced that scan's stale latch", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-stale-replaced-");
+		const tree = await buildTree(tempDir);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		expect(registry.unregister("Parked")).toBe(true);
+		const first = gatedStorage();
+		const replacement = gatedStorage();
+		replacement.storage.exists = async () => false;
+		// The early call comes before the scan starts, and reaches the latch
+		// only after a later call has.
+		const earlyStorage: SessionStorage = new FileSessionStorage();
+		const earlyProbe = Promise.withResolvers<boolean>();
+		earlyStorage.exists = () => earlyProbe.promise;
+		const early = ensurePersistedRoster(registry, tree.rootFile, earlyStorage);
+		// The first scan's restored `Parked` goes away, so it settles stale.
+		const realRegisterIfAvailable = registry.registerIfAvailable.bind(registry);
+		let removed = false;
+		const churn = spyOn(registry, "registerIfAvailable").mockImplementation((input, expected) => {
+			const ref = realRegisterIfAvailable(input, expected);
+			if (!removed && ref && input.id === "Parked") {
+				removed = true;
+				queueMicrotask(() => registry.unregister("Parked", ref));
+			}
+			return ref;
+		});
+		first.hold();
+		replacement.hold();
+		const firstStarted = first.nextLoad();
+		const replacementStarted = replacement.nextLoad().then(() => "started" as const);
+		const drain = async (): Promise<void> => {
+			const drained = Promise.withResolvers<void>();
+			setImmediate(drained.resolve);
+			await drained.promise;
+		};
+		try {
+			const leading = ensurePersistedRoster(registry, tree.rootFile, first.storage);
+			await firstStarted;
+			const late = ensurePersistedRoster(registry, tree.rootFile, replacement.storage);
+			await drain();
+			earlyProbe.resolve(false);
+			await drain();
+			first.release();
+			// The late call replaces the stale latch with its own held scan.
+			expect(await unlessHeld(replacementStarted)).toBe("started");
+			expect(removed).toBe(true);
+			const answer = await unlessHeld(early, 1_000);
+			replacement.release();
+			await Promise.all([leading, late, early]);
+			expect(answer).toBe(tree.rootFile);
+		} finally {
+			earlyProbe.resolve(false);
+			first.release();
+			replacement.release();
+			churn.mockRestore();
+		}
+	}, 30_000);
+
+	it("delivers a message to a subagent another thread ran that just ended, however long the re-scan its end started takes", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-thread-slow-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		const siblingFile = await writeTranscript(path.dirname(tree.laneFile), "Sibling", tree.dir);
+		const sibling = await holdLeaseFromAnotherThread(siblingFile);
+		try {
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		} finally {
+			sibling.release();
+		}
+		// No wait bound is left: only the name's own freed transcript can keep
+		// the send waiting for the re-scan.
+		setRosterLookupWaitForTests(0);
+		gated.hold();
+		try {
+			const started = gated.nextLoad();
+			const sending = executeSend(
+				{ registry, senderId: "Worker", sessionFileHint: tree.rootFile, storage: gated.storage },
+				{ to: "Sibling", message: "resume" },
+			);
+			await started;
+			gated.release();
+			const result = await sending;
+			expect(result.isError).toBeFalsy();
+			expect(revived).toEqual(["Sibling"]);
+		} finally {
+			setRosterLookupWaitForTests(undefined);
+			gated.release();
+			await waitForPersistedRosterRefresh(registry);
+		}
+	}, 30_000);
+
+	it("scans again for a stale call whose background re-scan failed", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-failed-join-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		const writer = await unrelatedWriter(tempDir, "Writer", tree.dir);
+		const listings = countRootListings(tree.rootFile);
+		try {
+			// A writer change starts a held re-scan, which fails when it loads.
+			writer.claimForWriting();
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			gated.failNextLoad();
+			// A restored ref going away makes the roster stale: the call joins
+			// the failing re-scan, then scans for itself.
+			expect(registry.unregister("Parked")).toBe(true);
+			expect(await unlessHeld(ensurePersistedRoster(registry, tree.rootFile, gated.storage))).toBe(tree.rootFile);
+			expect(listings.count()).toBe(1);
+			expect(registry.get("Parked")).toMatchObject({ status: "parked", session: null });
+		} finally {
+			listings.restore();
+			await writer.close();
+		}
+	}, 30_000);
+
+	it("looks once more only for a scan that ended in the registry it searches", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-lookup-other-registry-");
+		const tree = await buildTree(tempDir);
+		const otherRoot = await writeTranscript(tempDir.join("other"), "root", tree.dir);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		let looks = 0;
+		const found = await lookOnceMore(
+			registry,
+			async () => {
+				looks++;
+				// Another registry's scan ends while this look runs.
+				if (looks === 1) await ensurePersistedRoster(new AgentRegistry(), otherRoot);
+				return registry.get("Nobody");
+			},
+			{ sessionFile: tree.rootFile },
+		);
+		expect(found).toBeUndefined();
+		expect(looks).toBe(1);
+	}, 30_000);
+
 	it("delivers a message to a revived worker that just ended, sent while the re-scan its end started runs", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-refresh-revived-end-");
 		const tree = await buildTree(tempDir);

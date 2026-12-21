@@ -80,7 +80,7 @@ export async function executeSend(
 			// The recipient's ref is what delivery needs: a miss waits until the
 			// roster covers every writer change from before this send, so an
 			// agent that just ended is offered as parked.
-			await lookOnceMore(registry, () => registry.get(to), { sessionFile: sessionFileHint, storage });
+			await lookOnceMore(registry, () => registry.get(to), { sessionFile: sessionFileHint, storage, id: to });
 		}
 	}
 
