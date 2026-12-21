@@ -878,6 +878,43 @@ describe("a dropped session file", () => {
 		expect(fs.existsSync(sessionFile)).toBe(false);
 	});
 
+	it("deletes another session's file and leaves its own as it was: the file it expects, and its next turn appended with nothing read back", async () => {
+		const { manager, sessionDir, sessionFile } = await fileSession();
+		const other = SessionManager.create(path.dirname(sessionDir), sessionDir, new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		other.appendMessage(assistantMessage("another session's turn"));
+		await other.close();
+		const otherFile = other.getSessionFile();
+		if (!otherFile || otherFile === sessionFile) throw new Error("Expected another session's file");
+		const expected = manager.getExpectedFile();
+		const reads = SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0;
+
+		await manager.dropSession(otherFile);
+		const kept = { sessionFile: manager.getSessionFile(), expected: manager.getExpectedFile() === expected };
+		const next = await (async () => {
+			manager.appendMessage(userTurn("after the other session's drop"));
+			await manager.flush();
+		})().then(
+			() => "saved",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+
+		expect({
+			otherDeleted: !fs.existsSync(otherFile),
+			kept,
+			next,
+			reads: (SessionManager.historyFallbacks[WRITE_CONFLICT_READ] ?? 0) - reads,
+			turns: userTurnsOf((await reopen(sessionFile, sessionDir)).getBranch()),
+		}).toEqual({
+			otherDeleted: true,
+			kept: { sessionFile, expected: true },
+			next: "saved",
+			reads: 0,
+			turns: ["before", "after the other session's drop"],
+		});
+	});
+
 	it.each([
 		{
 			write: "a turn",
