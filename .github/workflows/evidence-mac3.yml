@@ -1,0 +1,84 @@
+# Rows 679, 680 and 681 on one Intel Mac, then row 681 in upstream's form. A push starts it, because GitHub
+# dispatches only a workflow file that ran before.
+name: evidence, three repaired tests on an Intel Mac
+
+on:
+  push:
+    branches: [legion/INFRA-8093-evidence-mac3]
+
+permissions:
+  contents: read
+
+# The tests run with passwordless sudo and could read the job's token.
+cache-mode: none
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tests:
+    name: three rows (macos-15-intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 200
+    env:
+      CARGO_TARGET_DIR: /Users/runner/target
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      NEXTEST_PROFILE: ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: kit
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 47a512a5c25d4f66869773b16810d4a9e0e6d358
+          path: fork
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 022f05f52cfd3a3806e356b32be47909061ff249
+          path: upstream
+          persist-credentials: false
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: Toolchains (each tree's channel, minimal profile)
+        run: |
+          for t in fork upstream; do
+            ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$t/rust-toolchain.toml" | head -n 1)
+            rustup toolchain install "$ch" --profile minimal --no-self-update
+            echo "$ch" > "$RUNNER_TEMP/$t.channel"
+          done
+      - name: Rows 679 and 680
+        if: ${{ !cancelled() }}
+        working-directory: fork
+        run: |
+          export RUSTUP_TOOLCHAIN=$(cat "$RUNNER_TEMP/fork.channel")
+          rc=0
+          cargo nextest run -p omp-shell -p omp-vfs --lib --no-fail-fast --retries 0 --success-output final -E '(package(omp-shell) & test(/^shell::tests::session::(finished|cancelled)_run_cleanup_keeps_queued_runs_abort_token$/)) | (package(omp-vfs) & test(/^fifo::tests::(a_look_takes_an_open_whose_helper_was_left_asleep|a_drop_leaves_a_helper_the_look_could_not_wake|a_drop_closes_an_open_the_caller_never_took)$/))' 2>&1 | tee "$RUNNER_TEMP/ab.log" || rc=$?
+          echo "EVIDENCE rows 679 and 680, $(git rev-parse HEAD): exit=$rc, $(grep -E '^ *Summary' "$RUNNER_TEMP/ab.log")"
+          [ "$rc" = 0 ] && grep -qE '5 tests run: 5 passed' "$RUNNER_TEMP/ab.log"
+      - name: Row 681, the repaired test and the old one
+        if: ${{ !cancelled() }}
+        working-directory: fork
+        run: |
+          export RUSTUP_TOOLCHAIN=$(cat "$RUNNER_TEMP/fork.channel")
+          bash ../kit/.github/evidence-mac3/r681.sh
+      - name: Row 681 in upstream's form
+        if: ${{ !cancelled() }}
+        working-directory: upstream
+        run: |
+          rm -rf "$CARGO_TARGET_DIR"
+          export RUSTUP_TOOLCHAIN=$(cat "$RUNNER_TEMP/upstream.channel")
+          git apply ../kit/.github/evidence-mac3/r681-up.patch
+          cargo nextest run -p omp-shell --test zle_pty --no-run
+          passed=0
+          for n in 1 2 3; do
+            rc=0
+            cargo nextest run -p omp-shell --test zle_pty -E 'test(=vared_in_a_zpty_command_edits_on_the_pty)' --retries 0 --success-output final || rc=$?
+            echo "EVIDENCE r681 upstream $n/3: exit=$rc"
+            [ "$rc" = 0 ] && passed=$((passed + 1))
+          done
+          [ "$passed" = 3 ]
