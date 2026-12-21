@@ -10,6 +10,7 @@
  * oracles find in the recorded markers. `RESUME_SAME_CASES` and `RESUME_SAME_MEMORY` pick the cases (comma lists).
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, spyOn, vi } from "bun:test";
+import * as path from "node:path";
 import { type ExtensionFactory, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import type { MemoryTranscriptQuery } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
@@ -85,6 +86,7 @@ import {
 	foldedCardsReducer,
 	FullReadStorage,
 	type NewestCompaction,
+	PLUGIN_ROWS_SKIPPED,
 	registerFoldedCards,
 	REOPEN_IDS,
 	RESUME_EXTENSIONS,
@@ -246,6 +248,35 @@ function openReaders(
 	return readers;
 }
 
+/**
+ * The answers of the readers that fenced at open (`fenced`: each one's fence message, by its name), each as its caller
+ * ends with it: read again after the history load its fence starts. They are read on a second partial open of the
+ * session as it stands, so that the open whose request and retain are compared stays partial through them.
+ */
+async function answersAfterLoad(
+	session: PodSession,
+	hindsight: boolean,
+	fenced: ReadonlyMap<string, string>,
+): Promise<Record<string, unknown>> {
+	using dir = TempDir.createSync("@omp-resume-same-at-open-");
+	const file = path.join(dir.path(), path.basename(session.file));
+	await Bun.write(file, Bun.file(session.file));
+	const second = await SessionManager.open(file, dir.path(), new FileSessionStorage(), { suppressBreadcrumb: true });
+	try {
+		expect(second.isHistoryLoaded()).toBe(false);
+		const answers: Record<string, unknown> = {};
+		for (const [name, read] of openReaders(second, session, hindsight)) {
+			const reason = fenced.get(name);
+			if (reason === undefined) continue;
+			await second.loadHistory(reason);
+			answers[name] = await read();
+		}
+		return answers;
+	} finally {
+		await second.close();
+	}
+}
+
 /** The cost of a read past the bound: the bytes before the open's cut, which the history load reads. */
 async function bytesBeforeCut(file: string, session: PodSession): Promise<number> {
 	const text = await Bun.file(file).text();
@@ -369,29 +400,38 @@ function boundedLoad(session: PodSession, newest: NewestCompaction) {
 }
 
 /**
- * `text` with each mint of a reopen (`REOPEN_IDS` on) named by the order it first appears in `text` (`<minted 1>`,
- * `<minted 2>`, …), the two opens minting at their own pace: a reference keeps which minted entry it names. A mint is
- * a minted uuid (`deterministic` counts in its tail) or the eight-hex id taken from one; both forms of one mint take one
- * number. pi-envoy's client instance id, which each process draws at random and no session holds before it, becomes
- * `<this process>`.
+ * The normalization of every compared output of one open: each mint of the reopen (`REOPEN_IDS` on) named through one
+ * mapping the open's outputs share. An entry the open wrote is named by its place among the open's writes (`written`,
+ * its ids in file order: `<written 1>`, `<written 2>`, …); any other mint by the order it first appears across the
+ * outputs, in the order they are named (`<minted 1>`, …). The two opens mint at their own pace, so their ids differ;
+ * which entry or mint a reference names, in any output of the open, must not. A mint is a minted uuid (`deterministic`
+ * counts in its tail) or the eight-hex id taken from one; both forms of one mint take one name. pi-envoy's client
+ * instance id, which each process draws at random and no session holds before it, becomes `<this process>`.
  */
-function minted(text: string): string {
+function openMints(written: readonly string[]): (text: string) => string {
+	const names = new Map(written.map((id, index) => [id, `written ${index + 1}`]));
+	let others = 0;
 	// The instance id first, and a minted id only as a whole token: a random id may hold a minted id's digits.
-	const names = new Map<string, string>();
-	return text
-		.replaceAll(/(client_instance_id\\*":\\*")[0-9a-f]{32}/g, "$1<this process>")
-		.replaceAll(
-			/00000000-0000-4000-8000-0000(0010[0-9a-f]{4})(?![0-9a-f])|(?<![0-9a-f])(0010[0-9a-f]{4})(?![0-9a-f])/g,
-			(_match, inUuid: string | undefined, id: string | undefined) => {
-				const mint = (inUuid ?? id)!;
-				let name = names.get(mint);
-				if (name === undefined) {
-					name = `minted ${names.size + 1}`;
-					names.set(mint, name);
-				}
-				return inUuid === undefined ? `<${name}>` : `<${name} as a uuid>`;
-			},
-		);
+	return text =>
+		text
+			.replaceAll(/(client_instance_id\\*":\\*")[0-9a-f]{32}/g, "$1<this process>")
+			.replaceAll(
+				/00000000-0000-4000-8000-0000(0010[0-9a-f]{4})(?![0-9a-f])|(?<![0-9a-f])(0010[0-9a-f]{4})(?![0-9a-f])/g,
+				(_match, inUuid: string | undefined, id: string | undefined) => {
+					const mint = (inUuid ?? id)!;
+					let name = names.get(mint);
+					if (name === undefined) {
+						name = `minted ${++others}`;
+						names.set(mint, name);
+					}
+					return inUuid === undefined ? `<${name}>` : `<${name} as a uuid>`;
+				},
+			);
+}
+
+/** The ids of the entries a reopen wrote (`REOPEN_IDS` on), in file order. */
+function writtenByReopen(entries: readonly SessionEntry[]): string[] {
+	return entries.filter(entry => /^0010[0-9a-f]{4}$/.test(entry.id)).map(entry => entry.id);
 }
 
 describe("the normalization of ids a reopen mints", () => {
@@ -401,17 +441,17 @@ describe("the normalization of ids a reopen mints", () => {
 			JSON.stringify({ client_instance_id: id }),
 			JSON.stringify({ body: JSON.stringify({ client_instance_id: id }) }),
 		];
-		expect(records("03249e0de357ed9e30010abcd3a251d9").map(minted)).toEqual(
-			records("03249e0de357ed9e3ffffffff3a251d9").map(minted),
+		expect(records("03249e0de357ed9e30010abcd3a251d9").map(openMints([]))).toEqual(
+			records("03249e0de357ed9e3ffffffff3a251d9").map(openMints([])),
 		);
-		expect(minted(JSON.stringify({ id: "0010abcd", parentId: "00100fff" }))).toBe(
+		expect(openMints([])(JSON.stringify({ id: "0010abcd", parentId: "00100fff" }))).toBe(
 			JSON.stringify({ id: "<minted 1>", parentId: "<minted 2>" }),
 		);
 	});
 
 	// Each open mints at its own pace, so the ids differ between the opens; which minted entry a reference names must not.
 	it("keeps which minted entry each reference names, whatever ids the open minted", () => {
-		const record = (id: string, parentId: string) => minted(JSON.stringify({ id, parentId }));
+		const record = (id: string, parentId: string) => openMints([])(JSON.stringify({ id, parentId }));
 		expect(record("0010abcd", "0010abcd")).toBe(record("00100fff", "00100fff"));
 		expect(record("0010abcd", "00100fff")).toBe(record("00100001", "00100002"));
 		expect(record("0010abcd", "0010abcd")).not.toBe(record("0010abcd", "00100fff"));
@@ -420,9 +460,37 @@ describe("the normalization of ids a reopen mints", () => {
 	// A minted uuid (an epoch, a request id) carries its mint's counter in its tail, as the entry id of that mint does.
 	it("names a minted uuid by its mint, as the id of the same mint", () => {
 		const uuid = (counter: string) => `00000000-0000-4000-8000-0000${counter}`;
-		const record = (epoch: string, id: string) => minted(JSON.stringify({ epoch, id }));
+		const record = (epoch: string, id: string) => openMints([])(JSON.stringify({ epoch, id }));
 		expect(record(uuid("00100003"), "00100003")).toBe(record(uuid("00100004"), "00100004"));
 		expect(record(uuid("00100003"), "00100003")).not.toBe(record(uuid("00100003"), "00100004"));
+	});
+
+	// The outputs of one open are compared one by one, so a later output naming another mint than the one an earlier
+	// output showed must differ, not start its names over.
+	it("keeps which mint a later output names, across the outputs of one open", () => {
+		const outputs = (written: readonly string[], shown: readonly [string, string], later: string) => {
+			const name = openMints(written);
+			return [name(JSON.stringify({ entries: shown })), name(JSON.stringify({ parentId: later }))];
+		};
+		expect(outputs([], ["00100001", "00100002"], "00100001")).not.toEqual(
+			outputs([], ["00100001", "00100002"], "00100002"),
+		);
+		expect(outputs([], ["00100001", "00100002"], "00100002")).toEqual(
+			outputs([], ["00100005", "00100009"], "00100009"),
+		);
+		expect(outputs(["00100001", "00100002"], ["00100001", "00100002"], "00100001")).not.toEqual(
+			outputs(["00100005", "00100009"], ["00100005", "00100009"], "00100009"),
+		);
+		expect(outputs(["00100001", "00100002"], ["00100001", "00100002"], "00100002")).toEqual(
+			outputs(["00100005", "00100009"], ["00100005", "00100009"], "00100009"),
+		);
+	});
+
+	// An entry the open wrote is named by its place among the open's writes, wherever an output first shows it.
+	it("names an entry the open wrote by its place among the open's writes", () => {
+		const output = (written: readonly string[], parentId: string) => openMints(written)(JSON.stringify({ parentId }));
+		expect(output(["00100001", "00100002"], "00100002")).toBe(JSON.stringify({ parentId: "<written 2>" }));
+		expect(output(["00100001", "00100002"], "00100002")).not.toBe(output(["00100005", "00100009"], "00100005"));
 	});
 });
 
@@ -485,216 +553,239 @@ describe("a partial resume gives the model and each reader what a full resume gi
 
 	for (const item of CASES.filter(candidate => !PICKED || PICKED.includes(candidate.name))) {
 		for (const memory of MEMORY) {
-			it(`on a generated session where ${item.name}, memory ${memory}`, async () => {
-				// The case compares pi-envoy's and pi-legion's reducers and hooks: without the plugins those parts pass empty.
-				if (pluginReducers.length === 0) {
-					throw new Error(
-						"OMP_TEST_RESUME_EXTENSIONS names no plugins: set it to pi-envoy's and pi-legion's extensions",
-					);
-				}
-				using dir = TempDir.createSync("@omp-resume-same-");
-				registerFoldedCards();
-				registerPodRules();
-				const suffix = `${item.name.replaceAll(" ", "-")}.${memory}`;
-				const cards = { ...foldedCardsReducer, id: `fixture.resume-same.cards.${suffix}` };
-				const branchTime = { ...branchTimeReducer, id: `fixture.resume-same.branch-time.${suffix}` };
-				const counter = { ...counterReducer, id: `fixture.resume-same.counter.${suffix}` };
-				// The counter tool rebuilds its state from its own results at session start, as its reducer folds them.
-				const extension: ExtensionFactory = pi => {
-					pi.registerSessionReducer(cards);
-					pi.registerSessionReducer(branchTime);
-					pi.registerSessionReducer(counter);
-					pi.registerTool({
-						name: COUNTER_TOOL,
-						label: "Counter",
-						description: "Counts",
-						parameters: type({}),
-						execute: async () => ({ content: [{ type: "text", text: "counted" }], details: { count: 0 } }),
-					});
-					pi.on("session_start", (_event, ctx) => {
-						ctx.sessionManager.readReducer(counter);
-						ctx.sessionManager.readReducer(cards);
-					});
-				};
-				await loadExtensionFromFactory(extension, dir.path(), new EventBus(), new ExtensionRuntime());
-				const undo = deterministic();
-				const builds = watchRecordBuilds();
-				let session: PodSession;
-				const files: string[] = [];
-				try {
-					session = await generatePodSession(dir.path(), item.newest, { copyAfterCut: item.copyAfterCut });
-					files.push(session.file);
-					if (item.fork === "many origins") session = await forkPodSession(dir.path(), session);
-					if (item.fork === "few origins") session = await smallForkPodSession(dir.path(), session);
-					if (session.file !== files[0]) files.push(session.file);
-				} finally {
-					undo();
-				}
-				// Every record built from every entry after a refused `exact`, at the compaction the session wrote it.
-				const rebuilt = builds.decided(await Promise.all(files.map(storedEntries)));
-				expect(rebuilt.refused).toEqual([]);
-				// A partial open holds of the keyed rule only what the newest record carries: the newest record of each
-				// key in force at its build, as a fold of every entry before its cut finds them, alpha's ended by its
-				// newest record.
-				const stored = await storedEntries(session.file);
-				const newestRecord = recordOf(session, stored);
-				expect(newestRecord.record).toBeDefined();
-				const carried = newestRecord.record!.carried.map(item => item.entry);
-				expect(keyedInForce(carried, newestRecord.record!.builtAt)).toEqual(
-					keyedInForce(stored.slice(0, newestRecord.cut), newestRecord.record!.builtAt),
-				);
-				// The small fork branches before alpha's ending record, so alpha stays in force there.
-				expect(Object.keys(keyedInForce(carried, newestRecord.record!.builtAt))).toEqual(
-					item.fork === "few origins" ? ["alpha", "beta", "gamma"] : ["beta", "gamma"],
-				);
-				const bytes = await Bun.file(session.file).bytes();
-				const cutBytes = await bytesBeforeCut(session.file, session);
-				const answers: string[] = [];
-				const later: string[] = [];
-				const requests: string[] = [];
-				const hookEffects: string[] = [];
-				const retains: string[] = [];
-				const listener: string[] = [];
-				const posted: string[] = [];
-				let deferred: string[] = [];
-				for (const full of [false, true]) {
-					await Bun.write(session.file, full ? withoutResumeRecords(bytes) : bytes);
-					await removeSessionArtifacts(session.file);
-					if (services) services.requests.length = 0;
-					const reset = deterministic(REOPEN_IDS);
-					setSystemTime(new Date(session.endedAt + 60_000));
-					const opened = await openPodSession(
-						session.file,
-						dir.path(),
-						full ? new FullReadStorage() : new FileSessionStorage(),
-						{
-							memory,
-							extensions: [extension],
-							services,
-						},
-					);
-					const { manager, ledger } = opened;
-					try {
-						expect(opened.path).toBe(full ? "full" : "partial");
-						// Read whole by design: a newest compaction the model cannot replay, or a first usage read past the bound.
-						expect(manager.isHistoryLoaded()).toBe(
-							full || item.newest === "unreplayable" || item.loadsAtOpen === true,
+			const title = `on a generated session where ${item.name}, memory ${memory}`;
+			// Without the plugins the case checks the core rows alone, and the run's report names the plugins' as skipped.
+			if (RESUME_EXTENSIONS.length === 0) it.skip(`${title}: ${PLUGIN_ROWS_SKIPPED}`, () => {});
+			it(
+				title,
+				async () => {
+					if (RESUME_EXTENSIONS.length > 0 && pluginReducers.length === 0) {
+						throw new Error(
+							"The plugins OMP_TEST_RESUME_EXTENSIONS names registered no reducer: their rows would compare nothing",
 						);
-						ledger.enter("hooks");
-						const effects = watchSessionStart(opened.session, ledger, services);
-						const errors: unknown[] = [];
-						await initializeExtensions(opened.session, {
-							reportSendError: (_action, error) => errors.push(error),
-							reportRuntimeError: error => errors.push(error),
-						});
-						expect(errors).toEqual([]);
-						const hooked = effects();
-						// The plugins' hooks are compared: a run without them would compare nothing of theirs.
-						expect(Object.keys(hooked).filter(file => /pi-(envoy|legion)\/extensions\//.test(file))).toHaveLength(
-							2,
-						);
-						hookEffects.push(minted(shown(hooked)));
-						ledger.enter("readers");
-						const facts = manager.readReducer(sessionFactsReducer);
-						const branch = manager.readReducer(branchFactsReducer);
-						const leaf = manager.getLeafEntry();
-						const at = {
-							context: manager.buildSessionContext({ model: opened.session.model }),
-							messages: opened.session.messages,
-							model: `${opened.session.model!.provider}/${opened.session.model!.id}`,
-							thinkingLevel: opened.session.thinkingLevel ?? null,
-							todoPhases: opened.session.getTodoPhases(),
-							checkpoint: opened.session.getCheckpointState() ?? null,
-							completedRewind: opened.session.getLastCompletedRewind() ?? null,
-							credentialPins: [...manager.getCredentialPins()],
-							injectedTtsrRules: manager.getInjectedTtsrRules(),
-							assignedRole: manager.getLastModelChangeRole({ skipEphemeral: true }) ?? null,
-							sessionInit: full
-								? extractSessionInit(manager.getEntries())
-								: extractSessionInit(facts.sessionInit ? [facts.sessionInit] : []),
-							modelCandidates:
-								(full ? readModelCandidatesEntry(manager.getBranch()) : branch.modelCandidates) ?? null,
-							transfer: (full ? lastSessionTransfer(manager.getEntries()) : facts.transfer) ?? null,
-							title: manager.getSessionName() ?? null,
-							leaf: leaf ? { ...leaf } : null,
-							userTurns: full
-								? countUserTurns(manager)
-								: manager.readReducer(memoryTranscriptReducer, {}).userTurns,
-							foldedCards: manager.readReducer(cards),
-							counter: manager.readReducer(counter),
-							newestTimeOnPath: full
-								? branchTimesInWindow(branchTimesFullRead(manager.getBranch()), Date.now()).get("after-cut")
-								: manager.readReducer(branchTime).get("after-cut"),
-						};
-						const readers: Record<string, unknown> = {};
-						let loadMs = 0;
-						for (const [name, read] of openReaders(manager, session, memory === "hindsight")) {
-							try {
-								readers[name] = await read();
-							} catch (error) {
-								if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-								// The answer a caller ends with at open: after the history load its fence starts.
-								if (!full) deferred.push(name);
-								const started = performance.now();
-								await manager.loadHistory(error.message);
-								loadMs += Math.round(performance.now() - started);
-								readers[name] = await read();
-							}
-						}
-						answers.push(minted(shown({ at, readers })));
-						ledger.enter("first request");
-						await opened.session.prompt("the next request");
-						expect(opened.requests).toHaveLength(1);
-						requests.push(minted(shown(opened.requests[0])));
-						if (memory === "hindsight") {
-							ledger.enter("retain");
-							const state = opened.session.getHindsightSessionState();
-							expect(state).toBeDefined();
-							await state!.maybeRetainOnAgentEnd();
-							expect(opened.bank!.requests.length).toBeGreaterThan(0);
-							retains.push(minted(shown(opened.bank!.requests)));
-						}
-						ledger.enter("readers after the loads they start");
-						const loaded: Record<string, unknown> = {};
-						const started = performance.now();
-						for (const [name, read] of openReaders(manager, session, memory === "hindsight")) {
-							if (deferred.includes(name)) loaded[name] = await manager.withHistory(read);
-						}
-						const usage = await manager.withHistory(() => manager.getUsageStatistics());
-						loadMs += Math.round(performance.now() - started);
-						await manager.flush();
-						// The base's reader over every entry the session holds now, the turn's included.
-						expect(usage).toEqual(baseUsageTotals(await storedEntries(session.file)));
-						later.push(minted(shown({ loaded, usage })));
-						ledger.close();
-						if (services) listener.push(shown(services.requests.map(({ method, path }) => `${method} ${path}`)));
-						if (full) {
-							expect(ledger.reads.map(read => read.operation)).toEqual([]);
-						} else {
-							const decided = await decideReads(session.file, ledger.reads, {
-								hindsight: memory === "hindsight",
-								boundedLoad: boundedLoad(session, item.newest),
-							});
-							expect(decided.refused).toEqual([]);
-							for (const read of decided.allowed)
-								posted.push(`${read} / ${cutBytes} bytes before the cut / ${loadMs} ms`);
-						}
-					} finally {
-						await opened.close();
-						reset();
 					}
-					deferred = [...deferred];
-				}
-				console.log(
-					`resume same ${item.name}, memory ${memory}: ${JSON.stringify({ heldShape: session.heldShape, rebuilds: rebuilt.allowed, deferred, readsPastTheBound: posted })}`,
-				);
-				expect(hookEffects[0]).toBe(hookEffects[1]);
-				expect(answers[0]).toBe(answers[1]);
-				expect(requests[0]).toBe(requests[1]);
-				expect(retains[0]).toBe(retains[1]);
-				expect(later[0]).toBe(later[1]);
-				expect(listener[0]).toBe(listener[1]);
-			}, 300_000);
+					using dir = TempDir.createSync("@omp-resume-same-");
+					registerFoldedCards();
+					registerPodRules();
+					const suffix = `${item.name.replaceAll(" ", "-")}.${memory}`;
+					const cards = { ...foldedCardsReducer, id: `fixture.resume-same.cards.${suffix}` };
+					const branchTime = { ...branchTimeReducer, id: `fixture.resume-same.branch-time.${suffix}` };
+					const counter = { ...counterReducer, id: `fixture.resume-same.counter.${suffix}` };
+					// The counter tool rebuilds its state from its own results at session start, as its reducer folds them.
+					const extension: ExtensionFactory = pi => {
+						pi.registerSessionReducer(cards);
+						pi.registerSessionReducer(branchTime);
+						pi.registerSessionReducer(counter);
+						pi.registerTool({
+							name: COUNTER_TOOL,
+							label: "Counter",
+							description: "Counts",
+							parameters: type({}),
+							execute: async () => ({ content: [{ type: "text", text: "counted" }], details: { count: 0 } }),
+						});
+						pi.on("session_start", (_event, ctx) => {
+							ctx.sessionManager.readReducer(counter);
+							ctx.sessionManager.readReducer(cards);
+						});
+					};
+					await loadExtensionFromFactory(extension, dir.path(), new EventBus(), new ExtensionRuntime());
+					const undo = deterministic();
+					const builds = watchRecordBuilds();
+					let session: PodSession;
+					const files: string[] = [];
+					try {
+						session = await generatePodSession(dir.path(), item.newest, { copyAfterCut: item.copyAfterCut });
+						files.push(session.file);
+						if (item.fork === "many origins") session = await forkPodSession(dir.path(), session);
+						if (item.fork === "few origins") session = await smallForkPodSession(dir.path(), session);
+						if (session.file !== files[0]) files.push(session.file);
+					} finally {
+						undo();
+					}
+					// Every record built from every entry after a refused `exact`, at the compaction the session wrote it.
+					const rebuilt = builds.decided(await Promise.all(files.map(storedEntries)));
+					expect(rebuilt.refused).toEqual([]);
+					// A partial open holds of the keyed rule only what the newest record carries: the newest record of each
+					// key in force at its build, as a fold of every entry before its cut finds them, alpha's ended by its
+					// newest record.
+					const stored = await storedEntries(session.file);
+					const newestRecord = recordOf(session, stored);
+					expect(newestRecord.record).toBeDefined();
+					const carried = newestRecord.record!.carried.map(item => item.entry);
+					expect(keyedInForce(carried, newestRecord.record!.builtAt)).toEqual(
+						keyedInForce(stored.slice(0, newestRecord.cut), newestRecord.record!.builtAt),
+					);
+					// The small fork branches before alpha's ending record, so alpha stays in force there.
+					expect(Object.keys(keyedInForce(carried, newestRecord.record!.builtAt))).toEqual(
+						item.fork === "few origins" ? ["alpha", "beta", "gamma"] : ["beta", "gamma"],
+					);
+					const bytes = await Bun.file(session.file).bytes();
+					const cutBytes = await bytesBeforeCut(session.file, session);
+					const answers: string[] = [];
+					const later: string[] = [];
+					const requests: string[] = [];
+					const hookEffects: string[] = [];
+					const retains: string[] = [];
+					const listener: string[] = [];
+					const posted: string[] = [];
+					let deferred: string[] = [];
+					for (const full of [false, true]) {
+						await Bun.write(session.file, full ? withoutResumeRecords(bytes) : bytes);
+						await removeSessionArtifacts(session.file);
+						if (services) services.requests.length = 0;
+						const reset = deterministic(REOPEN_IDS);
+						setSystemTime(new Date(session.endedAt + 60_000));
+						const opened = await openPodSession(
+							session.file,
+							dir.path(),
+							full ? new FullReadStorage() : new FileSessionStorage(),
+							{
+								memory,
+								extensions: [extension],
+								services,
+							},
+						);
+						const { manager, ledger } = opened;
+						// Each output of the open as it was at its point, named once the open's writes are known.
+						const outputs: [into: string[], text: string][] = [];
+						try {
+							expect(opened.path).toBe(full ? "full" : "partial");
+							// Read whole by design: a newest compaction the model cannot replay, or a first usage read past the bound.
+							expect(manager.isHistoryLoaded()).toBe(
+								full || item.newest === "unreplayable" || item.loadsAtOpen === true,
+							);
+							ledger.enter("hooks");
+							const effects = watchSessionStart(opened.session, ledger, services);
+							const errors: unknown[] = [];
+							await initializeExtensions(opened.session, {
+								reportSendError: (_action, error) => errors.push(error),
+								reportRuntimeError: error => errors.push(error),
+							});
+							expect(errors).toEqual([]);
+							const hooked = effects();
+							// The plugins' hooks are compared where the plugins are named: a run without them would compare nothing of theirs.
+							if (RESUME_EXTENSIONS.length > 0) {
+								expect(
+									Object.keys(hooked).filter(file => /pi-(envoy|legion)\/extensions\//.test(file)),
+								).toHaveLength(2);
+							}
+							outputs.push([hookEffects, shown(hooked)]);
+							ledger.enter("readers");
+							const facts = manager.readReducer(sessionFactsReducer);
+							const branch = manager.readReducer(branchFactsReducer);
+							const leaf = manager.getLeafEntry();
+							const at = {
+								context: manager.buildSessionContext({ model: opened.session.model }),
+								messages: opened.session.messages,
+								model: `${opened.session.model!.provider}/${opened.session.model!.id}`,
+								thinkingLevel: opened.session.thinkingLevel ?? null,
+								todoPhases: opened.session.getTodoPhases(),
+								checkpoint: opened.session.getCheckpointState() ?? null,
+								completedRewind: opened.session.getLastCompletedRewind() ?? null,
+								credentialPins: [...manager.getCredentialPins()],
+								injectedTtsrRules: manager.getInjectedTtsrRules(),
+								assignedRole: manager.getLastModelChangeRole({ skipEphemeral: true }) ?? null,
+								sessionInit: full
+									? extractSessionInit(manager.getEntries())
+									: extractSessionInit(facts.sessionInit ? [facts.sessionInit] : []),
+								modelCandidates:
+									(full ? readModelCandidatesEntry(manager.getBranch()) : branch.modelCandidates) ?? null,
+								transfer: (full ? lastSessionTransfer(manager.getEntries()) : facts.transfer) ?? null,
+								title: manager.getSessionName() ?? null,
+								leaf: leaf ? { ...leaf } : null,
+								userTurns: full
+									? countUserTurns(manager)
+									: manager.readReducer(memoryTranscriptReducer, {}).userTurns,
+								foldedCards: manager.readReducer(cards),
+								counter: manager.readReducer(counter),
+								newestTimeOnPath: full
+									? branchTimesInWindow(branchTimesFullRead(manager.getBranch()), Date.now()).get("after-cut")
+									: manager.readReducer(branchTime).get("after-cut"),
+							};
+							const readers: Record<string, unknown> = {};
+							const fenced = new Map<string, string>();
+							let loadMs = 0;
+							for (const [name, read] of openReaders(manager, session, memory === "hindsight")) {
+								try {
+									readers[name] = await read();
+								} catch (error) {
+									if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+									// The reader keeps its place among the answers; its answer is the one its caller ends with.
+									readers[name] = null;
+									fenced.set(name, error.message);
+									if (!full) deferred.push(name);
+								}
+							}
+							if (fenced.size > 0) {
+								await manager.flush();
+								const started = performance.now();
+								Object.assign(readers, await answersAfterLoad(session, memory === "hindsight", fenced));
+								loadMs += Math.round(performance.now() - started);
+							}
+							// The first request and the retain run on the open as the product leaves it, never on one these reads loaded.
+							expect(manager.isHistoryLoaded()).toBe(
+								full || item.newest === "unreplayable" || item.loadsAtOpen === true,
+							);
+							outputs.push([answers, shown({ at, readers })]);
+							ledger.enter("first request");
+							await opened.session.prompt("the next request");
+							expect(opened.requests).toHaveLength(1);
+							outputs.push([requests, shown(opened.requests[0])]);
+							if (memory === "hindsight") {
+								ledger.enter("retain");
+								const state = opened.session.getHindsightSessionState();
+								expect(state).toBeDefined();
+								await state!.maybeRetainOnAgentEnd();
+								expect(opened.bank!.requests.length).toBeGreaterThan(0);
+								outputs.push([retains, shown(opened.bank!.requests)]);
+							}
+							ledger.enter("readers after the loads they start");
+							const loaded: Record<string, unknown> = {};
+							const started = performance.now();
+							for (const [name, read] of openReaders(manager, session, memory === "hindsight")) {
+								if (deferred.includes(name)) loaded[name] = await manager.withHistory(read);
+							}
+							const usage = await manager.withHistory(() => manager.getUsageStatistics());
+							loadMs += Math.round(performance.now() - started);
+							await manager.flush();
+							// The base's reader over every entry the session holds now, the turn's included.
+							const stored = await storedEntries(session.file);
+							expect(usage).toEqual(baseUsageTotals(stored));
+							outputs.push([later, shown({ loaded, usage })]);
+							const naming = openMints(writtenByReopen(stored));
+							for (const [into, text] of outputs) into.push(naming(text));
+							ledger.close();
+							if (services)
+								listener.push(shown(services.requests.map(({ method, path }) => `${method} ${path}`)));
+							if (full) {
+								expect(ledger.reads.map(read => read.operation)).toEqual([]);
+							} else {
+								const decided = await decideReads(session.file, ledger.reads, {
+									hindsight: memory === "hindsight",
+									boundedLoad: boundedLoad(session, item.newest),
+								});
+								expect(decided.refused).toEqual([]);
+								for (const read of decided.allowed)
+									posted.push(`${read} / ${cutBytes} bytes before the cut / ${loadMs} ms`);
+							}
+						} finally {
+							await opened.close();
+							reset();
+						}
+						deferred = [...deferred];
+					}
+					console.log(
+						`resume same ${item.name}, memory ${memory}: ${JSON.stringify({ heldShape: session.heldShape, rebuilds: rebuilt.allowed, deferred, readsPastTheBound: posted })}`,
+					);
+					expect(hookEffects[0]).toBe(hookEffects[1]);
+					expect(answers[0]).toBe(answers[1]);
+					expect(requests[0]).toBe(requests[1]);
+					expect(retains[0]).toBe(retains[1]);
+					expect(later[0]).toBe(later[1]);
+					expect(listener[0]).toBe(listener[1]);
+				},
+				300_000,
+			);
 		}
 	}
 });

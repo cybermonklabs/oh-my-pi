@@ -123,6 +123,10 @@ const MiB = 1024 * KiB;
 /** Actual installed modules are optional inputs, not replaced with neutral fixture extensions. */
 export const RESUME_EXTENSIONS = (process.env.OMP_TEST_RESUME_EXTENSIONS ?? "").split(path.delimiter).filter(Boolean);
 
+/** What a run reports of the plugins' rows where `OMP_TEST_RESUME_EXTENSIONS` names no plugin. */
+export const PLUGIN_ROWS_SKIPPED =
+	"OMP_TEST_RESUME_EXTENSIONS names no plugin: the rows of pi-envoy's and pi-legion's reducers are not checked";
+
 /** Bind the same actual module declarations before building records that the SDK will admit later. */
 export async function declareResumeExtensions(dir: string): Promise<void> {
 	if (RESUME_EXTENSIONS.length === 0) return;

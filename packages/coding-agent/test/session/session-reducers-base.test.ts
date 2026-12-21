@@ -118,6 +118,7 @@ import {
 	deterministic,
 	FullReadStorage,
 	type NewestCompaction,
+	PLUGIN_ROWS_SKIPPED,
 	registerFoldedCards,
 	RESUME_EXTENSIONS,
 	user,
@@ -785,8 +786,8 @@ function pluginCases(readers: PluginReaders): BaseCase[] {
 }
 
 /**
- * Every case: the core reducers' and the plugins'. A core reducer no case names fails here, and so does a run without
- * the plugins, whose comparisons would otherwise pass empty.
+ * Every case: the core reducers' and, where `OMP_TEST_RESUME_EXTENSIONS` names the plugins, theirs. A core reducer no
+ * case names fails here, and so does a run whose named plugins gave no readers, whose comparisons would pass empty.
  */
 function allCases(): BaseCase[] {
 	const named = new Set(BASE_CASES.map(item => item.reducer.id));
@@ -795,8 +796,9 @@ function allCases(): BaseCase[] {
 			.map(([reducer]) => reducer.id)
 			.filter(id => !named.has(id)),
 	).toEqual([]);
+	if (RESUME_EXTENSIONS.length === 0) return [...BASE_CASES];
 	if (!plugins) {
-		throw new Error("OMP_TEST_RESUME_EXTENSIONS names no plugins: set it to pi-envoy's and pi-legion's extensions");
+		throw new Error("The plugins OMP_TEST_RESUME_EXTENSIONS names gave no readers: their rows would compare nothing");
 	}
 	return [...BASE_CASES, ...pluginCases(plugins)];
 }
@@ -932,69 +934,76 @@ async function differencesThroughManager(opened: SessionManager, view: View, ses
 
 describe("session reducers against the base's readers they replace", () => {
 	for (const item of CASES.filter(candidate => !PICKED || PICKED.includes(candidate.name))) {
-		it(`on the generated session where ${item.name}`, async () => {
-			using dir = TempDir.createSync("@omp-reducers-base-");
-			registerFoldedCards();
-			registerPodRules();
-			const undo = deterministic();
-			let session: PodSession;
-			try {
-				session = await generatePodSession(dir.path(), item.newest, {
-					copyAfterCut: item.fork === undefined && !item.rollover,
-					rollover: item.rollover,
-				});
-				if (item.fork === "many origins") session = await forkPodSession(dir.path(), session);
-				if (item.fork === "few origins") session = await smallForkPodSession(dir.path(), session);
-			} finally {
-				undo();
-			}
-			setSystemTime(new Date(session.endedAt + 60_000));
-			const manager = await SessionManager.open(session.file, dir.path(), new FullReadStorage(), {
-				suppressBreadcrumb: true,
-			});
-			const view: View = { all: [...manager.getEntries()], path: [...manager.getBranch()], now: Date.now() };
-			try {
-				const compactions = view.path.filter(
-					(entry): entry is CompactionEntry => entry.type === "compaction" && entry.resume !== undefined,
-				);
-				expect(compactions.length).toBeGreaterThan(0);
-				const results = compactions.map(entry => ({
-					entry,
-					...differencesAt(view, manager.getSessionId(), session, entry.id),
-				}));
-				expect(
-					results.flatMap(({ entry, differences }) => differences.map(text => `${entry.id}: ${text}`)),
-				).toEqual([]);
-				// Every compaction's record served the comparisons: none passes for want of a read.
-				expect(results.filter(({ compared }) => compared === 0).map(({ entry }) => entry.id)).toEqual([]);
-				if (item.rollover) {
-					// The product's writer wrote the newest compaction; its record keeps the request it recovers, over the
-					// 16 KiB a bound keeps whole, as a stub with the id and time of the base's newest rollover request.
-					const rollover = compactions.at(-1)!;
-					expect(rollover.id).toBe(session.newest);
-					expect(rollover.details).toMatchObject({ kind: "experimental-context-rollover" });
-					const state = decodeReducerState(rollover.resume!.reducers, modelContextReducer.id) as {
-						path: SessionEntry[];
-					};
-					const stubs = state.path.filter(
-						entry => entry.type === "custom" && entry.customType === "resume-rollover-request",
-					);
-					const request = rolloverRequestOf(view.path.slice(0, view.path.indexOf(rollover)));
-					if (!request) throw new Error("The rollover's branch holds no request a rollover takes");
-					expect(stubs.map(({ id, timestamp }) => ({ id, timestamp }))).toEqual([request]);
+		const title = `on the generated session where ${item.name}`;
+		// Without the plugins the case checks the core rows alone, and the run's report names the plugins' as skipped.
+		if (RESUME_EXTENSIONS.length === 0) it.skip(`${title}: ${PLUGIN_ROWS_SKIPPED}`, () => {});
+		it(
+			title,
+			async () => {
+				using dir = TempDir.createSync("@omp-reducers-base-");
+				registerFoldedCards();
+				registerPodRules();
+				const undo = deterministic();
+				let session: PodSession;
+				try {
+					session = await generatePodSession(dir.path(), item.newest, {
+						copyAfterCut: item.fork === undefined && !item.rollover,
+						rollover: item.rollover,
+					});
+					if (item.fork === "many origins") session = await forkPodSession(dir.path(), session);
+					if (item.fork === "few origins") session = await smallForkPodSession(dir.path(), session);
+				} finally {
+					undo();
 				}
-				// The base's readers read the whole-read manager's entries, whose older bodies it reads while open.
-				const opened = await SessionManager.open(session.file, dir.path(), new FileSessionStorage(), {
+				setSystemTime(new Date(session.endedAt + 60_000));
+				const manager = await SessionManager.open(session.file, dir.path(), new FullReadStorage(), {
 					suppressBreadcrumb: true,
 				});
+				const view: View = { all: [...manager.getEntries()], path: [...manager.getBranch()], now: Date.now() };
 				try {
-					expect(await differencesThroughManager(opened, view, session)).toEqual([]);
+					const compactions = view.path.filter(
+						(entry): entry is CompactionEntry => entry.type === "compaction" && entry.resume !== undefined,
+					);
+					expect(compactions.length).toBeGreaterThan(0);
+					const results = compactions.map(entry => ({
+						entry,
+						...differencesAt(view, manager.getSessionId(), session, entry.id),
+					}));
+					expect(
+						results.flatMap(({ entry, differences }) => differences.map(text => `${entry.id}: ${text}`)),
+					).toEqual([]);
+					// Every compaction's record served the comparisons: none passes for want of a read.
+					expect(results.filter(({ compared }) => compared === 0).map(({ entry }) => entry.id)).toEqual([]);
+					if (item.rollover) {
+						// The product's writer wrote the newest compaction; its record keeps the request it recovers, over the
+						// 16 KiB a bound keeps whole, as a stub with the id and time of the base's newest rollover request.
+						const rollover = compactions.at(-1)!;
+						expect(rollover.id).toBe(session.newest);
+						expect(rollover.details).toMatchObject({ kind: "experimental-context-rollover" });
+						const state = decodeReducerState(rollover.resume!.reducers, modelContextReducer.id) as {
+							path: SessionEntry[];
+						};
+						const stubs = state.path.filter(
+							entry => entry.type === "custom" && entry.customType === "resume-rollover-request",
+						);
+						const request = rolloverRequestOf(view.path.slice(0, view.path.indexOf(rollover)));
+						if (!request) throw new Error("The rollover's branch holds no request a rollover takes");
+						expect(stubs.map(({ id, timestamp }) => ({ id, timestamp }))).toEqual([request]);
+					}
+					// The base's readers read the whole-read manager's entries, whose older bodies it reads while open.
+					const opened = await SessionManager.open(session.file, dir.path(), new FileSessionStorage(), {
+						suppressBreadcrumb: true,
+					});
+					try {
+						expect(await differencesThroughManager(opened, view, session)).toEqual([]);
+					} finally {
+						await opened.close();
+					}
 				} finally {
-					await opened.close();
+					await manager.close();
 				}
-			} finally {
-				await manager.close();
-			}
-		}, 300_000);
+			},
+			300_000,
+		);
 	}
 });
