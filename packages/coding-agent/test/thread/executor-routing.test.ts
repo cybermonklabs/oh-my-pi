@@ -2065,10 +2065,12 @@ describe("subagent runs routed into pooled workers", () => {
 	it(
 		"settles a park whose dispose outlasts the thread-end bound with the failure naming the thread, and revives the agent once that thread ends",
 		async () => {
-			const { ref, file, home, lifecycle, parking } = await parkStalledPastBound("ParkPastBound");
+			const { ref, file, home, worker, lifecycle, parking } = await parkStalledPastBound("ParkPastBound");
 			const parked = await Promise.race([outcome(parking), Bun.sleep(3_000).then(() => "still waiting")]);
 			const parkError = ref.parkError;
 			const revived = await revivedHome(lifecycle, "ParkPastBound");
+			// The thread still ends, here rather than in the teardown, when the revive did not wait for it.
+			await worker.ended;
 
 			expect({ parked, parkError, revived, sessionFile: ref.sessionFile }).toEqual({
 				parked: "done",
@@ -2087,12 +2089,15 @@ describe("subagent runs routed into pooled workers", () => {
 	it(
 		"revives an agent asked for while its park still disposes, past that park's hand-off to the stopped thread, once the thread ends",
 		async () => {
-			const { ref, file, home, lifecycle, parking } = await parkStalledPastBound("ReviveDuringPark");
+			const { ref, file, home, worker, lifecycle, parking } = await parkStalledPastBound("ReviveDuringPark");
 			const queuedBeforeHandOff = ref.parkError === undefined;
 			const reviving = revivedHome(lifecycle, "ReviveDuringPark");
 			await parking;
+			const revived = await reviving;
+			// The thread still ends, here rather than in the teardown, when the revive did not wait for it.
+			await worker.ended;
 
-			expect({ queuedBeforeHandOff, revived: await reviving, sessionFile: ref.sessionFile }).toEqual({
+			expect({ queuedBeforeHandOff, revived, sessionFile: ref.sessionFile }).toEqual({
 				queuedBeforeHandOff: true,
 				revived: { home: expect.not.stringMatching(new RegExp(`^${home}$`)) },
 				sessionFile: file,
