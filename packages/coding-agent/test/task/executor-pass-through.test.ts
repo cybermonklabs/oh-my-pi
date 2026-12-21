@@ -1400,11 +1400,18 @@ function recordTranscriptWrites(storage: SessionStorage, root: string): () => st
 	return () => [...asked];
 }
 
-/** `entries` without session `<id>.jsonl` and its artifacts directory `<id>/`: what deleting that session removes. */
+/**
+ * `entries` without session `<id>.jsonl`, its artifacts directory `<id>/` and its publish lock's OS gate
+ * `.<id>.jsonl.lock.os`, which the delete removes with the file it guarded: what deleting that session removes.
+ */
 function withoutSession<T>(entries: Record<string, T>, id: string): Record<string, T> {
 	return Object.fromEntries(
 		Object.entries(entries).filter(
-			([file]) => file !== `${id}.jsonl` && file !== id && !file.startsWith(`${id}${path.sep}`),
+			([file]) =>
+				file !== `${id}.jsonl` &&
+				file !== `.${id}.jsonl.lock.os` &&
+				file !== id &&
+				!file.startsWith(`${id}${path.sep}`),
 		),
 	);
 }
