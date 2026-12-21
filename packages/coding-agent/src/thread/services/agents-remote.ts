@@ -120,6 +120,8 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 	readonly awaits: AgentAwaitsApi;
 	readonly #remote: RemoteObject<AgentRegistryProtocol>;
 	readonly #listeners: ForwardedListeners<[RegistryEvent]>;
+	/** Stops reporting this thread's writer changes to main ({@link Symbol.dispose}). */
+	readonly #stopWriterReports: () => void;
 	/**
 	 * Main keeps the persisted roster for every thread: a roster call here
 	 * answers from main's latch, and this thread never scans the tree. Set in
@@ -139,7 +141,12 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		};
 		// Main's roster cannot see this thread's journal leases: report each
 		// writer that stops or moves, once the lease is settled.
-		onSessionWriterRelease(() => remote.callSync("rosterWriterChanged"));
+		this.#stopWriterReports = onSessionWriterRelease(() => remote.callSync("rosterWriterChanged"));
+	}
+
+	/** Stops reporting this thread's journal writer changes to main. */
+	[Symbol.dispose](): void {
+		this.#stopWriterReports();
 	}
 
 	register(input: RegisterInput): AgentRef {

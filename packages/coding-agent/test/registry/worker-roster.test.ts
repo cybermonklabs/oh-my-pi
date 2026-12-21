@@ -21,7 +21,7 @@ import {
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
-import { serveRegistry } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
+import { MainSessionBridge, serveRegistry } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
 import type { AgentRegistryProtocol } from "@oh-my-pi/pi-coding-agent/thread/services/agents-protocol";
 import { RemoteAgentRegistry } from "@oh-my-pi/pi-coding-agent/thread/services/agents-remote";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -137,7 +137,7 @@ describe("a subagent worker's roster", () => {
 		await ensurePersistedRoster(main, rootFile);
 		const mainRoster = rosterIds(main);
 		expect(mainRoster.length).toBe(3_485);
-		const worker = workerProxyOf(main);
+		using worker = workerProxyOf(main);
 		const listings = countListings(rootFile.slice(0, -".jsonl".length));
 		try {
 			expect(await ensurePersistedRoster(worker, rootFile)).toBe(rootFile);
@@ -162,7 +162,7 @@ describe("a subagent worker's roster", () => {
 		} finally {
 			lease.release();
 		}
-		const worker = workerProxyOf(main);
+		using worker = workerProxyOf(main);
 		const found = await lookOnceMore(worker, () => worker.get("Sibling"), { sessionFile: rootFile });
 		expect(found?.sessionFile).toBe(siblingFile);
 	}, 30_000);
@@ -175,7 +175,8 @@ describe("a subagent worker's roster", () => {
 		const mainDefault = defaultSessionStorage();
 		setDefaultSessionStorage(new MemorySessionStorage());
 		try {
-			expect(await ensurePersistedRoster(workerProxyOf(main), siblingFile)).toBe(rootFile);
+			using worker = workerProxyOf(main);
+			expect(await ensurePersistedRoster(worker, siblingFile)).toBe(rootFile);
 		} finally {
 			setDefaultSessionStorage(mainDefault);
 		}
@@ -194,7 +195,7 @@ describe("a subagent worker's roster", () => {
 		fs.copyFileSync(template, freshFile);
 		const serve = serveRegistry({} as never) as unknown as Record<string, (target: AgentRegistry) => unknown>;
 		serve.rosterWriterChanged(main);
-		const worker = workerProxyOf(main);
+		using worker = workerProxyOf(main);
 		const found = await lookOnceMore(worker, () => worker.get("Fresh"), { sessionFile: rootFile });
 		expect(found?.sessionFile).toBe(freshFile);
 	}, 30_000);
@@ -204,7 +205,7 @@ describe("a subagent worker's roster", () => {
 		const dir = tempDir.path();
 		const file = await writeTranscript(dir, "Lane", dir);
 		const calls: string[] = [];
-		workerProxyOf(main, calls);
+		using _worker = workerProxyOf(main, calls);
 		const manager = await SessionManager.open(file, dir, new FileSessionStorage(), {
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
@@ -237,5 +238,55 @@ describe("a subagent worker's roster", () => {
 		} finally {
 			stop();
 		}
+	}, 30_000);
+
+	it("makes the main thread's roster old once a worker has exited, so a journal it never reported is found", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-exit-");
+		const dir = tempDir.path();
+		const rootFile = await writeTranscript(dir, "root", dir);
+		const template = await writeTranscript(path.join(dir, "template"), "T", dir);
+		await ensurePersistedRoster(main, rootFile);
+		// The worker took a new journal and died before it reported a release.
+		const freshFile = path.join(dir, "root", "Fresh.jsonl");
+		fs.mkdirSync(path.dirname(freshFile), { recursive: true });
+		fs.copyFileSync(template, freshFile);
+		const ended = Promise.withResolvers<void>();
+		new MainSessionBridge({ threadId: "w9", ended: ended.promise } as never).exit("killed");
+		ended.resolve();
+		await ended.promise;
+		const found = await lookOnceMore(main, () => main.get("Fresh"), { sessionFile: rootFile });
+		expect(found?.sessionFile).toBe(freshFile);
+	}, 30_000);
+
+	it("reports a worker journal writer that moves to another file", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-move-");
+		const dir = tempDir.path();
+		const file = await writeTranscript(dir, "Lane", dir);
+		const calls: string[] = [];
+		using _worker = workerProxyOf(main, calls);
+		const storage = new FileSessionStorage();
+		const manager = await SessionManager.open(file, dir, storage, { suppressBreadcrumb: true, throwIfMissing: true });
+		manager.claimForWriting();
+		const id = await readSessionHeaderId(file);
+		if (id === undefined) throw new Error("Expected a session id");
+		storage.retargetWriterClaim(id, path.join(dir, "Moved.jsonl"));
+		expect(calls.filter(method => method === "rosterWriterChanged").length).toBe(1);
+		await manager.close();
+		expect(calls.filter(method => method === "rosterWriterChanged").length).toBe(2);
+	}, 30_000);
+
+	it("stops reporting writer changes once a worker's registry proxy is disposed", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-dispose-");
+		const dir = tempDir.path();
+		const file = await writeTranscript(dir, "Lane", dir);
+		const calls: string[] = [];
+		workerProxyOf(main, calls)[Symbol.dispose]();
+		const manager = await SessionManager.open(file, dir, new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		manager.claimForWriting();
+		await manager.close();
+		expect(calls.filter(method => method === "rosterWriterChanged").length).toBe(0);
 	}, 30_000);
 });
