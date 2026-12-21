@@ -39,6 +39,7 @@ const METADATA: Record<string, true> = {
 	getSessionName: true,
 	getPersistenceFailure: true,
 	getLeafId: true,
+	getBranchSelectionVersion: true,
 	getHeader: true,
 	getTaskSiblingCandidate: true,
 };
@@ -136,6 +137,20 @@ describe("partial session entry-accessor census", () => {
 			["getBranch(old)", manager => manager.getBranch(fixture.olderRequest), true],
 			["getBranch(missing)", manager => manager.getBranch("not-in-the-file"), true],
 			["buildSessionContext(model)", manager => manager.buildSessionContext(), false],
+			// The history replay's bounded transcript emits messages only from an entry after the cut, yet its
+			// thinking level, models and compaction state still come from the whole branch.
+			[
+				"buildSessionContext(transcript from an entry after the cut)",
+				manager => {
+					const fromCut = manager.getBranchFromCut();
+					return manager.buildSessionContext({
+						transcript: true,
+						includeTranscriptEntryIds: true,
+						transcriptFromEntryId: fromCut[Math.floor(fromCut.length / 2)]?.id,
+					});
+				},
+				true,
+			],
 		);
 		const full = await SessionManager.open(fixture.file, dir.path(), new FullReadStorage(), {
 			suppressBreadcrumb: true,

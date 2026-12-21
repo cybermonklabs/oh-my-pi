@@ -182,6 +182,51 @@ describe("a subagent worker's roster", () => {
 		}
 	}, 30_000);
 
+	it("leaves a file a live session holds off the roster a worker reads from the main thread, and still lists a transcript of a store that keeps keys as given at a held path", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-liveness-");
+		const dir = tempDir.path();
+		const rootFile = await writeTranscript(path.join(dir, "files"), "root", dir);
+		const heldFile = await writeTranscript(path.join(dir, "files", "root"), "Held", dir);
+		const freeFile = await writeTranscript(path.join(dir, "files", "root"), "Free", dir);
+		const keyedRoot = await writeTranscript(path.join(dir, "keyed"), "root", dir);
+		const keyedFile = await writeTranscript(path.join(dir, "keyed", "root"), "Keyed", dir);
+		const keyed = new MemorySessionStorage();
+		for (const file of [keyedRoot, keyedFile]) keyed.writeTextSync(file, fs.readFileSync(file, "utf8"));
+		const leases = await Promise.all(
+			[heldFile, keyedFile].map(async file => {
+				const id = await readSessionHeaderId(file);
+				const lease = id === undefined ? null : tryAcquireSessionLease(id);
+				if (!lease) throw new Error(`Expected to take the lease of ${file}`);
+				return lease;
+			}),
+		);
+		const mainDefault = defaultSessionStorage();
+		setDefaultSessionStorage(new MemorySessionStorage());
+		try {
+			using worker = workerProxyOf(main);
+			const workerRoot = await ensurePersistedRoster(worker, rootFile);
+			const keyedRootFound = await ensurePersistedRoster(main, keyedRoot, keyed);
+			expect({
+				workerRoot,
+				keyedRootFound,
+				held: worker.get("Held"),
+				free: worker.get("Free")?.sessionFile,
+				keyed: main.get("Keyed")?.sessionFile,
+				liveness: [sessionJournalLiveness(heldFile), sessionJournalLiveness(keyedFile)],
+			}).toEqual({
+				workerRoot: rootFile,
+				keyedRootFound: keyedRoot,
+				held: undefined,
+				free: freeFile,
+				keyed: keyedFile,
+				liveness: ["elsewhere", "elsewhere"],
+			});
+		} finally {
+			setDefaultSessionStorage(mainDefault);
+			for (const lease of leases) lease.release();
+		}
+	}, 30_000);
+
 	it("finds a transcript a worker wrote after the main thread's last scan, once the worker reports its writer change", async () => {
 		using tempDir = TempDir.createSync("@omp-worker-roster-writer-");
 		const dir = tempDir.path();
