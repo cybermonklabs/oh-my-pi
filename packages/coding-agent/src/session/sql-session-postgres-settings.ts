@@ -669,10 +669,27 @@ const READ_BEGIN = `${READ_COMMITTED_BEGIN} READ ONLY`;
 /**
  * The opening the store sends as one simple query: the statements of
  * {@link PG_OPENING} joined with `"; "`, without each statement whose
- * parameter is not in `present`, and with `READ ONLY` for a read.
+ * parameter is not in `present`, and with `READ ONLY` for a read. With
+ * `capMs`, a write applies the lesser of that bound and the backend's own
+ * positive idle-in-transaction timeout default, before the work savepoint.
+ * A read ignores the cap.
  */
-export function pgOpening(mode: "write" | "read", present: ReadonlySet<string>): string {
+export function pgOpening(mode: "write" | "read", present: ReadonlySet<string>, capMs?: number): string {
 	const statements = PG_OPENING.filter(({ needs }) => needs === undefined || present.has(needs)).map(({ sql }) => sql);
-	if (mode === "read") statements[0] = READ_BEGIN;
+	if (mode === "read") {
+		statements[0] = READ_BEGIN;
+	} else if (capMs !== undefined) {
+		if (!Number.isSafeInteger(capMs) || capMs < 1) {
+			throw new Error(`pgOpening: capMs must be a positive safe integer in milliseconds (got ${capMs})`);
+		}
+		statements.splice(
+			-1,
+			0,
+			"SELECT pg_catalog.set_config('idle_in_transaction_session_timeout', CAST(CASE " +
+				`WHEN d.ms OPERATOR(pg_catalog.>) 0 AND d.ms OPERATOR(pg_catalog.<) ${capMs} THEN d.ms ELSE ${capMs} ` +
+				"END AS pg_catalog.text), true) FROM (SELECT CAST(s.reset_val AS pg_catalog.int8) AS ms " +
+				"FROM pg_catalog.pg_settings s WHERE s.name OPERATOR(pg_catalog.=) 'idle_in_transaction_session_timeout') d",
+		);
+	}
 	return statements.join("; ");
 }

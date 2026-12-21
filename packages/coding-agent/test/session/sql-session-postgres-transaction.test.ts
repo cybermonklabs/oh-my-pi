@@ -39,6 +39,9 @@ import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/sess
 import { SessionLeaseLostError, SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
+	postgresWriteIdleCapMs,
+	SESSION_LEASE_EXPIRY_MS,
+	SESSION_LEASE_HEARTBEAT_MS,
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
 	type SqlSessionStorageOptions,
@@ -287,6 +290,8 @@ interface FakePostgres {
 	readonly client: SqlSessionStorageClient;
 	readonly server: FakeServer;
 	readonly connections: Connection[];
+	/** Exact write openings of the stores this test opens on this fake. */
+	readonly writeOpenings: Set<string>;
 	/** Each `reserve()` call: the connection it reserved, or `"refused"`. */
 	readonly reserves: Array<number | "refused">;
 	/** Each call of the client's own `unsafe()` or `transaction()`. */
@@ -355,6 +360,12 @@ function answer(
 		);
 	}
 	if (sql === READ_ONLY_SETTINGS) return reply([{ ...server.readOnly }]);
+	// The fake backend's idle timeout default is zero, so set_config returns the specified cap as text.
+	const cap =
+		/^SELECT pg_catalog\.set_config\('idle_in_transaction_session_timeout', CAST\(CASE .* ELSE (\d+) END AS pg_catalog\.text\), true\) FROM /.exec(
+			sql,
+		)?.[1];
+	if (cap !== undefined) return reply([{ set_config: cap }]);
 	if (sql === READ_ONLY_CHECK) {
 		if (server.readOnly.setting === "on" && server.readOnly.reset_val === "on") {
 			throw Object.assign(new Error(`invalid input syntax for type integer: "${READ_ONLY_MARK}"`), {
@@ -824,6 +835,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		client,
 		server: state,
 		connections,
+		writeOpenings: new Set(),
 		reserves,
 		bare,
 		script: (...next) => {
@@ -876,6 +888,13 @@ function mentions(calls: unknown[][], text: string): boolean {
 
 const PRESENT: ReadonlySet<string> = new Set(PG_CONDITIONAL_PARAMETERS);
 const WRITE_OPENING = pgOpening("write", PRESENT);
+const DEFAULT_CAP = postgresWriteIdleCapMs({
+	expiryMs: SESSION_LEASE_EXPIRY_MS,
+	heartbeatMs: SESSION_LEASE_HEARTBEAT_MS,
+});
+const CLAIM_WRITE_OPENING = pgOpening("write", PRESENT, DEFAULT_CAP);
+const FAST_LEASE = { expiryMs: 2000, heartbeatMs: 20 };
+const HEARTBEAT_OPENING = pgOpening("write", PRESENT, postgresWriteIdleCapMs(FAST_LEASE));
 const READ_OPENING = pgOpening("read", PRESENT);
 const PROBE_OPENING = pgOpening("read", new Set());
 /** A title update's transaction. */
@@ -888,6 +907,8 @@ async function openStore(
 	fake: FakePostgres,
 	options: Partial<SqlSessionStorageOptions> = {},
 ): Promise<SqlSessionStorage> {
+	const cap = options.claims ? (options.lease ? postgresWriteIdleCapMs(options.lease) : DEFAULT_CAP) : undefined;
+	fake.writeOpenings.add(pgOpening("write", new Set(fake.server.parameters), cap));
 	const storage = await SqlSessionStorage.create({ ...options, client: fake.client });
 	// A store loads no row when it opens; the cases drive paths the index load gives, as a store that loaded every
 	// row when it opened did.
@@ -937,7 +958,7 @@ async function expectOneRepair(
 
 /** A store that claims sessions and beats every 20 ms, holding the claim of {@link ID} at {@link FILE}. */
 async function beating(server: Partial<FakeServer> = {}) {
-	const { fake, storage } = await openOnFake(server, { claims: true, lease: { expiryMs: 2000, heartbeatMs: 20 } });
+	const { fake, storage } = await openOnFake(server, { claims: true, lease: FAST_LEASE });
 	const release = await storage.acquireSessionClaim?.(ID, FILE);
 	expect(release).toBeFunction();
 	return { fake, storage, release };
@@ -1326,7 +1347,7 @@ describe("the transaction runner's state table", () => {
 		});
 		const [beat] = afterClaim(fake);
 		expect(sqls(beat)).toEqual([
-			WRITE_OPENING,
+			HEARTBEAT_OPENING,
 			READ_ONLY_SETTINGS,
 			HEARTBEAT_BOUNDS,
 			expect.stringMatching(HEARTBEAT),
@@ -1358,7 +1379,7 @@ describe("the transaction runner's state table", () => {
 			pollMs: STATE_POLL_MS,
 		});
 		const beat = fake.connections[from];
-		expect(sqls(beat)).toEqual([WRITE_OPENING, READ_ONLY_SETTINGS, "ROLLBACK"]);
+		expect(sqls(beat)).toEqual([HEARTBEAT_OPENING, READ_ONLY_SETTINGS, "ROLLBACK"]);
 		expect(ends(beat)).toEqual({ releases: 1, closes: 0 });
 		expect(mentions(debug.mock.calls, READ_ONLY_REFUSAL)).toBe(true);
 		fake.server.readOnly = { setting: "off", reset_val: "off" };
@@ -1402,7 +1423,7 @@ describe("the open", () => {
 		const made = fake.connections.filter(connection => connection.messages.some(({ sql }) => sql === SCHEMA));
 		expect(made).toHaveLength(1);
 		expect(sqls(made[0])).toEqual([
-			WRITE_OPENING,
+			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
 			START_UP_LOCK,
 			expect.stringMatching(LOOK),
@@ -1418,7 +1439,7 @@ describe("the lease", () => {
 		const { fake, storage } = await openOnFake({}, { claims: true });
 		const release = await storage.acquireSessionClaim?.(ID, FILE);
 		expect(sqls(connectionWith(fake, CLAIM))).toEqual([
-			WRITE_OPENING,
+			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
 			expect.stringMatching(CLAIM_BOUND),
 			expect.stringMatching(CLAIM_LOCK),
@@ -1434,7 +1455,7 @@ describe("the lease", () => {
 		release?.();
 		await storage.drain();
 		expect(sqls(connectionWith(fake, RELEASE))).toEqual([
-			WRITE_OPENING,
+			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
 			RELEASE_BOUND,
 			expect.stringMatching(RELEASE),
@@ -1452,7 +1473,7 @@ describe("the lease", () => {
 		const claimed = fake.connections.length;
 		await storage.updateSessionTitle(FILE, TITLE);
 		expect(sqls(fake.connections[claimed])).toEqual([
-			WRITE_OPENING,
+			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
 			FENCE_BOUND,
 			expect.stringMatching(HELD),
@@ -1464,7 +1485,7 @@ describe("the lease", () => {
 		const unclaimed = fake.connections.length;
 		await storage.updateSessionTitle(OTHER_FILE, TITLE);
 		expect(sqls(fake.connections[unclaimed])).toEqual([
-			WRITE_OPENING,
+			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
 			FENCE_BOUND,
 			expect.stringMatching(FENCE_LOCK),
@@ -1486,7 +1507,7 @@ describe("the lease", () => {
 		const [append, ...more] = fake.connections.slice(from);
 		expect(more).toEqual([]);
 		const [first, ...rest] = sqls(append);
-		const begun = `${WRITE_OPENING}; ${READ_ONLY_CHECK}; ${FENCE_BOUND}; `;
+		const begun = `${CLAIM_WRITE_OPENING}; ${READ_ONLY_CHECK}; ${FENCE_BOUND}; `;
 		expect(first?.startsWith(begun)).toBe(true);
 		expect(first?.slice(begun.length).split("; ")).toEqual([expect.stringMatching(HELD_LITERAL), FENCE_RESET]);
 		expect(first).toContain(`session_id = '${ID}'`);
@@ -1795,7 +1816,7 @@ describe("the lease", () => {
 		});
 		const ended = fake.connections.find(connection => connection.closes > 0);
 		expect(sqls(ended)).toEqual([
-			WRITE_OPENING,
+			HEARTBEAT_OPENING,
 			READ_ONLY_SETTINGS,
 			HEARTBEAT_BOUNDS,
 			expect.stringMatching(HEARTBEAT),
@@ -1807,7 +1828,7 @@ describe("the lease", () => {
 			pollMs: STATE_POLL_MS,
 		});
 		expect(sqls(fake.connections[after])).toEqual([
-			WRITE_OPENING,
+			HEARTBEAT_OPENING,
 			READ_ONLY_SETTINGS,
 			HEARTBEAT_BOUNDS,
 			expect.stringMatching(HEARTBEAT),
@@ -2291,7 +2312,7 @@ const OPERATIONS = {
 	},
 	heartbeat: {
 		async drive(fake) {
-			const storage = await claiming(fake, { lease: { expiryMs: 2000, heartbeatMs: 20 } });
+			const storage = await claiming(fake, { lease: FAST_LEASE });
 			const release = await storage.acquireSessionClaim?.(ID, FILE);
 			await until(
 				() =>
@@ -2356,15 +2377,17 @@ const OPERATIONS = {
  * Whether `sql` is an append's first round trip (see `#appendTransaction`): one simple query of the write opening,
  * the read-only read and, for a claim, the fence.
  */
-function opensAppend(sql: string, present: ReadonlySet<string>): boolean {
-	const begun = `${pgOpening("write", present)}; ${READ_ONLY_CHECK}`;
-	return sql === begun || sql.startsWith(`${begun}; `);
+function opensAppend(sql: string, writeOpenings: ReadonlySet<string>): boolean {
+	for (const opening of writeOpenings) {
+		const begun = `${opening}; ${READ_ONLY_CHECK}`;
+		if (sql === begun || sql.startsWith(`${begun}; `)) return true;
+	}
+	return false;
 }
 
 /** Each way a reserved connection of `fake` departs from the runner's shape. */
 function transactionProblems(fake: FakePostgres): string[] {
-	const present = new Set(fake.server.parameters);
-	const openings = [pgOpening("read", present), pgOpening("write", present)];
+	const readOpening = pgOpening("read", new Set(fake.server.parameters));
 	const problems: string[] = [];
 	for (const connection of fake.connections) {
 		const [first, second] = connection.messages;
@@ -2372,7 +2395,10 @@ function transactionProblems(fake: FakePostgres): string[] {
 		const probe = second !== undefined && PROBE.test(second.sql);
 		const opened = probe
 			? first?.sql === PROBE_OPENING
-			: first !== undefined && (openings.includes(first.sql) || opensAppend(first.sql, present));
+			: first !== undefined &&
+				(first.sql === readOpening ||
+					fake.writeOpenings.has(first.sql) ||
+					opensAppend(first.sql, fake.writeOpenings));
 		if (!first || !opened || first.values !== undefined) {
 			problems.push(`connection ${connection.number} opened with ${first?.sql}`);
 		}
@@ -2393,11 +2419,14 @@ function transactionProblems(fake: FakePostgres): string[] {
  * one statement of that simple query.
  */
 function missingSites(fake: FakePostgres, sites: Driver["sites"]): string[] {
-	const present = new Set(fake.server.parameters);
+	const readOpening = pgOpening("read", new Set(fake.server.parameters));
 	const carried = (connection: Connection, mode: "read" | "write"): string[] => {
 		const [first, ...rest] = connection.messages;
-		if (first?.sql === pgOpening(mode, present)) return connection.messages.map(message => message.sql);
-		if (mode !== "write" || !first || !opensAppend(first.sql, present)) return [];
+		if (!first) return [];
+		if (mode === "read" ? first.sql === readOpening : fake.writeOpenings.has(first.sql)) {
+			return connection.messages.map(message => message.sql);
+		}
+		if (mode !== "write" || !opensAppend(first.sql, fake.writeOpenings)) return [];
 		return [...first.sql.split("; "), ...rest.map(message => message.sql)];
 	};
 	return sites

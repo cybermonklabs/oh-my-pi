@@ -13,6 +13,9 @@ import * as path from "node:path";
 import { SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
+	postgresWriteIdleCapMs,
+	SESSION_LEASE_EXPIRY_MS,
+	SESSION_LEASE_HEARTBEAT_MS,
 	SESSION_OPEN_CLAIM_WAIT_MS,
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
@@ -886,7 +889,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						commitIdx === -1 ? undefined : commitIdx + 1,
 					);
 					expect(tx.map(({ protocol, sql }) => ({ protocol, sql }))).toEqual([
-						{ protocol: "query", sql: pgOpening("write", present) },
+						{ protocol: "query", sql: pgOpening("write", present, postgresWriteIdleCapMs(lease)) },
 						{
 							protocol: "query",
 							sql: "SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'",
@@ -1596,7 +1599,14 @@ function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): S
  * The openings of the store's PostgreSQL transactions where the probe finds none of the conditional parameters, as
  * the fake's does: `BEGIN` and `SET LOCAL` of session settings, which any login may run.
  */
-const NON_OWNER_OPENINGS: ReadonlySet<string> = new Set([pgOpening("write", new Set()), pgOpening("read", new Set())]);
+const NON_OWNER_OPENINGS: ReadonlySet<string> = new Set([
+	pgOpening(
+		"write",
+		new Set(),
+		postgresWriteIdleCapMs({ expiryMs: SESSION_LEASE_EXPIRY_MS, heartbeatMs: SESSION_LEASE_HEARTBEAT_MS }),
+	),
+	pgOpening("read", new Set()),
+]);
 
 /** What a login that owns none of the tables may run at start-up: no-op creates, reads, and transaction settings. */
 const NON_OWNER_STARTUP: readonly RegExp[] = [

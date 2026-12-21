@@ -226,6 +226,18 @@ export interface SqlSessionStorageOptions {
 export const SESSION_LEASE_EXPIRY_MS = 30_000;
 /** How often a store refreshes the heartbeat of every lease it holds. */
 export const SESSION_LEASE_HEARTBEAT_MS = 10_000;
+
+/**
+ * Bound an idle write that holds the lease fence. Its share lock blocks the holder's own
+ * heartbeats. Allow one heartbeat interval between the last good beat and the stall, and
+ * one for the first scheduled beat after PostgreSQL ends the write, so the live holder
+ * can refresh before its lease expires. If two intervals do not fit, leave one.
+ */
+export function postgresWriteIdleCapMs({ expiryMs, heartbeatMs }: { expiryMs: number; heartbeatMs: number }): number {
+	const withTwoIntervals = expiryMs - 2 * heartbeatMs;
+	return Math.max(1, Math.floor(withTwoIntervals > 0 ? withTwoIntervals : expiryMs - heartbeatMs));
+}
+
 /**
  * How long opening an existing session waits for another process's lease on
  * it to go or expire before it moves off (or, under `OMP_SESSION_EXCLUSIVE=1`,
@@ -1938,9 +1950,12 @@ const PG_PRESENT_PARAMETERS = statement(
 	"postgres",
 	`SELECT name FROM pg_catalog.pg_settings WHERE name IN (${inList("p", PG_CONDITIONAL_PARAMETERS.length)})`,
 );
-/** The read and the write opening on a server that has the conditional parameters `present` (see {@link pgOpening}). */
-function pgOpenings(present: ReadonlySet<string>): { readonly read: string; readonly write: string } {
-	return { read: pgOpening("read", present), write: pgOpening("write", present) };
+/**
+ * The read and write openings on a server with conditional parameters `present`. When given, `capMs`
+ * bounds the write's idle time without raising the backend's own positive default (see {@link pgOpening}).
+ */
+function pgOpenings(present: ReadonlySet<string>, capMs?: number): { readonly read: string; readonly write: string } {
+	return { read: pgOpening("read", present), write: pgOpening("write", present, capMs) };
 }
 /** The openings until the probe has read which conditional parameters the server has: with none of their statements. */
 const PG_PROBE_OPENINGS = pgOpenings(new Set());
@@ -4130,12 +4145,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (this.#adapter === "postgres") {
 				// The probe, with no conditional statement in its opening: which of them this server takes. It is
 				// the first statement, so a client without reserve() is refused (see #postgres) before any is sent.
-				const present = (await this.#readOne(
+				const rows = (await this.#readOne(
 					"open",
 					PG_PRESENT_PARAMETERS,
 					listValues("p", PG_CONDITIONAL_PARAMETERS),
 				)) as Array<{ name: string }>;
-				this.#openings = pgOpenings(new Set(present.map(row => row.name)));
+				const present = new Set(rows.map(row => row.name));
+				const capMs =
+					this.#gate === "row"
+						? postgresWriteIdleCapMs({ expiryMs: this.#expiryMs, heartbeatMs: this.#heartbeatMs })
+						: undefined;
+				this.#openings = pgOpenings(present, capMs);
 			}
 			// One look at the PostgreSQL tables and the server, for a store that
 			// would write there (claims, or makes tables): a server in recovery
@@ -5356,9 +5376,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * 2. The opening of `mode` ({@link #openings}) as one simple query: `BEGIN
 	 *    ISOLATION LEVEL READ COMMITTED`, `READ ONLY` for a read and `READ
 	 *    WRITE` otherwise, then `SET LOCAL` of every session setting the
-	 *    store's statements depend on (see `sql-session-postgres-settings.ts`),
-	 *    then `SAVEPOINT omp_session_work`. `SET LOCAL` ends with the
-	 *    transaction, so the store leaves nothing on the connection either.
+	 *    store's statements depend on (see `sql-session-postgres-settings.ts`;
+	 *    a store that claims sessions sets a write's
+	 *    `idle_in_transaction_session_timeout` at the lesser of its lease-based
+	 *    cap and the backend's own positive default), then `SAVEPOINT
+	 *    omp_session_work`. These local settings end with the transaction, so
+	 *    the store leaves nothing on the connection either.
 	 *    Every later step runs in the savepoint: an error there aborts only
 	 *    it, so the opening's settings hold until the `ROLLBACK` below.
 	 * 3. For a write, the read of `setting` and `reset_val` of
