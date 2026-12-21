@@ -15944,6 +15944,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		const disconnectGeneration = this.#disconnectFromAgent();
+		// Whichever session a failure leaves live must still save its messages.
+		using _reconnect = { [Symbol.dispose]: () => this.#reconnectToAgent(disconnectGeneration) };
 		let advisorRecordersDetached = false;
 		await this.abort();
 		this.#cancelOwnAsyncJobs();
@@ -16078,15 +16080,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#releasePersistedBrowserTabs();
 			return true;
 		} finally {
-			try {
-				if (advisorRecordersDetached) {
-					if (sessionTransitioned) this.#advisors.resetSessionState();
-					else this.#advisors.reattachRecorderFeeds();
-				}
-			} finally {
-				// A committed new session keeps answering whatever failed after the commit. A no-op once
-				// reconnected, after a nested transition disconnected again, or after dispose.
-				if (sessionTransitioned) this.#reconnectToAgent(disconnectGeneration);
+			if (advisorRecordersDetached) {
+				if (sessionTransitioned) this.#advisors.resetSessionState();
+				else this.#advisors.reattachRecorderFeeds();
 			}
 		}
 	}
@@ -18398,7 +18394,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		this.#disconnectFromAgent();
+		const disconnectGeneration = this.#disconnectFromAgent();
+		// Whichever session a failure leaves live must still save its messages.
+		using _reconnect = { [Symbol.dispose]: () => this.#reconnectToAgent(disconnectGeneration) };
 		await this.abort({ goalReason: "internal" });
 		await this.#sessionBeforeSwitchReconciler?.();
 

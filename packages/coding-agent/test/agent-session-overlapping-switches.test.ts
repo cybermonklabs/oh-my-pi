@@ -2,12 +2,14 @@
  * Session switches can be requested while an earlier one is pending (e.g. while its owner is asked whether to
  * change directory); a refused switch restores the session it started from. Overlapping switches must leave a
  * state one of them chose, and a message must reach only the live session's transcript, once, without hanging.
+ * A transition that fails must leave the session it started from live and saved.
  */
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { createTestSession, disposeTestSessions, harnessDir, onDispose } from "./helpers/t-agent-session-7";
@@ -26,7 +28,7 @@ function createSession(): AgentSession {
 	return createTestSession({ mock: NOTED, sessionManager: "persisted", agent: { convertToLlm } }).session;
 }
 
-function mentions(session: AgentSession, text: string): number {
+function mentions(session: Pick<AgentSession, "messages">, text: string): number {
 	return session.messages.filter(message => JSON.stringify(message).includes(text)).length;
 }
 
@@ -214,4 +216,33 @@ describe("overlapping session switches", () => {
 		await expect(starting).rejects.toThrow("disposed before this session transition could run");
 		expect(target.sessionManager.getSessionFile()).toBe(sessionFile);
 	}, 30_000);
+});
+
+describe("failed session transitions", () => {
+	const failFlush = (session: AgentSession) => spyOn(session.sessionManager, "flush");
+	const failRecorderDrain = () => spyOn(SessionAdvisors.prototype, "drainAndDetachRecorders");
+	const startNew = (session: AgentSession) => session.newSession();
+	const resumeOther = async (session: AgentSession) => session.switchSession(await createSessionFile("other"));
+
+	it.each([
+		["/new, when the advisor recorders cannot drain", failRecorderDrain, startNew],
+		["/new, when the flush fails", failFlush, startNew],
+		["/resume of another session, when the flush fails", failFlush, resumeOther],
+	])("saves the next turn in the session that stays after a failed %s", async (_, failing, transition) => {
+		const session = createSession();
+		await session.prompt("before the failure");
+		await session.waitForIdle();
+		const file = session.sessionFile!;
+		failing(session).mockRejectedValueOnce(new Error("no space left on device"));
+
+		await expect(transition(session)).rejects.toThrow("no space left on device");
+		await session.prompt("after the failure");
+		await session.waitForIdle();
+		await session.sessionManager.flush();
+
+		expect(session.sessionFile).toBe(file);
+		const saved = (await SessionManager.open(file)).buildSessionContext();
+		expect(saved.messages.map(message => message.role)).toEqual(["user", "assistant", "user", "assistant"]);
+		expect(mentions(saved, "after the failure")).toBe(1);
+	});
 });
