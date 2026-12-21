@@ -131,6 +131,7 @@ import {
 interface BeforeAgentStartCombinedResult {
 	messages?: NonNullable<BeforeAgentStartEventResult["message"]>[];
 	systemPrompt?: string[];
+	replaceSystemPromptPrefix?: boolean;
 }
 
 export type ExtensionErrorListener = (error: ExtensionError) => void;
@@ -2861,6 +2862,7 @@ export class ExtensionRunner {
 		const messages: NonNullable<BeforeAgentStartEventResult["message"]>[] = [];
 		let currentSystemPrompt = systemPrompt;
 		let systemPromptModified = false;
+		let replaceSystemPromptPrefix = false;
 
 		for (const ext of this.extensions) {
 			const handlers = ext.handlers.get("before_agent_start");
@@ -2893,6 +2895,7 @@ export class ExtensionRunner {
 						currentSystemPrompt =
 							typeof result.systemPrompt === "string" ? [result.systemPrompt] : result.systemPrompt;
 						systemPromptModified = true;
+						replaceSystemPromptPrefix = result.replaceSystemPromptPrefix === true;
 					}
 				}
 			}
@@ -2902,6 +2905,7 @@ export class ExtensionRunner {
 			return {
 				messages: messages.length > 0 ? messages : undefined,
 				systemPrompt: systemPromptModified ? currentSystemPrompt : undefined,
+				...(replaceSystemPromptPrefix ? { replaceSystemPromptPrefix } : {}),
 			};
 		}
 

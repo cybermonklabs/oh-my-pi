@@ -1628,6 +1628,8 @@ export interface AssistantMessage {
 	requestControls?: AnthropicRequestControls;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
+	/** Local provenance of a Responses reply after a deliberate prompt-prefix replacement. */
+	responsesReasoningEpoch?: string;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */
 	fallbackCreditHandle?: AnthropicFallbackCreditHandle;
 	timestamp: number; // Unix timestamp in milliseconds
@@ -1985,6 +1987,8 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 
 export interface Context {
 	systemPrompt?: string[];
+	/** A prepared main request explicitly opted into replacing the leading Responses policy. */
+	replaceSystemPromptPrefix?: boolean;
 	messages: Message[];
 	tools?: Tool[];
 	/** Definitions of tools the transcript's latest Anthropic request declared but that are no longer in `tools`; only the Anthropic provider reads it. */

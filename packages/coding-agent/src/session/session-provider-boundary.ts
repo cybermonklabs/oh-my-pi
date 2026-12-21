@@ -128,7 +128,7 @@ export class SessionProviderBoundary {
 	 */
 	buildDisplaySessionContext(
 		model = this.#host.model(),
-		options?: Pick<SessionContextBuildOptions, "measureOnly">,
+		options?: Pick<SessionContextBuildOptions, "measureOnly" | "allowOpenAiNativeCompactionReplay">,
 	): SessionContext {
 		return deobfuscateSessionContext(
 			this.#host.sessionManager.buildSessionContext({
@@ -136,6 +136,7 @@ export class SessionProviderBoundary {
 				maxFrameDataBytes: snapcompact.frameDataBytesBudget(model),
 				model,
 				measureOnly: options?.measureOnly,
+				allowOpenAiNativeCompactionReplay: options?.allowOpenAiNativeCompactionReplay,
 			}),
 			this.#host.obfuscator(),
 		);

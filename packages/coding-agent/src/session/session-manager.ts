@@ -11209,9 +11209,10 @@ export class SessionManager {
 	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
 	 * the full-history display transcript, from the current leaf path. Of a
-	 * session read from its newest compaction on, the walk of the path meets
-	 * the fence at the cut ({@link SessionHistoryNotLoadedError}) until
-	 * {@link loadHistory} has read the entries before it.
+	 * session read from its newest compaction on, a build that needs history
+	 * before the open cut throws {@link SessionHistoryNotLoadedError}. Use
+	 * {@link withHistory} to load that history and retry. For a request-only
+	 * replay policy, pass `measureOnly: true` to leave the agent's cold cut alone.
 	 */
 	buildSessionContext(options?: SessionContextBuildOptions): SessionContext {
 		// Entries the new cut keeps become whole before the build reads them;

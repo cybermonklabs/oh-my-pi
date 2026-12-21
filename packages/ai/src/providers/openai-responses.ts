@@ -724,6 +724,7 @@ const streamOpenAIResponsesOnce = (
 		let firstTokenTime: number | undefined;
 
 		const output: AssistantMessage = createInitialResponsesAssistantMessage(model.api, model.provider, model.id);
+		output.responsesReasoningEpoch = options?.openAIResponsesPrefix?.reasoningEpoch;
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let chainState: OpenAIResponsesChainState | undefined;
 		let sentPreviousResponseId: string | undefined;
@@ -851,7 +852,10 @@ const streamOpenAIResponsesOnce = (
 				providerSessionState
 			) {
 				chainState = getOpenAIResponsesChainState(providerSessionState, model, baseUrl, routingSessionId);
-				if (chainState.canAppend && chainState.lastPromptCacheBreakpointPolicy !== promptCacheBreakpointPolicy) {
+				if (
+					options?.openAIResponsesPrefix?.startsFreshChain ||
+					(chainState.canAppend && chainState.lastPromptCacheBreakpointPolicy !== promptCacheBreakpointPolicy)
+				) {
 					resetOpenAIResponsesChainState(chainState);
 				}
 			}
@@ -886,9 +890,21 @@ const streamOpenAIResponsesOnce = (
 				requestParams: OpenAIResponsesSamplingParams,
 				held: OpenAIResponsesPrefix | undefined,
 				built: { plannedEffortUpdate?: ConfigurationUpdateItem; systemPrompt?: string[] },
+				previousResponseId: string | undefined,
 			) => {
+				const startsFreshChain = appendOnlyStore?.startsFreshChain === true;
+				const protectsHistory = startsFreshChain || appendOnlyStore?.reasoningEpoch !== undefined;
+				const protectsFullReplay = startsFreshChain || (protectsHistory && previousResponseId == null);
+				// A later request may carry same-epoch reasoning selected by buildParams, but not hook edits to it.
+				const onPayload = options?.onPayload;
+				let builtReasoning: unknown[] | undefined;
+				if (protectsHistory && !startsFreshChain && onPayload && Array.isArray(requestParams.input)) {
+					for (const item of requestParams.input) {
+						if (item.type === "reasoning") (builtReasoning ??= []).push(cloneJsonTree(item));
+					}
+				}
 				const hookPayload =
-					held && options?.onPayload
+					held && onPayload
 						? {
 								...requestParams,
 								tools: structuredClone(requestParams.tools),
@@ -896,9 +912,15 @@ const streamOpenAIResponsesOnce = (
 								text: structuredClone(requestParams.text),
 							}
 						: requestParams;
-				const replacementPayload = await options?.onPayload?.(hookPayload, model);
+				const replacementPayload = await onPayload?.call(options, hookPayload, model);
 				const payload =
 					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : hookPayload;
+				if (protectsFullReplay && payload.previous_response_id != null) {
+					throw new Error("A replacement Responses system prompt cannot reuse a previous response ID");
+				}
+				if (protectsHistory && !protectsFullReplay && payload.previous_response_id !== previousResponseId) {
+					throw new Error("A re-anchored Responses delta must keep its previous response ID");
+				}
 				applyReasoningEffortFallbackForRequest(payload);
 				// A request whose tools carry MCP credentials keeps no prefix: it goes out as the hook left it, except
 				// that the effort change it planned rides `reasoning`, and the next request places the item.
@@ -908,10 +930,48 @@ const streamOpenAIResponsesOnce = (
 				} else if (held) {
 					applyResponsesPrefixFields(payload, held);
 				}
-				// A delta request carries no leading items. A full one sends the kept ones, whatever the hook left there,
-				// once its model keeps them, also when the request itself keeps no prefix.
-				const restores = (held !== undefined && !credentialed) || appendOnlyStore?.keepsSystemPrompt === true;
-				if (restores && built.systemPrompt && requestParams.previous_response_id == null) {
+				if (protectsHistory) {
+					const expected = built.systemPrompt ?? [];
+					const input = payload.input;
+					let nextReasoning = 0;
+					if (
+						payload.conversation != null ||
+						// Refuse policy edits on a full replay rather than undo a redaction.
+						(protectsFullReplay &&
+							(payload.instructions != null ||
+								!Array.isArray(input) ||
+								expected.some((block, i) => developerItemText(input[i]) !== block) ||
+								developerItemText(input[expected.length]) !== undefined)) ||
+						(Array.isArray(input) &&
+							input.some((item: unknown) => {
+								if (!isRecord(item)) return false;
+								if (item.type === "reasoning") {
+									if (startsFreshChain) return true;
+									if (!onPayload) return false;
+									while (builtReasoning && nextReasoning < builtReasoning.length) {
+										if (Bun.deepEquals(item, builtReasoning[nextReasoning++])) return false;
+									}
+									return true;
+								}
+								return (
+									item.type === "compaction" ||
+									item.type === "compaction_summary" ||
+									item.type === "item_reference" ||
+									(item.type == null && typeof item.id === "string")
+								);
+							}))
+					) {
+						throw new Error(
+							protectsFullReplay
+								? "A replacement Responses request must contain its new leading policy and no prior opaque state"
+								: "A re-anchored Responses delta must contain no prior opaque state",
+						);
+					}
+				} else if (
+					built.systemPrompt &&
+					requestParams.previous_response_id == null &&
+					((held !== undefined && !credentialed) || appendOnlyStore?.keepsSystemPrompt === true)
+				) {
 					restoreSystemPrompt(payload, built.systemPrompt);
 				}
 				return payload;
@@ -941,7 +1001,10 @@ const streamOpenAIResponsesOnce = (
 				const held = heldPrefix ? builtParams.appendOnlyPrefix : undefined;
 				return {
 					builtParams,
-					chained: { ...chained, params: await applyPayloadReplacement(chained.params, held, builtParams) },
+					chained: {
+						...chained,
+						params: await applyPayloadReplacement(chained.params, held, builtParams, chained.previousResponseId),
+					},
 				};
 			};
 			let { builtParams, chained } = await prepareRequest();
@@ -1062,7 +1125,10 @@ const streamOpenAIResponsesOnce = (
 							signal: requestSignal,
 							hold: webSocketHold,
 							model,
-							chain: isOpenAIResponsesWebSocketChainEnabled(options, model) && !lease.chainDisabled,
+							chain:
+								!appendOnlyStore?.startsFreshChain &&
+								isOpenAIResponsesWebSocketChainEnabled(options, model) &&
+								!lease.chainDisabled,
 							supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 							onSseEvent: rawSseObserver,
 							onChainResult: accepted => lease.recordChainResult(accepted),
@@ -1286,7 +1352,7 @@ const streamOpenAIResponsesOnce = (
 							// breaker only trips when each retry stores and the next turn re-chains.
 							currentParams.store = !zdrRejection;
 							const held = heldPrefix ? currentBuilt.appendOnlyPrefix : undefined;
-							const retryParams = await applyPayloadReplacement(currentParams, held, currentBuilt);
+							const retryParams = await applyPayloadReplacement(currentParams, held, currentBuilt, undefined);
 							chained = { params: retryParams };
 							activeRawRequestDump.body = retryParams;
 							activeParams = currentParams;
@@ -1944,6 +2010,8 @@ export function buildParams(
 		nativeHistory: {
 			replay: shouldReplayNativeHistory,
 			filterReasoning: policy.reasoning.filterReasoningHistory,
+			reasoningCutoff: appendOnlyStore?.reasoningCutoff,
+			reasoningEpoch: appendOnlyStore?.reasoningEpoch,
 		},
 		includeThinkingSignatures: shouldReplayNativeHistory && !policy.reasoning.filterReasoningHistory,
 		requiresReasoningReplayForAllTurns:

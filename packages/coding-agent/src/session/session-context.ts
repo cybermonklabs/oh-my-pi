@@ -318,6 +318,12 @@ export interface BuildSessionContextOptions {
 	 */
 	model?: Model;
 	/**
+	 * Set to `false` to treat OpenAI-native compactions as unreadable and
+	 * re-expand history as an incompatible model would. Neither the replacement
+	 * items nor the placeholder summary are replayed. Ignored for transcripts.
+	 */
+	allowOpenAiNativeCompactionReplay?: boolean;
+	/**
 	 * The fence the path walk meets at entries the caller did not read: a `SessionManager` that read its session from
 	 * a compaction's cut on passes one that throws there ({@link PathFence}).
 	 */
@@ -413,17 +419,21 @@ export function isOrphanedSyntheticResult(branch: () => readonly SessionEntry[],
 }
 
 /**
- * The newest compaction on `path` that `model` can read (see
- * {@link BuildSessionContextOptions.model}), or null when there is none.
- * Without a model the newest compaction is the boundary.
+ * The newest compaction on `path` allowed by the replay policy and readable by
+ * `model`, or null when there is none. Without a model, only the replay policy
+ * applies.
  */
 export function getReadableCompactionEntry(
 	path: readonly SessionEntry[],
 	model: Model | undefined,
+	allowOpenAiNativeCompactionReplay = true,
 ): CompactionEntry | null {
 	for (let i = path.length - 1; i >= 0; i--) {
 		const entry = path[i];
 		if (entry.type !== "compaction") continue;
+		if (allowOpenAiNativeCompactionReplay === false && entry.preserveData?.openaiRemoteCompaction !== undefined) {
+			continue;
+		}
 		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return entry;
 	}
 	return null;
@@ -557,8 +567,8 @@ export function buildSessionContext(
 	const mode = lastModeChange?.mode ?? "none";
 	const modeData = lastModeChange?.data;
 
-	if (options?.model && !options.transcript) {
-		compaction = getReadableCompactionEntry(path, options.model);
+	if (!options?.transcript && (options?.model || options?.allowOpenAiNativeCompactionReplay === false)) {
+		compaction = getReadableCompactionEntry(path, options?.model, options?.allowOpenAiNativeCompactionReplay);
 	}
 	const injectedTtsrRules = Array.from(injectedTtsrRulesSet);
 
@@ -1265,7 +1275,7 @@ function checkModelContextBound(
 	options: BuildSessionContextOptions | undefined,
 ): void {
 	if (options?.transcript) throw pastReducerBound(modelContextReducer, "a transcript reads every entry");
-	const compaction = getReadableCompactionEntry(path, options?.model);
+	const compaction = getReadableCompactionEntry(path, options?.model, options?.allowOpenAiNativeCompactionReplay);
 	const compactionIndex = compaction ? path.indexOf(compaction) : -1;
 	const reset = path.findLastIndex(entry => entry.type === "reset_boundary");
 	if (reset >= 0 && reset > compactionIndex) {
@@ -1275,7 +1285,11 @@ function checkModelContextBound(
 	if (!compaction) {
 		throw pastReducerBound(
 			modelContextReducer,
-			options?.model ? `no compaction ${options.model.id} can replay` : "no compaction",
+			options?.allowOpenAiNativeCompactionReplay === false
+				? "no compaction allowed by the replay policy"
+				: options?.model
+					? `no compaction ${options.model.id} can replay`
+					: "no compaction",
 		);
 	}
 	const remote = getOpenAiRemoteCompactionPayload(compaction)?.items;
