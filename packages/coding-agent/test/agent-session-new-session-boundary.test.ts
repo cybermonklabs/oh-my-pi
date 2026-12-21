@@ -10,6 +10,10 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -82,6 +86,65 @@ describe("AgentSession.newSession boundary", () => {
 			if (run) await run();
 		}
 	});
+
+	it.each([
+		["new session", "fence"],
+		["new session", "revoked"],
+		["switch", "fence"],
+		["switch", "revoked"],
+		["switch rollback", "fence"],
+		["switch rollback", "revoked"],
+	] as const)(
+		"reports a %s mode reconciler's %s failure without replacing its transition outcome",
+		async (operation, kind) => {
+			const { session, sessionManager, agent } = await createHarness();
+			const originalId = session.sessionId;
+			const guardError =
+				kind === "fence"
+					? new SessionHistoryNotLoadedError("select the mode's model")
+					: new HistoryGuardRevokedError("select the mode's model");
+			const notices: { level: string; message: string }[] = [];
+			session.subscribe(event => {
+				if (event.type === "notice") notices.push({ level: event.level, message: event.message });
+			});
+			spyOn(session, "setModelTemporary").mockRejectedValueOnce(guardError);
+			session.setSessionSwitchReconciler(() => session.setModelTemporary(agent.state.model));
+
+			if (operation === "new session") {
+				expect(await session.newSession()).toBe(true);
+				expect(session.sessionId).not.toBe(originalId);
+			} else {
+				const target = await createHarness();
+				target.sessionManager.appendMessage({ role: "user", content: "target conversation", timestamp: 1 });
+				await target.sessionManager.ensureOnDisk();
+				await target.sessionManager.flush();
+				const file = target.sessionManager.getSessionFile();
+				if (!file) throw new Error("Expected a persisted switch target");
+				if (operation === "switch") {
+					expect(await session.switchSession(file, { onCwdChange: async () => true })).toBe(true);
+					expect(session.sessionId).toBe(target.session.sessionId);
+				} else {
+					const adoptionError = new Error("The target's settings could not be adopted");
+					let changing = true;
+					await expect(
+						session.switchSession(file, {
+							onCwdChange: async () => {
+								if (!changing) return true;
+								changing = false;
+								throw adoptionError;
+							},
+						}),
+					).rejects.toBe(adoptionError);
+					expect(session.sessionId).toBe(originalId);
+				}
+			}
+
+			expect(sessionManager.getSessionId()).toBe(session.sessionId);
+			expect(session.isSessionTransitioning).toBe(false);
+			expect(notices.filter(notice => notice.level === "error")).toHaveLength(1);
+			expect(notices.find(notice => notice.level === "error")?.message).toContain(guardError.message);
+		},
+	);
 
 	it("invalidates a primed append-only context so pre-/new bytes never reach the next turn", async () => {
 		const { agent, session } = await createHarness();

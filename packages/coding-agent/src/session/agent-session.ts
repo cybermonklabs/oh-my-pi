@@ -5223,6 +5223,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			await this.#sessionSwitchReconciler?.();
 		} catch (error) {
+			if (isHistoryGuardFailure(error)) {
+				this.#reportDetachedHistoryFailure("Reconciling the session mode after the session transition", error);
+				return;
+			}
 			logger.warn("Failed to reconcile session mode after session transition", {
 				sessionFile: this.sessionFile,
 				error: String(error),
@@ -6631,6 +6635,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#persistAppendedMessage(message: AgentMessage): void {
 		this.#queueMessageEndPersistence(message, this.#promptGeneration).catch(error => {
+			if (isHistoryGuardFailure(error)) {
+				this.#reportDetachedHistoryFailure("Persisting an appended message", error);
+				return;
+			}
 			logger.warn("Persisting an appended message failed", { error: String(error) });
 		});
 	}
@@ -8149,8 +8157,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * No caller awaits `work` (a task or a continuation a prompt leaves behind, a write chained on the persistence
-	 * tail, a title request), so a fence or an ended guard it meets is reported as the error it is.
+	 * No caller receives the failure of `work` (a task or a continuation a prompt leaves behind, a write chained on the
+	 * persistence tail, a title request, a mode reconcile that must not undo the transition it follows), so a fence or an
+	 * ended guard it meets is reported as the error it is.
 	 */
 	#reportDetachedHistoryFailure(work: string, error: SessionHistoryNotLoadedError | HistoryGuardRevokedError): void {
 		this.emitNotice("error", `${work} failed: ${error.message}`, "session");
@@ -21002,10 +21011,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				await this.#sessionSwitchReconciler?.();
 			} catch (error) {
-				logger.warn("Failed to reconcile session mode after switch", {
-					targetSessionFile: sessionPath,
-					error: String(error),
-				});
+				if (isHistoryGuardFailure(error)) {
+					this.#reportDetachedHistoryFailure("Reconciling the session mode after the switch", error);
+				} else {
+					logger.warn("Failed to reconcile session mode after switch", {
+						targetSessionFile: sessionPath,
+						error: String(error),
+					});
+				}
 			}
 			// A prompt restored for the session left behind stays with it.
 			if (switchingToDifferentSession) this.#tools.leaveRestoredTranscript();
@@ -21142,10 +21155,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				await this.#sessionSwitchReconciler?.();
 			} catch (reconcileError) {
-				logger.warn("Failed to reconcile session mode after switch rollback", {
-					targetSessionFile: sessionPath,
-					error: String(reconcileError),
-				});
+				if (isHistoryGuardFailure(reconcileError)) {
+					this.#reportDetachedHistoryFailure(
+						"Reconciling the session mode after the switch rollback",
+						reconcileError,
+					);
+				} else {
+					logger.warn("Failed to reconcile session mode after switch rollback", {
+						targetSessionFile: sessionPath,
+						error: String(reconcileError),
+					});
+				}
 			}
 			if (cwdChangeTarget && error !== SESSION_CWD_CHANGE_REJECTED && options?.onCwdChange) {
 				let rollbackFailure: string | undefined;
@@ -22835,8 +22855,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			entries.push(["llm-request.json", await this.#formatLlmRequestJson(messages)]);
 		} catch (error) {
-			// Best-effort like the `/dump` sidecar: the transcripts are still archived.
-			logger.warn("Failed to build LLM request JSON for dump", { error: String(error) });
+			if (isHistoryGuardFailure(error)) {
+				this.#reportDetachedHistoryFailure("Building the archived LLM request", error);
+			} else {
+				// Best-effort like the `/dump` sidecar: the transcripts are still archived.
+				logger.warn("Failed to build LLM request JSON for dump", { error: String(error) });
+			}
 		}
 		const sessionFile = this.sessionManager.getSessionFile();
 		let subSessions: Record<string, SubSession> = {};

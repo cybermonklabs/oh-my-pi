@@ -3,7 +3,7 @@
  * separate `subagents/<path>.md` per persisted subagent (nested paths kept,
  * empty transcripts skipped) instead of concatenating them into one document.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -11,6 +11,10 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { readArchiveEntries } from "@oh-my-pi/pi-utils/ar";
@@ -75,6 +79,7 @@ describe("AgentSession.dumpSessionArchiveToTmpDir", () => {
 
 	afterEach(async () => {
 		await session.dispose();
+		vi.restoreAllMocks();
 		for (const archive of archives.splice(0)) await fs.rm(archive, { force: true });
 		await tempDir.remove();
 	});
@@ -108,6 +113,31 @@ describe("AgentSession.dumpSessionArchiveToTmpDir", () => {
 		expect(text("subagents/Scout/Helper.md")).toContain("helper task");
 		expect(JSON.parse(text("llm-request.json")).messages).toHaveLength(1);
 	});
+
+	it.each(["fence", "revoked"] as const)(
+		"reports a %s while converting the request and preserves the transcript archive",
+		async kind => {
+			const error =
+				kind === "fence"
+					? new SessionHistoryNotLoadedError("convert the request")
+					: new HistoryGuardRevokedError("convert the request");
+			const notices: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "notice" && event.level === "error") notices.push(event.message);
+			});
+			vi.spyOn(session, "convertMessagesToLlm").mockRejectedValueOnce(error);
+
+			const archive = await session.dumpSessionArchiveToTmpDir();
+			if (!archive) throw new Error("Expected the transcript archive to survive the conversion failure");
+			archives.push(archive.path);
+			const entries = await readArchiveEntries({ bytes: await Bun.file(archive.path).bytes(), format: "zip" });
+
+			expect(archive.files).toEqual(["session.md"]);
+			expect(new TextDecoder().decode(entries.get("session.md"))).toContain("main prompt");
+			expect(notices).toHaveLength(1);
+			expect(notices[0]).toContain(error.message);
+		},
+	);
 
 	it("includes a live subagent's unpersisted in-flight turn and pending tools", async () => {
 		const sessionFile = session.sessionManager.getSessionFile();

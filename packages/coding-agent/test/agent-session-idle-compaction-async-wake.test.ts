@@ -8,6 +8,11 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { IdleMaintenance, type IdleMaintenanceSession } from "@oh-my-pi/pi-coding-agent/session/idle-maintenance";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -219,5 +224,142 @@ describe("AgentSession idle compaction async-job deferral", () => {
 		await session.runIdleCompaction();
 		await session.waitForIdle();
 		expect(compactSpy).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("idle maintenance history failures", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	/** Idle maintenance over a settled session whose turn ended with a generated reply, its timers fake. */
+	function idleOver(members: Partial<IdleMaintenanceSession>, settings: Record<string, unknown>) {
+		vi.useFakeTimers();
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected built-in anthropic model to exist");
+		const reply = {
+			role: "assistant" as const,
+			content: [{ type: "text" as const, text: "done" }],
+			api: "anthropic-messages" as const,
+			provider: "anthropic",
+			model: model.id,
+			stopReason: "stop" as const,
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			timestamp: 1,
+		};
+		const notices: { level: string; message: string; source?: string }[] = [];
+		let listener: ((event: { type: string; messages?: unknown[] }) => void) | undefined;
+		const session = {
+			settings: Settings.isolated(settings),
+			sessionManager: { recordRecap: vi.fn(), getSessionName: () => undefined },
+			isCompacting: false,
+			isSessionTransitioning: false,
+			isStreaming: false,
+			hasAdmittedSubmission: false,
+			queuedMessageCount: 0,
+			isDisposed: false,
+			model,
+			messages: [reply],
+			promptCacheEntry: undefined,
+			subscribe: (next: typeof listener) => {
+				listener = next;
+				return () => {};
+			},
+			waitForIdle: async () => {},
+			waitForAdmittedSubmissions: async () => {},
+			hasPendingAsyncWork: () => false,
+			settleAsyncWork: async () => {},
+			getContextUsage: () => ({ tokens: 10 }),
+			getGoalModeState: () => undefined,
+			getTodoPhases: () => [],
+			runIdleCompaction: async () => {},
+			runEphemeralTurn: async () => ({ replyText: "" }),
+			emitNotice: (level: string, message: string, source?: string) => notices.push({ level, message, source }),
+			...members,
+		} as unknown as IdleMaintenanceSession;
+		const maintenance = new IdleMaintenance(session, {});
+		listener?.({ type: "agent_end", messages: [reply] });
+		return { maintenance, notices };
+	}
+
+	async function settle(): Promise<void> {
+		for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+	}
+
+	const failures = [
+		["a fence met outside its counted guard", () => new SessionHistoryNotLoadedError("read idle history")],
+		["an ended history guard", () => new HistoryGuardRevokedError("read idle history")],
+	] as const;
+
+	// If this regresses, idle compaction's fence or ended guard reaches only a warning in the log.
+	it.each(failures)("reports %s from idle compaction while the session lives", async (_name, failure) => {
+		const error = failure();
+		const { maintenance, notices } = idleOver(
+			{ runIdleCompaction: async () => Promise.reject(error) },
+			{
+				"recap.enabled": false,
+				"compaction.idleEnabled": true,
+				"compaction.idleThresholdTokens": 1,
+				"compaction.idleTimeoutSeconds": 60,
+			},
+		);
+		try {
+			await settle();
+			vi.advanceTimersByTime(60_000);
+			await settle();
+			expect(notices).toEqual([
+				{ level: "error", message: `Idle compaction failed: ${error.message}`, source: "session" },
+			]);
+		} finally {
+			maintenance.dispose();
+		}
+	});
+
+	// If this regresses, an idle recap's fence or ended guard reaches only a debug log.
+	it.each(failures)("reports %s from the idle recap while the session lives", async (_name, failure) => {
+		const error = failure();
+		const { maintenance, notices } = idleOver(
+			{ runEphemeralTurn: async () => Promise.reject(error) },
+			{ "recap.enabled": true, "recap.idleSeconds": 1, "compaction.idleEnabled": false },
+		);
+		try {
+			await settle();
+			vi.advanceTimersByTime(1_000);
+			await settle();
+			expect(notices).toEqual([
+				{ level: "error", message: `Idle recap failed: ${error.message}`, source: "session" },
+			]);
+		} finally {
+			maintenance.dispose();
+		}
+	});
+
+	// If this regresses, a recap cancelled by new activity is shown as a failure.
+	it("keeps a cancelled idle recap silent", async () => {
+		const idle = idleOver(
+			{
+				runEphemeralTurn: async ({ signal }) => {
+					idle.maintenance.invalidate();
+					throw signal?.reason ?? new DOMException("cancelled", "AbortError");
+				},
+			},
+			{ "recap.enabled": true, "recap.idleSeconds": 1, "compaction.idleEnabled": false },
+		);
+		try {
+			await settle();
+			vi.advanceTimersByTime(1_000);
+			await settle();
+			expect(idle.notices).toEqual([]);
+		} finally {
+			idle.maintenance.dispose();
+		}
 	});
 });

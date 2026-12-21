@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, vi } from "bun:test";
 import {
 	Agent,
 	type AgentTool,
@@ -18,6 +18,10 @@ import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/ex
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
@@ -274,4 +278,58 @@ describe("TTSR reminders on bridged tool calls", () => {
 		expect(injectedRules()).toEqual([RULE.name]);
 		await session.dispose();
 	});
+});
+
+describe("TTSR appended-message persistence", () => {
+	it.each(["fence", "revoked"] as const)(
+		"reports a %s instead of losing the appended injection's failure",
+		async kind => {
+			using dir = TempDir.createSync("@pi-ttsr-persistence-guard-");
+			const manager = SessionManager.inMemory(dir.path());
+			const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false });
+			const mock = createMockModel({ responses: [{ content: ["FORBIDDEN_TOKEN"] }, { content: ["Done"] }] });
+			const ttsrManager = new TtsrManager({
+				enabled: true,
+				contextMode: "keep",
+				interruptMode: "always",
+				repeatMode: "once",
+			});
+			ttsrManager.addRule({ ...RULE, interruptMode: "always", scope: ["text"] });
+			const agent = new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: mock.model, systemPrompt: ["Test"], tools: [] },
+				streamFn: mock.stream,
+				convertToLlm,
+			});
+			const session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry, ttsrManager });
+			const error =
+				kind === "fence"
+					? new SessionHistoryNotLoadedError("persist an appended injection")
+					: new HistoryGuardRevokedError("persist an appended injection");
+			const append = manager.appendCustomMessageEntry.bind(manager);
+			const failure = vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation((...args) => {
+				if (args[0] === "ttsr-injection") throw error;
+				return append(...args);
+			});
+			const notices: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "notice" && event.level === "error") notices.push(event.message);
+			});
+			try {
+				await session.prompt("Describe the token.");
+				await session.waitForIdle();
+
+				expect(
+					agent.state.messages.some(
+						message => message.role === "custom" && message.customType === "ttsr-injection",
+					),
+				).toBe(true);
+				expect(notices).toHaveLength(1);
+				expect(notices[0]).toContain(error.message);
+			} finally {
+				failure.mockRestore();
+				await session.dispose();
+			}
+		},
+	);
 });

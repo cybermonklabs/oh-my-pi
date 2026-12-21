@@ -24,6 +24,7 @@ import {
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
 } from "./context-settings";
+import { isHistoryGuardFailure } from "./session-history-error";
 import { isSessionSettled, type SessionSettleHost, waitForSessionSettlement } from "./session-settle";
 
 /** Probes the owner of the session supplies. Both are re-read whenever work could start. */
@@ -55,6 +56,8 @@ export type IdleMaintenanceSession = SessionSettleHost &
 		| "runIdleCompaction"
 		| "promptCacheEntry"
 		| "runEphemeralTurn"
+		| "emitNotice"
+		| "isDisposed"
 	>;
 
 const RECAP_MIN_SECONDS = 1;
@@ -298,7 +301,13 @@ export class IdleMaintenance {
 			return;
 		}
 		this.#complete(pending, "compaction");
-		this.#session.runIdleCompaction().catch(error => logger.warn("Idle compaction failed", { error: String(error) }));
+		this.#session.runIdleCompaction().catch(error => {
+			if (isHistoryGuardFailure(error)) {
+				this.#reportHistoryFailure("Idle compaction", error);
+				return;
+			}
+			logger.warn("Idle compaction failed", { error: String(error) });
+		});
 	}
 
 	/**
@@ -356,11 +365,22 @@ export class IdleMaintenance {
 			session.sessionManager.recordRecap(replyText);
 			this.#options.onRecap?.(replyText);
 		} catch (error) {
+			if (isHistoryGuardFailure(error)) {
+				this.#complete(pending, "recap");
+				this.#reportHistoryFailure("Idle recap", error);
+				return;
+			}
 			if (run.signal.aborted) return;
 			this.#complete(pending, "recap");
 			logger.debug("Idle recap turn failed", { error: String(error) });
 		} finally {
 			if (this.#recapRun === run) this.#recapRun = undefined;
+		}
+	}
+
+	#reportHistoryFailure(work: string, error: Error): void {
+		if (!this.#disposed && !this.#session.isDisposed) {
+			this.#session.emitNotice("error", `${work} failed: ${error.message}`, "session");
 		}
 	}
 
