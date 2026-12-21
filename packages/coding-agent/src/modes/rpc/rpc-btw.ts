@@ -18,6 +18,7 @@ import {
 	getBtwLatestTurn,
 } from "../../session/btw-history";
 import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "../../session/btw-turn";
+import { isHistoryGuardFailure } from "../../session/session-history-error";
 import type { RpcBtwDeltaFrame, RpcBtwHistoryRecord, RpcBtwRecordFrame } from "./rpc-types";
 
 type RpcBtwOutputFrame =
@@ -237,6 +238,14 @@ export class RpcBtwController {
 			});
 			this.#finish(running, { answer: replyText, status: "complete", updatedAt: Date.now() }, notices);
 		} catch (error) {
+			if (isHistoryGuardFailure(error) && this.#running !== running) {
+				this.#output({
+					type: "notice",
+					level: "error",
+					message: `/btw failed: ${error.message}`,
+					source: "btw-history",
+				});
+			}
 			this.#finish(running, { status: "error", error: toError(error).message, updatedAt: Date.now() });
 		}
 	}

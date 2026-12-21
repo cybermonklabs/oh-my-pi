@@ -32,6 +32,7 @@ import type { AgentSessionEvent } from "../session/agent-session";
 import { applyEntryPatches } from "../session/entry-patches";
 import { type SessionEntry, sessionEntryLeafId } from "../session/session-entries";
 import { maskSessionEntry } from "../session/session-entry-mask";
+import { isHistoryGuardFailure } from "../session/session-history-error";
 import { mintSessionId, SessionManager } from "../session/session-manager";
 import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
 import { assertSessionsOnDisk, COLLAB_REPLICA_DISK_ONLY_REASON } from "../session/session-storage-config";
@@ -424,7 +425,9 @@ export class CollabGuestLink {
 					logger.warn("collab guest frame apply failed", { type: frame.t, error: String(err) });
 					if (frame.t === "welcome" || frame.t === "snapshot-chunk") {
 						if (!joined) firstWelcome.reject(toError(err));
-						else this.#restoreAfterDisconnect();
+						else this.#restoreAfterDisconnect(err);
+					} else if (isHistoryGuardFailure(err)) {
+						this.#ctx.showError(`Collab frame failed: ${err.message}`);
 					}
 				});
 		};
@@ -997,11 +1000,15 @@ export class CollabGuestLink {
 		}
 	}
 
-	#restoreAfterDisconnect(): void {
-		void this.#restoreLocalSession().catch(err => {
-			logger.warn("Collab local restoration failed", { error: String(err) });
-			this.#ctx.showError(`Failed to restore local session: ${err instanceof Error ? err.message : String(err)}`);
-		});
+	#restoreAfterDisconnect(error?: unknown): void {
+		void this.#restoreLocalSession()
+			.catch(err => {
+				logger.warn("Collab local restoration failed", { error: String(err) });
+				this.#ctx.showError(`Failed to restore local session: ${err instanceof Error ? err.message : String(err)}`);
+			})
+			.then(() => {
+				if (isHistoryGuardFailure(error)) this.#ctx.showError(`Collab resync failed: ${error.message}`);
+			});
 	}
 
 	#restoreLocalSession(): Promise<boolean> {

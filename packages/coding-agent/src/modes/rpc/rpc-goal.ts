@@ -14,6 +14,7 @@ import { cfgGoalContinuationModes, cfgGoalEnabled } from "../../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../../goals/state";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import { GOAL_COMPLETED_CUSTOM_TYPE } from "../../session/session-entries";
+import { isHistoryGuardFailure } from "../../session/session-history-error";
 import { nextActionableTask } from "../../tools/todo";
 
 /** `goal.continuationModes` value that enables automatic continuation for RPC hosts. */
@@ -45,6 +46,7 @@ export type RpcGoalSession = Pick<
 	| "sendGoalModeContext"
 	| "getTodoPhases"
 	| "promptCustomMessage"
+	| "emitNotice"
 	| "waitForIdle"
 	| "isStreaming"
 	| "isDisposed"
@@ -189,20 +191,20 @@ export class RpcGoalController {
 				// wait on each other. Settlement is re-checked once it has run.
 				void this.reconcile({ preserveActiveGoal: true })
 					.then(() => this.#scheduleContinuation())
-					.catch(reportControllerError)
+					.catch(error => this.#reportError(error))
 					.finally(() => this.#onContinuationDropped?.());
 				return;
 			}
 			if (switched) await this.reconcile({ preserveActiveGoal: true });
 			this.#scheduleContinuation();
 		} catch (error) {
-			reportControllerError(error);
+			this.#reportError(error);
 		}
 		this.#onContinuationDropped?.();
 	}
 
 	#queueExit(exit: () => Promise<void>): void {
-		this.#exitTask = this.#exitTask.then(exit).catch(reportControllerError);
+		this.#exitTask = this.#exitTask.then(exit).catch(error => this.#reportError(error));
 	}
 
 	async handle(command: RpcGoalCommand): Promise<RpcGoalResult> {
@@ -467,14 +469,22 @@ export class RpcGoalController {
 				},
 				error => {
 					unclaim();
-					reportControllerError(error);
+					this.#reportError(error);
 				},
 			);
 		})().catch(error => {
 			this.#continuationScheduled = false;
 			this.#onContinuationDropped?.();
-			reportControllerError(error);
+			this.#reportError(error);
 		});
+	}
+
+	/** Logs a controller failure; a history-guard failure also reaches the RPC client as an error notice. */
+	#reportError(error: unknown): void {
+		reportControllerError(error);
+		if (isHistoryGuardFailure(error)) {
+			this.#session.emitNotice("error", `RPC goal controller failed: ${error.message}`, "goal");
+		}
 	}
 }
 

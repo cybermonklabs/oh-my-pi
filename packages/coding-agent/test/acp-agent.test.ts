@@ -33,6 +33,10 @@ import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-a
 import type { AgentSessionDisposeOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -689,6 +693,19 @@ async function createHarness(
 async function advanceBootstrapGuard(): Promise<void> {
 	vi.advanceTimersByTime(ACP_BOOTSTRAP_RACE_GUARD_MS);
 	await Promise.resolve();
+}
+
+/** Gives `session` a real extension runner and returns the runtime its extensions send through. */
+function attachExtensionRuntime(session: FakeAgentSession): ExtensionActions {
+	const runtime = new ExtensionRuntime();
+	session.extensionRunner = new ExtensionRunner(
+		[],
+		runtime,
+		session.sessionManager.getCwd(),
+		session.sessionManager,
+		{} as ModelRegistry,
+	);
+	return runtime;
 }
 
 describe("ACP agent without session persistence (--no-session)", () => {
@@ -2896,6 +2913,403 @@ describe("ACP agent", () => {
 
 		harness.abortController.abort();
 	});
+
+	for (const Failure of [SessionHistoryNotLoadedError, HistoryGuardRevokedError]) {
+		it(`history guard ${Failure.name} from a startup-held sendMessage reaches the client after session/new`, async () => {
+			const failure = new Failure("send startup ACP message");
+			let actions: ExtensionActions | undefined;
+			let accepted = false;
+			let responded = false;
+			const observedBeforeResponse: boolean[] = [];
+			const harness = await createHarness({
+				sessionUpdateHook: notification => {
+					if (notification.update.sessionUpdate === "agent_message_chunk") {
+						observedBeforeResponse.push(!responded);
+					}
+				},
+				decorateSession: session => {
+					session.sendCustomMessage = async () => {
+						throw failure;
+					};
+					Object.assign(session, {
+						extensionRunner: {
+							sends: new ExtensionSendQueue(),
+							initialize: (wired: ExtensionActions) => {
+								actions = wired;
+							},
+							emit: async (event: { type: string }) => {
+								if (event.type === "session_start") {
+									await actions?.sendMessage({ customType: "startup", content: "start", display: false });
+									accepted = true;
+								}
+							},
+							hasHandlers: () => false,
+							getRegisteredCommands: () => [],
+						},
+					});
+				},
+			});
+			vi.useFakeTimers();
+			try {
+				const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+				responded = true;
+				expect(accepted).toBe(true);
+				expect(harness.updates).toEqual([]);
+				await advanceBootstrapGuard();
+				await Promise.resolve();
+				const errors = harness.updates.filter(
+					notification => notification.update.sessionUpdate === "agent_message_chunk",
+				);
+				expect(errors).toEqual([
+					{
+						sessionId: created.sessionId,
+						update: expect.objectContaining({
+							sessionUpdate: "agent_message_chunk",
+							content: { type: "text", text: expect.stringContaining(failure.message) },
+						}),
+					},
+				]);
+				expect(observedBeforeResponse).toEqual([false]);
+				expectAcpNotifications(errors);
+			} finally {
+				harness.abortController.abort();
+			}
+		});
+
+		for (const awaited of [false, true]) {
+			it(`history guard ${Failure.name} from an ${awaited ? "awaited" : "unawaited"} extension user send in a local command is reported once`, async () => {
+				const failure = new Failure("send ACP extension user message");
+				let runtime: ExtensionActions | undefined;
+				const harness = await createHarness({
+					decorateSession: session => {
+						runtime = attachExtensionRuntime(session);
+						session.sendUserMessage = async () => {
+							throw failure;
+						};
+						session.prompt = async () => {
+							if (!runtime) throw new Error("missing extension runtime");
+							if (awaited) await runtime.sendUserMessage("nested");
+							else void runtime.sendUserMessage("nested");
+							return false;
+						};
+					},
+				});
+				try {
+					const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+					const request = harness.agent.prompt({
+						sessionId: created.sessionId,
+						prompt: [{ type: "text", text: "/extension-send" }],
+					} as PromptRequest);
+					const chunks = () =>
+						harness.updates.filter(update => update.update.sessionUpdate === "agent_message_chunk");
+					if (awaited) {
+						// The command awaited the send, so the prompt fails with it and no second report follows.
+						expect(await rejectionOf(request)).toBe(failure);
+						expect(chunks()).toEqual([]);
+					} else {
+						// Nobody awaited the send: the prompt ends normally and the cause is a client-visible message.
+						expect((await request).stopReason).toBe("end_turn");
+						expect(chunks()).toEqual([
+							{
+								sessionId: created.sessionId,
+								update: expect.objectContaining({
+									content: { type: "text", text: expect.stringContaining(failure.message) },
+								}),
+							},
+						]);
+					}
+				} finally {
+					harness.abortController.abort();
+				}
+			});
+		}
+
+		for (const source of ["held sendMessage", "extension sendUserMessage"] as const) {
+			it(`history guard ${Failure.name} from an unrelated ${source} does not end a running client prompt`, async () => {
+				const failure = new Failure("send unrelated ACP message");
+				const send = Promise.withResolvers<void>();
+				let actions: ExtensionActions | undefined;
+				let runtime: ExtensionActions | undefined;
+				const harness = await createHarness({
+					decorateSession: session => {
+						session.sendCustomMessage = () => send.promise;
+						session.sendUserMessage = () => send.promise;
+						if (source === "extension sendUserMessage") {
+							runtime = attachExtensionRuntime(session);
+							return;
+						}
+						Object.assign(session, {
+							extensionRunner: {
+								sends: new ExtensionSendQueue(),
+								initialize: (wired: ExtensionActions) => {
+									actions = wired;
+								},
+								emit: async (event: { type: string }) => {
+									if (event.type === "session_start") {
+										await actions?.sendMessage({ customType: "startup", content: "start", display: false });
+									}
+								},
+								hasHandlers: () => false,
+								getRegisteredCommands: () => [],
+							},
+						});
+					},
+				});
+				try {
+					const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+					const session = harness.findSession(created.sessionId)!;
+					if (source === "extension sendUserMessage") {
+						if (!runtime) throw new Error("missing extension runtime");
+						void runtime.sendUserMessage("unrelated");
+					}
+					const finishPrompt = holdPromptStreaming(session);
+					let settled = false;
+					const request = harness.agent.prompt({
+						sessionId: created.sessionId,
+						prompt: [{ type: "text", text: "client turn" }],
+					} as PromptRequest);
+					void request.then(
+						() => {
+							settled = true;
+						},
+						() => {
+							settled = true;
+						},
+					);
+					const started = Promise.withResolvers<void>();
+					setImmediate(started.resolve);
+					await started.promise;
+					expect(session.promptCalls).toEqual(["client turn"]);
+
+					send.reject(failure);
+					const turn = Promise.withResolvers<void>();
+					setImmediate(turn.resolve);
+					await turn.promise;
+					expect(settled).toBe(false);
+
+					finishPrompt();
+					expect((await request).stopReason).toBe("end_turn");
+					const errors = harness.updates.filter(
+						update =>
+							update.update.sessionUpdate === "agent_message_chunk" &&
+							JSON.stringify(update.update).includes(failure.message),
+					);
+					expect(errors).toHaveLength(1);
+				} finally {
+					harness.abortController.abort();
+				}
+			});
+		}
+
+		it(`history guard ${Failure.name} preserves an awaited standalone send rejection without an extra report`, async () => {
+			const failure = new Failure("send awaited ACP message");
+			let runtime: ExtensionActions | undefined;
+			const harness = await createHarness({
+				decorateSession: session => {
+					runtime = attachExtensionRuntime(session);
+					session.sendCustomMessage = async () => {
+						throw failure;
+					};
+				},
+			});
+			try {
+				await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+				if (!runtime) throw new Error("missing extension runtime");
+				expect(
+					await rejectionOf(
+						Promise.resolve(runtime.sendMessage({ customType: "awaited", content: "send", display: false })),
+					),
+				).toBe(failure);
+				expect(harness.updates.filter(update => update.update.sessionUpdate === "agent_message_chunk")).toEqual([]);
+			} finally {
+				harness.abortController.abort();
+			}
+		});
+
+		it(`history guard ${Failure.name} from an autonomous unawaited user send reaches the ACP error text boundary`, async () => {
+			const failure = new Failure("send autonomous ACP user message");
+			let runtime: ExtensionActions | undefined;
+			const harness = await createHarness({
+				decorateSession: session => {
+					runtime = attachExtensionRuntime(session);
+					session.sendUserMessage = async () => {
+						throw failure;
+					};
+				},
+			});
+			vi.useFakeTimers();
+			try {
+				const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+				if (!runtime) throw new Error("missing extension runtime");
+				void runtime.sendUserMessage("autonomous");
+				await Promise.resolve();
+				expect(harness.updates).toEqual([]);
+				await advanceBootstrapGuard();
+				await Promise.resolve();
+				expect(
+					harness.updates.filter(notification => notification.update.sessionUpdate === "agent_message_chunk"),
+				).toEqual([
+					{
+						sessionId: created.sessionId,
+						update: expect.objectContaining({
+							content: { type: "text", text: expect.stringContaining(failure.message) },
+						}),
+					},
+				]);
+			} finally {
+				harness.abortController.abort();
+			}
+		});
+	}
+
+	it("history guard reporting preserves ordinary extension user-send failures as caller rejections", async () => {
+		const failure = new Error("ordinary cancellation");
+		let runtime: ExtensionActions | undefined;
+		const harness = await createHarness({
+			decorateSession: session => {
+				runtime = attachExtensionRuntime(session);
+				session.sendUserMessage = async () => {
+					throw failure;
+				};
+			},
+		});
+		try {
+			await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+			if (!runtime) throw new Error("missing extension runtime");
+			expect(await rejectionOf(runtime.sendUserMessage("cancelled"))).toBe(failure);
+			expect(harness.updates.filter(update => update.update.sessionUpdate === "agent_message_chunk")).toEqual([]);
+		} finally {
+			harness.abortController.abort();
+		}
+	});
+
+	for (const Failure of [SessionHistoryNotLoadedError, HistoryGuardRevokedError]) {
+		for (const cancellation of ["explicit", "repeated", "implicit", "pre-start", "autonomous", "close"] as const) {
+			it(`history guard ${Failure.name} during ${cancellation} cancellation reports the cause and still disposes`, async () => {
+				const failure = new Failure("persist ACP abort history");
+				const harness = await createHarness();
+				const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+				const session = harness.findSession(created.sessionId)!;
+				const started = Promise.withResolvers<void>();
+				const promptGate = Promise.withResolvers<boolean>();
+				const disposed = Promise.withResolvers<void>();
+				const originalDispose = session.dispose.bind(session);
+				session.dispose = async options => {
+					await originalDispose(options);
+					disposed.resolve();
+				};
+				session.abort = async () => {
+					throw failure;
+				};
+				session.prompt = async () => {
+					session.isStreaming = true;
+					started.resolve();
+					return await promptGate.promise;
+				};
+				const request = () =>
+					harness.agent.prompt({
+						sessionId: created.sessionId,
+						prompt: [{ type: "text", text: "hold until cancelled" }],
+					} as PromptRequest);
+				try {
+					if (cancellation === "autonomous") {
+						session.isStreaming = true;
+						await harness.agent.cancel({ sessionId: created.sessionId });
+					} else if (cancellation === "pre-start") {
+						const pending = request();
+						await harness.agent.cancel({ sessionId: created.sessionId });
+						expect((await pending).stopReason).toBe("cancelled");
+					} else {
+						const pending = request();
+						await started.promise;
+						if (cancellation === "implicit") {
+							const queued = rejectionOf(request());
+							expect((await pending).stopReason).toBe("cancelled");
+							expect(await queued).toBeInstanceOf(Error);
+						} else {
+							if (cancellation === "close") await harness.agent.closeSession({ sessionId: created.sessionId });
+							else if (cancellation === "repeated") {
+								// Both cancels observe one cleanup barrier, so the cause must reach the client once.
+								await Promise.all([
+									harness.agent.cancel({ sessionId: created.sessionId }),
+									harness.agent.cancel({ sessionId: created.sessionId }),
+								]);
+							} else await harness.agent.cancel({ sessionId: created.sessionId });
+							expect((await pending).stopReason).toBe("cancelled");
+						}
+					}
+					await disposed.promise;
+					expect(session.disposed).toBe(true);
+					expect(
+						harness.updates.filter(notification => notification.update.sessionUpdate === "agent_message_chunk"),
+					).toEqual([
+						{
+							sessionId: created.sessionId,
+							update: expect.objectContaining({
+								content: { type: "text", text: expect.stringContaining(failure.message) },
+							}),
+						},
+					]);
+				} finally {
+					promptGate.resolve(false);
+					harness.abortController.abort();
+				}
+			});
+		}
+
+		it(`history guard ${Failure.name} during managed disposal is reported instead of close success alone`, async () => {
+			const failure = new Failure("dispose ACP history");
+			const harness = await createHarness();
+			try {
+				const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+				const session = harness.findSession(created.sessionId)!;
+				const originalDispose = session.dispose.bind(session);
+				session.dispose = async options => {
+					await originalDispose(options);
+					throw failure;
+				};
+
+				await harness.agent.closeSession({ sessionId: created.sessionId });
+
+				expect(session.disposed).toBe(true);
+				expect(
+					harness.updates.filter(notification => notification.update.sessionUpdate === "agent_message_chunk"),
+				).toEqual([
+					{
+						sessionId: created.sessionId,
+						update: expect.objectContaining({
+							content: { type: "text", text: expect.stringContaining(failure.message) },
+						}),
+					},
+				]);
+			} finally {
+				harness.abortController.abort();
+			}
+		});
+
+		it(`history guard ${Failure.name} during standalone disposal reaches stderr when no ACP handle exists`, async () => {
+			const failure = new Failure("dispose unregistered ACP history");
+			const harness = await createHarness();
+			const stderr = spyOn(process.stderr, "write").mockImplementation(() => true);
+			try {
+				const initial = harness.sessions[0];
+				const originalDispose = initial.dispose.bind(initial);
+				initial.dispose = async options => {
+					await originalDispose(options);
+					throw failure;
+				};
+
+				await harness.agent.dispose();
+
+				expect(initial.disposed).toBe(true);
+				expect(stderr.mock.calls.flatMap(([message]) => String(message)).join("")).toContain(failure.message);
+				expect(harness.updates).toEqual([]);
+			} finally {
+				stderr.mockRestore();
+				harness.abortController.abort();
+			}
+		});
+	}
 
 	it("auto-cancels an in-progress turn and queues a new prompt when called mid-flight", async () => {
 		const harness = await createHarness();

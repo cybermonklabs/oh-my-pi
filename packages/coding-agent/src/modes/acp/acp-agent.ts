@@ -72,6 +72,11 @@ import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import type { UsageStatistics } from "../../session/session-entries";
 import {
+	type HistoryGuardRevokedError,
+	isHistoryGuardFailure,
+	type SessionHistoryNotLoadedError,
+} from "../../session/session-history-error";
+import {
 	listProjectsByCwd,
 	listSessionPage,
 	type SessionPageCursor,
@@ -226,6 +231,11 @@ type PromptTurnState = {
 	resolve: (value: PromptResponse) => void;
 	reject: (reason?: unknown) => void;
 	promise: Promise<PromptResponse>;
+	/**
+	 * History-guard failures of work this prompt does not own (an extension send it may or may not await), reported
+	 * when the prompt ends unless the prompt itself ends with the same error.
+	 */
+	guardFailures: Array<{ work: string; error: SessionHistoryNotLoadedError | HistoryGuardRevokedError }>;
 };
 
 /**
@@ -400,6 +410,7 @@ type ManagedSessionRecord = {
 	// clients (Zed) cannot drop them as notifications for an unknown session.
 	// `oauthCapable` marks http/sse servers, the only ones `/mcp reauth` can repair.
 	pendingMcpStartupChunks: Array<{ name: string; message: string; oauthCapable: boolean }>;
+	pendingGuardFailures: string[];
 	promptTurn: PromptTurnState | undefined;
 	promptQueue: PromptQueueState;
 	// Cancellation carriers for client prompts accepted on the wire whose
@@ -1326,6 +1337,7 @@ export class AcpAgent implements Agent {
 					resolve: pendingPrompt.resolve,
 					reject: pendingPrompt.reject,
 					promise: pendingPrompt.promise,
+					guardFailures: [],
 				};
 
 				record.promptTurn.unsubscribe = record.session.subscribe(event => {
@@ -1425,11 +1437,40 @@ export class AcpAgent implements Agent {
 	#trackExtensionUserMessage(record: ManagedSessionRecord, task: Promise<void>): void {
 		const tracked = task.catch((error: unknown) => {
 			logger.warn("ACP extension sendUserMessage failed", { error });
+			this.#reportGuardFailure(record, "ACP extension send", error);
 		});
 		record.extensionUserMessageTasks.add(tracked);
 		void tracked.finally(() => {
 			record.extensionUserMessageTasks.delete(tracked);
 		});
+	}
+
+	/**
+	 * Reports a history-guard failure as a client-visible message. While a client prompt runs, the report waits for the
+	 * prompt to end: the failed work need not belong to that prompt, and a prompt that awaited it ends with the same
+	 * error, which then reports it once.
+	 */
+	#reportGuardFailure(record: ManagedSessionRecord | undefined, work: string, error: unknown): void {
+		if (!isHistoryGuardFailure(error)) return;
+		const promptTurn = record?.promptTurn;
+		if (promptTurn && !promptTurn.settled) {
+			promptTurn.guardFailures.push({ work, error });
+			return;
+		}
+		this.#deliverGuardFailure(record, `${work} failed: ${error.message}`);
+	}
+
+	/** Sends `message` to the client, queued until the client knows the session id, or to stderr once no client can receive it. */
+	#deliverGuardFailure(record: ManagedSessionRecord | undefined, message: string): void {
+		if (!record || this.#connection.signal.aborted || this.#disposePromise) {
+			process.stderr.write(`${message}\n`);
+			return;
+		}
+		if (record.lifetimeUpdatesReady || record.closedError) {
+			this.#trackLifetimeDelivery(record, "guard_failure", this.#emitCommandOutput(record, message));
+			return;
+		}
+		record.pendingGuardFailures.push(message);
 	}
 
 	async #waitForExtensionUserMessages(
@@ -1665,6 +1706,7 @@ export class AcpAgent implements Agent {
 				acpSessionId: record.protocolSessionId,
 				error,
 			});
+			this.#reportGuardFailure(record, "ACP cancellation", error);
 			await this.#closeManagedSession(record.protocolSessionId, record);
 		} finally {
 			clearTimeout(timer);
@@ -1704,6 +1746,9 @@ export class AcpAgent implements Agent {
 		});
 		try {
 			await Promise.race([record.session.abort({ reason: USER_INTERRUPT_LABEL }), timeout]);
+		} catch (error) {
+			this.#reportGuardFailure(record, "ACP cancellation", error);
+			throw error;
 		} finally {
 			if (timer) clearTimeout(timer);
 			// Order matters: clear `cleanup` before evicting the slot so the slot-eviction
@@ -2046,6 +2091,7 @@ export class AcpAgent implements Agent {
 			mcpManager: undefined,
 			mcpRefreshChain: undefined,
 			pendingMcpStartupChunks: [],
+			pendingGuardFailures: [],
 			promptTurn: undefined,
 			promptQueue: { promise: Promise.resolve(), release: undefined },
 			liveMessageId: undefined,
@@ -2113,6 +2159,9 @@ export class AcpAgent implements Agent {
 		const pending = record.pendingCompactionNotifications;
 		record.pendingCompactionNotifications = undefined;
 		for (const notification of pending ?? []) this.#deliverCompactionNotification(record, notification);
+		for (const message of record.pendingGuardFailures.splice(0)) {
+			this.#trackLifetimeDelivery(record, "guard_failure", this.#emitCommandOutput(record, message));
+		}
 	}
 
 	#trackLifetimeDelivery(record: ManagedSessionRecord, eventType: string, delivery: Promise<void>): void {
@@ -2385,6 +2434,9 @@ export class AcpAgent implements Agent {
 		// evicts the slot in its finally block once both flags say it's safe.
 		if (!promptTurn.cleanup && record.promptTurn === promptTurn) {
 			record.promptTurn = undefined;
+		}
+		for (const failure of promptTurn.guardFailures) {
+			if (failure.error !== error) this.#deliverGuardFailure(record, `${failure.work} failed: ${failure.error.message}`);
 		}
 		if (error !== undefined) {
 			promptTurn.reject(error);
@@ -3389,6 +3441,7 @@ export class AcpAgent implements Agent {
 					const task = extensionRunner.sends.dispatch(() => record.session.sendCustomMessage(message, options));
 					task.catch((error: unknown) => {
 						logger.warn("ACP extension sendMessage failed", { error });
+						if (held) this.#reportGuardFailure(record, "ACP extension send", error);
 					});
 					// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`). A send
 					// held until the startup handlers return resolves once accepted (`ExtensionSendQueue.holding`).
@@ -3624,6 +3677,9 @@ export class AcpAgent implements Agent {
 	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
 		record.closedError ??= RequestError.resourceNotFound(sessionId);
 		this.#sessions.delete(sessionId);
+		for (const message of record.pendingGuardFailures.splice(0)) {
+			this.#trackLifetimeDelivery(record, "guard_failure", this.#emitCommandOutput(record, message));
+		}
 		await this.#cancelPromptForClose(record);
 		await this.#disposeSessionRecord(record, ACP_SESSION_DROP_DISPOSE);
 	}
@@ -3657,6 +3713,7 @@ export class AcpAgent implements Agent {
 			await record.session.dispose(options);
 		} catch (error) {
 			logger.warn("Failed to dispose ACP session", { error });
+			this.#reportGuardFailure(record.closedError ? record : undefined, "ACP session disposal", error);
 		}
 	}
 
@@ -3665,6 +3722,7 @@ export class AcpAgent implements Agent {
 			await session.dispose(options);
 		} catch (error) {
 			logger.warn("Failed to dispose ACP session", { error });
+			this.#reportGuardFailure(undefined, "ACP session disposal", error);
 		}
 	}
 

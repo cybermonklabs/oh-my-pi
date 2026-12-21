@@ -16,6 +16,10 @@ import type { AgentSession, AsyncJobTree } from "@oh-my-pi/pi-coding-agent/sessi
 import type { AgentSessionDisposeOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { SessionDumpArchive } from "@oh-my-pi/pi-coding-agent/session/session-dump-format";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { holdSubagentStarts, startSubagentRun } from "@oh-my-pi/pi-coding-agent/session/subagent-start-gate";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { getProjectDir, removeWithRetries, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -746,6 +750,24 @@ describe("ACP builtin slash commands", () => {
 		expect(result).toEqual({ consumed: true });
 		expect(output[0]).toBe("Session content here");
 	});
+
+	for (const Failure of [SessionHistoryNotLoadedError, HistoryGuardRevokedError]) {
+		it(`dump: history guard ${Failure.name} is visible without discarding the transcript`, async () => {
+			const failure = new Failure("dump ACP request");
+			const { output, runtime } = createRuntime();
+			runtime.session.formatSessionAsText = () => "Transcript retained";
+			runtime.session.dumpLlmRequestToTmpDir = async () => {
+				throw failure;
+			};
+
+			await executeAcpBuiltinSlashCommand("/dump", runtime);
+
+			expect(output).toEqual([expect.stringContaining("Transcript retained")]);
+			expect(output[0]).toContain(failure.message);
+			expect(output[0]).toContain("failed");
+			expect(output[0]).not.toContain("LLM request JSON:");
+		});
+	}
 
 	it("dump: outputs empty-state message when no messages", async () => {
 		const { output, runtime } = createRuntime();

@@ -1,9 +1,17 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { RpcBtwController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-btw";
 import { RpcClient, RpcCommandError } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import type { BtwHistoryRecord } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import type { EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isRecord, readJsonl, removeWithRetries } from "@oh-my-pi/pi-utils";
 
 /** Settle a request before `expect` sees it (see rpc-goal.test.ts). */
@@ -13,6 +21,96 @@ async function rejectionOf(request: Promise<unknown>): Promise<Error> {
 		(error: unknown) => error as Error,
 	);
 }
+
+describe("RPC /btw history guard failures", () => {
+	afterEach(() => vi.useRealTimers());
+
+	for (const Failure of [SessionHistoryNotLoadedError, HistoryGuardRevokedError]) {
+		for (const stale of [false, true]) {
+			test(`history guard ${Failure.name} reports a ${stale ? "stale" : "current"} side-turn failure without completing a cancelled request`, async () => {
+				const failure = new Failure("read RPC side-turn history");
+				const result = Promise.withResolvers<EphemeralTurnResult>();
+				const started = Promise.withResolvers<void>();
+				const frames: object[] = [];
+				const controller = new RpcBtwController(
+					{
+						model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+						sessionManager: SessionManager.inMemory("/tmp"),
+						runEphemeralTurn: () => {
+							started.resolve();
+							return result.promise;
+						},
+					},
+					frame => frames.push(frame),
+				);
+				vi.useFakeTimers();
+				try {
+					const record = await controller.ask("inspect history");
+					vi.advanceTimersByTime(0);
+					await started.promise;
+					if (stale) await controller.close();
+					const priorFrames = frames.length;
+					result.reject(failure);
+					const turn = Promise.withResolvers<void>();
+					setImmediate(turn.resolve);
+					await turn.promise;
+
+					if (stale) {
+						expect(frames.slice(priorFrames)).toEqual([
+							expect.objectContaining({
+								type: "notice",
+								level: "error",
+								message: expect.stringContaining(failure.message),
+							}),
+						]);
+						expect(await controller.history()).toMatchObject([{ id: record.id, status: "cancelled" }]);
+					} else {
+						expect(frames.slice(priorFrames)).toEqual([
+							expect.objectContaining({
+								type: "btw_record",
+								record: expect.objectContaining({ id: record.id, status: "error", error: failure.message }),
+							}),
+						]);
+					}
+				} finally {
+					await controller.close();
+				}
+			});
+		}
+	}
+
+	test("history guard reporting keeps an ordinary stale cancellation silent", async () => {
+		const result = Promise.withResolvers<EphemeralTurnResult>();
+		const started = Promise.withResolvers<void>();
+		const frames: object[] = [];
+		const controller = new RpcBtwController(
+			{
+				model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+				sessionManager: SessionManager.inMemory("/tmp"),
+				runEphemeralTurn: () => {
+					started.resolve();
+					return result.promise;
+				},
+			},
+			frame => frames.push(frame),
+		);
+		vi.useFakeTimers();
+		try {
+			await controller.ask("cancel this");
+			vi.advanceTimersByTime(0);
+			await started.promise;
+			await controller.close();
+			const priorFrames = frames.length;
+			result.reject(new Error("cancelled"));
+			const turn = Promise.withResolvers<void>();
+			setImmediate(turn.resolve);
+			await turn.promise;
+			expect(frames.slice(priorFrames)).toEqual([]);
+		} finally {
+			await controller.close();
+		}
+	});
+});
 
 describe("RPC /btw", () => {
 	let client: RpcClient | undefined;

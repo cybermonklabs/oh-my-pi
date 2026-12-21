@@ -10,7 +10,12 @@ import {
 	watchedScheduledTurnProbe,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
 import type { RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import { RpcSessionEventForwarder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-events";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { isSessionSettled, type SessionSettleState } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
@@ -443,6 +448,8 @@ describe("RpcGoalController continuation gate", () => {
 		const transcript = { id: "t1" };
 		// AgentSession's settle waits resolve once their flag clears, at once when it already has.
 		const settle = settleFlags();
+		const frames: object[] = [];
+		const events = new RpcSessionEventForwarder(frame => frames.push(frame));
 		const session = {
 			settings: Settings.isolated({ "goal.continuationModes": ["rpc"] }),
 			// Provider-facing id pinned by the host: must not be used to detect a session change.
@@ -511,6 +518,8 @@ describe("RpcGoalController continuation gate", () => {
 				tools = [...names];
 			},
 			getTodoPhases: () => [],
+			emitNotice: (level: "info" | "warning" | "error", message: string, source?: string) =>
+				events.forward({ type: "notice", level, message, source }),
 			goalRuntime: {
 				buildContinuationPrompt: () => "continue",
 				clearAccounting: () => {},
@@ -547,6 +556,7 @@ describe("RpcGoalController continuation gate", () => {
 			session,
 			controller,
 			journal,
+			frames,
 			transcript,
 			goalState: () => goalState,
 			tools: () => tools,
@@ -674,6 +684,67 @@ describe("RpcGoalController continuation gate", () => {
 		controller.observe(agentEnd);
 		await nextMacrotask();
 		expect(calls).toBe(2);
+	});
+
+	for (const Failure of [SessionHistoryNotLoadedError, HistoryGuardRevokedError]) {
+		test(`history guard ${Failure.name} becomes an RPC error notice for a rejected autonomous continuation`, async () => {
+			const failure = new Failure("continue RPC goal");
+			const { controller, frames, dropped } = fakeSession(async () => {
+				throw failure;
+			});
+
+			controller.observe(agentEnd);
+			await nextMacrotask();
+			await nextMacrotask();
+
+			expect(frames).toEqual([
+				{ type: "notice", level: "error", message: expect.stringContaining(failure.message), source: "goal" },
+			]);
+			expect(controller.continuationPending).toBe(false);
+			expect(dropped()).toBe(1);
+		});
+
+		test(`history guard ${Failure.name} becomes an RPC error notice when continuation setup throws`, async () => {
+			const failure = new Failure("prepare RPC continuation");
+			const { controller, session, frames } = fakeSession(async () => true);
+			session.waitForIdle = () => Promise.reject(failure);
+
+			controller.observe(agentEnd);
+			await nextMacrotask();
+			await nextMacrotask();
+
+			expect(frames).toEqual([
+				{ type: "notice", level: "error", message: expect.stringContaining(failure.message), source: "goal" },
+			]);
+			expect(controller.continuationPending).toBe(false);
+		});
+
+		test(`history guard ${Failure.name} from a session-change reattach becomes one RPC error notice`, async () => {
+			const failure = new Failure("rebuild RPC goal context");
+			const { controller, session, transcript, frames } = fakeSession(async () => true);
+			await controller.beginSessionChange();
+			transcript.id = "t2";
+			session.sessionManager.buildSessionContext = () => {
+				throw failure;
+			};
+
+			await controller.endSessionChange();
+
+			expect(frames).toEqual([
+				{ type: "notice", level: "error", message: expect.stringContaining(failure.message), source: "goal" },
+			]);
+		});
+	}
+
+	test("history guard reporting preserves an ordinary continuation refusal without an error notice", async () => {
+		const { controller, frames, dropped } = fakeSession(async () => {
+			throw new Error("Agent is busy");
+		});
+		controller.observe(agentEnd);
+		await nextMacrotask();
+		await nextMacrotask();
+		expect(frames).toEqual([]);
+		expect(dropped()).toBe(1);
 	});
 
 	test("a continuation that finds the session busy or is refused releases settlement", async () => {

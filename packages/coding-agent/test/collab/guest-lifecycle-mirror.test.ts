@@ -22,6 +22,10 @@ import type { MappedExtensionEvent } from "@oh-my-pi/pi-coding-agent/extensibili
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -41,6 +45,8 @@ interface Harness {
 		emit: (event: MappedExtensionEvent) => Promise<unknown>;
 	};
 	emitted: MappedExtensionEvent[];
+	ctx: InteractiveModeContext;
+	errors: string[];
 
 	/** Deterministic apply-chain barrier via a sentinel `error` frame. */
 	barrier(): Promise<void>;
@@ -75,6 +81,7 @@ async function makeHarness(
 	};
 
 	const errorWaiters = new Map<string, () => void>();
+	const errors: string[] = [];
 	let barrierSeq = 0;
 	const barrier = (): Promise<void> => {
 		const sentinel = `__barrier_${++barrierSeq}__`;
@@ -149,6 +156,7 @@ async function makeHarness(
 		reloadTodos: () => Promise.resolve(),
 		showStatus: () => {},
 		showError: (message: string) => {
+			errors.push(message);
 			// The guest prefixes host error frames ("Collab host: <message>");
 			// match the embedded sentinel.
 			for (const [sentinel, waiter] of errorWaiters) {
@@ -179,6 +187,8 @@ async function makeHarness(
 		hostSocket,
 		runner,
 		emitted,
+		ctx,
+		errors,
 		barrier,
 		cleanup: async () => {
 			await guest.leave("test cleanup").catch(() => {});
@@ -200,6 +210,108 @@ afterEach(() => {
 });
 
 describe("collab guest extension lifecycle mirror", () => {
+	for (const Failure of [SessionHistoryNotLoadedError, HistoryGuardRevokedError]) {
+		it(`history guard ${Failure.name} during resync stays visible after successful local restoration`, async () => {
+			const writeSpy = spyOn(Bun, "write").mockResolvedValue(0);
+			const renameSpy = spyOn(fsp, "rename").mockResolvedValue(undefined);
+			const harness = await makeHarness(`history-guard-${Failure.name}`);
+			try {
+				const failure = new Failure("activate collab resync");
+				const restored = Promise.withResolvers<void>();
+				harness.ctx.session.switchSession = async () => {
+					throw failure;
+				};
+				harness.ctx.session.newSession = async () => {
+					restored.resolve();
+					return true;
+				};
+				harness.hostSocket.send({
+					t: "welcome",
+					proto: COLLAB_PROTO,
+					header: { type: "session", id: "remote-session", timestamp: "2026-06-30T00:00:00Z", cwd: "/tmp" },
+					state: makeState(),
+					agents: [],
+					entryCount: 0,
+				} as CollabFrame);
+				await restored.promise;
+				await harness.guest.leave("finish restoration");
+
+				expect(harness.ctx.collabGuest).toBeUndefined();
+				expect(harness.errors).toEqual([expect.stringContaining(failure.message)]);
+			} finally {
+				writeSpy.mockRestore();
+				renameSpy.mockRestore();
+				await harness.cleanup();
+			}
+		});
+
+		it(`history guard ${Failure.name} during an incremental entry frame is visible without disconnecting`, async () => {
+			const writeSpy = spyOn(Bun, "write").mockResolvedValue(0);
+			const renameSpy = spyOn(fsp, "rename").mockResolvedValue(undefined);
+			const harness = await makeHarness(`history-guard-entry-${Failure.name}`);
+			try {
+				const failure = new Failure("rebuild collab entry context");
+				Object.assign(harness.ctx.sessionManager, {
+					ingestReplicatedEntry: () => {},
+				});
+				harness.ctx.session.buildDisplaySessionContext = () => {
+					throw failure;
+				};
+				harness.hostSocket.send({
+					t: "entry",
+					entry: {
+						type: "custom",
+						id: "incremental-guard-entry",
+						parentId: null,
+						timestamp: "2026-06-30T00:00:00Z",
+						customType: "context-rebuild",
+					},
+				} as CollabFrame);
+				await harness.barrier();
+
+				expect(harness.ctx.collabGuest).toBe(harness.guest);
+				expect(harness.errors.filter(message => !message.includes("__barrier_"))).toEqual([
+					expect.stringContaining(failure.message),
+				]);
+			} finally {
+				writeSpy.mockRestore();
+				renameSpy.mockRestore();
+				await harness.cleanup();
+			}
+		});
+	}
+
+	it("history guard reporting preserves ordinary resync cancellation and local restoration", async () => {
+		const writeSpy = spyOn(Bun, "write").mockResolvedValue(0);
+		const renameSpy = spyOn(fsp, "rename").mockResolvedValue(undefined);
+		const harness = await makeHarness("history-guard-ordinary-resync");
+		try {
+			const restored = Promise.withResolvers<void>();
+			harness.ctx.session.switchSession = async () => false;
+			harness.ctx.session.newSession = async () => {
+				restored.resolve();
+				return true;
+			};
+			harness.hostSocket.send({
+				t: "welcome",
+				proto: COLLAB_PROTO,
+				header: { type: "session", id: "remote-session", timestamp: "2026-06-30T00:00:00Z", cwd: "/tmp" },
+				state: makeState(),
+				agents: [],
+				entryCount: 0,
+			} as CollabFrame);
+			await restored.promise;
+			await harness.guest.leave("finish restoration");
+
+			expect(harness.ctx.collabGuest).toBeUndefined();
+			expect(harness.errors).toEqual([]);
+		} finally {
+			writeSpy.mockRestore();
+			renameSpy.mockRestore();
+			await harness.cleanup();
+		}
+	});
+
 	it("mirrors agent_start and a terminal agent_end to the extension runner", async () => {
 		const writeSpy = spyOn(Bun, "write").mockResolvedValue(0);
 		const renameSpy = spyOn(fsp, "rename").mockResolvedValue(undefined);

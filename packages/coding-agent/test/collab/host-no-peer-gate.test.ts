@@ -7,12 +7,16 @@
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
-import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 interface Fixture {
@@ -170,4 +174,41 @@ describe("collab host with no joined guest", () => {
 		vi.advanceTimersByTime(500);
 		expect(stateFrames()).toHaveLength(2);
 	});
+});
+
+describe("collab host guest interrupt failures", () => {
+	for (const [name, failure, reported] of [
+		["SessionHistoryNotLoadedError", new SessionHistoryNotLoadedError("persist collab abort history"), true],
+		["HistoryGuardRevokedError", new HistoryGuardRevokedError("persist collab abort history"), true],
+		["ordinary abort failure", new Error("ordinary abort failure"), false],
+	] as const) {
+		it(`history guard reporting answers a writable guest's interrupt failure: ${name}`, async () => {
+			const fixture = makeFixture();
+			const abortSettled = Promise.withResolvers<void>();
+			Object.assign(fixture.ctx.session, {
+				abort: () => {
+					abortSettled.resolve();
+					return Promise.reject(failure);
+				},
+			});
+			const transport = await startHost(fixture);
+			const send = spyOn(transport, "send").mockImplementation(() => {});
+			spyOn(transport, "sendBatch").mockImplementation(() => {});
+			const parsed = parseCollabLink(host!.link);
+			if ("error" in parsed) throw new Error(parsed.error);
+			const writeToken = parsed.writeToken ? Buffer.from(parsed.writeToken).toString("base64url") : undefined;
+
+			transport.onFrame!({ t: "hello", proto: COLLAB_PROTO, name: "writer", writeToken }, 1);
+			transport.onFrame!({ t: "abort" }, 1);
+			await abortSettled.promise;
+			const settled = Promise.withResolvers<void>();
+			setImmediate(settled.resolve);
+			await settled.promise;
+
+			const errors = send.mock.calls.filter(([frame]) => frameType(frame) === "error");
+			expect(errors).toEqual(
+				reported ? [[{ t: "error", message: expect.stringContaining(failure.message) }, 1]] : [],
+			);
+		});
+	}
 });
