@@ -2,7 +2,8 @@
  * `c-resume-guard`: after a resume that read a session from its newest compaction on, each feature that reads the
  * older entries reads them first and gives the result it gives after a resume that read the session whole; a full
  * rewrite, a tree, a branch copy and a replication snapshot without them fail with the fence's error and change
- * nothing; after a full rewrite that patched an entry before the cut, the next resume reads the session whole; a
+ * nothing, and the close then writes the rewrite still owed as a full open's rewrite writes it, reading the older
+ * entries once; after a full rewrite that patched an entry before the cut, the next resume reads the session whole; a
  * collab host sends its guests no record copy of an entry it does not replicate; appends, a compaction and a close
  * after the partial resume write the entries, ids and order the same steps write after a full one; a write that meets
  * another writer's append whose parents the record's id set holds keeps it by an append that reads no older entry,
@@ -23,7 +24,11 @@ import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { selectRpcEntries } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
-import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	CLOSE_OWED_REWRITE_READ,
+	SessionManager,
+	type SessionPersistenceNotice,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import {
 	FileSessionStorage,
@@ -901,22 +906,45 @@ describe("c-resume-guard: features after a partial resume", () => {
 		120_000,
 	);
 
-	it("refuse a full rewrite, a tree, a branch copy and a replication snapshot without the older entries, writing nothing", async () => {
+	it("refuse a full rewrite, a tree, a branch copy and a replication snapshot without the older entries, writing nothing before the close writes the owed rewrite", async () => {
 		using dir = TempDir.createSync("@omp-resume-tail-refuse-");
 		const f = await fixture(dir.path());
-		const manager = await openManager(f, new FileSessionStorage(), "partial");
-		const fenceHits = SessionManager.historyFenceHits.total;
-		// An on-demand load that does nothing: every full rewrite then meets the guard.
-		vi.spyOn(manager, "loadHistory").mockResolvedValue(undefined);
-		await expect(manager.rewriteEntries()).rejects.toBeInstanceOf(SessionHistoryNotLoadedError);
-		expect(() => manager.getTree()).toThrow(SessionHistoryNotLoadedError);
-		expect(() => manager.snapshotForReplication()).toThrow(SessionHistoryNotLoadedError);
-		expect(() => manager.createBranchedSession(manager.getLeafId()!)).toThrow(SessionHistoryNotLoadedError);
-		expect(SessionManager.historyFenceHits.total - fenceHits).toBe(4);
-		expect(await Bun.file(f.file).bytes()).toEqual(f.bytes);
-		vi.restoreAllMocks();
-		await manager.close();
-		expect(await Bun.file(f.file).bytes()).toEqual(f.bytes);
+		const undo = deterministic(REOPEN_IDS);
+		try {
+			const manager = await openManager(f, new FileSessionStorage(), "partial");
+			const fenceHits = SessionManager.historyFenceHits.total;
+			// An on-demand load that does nothing: every full rewrite then meets the guard.
+			vi.spyOn(manager, "loadHistory").mockResolvedValue(undefined);
+			await expect(manager.rewriteEntries()).rejects.toBeInstanceOf(SessionHistoryNotLoadedError);
+			expect(() => manager.getTree()).toThrow(SessionHistoryNotLoadedError);
+			expect(() => manager.snapshotForReplication()).toThrow(SessionHistoryNotLoadedError);
+			expect(() => manager.createBranchedSession(manager.getLeafId()!)).toThrow(SessionHistoryNotLoadedError);
+			expect(SessionManager.historyFenceHits.total - fenceHits).toBe(4);
+			expect(await Bun.file(f.file).bytes()).toEqual(f.bytes);
+			vi.restoreAllMocks();
+
+			// The refused rewrite is still owed: the close reads the older entries once and writes it.
+			const reads = SessionManager.historyFallbacks[CLOSE_OWED_REWRITE_READ] ?? 0;
+			await manager.close();
+			expect(SessionManager.historyFallbacks[CLOSE_OWED_REWRITE_READ] ?? 0).toBe(reads + 1);
+			const closed = await Bun.file(f.file).bytes();
+
+			// What a full open's rewrite writes from the same bytes.
+			const full = await openManager(f, new FullReadStorage(), "full");
+			await full.rewriteEntries();
+			const rewritten = entriesJson(full);
+			await full.close();
+			expect(Buffer.from(closed).equals(Buffer.from(await Bun.file(f.file).bytes()))).toBe(true);
+			await Bun.write(f.file, closed);
+			const reread = await SessionManager.open(f.file, f.dir, new FullReadStorage(), { suppressBreadcrumb: true });
+			try {
+				expect(entriesJson(reread)).toBe(rewritten);
+			} finally {
+				await reread.close();
+			}
+		} finally {
+			undo();
+		}
 	}, 60_000);
 
 	it.each(["intact", "inserted junk", "overwritten record"] as const)(
