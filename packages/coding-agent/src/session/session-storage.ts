@@ -1979,7 +1979,7 @@ const sessionHeaderBuffer = Buffer.allocUnsafe(SESSION_HEADER_PREFIX_BYTES);
  * synchronously from a bounded prefix (past the title slot), or `undefined`
  * when there is no readable file or no header in that prefix.
  */
-function readSessionHeaderIdSync(sessionPath: string): string | undefined {
+export function readSessionHeaderIdSync(sessionPath: string): string | undefined {
 	try {
 		const fd = fs.openSync(sessionPath, "r");
 		try {

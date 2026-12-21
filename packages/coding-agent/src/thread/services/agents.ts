@@ -373,7 +373,7 @@ export class MainSessionBridge {
 			// The thread holds the agent's journal until it has stopped; a revive waits for that. Held
 			// before the ref turns parked, so even a listener that revives at that change waits.
 			if (ended && ref.sessionFile && mainLifecycle instanceof AgentLifecycleManager) {
-				mainLifecycle.parkUntil(ref, ended, `Subagent worker ${threadId}`);
+				mainLifecycle.parkUntil(ref, ended, `Subagent worker ${threadId}`, session.sessionManager.getSessionId());
 			}
 			registry.detachSession(ref.id, ref);
 			if (ref.status !== "aborted") registry.setStatus(ref.id, ref.sessionFile ? "parked" : "aborted", ref);

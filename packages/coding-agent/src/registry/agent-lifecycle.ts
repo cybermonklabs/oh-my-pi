@@ -27,7 +27,7 @@ import * as path from "node:path";
 import { isEnoent, logger, postmortem, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, OwnedJobsEnd } from "../session/agent-session-types";
-import { isSameJournalFile, sessionJournalLiveness } from "../session/session-storage";
+import { isSameJournalFile, readSessionHeaderIdSync, sessionJournalLiveness } from "../session/session-storage";
 import { countSubagentRun, subagentStartsHeld } from "../session/subagent-start-gate";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import {
@@ -252,6 +252,19 @@ function startGateOwner(registry: AgentRegistryApi, ref: AgentRef): object | und
 	return owner;
 }
 
+/**
+ * The session id of the transcript `ref` names on file storage, the key a lease on that file has: its live session's,
+ * else the one in the file's header, read as the liveness probe reads it ({@link sessionJournalLiveness}). `undefined`
+ * for a transcript on a store that keeps keys as given (SQL, Redis, memory), which no file lease covers, whatever its
+ * path, and for a file with no header.
+ */
+function fileTranscriptSessionId(ref: AgentRef): string | undefined {
+	const storage = ref.session?.sessionManager.getStorage?.() ?? refSessionStorage(ref) ?? defaultSessionStorage();
+	if (!(storage instanceof FileSessionStorage)) return undefined;
+	if (ref.session) return ref.session.sessionManager.getSessionId();
+	return ref.sessionFile ? readSessionHeaderIdSync(ref.sessionFile) : undefined;
+}
+
 /** Whether `adopted` holds `reviver` with the revive state `state`. */
 function holdsReviver(adopted: AdoptedAgent, reviver: HeldReviver, state: unknown): boolean {
 	return adopted.reviver === reviver && adopted.reviveState === state;
@@ -302,6 +315,8 @@ interface ParkInFlight {
 	detached: boolean;
 	/** The stopped thread a {@link AgentLifecycleManager.parkUntil} waits on, as a failure names it. */
 	thread?: string;
+	/** The session id of the transcript that thread holds, the key its lease has ({@link AgentLifecycleManager.parkUntil}). */
+	sessionId?: string;
 }
 
 interface RevivingAgent {
@@ -771,7 +786,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					const reason = error instanceof Error ? error.message : String(error);
 					this.#registry.setParkError(id, reason, ref);
 					logger.error("AgentLifecycleManager.park: session dispose failed", { id, error: reason });
-					if (error instanceof ThreadNotEndedError) this.parkUntil(ref, error.ended, error.thread);
+					if (error instanceof ThreadNotEndedError) {
+						this.parkUntil(ref, error.ended, error.thread, session.sessionManager.getSessionId());
+					}
 				}
 			} finally {
 				// Only clear if we are still the in-flight entry: a later park replaces
@@ -795,13 +812,14 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * probes the journal, or claims it, while the dead thread holds it: the
 	 * probe would refuse the transcript as another process's live session, and
 	 * the claim would move the revived session to a new file. A park already in
-	 * flight for `ref` ends first. The hold is `ref`'s alone: a later ref of the
-	 * same id, on its own transcript, neither waits for it nor is parked by it.
-	 * `thread` names the stopped thread, as a park or a {@link release} that
-	 * gives up waiting on it within {@link threadEndTimeout} reports it. Main
-	 * thread only.
+	 * flight for `ref` ends first. The hold is `ref`'s, and a later ref of the
+	 * same id waits for it only when it names the same transcript, by
+	 * `sessionId`, the session id the thread's lease on it is keyed by (a
+	 * worker's transcript is always a file). `thread` names the stopped thread,
+	 * as a park or a {@link release} that gives up waiting on it within
+	 * {@link threadEndTimeout} reports it. Main thread only.
 	 */
-	parkUntil(ref: AgentRef, ended: Promise<void>, thread?: string): void {
+	parkUntil(ref: AgentRef, ended: Promise<void>, thread?: string, sessionId?: string): void {
 		const prior = this.#parks.get(ref);
 		const park: ParkInFlight = {
 			ref,
@@ -813,6 +831,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			cancelled: false,
 			detached: true,
 			thread,
+			sessionId,
 		};
 		this.#parks.set(ref, park);
 		void park.promise.then(() => {
@@ -861,16 +880,20 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	}
 
 	/**
-	 * The park that holds `ref`: its own, else a detached park of an earlier ref of its id on the same transcript, whose
-	 * stopped thread may still hold that transcript. A park of an earlier ref on another transcript holds nothing of
-	 * `ref`'s.
+	 * The park that holds `ref`: its own, else the hold of an earlier ref of its id on the same transcript, which that
+	 * ref's stopped thread may still hold. The transcripts are one when their session ids are, the key the thread's
+	 * lease has, so one moved since, whose old path is gone, is still found, and a transcript on a store that keeps keys
+	 * as given is never taken for a file at the same path ({@link fileTranscriptSessionId}).
 	 */
 	#parkHolding(ref: AgentRef): ParkInFlight | undefined {
 		const own = this.#parks.get(ref);
-		if (own || !ref.sessionFile) return own;
+		if (own) return own;
+		let sessionId: string | undefined;
 		for (const park of this.#parks.values()) {
-			const held = park.ref.sessionFile;
-			if (park.detached && park.ref.id === ref.id && held && isSameJournalFile(held, ref.sessionFile)) return park;
+			if (park.sessionId === undefined || park.ref.id !== ref.id) continue;
+			sessionId ??= fileTranscriptSessionId(ref);
+			if (sessionId === undefined) return undefined;
+			if (park.sessionId === sessionId) return park;
 		}
 		return undefined;
 	}
@@ -1259,7 +1282,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 						);
 					} catch (error) {
 						fail(error, "session dispose failed");
-						if (error instanceof ThreadNotEndedError) this.parkUntil(ref, error.ended, error.thread);
+						if (error instanceof ThreadNotEndedError) {
+							this.parkUntil(ref, error.ended, error.thread, live.sessionManager.getSessionId());
+						}
 					}
 				}
 				try {

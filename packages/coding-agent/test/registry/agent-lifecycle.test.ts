@@ -12,6 +12,7 @@ import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "@oh-my-pi/p
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 interface SessionStub {
@@ -1397,6 +1398,8 @@ describe("AgentLifecycleManager", () => {
 			await disposed.promise;
 			throw new ThreadNotEndedError("thread one has not stopped", "thread one", first.promise);
 		});
+		// The park hands on the session id of the transcript the stopped thread holds.
+		Object.assign(stub.session, { sessionManager: { getSessionId: () => `${id}-session` } });
 		const revived = makeSessionStub();
 		const ref = registerIdleSub(id, stub.session);
 		manager.adopt(id, { idleTtlMs: 0, revive: async () => revived.session }, ref);
@@ -1454,8 +1457,23 @@ describe("AgentLifecycleManager", () => {
 		}
 	});
 
-	/** Agent `id` at `sessionFile`, parked and released, whose stopped thread still holds that transcript until `ended`. */
-	function releasedWhileHeld(manager: AgentLifecycleManager, id: string, sessionFile: string, ended: Promise<void>) {
+	/** Write a transcript at `sessionFile` whose header names session `sessionId`. */
+	async function transcript(sessionFile: string, sessionId: string): Promise<string> {
+		await Bun.write(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: "/tmp" })}\n`);
+		return sessionFile;
+	}
+
+	/**
+	 * Agent `id` at `sessionFile`, the transcript of session `sessionId`, parked and released, whose stopped thread still
+	 * holds that transcript until `ended`.
+	 */
+	function releasedWhileHeld(
+		manager: AgentLifecycleManager,
+		id: string,
+		sessionFile: string,
+		sessionId: string,
+		ended: Promise<void>,
+	) {
 		const earlier = registry.register({
 			id,
 			displayName: "task",
@@ -1464,22 +1482,51 @@ describe("AgentLifecycleManager", () => {
 			sessionFile,
 			status: "parked",
 		});
-		manager.parkUntil(earlier, ended, "the earlier thread");
+		manager.parkUntil(earlier, ended, "the earlier thread", sessionId);
 		registry.unregister(id, earlier);
 		return earlier;
 	}
 
+	/** A later agent `id`, parked at `sessionFile`, which revives to `revived`. */
+	function laterParked(
+		manager: AgentLifecycleManager,
+		id: string,
+		sessionFile: string,
+		revived: AgentSession,
+		storage?: SessionStorage,
+	) {
+		const later = registry.register({
+			id,
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			sessionFile,
+			status: "parked",
+			storage,
+		});
+		manager.adopt(id, { idleTtlMs: 0, revive: async () => revived }, later);
+		return later;
+	}
+
+	/** How a revive of `id` came out within a short wait: its session, or `"still waiting"`. */
+	function reviveSoon(manager: AgentLifecycleManager, id: string): Promise<AgentSessionHandle | "still waiting"> {
+		return Promise.race([manager.ensureLive(id), Bun.sleep(500).then(() => "still waiting" as const)]);
+	}
+
 	it("parks and revives a later agent of an id on another transcript without waiting for the earlier one's stopped thread", async () => {
+		using tempDir = TempDir.createSync("@omp-lifecycle-later-");
 		const manager = new AgentLifecycleManager(registry);
-		const earlier = releasedWhileHeld(manager, "Later-Sub", "/tmp/Later-Sub.jsonl", deferred().promise);
+		const earlierFile = await transcript(path.join(tempDir.path(), "Later-Sub.jsonl"), "earlier-session");
+		const earlier = releasedWhileHeld(manager, "Later-Sub", earlierFile, "earlier-session", deferred().promise);
+		const laterFile = await transcript(path.join(tempDir.path(), "elsewhere", "Later-Sub.jsonl"), "later-session");
 		const live = makeSessionStub();
 		const revived = makeSessionStub();
-		const later = registerIdleSub("Later-Sub", live.session, "/tmp/elsewhere/Later-Sub.jsonl");
+		const later = registerIdleSub("Later-Sub", live.session, laterFile);
 		manager.adopt("Later-Sub", { idleTtlMs: 0, revive: async () => revived.session }, later);
 
 		await manager.park("Later-Sub");
 		const parked = { status: later.status, parkError: later.parkError, disposed: live.disposeCalls() };
-		const session = await manager.ensureLive("Later-Sub");
+		const session = await reviveSoon(manager, "Later-Sub");
 
 		expect({
 			parked,
@@ -1493,19 +1540,13 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("holds a revive of a later agent of an id on the transcript the earlier one's stopped thread still holds until that thread ends", async () => {
+		using tempDir = TempDir.createSync("@omp-lifecycle-same-");
 		const manager = new AgentLifecycleManager(registry);
 		const ended = deferred();
-		releasedWhileHeld(manager, "Same-Sub", "/tmp/Same-Sub.jsonl", ended.promise);
+		const file = await transcript(path.join(tempDir.path(), "Same-Sub.jsonl"), "held-session");
+		releasedWhileHeld(manager, "Same-Sub", file, "held-session", ended.promise);
 		const revived = makeSessionStub();
-		const later = registry.register({
-			id: "Same-Sub",
-			displayName: "task",
-			kind: "sub",
-			session: null,
-			sessionFile: "/tmp/Same-Sub.jsonl",
-			status: "parked",
-		});
-		manager.adopt("Same-Sub", { idleTtlMs: 0, revive: async () => revived.session }, later);
+		laterParked(manager, "Same-Sub", file, revived.session);
 		let settled = false;
 		const reviving = manager.ensureLive("Same-Sub").finally(() => {
 			settled = true;
@@ -1519,5 +1560,37 @@ describe("AgentLifecycleManager", () => {
 			settledWhileHeld: false,
 			session: revived.session,
 		});
+	});
+
+	it("holds a revive of a later agent of an id on the held transcript after a move, whose old path is gone, until the earlier thread ends", async () => {
+		using tempDir = TempDir.createSync("@omp-lifecycle-moved-");
+		const manager = new AgentLifecycleManager(registry);
+		const ended = deferred();
+		const before = await transcript(path.join(tempDir.path(), "before", "Moved-Sub.jsonl"), "moved-session");
+		releasedWhileHeld(manager, "Moved-Sub", before, "moved-session", ended.promise);
+		const after = path.join(tempDir.path(), "after", "Moved-Sub.jsonl");
+		await fsp.mkdir(path.dirname(after), { recursive: true });
+		await fsp.rename(before, after);
+		const revived = makeSessionStub();
+		laterParked(manager, "Moved-Sub", after, revived.session);
+
+		const whileHeld = await reviveSoon(manager, "Moved-Sub");
+		ended.resolve();
+
+		expect({ whileHeld, session: await manager.ensureLive("Moved-Sub") }).toEqual({
+			whileHeld: "still waiting",
+			session: revived.session,
+		});
+	});
+
+	it("revives a later agent of an id on an independent store at the path of the file an earlier one's stopped thread still holds without waiting for that thread", async () => {
+		using tempDir = TempDir.createSync("@omp-lifecycle-indexed-");
+		const manager = new AgentLifecycleManager(registry);
+		const file = await transcript(path.join(tempDir.path(), "Indexed-Sub.jsonl"), "file-session");
+		releasedWhileHeld(manager, "Indexed-Sub", file, "file-session", deferred().promise);
+		const revived = makeSessionStub();
+		laterParked(manager, "Indexed-Sub", file, revived.session, new MemorySessionStorage());
+
+		expect(await reviveSoon(manager, "Indexed-Sub")).toBe(revived.session);
 	});
 });
