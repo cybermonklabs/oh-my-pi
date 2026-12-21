@@ -272,13 +272,12 @@ function buildTransportFetch(
 				// request is handed to the fetch, not once the call returns: a fetch answers asynchronously, and
 				// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
 				// after the send, not ours.
-				if (method === "POST" && !skipDispatchReport) {
-					reportDispatch(holds);
-					if (holds.length > 0) {
-						observeWireRequest(holds, "http", model, input, wireInit?.headers, wireInit?.body);
-					}
+				if (method === "POST" && !skipDispatchReport) reportDispatch(holds);
+				const response = base(input, wireInit);
+				if (method === "POST" && !skipDispatchReport && holds.length > 0) {
+					observeWireRequest(holds, "http", model, input, wireInit?.headers, wireInit?.body);
 				}
-				return base(input, wireInit);
+				return response;
 			},
 			// Authorized after the last wait, so what goes out was authorized
 			// for the moment it goes out (see `fetchAuthorizedAtWire`).
