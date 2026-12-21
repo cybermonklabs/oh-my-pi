@@ -355,6 +355,46 @@ describe("typed imports under a load's keys", () => {
 		expect(mod.fromEs, "a graph ES file's require").toBe(entry.exports);
 	});
 
+	it("fails a JSON-typed static import of a named export that d.json lacks, in a graph module that the entry reaches by import() after the load settles, with the native twin's error class and message, and leaves the load's key, d.json?mtime=<rank> in a default load and d.json?omp-context=<rank> in a reload: false load, as d.json's only require.cache key", async () => {
+		const files = {
+			"package.json": PACKAGE_JSON,
+			"d.json": '{ "version": 1 }\n',
+			"missing.ts": ['import { missing } from "./d.json" with { type: "json" };', "export { missing };"].join("\n"),
+			"index.ts": [
+				"export const url = import.meta.url;",
+				"export const reach = () =>",
+				"	import('./missing.ts').then(",
+				"		() => 'loaded',",
+				"		error => error?.constructor?.name + ' ' + String(error?.message),",
+				"	);",
+				ENTRY_DEFAULT_EXPORT,
+			].join("\n"),
+		};
+		const run = async (options?: { reload: false }) => {
+			const dir = await writePackage(files);
+			const json = path.join(dir, "d.json");
+			const twin = await nativeTwin(
+				dir,
+				'const { reach } = await import("./index.ts");\nconsole.log("OK " + JSON.stringify(await reach()));',
+			);
+			const mod = await load(path.join(dir, "index.ts"), options);
+			assert(typeof mod.reach === "function");
+			const outcome: unknown = await mod.reach();
+			return { twin, outcome, json, rank: rankOf(mod.url), keys: keysOf(json) };
+		};
+		const tagged = await run();
+		const context = await run({ reload: false });
+		expect(tagged.twin, "native Bun's import fails").not.toBe("loaded");
+		expect({ default: tagged.outcome, "reload: false": context.outcome }).toEqual({
+			default: tagged.twin,
+			"reload: false": context.twin,
+		});
+		expect({ default: tagged.keys, "reload: false": context.keys }).toEqual({
+			default: [`${tagged.json}?mtime=${tagged.rank}`],
+			"reload: false": [`${context.json}?omp-context=${context.rank}`],
+		});
+	});
+
 	// Windows file names cannot hold `?`.
 	it.skipIf(process.platform === "win32")(
 		"gives a file outside the graph whose real path holds ? what native Bun gives in each form, under no load key",
