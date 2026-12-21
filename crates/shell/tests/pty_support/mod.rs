@@ -547,7 +547,9 @@ impl Pty {
 	/// Once the shell has read the keys, a request goes to the FIFO. ZLE
 	/// serves `zle -F` handlers only while it waits for a key and none is
 	/// typed, so the answer comes after the work the keys started (a
-	/// completion function, a command line) and its output.
+	/// completion function, a command line) and its output. A `zpty` command
+	/// inherits the handler and must remove it first (`zle -F $_zle_sync_fd`),
+	/// or its own line editor can take the request.
 	///
 	/// # Errors
 	///
