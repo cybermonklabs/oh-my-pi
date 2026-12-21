@@ -29,8 +29,6 @@ export interface WorkerPeer {
 	runsOf?(agentId: string): number;
 	/** Stop the worker: its link closes and exit hooks run with `reason`. */
 	terminate?(reason: string): void;
-	/** Whether main stopped the worker ({@link terminate}), not the worker's own end; read by exit hooks. */
-	readonly stopped?: boolean;
 }
 
 /** One bridged concern; every hook is optional. */

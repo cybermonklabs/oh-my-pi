@@ -21,11 +21,11 @@
  *   the launch reservations it took are released, every registry ref holding
  *   a session homed there is detached and turns `parked` (session file on
  *   disk) or `aborted`, and the mirrors close, so in-flight commands reject
- *   with an error naming the worker. A ref whose session owed its transcript
- *   a change only a whole write lands (as its publisher last reported), or,
- *   when main stopped the worker, one main had not seen at a confirmed state
- *   (`RemoteAgentSession.confirmed`), keeps that failure on its record: the
- *   change is not confirmed written. The thread
+ *   with an error naming the worker. An agent whose session's word (see
+ *   `SessionOpened.unsavedChange`) says it held a change its storage had not
+ *   durably taken, as main reads it at the exit and again once the thread has
+ *   ended, keeps that failure on its record: the change is not confirmed
+ *   written. That holds for a crash and for every stop main makes. The thread
  *   holds each such agent's journal until it has stopped, so the lifecycle
  *   holds a ref with a session file as a park in flight until then
  *   (`AgentLifecycleManager.parkUntil`), and a revive waits for it.
@@ -52,7 +52,7 @@ import {
 	RemoteAgentSession,
 	remoteDisposeTimeout,
 	SessionHostClient,
-	STOPPED_UNCONFIRMED,
+	UNSAVED_CHANGE_LOST,
 } from "../remote-agent-session";
 import { isRpcProxy, RpcClosedError, registerRpcError, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
@@ -149,6 +149,8 @@ export class MainSessionBridge {
 	 * ends the mirror's dispose as it ends. Each keeps its hold of the worker until then, as its close still writes there.
 	 */
 	readonly #closing = new Map<string, OpenSession>();
+	/** Every mirror opened here whose close has not settled on the worker: what the exit reads the words of. */
+	readonly #unsettled = new Set<RemoteAgentSession>();
 	readonly #subscriptions = new Set<() => void>();
 	/** The lifecycles this worker adopted agents into, where its exit forgets their warm revives. */
 	readonly #lifecycles = new Set<AgentLifecycleManager>();
@@ -191,9 +193,11 @@ export class MainSessionBridge {
 			asyncJobManager: opened.asyncJobManager,
 			abandon: reason => this.abandon(opened.key, reason, opened.agentId),
 			homeEnded: () => this.#peer.ended,
+			unsavedChange: opened.unsavedChange,
 		});
 		holdRemoteSession(opened.key, session);
 		this.#open.set(opened.key, { session, release: this.#peer.retain?.() ?? (() => {}) });
+		this.#unsettled.add(session);
 		if (opened.agentId !== undefined) ownWorkerToolScope(this.#peer.link, opened.state.sessionId, opened.agentId);
 	}
 
@@ -217,6 +221,7 @@ export class MainSessionBridge {
 		const closing = this.#closing.get(key);
 		if (!closing) return;
 		this.#closing.delete(key);
+		this.#unsettled.delete(closing.session);
 		closing.session.homeDisposed(error);
 		closing.release();
 	}
@@ -226,14 +231,9 @@ export class MainSessionBridge {
 	 * thread may still hold the session's journal, so it is stopped, but only while it hosts no other session or run
 	 * (the agent's own hold and run, which the dispose ends, do not count): a pooled worker's other sessions may be
 	 * mid-turn, or still closing and writing their transcripts, and stopping it would end them. Returns the stopped
-	 * worker's end, which settles once its thread let go of what it held; a kept worker still holds the session. A stop
-	 * of a worker whose session main had not seen at a confirmed state leaves on the agent, before the exit parks it,
-	 * that its change is not confirmed written: the stop can land before the worker reports the change.
+	 * worker's end, which settles once its thread let go of what it held; a kept worker still holds the session.
 	 */
 	abandon(key: string, reason: string, agentId?: string): Promise<void> | undefined {
-		const mirror = (this.#open.get(key) ?? this.#closing.get(key))?.session;
-		// Read before the close below, which reports the mirror's run over.
-		const unconfirmed = mirror !== undefined && !mirror.confirmed;
 		this.closed(key, reason, true);
 		const closing = this.#closing.get(key);
 		this.#closing.delete(key);
@@ -241,19 +241,6 @@ export class MainSessionBridge {
 		const load = this.#peer.load;
 		const ownRuns = agentId === undefined ? 0 : (this.#peer.runsOf?.(agentId) ?? 0);
 		if (load === undefined || load - ownRuns > 0 || !this.#peer.terminate) return undefined;
-		if (unconfirmed && agentId !== undefined) {
-			const registry = AgentRegistry.global();
-			const ref = registry.get(agentId);
-			if (ref && (ref.session === null || ref.session === mirror)) {
-				const failure = `Subagent worker ${this.#peer.threadId} ${STOPPED_UNCONFIRMED}`;
-				registry.setParkError(agentId, failure, ref);
-				logger.error("Subagent worker stopped with a change of its session not confirmed written", {
-					id: agentId,
-					error: failure,
-					reason,
-				});
-			}
-		}
 		this.#peer.terminate(reason);
 		return this.#peer.ended;
 	}
@@ -394,6 +381,26 @@ export class MainSessionBridge {
 		const registry = AgentRegistry.global();
 		const mainLifecycle = AgentLifecycleManager.global();
 		const ended = this.#peer.ended;
+		// Read now, before any ref below turns parked, and again once the thread has ended, when no write of it can
+		// still set a word: registered before the parks below, so it runs before a revive that waits for that end.
+		const unsettled = [...this.#unsettled];
+		this.#unsettled.clear();
+		const recordUnsaved = (): void => {
+			const failure = `Subagent worker ${threadId} ${UNSAVED_CHANGE_LOST}`;
+			for (const mirror of unsettled) {
+				if (!mirror.holdsUnsavedChange || mirror.agentId === undefined) continue;
+				const ref = registry.get(mirror.agentId);
+				if (!ref || (ref.session !== null && ref.session !== mirror) || ref.parkError === failure) continue;
+				registry.setParkError(ref.id, failure, ref);
+				logger.error("Subagent worker exited with a change of its session not confirmed written", {
+					id: ref.id,
+					error: failure,
+					reason,
+				});
+			}
+		};
+		recordUnsaved();
+		void ended?.then(recordUnsaved);
 		for (const ref of registry.list()) {
 			const session = ref.session;
 			if (!(session instanceof RemoteAgentSession) || session.home !== this.#peer.threadId) continue;
@@ -401,22 +408,6 @@ export class MainSessionBridge {
 			// before the ref turns parked, so even a listener that revives at that change waits.
 			if (ended && ref.sessionFile && mainLifecycle instanceof AgentLifecycleManager) {
 				mainLifecycle.parkUntil(ref, ended, `Subagent worker ${threadId}`, session.sessionManager.getSessionId());
-			}
-			// A change the session owed, which only a whole write lands, went with the worker: no park is clean then.
-			// Nor is one after a stop main started while it had not seen the session at a confirmed state: the stop can
-			// land before the worker reports a change.
-			const failure = session.transcriptOwed
-				? `Subagent worker ${threadId} exited before the session wrote a change it owed its transcript; the change is not confirmed written`
-				: this.#peer.stopped && !session.confirmed
-					? `Subagent worker ${threadId} ${STOPPED_UNCONFIRMED}`
-					: undefined;
-			if (failure !== undefined) {
-				registry.setParkError(ref.id, failure, ref);
-				logger.error("Subagent worker exited with a change of its session not confirmed written", {
-					id: ref.id,
-					error: failure,
-					reason,
-				});
 			}
 			registry.detachSession(ref.id, ref);
 			if (ref.status !== "aborted") registry.setStatus(ref.id, ref.sessionFile ? "parked" : "aborted", ref);
@@ -439,7 +430,6 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		messages: (bridge, key, delta) => bridge.session(key)?.applyMessages(delta),
 		event: (bridge, key, event) => bridge.session(key)?.applyEvent(event),
 		runState: (bridge, key, state) => bridge.session(key)?.applyRunState(state),
-		settled: (bridge, key) => bridge.session(key)?.applySettled(),
 		view: (bridge, key, state, entries) => bridge.session(key)?.applyView(state, entries),
 		viewPatch: (bridge, key, patch) => bridge.session(key)?.applyViewPatch(patch),
 		claimQueued: (bridge, key, ids) => bridge.session(key)?.claimQueued(ids) ?? [],

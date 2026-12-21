@@ -102,7 +102,6 @@ export function captureSessionState(session: AgentSession): SessionMirrorState {
 		sessionAgents: read.sessionAgents(session),
 		hindsightActive: read.hindsightActive(session),
 		effectiveExtensionRoots: read.effectiveExtensionRoots(session),
-		transcriptOwed: session.sessionManager.closeOwesRewrite(),
 	};
 }
 
@@ -212,11 +211,8 @@ export class SessionPublisher {
 	readonly #unsubscribe: () => void;
 	readonly #unsubscribeRunState: () => void;
 	readonly #unsubscribeIrcWakeHolds: () => void;
-	readonly #unsubscribeOwed: () => void;
-	/** The session reports a run in flight ({@link #onRunState}). */
-	#running = false;
-	/** An event went to main since the last {@link flush}, which then tells main whether the session settled. */
-	#eventSinceFlush = false;
+	/** See {@link SessionOpened.unsavedChange}. */
+	readonly #unsavedChange = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 
 	constructor(session: AgentSession, bridge: SessionBridgeClient) {
 		this.session = session;
@@ -226,6 +222,13 @@ export class SessionPublisher {
 		this.#publishedSource = session.messages;
 		this.#published = [...this.#publishedSource];
 		const jobs = session.asyncJobManager;
+		const manager = session.sessionManager;
+		// Through the close too: the close writes what the session owes, and how that ends sets the word last.
+		const unsubscribeUnsaved = manager.onUnsavedChange(unsaved =>
+			Atomics.store(this.#unsavedChange, 0, unsaved ? 1 : 0),
+		);
+		Atomics.store(this.#unsavedChange, 0, manager.holdsUnsavedChange() ? 1 : 0);
+		session.disposeSettled.then(unsubscribeUnsaved, unsubscribeUnsaved);
 		bridge.remote.notify("opened", {
 			key: this.#key,
 			agentId: session.getAgentId(),
@@ -234,6 +237,7 @@ export class SessionPublisher {
 			messages: toWireData(this.#published),
 			modelRegistry: isRpcProxy(session.modelRegistry) ? session.modelRegistry : null,
 			asyncJobManager: jobs && isRpcProxy(jobs) ? jobs : null,
+			unsavedChange: this.#unsavedChange.buffer as SharedArrayBuffer,
 		});
 		this.#gate = {
 			claim: (_queue, candidates) => this.#claimQueued(candidates),
@@ -249,8 +253,6 @@ export class SessionPublisher {
 		this.#unsubscribeRunState = session.subscribeRunState(state => this.#onRunState(state));
 		// `ircWakesPending` gates main's idle parking and changes without an event.
 		this.#unsubscribeIrcWakeHolds = session.subscribeIrcWakeHolds(() => this.schedule());
-		// `transcriptOwed` tells main a stop of this worker loses a change, and changes without an event.
-		this.#unsubscribeOwed = session.sessionManager.onOwedChange(() => this.schedule());
 		session.addDisposer(() => this.close());
 	}
 
@@ -275,14 +277,6 @@ export class SessionPublisher {
 			this.#state = next;
 			if (changed) this.#bridge.remote.notify("patch", this.#key, patch);
 			if (this.#watched) this.#publishView();
-			// Main counts an event as a change of the session's until a later notice says it is at rest; a flush whose
-			// state changed nothing sends no patch, so a settled session says so after its events.
-			if (this.#eventSinceFlush) {
-				this.#eventSinceFlush = false;
-				if (!next.isStreaming && !next.transcriptOwed && !this.#running) {
-					this.#bridge.remote.notify("settled", this.#key);
-				}
-			}
 		} catch (error) {
 			logger.warn("SessionPublisher failed to publish state", { key: this.#key, error: String(error) });
 		}
@@ -322,7 +316,6 @@ export class SessionPublisher {
 		this.#unsubscribe();
 		this.#unsubscribeRunState();
 		this.#unsubscribeIrcWakeHolds();
-		this.#unsubscribeOwed();
 		this.#bridge.remote.notify("closed", this.#key);
 		this.session.disposeSettled.then(
 			() => this.#bridge.remote.notify("disposed", this.#key, undefined),
@@ -351,10 +344,6 @@ export class SessionPublisher {
 		if (!tick || this.#scheduled) this.flush();
 		try {
 			this.#bridge.remote.notify("event", this.#key, toWireData(event));
-			if (!tick) {
-				this.#eventSinceFlush = true;
-				this.schedule();
-			}
 		} catch (error) {
 			logger.warn("SessionPublisher failed to forward an event", {
 				key: this.#key,
@@ -393,7 +382,6 @@ export class SessionPublisher {
 
 	#onRunState(state: SessionRunState): void {
 		if (this.#closed) return;
-		this.#running = state === "running";
 		this.flush();
 		this.#bridge.remote.notify("runState", this.#key, state);
 	}

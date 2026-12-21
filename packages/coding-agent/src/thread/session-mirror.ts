@@ -88,21 +88,13 @@ export interface SessionMirrorState {
 	sessionAgents: AgentDefinition[];
 	hindsightActive: boolean;
 	effectiveExtensionRoots: EffectiveExtensionRoots;
-	/**
-	 * The session owes its transcript a change no append carries, which only a whole write lands
-	 * (`SessionManager.closeOwesRewrite`): a home that stops now leaves it unwritten.
-	 */
-	transcriptOwed: boolean;
 }
 
 /** One field of {@link SessionMirrorState}. */
 export type SessionStateField = keyof SessionMirrorState;
 
-/**
- * Fields a worker can read on a session homed elsewhere (queued senders and owed writes are only mirrored, never
- * polled).
- */
-export type PeerStateField = Exclude<SessionStateField, "ircQueuedFrom" | "transcriptOwed">;
+/** Fields a worker can read on a session homed elsewhere (queued senders are only mirrored, never polled). */
+export type PeerStateField = Exclude<SessionStateField, "ircQueuedFrom">;
 
 /** Change to a mirrored message list. */
 export type SessionMessagesDelta =
@@ -261,6 +253,11 @@ export interface SessionOpened {
 	readonly modelRegistry: ModelRegistry | null;
 	/** Main async job manager the session registers jobs with; null when it has none or a worker-local one. */
 	readonly asyncJobManager: AsyncJobManagerApi | null;
+	/**
+	 * One Int32 word the worker stores synchronously, in the write path: 1 while the session holds a change its storage
+	 * has not durably taken (`SessionManager.holdsUnsavedChange`), else 0. Main reads it when the worker stops.
+	 */
+	readonly unsavedChange: SharedArrayBuffer;
 }
 
 /** Abort options of `AgentSessionHandle.abort`. */
@@ -358,8 +355,6 @@ export type SessionBridgeProtocol = {
 	messages: RpcMethod<[key: string, delta: SessionMessagesDelta], void>;
 	event: RpcMethod<[key: string, event: AgentSessionEvent], void>;
 	runState: RpcMethod<[key: string, state: SessionRunState], void>;
-	/** After the events sent before it, the session is at rest: no run in flight, not streaming, no change owed. */
-	settled: RpcMethod<[key: string], void>;
 	/**
 	 * Watch started: the full view state, and what main's entry list (kept across
 	 * watches) lacks; undefined when it is current.

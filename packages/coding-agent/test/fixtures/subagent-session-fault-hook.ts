@@ -24,12 +24,15 @@
 // - "self-dispose": this worker begins its own dispose of the session.
 // - "begin-dispose": this worker marks the session disposing (`beginDispose`) and asks for no dispose.
 // - "block": this thread blocks for `stallMs` now, as a thread busy in a native call is, creating `<file>.stalled` once
-//   the block has started. With `edit`, the session first edits its last answer in place to `edit` in that same task:
-//   the block keeps it from reporting that change, so a stop main starts meanwhile lands first.
+//   the block has started. With `edit`, the session first edits its last answer in place to `edit` and starts the
+//   rewrite that persists it ("edit-rewrite") in that same task: the block keeps the rewrite from landing.
 // - "stop-stall": main's next abort or dispose of the session, whichever comes first, blocks this thread as "dispose"
-//   with `stall` does and then hangs; with `edit`, the session first edits its last answer in place in that same task,
+//   with `stall` does and then hangs; with `edit`, the session first edits and starts its rewrite in that same task,
 //   as "block" does.
 // - "relay-observation": the session emits an IRC relay observation, an event that changes nothing it stores.
+// - "refuse-writes": every later append to `file`, and every later whole write, fails as a full disk does.
+// - "edit-rewrite": the session edits its last answer in place to `edit` and rewrites its entries whole, and the
+//   answer comes without waiting for that rewrite (a "hold-write" holds its whole write).
 // - "adopt-hung-release": this worker adopts agent `id` with a release hook that never answers, as a run on this
 //   worker adopts its agent with the cleanup it holds (an isolated run's merge); with `crash`, the hook stops the
 //   worker instead.
@@ -62,7 +65,9 @@ export type SubagentSessionFault =
 	| { kind: "stop-stall"; file: string; stallMs?: number; edit?: string }
 	| { kind: "adopt-hung-release"; file: string; id: string; crash?: boolean }
 	| { kind: "rewrite-crash"; file: string; edit?: string }
-	| { kind: "relay-observation"; file: string };
+	| { kind: "relay-observation"; file: string }
+	| { kind: "refuse-writes"; file: string }
+	| { kind: "edit-rewrite"; file: string; edit: string };
 
 export interface SubagentSessionFaultAnswer {
 	/** The session owes a rewrite a close writes (`SessionManager.closeOwesRewrite`). */
@@ -110,6 +115,22 @@ let crashAtWriteOf: string | undefined;
 let crashAtRewriteOf: string | undefined;
 let heldWrite: { released: Promise<void>; after: "refuse" | "crash" | "write" } | undefined;
 let releaseHeldWrite: (() => void) | undefined;
+/** The transcript whose appends fail ("refuse-writes"). */
+let refuseAppendsTo: string | undefined;
+const openWriter = FileSessionStorage.prototype.openWriter;
+FileSessionStorage.prototype.openWriter = function (this: FileSessionStorage, ...args) {
+	const writer = openWriter.apply(this, args);
+	const appendSync = writer.appendSync?.bind(writer);
+	if (appendSync) {
+		writer.appendSync = chunk => {
+			if (args[0] === refuseAppendsTo) {
+				throw Object.assign(new Error("ENOSPC: synthetic append failure"), { code: "ENOSPC" });
+			}
+			appendSync(chunk);
+		};
+	}
+	return writer;
+};
 const writeLinesAtomic = FileSessionStorage.prototype.writeLinesAtomic;
 FileSessionStorage.prototype.writeLinesAtomic = async function (this: FileSessionStorage, ...args) {
 	const held = heldWrite;
@@ -152,7 +173,7 @@ function stopStall(publisher: Parameters<typeof abort>[0]): Promise<never> | und
 	const stall = stopStalls.get(file);
 	if (!stall) return undefined;
 	stopStalls.delete(file);
-	if (stall.edit !== undefined) editLastAnswer(manager, stall.edit);
+	if (stall.edit !== undefined) editAndRewrite(manager, stall.edit);
 	block(file, stall.stallMs);
 	return Promise.withResolvers<never>().promise;
 }
@@ -235,6 +256,11 @@ function editLastAnswer(manager: SessionManager, text: string): boolean {
 	return true;
 }
 
+/** "edit-rewrite": edit the last answer in place and start the rewrite that persists it, without waiting for it. */
+function editAndRewrite(manager: SessionManager, text: string): void {
+	if (editLastAnswer(manager, text)) void manager.rewriteEntries().catch(() => {});
+}
+
 async function apply(fault: SubagentSessionFault): Promise<void> {
 	const manager = managerOf(fault.file);
 	switch (fault.kind) {
@@ -309,6 +335,13 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 			crashAtRewriteOf = fault.file;
 			await manager.rewriteEntries();
 			return;
+		case "refuse-writes":
+			refuseAppendsTo = fault.file;
+			refusals = Number.POSITIVE_INFINITY;
+			return;
+		case "edit-rewrite":
+			if (manager) editAndRewrite(manager, fault.edit);
+			return;
 		case "relay-observation":
 			sessionOf(fault.file)?.emitIrcRelayObservation({
 				role: "custom",
@@ -323,7 +356,7 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 			sessionOf(fault.file)?.beginDispose();
 			return;
 		case "block":
-			if (fault.edit !== undefined && manager) editLastAnswer(manager, fault.edit);
+			if (fault.edit !== undefined && manager) editAndRewrite(manager, fault.edit);
 			block(fault.file, fault.stallMs);
 			return;
 		case "stop-stall":

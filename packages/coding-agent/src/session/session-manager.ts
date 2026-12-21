@@ -2640,9 +2640,9 @@ export class SessionManager {
 	 * for it under another.
 	 */
 	#sessionFileChangedCallbacks = new Set<() => void>();
-	#owedChangeCallbacks = new Set<() => void>();
-	/** What {@link closeOwesRewrite} answered when {@link onOwedChange} observers last heard of it. */
-	#owedNoticed = false;
+	#unsavedChangeCallbacks = new Set<(unsaved: boolean) => void>();
+	/** What {@link holdsUnsavedChange} answers: what {@link onUnsavedChange} observers last heard. */
+	#unsaved = false;
 	/** Every notice raised so far, replayed to each later subscriber. */
 	#persistenceNotices: SessionPersistenceNotice[] = [];
 	/**
@@ -2907,28 +2907,42 @@ export class SessionManager {
 	#notifySessionFileChanged(previousSessionFile: string | undefined): void {
 		if (this.#sessionFile === previousSessionFile) return;
 		for (const observer of this.#sessionFileChangedCallbacks) this.#invokePersistenceObserver(observer, undefined);
-		this.#recheckOwed();
+		this.#noteUnsaved(false);
 	}
 
 	/**
-	 * Observe a change of what {@link closeOwesRewrite} answers. The callback runs synchronously, inside the write path,
-	 * so it must only note the change. Returns the unsubscribe.
+	 * Observe {@link holdsUnsavedChange} changing. The callback runs synchronously, inside the write path, in the step
+	 * that makes the change or that storage acknowledged it, so it must only note the change. Returns the unsubscribe.
 	 */
-	onOwedChange(callback: () => void): () => void {
-		this.#owedChangeCallbacks.add(callback);
-		return () => this.#owedChangeCallbacks.delete(callback);
+	onUnsavedChange(callback: (unsaved: boolean) => void): () => void {
+		this.#unsavedChangeCallbacks.add(callback);
+		return () => this.#unsavedChangeCallbacks.delete(callback);
 	}
 
 	/**
-	 * Tell {@link onOwedChange} observers when what {@link closeOwesRewrite} answers differs from what they last heard.
-	 * Called after every change of what it reads; a debt only a load owes ({@link #oweLoadRewrite}) leaves the answer
-	 * false while a change no append carries is already counted, so no single input's transition stands for it.
+	 * Whether the session holds a change its storage has not durably taken: a rewrite owed past the one a load alone
+	 * owes, or an entry storage has not acknowledged (not handed, or handed and not confirmed). Set in the synchronous
+	 * step that makes the change, and cleared only once storage acknowledged it and no rewrite is owed; after the
+	 * entries are released it keeps its last answer.
 	 */
-	#recheckOwed(): void {
-		const owes = this.#closeOwesRewrite();
-		if (owes === this.#owedNoticed) return;
-		this.#owedNoticed = owes;
-		for (const observer of this.#owedChangeCallbacks) this.#invokePersistenceObserver(observer, undefined);
+	holdsUnsavedChange(): boolean {
+		return this.#unsaved;
+	}
+
+	/**
+	 * Bring {@link holdsUnsavedChange} up to date: a change can only set it, and only an acknowledgement of storage
+	 * (`acknowledged`) clears it, so no step between a change and its write reads as saved.
+	 */
+	#noteUnsaved(acknowledged: boolean): void {
+		if (this.#entriesReleased) return;
+		const unsaved =
+			this.#persist &&
+			this.#sessionFile !== undefined &&
+			((this.#changeOwed && !this.#owesLoadRewriteOnly()) || !this.#entriesStored()) &&
+			this.#shouldHaveSessionFile();
+		if (unsaved === this.#unsaved || (!unsaved && !acknowledged)) return;
+		this.#unsaved = unsaved;
+		for (const observer of this.#unsavedChangeCallbacks) this.#invokePersistenceObserver(observer, unsaved);
 	}
 
 	/**
@@ -3547,7 +3561,7 @@ export class SessionManager {
 			dropped: false,
 		};
 		this.seal();
-		this.#recheckOwed();
+		this.#noteUnsaved(false);
 		void (async () => {
 			try {
 				const lookup =
@@ -3589,15 +3603,23 @@ export class SessionManager {
 	 * stopped.
 	 */
 	#stopLeftEntriesUnsaved(stop: { dropped: boolean }): boolean {
+		return stop.dropped || (!this.#entriesStored() && this.#shouldHaveSessionFile());
+	}
+
+	/**
+	 * Whether storage holds every entry: the durable frontier covers them as confirmed (a handed write storage has not
+	 * confirmed does not count), or the last load read them all from the session file.
+	 */
+	#entriesStored(): boolean {
 		const durable = this.#durable;
 		const loaded = this.#loadedEntries;
-		const stored =
+		return (
 			(durable?.generation === this.#entriesGeneration && durable.confirmed === this.#entries.length) ||
 			(loaded !== undefined &&
 				loaded.file === this.#sessionFile &&
 				loaded.generation === this.#entriesGeneration &&
-				loaded.count === this.#entries.length);
-		return stop.dropped || (!stored && this.#shouldHaveSessionFile());
+				loaded.count === this.#entries.length)
+		);
 	}
 
 	/**
@@ -3723,7 +3745,7 @@ export class SessionManager {
 	/** The wanted file changed in a way only a full rewrite carries: the next one is owed. */
 	#oweRewrite(): void {
 		this.#wantedRevision++;
-		this.#recheckOwed();
+		this.#noteUnsaved(false);
 	}
 
 	/**
@@ -3734,7 +3756,7 @@ export class SessionManager {
 		const loadOnly = !this.#rewriteRequired || this.#owesLoadRewriteOnly();
 		this.#wantedRevision++;
 		if (loadOnly) this.#loadOwed = { held: this.#heldRevision, wanted: this.#wantedRevision };
-		this.#recheckOwed();
+		this.#noteUnsaved(false);
 	}
 
 	/** Whether the only rewrite owed is the one a load owes ({@link #oweLoadRewrite}). */
@@ -3782,7 +3804,7 @@ export class SessionManager {
 		if (!this.#expected.adopt(next, how)) return false;
 		this.#heldRevision = holds;
 		if (holds !== undefined && holds > this.#landedRevision) this.#landedRevision = holds;
-		this.#recheckOwed();
+		this.#noteUnsaved(true);
 		return true;
 	}
 
@@ -4501,6 +4523,7 @@ export class SessionManager {
 		this.#adoptAbsent(to);
 		this.#oversizedLines = new Set();
 		this.#durable = undefined;
+		this.#noteUnsaved(false);
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
 		// The unpublished boundary follows its sibling until that sibling's first publication is confirmed.
@@ -5531,6 +5554,7 @@ export class SessionManager {
 		}
 		if (stamp.layout.resumes.size > 0) this.#loadRevision++;
 		this.#durable = durableFrontier(stamp.generation, stamp.entryCount, bytes);
+		this.#noteUnsaved(true);
 		if (
 			stamp.entryCount === this.#entries.length &&
 			stamp.revision === this.#bodyRevision &&
@@ -6445,6 +6469,7 @@ export class SessionManager {
 			this.#adoptAppended(this.#expected.value !== before, durable.confirmedSize);
 			if (end === this.#entries.length && !this.#rewriteRequired) this.#clearDiskError();
 			SessionManager.#storeAccepted(this.#storage, this);
+			this.#noteUnsaved(true);
 			return;
 		}
 		// A backend that only queues the publish (indexed) confirms later: the
@@ -6486,6 +6511,7 @@ export class SessionManager {
 				if (!reported) this.#adoptAppended(false, durable.confirmedSize);
 				if (durable.confirmed === this.#entries.length && !this.#rewriteRequired) this.#clearDiskError();
 				SessionManager.#storeAccepted(this.#storage, this);
+				this.#noteUnsaved(true);
 			},
 			err => {
 				// The store keeps every append queued before this one and
@@ -6857,9 +6883,9 @@ export class SessionManager {
 		}
 		this.#recordedHere.add(entry);
 		this.#entries.push(entry);
+		this.#noteUnsaved(false);
 		const leafBefore = this.#index.leafId();
 		this.#index.insert(entry);
-		if (isAssistantEntry(entry)) this.#recheckOwed();
 		// An insert that selects an off-branch entry moves the leaf as `#setLeaf` does.
 		if (this.#index.leafId() !== leafBefore && entry.parentId !== leafBefore) this.#coldCutStale = true;
 		// A compaction moves the cut once the agent's context is rebuilt from it
@@ -7777,6 +7803,7 @@ export class SessionManager {
 			generation: this.#entriesGeneration,
 			count: this.#entries.length,
 		};
+		this.#noteUnsaved(true);
 		this.#loadedMalformedRecords = loaded.malformedRecords;
 		this.#forceFileCreation = true;
 		this.#artifactManager = null;
@@ -8634,7 +8661,7 @@ export class SessionManager {
 		if (this.#sessionFile !== sessionFile) return;
 		this.#adoptDeleted(sessionFile);
 		this.#sessionFile = undefined;
-		this.#recheckOwed();
+		this.#noteUnsaved(false);
 		this.#durable = undefined;
 		this.#refusedSessionSwitch = undefined;
 		this.#clearDiskError();
@@ -9294,7 +9321,7 @@ export class SessionManager {
 	async ensureOnDisk(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		this.#forceFileCreation = true;
-		this.#recheckOwed();
+		this.#noteUnsaved(false);
 		if (!this.#hasUnsavedEntries()) return;
 		await this.#rewriteAtomically();
 	}
@@ -10197,7 +10224,6 @@ export class SessionManager {
 		this.#inMemoryArtifacts = null;
 		this.#closeWriterEventually();
 		this.#entriesReleased = true;
-		this.#recheckOwed();
 		// With its entries gone there is nothing left to send.
 		this.#unhold();
 		this.#releaseHeldPaths();
@@ -11716,6 +11742,7 @@ export class SessionManager {
 		if (previousTitle) entry.previousTitle = previousTitle;
 		if (trigger) entry.trigger = trigger;
 		this.#entries.push(entry);
+		this.#noteUnsaved(false);
 		this.#index.insert(entry);
 		this.#notifyEntryAppended(entry);
 		await this.#persistTitleChangeEntry(entry, { title, source, updatedAt: timestamp });

@@ -38,7 +38,7 @@ import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
 import {
 	RemoteAgentSession,
-	STOPPED_UNCONFIRMED,
+	UNSAVED_CHANGE_LOST,
 	setOwedTranscriptWriteTimeoutForTests,
 	setRemoteDisposeTimeoutForTests,
 } from "../../src/thread/remote-agent-session";
@@ -2380,7 +2380,9 @@ describe("subagent runs routed into pooled workers", () => {
 		"records the change a worker-homed subagent's session owed as not confirmed written when its worker stops in the first whole write of an edit it just made",
 		async () => {
 			useSessionFaultWorkers();
-			const { ref, file, home, worker } = await ranOnWorker("EditCrash");
+			const { ref, file, home, worker, mirror } = await ranOnWorker("EditCrash");
+			// The run's own writes settle first, so the fault's rewrite is the first whole write that carries the edit.
+			await mirror.sessionManager.flush();
 
 			// No write fails first: the session owes the edit from the edit itself until the rewrite it stops in.
 			postSessionFault({ kind: "rewrite-crash", file, edit: OWED_EDIT });
@@ -2414,7 +2416,7 @@ describe("subagent runs routed into pooled workers", () => {
 			if (!home) throw new Error("home worker missing");
 			const loaded = await sessionFault({ kind: "load-history", file });
 			await revived.sessionManager.flush();
-			const seenBeforeEdit = revived.transcriptOwed;
+			const seenBeforeEdit = revived.holdsUnsavedChange;
 
 			postSessionFault({ kind: "rewrite-crash", file, edit: OWED_EDIT });
 			await home.ended;
@@ -2465,22 +2467,22 @@ describe("subagent runs routed into pooled workers", () => {
 		async () => {
 			const { ref, file, home, worker, mirror } = await midTurnOnWorker("KillStop");
 			await sessionFault({ kind: "stop-stall", file, edit: OWED_EDIT });
-			const confirmedBeforeKill = mirror.confirmed;
+			const unsavedBeforeKill = mirror.holdsUnsavedChange;
 
 			const killed = await outcome(AgentLifecycleManager.global().release("KillStop", ref, { tombstone: true }));
 			await worker.ended;
 
 			expect({
-				confirmedBeforeKill,
+				unsavedBeforeKill,
 				killed,
 				status: ref.status,
 				parkError: ref.parkError,
 				edited: (await Bun.file(file).text()).includes(OWED_EDIT),
 			}).toEqual({
-				confirmedBeforeKill: false,
+				unsavedBeforeKill: false,
 				killed: "done",
 				status: "aborted",
-				parkError: `Subagent worker ${home} did not dispose agent session KillStop within 500ms, and ${STOPPED_UNCONFIRMED}`,
+				parkError: `Subagent worker ${home} did not dispose agent session KillStop within 500ms, and ${UNSAVED_CHANGE_LOST}`,
 				edited: false,
 			});
 		},
@@ -2505,9 +2507,9 @@ describe("subagent runs routed into pooled workers", () => {
 				parkError: ref.parkError,
 				edited: (await Bun.file(file).text()).includes(OWED_EDIT),
 			}).toEqual({
-				cancelled: `Subagent worker ${home} did not dispose agent session RpcStop within 500ms, and ${STOPPED_UNCONFIRMED}`,
+				cancelled: `Subagent worker ${home} did not dispose agent session RpcStop within 500ms, and ${UNSAVED_CHANGE_LOST}`,
 				status: "aborted",
-				parkError: `Subagent worker ${home} ${STOPPED_UNCONFIRMED}`,
+				parkError: `Subagent worker ${home} ${UNSAVED_CHANGE_LOST}`,
 				edited: false,
 			});
 		},
@@ -2526,7 +2528,7 @@ describe("subagent runs routed into pooled workers", () => {
 
 			expect(await endedAfterExit(ref, file)).toEqual({
 				status: "parked",
-				parkError: `Subagent worker ${home} ${STOPPED_UNCONFIRMED}`,
+				parkError: `Subagent worker ${home} ${UNSAVED_CHANGE_LOST}`,
 				edited: false,
 			});
 		},
@@ -2541,7 +2543,7 @@ describe("subagent runs routed into pooled workers", () => {
 			useSessionFaultWorkers();
 			const killedAgent = await ranOnWorker("IdleKill");
 			await killedAgent.mirror.sessionManager.flush();
-			const confirmedBeforeKill = killedAgent.mirror.confirmed;
+			const unsavedBeforeKill = killedAgent.mirror.holdsUnsavedChange;
 			await sessionFault({ kind: "stop-stall", file: killedAgent.file });
 			const killed = await outcome(
 				AgentLifecycleManager.global().release("IdleKill", killedAgent.ref, { tombstone: true }),
@@ -2550,30 +2552,30 @@ describe("subagent runs routed into pooled workers", () => {
 
 			const stoppedAgent = await ranOnWorker("IdlePoolStop");
 			await stoppedAgent.mirror.sessionManager.flush();
-			const confirmedBeforeStop = stoppedAgent.mirror.confirmed;
+			const unsavedBeforeStop = stoppedAgent.mirror.holdsUnsavedChange;
 			pool.dispose();
 			await stoppedAgent.worker.ended;
 
 			expect({
 				killed: {
-					confirmedBeforeKill,
+					unsavedBeforeKill,
 					outcome: killed,
 					status: killedAgent.ref.status,
 					parkError: killedAgent.ref.parkError,
 				},
 				stopped: {
-					confirmedBeforeStop,
+					unsavedBeforeStop,
 					status: stoppedAgent.ref.status,
 					parkError: stoppedAgent.ref.parkError,
 				},
 			}).toEqual({
 				killed: {
-					confirmedBeforeKill: true,
+					unsavedBeforeKill: false,
 					outcome: "done",
 					status: "aborted",
 					parkError: `Subagent worker ${killedAgent.home} did not dispose agent session IdleKill within 500ms`,
 				},
-				stopped: { confirmedBeforeStop: true, status: "parked", parkError: undefined },
+				stopped: { unsavedBeforeStop: false, status: "parked", parkError: undefined },
 			});
 		},
 		TEST_TIMEOUT_MS,
@@ -2597,7 +2599,7 @@ describe("subagent runs routed into pooled workers", () => {
 			});
 			await sessionFault({ kind: "relay-observation", file });
 			await mirror.sessionManager.flush();
-			const confirmedBeforeKill = mirror.confirmed;
+			const unsavedBeforeKill = mirror.holdsUnsavedChange;
 			await sessionFault({ kind: "stop-stall", file });
 
 			const killed = await outcome(AgentLifecycleManager.global().release("WatchedKill", ref, { tombstone: true }));
@@ -2606,15 +2608,209 @@ describe("subagent runs routed into pooled workers", () => {
 			expect({
 				again: again.output,
 				watched: events.includes("agent_end") && events.at(-1) === "irc_message",
-				confirmedBeforeKill,
+				unsavedBeforeKill,
 				killed,
 				parkError: ref.parkError,
 			}).toEqual({
 				again: "pong",
 				watched: true,
-				confirmedBeforeKill: true,
+				unsavedBeforeKill: false,
 				killed: "done",
 				parkError: `Subagent worker ${home} did not dispose agent session WatchedKill within 500ms`,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"records a running worker-homed subagent's change as not confirmed written when its worker began disposing it, then stalls in the task that made it, and a kill's dispose stops the worker",
+		async () => {
+			const { ref, file, home, worker, mirror } = await midTurnOnWorker("ClosedKill");
+			await sessionFault({ kind: "begin-dispose", file });
+			await waitFor(() => mirror.closed);
+			await sessionFault({ kind: "stop-stall", file, edit: OWED_EDIT });
+
+			const killed = await outcome(AgentLifecycleManager.global().release("ClosedKill", ref, { tombstone: true }));
+			await worker.ended;
+
+			expect({
+				killed,
+				parkError: ref.parkError,
+				edited: (await Bun.file(file).text()).includes(OWED_EDIT),
+			}).toEqual({
+				killed: "done",
+				parkError: `Subagent worker ${home} did not dispose agent session ClosedKill within 500ms, and ${UNSAVED_CHANGE_LOST}`,
+				edited: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"records a running worker-homed subagent's change as not confirmed written when its worker began disposing it, then blocks in the task that made it, and main stops the pool",
+		async () => {
+			const { ref, file, home, worker, mirror } = await midTurnOnWorker("ClosedPool");
+			await sessionFault({ kind: "begin-dispose", file });
+			await waitFor(() => mirror.closed);
+			postSessionFault({ kind: "block", file, stallMs: 1_500, edit: OWED_EDIT });
+			await waitFor(() => existsSync(`${file}.stalled`));
+
+			pool.dispose();
+			await worker.ended;
+
+			expect(await endedAfterExit(ref, file)).toEqual({
+				status: "parked",
+				parkError: `Subagent worker ${home} ${UNSAVED_CHANGE_LOST}`,
+				edited: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"records an idle worker-homed subagent's edit as not confirmed written when main stops the pool while the worker blocks in the task that made it",
+		async () => {
+			useSessionFaultWorkers();
+			const { ref, file, home, worker, mirror } = await ranOnWorker("IdleEdit");
+			await mirror.sessionManager.flush();
+			const unsavedBeforeEdit = mirror.holdsUnsavedChange;
+			postSessionFault({ kind: "block", file, stallMs: 1_500, edit: OWED_EDIT });
+			await waitFor(() => existsSync(`${file}.stalled`));
+
+			pool.dispose();
+			await worker.ended;
+
+			expect({ unsavedBeforeEdit, ...(await endedAfterExit(ref, file)) }).toEqual({
+				unsavedBeforeEdit: false,
+				status: "parked",
+				parkError: `Subagent worker ${home} ${UNSAVED_CHANGE_LOST}`,
+				edited: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"records the entries of a worker-homed subagent's turn as not confirmed written when storage refused their appends and main stops the pool",
+		async () => {
+			useSessionFaultWorkers();
+			const { ref, file, home, worker, mirror } = await ranOnWorker("RefusedAppends");
+			await sessionFault({ kind: "refuse-writes", file });
+			const turn = await outcome(
+				runSubagentFollowUpTurn({
+					id: "RefusedAppends",
+					agent: AGENT,
+					message: "again",
+					structured: false,
+					storeMaskCwd: cwd,
+				}),
+			);
+			const unsavedAfterTurn = mirror.holdsUnsavedChange;
+
+			pool.dispose();
+			await worker.ended;
+			await waitFor(() => ref.status === "parked");
+
+			expect({
+				turn,
+				unsavedAfterTurn,
+				parkError: ref.parkError,
+				stored: (await Bun.file(file).text()).includes('"again"'),
+			}).toEqual({
+				turn: "done",
+				unsavedAfterTurn: true,
+				parkError: `Subagent worker ${home} ${UNSAVED_CHANGE_LOST}`,
+				stored: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"records no unsaved change when main stops the pool of a watched worker-homed subagent revived from its newest compaction, after the watch read its older entries",
+		async () => {
+			useSessionFaultWorkers();
+			const { ref, file } = await ranOnWorker("CatchUp");
+			await sessionFault({ kind: "compact", file });
+			await AgentLifecycleManager.global().park("CatchUp");
+			const again = await runSubagentFollowUpTurn({
+				id: "CatchUp",
+				agent: AGENT,
+				message: "again",
+				structured: false,
+				storeMaskCwd: cwd,
+			});
+			const revived = mirrorOf(ref.session);
+			const home = pool.forThread(revived.home);
+			if (!home) throw new Error("home worker missing");
+			const historyBefore = (await sessionFault({ kind: "history", file })).historyLoaded;
+			revived.subscribe(() => {});
+			let historyLoaded = false;
+			for (let waited = 0; !historyLoaded && waited < 15_000; waited += 50) {
+				historyLoaded = (await sessionFault({ kind: "history", file })).historyLoaded === true;
+				if (!historyLoaded) await Bun.sleep(50);
+			}
+			await revived.sessionManager.flush();
+			const unsavedBeforeStop = revived.holdsUnsavedChange;
+
+			pool.dispose();
+			await home.ended;
+			await waitFor(() => ref.status === "parked");
+
+			expect({
+				again: again.output,
+				historyBefore,
+				historyLoaded,
+				unsavedBeforeStop,
+				parkError: ref.parkError,
+			}).toEqual({
+				again: "pong",
+				historyBefore: false,
+				historyLoaded: true,
+				unsavedBeforeStop: false,
+				parkError: undefined,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	/** Agent `id`, run on a fresh pool's worker, whose edit's whole write the worker holds before storage takes it. */
+	async function heldRewriteOnWorker(id: string) {
+		useSessionFaultWorkers();
+		const ran = await ranOnWorker(id);
+		await sessionFault({ kind: "hold-write", file: ran.file, after: "write" });
+		await sessionFault({ kind: "edit-rewrite", file: ran.file, edit: OWED_EDIT });
+		return { ...ran, unsavedWhileHeld: ran.mirror.holdsUnsavedChange };
+	}
+
+	it(
+		"records an edit whose whole write storage has not acknowledged as not confirmed written when main stops the pool, and parks clean once storage acknowledged it",
+		async () => {
+			setThreadEndTimeoutForTests(10_000);
+			cleanups.push(() => setThreadEndTimeoutForTests(undefined));
+			const before = await heldRewriteOnWorker("HeldBefore");
+			pool.dispose();
+			await before.worker.ended;
+			const stoppedBefore = await endedAfterExit(before.ref, before.file);
+
+			const after = await heldRewriteOnWorker("HeldAfter");
+			await sessionFault({ kind: "release-write", file: after.file });
+			await waitFor(() => !after.mirror.holdsUnsavedChange);
+			pool.dispose();
+			await after.worker.ended;
+			const stoppedAfter = await endedAfterExit(after.ref, after.file);
+
+			expect({
+				before: { unsavedWhileHeld: before.unsavedWhileHeld, ...stoppedBefore },
+				after: { unsavedWhileHeld: after.unsavedWhileHeld, ...stoppedAfter },
+			}).toEqual({
+				before: {
+					unsavedWhileHeld: true,
+					status: "parked",
+					parkError: `Subagent worker ${before.home} ${UNSAVED_CHANGE_LOST}`,
+					edited: false,
+				},
+				after: { unsavedWhileHeld: true, status: "parked", parkError: undefined, edited: true },
 			});
 		},
 		TEST_TIMEOUT_MS,

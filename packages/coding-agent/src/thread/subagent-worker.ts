@@ -141,7 +141,6 @@ export class SubagentWorker implements WorkerPeer {
 	#holds = 0;
 	#booted = false;
 	#exitReason: string | undefined;
-	#stopped = false;
 
 	constructor(options: SubagentWorkerOptions = {}) {
 		this.threadId = `w${nextThreadNumber++}`;
@@ -180,7 +179,7 @@ export class SubagentWorker implements WorkerPeer {
 			const message = event.error instanceof Error ? event.error.message : event.message;
 			this.#die(`worker crashed: ${message}`);
 		});
-		worker.addEventListener("messageerror", () => this.terminate("worker sent an undeliverable message"));
+		worker.addEventListener("messageerror", () => this.#die("worker sent an undeliverable message"));
 		worker.addEventListener("close", event => {
 			this.#die(`worker exited with code ${event.code}`);
 			this.#ended.resolve();
@@ -214,11 +213,6 @@ export class SubagentWorker implements WorkerPeer {
 	/** Why the worker died, once it has. */
 	get exitReason(): string | undefined {
 		return this.#exitReason;
-	}
-
-	/** Whether main stopped the worker ({@link terminate}), not the worker's own end. */
-	get stopped(): boolean {
-		return this.#stopped;
 	}
 
 	/**
@@ -269,7 +263,6 @@ export class SubagentWorker implements WorkerPeer {
 
 	/** Stop the worker; the link closes and exit hooks run with `reason`. Idempotent. */
 	terminate(reason = "terminated"): void {
-		if (this.#exitReason === undefined) this.#stopped = true;
 		this.#die(reason);
 	}
 
