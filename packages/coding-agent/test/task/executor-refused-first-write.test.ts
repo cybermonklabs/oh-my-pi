@@ -1,9 +1,9 @@
 /**
  * A subagent launched while the store refuses its transcript's writes (a full disk: ENOSPC on every
  * directory and write under its transcript's directory) still runs. It asks the model, and once the
- * store accepts writes again its transcript is written whole: by its next append, or, when it parked
- * while refused, by the next write another session lands. The control launches on a disk that accepts
- * writes.
+ * store accepts writes again its transcript is written whole: by its next append, or, when its idle-TTL
+ * park came while writes were refused, by a later park once they land. The park that cannot write keeps
+ * the subagent live with the transcript held. The control launches on a disk that accepts writes.
  */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -17,7 +17,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -68,9 +67,10 @@ afterEach(async () => {
 
 /**
  * Runs `AGENT_ID` to its yield with its transcript under `artifactsDir`; `beforeFirstTurn` runs when the
- * subagent makes its first model request, before the model answers.
+ * subagent makes its first model request, before the model answers. The kept-alive subagent parks after
+ * `idleTtlMs` idle, never when it is 0.
  */
-async function runSubagent(artifactsDir: string, beforeFirstTurn: () => void) {
+async function runSubagent(artifactsDir: string, beforeFirstTurn: () => void, idleTtlMs = 0) {
 	const cwd = path.join(root, "home", "work");
 	fs.mkdirSync(cwd, { recursive: true });
 	const authStorage = createInMemoryAuthStorage();
@@ -98,7 +98,7 @@ async function runSubagent(artifactsDir: string, beforeFirstTurn: () => void) {
 			authStorage,
 			modelRegistry,
 			settings: Settings.isolated({
-				"task.agentIdleTtlMs": 0,
+				"task.agentIdleTtlMs": idleTtlMs,
 				"async.enabled": false,
 				"compaction.enabled": false,
 				"retry.enabled": false,
@@ -114,6 +114,15 @@ async function runSubagent(artifactsDir: string, beforeFirstTurn: () => void) {
 		return { result, turns: turns.count };
 	} finally {
 		authStorage.close();
+	}
+}
+
+/** Poll `check`, which the subagent's idle timer changes, until it holds. */
+async function waitFor(check: () => boolean, timeoutMs = 10_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!check()) {
+		if (Date.now() > deadline) throw new Error("condition not met in time");
+		await Bun.sleep(10);
 	}
 }
 
@@ -143,39 +152,57 @@ it("a subagent launched while its transcript's writes are refused runs, and the 
 	expect(held.length).toBeGreaterThan(2);
 }, 30_000);
 
-it("a subagent whose writes the store refuses from its first turn, and which parks while refused, keeps its transcript until the next write that lands, then releases it", async () => {
+it("a subagent whose writes the store refuses from its first turn stays live with its transcript held while its idle-TTL park cannot write it, and parks with the transcript written once writes land", async () => {
 	const artifactsDir = path.join(root, "artifacts");
 	// The launch lands; the store refuses from the subagent's first model request on.
 	const disk = installFullDisk(fpath => fpath.startsWith(artifactsDir + path.sep), false);
 
-	const run = await runSubagent(artifactsDir, () => {
-		disk.full = true;
-	});
+	const run = await runSubagent(
+		artifactsDir,
+		() => {
+			disk.full = true;
+		},
+		100,
+	);
 	expect({ exitCode: run.result.exitCode, error: run.result.error }).toEqual({ exitCode: 0, error: undefined });
 	expect(disk.refused).toBeGreaterThan(0);
-	const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+	const ref = AgentRegistry.global().get(AGENT_ID);
+	if (!ref) throw new Error("expected the subagent's record");
+	const session = localSession(ref.session);
 	const manager = session.sessionManager;
-	expect(session.messages.length).toBeGreaterThan(0);
-	// The idle-TTL park: the subagent's session closes while every write is still refused. The park
-	// itself adds an entry, so the transcript is read after it.
-	await AgentLifecycleManager.global()
-		.park(AGENT_ID)
-		.catch(() => undefined);
+	const sessionFile = path.join(artifactsDir, `${AGENT_ID}.jsonl`);
+
+	// The idle-TTL park cannot write what the session owes: the subagent stays live, the session and its
+	// manager keep the transcript, and the next TTL tries again.
+	await waitFor(() => ref.parkError !== undefined);
 	const held = [manager.getHeader()?.id as string, ...manager.getEntries().map(entry => entry.id)];
 	expect(held.length).toBeGreaterThan(2);
-	const sessionFile = path.join(artifactsDir, `${AGENT_ID}.jsonl`);
-	expect(storedIds(fs.readFileSync(sessionFile, "utf8"))).not.toEqual(held);
-	// The session's own copy is dropped at the park; the manager holds the transcript for the send.
-	expect(session.messages).toHaveLength(0);
+	expect({
+		status: ref.status,
+		live: ref.session === session,
+		parkError: ref.parkError,
+		heldMessages: session.messages.length > 0,
+		storedWhole: storedIds(fs.readFileSync(sessionFile, "utf8")).join() === held.join(),
+	}).toEqual({
+		status: "idle",
+		live: true,
+		parkError: expect.stringContaining("ENOSPC"),
+		heldMessages: true,
+		storedWhole: false,
+	});
 
 	disk.full = false;
-	const parent = SessionManager.create(path.join(root, "home", "work"), path.join(root, "parent-sessions"));
-	await parent.ensureOnDisk();
-	await parent.close();
+	await waitFor(() => ref.status === "parked");
+	await AgentLifecycleManager.global().park(AGENT_ID);
 
-	expect(storedIds(fs.readFileSync(sessionFile, "utf8"))).toEqual(held);
-	// Sent: the manager drops the transcript too.
-	expect(manager.getEntries()).toHaveLength(0);
+	// Written whole by the park, which adds its own entries after the ones held, then released.
+	expect(storedIds(fs.readFileSync(sessionFile, "utf8")).slice(0, held.length)).toEqual(held);
+	expect({
+		parkError: ref.parkError,
+		live: ref.session !== null,
+		sessionMessages: session.messages.length,
+		managerEntries: manager.getEntries().length,
+	}).toEqual({ parkError: undefined, live: false, sessionMessages: 0, managerEntries: 0 });
 }, 30_000);
 
 it("control: a subagent launched into a directory that accepts writes runs and keeps its whole transcript", async () => {
