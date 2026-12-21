@@ -28,9 +28,11 @@ import { isEnoent, logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, OwnedJobsEnd } from "../session/agent-session-types";
 import { isSameJournalFile, sessionJournalLiveness } from "../session/session-storage";
+import { countSubagentRun, subagentStartsHeld } from "../session/subagent-start-gate";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import {
 	type AgentRef,
+	agentAncestors,
 	agentHasAncestor,
 	type AgentRefExpectation,
 	AgentRegistry,
@@ -197,6 +199,16 @@ function heldReviver(revive: AdoptedReviver): HeldReviver {
 /** The revive state an adoption holds for `revive`: the closure itself, else its `state`. */
 function heldReviveState(revive: AdoptedReviver): unknown {
 	return typeof revive === "function" ? revive : revive.state;
+}
+
+/**
+ * The session manager of the top-most live session above `ref`: the session whose directory holds `ref`'s transcript,
+ * whose move holds a revive of `ref` ({@link subagentStartsHeld}) and counts it while it is live.
+ */
+function reviveGateOwner(registry: AgentRegistryApi, ref: AgentRef): object | undefined {
+	let owner: object | undefined;
+	for (const id of agentAncestors(registry, ref)) owner = registry.get(id)?.session?.sessionManager ?? owner;
+	return owner;
 }
 
 /** Whether `adopted` holds `reviver` with the revive state `state`. */
@@ -372,6 +384,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		this.#adopted.clear();
 		this.#revivals.clear();
+		for (const endRun of this.#revivedRuns.values()) endRun();
+		this.#revivedRuns.clear();
 		this.#reopens.clear();
 		this.#parks.clear();
 		this.#persistedReviverFactory = undefined;
@@ -388,6 +402,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	readonly #parks = new Map<string, ParkInFlight>();
 	/** In-flight revives, bound to the parked ref that initiated them, so concurrent {@link ensureLive} calls coalesce. */
 	readonly #revivals = new Map<string, RevivingAgent>();
+	/** The end of the run each revive counted ({@link countSubagentRun}), by the ref it brought back. */
+	readonly #revivedRuns = new Map<AgentRef, () => void>();
 	/** In-flight reopens of killed refs, bound to the killed ref, so concurrent {@link ensureLive} calls coalesce. */
 	readonly #reopens = new Map<string, ReopeningAgent>();
 	/**
@@ -774,6 +790,15 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		const inflight = this.#revivals.get(id);
 		if (inflight?.ref === ref) return { session: await inflight.promise, agentId: ref.id, revived: true };
 		if (ref.session) return { session: ref.session, agentId: ref.id, revived: false };
+		// A revive starts a turn of a child under the directory of the session above it, so it passes the subagent start
+		// gate as a new run does (runStructuredSubagent): a move of that directory holds it until the move is over, and
+		// the ref is read again then, at the path the move gave its transcript (AgentRegistryApi.relocateTranscripts).
+		const gate = reviveGateOwner(this.#registry, ref);
+		const held = gate && subagentStartsHeld(gate);
+		if (held) {
+			await held;
+			return this.ensureLiveTarget(id, coldRevive);
+		}
 		// A ref whose journal a live agent loop writes is not revivable, however
 		// it got here (a scan that ran before the session went live, a kill and
 		// re-registration, a collab mirror): rebuilding it would run a second
@@ -782,11 +807,25 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			const holder = sessionJournalLiveness(ref.sessionFile);
 			if (holder !== "free") return this.#liveJournalTarget(ref.id, ref.sessionFile, holder);
 		}
+		// Until the agent it brings back parks, is killed or goes, it is a live child of that session, which refuses a
+		// move: on file storage its transcript's claim, which the move's check reads, comes only with its first write.
+		const endRun = gate ? countSubagentRun(gate) : undefined;
 		const revival = this.#resolveAndRevive(id, ref, coldRevive);
 		const pending: RevivingAgent = { ref, promise: revival };
 		this.#revivals.set(id, pending);
 		try {
-			return { session: await revival, agentId: ref.id, revived: true };
+			const session = await revival;
+			const live = this.#registry.get(id);
+			if (endRun && live?.session === session) {
+				this.#revivedRuns.get(live)?.();
+				this.#revivedRuns.set(live, endRun);
+			} else {
+				endRun?.();
+			}
+			return { session, agentId: ref.id, revived: true };
+		} catch (error) {
+			endRun?.();
+			throw error;
 		} finally {
 			if (this.#revivals.get(id) === pending) this.#revivals.delete(id);
 		}
@@ -1213,6 +1252,15 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	}
 
 	#onRegistryEvent(event: RegistryEvent): void {
+		const endRun = this.#revivedRuns.get(event.ref);
+		if (
+			endRun &&
+			(event.type === "removed" ||
+				(event.type === "status_changed" && (event.ref.status === "parked" || event.ref.status === "aborted")))
+		) {
+			this.#revivedRuns.delete(event.ref);
+			endRun();
+		}
 		const adopted = this.#adopted.get(event.ref.id);
 		if (!adopted || adopted.ref !== event.ref) return;
 		if (event.type === "removed") {

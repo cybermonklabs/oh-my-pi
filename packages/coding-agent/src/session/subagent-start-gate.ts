@@ -34,28 +34,18 @@ export function holdSubagentStarts(session: object): () => void {
 }
 
 /**
- * Wait until no move holds the session `session` manages, then count a run of it as under way until the returned end
- * is called. The last check and the count are one synchronous step: a move that holds the session after it sees the
- * run, and a run that waited reads the session's directory once the move is over. An abort of `signal` ends the wait
- * with its reason, and nothing is counted.
+ * The end of the move that holds the new subagent runs of the session `session` manages now, or `undefined` when
+ * none does. A caller that finds none counts its run ({@link countSubagentRun}) in the same synchronous step.
  */
-export async function startSubagentRun(session: object, signal?: AbortSignal): Promise<() => void> {
-	for (let hold = holds.get(session); hold; hold = holds.get(session)) {
-		signal?.throwIfAborted();
-		if (!signal) {
-			await hold.over.promise;
-			continue;
-		}
-		const aborted = Promise.withResolvers<never>();
-		const onAbort = (): void => aborted.reject(signal.reason);
-		signal.addEventListener("abort", onAbort, { once: true });
-		try {
-			await Promise.race([hold.over.promise, aborted.promise]);
-		} finally {
-			signal.removeEventListener("abort", onAbort);
-		}
-	}
-	signal?.throwIfAborted();
+export function subagentStartsHeld(session: object): Promise<void> | undefined {
+	return holds.get(session)?.over.promise;
+}
+
+/**
+ * Count a run of the session `session` manages as under way until the returned end is called. Only for a caller that
+ * found no hold ({@link subagentStartsHeld}) with nothing awaited since; {@link startSubagentRun} waits and counts.
+ */
+export function countSubagentRun(session: object): () => void {
 	runs.set(session, (runs.get(session) ?? 0) + 1);
 	let ended = false;
 	return () => {
@@ -65,6 +55,32 @@ export async function startSubagentRun(session: object, signal?: AbortSignal): P
 		if (left > 0) runs.set(session, left);
 		else runs.delete(session);
 	};
+}
+
+/**
+ * Wait until no move holds the session `session` manages, then count a run of it as under way until the returned end
+ * is called. The last check and the count are one synchronous step: a move that holds the session after it sees the
+ * run, and a run that waited reads the session's directory once the move is over. An abort of `signal` ends the wait
+ * with its reason, and nothing is counted.
+ */
+export async function startSubagentRun(session: object, signal?: AbortSignal): Promise<() => void> {
+	for (let held = subagentStartsHeld(session); held; held = subagentStartsHeld(session)) {
+		signal?.throwIfAborted();
+		if (!signal) {
+			await held;
+			continue;
+		}
+		const aborted = Promise.withResolvers<never>();
+		const onAbort = (): void => aborted.reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			await Promise.race([held, aborted.promise]);
+		} finally {
+			signal.removeEventListener("abort", onAbort);
+		}
+	}
+	signal?.throwIfAborted();
+	return countSubagentRun(session);
 }
 
 /** How many subagent runs of the session `session` manages are under way ({@link startSubagentRun}). */

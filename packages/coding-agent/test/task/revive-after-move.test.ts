@@ -14,13 +14,15 @@ import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as startGate from "@oh-my-pi/pi-coding-agent/session/subagent-start-gate";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
@@ -64,6 +66,7 @@ beforeEach(async () => {
 	setAgentDir(path.join(home, ".omp", "agent"));
 	AgentRegistry.resetGlobalForTests();
 	AgentLifecycleManager.resetGlobalForTests();
+	IrcBus.resetGlobalForTests();
 	registerMockApi(MOCK_API_SOURCE);
 	jobs = new AsyncJobManager({ maxRunningJobs: 4 });
 	AsyncJobManager.setInstance(jobs);
@@ -74,6 +77,7 @@ afterEach(async () => {
 	await AgentLifecycleManager.global().dispose();
 	AgentLifecycleManager.resetGlobalForTests();
 	AgentRegistry.resetGlobalForTests();
+	IrcBus.resetGlobalForTests();
 	AsyncJobManager.setInstance(undefined);
 	await jobs.dispose({ timeoutMs: 1_000 });
 	unregisterCustomApis(MOCK_API_SOURCE);
@@ -228,6 +232,61 @@ it("keeps the record of a transcript a merge left at the source, and revives it 
 		parkedRecord: stranded,
 		cutRecord: path.join(destination, "Cut.jsonl"),
 		revived: stranded,
+	});
+}, 30_000);
+
+it("revives a parked agent a message reaches while /move holds the session once the move is over, from the moved transcript, and counts it as a live child until it parks", async () => {
+	const { session, manager, movedCwd, stem } = await sessionWithParkedChildren();
+	const elsewhere = path.join(root, "home", "elsewhere");
+	await fsp.mkdir(elsewhere, { recursive: true });
+	const reachedGate = Promise.withResolvers<void>();
+	const held = startGate.subagentStartsHeld;
+	vi.spyOn(startGate, "subagentStartsHeld").mockImplementation(owner => {
+		const over = held(owner);
+		if (over) reachedGate.resolve();
+		return over;
+	});
+
+	let receipt: Promise<unknown> | undefined;
+	const moveTo = manager.moveTo.bind(manager);
+	let raced = false;
+	vi.spyOn(manager, "moveTo").mockImplementation(async (cwd, sessionDir) => {
+		if (!raced) {
+			raced = true;
+			// After the move's check and before its rename, a message reaches the parked agent. Its revive waits at the
+			// start gate or, with nothing holding it, revives the agent at once.
+			receipt = IrcBus.global().send({ from: "Main", to: "Parked", body: "status?" });
+			await Promise.race([reachedGate.promise, receipt]);
+		}
+		await moveTo(cwd, sessionDir);
+	});
+	await session.moveSession(movedCwd);
+	await receipt;
+	const moved = manager.getSessionFile()?.slice(0, -".jsonl".length);
+	if (!moved || moved === stem) throw new Error("Expected the session to move");
+	const revivedAt = AgentRegistry.global().get("Parked")?.session?.sessionManager?.getSessionFile();
+	const whileLive = await session.moveSession(elsewhere).then(
+		() => undefined,
+		(err: unknown) => err,
+	);
+	await AgentLifecycleManager.global().park("Parked");
+	const afterPark = await session.moveSession(elsewhere).then(
+		() => undefined,
+		(err: unknown) => err,
+	);
+
+	expect({
+		revivedAt,
+		sourceLeft: fs.existsSync(path.join(stem, "Parked.jsonl")),
+		refusedWhileLive: whileLive instanceof SessionMoveRefusedError,
+		afterPark,
+		cwd: manager.getCwd(),
+	}).toEqual({
+		revivedAt: path.join(moved, "Parked.jsonl"),
+		sourceLeft: false,
+		refusedWhileLive: true,
+		afterPark: undefined,
+		cwd: elsewhere,
 	});
 }, 30_000);
 
