@@ -162,6 +162,13 @@ export function setRemoteDisposeTimeoutForTests(ms: number | undefined): void {
 	remoteDisposeTimeoutMs = ms ?? REMOTE_DISPOSE_TIMEOUT_DEFAULT_MS;
 }
 
+/**
+ * What a stop main started leaves on an agent whose session main had not seen at a confirmed state
+ * ({@link RemoteAgentSession.confirmed}), after the subject that names the stopped worker.
+ */
+export const STOPPED_UNCONFIRMED =
+	"was stopped before the session's last change was confirmed written; the change is not confirmed written";
+
 /** Main-side proxy of a worker's publisher (remote-object kind `"agent-session-host"`). */
 export class SessionHostClient {
 	constructor(readonly remote: RemoteObject<SessionHostProtocol>) {}
@@ -477,6 +484,10 @@ export class RemoteAgentSession implements AgentViewSession {
 	#homeDispose: PromiseWithResolvers<void> | undefined;
 	#disposeCall: Promise<void> | undefined;
 	readonly #abandon: ((reason: string) => Promise<void> | undefined) | undefined;
+	/** The home reports a run in flight ({@link applyRunState}). */
+	#running = false;
+	/** See {@link confirmed}. */
+	#confirmed: boolean;
 	readonly #homeEnded: (() => Promise<void> | undefined) | undefined;
 
 	constructor(init: RemoteAgentSessionInit) {
@@ -490,6 +501,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#homeEnded = init.homeEnded;
 		this.#state = init.state;
 		this.#pendingToolCalls = new Set(init.state.pendingToolCalls);
+		this.#confirmed = this.#settled();
 		this.#messages = init.messages;
 		if (!init.host) this.#closed = "never opened on its worker";
 		else for (const message of init.messages) addUnpaired(this.#unpairedMessages, message);
@@ -624,6 +636,19 @@ export class RemoteAgentSession implements AgentViewSession {
 	 */
 	get transcriptOwed(): boolean {
 		return this.#state.transcriptOwed;
+	}
+
+	/**
+	 * Main last saw the session at a confirmed state: the last state it received reports no change owed and no run in
+	 * flight, and no event, message, entry or run of the session came after it. A stop main starts can land before
+	 * the home reports a change it made; only at a confirmed state has main seen every change the session wrote.
+	 */
+	get confirmed(): boolean {
+		return this.#confirmed;
+	}
+
+	#settled(): boolean {
+		return !this.#state.transcriptOwed && !this.#state.isStreaming && !this.#running;
 	}
 
 	/**
@@ -1123,7 +1148,9 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * open or before the close settled, or did not answer within the bound, after which the session is abandoned
 	 * ({@link RemoteAgentSessionInit.abandon}). A worker stopped for that, or lost, has let go of what it held once this
 	 * fails, unless its thread did not end within {@link threadEndTimeout}: then this fails with the
-	 * {@link ThreadNotEndedError} that names that thread, which still holds the session's transcript.
+	 * {@link ThreadNotEndedError} that names that thread, which still holds the session's transcript. A worker stopped
+	 * while main had not seen the session at a confirmed state ({@link confirmed}) fails it saying the change is not
+	 * confirmed written.
 	 */
 	dispose(options?: AgentSessionDisposeOptions): Promise<void> {
 		this.#disposeCall ??= this.#disposeOnHome(options);
@@ -1142,8 +1169,10 @@ export class RemoteAgentSession implements AgentViewSession {
 			await withTimeout(this.#homeDisposeCall(homeDispose, options), timeoutMs, timedOut);
 		} catch (error) {
 			if (error === timedOut) {
+				const unconfirmed = !this.#confirmed;
 				const ended = this.#abandon?.(timedOut.message);
-				if (ended) throw await this.#afterThreadEnd(ended, timedOut);
+				const failure = unconfirmed ? new Error(`${timedOut.message}, and ${STOPPED_UNCONFIRMED}`) : timedOut;
+				if (ended) throw await this.#afterThreadEnd(ended, failure);
 			} else if (error instanceof RpcClosedError) throw await this.#lostOnHome(error.message);
 			else if (this.#lost !== undefined) throw await this.#lostOnHome(this.#lost);
 			throw error;
@@ -1204,11 +1233,13 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (this.#closed !== undefined) return;
 		this.#state = { ...this.#state, ...patch };
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
+		this.#confirmed = this.#settled();
 	}
 
 	/** Bridge only: apply a message-list change in place (the array identity is stable). */
 	applyMessages(delta: SessionMessagesDelta): void {
 		if (this.#closed !== undefined) return;
+		this.#confirmed = false;
 		if (delta.kind === "replace") {
 			// The replaced messages go, so every message entry's object is unpaired again.
 			this.#messages.length = 0;
@@ -1233,7 +1264,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#pruneSettled(state.restorableQueue);
 		this.#activeUpdates.clear();
 		for (const update of state.activeToolExecutionUpdates) this.#activeUpdates.set(update.toolCallId, update);
+		// A watch's catch-up of the entry list is no change of the session's.
+		const confirmed = this.#confirmed;
 		if (entries) this.applyEntries(entries);
+		this.#confirmed = confirmed;
 		this.#entryIndex.setLeaf(state.leafId);
 		this.#syncViewDerived(state);
 		this.#reseedTokenRate();
@@ -1251,6 +1285,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: apply an entry-list change; locally appended entries give way to the worker's. */
 	applyEntries(delta: SessionEntriesDelta): void {
 		if (this.#closed !== undefined) return;
+		this.#confirmed = false;
 		if (delta.kind === "replace") {
 			// The replaced entries go, so every message's object is unpaired again.
 			this.#unpairedEntries.clear();
@@ -1280,6 +1315,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: dispatch one forwarded event to subscribers. */
 	applyEvent(event: AgentSessionEvent): void {
 		if (this.#closed !== undefined) return;
+		this.#confirmed = false;
 		this.#trackEvent(event);
 		// Snapshot the subscribers so callbacks can add or remove listeners during dispatch.
 		for (const listener of Array.from(this.#listeners)) {
@@ -1297,6 +1333,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: report a run-state transition to run-state subscribers. */
 	applyRunState(state: SessionRunState): void {
 		if (this.#closed !== undefined) return;
+		this.#running = state === "running";
+		this.#confirmed = this.#settled();
 		// Match event delivery: mutations during a callback affect the next dispatch.
 		for (const listener of Array.from(this.#runStateListeners)) {
 			try {

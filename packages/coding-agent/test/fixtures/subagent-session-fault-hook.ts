@@ -24,7 +24,11 @@
 // - "self-dispose": this worker begins its own dispose of the session.
 // - "begin-dispose": this worker marks the session disposing (`beginDispose`) and asks for no dispose.
 // - "block": this thread blocks for `stallMs` now, as a thread busy in a native call is, creating `<file>.stalled` once
-//   the block has started.
+//   the block has started. With `edit`, the session first edits its last answer in place to `edit` in that same task:
+//   the block keeps it from reporting that change, so a stop main starts meanwhile lands first.
+// - "stop-stall": main's next abort or dispose of the session, whichever comes first, blocks this thread as "dispose"
+//   with `stall` does and then hangs; with `edit`, the session first edits its last answer in place in that same task,
+//   as "block" does.
 // - "adopt-hung-release": this worker adopts agent `id` with a release hook that never answers, as a run on this
 //   worker adopts its agent with the cleanup it holds (an isolated run's merge); with `crash`, the hook stops the
 //   worker instead.
@@ -53,7 +57,8 @@ export type SubagentSessionFault =
 	| { kind: "release-write"; file: string }
 	| { kind: "self-dispose"; file: string }
 	| { kind: "begin-dispose"; file: string }
-	| { kind: "block"; file: string; stallMs: number }
+	| { kind: "block"; file: string; stallMs: number; edit?: string }
+	| { kind: "stop-stall"; file: string; stallMs?: number; edit?: string }
 	| { kind: "adopt-hung-release"; file: string; id: string; crash?: boolean }
 	| { kind: "rewrite-crash"; file: string; edit?: string };
 
@@ -131,8 +136,24 @@ SESSION_HOST_SERVE.dispose = (publisher, ...args) => {
 	if (armed?.fault === "crash") return crash("a dispose");
 	if (armed?.fault === "stall") block(file, armed.stallMs);
 	if (armed) return Promise.withResolvers<void>().promise;
-	return dispose(publisher, ...args);
+	return stopStall(publisher) ?? dispose(publisher, ...args);
 };
+
+const stopStalls = new Map<string, { stallMs: number; edit?: string }>();
+const abort = SESSION_HOST_SERVE.abort;
+SESSION_HOST_SERVE.abort = (publisher, ...args) => stopStall(publisher) ?? abort(publisher, ...args);
+
+/** Run the "stop-stall" armed for `publisher`'s session, if any: an answer that never comes. */
+function stopStall(publisher: Parameters<typeof abort>[0]): Promise<never> | undefined {
+	const manager = publisher.session.sessionManager;
+	const file = manager.getSessionFile() ?? "";
+	const stall = stopStalls.get(file);
+	if (!stall) return undefined;
+	stopStalls.delete(file);
+	if (stall.edit !== undefined) editLastAnswer(manager, stall.edit);
+	block(file, stall.stallMs);
+	return Promise.withResolvers<never>().promise;
+}
 
 const owedWriteHangs = new Set<string>();
 const owedWriteCalls = new Map<string, number>();
@@ -290,7 +311,11 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 			sessionOf(fault.file)?.beginDispose();
 			return;
 		case "block":
+			if (fault.edit !== undefined && manager) editLastAnswer(manager, fault.edit);
 			block(fault.file, fault.stallMs);
+			return;
+		case "stop-stall":
+			stopStalls.set(fault.file, { stallMs: fault.stallMs ?? STALL_MS, edit: fault.edit });
 			return;
 		case "adopt-hung-release":
 			AgentLifecycleManager.global().adopt(fault.id, {

@@ -22,8 +22,10 @@
  *   a session homed there is detached and turns `parked` (session file on
  *   disk) or `aborted`, and the mirrors close, so in-flight commands reject
  *   with an error naming the worker. A ref whose session owed its transcript
- *   a change only a whole write lands (as its publisher last reported) keeps
- *   that failure on its record: the change is not confirmed written. The thread
+ *   a change only a whole write lands (as its publisher last reported), or,
+ *   when main stopped the worker, one main had not seen at a confirmed state
+ *   (`RemoteAgentSession.confirmed`), keeps that failure on its record: the
+ *   change is not confirmed written. The thread
  *   holds each such agent's journal until it has stopped, so the lifecycle
  *   holds a ref with a session file as a park in flight until then
  *   (`AgentLifecycleManager.parkUntil`), and a revive waits for it.
@@ -46,7 +48,12 @@ import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { FileSessionStorage } from "../../session/session-storage";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
-import { RemoteAgentSession, remoteDisposeTimeout, SessionHostClient } from "../remote-agent-session";
+import {
+	RemoteAgentSession,
+	remoteDisposeTimeout,
+	SessionHostClient,
+	STOPPED_UNCONFIRMED,
+} from "../remote-agent-session";
 import { isRpcProxy, RpcClosedError, registerRpcError, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import { holdRemoteSession, onLocalSessionRegistered, releaseRemoteSession } from "../session-directory";
@@ -219,9 +226,14 @@ export class MainSessionBridge {
 	 * thread may still hold the session's journal, so it is stopped, but only while it hosts no other session or run
 	 * (the agent's own hold and run, which the dispose ends, do not count): a pooled worker's other sessions may be
 	 * mid-turn, or still closing and writing their transcripts, and stopping it would end them. Returns the stopped
-	 * worker's end, which settles once its thread let go of what it held; a kept worker still holds the session.
+	 * worker's end, which settles once its thread let go of what it held; a kept worker still holds the session. A stop
+	 * of a worker whose session main had not seen at a confirmed state leaves on the agent, before the exit parks it,
+	 * that its change is not confirmed written: the stop can land before the worker reports the change.
 	 */
 	abandon(key: string, reason: string, agentId?: string): Promise<void> | undefined {
+		const mirror = (this.#open.get(key) ?? this.#closing.get(key))?.session;
+		// Read before the close below, which reports the mirror's run over.
+		const unconfirmed = mirror !== undefined && !mirror.confirmed;
 		this.closed(key, reason, true);
 		const closing = this.#closing.get(key);
 		this.#closing.delete(key);
@@ -229,6 +241,19 @@ export class MainSessionBridge {
 		const load = this.#peer.load;
 		const ownRuns = agentId === undefined ? 0 : (this.#peer.runsOf?.(agentId) ?? 0);
 		if (load === undefined || load - ownRuns > 0 || !this.#peer.terminate) return undefined;
+		if (unconfirmed && agentId !== undefined) {
+			const registry = AgentRegistry.global();
+			const ref = registry.get(agentId);
+			if (ref && (ref.session === null || ref.session === mirror)) {
+				const failure = `Subagent worker ${this.#peer.threadId} ${STOPPED_UNCONFIRMED}`;
+				registry.setParkError(agentId, failure, ref);
+				logger.error("Subagent worker stopped with a change of its session not confirmed written", {
+					id: agentId,
+					error: failure,
+					reason,
+				});
+			}
+		}
 		this.#peer.terminate(reason);
 		return this.#peer.ended;
 	}
@@ -378,10 +403,16 @@ export class MainSessionBridge {
 				mainLifecycle.parkUntil(ref, ended, `Subagent worker ${threadId}`, session.sessionManager.getSessionId());
 			}
 			// A change the session owed, which only a whole write lands, went with the worker: no park is clean then.
-			if (session.transcriptOwed) {
-				const failure = `Subagent worker ${threadId} exited before the session wrote a change it owed its transcript; the change is not confirmed written`;
+			// Nor is one after a stop main started while it had not seen the session at a confirmed state: the stop can
+			// land before the worker reports a change.
+			const failure = session.transcriptOwed
+				? `Subagent worker ${threadId} exited before the session wrote a change it owed its transcript; the change is not confirmed written`
+				: this.#peer.stopped && !session.confirmed
+					? `Subagent worker ${threadId} ${STOPPED_UNCONFIRMED}`
+					: undefined;
+			if (failure !== undefined) {
 				registry.setParkError(ref.id, failure, ref);
-				logger.error("Subagent worker exited with a change its session owed unwritten", {
+				logger.error("Subagent worker exited with a change of its session not confirmed written", {
 					id: ref.id,
 					error: failure,
 					reason,

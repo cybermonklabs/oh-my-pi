@@ -19,6 +19,7 @@ import { ModelRegistry } from "../../src/config/model-registry";
 import { importExtensionModule } from "../../src/extensibility/extensions/loader";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
+import { handleRpcCancelSubagent } from "../../src/modes/rpc/rpc-mode";
 import { AgentLifecycleManager, setThreadEndTimeoutForTests } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
@@ -37,6 +38,7 @@ import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
 import {
 	RemoteAgentSession,
+	STOPPED_UNCONFIRMED,
 	setOwedTranscriptWriteTimeoutForTests,
 	setRemoteDisposeTimeoutForTests,
 } from "../../src/thread/remote-agent-session";
@@ -2429,6 +2431,149 @@ describe("subagent runs routed into pooled workers", () => {
 				status: "parked",
 				parkError: `Subagent worker ${revived.home} exited before the session wrote a change it owed its transcript; the change is not confirmed written`,
 				edited: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	/**
+	 * Agent `id`, run on the one worker of the session fault hook, mid-way through a follow-up turn whose model request
+	 * hangs: main last saw its session running. A dispose gets no answer past 500ms.
+	 */
+	async function midTurnOnWorker(id: string) {
+		setRemoteDisposeTimeoutForTests(500);
+		cleanups.push(() => setRemoteDisposeTimeoutForTests(undefined));
+		useSessionFaultWorkers();
+		const ran = await ranOnWorker(id);
+		const turn = runSubagentFollowUpTurn({
+			id,
+			agent: AGENT,
+			message: HANG_TASK,
+			structured: false,
+			storeMaskCwd: cwd,
+		});
+		cleanups.push(async () => {
+			server.releaseHangs();
+			await turn.catch(() => {});
+		});
+		await server.hung();
+		return ran;
+	}
+
+	it(
+		"records a running worker-homed subagent's change as not confirmed written when a kill's dispose stops the worker inside the task that made it",
+		async () => {
+			const { ref, file, home, worker, mirror } = await midTurnOnWorker("KillStop");
+			await sessionFault({ kind: "stop-stall", file, edit: OWED_EDIT });
+			const confirmedBeforeKill = mirror.confirmed;
+
+			const killed = await outcome(AgentLifecycleManager.global().release("KillStop", ref, { tombstone: true }));
+			await worker.ended;
+
+			expect({
+				confirmedBeforeKill,
+				killed,
+				status: ref.status,
+				parkError: ref.parkError,
+				edited: (await Bun.file(file).text()).includes(OWED_EDIT),
+			}).toEqual({
+				confirmedBeforeKill: false,
+				killed: "done",
+				status: "aborted",
+				parkError: `Subagent worker ${home} did not dispose agent session KillStop within 500ms, and ${STOPPED_UNCONFIRMED}`,
+				edited: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"records a running worker-homed subagent's change as not confirmed written when an RPC cancel stops the worker inside the task that made it",
+		async () => {
+			const { ref, file, home, worker } = await midTurnOnWorker("RpcStop");
+			await sessionFault({ kind: "stop-stall", file, edit: OWED_EDIT });
+			const subagents = { getSubagents: () => [{ id: "RpcStop", status: "running", sessionFile: file }] };
+
+			const cancelled = await outcome(
+				handleRpcCancelSubagent(subagents as unknown as Parameters<typeof handleRpcCancelSubagent>[0], "RpcStop"),
+			);
+			await worker.ended;
+
+			expect({
+				cancelled,
+				status: ref.status,
+				parkError: ref.parkError,
+				edited: (await Bun.file(file).text()).includes(OWED_EDIT),
+			}).toEqual({
+				cancelled: `Subagent worker ${home} did not dispose agent session RpcStop within 500ms, and ${STOPPED_UNCONFIRMED}`,
+				status: "aborted",
+				parkError: `Subagent worker ${home} ${STOPPED_UNCONFIRMED}`,
+				edited: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"records a running worker-homed subagent's change as not confirmed written when main stops its worker pool inside the task that made it",
+		async () => {
+			const { ref, file, home, worker } = await midTurnOnWorker("PoolStop");
+			postSessionFault({ kind: "block", file, stallMs: 1_500, edit: OWED_EDIT });
+			await waitFor(() => existsSync(`${file}.stalled`));
+
+			pool.dispose();
+			await worker.ended;
+
+			expect(await endedAfterExit(ref, file)).toEqual({
+				status: "parked",
+				parkError: `Subagent worker ${home} ${STOPPED_UNCONFIRMED}`,
+				edited: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"records no unconfirmed change for an idle worker-homed subagent main saw at a confirmed state when a kill or a pool stop stops its worker",
+		async () => {
+			setRemoteDisposeTimeoutForTests(500);
+			cleanups.push(() => setRemoteDisposeTimeoutForTests(undefined));
+			useSessionFaultWorkers();
+			const killedAgent = await ranOnWorker("IdleKill");
+			await killedAgent.mirror.sessionManager.flush();
+			const confirmedBeforeKill = killedAgent.mirror.confirmed;
+			await sessionFault({ kind: "stop-stall", file: killedAgent.file });
+			const killed = await outcome(
+				AgentLifecycleManager.global().release("IdleKill", killedAgent.ref, { tombstone: true }),
+			);
+			await killedAgent.worker.ended;
+
+			const stoppedAgent = await ranOnWorker("IdlePoolStop");
+			await stoppedAgent.mirror.sessionManager.flush();
+			const confirmedBeforeStop = stoppedAgent.mirror.confirmed;
+			pool.dispose();
+			await stoppedAgent.worker.ended;
+
+			expect({
+				killed: {
+					confirmedBeforeKill,
+					outcome: killed,
+					status: killedAgent.ref.status,
+					parkError: killedAgent.ref.parkError,
+				},
+				stopped: {
+					confirmedBeforeStop,
+					status: stoppedAgent.ref.status,
+					parkError: stoppedAgent.ref.parkError,
+				},
+			}).toEqual({
+				killed: {
+					confirmedBeforeKill: true,
+					outcome: "done",
+					status: "aborted",
+					parkError: `Subagent worker ${killedAgent.home} did not dispose agent session IdleKill within 500ms`,
+				},
+				stopped: { confirmedBeforeStop: true, status: "parked", parkError: undefined },
 			});
 		},
 		TEST_TIMEOUT_MS,
