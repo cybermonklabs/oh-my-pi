@@ -21,6 +21,7 @@ const REQUIRED_CAPABILITIES = [
 	"resolve-origin",
 	"plain-record",
 	"key-split",
+	"mixed-form",
 ] as const;
 
 // Official Bun's bundler refuses a literal specifier of a builtin it does not have, so a bundle built by official Bun

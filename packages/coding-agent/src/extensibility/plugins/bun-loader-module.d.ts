@@ -18,6 +18,7 @@ declare module "bun:loader" {
 		| "resolve-origin"
 		| "plain-record"
 		| "key-split"
+		| "mixed-form"
 	)[];
 
 	/**
