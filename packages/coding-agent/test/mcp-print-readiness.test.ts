@@ -8,6 +8,7 @@ import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { readinessResult } from "./fixtures/readiness-mcp";
 
 const FIXTURE = path.join(import.meta.dir, "fixtures", "readiness-mcp.ts");
 const SLOW_START_MS = 1_100;
@@ -27,12 +28,12 @@ afterEach(async () => {
 	else Bun.env.OMP_MCP_REQUIRE_READY = originalStrict;
 });
 
-function server(name: string, startupMs = 0, callMs = 0): MCPStdioServerConfig {
+function server(name: string, startupMs = 0): MCPStdioServerConfig {
 	return {
 		type: "stdio",
 		command: process.execPath,
 		args: [FIXTURE],
-		env: { SRV_NAME: name, DELAY_STARTUP: String(startupMs), DELAY_CALL: String(callMs) },
+		env: { SRV_NAME: name, DELAY_STARTUP: String(startupMs) },
 	};
 }
 
@@ -43,7 +44,7 @@ async function startServers(): Promise<{ manager: MCPManager; elapsedMs: number 
 	await manager.connectServers(
 		{
 			instant: server("instant"),
-			slowcall: server("slowcall", 0, 320),
+			slowcall: server("slowcall"),
 			slowstart: server("slowstart", SLOW_START_MS),
 		},
 		{},
@@ -70,7 +71,27 @@ async function waitForTools(manager: MCPManager, names: string[]): Promise<void>
 	}
 }
 
-function printSession(manager: MCPManager, refreshGate?: Promise<void>, onRefreshStarted?: () => void) {
+/** Hold a protocol request until the test observes and releases it. */
+function requestGate() {
+	const entered = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	return {
+		entered: entered.promise,
+		release: released.resolve,
+		[Symbol.dispose]: released.resolve,
+		async wait() {
+			entered.resolve();
+			await released.promise;
+		},
+	};
+}
+
+function printSession(
+	manager: MCPManager,
+	refreshGate?: Promise<void>,
+	onRefreshStarted?: () => void,
+	onPrompt?: () => Promise<void>,
+) {
 	let offered: string[] = [];
 	let prompted: string[] | undefined;
 	let disposed = false;
@@ -94,6 +115,7 @@ function printSession(manager: MCPManager, refreshGate?: Promise<void>, onRefres
 		},
 		prompt: async () => {
 			prompted = [...offered];
+			await onPrompt?.();
 		},
 		getLastAssistantMessage: () => undefined,
 		disableStopTimeTodoReminders: () => {},
@@ -111,24 +133,87 @@ function printSession(manager: MCPManager, refreshGate?: Promise<void>, onRefres
 
 describe("headless MCP readiness", () => {
 	it("offers all three tools to the first print prompt, independent of a slow tools/call", async () => {
-		const { manager } = await startServers();
+		// Use real loopback JSON-RPC servers without charging three Bun process starts
+		// or guessed delays to a test of first-prompt ordering.
+		using startup = requestGate();
+		using call = requestGate();
+		using endpoint = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				if (request.method !== "POST") return new Response(null, { status: 405 });
+				const { id, method } = (await request.json()) as { id?: string | number; method: string };
+				if (id === undefined) return new Response(null, { status: 202 });
+				const name = new URL(request.url).pathname.slice(1);
+				if (name === "slowstart" && method === "initialize") await startup.wait();
+				if (name === "slowcall" && method === "tools/call") await call.wait();
+				return Response.json({ jsonrpc: "2.0", id, result: readinessResult(method, name) });
+			},
+		});
+		const config = (name: string) => ({ type: "http" as const, url: new URL(name, endpoint.url).href });
+		const manager = new MCPManager(import.meta.dir);
+		managers.push(manager);
+		// Discovery must return while the slow server is deliberately still held.
+		delete Bun.env.OMP_MCP_STARTUP_TIMEOUT_MS;
+		await manager.connectServers(
+			{ instant: config("instant"), slowcall: config("slowcall"), slowstart: config("slowstart") },
+			{},
+		);
+		await waitForTools(manager, expectedTools.slice(0, 2));
 		const slowConnection = manager.getConnection("slowcall");
 		if (!slowConnection) throw new Error("slowcall did not complete its handshake");
-		const slowCall = callTool(slowConnection, "slowcall_marker");
+		let callCompleted = false;
+		const slowCall = callTool(slowConnection, "slowcall_marker").then(result => {
+			callCompleted = true;
+			return result;
+		});
+		await Promise.race([
+			call.entered,
+			slowCall.then(() => {
+				throw new Error("Tool call returned before reaching the fixture gate");
+			}),
+		]);
+		await startup.entered;
+		expect(manager.getTools().map(tool => tool.name)).toEqual(expectedTools.slice(0, 2));
+		const readinessStarted = Promise.withResolvers<void>();
+		const waitForStartup = manager.waitForStartup.bind(manager);
+		const waitSpy = spyOn(manager, "waitForStartup").mockImplementation(timeoutMs => {
+			const readiness = waitForStartup(timeoutMs);
+			readinessStarted.resolve();
+			return readiness;
+		});
 		const refreshStarted = Promise.withResolvers<void>();
 		const refreshGate = Promise.withResolvers<void>();
-		const capture = printSession(manager, refreshGate.promise, refreshStarted.resolve);
+		const capture = printSession(manager, refreshGate.promise, refreshStarted.resolve, async () => {
+			expect(callCompleted).toBe(false);
+			call.release();
+			await slowCall;
+		});
 		Bun.env.OMP_MCP_TIMEOUT_MS = "2500";
 		delete Bun.env.OMP_MCP_REQUIRE_READY;
 		const run = runPrintMode(capture.session, { mode: "text", initialMessage: "use tools", mcpManager: manager });
-		await refreshStarted.promise;
-		expect(capture.prompted()).toBeUndefined();
-		refreshGate.resolve();
-		const code = await run;
-		expect(code).toBe(0);
-		expect(capture.prompted()).toEqual(expectedTools);
-		expect(await slowCall).toMatchObject({ content: [{ text: "MARKER_OK::slowcall" }] });
-		expect(capture.disposed()).toBe(true);
+		const earlyExit = run.then(code => {
+			throw new Error(`Print exited (${code}) before readiness and refresh completed`);
+		});
+		try {
+			await Promise.race([readinessStarted.promise, earlyExit]);
+			startup.release();
+			await Promise.race([refreshStarted.promise, earlyExit]);
+			expect(capture.prompted()).toBeUndefined();
+			expect(callCompleted).toBe(false);
+			refreshGate.resolve();
+			const code = await run;
+			expect(code).toBe(0);
+			expect(capture.prompted()).toEqual(expectedTools);
+			expect(await slowCall).toMatchObject({ content: [{ text: "MARKER_OK::slowcall" }] });
+			expect(capture.disposed()).toBe(true);
+		} finally {
+			waitSpy.mockRestore();
+			startup.release();
+			call.release();
+			refreshGate.resolve();
+			await Promise.allSettled([run, slowCall]);
+		}
 	}, 4_000);
 
 	it("names slowstart on stderr and skips the turn with exit 1 when strict readiness is required", async () => {
