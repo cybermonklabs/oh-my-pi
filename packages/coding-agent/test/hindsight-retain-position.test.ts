@@ -1653,6 +1653,29 @@ describe("Hindsight last-turn retain position", () => {
 		]);
 	});
 
+	it.each([
+		["http://u:p@host:99999", "http://host:99999"],
+		["u:p@host/x", "host/x"],
+		["http://u:p@[bad", "http://[bad"],
+	])("the marker's server drops the userinfo of %p, which yields no host, and keeps the rest", async (url, server) => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, { hindsightApiUrl: url });
+		omp.userTurn("question one");
+		await omp.endTurn();
+		const entries = omp.sessionManager.getEntries();
+		const scopes = retainViews(entries).flatMap(view =>
+			"pending" in view ? [view.pending] : "marker" in view ? [view.marker] : [],
+		);
+		const forms = markerForms(entries);
+		await omp.exit();
+
+		expect(bank.sent()).toEqual([turn("one")]);
+		const scope = retainScope({ hindsightApiUrl: server });
+		expect(forms.map(form => [form.scope, form.scopeCodes])).toEqual([[scope, codesOf(scope)]]);
+		// The pending record is written before the send, so it must not hold the userinfo either.
+		expect(scopes.filter(recorded => recorded !== scope)).toEqual([]);
+	});
+
 	it("a marker of the earlier scope format (with a token hash) reads as none: today's window once, then the new marker", async () => {
 		const dir = tempDir();
 		const token = "hsk-first-account-token";
