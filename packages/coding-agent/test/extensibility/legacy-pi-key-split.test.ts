@@ -264,7 +264,10 @@ describe.skipIf(process.platform === "win32")("a graph file whose real path hold
 			{
 				"package.json": PACKAGE_JSON,
 				q: 'module.exports = { marker: "first-?-cut" };',
-				"q?x/f.cjs": [logEvaluation("recorded-key.f", "__filename"), "module.exports = { obj: {} };"].join("\n"),
+				"q?x/f.cjs": [
+					logEvaluation("recorded-key.f", "__filename"),
+					'module.exports = { marker: "f.cjs", obj: {} };',
+				].join("\n"),
 				"ext/e.ts": [
 					"export const imp = specifier => import(specifier);",
 					"export const req = specifier => require(specifier);",
@@ -290,6 +293,7 @@ describe.skipIf(process.platform === "win32")("a graph file whose real path hold
 		const imported = await call(e, "imp", key);
 		assert(isRecord(imported));
 		expect(imported.default, "a graph file's import() of the key").toBe(own);
+		expect(markerOf(hostRequire(key)), "the key gives f.cjs's own exports, not q's at its first-? cut").toBe("f.cjs");
 		expect(evaluations("recorded-key.f"), "one evaluation of f.cjs").toEqual([realF]);
 
 		const unmade = `${realF}?mtime=1`;
