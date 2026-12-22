@@ -12,8 +12,8 @@
  *   however long it stays down, and the outage is reported once — every
  *   `failed` event repaints the /extensions dashboard and logs at error level;
  * - a server the user disconnected is not reconnected by the schedule;
- * - a server that never connected is not scheduled: a startup failure or a
- *   bad URL stays a one-shot failure;
+ * - a failed startup command can recover on the schedule, but an ordinary
+ *   first connection failure does not start it;
  * - a reconnect that never replaced the live connection (a declined auth
  *   challenge) does not schedule one that would.
  */
@@ -30,14 +30,15 @@ import { type FlakyHttpMcpServer, startFlakyHttpMcpServer } from "./fixtures/fla
 
 /** Short ladder, fast schedule: three attempts per reconnect, retries at 20/40/80/80… ms. */
 const FAST: MCPReconnectPolicy = { ladderMs: [10, 10], retryBaseMs: 20, retryMaxMs: 80 };
+const STARTUP_RETRY: MCPReconnectPolicy = { ladderMs: [], retryBaseMs: 50, retryMaxMs: 200 };
 /** Any armed timer fires within `retryMaxMs`; this much silence proves none was armed. */
 const QUIET_MS = FAST.retryMaxMs * 4;
 const GUARD_MS = 5_000;
 const noop = () => {};
 const noCtx = {} as Parameters<MCPTool["execute"]>[3];
 
-async function until(check: () => boolean, what: string): Promise<void> {
-	const deadline = Date.now() + GUARD_MS;
+async function until(check: () => boolean, what: string, timeoutMs = GUARD_MS): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
 	while (!check()) {
 		if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
 		await Bun.sleep(5);
@@ -145,6 +146,59 @@ describe("MCP lost remote server retry schedule", () => {
 		expect(flaky.initializes).toBe(initializesBefore);
 		expect(statuses.filter(status => status === "connected")).toHaveLength(1);
 		expect(manager.getConnectionStatus("flaky")).toBe("connected");
+	});
+
+	it("schedules a remote server whose first connect failed because its !command header failed, and connects once the command succeeds", async () => {
+		workDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-mcp-lost-remote-"));
+		const readyFile = path.join(workDir, "approved");
+		flaky = startFlakyHttpMcpServer({ authorization: () => "Bearer ok" });
+		manager = new MCPManager(workDir, null, undefined, STARTUP_RETRY);
+		let recovered = false;
+		manager.addConnectionStatusListener(event => {
+			if (event.type === "connected" && event.serverName === "flaky") recovered = true;
+		});
+		const config: MCPHttpServerConfig = {
+			type: "http",
+			url: flaky.url,
+			timeout: GUARD_MS,
+			headers: { Authorization: `!sh -c 'test -f "$1" && printf "Bearer ok"' sh '${readyFile}'` },
+		};
+		await manager.connectServers({ flaky: config }, {});
+		expect((await manager.waitForStartup(0)).failed).toEqual([
+			{ name: "flaky", error: expect.stringContaining("401") },
+		]);
+		expect(flaky.initializes).toBe(0);
+
+		await Bun.write(readyFile, "");
+		await until(() => recovered, "the startup retry to connect and register tools", 2_000);
+		expect(manager.getConnectionStatus("flaky")).toBe("connected");
+		expect(flaky.initializes).toBe(1);
+		const ping = manager.getTools().find(tool => tool.mcpServerName === "flaky");
+		if (!ping) throw new Error("ping tool not registered after startup retry");
+		expect((await ping.execute("call-1", {}, noop, noCtx)).isError).toBeFalsy();
+	});
+
+	it("a never-connected server whose !command succeeded is still not scheduled", async () => {
+		workDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-mcp-lost-remote-"));
+		const commandRan = path.join(workDir, "command-ran");
+		flaky = startFlakyHttpMcpServer();
+		flaky.setDown(true);
+		manager = new MCPManager(workDir, null, undefined, STARTUP_RETRY);
+		const config: MCPHttpServerConfig = {
+			type: "http",
+			url: flaky.url,
+			timeout: GUARD_MS,
+			headers: { Authorization: `!sh -c ': > "$1" && printf "Bearer ok"' sh '${commandRan}'` },
+		};
+		await manager.connectServers({ flaky: config }, {});
+		expect((await manager.waitForStartup(0)).failed).toEqual([
+			{ name: "flaky", error: expect.stringContaining("503") },
+		]);
+		expect(await Bun.file(commandRan).exists()).toBe(true);
+
+		await Bun.sleep(1_000); // longer than the maximum delay of any armed retry
+		expect(flaky.refusals).toBe(1);
+		expect(manager.getConnectionStatus("flaky")).toBe("disconnected");
 	});
 
 	it("does not schedule a server that never connected", async () => {

@@ -9,7 +9,12 @@ import * as url from "node:url";
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
-import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } from "../config/resolve-config-value";
+import {
+	commandFailureRetryAfterMs,
+	invalidateCommandConfig,
+	isCommandConfigValue,
+	resolveConfigValue,
+} from "../config/resolve-config-value";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { AuthStorage } from "../session/auth-storage";
 import {
@@ -186,21 +191,18 @@ const RECONNECT_BURST_WINDOW_MS = 30_000;
 const RECONNECT_BURST_LIMIT = 5;
 
 /**
- * How {@link MCPManager} paces reconnects after a transport is lost.
+ * How {@link MCPManager} paces reconnects.
  *
  * `ladderMs` are the sleeps between the attempts one `reconnectServer` call
  * makes before giving up; every caller that awaits a reconnect (tool calls,
  * `/mcp reconnect`, {@link MCPManager.waitForConnection}) is bounded by it.
  *
- * When the ladder fails for an `http`/`sse` server that was connected and
- * then lost, the manager keeps trying on its own: one quiet attempt after
- * `retryBaseMs`, doubling up to `retryMaxMs`, until the server answers or the
- * server is disconnected or reconfigured. A remote server that is merely
- * restarting (a redeploy, a laptop waking with the network not yet back)
- * comes back on its own schedule, and until it does the manager's resource
- * subscriptions are dead while nothing else would reconnect them: without the
- * schedule the server stays "not connected" until a tool call happens to hit
- * it or the user notices. Each scheduled attempt is a full connect — auth
+ * After the ladder fails for a lost `http`/`sse` server, or after a remote
+ * startup fails while a header command is backing off, the manager keeps
+ * trying on its own: one quiet attempt after `retryBaseMs`, doubling up to
+ * `retryMaxMs`, until recovery, disconnect, or reconfiguration. Without
+ * these probes an idle session cannot recover its tools and subscriptions.
+ * Each scheduled attempt is a full connect — auth
  * resolution included — lasting up to the server's `timeout`; a reconnect
  * requested meanwhile shares it, and the server reads `connecting` for that
  * long. Stdio servers stop at the ladder: a process that exited is not
@@ -504,12 +506,10 @@ export class MCPManager implements MCPManagerApi {
 	/** Aborts the handshakes of the current epoch; replaced on disconnectAll. */
 	#connectAbort = new AbortController();
 	/**
-	 * Remote servers that were connected and then lost, with the backoff
-	 * schedule that keeps trying to bring them back (see
-	 * {@link MCPReconnectPolicy}). An entry exists from the moment a live
-	 * connection is being replaced until a reconnect succeeds or the server
-	 * is disconnected or reconfigured; `timer` is set while a scheduled
-	 * attempt is pending.
+	 * Retry schedules for lost remote connections and failed command-backed
+	 * remote startups (see {@link MCPReconnectPolicy}). Entries last until
+	 * recovery, disconnect, or reconfiguration; `timer` is set while a
+	 * scheduled attempt is pending.
 	 */
 	#lostRemoteServers = new Map<string, { timer: NodeJS.Timeout | undefined; delayMs: number }>();
 	/**
@@ -1123,6 +1123,13 @@ export class MCPManager implements MCPManagerApi {
 				error => {
 					if (this.#pendingConnections.get(name) === connectionPromise) {
 						this.#pendingConnections.delete(name);
+						if (
+							(config.type === "http" || config.type === "sse") &&
+							commandValues(config).some(value => commandFailureRetryAfterMs(value) !== undefined)
+						) {
+							this.#lostRemoteServers.set(name, { timer: undefined, delayMs: this.reconnectPolicy.retryBaseMs });
+							this.#scheduleLostServerRetry(name);
+						}
 					}
 					throw error;
 				},
@@ -2054,9 +2061,8 @@ export class MCPManager implements MCPManagerApi {
 		if (oldConnection) {
 			// From here the live remote connection is gone: the server is lost
 			// until a reconnect succeeds, and the schedule outlives this attempt.
-			// Stdio stops at the ladder (see MCPReconnectPolicy). A server that
-			// never connected is not lost — a startup timeout or a typo'd URL
-			// stays a one-shot failure.
+			// Stdio stops at the ladder. A remote that never connected only starts
+			// the schedule when a header command was backing off at startup.
 			if ((config.type === "http" || config.type === "sse") && !this.#lostRemoteServers.has(name)) {
 				this.#lostRemoteServers.set(name, { timer: undefined, delayMs: this.reconnectPolicy.retryBaseMs });
 			}
