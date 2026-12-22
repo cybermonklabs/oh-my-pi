@@ -32,6 +32,7 @@ import {
 	cfgThinkingBudgetsMinimal,
 	cfgThinkingBudgetsXhigh,
 	cfgThinkingProgressUpdates,
+	cfgThinkingTitles,
 	cfgProvidersAnthropicServerSideFallback,
 	cfgProvidersAnthropicCacheKeepalive,
 	cfgProvidersAnthropicDumpRefusals,
@@ -218,6 +219,8 @@ export function createSettingsAwareStreamFn(
 			...streamOptions,
 			maxTokens,
 			estimatedPromptTokens,
+			// Turn recovery owns Stencil retries and fallback. Never start a fresh transport retry loop per turn retry.
+			maxHttpAttempts: streamOptions?.maxHttpAttempts ?? (model.provider === "stencil" ? 1 : undefined),
 			preferWebsockets: resolveWebsocketPreference(settings, model, streamOptions?.preferWebsockets),
 			deltaTunnel: streamOptions?.deltaTunnel ?? cfgProvidersDeltaTunnel.get(settings),
 			openrouterVariant: streamOptions?.openrouterVariant ?? openrouterVariant,
@@ -235,6 +238,7 @@ export function createSettingsAwareStreamFn(
 			},
 			hideThinkingSummary: streamOptions?.hideThinkingSummary ?? cfgOmitThinking.get(settings),
 			thinkingProgressUpdates: streamOptions?.thinkingProgressUpdates ?? cfgThinkingProgressUpdates.get(settings),
+			thinkingTitles: streamOptions?.thinkingTitles ?? cfgThinkingTitles.get(settings),
 			thinkingBudgets: streamOptions?.thinkingBudgets ?? configuredThinkingBudgets(settings),
 			kimiApiFormat: streamOptions?.kimiApiFormat ?? kimiApiFormat,
 			streamFunctionCallArguments:

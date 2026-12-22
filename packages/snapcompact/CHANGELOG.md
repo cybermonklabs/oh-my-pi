@@ -6,6 +6,12 @@
 
 - A snapcompact compaction no longer drops messages that an extension, hook or background job added from its archive, so they stay in the model's context; the archive marks them `¶note:`, apart from your own messages ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
+## [19.8.6] - 2026-12-20
+
+### Changed
+
+- `providerFrameBudget()` now caps a compaction archive at half the provider's image budget (at least one frame), leaving the other half for live images, so new screenshots no longer push archive frames out one at a time and re-cache the conversation.
+
 ## [19.5.1] - 2026-12-11
 
 ### Changed

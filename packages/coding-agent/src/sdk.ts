@@ -46,7 +46,7 @@ import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { writesToolCallsAsText } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
-import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
+import { $env, isBunTestRuntime, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
@@ -279,11 +279,14 @@ import {
 	clampProviderContextImageBytes,
 	clampProviderContextImages,
 	dropUnreadableContextImages,
+	ImageEvictionMemory,
 } from "./session/provider-image-budget";
+import { clampProviderContextAudio } from "./session/provider-audio-budget";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
 	installRetryFallbackRole,
+	parseRetryFallbackSelector,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
@@ -480,6 +483,12 @@ import {
 	configuredCacheRetention,
 	systemPromptTemplatePatterns,
 } from "./session/settings";
+import {
+	type CompiledModelInstruction,
+	loadModelInstructions,
+	type ModelInstruction,
+	resolveModelInstructions,
+} from "./session/model-instructions";
 import { cfgInterruptMode } from "./modes/settings";
 import { cfgFollowUpMode } from "./modes/settings";
 import { cfgSteeringMode } from "./modes/settings";
@@ -698,12 +707,6 @@ function logMCPLoadErrors(errors: MCPLoadResult["errors"]): void {
 	}
 }
 
-function applyMCPEnvironment(result: { exaApiKeys: string[] }): void {
-	if (result.exaApiKeys.length > 0 && !$env.EXA_API_KEY) {
-		Bun.env.EXA_API_KEY = result.exaApiKeys[0];
-	}
-}
-
 // Types
 export interface CreateAgentSessionOptions {
 	/** Working directory for project-local discovery. Default: getProjectDir() */
@@ -840,6 +843,10 @@ export interface CreateAgentSessionOptions {
 	scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	/** The cycling scope was derived from enabledModels rather than an explicit override. */
 	scopedModelsFromSettings?: boolean;
+	/** @internal The CLI seeded `model` from the startup scope or `default` role, not `--model`. */
+	modelFromSettings?: boolean;
+	/** @internal The CLI seeded `thinkingLevel` from the startup scope or `default` role, not `--thinking`. */
+	thinkingLevelFromSettings?: boolean;
 	/** Prewalk from the starting model to a fast/cheap target at the first edit/write once the todo list exists. */
 	prewalk?: Prewalk;
 	/** CLI prewalk selector awaiting extension provider registration; patterns retain role fallback order. */
@@ -3378,8 +3385,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Daemon-hosted MCP servers (see mcp/host/contract.ts). The mode is process
 		// state read whenever a server is attached, so like the shared-LSP mode below
 		// only a session that binds process state holds it, until disposed. Taken
-		// before discovery so the first connects already go to the shared host.
-		const sharedMcp = bindsProcessState ? holdSharedMcp(enableMCP && cfgMcpShared.get(settings)) : undefined;
+		// before discovery so the first connects already go to the shared host. The test
+		// runner must never reach, or spawn, the user's daemon: its sessions hold sharing off.
+		const mcpShareable = enableMCP && !isBunTestRuntime();
+		const sharedMcp = bindsProcessState ? holdSharedMcp(mcpShareable && cfgMcpShared.get(settings)) : undefined;
 		if (sharedMcp) {
 			// Released on dispose, and by a startup that fails before any session exists to dispose.
 			disposeCallbacks.add(sharedMcp.release);
@@ -3413,8 +3422,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			onStatus: onMCPStatus,
 			startupTimeoutMs: cfgMcpStartupTimeoutMs.get(settings),
 			enableProjectConfig: cfgMcpEnableProjectConfig.get(settings),
-			// Always filter Exa - we have native integration
+			// Filter Exa MCP servers native Exa search already covers; the session's own settings and credentials decide that.
 			filterExa: true,
+			settings,
 			// Filter browser MCP only when Eval can expose the built-in browser prelude.
 			filterBrowser: initialBrowserPreludeAvailable,
 			builtinTransforms: resolveMCPTransformContext(settings, {
@@ -3456,7 +3466,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								await deferredMCPManager.disconnectAll();
 								return;
 							}
-							applyMCPEnvironment(mcpResult);
 							logMCPLoadErrors(mcpResult.errors);
 							// Connected MCP tools are
 							// enabled and mounted as tool commands right away, so a turn whose
@@ -3497,7 +3506,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (cfgMcpNotifications.get(settings)) {
 					discoveredMCPManager.setNotificationsEnabled(true);
 				}
-				applyMCPEnvironment(mcpResult);
 
 				// Log MCP errors
 				for (const { path, error } of mcpResult.errors) {
@@ -4901,8 +4909,24 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return last;
 			}
 		};
+		// Discovered `model-instructions/*.md`, refreshed on every rebuild. Both the build and the
+		// session's prompt key select them for the model the session chose: a retry fallback keeps its
+		// primary's instructions, so the hop can reuse the rendered prompt and its cache.
+		let modelInstructions: readonly CompiledModelInstruction[] = [];
+		// A session starting on a fallback builds its first prompt before `session` exists; resolve that
+		// primary the way `TurnRecovery.retryFallbackPrimary()` does once it is seeded.
+		const initialPrimarySelector =
+			initialRetryFallback && parseRetryFallbackSelector(initialRetryFallback.originalSelector, modelRegistry);
+		const initialFallbackPrimary =
+			initialPrimarySelector && modelRegistry.find(initialPrimarySelector.provider, initialPrimarySelector.id);
+		const selectModelInstructions = (active: Model | undefined): readonly ModelInstruction[] =>
+			resolveModelInstructions(
+				modelInstructions,
+				(session ? session.retryFallbackPrimary() : initialFallbackPrimary) ?? active,
+			);
 		const rebuildSystemPrompt: SystemPromptRebuilder = async (toolNames, tools, toolCommands, hiddenSkillNames) => {
 			const promptCwd = sessionManager.getCwd();
+			const modelInstructionsLoad = loadModelInstructions(promptCwd, agentDir);
 			let activeRepoContext = initialActiveRepoContext;
 			// Re-discover rules and context files from disk on every session-scoped
 			// rebuild. The rule buckets are otherwise frozen at
@@ -5083,6 +5107,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					])
 				: [];
 			const appendPrompt = composeAppendPrompt(appendParts, fileAppend ?? options.appendSystemPrompt);
+			modelInstructions = await modelInstructionsLoad;
 			// Owned/in-band tool dialects (non-native) require the full functions-
 			// namespace catalog; native tool calling lets the compact name list suffice.
 			const nativeTools =
@@ -5143,6 +5168,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				resolvedCustomPrompt: filePrompt ?? options.customSystemPrompt,
 				systemPromptTemplate: fileTemplate ?? options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
+				modelInstructions: selectModelInstructions(agent?.state.model ?? model),
 				skills: cfgSkillful.get(settings) ? (session?.skills ?? skills) : [],
 				hiddenSkills: hiddenSkillNames,
 				contextFiles,
@@ -5489,7 +5515,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// With a serving blob broker, frames become lazy URLs: rasterized
 			// only when a provider fetches them, never held as pixels here.
 			blobBroker,
+			// A tool result keeps the form (frames or text) it was sent in until the model's prefix moves.
+			model => session?.sentFormEpochFor(model) ?? 0,
 		);
+		// Images the clamps evicted stay evicted until the model's prefix moves: a request with fewer images
+		// would otherwise bring one back and rewrite the cached prompt from it.
+		const imageEvictions = new ImageEvictionMemory();
 		// Shared by every conversation, so an image is described once for the session.
 		const imageDescriptions = new ImageDescriptions(() => ({
 			sentFormEpoch: model => session?.sentFormEpochFor(model) ?? 0,
@@ -5509,11 +5540,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				let transformed = await imageDescriptions.transform(context, transformModel, signal);
+				// Before the obfuscator, so it also redacts the source paths the dropped recordings' notes name.
+				transformed = clampProviderContextAudio(transformed, transformModel, cfgImagesEvictionStep.get(settings));
 				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
 				transformed = await snapcompactInline.transform(transformed, transformModel);
-				transformed = clampProviderContextImages(transformed, transformModel, cfgImagesEvictionStep.get(settings));
+				const evictedImages = imageEvictions.for(transformModel, session?.sentFormEpochFor(transformModel) ?? 0);
+				transformed = clampProviderContextImages(
+					transformed,
+					transformModel,
+					cfgImagesEvictionStep.get(settings),
+					evictedImages,
+				);
 				transformed = await normalizeProviderContextImagesForModel(
 					transformed,
 					transformModel,
@@ -5538,6 +5577,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					transformed,
 					transformModel,
 					cfgImagesEvictionStep.get(settings),
+					evictedImages,
 				);
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
@@ -6186,7 +6226,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							await owningMcpManager.disconnectAll();
 							return undefined;
 						}
-						applyMCPEnvironment(result);
 						logMCPLoadErrors(result.errors);
 						return result;
 					};
@@ -6224,6 +6263,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorConfigDir: agentDir,
 			agent,
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
+			// A seed from settings is re-derived for each fresh transcript, never pinned as a launch choice;
+			// neither is a `--models` scope (a pattern list), whose first entry a fresh transcript takes again.
+			launchModel:
+				hasExplicitModel && !options.modelFromSettings && !Array.isArray(options.modelPattern) ? model : undefined,
+			launchModelPreset: options.modelPreset,
+			launchThinkingLevel: options.thinkingLevelFromSettings ? undefined : options.thinkingLevel,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			assertDispatchModel: options.assertDispatchModel,
 			disableModelFallback: options.disableModelFallback,
@@ -6316,6 +6361,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
+			modelInstructions: selectModelInstructions,
 			systemPromptSources,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
@@ -7003,7 +7049,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// Re-applied live on `mcp.shared` changes; attached servers stay where they
 		// are until they are reconnected.
-		if (sharedMcp && enableMCP) cfgMcpShared.listen(session, shared => sharedMcp.set(shared));
+		if (sharedMcp && mcpShareable) cfgMcpShared.listen(session, shared => sharedMcp.set(shared));
 
 		// Start LSP warmup in the background so startup does not block on language server initialization.
 		// With `lsp.lazy` (the default) the warmup is skipped: recognized servers are still discovered and

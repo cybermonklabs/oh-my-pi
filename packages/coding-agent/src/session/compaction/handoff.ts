@@ -168,7 +168,12 @@ export class SessionHandoff {
 			// The live system prompt and request shaping, as the main turn sends them: the handoff is one
 			// more turn over the same prefix.
 			const sideSessionId = `${cacheSessionId}:side:${Snowflake.next()}`;
-			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal);
+			const handoffContext = await this.#host.agent.buildSideRequestContext(
+				handoffLlmMessages,
+				undefined,
+				signal,
+				model,
+			);
 			assertOwned();
 			memoryReady();
 			const admit = (): void => {

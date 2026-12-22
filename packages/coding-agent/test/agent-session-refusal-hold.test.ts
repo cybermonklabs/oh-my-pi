@@ -2971,6 +2971,31 @@ describe("stop judges under a standing hold", () => {
 		expect(h.s.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 		await expectHeldUntilExplicit(h, from, COMMAND_RUN);
 	});
+
+	// Failure mode: an own run's reply that fails strict tool-schema enforcement after its text rendered gets its
+	// corrective continuation while the hold stands, so the model is called again before the person's explicit request.
+	it("starts no schema-enforcement continuation of an own run's reply while the hold stands", async () => {
+		const schemaFailure: Turn = stream => {
+			const message: AssistantMessage = {
+				...text("Writing the file now.", "error"),
+				errorMessage: "The model's output did not match a strict tool schema (schema_enforcement_failed)",
+				stopDetails: { type: "schema_enforcement_failed" },
+			};
+			stream.push({ type: "start", partial: message });
+			stream.push({ type: "error", reason: "error", error: message });
+		};
+		const h = startSession([refuse, schemaFailure, answer, answer]);
+		await refusedRun(h);
+		await holdInput(h.s);
+		const from = h.provider.requests.length;
+		await h.s.sendUserMessage(OWN_RUN, PERSON);
+		await h.s.waitForIdle();
+
+		expect(h.s.messages.findLast(message => message.role === "assistant")).toMatchObject({
+			stopDetails: { type: "schema_enforcement_failed" },
+		});
+		await expectHeldUntilExplicit(h, from);
+	});
 });
 
 describe("auto-learn capture under a standing hold", () => {

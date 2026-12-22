@@ -8,9 +8,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import type { AgentSessionConfig } from "../src/session/agent-session-types";
-import { inlineExtensionRunner, useSessionHarness } from "./helpers/agent-session-8";
+import { inlineExtensionRunner, stubTool, toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
 import { refusalDisplayRows } from "../../agent/test/helpers";
 
 describe("AgentSession concurrent disposal", () => {
@@ -254,5 +254,32 @@ describe("AgentSession concurrent disposal", () => {
 		expect(warn).toHaveBeenCalledWith("Session dispose subsystem failed during parallel teardown", {
 			error: "Error: async dispose failed",
 		});
+	});
+
+	it("keeps the run closed when the cut-off loop ends during dispose", async () => {
+		// `/restart` with a subagent mid-tool (#23596): dispose closes the run, then its abort ends the loop.
+		// That late `agent_end` reopened the run, and nothing ends a disposed session's run, so the task
+		// executor's `while (isRunActive) await waitForRunEnd()` (which resolves at once on dispose) spun.
+		const toolStarted = Promise.withResolvers<void>();
+		const blockingTool = stubTool("block", async (_id, _args, signal) => {
+			toolStarted.resolve();
+			const aborted = Promise.withResolvers<void>();
+			signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+			await aborted.promise;
+			return { content: [{ type: "text", text: "aborted" }] };
+		});
+		const { session } = harness.create({
+			mock: { responses: [toolCallResponse("block")] },
+			tools: [blockingTool],
+			config: { agentId: "Sub", agentKind: "sub" },
+		});
+
+		const turn = session.prompt("Run the tool.").catch(() => {});
+		await toolStarted.promise;
+		expect(session.isRunActive).toBe(true);
+		await session.dispose({ reason: postmortem.Reason.EXIT });
+		await turn;
+
+		expect(session.isRunActive).toBe(false);
 	});
 });

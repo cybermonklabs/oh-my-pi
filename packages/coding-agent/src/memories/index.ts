@@ -51,6 +51,7 @@ import {
 	closeMemoryDb,
 	enqueueGlobalWatermark,
 	heartbeatGlobalJob,
+	listRecentThreads,
 	listStage1OutputsForGlobal,
 	type MemoryThread,
 	markGlobalPhase2Failed,
@@ -376,12 +377,12 @@ export function clearMemoryToolDeveloperInstructionsCache(
  * Startup may finish after the first prompt build and write `memory_summary.md`. The session adopts that summary only
  * while nothing binds its prompt: once a request went out, or a primary model call captured the prompt (the message
  * count misses a first request still in its hooks), signed thinking may be bound to the prompt it carried, so the new
- * summary waits for the next session, whose cache key (session file) differs. The summary becomes what the session's
- * later builds read, and the snapshot its branch records for a resumed process, only when the rebuild publishes a
- * prompt rendered from it, in the same turn; otherwise the cache goes back to the snapshot the session's prompt was
- * built from, and the branch records nothing. A clear of the session's memory that starts before the publication
- * wins. It must not reread `learned.md`: a `learn` call racing with startup belongs to the next session's memory
- * prompt, not the active prompt-cache prefix, so the lessons are those the session's first build read.
+ * summary waits for the next session, whose cache key (session id, file and memory root) differs. The summary becomes
+ * what the session's later builds read, and the snapshot its branch records for a resumed process, only when the
+ * rebuild publishes a prompt rendered from it, in the same turn; otherwise the cache goes back to the snapshot the
+ * session's prompt was built from, and the branch records nothing. A clear of the session's memory that starts before
+ * the publication wins. It must not reread `learned.md`: a `learn` call racing with startup belongs to the next
+ * session's memory prompt, not the active prompt-cache prefix, so the lessons are those the session's first build read.
  */
 export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	session: MemoryStartupSession,
@@ -556,6 +557,9 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 		const threads = await collectThreads(session, currentThreadId);
 		if (!isMemoryStartupActive(options)) return;
 		upsertThreads(db, threads);
+		const restated = await restatThreads(listRecentThreads(db, config.threadScanLimit));
+		if (!isMemoryStartupActive(options)) return;
+		upsertThreads(db, restated);
 
 		const phase1Model = await resolveMemoryModel({
 			modelRegistry,
@@ -779,6 +783,7 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 			}
 			const consolidated = await runConsolidationModel({
 				memoryRoot,
+				outputs,
 				model: phase2Model,
 				session,
 				apiKey: modelRegistry.resolver(phase2Model, session.sessionId),
@@ -920,6 +925,27 @@ export async function collectThreads(session: AgentSession, currentThreadId?: st
 		});
 	}
 	return threads;
+}
+
+/**
+ * Threads whose session file's mtime differs from their row, carrying the new mtime.
+ *
+ * `collectThreads` only scans the starting session's own folder, so a session
+ * resumed since its folder was last scanned keeps a stale `updated_at` and would
+ * look idle to a startup in another project. Missing files keep their row.
+ */
+async function restatThreads(threads: MemoryThread[]): Promise<MemoryThread[]> {
+	const restated = await Promise.all(
+		threads.map(async thread => {
+			try {
+				const updatedAt = Math.floor((await fs.stat(thread.rolloutPath)).mtimeMs / 1000);
+				return updatedAt === thread.updatedAt ? undefined : { ...thread, updatedAt };
+			} catch {
+				return undefined;
+			}
+		}),
+	);
+	return restated.filter(thread => thread !== undefined);
 }
 
 function shouldPersistResponseItemForMemories(message: AgentMessage): boolean {
@@ -1161,16 +1187,28 @@ async function cleanupConsolidatedArtifacts(memoryRoot: string): Promise<void> {
 	await fs.rm(path.join(memoryRoot, "skills"), { recursive: true, force: true });
 }
 
-function buildRawMemoriesMarkdown(outputs: Stage1OutputRow[]): string {
+/** Phase 2 prompt budget for raw memories: ~20k tokens at ~4 chars/token. */
+const PHASE2_RAW_MEMORIES_MAX_CHARS = 80_000;
+
+/**
+ * Render stage-1 outputs as the raw-memories corpus (`raw_memories.md` and the phase 2 prompt).
+ * `outputs` arrive newest-first, so `maxChars` keeps the newest whole entries and drops the oldest.
+ */
+function buildRawMemoriesMarkdown(outputs: Stage1OutputRow[], maxChars = Number.POSITIVE_INFINITY): string {
 	if (outputs.length === 0) {
 		return "# Raw Memories\n\nNo raw memories yet.\n";
 	}
 
-	const blocks = outputs.map(row => {
-		const header = [`## ${row.threadId}`, `updated_at: ${row.sourceUpdatedAt}`, ""].join("\n");
-		return `${header}${row.rawMemory.trim()}\n`;
-	});
-	return `# Raw Memories\n\n${blocks.join("\n")}`;
+	let body = "# Raw Memories\n\n";
+	let kept = 0;
+	for (const row of outputs) {
+		const block = `${kept > 0 ? "\n" : ""}## ${row.threadId}\nupdated_at: ${row.sourceUpdatedAt}\n${row.rawMemory.trim()}\n`;
+		if (body.length + block.length > maxChars) break;
+		body += block;
+		kept++;
+	}
+	const omitted = outputs.length - kept;
+	return omitted > 0 ? `${body}\n...[${omitted} older raw memories omitted]...\n` : body;
 }
 
 async function readRolloutSummaries(memoryRoot: string): Promise<string> {
@@ -1193,6 +1231,7 @@ async function readRolloutSummaries(memoryRoot: string): Promise<string> {
 
 async function runConsolidationModel(options: {
 	memoryRoot: string;
+	outputs: Stage1OutputRow[];
 	model: Model;
 	session: AgentSession;
 	apiKey: ApiKey;
@@ -1209,11 +1248,10 @@ async function runConsolidationModel(options: {
 		examples: ConsolidationSkillFileSchema[];
 	}>;
 }> {
-	const { memoryRoot } = options;
-	const rawMemories = await Bun.file(path.join(memoryRoot, "raw_memories.md")).text();
+	const { memoryRoot, outputs } = options;
 	const rolloutSummaries = await readRolloutSummaries(memoryRoot);
 	const input = prompt.render(consolidationTemplate, {
-		raw_memories: truncateByApproxTokens(rawMemories, 20_000),
+		raw_memories: buildRawMemoriesMarkdown(outputs, PHASE2_RAW_MEMORIES_MAX_CHARS),
 		rollout_summaries: truncateByApproxTokens(rolloutSummaries, 12_000),
 	});
 
