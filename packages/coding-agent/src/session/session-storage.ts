@@ -1204,6 +1204,33 @@ export function sessionWriterClaimGeneration(): number {
 	return writerClaimGeneration;
 }
 
+const writerClaimListeners = new Set<() => void>();
+
+/**
+ * Call `listener` after a holder here stops writing a journal or moves its
+ * writer to another file, once the lease is settled: the changes that can
+ * make a journal free for a roster to offer. A subagent worker forwards them
+ * to the main thread, whose roster cannot see this thread's leases; a journal
+ * a worker starts writing is held for main either way, so a claim is not
+ * reported. A listener that throws is logged and changes nothing here.
+ * Returns the unsubscribe.
+ */
+export function onSessionWriterRelease(listener: () => void): () => void {
+	writerClaimListeners.add(listener);
+	return () => writerClaimListeners.delete(listener);
+}
+
+function notifyWriterClaimChange(): void {
+	for (const listener of writerClaimListeners) {
+		try {
+			listener();
+		} catch (err) {
+			// A lost report leaves another thread's roster blind to this change.
+			logger.warn("Session writer change listener failed", { error: toError(err).message });
+		}
+	}
+}
+
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 
 /** Suffix of the draft marker written beside a claimed session's lease. */
@@ -2374,7 +2401,7 @@ export class FileSessionStorage implements SessionStorage {
 			writerClaimGeneration++;
 		}
 		let released = false;
-		return () => {
+		const release = () => {
 			if (released) return;
 			released = true;
 			if (writer) {
@@ -2382,16 +2409,20 @@ export class FileSessionStorage implements SessionStorage {
 				if (claim.writers === 0) claim.writerPath = undefined;
 				writerClaimGeneration++;
 			}
-			if (--claim.holders > 0) return;
-			sessionLeases.delete(sessionId);
-			try {
-				if (claim.draftMarker) fs.rmSync(claim.draftMarker, { force: true });
-			} catch (error) {
-				logger.debug("Could not remove session draft marker", { sessionId, error: toError(error).message });
-			} finally {
-				claim.lease.release();
+			if (--claim.holders === 0) {
+				sessionLeases.delete(sessionId);
+				try {
+					if (claim.draftMarker) fs.rmSync(claim.draftMarker, { force: true });
+				} catch (error) {
+					logger.debug("Could not remove session draft marker", { sessionId, error: toError(error).message });
+				} finally {
+					claim.lease.release();
+				}
 			}
+			// Told once the lease is settled, so a listener cannot hold it.
+			if (writer) notifyWriterClaimChange();
 		};
+		return release;
 	}
 
 	/** A session this process holds, or whose lease cannot be probed, is not owned elsewhere. */
@@ -2406,6 +2437,7 @@ export class FileSessionStorage implements SessionStorage {
 		if (held && held.writers > 0) {
 			held.writerPath = sessionPath;
 			writerClaimGeneration++;
+			notifyWriterClaimChange();
 		}
 	}
 

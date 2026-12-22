@@ -788,11 +788,11 @@ async function registerPersistedSubagentsFromDir(
 		if (live?.sessionFile) {
 			noteSuppressedTranscript(id, sessionFile, "free");
 			suppressed?.delete(id);
-			// A run in this process ends with a writer release here, which moves
+			// A run here ends with a writer release here, and a subagent
+			// worker's with the release it reports to this thread; either moves
 			// the writer generation a missed lookup waits on, so the latch can
-			// answer its end as old. A worker's lease is held in its own process:
-			// its end moves nothing here and stays stale.
-			if (liveness === "here") liveOwned?.set(id, { runner: live.id, sessionFile });
+			// answer its end as old.
+			liveOwned?.set(id, { runner: live.id, sessionFile, elsewhere: liveness === "elsewhere" });
 			if (live.id === id && live.sessionFile === sessionFile) {
 				await recordExistingTranscript(live, sessionFile);
 			} else {

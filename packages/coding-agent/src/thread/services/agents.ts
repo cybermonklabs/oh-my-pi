@@ -35,6 +35,13 @@ import {
 	WarmReviveInputsMissingError,
 } from "../../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type RegisterInput, type RegistryListener } from "../../registry/agent-registry";
+import {
+	ensurePersistedRoster,
+	noteRemoteWriterChange,
+	rosterLookupMark,
+	rosterLookupWait,
+	rosterRestorePending,
+} from "../../registry/persisted-agents";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { FileSessionStorage } from "../../session/session-storage";
@@ -296,6 +303,11 @@ export class MainSessionBridge {
 			registry.detachSession(ref.id, ref);
 			if (ref.status !== "aborted") registry.setStatus(ref.id, ref.sessionFile ? "parked" : "aborted", ref);
 		}
+		// Every journal the worker held is free once the thread has stopped, also
+		// one it took and never reported: the main thread's roster is old then.
+		const rosterOld = () => noteRemoteWriterChange(registry);
+		if (ended) void ended.then(rosterOld, rosterOld);
+		else rosterOld();
 		const why = `worker ${this.#peer.threadId} exited: ${reason}`;
 		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove open channels
 		for (const key of [...this.#open.keys()]) this.closed(key, why);
@@ -386,6 +398,15 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		awaitsBlockedVia: (registry, agent, target, sentAt) => registry.awaits.blockedVia(agent, target, sentAt),
 		awaitsWaitersOn: (registry, target) => registry.awaits.waitersOn(target),
 		awaitsSubscribe: (registry, listener) => bridge.forward(listener, forward => registry.awaits.onChange(forward)),
+		// A worker's transcripts are files: main reads its roster calls through
+		// the storage it records for every ref a worker registers.
+		rosterEnsure: (registry, sessionFileHint) =>
+			ensurePersistedRoster(registry, sessionFileHint, workerTranscriptStorage),
+		rosterLookupMark: registry => rosterLookupMark(registry),
+		rosterLookupWait: (registry, scope, mark, waitMs) =>
+			rosterLookupWait(registry, { ...scope, storage: workerTranscriptStorage }, mark, waitMs),
+		rosterRestorePending: (registry, rootSessionFile, id) => rosterRestorePending(registry, rootSessionFile, id),
+		rosterWriterChanged: registry => noteRemoteWriterChange(registry),
 	};
 }
 
