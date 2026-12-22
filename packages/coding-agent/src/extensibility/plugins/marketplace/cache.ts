@@ -2,6 +2,7 @@
  * Plugin cache management.
  *
  * Cache layout: `<cacheDir>/<marketplace>___<pluginName>___<version>/`
+ * Further published copies of that version have an `@` generation suffix.
  *
  * All three components are validated before any filesystem operation:
  *   - marketplace / pluginName: isValidNameSegment (alnum + . - , max 64)
@@ -14,13 +15,14 @@ import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
-import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 
 import { isValidNameSegment } from "./types";
 
 // Reject anything that could be used for path traversal or shell injection in
 // version strings. Only printable, unambiguous characters are allowed.
 const VERSION_RE = /^[a-zA-Z0-9._+-]+$/;
+const GENERATION_SUFFIX_RE = /@[a-zA-Z0-9]{6}$/;
 
 /** Return true when `version` is safe for use as a cache path component. */
 export function isValidVersionForCache(version: string): boolean {
@@ -28,20 +30,19 @@ export function isValidVersionForCache(version: string): boolean {
 	return version.length > 0 && version.length <= 128 && VERSION_RE.test(version) && !version.includes("..");
 }
 
-function validateCacheComponents(marketplace: string, pluginName: string, version: string): void {
+/** The shared pathname prefix for every version of an exact marketplace/plugin tuple. */
+export function getCachedPluginPrefix(cacheDir: string, marketplace: string, pluginName: string): string {
 	if (!isValidNameSegment(marketplace)) {
 		throw new Error(`Invalid marketplace name for cache: "${marketplace}"`);
 	}
 	if (!isValidNameSegment(pluginName)) {
 		throw new Error(`Invalid plugin name for cache: "${pluginName}"`);
 	}
-	if (!isValidVersionForCache(version)) {
-		throw new Error(`Invalid version for cache: "${version}"`);
-	}
+	return path.join(cacheDir, `${marketplace}___${pluginName}___`);
 }
 
 /**
- * Return the absolute path for a cached plugin directory.
+ * Return the legacy path for a logical cache key, not necessarily its published copy.
  * Throws if any component fails validation.
  */
 export function getCachedPluginPath(
@@ -50,18 +51,49 @@ export function getCachedPluginPath(
 	pluginName: string,
 	version: string,
 ): string {
-	validateCacheComponents(marketplace, pluginName, version);
-	return path.join(cacheDir, `${marketplace}___${pluginName}___${version}`);
+	const prefix = getCachedPluginPrefix(cacheDir, marketplace, pluginName);
+	if (!isValidVersionForCache(version)) {
+		throw new Error(`Invalid version for cache: "${version}"`);
+	}
+	return `${prefix}${version}`;
+}
+
+/** Strip the physical generation suffix from a published cache path. */
+export function getLogicalCachePath(cachePath: string): string {
+	return path.resolve(cachePath).replace(GENERATION_SUFFIX_RE, "");
+}
+
+/** Match only a legacy or generation path for this exact, absolute cache prefix. */
+export function getPublishedCacheVersion(prefix: string, cachePath: string): string | undefined {
+	const logicalPath = getLogicalCachePath(cachePath);
+	if (!logicalPath.startsWith(prefix)) return undefined;
+	const version = logicalPath.slice(prefix.length);
+	return isValidVersionForCache(version) ? version : undefined;
+}
+
+/** Use the requested spelling so the filesystem decides whether case aliases. */
+function generationPath(entry: nodeFs.Dirent, canonicalPath: string, basename: string): string | undefined {
+	if (!entry.isDirectory()) return undefined;
+	const suffix = GENERATION_SUFFIX_RE.exec(entry.name)?.[0];
+	if (suffix && entry.name.slice(0, -suffix.length).toLowerCase() === basename.toLowerCase()) {
+		return `${canonicalPath}${suffix}`;
+	}
+}
+
+async function pathExists(filePath: string): Promise<boolean> {
+	try {
+		await fs.lstat(filePath);
+		return true;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
 }
 
 /**
- * Copy `sourcePath` into the cache, returning the absolute cache path.
- *
- * Idempotent: if the target already exists it is replaced, so a partial previous cache is never
- * silently reused. The copy is made beside the target and swapped in by two renames; the previous
- * copy is deleted only after the new one is in place, so a running session that reads the plugin
- * during a same-version reinstall finds it missing only between the two renames, not for the
- * whole recursive delete.
+ * Prepare a complete copy beside the final path, then publish it with one rename.
+ * The first copy uses the legacy name. Existing copies stay in place until the
+ * caller has repointed its registrations and checked whether it can remove them.
  */
 export async function cachePlugin(
 	sourcePath: string,
@@ -69,53 +101,57 @@ export async function cachePlugin(
 	marketplace: string,
 	pluginName: string,
 	version: string,
+	prepare?: (stagingPath: string) => Promise<void>,
 ): Promise<string> {
-	const targetPath = getCachedPluginPath(cacheDir, marketplace, pluginName, version);
-
-	// Ensure cache directory exists before writing into it
+	const canonicalPath = getCachedPluginPath(cacheDir, marketplace, pluginName, version);
+	const basename = path.basename(canonicalPath);
+	const stagingPrefix = path.join(cacheDir, ".stage-");
 	await fs.mkdir(cacheDir, { recursive: true });
 
-	// Copy to a staging directory first, then rename into place.
-	// This prevents destroying an active install if fs.cp fails mid-copy.
-	const suffix = Date.now();
-	const stagingPath = `${targetPath}.staging-${suffix}`;
-	const previousPath = `${targetPath}.previous-${suffix}`;
-	let movedAside = false;
+	const stagingPath = await fs.mkdtemp(stagingPrefix);
 	try {
+		const mode = process.platform === "win32" ? undefined : (await fs.stat(sourcePath)).mode & 0o777;
 		await fs.cp(sourcePath, stagingPath, { recursive: true });
-		try {
-			await fs.rename(targetPath, previousPath);
-			movedAside = true;
-		} catch (err) {
-			if (!isEnoent(err)) throw err;
+		await prepare?.(stagingPath);
+		let hasCopies = await pathExists(canonicalPath);
+		if (!hasCopies) {
+			for (const entry of await fs.readdir(cacheDir, { withFileTypes: true })) {
+				const generation = generationPath(entry, canonicalPath, basename);
+				if (generation && (await pathExists(generation))) {
+					hasCopies = true;
+					break;
+				}
+			}
 		}
+		const targetPath = hasCopies ? `${canonicalPath}@${stagingPath.slice(stagingPrefix.length)}` : canonicalPath;
+		if (hasCopies && (await pathExists(targetPath))) throw new Error(`Plugin cache generation exists: ${targetPath}`);
+		if (mode !== undefined) await fs.chmod(stagingPath, mode);
 		await fs.rename(stagingPath, targetPath);
+		return targetPath;
 	} catch (err) {
-		// Clean up staging dir on any failure; put an existing targetPath back
-		if (movedAside) await fs.rename(previousPath, targetPath).catch(() => {});
 		await fs.rm(stagingPath, { recursive: true, force: true }).catch(() => {});
 		throw err;
 	}
-	if (movedAside) {
-		// The new copy is in place, so the install succeeded: a leftover old copy only takes disk space.
-		await fs.rm(previousPath, { recursive: true, force: true }).catch(error => {
-			logger.warn("Could not remove the previous plugin cache copy", { path: previousPath, error });
-		});
-	}
-
-	return targetPath;
 }
 
-/**
- * Synchronous check — true when the cache directory exists on disk.
- * Uses `existsSync` because callers may need to run this check inline without async.
- */
+/** Synchronous check for any published copy of this exact marketplace, plugin and version. */
 export function isCached(cacheDir: string, marketplace: string, pluginName: string, version: string): boolean {
 	const targetPath = getCachedPluginPath(cacheDir, marketplace, pluginName, version);
-	return nodeFs.existsSync(targetPath);
+	if (nodeFs.existsSync(targetPath)) return true;
+	const basename = path.basename(targetPath);
+	try {
+		return nodeFs.readdirSync(cacheDir, { withFileTypes: true }).some(entry => {
+			const generation = generationPath(entry, targetPath, basename);
+			return (
+				generation !== undefined && nodeFs.lstatSync(generation, { throwIfNoEntry: false })?.isDirectory() === true
+			);
+		});
+	} catch {
+		return false;
+	}
 }
 
-/** Remove a single cached plugin directory. No-op if it does not exist. */
+/** Explicitly remove published copies of this marketplace, plugin and version without checking registrations. */
 export async function removeCachedPlugin(
 	cacheDir: string,
 	marketplace: string,
@@ -124,6 +160,23 @@ export async function removeCachedPlugin(
 ): Promise<void> {
 	const targetPath = getCachedPluginPath(cacheDir, marketplace, pluginName, version);
 	await fs.rm(targetPath, { recursive: true, force: true });
+	let entries: nodeFs.Dirent[];
+	try {
+		entries = await fs.readdir(cacheDir, { withFileTypes: true });
+	} catch (err) {
+		if (isEnoent(err)) return;
+		throw err;
+	}
+	const basename = path.basename(targetPath);
+	for (const entry of entries) {
+		const generation = generationPath(entry, targetPath, basename);
+		if (generation === undefined) continue;
+		try {
+			if ((await fs.lstat(generation)).isDirectory()) await fs.rm(generation, { recursive: true, force: true });
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+		}
+	}
 }
 
 /**

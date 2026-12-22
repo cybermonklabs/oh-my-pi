@@ -8,7 +8,7 @@ import { listOmpExtensionRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-e
 import { getEnabledPlugins } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/manager";
 import {
-	getCachedPluginPath,
+	cachePlugin,
 	MarketplaceManager,
 	readInstalledPluginsRegistry,
 	readMarketplacesRegistry,
@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { writePluginRuntimeConfig } from "../../src/extensibility/plugins/runtime-config";
 
 // Minimal marketplace fixture, built once into a temp dir (see beforeAll). It carries only
 // what these tests assert — one plugin entry plus a plugin.json whose version takes precedence
@@ -553,6 +554,240 @@ describe("MarketplaceManager", () => {
 		expect(Object.keys(projectConfig.plugins)).toEqual(["gadget"]);
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"retries a shared rename killed after publishing the user lock but before its registry",
+		async () => {
+			const marketplaceDir = buildNamedMarketplace(path.join(ctx.tmpDir, "retry-market"), "retry-market", "widget");
+			const source = path.join(marketplaceDir, "plugins", "widget", "package.json");
+			const manifest = { version: "1.0.0", omp: {} };
+			const beforeManifest = JSON.stringify({ ...manifest, name: "before-widget" });
+			const afterManifest = JSON.stringify({ ...manifest, name: "after-widget" });
+			await Bun.write(source, beforeManifest);
+			const home = path.join(ctx.tmpDir, "home");
+			const user = path.join(home, ".omp", "plugins");
+			const project = path.join(ctx.tmpDir, "project", ".omp", "plugins");
+			const options = {
+				marketplacesRegistryPath: path.join(ctx.tmpDir, "marketplaces.json"),
+				installedRegistryPath: path.join(user, "installed_plugins.json"),
+				projectInstalledRegistryPath: path.join(project, "installed_plugins.json"),
+				marketplacesCacheDir: path.join(ctx.tmpDir, "cache", "marketplaces"),
+				pluginsCacheDir: path.join(ctx.tmpDir, "cache", "plugins"),
+			};
+			const manager = new MarketplaceManager(options);
+			const id = "widget@retry-market";
+			await manager.addMarketplace(marketplaceDir);
+			await manager.installPlugin("widget", "retry-market", { scope: "user" });
+			const old = await manager.installPlugin("widget", "retry-market", { scope: "project" });
+			const lockPath = path.join(user, "omp-plugins.lock.json");
+			const oldLock = await Bun.file(lockPath).json();
+			oldLock.plugins["before-widget"].enabledFeatures = ["retained"];
+			oldLock.settings["before-widget"] = { retained: true };
+			await Bun.write(lockPath, JSON.stringify(oldLock));
+			await Bun.write(source, afterManifest);
+
+			const managerModule = new URL("../../src/extensibility/plugins/marketplace/manager.ts", import.meta.url);
+			const child = Bun.spawn(
+				[
+					process.execPath,
+					"--no-env-file",
+					"-e",
+					`
+						import { spyOn } from "bun:test";
+						import * as fs from "node:fs";
+						import { MarketplaceManager } from ${JSON.stringify(managerModule.href)};
+						// replaceFileAtomically reads rename from this object, not node:fs/promises.
+						const rename = fs.promises.rename;
+						spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+							await rename(from, to);
+							if (to === ${JSON.stringify(lockPath)}) process.kill(process.pid, "SIGKILL");
+						});
+						await new MarketplaceManager(${JSON.stringify(options)})
+							.installPlugin("widget", "retry-market", { scope: "project", force: true });
+					`,
+				],
+				{ stderr: "pipe", timeout: 20_000 },
+			);
+			const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+			if (child.signalCode !== "SIGKILL") throw new Error(`Writer did not reach the user lock: ${exit}: ${stderr}`);
+
+			const userRegistry = await readInstalledPluginsRegistry(options.installedRegistryPath);
+			const projectRegistry = await readInstalledPluginsRegistry(options.projectInstalledRegistryPath);
+			const published = projectRegistry.plugins[id][0].installPath;
+			const newLink = path.join(user, "node_modules", "after-widget");
+			expect(userRegistry.plugins[id][0].installPath).toBe(old.installPath);
+			expect(published).not.toBe(old.installPath);
+			expect(await fsp.realpath(newLink)).toBe(await fsp.realpath(published));
+			const beforeRetry = await getEnabledPlugins(path.join(ctx.tmpDir, "before-retry"), { home });
+			expect(beforeRetry.map(entry => `${entry.scope}:${entry.name}`).sort()).toEqual([
+				"user:after-widget",
+				"user:before-widget",
+			]);
+
+			const installed = await manager.installPlugin("widget", "retry-market", { scope: "project", force: true });
+			const afterRetry = await getEnabledPlugins(path.join(ctx.tmpDir, "after-retry"), { home });
+			expect(afterRetry.map(entry => [entry.scope, entry.name])).toEqual([["user", "after-widget"]]);
+			expect(await fsp.realpath(newLink)).toBe(await fsp.realpath(installed.installPath));
+			expect((await readInstalledPluginsRegistry(options.installedRegistryPath)).plugins[id][0].installPath).toBe(
+				installed.installPath,
+			);
+			expect((await readInstalledPluginsRegistry(options.projectInstalledRegistryPath)).plugins[id]).toEqual([
+				installed,
+			]);
+			expect(await Bun.file(path.join(newLink, "package.json")).text()).toBe(afterManifest);
+			expect(
+				await Promise.allSettled([
+					Bun.file(path.join(old.installPath, "package.json")).text(),
+					Bun.file(path.join(published, "package.json")).text(),
+				]),
+			).toEqual([
+				{ status: "fulfilled", value: beforeManifest },
+				{ status: "fulfilled", value: afterManifest },
+			]);
+			const lock = await Bun.file(lockPath).json();
+			expect(Object.keys(lock.plugins)).toEqual(["after-widget"]);
+			expect(lock.plugins["after-widget"].enabledFeatures).toEqual(["retained"]);
+			expect(lock.settings).toEqual({ "after-widget": { retained: true } });
+		},
+		30_000,
+	);
+
+	it("repoints both active scopes without changing a different indexed project's copy", async () => {
+		const marketplaceDir = buildNamedMarketplace(path.join(ctx.tmpDir, "same-market"), "same-market", "widget");
+		const source = path.join(marketplaceDir, "plugins", "widget");
+		await Bun.write(path.join(source, "contents.txt"), "old");
+		await ctx.manager.addMarketplace(marketplaceDir);
+		const indexedRoot = path.join(ctx.tmpDir, "indexed");
+		const indexedRegistry = path.join(indexedRoot, "installed_plugins.json");
+		const indexedManager = new MarketplaceManager({
+			marketplacesRegistryPath: path.join(ctx.tmpDir, "marketplaces.json"),
+			installedRegistryPath: path.join(ctx.tmpDir, "installed_plugins.json"),
+			projectInstalledRegistryPath: indexedRegistry,
+			marketplacesCacheDir: path.join(ctx.tmpDir, "cache", "marketplaces"),
+			pluginsCacheDir: path.join(ctx.tmpDir, "cache", "plugins"),
+		});
+		const indexed = await indexedManager.installPlugin("widget", "same-market", { scope: "project" });
+		await ctx.manager.installPlugin("widget", "same-market", { scope: "user" });
+		const active = await ctx.manager.installPlugin("widget", "same-market", { scope: "project" });
+		const oldRegistry = await Bun.file(indexedRegistry).text();
+		const oldLock = await Bun.file(path.join(indexedRoot, "omp-plugins.lock.json")).text();
+		const indexedLink = path.join(indexedRoot, "node_modules", "widget");
+		const oldLink = await fsp.readlink(indexedLink);
+		await Bun.write(path.join(source, "contents.txt"), "new");
+
+		const replacement = await ctx.manager.installPlugin("widget", "same-market", { scope: "user", force: true });
+		expect(replacement.installPath).not.toBe(active.installPath);
+		for (const root of [ctx.tmpDir, path.join(ctx.tmpDir, "project")]) {
+			const registry = await readInstalledPluginsRegistry(path.join(root, "installed_plugins.json"));
+			expect(registry.plugins["widget@same-market"]?.[0].installPath).toBe(replacement.installPath);
+			const link = path.join(root, "node_modules", "widget");
+			expect(await fsp.realpath(link)).toBe(await fsp.realpath(replacement.installPath));
+			expect(await Bun.file(path.join(link, "contents.txt")).text()).toBe("new");
+		}
+		await expect(Bun.file(path.join(active.installPath, "contents.txt")).text()).resolves.toBe("old");
+		expect(await Bun.file(indexedRegistry).text()).toBe(oldRegistry);
+		expect(await Bun.file(path.join(indexedRoot, "omp-plugins.lock.json")).text()).toBe(oldLock);
+		expect(await fsp.readlink(indexedLink)).toBe(oldLink);
+		expect(await fsp.realpath(indexedLink)).toBe(await fsp.realpath(indexed.installPath));
+		expect(await Bun.file(path.join(indexedLink, "contents.txt")).text()).toBe("old");
+	});
+
+	it("keeps a previous same-version copy for a project missing from the index", async () => {
+		const marketplace = buildNamedMarketplace(
+			path.join(ctx.tmpDir, "unindexed-market"),
+			"unindexed-market",
+			"widget",
+		);
+		const contents = path.join(marketplace, "plugins", "widget", "contents.txt");
+		await Bun.write(contents, "old");
+		await ctx.manager.addMarketplace(marketplace);
+		await ctx.manager.installPlugin("widget", "unindexed-market", { scope: "user" });
+		const previous = await ctx.manager.installPlugin("widget", "unindexed-market", { scope: "project" });
+		// Model a project install predating the user-level index.
+		await fsp.unlink(path.join(ctx.tmpDir, "project_registries.json"));
+		const projectRoot = path.join(ctx.tmpDir, "project");
+		const projectRegistry = path.join(projectRoot, "installed_plugins.json");
+		const oldRegistry = await Bun.file(projectRegistry).text();
+		await Bun.write(contents, "new");
+
+		const replacement = await createOutsideProjectManager(ctx.tmpDir).installPlugin("widget", "unindexed-market", {
+			scope: "user",
+			force: true,
+		});
+		expect(replacement.installPath).not.toBe(previous.installPath);
+		const userRegistry = await readInstalledPluginsRegistry(path.join(ctx.tmpDir, "installed_plugins.json"));
+		expect(userRegistry.plugins["widget@unindexed-market"]).toEqual([replacement]);
+		const userLink = path.join(ctx.tmpDir, "node_modules", "widget");
+		expect(await fsp.realpath(userLink)).toBe(await fsp.realpath(replacement.installPath));
+		expect(await Bun.file(path.join(userLink, "contents.txt")).text()).toBe("new");
+		expect(await Bun.file(projectRegistry).text()).toBe(oldRegistry);
+		const projectLink = path.join(projectRoot, "node_modules", "widget");
+		await expect(Bun.file(path.join(projectLink, "contents.txt")).text()).resolves.toBe("old");
+		expect(await fsp.realpath(projectLink)).toBe(await fsp.realpath(previous.installPath));
+	});
+
+	it("keeps a user enable completed during a same-name project reinstall", async () => {
+		const home = path.join(ctx.tmpDir, "home");
+		const userRoot = path.join(home, ".omp", "plugins");
+		const lockPath = path.join(userRoot, "omp-plugins.lock.json");
+		const manager = new MarketplaceManager({
+			marketplacesRegistryPath: path.join(ctx.tmpDir, "marketplaces.json"),
+			installedRegistryPath: path.join(userRoot, "installed_plugins.json"),
+			projectInstalledRegistryPath: path.join(ctx.tmpDir, "project", "installed_plugins.json"),
+			marketplacesCacheDir: path.join(ctx.tmpDir, "cache", "marketplaces"),
+			pluginsCacheDir: path.join(ctx.tmpDir, "cache", "plugins"),
+		});
+		const id = "hello-plugin@test-marketplace";
+		await manager.addMarketplace(FIXTURE_DIR);
+		await manager.installPlugin("hello-plugin", "test-marketplace", { scope: "user" });
+		const previous = await manager.installPlugin("hello-plugin", "test-marketplace", { scope: "project" });
+		await manager.setPluginEnabled(id, false, "user");
+
+		const source = path.join(FIXTURE_DIR, "plugins", "hello-plugin");
+		const copy = fsp.cp;
+		let enabledLock: { dev: bigint; ino: bigint } | undefined;
+		const hook = spyOn(fsp, "cp").mockImplementation(async (from, to, options) => {
+			await copy(from, to, options);
+			if (from !== source || enabledLock !== undefined) return;
+			await manager.setPluginEnabled(id, true, "user");
+			enabledLock = await fsp.stat(lockPath, { bigint: true });
+		});
+		const replacement = await manager
+			.installPlugin("hello-plugin", "test-marketplace", { scope: "project", force: true })
+			.finally(() => hook.mockRestore());
+		if (!enabledLock) throw new Error("The user enable did not complete during the real copy");
+
+		expect(replacement.installPath).not.toBe(previous.installPath);
+		const user = (await manager.listInstalledPlugins()).find(entry => entry.id === id && entry.scope === "user");
+		const enabled = await getEnabledPlugins(ctx.tmpDir, { home });
+		const lock = await fsp.stat(lockPath, { bigint: true });
+		const link = path.join(userRoot, "node_modules", "hello-plugin");
+		expect({
+			listed: user?.entries.map(entry => [entry.enabled, entry.installPath]),
+			enabled: enabled.map(entry => [entry.scope, entry.name]),
+			linkTarget: await fsp.realpath(link),
+			sameLock: lock.dev === enabledLock.dev && lock.ino === enabledLock.ino,
+		}).toEqual({
+			listed: [[true, replacement.installPath]],
+			enabled: [["user", "hello-plugin"]],
+			linkTarget: await fsp.realpath(replacement.installPath),
+			sameLock: true,
+		});
+	});
+
+	it.skipIf(process.platform === "win32")("publishes an owned POSIX link for a long package name", async () => {
+		const marketplaceDir = buildNamedMarketplace(path.join(ctx.tmpDir, "long-market"), "long-market", "widget");
+		const packageName = "w".repeat(214);
+		const manifest = path.join(marketplaceDir, "plugins", "widget", "package.json");
+		await Bun.write(manifest, JSON.stringify({ name: packageName, version: "1.0.0", omp: {} }));
+		await ctx.manager.addMarketplace(marketplaceDir);
+		const first = await ctx.manager.installPlugin("widget", "long-market");
+		const second = await ctx.manager.installPlugin("widget", "long-market", { force: true });
+		const modules = path.join(ctx.tmpDir, "node_modules");
+		expect(second.installPath).not.toBe(first.installPath);
+		expect(await fsp.readdir(modules)).toEqual([packageName]);
+		expect(await fsp.realpath(path.join(modules, packageName))).toBe(await fsp.realpath(second.installPath));
+	});
+
 	it("rejects a catalog rename whose cache path case-collides with an installed plugin", async () => {
 		const marketplaceDir = buildNamedMarketplace(path.join(ctx.tmpDir, "case-marketplace"), "case-mkt", "Foo");
 		// Distinct runtime package names so the runtime-name guard does not fire —
@@ -563,7 +798,7 @@ describe("MarketplaceManager", () => {
 		);
 		await ctx.manager.addMarketplace(marketplaceDir);
 		await ctx.manager.installPlugin("Foo", "case-mkt");
-		const fooCache = getCachedPluginPath(path.join(ctx.tmpDir, "cache", "plugins"), "case-mkt", "Foo", "1.0.0");
+		const { installPath: fooCache } = await ctx.manager.installPlugin("Foo", "case-mkt", { force: true });
 		expect(fs.existsSync(fooCache)).toBe(true);
 
 		// The catalog renames the plugin Foo → foo (case-only) with a non-colliding runtime name.
@@ -587,6 +822,20 @@ describe("MarketplaceManager", () => {
 		// The still-installed Foo cache is untouched (not clobbered by the rejected foo install).
 		const fooPkg = await Bun.file(path.join(fooCache, "package.json")).json();
 		expect(fooPkg.name).toBe("runtime-a");
+
+		// Both collisions now coexist: the catalog id still differs only by case,
+		// and the new source now declares the installed plugin's runtime name.
+		await Bun.write(path.join(fooDir, "package.json"), JSON.stringify({ name: "runtime-a", version: "1.0.0" }));
+		const conflict = 'Runtime package name "runtime-a" conflicts with installed plugin "Foo@case-mkt"';
+		const attempts = await Promise.allSettled([
+			ctx.manager.validateInstallPlugin("foo", "case-mkt"),
+			ctx.manager.installPlugin("foo", "case-mkt"),
+		]);
+		expect(
+			attempts.map(attempt =>
+				attempt.status === "rejected" && attempt.reason instanceof Error ? attempt.reason.message : undefined,
+			),
+		).toEqual([conflict, conflict]);
 	});
 
 	it("preserves feature selection and settings across a case-only rename", async () => {
@@ -998,21 +1247,81 @@ describe("MarketplaceManager", () => {
 	});
 
 	it("installPlugin with force:true → replaces existing", async () => {
-		await ctx.manager.addMarketplace(FIXTURE_DIR);
+		const marketplace = path.join(ctx.tmpDir, "force-market");
+		await fsp.cp(FIXTURE_DIR, marketplace, { recursive: true });
+		await ctx.manager.addMarketplace(marketplace);
 		const first = await ctx.manager.installPlugin("hello-plugin", "test-marketplace");
 		await ctx.manager.setPluginEnabled("hello-plugin@test-marketplace", false);
+		const extension = path.join("extensions", "index.ts");
+		const originalSource = await Bun.file(path.join(first.installPath, extension)).text();
+		const replacementSource = "export default function () {};\n";
+		await Bun.write(path.join(marketplace, "plugins", "hello-plugin", extension), replacementSource);
 		const second = await ctx.manager.installPlugin("hello-plugin", "test-marketplace", {
 			force: true,
 		});
 
-		expect(second.installPath).toBe(first.installPath);
-		expect(fs.existsSync(second.installPath)).toBe(true);
+		expect(second.installPath).not.toBe(first.installPath);
+		const link = path.join(ctx.tmpDir, "node_modules", "hello-plugin");
+		expect(await fsp.realpath(link)).toBe(await fsp.realpath(second.installPath));
+		expect(await Bun.file(path.join(link, extension)).text()).toBe(replacementSource);
 
 		const runtimeConfig = await Bun.file(path.join(ctx.tmpDir, "omp-plugins.lock.json")).json();
 		expect(runtimeConfig.plugins["hello-plugin"].enabled).toBe(false);
 
 		const installed = await ctx.manager.listInstalledPlugins();
-		expect(installed).toHaveLength(1);
+		expect(installed).toEqual([{ id: "hello-plugin@test-marketplace", scope: "user", entries: [second] }]);
+		await expect(Bun.file(path.join(first.installPath, extension)).text()).resolves.toBe(originalSource);
+	});
+
+	it("preserves runtime settings written while a forced reinstall copies the plugin", async () => {
+		await ctx.manager.addMarketplace(FIXTURE_DIR);
+		await ctx.manager.installPlugin("hello-plugin", "test-marketplace");
+		const source = path.join(FIXTURE_DIR, "plugins", "hello-plugin");
+		const lockPath = path.join(ctx.tmpDir, "omp-plugins.lock.json");
+		const copy = fsp.cp;
+		let wroteDuringCopy = false;
+		const hook = spyOn(fsp, "cp").mockImplementation(async (from, to, options) => {
+			await copy(from, to, options);
+			if (from !== source || wroteDuringCopy) return;
+			const config = await Bun.file(lockPath).json();
+			config.plugins["hello-plugin"].enabled = false;
+			config.plugins["hello-plugin"].enabledFeatures = ["late-feature"];
+			config.settings["hello-plugin"] = { theme: "late-theme" };
+			await writePluginRuntimeConfig(lockPath, config);
+			wroteDuringCopy = true;
+		});
+		try {
+			await ctx.manager.installPlugin("hello-plugin", "test-marketplace", { force: true });
+		} finally {
+			hook.mockRestore();
+		}
+		expect(wroteDuringCopy).toBe(true);
+		expect(await Bun.file(lockPath).json()).toEqual({
+			plugins: { "hello-plugin": { version: "1.0.0", enabled: false, enabledFeatures: ["late-feature"] } },
+			settings: { "hello-plugin": { theme: "late-theme" } },
+		});
+	});
+
+	it("moves a reinstalled user plugin to the end of the installed list", async () => {
+		const secondMarketplace = buildNamedMarketplace(path.join(ctx.tmpDir, "second"), "second-market", "second");
+		await ctx.manager.addMarketplace(FIXTURE_DIR);
+		await ctx.manager.addMarketplace(secondMarketplace);
+		await ctx.manager.installPlugin("hello-plugin", "test-marketplace", { scope: "user" });
+		const second = await ctx.manager.installPlugin("second", "second-market", { scope: "user" });
+		expect((await ctx.manager.listInstalledPlugins()).map(plugin => plugin.id)).toEqual([
+			"hello-plugin@test-marketplace",
+			"second@second-market",
+		]);
+
+		const replacement = await ctx.manager.installPlugin("hello-plugin", "test-marketplace", {
+			scope: "user",
+			force: true,
+		});
+
+		expect(await ctx.manager.listInstalledPlugins()).toEqual([
+			{ id: "second@second-market", scope: "user", entries: [second] },
+			{ id: "hello-plugin@test-marketplace", scope: "user", entries: [replacement] },
+		]);
 	});
 
 	it("installPlugin with nonexistent marketplace → clear error", async () => {
@@ -1044,6 +1353,46 @@ describe("MarketplaceManager", () => {
 
 		const installed = await ctx.manager.listInstalledPlugins();
 		expect(installed).toHaveLength(0);
+	});
+
+	it("keeps unrelated runtime settings written after uninstall removes its link", async () => {
+		const secondMarketplace = buildNamedMarketplace(path.join(ctx.tmpDir, "second"), "second-market", "second");
+		await ctx.manager.addMarketplace(FIXTURE_DIR);
+		await ctx.manager.addMarketplace(secondMarketplace);
+		await ctx.manager.installPlugin("hello-plugin", "test-marketplace");
+		const second = await ctx.manager.installPlugin("second", "second-market");
+		const target = path.join(ctx.tmpDir, "node_modules", "hello-plugin");
+		const lockPath = path.join(ctx.tmpDir, "omp-plugins.lock.json");
+		const before = await Bun.file(lockPath).json();
+		before.settings["hello-plugin"] = { owned: true };
+		await writePluginRuntimeConfig(lockPath, before);
+
+		const rm = fsp.rm;
+		let wroteAfterRemoval = false;
+		const hook = spyOn(fsp, "rm").mockImplementation(async (file, options) => {
+			await rm(file, options);
+			if (file !== target || wroteAfterRemoval) return;
+			const config = await Bun.file(lockPath).json();
+			config.plugins.second.enabledFeatures = ["late-feature"];
+			config.settings.second = { theme: "late-theme" };
+			await writePluginRuntimeConfig(lockPath, config);
+			wroteAfterRemoval = true;
+		});
+		try {
+			await ctx.manager.uninstallPlugin("hello-plugin@test-marketplace");
+		} finally {
+			hook.mockRestore();
+		}
+
+		expect(wroteAfterRemoval).toBe(true);
+		expect(fs.existsSync(target)).toBe(false);
+		expect(await ctx.manager.listInstalledPlugins()).toEqual([
+			{ id: "second@second-market", scope: "user", entries: [second] },
+		]);
+		expect(await Bun.file(lockPath).json()).toEqual({
+			plugins: { second: { version: "1.0.0", enabled: true, enabledFeatures: ["late-feature"] } },
+			settings: { second: { theme: "late-theme" } },
+		});
 	});
 
 	it("uninstallPlugin nonexistent → throws", async () => {
@@ -1119,6 +1468,28 @@ describe("MarketplaceManager", () => {
 		}
 	});
 
+	it("rejects a malformed current project index without publishing a cache copy", async () => {
+		await ctx.manager.addMarketplace(FIXTURE_DIR);
+		const previous = await ctx.manager.installPlugin("hello-plugin", "test-marketplace", { scope: "project" });
+		const indexPath = path.join(ctx.tmpDir, "project_registries.json");
+		await Bun.write(indexPath, "{");
+
+		const [attempt] = await Promise.allSettled([
+			ctx.manager.installPlugin("hello-plugin", "test-marketplace", { scope: "project", force: true }),
+		]);
+		const projectRoot = path.join(ctx.tmpDir, "project");
+		const registry = await readInstalledPluginsRegistry(path.join(projectRoot, "installed_plugins.json"));
+		expect(registry.plugins["hello-plugin@test-marketplace"]).toEqual([previous]);
+		expect(await fsp.realpath(path.join(projectRoot, "node_modules", "hello-plugin"))).toBe(
+			await fsp.realpath(previous.installPath),
+		);
+		expect({
+			outcome: attempt.status,
+			identifiesIndex: attempt.status === "rejected" && String(attempt.reason).includes(indexPath),
+			cacheEntries: (await fsp.readdir(path.dirname(previous.installPath))).sort(),
+		}).toEqual({ outcome: "rejected", identifiesIndex: true, cacheEntries: [path.basename(previous.installPath)] });
+	});
+
 	it("plugin in both scopes, no scope arg → uninstall/setPluginEnabled/upgrade all throw disambiguation", async () => {
 		await ctx.manager.addMarketplace(FIXTURE_DIR);
 		await ctx.manager.installPlugin("hello-plugin", "test-marketplace", { scope: "user" });
@@ -1182,16 +1553,15 @@ describe("MarketplaceManager", () => {
 
 	it("uninstallPlugin does not delete cache dir when other scope still references it", async () => {
 		await ctx.manager.addMarketplace(FIXTURE_DIR);
-		const userEntry = await ctx.manager.installPlugin("hello-plugin", "test-marketplace", {
-			scope: "user",
-		});
-		// Same plugin+version → same cache path for the project-scope install.
-		await ctx.manager.installPlugin("hello-plugin", "test-marketplace", { scope: "project" });
+		await ctx.manager.installPlugin("hello-plugin", "test-marketplace", { scope: "user" });
+		const projectEntry = await ctx.manager.installPlugin("hello-plugin", "test-marketplace", { scope: "project" });
+		const userReg = await readInstalledPluginsRegistry(path.join(ctx.tmpDir, "installed_plugins.json"));
+		expect(userReg.plugins["hello-plugin@test-marketplace"]?.[0].installPath).toBe(projectEntry.installPath);
 
 		await ctx.manager.uninstallPlugin("hello-plugin@test-marketplace", "user");
 
 		// Cache must still exist — project scope still references it.
-		expect(fs.existsSync(userEntry.installPath)).toBe(true);
+		expect(fs.existsSync(projectEntry.installPath)).toBe(true);
 	});
 
 	it("user-scope uninstall outside the project keeps the cache dir a project install links to", async () => {
@@ -1205,6 +1575,49 @@ describe("MarketplaceManager", () => {
 		// Once the project drops it too, nothing references the cache dir and it is collected.
 		await ctx.manager.uninstallPlugin("hello-plugin@test-marketplace", "project");
 		expect(fs.existsSync(projectEntry.installPath)).toBe(false);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"keeps a retired copy addressed only by an indexed runtime lock link",
+		async () => {
+			await ctx.manager.addMarketplace(FIXTURE_DIR);
+			await ctx.manager.installPlugin("hello-plugin", "test-marketplace", { scope: "user" });
+			const installed = await ctx.manager.installPlugin("hello-plugin", "test-marketplace", { scope: "project" });
+			const projectRoot = path.join(ctx.tmpDir, "project");
+			const registryPath = path.join(projectRoot, "installed_plugins.json");
+			const emptyRegistry = JSON.stringify({ version: 2, plugins: {} });
+			await Bun.write(registryPath, emptyRegistry);
+			const linkPath = path.join(projectRoot, "node_modules", "hello-plugin");
+			const cacheAlias = path.join(ctx.tmpDir, "cache-alias");
+			await fsp.symlink(path.dirname(installed.installPath), cacheAlias, "dir");
+			const alias = path.join(cacheAlias, path.basename(installed.installPath));
+			await fsp.unlink(linkPath);
+			await fsp.symlink(alias, linkPath, "dir");
+			expect(await fsp.realpath(linkPath)).toBe(await fsp.realpath(installed.installPath));
+
+			await createOutsideProjectManager(ctx.tmpDir).uninstallPlugin("hello-plugin@test-marketplace", "user");
+
+			expect(await Bun.file(registryPath).text()).toBe(emptyRegistry);
+			expect(await fsp.readlink(linkPath)).toBe(alias);
+			expect(await Bun.file(path.join(linkPath, "package.json")).json()).toMatchObject({ name: "hello-plugin" });
+		},
+	);
+
+	it("keeps a retired copy when an indexed project's registry is malformed", async () => {
+		await ctx.manager.addMarketplace(FIXTURE_DIR);
+		await ctx.manager.installPlugin("hello-plugin", "test-marketplace", { scope: "user" });
+		const installed = await ctx.manager.installPlugin("hello-plugin", "test-marketplace", { scope: "project" });
+		const projectRoot = path.join(ctx.tmpDir, "project");
+		const registryPath = path.join(projectRoot, "installed_plugins.json");
+		await Bun.write(registryPath, "{");
+		await fsp.rm(path.join(projectRoot, "omp-plugins.lock.json"));
+
+		await createOutsideProjectManager(ctx.tmpDir).uninstallPlugin("hello-plugin@test-marketplace", "user");
+
+		expect(await Bun.file(registryPath).text()).toBe("{");
+		expect(await Bun.file(path.join(installed.installPath, "package.json")).json()).toMatchObject({
+			name: "hello-plugin",
+		});
 	});
 
 	it("listInstalledPlugins marks user entry as shadowed when project entry exists for same ID", async () => {
@@ -1254,6 +1667,31 @@ describe("MarketplaceManager", () => {
 		// Overwrite (or remove) the version in the marketplace's hello-plugin/.claude-plugin/plugin.json.
 		async function setPluginJsonVersion(version: string | undefined): Promise<void> {
 			await setJsonVersion(path.join(mktDir, "plugins", "hello-plugin", ".claude-plugin", "plugin.json"), version);
+		}
+
+		async function leavePublishedUpgradeBeforeRegistry() {
+			await ctx.manager.addMarketplace(mktDir);
+			const previous = await ctx.manager.installPlugin("hello-plugin", "test-marketplace");
+			const source = path.join(mktDir, "plugins", "hello-plugin");
+			await setPluginJsonVersion("2.0.0");
+			await setJsonVersion(path.join(source, "package.json"), "2.0.0");
+			const cacheDir = path.dirname(previous.installPath);
+			const canonical = await cachePlugin(source, cacheDir, "test-marketplace", "hello-plugin", "2.0.0");
+			const published = await cachePlugin(source, cacheDir, "test-marketplace", "hello-plugin", "2.0.0");
+			expect(published.startsWith(`${canonical}@`)).toBe(true);
+			const link = path.join(ctx.tmpDir, "node_modules", "hello-plugin");
+			await fsp.rm(link, { recursive: true });
+			await fsp.symlink(published, link, process.platform === "win32" ? "junction" : "dir");
+			const lockPath = path.join(ctx.tmpDir, "omp-plugins.lock.json");
+			const config = await Bun.file(lockPath).json();
+			config.plugins["hello-plugin"].version = "2.0.0";
+			await writePluginRuntimeConfig(lockPath, config);
+			const registry = await readInstalledPluginsRegistry(path.join(ctx.tmpDir, "installed_plugins.json"));
+			expect(registry.plugins["hello-plugin@test-marketplace"]).toEqual([previous]);
+			expect(previous.version).toBe("1.0.0");
+			expect(await fsp.realpath(link)).toBe(await fsp.realpath(published));
+			expect(await Bun.file(path.join(link, "package.json")).json()).toMatchObject({ version: "2.0.0" });
+			return { link, lockPath };
 		}
 
 		// Directly patch updatedAt in the marketplaces registry file.
@@ -1374,6 +1812,90 @@ describe("MarketplaceManager", () => {
 
 			expect(registeredAtRemoval).toEqual([["2.0.0"]]);
 			expect(fs.existsSync(first.installPath)).toBe(false);
+		});
+
+		it.each([false, true])(
+			"honors a contained local runtime link during cache retirement (points to retired copy: %s)",
+			async protectsRetired => {
+				await ctx.manager.addMarketplace(mktDir);
+				const previous = await ctx.manager.installPlugin("hello-plugin", "test-marketplace");
+				const localName = "~local";
+				const localPath = path.join(ctx.tmpDir, "local-plugin");
+				const target = protectsRetired ? previous.installPath : localPath;
+				if (!protectsRetired) {
+					await Bun.write(
+						path.join(localPath, "package.json"),
+						JSON.stringify({ name: localName, version: "1.0.0", omp: {} }),
+					);
+				}
+				const link = path.join(ctx.tmpDir, "node_modules", localName);
+				await fsp.symlink(target, link, process.platform === "win32" ? "junction" : "dir");
+				const lockPath = path.join(ctx.tmpDir, "omp-plugins.lock.json");
+				const config = await Bun.file(lockPath).json();
+				const linkedState = { version: "1.0.0", enabledFeatures: null, enabled: true };
+				config.plugins[localName] = linkedState;
+				await writePluginRuntimeConfig(lockPath, config);
+				const linkedDirectory = await fsp.realpath(link);
+				await setPluginJsonVersion("2.0.0");
+
+				const upgraded = await ctx.manager.upgradePlugin("hello-plugin@test-marketplace");
+
+				expect(upgraded.version).toBe("2.0.0");
+				expect((await Bun.file(lockPath).json()).plugins[localName]).toEqual(linkedState);
+				expect(fs.existsSync(previous.installPath)).toBe(protectsRetired);
+				expect(await fsp.realpath(link)).toBe(linkedDirectory);
+			},
+		);
+
+		it("keeps an upgrade committed when removing its retired cache directory is denied", async () => {
+			await ctx.manager.addMarketplace(mktDir);
+			const previous = await ctx.manager.installPlugin("hello-plugin", "test-marketplace");
+			await setPluginJsonVersion("2.0.0");
+			const clearCount = ctx.clearCount();
+			const rm = fsp.rm;
+			let denied = false;
+			const hook = spyOn(fsp, "rm").mockImplementation(async (target, options) => {
+				if (target === previous.installPath && !denied) {
+					denied = true;
+					throw Object.assign(new Error("retired cache removal denied"), { code: "EACCES" });
+				}
+				await rm(target, options);
+			});
+			const [attempt] = await Promise.allSettled([
+				ctx.manager.upgradePlugin("hello-plugin@test-marketplace").finally(() => hook.mockRestore()),
+			]);
+
+			expect(denied).toBe(true);
+			expect(fs.existsSync(previous.installPath)).toBe(true);
+			const [registered] = (await ctx.manager.listInstalledPlugins())[0].entries;
+			expect(registered.version).toBe("2.0.0");
+			const link = path.join(ctx.tmpDir, "node_modules", "hello-plugin");
+			expect(await fsp.realpath(link)).toBe(await fsp.realpath(registered.installPath));
+			expect({
+				outcome: attempt.status,
+				returned: attempt.status === "fulfilled" ? attempt.value : undefined,
+				invalidations: ctx.clearCount() - clearCount,
+			}).toEqual({ outcome: "fulfilled", returned: registered, invalidations: 1 });
+		});
+
+		it("retries an interrupted upgrade when the catalog now selects a different version", async () => {
+			const { link, lockPath } = await leavePublishedUpgradeBeforeRegistry();
+			await setPluginJsonVersion("3.0.0");
+			await setJsonVersion(path.join(mktDir, "plugins", "hello-plugin", "package.json"), "3.0.0");
+			const replacement = await ctx.manager.installPlugin("hello-plugin", "test-marketplace", { force: true });
+			expect(replacement.version).toBe("3.0.0");
+			expect((await ctx.manager.listInstalledPlugins())[0].entries).toEqual([replacement]);
+			expect(await fsp.realpath(link)).toBe(await fsp.realpath(replacement.installPath));
+			expect(await Bun.file(path.join(link, "package.json")).json()).toMatchObject({ version: "3.0.0" });
+			expect((await Bun.file(lockPath).json()).plugins["hello-plugin"].version).toBe("3.0.0");
+		});
+
+		it("uninstalls the runtime key left by an interrupted upgrade before its registry switch", async () => {
+			const { link, lockPath } = await leavePublishedUpgradeBeforeRegistry();
+			await ctx.manager.uninstallPlugin("hello-plugin@test-marketplace");
+			expect(await ctx.manager.listInstalledPlugins()).toEqual([]);
+			expect((await Bun.file(lockPath).json()).plugins).toEqual({});
+			expect(await fsp.readdir(path.dirname(link))).not.toContain(path.basename(link));
 		});
 
 		it("upgradePlugin rejects invalid plugin ID", async () => {
@@ -1509,6 +2031,25 @@ describe("MarketplaceManager", () => {
 			expect(scopes).toEqual(["project", "user"]);
 			for (const entry of entries) {
 				expect(entry.version).toBe("2.0.0");
+			}
+		});
+
+		it("same-version upgrade across scopes returns the final live entries in scope order", async () => {
+			await ctx.manager.addMarketplace(mktDir);
+			await ctx.manager.installPlugin("hello-plugin", "test-marketplace", { scope: "user" });
+			const previous = await ctx.manager.installPlugin("hello-plugin", "test-marketplace", { scope: "project" });
+
+			const entries = await ctx.manager.upgradePluginAcrossScopes("hello-plugin@test-marketplace");
+			expect(entries.map(entry => entry.scope)).toEqual(["project", "user"]);
+			expect(entries[0].installPath).toBe(entries[1].installPath);
+			expect(entries[0].installPath).not.toBe(previous.installPath);
+			for (const entry of entries) {
+				const root = entry.scope === "project" ? path.join(ctx.tmpDir, "project") : ctx.tmpDir;
+				const registry = await readInstalledPluginsRegistry(path.join(root, "installed_plugins.json"));
+				expect(registry.plugins["hello-plugin@test-marketplace"]).toEqual([entry]);
+				expect(await fsp.realpath(path.join(root, "node_modules", "hello-plugin"))).toBe(
+					await fsp.realpath(entry.installPath),
+				);
 			}
 		});
 	});

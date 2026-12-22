@@ -715,6 +715,7 @@ describe("store written by an earlier release", () => {
 				"DROP INDEX idx_memoria_instructions_source",
 				"DROP INDEX idx_memoria_preferences_source",
 				"DROP INDEX idx_memoria_kg_source",
+				"DROP INDEX idx_gists_memory_id",
 			]) {
 				earlier.run(statement);
 			}
@@ -810,6 +811,56 @@ describe("reads by a short token or an id with no entry", () => {
 		expect(get(beam, "ep-empty")?.superseded_by).toBe("replacement");
 		expect(plans.filter(detail => /^SCAN episodic_memory\b/.test(detail))).toEqual([]);
 	});
+});
+
+describe("the index of gists by memory id", () => {
+	// If this regresses, forgetting or trimming a working memory reads every gist in the store to delete its own.
+	it("serves the delete of a forgotten memory's gists", () => {
+		const beam = makeState("session-a");
+		const graph = new EpisodicGraph({ db: beam.db, dbPath: ":memory:" });
+		const id = remember(beam, "Orchid deploys from the violet branch");
+		graph.storeGist(graph.extractGist("Orchid deploys from the violet branch", id), id);
+
+		const plans = plansNaming(beam, "gists", () => {
+			expect(forgetWorking(beam, id)).toBe(true);
+		});
+
+		expect(graph.getGist(`gist_${id}`)).toBeNull();
+		expect(plans.filter(detail => /^SCAN gists\b/.test(detail))).toEqual([]);
+		expect(plans.some(detail => /^SEARCH gists USING (COVERING )?INDEX idx_gists_memory_id\b/.test(detail))).toBe(
+			true,
+		);
+	});
+
+	// If this regresses, opening the graph of a store another process is writing waits on that write to make the
+	// index, or never makes it.
+	it("is made without waiting for another process's write lock, and once the lock is free", () => {
+		const dir = mkdtempSync(join(tmpdir(), "mnemopi-gist-index-"));
+		const dbPath = join(dir, "mnemopi.db");
+		const db = openDatabase(dbPath);
+		const index = db.query("SELECT name FROM sqlite_master WHERE name = 'idx_gists_memory_id'");
+		try {
+			new EpisodicGraph({ db });
+			// The graph schema of an earlier release: every table and index but this one.
+			db.run("DROP INDEX IF EXISTS idx_gists_memory_id");
+			const writer = new Database(dbPath);
+			writer.run("BEGIN IMMEDIATE");
+			try {
+				const started = performance.now();
+				new EpisodicGraph({ db });
+				expect(performance.now() - started).toBeLessThan(1_000);
+				expect(index.all()).toEqual([]);
+			} finally {
+				writer.run("ROLLBACK");
+				writer.close();
+			}
+			new EpisodicGraph({ db });
+			expect(index.all()).toEqual([{ name: "idx_gists_memory_id" }]);
+		} finally {
+			db.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 60_000);
 });
 
 describe("fact recall's substring fallback on a bank where other sessions hold the token", () => {

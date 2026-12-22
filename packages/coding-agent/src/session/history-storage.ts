@@ -4,6 +4,7 @@ import * as path from "node:path";
 import {
 	type BackgroundSqliteSteps,
 	checkpointWal,
+	createIndexesIfUnlocked,
 	getHistoryDbPath,
 	logger,
 	openSqliteDatabaseSync,
@@ -107,11 +108,13 @@ CREATE INDEX IF NOT EXISTS idx_history_created_at ON history(created_at DESC);
  * holds it the open goes on without them, the filtered reads walk `idx_history_created_at` as they did before them,
  * and a later open makes them.
  */
-const HISTORY_FILTER_INDEXES = ["idx_history_cwd_created_at", "idx_history_session_created_at"] as const;
-const HISTORY_FILTER_INDEX_DDL = `
-CREATE INDEX IF NOT EXISTS idx_history_cwd_created_at ON history(cwd, created_at);
-CREATE INDEX IF NOT EXISTS idx_history_session_created_at ON history(session_id, created_at);
-`;
+const HISTORY_FILTER_INDEXES = [
+	["idx_history_cwd_created_at", "CREATE INDEX IF NOT EXISTS idx_history_cwd_created_at ON history(cwd, created_at)"],
+	[
+		"idx_history_session_created_at",
+		"CREATE INDEX IF NOT EXISTS idx_history_session_created_at ON history(session_id, created_at)",
+	],
+] as const;
 
 /**
  * Trigram full-text index of `history`, which finds the prompts that contain a substring search token. A store made
@@ -209,9 +212,7 @@ ${HISTORY_TABLE_DDL}
 		// the rebuild so the dump below always sees it.
 		this.#ensureColumn("use_count", "INTEGER NOT NULL DEFAULT 1");
 		const rebuilt = this.#rebuildHistory();
-		if (!HISTORY_FILTER_INDEXES.every(name => this.#hasIndex(name))) {
-			writeIfUnlocked(this.#db, () => this.#db.run(HISTORY_FILTER_INDEX_DDL));
-		}
+		createIndexesIfUnlocked(this.#db, HISTORY_FILTER_INDEXES);
 
 		this.#db.run(`
 CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(prompt, content='history', content_rowid='id');
@@ -441,10 +442,6 @@ ON CONFLICT(prompt) DO UPDATE SET
 
 	#hasTable(name: string): boolean {
 		return this.#db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name) !== null;
-	}
-
-	#hasIndex(name: string): boolean {
-		return this.#db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(name) !== null;
 	}
 
 	/** Adds `column` to `history` when absent; `definition` must carry a default so existing rows stay valid. */
