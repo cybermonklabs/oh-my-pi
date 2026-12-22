@@ -15,9 +15,11 @@ import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
 import { buildModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/reference";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
-import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModel, getBundledModels, isGeneratedProvider } from "@oh-my-pi/pi-catalog/models";
 import {
 	cursorModelManagerOptions,
+	isCredentialScopedModelCacheProvider,
+	PROVIDER_DESCRIPTORS,
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
@@ -37,6 +39,7 @@ import {
 import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
+import { setCommandConfigValuesEnabled } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -361,6 +364,372 @@ describe("ModelRegistry runtime discovery", () => {
 		using _setLocation = withEnv("GOOGLE_CLOUD_LOCATION", "global");
 		expect(newRegistry().find("google-vertex", templated!.id)).toBeDefined();
 	});
+
+	test("built-in model lists use the configured account tag", async () => {
+		const at = (path: string) => `https://gateway.example/${path}`;
+		const apiKey = "gateway-key";
+		const tag = (account: string) => ({ "x-litellm-tags": `account:${account}` });
+		writeRawModelsJson({
+			anthropic: { baseUrl: at("anthropic"), apiKey, headers: tag("hdo-v2") },
+			openai: { baseUrl: at("openai/v1"), apiKey, headers: tag("openai") },
+			google: { baseUrl: at("google/v1beta"), apiKey, headers: tag("vertex") },
+			moonshot: { baseUrl: at("moonshot/v1"), apiKey, headers: { ...tag("azure"), Authorization: "Bearer stale" } },
+		});
+		const fetch = routes({
+			"https://catalog.stencil.so/models.json.zstd": {},
+			[at("anthropic/v1/models*")]: { data: [{ id: "claude-sonnet-4-5" }] },
+			[at("openai/v1/models*")]: { data: [{ id: "gpt-5" }] },
+			[at("google/v1beta/models*")]: {
+				models: [{ name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"] }],
+			},
+			[at("moonshot/v1/models*")]: ({ headers }) => ({
+				data: [
+					headers.get("x-litellm-tags") === "account:azure"
+						? { id: "kimi-k3.1-pro", context_length: 950_001, max_completion_tokens: 12_345 }
+						: { id: "kimi-k2-0905-preview" },
+				],
+			}),
+		});
+		const registry = newRegistry(fetch);
+		const observed = [];
+		for (const [provider, list] of [
+			["anthropic", at("anthropic/v1/models")],
+			["openai", at("openai/v1/models")],
+			["google", at("google/v1beta/models")],
+			["moonshot", at("moonshot/v1/models")],
+		] as const) {
+			await registry.refreshProvider(provider, "online");
+			observed.push([provider, fetch.to(list).map(call => call.headers.get("x-litellm-tags"))]);
+		}
+		expect(observed).toEqual([
+			["anthropic", ["account:hdo-v2"]],
+			["openai", ["account:openai"]],
+			["google", ["account:vertex"]],
+			["moonshot", ["account:azure"]],
+		]);
+		expect(auth(fetch.to(at("moonshot/v1/models")))).toEqual(["Bearer gateway-key"]);
+		expect(registry.find("moonshot", "kimi-k3.1-pro")).toMatchObject({
+			contextWindow: 950_001,
+			maxTokens: 12_345,
+		});
+		const elsewhere = fetch.calls.filter(call => !call.url.startsWith(at("")));
+		expect(elsewhere.length).toBeGreaterThan(0);
+		expect(elsewhere.some(call => call.headers.has("x-litellm-tags"))).toBe(false);
+	});
+
+	test("built-in model lists do not send the old endpoint's tag to a new path on the same host", async () => {
+		const baseUrl = "https://gateway.example/azure/v1";
+		const nextUrl = "https://gateway.example/default/v1";
+		writeRawModelsJson({
+			moonshot: { baseUrl, apiKey: "gateway-key", headers: { "x-litellm-tags": "account:azure" } },
+		});
+		const fetch = routes({
+			"https://catalog.stencil.so/models.json.zstd": {},
+			[`${baseUrl}/models`]: { data: [{ id: "kimi-k3.1-pro" }] },
+			[`${nextUrl}/models`]: { data: [{ id: "kimi-k2-0905-preview" }] },
+		});
+		const registry = newRegistry(fetch);
+		await registry.refreshProvider("moonshot", "online");
+		registry.registerProvider("moonshot", { baseUrl: nextUrl, apiKey: "runtime-key" });
+		await registry.refreshProvider("moonshot", "online");
+		expect(
+			[...fetch.to(`${baseUrl}/models`), ...fetch.to(`${nextUrl}/models`)].map(call => [
+				call.url,
+				call.headers.get("x-litellm-tags"),
+				call.headers.get("authorization"),
+			]),
+		).toEqual([
+			[`${baseUrl}/models`, "account:azure", "Bearer gateway-key"],
+			[`${nextUrl}/models`, null, "Bearer runtime-key"],
+		]);
+	});
+
+	test("built-in model lists reject a non-HTTP redirect target", async () => {
+		const baseUrl = "https://gateway.example/v1";
+		const list = `${baseUrl}/models`;
+		const other = "file:///fixture/models";
+		writeRawModelsJson({
+			moonshot: { baseUrl, apiKey: "gateway-key", headers: { "x-litellm-tags": "account:azure" } },
+		});
+		const fetch = routes({
+			"https://catalog.stencil.so/models.json.zstd": {},
+			[list]: () => new Response(null, { status: 302, headers: { location: other } }),
+			[other]: { data: [{ id: "kimi-k3.1-pro" }] },
+		});
+		await newRegistry(fetch).refreshProvider("moonshot", "online");
+		expect(fetch.to(list)).toHaveLength(1);
+		expect(fetch.to(other)).toEqual([]);
+	});
+
+	test("built-in model lists strip configured headers and the key on a cross-origin redirect", async () => {
+		const baseUrl = "https://gateway.example/v1";
+		const start = `${baseUrl}/models`;
+		const sameOrigin = "https://gateway.example/list";
+		const otherOrigin = "https://other.example/list";
+		writeRawModelsJson({
+			moonshot: { baseUrl, apiKey: "gateway-key", headers: { "x-litellm-tags": "account:azure" } },
+		});
+		const fetch = routes({
+			"https://catalog.stencil.so/models.json.zstd": {},
+			[start]: () => new Response(null, { status: 302, headers: { location: "/list" } }),
+			[sameOrigin]: () => new Response(null, { status: 302, headers: { location: otherOrigin } }),
+			[otherOrigin]: { data: [{ id: "kimi-k3.1-pro" }] },
+		});
+		const registry = newRegistry(fetch);
+		await registry.refreshProvider("moonshot", "online");
+		expect(
+			[...fetch.to(start), ...fetch.to(sameOrigin), ...fetch.to(otherOrigin)].map(call => [
+				call.url,
+				call.init?.redirect,
+				call.headers.get("x-litellm-tags"),
+				call.headers.get("authorization"),
+			]),
+		).toEqual([
+			[start, "manual", "account:azure", "Bearer gateway-key"],
+			[sameOrigin, "manual", "account:azure", "Bearer gateway-key"],
+			[otherOrigin, "manual", null, null],
+		]);
+		expect(registry.find("moonshot", "kimi-k3.1-pro")).toBeDefined();
+	});
+
+	test("built-in model lists do not reuse a cached list from another account at the same address", async () => {
+		const baseUrl = "https://gateway.example/v1";
+		const list = `${baseUrl}/models`;
+		const config = { baseUrl, apiKey: "gateway-key" };
+		const fetch = routes({
+			"https://catalog.stencil.so/models.json.zstd": {},
+			[list]: call => ({
+				data: [
+					{
+						id: call.headers.get("x-litellm-tags") === "account:azure" ? "kimi-k3.1-pro" : "kimi-k2-0905-preview",
+					},
+				],
+			}),
+		});
+		writeRawModelsJson({ moonshot: config });
+		await newRegistry(fetch).refreshProvider("moonshot", "online");
+		const before = newRegistry(fetch);
+		await before.refreshProvider("moonshot", "online-if-uncached");
+		expect(fetch.to(list).map(call => call.headers.get("x-litellm-tags"))).toEqual([null]);
+
+		rewriteModelsJson({ moonshot: { ...config, headers: { "x-litellm-tags": "account:azure" } } });
+		const after = newRegistry(fetch);
+		await after.refreshProvider("moonshot", "online-if-uncached");
+		expect(fetch.to(list).map(call => call.headers.get("x-litellm-tags"))).toEqual([null, "account:azure"]);
+		expect(after.find("moonshot", "kimi-k3.1-pro")).toBeDefined();
+		await newRegistry(fetch).refreshProvider("moonshot", "online-if-uncached");
+		expect(fetch.to(list)).toHaveLength(2);
+	});
+
+	test("built-in model lists skip discovery when their configured header command is disabled", async () => {
+		const baseUrl = "https://gateway.example/v1";
+		const list = `${baseUrl}/models`;
+		writeRawModelsJson({
+			moonshot: { baseUrl, apiKey: "gateway-key", headers: { "x-litellm-tags": "!printf %s account:azure" } },
+		});
+		const fetch = routes({
+			"https://catalog.stencil.so/models.json.zstd": {},
+			[list]: { data: [{ id: "kimi-k3.1-pro" }] },
+		});
+		setCommandConfigValuesEnabled(false);
+		try {
+			await newRegistry(fetch).refreshProvider("moonshot", "online-if-uncached");
+			expect(fetch.to(list)).toEqual([]);
+		} finally {
+			setCommandConfigValuesEnabled(true);
+		}
+		await newRegistry(fetch).refreshProvider("moonshot", "online");
+		expect(fetch.to(list).map(call => call.headers.get("x-litellm-tags"))).toEqual(["account:azure"]);
+	});
+
+	test("built-in model lists distinguish a failed header command from an empty successful command", async () => {
+		const baseUrl = "https://gateway.example/v1";
+		const list = `${baseUrl}/models`;
+		const fetch = routes({ [list]: { data: [{ id: "kimi-k3.1-pro" }] } });
+		const config = { baseUrl, apiKey: "gateway-key" };
+		writeRawModelsJson({ moonshot: { ...config, headers: { "x-litellm-tags": "!exit 17" } } });
+		await newRegistry(fetch).refreshProvider("moonshot", "online");
+		expect(fetch.to(list)).toEqual([]);
+
+		rewriteModelsJson({ moonshot: { ...config, headers: { "x-litellm-tags": "!printf '  '" } } });
+		await newRegistry(fetch).refreshProvider("moonshot", "online");
+		expect(fetch.to(list).map(call => call.headers.get("x-litellm-tags"))).toEqual([null]);
+	});
+
+	test("built-in model lists keep a Foundry client certificate on the initial origin", async () => {
+		const from = "https://foundry-first.example";
+		const to = "https://foundry-second.example";
+		using _foundry = withEnv("CLAUDE_CODE_USE_FOUNDRY", "1");
+		using _foundryBase = withEnv("FOUNDRY_BASE_URL", from);
+		using _cert = withEnv("CLAUDE_CODE_CLIENT_CERT", "-----BEGIN CERTIFICATE----- fixture-cert");
+		using _key = withEnv("CLAUDE_CODE_CLIENT_KEY", "-----BEGIN PRIVATE KEY----- fixture-key");
+		writeRawModelsJson({ anthropic: { baseUrl: from, apiKey: "test-key" } });
+		const calls: Array<[string, boolean, boolean]> = [];
+		const models = newRegistry(async (input, init) => {
+			const url = new URL(String(input));
+			if (url.pathname !== "/v1/models") return new Response(null, { status: 404 });
+			const tls = (init as { tls?: { cert?: unknown; key?: unknown } } | undefined)?.tls;
+			calls.push([url.origin, Boolean(tls?.cert), Boolean(tls?.key)]);
+			return url.origin === from
+				? new Response(null, { status: 307, headers: { location: `${to}${url.pathname}` } })
+				: Response.json({ data: [{ id: "claude-boundary-control" }] });
+		});
+		await models.refreshProvider("anthropic", "online");
+		expect(calls).toEqual([
+			[from, true, true],
+			[to, false, false],
+		]);
+	});
+
+	test("built-in model lists keep the provider bearer when it shadows a disabled header command", async () => {
+		const baseUrl = "https://gateway.example/v1";
+		const list = `${baseUrl}/models`;
+		writeRawModelsJson({
+			moonshot: {
+				baseUrl,
+				apiKey: "gateway-key",
+				headers: { aUtHoRiZaTiOn: "!printf stale", "x-litellm-tags": "account:azure" },
+			},
+		});
+		const fetch = routes({ [list]: { data: [{ id: "kimi-k3.1-pro" }] } });
+		setCommandConfigValuesEnabled(false);
+		try {
+			await newRegistry(fetch).refreshProvider("moonshot", "online-if-uncached");
+		} finally {
+			setCommandConfigValuesEnabled(true);
+		}
+		expect(
+			fetch.to(list).map(call => [call.headers.get("authorization"), call.headers.get("x-litellm-tags")]),
+		).toEqual([["Bearer gateway-key", "account:azure"]]);
+	});
+
+	test("ordinary list cache scope agrees with the registered model-manager factories", () => {
+		const ordinaryCandidates = PROVIDER_DESCRIPTORS.filter(
+			descriptor =>
+				isGeneratedProvider(descriptor.providerId) &&
+				!descriptor.dynamicModelsAuthoritative &&
+				!isCredentialScopedModelCacheProvider(descriptor.providerId),
+		);
+		expect(ordinaryCandidates.map(row => row.providerId)).toEqual(expect.arrayContaining(["moonshot", "typesafe"]));
+		const baseUrl = "https://gateway.example/v1";
+		const mismatches = ordinaryCandidates.flatMap(descriptor => {
+			const online = descriptor.createModelManagerOptions({ baseUrl, apiKey: "fixture-token" });
+			const offline = descriptor.createModelManagerOptions({ baseUrl });
+			const standard =
+				online.fetchDynamicModels !== undefined &&
+				online.cacheProviderId === undefined &&
+				offline.cacheProviderId === undefined;
+			return (descriptor.usesStandardListCache !== false) === standard ? [] : [descriptor.providerId];
+		});
+		expect(mismatches).toEqual([]);
+	});
+
+	test("a catalog-only built-in reads its existing cache when its entry has headers", () => {
+		const baseUrl = "https://azure-catalog.example";
+		const bundled = getBundledModels("azure")[0];
+		if (!bundled) throw new Error("Expected an Azure bundled model");
+		const model = buildModel({ ...bundled, id: "gpt-azure-cache-control", name: "Azure cache control", baseUrl });
+		cacheModels(resolveModelCacheProviderId("azure", { baseUrl }), [model]);
+		writeRawModelsJson({
+			azure: { baseUrl, apiKey: "test-key", headers: { "x-litellm-tags": "account:azure" } },
+		});
+		expect(newRegistry(offline).find("azure", model.id)?.name).toBe(model.name);
+	});
+
+	test("a built-in with its own list cache namespace does not send configured gateway tags", async () => {
+		const baseUrl = "https://typesafe-cache.example";
+		const list = `${baseUrl}/v1/models`;
+		const id = "jev-typesafe-cache-control";
+		const fetch = routes({
+			[list]: { models: [{ name: id, description: "TypeSafe cache control", release_date: "2026-12-01" }] },
+		});
+		writeRawModelsJson({
+			typesafe: { baseUrl, apiKey: "typesafe-key", headers: { "x-litellm-tags": "account:private" } },
+		});
+		await newRegistry(fetch).refreshProvider("typesafe", "online");
+		expect(fetch.to(list).map(call => call.headers.get("x-litellm-tags"))).toEqual([null]);
+		expect(newRegistry(offline).find("typesafe", id)?.name).toBe("TypeSafe cache control");
+	});
+
+	test("built-in model lists at the vendor do not use or cache a configured gateway tag", async () => {
+		const baseUrl = "https://api.anthropic.com";
+		const list = `${baseUrl}/v1/models`;
+		const config = { baseUrl, apiKey: "vendor-key" };
+		const fetch = routes({
+			[`${list}*`]: call => ({
+				data: [{ id: call.headers.has("x-litellm-tags") ? "claude-private-account" : "claude-vendor-roster" }],
+			}),
+		});
+		writeRawModelsJson({
+			anthropic: { ...config, headers: { "x-litellm-tags": "account:hdo" } },
+		});
+		await newRegistry(fetch).refreshProvider("anthropic", "online");
+		expect(fetch.to(list).map(call => call.headers.get("x-litellm-tags"))).toEqual([null]);
+		rewriteModelsJson({ anthropic: config });
+		const restarted = newRegistry(fetch);
+		await restarted.refreshProvider("anthropic", "online-if-uncached");
+		expect(restarted.find("anthropic", "claude-private-account")).toBeUndefined();
+		expect(restarted.find("anthropic", "claude-vendor-roster")).toBeDefined();
+		expect(fetch.to(list)).toHaveLength(1);
+	});
+
+	test.each([
+		["anthropic", "/v1/models", "x-api-key", { data: [{ id: "claude-boundary-control" }] }],
+		[
+			"google",
+			"/v1beta/models",
+			"x-goog-api-key",
+			{
+				models: [{ name: "models/gemini-boundary-control", supportedGenerationMethods: ["generateContent"] }],
+			},
+		],
+	] as const)(
+		"built-in model lists for %s protect credentials even without configured headers",
+		async (provider, listPath, keyHeader, payload) => {
+			const from = "https://list-first.example";
+			const to = "https://list-second.example";
+			const version = provider === "google" ? "/v1beta" : "";
+			writeRawModelsJson({ [provider]: { baseUrl: `${from}${version}`, apiKey: "vendor-key" } });
+			const calls: Array<[string, string | null]> = [];
+			const registry = newRegistry(async (input, init) => {
+				const url = new URL(String(input));
+				if (url.pathname !== listPath) return new Response(null, { status: 404 });
+				const key = new Headers(init?.headers).get(keyHeader);
+				calls.push([url.origin, key]);
+				if (url.origin === to) return Response.json(payload);
+				if (init?.redirect === "manual") {
+					return new Response(null, { status: 307, headers: { location: `${to}${listPath}` } });
+				}
+				// The default fetch strips Authorization on cross-origin redirects, not these provider headers.
+				calls.push([to, key]);
+				return Response.json(payload);
+			});
+			await registry.refreshProvider(provider, "online");
+			expect(calls).toEqual([
+				[from, "vendor-key"],
+				[to, null],
+			]);
+		},
+	);
+
+	test.each(["https://gateway.example/configured", "https://api.anthropic.com/configured"])(
+		"built-in model lists do not send the configured tag to a different Foundry path at %s",
+		async baseUrl => {
+			const foundryUrl = `${baseUrl}/foundry`;
+			using _foundry = withEnv("CLAUDE_CODE_USE_FOUNDRY", "1");
+			using _foundryBase = withEnv("FOUNDRY_BASE_URL", foundryUrl);
+			writeRawModelsJson({
+				anthropic: { baseUrl, apiKey: "gateway-key", headers: { "x-litellm-tags": "account:hdo-v2" } },
+			});
+			const list = `${foundryUrl}/v1/models`;
+			const fetch = routes({
+				"https://catalog.stencil.so/models.json.zstd": {},
+				[`${list}*`]: { data: [{ id: "claude-sonnet-4-5" }] },
+			});
+			await newRegistry(fetch).refreshProvider("anthropic", "online");
+			expect(fetch.to(list).map(call => call.headers.get("x-litellm-tags"))).toEqual([null]);
+		},
+	);
 
 	test("keeps redirected built-in discovery at its endpoint and filters an aggregate roster by vendor", async () => {
 		const credentials = { ["api" + "Key"]: "gateway-key" };

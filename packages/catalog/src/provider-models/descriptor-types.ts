@@ -25,6 +25,8 @@ export interface CatalogDiscoveryConfig extends Omit<CompiledProviderDiscovery, 
 export interface ProviderDescriptor {
 	providerId: string;
 	createModelManagerOptions(config: ModelManagerConfig): ModelManagerOptions<Api>;
+	/** False when the manager does not list the endpoint or chooses its own list cache namespace. */
+	usesStandardListCache?: false;
 	/** Preferred model ID when no explicit selection is made. */
 	defaultModel: string;
 	/** When true, the runtime creates a model manager even without a valid API key (e.g. ollama). */

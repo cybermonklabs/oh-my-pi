@@ -561,6 +561,12 @@ non-authoritative snapshots use a five-minute retry interval.
 
 ### Shared catalog refresh
 
+Ordinary built-in discovery at a non-vendor address sends the `headers` from the `models.yml`
+entry for that address. For example, `x-litellm-tags: account:azure` selects Azure's model list.
+Its cached list belongs to that header configuration. Redirects to another origin carry neither
+headers nor credentials. Use `omp models refresh` to fetch a list that needs a `!` header command.
+A failed header command stops the list request instead of fetching an untagged list.
+
 The bundled catalog remains the startup and offline baseline. Startup loads configuration and cached rows, materializing provider slices lazily; a local-only credential-scoped hydration pass precedes selector validation. Background refresh fetches the shared models.dev catalog through `https://catalog.stencil.so/models.json.zstd` for supported providers. New model IDs are merged additively into each provider's bundled slice, normalized through that provider's catalog descriptor, and persisted in the model-cache database. This allows newly published models to appear without waiting for a new OMP binary.
 
 Remote rows can supply current limits, pricing, modalities, and capability flags for newly added IDs, but they cannot introduce code, arbitrary headers, or an unregistered provider. Providers whose descriptors declare endpoint discovery authoritative use that result for their available chat roster. The shared catalog is not authoritative: it does not remove bundled models when a remote row disappears.

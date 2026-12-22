@@ -68,6 +68,7 @@ import {
 	clampsContextOverride,
 	resolveMaxContextWindow,
 } from "@oh-my-pi/pi-catalog/compat/context-window";
+import { resolveAnthropicVendorBaseUrl, resolveOpenAIVendorBaseUrl } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { hasVertexUrlTemplate, vertexUrlTemplateValues } from "@oh-my-pi/pi-catalog/hosts";
 import { getBundledModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/bundled";
 import { applyCatalogMetricsSteps, CatalogMetricsIndex, catalogMetricsOf } from "@oh-my-pi/pi-catalog/identity/metrics";
@@ -159,6 +160,7 @@ import {
 	isCommandConfigValue,
 	resolveConfigHeaders,
 	resolveConfigValue,
+	resolveModelListHeaders,
 } from "./resolve-config-value";
 import {
 	buildLlamaCppModel,
@@ -256,6 +258,12 @@ const BUILT_IN_MODEL_MANAGER_PROVIDER_IDS: Readonly<Record<string, true>> = Obje
 		[...PROVIDER_DESCRIPTORS.map(descriptor => descriptor.providerId), ...SPECIAL_MODEL_MANAGER_PROVIDER_IDS].map(
 			providerId => [providerId, true as const],
 		),
+	),
+);
+
+const STANDARD_MODEL_LIST_PROVIDER_IDS = new Set(
+	PROVIDER_DESCRIPTORS.filter(descriptor => descriptor.usesStandardListCache !== false).map(
+		({ providerId }) => providerId,
 	),
 );
 const MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP: Readonly<Record<string, true>> = Object.freeze(
@@ -2764,7 +2772,7 @@ export class ModelRegistry {
 			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
 			this.#providerOverrides.get(providerId)?.baseUrl ??
 			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined);
-		return resolveModelCacheProviderId(providerId, { baseUrl });
+		return this.#standardModelListCacheProviderId(providerId, baseUrl);
 	}
 
 	/**
@@ -4383,6 +4391,11 @@ export class ModelRegistry {
 			inferenceRegion: identity?.inferenceRegion,
 			orgId: identity?.orgId,
 		};
+		discoveryConfig.fetch = this.#configuredModelListFetch(
+			descriptor.providerId,
+			providerBaseUrl,
+			discoveryConfig.fetch,
+		);
 		const preparedConfig =
 			getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ?? discoveryConfig;
 		let managerOptions = this.#withRuntimeDiscovery(descriptor.createModelManagerOptions(preparedConfig), apiKey);
@@ -4398,7 +4411,7 @@ export class ModelRegistry {
 		if (isRedirectedBuiltIn) {
 			managerOptions = {
 				...managerOptions,
-				cacheProviderId: resolveModelCacheProviderId(descriptor.providerId, { baseUrl: providerBaseUrl }),
+				cacheProviderId: this.#standardModelListCacheProviderId(descriptor.providerId, providerBaseUrl),
 				fetchDynamicModels: async signal => {
 					const models = await fetchVendorModels(signal);
 					if (!models) return null;
@@ -4435,6 +4448,74 @@ export class ModelRegistry {
 			? { ...managerOptions.modelsDev, additiveOnly: true }
 			: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);
 		return modelsDev ? { ...managerOptions, modelsDev } : managerOptions;
+	}
+
+	#configuredModelListHeaders(providerId: string, baseUrl: string | undefined): Record<string, string> | undefined {
+		const file = this.#providerOverrides.get(providerId);
+		const address = baseUrl && URL.parse(baseUrl)?.href.replace(/\/+$/, "");
+		if (
+			!file?.headers ||
+			!address ||
+			!STANDARD_MODEL_LIST_PROVIDER_IDS.has(providerId) ||
+			!isGeneratedProvider(providerId) ||
+			isProviderCatalogEndpointUrl(providerId, address) ||
+			AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS.has(providerId) ||
+			isCredentialScopedModelCacheProvider(providerId) ||
+			this.#runtimeModelManagers.has(providerId) ||
+			!file.baseUrl ||
+			URL.parse(file.baseUrl)?.href.replace(/\/+$/, "") !== address
+		)
+			return undefined;
+		const effective = resolveOpenAIVendorBaseUrl(providerId, resolveAnthropicVendorBaseUrl(providerId, address));
+		return URL.parse(effective)?.href.replace(/\/+$/, "") === address ? file.headers : undefined;
+	}
+
+	#standardModelListCacheProviderId(providerId: string, baseUrl: string | undefined): string {
+		const namespace = resolveModelCacheProviderId(providerId, { baseUrl });
+		const headers = this.#configuredModelListHeaders(providerId, baseUrl);
+		// The same endpoint and key can list different models when a configured header selects an account.
+		return headers ? `${namespace}:list-headers:${Bun.hash(JSON.stringify(headers)).toString(36)}` : namespace;
+	}
+
+	/** Bind file headers to their list address and keep credentials on the initial origin. */
+	#configuredModelListFetch(providerId: string, baseUrl: string | undefined, fetchImpl: FetchImpl): FetchImpl {
+		const rawHeaders = this.#configuredModelListHeaders(providerId, baseUrl);
+		const configured = rawHeaders
+			? Object.fromEntries(Object.entries(rawHeaders).map(([name, value]) => [name.toLowerCase(), value]))
+			: undefined;
+		const configuredOrigin = configured && baseUrl ? URL.parse(baseUrl)?.origin : undefined;
+		const fetchList = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			let target = input instanceof Request ? input.url : String(input);
+			const origin = URL.parse(target)?.origin;
+			const headers = new Headers(input instanceof Request ? input.headers : undefined);
+			for (const [name, value] of new Headers(init?.headers)) headers.set(name, value);
+			if (configured && configuredOrigin === origin) {
+				await resolveModelListHeaders(headers, configured, init?.signal ?? undefined);
+			}
+			let options: RequestInit = { ...init, headers, redirect: "manual" };
+			for (let hop = 0; hop <= 20; hop++) {
+				const response = await fetchImpl(target, options);
+				const { status } = response;
+				const location =
+					status === 301 || status === 302 || status === 303 || status === 307 || status === 308
+						? response.headers.get("location")
+						: null;
+				if (!location) return response;
+				const next = URL.parse(location, target);
+				await response.body?.cancel();
+				if (!next || (next.protocol !== "http:" && next.protocol !== "https:")) {
+					throw new Error("invalid model list redirect");
+				}
+				if (options.headers === headers && next.origin !== origin) {
+					const tls = (init as { tls?: { cert?: unknown; key?: unknown; passphrase?: unknown } } | undefined)?.tls;
+					const { cert: _cert, key: _key, passphrase: _passphrase, ...trust } = tls ?? {};
+					options = { ...options, headers: new Headers(), tls: tls && trust } as RequestInit;
+				}
+				target = next.href;
+			}
+			throw new Error("too many model list redirects");
+		};
+		return Object.assign(fetchList, { preconnect: fetchImpl.preconnect });
 	}
 
 	async #collectBuiltInModelManagerOptions(
