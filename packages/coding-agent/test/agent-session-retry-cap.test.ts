@@ -1809,6 +1809,10 @@ describe("AgentSession retry delay cap", () => {
 			throw new Error("Expected bundled OpenCode Go and fallback test models to exist");
 		}
 
+		// This scenario gets its reset from the 429, not from a live usage endpoint.
+		vi.spyOn(opencodeGoUsageProvider, "fetchUsage").mockResolvedValue(null);
+		// Keep the sibling blocked until the session actually waits for it.
+		const waitSpy = mockSchedulerWaitWithClock({ freeze: true });
 		await authStorage.credentials.set("opencode-go", [
 			{ type: "api_key", key: "opencode-go-key-1" },
 			{ type: "api_key", key: "opencode-go-key-2" },
@@ -1858,7 +1862,6 @@ describe("AgentSession retry delay cap", () => {
 			settings,
 			modelRegistry,
 		});
-		const waitSpy = mockSchedulerWaitWithClock();
 		const fallbackEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
 		session.subscribe(event => {
 			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
