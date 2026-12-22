@@ -25,6 +25,8 @@ import {
 	cfgPrewalkFrom,
 	cfgRetryBaseDelayMs,
 	cfgRetryFallbackChains,
+	cfgRetryUsageAwareFallback,
+	cfgSessionMaxCost,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
@@ -1141,6 +1143,26 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.efforts.at(-1)).toBe(Effort.High);
 			expect(f.session.model?.id).toBe(f.primary.id);
 			expect(f.session.getPrewalkState()).toBeUndefined();
+		});
+
+		it("checks a capped session's usage on the model the next task returns to, not on the previous task's handoff", async () => {
+			stubJudge([PREWALK]);
+			const f = createFixture(cycle(), { auto: "on" });
+			await f.session.prompt(TASK);
+			expect(f.session.model?.id).toBe(f.target.id);
+			const healthChecks: string[] = [];
+			vi.spyOn(f.modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+				healthChecks.push(opts?.modelId ?? "");
+				return { state: "healthy", accounts: [] };
+			});
+			cfgRetryUsageAwareFallback.override(f.settings, true);
+			cfgSessionMaxCost.override(f.settings, 1);
+			f.session.costGate.record(1.5);
+
+			await f.session.prompt("task two");
+
+			expect(f.session.costCapRefusal?.message).toContain("Cost cap reached");
+			expect(healthChecks).toEqual([f.primary.id]);
 		});
 
 		it("a tagged replacement plans on the planning model and hands off again after claiming its run", async () => {

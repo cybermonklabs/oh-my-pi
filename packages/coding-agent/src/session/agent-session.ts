@@ -15023,6 +15023,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			options?.onPromptAdmitted?.();
 			if (this.#prewalkRollbacks.size > 0) await Promise.all(this.#prewalkRollbacks);
+			// Auto-prewalk: return from the previous task's handoff before a pending route is served and the cost cap's
+			// usage check reads the model, then judge this task alongside the rest of setup; the decision is applied
+			// right before dispatch. When `escalate` can move the task to its planner, that settles first, so setup
+			// runs on the planner.
+			const userTask = this.#isUserTask(message);
+			if (userTask) await this.#prewalk.beginAutoTask(message);
 			if (this.#requestedRoutePending && !this.agent.state.isStreaming) await this.#serveRequestedModel();
 			const refusalEndsRun = options?.refusalEndsRun === true;
 			// A capped session hands the prompt back rather than start a run whose first request it refuses. No
@@ -15052,11 +15058,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (refusal) return refusal;
 				firstCheckedModel = this.model;
 			}
-			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
-			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
-			// When `escalate` can move the task to its planner, that settles first, so setup runs on the planner.
-			const userTask = this.#isUserTask(message);
-			if (userTask) await this.#prewalk.beginAutoTask(message);
 			// Auto-parallel splits typed prompts only; a skill prompt's body is instructions, not a list of tasks.
 			const autoParallel =
 				userTask && message.role === "user" ? this.#autoParallel.start(expandedText, setupAbort.signal) : undefined;
