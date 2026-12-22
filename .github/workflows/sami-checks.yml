@@ -801,8 +801,6 @@ jobs:
       - name: The only addon a workspace load reads
         run: bash tool/.github/sami-checks/bun.sh addon
       - name: Tests
-        env:
-          OMP_TEST_SQL_MYSQL_URL: mysql://root:sc@127.0.0.1:3306/sc
         run: bash tool/.github/sami-checks/ts.sh sql
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != 'ts-sql' }}
