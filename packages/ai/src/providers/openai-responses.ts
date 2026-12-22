@@ -827,6 +827,7 @@ const streamOpenAIResponsesOnce = (
 						{
 							isClosed: dispatchHold.isClosed ? () => dispatchHold.isClosed!() : undefined,
 							onDispatch: dispatchHold.onDispatch,
+							onWireRequest: dispatchHold.onWireRequest,
 						},
 					)
 				: undefined;

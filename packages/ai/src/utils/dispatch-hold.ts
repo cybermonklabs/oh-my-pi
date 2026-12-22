@@ -1,6 +1,6 @@
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as AIError from "../error";
-import type { DispatchHold } from "../types";
+import type { DispatchHold, Model } from "../types";
 import { raceWithSignal } from "./abort";
 
 /**
@@ -133,6 +133,24 @@ export async function dispatchWhenOpen<T>(
 		if (asked === holds.length && !holds.some(held => held.isClosed?.() === true)) {
 			throwIfAborted(signal);
 			return send();
+		}
+	}
+}
+
+export function observeWireRequest(
+	hold: DispatchHold | readonly DispatchHold[] | undefined,
+	transport: "http" | "websocket",
+	model: Model,
+	url: string | URL | Request,
+	headers: RequestInit["headers"],
+	body: RequestInit["body"],
+): void {
+	const holds = hold === undefined ? NO_HOLDS : typeof hold === "function" ? [hold] : hold;
+	for (const held of holds) {
+		try {
+			held.onWireRequest?.(transport, model, url, headers, body);
+		} catch {
+			// A capture observer must neither block dispatch nor log a raw request.
 		}
 	}
 }

@@ -1,4 +1,5 @@
 import { expect, it, mock } from "bun:test";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { lastDispatchOrigin, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { modelFixture } from "./helpers/uai9";
 
@@ -53,4 +54,41 @@ it.each(["init", "request"])("rejects an already-aborted %s signal before admiss
 		await fetch(url, { method: "POST", signal: live });
 		expect(send).toHaveBeenCalledTimes(1);
 	}
+});
+
+it("observes the body only after the local fetch accepts the dispatch", async () => {
+	const model = buildModel({
+		id: "capture-at-dispatch",
+		name: "Capture At Dispatch",
+		api: "openai-completions",
+		provider: "capture-test",
+		baseUrl: "https://capture.invalid/v1",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 4096,
+		maxTokens: 1024,
+	});
+	const events: unknown[] = [];
+	let throws = true;
+	const hold = Object.assign(() => {}, {
+		onWireRequest: (_transport: string, _model: unknown, _url: unknown, _headers: unknown, body: unknown) => {
+			events.push(body);
+		},
+	});
+	const send = transportFetch(
+		model,
+		() => {
+			events.push("fetch entered");
+			if (throws) throw new Error("synchronous local failure");
+			return Promise.resolve(new Response("passed to transport"));
+		},
+		hold,
+	);
+	const url = "https://capture.invalid/v1/chat/completions";
+	await expect(send(url, { method: "POST", body: "not sent" })).rejects.toThrow("synchronous local failure");
+	expect(events).toEqual(["fetch entered"]);
+	throws = false;
+	await send(url, { method: "POST", body: "sent" });
+	expect(events).toEqual(["fetch entered", "fetch entered", "sent"]);
 });

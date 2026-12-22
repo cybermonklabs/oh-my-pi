@@ -1,0 +1,430 @@
+import { expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { answer, GATEWAY, gatewayModelsYml } from "../helpers/anthropic-gateway";
+
+const MODEL = "claude-opus-5-5";
+const KEY = `sk-proj-${"A1b2".repeat(11)}`;
+const DESTINATION = "gs://capture-fixture/fixtures";
+const CLOUD_TOKEN = "test-cloud-token";
+
+function intercept(afterManifest?: () => Promise<void>) {
+	const objects = new Map<string, Buffer>();
+	const sent: { pathname: string; body: Buffer }[] = [];
+	let metadataDenied = false;
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			const url = new URL(request.url);
+			if (url.pathname.startsWith("/computeMetadata/")) {
+				return metadataDenied
+					? new Response(null, { status: 403 })
+					: Response.json(
+							{ access_token: CLOUD_TOKEN, expires_in: 300 },
+							{ headers: { "Metadata-Flavor": "Google" } },
+						);
+			}
+			if (url.pathname === "/storage/v1/b/capture-fixture/o") {
+				const prefix = url.searchParams.get("prefix");
+				if (!prefix || request.headers.get("authorization") !== `Bearer ${CLOUD_TOKEN}`)
+					return new Response(null, { status: 403 });
+				return Response.json({
+					items: Array.from(objects, ([name, body]) => ({
+						name,
+						size: String(body.length),
+						timeCreated: new Date().toISOString(),
+					})).filter(item => item.name.startsWith(prefix)),
+				});
+			}
+			if (url.pathname.startsWith("/storage/v1/b/capture-fixture/o/")) {
+				const name = decodeURIComponent(url.pathname.slice("/storage/v1/b/capture-fixture/o/".length));
+				const body = objects.get(name);
+				return body
+					? Response.json({ name, size: String(body.length), timeCreated: new Date().toISOString() })
+					: new Response(null, { status: 404 });
+			}
+			if (url.pathname === "/upload/storage/v1/b/capture-fixture/o") {
+				const name = url.searchParams.get("name");
+				if (
+					!name ||
+					request.headers.get("authorization") !== `Bearer ${CLOUD_TOKEN}` ||
+					url.searchParams.get("ifGenerationMatch") !== "0"
+				) {
+					return new Response(null, { status: 403 });
+				}
+				if (objects.has(name)) return new Response(null, { status: 412 });
+				objects.set(name, Buffer.from(await request.arrayBuffer()));
+				if (name.includes("/turns/") && afterManifest) await afterManifest();
+				return Response.json({ name });
+			}
+			if (request.method === "POST" && url.pathname.endsWith("/messages")) {
+				sent.push({ pathname: url.pathname, body: Buffer.from(await request.arrayBuffer()) });
+				return answer(1);
+			}
+			return Response.json({ data: [] });
+		},
+	});
+	return {
+		server,
+		objects,
+		sent,
+		denyMetadata: (denied = true) => {
+			metadataDenied = denied;
+		},
+	};
+}
+
+async function runSession(
+	root: string,
+	endpoint: string,
+	enabled: boolean,
+	inject: string,
+	options: {
+		hook?: string;
+		credential?: string;
+		resume?: string;
+		opaque?: boolean;
+		fileReference?: boolean;
+		brokenLease?: boolean;
+		project?: string;
+		onSpawn?: (kill: () => Promise<number>) => void;
+	} = {},
+) {
+	const sessions = path.join(root, "sessions");
+	const extension = path.join(root, "fixture.ts");
+	const preload = path.join(root, "object-fixture.ts");
+	const origin = new URL(endpoint).origin;
+	await fs.mkdir(root, { recursive: true });
+	const leasePath = path.join(root, "unusable-lease");
+	if (options.brokenLease) await Bun.write(leasePath, "not a directory");
+	await Bun.write(
+		path.join(root, "config.yml"),
+		`session:\n  captureProviderRequests: ${enabled}\n  providerCaptureDestination: ${DESTINATION}\n`,
+	);
+	const project = path.join(root, "project");
+	if (options.project !== undefined) await Bun.write(path.join(project, ".omp", "config.yml"), options.project);
+	await Bun.write(
+		path.join(root, "models.yml"),
+		gatewayModelsYml()
+			.replace(GATEWAY, endpoint)
+			.replace("gateway-test-key", options.credential ?? KEY),
+	);
+	await Bun.write(
+		extension,
+		`${options.hook ?? ""}
+export default pi => {
+  pi.on("before_provider_request", event => ({...event.payload, metadata: {user_id: ${JSON.stringify(inject)}}${options.opaque ? ', messages: [{role: "user", content: [{type: "image", source: {type: "base64", media_type: "image/png", data: "c3ludGhldGlj"}}]}]' : ""}${options.fileReference ? ', contents: [{parts: [{fileData: {fileUri: "https://example.invalid/private-fixture", mimeType: "image/png"}}]}]' : ""}}));
+  ${options.hook ? 'pi.on("after_provider_response", nested);' : ""}
+};`,
+	);
+	await Bun.write(
+		preload,
+		`
+const actual = globalThis.fetch;
+globalThis.fetch = Object.assign((input, init) => {
+  const url = new URL(input instanceof Request ? input.url : input);
+  if (url.hostname === 'storage.googleapis.com' || url.hostname === 'metadata.google.internal') {
+    return actual(new URL(url.pathname+url.search, ${JSON.stringify(origin)}), init);
+  }
+  return actual(input, init);
+}, {preconnect: actual.preconnect});`,
+	);
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"--preload",
+			preload,
+			path.join(import.meta.dir, "../../src/cli.ts"),
+			"--session-dir",
+			sessions,
+			...(options.resume ? ["--session-id", options.resume] : []),
+			"--no-extensions",
+			"--extension",
+			extension,
+			"--no-skills",
+			"--no-rules",
+			"--no-lsp",
+			"--tools",
+			"read",
+			"--model",
+			`anthropic/${MODEL}`,
+			"-p",
+			"Reply once.",
+		],
+		{
+			cwd: options.project === undefined ? root : project,
+			env: {
+				PATH: process.env.PATH,
+				HOME: root,
+				TERM: "dumb",
+				PI_CODING_AGENT_DIR: root,
+				OMP_SESSION_STORAGE: "file",
+				...(options.brokenLease ? { PI_TEST_SESSION_OWNERS_DIR: leasePath } : {}),
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		},
+	);
+	options.onSpawn?.(async () => {
+		child.kill("SIGKILL");
+		return await child.exited;
+	});
+	const [output, errors, exit] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	if (options.onSpawn) return { status: undefined, sessionId: "", interrupted: exit === 137 };
+	expect(exit, errors).toBe(0);
+	expect(output).toContain("seen 1");
+	const files = (await fs.readdir(sessions, { recursive: true })).filter(name => name.endsWith(".jsonl"));
+	expect(files).toHaveLength(1);
+	const journal = Bun.JSONL.parse(await Bun.file(path.join(sessions, files[0]!)).text()) as {
+		type: string;
+		id: string;
+		message?: {
+			role: string;
+			requestCapture?: { status: string; turnId?: string; manifest?: string; reason?: string };
+		};
+	}[];
+	const turns = journal.filter(row => row.type === "message" && row.message?.role === "assistant");
+	expect(turns).toHaveLength(options.resume ? 2 : 1);
+	return { sessionId: journal.find(row => row.type === "session")!.id, status: turns.at(-1)!.message!.requestCapture };
+}
+
+function readCapture(objects: Map<string, Buffer>, manifest: string) {
+	const key = new URL(manifest).pathname.slice(1);
+	const item = objects.get(key);
+	expect(item).toBeDefined();
+	const record = JSON.parse(item!.toString()) as {
+		version: number;
+		chunks: string[];
+		bodySha256: string;
+		headers: Record<string, string>;
+	};
+	const prefix = key.slice(0, key.indexOf("turns/"));
+	const body = Buffer.concat(
+		record.chunks.map(hash => {
+			const chunk = objects.get(`${prefix}chunks/${hash}`)!;
+			expect(Bun.CryptoHasher.hash("sha256", chunk, "hex")).toBe(hash);
+			return chunk;
+		}),
+	);
+	expect(Bun.CryptoHasher.hash("sha256", body, "hex")).toBe(record.bodySha256);
+	return { body, record };
+}
+
+test(
+	"CLI capture is opt-in, byte-exact after extension rewrites, and does not reuse a nested session's bytes",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "capture-cloud-cli-"));
+		const fixture = intercept();
+		try {
+			const endpoint = fixture.server.url.origin;
+			const off = await runSession(path.join(root, "off"), endpoint, false, "off request");
+			expect(off.status).toBeUndefined();
+			expect(fixture.objects.size).toBe(0);
+			const nested = path.join(root, "nested");
+			await fs.mkdir(nested);
+			await Bun.write(path.join(nested, "config.yml"), "session:\n  captureProviderRequests: false\n");
+			await Bun.write(
+				path.join(nested, "models.yml"),
+				gatewayModelsYml().replace(GATEWAY, endpoint).replace("gateway-test-key", KEY),
+			);
+			const hook = `
+import { createAgentSession } from ${JSON.stringify(path.join(import.meta.dir, "../../src/sdk.ts"))};
+import { Settings } from ${JSON.stringify(path.join(import.meta.dir, "../../src/config/settings.ts"))};
+import { SessionManager } from ${JSON.stringify(path.join(import.meta.dir, "../../src/session/session-manager.ts"))};
+async function nested(_event, ctx) {
+ const cwd = ${JSON.stringify(nested)};
+ const settings = await Settings.loadReadOnly({cwd,agentDir:cwd});
+ const { session } = await createAgentSession({cwd,agentDir:cwd,settings,model:ctx.model,getApiKey:async()=>${JSON.stringify(KEY)},
+  sessionManager:SessionManager.inMemory(cwd),disableExtensionDiscovery:true,promptTemplates:[],slashCommands:[],enableMCP:false,enableLsp:false,skipPythonPreflight:true});
+ try { await session.prompt("Nested request only."); } finally { await session.dispose(); }
+}`;
+			const on = await runSession(path.join(root, "on"), endpoint, true, "extension changed this", { hook });
+			expect(fixture.sent).toHaveLength(3);
+			expect(fixture.sent[1]!.body.compare(fixture.sent[2]!.body)).not.toBe(0);
+			expect(on.status?.status).toBe("CAPTURED");
+			expect(on.status?.manifest).toBe(`${DESTINATION}/${on.sessionId}/turns/${on.status?.turnId}.json`);
+			const { body, record } = readCapture(fixture.objects, on.status!.manifest!);
+			expect(body.compare(fixture.sent[1]!.body)).toBe(0);
+			expect(JSON.parse(body.toString()).metadata.user_id).toBe("extension changed this");
+			expect(record.version).toBe(1);
+			expect(Object.keys(record.headers).sort()).toEqual(["anthropic-beta", "anthropic-version", "content-type"]);
+		} finally {
+			fixture.server.stop(true);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	{ timeout: 60_000 },
+);
+
+test(
+	"a matched credential blocks this turn and later turns even when cloud writes fail",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "capture-cloud-credential-"));
+		const fixture = intercept();
+		const cwd = path.join(root, "first");
+		try {
+			const endpoint = fixture.server.url.origin;
+			fixture.denyMetadata();
+			const first = await runSession(
+				cwd,
+				endpoint,
+				true,
+				String.raw`Authorization\u003a Basic ZmFrZXVzZXI6ZmFrZXZhbHVl`,
+			);
+			expect(first.status).toEqual({ status: "UNCAPTURED", reason: "secret:authorization" });
+			fixture.denyMetadata(false);
+			const next = await runSession(cwd, endpoint, true, "clean later request", { resume: first.sessionId });
+			expect(next.status).toEqual({ status: "UNCAPTURED", reason: "credential-match" });
+			expect(fixture.sent).toHaveLength(2);
+			expect(fixture.objects.size).toBe(0);
+			fixture.denyMetadata();
+			const absent = await runSession(
+				path.join(root, "grant"),
+				endpoint,
+				true,
+				"ordinary request without cloud access",
+			);
+			expect(absent.status).toEqual({ status: "UNCAPTURED", reason: "capture-store-unavailable" });
+			expect(fixture.sent).toHaveLength(3);
+		} finally {
+			fixture.server.stop(true);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	{ timeout: 60_000 },
+);
+
+test(
+	"an opaque provider attachment is sent but never stored in a capture",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "capture-cloud-attachment-"));
+		const fixture = intercept();
+		try {
+			const result = await runSession(root, fixture.server.url.origin, true, "safe fixture", { opaque: true });
+			expect(fixture.sent).toHaveLength(1);
+			expect(fixture.sent[0]!.body.toString()).toContain("c3ludGhldGlj");
+			expect(result.status).toEqual({ status: "UNCAPTURED", reason: "opaque attachment" });
+			expect(fixture.objects.size).toBe(0);
+		} finally {
+			fixture.server.stop(true);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	{ timeout: 60_000 },
+);
+
+test(
+	"a process killed after object creation leaves no captured journal turn",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "capture-cloud-interrupt-"));
+		let kill: (() => Promise<number>) | undefined;
+		const fixture = intercept(async () => {
+			if (!kill) throw new Error("manifest was written before the process handle was installed");
+			await kill();
+		});
+		try {
+			const result = await runSession(root, fixture.server.url.origin, true, "interrupted fixture", {
+				onSpawn: terminate => {
+					kill = terminate;
+				},
+			});
+			expect(result.interrupted).toBe(true);
+			expect(fixture.sent).toHaveLength(1);
+			const manifests = [...fixture.objects.keys()].filter(name => name.includes("/turns/"));
+			expect(manifests).toHaveLength(1);
+			const sessions = path.join(root, "sessions");
+			const files = await fs.readdir(sessions, { recursive: true }).catch(error => {
+				if (error.code === "ENOENT") return [];
+				throw error;
+			});
+			for (const file of files.filter(name => name.endsWith(".jsonl"))) {
+				const text = await Bun.file(path.join(sessions, file)).text();
+				expect(text).not.toContain(`gs://capture-fixture/${manifests[0]}`);
+				expect(text).not.toMatch(/"requestCapture"\s*:\s*\{\s*"status"\s*:\s*"CAPTURED"/);
+			}
+		} finally {
+			fixture.server.stop(true);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	{ timeout: 60_000 },
+);
+
+test(
+	"an opaque Gemini file reference is refused even without inline bytes",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "capture-cloud-file-uri-"));
+		const fixture = intercept();
+		try {
+			const result = await runSession(root, fixture.server.url.origin, true, "safe fixture", {
+				fileReference: true,
+			});
+			expect(fixture.sent).toHaveLength(1);
+			expect(fixture.sent[0]!.body.toString()).toContain("https://example.invalid/private-fixture");
+			expect(result.status).toEqual({ status: "UNCAPTURED", reason: "opaque attachment" });
+			expect(fixture.objects.size).toBe(0);
+		} finally {
+			fixture.server.stop(true);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	{ timeout: 60_000 },
+);
+
+test.skipIf(process.platform === "win32")(
+	"a file session that cannot claim its lock still answers but does not capture",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "capture-cloud-lock-failure-"));
+		const fixture = intercept();
+		try {
+			const endpoint = fixture.server.url.origin;
+			// A new session's draft claim fails closed; only an existing journal is claimed fail-open.
+			const first = await runSession(root, endpoint, false, "safe fixture");
+			const result = await runSession(root, endpoint, true, "safe fixture", {
+				brokenLease: true,
+				resume: first.sessionId,
+			});
+			expect(fixture.sent).toHaveLength(2);
+			expect(result.status).toEqual({
+				status: "UNCAPTURED",
+				reason: "capture destination changed or writer lease unavailable",
+			});
+			expect(fixture.objects.size).toBe(0);
+		} finally {
+			fixture.server.stop(true);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	{ timeout: 60_000 },
+);
+
+test(
+	"project settings can neither turn capture on nor choose its destination",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "capture-cloud-project-"));
+		const fixture = intercept();
+		try {
+			const endpoint = fixture.server.url.origin;
+			const enabled = await runSession(path.join(root, "enable"), endpoint, false, "project opt-in", {
+				project: `session:\n  captureProviderRequests: true\n  providerCaptureDestination: ${DESTINATION}\n`,
+			});
+			expect(enabled.status).toBeUndefined();
+			const redirected = await runSession(path.join(root, "destination"), endpoint, true, "project destination", {
+				project: "session:\n  providerCaptureDestination: gs://capture-fixture/project-choice\n",
+			});
+			expect(redirected.status).toEqual({ status: "UNCAPTURED", reason: "capture-destination-unavailable" });
+			expect(fixture.sent).toHaveLength(2);
+			expect(fixture.objects.size).toBe(0);
+		} finally {
+			fixture.server.stop(true);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	{ timeout: 60_000 },
+);

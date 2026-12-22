@@ -66,6 +66,18 @@ Terminal breadcrumb files are written under:
 
 Breadcrumb content begins with cwd and session file path. Optional extra lines are `fresh` and `cwdstat <device> <inode>`. A fresh breadcrumb preserves an initially created, lazy session whose JSONL file does not exist yet, preventing `continueRecent()` from reopening the previous session. Explicit `newSession()` boundaries materialize their header before returning, except the lazy successor created by `drop` (`/delete`). The directory identity permits automatic re-rooting after a same-filesystem project rename; a missing cwd alone is not move evidence. Writes are synchronous, ordered, and best-effort.
 
+## Provider request capture
+
+Set `session.captureProviderRequests: true` and `session.providerCaptureDestination: gs://<bucket>/<prefix>/` in your user profile or an operator overlay. Project settings cannot enable capture or choose its destination. Capture is off by default. It observes the last supported request handed to the sender after provider and extension changes; auxiliary requests such as title generation and cache warming do not produce captures.
+
+The configured Google Cloud Storage destination uses only the machine or pod's metadata identity. Under `<prefix>/<session-id>/`, it writes chunks of the exact wire bytes to `chunks/<sha256>` by create-only requests. Chunk boundaries are content-defined, so consecutive turns can reuse existing chunks. `turns/<turn-id>.json` lists the chunk hashes in body order, the SHA-256 of the reassembled body, the credential-pattern `version`, route metadata and the kept headers. Headers are restricted to API versions, beta flags, content type and content encoding. The target omits URL credentials, query parameters and fragments.
+
+An assistant entry's `message.requestCapture` has `CAPTURED`, `turnId` and `manifest` only after the manifest is stored. Before fetching a manifest, check that its path names the journal's session. A lease recovery can move an entry to a sibling journal; do not replay its capture there. Verify each chunk and the reassembled body against the hashes in the manifest, and compare the rebuilt request with those bytes before replaying it. A missing grant or failed upload records `UNCAPTURED` and leaves the session running. No local copy or session database capture table is needed.
+
+If the body matches a credential pattern, neither it nor later requests from the session are stored. Requests with images or other opaque attachments are also `UNCAPTURED`. Set access and retention policies before enabling capture: the objects still contain private conversation text. With a 90-day lifecycle, the writer leaves a 10-day margin by marking turns that would reuse a chunk at least 80 days old `UNCAPTURED` with the reason `chunk near expiry`. Older manifests may outlast the chunks they reference. An interruption can leave unreferenced objects; the lifecycle deletes them, and an assistant turn with no capture record is not replayable.
+
+Credential screening is pattern-based. Ordinary prompt or tool-output text can contain passwords or private data that do not match any pattern. Give the destination no wider audience than the session journal.
+
 ## File Format
 
 Session files are JSONL: one JSON object per line. Current files physically begin with a fixed-width, 256-byte `type: "title"` slot (including its newline), followed by the session header and then `SessionEntry` values. Legacy files may begin directly with the header. Loaders strip the physical slot and fold its current title/source into the logical header.

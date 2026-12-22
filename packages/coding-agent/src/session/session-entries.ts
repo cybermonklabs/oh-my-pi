@@ -83,6 +83,9 @@ export interface SessionHeader {
 	titleSource?: SessionTitleSource;
 	timestamp: string;
 	cwd: string;
+	/** A credential match or uncertain upload persists across resume. */
+	requestCaptureStop?: "credential-match" | "capture-write-uncertain";
+	requestCaptureDestination?: string;
 	/**
 	 * Set when another client started the session ({@link SessionOrigin}); only that client lists it, so the
 	 * terminal's resume picker, `--continue`, recent sessions and ACP listings skip it. An explicit

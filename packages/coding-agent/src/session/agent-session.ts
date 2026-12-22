@@ -103,6 +103,7 @@ import {
 	streamSimple,
 } from "@oh-my-pi/pi-ai";
 import { AuthBrokerRemovalNotRecordedError } from "@oh-my-pi/pi-ai/auth-broker/remote-store";
+import { pendingRequestCaptures, settleRequestCapture } from "./provider-request-capture";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
@@ -781,6 +782,7 @@ import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "../advisor/setti
 import { cfgDisasmBackend } from "../disasm/active";
 import { cfgBrowserEnabled, cfgBrowserFreezeOnTurnEnd, cfgBrowserIdleCloseSec } from "../tools/browser/settings";
 import {
+	cfgCaptureProviderRequests,
 	cfgClaudeResets,
 	cfgCodexResets,
 	cfgDefaultThinkingLevel,
@@ -2215,6 +2217,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
 	#persistedMessageKeys: PersistedMessageKeys | undefined;
+	#settlingJournalCapture?: AssistantMessage;
+	#interruptedCaptureResults?: {
+		promptGeneration: number;
+		sessionGeneration: number;
+		sessionId: string;
+		branchSelectionVersion: number;
+		callIds: Set<string>;
+	};
 
 	// Custom commands (TypeScript slash commands)
 	#customCommands: LoadedCustomCommand[] = [];
@@ -7163,7 +7173,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const cache = this.#persistedMessageKeys;
 		const wasFresh = cache !== undefined && cache.anchor === this.#persistedMessageKeysAnchor();
 		// A digest entry carries no persistence key, so the memo stays valid across it.
-		if (message.role === "assistant") this.#tools.recordReplyPrompt(message);
+		if (message.role === "assistant") {
+			const optIn = cfgCaptureProviderRequests.provenance(this.settings);
+			if (
+				!message.requestCapture &&
+				(optIn === "global" || optIn === "overlay") &&
+				cfgCaptureProviderRequests.get(this.settings)
+			) {
+				message.requestCapture = { status: "UNCAPTURED", reason: "no-capture" };
+			}
+			this.#tools.recordReplyPrompt(message);
+		}
 		const entryId = this.sessionManager.appendMessage(message);
 		if (message.role === "assistant") {
 			(message as PersistedAssistantMessage)[kPersistedSessionEntryId] = entryId;
@@ -7176,7 +7196,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return entryId;
 	}
 
-	#persistSessionMessageIfMissing(message: AgentMessage): void {
+	#persistSessionMessageIfMissing(
+		message: AgentMessage,
+		generation = this.#promptGeneration,
+		ownsJournal?: () => boolean,
+		preserveCaptureResults = false,
+	): void | Promise<void> {
 		if (
 			message.role !== "user" &&
 			message.role !== "developer" &&
@@ -7186,11 +7211,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return;
 		}
-		if (this.#sessionMessageAlreadyPersisted(message)) return;
+		if (this.#sessionMessageAlreadyPersisted(message) || ownsJournal?.() === false) return;
 		if (message.role === "assistant") {
 			const assistantMsg = message as AssistantMessage;
 			if (this.#recovery.isClassifierRefusal(assistantMsg)) return;
 			if (isEmptyErrorTurn(assistantMsg)) return;
+			// Only a turn whose capture is in flight waits, so every other turn is stored in its message_end step.
+			if (pendingRequestCaptures.has(assistantMsg)) return this.#persistAfterCapture(assistantMsg, generation);
 			if (assistantMsg.stopReason !== "aborted" && assistantMsg.stopReason !== "error" && assistantMsg.usage) {
 				const requestImagePlaceholder = (
 					assistantMsg as AssistantMessage & { [kRequestImagePlaceholder]?: string | null }
@@ -7226,7 +7253,45 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#rewoundToolResultIds.delete(message.toolCallId);
 		if (!skipPersistedRewindResult) {
 			this.#appendSessionMessage(message);
+			if (preserveCaptureResults && message.role === "assistant") {
+				const callIds = new Set(message.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])));
+				if (callIds.size)
+					this.#interruptedCaptureResults = {
+						promptGeneration: generation,
+						sessionGeneration: this.#sessionGeneration,
+						sessionId: this.sessionManager.getSessionId(),
+						branchSelectionVersion: this.sessionManager.getBranchSelectionVersion(),
+						callIds,
+					};
+			}
 		}
+	}
+
+	/** Stores `message` after its capture settles, on the session and branch it ended on. */
+	async #persistAfterCapture(message: AssistantMessage, generation: number): Promise<void> {
+		const { sessionManager } = this;
+		const sessionId = sessionManager.getSessionId();
+		const sessionGeneration = this.#sessionGeneration;
+		const branchSelectionVersion = sessionManager.getBranchSelectionVersion();
+		this.#settlingJournalCapture = message;
+		let preserveCaptureResults: boolean;
+		try {
+			await settleRequestCapture(message);
+			// Abort ends the prompt, not its journal. A session switch can still roll
+			// back, but a committed switch or branch selection disowns the reply.
+			if (
+				(this.#sessionGeneration !== sessionGeneration &&
+					(await this.#sessionGenerationChanged(sessionGeneration))) ||
+				sessionManager.getSessionId() !== sessionId ||
+				sessionManager.getBranchSelectionVersion() !== branchSelectionVersion ||
+				this.#sessionMessageAlreadyPersisted(message)
+			)
+				return;
+			preserveCaptureResults = this.#promptGeneration !== generation;
+		} finally {
+			this.#settlingJournalCapture = undefined;
+		}
+		this.#persistSessionMessageIfMissing(message, generation, undefined, preserveCaptureResults);
 	}
 
 	/**
@@ -7253,12 +7318,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (lastAssistant?.role !== "assistant") return;
 		const knownCalls = new Set(lastAssistant.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])));
+		const deferred: AgentMessage[] | undefined =
+			this.#settlingJournalCapture === lastAssistant || pendingRequestCaptures.has(lastAssistant) ? [] : undefined;
 		for (let index = start; index < messages.length; index++) {
 			const message = messages[index];
 			if (message.role !== "toolResult" || !knownCalls.has(message.toolCallId)) continue;
 			if (semanticToolResult(message.toolName, message)?.toolName === "rewind") continue;
-			this.#persistSessionMessageIfMissing(message);
+			if (deferred) deferred.push(message);
+			else this.#persistSessionMessageIfMissing(message);
 		}
+		if (!deferred?.length) return;
+		// Let the transition decide first: waiting here could deadlock against a
+		// capture that is waiting for switch rollback. The tail keeps call/result order.
+		const sessionId = this.sessionManager.getSessionId();
+		const sessionGeneration = this.#sessionGeneration;
+		const branchSelectionVersion = this.sessionManager.getBranchSelectionVersion();
+		const assistant = lastAssistant;
+		const ownsJournal = () =>
+			this.#sessionGeneration === sessionGeneration &&
+			this.sessionManager.getSessionId() === sessionId &&
+			this.sessionManager.getBranchSelectionVersion() === branchSelectionVersion;
+		this.#messageEndPersistenceTail = this.#messageEndPersistenceTail
+			.then(async () => {
+				if (
+					(this.#sessionGeneration !== sessionGeneration &&
+						(await this.#sessionGenerationChanged(sessionGeneration))) ||
+					!ownsJournal() ||
+					!this.#sessionMessageAlreadyPersisted(assistant)
+				)
+					return;
+				for (const message of deferred) {
+					if (!ownsJournal()) return;
+					await this.#persistSessionMessageIfMissing(message, this.#promptGeneration, ownsJournal);
+				}
+			})
+			.catch(error => {
+				logger.warn("Persisting disconnected tool results failed", { error: String(error) });
+			});
 	}
 
 	/**
@@ -7289,10 +7385,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	#persistMessageEnd(message: AgentMessage, promptGeneration: number): void {
+	#persistMessageEnd(message: AgentMessage, promptGeneration: number): void | Promise<void> {
 		// Session transitions may replace the transcript before a queued commit
 		// runs. Never append the previous conversation to the replacement session.
 		if (this.#promptGeneration !== promptGeneration) {
+			const captured = this.#interruptedCaptureResults;
+			if (
+				message.role === "toolResult" &&
+				captured?.promptGeneration === promptGeneration &&
+				captured.sessionGeneration === this.#sessionGeneration &&
+				captured.sessionId === this.sessionManager.getSessionId() &&
+				captured.branchSelectionVersion === this.sessionManager.getBranchSelectionVersion() &&
+				captured.callIds.delete(message.toolCallId)
+			) {
+				if (!captured.callIds.size) this.#interruptedCaptureResults = undefined;
+				if (message.isError || semanticToolResult(message.toolName, message)?.toolName !== "rewind") {
+					return this.#persistSessionMessageIfMissing(
+						message,
+						this.#promptGeneration,
+						() =>
+							captured.sessionGeneration === this.#sessionGeneration &&
+							captured.sessionId === this.sessionManager.getSessionId() &&
+							captured.branchSelectionVersion === this.sessionManager.getBranchSelectionVersion(),
+					);
+				}
+				return;
+			}
 			// The message has already left the agent queue. If it was a deferred TTSR
 			// delivery, queue cleanup cannot clear its reservation.
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -7339,7 +7457,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.sessionManager.appendCustomEntry(PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData(message));
 			return;
 		}
-		this.#persistSessionMessageIfMissing(message);
+		return this.#persistSessionMessageIfMissing(message, promptGeneration);
 	}
 
 	/**
@@ -7419,7 +7537,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return false;
 		}
 		for (const index of plan.toPersist) {
-			this.#persistSessionMessageIfMissing(turnMessages[index]);
+			await this.#persistSessionMessageIfMissing(turnMessages[index]);
 		}
 		return true;
 	}

@@ -1190,6 +1190,7 @@ interface SessionLease {
 }
 
 const sessionLeases = new Map<string, SessionLease>();
+const unverifiedSessionRelease = () => {};
 
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 
@@ -2332,7 +2333,7 @@ export class FileSessionStorage implements SessionStorage {
 			} catch (err) {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
 				if (draftCwd !== undefined) throw err;
-				return () => {};
+				return unverifiedSessionRelease;
 			} finally {
 				moveLock?.release();
 			}
@@ -2373,6 +2374,17 @@ export class FileSessionStorage implements SessionStorage {
 		const sessionId = readSessionHeaderIdSync(sessionPath);
 		if (sessionId === undefined || sessionLeases.has(sessionId)) return false;
 		return isSessionLeaseHeld(sessionId) === true;
+	}
+
+	/** A fail-open journal claim is not an ownership fence for remote capture writes. */
+	hasVerifiedCaptureWriter(sessionId: string, sessionPath: string, release: () => void): boolean {
+		const held = sessionLeases.get(sessionId);
+		return (
+			release !== unverifiedSessionRelease &&
+			held?.writers === 1 &&
+			held.writerPath !== undefined &&
+			isSameJournalFile(held.writerPath, sessionPath)
+		);
 	}
 
 	retargetWriterClaim(sessionId: string, sessionPath: string): void {

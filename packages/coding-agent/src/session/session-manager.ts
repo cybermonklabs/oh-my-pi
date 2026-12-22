@@ -1825,6 +1825,7 @@ export class SessionManager {
 		this.#entriesGeneration++;
 	}
 	#index = new SessionEntryIndex();
+	#branchSelectionVersion = 0;
 	/**
 	 * Whether entries before the context cut move to a {@link ColdEntryStore}.
 	 * Every persisted manager does; an in-memory one, or one opened with
@@ -8600,6 +8601,7 @@ export class SessionManager {
 		// the active branch, as the in-memory contract requires.
 		this.#index.detachBranchView();
 		this.#recordEntry(entry);
+		if (options?.preserveActiveLeaf === false) this.#branchSelectionVersion++;
 		return entry.id;
 	}
 
@@ -8953,6 +8955,11 @@ export class SessionManager {
 		return this.#index.leafId();
 	}
 
+	/** Changes when the caller selects another branch, not when it appends a row. */
+	getBranchSelectionVersion(): number {
+		return this.#branchSelectionVersion;
+	}
+
 	getLeafEntry(): SessionEntry | undefined {
 		return this.#index.leafEntry();
 	}
@@ -9138,6 +9145,40 @@ export class SessionManager {
 		return this.#header;
 	}
 
+	async stopRequestCapture(
+		sessionId: string,
+		reason: NonNullable<SessionHeader["requestCaptureStop"]>,
+	): Promise<void> {
+		if (this.#header.id !== sessionId || this.#header.requestCaptureStop) return;
+		this.#header.requestCaptureStop = reason;
+		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+		this.#rewriteRequired = true;
+		await this.#rewriteAtomically();
+	}
+
+	holdsRequestCaptureLease(sessionId: string): boolean {
+		const claim = this.#sessionClaim;
+		if (this.#sessionId !== sessionId || claim?.sessionId !== sessionId || !claim.release) return false;
+		if (this.#storage instanceof FileSessionStorage) {
+			return (
+				this.#sessionFile !== undefined &&
+				this.#storage.hasVerifiedCaptureWriter(sessionId, this.#sessionFile, claim.release)
+			);
+		}
+		return !this.#storage.sessionClaimLost?.(this.#leaseId());
+	}
+
+	async pinRequestCaptureDestination(sessionId: string, destination: string): Promise<boolean> {
+		if (this.#sessionId !== sessionId || !this.holdsRequestCaptureLease(sessionId)) return false;
+		if (this.#header.requestCaptureDestination) return this.#header.requestCaptureDestination === destination;
+		this.#header.requestCaptureDestination = destination;
+		if (this.#shouldHaveSessionFile()) {
+			this.#rewriteRequired = true;
+			await this.#rewriteAtomically();
+		}
+		return this.holdsRequestCaptureLease(sessionId);
+	}
+
 	static getInheritedProviderPromptCacheKey(header: SessionHeader | undefined): string | undefined {
 		return header?.taskPromptCacheKey !== undefined ? undefined : (header?.providerPromptCacheKey ?? header?.id);
 	}
@@ -9241,12 +9282,14 @@ export class SessionManager {
 	branch(branchFromId: string): void {
 		if (!this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 		this.#branchNavigationRevision++;
+		if (this.#index.leafId() !== branchFromId) this.#branchSelectionVersion++;
 		this.#setLeaf(branchFromId);
 	}
 
 	/** Reset the leaf to null so the next append creates a new root entry. */
 	resetLeaf(): void {
 		this.#branchNavigationRevision++;
+		if (this.#index.leafId() !== null) this.#branchSelectionVersion++;
 		this.#setLeaf(null);
 	}
 

@@ -25,6 +25,7 @@ import type {
 	AssistantMessageEventStream,
 	Context,
 	CredentialDisabledEvent,
+	DispatchHold,
 	Message,
 	Model,
 	ProviderSessionState,
@@ -329,6 +330,7 @@ import {
 	type SystemPromptRebuilder,
 	standbyTools,
 } from "./session/session-tools";
+import { pendingRequestCaptures, ProviderRequestCaptureTurn } from "./session/provider-request-capture";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import {
 	CacheWarmer,
@@ -473,6 +475,8 @@ import { cfgToolsFormat } from "./session/context-settings";
 import { cfgAutolearnEnabled, cfgAutolearnMaxTurns } from "./autolearn/settings";
 import { cfgBrowserEnabled } from "./tools/browser/settings";
 import {
+	cfgCaptureProviderRequests,
+	cfgProviderCaptureDestination,
 	cfgDefaultThinkingLevel,
 	cfgEncourageEdits,
 	cfgExternalThinking,
@@ -5959,6 +5963,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
 		/** Main request identity, captured independently of setting changes while its response streams. */
 		let mainRequest: { provider: string; cacheModelKey: string; dispatched: boolean } | undefined;
+		let requestCaptureTurn: ProviderRequestCaptureTurn | undefined;
 		let convertedImagePlaceholder: string | null = null;
 		let mainRequestImagePlaceholder: string | null = null;
 
@@ -5999,6 +6004,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequest = undefined;
+				requestCaptureTurn = undefined;
 				options.assertDispatchModel?.(streamModel);
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
@@ -6040,23 +6046,38 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				mainRequest = request;
 				mainRequestImagePlaceholder = convertedImagePlaceholder;
 				const loopHold = merged.beforeDispatch;
+				const captureSettings = requestSettings();
+				const optIn = cfgCaptureProviderRequests.provenance(captureSettings);
+				const destinationSource = cfgProviderCaptureDestination.provenance(captureSettings);
+				const destination =
+					destinationSource === "global" || destinationSource === "overlay"
+						? cfgProviderCaptureDestination.get(captureSettings)
+						: undefined;
+				const capture =
+					(optIn === "global" || optIn === "overlay") && cfgCaptureProviderRequests.get(captureSettings)
+						? new ProviderRequestCaptureTurn(sessionManager, destination ?? "")
+						: undefined;
+				requestCaptureTurn = capture;
 				const markDispatched = () => {
+					capture?.beginAttempt();
 					loopHold?.onDispatch?.();
 					request.dispatched = true;
 					session.markPromptCacheDispatched(context);
 					session.markPrimaryCallDispatched();
 					session.recordDispatchedSystemPrompt(streamModel, context);
 				};
-				const beforeDispatch = loopHold
+				const beforeDispatch: DispatchHold = loopHold
 					? Object.assign(() => loopHold(), { isClosed: loopHold.isClosed, onDispatch: markDispatched })
 					: Object.assign(() => {}, { onDispatch: markDispatched });
 				const openAIResponsesPrefix = session.openAIResponsesPrefix(streamModel, context);
-				const stream = primaryStreamFn(streamModel, context, {
+				const wireOptions: SimpleStreamOptions = {
 					...merged,
 					beforeDispatch,
 					openAIResponsesPrefix,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
-				});
+				};
+				if (capture) beforeDispatch.onWireRequest = capture.observe;
+				const stream = primaryStreamFn(streamModel, context, wireOptions);
 				// A request that waited for a provider slot is checked again when it goes out.
 				if (stream instanceof Promise) {
 					stream.catch(error => {
@@ -6149,6 +6170,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// the key its own requests go out under.
 		agent.subscribe(event => {
 			if (event.type === "message_end" && event.message.role === "assistant" && mainRequest !== undefined) {
+				if (requestCaptureTurn) {
+					pendingRequestCaptures.set(event.message, requestCaptureTurn);
+					requestCaptureTurn = undefined;
+				}
 				const issued = event.message as typeof event.message & {
 					[kUsageLimitRequestProvider]?: string;
 					[kRequestImagePlaceholder]?: string | null;
@@ -6163,6 +6188,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			} else if (event.type === "turn_end" || event.type === "agent_end") {
 				mainRequest = undefined;
+				requestCaptureTurn = undefined;
 			}
 		});
 		// Catalog rows carry the registry settings' extended-window opt-ins; this

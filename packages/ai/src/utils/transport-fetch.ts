@@ -3,7 +3,7 @@ import { assertModelCallAllowed } from "../model-call-guard";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, DispatchHold, FetchImpl, Model, TransportWrapper } from "../types";
-import { dispatchWhenOpen, notifyRequestDispatched } from "./dispatch-hold";
+import { dispatchWhenOpen, notifyRequestDispatched, observeWireRequest } from "./dispatch-hold";
 import { preResponseGuard } from "./idle-iterator";
 
 // Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
@@ -266,7 +266,11 @@ function buildTransportFetch(
 				const holdCount = holds.length;
 				const pending = wireFetch(input, wireInit);
 				if (method === "POST" && observeDispatch) {
-					notifyRequestDispatched(holds.length === holdCount ? holds : holds.slice(0, holdCount));
+					const dispatched = holds.length === holdCount ? holds : holds.slice(0, holdCount);
+					notifyRequestDispatched(dispatched);
+					if (holdCount > 0) {
+						observeWireRequest(dispatched, "http", model, input, wireInit?.headers, wireInit?.body);
+					}
 				}
 				return pending;
 			},
