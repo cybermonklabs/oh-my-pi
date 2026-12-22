@@ -48,8 +48,8 @@ describe("--provider with a model the startup catalog lacks", () => {
 	});
 });
 
-// A colon inside an id (`auto:eea`, a gateway's region rule) is not a thinking suffix, so an
-// extension-registered id that has one defers too. A real thinking suffix still fails here.
+// An id may contain a literal colon, or end in a recognized thinking level.
+// A suffix miss can consult configured discovery, but does not defer to an unknown extension.
 describe("--model with a colon in a model id the startup catalog lacks", () => {
 	const tempDir = TempDir.createSync("@pi-cli-colon-deferral-");
 	const authStorage = createInMemoryAuthStorage();
@@ -80,7 +80,7 @@ describe("--model with a colon in a model id the startup catalog lacks", () => {
 		expect(options.modelPattern).toBe("proxy/auto:eea");
 	});
 
-	test("still fails at once on an unknown id with a thinking suffix", async () => {
+	test("does not defer a suffixed id to an unknown extension", async () => {
 		await expect(build(["--model", "ext-gateway/unknown-model:high"])).rejects.toThrow("exited with 1");
 	});
 });
@@ -166,3 +166,108 @@ async function readUntil(stream: ReadableStream<Uint8Array>, needle: string): Pr
 	}
 	return text;
 }
+
+test.each([
+	{
+		label: "serves the listed id at high thinking",
+		selector: "gpt-cold-suffix-fixture",
+		listedIds: ["gpt-cold-suffix-fixture"],
+		wireIds: ["gpt-cold-suffix-fixture"],
+		effort: "high",
+	},
+	{
+		label: "serves a wire id with its provider prefix",
+		selector: "gpt-6.3-astra",
+		listedIds: ["openai/gpt-6.3-astra"],
+		wireIds: ["gpt-6.3-astra", "openai/gpt-6.3-astra"],
+		effort: "high",
+	},
+	{
+		label: "prefers a literal id ending in a thinking level",
+		selector: "gpt-cold-suffix-fixture",
+		listedIds: ["gpt-cold-suffix-fixture", "gpt-cold-suffix-fixture:high"],
+		wireIds: ["gpt-cold-suffix-fixture:high"],
+		effort: "low",
+	},
+	{
+		label: "does not serve a similar listed id",
+		selector: "gpt-cold-suffix",
+		listedIds: ["gpt-cold-suffix-fixture"],
+		wireIds: [],
+	},
+])(
+	"cold suffixed selector $label",
+	async ({ selector, listedIds, wireIds, effort }) => {
+		using home = TempDir.createSync("@pi-cli-cold-suffix-");
+		const requests: { model: unknown; effort: unknown }[] = [];
+		let lists = 0;
+		using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(req) {
+				switch (new URL(req.url).pathname) {
+					case "/v1/models":
+						lists++;
+						return Response.json({
+							object: "list",
+							data: listedIds.map(id => ({
+								id,
+								object: "model",
+								owned_by: "openai",
+								reasoning: true,
+								max_input_tokens: 100000,
+								max_output_tokens: 4096,
+							})),
+						});
+					case "/v1/responses": {
+						const body = await req.json();
+						const record = body !== null && typeof body === "object" ? body : {};
+						const reasoning = "reasoning" in record ? record.reasoning : undefined;
+						requests.push({
+							model: "model" in record ? record.model : undefined,
+							effort:
+								reasoning && typeof reasoning === "object" && "effort" in reasoning
+									? reasoning.effort
+									: undefined,
+						});
+						return Response.json(
+							{ error: { message: "stand-in recorded the request", type: "invalid_request_error" } },
+							{ status: 400 },
+						);
+					}
+					default:
+						return new Response(null, { status: 404 });
+				}
+			},
+		});
+		await Bun.write(
+			home.join(".omp", "agent", "models.yml"),
+			`providers:\n  openai:\n    baseUrl: ${server.url}v1\n    apiKey: test-key\n`,
+		);
+		await Bun.write(home.join(".omp", "agent", "config.yml"), "defaultThinkingLevel: low\n");
+		const proc = spawnPrintCli(home.path(), ["--model", `openai/${selector}:high`, "hi"], {
+			PI_CODING_AGENT_DIR: home.join(".omp", "agent"),
+			NO_PROXY: "127.0.0.1",
+			HTTP_PROXY: "",
+			HTTPS_PROXY: "",
+			// The registry disables all HTTP in test runtime, including loopback.
+			PI_TEST_RUNTIME: "0",
+		});
+		const [code, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+		expect(lists, stderr).toBeGreaterThan(0);
+		expect(code).toBe(1); // Not found, or the deliberate stand-in response.
+		if (wireIds.length > 0) {
+			const request = requests.at(-1);
+			expect(request?.effort).toBe(effort);
+			expect(
+				wireIds.some(id => id === request?.model),
+				`wire ID: ${String(request?.model)}`,
+			).toBe(true);
+			expect(stderr).toContain("stand-in recorded the request");
+		} else {
+			expect(requests).toEqual([]);
+			expect(stderr).toContain('Model "openai/gpt-cold-suffix:high" not found');
+		}
+	},
+	60_000,
+);
