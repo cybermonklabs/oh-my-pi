@@ -1,8 +1,10 @@
 /**
- * Conformance adapter between a real AgentSession and the refusal-hold model (copied byte-identical under
- * `../refusal-hold-model`). The session is driven only through its public API; each product
- * observation is mapped to one model event and checked as it happens. Provider payloads are read from what the scripted
- * provider received, after pi-ai's wire normalization, never from the session's assembly or from the model.
+ * Conformance adapter between a real AgentSession and the refusal-hold model under `../refusal-hold-model`, which is
+ * the sealed model with three changes that alter no behavior: one comment in `refusal-hold-model.ts`, and in
+ * `reset-observation.ts` and `usage-provenance.ts` a named parameter type in place of one derived from a function's
+ * return type. The session is driven only through its public API; each product observation is mapped to one model
+ * event and checked as it happens. Provider payloads are read from what the scripted provider received, after pi-ai's
+ * wire normalization, never from the session's assembly or from the model.
  */
 import { vi } from "bun:test";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -223,10 +225,10 @@ export const resetMoves = [
 ] as const;
 export type ResetMove = (typeof resetMoves)[number];
 /**
- * The driven call kinds: the model's, `rewind-abort` for `abortForRewind` called alone, outside
- * `withRewind` (selector-controller.ts 1687, the Esc restore of an unstarted turn with no user request), `dispose` for the
- * dispose move, and the kinds of the public calls refused after dispose's onset that no earlier kind names, each named
- * after its API.
+ * The driven call kinds: the model's, `rewind-abort` for `abortForRewind` called alone, outside `withRewind`
+ * (`SelectorController.restoreUnstartedTurn`, the Esc restore of an unstarted turn with no user request), `dispose`
+ * for the dispose move, and the kinds of the public calls refused after dispose's onset that no earlier kind names,
+ * each named after its API.
  */
 type CallKind = DrivenCallKind | "rewind-abort" | "dispose" | RefusedCallKind;
 /** A settlement's outcome: the Agent's, or `direct` for input the loop emits without holding it. */
@@ -363,7 +365,8 @@ type EntryPath = "direct" | "queued" | "kept";
  * random walks (not offered by the exhaustive generator): vibe or plan mode on (`setVibeModeState`, `setPlanModeState`
  * with a plan file that does not exist; the mode context every later prompt carries) and off (`vibe-exit`,
  * `plan-exit`, which drop every copy), one prompt's memory-recall notice (the system-prompt preparation's
- * `memoryNotice`, forced the way the product's own suite does, agent-session-refusal-hold.test.ts:1875-1883), and an
+ * `memoryNotice`, forced the way the product's own suite does in "keeps a prompt's notices for its own turn when a side
+ * call is refused during the prompt's setup"), and an
  * unfinished todo (`setTodoPhases`), which with enough edits in the run makes the mid-run todo nudge due (needs
  * {@link ConformanceOptions.producerTools}).
  */
@@ -404,8 +407,9 @@ export const EXTENSION_ENTRY_TYPE = "conformance-extension-entry";
 /**
  * Custom types of journal rows that name no item, output or marker and are no input the session tags: the classifier
  * refusal's report entry (provider-refusal.ts), the committed system-prompt head
- * (agent-session.ts 9373), the exit diagnostics' tool start, session activation and the session exit dispose writes at
- * its onset (exit-diagnostics.ts; agent-session.ts 5972-6003), and the test extension's own state entry. Any other such
+ * (`AgentSession.#persistFoldedHead`), the exit diagnostics' tool start, session activation and the session exit
+ * dispose writes at its onset (exit-diagnostics.ts; `AgentSession.#recordToolExecutionStart`, `#recordSessionExit`),
+ * and the test extension's own state entry. Any other such
  * row fails the run as HARNESS.
  */
 const BACKGROUND_CUSTOM_TYPES = new Set<string>([
@@ -417,9 +421,9 @@ const BACKGROUND_CUSTOM_TYPES = new Set<string>([
 	EXTENSION_ENTRY_TYPE,
 ]);
 /**
- * The Agent's hold marks on an input message, registered symbols it does not export (agent.ts 114, 121; the session's
- * own copies, agent-session.ts 1177, 1193): derived input of its request, and input whose refusal or abort gives it
- * back to its owner.
+ * The Agent's hold marks on an input message, registered symbols it does not export (agent.ts `DERIVED_INPUT`,
+ * `UNACCEPTED_RETURN`; the session keeps its own copies under the same names): derived input of its request, and
+ * input whose refusal or abort gives it back to its owner.
  */
 const DERIVED_INPUT = Symbol.for("@oh-my-pi/pi-agent-core/derived-input");
 const UNACCEPTED_RETURN = Symbol.for("@oh-my-pi/pi-agent-core/unaccepted-return");
@@ -560,7 +564,7 @@ type TerminalOutcome = Extract<TerminalRecord, { role: "assistant" }>["outcome"]
 /** A dropped input's phase: one, or the candidates when its sink cannot tell the drop sites apart. */
 type DropPhases = NonNullable<Extract<Event, { type: "input-result" }>["dropPhase"]>;
 /**
- * The tool call ID a stale-result note names (transform-messages.ts 1817): pi-ai rewrites a tool result whose call a
+ * The tool call ID a stale-result note names (`transformMessages`): pi-ai rewrites a tool result whose call a
  * rebuild dropped as this synthetic user note.
  */
 const STALE_NOTE_ID = /^<stale-tool-result [^>]*\bid="([^"]*)"/;
@@ -670,7 +674,7 @@ function replyRequest(message: { role: string }): string | undefined {
 
 /**
  * An assistant record's content flags, read from the saved message (`nonToolContent`: a block the rebuild's tool-call
- * strip keeps whatever the pairing, session-context.ts 1034-1055).
+ * strip keeps whatever the pairing, session-context.ts `buildBranchContext`).
  */
 function contentFlags(message: AssistantMessage): { text: boolean; meaningful: boolean; nonToolContent: boolean } {
 	return {
@@ -682,8 +686,8 @@ function contentFlags(message: AssistantMessage): { text: boolean; meaningful: b
 
 /**
  * The fake provider's reply timestamps: strictly increasing, so no two replies share a persistence key
- * (turn-persistence.ts 41-50), unstamped (even) requests included, where only the timestamp, model and stop reason tell
- * two replies apart.
+ * (`sessionMessagePersistenceKey`), unstamped (even) requests included, where only the timestamp, model and stop
+ * reason tell two replies apart.
  */
 const replyClock = { last: 0 };
 
@@ -713,7 +717,7 @@ function reply(
 
 /** The session's own bound on a refusal report's write; past it, the journal tail goes on without the file. */
 const REFUSAL_REPORT_TIMEOUT_MS = 3_000;
-/** The product's dispose drain bound (`POST_PROMPT_DRAIN_TIMEOUT_MS`, agent-session.ts 828). */
+/** The product's dispose drain bound (agent-session.ts `POST_PROMPT_DRAIN_TIMEOUT_MS`). */
 const DRAIN_BOUND_MS = 5_000;
 /** The custom type of the custom messages the refused sends and deferred messages carry. */
 const REFUSED_CUSTOM = "oracle-refused";
@@ -727,7 +731,7 @@ const PREPARED_TEXT: Record<PreparedRoute, string> = {
 	"user-wake": "User-authored wake",
 };
 const PREPARED_CUSTOM = "oracle-prepared";
-/** A 1x1 PNG, the product suite's own (agent-session-refusal-hold.test.ts 104-108). */
+/** A 1x1 PNG, the product suite's own (agent-session-refusal-hold.test.ts `PNG`). */
 const PREPARED_IMAGE: ImageContent = {
 	type: "image",
 	mimeType: "image/png",
@@ -746,7 +750,8 @@ const probeTool: AgentTool = {
 const TOOL_CONTEXT = "Tool context from the context probe";
 /**
  * A tool whose execution reports passive context through its tool context (`addAdditionalContext`, agent-loop.ts
- * 4356-4358), which the loop sends after the batch's results as a developer message (`createAdditionalContextMessage`).
+ * `executeToolCalls`), which the loop sends after the batch's results as a developer message
+ * (`createAdditionalContextMessage`).
  */
 const contextProbeTool: AgentTool = {
 	name: "context",
@@ -798,8 +803,9 @@ interface ProviderCall {
 	open: AssistantMessage | undefined;
 	/**
 	 * The provider response ID every message of an odd-numbered request carries, so both forms of the session's
-	 * persistence key stay covered (turn-persistence.ts 29-50). The loop's aborted reply copies the
-	 * streamed partial by value (agent-loop.ts 3518, 3389, 631), so a disconnected save names a stamped call by it.
+	 * persistence key stay covered (`sessionMessagePersistenceKey`). The loop's aborted reply copies the
+	 * streamed partial by value (agent-loop.ts `emitAbortedAssistantMessage`, `retainCompletedToolCalls`,
+	 * `snapshotAssistantMessage`), so a disconnected save names a stamped call by it.
 	 */
 	responseId: string | undefined;
 	/** The disconnect ({@link Conformance.#disconnects}) during which an abort ended this call, if any. */
@@ -854,7 +860,7 @@ interface RunView {
 	heldBySettlement: Set<string>;
 	/**
 	 * Input the loop recorded `direct` after the run's terminal refusal: no settlement held it and
-	 * the refusal came before it, so the run's end withholds it (agent-session.ts 7077, `#withholdRefusedPromptInput`).
+	 * the refusal came before it, so the run's end withholds it (`AgentSession.#withholdRefusedPromptInput`).
 	 */
 	directAfterRefusal: Set<string>;
 	/** Product transcript length when the run started. */
@@ -996,8 +1002,8 @@ function chainOf(frames: readonly Frame[]): string {
 }
 
 /**
- * A latch write's source: the model's, and `navigate-keep`: navigateTree setting back a
- * latch that was set before its reset's clear (agent-session.ts about 21668), on every host.
+ * A latch write's source: the model's, and `navigate-keep`: `AgentSession.navigateTree` setting back a
+ * latch that was set before its reset's clear, on every host.
  */
 type LatchSource = NonNullable<Extract<Event, { type: "wake-gate" }>["source"]> | "navigate-keep";
 type AutoTrigger = "compaction" | "interrupted-resume";
@@ -1093,7 +1099,7 @@ export function restoredIds(before: readonly string[], after: readonly string[])
  * open provider call or a parked pass (a run that terminated is no longer open). A driven call in its setup and a
  * background side operation that has not parked are pending, and at a boundary when one stands. A deferred redraw a
  * scheduler logged and the session has not sent is pending whatever stands: its save tail awaits nothing the harness
- * holds (agent-session.ts 6250-6260, 6532, 6955-6967). So is a dispose that has not settled, unless a named row holds it
+ * holds (`AgentSession.#requestTranscriptRedraw`). So is a dispose that has not settled, unless a named row holds it
  * paused: nothing in it waits on the harness, so the quiet point after it is its settlement.
  */
 export interface ReadinessState {
@@ -1189,8 +1195,8 @@ const callScope = new AsyncLocalStorage<DrivenCall>();
 const acceptScope = new AsyncLocalStorage<string>();
 
 /**
- * Each session's own SessionAdvisors (agent-session.ts 4278) with the conformance hook that reports its latch writes:
- * the prototype wraps act only for a registered instance.
+ * Each session's own SessionAdvisors (`AgentSession.#advisors`) with the conformance hook that reports its latch
+ * writes: the prototype wraps act only for a registered instance.
  */
 const latchOwners = new WeakMap<object, (kind: "set" | "reset", value: boolean) => void>();
 let latchRestore: (() => void) | undefined;
@@ -1274,8 +1280,8 @@ interface SideOp {
 	parked?: { request: string; stream: AssistantMessageEventStream; context: string[] };
 	/**
 	 * Its side requests the fake provider settled that no `model_usage` row named yet, in settle order: the session
-	 * journals a request's usage right after it reads that request's settled stream (agent-session.ts 20343-20345,
-	 * 21753-21759; session-maintenance.ts 5195-5204; compaction/handoff.ts 196-200).
+	 * journals a request's usage right after it reads that request's settled stream (`AgentSession.#runEphemeralTurn`,
+	 * `AgentSession.navigateTree`, `SessionMaintenance.#compactWithFallbackModel`, `SessionHandoff.generateDocument`).
 	 */
 	settled: string[];
 	/** Dispose's onset came before the compaction's own start: its deferred reports carry it. */
@@ -1324,6 +1330,13 @@ export interface ConformanceOptions {
 	producerTools?: boolean;
 }
 
+/** A held refusal report write ({@link Conformance.holdNextReportWrite}). */
+export interface ReportWriteHold {
+	writing: Promise<void>;
+	release: () => void;
+	span: () => { reached?: number; released?: number };
+}
+
 /**
  * One schedule's session, provider, observation seams and model state. Every public call the schedule makes goes
  * through {@link perform}; every product observation becomes at most one model event, applied at once.
@@ -1368,7 +1381,7 @@ export class Conformance {
 	readonly #calls: ProviderCall[] = [];
 	/**
 	 * Requests the schedule's `fail` answer ended, until the Agent's error turn: the Agent settles the request's held
-	 * input at that turn's first event (agent.ts 3313), so the failed `request-end` follows.
+	 * input at that turn's first event (`Agent.#runLoop`), so the failed `request-end` follows.
 	 */
 	readonly #failedEnds: ProviderCall[] = [];
 	readonly #log: ((line: string) => void) | undefined;
@@ -1398,7 +1411,7 @@ export class Conformance {
 	readonly #heldInPlace = new Set<string>();
 	/**
 	 * Built boundary records the loop discarded under the run's refusal: the session gives them back held to their source
-	 * (agent-session.ts 3842-3850, `#returnDrainedAsides`), so they reach the transcript only with an accepted carrier.
+	 * (`AgentSession.#returnDrainedAsides`), so they reach the transcript only with an accepted carrier.
 	 */
 	readonly #heldAsides = new Set<string>();
 	/** The text each user-text entry was sent with: the product's raw text, which queue edits match. */
@@ -1602,7 +1615,7 @@ export class Conformance {
 	 */
 	#pendingResume: { id: string; generation: number } | undefined;
 	/**
-	 * Post-compaction continuations the session scheduled (`#scheduleCompactionContinuation`, agent-session.ts 8398) and
+	 * Post-compaction continuations the session scheduled (`AgentSession.#scheduleCompactionContinuation`) and
 	 * has not built yet, oldest first, with their trigger; and the one built, with its fresh identity and the eager
 	 * nudges built for it, until the session prompts with it.
 	 */
@@ -1687,9 +1700,9 @@ export class Conformance {
 	/** Refused calls in flight ({@link #refusedCall}). */
 	readonly #refusedCalls: RefusedCapture[] = [];
 	#nextRefused = 1;
-	/** The session send the test extension's `sendMessage` made last (`trackExtensionSend`, runtime-init.ts 81). */
+	/** The session send the test extension's `sendMessage` made last (runtime-init.ts `trackExtensionSend`). */
 	#extensionSend: Promise<unknown> | undefined;
-	/** The send failures the extension host reported (`reportSendError`, runtime-init.ts 105-107), in order. */
+	/** The send failures the extension host reported (runtime-init.ts `reportSendError`), in order. */
 	readonly sendErrors: { action: string; error: Error }[] = [];
 	/** The next tracked tool execution waits on this hold ({@link holdNextToolExecution}). */
 	#toolHold:
@@ -1723,8 +1736,8 @@ export class Conformance {
 				return hook(signal, context, onRefusal);
 			});
 		});
-		// The session subscribes its `#handleAgentEvent` to the Agent in its constructor (agent-session.ts 4522), a stable
-		// function object: a later subscribe of that listener is the reconnect (9687) and the unsubscribe returned for it
+		// The session subscribes its `#handleAgentEvent` to the Agent in its constructor, a stable function object: a
+		// later subscribe of that listener is the reconnect (`#reconnectToAgent`) and the unsubscribe returned for it
 		// the disconnect. Other listeners (the SDK's, advisors', the adapter's own) pass through. A failed switch restores
 		// the session before this reconnect and a queued drain may claim right after it, so its rollback reset goes here.
 		const subscribe = Agent.prototype.subscribe;
@@ -1801,17 +1814,18 @@ export class Conformance {
 	}
 
 	/**
-	 * The session's own `agent_pause` or `agent_end` (agent-session.ts 8691-8701, 8774-8775): it follows the turn
-	 * assignment of every heard loop that ended before it (7514), reported as `turn-settlement{assigned}`. A transition
-	 * that closes such a loop silently reports it at its `transcript-reset` instead.
+	 * The session's own `agent_pause` or `agent_end` (`AgentSession.#pauseLoop`, `#notifyExtensionsLoopEnd`): it follows
+	 * the turn assignment of every heard loop that ended before it (`#processAgentEvent`), reported as
+	 * `turn-settlement{assigned}`. A transition that closes such a loop silently reports it at its `transcript-reset`
+	 * instead.
 	 */
 	#settleTurns(): void {
 		for (const assigned of this.#settlements.splice(0)) this.#apply({ type: "turn-settlement", assigned });
 	}
 
 	/**
-	 * Binds the latch seams to the session's own SessionAdvisors (agent-session.ts 4278), read once through the public
-	 * `advisorCatchup` getter, which reaches it synchronously; the prototype wraps act for that instance only.
+	 * Binds the latch seams to the session's own SessionAdvisors (`AgentSession.#advisors`), read once through the
+	 * public `advisorCatchup` getter, which reaches it synchronously; the prototype wraps act for that instance only.
 	 */
 	#bindAdvisors(): void {
 		const proto = SessionAdvisors.prototype;
@@ -1858,7 +1872,7 @@ export class Conformance {
 	}
 
 	static async #runSelfTest(): Promise<string | undefined> {
-		// `createExtensionSession` names its one inline extension so (t-agent-session-7.ts 116).
+		// `createExtensionSession` names its one inline extension so.
 		const expected = ["test-extension"];
 		const extensions = await Conformance.#selfTestScenario([], c => {
 			const loaded = c.session.extensionRunner?.getLoadedExtensions().map(extension => extension.path) ?? [];
@@ -1909,9 +1923,9 @@ export class Conformance {
 	}
 
 	/**
-	 * The persistence-key assertion on constructed replies, with no session: two records
-	 * with one key and different content pass, as the product saves both (agent-session.ts 6343-6364); a planted twin
-	 * with the same key and the same content fails the run as HARNESS.
+	 * The persistence-key assertion on constructed replies, with no session: two records with one key and different
+	 * content pass, as the product saves both (`AgentSession.#sessionMessageAlreadyPersisted`); a planted twin with the
+	 * same key and the same content fails the run as HARNESS.
 	 */
 	static #persistenceKeyCheck(): string | undefined {
 		const conformance = new Conformance();
@@ -2022,7 +2036,7 @@ export class Conformance {
 						return context;
 					},
 					// A tool's context carries the loop's passive-context sink, as the SDK's session gives it (sdk.ts
-					// 4441-4458); the harness builds its Agent without one.
+					// `createAgentSessionScoped`); the harness builds its Agent without one.
 					getToolContext: toolCall =>
 						new ToolContextStore(() => ({
 							sessionManager: conformance.session.sessionManager,
@@ -2041,7 +2055,7 @@ export class Conformance {
 					sideStreamFn: conformance.#side,
 					sideTools: { names: () => ["probe"], create: () => ({ tools: [probeTool] }) },
 					// With no registry, the first head fold after a committed reset rebuilds the Agent's tools from an
-					// empty one (session-tools.ts 2420, 1959-1962, 2074-2077); the registry keeps them.
+					// empty one (`SessionTools.reconcileHead`, `#applyActiveToolsByName`); the registry keeps them.
 					toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 					...(options.producerTools ? { getEvalPreludes: () => [ORACLE_PRELUDE] } : {}),
 				},
@@ -2054,7 +2068,8 @@ export class Conformance {
 		if (conformance.session.isSpotlightCompactionAvailable())
 			conformance.#fail("HARNESS", "spotlight compaction is available despite the pinned setting");
 		conformance.#bindAdvisors();
-		// The extension actions print mode binds (runtime-init.ts 58-219): the test extension's `appendEntry` among them.
+		// The extension actions print mode binds (runtime-init.ts `initializeExtensions`): the test extension's
+		// `appendEntry` among them.
 		// The host's send observer and error report show what a send through the extension did.
 		await initializeExtensions(conformance.session, {
 			reportSendError: (action, error) => {
@@ -2073,8 +2088,8 @@ export class Conformance {
 		conformance.#installSeams();
 		conformance.session.setPromptDropped(prompt => conformance.#onPromptDropped(prompt));
 		// Message events come as the session forwards them, after its own handling (it stamps an abort's error ID and
-		// queues the save first, agent-session.ts 6923-7068): a reconnect re-adds the session's Agent listener after the
-		// adapter's, so the Agent's own order would differ from then on.
+		// queues the save first, `AgentSession.#trackAgentEvent`, `#processAgentEvent`): a reconnect re-adds the
+		// session's Agent listener after the adapter's, so the Agent's own order would differ from then on.
 		conformance.session.subscribe(event => {
 			if (event.type === "message_end") {
 				// The session queued this message's save before forwarding it: an entry appended now precedes the save.
@@ -2094,8 +2109,8 @@ export class Conformance {
 	/**
 	 * The test extension's `session_stop` answer: once armed, a continuation with a fresh marked source, which the session
 	 * queues as hidden next-turn input without authority (`customType: "session-stop-continuation"`,
-	 * agent-session.ts:8325-8335): `hidden-queue`, which creates no item. The session discards any answer to a stop whose
-	 * reply is a refusal (agent-session.ts:8306-8308), so the extension answers only other stops; otherwise the adapter
+	 * `AgentSession.#emitSessionStopEvent`): `hidden-queue`, which creates no item. The session discards any answer to a
+	 * stop whose reply is a refusal (same method), so the extension answers only other stops; otherwise the adapter
 	 * would report a source the product never queued.
 	 */
 	#onSessionStop(last: unknown): { continue: true; additionalContext: string } | undefined {
@@ -2241,9 +2256,10 @@ export class Conformance {
 
 	/**
 	 * A prompt whose messages carry pending next-turn sources took them in its setup (the hidden turn,
-	 * agent-session.ts:15383-15410, or a prompt's own take, 14013): `hidden-take` gives each a fresh claim identity, under
-	 * which its marker is read from then on. An explicit prompt owns what it takes; any other prompt takes them as input
-	 * of its own. `markers` are the prompt's raw content markers.
+	 * `AgentSession.#promptQueuedHiddenNextTurnMessages`, or a prompt's own take in `#promptWithMessage`):
+	 * `hidden-take` gives each a fresh claim identity, under which its marker is read from then on. An explicit prompt
+	 * owns what it takes; any other prompt takes them as input of its own. `markers` are the prompt's raw content
+	 * markers.
 	 */
 	#takeHidden(markers: readonly string[]): void {
 		const taken = this.#hiddenPending.filter(id => markers.includes(id));
@@ -2410,7 +2426,7 @@ export class Conformance {
 		const leftFile = this.session.sessionFile;
 		if (exchanges) this.#reportSessionFile();
 		this.#cancels++;
-		// A left session parks its records withheld and never carried (agent-session.ts:10118-10125).
+		// A left session parks its records withheld and never carried (`AgentSession.#exchangeHeldRecords`).
 		const held = [...before].filter(id => this.#withholdEmitted.has(id) && !this.#accepted.has(id));
 		const switchTarget = kind === "switch" ? this.#leftFiles.pop() : undefined;
 		let committed: boolean;
@@ -2494,8 +2510,8 @@ export class Conformance {
 	}
 
 	/**
-	 * A branch summary aborted after its op opened (navigateTree's aborted exits, agent-session.ts 21732-21734 and
-	 * 21765-21767): each of its requests was reported where it started, and the op closes with the phase
+	 * A branch summary aborted after its op opened (the two aborted exits of `AgentSession.navigateTree`): each of its
+	 * requests was reported where it started, and the op closes with the phase
 	 * of what aborted it first, with no message since the product gives none. Any
 	 * other summary that ends without a tree write is reported as before.
 	 */
@@ -2825,7 +2841,10 @@ export class Conformance {
 		return undefined;
 	}
 
-	/** Every `session.abort` drops the session's pending session-stop continuations (agent-session.ts:8101-8106). */
+	/**
+	 * Every `session.abort` drops the session's pending session-stop continuations
+	 * (`#clearPendingSessionStopContinuations`).
+	 */
 	#dropHidden(): void {
 		if (this.#hiddenPending.length === 0) return;
 		this.#note(`abort drops pending next-turn sources [${this.#hiddenPending.join(",")}]`);
@@ -2906,10 +2925,11 @@ export class Conformance {
 
 	/**
 	 * Starts an ephemeral turn with the probe tool and does not wait for it: its first request parks at the fake side
-	 * provider (`SideOp.parked`) until `release`. The turn's readiness check before its second round (agent-session.ts
-	 * 20422-20424) rejects with "Active session changed during ephemeral turn; retry." when the session
+	 * provider (`SideOp.parked`) until `release`. The turn's readiness check before its second round
+	 * (`assertEphemeralTurnReady` in `AgentSession.#runEphemeralTurn`) rejects with "Active session changed during
+	 * ephemeral turn; retry." when the session
 	 * generation moved since its call: a committed `newSession`/`switchSession` moves it, a rolled-back switch restores
-	 * it. That ending is `side-call{phase:"session-changed"}`. Once dispose began (20196), the same check rejects with
+	 * it. That ending is `side-call{phase:"session-changed"}`. Once dispose began, the same check rejects with
 	 * "Session is disposed.": `side-call{phase:"disposed", message}`, which cancels the operation
 	 * without invalidating the session and saves nothing. A turn that goes on reports its second request and, once it
 	 * settles, `side-call{phase:"finish"}`.
@@ -2998,7 +3018,7 @@ export class Conformance {
 	 * promotion (`branchFromBtw`), which branches the session and records the question and its answer there: the btw
 	 * reset that publishes them. The promotion names the leaf the turn left: the turn journals its usage as a
 	 * `model_usage` entry that becomes the leaf (session-manager.ts `appendModelUsage`), and `branchFromBtw` refuses any
-	 * other leaf (agent-session.ts:20539-20541).
+	 * other leaf.
 	 */
 	async #btw(op: SideOp): Promise<void> {
 		const sessionManager = this.session.sessionManager;
@@ -3028,7 +3048,7 @@ export class Conformance {
 				try {
 					return !(await this.session.branchFromBtw(question, answer, leafId, sessionId)).cancelled;
 				} catch (error) {
-					// After dispose's onset the promotion is refused (agent-session.ts 21391): the operation ends as a
+					// After dispose's onset `branchFromBtw` refuses the promotion: the operation ends as a
 					// side turn the disposed check refused, and nothing is published.
 					if (
 						this.#dispose?.begun === undefined ||
@@ -3143,7 +3163,7 @@ export class Conformance {
 
 	/**
 	 * The compaction's publication, at the session's `replaceMessagesFromSessionContext` right after its entry's append
-	 * (session-maintenance.ts 3599-3624), before the reconnect lets a queued input claim: the view
+	 * (`SessionMaintenance.#commitCompactionEntry`), before the reconnect lets a queued input claim: the view
 	 * just installed must show exactly the tail the entry named.
 	 */
 	#publishCompaction(op: SideOp, scope: CompactionView): void {
@@ -3276,7 +3296,7 @@ export class Conformance {
 
 	/**
 	 * One reset call, and the record its branch or navigation handed back to the editor: `branch` hands its target
-	 * request back whenever it commits (it throws for any other entry, agent-session.ts 20693-20712), `navigateTree` when
+	 * request back whenever it commits (`AgentSession.branch` throws for any other entry), `navigateTree` when
 	 * it commits with an `editorText`, also an empty one (an image-only prompt). Every navigation's target is the entry
 	 * the person picks before the call. A rewind-to is the interactive rewind (selector-controller.ts `#rewindTo`):
 	 * `session.withRewind(true, move)` aborts, then runs the move, a navigation with `requireIdle`, which refuses a
@@ -3472,7 +3492,7 @@ export class Conformance {
 			});
 		}
 		agent.onQueueChange(() => {
-			// The Agent's full clear inside `beginDispose` (agent-session.ts 10044) is the onset's own, which
+			// The Agent's full clear inside `beginDispose` is the onset's own, which
 			// `dispose-begun` stands for.
 			if (this.#beginningDispose) return;
 			this.#observeWithheld();
@@ -3488,7 +3508,7 @@ export class Conformance {
 			this.#note(`prepareQueuedMessages ${lane} [${batch.join(",")}] originals [${ids.join(",")}]`);
 			if (ids.length === 0) return prepare?.(messages, signal, queue, onRefusal);
 			if (this.#liveTaking) {
-				// A live frame's dequeue (`LOOP_LIVE_TAKE`, agent.ts:3174) takes steering for the in-flight response: no
+				// A live frame's dequeue (agent.ts `LOOP_LIVE_TAKE`) takes steering for the in-flight response: no
 				// queued delivery follows it, so it is the model's `prepare-live`, not a claimed preparation.
 				this.#liveTaken = ids;
 				this.#apply({ type: "prepare-live", ids, mode: this.agent.getSteeringMode() });
@@ -3524,7 +3544,8 @@ export class Conformance {
 			const frame = this.#liveFrame;
 			let request: string | undefined;
 			if (frame) {
-				// A live frame's acceptance reports its messages here too (agent.ts:3181-3187, 2302-2318). The run records
+				// A live frame's acceptance reports its messages here too (`Agent.#acceptInput`, through the loop's
+				// `LOOP_INPUT_SENT`). The run records
 				// them after the response and its next request carries them as input (an unrecorded live delivery). They
 				// were delivered, so a later refusal of that request does not touch them (agent.ts `#recordRunLiveSteering`).
 				for (const id of this.#markers(messages)) this.#liveDelivered.add(id);
@@ -3538,12 +3559,12 @@ export class Conformance {
 		agent.onInputSent = sentHandler;
 		// The loop's own events reach this subscriber in the Agent's synchronous emit, connected or not: the input a
 		// settlement emits is read with the frames that emit it. The loop's `agent_end` is the run's settlement, which the
-		// session never forwards (agent-session.ts 7066).
+		// session never forwards: it emits its own (`AgentSession.#endLoop`).
 		agent.subscribe(event => {
 			if (event.type === "agent_end") {
 				if (this.#connected) {
-					// The session settles the turn at its own `agent_end` handling (agent-session.ts 7505-7521): the last
-					// assistant message decides, and none assigns nothing.
+					// The session settles the turn at its own `agent_end` handling (`AgentSession.#processAgentEvent`):
+					// the last assistant message decides, and none assigns nothing.
 					const last = event.messages.findLast(message => message.role === "assistant");
 					this.#settlements.push(last !== undefined && !isUserInterruptAbort(last));
 				}
@@ -3554,7 +3575,7 @@ export class Conformance {
 		});
 		const session = this.session;
 		// Before the session disposes, its own input handler and preparation go back on the Agent, so its identity checks
-		// detach them at the onset (agent-session.ts 10057-10061): the adapter keeps no handler there after the
+		// detach them at the onset (`AgentSession.beginDispose`): the adapter keeps no handler there after the
 		// product's detach.
 		const dispose = session.dispose.bind(session);
 		vi.spyOn(session, "dispose").mockImplementation(() => {
@@ -3563,7 +3584,7 @@ export class Conformance {
 			return dispose();
 		});
 		// The dispose move's onset: `dispose-begun` right after the real `beginDispose` returns, which `#doDispose` calls
-		// first (agent-session.ts 10266-10267), a dispose deferred by a project move's input included. Test cleanup's own
+		// first, a dispose deferred by a project move's input included. Test cleanup's own
 		// dispose reports nothing.
 		const beginDispose = session.beginDispose.bind(session);
 		vi.spyOn(session, "beginDispose").mockImplementation(() => {
@@ -3609,7 +3630,7 @@ export class Conformance {
 			// Its own queue-drain pause opens in this synchronous step; the rewind lands at that pause's teardown end,
 			// inside a whole rewind's outer pause too.
 			this.#rewindPauseNext = true;
-			// The `rewind-abort` call is the bare `abortForRewind` (agent-session.ts 17786), never one inside a rewind.
+			// The `rewind-abort` call is the bare `abortForRewind`, never one inside a rewind.
 			if (
 				callScope.getStore()?.kind === "rewind-abort" &&
 				productFrames().some(frame => frame.name === "withRewind")
@@ -3618,7 +3639,7 @@ export class Conformance {
 			return abortForRewind();
 		});
 		// A compaction publishes where the session installs the view it rebuilt, right after the entry's append and before
-		// its reconnect lets anything claim (session-maintenance.ts 3599-3624).
+		// its reconnect lets anything claim (`SessionMaintenance.#commitCompactionEntry`).
 		const replaceMessagesFromSessionContext = session.replaceMessagesFromSessionContext.bind(session);
 		vi.spyOn(session, "replaceMessagesFromSessionContext").mockImplementation(messages => {
 			replaceMessagesFromSessionContext(messages);
@@ -3673,14 +3694,14 @@ export class Conformance {
 		const sessionManager = session.sessionManager;
 		const appended = sessionManager.onEntryAppended;
 		sessionManager.onEntryAppended = entry => {
-			// The notification runs inside `#recordEntry` right after the index took the entry (session-manager.ts
-			// 2821-2841): the leaf read first is the one that append left, a side usage's restored leaf included (737-745).
+			// The notification runs inside `SessionManager.#recordEntry` right after the index took the entry: the leaf
+			// read first is the one that append left, a side usage's restored leaf included (`appendModelUsage`).
 			const leaf = sessionManager.getLeafId();
 			appended?.(entry);
 			this.#onEntryAppended(entry, leaf);
 		};
-		// The writer seal: `dispose-sealed` right after the first real `seal()` of the dispose move (agent-session.ts 10413);
-		// the final release calls it again.
+		// The writer seal: `dispose-sealed` right after the first real `seal()` of the dispose move
+		// (`AgentSession.#doDispose`); the final release calls it again.
 		const seal = sessionManager.seal.bind(sessionManager);
 		vi.spyOn(sessionManager, "seal").mockImplementation(() => {
 			seal();
@@ -3704,7 +3725,7 @@ export class Conformance {
 			return context;
 		});
 		agent.addBeforeModelCallHook((signal, _context, onRefusal) => this.#beforeModelCall(signal, onRefusal));
-		// The Agent's one caller of these hooks always passes a refusal callback (agent.ts 1444).
+		// The Agent's one caller of these hooks always passes a refusal callback (`Agent.#dequeueAfterHooks`).
 		agent.addBeforeQueuedMessageDequeueHook((_signal, onRefusal) => this.#beforeDequeue(onRefusal!));
 		vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(
 			async (signal, _confirmer, onDenial) => {
@@ -3712,7 +3733,8 @@ export class Conformance {
 				if (usageHold) {
 					this.#usageHold = undefined;
 					usageHold.reached.resolve();
-					// It replaces the real check, which ends with false once its signal aborts (turn-recovery.ts 2584, 2592).
+					// It replaces the real check, which ends with false once its signal aborts
+					// (`TurnRecovery.#maybeApplyUsageAwareFallback`).
 					const aborted = Promise.withResolvers<boolean>();
 					if (signal.aborted) aborted.resolve(false);
 					else signal.addEventListener("abort", () => aborted.resolve(false), { once: true });
@@ -3737,8 +3759,8 @@ export class Conformance {
 			},
 		);
 		// The post-compaction continuation: scheduled where the session first reads the
-		// Agent's deliverable queue (agent-session.ts 8405), built where its eager nudges are built (8427, the only
-		// caller), entered at the session's prompt with it.
+		// Agent's deliverable queue (`AgentSession.#scheduleCompactionContinuation`), built where its eager nudges are
+		// built (`#scheduleAutoContinuePrompt`, their only caller), entered at the session's prompt with it.
 		const hasDeliverable = agent.hasDeliverableQueuedMessages.bind(agent);
 		vi.spyOn(agent, "hasDeliverableQueuedMessages").mockImplementation(() => {
 			const deliverable = hasDeliverable();
@@ -3757,8 +3779,9 @@ export class Conformance {
 		vi.spyOn(scheduler, "wait").mockImplementation((delay, options) => {
 			const signal = options?.signal;
 			// The real wait rejects at once for an aborted signal, and when it aborts during the wait, with an AbortError
-			// whose cause is the reason; the product's waits catch it (agent-session.ts 8078,
-			// session-maintenance.ts 8014, utils async.ts 27, 41). So an aborted signal takes the real wait, held or not.
+			// whose cause is the reason; the product's waits catch it (`AgentSession.#schedulePostPromptTask`,
+			// `SessionMaintenance.runAutoCompaction`, utils async.ts `sleepLong`, `sleepUntil`). So an aborted signal
+			// takes the real wait, held or not.
 			if (signal?.aborted) return wait(delay, options);
 			const hold = this.#scheduledWaitHold;
 			if (!hold) return Promise.resolve();
@@ -3779,8 +3802,9 @@ export class Conformance {
 			this: SessionMemory,
 			...args: Parameters<SessionMemory["prepareMemoryRequest"]>
 		) {
-			// An aborted signal takes the real call, which rejects before any refusal (session-memory.ts 206 through
-			// abortable.ts 75-77, then 247), and leaves the arm for the next caller.
+			// An aborted signal takes the real call, which rejects before any refusal
+			// (`SessionMemory.ensurePublishedMemory` through `untilAborted`, then `#capturePublishedMemoryRequest`), and
+			// leaves the arm for the next caller.
 			if (args[0]?.aborted || conformance.#armed !== "memory" || !conformance.#memoryRefusal(args[2]))
 				return prepareMemoryRequest.apply(this, args);
 			return Promise.reject(MEMORY_REFUSAL);
@@ -3829,16 +3853,16 @@ export class Conformance {
 
 	/**
 	 * Armed `memory`: the next memory preparation of a mapped caller refuses the way the product's own suite forces it
-	 * (agent-session-refusal-hold.test.ts:368-378): its refusal callback, then the throw. The run's first model-call
-	 * hook passes the run's record (target run, acceptance from the Agent's refusal count); manual compaction and
-	 * handoff pass their own record and the ephemeral turn none, and each refuses only its side operation. Returns false
-	 * for a caller the mapping does not name, which leaves the arm for the next one.
+	 * (agent-session-refusal-hold.test.ts `refusedSideCall`): its refusal callback, then the throw. The run's first
+	 * model-call hook passes the run's record (target run, acceptance from the Agent's refusal count); manual compaction
+	 * and handoff pass their own record and the ephemeral turn none, and each refuses only its side operation. Returns
+	 * false for a caller the mapping does not name, which leaves the arm for the next one.
 	 */
 	#memoryRefusal(onRefusal: ((error: unknown) => void) | undefined): boolean {
 		const side = this.#sideOp ?? this.#heldOp;
 		const compaction = ["compact", "snapcompact", "handoff"].includes(this.#sideOp?.kind ?? "");
 		if (onRefusal === undefined) {
-			// Only the ephemeral turn prepares memory without a refusal record (agent-session.ts:19432).
+			// Only the ephemeral turn prepares memory without a refusal record (`AgentSession.#runEphemeralTurn`).
 			if (!side || compaction || side.kind === "branch-summary") return false;
 			this.#armed = undefined;
 			this.#refusals++;
@@ -3953,9 +3977,10 @@ export class Conformance {
 				// transport refusal aborts it from inside the refusal callback: that refusal is reported first, below.
 				if (!call.started && !call.refused)
 					this.#apply({ type: "request-end", request: call.request, outcome: "stopped" });
-				// A started call ended between dispose's onset and its seal: dispose's own Agent abort (agent-session.ts
-				// 10298), which no session abort reports. The aborted terminal and the loop's
-				// placeholder results for its unexecuted calls (agent-loop.ts 2052-2076, 4769-4818) bind to this request.
+				// A started call ended between dispose's onset and its seal: dispose's own Agent abort
+				// (`AgentSession.#doDispose`), which no session abort reports. The aborted terminal and the loop's
+				// placeholder results for its unexecuted calls (agent-loop.ts `answerUnexecuted`,
+				// `appendUnexecutedToolResult`) bind to this request.
 				else if (call.started && !call.refused && this.#draining()) {
 					const run = this.#run;
 					if (run && !run.ended && run.requests.includes(call.request)) run.abortedCall ??= call.request;
@@ -4080,7 +4105,7 @@ export class Conformance {
 		this.#apply(start);
 		this.#apply({ type: "payload-sent", request, context: payload });
 		const answer = () => {
-			// A handoff document must open a `## Goal` section (compaction/handoff.ts:216-220).
+			// A handoff document must open a `## Goal` section (`SessionHandoff.generateDocument`).
 			const text =
 				op.kind === "ephemeral"
 					? "side answer"
@@ -4280,8 +4305,9 @@ export class Conformance {
 		);
 		if (!run.claimed) {
 			// A continue run adopts its committed batch with the held input that batch carries. A companion its queued
-			// task's agent start built (agent-session.ts `#prepareQueuedUserTask` commit, agent.ts 1540) is derived input
-			// of the batch's first item: in the run's scope, not in the adopted batch.
+			// task's agent start built (agent-session.ts `#prepareQueuedUserTask`'s commit, which
+			// `Agent.#prepareQueuedMessageBatch` calls) is derived input of the batch's first item: in the run's scope,
+			// not in the adopted batch.
 			const continuation = run.committed.length > 0 ? run.continuation : undefined;
 			this.#claim(continuation ? input.filter(id => !this.#companions.has(id)) : input, continuation);
 			for (const id of input) if (!run.scope.includes(id)) run.scope.push(id);
@@ -4303,7 +4329,7 @@ export class Conformance {
 			this.#apply({ type: "prepare-release", claim: commit.claim });
 		}
 		// Live input the provider declined goes out at the run's next boundary as an ordinary steering batch
-		// (agent-loop.ts:2218-2229): the first observation after the response recommits it.
+		// (agent-loop.ts `runLoopBody`): the first observation after the response recommits it.
 		if (this.#declined.length > 0 && !this.openCall) {
 			const ids = this.#declined;
 			this.#declined = [];
@@ -4370,7 +4396,8 @@ export class Conformance {
 						if (run) run.scope = run.scope.filter(id => !ids.includes(id));
 						discard.call(message, error);
 					};
-					// The session defines the hook read-only and configurable (agent-session.ts 3842-3850), so it is replaced
+					// The session defines the hook read-only and configurable (the aside drain in the `AgentSession`
+					// constructor), so it is replaced
 					// with the same attributes.
 					const own = Object.getOwnPropertyDescriptor(message, ASIDE_MESSAGE_DISCARD);
 					const wrapped = own
@@ -4505,7 +4532,8 @@ export class Conformance {
 			}
 			if (!run.origins.has(id)) run.origins.set(id, call.request);
 		}
-		// The loop calls `onModelCallHandoff` and then this stream function in one step (agent-loop.ts:2721-2722).
+		// The loop calls `onModelCallHandoff` and then this stream function in one step (agent-loop.ts
+		// `streamAssistantResponse`).
 		this.#apply({ type: "request-written", request: call.request, ids });
 		if (sent) this.#apply({ type: "payload-sent", request: call.request, context: [...call.payload] });
 	}
@@ -4630,7 +4658,7 @@ export class Conformance {
 	/**
 	 * The Agent's dequeue hook (`addBeforeQueuedMessageDequeueHook`), armed `dequeue`: refuses the batch the dequeue
 	 * would take. The hook runs before the batch has a preparation, so the adapter opens the model's claim preparation
-	 * here; the lane is the one the loop dequeues first, steering while it holds deliverable input (agent.ts:2794-2801).
+	 * here; the lane is the one the loop dequeues first, steering while it holds deliverable input (`Agent.#continue`).
 	 */
 	#beforeDequeue(onRefusal: (error: unknown) => void): void {
 		this.progress++;
@@ -4692,9 +4720,9 @@ export class Conformance {
 	 * the cost gate's setup refusal, `refused`; otherwise an abort or reset since the entry cancelled it, a person or
 	 * custom prompt at its setup, a `sendUserMessage` at a site its entry path leaves (held: the prompt
 	 * generation `#keepPromptForExplicitRequest` captures and passes through `#keepForExplicitRequest` to
-	 * `#queueUserMessage`'s check, agent-session.ts 12993-13026 -> 15522, or the hold's park; a prompt whose
-	 * dispatch came back held is kept the same way with its preflight generation, 13711-13729; streaming: 13176 or 13234;
-	 * idle: 13176, 13284 or 13415, 13317, 13400). With neither the drop has no observed cause: the run fails as an
+	 * `#queueUserMessage`'s check, or the hold's park; a prompt whose dispatch came back held is kept the same way with
+	 * its preflight generation, in `#dispatchPrompt`; the streaming and idle drop sites are in `#prompt`,
+	 * `#runPromptCommand` and `#dispatchPrompt`). With neither the drop has no observed cause: the run fails as an
 	 * unclassified drop carrying the callback's product stack, never as an unobserved stale commit.
 	 */
 	#dropPhase(id: string, refused: boolean, stack: string, path: EntryPath | "prompt"): DropPhases | undefined {
@@ -4709,8 +4737,9 @@ export class Conformance {
 	}
 
 	/**
-	 * The cost gate armed while idle refused a prompt's setup: `costCapRefusal` announces it (agent-session.ts:5198-5204),
-	 * the public evidence of a session refusal, which leaves the Agent's refusal count alone (`target:"none"`).
+	 * The cost gate armed while idle refused a prompt's setup: `costCapRefusal` announces it
+	 * (`AgentSession.reportCostCapRefusal`), the public evidence of a session refusal, which leaves the Agent's refusal
+	 * count alone (`target:"none"`).
 	 */
 	#setupCostCapRefused(): boolean {
 		const costCap = this.session.costCapRefusal;
@@ -4741,10 +4770,11 @@ export class Conformance {
 	/**
 	 * A marked message the session records while no run is open is a no-turn record (`#recordWithoutTurn`, which emits
 	 * its message events): a yield delivery while a user interrupt is in effect or the client defers turns (route
-	 * idle-yield, agent-session.ts:3553/3566), an IRC record folded after an interrupt (stranded-interrupt), background
-	 * input a starting prompt folds in before its claim (prompt-idle), or the records of an IRC wake that dispose's onset
-	 * overtook before the wake took the agent (disposed-wake; agent-session.ts 2861-2864). The onset's own flush (10078)
-	 * inside the `beginDispose` call-through is {@link #foldOnsetFlush}.
+	 * idle-yield, the yield queue's dispatch built in the `AgentSession` constructor), an IRC record folded after an
+	 * interrupt (stranded-interrupt), background input a starting prompt folds in before its claim (prompt-idle), or the
+	 * records of an IRC wake that dispose's onset overtook before the wake took the agent (disposed-wake;
+	 * `AgentSession.#startIrcWake`). The onset's own flush inside the `beginDispose` call-through is
+	 * {@link #foldOnsetFlush}.
 	 */
 	#onRecordWithoutTurn(message: AgentMessage): void {
 		if ((this.#run && !this.#run.ended) || this.agent.state.isStreaming) return;
@@ -4779,9 +4809,9 @@ export class Conformance {
 	}
 
 	/**
-	 * The onset's own IRC flush (agent-session.ts 10078; irc-bridge.ts 408-413) inside the `beginDispose` call-through,
-	 * with or without a run open: a record-only `fold` on route dispose-irc bound to the dispose call, before
-	 * `dispose-begun`, never a settlement.
+	 * The onset's own IRC flush (`AgentSession.beginDispose`; `IrcBridge.flushPending`) inside the `beginDispose`
+	 * call-through, with or without a run open: a record-only `fold` on route dispose-irc bound to the dispose call,
+	 * before `dispose-begun`, never a settlement.
 	 */
 	#foldOnsetFlush(id: string): void {
 		const call = this.#dispose?.call;
@@ -4839,7 +4869,7 @@ export class Conformance {
 	 * the abort came, or the call the `fail` answer ended; the fake provider ends a call with nothing else, so any other
 	 * such turn is the loop's own and answers no request. A refusal reply is the run's refusal, which names no record. The
 	 * record carries the content flags of {@link #onReply}, the tool calls a turn that answers a request kept, and the
-	 * three facts by which the session's conversion drops an empty interrupted turn (session/messages.ts 1365-1371),
+	 * three facts by which the session's conversion drops an empty interrupted turn (session/messages.ts `convertOne`),
 	 * computed with that inline predicate's exported parts.
 	 */
 	#onTerminal(message: AgentMessage): void {
@@ -4869,8 +4899,9 @@ export class Conformance {
 			request === undefined ? [] : message.content.flatMap(part => (part.type === "toolCall" ? [part.id] : []));
 		for (const call of toolCalls) this.#toolCalls.set(call, request!);
 		this.#apply({ type: "terminal-record", record: this.#terminalRecord(message, id, outcome, request, toolCalls) });
-		// The session appends an interrupted-thinking custom in this same handling (agent-session.ts 6947-6955); the
-		// mock provider streams no reasoning, so the adapter maps none and stops at one.
+		// The session appends an interrupted-thinking custom in this same handling
+		// (`#demoteInterruptedThinkingOnUserInterrupt`); the mock provider streams no reasoning, so the adapter maps none
+		// and stops at one.
 		const after = this.agent.state.messages.at(-1);
 		if (after?.role === "custom" && after.customType === "interrupted-thinking")
 			this.#fail("SEAM", `interrupted-thinking custom after terminal record ${id}: not mapped`);
@@ -4899,10 +4930,10 @@ export class Conformance {
 	/**
 	 * A tool result of a reported reply or terminal record, at its `message_end`, while its run goes on unrefused:
 	 * `tool-record`, in emission order, with whether its content has a non-blank text part (`nonblankText`, the
-	 * stale-result note condition of transform-messages.ts 1809-1812; credential redaction keeps text non-empty). The
+	 * stale-result note condition of `transformMessages`; credential redaction keeps text non-empty). The
 	 * model decides whether the session persists it now or keeps it with the run until a later reply records the chain
 	 * a live branch or navigation left out. The result the loop pairs with an unrun call of an aborted or
-	 * errored turn (agent-loop.ts 2051-2090) is a record too. The synthetic result of a call a
+	 * errored turn (agent-loop.ts `answerUnexecuted`) is a record too. The synthetic result of a call a
 	 * classifier refusal named is a refused tool record, diagnostic only. Any other result of an aborted
 	 * or refused run is no record of that run.
 	 */
@@ -5008,7 +5039,7 @@ export class Conformance {
 	}
 
 	/**
-	 * The stale-result notes of a converted payload (`isSyntheticUser`; transform-messages.ts 1769-1823): each names the
+	 * The stale-result notes of a converted payload (`isSyntheticUser`; `transformMessages`): each names the
 	 * tool call of the one input tool result it stands for, which the payload no longer carries as a result, and maps to
 	 * that result's record (`staleToolResults`). A note is matched by that ID, never by its text, so the input's tool call
 	 * IDs must be unique.
@@ -5087,7 +5118,8 @@ export class Conformance {
 	/**
 	 * Distinct records never share the product's message identity. The product counts a
 	 * message already saved when an entry on the branch has its `sessionMessagePersistenceKey` and the same content, and
-	 * for an assistant the same error message (agent-session.ts 6343-6364; turn-persistence.ts 41-96), so it would save
+	 * for an assistant the same error message (`AgentSession.#sessionMessageAlreadyPersisted`; turn-persistence.ts
+	 * `sessionMessagePersistenceKey`, `sameMessageContent`), so it would save
 	 * two such records as one; the model has no key fields. Such a pair is outside the domain, so the run fails as
 	 * HARNESS. One key with different content is two messages to the product too, and passes. Checked at every
 	 * `message_end` and every save; the notes name the key.
@@ -5145,14 +5177,14 @@ export class Conformance {
 			request: call.request,
 			classifierToolCalls: toolCalls,
 		});
-		// A request the provider's `start` already took has no unaccepted ending (refusal-hold-model.ts 5047-5060,
-		// 5742-5746): only an untaken one ends failed.
+		// A request the provider's `start` already took has no unaccepted ending (refusal-hold-model.ts
+		// `guardedTransition`: "Accepted request cannot end unaccepted"): only an untaken one ends failed.
 		if (!call.taken) this.#apply({ type: "request-end", request: call.request, outcome: "failed" });
 		return true;
 	}
 
 	/**
-	 * A terminal refusal's turn (`errorDispatchRefused`, agent.ts 3475-3495) names the run's accepted refusal: the session
+	 * A terminal refusal's turn (`errorDispatchRefused`, `Agent.#runLoop`) names the run's accepted refusal: the session
 	 * journals it as an empty error (persistTerminalEmptyErrorTurn), which is that refusal's row ({@link #onEntryAppended}).
 	 * The cost gate refuses with no callback the adapter sees, so its refusal is reported at the loop's `agent_end`, after
 	 * this turn: the turn waits for it there ({@link #onLoopEnd}).
@@ -5200,10 +5232,11 @@ export class Conformance {
 	/**
 	 * Every stream push: identifies a starting main loop's stream, and reports each input `message_start` that stream
 	 * pushes as `input-emitted{run, ids, marks}`, the loop's own first emission, before its transport. Input the run
-	 * already emitted is not reported again. Each id carries the product's own hold marks of its
-	 * message at this push: `derived` and `giveBack` are the registered
-	 * symbols the Agent tests (agent.ts 114, 121, 2395), `undeliveredQueued` the loop config's own predicate (agent.ts
-	 * 3224, a pure read). The Agent's own loop always has that predicate: a push of it without one fails as HARNESS.
+	 * already emitted is not reported again. Each id carries the product's own hold marks of its message at this push:
+	 * `derived` and `giveBack` are the registered symbols the Agent tests (agent.ts `DERIVED_INPUT`,
+	 * `UNACCEPTED_RETURN`, read in `Agent.#runLoop`), `undeliveredQueued` the loop config's own predicate
+	 * (`isUndeliveredQueuedMessage`, a pure read). The Agent's own loop always has that predicate: a push of it without
+	 * one fails as HARNESS.
 	 */
 	#onPush(stream: object, event: unknown): void {
 		const opening = this.#loopOpening;
@@ -5244,10 +5277,10 @@ export class Conformance {
 
 	/**
 	 * An input `message_end` the Agent emits for the open, claimed run: the loop's own emission at a request's send
-	 * (agent-loop.ts 1885, 2803), the input the Agent held back and settles at the request's acceptance or its turn's
-	 * end (`#settleInputEvents`, agent.ts 2366), and live steering a run kept before its `agent_end`. One settlement is
-	 * one `input-settled` ({@link #inputBatch}), with its outcome read at its first event ({@link #settleOutcome}). The
-	 * onset's own IRC flush during the run is no settlement: {@link #foldOnsetFlush}.
+	 * (agent-loop.ts `runLoopBody`, `streamAssistantResponse`), the input the Agent held back and settles at the
+	 * request's acceptance or its turn's end (`Agent.#settleInputEvents`), and live steering a run kept before its
+	 * `agent_end`. One settlement is one `input-settled` ({@link #inputBatch}), with its outcome read at its first event
+	 * ({@link #settleOutcome}). The onset's own IRC flush during the run is no settlement: {@link #foldOnsetFlush}.
 	 */
 	#onInputEmitted(message: AgentMessage): void {
 		if (message.role === "assistant" || message.role === "toolResult") return;
@@ -5374,9 +5407,9 @@ export class Conformance {
 	}
 
 	/**
-	 * The loop's own `agent_end`, the open run's settlement (agent-loop.ts 2889-2903 for an aborted run). A refusal the
-	 * adapter did not fire is attributed first; a refused run reports its early ending and the batch its refusal
-	 * withheld before it settles ({@link #settle}).
+	 * The loop's own `agent_end`, the open run's settlement (agent-loop.ts `buildAgentEndEvent`, an aborted run's too).
+	 * A refusal the adapter did not fire is attributed first; a refused run reports its early ending and the batch its
+	 * refusal withheld before it settles ({@link #settle}).
 	 */
 	#onLoopEnd(): void {
 		this.progress++;
@@ -5494,7 +5527,7 @@ export class Conformance {
 		} finally {
 			this.#settle(view);
 			// Armed `late`: the transport's refusal callback of a request whose run has ended, which the run's record
-			// no longer accepts (`owner.canStart()`, agent-loop.ts:1530-1537).
+			// no longer accepts (`owner.canStart()` in agent-loop.ts `runLoopBody`).
 			const late = this.#lateRefusal;
 			this.#lateRefusal = undefined;
 			if (late) this.#refuse("dispatch", late);
@@ -5503,9 +5536,9 @@ export class Conformance {
 
 	/**
 	 * A `session.abort` call, the session's own included: `abort-requested` at the call, whose synchronous part cancels
-	 * setup and bumps the prompt generation (agent-session.ts 17606-17643), with `userInterrupt` from the reason passed
-	 * (`isInterruptReason`, 17848) and the other inputs of the abort's latch condition, read just before the real
-	 * abort: the session and Agent streaming flags, deliverable queued work and a paused run (17855, 17859).
+	 * setup and bumps the prompt generation (`AgentSession.abort`), with `userInterrupt` from the reason passed
+	 * (`isInterruptReason`) and the other inputs of the abort's latch condition, read just before the real
+	 * abort: the session and Agent streaming flags, deliverable queued work and a paused run.
 	 * It names the driven call it runs in. An interrupt also extracts the input that `clearQueue({forInterrupt})`
 	 * marked. The open run settles later, at its loop's `agent_end` ({@link #onLoopEnd}), naming the call open now;
 	 * `abort-completed` follows the call's resolution.
@@ -5544,8 +5577,8 @@ export class Conformance {
 	}
 
 	/**
-	 * The synchronous part of `session.abort` ran: its latch assignment (17857) comes before the extraction of the input
-	 * an editor-restoring interrupt withdrew (17866), which an interrupt reports here.
+	 * The synchronous part of `session.abort` ran: its latch assignment comes before the extraction of the input
+	 * an editor-restoring interrupt withdrew, which an interrupt reports here.
 	 */
 	#afterAbortCall(options: { reason?: string } | undefined): void {
 		if (isInterruptReason(options?.reason))
@@ -5553,7 +5586,7 @@ export class Conformance {
 	}
 
 	/**
-	 * A journal commit (`SessionManager.onEntryAppended`, notified by `#recordEntry`, session-manager.ts 2821-2841).
+	 * A journal commit (`SessionManager.onEntryAppended`, notified by `SessionManager.#recordEntry`).
 	 * Every appended entry is first `entry-appended{entry, parent, leaf, row, binding}` (`leaf`: the session's leaf read
 	 * right after the append, which a side usage puts back): its row
 	 * read back through `getEntry`, and its logical binding, an item or output record, null for a background row, or
@@ -5684,7 +5717,7 @@ export class Conformance {
 	/**
 	 * A moved record's save names exactly one source: the acceptance path, `acceptRequest`, the
 	 * request whose input-sent handler queued it; or the never-accepted ending path, `endRequest`, with
-	 * `#persistMessageEnd` calling `#recordMovedInput` (agent-session.ts 6503-6511): the run's one request in flight,
+	 * `#persistMessageEnd` calling `#recordMovedInput`: the run's one request in flight,
 	 * whose terminal reply's save is running. Neither, both, or not exactly one request in flight fails the run as
 	 * HARNESS. Any other save names none.
 	 */
@@ -5765,7 +5798,7 @@ export class Conformance {
 
 	/**
 	 * The side request a `model_usage` row journals, with its operation and that operation's driven call: the row names
-	 * no request (session-entries.ts 276-300), and the session journals a
+	 * no request (session-entries.ts `ModelUsageEntry`), and the session journals a
 	 * request's usage right after it reads that request's settled stream, so the row binds to the most recently settled
 	 * request of an open side operation that no row named yet. A compaction's or handoff's call is silent (no
 	 * driven-call-start); its requests and its open are reported later ({@link #deferred}). No such request, or one in
@@ -5901,11 +5934,12 @@ export class Conformance {
 
 	/**
 	 * The request a reply an abort ended while disconnected answers. The loop's aborted reply is a copy of the streamed
-	 * partial (agent-loop.ts 3517-3518, 3541, 3547): a stamped call's copy names it by its response ID. An unstamped copy
-	 * answers the one main call this disconnect's abort ended: the Agent runs one loop at a time (agent.ts 2748-2750,
-	 * 2816-2818, 2903-2908) and its abort builds one reply from that loop's one partial (agent-loop.ts 2893-2914). Its
-	 * call must have started (the provider pushed `start`); with no partial the loop builds a reply with no content and no
-	 * ID (3516-3534), which answers none. Any other save matches no call: HARNESS, `null`.
+	 * partial (agent-loop.ts `emitAbortedAssistantMessage`): a stamped call's copy names it by its response ID. An
+	 * unstamped copy answers the one main call this disconnect's abort ended: the Agent runs one loop at a time
+	 * (`Agent.prompt` and `Agent.#continue` throw `AgentBusyError` while one runs) and its abort builds one reply from
+	 * that loop's one partial (agent-loop.ts `streamAssistantResponse`). Its call must have started (the provider pushed
+	 * `start`); with no partial the loop builds a reply with no content and no ID (`emitAbortedAssistantMessage`), which
+	 * answers none. Any other save matches no call: HARNESS, `null`.
 	 */
 	#abortedReplyRequest(message: AssistantMessage, outcome: string): string | undefined | null {
 		if (message.responseId !== undefined) {
@@ -5931,8 +5965,9 @@ export class Conformance {
 
 	/**
 	 * The save of a tool result no `tool-record` named: the result an abort gives a call of the turn it cut short while
-	 * the session was disconnected, which the session records as its `message_end` would (agent-session.ts 6415-6463).
-	 * It answers the request of the saved reply whose call it pairs with.
+	 * the session was disconnected, which the session records as its `message_end` would
+	 * (`AgentSession.#persistSessionMessageIfMissing`). It answers the request of the saved reply whose call it pairs
+	 * with.
 	 */
 	#toolResultSave(
 		message: Extract<AgentMessage, { role: "toolResult" }>,
@@ -6155,8 +6190,8 @@ export class Conformance {
 
 	/**
 	 * The onset ran (`dispose-begun`): a setup it cancels counts as cancelled ({@link #dropPhase}), a refusal report
-	 * still being written is abandoned, since `#refusalReportAbort` stops its write (agent-session.ts 10050),
-	 * and a branch summary in flight is aborted (10076) unless the adapter aborted it first.
+	 * still being written is abandoned, since `#refusalReportAbort` stops its write (`AgentSession.beginDispose`),
+	 * and a branch summary in flight is aborted there too unless the adapter aborted it first.
 	 */
 	#onDisposeBegun(): void {
 		const state = this.#dispose!;
@@ -6179,7 +6214,7 @@ export class Conformance {
 		if (drain >= DRAIN_BOUND_MS)
 			this.#fail(
 				"DRAIN-DEADLINE",
-				`onset-to-seal ${drain.toFixed(0)} ms reached the ${DRAIN_BOUND_MS} ms bound (agent-session.ts 828); pending at the seal ${this.#readinessSnapshot(this.#readinessState(false))}; last save ${this.#lastSave(state.firstEvent ?? 0)}`,
+				`onset-to-seal ${drain.toFixed(0)} ms reached the ${DRAIN_BOUND_MS} ms bound (agent-session.ts POST_PROMPT_DRAIN_TIMEOUT_MS); pending at the seal ${this.#readinessSnapshot(this.#readinessState(false))}; last save ${this.#lastSave(state.firstEvent ?? 0)}`,
 			);
 		this.#apply({ type: "dispose-sealed", call: state.call.id } as unknown as Event);
 	}
@@ -6214,8 +6249,8 @@ export class Conformance {
 		const state = this.#dispose;
 		if (state?.begun === undefined || this.failure?.class === "DRAIN-DEADLINE") return undefined;
 		return state.sealed === undefined
-			? `DRAIN DEADLINE not sealed, ${(performance.now() - state.begun).toFixed(0)} ms since the onset, of the ${DRAIN_BOUND_MS} ms bound (agent-session.ts 828)`
-			: `DRAIN DEADLINE onset-to-seal ${(state.sealed - state.begun).toFixed(0)} ms of the ${DRAIN_BOUND_MS} ms bound (agent-session.ts 828)`;
+			? `DRAIN DEADLINE not sealed, ${(performance.now() - state.begun).toFixed(0)} ms since the onset, of the ${DRAIN_BOUND_MS} ms bound (agent-session.ts POST_PROMPT_DRAIN_TIMEOUT_MS)`
+			: `DRAIN DEADLINE onset-to-seal ${(state.sealed - state.begun).toFixed(0)} ms of the ${DRAIN_BOUND_MS} ms bound (agent-session.ts POST_PROMPT_DRAIN_TIMEOUT_MS)`;
 	}
 
 	/**
@@ -6261,12 +6296,12 @@ export class Conformance {
 	}
 
 	/**
-	 * Control seam: the test extension's `session_shutdown` handler holds the next dispose
-	 * after its onset (agent-session.ts 10283), before its setup abort and its Agent abort (10297-10298), until `release`,
-	 * which then waits for the dispose to settle. Only the rows that arm it register the handler. The runner bounds the
-	 * handler (`SESSION_SHUTDOWN_HANDLER_TIMEOUT_MS`, runner.ts 204-215) and then goes on without it, so a
-	 * `session_shutdown` emit that returns while the row still holds the pause fails the row as HARNESS: dispose went on
-	 * past a pause the row counts as held.
+	 * Control seam: the test extension's `session_shutdown` handler holds the next dispose after its onset
+	 * (`emitSessionShutdownEvent` in `AgentSession.#doDispose`), before its setup abort and its Agent abort, until
+	 * `release`, which then waits for the dispose to settle. Only the rows that arm it register the handler. The runner
+	 * bounds the handler (runner.ts `SESSION_SHUTDOWN_HANDLER_TIMEOUT_MS`, `handlerTimeoutForEvent`) and then goes on
+	 * without it, so a `session_shutdown` emit that returns while the row still holds the pause fails the row as
+	 * HARNESS: dispose went on past a pause the row counts as held.
 	 */
 	armDisposePause(): { reached: Promise<void>; release: () => Promise<void> } {
 		const pause: DisposePause = { gate: Promise.withResolvers<void>(), reached: false, released: false };
@@ -6289,7 +6324,7 @@ export class Conformance {
 				if (event.type === "session_shutdown" && pause.reached && !pause.released)
 					this.#fail(
 						"HARNESS",
-						"the runner ended the dispose pause's session_shutdown handler before the row released it (runner.ts 204-215)",
+						"the runner ended the dispose pause's session_shutdown handler before the row released it (runner.ts handlerTimeoutForEvent)",
 					);
 				return result;
 			});
@@ -6471,7 +6506,7 @@ export class Conformance {
 				return;
 			}
 			case "joinActiveTurn":
-				// It resolves `false` once disposal began (agent-session.ts 15425), so the caller keeps
+				// It resolves `false` once disposal began (`AgentSession.joinActiveTurn`), so the caller keeps
 				// its content; nothing is handed back.
 				this.#refusedCall("joinActiveTurn", { api: "joinActiveTurn", text, form: "user" }, () =>
 					s.joinActiveTurn(text),
@@ -6481,8 +6516,8 @@ export class Conformance {
 	}
 
 	/**
-	 * A send through the test extension's `sendMessage` (runtime-init.ts 79-107): the session send it made, which the
-	 * host's send observer hands over, and whose failure the host reports (`sendErrors`).
+	 * A send through the test extension's `sendMessage` (runtime-init.ts `initializeExtensions`): the session send it
+	 * made, which the host's send observer hands over, and whose failure the host reports (`sendErrors`).
 	 */
 	#sendThroughExtension(
 		message: { customType: string; content: string; display: boolean },
@@ -6649,8 +6684,8 @@ export class Conformance {
 
 	/**
 	 * Control seam (the user-cancel row): a person's cancel of the branch summary in
-	 * flight, as the TUI's interrupt key makes it (selector-controller.ts 1894-1899): `abort{target:"sides", sideIds}`
-	 * at the call, then `session.abortBranchSummary()` (agent-session.ts 19168-19170). It aborts no run.
+	 * flight, as the TUI's interrupt key makes it (`SelectorController.#pickAndMove`): `abort{target:"sides", sideIds}`
+	 * at the call, then `session.abortBranchSummary()`. It aborts no run.
 	 */
 	cancelBranchSummary(): void {
 		const op = this.#sideOp;
@@ -6665,16 +6700,12 @@ export class Conformance {
 
 	/**
 	 * Control seam (rows N8a, N8c): the next refusal report's write waits at its mkdir of the artifacts directory
-	 * (agent-session.ts 6991) until `release`, so every save queued behind it on the session's persistence tail waits
-	 * too; `writing` resolves once the write reached the hold. `span` gives the event counts at the hold's reach and at
-	 * its release, so a row can place saves inside the time the write was held. The product suite holds the same step
-	 * (agent-session-refusal-hold.test.ts 8300-8315).
+	 * (`AgentSession.#saveRefusalReport`) until `release`, so every save queued behind it on the session's persistence
+	 * tail waits too; `writing` resolves once the write reached the hold. `span` gives the event counts at the hold's
+	 * reach and at its release, so a row can place saves inside the time the write was held. The product suite holds
+	 * the same step (agent-session-refusal-hold.test.ts `holdReportWrite`).
 	 */
-	holdNextReportWrite(): {
-		writing: Promise<void>;
-		release: () => void;
-		span: () => { reached?: number; released?: number };
-	} {
+	holdNextReportWrite(): ReportWriteHold {
 		const hold = { claimed: false };
 		const span: { reached?: number; released?: number } = {};
 		const writing = Promise.withResolvers<void>();
@@ -6718,8 +6749,8 @@ export class Conformance {
 	}
 
 	/**
-	 * Control seam: the next `scheduler.wait` the session makes, such as a post-prompt
-	 * task's delay (agent-session.ts 8078), waits until `release`, or rejects as the real wait does when its signal
+	 * Control seam: the next `scheduler.wait` the session makes, such as a post-prompt task's delay
+	 * (`AgentSession.#schedulePostPromptTask`), waits until `release`, or rejects as the real wait does when its signal
 	 * aborts; `delay` is that call's delay once it came. A wait whose signal is already aborted leaves the hold.
 	 */
 	holdScheduledWait(): { readonly delay: () => number | undefined; readonly release: () => void } {
@@ -6730,8 +6761,9 @@ export class Conformance {
 
 	/**
 	 * Control seam (rows Q, S and M): the session's next image preparation
-	 * (`normalizeModelContextImages`, which agent-session.ts 12870-12874 and session-provider-boundary.ts 320-322 call)
-	 * waits until `release`, as the product suite's image hold does (agent-session-refusal-hold.test.ts 5330-5339).
+	 * (`normalizeModelContextImages`, which `AgentSession.#normalizeImagesForModel` and
+	 * `SessionProviderBoundary.normalizeImagesForModel` call) waits until `release`, as the product suite's "prepares an
+	 * image" hold does (agent-session-refusal-hold.test.ts).
 	 */
 	holdNextImagePreparation(): { reached: Promise<void>; release: () => void } {
 		const reached = Promise.withResolvers<void>();
@@ -6747,9 +6779,10 @@ export class Conformance {
 
 	/**
 	 * Control seam (row A): the session's next usage check before a model call
-	 * (agent-session.ts 16244, through `#runUsageAwarePreflight`) waits until `release`, then commits a fallback, as the
-	 * product suite's hold does (agent-session-refusal-hold.test.ts 5234-5238). If the check's signal aborts first (the
-	 * onset aborts every usage check, 10074), it ends at once with false, as the real check does.
+	 * (`AgentSession.#runUsageAwarePreflightForNextModelCall`, through `#runUsageAwarePreflight`) waits until `release`,
+	 * then commits a fallback, as the product suite's hold does ("starts no turn for a custom message whose usage check
+	 * commits a fallback after dispose began"). If the check's signal aborts first (`beginDispose` aborts every usage
+	 * check), it ends at once with false, as the real check does.
 	 */
 	holdNextUsageCheck(): { reached: Promise<void>; release: () => void } {
 		const hold = { reached: Promise.withResolvers<void>(), gate: Promise.withResolvers<void>() };
@@ -6763,12 +6796,12 @@ export class Conformance {
 	 * entry and its driven call and resolves with the call's completion. None of these routes carries a submission, so
 	 * no input result reports what the caller got: the row asserts the documented result itself.
 	 * Each `setupGuard` names the checks its route makes after the hold:
-	 * - `steer`: a person steer with an image (`#queueUserMessage`, agent-session.ts 15624-15631: dispose, then the
+	 * - `steer`: a person steer with an image (`#queueUserMessage`: dispose, then the
 	 *   session generation);
-	 * - `synthetic-followUp`: an agent's synthetic follow-up with an image, a developer message (15372-15373: dispose);
-	 * - `custom`: an agent's custom message with an image, delivered as a steer (16617-16618: dispose);
+	 * - `synthetic-followUp`: an agent's synthetic follow-up with an image, a developer message (`followUp`: dispose);
+	 * - `custom`: an agent's custom message with an image, delivered as a steer (`#dispatchCustomMessage`: dispose);
 	 * - `user-wake`: a user-authored custom message that asks for a turn on an idle session (`#promptAgentInitiatedMessage`,
-	 *   16225-16290: the agent-initiated custom message's P, S-direct and dispose).
+	 *   the agent-initiated custom message's P, S-direct and dispose).
 	 */
 	enterPrepared(route: PreparedRoute): Promise<Completion> {
 		const s = this.session;
@@ -6852,9 +6885,9 @@ export class Conformance {
 	/**
 	 * Control seam (row W): the dispose move starts inside the next call of the session's public
 	 * `whenWorkPoolYieldSettled`, which an IRC wake makes once the idle delivery window's close took its records
-	 * (agent-session.ts 2703-2704, then 2859). The onset then lands between the wake's start and its
-	 * callback, which keeps the records without a turn (2860-2864). A dispose in the delivery's own step comes too early:
-	 * the records still wait in the bridge, and the onset's flush records them (10078).
+	 * (`AgentSession.#closeIdleDeliveryWindow`, then `#startIrcWake`). The onset then lands between the wake's start and
+	 * its callback, which keeps the records without a turn. A dispose in the delivery's own step comes too early:
+	 * the records still wait in the bridge, and the onset's flush in `beginDispose` records them.
 	 */
 	disposeAtNextIrcWake(): void {
 		const session = this.session;
@@ -6898,8 +6931,8 @@ export class Conformance {
 
 	/**
 	 * The test extension appends its state entry at the leaf through the public `appendEntry`, which every host binds to
-	 * `sessionManager.appendCustomEntry` (runtime-init.ts 122-124, extension-ui-controller.ts 396-398, acp-agent.ts
-	 * 3678-3680).
+	 * `sessionManager.appendCustomEntry` (runtime-init.ts `initializeExtensions`,
+	 * `ExtensionUiController.initHooksAndCustomTools`, `AcpAgent.#configureExtensions`).
 	 */
 	#appendExtensionEntry(): void {
 		this.progress++;
@@ -7049,8 +7082,8 @@ export class Conformance {
 	 * Public entries and the setup checks their route makes: a person prompt
 	 * on an idle session checks the prompt generation (P) before it claims; a person follow-up checks only the session
 	 * generation as it queues (S-direct, `#queueUserMessage`); `sendUserMessage` prompts like a person prompt while idle
-	 * (P), queues while the session streams (P and S-direct, agent-session.ts:12912-12927), and under a refusal holds text
-	 * without authority as a follow-up for the next explicit request (`#keepPromptForExplicitRequest`: its prompt
+	 * (P), queues while the session streams (P and S-direct, `AgentSession.sendUserMessage`), and under a refusal holds
+	 * text without authority as a follow-up for the next explicit request (`#keepPromptForExplicitRequest`: its prompt
 	 * generation and `#queueUserMessage`'s session generation, P and S-direct).
 	 * IRC and background deliveries make no setup check.
 	 */
@@ -7211,7 +7244,7 @@ export class Conformance {
 				const id = this.#newItem();
 				this.#sources.set(id, "irc");
 				// The bridge records a peer message as a visible agent-attributed `irc:incoming` custom message
-				// (session/irc-bridge.ts:340-363).
+				// (`IrcBridge.deliver`).
 				this.#apply({
 					type: "entry",
 					id,
@@ -7510,7 +7543,7 @@ export class Conformance {
 
 	/**
 	 * The session first reads the Agent's deliverable queue as it schedules a compaction continuation
-	 * (`#scheduleCompactionContinuation`, agent-session.ts 8405). Deliverable input takes the queued branch, which
+	 * (`AgentSession.#scheduleCompactionContinuation`). Deliverable input takes the queued branch, which
 	 * enters nothing; otherwise the continuation is scheduled with the trigger its caller names: an interrupted manual
 	 * compaction's resume (`#scheduleInterruptedTurnResume`). An automatic pass's caller is outside the domain and any
 	 * other fails the run as HARNESS.
@@ -7533,8 +7566,8 @@ export class Conformance {
 
 	/**
 	 * The session builds the scheduled continuation's eager nudges (`buildPostCompactionEagerNudges`, whose only caller
-	 * is agent-session.ts 8427): the oldest scheduled continuation gets its fresh identity, until the session prompts
-	 * with it ({@link #resolveAutoContinue}).
+	 * is `AgentSession.#scheduleAutoContinuePrompt`): the oldest scheduled continuation gets its fresh identity, until
+	 * the session prompts with it ({@link #resolveAutoContinue}).
 	 */
 	#onAutoContinueBuilt(nudges: readonly object[]): void {
 		this.progress++;
@@ -7550,9 +7583,9 @@ export class Conformance {
 
 	/**
 	 * The session's prompt with the built continuation: its one unmarked message other than the eager nudges is the
-	 * synthetic developer prompt (agent-session.ts 8428-8443), bound by identity and entered as automatic input with no
-	 * authority. Its copies in a later request's payload are named by their place among the directive
-	 * texts, and two equal ones in one payload fail the run as HARNESS ({@link #stream}).
+	 * synthetic developer prompt (`AgentSession.#scheduleAutoContinuePrompt`), bound by identity and entered as
+	 * automatic input with no authority. Its copies in a later request's payload are named by their place among the
+	 * directive texts, and two equal ones in one payload fail the run as HARNESS ({@link #stream}).
 	 */
 	#resolveAutoContinue(messages: readonly AgentMessage[]): void {
 		const built = this.#autoBuilt;
@@ -7637,7 +7670,7 @@ export class Conformance {
 				if (summary !== undefined) return [{ id: summary }];
 			}
 			// A summary carrying retained prompts or archive blocks goes out as its summary text, then those quotes of
-			// summarized records (agent compaction/messages.ts:292-301): the message is the summary's item.
+			// summarized records (agent compaction/messages.ts `convertMessageToLlm`): the message is the summary's item.
 			const content = contentOf(message);
 			const lead: unknown = Array.isArray(content) ? content[0] : undefined;
 			if (lead !== undefined) {
@@ -7691,7 +7724,8 @@ export class Conformance {
 
 	/**
 	 * The open run's latest main request while it is written (the loop calls `onModelCallHandoff` and then the stream
-	 * function in one step, agent-loop.ts 2721-2722) and the provider has neither started, refused nor ended it.
+	 * function in one step, agent-loop.ts `streamAssistantResponse`) and the provider has neither started, refused nor
+	 * ended it.
 	 */
 	#writtenRequest(): ProviderCall | undefined {
 		const run = this.#run;
@@ -7702,10 +7736,10 @@ export class Conformance {
 
 	/**
 	 * A deferred arm fires at the end of a later move while its request is still written and unaccepted; a live branch
-	 * or navigation between keeps that request (agent.ts 3041-3044: a live move neither aborts the loop nor replaces its
-	 * abort controller). An arm whose request a move accepted or ended lapses unfired. The terminal kind is the transport
-	 * refusal of that request. The classifier kind is the provider's answer; its refusal is reported from that reply at
-	 * its `message_end` ({@link #onClassifierRefusal}).
+	 * or navigation between keeps that request (a live move goes through `Agent.replaceMessages`, which neither aborts
+	 * the loop nor replaces its abort controller). An arm whose request a move accepted or ended lapses unfired. The
+	 * terminal kind is the transport refusal of that request. The classifier kind is the provider's answer; its refusal
+	 * is reported from that reply at its `message_end` ({@link #onClassifierRefusal}).
 	 */
 	async #fireDeferred(): Promise<void> {
 		const arm = this.#deferredArm;
@@ -7727,11 +7761,11 @@ export class Conformance {
 				arm.source === "deferred-classifier-tools"
 					? [{ type: "toolCall", id: `probe-${call.request}`, name: "probe", arguments: {} }]
 					: [];
-			// The -tools arm refuses after a completed call, as Anthropic streams it (anthropic.ts 2038, 2506, 2565,
-			// 2583-2597, 2621-2626, 2690-2700): `start`, which accepts the request (the take,
-			// agent-loop.ts 3114-3136) and without which the loop ignores the call's events (3150, 3201), then the call's
-			// start, delta and end, then the refusal. A call only in the final message is dropped as incomplete, and
-			// the reply stays a refusal without it (agent-loop.ts 3379-3405, 3392-3393): a recorded limit.
+			// The -tools arm refuses after a completed call, as Anthropic streams it (providers/anthropic.ts
+			// `streamAnthropicOnce`): `start`, which accepts the request (the take, agent-loop.ts
+			// `streamAssistantResponse`) and without which the loop ignores the call's events, then the call's start,
+			// delta and end, then the refusal. A call only in the final message is dropped as incomplete, and the reply
+			// stays a refusal without it (agent-loop.ts `retainCompletedToolCalls`): a recorded limit.
 			const partial = reply(toolCalls, "toolUse", call.responseId);
 			if (toolCalls.length > 0) {
 				call.started = true;
@@ -7853,7 +7887,7 @@ export class Conformance {
 	}
 
 	/**
-	 * The provider takes the queued steering into the streaming response (`LiveSteering.claim`, live-steering.ts:58-98):
+	 * The provider takes the queued steering into the streaming response (`LiveSteering.claim`):
 	 * the Agent dequeues it (`prepare-live`), the frame goes out as a live request holding the response's context plus
 	 * the steering (`model-call-start{target:"live"}`, with the response's records plus the steering when they hold an
 	 * output, `payload-sent`), and the provider accepts it (`live-accept`, reported by the Agent's `onInputSent`) or
@@ -8016,7 +8050,7 @@ export class Conformance {
 	 * Waits until the session is ready for the next move: quiet first (progress unchanged for 3
 	 * `setImmediate` hops; more than 500 changing hops is HARNESS), then {@link readiness} decides. Pending work is waited
 	 * for by its own settlement or the next progress, never on time; an idle session waits for one
-	 * `session.waitForIdle()`, which only waits (agent-session.ts 11246-11268), raced against any boundary; an open run
+	 * `session.waitForIdle()`, which only waits, raced against any boundary; an open run
 	 * with neither a boundary nor anything pending is a LOST TRANSITION, and a wait past {@link STALL_MS} a STALL.
 	 */
 	async quiesce(): Promise<void> {
@@ -8208,9 +8242,9 @@ export class Conformance {
 	}
 
 	/**
-	 * On older heads an edit's queue-drain pause does not stop the idle delivery of a queued yield notice: rewind's
-	 * `#resetInFlight` opens the idle delivery window, whose checks skip the pause, and its turn claims the notice while
-	 * the gate is up: a known product fault, which the model's `drainPaused` gate models as fixed.
+	 * Labels the product fault where an edit's queue-drain pause does not stop the idle delivery of a queued yield
+	 * notice: rewind's `#resetInFlight` opens the idle delivery window, whose checks skip the pause, and that window's
+	 * turn claims the notice while the gate is up. The model's `drainPaused` gate rejects that claim.
 	 */
 	#pausedClaimTag(event: Event, reason: string | undefined): string {
 		return reason === "Wake claim waits for scheduler release" && event.type === "claim"
@@ -8219,8 +8253,8 @@ export class Conformance {
 	}
 
 	/**
-	 * On older heads the session emits `auto_retry_end` again for a failed turn it already marked recovered, when the
-	 * next run or tool round ends, and the second mark is rejected: a known product fault.
+	 * Labels the product fault where the session emits `auto_retry_end` a second time for a failed turn it already
+	 * marked recovered, once the next run or tool round ends. The model rejects that second recovery mark.
 	 */
 	#repeatedRecoveryTag(before: State, event: Event, reason: string | undefined): string {
 		return reason === "Retry recovery needs its earlier saved assistant record" &&
@@ -8261,7 +8295,7 @@ export class Conformance {
 
 	/**
 	 * The session's `transcript_rewritten` (agent-session-events.ts), delivered to subscribers before
-	 * `#emitSessionEvent`'s first await (agent-session.ts 6075-6079), so the function that emitted it is on the stack
+	 * `#emitSessionEvent`'s first await, so the function that emitted it is on the stack
 	 * ({@link REWRITE_SOURCES}). The deferred redraw is `transcript-redrawn{scheduler, request?, restorations,
 	 * chainRepairs}`: its window is the schedulers logged since the previous redraw, the first of
 	 * which scheduled it, and the store it runs in must agree with that first one (an acceptance's request, or none for
@@ -8354,9 +8388,9 @@ export class Conformance {
 	}
 
 	/**
-	 * A chain repair's transcript commit (`#recordInRunChain`'s `agent.replaceMessages`, agent-session.ts 6861):
+	 * A chain repair's transcript commit (`#recordInRunChain`'s `agent.replaceMessages`):
 	 * `chain-repaired{ids}`, the records it put back or moved ({@link restoredIds}), with no request, an empty
-	 * list included. It schedules the deferred redraw (6862).
+	 * list included. It schedules the deferred redraw.
 	 */
 	#onChainRepaired(before: readonly string[], after: readonly string[]): void {
 		this.progress++;

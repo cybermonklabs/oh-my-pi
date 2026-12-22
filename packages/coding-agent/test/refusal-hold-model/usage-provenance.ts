@@ -1,4 +1,5 @@
 import type { State, Event } from "./refusal-hold-model";
+import type { AppendedEntry } from "./rewind-history";
 export interface UsageEvidence {
 	entry: string;
 	sessionId: string;
@@ -10,7 +11,7 @@ function bindingEvent(e: Event): { sideId: string; call: string | undefined } | 
 	if (e.type === "compact-history") return { sideId: e.sideId, call: e.call };
 	if (e.type === "record-saved" && e.sideId) return { sideId: e.sideId, call: e.call };
 }
-function resolved(s: State, row: ReturnType<typeof rows>[number]): boolean {
+function resolved(s: State, row: AppendedEntry): boolean {
 	const r = s.requests.find(r => r.id === row.usageRequest),
 		evidence = s.conversation.usageEvidence?.find(x => x.entry === row.entry);
 	return (

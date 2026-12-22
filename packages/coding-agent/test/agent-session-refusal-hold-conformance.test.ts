@@ -6,12 +6,16 @@
  * ends the hold. A failing order prints its moves and full event trace.
  *
  * Bounds come from the environment: ORACLE_DEPTH (moves per schedule), ORACLE_ITEMS (entries per schedule, closing
- * prompt excluded), ORACLE_REFUSALS (refusals armed per schedule). ORACLE_SCHEDULE replays one comma-separated move
- * list and prints its events. ORACLE_DEEP=1 (the builds Job's deep bound) also offers the producer and parked-pass
- * moves and fails only on signatures that match no known item ({@link KNOWN}). ORACLE_RANDOM=1 runs seeded random walks
- * over the full move set instead ({@link walks}); ORACLE_WALK_SEED replays one walk by its seed. ORACLE_REGION=tool-open
- * bounds the enumeration to the depth-4 orders that keep a call open across a move ({@link REGION}); ORACLE_COUNT=1
- * counts the bound's orders without running them.
+ * prompt excluded), ORACLE_REFUSALS (refusals armed per schedule). The bounded walk runs only when ORACLE_DEPTH or
+ * ORACLE_REGION is set. ORACLE_REGION=tool-open bounds the walk to the depth-4 orders that keep a call open across a
+ * move ({@link REGION}). ORACLE_DEEP=1 also offers the producer and parked-pass moves and fails only on signatures that
+ * match no known item ({@link KNOWN}); ORACLE_COUNT=1 counts the bound's orders without running them. Both change that
+ * walk, so both need ORACLE_DEPTH or ORACLE_REGION set too.
+ * ORACLE_SHARDS=n with ORACLE_SHARD=i (below n) runs shard i of n: the walk deals the subtrees rooted at depth
+ * {@link SPLIT} round-robin, subtree k to shard k % n, and shard 0 also runs every order shorter than that. The walk's
+ * test times out after ORACLE_TIMEOUT_MS (600 s by default), which a depth-3 walk in one process exceeds: raise it, or
+ * shard the walk. ORACLE_SCHEDULE replays one comma-separated move list and prints its events. ORACLE_RANDOM=1 runs
+ * seeded random walks over the full move set instead ({@link walks}); ORACLE_WALK_SEED replays one walk by its seed.
  */
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
@@ -36,6 +40,7 @@ import {
 	producers,
 	type QueueOp,
 	queueOps,
+	type ReportWriteHold,
 	type ResetMove,
 	resetMoves,
 	restoreConformanceSeams,
@@ -718,7 +723,10 @@ async function hops(count: number): Promise<void> {
 	}
 }
 
-/** A one-shot hold on the next model call's pre-provider hooks (agent.ts 3108), released by the control. */
+/**
+ * A one-shot hold on the next model call's pre-provider hooks (`Agent.#runBeforeModelCallHooks`), released by the
+ * control.
+ */
 function holdNextModelCall(c: Conformance): { entered: Promise<void>; release: () => void } {
 	const entered = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -866,8 +874,8 @@ describe("named chain-repair orders", () => {
 });
 
 // A reload renames an item only for runs built after it. The live run keeps the original i01 in
-// its private context across a navigation and back (agent.ts 2928-2933, agent-loop.ts 862-866), while the rebuilt
-// public transcript holds the reload l01 (agent-session.ts 21878-21891); a run started after the reload sends l01.
+// its private context across a navigation and back (`Agent.#runLoop`, agent-loop.ts `agentLoop`), while the rebuilt
+// public transcript holds the reload l01 (`AgentSession.navigateTree`); a run started after the reload sends l01.
 describe("reload aliases across a live navigation", () => {
 	it("the live run keeps its own input: enter prompt,answer tool-open,reset navigate,reset navigate-back", async () => {
 		const c = await namedOrder("enter prompt,answer tool-open,reset navigate,reset navigate-back");
@@ -1122,10 +1130,10 @@ describe("dispose move", () => {
 		expect(first(c, "dispose-sealed")).toBeGreaterThan(first(c, "dispose-begun"));
 	});
 
-	// N5: a side turn parked before dispose may finish the request it already has open;
-	// after the seal its release lets that request complete, and the check before the turn's next round refuses it
-	// with the disposed error (agent-session.ts 20422-20424, 20196): `side-call{phase:"disposed"}`, no
-	// further side request, nothing saved. The turn passes no `purpose`, so it journals no usage (20236-20237).
+	// N5: a side turn parked before dispose may finish the request it already has open; after the seal its release lets
+	// that request complete, and the check before the turn's next round refuses it with the disposed error
+	// (`assertEphemeralTurnReady` in `AgentSession.#runEphemeralTurn`): `side-call{phase:"disposed"}`, no further side
+	// request, nothing saved. The turn passes no `purpose`, so it journals no usage (its `usageReporter`).
 	it("N5: a side turn parked before dispose completes its open request after the seal, then its next round is refused", async () => {
 		const c = await namedOrder("enter prompt,answer done,side ephemeral-hold,dispose,side release");
 		expect(failurePoint(c)).toBe("none");
@@ -1137,10 +1145,11 @@ describe("dispose move", () => {
 		quietAfterDispose(c);
 	});
 
-	// U: a /btw request open at dispose's onset settles in the dispose pause, where the turn
-	// journals its usage (agent-session.ts 20343-20345, 20391): one `model_usage` row before the seal, bound
-	// to that request, its operation and its driven call. A /btw turn has one round here, since its read tools are not
-	// the harness factory's (20240-20245), so what the disposed check refuses next is its promotion (21391).
+	// U: a /btw request open at dispose's onset settles in the dispose pause, where the turn journals its usage
+	// (`reportUsage` in `AgentSession.#runEphemeralTurn`): one `model_usage` row before the seal, bound to that request,
+	// its operation and its driven call. A /btw turn has one round here, since its read tools are not the harness
+	// factory's (`#runEphemeralTurn` offers only names the factory builds), so what the disposed check refuses next is
+	// its promotion (`branchFromBtw`).
 	it("U: a /btw request open at the onset settles in the dispose pause: one usage row before the seal, then its promotion is refused", async () => {
 		const { c, request } = await sideRequestAcrossOnset("side btw");
 		expect(failurePoint(c)).toBe("none");
@@ -1164,12 +1173,12 @@ describe("dispose move", () => {
 		quietAfterDispose(c);
 	});
 
-	// A compaction or handoff dispose cancels before its entry. Its first request, held
-	// across the onset, settles in the dispose pause and journals its usage (session-maintenance.ts 5195-5204,
-	// compaction/handoff.ts 196-200) as a forward row; the owner check then refuses the closing session
-	// (session-maintenance.ts 998-999, 1005-1008), so it throws CompactionCancelledError and writes no entry. Its end
-	// is reported: the side-call unscoped with its silent call, its buffered requests in their real order, the
-	// disposed close, then the call's end. No compact-history and no record-saved.
+	// A compaction or handoff dispose cancels before its entry. Its first request, held across the onset, settles in
+	// the dispose pause and journals its usage (`SessionMaintenance.#compactWithFallbackModel`,
+	// `SessionHandoff.generateDocument`) as a forward row; the owner check then refuses the closing session
+	// (`SessionMaintenance.#createOwner`'s `canStart`, `#assertOwner`), so it throws CompactionCancelledError and writes
+	// no entry. Its end is reported: the side-call unscoped with its silent call, its buffered requests in their real
+	// order, the disposed close, then the call's end. No compact-history and no record-saved.
 	for (const kind of ["compact", "handoff"] as const) {
 		it(`${kind} cancelled by dispose: one usage row before the seal, then its end in order, no entry`, async () => {
 			const { c, request } = await sideRequestAcrossOnset(`side ${kind}`);
@@ -1213,11 +1222,11 @@ describe("dispose move", () => {
 		});
 	}
 
-	// A branch summary whose request is held across dispose's onset. The onset
-	// aborts the summary (agent-session.ts 10076), but the fake provider, like a stream that ignores the
-	// signal, answers the request normally in the dispose pause, where it journals its usage (21759). The result check
-	// (21765) ends the navigation with {cancelled:true, aborted:true}: the tree stays as it was and no summary is saved.
-	// The op closes as disposed, with no message.
+	// A branch summary whose request is held across dispose's onset. The onset aborts the summary
+	// (`AgentSession.beginDispose`), but the fake provider, like a stream that ignores the signal, answers the request
+	// normally in the dispose pause, where `navigateTree` journals its usage. Its result check then ends the navigation
+	// with {cancelled:true, aborted:true}: the tree stays as it was and no summary is saved. The op closes as disposed,
+	// with no message.
 	it("branch summary aborted by dispose: one usage row before the seal, tree unchanged, op closed disposed", async () => {
 		const { c, request } = await sideRequestAcrossOnset("side branch-summary");
 		expect(failurePoint(c)).toBe("none");
@@ -1246,9 +1255,9 @@ describe("dispose move", () => {
 	});
 
 	// A person's cancel of a branch summary whose request is held: the cancel seam reports
-	// `abort{target:"sides"}` and calls `abortBranchSummary()` (agent-session.ts 19168-19170), as the TUI's
+	// `abort{target:"sides"}` and calls `abortBranchSummary()`, as the TUI's
 	// interrupt key does, with no session abort. The held request then answers normally, as a stream that ignores the
-	// signal would, and journals its usage (21759); the result check (21765) ends the navigation with
+	// signal would, and journals its usage; `navigateTree`'s result check ends the navigation with
 	// {cancelled:true, aborted:true}: the tree stays as it was and no summary is saved. The op closes as cancelled.
 	it("branch summary cancelled by its user: one usage row, tree unchanged, op closed cancelled", async () => {
 		const c = await Conformance.create();
@@ -1471,8 +1480,8 @@ function expectSetupDropped(c: Conformance, id: string): void {
 }
 
 // N2: input entered before dispose's onset whose setup is still running ends there. Its setup is
-// held at the API key read (agent-session.ts 14662) and resumes after the onset, where the stale check right after it
-// stops it (14663): the caller sees the drop, no claim names it and no model call follows.
+// held at the API key read (`AgentSession.#promptWithMessage`) and resumes after the onset, where the stale check right
+// after it stops it: the caller sees the drop, no claim names it and no model call follows.
 describe("setup in progress at dispose's onset (N2)", () => {
 	for (const route of ["prompt", "custom", "own", "ext"] as const) {
 		it(`enter ${route}: its setup resumes during the dispose pause`, async () => {
@@ -1505,8 +1514,8 @@ describe("setup in progress at dispose's onset (N2)", () => {
 	}
 
 	// The drop reason while disposed: a dropped custom prompt that owns follow-ups reports
-	// `dropReason` SESSION_DISPOSED_DROP_REASON (agent-session.ts 899), which the product passes with that hand-back
-	// (14019). Its follow-up goes back with it, and is never queued or claimed.
+	// `dropReason` SESSION_DISPOSED_DROP_REASON, which the product passes with that hand-back
+	// (`AgentSession.#reportDroppedCustomPrompt`). Its follow-up goes back with it, and is never queued or claimed.
 	it("custom prompt with follow-ups: its setup resumes after the seal, dropped with the disposed reason and its follow-up", async () => {
 		const c = await Conformance.create();
 		const setup = holdApiKey(c.session.modelRegistry);
@@ -1570,14 +1579,14 @@ describe("old run across dispose's onset (N4)", () => {
 });
 
 /** The write stayed held from before dispose's onset until after its seal, so what landed between them landed held. */
-function heldThroughDrain(c: Conformance, report: ReturnType<Conformance["holdNextReportWrite"]>): void {
+function heldThroughDrain(c: Conformance, report: ReportWriteHold): void {
 	const { reached, released } = report.span();
 	expect(reached ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(first(c, "dispose-begun"));
 	expect(released ?? -1).toBeGreaterThan(first(c, "dispose-sealed"));
 }
 
 /** Dispose sealed while the row still held the write: the row releases it only now. */
-function releaseAfterSeal(c: Conformance, report: ReturnType<Conformance["holdNextReportWrite"]>): void {
+function releaseAfterSeal(c: Conformance, report: ReportWriteHold): void {
 	expect(first(c, "dispose-sealed")).toBeGreaterThanOrEqual(0);
 	expect(report.span().released).toBeUndefined();
 	report.release();
@@ -1599,16 +1608,17 @@ function savesOf(c: Conformance, id: string): Record<string, unknown>[] {
 	return observed(c).filter(event => event.type === "record-saved" && event.id === id);
 }
 
-/** The product's warning when a refusal report's write fails or its wait ends (agent-session.ts 7004). */
+/** The product's warning when a refusal report's write fails or its wait ends (`AgentSession.#saveRefusalReport`). */
 const REPORT_FAILED = "Failed to save refusal diagnostics";
-/** The error of the write's own bound: the `timeout` literal (agent-session.ts 7000) withTimeout throws (async.ts 69). */
+/** The error of the write's own bound: the `timeout` literal (`AgentSession.#saveRefusalReport`) withTimeout throws. */
 const REPORT_TIMED_OUT = "Timed out saving refusal diagnostics";
 
 /**
- * The error message a reason-less abort gives through withTimeout (utils/src/async.ts 76, or 59 when the signal is
- * already aborted): the signal's reason when it is an Error, else the literal "Aborted". The onset's `abort()`
- * (agent-session.ts 10050) passes no reason, so the reason is the runtime's AbortError. The product logs only the
- * error's message (agent-session.ts 7004), so the name is checked here, on the row's own abort, not on the logged error.
+ * The error message a reason-less abort gives through utils' `withTimeout` (also when the signal is already
+ * aborted): the signal's reason when it is an Error, else the literal "Aborted". The onset's `abort()`
+ * (`AgentSession.beginDispose`) passes no reason, so the reason is the runtime's AbortError. The product logs only the
+ * error's message (`AgentSession.#saveRefusalReport`), so the name is checked here, on the row's own abort, not on the
+ * logged error.
  */
 function abortMessage(): string {
 	const controller = new AbortController();
@@ -1619,8 +1629,14 @@ function abortMessage(): string {
 	return (reason as Error).message;
 }
 
-/** A spy on the product logger's warn for one row: the `error` of each warning with `message`, or of every warning. */
-function spyOnWarnings(): { errors: (message?: string) => unknown[]; restore: () => void } {
+/** The `error` of each warning the product logger's warn got with `message`, or of every warning, during one row. */
+interface WarningSpy {
+	errors: (message?: string) => unknown[];
+	restore: () => void;
+}
+
+/** A spy on the product logger's warn for one row. */
+function spyOnWarnings(): WarningSpy {
 	const warn = vi.spyOn(logger, "warn");
 	return {
 		errors: message =>
@@ -1632,24 +1648,24 @@ function spyOnWarnings(): { errors: (message?: string) => unknown[]; restore: ()
 }
 
 /** The onset's cancel ended the write's wait, not the write's own bound: one warning with the abort's error. */
-function cancelEndedWait(warnings: ReturnType<typeof spyOnWarnings>): void {
+function cancelEndedWait(warnings: WarningSpy): void {
 	expect(warnings.errors(REPORT_FAILED)).toEqual([abortMessage()]);
 	expect(warnings.errors()).not.toContain(REPORT_TIMED_OUT);
 }
 
-// N8 (D5): saves kept through the drain. A classifier refusal's report write (agent-session.ts 6561, its mkdir at 6991)
-// is held, so every save queued behind it on the persistence tail (#queuePersistence, 6271-6281) waits. The onset
-// cancels that wait (10050, the signal of the write's withTimeout at 7001), and the saves land in the drain, which awaits
-// the tail (10375) before the seal (10413). Each held row keeps the write held until after the seal, so the saves of the
-// drain land while it is held. The write's own bound (6989-7002) would also let the tail go with the mkdir held, so the
-// row tells the two exits apart by the error of the product's warning (7004): the abort's, never the timeout's. The
+// N8 (D5): saves kept through the drain. A classifier refusal's report write (`AgentSession.#saveRefusalReport`, called
+// from `#persistMessageEnd`) is held at its mkdir, so every save queued behind it on the persistence tail
+// (`#queuePersistence`) waits. The onset cancels that wait (`beginDispose` aborts the signal of the write's
+// `withTimeout`), and the saves land in the drain, which awaits the tail before the seal (`#doDispose`). Each held row
+// keeps the write held until after the seal, so the saves of the drain land while it is held. The write's own bound
+// (its `withTimeout`) would also let the tail go with the mkdir held, so the row tells the two exits apart by the error
+// of the product's warning: the abort's, never the timeout's. The
 // warning carries only the error's message, so the AbortError name is checked on the row's own abort.
 describe("saves kept through dispose's drain (N8)", () => {
-	// N8a: the plain classifier arm refuses with no tool
-	// call, so the report is written and held. The refusal ends its run without draining asides (agent-loop.ts
-	// 2071-2105), so the IRC message i02 is still pending at the onset: beginDispose's flush (10078; irc-bridge.ts
-	// 409-414) records it as the onset's `dispose-irc` fold, and its save journals it (7403, 6540-6541) behind the held
-	// write. The drain saves exactly [i02].
+	// N8a: the plain classifier arm refuses with no tool call, so the report is written and held. The refusal ends its
+	// run without draining asides (agent-loop.ts `runLoopBody`), so the IRC message i02 is still pending at the onset:
+	// beginDispose's flush (`IrcBridge.flushPending`) records it as the onset's `dispose-irc` fold, and its save
+	// journals it (`#processAgentEvent`, `#persistMessageEnd`) behind the held write. The drain saves exactly [i02].
 	it("N8a: saves queued behind a held refusal-report write land once, before the seal", async () => {
 		const warnings = spyOnWarnings();
 		try {
@@ -1673,10 +1689,10 @@ describe("saves kept through dispose's drain (N8)", () => {
 		}
 	});
 
-	// N8b: the onset's flush (10078) records the IRC message pending at the onset without a turn,
+	// N8b: the onset's flush (`beginDispose`) records the IRC message pending at the onset without a turn,
 	// exactly once. Its save is queued inside beginDispose and runs on a later microtask, after `dispose-begun`; the
-	// save's generation check (6529) passes because beginDispose moves the prompt and abort generations together
-	// (10038-10039), and an IRC record is no one-run instruction (1327-1334, 6584).
+	// save's generation check (`#persistMessageEnd`) passes because beginDispose moves the prompt and abort generations
+	// together, and an IRC record is no one-run instruction (`isOneRunInstruction`, `#persistCustomMessage`).
 	it("N8b: an IRC message pending at the onset is recorded by its flush, once, before the seal", async () => {
 		const c = await namedOrder("enter prompt,enter irc,dispose");
 		expect(failurePoint(c)).toBe("none");
@@ -1685,14 +1701,15 @@ describe("saves kept through dispose's drain (N8)", () => {
 		quietAfterDispose(c);
 	});
 
-	// N8c: an acceptance after a live move queues its restoration behind the held write,
-	// with the plain classifier arm as in N8a. The refusal ends run 1 (agent-loop.ts 2071-2105) and the queued follow-up
-	// i02 starts run 2 while the write is held. With r2 written, `reset branch` moves the history live and marks i02 as
-	// moved input (agent-session.ts 21300-21302, 6664-6673). `answer tool-open` has r2 accepted: i02's held events settle
-	// (agent.ts 2346), their save returns at 6539, and onInputSent (agent.ts 2359) queues the restoration
-	// (agent-session.ts 11017, 6711), which saves i02 (6724-6732). So behind the held write wait, in order: i02's event
+	// N8c: an acceptance after a live move queues its restoration behind the held write, with the plain classifier arm
+	// as in N8a. The refusal ends run 1 (agent-loop.ts `runLoopBody`) and the queued follow-up i02 starts run 2 while
+	// the write is held. With r2 written, `reset branch` moves the history live and marks i02 as
+	// moved input (`AgentSession.#branchIntoNewSession`, `#markMovedRequestInput`). `answer tool-open` has r2 accepted:
+	// i02's held events settle (`Agent.#acceptInput`), their save returns early in `#persistMessageEnd`, and onInputSent
+	// queues the restoration (`AgentSession.#inputSent`, `#queueRunChainRecord`), which saves i02
+	// (`#restoreRunChainAtAcceptance`). So behind the held write wait, in order: i02's event
 	// save (no record), the restoration. It lands between the onset and the seal, ahead of the saves of r2's aborted
-	// reply that dispose's abort (10298) queues later.
+	// reply that dispose's abort (`#doDispose`) queues later.
 	it("N8c: a restoration queued behind a held refusal-report write lands once, in queue order, before the seal", async () => {
 		const warnings = spyOnWarnings();
 		try {
@@ -1732,11 +1749,11 @@ describe("saves kept through dispose's drain (N8)", () => {
 		}
 	});
 
-	// W: an IRC wake that dispose's onset overtakes keeps its records without a turn
-	// (agent-session.ts 2861-2864). Delivered and disposed in one step, the record would still wait in the
-	// bridge (idle: the idle-wake queue, 2638; live: its interrupts, irc-bridge.ts 384) for the onset's flush (10078), as
-	// in N8b. So the session is idle, the idle delivery window's wait is held, and the dispose starts inside the wake
-	// once the window's close took the record (2703-2704, 2859): no run, the record kept once, before the seal.
+	// W: an IRC wake that dispose's onset overtakes keeps its records without a turn (`AgentSession.#startIrcWake`).
+	// Delivered and disposed in one step, the record would still wait in the bridge (idle: the idle-wake queue,
+	// `#wakeForIrc`; live: its interrupts, `IrcBridge.deliver`) for the onset's flush, as in N8b. So the session is
+	// idle, the idle delivery window's wait is held, and the dispose starts inside the wake once the window's close took
+	// the record (`#closeIdleDeliveryWindow`, then `#startIrcWake`): no run, the record kept once, before the seal.
 	it("W: an IRC wake the onset overtakes keeps its record once, without a run, before the seal", async () => {
 		const c = await Conformance.create();
 		for (const label of ["enter prompt", "answer done"]) await c.perform(parseMove(label));
@@ -1796,33 +1813,34 @@ function expectPreparedDropped(c: Conformance, id: string): void {
 describe("input prepared across dispose's onset (Q, S, M, A)", () => {
 	const image = (c: Conformance) => c.holdNextImagePreparation();
 
-	// Q: `steer` awaits `#queueUserMessage`, which returns false once disposed (agent-session.ts 15624-15631); `steer`
-	// ignores that result and resolves void (15296-15301).
+	// Q: `steer` awaits `#queueUserMessage`, which returns false once disposed; `steer`
+	// ignores that result and resolves void.
 	it("Q: a person steer whose image preparation spans the onset resolves void and is never queued", async () => {
 		const { c, completion } = await preparedAcrossOnset("enter prompt", "steer", image);
 		expect(completion).toEqual({ kind: "return-void" });
 		expectPreparedDropped(c, "i02");
 	});
 
-	// S: the synthetic branch of `followUp` returns once disposed (agent-session.ts 15372-15373): void.
+	// S: the synthetic branch of `followUp` returns once disposed: void.
 	it("S: a synthetic follow-up whose image preparation spans the onset resolves void and is never queued", async () => {
 		const { c, completion } = await preparedAcrossOnset("enter prompt", "synthetic-followUp", image);
 		expect(completion).toEqual({ kind: "return-void" });
 		expectPreparedDropped(c, "i02");
 	});
 
-	// M: `#dispatchCustomMessage` returns false once disposed (agent-session.ts 16617-16618). `PromptDroppedError` is
-	// only for a call that starts after the onset (16458).
+	// M: `#dispatchCustomMessage` returns false once disposed. `PromptDroppedError` is
+	// only for a call that starts after the onset (`sendCustomMessage`'s own disposed check).
 	it("M: a custom message whose image preparation spans the onset resolves false, not PromptDroppedError", async () => {
 		const { c, completion } = await preparedAcrossOnset("enter prompt", "custom", image);
 		expect(completion).toEqual({ kind: "return", value: false });
 		expectPreparedDropped(c, "i02");
 	});
 
-	// A: a user-authored custom message that asks for a turn, held in its usage check (agent-session.ts 16244). The onset
-	// aborts that check (10074), which then ends with false, so `#promptAgentInitiatedMessage` returns
-	// "superseded" (16244) and `sendCustomMessage` redelivers it (16768), whose session-gone check returns false on the
-	// closing session (16546, 16517-16523): no turn starts.
+	// A: a user-authored custom message that asks for a turn, held in its usage check
+	// (`#runUsageAwarePreflightForNextModelCall`). The onset aborts that check (`beginDispose`), which then ends with
+	// false, so `#promptAgentInitiatedMessage` returns "superseded" and `#dispatchCustomMessage` redelivers it
+	// (`#redeliverSupersededCustomMessage`), whose session-gone check (`#customMessageSessionGone`) returns false on the
+	// closing session: no turn starts.
 	it("A: a user-authored wake held in its usage check across the onset resolves false with no turn", async () => {
 		const { c, completion } = await preparedAcrossOnset("enter prompt,answer done", "user-wake", d =>
 			d.holdNextUsageCheck(),

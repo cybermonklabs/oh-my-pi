@@ -1,10 +1,10 @@
 import { publicationIds } from "./side-publication";
 import { expectedSideReset } from "./side-lifecycle";
 import { setupOwners, setupProduct, setupPossible } from "./setup-cancel-observation";
-import type { State, Event, Item, Fate } from "./refusal-hold-model";
+import type { State, Event, Item, Fate, OpenFate, HistoryFate } from "./refusal-hold-model";
 type Reset = Extract<Event, { type: "transcript-reset" }>;
 const base = (f: Fate) => (f.tag === "reserved" ? f.from : f.tag === "vanished" || f.tag === "spent" ? null : f);
-function idlePrepared(s: State, f: ReturnType<typeof base>): boolean {
+function idlePrepared(s: State, f: OpenFate | HistoryFate | null): boolean {
 	if (!f || f.tag === "history" || (f.custody.type !== "claim" && f.custody.type !== "delivery")) return false;
 	const owner = f.custody.owner;
 	return s.continuations.some(c => c.status === "preparing" && c.id === owner);
