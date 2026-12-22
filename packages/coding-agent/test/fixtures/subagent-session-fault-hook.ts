@@ -17,7 +17,9 @@
 // - "dispose": main's next dispose of the session hangs, stops the worker (`crash`), or blocks this thread for
 //   `stallMs` (STALL_MS unless given) as it arrives and then hangs (`stall`), as a thread busy in a native call is: it
 //   answers nothing meanwhile, and a terminate takes effect only after the block. It creates `<file>.stalled` once the
-//   block has started. With `hold`, the dispose waits for "release-dispose" and then runs.
+//   block has started. With `hold`, the dispose waits for "release-dispose" and then runs. With `slow-write`, the
+//   dispose runs, and its first append to `file` blocks this thread for `stallMs` the same way, after the session took
+//   the entry and before storage has it (`SessionManager.holdsUnsavedChange` is set meanwhile).
 // - "release-dispose": the dispose a "dispose" with `hold` holds runs now.
 // - "owed-write": main's later calls of the session's owed write (`writeOwedTranscript`) get no answer.
 // - "hold-write": the next whole write waits for "release-write", then fails, as does every whole write after it
@@ -59,7 +61,7 @@ export type SubagentSessionFault =
 	| { kind: "history"; file: string }
 	| { kind: "load-history"; file: string }
 	| { kind: "owe-header"; file: string; key: string }
-	| { kind: "dispose"; file: string; fault: "hang" | "crash" | "stall" | "hold"; stallMs?: number }
+	| { kind: "dispose"; file: string; fault: "hang" | "crash" | "stall" | "hold" | "slow-write"; stallMs?: number }
 	| { kind: "release-dispose"; file: string }
 	| { kind: "owed-write"; file: string }
 	| { kind: "hold-write"; file: string; after: "refuse" | "crash" | "write" }
@@ -126,6 +128,8 @@ let heldWriteReached: Promise<void> | undefined;
 let releaseHeldWrite: (() => void) | undefined;
 /** The transcript whose appends fail ("refuse-writes"). */
 let refuseAppendsTo: string | undefined;
+/** How long the next append to a transcript blocks this thread before it writes ("dispose" with `slow-write`). */
+const slowAppends = new Map<string, number>();
 const openWriter = FileSessionStorage.prototype.openWriter;
 FileSessionStorage.prototype.openWriter = function (this: FileSessionStorage, ...args) {
 	const writer = openWriter.apply(this, args);
@@ -134,6 +138,11 @@ FileSessionStorage.prototype.openWriter = function (this: FileSessionStorage, ..
 		writer.appendSync = chunk => {
 			if (args[0] === refuseAppendsTo) {
 				throw Object.assign(new Error("ENOSPC: synthetic append failure"), { code: "ENOSPC" });
+			}
+			const slowMs = slowAppends.get(args[0]);
+			if (slowMs !== undefined) {
+				slowAppends.delete(args[0]);
+				block(args[0], slowMs);
 			}
 			appendSync(chunk);
 		};
@@ -159,7 +168,7 @@ FileSessionStorage.prototype.writeLinesAtomic = async function (this: FileSessio
 	return writeLinesAtomic.apply(this, args);
 };
 
-const disposeFaults = new Map<string, { fault: "hang" | "crash" | "stall" | "hold"; stallMs: number }>();
+const disposeFaults = new Map<string, { fault: "hang" | "crash" | "stall" | "hold" | "slow-write"; stallMs: number }>();
 const disposeCalls = new Map<string, number>();
 /** The disposes a "dispose" with `hold` holds, by transcript. */
 const heldDisposes = new Map<string, PromiseWithResolvers<void>>();
@@ -174,6 +183,11 @@ SESSION_HOST_SERVE.dispose = (publisher, ...args) => {
 		const held = Promise.withResolvers<void>();
 		heldDisposes.set(file, held);
 		return held.promise.then(() => dispose(publisher, ...args));
+	}
+	if (armed?.fault === "slow-write") {
+		disposeFaults.delete(file);
+		slowAppends.set(file, armed.stallMs);
+		return dispose(publisher, ...args);
 	}
 	if (armed?.fault === "stall") block(file, armed.stallMs);
 	if (armed) return Promise.withResolvers<void>().promise;

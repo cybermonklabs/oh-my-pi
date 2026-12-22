@@ -2391,6 +2391,8 @@ describe("subagent runs routed into pooled workers", () => {
 			await waitFor(settled, 10_000).catch(() => undefined);
 			const afterDispose = { settled: settled(), unsaved: old.mirror.holdsUnsavedChange };
 			await sessionFault({ kind: "allow-writes", file: old.file });
+			// Only the old agent's dispose is to give up at the bound: the later agent's park disposes under the default.
+			setRemoteDisposeTimeoutForTests(undefined);
 
 			const run = await runSubprocess(
 				runOptions("AbandonedMirror", "ping", {
@@ -2399,9 +2401,18 @@ describe("subagent runs routed into pooled workers", () => {
 				}),
 			);
 			const later = AgentRegistry.global().get("AbandonedMirror");
-			if (!later) throw new Error("expected the later agent's record");
+			const laterFile = later?.sessionFile;
+			if (!later || !laterFile) throw new Error("expected the later agent's record and transcript");
+			const laterMirror = mirrorOf(later.session);
+			// The later agent reads `parked` before its park's dispose closes the session, and the close's first write
+			// waits here: a worker stopped meanwhile exits holding that agent's own unsaved change. So the worker is
+			// stopped only once the close settled, when its exit reads no word of the later agent's mirror.
+			await sessionFault({ kind: "dispose", file: laterFile, fault: "slow-write" });
 			await waitFor(() => later.status === "parked", 2 * OWED_PARK_TTL_MS).catch(() => undefined);
-			const parkedBeforeExit = { status: later.status, parkError: later.parkError };
+			await untilStalled(laterFile);
+			const laterClosed = () => !unsettledSessionsForTests(old.home).includes(laterMirror);
+			await waitFor(laterClosed, 10_000).catch(() => undefined);
+			const parkedBeforeExit = { status: later.status, parkError: later.parkError, closed: laterClosed() };
 			pool.dispose();
 			await old.worker.ended;
 
@@ -2417,7 +2428,7 @@ describe("subagent runs routed into pooled workers", () => {
 				keptAfterRelease: true,
 				afterDispose: { settled: true, unsaved: true },
 				run: "pong",
-				parkedBeforeExit: { status: "parked", parkError: undefined },
+				parkedBeforeExit: { status: "parked", parkError: undefined, closed: true },
 				afterExit: { status: "parked", parkError: undefined },
 			});
 		},
