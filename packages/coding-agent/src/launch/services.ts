@@ -14,6 +14,7 @@ import { resolveToCwd } from "../tools/path-utils";
 import { isSharedBrowserDaemonName } from "../tools/browser/shared-daemon";
 
 import { cfgLaunchEnabled } from "../tools/settings";
+import { withServiceRequester } from "../subprocess/worker-client";
 
 export interface ServiceReady {
 	log?: string;
@@ -248,7 +249,12 @@ export async function startService(
 		name: params.name,
 		application: shell.shell,
 		args: [...shell.args, `${shell.prefix ? `${shell.prefix} ` : ""}${params.command}`],
-		env: { ...shell.env, ...params.env },
+		// The session's shell environment and identity, as its bash tool's commands get them, is
+		// the whole of the service's: the broker adds nothing of its own (INFRA-9483). Last, this
+		// omp process as the service's requester, over any value inherited or passed: the
+		// agent-secrets helper signs the service's calls as this process's session.
+		env: withServiceRequester({ ...shell.env, ...params.env }),
+		wholeEnv: true,
 		cwd: serviceDirectory(params.cwd, session.cwd),
 		pty: params.pty ?? true,
 		ready: ready

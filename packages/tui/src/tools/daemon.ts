@@ -20,6 +20,15 @@ export interface DaemonSpec {
 	application: string;
 	args: string[];
 	env: Record<string, string>;
+	/**
+	 * `env` is the whole environment of the process: the broker adds nothing of its own but, for a
+	 * PTY whose `env` names no TERM, `TERM=xterm-256color`, and starts `application` itself, not
+	 * through a shell of its own. A `bash` service's spec, built from its session's shell
+	 * environment, sets it, so the service runs with that session's environment and identity, not the
+	 * broker's (the broker runs the services of every session in its project and was started by one
+	 * of them). Absent, `env` is laid over the broker's own environment, as omp's own daemons need.
+	 */
+	wholeEnv?: boolean;
 	cwd: string;
 	pty: boolean;
 	ready?: DaemonReadySpec;

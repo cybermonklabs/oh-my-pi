@@ -3376,6 +3376,12 @@ export interface PtyArgvStartOptions {
   cwd?: string
   /** Environment variables for this command. */
   env?: Record<string, string>
+  /**
+   * Start from an empty environment, so `env` is the command's whole
+   * environment (portable-pty still sets `SHELL`, from the password database,
+   * where `env` names none); otherwise `env` is laid over this process's.
+   */
+  clearEnv?: boolean
   /** Timeout in milliseconds before cancelling. */
   timeoutMs?: number
   /** Abort signal for cancelling the operation. */
@@ -3410,6 +3416,12 @@ export interface PtyStartOptions {
   cwd?: string
   /** Environment variables for this command. */
   env?: Record<string, string>
+  /**
+   * Start from an empty environment, so `env` is the command's whole
+   * environment (portable-pty still sets `SHELL`, from the password database,
+   * where `env` names none); otherwise `env` is laid over this process's.
+   */
+  clearEnv?: boolean
   /** Timeout in milliseconds before cancelling. */
   timeoutMs?: number
   /** Abort signal for cancelling the operation. */

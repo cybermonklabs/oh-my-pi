@@ -1294,9 +1294,16 @@ class DaemonBroker {
 	async #launchPty(record: ManagedDaemon, generation: number): Promise<void> {
 		const session = new PtySession();
 		record.pty = session;
+		const whole = record.spec.wholeEnv === true;
 		const options = {
 			cwd: record.spec.cwd,
-			env: managedDaemonEnv({ TERM: "xterm-256color", ...record.spec.env }),
+			// A terminal's TERM where the spec names none: the one variable a PTY adds.
+			env: managedDaemonEnv({ TERM: "xterm-256color", ...record.spec.env }, whole),
+			// The native PTY starts from this process's C environment, which keeps what was
+			// deleted from process.env (the scope variables startDaemonBrokerFromEnvironment
+			// reads) and the environment of whichever session started this broker; a spec whose
+			// env is whole starts from nothing else.
+			clearEnv: whole,
 			cols: DAEMON_PTY_COLUMNS,
 			rows: DAEMON_PTY_ROWS,
 		};
@@ -1340,7 +1347,10 @@ class DaemonBroker {
 			started.resolve(Number.isSafeInteger(pid) && pid > 0 ? pid : undefined);
 		};
 		let run: Promise<PtyRunResult>;
-		if (process.platform === "win32") {
+		// A whole-env spec starts its own argv, as a pipe does: wrapped in this process's shell
+		// (`<shell> -lc "exec …"`), a login shell's profile would run first and could change the
+		// environment the spec names. Other specs keep that wrapper on POSIX.
+		if (process.platform === "win32" || whole) {
 			run = session.startArgv(
 				{
 					application: record.spec.application,
@@ -1378,7 +1388,7 @@ class DaemonBroker {
 	#launchPipe(record: ManagedDaemon, generation: number): void {
 		const process = Bun.spawn([record.spec.application, ...record.spec.args], {
 			cwd: record.spec.cwd,
-			env: managedDaemonEnv(record.spec.env),
+			env: managedDaemonEnv(record.spec.env, record.spec.wholeEnv === true),
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
@@ -1404,7 +1414,7 @@ class DaemonBroker {
 		try {
 			const process = Bun.spawn([record.spec.application, ...record.spec.args], {
 				cwd: record.spec.cwd,
-				env: managedDaemonEnv(record.spec.env),
+				env: managedDaemonEnv(record.spec.env, record.spec.wholeEnv === true),
 				stdio: ["ignore", output.fd, output.fd],
 				...DAEMON_SPAWN_OPTIONS,
 			});

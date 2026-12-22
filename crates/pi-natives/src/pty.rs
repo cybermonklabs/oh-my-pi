@@ -60,6 +60,10 @@ pub struct PtyStartOptions<'env> {
 	pub cwd:        Option<String>,
 	/// Environment variables for this command.
 	pub env:        Option<HashMap<String, String>>,
+	/// Start from an empty environment, so `env` is the command's whole
+	/// environment (portable-pty still sets `SHELL`, from the password database,
+	/// where `env` names none); otherwise `env` is laid over this process's.
+	pub clear_env:  Option<bool>,
 	/// Timeout in milliseconds before cancelling.
 	pub timeout_ms: Option<u32>,
 	/// Abort signal for cancelling the operation.
@@ -84,6 +88,10 @@ pub struct PtyArgvStartOptions<'env> {
 	pub cwd:         Option<String>,
 	/// Environment variables for this command.
 	pub env:         Option<HashMap<String, String>>,
+	/// Start from an empty environment, so `env` is the command's whole
+	/// environment (portable-pty still sets `SHELL`, from the password database,
+	/// where `env` names none); otherwise `env` is laid over this process's.
+	pub clear_env:   Option<bool>,
 	/// Timeout in milliseconds before cancelling.
 	pub timeout_ms:  Option<u32>,
 	/// Abort signal for cancelling the operation.
@@ -116,6 +124,8 @@ struct PtyRunConfig {
 	command: PtyCommand,
 	cwd:     Option<String>,
 	env:     Option<HashMap<String, String>>,
+	/// Whether the child starts from this process's environment, under `env`.
+	inherit: bool,
 	cols:    u16,
 	rows:    u16,
 }
@@ -215,6 +225,7 @@ impl PtySession {
 			command: PtyCommand::Shell { command: options.command, shell: options.shell },
 			cwd:     options.cwd,
 			env:     options.env,
+			inherit: !options.clear_env.unwrap_or(false),
 			cols:    dimensions.cols,
 			rows:    dimensions.rows,
 		};
@@ -238,6 +249,7 @@ impl PtySession {
 			command: PtyCommand::Argv { application: options.application, args: options.args },
 			cwd:     options.cwd,
 			env:     options.env,
+			inherit: !options.clear_env.unwrap_or(false),
 			cols:    dimensions.cols,
 			rows:    dimensions.rows,
 		};
@@ -388,10 +400,15 @@ fn run_pty_sync(
 	if let Some(cwd) = config.cwd.as_ref() {
 		cmd.cwd(cwd);
 	}
-	// `CommandBuilder` starts from this process's environment, so drop
-	// repo-location overrides before the explicit env below is applied: the
-	// terminal's `git` rediscovers the repository from `cwd`, while a
-	// caller-supplied value still wins.
+	// `CommandBuilder` starts from this process's C environment, which keeps
+	// what the JS side deleted from `process.env` and nothing it set there. A
+	// caller that passes the command's whole environment (`clearEnv`) gets that
+	// alone. Otherwise drop repo-location overrides before the explicit env below
+	// is applied: the terminal's `git` rediscovers the repository from `cwd`,
+	// while a caller-supplied value still wins.
+	if !config.inherit {
+		cmd.env_clear();
+	}
 	for name in pi_shell::shell::GIT_REPO_LOCATION_ENV_VARS {
 		cmd.env_remove(name);
 	}
@@ -962,6 +979,7 @@ mod zombie_repro_tests {
 				},
 				cwd:     None,
 				env:     None,
+				inherit: true,
 				cols:    80,
 				rows:    24,
 			};

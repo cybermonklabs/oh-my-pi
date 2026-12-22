@@ -234,14 +234,62 @@ export function workerEnvFromParent(overlay?: Record<string, string>): Record<st
 }
 
 /**
+ * The variable naming the omp process that asked the launch broker for a service, in that
+ * service's environment: `<boot id>:<pid>:<start ticks>` (`serviceRequester`). The agent-secrets
+ * helper signs a call from below the broker as that process's session (INFRA-9483); the broker's
+ * own environment names the omp that started it, which its own daemons inherit.
+ */
+export const SERVICE_REQUESTER_ENV = "OMP_SERVICE_REQUESTER";
+
+let serviceRequesterValue: string | null | undefined;
+
+/**
+ * This omp process as `SERVICE_REQUESTER_ENV` names it: this boot's id, its pid, and its start
+ * time in clock ticks since boot (field 22 of /proc/<pid>/stat), kept as the decimal text the
+ * kernel wrote. Read once; worker threads share the process. Undefined where /proc cannot be
+ * read (not Linux): the variable is then left out, and the helper refuses that service's calls
+ * rather than guess.
+ */
+export function serviceRequester(): string | undefined {
+	if (serviceRequesterValue === undefined) {
+		serviceRequesterValue = null;
+		if (process.platform === "linux") {
+			try {
+				const boot = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+				const stat = fs.readFileSync(`/proc/${process.pid}/stat`, "utf8");
+				// The comm, in parentheses, may hold spaces and ')': the fields start after the last ')'.
+				const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+				if (boot && !boot.includes(":") && ticks && /^\d+$/.test(ticks)) {
+					serviceRequesterValue = `${boot}:${process.pid}:${ticks}`;
+				}
+			} catch {
+				// No /proc to read: the variable is left out.
+			}
+		}
+	}
+	return serviceRequesterValue ?? undefined;
+}
+
+/** `env` naming this process as `SERVICE_REQUESTER_ENV`, or without that variable where it cannot. */
+export function withServiceRequester(env: Record<string, string>): Record<string, string> {
+	const requester = serviceRequester();
+	if (requester) env[SERVICE_REQUESTER_ENV] = requester;
+	else delete env[SERVICE_REQUESTER_ENV];
+	return env;
+}
+
+/**
  * The environment of the launch broker. The broker runs the agent's services and
  * commands as well as omp's daemons, so its environment is a command's
  * (`filterChildShellEnv`: no value a project `.env` file set, `PI_NATIVES_DIR` as
  * omp was started with it), with `overlay` over it; being omp, it takes this
- * process's natives directory from a handoff.
+ * process's natives directory from a handoff. It names this process, which starts
+ * it, as `SERVICE_REQUESTER_ENV`: omp's own daemons, whose specs name only their
+ * own variables, inherit that, and the helper signs their calls as this process's
+ * session while it runs; a service's spec names its own requester over it.
  */
 export function brokerEnvFromParent(overlay: Record<string, string>): Record<string, string> {
-	return withNativesDirHandoff(Object.assign(filterChildShellEnv($env), overlay));
+	return withNativesDirHandoff(withServiceRequester(Object.assign(filterChildShellEnv($env), overlay)));
 }
 
 /**
@@ -255,16 +303,20 @@ export function ompDaemonSpecEnv(env: Record<string, string>): Record<string, st
 }
 
 /**
- * The environment the launch broker gives a program it manages: the broker's own
+ * The environment the launch broker gives a program it manages. With `whole` (a
+ * spec that sets `wholeEnv`: a `bash` service's, the shell environment of the
+ * session that asked for it), a copy of `specEnv`, unchanged, so the service gets
+ * what the bash tool's command would and nothing of the broker, which runs every
+ * session's services and was started by one of them. Otherwise the broker's own
  * environment as a command's (`filterChildShellEnv`: no value a project `.env`
  * file set, `PI_NATIVES_DIR` as the broker was started with it, no natives
- * handoff), with `specEnv` over it. A service's spec is the shell environment of
- * the session that asked for it, so the service gets what the bash tool's command
- * would. An omp daemon's spec carries a handoff of the asking session's natives
- * directory ({@link ompDaemonSpecEnv}); the broker re-issues it for the daemon's
- * environment, with itself as the parent.
+ * handoff), with `specEnv` over it, as an omp daemon's spec names only its own
+ * variables. An omp daemon's spec carries a handoff of the asking session's
+ * natives directory ({@link ompDaemonSpecEnv}); the broker re-issues it for the
+ * daemon's environment, with itself as the parent.
  */
-export function managedDaemonEnv(specEnv: Record<string, string>): Record<string, string> {
+export function managedDaemonEnv(specEnv: Record<string, string>, whole = false): Record<string, string> {
+	if (whole) return { ...specEnv };
 	const env = Object.assign(filterChildShellEnv($env), specEnv);
 	const handedOver = nativesDirHandoffDir(specEnv[NATIVES_DIR_HANDOFF_ENV_KEY]);
 	return handedOver ? withNativesDirHandoff(env, handedOver) : env;

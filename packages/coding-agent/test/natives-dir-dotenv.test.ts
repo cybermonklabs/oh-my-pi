@@ -231,7 +231,7 @@ const given = Object.keys(process.env).filter(name => name.startsWith("__PI_NATI
 const { managedDaemonEnv } = await import(${JSON.stringify(workerClientTs)});
 const dir = (await import(${JSON.stringify(nativesDirJs)})).getNativesDir();
 const specs = JSON.parse(process.argv[2]);
-console.log(JSON.stringify({ given, dir, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME ?? null, service: run(managedDaemonEnv(specs.service)), daemon: run(managedDaemonEnv(specs.daemon)) }));
+console.log(JSON.stringify({ given, dir, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME ?? null, service: run(managedDaemonEnv(specs.service, true)), daemon: run(managedDaemonEnv(specs.daemon)) }));
 `,
 		);
 		const { home, result } = await session(
