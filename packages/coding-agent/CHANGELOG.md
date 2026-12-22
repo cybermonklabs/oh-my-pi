@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extensions can read the session's turn, background job count, and next managed timer deadline with `ctx.pendingWork()`. The top-level session, which owns the async job manager, counts every agent's running jobs and pending job results, its subagents' included; a subagent's session counts only its own.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
