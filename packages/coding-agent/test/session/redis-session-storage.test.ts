@@ -987,6 +987,30 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		}
 	}, 30_000);
 
+	// If this regresses, a move drops the title a session was given after its body was written: another store shows
+	// the moved session under the title its body was written with, or the destination's, instead of its current one.
+	it("carries the title a session was given after its body onto the titled path it moves over, for another store", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, prefix } = open(cleanup);
+		const storage = await RedisSessionStorage.create({ client, prefix });
+		const peer = await RedisSessionStorage.create({ client, prefix });
+		const src = "/s/retitled.jsonl";
+		const dst = "/s/replaced.jsonl";
+		const written = serializeTitleSlot({ title: "Written", source: "auto", updatedAt: "t1" });
+		await storage.writeText(src, `${written}${bodyOf("source")}`);
+		const updated: SessionTitleUpdate = { title: "Updated", source: "user", updatedAt: "t2" };
+		await storage.updateSessionTitle(src, updated);
+		const destination = serializeTitleSlot({ title: "Destination", source: "user", updatedAt: "t3" });
+		await storage.writeText(dst, `${destination}${bodyOf("destination")}`);
+		await peer.refresh();
+
+		await storage.rename(src, dst);
+		expect({ text: await peer.readText(dst), heads: await headsOf(peer, dst) }).toEqual({
+			text: `${serializeTitleSlot(updated)}${bodyOf("source")}`,
+			heads: everywhere(slotLine(updated)),
+		});
+	}, 30_000);
+
 	// If this regresses, a stale store reading slices of a deleted session whose path still has a title hash entry
 	// synthesizes that title into the head slice instead of returning empty slices.
 	it("readTextSlices returns empty slices with no synthesized title when the body key is missing and a title hash entry survives", async () => {
@@ -1045,9 +1069,9 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		expect(await hasField(client, `${prefix}title`, path)).toBe(false);
 	}, 30_000);
 
-	// If this regresses, a title hash value with an empty time overlays a title on a transcript that never had
-	// one (replacing a short header whole), or an empty title with a time stops clearing the stored one.
-	it("ignores title metadata with an empty time and reads an empty title with a time as a clear", async () => {
+	// If this regresses, title metadata without a time, which SQL session stores and earlier builds ignore, is laid
+	// over the head of a body without a title slot: every reader gives up to its first 256 bytes as a made-up slot.
+	it("reads a legacy body as stored under title metadata without a time, and an empty title with a time as a clear", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
 		const cleared: SessionTitleUpdate = { title: "", updatedAt: "2026-01-01T00:00:00.000Z" };
@@ -1056,18 +1080,30 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 			["/s/cleared.jsonl", JSON.stringify(cleared)],
 		];
 		for (const [path, title] of entries) {
-			await client.set(`${prefix}file:${path}`, SESSION_HEADER);
+			await client.set(`${prefix}file:${path}`, bodyOf("legacy"));
 			await client.hset(`${prefix}meta`, path, "1");
 			await client.hset(`${prefix}title`, path, title);
 		}
 		const storage = await RedisSessionStorage.create({ client, prefix });
 
-		expect({
-			untimed: await headsOf(storage, "/s/untimed.jsonl"),
-			cleared: await headsOf(storage, "/s/cleared.jsonl"),
-		}).toEqual({
-			untimed: everywhere(SESSION_HEADER.slice(0, -1)),
-			cleared: everywhere(slotLine(cleared)),
+		const viewOf = async (path: string) => {
+			const lines: string[] = [];
+			await storage.scanLines(path, line => {
+				lines.push(line);
+				return false;
+			});
+			return { text: await storage.readText(path), heads: await headsOf(storage, path), scanned: lines.join("\n") };
+		};
+
+		const slot = serializeTitleSlot(cleared);
+		expect({ untimed: await viewOf("/s/untimed.jsonl"), cleared: await viewOf("/s/cleared.jsonl") }).toEqual({
+			untimed: {
+				text: bodyOf("legacy"),
+				heads: everywhere(SESSION_HEADER.slice(0, -1)),
+				scanned: bodyOf("legacy"),
+			},
+			// The body is shorter than the slot, so the clear's slot is the whole text.
+			cleared: { text: slot, heads: everywhere(slotLine(cleared)), scanned: slot },
 		});
 	}, 30_000);
 

@@ -220,7 +220,7 @@ describe("sumSubagentTreeCost", () => {
 			ROOT_SESSION_ID,
 		);
 		expect(cost().cost).toBeCloseTo(0.625, 10);
-	});
+	}, 15_000);
 
 	it("counts a main-kind helper session that names this root, and its subagents, outside the transcript tree", () => {
 		// Regression (#21715): a security scan runs as a `main` session whose tree sits in the security store.

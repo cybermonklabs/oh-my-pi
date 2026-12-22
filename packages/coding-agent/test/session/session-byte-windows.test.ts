@@ -5,14 +5,9 @@
  * backend and each window read, and each answer it expects comes from one
  * reference, which cuts the text's bytes as every window read cuts them.
  *
- * Where the backends' reads gave different answers to one case before the
- * title moved into the read, each backend keeps its own: those answers are the
- * named exceptions in {@link EXCEPTIONS}, each with its reason. The cases of
- * untitled bodies pass unchanged on the commit before that move, except a
- * body that starts with a byte-order mark (a suffix or window read from an
- * offset on file and SQL storage, and a slice of memory storage, now keep its
- * U+FEFF as the text's own character), and Redis storage's windows from a
- * negative offset, which its own `readFrom` now places.
+ * Where the backends' reads give different answers to one case, each backend
+ * keeps its own: those answers are the named exceptions in
+ * {@link EXCEPTIONS}, each with its reason.
  *
  * A window's offset or limit that is not a whole number follows one rule on
  * every backend and window read (`byteOffset`, `byteLimit`): NaN or a limit
