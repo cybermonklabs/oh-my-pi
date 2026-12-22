@@ -10,6 +10,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { AgentRef } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import type { HistoryGuardFailure } from "../session/session-history-error";
 import type { FollowUpTurnOptions, SubagentRunRequest } from "../task/executor";
 import type { PersistedReviveSpec } from "../task/persisted-revive";
 import type { ThreadId } from "./identity";
@@ -49,6 +50,8 @@ export type SubagentMainApi = {
 	runFollowUpTurn: RpcMethod<[options: FollowUpTurnOptions], SingleResult>;
 	/** Parse YAML, TOML, JSONC, JSON5 or XML for the worker on main's heap (see `./text-format-forwarding`). */
 	parseTextFormat: RpcMethod<[format: TextFormat, input: TextFormatInput, options: unknown], TextFormatParseReply>;
+	/** Report a history-guard failure of the worker whose owner ended through main's sink (`reportOrphanedHistoryFailure`). */
+	reportHistoryFailure: RpcMethod<[work: string, error: HistoryGuardFailure], void>;
 };
 
 /** Methods a subagent host worker serves to the main thread. */

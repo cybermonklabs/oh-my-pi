@@ -35,6 +35,7 @@
  * Worker side: proxies installed with `installGlobal`, the bridge handed to
  * peer handles, and a `SessionPublisher` for every session constructed here.
  */
+import { isMainThread } from "node:worker_threads";
 import { logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../../irc/bus";
 import {
@@ -54,7 +55,12 @@ import {
 } from "../../registry/persisted-agents";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
-import { HistoryGuardRevokedError, SessionHistoryNotLoadedError } from "../../session/session-history-error";
+import {
+	HistoryGuardRevokedError,
+	reportOrphanedHistoryFailure,
+	SessionHistoryNotLoadedError,
+	setOrphanedHistoryFailureSink,
+} from "../../session/session-history-error";
 import { FileSessionStorage } from "../../session/session-storage";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
@@ -611,6 +617,8 @@ function installMain(peer: WorkerPeer): void {
 	const bridge = new MainSessionBridge(peer);
 	bridges.set(peer.threadId, bridge);
 	const { link } = peer;
+	// A worker's guard failure whose owner there ended goes to main's sink: the TUI's error display, RPC's notice.
+	link.handle("reportHistoryFailure", (work, error) => reportOrphanedHistoryFailure(work, error));
 	link.exportClass(
 		AGENT_SESSION_BRIDGE_KIND,
 		(value): value is MainSessionBridge => value instanceof MainSessionBridge,
@@ -666,6 +674,19 @@ export function unsettledSessionsForTests(threadId: WorkerPeer["threadId"]): Rem
 
 function installWorker(link: WorkerThreadLink): void {
 	registerSessionErrors();
+	// A worker's stderr lands under main's TUI, so the worker's sink hands each failure to main's. On the main thread
+	// (links within one thread) the process's sink is main's own already.
+	if (!isMainThread) {
+		setOrphanedHistoryFailureSink((work, error) => {
+			link.call("reportHistoryFailure", work, error).catch((sendError: unknown) => {
+				logger.warn("Sending a history-guard failure to the main thread failed", {
+					work,
+					error: error.message,
+					sendError: String(sendError),
+				});
+			});
+		});
+	}
 	link.importClass<RemoteAgentRegistry, AgentRegistryProtocol>(
 		AGENT_REGISTRY_KIND,
 		remote => new RemoteAgentRegistry(remote),
