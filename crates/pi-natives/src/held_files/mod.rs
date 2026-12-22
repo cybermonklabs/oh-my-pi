@@ -10,45 +10,63 @@
 //!
 //! [`install_sqlite_lock_shim`] moves Bun's SQLite onto open-file-description
 //! locks, which no other close releases ([`ofd_locks`]). [`held_file_kind`]
-//! reports a file the process holds that way, so tools can refuse to overwrite
-//! a live database.
+//! lets tools refuse to overwrite a live database held by this process or a
+//! peer.
 
 #[cfg(target_os = "linux")]
 mod ofd_locks;
 
 use napi_derive::napi;
 
-/// What a file this process holds locked is.
+/// The kind of a file held with record locks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[napi(string_enum)]
 pub enum HeldFileKind {
-	/// A SQLite database this process has open with its locks.
+	/// A SQLite database held with record locks.
 	#[napi(value = "database")]
 	Database,
-	/// A SQLite WAL-index (`-shm`) file this process has open with its locks.
+	/// A SQLite WAL-index (`-shm`) file held with record locks.
 	#[napi(value = "wal-index")]
 	WalIndex,
-	/// Another file this process holds open with a record lock.
+	/// A locked file whose SQLite format is not known.
 	#[napi(value = "locked")]
 	Locked,
+	/// The caller does not have permission to inspect the target.
+	#[napi(value = "probe-denied")]
+	ProbeDenied,
+	/// A locally open SQLite file not protected by the shim.
+	#[napi(value = "unguarded-sqlite")]
+	UnguardedSqlite,
 }
 
-/// How `path` is held by this process: open through another descriptor and
-/// locked. `null` when it is not, and always outside Linux.
+/// Classifies a SQLite file open in this process or held with locks by a peer.
+/// Also reports other record-locked files held in this process.
+/// For mutation checks, also reports WAL and rollback-journal paths whose
+/// SQLite sibling files are held.
 ///
-/// Looks at the path's inode through the descriptors already open, without
-/// opening the file.
+/// With `raw_read`, reports only locally open SQLite files whose locks the
+/// shim cannot guarantee are safe to read through another descriptor.
+/// Probes existing descriptors without closing them. Returns `null` when
+/// no such file is found, and always outside Linux. Returns `probe-denied`
+/// for a permission failure. Throws on other probe errors.
 #[napi(js_name = "heldFileKind")]
 #[allow(clippy::missing_const_for_fn, reason = "napi macro is incompatible with const fn")]
-pub fn held_file_kind(path: String) -> Option<HeldFileKind> {
+pub fn held_file_kind(path: String, raw_read: Option<bool>) -> napi::Result<Option<HeldFileKind>> {
 	#[cfg(target_os = "linux")]
 	{
-		linux::path_kind(std::path::Path::new(&path))
+		match linux::path_kind(std::path::Path::new(&path), raw_read.unwrap_or(false)) {
+			Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+				Ok(Some(HeldFileKind::ProbeDenied))
+			},
+			result => result.map_err(|error| {
+				napi::Error::from_reason(format!("cannot check locks on {path:?}: {error}"))
+			}),
+		}
 	}
 	#[cfg(not(target_os = "linux"))]
 	{
-		let _ = path;
-		None
+		let _ = (path, raw_read);
+		Ok(None)
 	}
 }
 
@@ -70,15 +88,62 @@ pub fn install_sqlite_lock_shim() -> bool {
 	}
 }
 
+/// Installs the SQLite shim and disallows falling back to POSIX record locks.
+/// Returns false when this build cannot locate Bun's SQLite syscall table.
+#[napi(js_name = "ensureSqliteOfdLocks")]
+pub fn ensure_sqlite_ofd_locks() -> bool {
+	#[cfg(target_os = "linux")]
+	{
+		ofd_locks::require()
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		false
+	}
+}
+
+/// Guard an embedded filesystem mutation without routing a native path through
+/// JS.
+pub(crate) fn check_sqlite_mutation(path: &std::path::Path) -> std::io::Result<()> {
+	#[cfg(target_os = "linux")]
+	if linux::path_kind(path, false)?.is_some() {
+		return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+	}
+	#[cfg(not(target_os = "linux"))]
+	let _ = path;
+	Ok(())
+}
+
+/// Refuse a native read whose descriptor could release legacy SQLite locks.
+pub(crate) fn check_sqlite_read(path: &std::path::Path) -> std::io::Result<()> {
+	#[cfg(target_os = "linux")]
+	return linux::check_native_read(path);
+	#[cfg(not(target_os = "linux"))]
+	{
+		let _ = path;
+		Ok(())
+	}
+}
+
+pub(crate) fn sqlite_read_guard_needed() -> bool {
+	#[cfg(target_os = "linux")]
+	return ofd_locks::may_have_legacy_locks();
+	#[cfg(not(target_os = "linux"))]
+	false
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
 	use std::{
-		ffi::c_int,
-		fs::File,
-		mem::ManuallyDrop,
+		ffi::{CStr, CString, OsStr, c_int},
+		fs::{Metadata, OpenOptions},
+		io,
 		os::{
-			fd::FromRawFd,
-			unix::fs::{FileExt, MetadataExt},
+			fd::AsRawFd,
+			unix::{
+				ffi::OsStrExt,
+				fs::{MetadataExt, OpenOptionsExt},
+			},
 		},
 		path::Path,
 	};
@@ -92,69 +157,413 @@ mod linux {
 	/// Size of one `WalIndexHdr` copy; the second starts right after the first.
 	const WAL_INDEX_HEADER: usize = 48;
 
-	/// Whether any record lock exists on `fd`'s inode. An open-file-description
-	/// lock probe conflicts with the process's own POSIX and OFD locks on other
-	/// descriptions too, so unlike `F_GETLK` it reports them.
-	fn is_locked(fd: c_int) -> bool {
+	/// Query a whole-file write conflict without taking any lock.
+	fn is_locked(fd: c_int, command: c_int) -> io::Result<bool> {
 		// SAFETY: `flock` is plain data; all-zero is a valid value.
 		let mut probe: libc::flock = unsafe { std::mem::zeroed() };
 		probe.l_type = libc::F_WRLCK as libc::c_short;
 		probe.l_whence = libc::SEEK_SET as libc::c_short;
 		// SAFETY: `probe` is a valid `flock` for the call; `l_pid` must be 0.
-		let probed = unsafe { libc::fcntl(fd, libc::F_OFD_GETLK, &mut probe) };
-		probed == 0 && probe.l_type != libc::F_UNLCK as libc::c_short
+		let probed = unsafe { libc::fcntl(fd, command, &mut probe) };
+		if probed == 0 {
+			return Ok(probe.l_type != libc::F_UNLCK as libc::c_short);
+		}
+		let error = io::Error::last_os_error();
+		// A kernel or filesystem that does not implement OFD locks cannot
+		// have accepted one. Its POSIX query still has to succeed.
+		if command == libc::F_OFD_GETLK
+			&& matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP))
+		{
+			return Ok(false);
+		}
+		Err(error)
 	}
 
 	/// The SQLite file kind a header shows.
-	fn header_kind(file: &File) -> Option<HeldFileKind> {
+	fn header_kind(fd: c_int, linked_sidecar_size: Option<u64>) -> io::Result<Option<HeldFileKind>> {
 		let mut header = [0_u8; 2 * WAL_INDEX_HEADER];
-		let read = file.read_at(&mut header, 0).ok()?;
-		let header = &header[..read];
+		// SAFETY: the buffer is writable for its full length; pread does not
+		// change the descriptor's offset or take ownership of the descriptor.
+		let read = unsafe { libc::pread(fd, header.as_mut_ptr().cast(), header.len(), 0) };
+		if read < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		let header = &header[..read as usize];
 		if header.starts_with(DATABASE_MAGIC) {
-			return Some(HeldFileKind::Database);
+			return Ok(Some(HeldFileKind::Database));
+		}
+		if let Some(size) = linked_sidecar_size
+			&& is_sidecar_header(header, size)
+		{
+			return Ok(Some(HeldFileKind::Locked));
 		}
 		let version = |at: usize| {
 			header
 				.get(at..at + 4)
 				.map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
 		};
-		(version(0) == Some(WAL_INDEX_VERSION)
+		Ok((version(0) == Some(WAL_INDEX_VERSION)
 			&& version(WAL_INDEX_HEADER) == Some(WAL_INDEX_VERSION))
-		.then_some(HeldFileKind::WalIndex)
+		.then_some(HeldFileKind::WalIndex))
 	}
 
-	pub(super) fn path_kind(path: &Path) -> Option<HeldFileKind> {
-		let target = std::fs::metadata(path).ok()?;
+	// SQLite's documented WAL and rollback-journal formats. Before syncing
+	// a rollback journal, SQLite can leave the magic and page count zero.
+	// For that form require the size fields, zero padding and a full record.
+	fn is_sidecar_header(header: &[u8], size: u64) -> bool {
+		match header {
+			[0x37, 0x7f, 0x06, 0x82 | 0x83, 0x00, 0x2d, 0xe2, 0x18, ..] if header.len() >= 32 => true,
+			[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7, ..] if header.len() >= 28 => true,
+			[..]
+				if header.len() == 2 * WAL_INDEX_HEADER
+					&& header[..12].iter().all(|&byte| byte == 0)
+					&& header[28..].iter().all(|&byte| byte == 0) =>
+			{
+				let sector = u32::from_be_bytes(header[20..24].try_into().expect("sector field"));
+				let page = u32::from_be_bytes(header[24..28].try_into().expect("page field"));
+				(512..=65_536).contains(&sector)
+					&& sector.is_power_of_two()
+					&& (512..=65_536).contains(&page)
+					&& page.is_power_of_two()
+					&& size >= u64::from(sector) + u64::from(page) + 8
+			},
+			_ => false,
+		}
+	}
+
+	fn same_inode(left: &Metadata, right: &Metadata) -> bool {
+		left.dev() == right.dev() && left.ino() == right.ino()
+	}
+
+	pub(super) fn local_fds() -> io::Result<impl Iterator<Item = io::Result<c_int>>> {
+		Ok(std::fs::read_dir("/proc/self/fd")?.filter_map(|entry| match entry {
+			Ok(entry) => entry.file_name().to_str()?.parse().ok().map(Ok),
+			Err(error) => Some(Err(error)),
+		}))
+	}
+
+	const PROBE_CLEAR: c_int = 0;
+	const PROBE_SQLITE: c_int = 1;
+	const PROBE_LOCKED: c_int = 2;
+	const PROBE_REPLACED: c_int = 3;
+	const PROBE_FAILED: c_int = 4;
+	const PROBE_ERRNO_BASE: c_int = 8;
+
+	// In the fork child, use only async-signal-safe syscalls and stack data.
+	// The descriptor, including on error, is closed by _exit in the child.
+	fn probe_in_child(
+		path: &CStr,
+		target: &Metadata,
+		raw_read: bool,
+		inspect_header: bool,
+	) -> io::Result<c_int> {
+		let flags = libc::O_CLOEXEC | libc::O_NONBLOCK;
+		// SAFETY: `path` is NUL-terminated and the flags do not create a file.
+		let mut fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_RDONLY) };
+		let readable = fd >= 0;
+		if !readable {
+			let error = io::Error::last_os_error();
+			if raw_read || error.kind() != io::ErrorKind::PermissionDenied {
+				return Err(error);
+			}
+			// SAFETY: as above; O_WRONLY does not change the file by itself.
+			fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_WRONLY) };
+			if fd < 0 {
+				return Err(io::Error::last_os_error());
+			}
+		}
+		let inode = super::ofd_locks::inode_of(fd).ok_or_else(io::Error::last_os_error)?;
+		if inode.dev != target.dev() || inode.ino != target.ino() {
+			return Ok(PROBE_REPLACED);
+		}
+		let linked_sidecar_size = (!raw_read && target.nlink() > 1).then_some(target.len());
+		if inspect_header && readable && header_kind(fd, linked_sidecar_size)?.is_some() {
+			return Ok(PROBE_SQLITE);
+		}
+		// An empty SQLite file can already hold a record lock. For raw reads
+		// only a POSIX lock can be released by closing an unrelated descriptor.
+		Ok(if is_locked(fd, libc::F_GETLK)? || (!raw_read && is_locked(fd, libc::F_OFD_GETLK)?) {
+			PROBE_LOCKED
+		} else {
+			PROBE_CLEAR
+		})
+	}
+
+	fn probe_from_child(
+		path: &Path,
+		target: &Metadata,
+		raw_read: bool,
+		inspect_header: bool,
+	) -> io::Result<Option<HeldFileKind>> {
+		let path = CString::new(path.as_os_str().as_bytes())?;
+		// POSIX locks are not inherited. Opening and closing the inode in
+		// the child cannot release a legacy SQLite lock owned by the parent.
+		// SAFETY: the child only probes with async-signal-safe calls and exits
+		// without running inherited destructors or exit handlers.
+		let pid = unsafe { libc::fork() };
+		if pid < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		if pid == 0 {
+			let status = match probe_in_child(&path, target, raw_read, inspect_header) {
+				Ok(status) => status,
+				Err(error) => match error.raw_os_error() {
+					// Linux userspace errno values fit in the rest of the exit byte.
+					Some(errno) if (1..=255 - PROBE_ERRNO_BASE).contains(&errno) => {
+						PROBE_ERRNO_BASE + errno
+					},
+					_ => PROBE_FAILED,
+				},
+			};
+			// SAFETY: the child must exit without running any inherited handlers.
+			unsafe { libc::_exit(status) };
+		}
+		let mut status = 0;
+		loop {
+			// SAFETY: wait for this child only; status points to writable memory.
+			if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+				break;
+			}
+			let error = io::Error::last_os_error();
+			if error.raw_os_error() == Some(libc::ECHILD) {
+				return Err(io::Error::other(
+					"SQLite lock probe child status is unavailable (host may ignore SIGCHLD)",
+				));
+			}
+			if error.kind() != io::ErrorKind::Interrupted {
+				return Err(error);
+			}
+		}
+		if !libc::WIFEXITED(status) {
+			return Err(io::Error::other("SQLite header probe child did not exit normally"));
+		}
+		match libc::WEXITSTATUS(status) {
+			PROBE_CLEAR => Ok(None),
+			PROBE_SQLITE => Err(io::Error::other(
+				"cannot list /proc/self/fd to check for locally open SQLite files",
+			)),
+			PROBE_LOCKED => Ok(Some(HeldFileKind::Locked)),
+			PROBE_REPLACED => Err(io::Error::other("file was replaced during the lock check")),
+			code if code > PROBE_ERRNO_BASE => {
+				Err(io::Error::from_raw_os_error(code - PROBE_ERRNO_BASE))
+			},
+			_ => Err(io::Error::other("SQLite header probe failed")),
+		}
+	}
+
+	fn path_metadata(path: &Path, follow: bool) -> io::Result<Option<Metadata>> {
+		let result = if follow {
+			std::fs::metadata(path)
+		} else {
+			std::fs::symlink_metadata(path)
+		};
+		match result {
+			Ok(target) => Ok(Some(target)),
+			Err(error)
+				if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) =>
+			{
+				Ok(None)
+			},
+			Err(error) => Err(error),
+		}
+	}
+
+	pub(super) fn check_native_read(path: &Path) -> io::Result<()> {
+		if !super::sqlite_read_guard_needed() {
+			return Ok(());
+		}
+		let Some(target) = path_metadata(path, true)? else {
+			return Ok(());
+		};
+		let inode = super::ofd_locks::Inode { dev: target.dev(), ino: target.ino() };
+		if target.is_file()
+			&& super::ofd_locks::may_hold_legacy_locks(inode)
+			&& file_kind(path, &target, true, false)?.is_some()
+		{
+			return Err(io::Error::from_raw_os_error(libc::EBUSY));
+		}
+		Ok(())
+	}
+
+	pub(super) fn path_kind(path: &Path, raw_read: bool) -> io::Result<Option<HeldFileKind>> {
+		let entry = path_metadata(path, raw_read)?;
+		let symlink = entry.as_ref().is_some_and(|entry| entry.is_symlink());
+		let target = if symlink {
+			path_metadata(path, true)?
+		} else {
+			entry
+		};
+		if let Some(target) = target.as_ref()
+			&& let Some(kind) = file_kind(path, target, raw_read, false)?
+		{
+			return Ok(Some(kind));
+		}
+		if raw_read || target.as_ref().is_some_and(|target| !target.is_file()) {
+			return Ok(None);
+		}
+		let kind = sidecar_kind(path)?;
+		if kind.is_some() || !symlink || target.is_none() {
+			return Ok(kind);
+		}
+		sidecar_kind(&std::fs::canonicalize(path)?)
+	}
+
+	fn sidecar_kind(path: &Path) -> io::Result<Option<HeldFileKind>> {
+		let Some(name) = path.file_name().map(OsStr::as_bytes) else {
+			return Ok(None);
+		};
+		let (base, wal) = if let Some(base) = name.strip_suffix(b"-wal") {
+			(base, true)
+		} else if let Some(base) = name.strip_suffix(b"-journal") {
+			(base, false)
+		} else {
+			return Ok(None);
+		};
+		if base.is_empty() || base == b"." || base == b".." {
+			return Ok(None);
+		}
+
+		// SQLite locks the database or WAL index, not the WAL or journal.
+		// Check each sibling directly; stripping another suffix can name
+		// an unrelated database. A differently named hard link is checked
+		// by its header because its pathname does not name the siblings.
+		let mut sibling = path.with_file_name(OsStr::from_bytes(base));
+		if let Some(target) = path_metadata(&sibling, true)?
+			&& let Some(kind) = file_kind(&sibling, &target, false, true)?
+		{
+			return Ok(Some(kind));
+		}
+		if wal {
+			sibling.as_mut_os_string().push("-shm");
+			if let Some(target) = path_metadata(&sibling, true)? {
+				return file_kind(&sibling, &target, false, true);
+			}
+		}
+		Ok(None)
+	}
+
+	fn file_kind(
+		path: &Path,
+		target: &Metadata,
+		raw_read: bool,
+		sibling: bool,
+	) -> io::Result<Option<HeldFileKind>> {
 		if !target.is_file() {
-			return None;
+			return Ok(None);
 		}
-		// Descriptors of the same inode already open in this process; reading a
-		// header through one opens nothing of our own to close. Every match is
-		// probed: the OFD lock shim's private descriptor of a held inode reports
-		// no conflict with its own locks, while SQLite's descriptors do.
-		for entry in std::fs::read_dir("/proc/self/fd").ok()?.flatten() {
-			let link = entry.path();
-			let Ok(meta) = std::fs::metadata(&link) else {
+		// gVisor cannot report this process's own POSIX locks via GETLK.
+		// Recognize local SQLite files by fstat identity and their header
+		// instead. Never open and close another descriptor to classify them.
+		let mut open_here = false;
+		let mut header_checked = false;
+		let Ok(fds) = local_fds() else {
+			return probe_from_child(path, target, raw_read, true);
+		};
+		for fd in fds {
+			let Ok(fd) = fd else {
+				return probe_from_child(path, target, raw_read, true);
+			};
+			let Some(inode) = super::ofd_locks::inode_of(fd) else {
 				continue;
 			};
-			if meta.dev() != target.dev() || meta.ino() != target.ino() {
+			if inode.dev != target.dev() || inode.ino != target.ino() {
 				continue;
 			}
-			let Some(fd) = entry
-				.file_name()
-				.to_str()
-				.and_then(|name| name.parse::<c_int>().ok())
-			else {
-				continue;
-			};
-			if !is_locked(fd) {
+			// SAFETY: F_GETFL uses only the descriptor and no pointer argument.
+			let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+			if flags == -1 {
+				let error = io::Error::last_os_error();
+				if error.raw_os_error() == Some(libc::EBADF) {
+					continue;
+				}
+				return Err(error);
+			}
+			// O_PATH descriptors cannot hold a lock, and GETLK rejects them.
+			if flags & libc::O_PATH != 0 {
 				continue;
 			}
-			// SAFETY: `fd` names the open descriptor just found; `ManuallyDrop`
-			// keeps it from being closed.
-			let holder = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-			return Some(header_kind(&holder).unwrap_or(HeldFileKind::Locked));
+			open_here = true;
+			let write_only = flags & libc::O_ACCMODE == libc::O_WRONLY;
+			if !write_only {
+				header_checked = true;
+				let linked_sidecar_size =
+					(!raw_read && !sibling && target.nlink() > 1).then_some(target.len());
+				if let Some(kind) = header_kind(fd, linked_sidecar_size)? {
+					if kind == HeldFileKind::Locked {
+						return Ok(Some(kind));
+					}
+					if !super::ofd_locks::has_managed_locks(inode) {
+						return Ok(Some(HeldFileKind::UnguardedSqlite));
+					}
+					return Ok((!raw_read).then_some(kind));
+				}
+			}
+			if !raw_read && (is_locked(fd, libc::F_OFD_GETLK)? || is_locked(fd, libc::F_GETLK)?) {
+				return Ok(Some(HeldFileKind::Locked));
+			}
 		}
-		None
+		if open_here {
+			let inode = super::ofd_locks::Inode { dev: target.dev(), ino: target.ino() };
+			if raw_read && super::ofd_locks::has_managed_locks(inode) {
+				return Ok(None);
+			}
+			if !raw_read && target.nlink() > 1 && !header_checked {
+				return Err(io::ErrorKind::PermissionDenied.into());
+			}
+			if !super::ofd_locks::may_hold_legacy_locks(inode) {
+				return Ok(None);
+			}
+			// The caller's own F_GETLK cannot see its process-owned locks.
+			return probe_from_child(path, target, raw_read, false);
+		}
+		if raw_read {
+			return Ok(None);
+		}
+		if sibling {
+			// A connection might open the sibling after the fd scan. Probe
+			// it in a child so closing the probe cannot release its locks.
+			return probe_from_child(path, target, false, false);
+		}
+		// NONBLOCK avoids hanging if the path became a FIFO before the open.
+		let mut options = OpenOptions::new();
+		options.read(true).custom_flags(libc::O_NONBLOCK);
+		let (peer, readable) = match options.open(path) {
+			Ok(peer) => (peer, true),
+			Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+				(options.read(false).write(true).open(path)?, false)
+			},
+			Err(error) => return Err(error),
+		};
+		let peer_metadata = peer.metadata()?;
+		if !same_inode(&peer_metadata, target) {
+			return Err(io::Error::other("file was replaced during the lock check"));
+		}
+		let fd = peer.as_raw_fd();
+		// Older gVisor reports a peer's shared POSIX and OFD locks through
+		// their respective commands, unlike Linux. Do not depend on the PID.
+		let locked = is_locked(fd, libc::F_GETLK)? || is_locked(fd, libc::F_OFD_GETLK)?;
+		if !locked && peer_metadata.nlink() <= 1 {
+			return Ok(None);
+		}
+		if !readable {
+			return if locked {
+				Ok(Some(HeldFileKind::Locked))
+			} else {
+				Err(io::ErrorKind::PermissionDenied.into())
+			};
+		}
+		let linked_sidecar_size = (peer_metadata.nlink() > 1).then_some(peer_metadata.len());
+		let kind = header_kind(fd, linked_sidecar_size)?;
+		if kind == Some(HeldFileKind::Locked) {
+			return Ok(kind);
+		}
+		// gVisor can report no conflict through one hard link even while
+		// a peer holds a lock on the same device and inode via another.
+		if !locked && kind.is_some() {
+			return Err(io::Error::other(
+				"cannot safely overwrite a SQLite file with multiple hard links",
+			));
+		}
+		Ok(kind.or_else(|| locked.then_some(HeldFileKind::Locked)))
 	}
 }

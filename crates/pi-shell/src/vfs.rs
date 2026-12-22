@@ -139,12 +139,28 @@ impl VfsFs {
 		host_path(path).is_ok_and(|host| self.fs.read().is_native_local(host))
 	}
 
+	/// Validate a deferred child open before the fork. The child cannot run
+	/// the host policy (it may allocate or inspect other descriptors).
+	#[cfg(unix)]
+	pub(crate) fn check_child_open(&self, path: &BStr, flags: OpenFlags) -> Option<io::Result<()>> {
+		let path = host_path(path).ok()?;
+		let fs = self.fs.read();
+		if !fs.is_native_local(path) {
+			return None;
+		}
+		let mutations = fs.native_mutations();
+		drop(fs);
+		// The child does not own our process's SQLite locks. Only writes need
+		// the policy here.
+		Some(check_native_open(mutations, pi_vfs::NativeReads::default(), path, flags))
+	}
+
 	/// `native()` for a native-local `path`; otherwise `provider` run on the
 	/// runtime with the current filesystem and the host spelling of `path`.
 	fn route<T, F>(
 		&self,
 		path: &BStr,
-		native: impl FnOnce() -> FsPoll<T>,
+		native: impl FnOnce((pi_vfs::NativeMutations, pi_vfs::NativeReads), &Path) -> FsPoll<T>,
 		provider: impl FnOnce(pi_vfs::Fs, PathBuf) -> F,
 	) -> FsPoll<T>
 	where
@@ -157,8 +173,9 @@ impl VfsFs {
 		};
 		let current = self.fs.read();
 		if current.is_native_local(host) {
+			let policy = (current.native_mutations(), current.native_reads());
 			drop(current);
-			return native();
+			return native(policy, host);
 		}
 		let fs = pi_vfs::Fs::clone(&current);
 		drop(current);
@@ -171,9 +188,14 @@ impl Fs for VfsFs {
 		let rt = self.rt.clone();
 		self.route(
 			path,
-			|| match StdFs::default().open(path, flags, mode) {
-				FsPoll::Ready(Err(err)) => FsPoll::Ready(Err(name_the_limit(err))),
-				opened => opened,
+			|(mutations, reads), host| {
+				if let Err(err) = check_native_open(mutations, reads, host, flags) {
+					return FsPoll::Ready(Err(name_the_limit(err)));
+				}
+				match StdFs::default().open(path, flags, mode) {
+					FsPoll::Ready(Err(err)) => FsPoll::Ready(Err(name_the_limit(err))),
+					opened => opened,
+				}
 			},
 			move |fs, path| async move {
 				let file = fs
@@ -188,7 +210,7 @@ impl Fs for VfsFs {
 	fn stat(&mut self, path: &BStr, follow: bool) -> FsPoll<Stat> {
 		self.route(
 			path,
-			|| StdFs::default().stat(path, follow),
+			|_, _| StdFs::default().stat(path, follow),
 			move |fs, path| async move {
 				let meta = if follow {
 					fs.metadata(&path).await?
@@ -203,7 +225,7 @@ impl Fs for VfsFs {
 	fn access(&mut self, path: &BStr, mode: Access) -> FsPoll<()> {
 		self.route(
 			path,
-			|| StdFs::default().access(path, mode),
+			|_, _| StdFs::default().access(path, mode),
 			move |fs, path| async move {
 				fs.access(
 					&path,
@@ -219,7 +241,7 @@ impl Fs for VfsFs {
 	fn read_dir(&mut self, path: &BStr) -> FsPoll<Box<dyn DirIter>> {
 		self.route(
 			path,
-			|| StdFs::default().read_dir(path),
+			|_, _| StdFs::default().read_dir(path),
 			|fs, path| async move {
 				// A provider listing is in memory once `read_dir` answers; only
 				// the types it listed are used, since asking for the others
@@ -242,7 +264,7 @@ impl Fs for VfsFs {
 	fn readlink(&mut self, path: &BStr) -> FsPoll<BString> {
 		self.route(
 			path,
-			|| StdFs::default().readlink(path),
+			|_, _| StdFs::default().readlink(path),
 			|fs, path| async move { Ok(os_bytes(fs.read_link(&path).await?.as_os_str())) },
 		)
 	}
@@ -250,7 +272,7 @@ impl Fs for VfsFs {
 	fn realpath(&mut self, path: &BStr) -> FsPoll<BString> {
 		self.route(
 			path,
-			|| StdFs::default().realpath(path),
+			|_, _| StdFs::default().realpath(path),
 			|fs, path| async move { Ok(os_bytes(fs.canonicalize(&path).await?.as_os_str())) },
 		)
 	}
@@ -262,7 +284,7 @@ impl Fs for VfsFs {
 	fn chdir_check(&mut self, path: &BStr) -> FsPoll<()> {
 		self.route(
 			path,
-			|| StdFs::default().chdir_check(path),
+			|_, _| StdFs::default().chdir_check(path),
 			|fs, path| async move {
 				if !fs.metadata(&path).await?.is_dir() {
 					return Err(io::ErrorKind::NotADirectory.into());
@@ -275,21 +297,39 @@ impl Fs for VfsFs {
 	fn unlink(&mut self, path: &BStr) -> FsPoll<()> {
 		self.route(
 			path,
-			|| StdFs::default().unlink(path),
+			|(mutations, _), host| match mutations.check_entry(host) {
+				Ok(()) => StdFs::default().unlink(path),
+				Err(err) => FsPoll::Ready(Err(err)),
+			},
 			|fs, path| async move { fs.remove_file(&path).await },
 		)
 	}
 
 	fn rename(&mut self, from: &BStr, to: &BStr) -> FsPoll<()> {
-		let to_host = match host_path(to) {
-			Ok(t) => t.to_path_buf(),
+		let from_host = match host_path(from) {
+			Ok(path) => path,
 			Err(err) => return FsPoll::Ready(Err(err)),
 		};
-		self.route(
-			from,
-			|| StdFs::default().rename(from, to),
-			|fs, from| async move { fs.rename(&from, &to_host).await },
-		)
+		let to_host = match host_path(to) {
+			Ok(path) => path,
+			Err(err) => return FsPoll::Ready(Err(err)),
+		};
+		let current = self.fs.read();
+		if current.is_native_local(from_host) && current.is_native_local(to_host) {
+			let mutations = current.native_mutations();
+			drop(current);
+			return match mutations
+				.check_entry(from_host)
+				.and_then(|()| mutations.check_entry(to_host))
+			{
+				Ok(()) => StdFs::default().rename(from, to),
+				Err(err) => FsPoll::Ready(Err(err)),
+			};
+		}
+		let fs = pi_vfs::Fs::clone(&current);
+		drop(current);
+		let (from, to) = (from_host.to_path_buf(), to_host.to_path_buf());
+		FsPoll::Pending(Box::new(Spawned(self.rt.spawn(async move { fs.rename(&from, &to).await }))))
 	}
 
 	fn symlink(&mut self, target: &BStr, path: &BStr) -> FsPoll<()> {
@@ -299,7 +339,7 @@ impl Fs for VfsFs {
 		};
 		self.route(
 			path,
-			|| StdFs::default().symlink(target, path),
+			|_, _| StdFs::default().symlink(target, path),
 			|fs, path| async move { fs.symlink(&target_host, &path).await },
 		)
 	}
@@ -311,7 +351,7 @@ impl Fs for VfsFs {
 		};
 		self.route(
 			from,
-			|| StdFs::default().link(from, to),
+			|_, _| StdFs::default().link(from, to),
 			|fs, from| async move { fs.hard_link(&from, &to_host).await },
 		)
 	}
@@ -320,7 +360,10 @@ impl Fs for VfsFs {
 		// Record locks are an OS-descriptor feature: only native files have them.
 		self.route(
 			path,
-			|| StdFs::default().lock(path),
+			|(mutations, _), host| match mutations.check(host) {
+				Ok(()) => StdFs::default().lock(path),
+				Err(err) => FsPoll::Ready(Err(err)),
+			},
 			|_, _| async move { Err(io::ErrorKind::Unsupported.into()) },
 		)
 	}
@@ -328,7 +371,7 @@ impl Fs for VfsFs {
 	fn mkdir(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
 		self.route(
 			path,
-			|| StdFs::default().mkdir(path, mode),
+			|_, _| StdFs::default().mkdir(path, mode),
 			move |fs, path| async move {
 				fs.create_dir_with(&path, &pi_vfs::DirOptions::new().mode(mode))
 					.await
@@ -339,7 +382,7 @@ impl Fs for VfsFs {
 	fn rmdir(&mut self, path: &BStr) -> FsPoll<()> {
 		self.route(
 			path,
-			|| StdFs::default().rmdir(path),
+			|_, _| StdFs::default().rmdir(path),
 			|fs, path| async move { fs.remove_dir(&path).await },
 		)
 	}
@@ -347,7 +390,7 @@ impl Fs for VfsFs {
 	fn chmod(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
 		self.route(
 			path,
-			|| StdFs::default().chmod(path, mode),
+			|_, _| StdFs::default().chmod(path, mode),
 			move |fs, path| async move {
 				fs.set_permissions(&path, pi_vfs::Permissions::from_mode(mode & 0o7777))
 					.await
@@ -364,7 +407,7 @@ impl Fs for VfsFs {
 	) -> FsPoll<()> {
 		self.route(
 			path,
-			|| StdFs::default().chown(path, uid, gid, follow),
+			|_, _| StdFs::default().chown(path, uid, gid, follow),
 			move |fs, path| async move { fs.chown(&path, uid, gid, follow).await },
 		)
 	}
@@ -381,7 +424,7 @@ impl Fs for VfsFs {
 		};
 		self.route(
 			path,
-			|| StdFs::default().getxattr(path, name, follow),
+			|_, _| StdFs::default().getxattr(path, name, follow),
 			move |fs, path| async move {
 				match fs.get_xattr(&path, &name_os, follow).await? {
 					Some(value) => Ok(BString::from(value)),
@@ -399,7 +442,7 @@ impl Fs for VfsFs {
 		let owned = value.to_vec();
 		self.route(
 			path,
-			|| StdFs::default().setxattr(path, name, value, follow),
+			|_, _| StdFs::default().setxattr(path, name, value, follow),
 			move |fs, path| async move { fs.set_xattr(&path, &name_os, &owned, follow).await },
 		)
 	}
@@ -411,7 +454,7 @@ impl Fs for VfsFs {
 		};
 		self.route(
 			path,
-			|| StdFs::default().removexattr(path, name, follow),
+			|_, _| StdFs::default().removexattr(path, name, follow),
 			move |fs, path| async move { fs.remove_xattr(&path, &name_os, follow).await },
 		)
 	}
@@ -419,7 +462,7 @@ impl Fs for VfsFs {
 	fn listxattr(&mut self, path: &BStr, follow: bool) -> FsPoll<Vec<BString>> {
 		self.route(
 			path,
-			|| StdFs::default().listxattr(path, follow),
+			|_, _| StdFs::default().listxattr(path, follow),
 			move |fs, path| async move {
 				Ok(fs
 					.list_xattr(&path, follow)
@@ -504,6 +547,35 @@ fn host_path(path: &BStr) -> io::Result<&Path> {
 /// Host path or name → engine bytes.
 fn os_bytes(s: &std::ffi::OsStr) -> BString {
 	BString::from(s.as_encoded_bytes())
+}
+
+fn check_native_open(
+	mutations: pi_vfs::NativeMutations,
+	reads: pi_vfs::NativeReads,
+	path: &Path,
+	flags: OpenFlags,
+) -> io::Result<()> {
+	if flags.contains(OpenFlags::EXCL) {
+		return Ok(());
+	}
+	if flags.contains(OpenFlags::WRITE)
+		|| flags.contains(OpenFlags::APPEND)
+		|| flags.contains(OpenFlags::TRUNC)
+	{
+		return if flags.contains(OpenFlags::NOFOLLOW) {
+			mutations.check_entry(path)
+		} else {
+			mutations.check(path)
+		};
+	}
+	if flags.contains(OpenFlags::READ) {
+		#[cfg(unix)]
+		if flags.contains(OpenFlags::NOFOLLOW) {
+			return reads.check_nofollow(path);
+		}
+		return reads.check(path);
+	}
+	Ok(())
 }
 
 fn open_options(flags: OpenFlags, mode: u32) -> pi_vfs::OpenOptions {

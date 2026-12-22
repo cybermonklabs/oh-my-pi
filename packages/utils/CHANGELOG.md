@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Use `@oh-my-pi/pi-utils/sqlite-database` for guarded Bun SQLite connections. The former `ensureSqliteLockShim` utility export was removed; the opener requires lock protection before opening any Linux connection.
+
 ## [18.18.2] - 2026-11-08
 
 ### Added

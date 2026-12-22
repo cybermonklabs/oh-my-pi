@@ -10,6 +10,7 @@ import {
 	withFileMutationSession,
 	writeFileWithFallback,
 } from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 
 /** Mimics a Node/Bun filesystem error with a structured `code`, without touching a real fs. */
 function fsError(code: string, message = `${code}: simulated`): NodeJS.ErrnoException {
@@ -573,11 +574,9 @@ describe("deleteFileWithFallback", () => {
 			expect(seen).toEqual([true]);
 		});
 
-		it("still diverts, unresolved, when the target's own metadata is denied", async () => {
-			// A sandbox that denies the unlink usually denies the metadata too, so the
-			// directory check cannot run. The write must still reach a handler — that is
-			// the whole point of the seam — but the handler has to be TOLD the check was
-			// unresolved, or it may recursively remove a path that is really a directory.
+		it("diverts a metadata-hidden file only after a privileged lock check", async () => {
+			// Metadata denial does not establish that the target is a file or is safe to unlink.
+			// A broker must check the target without following the final component.
 			const opaque = path.join(root, "opaque");
 			await fs.mkdir(opaque);
 			const victim = path.join(opaque, "buried.txt");
@@ -586,10 +585,24 @@ describe("deleteFileWithFallback", () => {
 
 			const seen: Array<{ dst: string; confirmedFile: boolean }> = [];
 			disposers.push(
-				addFileDeleteFallback(async req => {
-					seen.push({ dst: req.dst, confirmedFile: req.confirmedFile });
-					return true;
-				}),
+				addFileDeleteFallback(
+					async req => {
+						seen.push({ dst: req.dst, confirmedFile: req.confirmedFile });
+						await fs.chmod(opaque, 0o700);
+						await fs.unlink(req.dst);
+						return true;
+					},
+					async dst => {
+						await fs.chmod(opaque, 0o700);
+						try {
+							if (!(await fs.lstat(dst)).isFile()) return false;
+							assertNotHeldOpen(dst);
+							return true;
+						} finally {
+							await fs.chmod(opaque, 0);
+						}
+					},
+				),
 			);
 
 			try {
@@ -598,6 +611,7 @@ describe("deleteFileWithFallback", () => {
 			} finally {
 				await fs.chmod(opaque, 0o700);
 			}
+			await expect(fs.lstat(victim)).rejects.toMatchObject({ code: "ENOENT" });
 		});
 
 		it("rethrows a non-permission lstat failure rather than diverting", async () => {

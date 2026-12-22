@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 import { untilAborted } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import type { HTTPRequest, HTTPResponse, Page } from "puppeteer-core";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 
@@ -377,7 +378,10 @@ export class BrowserNetworkManager {
 		}
 		const har = buildHarLog(entries);
 		await untilAborted(signal, () => fs.mkdir(path.dirname(destination), { recursive: true }));
-		await untilAborted(signal, () => Bun.write(destination, `${JSON.stringify(har, null, 2)}\n`));
+		await untilAborted(signal, () => {
+			assertNotHeldOpen(destination);
+			return Bun.write(destination, `${JSON.stringify(har, null, 2)}\n`);
+		});
 		return destination;
 	}
 

@@ -1,6 +1,7 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { TextContent } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { assertSqliteRawReadSafe } from "@oh-my-pi/pi-utils/held-file";
 import {
 	type ArchiveFormat,
 	type ArchiveReader,
@@ -200,6 +201,7 @@ export async function readArchive(
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
+	assertSqliteRawReadSafe(resolvedArchivePath.absolutePath);
 	const archive = await openArchiveCached(resolvedArchivePath.absolutePath);
 	throwIfAborted(signal);
 

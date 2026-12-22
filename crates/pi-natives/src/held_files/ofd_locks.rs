@@ -10,29 +10,29 @@
 //! SQLite's unix VFS calls `fcntl` and `close` through its `aSyscall` table,
 //! the table `xSetSystemCall` overrides. Bun links SQLite statically and
 //! exports no `sqlite3_*` symbol, so [`install`] finds the table in Bun's
-//! writable segments by its fixed name sequence and points its `fcntl` and
-//! `close` entries here:
+//! writable segments by its fixed name sequence and points its `open`,
+//! `fcntl`, and `close` entries here:
 //!
-//! - Every lock request on a descriptor is applied, as the matching `F_OFD_*`
-//!   command, to one private descriptor of the same inode (`/proc/self/fd`
-//!   reopened). One open file description per inode keeps POSIX's per-process
-//!   semantics inside omp: locks taken through one connection's descriptor and
-//!   released through another's are the same locks, and the process never
-//!   conflicts with itself.
+//! - Managed lock requests are applied, as the matching `F_OFD_*` command, to
+//!   one private descriptor of the same inode (`/proc/self/fd` reopened). One
+//!   open file description per inode keeps POSIX's per-process semantics inside
+//!   omp: locks taken through one connection's descriptor and released through
+//!   another's are the same locks, and the process never conflicts with itself.
 //! - SQLite's closes are counted per inode; the private descriptor closes with
 //!   the last descriptor SQLite took a lock through, releasing what that close
 //!   would have released under POSIX (the WAL-index `DMS` lock, notably).
-//! - An inode the process already holds POSIX locks on (a connection opened
-//!   before [`install`]) keeps using POSIX locks, since its own OFD requests
-//!   would conflict with them.
+//! - Descriptors open before [`install`] keep using POSIX locks, even in strict
+//!   mode. A fresh descriptor cannot take POSIX locks in strict mode, and
+//!   cannot mix OFD locks with legacy POSIX locks on the same inode.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, hash_map::Entry},
 	ffi::{CStr, c_char, c_int, c_void},
 	mem::MaybeUninit,
+	os::unix::{ffi::OsStrExt, fs::MetadataExt},
 	sync::{
 		LazyLock,
-		atomic::{AtomicPtr, Ordering},
+		atomic::{AtomicBool, AtomicPtr, Ordering},
 	},
 };
 
@@ -41,6 +41,7 @@ use parking_lot::Mutex;
 /// The leading names of SQLite's `aSyscall` table, in its fixed order.
 const TABLE_NAMES: [&[u8]; 8] =
 	[b"open", b"close", b"access", b"getcwd", b"stat", b"fstat", b"ftruncate", b"fcntl"];
+const OPEN_INDEX: usize = 0;
 const CLOSE_INDEX: usize = 1;
 const FCNTL_INDEX: usize = 7;
 
@@ -53,16 +54,21 @@ struct SyscallEntry {
 	default: AtomicPtr<c_void>,
 }
 
+type OpenFn = unsafe extern "C" fn(*const c_char, c_int, c_int) -> c_int;
 type FcntlFn = unsafe extern "C" fn(c_int, c_int, ...) -> c_int;
 type CloseFn = unsafe extern "C" fn(c_int) -> c_int;
 
+static REAL_OPEN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static REAL_FCNTL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static REAL_CLOSE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static REQUIRE_OFD: AtomicBool = AtomicBool::new(false);
+static STRICT_READY: AtomicBool = AtomicBool::new(false);
+static HAD_COMPAT_POSIX: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Inode {
-	dev: u64,
-	ino: u64,
+pub(super) struct Inode {
+	pub(super) dev: u64,
+	pub(super) ino: u64,
 }
 
 struct Locks {
@@ -76,37 +82,159 @@ struct Locks {
 static INODES: LazyLock<Mutex<HashMap<Inode, Locks>>> =
 	LazyLock::new(|| Mutex::new(HashMap::new()));
 
+// Track descriptors already open before patching SQLite's syscall table. An
+// older connection may issue another fcntl after install without giving up
+// all its old POSIX locks, so a registry entry alone does not make reads safe.
+static PRE_INSTALL: Mutex<Option<HashMap<c_int, Inode>>> = Mutex::new(None);
+
+fn existing_descriptors() -> std::io::Result<HashMap<c_int, Inode>> {
+	let mut descriptors = HashMap::new();
+	for fd in super::linux::local_fds()? {
+		let fd = fd?;
+		match fd_stat(fd) {
+			Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFREG => {
+				descriptors.insert(fd, Inode { dev: stat.st_dev, ino: stat.st_ino });
+			},
+			Ok(_) => {},
+			Err(error) if error.raw_os_error() == Some(libc::EBADF) => {},
+			Err(error) => return Err(error),
+		}
+	}
+	Ok(descriptors)
+}
+
+fn has_pre_install_descriptor(open: &HashMap<c_int, Inode>, inode: Inode) -> bool {
+	open.iter().any(|(&fd, &before)| {
+		before == inode
+			&& match fd_stat(fd) {
+				Ok(stat) => stat.st_dev == inode.dev && stat.st_ino == inode.ino,
+				Err(error) => error.raw_os_error() != Some(libc::EBADF),
+			}
+	})
+}
+
+pub(super) fn has_managed_locks(inode: Inode) -> bool {
+	if !INODES
+		.lock()
+		.get(&inode)
+		.is_some_and(|locks| locks.lock_fd >= 0 && inode_of(locks.lock_fd) == Some(inode))
+	{
+		return false;
+	}
+	// An unrelated descriptor opened after the shim does not make an
+	// OFD-managed inode unsafe. A still-open pre-install descriptor does.
+	PRE_INSTALL
+		.lock()
+		.as_ref()
+		.is_some_and(|open| !has_pre_install_descriptor(open, inode))
+}
+
+pub(super) fn may_hold_legacy_locks(inode: Inode) -> bool {
+	if !STRICT_READY.load(Ordering::Acquire) {
+		return true;
+	}
+	// Compatibility mode may already have taken POSIX locks before strict
+	// mode was required. That inode stays on the child-probe path.
+	if INODES
+		.lock()
+		.get(&inode)
+		.is_some_and(|locks| locks.lock_fd < 0)
+	{
+		return true;
+	}
+	PRE_INSTALL
+		.lock()
+		.as_ref()
+		.is_none_or(|open| has_pre_install_descriptor(open, inode))
+}
+
+pub(super) fn may_have_legacy_locks() -> bool {
+	!STRICT_READY.load(Ordering::Acquire)
+		|| HAD_COMPAT_POSIX.load(Ordering::Acquire)
+		|| PRE_INSTALL
+			.lock()
+			.as_ref()
+			.is_none_or(|open| !open.is_empty())
+}
+
 /// A readable mapping of this process, from `/proc/self/maps`.
 struct Mapping {
 	start:    usize,
 	end:      usize,
 	writable: bool,
-	path:     String,
 }
 
-fn mappings() -> Vec<Mapping> {
-	let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
-		return Vec::new();
-	};
-	maps
-		.lines()
-		.filter_map(|line| {
-			let mut fields = line.split_whitespace();
-			let (range, perms) = (fields.next()?, fields.next()?);
-			let path = fields.nth(3).unwrap_or("").to_owned();
-			let (start, end) = range.split_once('-')?;
-			let perms = perms.as_bytes();
-			if perms.first() != Some(&b'r') {
-				return None;
-			}
-			Some(Mapping {
-				start: usize::from_str_radix(start, 16).ok()?,
-				end: usize::from_str_radix(end, 16).ok()?,
-				writable: perms.get(1) == Some(&b'w'),
-				path,
-			})
-		})
-		.collect()
+fn executable_mappings() -> Option<Vec<Mapping>> {
+	let identity = std::fs::metadata("/proc/self/exe")
+		.ok()
+		.map(|meta| (libc::major(meta.dev()), libc::minor(meta.dev()), meta.ino()));
+	let executable = std::fs::read_link("/proc/self/exe").ok();
+	let maps = std::fs::read("/proc/self/maps").ok()?;
+	let mut by_identity = Vec::new();
+	let mut by_path = Vec::new();
+	for line in maps.split(|&byte| byte == b'\n') {
+		let Some((mapping, identity_match)) = executable_mapping(
+			line,
+			identity,
+			executable
+				.as_deref()
+				.map(|path| path.as_os_str().as_bytes()),
+		) else {
+			continue;
+		};
+		if identity_match {
+			by_identity.push(mapping);
+		} else {
+			by_path.push(mapping);
+		}
+	}
+	// An older overlayfs exports the backing inode in maps and the overlay
+	// inode from stat. Only use the complete pathname if no identity matches.
+	Some(if by_identity.is_empty() {
+		by_path
+	} else {
+		by_identity
+	})
+}
+
+fn executable_mapping(
+	line: &[u8],
+	identity: Option<(u32, u32, u64)>,
+	executable: Option<&[u8]>,
+) -> Option<(Mapping, bool)> {
+	let mut fields = line
+		.split(|byte| byte.is_ascii_whitespace())
+		.filter(|field| !field.is_empty());
+	let (range, perms) = (fields.next()?, fields.next()?);
+	if perms.first() != Some(&b'r') {
+		return None;
+	}
+	let device = std::str::from_utf8(fields.nth(1)?).ok()?;
+	let (major, minor) = device.split_once(':')?;
+	let inode = fields.next()?;
+	let matched = identity
+		== Some((
+			u32::from_str_radix(major, 16).ok()?,
+			u32::from_str_radix(minor, 16).ok()?,
+			std::str::from_utf8(inode).ok()?.parse().ok()?,
+		));
+	if !matched {
+		// Do not split the path itself: executable names can contain spaces.
+		let end = inode.as_ptr().addr() - line.as_ptr().addr() + inode.len();
+		let path = line[end..].trim_ascii_start();
+		if path != executable? {
+			return None;
+		}
+	}
+	let (start, end) = std::str::from_utf8(range).ok()?.split_once('-')?;
+	Some((
+		Mapping {
+			start:    usize::from_str_radix(start, 16).ok()?,
+			end:      usize::from_str_radix(end, 16).ok()?,
+			writable: perms.get(1) == Some(&b'w'),
+		},
+		matched,
+	))
 }
 
 /// The NUL-terminated string at `address`, when it lies inside a readable
@@ -122,12 +250,7 @@ fn name_at(address: usize, exe: &[Mapping]) -> Option<&'static [u8]> {
 
 /// SQLite's `aSyscall` table inside the executable (Bun), found by its names.
 fn find_table() -> Option<&'static [SyscallEntry]> {
-	let maps = mappings();
-	let exe_path = std::fs::read_link("/proc/self/exe")
-		.ok()?
-		.to_string_lossy()
-		.into_owned();
-	let exe: Vec<Mapping> = maps.into_iter().filter(|m| m.path == exe_path).collect();
+	let exe = executable_mappings()?;
 	const STRIDE: usize = size_of::<SyscallEntry>();
 	for mapping in exe.iter().filter(|m| m.writable) {
 		let mut at = mapping.start;
@@ -167,15 +290,19 @@ fn real_close(fd: c_int) -> c_int {
 	unsafe { real(fd) }
 }
 
-fn inode_of(fd: c_int) -> Option<Inode> {
+pub(super) fn inode_of(fd: c_int) -> Option<Inode> {
+	let stat = fd_stat(fd).ok()?;
+	Some(Inode { dev: stat.st_dev, ino: stat.st_ino })
+}
+
+fn fd_stat(fd: c_int) -> std::io::Result<libc::stat> {
 	let mut stat = MaybeUninit::<libc::stat>::uninit();
 	// SAFETY: `stat` is valid for writes of one `struct stat`.
 	if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
-		return None;
+		return Err(std::io::Error::last_os_error());
 	}
 	// SAFETY: a successful `fstat` filled `stat`.
-	let stat = unsafe { stat.assume_init() };
-	Some(Inode { dev: stat.st_dev, ino: stat.st_ino })
+	Ok(unsafe { stat.assume_init() })
 }
 
 /// Whether this process holds a POSIX lock on `inode` (`/proc/locks`).
@@ -207,6 +334,27 @@ fn reopen(fd: c_int) -> c_int {
 	-1
 }
 
+fn unavailable_lock() -> c_int {
+	// SAFETY: the pointer refers to the calling thread's errno.
+	unsafe { *libc::__errno_location() = libc::EOPNOTSUPP };
+	-1
+}
+
+/// A new SQLite open cannot inherit a snapshot entry for a recycled fd, even
+/// when it is reopening the exact same inode after a close outside SQLite.
+extern "C" fn ofd_open(path: *const c_char, flags: c_int, mode: c_int) -> c_int {
+	// SAFETY: SQLite's table uses a fixed three-argument open wrapper.
+	let real: OpenFn = unsafe { std::mem::transmute(REAL_OPEN.load(Ordering::Acquire)) };
+	// SAFETY: forwards SQLite's original arguments unchanged.
+	let fd = unsafe { real(path, flags, mode) };
+	if fd >= 0
+		&& let Some(open) = PRE_INSTALL.lock().as_mut()
+	{
+		open.remove(&fd);
+	}
+	fd
+}
+
 /// SQLite's `fcntl`, with record-lock requests moved onto the inode's private
 /// open file description.
 extern "C" fn ofd_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
@@ -216,19 +364,48 @@ extern "C" fn ofd_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
 		libc::F_SETLKW => libc::F_OFD_SETLKW,
 		_ => return real_fcntl(fd, cmd, arg),
 	};
+	let strict = REQUIRE_OFD.load(Ordering::Relaxed);
 	let Some(inode) = inode_of(fd) else {
+		if strict {
+			return unavailable_lock();
+		}
 		return real_fcntl(fd, cmd, arg);
 	};
+	// Do not convert even an unlock or a lock query: the descriptor may still
+	// own POSIX locks, including where /proc/locks cannot report them.
+	if PRE_INSTALL
+		.lock()
+		.as_ref()
+		.is_some_and(|open| open.get(&fd) == Some(&inode))
+	{
+		return real_fcntl(fd, cmd, arg);
+	}
 	let lock_fd = {
 		let mut inodes = INODES.lock();
-		let locks = inodes.entry(inode).or_insert_with(|| Locks {
-			lock_fd: if holds_posix_lock(inode) {
-				-1
-			} else {
-				reopen(fd)
+		let locks = match inodes.entry(inode) {
+			Entry::Occupied(entry) if strict && entry.get().lock_fd < 0 => return unavailable_lock(),
+			Entry::Occupied(entry) => entry.into_mut(),
+			Entry::Vacant(entry) => {
+				let legacy = PRE_INSTALL
+					.lock()
+					.as_ref()
+					.is_some_and(|open| has_pre_install_descriptor(open, inode));
+				let lock_fd = if legacy || holds_posix_lock(inode) {
+					-1
+				} else {
+					reopen(fd)
+				};
+				if strict && lock_fd < 0 {
+					// Do not cache a failed strict attempt. The legacy
+					// descriptors may close before SQLite tries again.
+					return unavailable_lock();
+				}
+				if lock_fd < 0 {
+					HAD_COMPAT_POSIX.store(true, Ordering::Release);
+				}
+				entry.insert(Locks { lock_fd, users: Vec::new() })
 			},
-			users:   Vec::new(),
-		});
+		};
 		if !locks.users.contains(&fd) {
 			locks.users.push(fd);
 		}
@@ -269,6 +446,10 @@ extern "C" fn ofd_close(fd: c_int) -> c_int {
 		});
 		released
 	};
+	// Retire the snapshot entry before the kernel can recycle the fd.
+	if let Some(open) = PRE_INSTALL.lock().as_mut() {
+		open.remove(&fd);
+	}
 	let result = real_close(fd);
 	if let Some(lock_fd) = released.filter(|&lock_fd| lock_fd >= 0) {
 		real_close(lock_fd);
@@ -276,23 +457,25 @@ extern "C" fn ofd_close(fd: c_int) -> c_int {
 	result
 }
 
-/// Points SQLite's `fcntl` and `close` at the OFD shims; `false` when Bun's
-/// SQLite table is not found (the process keeps POSIX locks). Idempotent.
+/// Points SQLite's `open`, `fcntl`, and `close` at the OFD shims; `false`
+/// when Bun's SQLite table is not found. Idempotent.
 pub fn install() -> bool {
 	static INSTALLED: LazyLock<bool> = LazyLock::new(|| {
 		let Some(table) = find_table() else {
 			return false;
 		};
-		let (close, fcntl) = (&table[CLOSE_INDEX], &table[FCNTL_INDEX]);
+		let (open, close, fcntl) = (&table[OPEN_INDEX], &table[CLOSE_INDEX], &table[FCNTL_INDEX]);
+		REAL_OPEN.store(open.current.load(Ordering::Acquire), Ordering::Release);
 		REAL_CLOSE.store(close.current.load(Ordering::Acquire), Ordering::Release);
 		REAL_FCNTL.store(fcntl.current.load(Ordering::Acquire), Ordering::Release);
-		if REAL_CLOSE.load(Ordering::Acquire).is_null()
+		if REAL_OPEN.load(Ordering::Acquire).is_null()
+			|| REAL_CLOSE.load(Ordering::Acquire).is_null()
 			|| REAL_FCNTL.load(Ordering::Acquire).is_null()
 		{
 			return false;
 		}
 		// `xSetSystemCall` keeps the original in `pDefault` on first override.
-		for entry in [close, fcntl] {
+		for entry in [open, close, fcntl] {
 			let _ = entry.default.compare_exchange(
 				std::ptr::null_mut(),
 				entry.current.load(Ordering::Acquire),
@@ -300,6 +483,10 @@ pub fn install() -> bool {
 				Ordering::Acquire,
 			);
 		}
+		*PRE_INSTALL.lock() = existing_descriptors().ok();
+		open
+			.current
+			.store(ofd_open as *mut c_void, Ordering::Release);
 		fcntl
 			.current
 			.store(ofd_fcntl as *mut c_void, Ordering::Release);
@@ -309,4 +496,13 @@ pub fn install() -> bool {
 		true
 	});
 	*INSTALLED
+}
+
+pub fn require() -> bool {
+	REQUIRE_OFD.store(true, Ordering::Relaxed);
+	let installed = install();
+	if installed {
+		STRICT_READY.store(true, Ordering::Release);
+	}
+	installed
 }

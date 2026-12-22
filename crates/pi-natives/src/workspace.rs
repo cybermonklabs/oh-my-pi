@@ -17,6 +17,7 @@ use napi_derive::napi;
 
 use crate::{
 	glob::{FileType, GlobMatch},
+	shell::vfs::ShellFilesystem,
 	task,
 };
 
@@ -316,35 +317,41 @@ pub fn list_workspace<'env>(
 	} = options;
 
 	let ct = task::CancelToken::new(timeout_ms, signal);
-	task::filesystem_future(env, "listWorkspace", ct, pi_vfs::Fs::native(), move |fs| async move {
-		let max_depth = max_depth as usize;
-		let collect_agents_md = collect_agents_md.unwrap_or(false);
-		let report_directory_errors = report_directory_errors.unwrap_or(false);
-		let walk_max_depth = if collect_agents_md {
-			max_depth.max(AGENTS_MD_MAX_DEPTH)
-		} else if report_directory_errors {
-			// A depth-0 walk never opens the root, so an unreadable root would
-			// resolve empty. Walk one level so its listing error surfaces; the
-			// returned entries stay bounded by `max_depth`.
-			max_depth.max(1)
-		} else {
-			max_depth
-		};
-		let root = pi_walker::fs::resolve_dir(&fs, Path::new(&path))
+	task::filesystem_future(
+		env,
+		"listWorkspace",
+		ct,
+		ShellFilesystem::resolve(None),
+		move |fs| async move {
+			let max_depth = max_depth as usize;
+			let collect_agents_md = collect_agents_md.unwrap_or(false);
+			let report_directory_errors = report_directory_errors.unwrap_or(false);
+			let walk_max_depth = if collect_agents_md {
+				max_depth.max(AGENTS_MD_MAX_DEPTH)
+			} else if report_directory_errors {
+				// A depth-0 walk never opens the root, so an unreadable root would
+				// resolve empty. Walk one level so its listing error surfaces; the
+				// returned entries stay bounded by `max_depth`.
+				max_depth.max(1)
+			} else {
+				max_depth
+			};
+			let root = pi_walker::fs::resolve_dir(&fs, Path::new(&path))
+				.await
+				.map_err(task::walk_failure)?;
+			run_list_workspace(&fs, WorkspaceConfig {
+				root,
+				max_depth,
+				walk_max_depth,
+				include_hidden: hidden.unwrap_or(false),
+				use_gitignore: gitignore.unwrap_or(true),
+				prune_excluded_dirs: prune_excluded_dirs.unwrap_or(true),
+				collect_agents_md,
+				report_directory_errors,
+			})
 			.await
-			.map_err(task::walk_failure)?;
-		run_list_workspace(&fs, WorkspaceConfig {
-			root,
-			max_depth,
-			walk_max_depth,
-			include_hidden: hidden.unwrap_or(false),
-			use_gitignore: gitignore.unwrap_or(true),
-			prune_excluded_dirs: prune_excluded_dirs.unwrap_or(true),
-			collect_agents_md,
-			report_directory_errors,
-		})
-		.await
-	})
+		},
+	)
 }
 
 #[cfg(test)]

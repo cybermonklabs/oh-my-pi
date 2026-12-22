@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import type { ElementHandle, ElementScreenshotOptions, Frame, Page } from "puppeteer-core";
 import { formatScreenshot, resizeImage } from "../../utils/image-resize";
 import { throwIfAborted } from "../tool-errors";
@@ -413,6 +414,7 @@ export async function captureFrameScreenshot(
 			)
 		: path.join(os.tmpdir(), `omp-frame-sshots-${Snowflake.next()}.${ext}`);
 	await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+	if (session.browserScreenshotDir) assertNotHeldOpen(dest);
 	await Bun.write(dest, savedBuffer);
 	screenshots.push({
 		dest,

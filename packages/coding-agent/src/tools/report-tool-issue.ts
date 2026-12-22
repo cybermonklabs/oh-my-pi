@@ -30,7 +30,7 @@
  * non-interactive environments where the consent dialog never fires. Device
  * execution is never blocked on the network and never throws.
  */
-import { Database } from "bun:sqlite";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";

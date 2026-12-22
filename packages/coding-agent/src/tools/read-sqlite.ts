@@ -5,6 +5,7 @@ import { DEFAULT_MAX_LINES, truncateHead } from "@oh-my-pi/pi-tui/tools/streamin
 import { applyListLimit } from "@oh-my-pi/pi-tui/tools/list-limit";
 import { resolveReadPath } from "./path-utils";
 import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
+import { HeldSqliteRawReadError } from "@oh-my-pi/pi-utils/held-file";
 import { prependSuffixResolutionNotice, toReadTruncationStats } from "./read-format";
 import {
 	findSuffixMatchCached,
@@ -64,6 +65,7 @@ export async function resolveSqliteReadPath(
 				suffixResolution,
 			};
 		} catch (error) {
+			if (error instanceof HeldSqliteRawReadError) throw error;
 			if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) continue;
 
 			const suffixMatch = await findSuffixMatchCached(session, suffixCache, candidate.sqlitePath, signal);

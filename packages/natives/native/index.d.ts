@@ -2098,6 +2098,12 @@ export declare enum Encoding {
 }
 
 /**
+ * Installs the SQLite shim and disallows falling back to POSIX record locks.
+ * Returns false when this build cannot locate Bun's SQLite syscall table.
+ */
+export declare function ensureSqliteOfdLocks(): boolean
+
+/**
  * Replace the current process image via `execvp(3)`.
  *
  * On success this never returns: the kernel tears down every other thread and
@@ -2475,22 +2481,31 @@ export declare function hashlineStripPrefixes(lines: Array<string>): Array<strin
 export declare function hasMatch(content: string | Uint8Array, pattern: string | Uint8Array, ignoreCase?: boolean | undefined | null, multiline?: boolean | undefined | null): boolean
 
 /**
- * How `path` is held by this process: open through another descriptor and
- * locked. `null` when it is not, and always outside Linux.
+ * Classifies a SQLite file open in this process or held with locks by a peer.
+ * Also reports other record-locked files held in this process.
+ * For mutation checks, also reports WAL and rollback-journal paths whose
+ * SQLite sibling files are held.
  *
- * Looks at the path's inode through the descriptors already open, without
- * opening the file.
+ * With `raw_read`, reports only locally open SQLite files whose locks the
+ * shim cannot guarantee are safe to read through another descriptor.
+ * Probes existing descriptors without closing them. Returns `null` when
+ * no such file is found, and always outside Linux. Returns `probe-denied`
+ * for a permission failure. Throws on other probe errors.
  */
-export declare function heldFileKind(path: string): HeldFileKind | null
+export declare function heldFileKind(path: string, rawRead?: boolean | undefined | null): HeldFileKind | null
 
-/** What a file this process holds locked is. */
+/** The kind of a file held with record locks. */
 export declare enum HeldFileKind {
-  /** A SQLite database this process has open with its locks. */
+  /** A SQLite database held with record locks. */
   Database = 'database',
-  /** A SQLite WAL-index (`-shm`) file this process has open with its locks. */
+  /** A SQLite WAL-index (`-shm`) file held with record locks. */
   WalIndex = 'wal-index',
-  /** Another file this process holds open with a record lock. */
-  Locked = 'locked'
+  /** A locked file whose SQLite format is not known. */
+  Locked = 'locked',
+  /** The caller does not have permission to inspect the target. */
+  ProbeDenied = 'probe-denied',
+  /** A locally open SQLite file not protected by the shim. */
+  UnguardedSqlite = 'unguarded-sqlite'
 }
 
 /**

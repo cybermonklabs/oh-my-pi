@@ -34,6 +34,7 @@ import { setKeybindings } from "@oh-my-pi/pi-tui";
 import { formatNumber, TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgPlanAutosave, cfgPlanAutosaveDir } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
+import { withHeldSqlite } from "./fixtures/with-held-sqlite";
 
 /**
  * Matches the plan-approved synthetic-prompt dispatch. `#approvePlan` calls
@@ -1330,6 +1331,54 @@ describe("InteractiveMode plan review rendering", () => {
 		// onPlanEdited mirrored the edit to the plan file.
 		expect(await Bun.file(resolvedPlanPath).text()).toContain("edited body");
 	});
+
+	it.skipIf(process.platform !== "linux")(
+		"refuses to save overlay edits to a plan replaced by a held SQLite file",
+		async () => {
+			const planFilePath = "local://PLAN.md";
+			const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
+				getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+				getSessionId: () => session.sessionManager.getSessionId(),
+			});
+			await Bun.write(resolvedPlanPath, "# Plan\n\noriginal body\n");
+			mode.planModeEnabled = true;
+			mode.planModePlanFilePath = planFilePath;
+			const prompt = vi.spyOn(session, "prompt").mockResolvedValue(undefined as never);
+			const showError = vi.spyOn(mode, "showError");
+			const reviewOpened = Promise.withResolvers<void>();
+			const fileReplaced = Promise.withResolvers<void>();
+			vi.spyOn(mode, "showPlanReview").mockImplementation(async (_plan, _title, _options, dialogOptions) => {
+				reviewOpened.resolve();
+				await fileReplaced.promise;
+				dialogOptions?.onPlanEdited?.("# Edited plan\n");
+				return "Approve and execute";
+			});
+			const approval = mode.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN" });
+			await Promise.race([
+				reviewOpened.promise,
+				approval.then(() => {
+					throw new Error("Plan approval returned without opening its review");
+				}),
+			]);
+			try {
+				await fs.unlink(resolvedPlanPath);
+				await withHeldSqlite(resolvedPlanPath, async () => {
+					fileReplaced.resolve();
+					await approval;
+					expect(showError).toHaveBeenCalledWith(
+						expect.stringMatching(/^Failed to save plan edit: .* SQLite connection/),
+					);
+					expect(showError).toHaveBeenCalledWith(
+						expect.stringMatching(/^Failed to finalize approved plan: .* SQLite connection/),
+					);
+					expect(prompt.mock.calls.some(isPlanApprovedCall)).toBe(false);
+				});
+			} finally {
+				fileReplaced.resolve();
+				await approval;
+			}
+		},
+	);
 
 	it("saves the final plan to the chosen path and starts a new session", async () => {
 		const planFilePath = "local://PLAN.md";

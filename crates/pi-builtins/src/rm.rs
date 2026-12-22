@@ -178,6 +178,18 @@ fn native_entry(host: &Host, path: &Path) -> Option<(PathBuf, OsString)> {
 	Some((parent, name))
 }
 
+fn unlink_at(host: &Host, dir: &DirFd, name: &OsStr, is_dir: bool) -> std::io::Result<()> {
+	#[cfg(target_os = "linux")]
+	if !is_dir {
+		use std::os::fd::AsFd as _;
+
+		host.fs().as_async().native_mutations().check_entry_at(dir.as_fd(), name)?;
+	}
+	#[cfg(not(target_os = "linux"))]
+	let _ = host;
+	dir.unlink_at(name, is_dir)
+}
+
 /// Remove a single file using safe traversal.
 ///
 /// Returns `None` when `path` is not a native host path, so the caller
@@ -190,7 +202,7 @@ pub fn safe_remove_file(host: &mut Host,
 	let (parent, file_name) = native_entry(host, path)?;
 	let dir_fd = DirFd::open(&parent, SymlinkBehavior::Follow).ok()?;
 
-	match dir_fd.unlink_at(&file_name, false) {
+	match unlink_at(host, &dir_fd, &file_name, false) {
 		Ok(_) => {
 			// Update progress bar for file removal
 			if let Some(pb) = progress_bar {
@@ -274,7 +286,7 @@ fn handle_unlink(host: &mut Host,
 	is_dir: bool,
 	options: &Options,
 ) -> bool {
-	if let Err(e) = dir_fd.unlink_at(entry_name, is_dir) {
+	if let Err(e) = unlink_at(host, dir_fd, entry_name, is_dir) {
 		if is_missing_under_force(&e, options) {
 			return false;
 		}

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as fsAsync from "node:fs/promises";
 import { hasFsCode, isEexist, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 
 const RENAME_RETRY_BUDGET_MS = 2_000;
 const RENAME_RETRY_INITIAL_MS = 5;
@@ -191,7 +192,7 @@ export async function moveFileAcrossDevices(source: string, destination: string)
 /**
  * Move a finished file across devices, replacing a same-named destination. The copy is staged beside the destination
  * and published in one rename, so a failure before publication leaves the destination as it was. Once published, a
- * source that cannot be removed is logged rather than failing the move.
+ * source that cannot be removed is logged rather than failing the move. A held destination is not replaced.
  */
 export async function replaceFileAcrossDevices(source: string, destination: string): Promise<void> {
 	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
@@ -203,6 +204,7 @@ export async function replaceFileAcrossDevices(source: string, destination: stri
 		} finally {
 			fs.closeSync(fd);
 		}
+		assertNotHeldOpen(destination);
 		await replaceFileAtomically(staging, destination);
 	} catch (error) {
 		await fs.promises.rm(staging, { force: true });

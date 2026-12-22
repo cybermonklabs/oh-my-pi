@@ -33,10 +33,12 @@ use crate::{
 	},
 	file::{COPY_CHUNK, File},
 	metadata::Metadata,
+	mutation::NativeMutations,
 	native,
 	options::{CanonicalizeOptions, DirOptions, OpenOptions, TempOptions},
 	path::{is_virtual_path, join_path},
 	provider::FileSystem,
+	read_policy::NativeReads,
 	runtime::{CloseTracker, Scope, block_on, offload},
 	types::{FileId, FileTime, NodeKind, Permissions, StatFs, SymlinkKind},
 };
@@ -64,9 +66,11 @@ enum PairRoute<'a> {
 /// [`Fs::mount_file`] overlays share one provider and one close tracker.
 #[derive(Clone, Default)]
 pub struct Fs {
-	provider: Option<Arc<dyn FileSystem>>,
-	mounts:   Option<Arc<Vec<Arc<Mount>>>>,
-	scope:    Scope,
+	provider:  Option<Arc<dyn FileSystem>>,
+	mounts:    Option<Arc<Vec<Arc<Mount>>>>,
+	scope:     Scope,
+	mutations: NativeMutations,
+	reads:     NativeReads,
 }
 
 impl fmt::Debug for Fs {
@@ -710,13 +714,15 @@ impl Fs {
 	/// A filesystem backed by `provider`.
 	pub fn new(provider: Arc<dyn FileSystem>) -> Self {
 		Self {
-			provider: Some(provider),
-			mounts:   None,
-			scope:    Scope {
+			provider:  Some(provider),
+			mounts:    None,
+			scope:     Scope {
 				cancel:        None,
 				closes:        Some(Arc::new(CloseTracker::default())),
 				creation_mask: None,
 			},
+			mutations: NativeMutations::default(),
+			reads:     NativeReads::default(),
 		}
 	}
 
@@ -724,6 +730,35 @@ impl Fs {
 	/// provider calls from threads outside it.
 	pub fn blocking(&self) -> BlockingFs {
 		BlockingFs { fs: self.clone(), runtime: Handle::try_current().ok() }
+	}
+
+	/// Install a synchronous host-file mutation check. Clones and blocking
+	/// views retain it; provider-owned operations do not call it.
+	pub fn with_native_mutation_guard(mut self, check: fn(&Path) -> io::Result<()>) -> Self {
+		self.mutations = NativeMutations(Some(check));
+		self
+	}
+
+	/// Admission checks for callers performing native filesystem fast paths.
+	pub const fn native_mutations(&self) -> NativeMutations {
+		self.mutations
+	}
+
+	/// Install the host read admission policy. `needed` lets descriptor-relative
+	/// callers avoid constructing a path when the policy would allow every read.
+	/// Neither callback is invoked for provider-owned operations.
+	pub fn with_native_read_guard(
+		mut self,
+		check: fn(&Path) -> io::Result<()>,
+		needed: fn() -> bool,
+	) -> Self {
+		self.reads = NativeReads { check: Some(check), needed: Some(needed) };
+		self
+	}
+
+	/// Host read admission for callers that bypass the facade's own opens.
+	pub const fn native_reads(&self) -> NativeReads {
+		self.reads
 	}
 
 	/// No provider is installed.
@@ -887,7 +922,11 @@ impl Fs {
 	) -> io::Result<File> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native_open_scoped_async(&self.scope, path, options).await,
+			Route::Native => {
+				self.mutations.check_open(path, options)?;
+				self.reads.check_open(path, options)?;
+				native_open_scoped_async(&self.scope, path, options).await
+			},
 			Route::Provider(provider) => Ok(self
 				.guard(provider.open(path, options))
 				.await?
@@ -950,7 +989,10 @@ impl Fs {
 	pub async fn read(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => native_read_async(&self.scope, path).await,
+			Route::Native => {
+				self.reads.check(path)?;
+				native_read_async(&self.scope, path).await
+			},
 			Route::Provider(provider) => self.guard(provider.read(path)).await,
 			Route::Mounted(file) => {
 				let file = mount_open_async(file, &read_options()).await?;
@@ -969,7 +1011,10 @@ impl Fs {
 	pub async fn write(&self, path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
 		let (path, contents) = (path.as_ref(), contents.as_ref());
 		match self.route(path)? {
-			Route::Native => std::fs::write(path, contents),
+			Route::Native => {
+				self.mutations.check(path)?;
+				std::fs::write(path, contents)
+			},
 			Route::Provider(provider) => self.guard(provider.write(path, contents)).await,
 			Route::Mounted(file) => {
 				mount_open_async(file, &create_options())
@@ -1095,7 +1140,7 @@ impl Fs {
 	pub async fn remove_file(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => std::fs::remove_file(path),
+			Route::Native => self.mutations.remove_file(path),
 			Route::Provider(provider) => self.guard(provider.remove_file(path)).await,
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1113,7 +1158,7 @@ impl Fs {
 	pub async fn remove_dir_all(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.route(path)? {
-			Route::Native => std::fs::remove_dir_all(path),
+			Route::Native => self.mutations.remove_dir_all(path),
 			Route::Provider(provider) => self.guard(provider.remove_dir_all(path)).await,
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1124,7 +1169,7 @@ impl Fs {
 	pub async fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
 		let (from, to) = (from.as_ref(), to.as_ref());
 		match self.route_pair(from, to)? {
-			PairRoute::Native => std::fs::rename(from, to),
+			PairRoute::Native => self.mutations.rename(from, to),
 			PairRoute::Provider(provider) => self.guard(provider.rename(from, to)).await,
 		}
 	}
@@ -1133,7 +1178,11 @@ impl Fs {
 	pub async fn copy(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
 		let (from, to) = (from.as_ref(), to.as_ref());
 		match (self.route(from)?, self.route(to)?) {
-			(Route::Native, Route::Native) => std::fs::copy(from, to),
+			(Route::Native, Route::Native) => {
+				self.mutations.check(to)?;
+				self.reads.check(from)?;
+				std::fs::copy(from, to)
+			},
 			(Route::Mounted(_), _) | (_, Route::Mounted(_)) => {
 				let source = self.open(from).await?;
 				let target = self.create(to).await?;
@@ -1513,7 +1562,11 @@ impl BlockingFs {
 	pub fn open_with(&self, path: impl AsRef<Path>, options: &OpenOptions) -> io::Result<File> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native_open_scoped(&self.fs.scope, path, options),
+			Route::Native => {
+				self.fs.mutations.check_open(path, options)?;
+				self.fs.reads.check_open(path, options)?;
+				native_open_scoped(&self.fs.scope, path, options)
+			},
 			Route::Provider(provider) => {
 				Ok(self.run(provider.open(path, options))?.bind(&self.fs.scope))
 			},
@@ -1574,7 +1627,10 @@ impl BlockingFs {
 	pub fn read(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => native_read(&self.fs.scope, path),
+			Route::Native => {
+				self.fs.reads.check(path)?;
+				native_read(&self.fs.scope, path)
+			},
 			Route::Provider(provider) => self.run(provider.read(path)),
 			Route::Mounted(file) => {
 				let mut contents = Vec::new();
@@ -1592,7 +1648,10 @@ impl BlockingFs {
 	pub fn write(&self, path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
 		let (path, contents) = (path.as_ref(), contents.as_ref());
 		match self.fs.route(path)? {
-			Route::Native => std::fs::write(path, contents),
+			Route::Native => {
+				self.fs.mutations.check(path)?;
+				std::fs::write(path, contents)
+			},
 			Route::Provider(provider) => self.run(provider.write(path, contents)),
 			Route::Mounted(file) => {
 				io::Write::write_all(&mut mount_open(file, &create_options())?, contents)
@@ -1705,7 +1764,7 @@ impl BlockingFs {
 	pub fn remove_file(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => std::fs::remove_file(path),
+			Route::Native => self.fs.mutations.remove_file(path),
 			Route::Provider(provider) => self.run(provider.remove_file(path)),
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1723,7 +1782,7 @@ impl BlockingFs {
 	pub fn remove_dir_all(&self, path: impl AsRef<Path>) -> io::Result<()> {
 		let path = path.as_ref();
 		match self.fs.route(path)? {
-			Route::Native => std::fs::remove_dir_all(path),
+			Route::Native => self.fs.mutations.remove_dir_all(path),
 			Route::Provider(provider) => self.run(provider.remove_dir_all(path)),
 			Route::Mounted(_) => Err(not_permitted()),
 		}
@@ -1733,7 +1792,7 @@ impl BlockingFs {
 	pub fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
 		let (from, to) = (from.as_ref(), to.as_ref());
 		match self.fs.route_pair(from, to)? {
-			PairRoute::Native => std::fs::rename(from, to),
+			PairRoute::Native => self.fs.mutations.rename(from, to),
 			PairRoute::Provider(provider) => self.run(provider.rename(from, to)),
 		}
 	}
@@ -1742,7 +1801,11 @@ impl BlockingFs {
 	pub fn copy(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
 		let (from, to) = (from.as_ref(), to.as_ref());
 		match (self.fs.route(from)?, self.fs.route(to)?) {
-			(Route::Native, Route::Native) => std::fs::copy(from, to),
+			(Route::Native, Route::Native) => {
+				self.fs.mutations.check(to)?;
+				self.fs.reads.check(from)?;
+				std::fs::copy(from, to)
+			},
 			(Route::Mounted(_), _) | (_, Route::Mounted(_)) => {
 				let source = self.open(from)?;
 				let target = self.create(to)?;

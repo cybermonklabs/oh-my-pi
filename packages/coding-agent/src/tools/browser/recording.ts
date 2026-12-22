@@ -1,9 +1,11 @@
+import { renameSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import type { HTMLElement } from "@oh-my-pi/pi-utils/dom";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import type { Protocol } from "devtools-protocol";
 import type { CDPSession, Page } from "puppeteer-core";
@@ -367,7 +369,12 @@ function concatPath(filePath: string): string {
 	return filePath.replaceAll("'", "'\\''");
 }
 
-async function encodeRecording(active: ActiveRecording, durationMs: number, signal?: AbortSignal): Promise<void> {
+async function encodeRecording(
+	active: ActiveRecording,
+	outputPath: string,
+	durationMs: number,
+	signal?: AbortSignal,
+): Promise<void> {
 	const frames = active.frames;
 	const firstTimestamp = frames[0]!.timestampMs;
 	const framePeriodMs = 1_000 / active.options.fps;
@@ -392,10 +399,9 @@ async function encodeRecording(active: ActiveRecording, durationMs: number, sign
 	const concatFile = active.spool.join("frames.concat");
 	await Bun.write(concatFile, `${concatLines.join("\n")}\n`);
 	const absoluteConcatFile = path.resolve(concatFile);
-	await fs.mkdir(path.dirname(active.path), { recursive: true });
 	const quality = active.options.quality;
 	const fpsFilter = `fps=${active.options.fps}`;
-	const extension = path.extname(active.path).toLowerCase();
+	const extension = path.extname(outputPath).toLowerCase();
 	if (extension === ".mp4") {
 		await runFfmpeg(
 			[
@@ -416,7 +422,7 @@ async function encodeRecording(active: ActiveRecording, durationMs: number, sign
 				"yuv420p",
 				"-movflags",
 				"+faststart",
-				active.path,
+				outputPath,
 			],
 			signal,
 		);
@@ -437,7 +443,7 @@ async function encodeRecording(active: ActiveRecording, durationMs: number, sign
 				"realtime",
 				"-cpu-used",
 				"5",
-				active.path,
+				outputPath,
 			],
 			signal,
 		);
@@ -452,7 +458,7 @@ async function encodeRecording(active: ActiveRecording, durationMs: number, sign
 				String(Math.round(((100 - quality) * 63) / 100)),
 				"-b:v",
 				"1M",
-				active.path,
+				outputPath,
 			],
 			signal,
 		);
@@ -550,8 +556,6 @@ export class RecordingController {
 			throw new BrowserRecordingError("tab.recordStop() is already finalizing the active recording");
 		active.finalizing = true;
 		const durationMs = Math.max(0, Date.now() - active.startedAt);
-		const contactPath = `${active.path}.contact.png`;
-		let finalized = false;
 		try {
 			await untilAborted(context.signal, () => active.source.stop());
 			await Promise.all(active.pendingWrites);
@@ -563,36 +567,46 @@ export class RecordingController {
 				await Bun.write(fallback, bytes);
 				active.frames.push({ path: fallback, timestampMs: 0 });
 			}
-			await encodeRecording(active, durationMs, context.signal);
-			let contactSheet: string | undefined;
-			if (active.options.contactSheet) {
-				const sheet = await buildChangedFrameContactSheetPng(
-					active.path,
-					{
-						outputPath: contactPath,
-						fps: active.options.fps,
-						threshold: active.options.contactSheetThreshold,
-						maxTiles: MAX_CONTACT_SHEET_TILES,
-					},
-					context.signal,
-				);
-				contactSheet = sheet.path;
-				if (context.output) {
-					const resized = await resizeImage(
-						{ type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType },
-						{ excludeWebP: context.excludeWebP },
-					);
-					context.output.push({ type: "image", data: resized.data, mimeType: resized.mimeType });
-				}
-			}
-			const stat = await fs.stat(active.path);
-			finalized = true;
+			// Stage beside the destinations so neither encoder can truncate an
+			// existing file, and publication takes a rename rather than a copy.
+			const outputDir = path.dirname(active.path);
+			await fs.mkdir(outputDir, { recursive: true });
+			await using staging = await TempDir.create(path.join(outputDir, ".omp-recording-"));
+			const video = staging.join(`video${path.extname(active.path)}`);
+			await encodeRecording(active, video, durationMs, context.signal);
+			const contactPath = `${active.path}.contact.png`;
+			const sheet = active.options.contactSheet
+				? await buildChangedFrameContactSheetPng(
+						video,
+						{
+							outputPath: staging.join("contact.png"),
+							fps: active.options.fps,
+							threshold: active.options.contactSheetThreshold,
+							maxTiles: MAX_CONTACT_SHEET_TILES,
+						},
+						context.signal,
+					)
+				: undefined;
+			const preview =
+				sheet && context.output
+					? await resizeImage(
+							{ type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType },
+							{ excludeWebP: context.excludeWebP },
+						)
+					: undefined;
+			const stat = await fs.stat(video);
+			context.signal?.throwIfAborted();
+			assertNotHeldOpen(active.path);
+			if (sheet) assertNotHeldOpen(contactPath);
+			renameSync(video, active.path);
+			if (sheet) renameSync(sheet.path, contactPath);
+			if (preview) context.output?.push({ type: "image", data: preview.data, mimeType: preview.mimeType });
 			return {
 				path: active.path,
 				durationMs,
 				frames: active.frames.length,
 				bytes: stat.size,
-				...(contactSheet ? { contactSheet } : {}),
+				...(sheet ? { contactSheet: contactPath } : {}),
 			};
 		} catch (error) {
 			throw recordingError(error, "tab.recordStop()");
@@ -602,10 +616,6 @@ export class RecordingController {
 			if (active.options.cursor) await active.source.removeCursor();
 			await active.spool.remove().catch(() => undefined);
 			if (this.#active === active) this.#active = undefined;
-			if (!finalized) {
-				await fs.rm(active.path, { force: true }).catch(() => undefined);
-				await fs.rm(contactPath, { force: true }).catch(() => undefined);
-			}
 		}
 	}
 

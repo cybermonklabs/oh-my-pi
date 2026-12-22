@@ -3,6 +3,7 @@ import * as path from "node:path";
 
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, untilAborted } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { Cookie, CookieParam, Page } from "puppeteer-core";
 import { resolveToCwd } from "../path-utils";
@@ -481,7 +482,10 @@ export async function saveStorageState(
 		readOriginStorage(page, signal),
 	]);
 	const state: BrowserStorageState = { cookies: browserCookies.map(cookieView), origins: origin ? [origin] : [] };
-	await untilAborted(signal, () => Bun.write(destination, `${JSON.stringify(state, null, 2)}\n`));
+	await untilAborted(signal, () => {
+		assertNotHeldOpen(destination);
+		return Bun.write(destination, `${JSON.stringify(state, null, 2)}\n`);
+	});
 	return destination;
 }
 

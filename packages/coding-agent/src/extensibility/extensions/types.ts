@@ -1969,8 +1969,7 @@ export interface ExtensionAPI {
 	 * authoritative. A destination that cannot be resolved is never brokered.
 	 *
 	 * Call this during extension load, like the other `register*` methods: handlers
-	 * are installed when the runner initializes, so an extension that has registered
-	 * none by then is skipped and a first registration made later never takes effect.
+	 * are installed when the runner initializes or adds a newly loaded extension.
 	 *
 	 * The underlying registry is process-wide, so a handler may be consulted for a
 	 * denied write from any session in the process, not only its own.
@@ -1989,10 +1988,10 @@ export interface ExtensionAPI {
 	 *
 	 * A handler MUST remove `dst` with a plain unlink and MUST NOT fall back to a
 	 * recursive removal. `unlink` on a directory reports `EPERM` on Darwin, so the seam
-	 * checks the target before diverting — but when the target's own metadata is behind
-	 * the same boundary that denied the unlink, which is the common sandbox case, that
-	 * check cannot be resolved and `dst` may be a directory. `req.confirmedFile` says
-	 * which situation the handler is in.
+	 * checks the target before diverting. If the agent cannot inspect the target for
+	 * locks, the handler must provide {@link FileDeleteFallbackHandler.checkLocks}
+	 * and pass that check before it can unlink. `req.confirmedFile` reports only
+	 * whether the agent itself saw a regular file, not whether locks are clear.
 	 *
 	 * `req.dst` resolves every component ABOVE the last, for the same reason the
 	 * write seam resolves all of them; the last is left alone because `unlink`

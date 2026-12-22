@@ -84,6 +84,7 @@ export const editInspect = nativeBindings.editInspect ?? missingNativeExport("ed
 export const enclosingBlockBoundaries = nativeBindings.enclosingBlockBoundaries ?? missingNativeExport("enclosingBlockBoundaries");
 export const encodeSixel = nativeBindings.encodeSixel ?? missingNativeExport("encodeSixel");
 export const encodeSixelAsync = nativeBindings.encodeSixelAsync ?? missingNativeExport("encodeSixelAsync");
+export const ensureSqliteOfdLocks = nativeBindings.ensureSqliteOfdLocks ?? missingNativeExport("ensureSqliteOfdLocks");
 export const execReplace = nativeBindings.execReplace ?? missingNativeExport("execReplace");
 export const executeShell = nativeBindings.executeShell ?? missingNativeExport("executeShell");
 export const expandWindowsLongPath = nativeBindings.expandWindowsLongPath ?? missingNativeExport("expandWindowsLongPath");
@@ -209,6 +210,8 @@ export const HeldFileKind = {
 	Database: "database",
 	WalIndex: "wal-index",
 	Locked: "locked",
+	ProbeDenied: "probe-denied",
+	UnguardedSqlite: "unguarded-sqlite",
 };
 export const IsoBackendKind = {
 	Apfs: 0,

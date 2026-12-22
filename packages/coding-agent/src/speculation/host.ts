@@ -19,6 +19,7 @@ import {
 	isProbablyBinaryHeader,
 	parseImageMetadata,
 } from "@oh-my-pi/pi-utils";
+import { assertSqliteRawReadSafe } from "@oh-my-pi/pi-utils/held-file";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../tools";
 import { approvalRestrictions, resolveApproval } from "../tools/approval";
@@ -107,6 +108,7 @@ async function digestTargetEvidence(target: string, gateContent: boolean): Promi
 	try {
 		const state = await fs.lstat(target);
 		if (state.isSymbolicLink() || !state.isFile() || state.size > SNAPSHOT_MAX_BYTES) return undefined;
+		assertSqliteRawReadSafe(target);
 		const bytes = await fs.readFile(target);
 		if (!sameResourceState(state, await fs.lstat(target))) return undefined;
 		if (gateContent && isNonTextContent(bytes)) return undefined;

@@ -221,7 +221,7 @@ impl From<ShellOptions> for CoreShellOptions {
 			session_env:   value.session_env,
 			snapshot_path: value.snapshot_path,
 			minimizer:     value.minimizer.map(Into::into),
-			filesystem:    value.filesystem.map_or_default(ShellFilesystem::into_fs),
+			filesystem:    ShellFilesystem::resolve(value.filesystem),
 		}
 	}
 }
@@ -488,7 +488,14 @@ impl Shell {
 	/// The options set session-scoped environment variables and a snapshot path.
 	#[napi(constructor)]
 	pub fn new(options: Option<ShellOptions>) -> Self {
-		Self { inner: Arc::new(CoreShell::new(options.map(Into::into))) }
+		let options = options.map_or_else(
+			|| CoreShellOptions {
+				filesystem: ShellFilesystem::resolve(None),
+				..CoreShellOptions::default()
+			},
+			Into::into,
+		);
+		Self { inner: Arc::new(CoreShell::new(Some(options))) }
 	}
 
 	/// A new shell with this one's options whose session starts from this
@@ -606,7 +613,7 @@ pub fn execute_shell<'env>(
 		timeout_ms:    options.timeout_ms,
 		snapshot_path: options.snapshot_path,
 		minimizer:     options.minimizer.map(Into::into),
-		filesystem:    options.filesystem.map_or_default(ShellFilesystem::into_fs),
+		filesystem:    ShellFilesystem::resolve(options.filesystem),
 	};
 	task::future(env, "shell.execute", async move {
 		let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);

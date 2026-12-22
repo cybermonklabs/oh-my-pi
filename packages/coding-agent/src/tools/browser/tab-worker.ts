@@ -4,6 +4,7 @@ import * as path from "node:path";
 
 import { formatBytes, isRecord, postmortem, Snowflake, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import type { HTMLElement } from "@oh-my-pi/pi-utils/dom";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import type {
 	Accessibility,
 	Browser,
@@ -3339,6 +3340,7 @@ export class WorkerCore {
 				)
 			: path.join(os.tmpdir(), `omp-sshots-${Snowflake.next()}.${ext}`);
 		await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+		if (session.browserScreenshotDir) assertNotHeldOpen(dest);
 		await Bun.write(dest, savedBuffer);
 		screenshots.push({
 			dest,
@@ -3385,6 +3387,7 @@ export class WorkerCore {
 			? resolveToCwd(opts.output, session.cwd)
 			: path.join(os.tmpdir(), `omp-screenshot-diff-${Snowflake.next()}.png`);
 		await fs.promises.mkdir(path.dirname(diffPath), { recursive: true });
+		assertNotHeldOpen(diffPath);
 		await Bun.write(diffPath, diff.png);
 		const resized = await resizeImage(
 			{ type: "image", data: diff.png.toBase64(), mimeType: "image/png" },
@@ -3410,9 +3413,8 @@ export class WorkerCore {
 			? resolveToCwd(opts.path, session.cwd)
 			: path.join(os.tmpdir(), `omp-browser-${Snowflake.next()}.pdf`);
 		await fs.promises.mkdir(path.dirname(dest), { recursive: true });
-		await untilAborted(signal, () =>
+		const pdf = await untilAborted(signal, () =>
 			this.#requirePage().pdf({
-				path: dest,
 				format: opts.format,
 				landscape: opts.landscape,
 				scale: opts.scale,
@@ -3421,6 +3423,9 @@ export class WorkerCore {
 				pageRanges: opts.pageRanges,
 			}),
 		);
+		throwIfAborted(signal);
+		assertNotHeldOpen(dest);
+		await Bun.write(dest, pdf);
 		return dest;
 	}
 

@@ -32,8 +32,13 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { type CreateAgentSessionOptions, createAgentSession, discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { FileWriteFallbackRequest } from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
+import {
+	deleteFileWithFallback,
+	type FileDeleteFallbackHandler,
+	type FileWriteFallbackRequest,
+} from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 
 /**
  * Drives `ExtensionRunner.initialize` with no-op stubs, mirroring what a mode
@@ -343,9 +348,7 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 	});
 
 	it("edit: a hashline MV with no handler registered behaves exactly as before", async () => {
-		// Guards the seam's inertness claim on the one site that now reaches it
-		// outside the writethrough: with nothing registered, a plain MV must still
-		// move the file and this package has no other coverage for that path.
+		// With no broker registered, an ordinary move still removes the source.
 		const tempDir = makeTempDir();
 		const sourcePath = path.join(tempDir, "plain-source.txt");
 		fs.writeFileSync(sourcePath, "export const stage = 1;\n");
@@ -427,12 +430,55 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 		}
 	});
 
+	itDenied("binds an extension's privileged lock check to its delete handler", async () => {
+		const tempDir = makeTempDir();
+		const opaqueDir = path.join(tempDir, "opaque-delete");
+		fs.mkdirSync(opaqueDir);
+		const target = path.join(opaqueDir, "victim.txt");
+		fs.writeFileSync(target, "delete me");
+		lock(opaqueDir, 0);
+
+		const calls: string[] = [];
+		const factory: ExtensionFactory = pi => {
+			pi.registerFileDeleteFallback(async () => {
+				calls.push("unchecked delete");
+				return false;
+			});
+			const broker: FileDeleteFallbackHandler = async (req, ctx) => {
+				calls.push(`delete:${ctx.cwd}`);
+				fs.chmodSync(opaqueDir, 0o700);
+				fs.unlinkSync(req.dst);
+				return true;
+			};
+			broker.checkLocks = async (dst, ctx) => {
+				calls.push(`check:${ctx.cwd}`);
+				fs.chmodSync(opaqueDir, 0o700);
+				try {
+					if (!fs.lstatSync(dst).isFile()) throw new Error("Expected a regular file");
+					assertNotHeldOpen(dst);
+					return true;
+				} finally {
+					fs.chmodSync(opaqueDir, 0);
+				}
+			};
+			pi.registerFileDeleteFallback(broker);
+		};
+		const { session } = await createAgentSession({
+			...baseOptions(tempDir, [factory]),
+			sessionManager: SessionManager.inMemory(tempDir),
+		});
+		initializeRunnerForTest(session.extensionRunner);
+		try {
+			await deleteFileWithFallback(target);
+			expect(calls).toEqual([`check:${tempDir}`, `delete:${tempDir}`]);
+			expect(fs.existsSync(target)).toBe(false);
+		} finally {
+			await session.dispose();
+		}
+	});
+
 	itDenied("write: a throwing handler does not skip later handlers from the SAME extension", async () => {
-		// The registry sees ONE trampoline per extension, so per-handler isolation has to
-		// live inside that trampoline. Without it, a throw from the first handler escapes
-		// to the registry, which advances to the next EXTENSION — so every later handler
-		// this extension registered is skipped, breaking both the documented "a throwing
-		// handler is skipped" rule and registration order for a backup-handler setup.
+		// Failure is isolated per registration, even when several belong to one extension.
 		const tempDir = makeTempDir();
 		const lockedDir = path.join(tempDir, "locked-order");
 		fs.mkdirSync(lockedDir, { recursive: true });

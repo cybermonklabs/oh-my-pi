@@ -214,7 +214,7 @@ impl Listing {
 #[derive(Clone, Debug)]
 pub enum Fs {
 	/// The host filesystem through direct syscalls.
-	Native,
+	Native(pi_vfs::NativeReads),
 	/// A provider (or any facade path that is not plain host storage), read
 	/// through its [`pi_vfs::Fs`] methods.
 	Provider(pi_vfs::Fs),
@@ -222,8 +222,8 @@ pub enum Fs {
 
 impl Fs {
 	/// The host filesystem.
-	pub const fn native() -> Self {
-		Self::Native
+	pub fn native() -> Self {
+		Self::Native(pi_vfs::NativeReads::default())
 	}
 
 	/// The layer that serves `root` and everything below it on `fs`:
@@ -231,7 +231,7 @@ impl Fs {
 	/// [`Self::Provider`].
 	pub fn new(fs: &pi_vfs::Fs, root: &Path) -> Self {
 		if fs.is_native_local(root) {
-			Self::Native
+			Self::Native(fs.native_reads())
 		} else {
 			Self::Provider(fs.clone())
 		}
@@ -239,16 +239,16 @@ impl Fs {
 
 	/// Whether this is [`Self::Native`].
 	pub const fn is_native(&self) -> bool {
-		matches!(self, Self::Native)
+		matches!(self, Self::Native(_))
 	}
 
 	/// A fresh per-thread session. Cheap: scratch buffers grow on first use.
 	pub fn session(&self) -> Session {
-		let imp = match self {
-			Self::Native => Imp::Native(native::Scratch::default()),
-			Self::Provider(fs) => Imp::Provider(fs.clone()),
+		let (imp, reads) = match self {
+			Self::Native(reads) => (Imp::Native(native::Scratch::default()), *reads),
+			Self::Provider(fs) => (Imp::Provider(fs.clone()), pi_vfs::NativeReads::default()),
 		};
-		Session { listing: Listing::default(), imp }
+		Session { listing: Listing::default(), imp, reads }
 	}
 
 	/// Parallelism past which concurrent listing costs more than it gains:
@@ -256,7 +256,7 @@ impl Fs {
 	/// providers.
 	pub const fn workers(&self) -> usize {
 		match self {
-			Self::Native => native::WORKERS,
+			Self::Native(_) => native::WORKERS,
 			Self::Provider(_) => 4,
 		}
 	}
@@ -531,6 +531,7 @@ pub fn is_not_regular(err: &io::Error) -> bool {
 pub struct Session {
 	listing: Listing,
 	imp:     Imp,
+	reads:   pi_vfs::NativeReads,
 }
 
 enum Imp {
@@ -597,6 +598,17 @@ impl Session {
 	pub async fn open_file_at(&mut self, dir: &Dir, name: &[u8]) -> io::Result<(File, FileInfo)> {
 		let (repr, info) = match (&mut self.imp, &dir.repr) {
 			(Imp::Native(s), DirRepr::Native(h)) => {
+				#[cfg(target_os = "linux")]
+				{
+					use std::{
+						ffi::OsStr,
+						os::{fd::AsFd as _, unix::ffi::OsStrExt as _},
+					};
+
+					self
+						.reads
+						.check_at(h.as_fd(), OsStr::from_bytes(name), true)?;
+				}
 				let (handle, info) = native::open_file_at(s, h, name)?;
 				(FileRepr::Native(handle), info)
 			},
@@ -613,6 +625,7 @@ impl Session {
 	pub async fn open_file(&mut self, path: &Path) -> io::Result<(File, FileInfo)> {
 		let (repr, info) = match &mut self.imp {
 			Imp::Native(s) => {
+				self.reads.check(path)?;
 				let (handle, info) = native::open_file(s, path)?;
 				(FileRepr::Native(handle), info)
 			},

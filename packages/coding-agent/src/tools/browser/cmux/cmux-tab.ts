@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { JsRuntime } from "../../../eval/js/shared/runtime";
 import { formatScreenshot, resizeImage } from "../../../utils/image-resize";
 import { resolveToCwd } from "../../path-utils";
@@ -1121,6 +1122,7 @@ export class CmuxTab implements InProcessRunTab {
 				)
 			: path.join(os.tmpdir(), `omp-sshots-${Snowflake.next()}.${ext}`);
 		await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+		if (context.session.browserScreenshotDir) assertNotHeldOpen(dest);
 		await Bun.write(dest, savedBuffer);
 		const info: ScreenshotResult = {
 			dest,
@@ -1160,6 +1162,7 @@ export class CmuxTab implements InProcessRunTab {
 			? resolveToCwd(opts.output, context.session.cwd)
 			: path.join(os.tmpdir(), `omp-screenshot-diff-${Snowflake.next()}.png`);
 		await fs.promises.mkdir(path.dirname(diffPath), { recursive: true });
+		assertNotHeldOpen(diffPath);
 		await Bun.write(diffPath, diff.png);
 		const resized = await resizeImage(
 			{ type: "image", data: diff.png.toString("base64"), mimeType: "image/png" },

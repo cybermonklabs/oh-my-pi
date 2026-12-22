@@ -580,6 +580,23 @@ impl Tree {
 		self.inner.fs.read_link(self.path_of(rel)?)
 	}
 
+	#[cfg(target_os = "linux")]
+	fn check_mutation(&self, at: &Located<'_>) -> io::Result<()> {
+		self.inner.fs.as_async().native_mutations().check_entry_at(
+			at.dir.fd(),
+			OsStr::from_bytes(at.name.to_bytes()),
+		)
+	}
+
+	#[cfg(target_os = "linux")]
+	fn check_read(&self, at: &Located<'_>, follow: bool) -> io::Result<()> {
+		self.inner.fs.as_async().native_reads().check_at(
+			at.dir.fd(),
+			OsStr::from_bytes(at.name.to_bytes()),
+			follow,
+		)
+	}
+
 	// ----- file opens ---------------------------------------------------------
 
 	/// Opens `rel` for reading. Without `follow` a final symlink is refused
@@ -589,6 +606,8 @@ impl Tree {
 		#[cfg(unix)]
 		if let Some(root) = self.native_root() {
 			let at = self.locate(root, rel)?;
+			#[cfg(target_os = "linux")]
+			self.check_read(&at, follow)?;
 			let mut flags = libc::O_RDONLY | libc::O_NOCTTY;
 			if !follow {
 				flags |= libc::O_NOFOLLOW;
@@ -623,6 +642,8 @@ impl Tree {
 		#[cfg(unix)]
 		if let Some(root) = self.native_root() {
 			let at = self.locate(root, rel)?;
+			#[cfg(target_os = "linux")]
+			self.check_mutation(&at)?;
 			let mut flags = libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NOCTTY;
 			if create {
 				flags |= libc::O_CREAT;
@@ -910,6 +931,11 @@ impl Tree {
 			(Some(src_root), Some(dst_root)) => {
 				let src = from.0.locate(src_root, from.1)?;
 				let dst = self.locate(dst_root, to)?;
+				#[cfg(target_os = "linux")]
+				{
+					from.0.check_mutation(&src)?;
+					self.check_mutation(&dst)?;
+				}
 				return sys::renameat(src.dir.some(), &src.name, dst.dir.some(), &dst.name);
 			},
 			(None, None) => {},
@@ -923,6 +949,8 @@ impl Tree {
 		#[cfg(unix)]
 		if let Some(root) = self.native_root() {
 			let at = self.locate(root, rel)?;
+			#[cfg(target_os = "linux")]
+			self.check_mutation(&at)?;
 			return sys::unlinkat(at.dir.some(), &at.name, false);
 		}
 		self.inner.fs.remove_file(self.path_of(rel)?)
@@ -1056,6 +1084,8 @@ impl Tree {
 				let proc = sys::cstr(format!("/proc/self/fd/{}", fd.as_raw_fd()).as_bytes())?;
 				return f(sys::XattrAt::Path { path: &proc, nofollow: false });
 			}
+			#[cfg(target_os = "linux")]
+			self.check_read(&at, follow)?;
 			let flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | nofollow;
 			let fd = sys::openat(at.dir.some(), &at.name, flags, 0)?;
 			f(sys::XattrAt::Fd(fd.as_fd()))

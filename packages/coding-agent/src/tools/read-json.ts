@@ -1,3 +1,4 @@
+import { assertSqliteRawReadSafe, HeldSqliteRawReadError } from "@oh-my-pi/pi-utils/held-file";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -424,6 +425,7 @@ export async function resolveJsonReadPath(
 	const resolved = async (filePath: string): Promise<boolean> => {
 		const stat = await Bun.file(filePath).stat();
 		if (!stat.isFile()) return false;
+		assertSqliteRawReadSafe(filePath);
 		const jsonName = JSON_FILE_PATTERN.test(filePath);
 		return peekFile(filePath, IMAGE_METADATA_HEADER_BYTES, header => {
 			if (parseImageMetadata(header) || parseHeifImageMimeType(header)) return false;
@@ -433,6 +435,7 @@ export async function resolveJsonReadPath(
 	try {
 		return (await resolved(absolutePath)) ? { absolutePath, selector } : null;
 	} catch (error) {
+		if (error instanceof HeldSqliteRawReadError) throw error;
 		if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) return null;
 	}
 

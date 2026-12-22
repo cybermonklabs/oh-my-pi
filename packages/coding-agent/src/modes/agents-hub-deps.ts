@@ -4,7 +4,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Model, ServiceTier } from "@oh-my-pi/pi-ai";
 import type { AgentsHubDeps } from "@oh-my-pi/pi-tui/overlays/agents-hub";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { isEnoent, prompt } from "@oh-my-pi/pi-utils";
+import { isEexist, prompt } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { getConfigDirs } from "../config";
@@ -191,14 +191,14 @@ export function createAgentsHubDeps(
 			const targetDir = dirs[0]?.path;
 			if (!targetDir) throw new Error(`Cannot resolve ${scope} agents directory.`);
 			const filePath = path.join(targetDir, `${spec.identifier}.md`);
-			try {
-				await fs.stat(filePath);
-				throw new Error(`Agent file already exists: ${shortenPath(filePath)}`);
-			} catch (error) {
-				if (!isEnoent(error)) throw error;
-			}
+			await fs.mkdir(targetDir, { recursive: true });
 			const frontmatter = YAML.stringify({ name: spec.identifier, description: spec.whenToUse }, null, 2).trimEnd();
-			await Bun.write(filePath, `---\n${frontmatter}\n---\n\n${spec.systemPrompt.trim()}\n`);
+			try {
+				await fs.writeFile(filePath, `---\n${frontmatter}\n---\n\n${spec.systemPrompt.trim()}\n`, { flag: "wx" });
+			} catch (error) {
+				if (isEexist(error)) throw new Error(`Agent file already exists: ${shortenPath(filePath)}`);
+				throw error;
+			}
 			await refreshAgentDiscovery(cwd, extensionRoots());
 			return filePath;
 		},

@@ -595,6 +595,33 @@ impl crate::bash::Host for PiHost {
 	/// only after the resolution succeeded, so dropping it earlier spawns
 	/// nothing. Any other spawn launches at once and returns a ready future.
 	fn spawn(&mut self, spec: SpawnSpec<'_>) -> SpawnFuture {
+		#[cfg(unix)]
+		let spec = {
+			let mut spec = spec;
+			if let (Some(vfs), Some(redirs)) = (&self.vfs, &mut spec.redirs) {
+				for redir in &mut redirs.list {
+					if let crate::bash::ChildRedir::Open { path, flags, diag, .. } = redir {
+						match vfs.check_child_open(path.as_ref(), *flags) {
+							None => {
+								// Provider paths have to be opened by the engine.
+								return Box::pin(std::future::ready(Err(
+									io::ErrorKind::Unsupported.into(),
+								)));
+							},
+							Some(Err(err)) => {
+								*redir = crate::bash::ChildRedir::Refused {
+									errno: err.raw_os_error().unwrap_or(libc::EIO),
+									diag:  std::mem::take(diag),
+								};
+								break;
+							},
+							Some(Ok(())) => {},
+						}
+					}
+				}
+			}
+			spec
+		};
 		let Some(fs) = self
 			.vfs
 			.as_ref()

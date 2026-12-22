@@ -182,7 +182,7 @@ content: ""
    - Resolves conflict markers in files for `conflict://...` writes.
    - May chmod a shebang file executable after a successful plain-file write.
 - Subprocesses / native bindings
-   - Uses Bun SQLite bindings via `bun:sqlite`.
+   - Uses Bun SQLite bindings through the guarded opener. On Linux it requires open-file-description locks before opening any connection, including an in-memory connection that could attach a database file later.
    - Uses the unified archive utilities in `packages/utils/src/ar`: tar serialization plus gzip/zstd framing for compressed tars, `node:zlib`-backed DEFLATE framing for ZIP, and an ASAR encoder.
    - May talk to configured LSP servers through `packages/coding-agent/src/lsp/index.ts`.
 - Session state

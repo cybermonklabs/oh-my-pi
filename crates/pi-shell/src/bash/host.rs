@@ -448,6 +448,9 @@ pub enum ChildRedir {
 		/// The fd closed.
 		fd: i32,
 	},
+	/// A host policy refused an open. Report it at its original position
+	/// in the child so earlier redirections still take effect in order.
+	Refused { errno: i32, diag: BString },
 }
 
 /// Host lineage of a virtual process.

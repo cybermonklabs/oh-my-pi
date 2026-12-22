@@ -55,7 +55,10 @@ use pi_walker::{
 	walk::{self, Action, Options},
 };
 
-use crate::memory::{self, Settled, native_work};
+use crate::{
+	memory::{self, Settled, native_work},
+	shell::vfs::ShellFilesystem,
+};
 
 fn parse_mode(mode: &str) -> Result<EditMode> {
 	EditMode::parse(mode)
@@ -563,7 +566,7 @@ async fn recover_one(cwd: &Path, authored: &str) -> Option<Resolved> {
 			stop: Some(stop),
 			..Options::default()
 		};
-		let fs = Fs::Native;
+		let fs = Fs::new(&ShellFilesystem::resolve(None), &root);
 		walk::collect(&fs, &root, &opts, false, move |_, entry| {
 			if !glob.matches(entry.path, entry.name(), entry.file_type) {
 				return Action::Skip;

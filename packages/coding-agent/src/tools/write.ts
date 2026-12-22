@@ -1,6 +1,6 @@
 import type { WriteToolDetails } from "@oh-my-pi/pi-tui/tools/write";
-import { Database } from "bun:sqlite";
-import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
+import { assertNotHeldOpen, HeldFileProbeDeniedError } from "@oh-my-pi/pi-utils/held-file";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
@@ -745,6 +745,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				const entries = new Map<string, ArchiveMemberContent>();
 				if (exists) {
 					try {
+						assertNotHeldOpen(finalPath);
 						// A plain tar indexes lazily, so nothing upstream bounds its size; the
 						// rewrite holds every member in memory, so reject before reading any.
 						if (format === "tar") assertInMemorySize((await fs.stat(finalPath)).size, DEFAULT_ARCHIVE_LIMITS);
@@ -1123,16 +1124,18 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			if (kind) {
 				throw new ToolError(`Cannot write '${path}': it is a ${kind}, not a regular file or directory.`);
 			}
-			// Overwriting a live SQLite database or `-shm` destroys it (issue #15586).
+			// Check if file exists and is auto-generated before overwriting.
 			if (existing) {
+				// Opening and closing a descriptor while inspecting the file could
+				// release this process's SQLite locks if they predate the shim.
 				try {
 					assertNotHeldOpen(absolutePath);
 				} catch (error) {
-					throw new ToolError(`Cannot write '${path}': ${(error as Error).message}`);
+					if (!(error instanceof HeldFileProbeDeniedError)) {
+						throw new ToolError(`Cannot write '${path}': ${(error as Error).message}`);
+					}
+					// Local writes get a second check at the fallback seam, which can broker the denial.
 				}
-			}
-			// Check if file exists and is auto-generated before overwriting.
-			if (existing) {
 				await assertEditableFile(absolutePath, path, this.session.settings);
 			}
 			await assertNotTruncatedFileReadProjection(
@@ -1151,6 +1154,13 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				bridge?.capabilities.writeTextFile === true &&
 				bridge.writeTextFile !== undefined &&
 				(await shouldRouteWriteThroughBridge(this.session, path, absolutePath));
+			if (editorOwnsFile) {
+				try {
+					assertNotHeldOpen(absolutePath);
+				} catch (error) {
+					throw new ToolError(`Cannot write '${path}': ${(error as Error).message}`);
+				}
+			}
 			const convention =
 				existing?.isFile() && !editorOwnsFile
 					? await readTextFileConvention(absolutePath, existing.size, signal).catch(() => undefined)
@@ -1164,7 +1174,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 
 			// Try ACP bridge first for editor-visible filesystem paths. Internal
 			// artifacts such as local:// plans are owned by OMP, not the editor.
-			const bridgeWrite = await routeWriteThroughBridge(this.session, path, absolutePath, cleanContent, signal);
+			const bridgeWrite = editorOwnsFile
+				? await routeWriteThroughBridge(this.session, path, absolutePath, cleanContent, signal)
+				: undefined;
 			if (bridgeWrite) {
 				// `write` always replaces the whole file, so (unlike hashline's
 				// hunk-scoped diff) there's no size cost to keying the header/

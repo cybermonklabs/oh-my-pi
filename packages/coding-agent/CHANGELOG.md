@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Embedded shell file mutations, file edits, and browser outputs refuse to overwrite, rename, or remove live SQLite stores.
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

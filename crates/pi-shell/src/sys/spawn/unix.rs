@@ -962,6 +962,7 @@ static ERRNO_TEXT: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
 /// One [`ChildRedir`] with its C path and flags, built before the fork.
 enum ChildStep {
 	Open { fds: Vec<i32>, path: CString, flags: libc::c_int, mode: libc::mode_t, diag: Vec<u8> },
+	Refused { errno: i32, diag: Vec<u8> },
 	Dup { fd: i32, src: i32, diag: Vec<u8> },
 	Close { fd: i32 },
 }
@@ -991,6 +992,9 @@ impl ChildStep {
 					mode:  *mode as libc::mode_t,
 					diag:  diag.to_vec(),
 				}
+			},
+			ChildRedir::Refused { errno, diag } => {
+				Self::Refused { errno: *errno, diag: diag.to_vec() }
 			},
 			ChildRedir::Dup { fd, src, diag } => {
 				Self::Dup { fd: *fd, src: *src, diag: diag.to_vec() }
@@ -1132,6 +1136,7 @@ fn fork_redirs(
 							libc::close(fd);
 						}
 					},
+					ChildStep::Refused { errno, diag } => child_fail(diag, *errno, 1, texts),
 					ChildStep::Dup { fd, src, diag } => {
 						if libc::dup2(*src, *fd) < 0 {
 							child_fail(diag, errno(), 1, texts);

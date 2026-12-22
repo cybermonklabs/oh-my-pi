@@ -74,6 +74,7 @@ import {
 	setProjectDir,
 } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { pickTableChart } from "../auto-graph/planner";
 import { restartArgv } from "../cli/flag-tables";
 import type { CollabGuestLink } from "../collab/guest";
@@ -6746,6 +6747,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		try {
+			assertNotHeldOpen(destination);
 			await Bun.write(destination, planContent);
 		} catch (error) {
 			this.showError(
@@ -6777,6 +6779,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
+	async #writePlanReviewEdit(planFilePath: string, content: string): Promise<void> {
+		const destination = this.#resolvePlanFilePath(planFilePath);
+		assertNotHeldOpen(destination);
+		await Bun.write(destination, content);
+	}
+
 	async #openPlanInExternalEditor(planFilePath: string): Promise<void> {
 		const editorCmd = getEditorCommand();
 		if (!editorCmd) {
@@ -6787,6 +6795,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const resolvedPath = this.#resolvePlanFilePath(planFilePath);
 		let currentText: string;
 		try {
+			assertNotHeldOpen(resolvedPath);
 			currentText = await Bun.file(resolvedPath).text();
 		} catch (error) {
 			if (isEnoent(error)) {
@@ -6804,6 +6813,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				trimTrailingNewline: false,
 			});
 			if (result !== null) {
+				assertNotHeldOpen(resolvedPath);
 				await Bun.write(resolvedPath, result);
 				this.#planReviewOverlay?.setPlanContent(result);
 				this.showStatus("Plan updated in external editor.");
@@ -6901,6 +6911,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				await copyLocalArtifacts(oldLocalRoot, newLocalRoot);
 				const newLocalPath = this.#resolvePlanFilePath(options.planFilePath);
 				await fs.mkdir(path.dirname(newLocalPath), { recursive: true });
+				assertNotHeldOpen(newLocalPath);
 				await fs.writeFile(newLocalPath, planContent);
 			} else if (options.compactBeforeExecute) {
 				// Distill the plan-mode transcript before the execution turn is queued so
@@ -7933,7 +7944,9 @@ export class InteractiveMode implements InteractiveModeContext {
 				onExternalEditor: () => void this.#openPlanInExternalEditor(planFilePath),
 				onPlanEdited: content => {
 					editedContent = content;
-					void Bun.write(this.#resolvePlanFilePath(planFilePath), content);
+					void this.#writePlanReviewEdit(planFilePath, content).catch(error => {
+						this.showError(`Failed to save plan edit: ${error instanceof Error ? error.message : String(error)}`);
+					});
 				},
 				onFeedbackChange: value => {
 					feedback = value;
@@ -8000,7 +8013,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				// write so the durable plan file and synthetic prompt carry the same text.
 				const latestPlanContent = editedContent ?? (await this.#readPlanFile(planFilePath));
 				if (editedContent !== undefined) {
-					await Bun.write(this.#resolvePlanFilePath(planFilePath), editedContent);
+					await this.#writePlanReviewEdit(planFilePath, editedContent);
 				}
 				if (!latestPlanContent) {
 					this.showError(`Plan file not found at ${planFilePath}`);
