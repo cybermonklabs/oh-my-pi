@@ -790,7 +790,9 @@ intentional.
 A list such a provider, or a models.yml vendor entry, fetches with a runtime key (`--api-key`,
 `keys.setRuntime`) serves the session only: it is never stored, it removes none of the provider's
 rows, and its rows land beside them. Its cache read uses a name nothing writes, so a list the
-configured key stored never stands in for asking the endpoint with the runtime key.
+configured key stored never stands in for asking the endpoint with the runtime key. A runtime-key
+pass whose list does not answer, or that runs offline, lands nothing: the provider keeps the rows
+and descriptions it offered, and the models.dev rows that pass fetched in their place are not added.
 
 Each discovered model is sent only under ids its endpoint lists. A model the endpoint lists under
 its own prefix is offered under that id; the catalog's own entry stays available by its exact name.

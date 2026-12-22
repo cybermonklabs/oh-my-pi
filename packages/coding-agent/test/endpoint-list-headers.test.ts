@@ -1,11 +1,12 @@
 // A model-list request carries only the headers configured for the address it goes to, and a redirect to
 // another origin drops the configured headers and every credential header.
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import * as modelCache from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -402,6 +403,22 @@ test("vendor entry under a runtime key: a fresh row the configured key stored do
 	expect(offeredBy(restarted, "route-review")).toContain("gpt-review-runtime-only");
 });
 
+test("vendor entry under a runtime key: a restart keeps the configured key's cached rows beside the runtime key's list", async () => {
+	const wire = keyedList(key => [{ id: key === "key-runtime" ? "gpt-review-runtime-only" : "gpt-review-configured" }]);
+	const modelsPath = writeModels({
+		"route-review": { api: "openai-completions", baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A },
+	});
+	await registry(modelsPath, wire.fetch).refreshProvider("route-review", "online");
+	auth.keys.setRuntime("route-review", "key-runtime");
+	const restarted = registry(modelsPath, wire.fetch);
+	// Control: this row comes from the cache, so the last assertion checks the cached layer.
+	expect(offeredBy(restarted, "route-review")).toEqual(["gpt-review-configured"]);
+	await restarted.refreshProvider("route-review", "online-if-uncached");
+	// Control: the runtime key's list was asked, so the last assertion checks what its landing left.
+	expect(wire.keys.at(-1)).toBe("key-runtime");
+	expect(offeredBy(restarted, "route-review")).toEqual(["gpt-review-configured", "gpt-review-runtime-only"]);
+});
+
 test("built-in at another endpoint under a runtime key: a fresh row the configured key stored does not stand in for asking", async () => {
 	const wire = keyedList(key => [{ id: key === "key-runtime" ? "gpt-review-runtime-only" : "gpt-4o" }]);
 	const modelsPath = writeModels({ openai: { baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A } });
@@ -411,6 +428,20 @@ test("built-in at another endpoint under a runtime key: a fresh row the configur
 	await restarted.refreshProvider("openai", "online-if-uncached");
 	expect(wire.keys).toEqual([KEY_A, "key-runtime"]);
 	expect(restarted.find("openai", "gpt-review-runtime-only")).toBeDefined();
+});
+
+test("built-in at another endpoint under a runtime key: a restart keeps the configured key's cached rows beside the runtime key's list", async () => {
+	const wire = keyedList(key => [{ id: key === "key-runtime" ? "gpt-team-b" : "gpt-team-a" }]);
+	const modelsPath = writeModels({ openai: { baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A } });
+	await registry(modelsPath, wire.fetch).refreshProvider("openai", "online");
+	auth.keys.setRuntime("openai", "key-runtime");
+	const restarted = registry(modelsPath, wire.fetch);
+	// Control: this row comes from the cache, so the last assertion checks the cached layer.
+	expect(offeredBy(restarted, "openai")).toContain("gpt-team-a");
+	await restarted.refreshProvider("openai", "online-if-uncached");
+	// Control: the runtime key's list was asked, so the last assertion checks what its landing left.
+	expect(wire.keys.at(-1)).toBe("key-runtime");
+	expect(offeredBy(restarted, "openai")).toEqual(expect.arrayContaining(["gpt-team-a", "gpt-team-b"]));
 });
 
 test("an extension row with no root of its own takes the registration's address", async () => {
@@ -495,6 +526,36 @@ test("vendor entry moved during its auth preflight: no list request takes the ne
 	expect(wire.at("old-route.example").filter(entry => entry.key === KEY_B)).toEqual([]);
 });
 
+test("vendor entry with a key-only registration during its cache read: a restart on the configured key reads none of the new key's list", async () => {
+	const wire = keyedList(key => [{ id: key === KEY_B ? "gpt-review-key-b" : "gpt-review-key-a" }]);
+	const modelsPath = writeModels({
+		"route-review": { api: "openai-completions", baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A },
+	});
+	const models = registry(modelsPath, wire.fetch);
+	// The registration lands while the pass reads its cache row, after the pass named that row.
+	const read = modelCache.readModelCacheSteps;
+	let registered = false;
+	function* registeringRead(providerId: string, ttlMs: number, now: () => number, dbPath?: string) {
+		if (!registered && providerId.startsWith("route-review:")) {
+			registered = true;
+			models.registerProvider("route-review", { apiKey: KEY_B }, "ext://key-only");
+		}
+		return yield* read(providerId, ttlMs, now, dbPath);
+	}
+	const reads = spyOn(modelCache, "readModelCacheSteps").mockImplementation(registeringRead as typeof read);
+	try {
+		await models.refreshProvider("route-review", "online");
+	} finally {
+		reads.mockRestore();
+	}
+	// Control: the registration ran inside that pass's cache read, the window under test.
+	expect(registered).toBe(true);
+	const restarted = registry(modelsPath, wire.fetch);
+	await restarted.refreshProvider("route-review", "online-if-uncached");
+	expect(wire.keys.at(-1)).toBe(KEY_A);
+	expect(offeredBy(restarted, "route-review")).toEqual(["gpt-review-key-a"]);
+});
+
 test("google with a scope change: a restart reads no Google row the earlier scope stored", async () => {
 	const RELAY = "https://relay.example/v1beta";
 	const judge = getBundledModel("google", "gemini-decision-1");
@@ -562,6 +623,56 @@ test("vendor entry under a runtime key: a failed refresh replays none of the con
 	await models.refreshProvider("route-review", "online");
 	expect(keys.at(-1)).toBe("key-runtime");
 	expect(window()).toBe(200_000);
+});
+
+test("built-in at another endpoint under a runtime key: a failed refresh removes none of the rows that key's list added", async () => {
+	let up = true;
+	const keys: Array<string | null> = [];
+	const fetch: FetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = new URL(input instanceof Request ? input.url : String(input));
+		if (!url.pathname.endsWith("/models")) return new Response("", { status: 404 });
+		const authorization = new Headers(init?.headers).get("authorization");
+		const key = authorization?.startsWith("Bearer ") ? authorization.slice("Bearer ".length) : authorization;
+		keys.push(key);
+		if (!up) return new Response("", { status: 503 });
+		return Response.json({ object: "list", data: [{ id: key === "key-runtime" ? "gpt-team-b" : "gpt-team-a" }] });
+	}) as FetchImpl;
+	const models = registry(writeModels({ openai: { baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A } }), fetch);
+	auth.keys.setRuntime("openai", "key-runtime");
+	await models.refreshProvider("openai", "online");
+	// Control: the row the failed refresh must keep is offered before it.
+	expect(offeredBy(models, "openai")).toContain("gpt-team-b");
+	up = false;
+	await models.refreshProvider("openai", "online");
+	// Control: the failed list was the runtime key's, the path under test.
+	expect(keys.at(-1)).toBe("key-runtime");
+	expect(offeredBy(models, "openai")).toContain("gpt-team-b");
+});
+
+test("built-in at another endpoint under a runtime key: a failed refresh keeps that key's description of a catalog model", async () => {
+	let up = true;
+	const keys: Array<string | null> = [];
+	const fetch: FetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = new URL(input instanceof Request ? input.url : String(input));
+		if (!url.pathname.endsWith("/models")) return new Response("", { status: 404 });
+		const authorization = new Headers(init?.headers).get("authorization");
+		const key = authorization?.startsWith("Bearer ") ? authorization.slice("Bearer ".length) : authorization;
+		keys.push(key);
+		if (!up) return new Response("", { status: 503 });
+		return Response.json({ object: "list", data: [{ id: "gpt-4o", context_length: 200_000 }] });
+	}) as FetchImpl;
+	const models = registry(writeModels({ openai: { baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A } }), fetch);
+	// Control: the catalog gives another window, so the last assertion tells the two descriptions apart.
+	expect(getBundledModel("openai", "gpt-4o")?.contextWindow).not.toBe(200_000);
+	auth.keys.setRuntime("openai", "key-runtime");
+	await models.refreshProvider("openai", "online");
+	// Control: the runtime key's description is the one offered before the failure.
+	expect(models.find("openai", "gpt-4o")?.contextWindow).toBe(200_000);
+	up = false;
+	await models.refreshProvider("openai", "online");
+	// Control: the failed list was the runtime key's, the path under test.
+	expect(keys.at(-1)).toBe("key-runtime");
+	expect(models.find("openai", "gpt-4o")?.contextWindow).toBe(200_000);
 });
 
 test("vendor entry with a header-only registration: a reload that moves the entry sends none of its headers to the new address", async () => {

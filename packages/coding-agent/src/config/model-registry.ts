@@ -4386,8 +4386,12 @@ export class ModelRegistry {
 			authoritativeProviders.add(provider);
 		}
 
-		const replacedProviderSet = new Set(replacedConfiguredProviders);
+		// A runtime key's list (an additive one) says nothing of the configured key's cached rows.
+		const replacedProviderSet = new Set(
+			replacedConfiguredProviders.filter(provider => !additiveProviders.has(provider)),
+		);
 		for (const provider of builtInDiscovery.replaceRuntimeProviders) {
+			if (additiveProviders.has(provider)) continue;
 			replacedProviderSet.add(provider);
 			this.#replacedCacheProviders.add(provider);
 			this.#cachedStandardModelsByProvider.delete(provider);
@@ -4708,6 +4712,10 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		forceLocalProbe: boolean,
 	): Promise<ConfiguredModelDiscoveryResult> {
+		// Read with the cache name below, which for a vendor-protocol entry hashes the same key in
+		// (`#endpointScopedCacheProviderId`): a key set while the cache read waits then takes the pass off its
+		// route instead of storing that key's list under the old key's name.
+		const startKey = this.#configuredApiKey(providerConfig.provider);
 		// A vendor entry under a runtime key (`--api-key`) reads a namespace nothing writes, since a runtime
 		// key's list is never stored: neither a fresh row nor a failed refresh's fallback is the configured
 		// key's list, which says nothing of what the runtime key reaches.
@@ -4733,10 +4741,9 @@ export class ModelRegistry {
 			cached ? Date.now() - cached.updatedAt : Number.POSITIVE_INFINITY,
 		);
 		const providerId = providerConfig.provider;
-		// The pass asks the address and key it started with, read before its auth preflight: once a reload
-		// or registration moves the entry, it sends nothing more (a later page, a retry, a request whose key
-		// is read after the move) and stores nothing.
-		const startKey = this.#configuredApiKey(providerId);
+		// The pass asks the address and key it started with. A reload or registration that moves the entry
+		// or changes its key stops each later list request (a page, a retry) and the cache write before
+		// they start; a redirect hop of a request already sent, or a write already queued, still goes on.
 		const onRoute = () =>
 			this.#discoverableProviders.some(p => p.provider === providerId && p.baseUrl === providerConfig.baseUrl) &&
 			!this.#vendorEntryMoved(providerConfig) &&
@@ -4812,8 +4819,9 @@ export class ModelRegistry {
 		const discoveryContext = this.#discoveryContext(() => {
 			runtimeKeyList = true;
 		});
-		// A vendor-protocol entry's list follows its redirects through the credential boundary. Each request
-		// first checks that the entry is still on its route: one the entry left sends nothing.
+		// A vendor-protocol entry's list follows its redirects through the credential boundary. Each list
+		// request first checks that the entry is still on its route; the hops of a redirect it already
+		// follows are not checked again, and none takes a header to another origin.
 		const routed = providerConfig.vendorProtocol
 			? withCredentialBoundary(discoveryContext.fetch)
 			: discoveryContext.fetch;
@@ -4882,7 +4890,8 @@ export class ModelRegistry {
 		const result = await manager.refresh(skipLocalProbe ? "offline" : effectiveStrategy).finally(() => {
 			finishLocalProbe?.(localProbeUnavailable ? DISCOVERY_RETRY_INTERVAL_MS : 0);
 		});
-		// The entry moved while the pass ran: it lands nothing.
+		// A move or key change this check sees drops the list. The landing drops it for a later move as well,
+		// but not for a later key-only registration, which leaves the entry active.
 		if (!onRoute()) return { models: [], replaceRuntimeModels: false };
 		const status =
 			discoveryError || localProbeUnavailable || skipLocalProbe
@@ -5501,8 +5510,9 @@ export class ModelRegistry {
 	 * in place of its own; caching, merging and authority stay the built-in manager's. The
 	 * request resolves the provider's configured key reference itself, so a runtime, stored or
 	 * other cascade credential never reaches it, and the key it sends is the one its cache row
-	 * names. A pass whose owner changed after `generation` stores nothing: the row it would
-	 * write is no longer its owner's.
+	 * names. A pass whose owner changed after `generation` does not start its cache write: the
+	 * row it would write is no longer its owner's. A write already started when the owner
+	 * changes still completes.
 	 */
 	#withGatewayModelList(
 		options: ModelManagerOptions<Api>,
@@ -5602,6 +5612,9 @@ export class ModelRegistry {
 				...(failure !== undefined ? { error: failure } : {}),
 			};
 			this.#providerDiscoveryStates.set(options.providerId, state);
+			// A runtime key's list that did not answer lands nothing: the catalog rows its manager fell back to are
+			// not that key's list, and landing them would replace the rows and descriptions its last list gave.
+			if (this.#runtimeKeyManagerOptions.has(options) && result.source !== "provider") return nothing;
 			const authoritativeProviders = new Set<string>();
 			// A redirected endpoint that did not answer keeps offering the roster it last listed.
 			const listed =
@@ -5622,9 +5635,9 @@ export class ModelRegistry {
 					fresh: startupModelCacheFresh(state, options),
 				});
 			}
-			// A runtime key's list removes none of the provider's running rows (`#runtimeDiscoveryLanding`).
+			// A runtime key's list says nothing of the rows the provider has: it lands beside them.
 			const additiveProviders = new Set<string>(
-				this.#runtimeKeyManagerOptions.has(options) && result.source === "provider" ? [options.providerId] : [],
+				this.#runtimeKeyManagerOptions.has(options) ? [options.providerId] : [],
 			);
 			return { models, authoritativeProviders, replaceRuntimeProviders, additiveProviders };
 		} catch (error) {
