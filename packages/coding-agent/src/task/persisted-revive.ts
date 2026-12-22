@@ -635,7 +635,6 @@ export async function serveSubagentParentInputs(
 		live: {
 			...inputs,
 			costGate: mainObject(inputs.costGate),
-			cyberPolicyClosure: mainObject(inputs.cyberPolicyClosure),
 			authStorage: mainObject(inputs.authStorage),
 			modelRegistry: mainObject(inputs.modelRegistry),
 			asyncJobManager: mainObject(inputs.asyncJobManager),
@@ -766,15 +765,12 @@ function isPerCallRecord(parts: SpawnSpecParts, init: PersistedSessionInit): boo
 /**
  * Live inputs a cold revive passes whatever its record's list names, since leaving one out lets the subagent do
  * more than the live process allows. Without the tree's cost gate it starts its own, which `session.maxCost` does
- * not reach; without the tree's cyber-policy closure it starts its own, so it ignores a hold a refusal elsewhere in
- * the tree put on OpenAI's routes (a record written before the closure existed does not name it, and the cold revive
- * passed it before spawn specs); without the prepared extensions it loses a host's inline policy hooks and, as a
- * restricted child, the hooks it inherits. Every spawner passes all three. The extension roots follow their own rule
+ * not reach; without the prepared extensions it loses a host's inline policy hooks and, as a
+ * restricted child, the hooks it inherits. Every spawner passes both. The extension roots follow their own rule
  * ({@link coldReviveLiveInputs}).
  */
 const KEPT_LIVE_INPUTS: Partial<Record<SpawnLiveInputName, true>> = {
 	costGate: true,
-	cyberPolicyClosure: true,
 	preloadedPreparedExtensions: true,
 };
 
@@ -832,7 +828,6 @@ async function coldReviveLiveInputs(
 	} else {
 		live = {
 			costGate: root.costGate,
-			cyberPolicyClosure: root.cyberPolicyClosure,
 			authStorage: ctx.authStorage,
 			modelRegistry: ctx.modelRegistry,
 			asyncJobManager: root.asyncJobManager,

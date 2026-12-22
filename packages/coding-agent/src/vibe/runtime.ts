@@ -1376,7 +1376,6 @@ export class VibeSessionRegistry {
 		return {
 			cwd: session.cwd,
 			costGate: session.costGate,
-			cyberPolicyClosure: session.cyberPolicyClosure,
 			agentActionsScope: session.agentActionsScope,
 			agent: record.agent,
 			task: message,

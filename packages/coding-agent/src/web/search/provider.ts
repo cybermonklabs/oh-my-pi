@@ -1,3 +1,4 @@
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { WebSearchGrounding } from "@oh-my-pi/pi-catalog/types";
 import type { SearchProvider } from "./providers/base";
 import { getSearchProviderLabel, type SearchEngineId, SearchProviderError } from "./types";
@@ -70,6 +71,12 @@ export interface SearchProviderFailure {
 
 /** Format one provider failure for the user-facing fallback summary. */
 export function formatSearchProviderFailure(error: unknown, provider: { id: string; label: string }): string {
+	// A content refusal is read from the error's code (the shared classifier) before any status branch: OpenAI
+	// can refuse with `cyber_policy` at any status (403 included), and that is no credential or endpoint problem.
+	if (AIError.isCyberPolicyRefusal(error)) {
+		const label = error instanceof SearchProviderError ? getSearchProviderLabel(error.provider) : provider.label;
+		return `${label} refused the query under its cybersecurity policy (cyber_policy).`;
+	}
 	if (error instanceof SearchProviderError) {
 		if (error.provider === "anthropic" && error.status === 404) {
 			return "Anthropic web search returned 404 (model or endpoint not found).";

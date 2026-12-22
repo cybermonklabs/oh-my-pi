@@ -3127,6 +3127,31 @@ describe("advisor", () => {
 			expect(switches.errors).toHaveLength(2);
 		});
 
+		it("ends the batch on a cyber_policy refusal that also reads as a quota error, with no quota pause or requeue", async () => {
+			const { h, quotaNotified } = quotaAdvisor(
+				call =>
+					call === 1
+						? "insufficient_quota: you have exceeded your rate limit. cyber_policy: This content was flagged for possible cybersecurity risk."
+						: undefined,
+				{ onTurnError: async () => false },
+			);
+			h.turn();
+			await settleUntil(() => h.failures.length === 1 || h.runtime.quotaExhausted);
+
+			// One request, surfaced once: no quota pause, no requeue of the refused batch.
+			expect(h.inputs).toHaveLength(1);
+			expect(h.runtime.quotaExhausted).toBe(false);
+			expect(quotaNotified()).toBe(0);
+			expect(h.failures).toHaveLength(1);
+			expect(h.runtime.backlog).toBe(0);
+
+			// The advisor is not latched: the next update is reviewed.
+			h.turn("next-turn");
+			await settleUntil(() => h.inputs.length === 2);
+			expect(h.sent(1)).toContain("next-turn");
+			h.runtime.dispose();
+		});
+
 		it("drops stale quota handling when reset happens during onTurnError", async () => {
 			const entered = Promise.withResolvers<void>();
 			const maintenanceSignals: AbortSignal[] = [];

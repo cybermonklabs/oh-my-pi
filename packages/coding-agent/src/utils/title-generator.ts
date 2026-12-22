@@ -3,6 +3,7 @@
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
@@ -379,8 +380,11 @@ async function generateTitleOnlineWithModels(
 	// markers work uniformly everywhere.
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
+	// After OpenAI refuses the title input with `cyber_policy`, this request's walk skips its other OpenAI and
+	// unknown-family candidates (`refusal-walk.ts`).
+	const walk = new RefusalWalk();
 
-	for (const model of models) {
+	for (const model of walk.candidates(models, candidate => candidate)) {
 		const modelName = `${model.provider}/${model.id}`;
 		const modelContext = {
 			titleSessionId: sessionId,
@@ -490,6 +494,7 @@ async function generateTitleOnlineWithModels(
 			}
 
 			if (response.stopReason === "error") {
+				walk.note(model, response);
 				logger.warn("title-generator: response error", {
 					...modelContext,
 					reason: "provider-response-error",
@@ -530,6 +535,7 @@ async function generateTitleOnlineWithModels(
 				});
 				return null;
 			}
+			walk.note(model, err);
 			logger.warn("title-generator: error", {
 				...modelContext,
 				reason: "exception",

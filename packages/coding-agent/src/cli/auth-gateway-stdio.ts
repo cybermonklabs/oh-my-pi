@@ -10,9 +10,11 @@
  * that fails before its reply starts moves on to the next candidate. Serving
  * ends when stdin does.
  */
-import type { Api, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AuthStorage, Model } from "@oh-my-pi/pi-ai";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
@@ -90,17 +92,20 @@ export function stdioModelResolver(
 	return id => routed.get(id) ?? registry.getAvailable("video").find(model => `${model.provider}/${model.id}` === id);
 }
 
-/** Serves the gateway on stdin/stdout until stdin ends, then exits. */
-export async function runAuthGatewayStdio(): Promise<void> {
-	// Claimed before extension discovery so no in-process module can read the protocol's input.
-	const input = claimRpcInput();
-	const cwd = getProjectDir();
-	const settings = await Settings.init({ cwd });
-	const storage = await discoverAuthStorage(undefined, { settings });
-	const registry = new ModelRegistry(storage);
-	await registry.refresh();
-	await loadCliExtensionProviders(registry, settings, cwd);
-
+/**
+ * The stdio gateway's routes: a request whose body names a `model` selector
+ * tries each of its {@link selectorCandidates} in turn, moving on when an
+ * attempt answers with an error status; any other request goes to the routes
+ * as it is. After OpenAI refuses the request with `cyber_policy`, its walk
+ * sends it to no other OpenAI or unknown-family model (`refusal-walk.ts`), and
+ * the refusal is the answer unless a later model serves the request; each
+ * request walks on its own.
+ */
+export function createSelectorRouter(
+	storage: AuthStorage,
+	settings: Settings,
+	registry: Pick<ModelRegistry, "getAll" | "getAvailable"> & Partial<Pick<ModelRegistry, "hasProvider">>,
+): { route(req: Request): Promise<Response>; close(): void } {
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.
 	const routed = new Map<string, Model<Api>>();
@@ -127,7 +132,12 @@ export async function runAuthGatewayStdio(): Promise<void> {
 			{ error: { message: `No available model matches "${selector}"`, type: "invalid_request_error" } },
 			{ status: 404 },
 		);
-		for (const model of candidates) {
+		// This request's own walk: after OpenAI refuses it, its OpenAI and
+		// unknown-family candidates are skipped.
+		const walk = new RefusalWalk();
+		// OpenAI's refusal of this request, once a candidate returned it.
+		let refusal: Response | undefined;
+		for (const model of walk.candidates(candidates, candidate => candidate)) {
 			const key = formatModelStringWithRouting(model);
 			routed.set(key, model);
 			const attempt = new Request(req.url, {
@@ -136,13 +146,47 @@ export async function runAuthGatewayStdio(): Promise<void> {
 				body: JSON.stringify({ ...body, model: key }),
 			});
 			response = await router.route(attempt, STDIO_PEER);
-			// 400 is the request's own fault and 499 its caller's: another model would fare no better.
-			if (response.status <= 400 || response.status === 499) return response;
+			// OpenAI's refusal, which the gateway answers with a 400 naming
+			// `cyber_policy`, ends this attempt: the walk goes on to a model of
+			// another family, and ends with the refusal when none is left.
+			if (
+				response.status >= 400 &&
+				walk.note(model, { code: AIError.responseErrorCode(await response.clone().text()) })
+			) {
+				logger.warn("auth-gateway stdio attempt refused", { selector, model: key, status: response.status });
+				refusal ??= response;
+				continue;
+			}
+			// Success and a client cancellation (499) return the reply as it is.
+			if (response.status < 400 || response.status === 499) return response;
+			// A 400 is the request's own fault, so no other candidate would fare
+			// better: the walk ends with it. After the refusal, a later candidate
+			// that answers with an error (its own 400, a rate limit, a 5xx, a
+			// credential it has not got) answers nothing: the client gets the
+			// refusal, which no retry cures, rather than the fallback's failure,
+			// which invites a retry that sends the refused content to OpenAI again.
+			if (response.status === 400) return refusal ?? response;
 			logger.warn("auth-gateway stdio attempt failed", { selector, model: key, status: response.status });
 		}
-		return response;
+		// No candidate served: the refusal when OpenAI refused the request, else
+		// the last candidate's actual response.
+		return refusal ?? response;
 	};
+	return { route, close: () => router.close() };
+}
 
+/** Serves the gateway on stdin/stdout until stdin ends, then exits. */
+export async function runAuthGatewayStdio(): Promise<void> {
+	// Claimed before extension discovery so no in-process module can read the protocol's input.
+	const input = claimRpcInput();
+	const cwd = getProjectDir();
+	const settings = await Settings.init({ cwd });
+	const storage = await discoverAuthStorage(undefined, { settings });
+	const registry = new ModelRegistry(storage);
+	await registry.refresh();
+	await loadCliExtensionProviders(registry, settings, cwd);
+
+	const router = createSelectorRouter(storage, settings, registry);
 	// Flushable, unlike `process.stdout`: quitting before a pipe drains truncates responses.
 	const stdout = Bun.stdout.writer();
 	try {
@@ -152,7 +196,7 @@ export async function runAuthGatewayStdio(): Promise<void> {
 				stdout.write(line);
 				void stdout.flush();
 			},
-			route,
+			route: router.route,
 			version: VERSION,
 		});
 	} finally {

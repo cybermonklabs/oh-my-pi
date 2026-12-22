@@ -94,8 +94,8 @@ class KiroApiError extends AIError.ProviderHttpError {
 
 const kiroString = (value: unknown): string | undefined => (typeof value === "string" && value ? value : undefined);
 
-function responseError(message: string, kind: AIError.ProviderResponseErrorKind = "output"): Error {
-	return new AIError.ProviderResponseError(message, { provider: "kiro", kind });
+function responseError(message: string, kind: AIError.ProviderResponseErrorKind = "output", code?: string): Error {
+	return new AIError.ProviderResponseError(message, { provider: "kiro", kind, code });
 }
 
 function parsePayload(bytes: Uint8Array): Record<string, unknown> | undefined {
@@ -112,7 +112,9 @@ async function httpError(response: Response, signal: AbortSignal | undefined): P
 	// so the body read honours the caller's deadline.
 	const body = await readBoundedBody(response, MAX_ERROR_BODY_BYTES, { signal });
 	const payload = (body && parsePayload(body.bytes)) ?? {};
-	const code = kiroString(payload.__type ?? payload.code)
+	// AWS errors name their exception in `__type`; another body's code goes through the shared reader, so a refusal's
+	// code reaches the classifiers.
+	const code = kiroString(payload.__type ?? AIError.responseErrorCode(payload))
 		?.split("#")
 		.at(-1);
 	const detail = kiroString(payload.message) ?? kiroString(payload.reason);
@@ -128,17 +130,22 @@ async function httpError(response: Response, signal: AbortSignal | undefined): P
 /** An `exception`/`error` frame: the failure is in its headers, a payload (when present) adds the shape's fields. */
 function frameError(frame: EventStreamMessage): Error {
 	const payload = parsePayload(frame.payload) ?? {};
-	const code =
+	const selected =
 		frame.headers[":exception-type"] ??
 		frame.headers[":error-code"] ??
-		kiroString(payload.code ?? payload.__type) ??
-		"KIRO_EVENTSTREAM_ERROR";
+		// Through the shared reader, so a refusal's code reaches the classifiers.
+		kiroString(AIError.responseErrorCode(payload) ?? payload.__type);
+	const code = selected ?? "KIRO_EVENTSTREAM_ERROR";
 	const detail = kiroString(payload.message) ?? frame.headers[":error-message"];
 	const message = `${code}${detail ? `: ${detail}` : ""}`;
 	// A capacity reason is a throttle whatever shape carries it.
 	const status =
 		STREAM_EXCEPTION_STATUS[code.toLowerCase()] ?? (payload.reason === INSUFFICIENT_MODEL_CAPACITY ? 429 : undefined);
-	return status === undefined ? responseError(message) : new KiroApiError(message, status, code, payload.reason);
+	// A frame with no status keeps its code too: the classifiers read a refusal from the code, never from the leading
+	// word of this message.
+	return status === undefined
+		? responseError(message, "output", selected)
+		: new KiroApiError(message, status, code, payload.reason);
 }
 
 interface KiroEvent {

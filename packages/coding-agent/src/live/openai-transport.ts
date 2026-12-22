@@ -30,7 +30,7 @@ const OPENAI_PROVIDER = "openai";
 const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
 /** The GPT-Live model a call asks for. */
 export const OPENAI_LIVE_MODEL = "gpt-live-1.1";
-/** The route this transport's call goes to (GPT-Live with the `openai` provider's key), as a cyber-policy hold names it. */
+/** The route this transport's call goes to (GPT-Live with the `openai` provider's key). */
 export const OPENAI_LIVE_ROUTE = { provider: OPENAI_PROVIDER, id: OPENAI_LIVE_MODEL } as const;
 const MAX_ERROR_BODY_LENGTH = 2_048;
 /** The most of the session response read: its SDP answer is a few KB. */
@@ -248,13 +248,6 @@ export interface OpenAILiveTransportOptions {
 	/** SDP offer from a caller-owned WebRTC peer; unset makes a native peer (see `LiveTransportOptions.sdpOffer`). */
 	sdpOffer?: string;
 	/**
-	 * Why the call's sends must not go out now, or `undefined` when they may (the session's cyber-policy hold; see
-	 * `liveCallHoldReason`). Read in the same synchronous step as each send to OpenAI: the session request, the
-	 * sideband's attach (it carries the key), and every sideband frame but `session.close`, which only ends the call
-	 * and so still goes out. A held send is not made, and its step rejects with this message.
-	 */
-	holdReason?: () => string | undefined;
-	/**
 	 * Cancels the connect: an abort while the transport connects ends the session request and the
 	 * sideband's attempts, and the connect rejects. Once the call is up an abort does nothing.
 	 */
@@ -396,8 +389,6 @@ export class OpenAILiveTransport implements Pick<
 			session: { model: route.model, instructions: this.#options.instructions, delegation: { type: "client" } },
 			transport: { type: "webrtc", sdp: offer },
 		};
-		// The request carries the instructions and the key: read the hold in its step, so a held request is not sent.
-		this.#throwIfHeld();
 		const response = await fetch(url, {
 			method: "POST",
 			headers: {
@@ -452,8 +443,7 @@ export class OpenAILiveTransport implements Pick<
 				return;
 			} catch (cause) {
 				failure = toError(cause);
-				// A held attach is not retried: the hold stands until its deadline (`retry.cyberPolicyCooldownMs`).
-				if (this.#state !== "connecting" || this.#options.holdReason?.()) throw failure;
+				if (this.#state !== "connecting") throw failure;
 				if (attempt + 1 < SIDEBAND_CONNECT_ATTEMPTS) await sleepLong(200 * 2 ** attempt, this.#requestSignal);
 			}
 		}
@@ -465,8 +455,6 @@ export class OpenAILiveTransport implements Pick<
 			headers: { Authorization: `Bearer ${apiKey}` },
 			proxy: getProxyForUrl(OPENAI_PROVIDER, new URL(url)),
 		} satisfies Bun.WebSocketOptions;
-		// Constructing the socket sends the upgrade, which carries the key: read the hold in its step.
-		this.#throwIfHeld();
 		const socket: Bun.WebSocket = Reflect.construct(WebSocket, [url, options]);
 		socket.binaryType = "nodebuffer";
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
@@ -752,8 +740,7 @@ export class OpenAILiveTransport implements Pick<
 
 	/**
 	 * Serialize one message onto the session's sideband, in GPT-Live's form, with an `event_id` that an
-	 * `error` about it names; see {@link #mapEvent}. Every message but `session.close` reads
-	 * {@link OpenAILiveTransportOptions.holdReason} in the same step as the write, and a held one rejects unsent.
+	 * `error` about it names; see {@link #mapEvent}.
 	 */
 	send(message: LiveClientMessage): Promise<void> {
 		const operation = this.#sendTail.then(() => {
@@ -762,9 +749,6 @@ export class OpenAILiveTransport implements Pick<
 			if (!sideband || sideband.readyState !== WebSocket.OPEN) {
 				throw new Error("GPT-Live sideband is not connected");
 			}
-			// `session.close` only ends the call, so a held call can still end; every other frame carries the session's
-			// words or the call's settings to OpenAI.
-			if (message.type !== "session.close") this.#throwIfHeld();
 			const wire = toOpenAIMessage(message);
 			const eventId = `omp_${++this.#sentCount}`;
 			this.#sentEventIds.set(eventId, wire.type);
@@ -776,12 +760,6 @@ export class OpenAILiveTransport implements Pick<
 		});
 		this.#sendTail = operation.catch(() => {});
 		return operation;
-	}
-
-	/** Throws the hold's message when {@link OpenAILiveTransportOptions.holdReason} holds the call's sends now. */
-	#throwIfHeld(): void {
-		const reason = this.#options.holdReason?.();
-		if (reason !== undefined) throw new Error(reason);
 	}
 
 	/** Queue 16 kHz mono Float32 PCM for native Opus transmission. */

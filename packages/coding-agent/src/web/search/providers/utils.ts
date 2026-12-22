@@ -1,3 +1,4 @@
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { mapOpenAIReasoningEffort } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -158,7 +159,9 @@ export function scraperFetchError(
  * hitting credit-exhaustion and 401/402/403 responses that were surfaced as
  * raw HTTP error text. Map those into compact, provider-tagged messages so
  * the orchestrator can chain-advance cleanly and the final summary stays
- * legible when every provider rejects the request.
+ * legible when every provider rejects the request. The body's code
+ * (`cyber_policy`, say) is read through the shared reader and travels on the
+ * error, so a content refusal at one of these statuses is still recognized.
  *
  * Returns `null` when the response does not match a known quota/auth signal,
  * leaving the caller to throw its provider-specific fallback error.
@@ -170,17 +173,18 @@ export function classifyProviderHttpError(
 	status: number,
 	body: string,
 ): SearchProviderError | null {
+	const code = AIError.responseErrorCode(body);
 	if (CREDIT_BODY_PATTERN.test(body)) {
-		return new SearchProviderError(provider, `${provider}: credits exhausted`, status);
+		return new SearchProviderError(provider, `${provider}: credits exhausted`, status, code);
 	}
 	if (status === 402) {
-		return new SearchProviderError(provider, `${provider}: 402 credits exhausted`, status);
+		return new SearchProviderError(provider, `${provider}: 402 credits exhausted`, status, code);
 	}
 	if (status === 401) {
-		return new SearchProviderError(provider, `${provider}: 401 unauthorized`, status);
+		return new SearchProviderError(provider, `${provider}: 401 unauthorized`, status, code);
 	}
 	if (status === 403) {
-		return new SearchProviderError(provider, `${provider}: 403 forbidden`, status);
+		return new SearchProviderError(provider, `${provider}: 403 forbidden`, status, code);
 	}
 	return null;
 }

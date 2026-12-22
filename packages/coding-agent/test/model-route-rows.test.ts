@@ -1,18 +1,15 @@
 /**
- * Model-route integration tests: when a model fails a turn, the turn goes
- * on in the same session on the next model of the session's fallback chain that is not cooling; the
+ * Model-route integration tests: when a model fails a turn with an error that walks, the turn
+ * goes on in the same session on the next model of the session's fallback chain that is not cooling; the
  * failed model takes a fixed cooldown, and the session returns to its own model when that cooldown ends.
- * OpenAI's `cyber_policy` refusal is one case: it cools every OpenAI route for
- * `retry.cyberPolicyCooldownMs`, and no request goes to one meanwhile.
+ * A cyber_policy refusal walks too, but the failed request's own walk skips OpenAI and unknown-family routes and
+ * cools none (`refusal-walk.ts`).
  *
- * Rows (a) to (g), (i) and (j) run on a chain openai/gpt-6.2-sol -> anthropic/claude-opus-5-5 unless a
- * row names another; the rows `open item N` hold the spike's open items (the route a run takes after a
- * rebuild, across a restart, when no route can serve, for the advisor and the side requests, and the run
- * settings that follow it). Every request goes through pi-ai's `streamSimple`, so the process's
- * model-call guards see it; `requests` records each one that reached a provider. Their control is the
- * member's `sami` base (ba438879), where rows (a) to (g), (j) and the open items fail; row (i) passes
- * at every commit. A row that waits for a cooldown runs on the real clock, since a run waits on real
- * timers: each such cooldown is a few hundred milliseconds.
+ * Rows run on a chain openai/gpt-6.2-sol -> anthropic/claude-opus-5-5 unless a row names another; the rows
+ * `open item N` hold the spike's open items (the route a run takes after a rebuild, when no route can serve,
+ * and for the advisor and the side requests). Every request goes through pi-ai's `streamSimple`, so the
+ * process's model-call guards see it; `requests` records each one that reached a provider. A row that waits
+ * for a cooldown runs on the real clock, since a run waits on real timers.
  */
 import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
@@ -20,7 +17,7 @@ import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
 import { type AssistantMessage, Effort, type Model } from "@oh-my-pi/pi-ai";
-import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { modelCooldownHoldMessage } from "@oh-my-pi/pi-coding-agent/session/model-cooldown-guard";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
@@ -69,14 +66,6 @@ const rows = useRouteRows({
 `,
 });
 
-const refusedBySol = (model: Model, attempt: number): MockResponse =>
-	model.identity.class === "openai" ? (attempt === 1 ? CYBER_POLICY : OK) : { content: ["answered by Claude"] };
-
-/** No request after the first (the refused one) reached a route the `cyber_policy` cooldown closes. */
-function expectNoOpenAiAfterTheRefusal(requests: readonly RouteRequest[]): void {
-	expect(requests.slice(1).filter(request => request.family === "openai" || request.family === "unknown")).toEqual([]);
-}
-
 /** The compaction's summaries, stubbed: each records the model it ran on. */
 function stubSummaries(): Model[] {
 	const summarizers: Model[] = [];
@@ -101,8 +90,31 @@ function expectReadableFittingClaudeRequest(request: RouteRequest | undefined): 
 	expect(Math.ceil(JSON.stringify(request!.context).length / 4)).toBeLessThan(CLAUDE_WINDOW * 0.75);
 }
 
+/** Sol fails its first request with an ordinary outage, which walks at once; every later request is answered. */
+const failsOnceOnSol = (model: Model, attempt: number) =>
+	model.identity.class === "openai" ? (attempt === 1 ? OVERLOADED : OK) : { content: ["answered by Claude"] };
+
 describe("model-route rows: a failed turn goes on on the next model of its chain that is not cooling", () => {
-	describe("row (a): a context OpenAI compacted remotely, too large for Claude, refused with an empty reply and cyber_policy", () => {
+	it("row (a): a cyber_policy refusal walks past OpenAI to the Anthropic chain model, with one OpenAI send", async () => {
+		const { live, requests } = rows.session({
+			model: rows.sol,
+			chains: SOL_TO_OPUS,
+			answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
+		});
+
+		await turn(live, "Review this change");
+
+		// One OpenAI send, then the walk skips OpenAI and lands on the Anthropic chain model, which answers.
+		expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
+		expect(requestedOf(live)?.id).toBe(rows.sol.id);
+		expect(live.model?.id).toBe(rows.opus.id);
+		expect(lastAssistant(live)?.stopReason).toBe("stop");
+		// A cyber_policy refusal records no cooldown.
+		expect(rows.registry.isSelectorSuppressed(SOL_ROUTE)).toBe(false);
+		expect(rows.registry.isSelectorSuppressed(OPUS_ROUTE)).toBe(false);
+	});
+
+	describe("row (a, outage): a context OpenAI compacted remotely, too large for Claude, failed by an outage", () => {
 		it.each([
 			["with automatic compaction on", true],
 			["with automatic compaction off", false],
@@ -124,11 +136,12 @@ describe("model-route rows: a failed turn goes on on the next model of its chain
 				const { live, requests } = rows.session({
 					model: rows.sol,
 					chains: SOL_TO_OPUS,
+					maxRetries: 0,
 					tools: [note],
 					settings: { "compaction.enabled": autoCompaction, "compaction.methodOrder": ["soft"] },
 					seed: manager => seedRemoteCompaction(manager, rows.sol, REMOTE_TURNS),
 					answer: (model, attempt) => {
-						if (model.identity.class === "openai") return attempt === 1 ? CYBER_POLICY : OK;
+						if (model.identity.class === "openai") return attempt === 1 ? OVERLOADED : OK;
 						// Claude's first answer of a run calls a tool, so that run makes a second request.
 						return attempt % 2 === 1
 							? { content: [{ type: "toolCall", name: "note", arguments: {} }] }
@@ -150,123 +163,83 @@ describe("model-route rows: a failed turn goes on on the next model of its chain
 				// The route stayed Claude for its run: the tool ran and the run's next request went to Claude.
 				expect(executed).toHaveLength(1);
 				expect(requests[2]!.run).toBe(requests[1]!.run);
-				for (const request of requests.slice(1)) expect(requestText(request)).not.toContain("cyber_policy");
 				const branch = live.sessionManager.getBranch();
 				for (const entry of branch) {
 					if (entry.type === "model_change" && (entry.model === OPUS_ROUTE || entry.fallback !== undefined)) {
 						expect(entry.resolvedModelIsFallback).toBe(true);
 					}
 				}
-				// U records the refusal text as the `reason` of a flagged fallback install's cause, never as replayable
-				// conversation; its `from` and `trigger` stay in the scan.
-				expect(
-					JSON.stringify(
-						branch.map(entry =>
-							entry.type === "model_change" && entry.resolvedModelIsFallback === true && entry.fallback
-								? { ...entry, fallback: { ...entry.fallback, reason: undefined } }
-								: entry,
-						),
-					),
-				).not.toContain("cyber_policy");
 				expect(lastAssistant(live)?.stopReason).toBe("stop");
 				expect(summarizers.filter(model => model.identity.class !== "anthropic")).toEqual([]);
 				expect(requestedOf(live)?.id).toBe(rows.sol.id);
 				expect(live.model?.id).toBe(rows.opus.id);
-				expectNoOpenAiAfterTheRefusal(requests);
 			},
 		);
 	});
 
-	describe("row (b): a cyber_policy refusal while Claude is cooling from another failure", () => {
-		it("case 1, the cooldown ends within retry.maxDelayMs: the request goes to Claude when it ends", async () => {
-			const { live, requests } = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, answer: refusedBySol });
-			const cooldownEnd = Date.now() + 300;
-			rows.registry.suppressSelector(OPUS_ROUTE, cooldownEnd, "error: 503 Service Unavailable");
-
-			await turn(live, "Review this change");
-
-			expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
-			expect(requests[1]!.at).toBeGreaterThanOrEqual(cooldownEnd);
-			expect(requestText(requests[1])).toContain("Review this change");
-			expect(requestText(requests[1])).not.toContain("cyber_policy");
-			expect(lastAssistant(live)?.stopReason).toBe("stop");
+	it("row (b): an outage while Claude cools past retry.maxDelayMs ends the turn with a retryable code naming the route and its deadline, and no request", async () => {
+		const { live, requests, stops } = rows.session({
+			model: rows.sol,
+			chains: SOL_TO_OPUS,
+			maxRetries: 0,
+			settings: { "retry.maxDelayMs": 50 },
+			answer: failsOnceOnSol,
 		});
+		const cooldownEnd = Date.now() + 400;
+		rows.registry.suppressSelector(OPUS_ROUTE, cooldownEnd, "error: 503 Service Unavailable");
 
-		it("case 2, the cooldown ends after retry.maxDelayMs: the turn ends with a retryable code naming the route and its deadline, and no request", async () => {
-			const { live, requests, stops } = rows.session({
-				model: rows.sol,
-				chains: SOL_TO_OPUS,
-				settings: { "retry.maxDelayMs": 50 },
-				answer: refusedBySol,
-			});
-			const cooldownEnd = Date.now() + 400;
-			rows.registry.suppressSelector(OPUS_ROUTE, cooldownEnd, "error: 503 Service Unavailable");
+		const result = await rpcPrompt(live, "Review this change");
+		await live.waitForIdle();
+		await Bun.sleep(Math.max(0, cooldownEnd - Date.now()) + 100);
 
-			const result = await rpcPrompt(live, "Review this change");
-			await live.waitForIdle();
-			await Bun.sleep(Math.max(0, cooldownEnd - Date.now()) + 100);
-
-			expect(routesOf(requests)).toEqual([SOL_ROUTE]);
-			expectCooldownStop(lastRouteStopOf(live), OPUS_ROUTE, cooldownEnd);
-			expectCooldownStop(
-				stops.findLast(stop => stop !== undefined),
-				OPUS_ROUTE,
-				cooldownEnd,
-			);
-			expect(result.status).toBe("error");
-			expect(result.error?.retryable).toBe(true);
-			expect(result.error?.code).toBe("model_cooldown");
-			expect(JSON.stringify(result.error)).toContain(OPUS_ROUTE);
-			expect(JSON.stringify(result.error)).toContain(String(cooldownEnd));
-			expect(storedOnBranch(live, "Review this change")).toBe(true);
-			expect(live.isRetrying).toBe(false);
-		});
+		expect(routesOf(requests)).toEqual([SOL_ROUTE]);
+		expectCooldownStop(lastRouteStopOf(live), OPUS_ROUTE, cooldownEnd);
+		expectCooldownStop(
+			stops.findLast(stop => stop !== undefined),
+			OPUS_ROUTE,
+			cooldownEnd,
+		);
+		expect(result.status).toBe("error");
+		expect(result.error?.retryable).toBe(true);
+		expect(result.error?.code).toBe("model_cooldown");
+		expect(JSON.stringify(result.error)).toContain(OPUS_ROUTE);
+		expect(JSON.stringify(result.error)).toContain(String(cooldownEnd));
+		expect(storedOnBranch(live, "Review this change")).toBe(true);
+		expect(live.isRetrying).toBe(false);
 	});
 
-	it("row (c): a reply that streams a tool call and is then refused goes on on Opus 5.5, with neither the reply nor its synthetic result in the context or the stored branch", async () => {
-		const MARKER = "REFUSED-REPLY-MARKER";
-		const executed: string[] = [];
-		const probe: AgentTool = {
-			name: "probe",
-			label: "Probe",
-			description: "Records a call",
-			parameters: type({ "marker?": "string" }),
-			execute: async id => {
-				executed.push(id);
-				return { content: [{ type: "text", text: "probed" }] };
-			},
-		};
-		const dir = TempDir.createSync("@pi-model-route-rows-c-");
-		rows.onCleanup(() => dir.removeSync());
-		const sessionManager = SessionManager.create(dir.path(), dir.path());
+	it("row (f): a prompt, a message, a daemon prompt and a compaction during an outage's cooldown keep the serving route, then the first prompt after it is on Sol", async () => {
+		stubSummaries();
 		const { live, requests } = rows.session({
 			model: rows.sol,
 			chains: SOL_TO_OPUS,
-			tools: [probe],
-			sessionManager,
-			answer: model =>
-				model.identity.class === "openai"
-					? {
-							content: [{ type: "toolCall", name: "probe", arguments: { marker: MARKER } }],
-							stopReason: "error",
-							errorMessage: CYBER_POLICY.errorMessage,
-						}
-					: { content: ["answered by Claude"] },
+			maxRetries: 0,
+			settings: { "compaction.methodOrder": ["soft"], "compaction.keepRecentTokens": 2_000 },
+			seed: manager => seedTurns(manager, rows.sol, 40),
+			answer: failsOnceOnSol,
 		});
-
-		await turn(live, "Review this change");
-
+		await turn(live, "Failed on Sol");
 		expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
-		expect(executed).toEqual([]);
-		const sent = requestText(requests[1]);
-		expect(sent).toContain("Review this change");
-		expect(sent).not.toContain(MARKER);
-		expect(sent).not.toContain("cyber_policy");
-		expect(JSON.stringify(live.messages)).not.toContain(MARKER);
-		const stored = JSON.stringify((await reopen(sessionManager)).buildSessionContext().messages);
-		expect(stored).not.toContain(MARKER);
-		expect(stored).not.toContain("cyber_policy");
-		expect(stored).toContain("answered by Claude");
+
+		await turn(live, "A prompt");
+		await live.sendCustomMessage(
+			{ customType: "extension-note", content: "a message", display: false },
+			{ triggerTurn: true },
+		);
+		await live.waitForIdle();
+		await turn(live, "A daemon prompt", { origin: "outside" });
+		await live.compact();
+		expect(live.model?.id).toBe(rows.opus.id);
+		await turn(live, "A prompt after the compaction");
+		expect(routesOf(requests.slice(1))).toEqual(Array(5).fill(OPUS_ROUTE));
+
+		// The cooldown ends by its time alone.
+		const endsAt = rows.coolingUntil(SOL_ROUTE) ?? 0;
+		expect(endsAt).toBeGreaterThan(Date.now());
+		clockAt(endsAt + 1_000);
+		requests.length = 0;
+		await turn(live, "After the cooldown", { origin: "outside" });
+		expect(routesOf(requests)).toEqual([SOL_ROUTE]);
 	});
 
 	describe.each([
@@ -310,40 +283,6 @@ describe("model-route rows: a failed turn goes on on the next model of its chain
 			});
 		},
 	);
-
-	it("row (f): a prompt, a message, a daemon prompt and a compaction during a cyber_policy cooldown keep the serving route, then the first prompt after it is on Sol", async () => {
-		stubSummaries();
-		const { live, requests } = rows.session({
-			model: rows.sol,
-			chains: SOL_TO_OPUS,
-			settings: { "compaction.methodOrder": ["soft"], "compaction.keepRecentTokens": 2_000 },
-			seed: manager => seedTurns(manager, rows.sol, 40),
-			answer: refusedBySol,
-		});
-		await turn(live, "Refused on Sol");
-		expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
-
-		await turn(live, "A prompt");
-		await live.sendCustomMessage(
-			{ customType: "extension-note", content: "a message", display: false },
-			{ triggerTurn: true },
-		);
-		await live.waitForIdle();
-		await turn(live, "A daemon prompt", { origin: "outside" });
-		await live.compact();
-		expect(live.model?.id).toBe(rows.opus.id);
-		await turn(live, "A prompt after the compaction");
-		expect(routesOf(requests.slice(1))).toEqual(Array(5).fill(OPUS_ROUTE));
-		expect(live.cyberPolicyClosure.active).toBe(true);
-
-		// The cooldown ends by its time alone.
-		const endsAt = Math.max(live.cyberPolicyClosure.endsAt ?? 0, rows.coolingUntil(SOL_ROUTE) ?? 0);
-		expect(endsAt - Date.now()).toBeGreaterThan(HOUR_MS - 60_000);
-		clockAt(endsAt + 1_000);
-		requests.length = 0;
-		await turn(live, "After the cooldown", { origin: "outside" });
-		expect(routesOf(requests)).toEqual([SOL_ROUTE]);
-	});
 
 	describe("row (g): every model of the chain cooling", () => {
 		it("the turn after a failure waits for the soonest cooldown and goes on there", async () => {
@@ -482,36 +421,6 @@ describe("model-route rows: a failed turn goes on on the next model of its chain
 		expectReadableFittingClaudeRequest(requests[0]);
 	});
 
-	it("open item 6 (cooldowns survive a restart): a session resumed in a new process within the cyber_policy cooldown sends no request to OpenAI", async () => {
-		const dir = TempDir.createSync("@pi-model-route-rows-restart-");
-		rows.onCleanup(() => dir.removeSync());
-		const stored = SessionManager.create(dir.path(), dir.path());
-		const first = rows.session({
-			model: rows.sol,
-			chains: SOL_TO_OPUS,
-			sessionManager: stored,
-			answer: refusedBySol,
-		});
-		await turn(first.live, "Refused on Sol");
-		expect(routesOf(first.requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
-		await first.live.dispose();
-
-		// A new process: nothing of the first one's memory is left, only its transcript.
-		rows.registry.clearSuppressedSelectors();
-		const second = rows.session({
-			model: rows.sol,
-			chains: SOL_TO_OPUS,
-			sessionManager: await reopen(stored),
-			answer: () => ({ content: ["answered after the restart"] }),
-		});
-		await turn(second.live, "After the restart", { origin: "outside" });
-		await turn(second.live, "A second prompt");
-
-		expect(second.calls.filter(route => route.startsWith("openai/"))).toEqual([]);
-		expect(routesOf(second.requests)).toEqual([OPUS_ROUTE, OPUS_ROUTE]);
-		expect(requestedOf(second.live)?.id).toBe(rows.sol.id);
-	});
-
 	it("open item 4 (no route can serve): the run ends with the retryable stop code, keeps the prompt and sends nothing to the cooling route", async () => {
 		rows.authStorage.keys.removeRuntime("anthropic");
 		const cooldownEnd = Date.now() + HOUR_MS;
@@ -611,22 +520,101 @@ describe("model-route rows: a failed turn goes on on the next model of its chain
 		expect(live.sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(true);
 	});
 
+	it("row (c): a reply that streams a tool call and is then held by the model-cooldown guard goes on on Opus 5.5, with neither the reply nor its synthetic result in the context or the stored branch", async () => {
+		const MARKER = "HELD-REPLY-MARKER";
+		const executed: string[] = [];
+		const probe: AgentTool = {
+			name: "probe",
+			label: "Probe",
+			description: "Records a call",
+			parameters: type({ "marker?": "string" }),
+			execute: async id => {
+				executed.push(id);
+				return { content: [{ type: "text", text: "probed" }] };
+			},
+		};
+		const dir = TempDir.createSync("@pi-model-route-rows-c-");
+		rows.onCleanup(() => dir.removeSync());
+		const sessionManager = SessionManager.create(dir.path(), dir.path());
+		const { live, requests } = rows.session({
+			model: rows.sol,
+			chains: SOL_TO_OPUS,
+			tools: [probe],
+			sessionManager,
+			answer: model => {
+				if (model.identity.class !== "openai") return { content: ["answered by Claude"] };
+				// Another session cools Sol while this call is out: the guard holds the call after its reply streamed.
+				const untilMs = Date.now() + HOUR_MS;
+				rows.registry.suppressSelector(SOL_ROUTE, untilMs, "error: 503 Service Unavailable");
+				return {
+					content: [{ type: "toolCall", name: "probe", arguments: { marker: MARKER } }],
+					stopReason: "error",
+					errorMessage: modelCooldownHoldMessage(SOL_ROUTE, untilMs, "error: 503 Service Unavailable"),
+				};
+			},
+		});
+
+		await turn(live, "Review this change");
+
+		expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
+		expect(executed).toEqual([]);
+		const sent = requestText(requests[1]);
+		expect(sent).toContain("Review this change");
+		expect(sent).not.toContain(MARKER);
+		expect(JSON.stringify(live.messages)).not.toContain(MARKER);
+		const stored = JSON.stringify((await reopen(sessionManager)).buildSessionContext().messages);
+		expect(stored).not.toContain(MARKER);
+		expect(stored).toContain("answered by Claude");
+	});
+
+	it("open item 6 (cooldowns survive a restart): a session resumed in a new process within an outage's cooldown sends no request to the cooling route", async () => {
+		const dir = TempDir.createSync("@pi-model-route-rows-restart-");
+		rows.onCleanup(() => dir.removeSync());
+		const stored = SessionManager.create(dir.path(), dir.path());
+		const first = rows.session({
+			model: rows.sol,
+			chains: SOL_TO_OPUS,
+			maxRetries: 0,
+			sessionManager: stored,
+			answer: failsOnceOnSol,
+		});
+		await turn(first.live, "Failed on Sol");
+		expect(routesOf(first.requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
+		await first.live.dispose();
+
+		// A new process: nothing of the first one's memory is left, only its transcript.
+		rows.registry.clearSuppressedSelectors();
+		const second = rows.session({
+			model: rows.sol,
+			chains: SOL_TO_OPUS,
+			sessionManager: await reopen(stored),
+			answer: () => ({ content: ["answered after the restart"] }),
+		});
+		await turn(second.live, "After the restart", { origin: "outside" });
+		await turn(second.live, "A second prompt");
+
+		expect(second.calls.filter(route => route === SOL_ROUTE)).toEqual([]);
+		expect(routesOf(second.requests)).toEqual([OPUS_ROUTE, OPUS_ROUTE]);
+		expect(requestedOf(second.live)?.id).toBe(rows.sol.id);
+	});
+
 	it("open item 2 (the run settings follow the route): a run on the chain's model sends that model's effort and fits its window, and the return sends the session's own effort again", async () => {
 		const { live, requests } = rows.session({
 			model: rows.sol,
 			chains: { [SOL_ROUTE]: [`${OPUS_ROUTE}:low`] },
+			maxRetries: 0,
 			extra: { thinkingLevel: Effort.High },
-			answer: refusedBySol,
+			answer: failsOnceOnSol,
 		});
 
-		await turn(live, "Refused on Sol");
+		await turn(live, "Failed on Sol");
 
 		expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
 		expect(requests[0]!.options?.reasoning).toBe(Effort.High);
 		expect(requests[1]!.options?.reasoning).toBe(Effort.Low);
 		expect(live.model?.contextWindow).toBe(CLAUDE_WINDOW);
 
-		const endsAt = Math.max(live.cyberPolicyClosure.endsAt ?? 0, rows.coolingUntil(SOL_ROUTE) ?? 0);
+		const endsAt = rows.coolingUntil(SOL_ROUTE) ?? 0;
 		clockAt(endsAt + 1_000);
 		requests.length = 0;
 		await turn(live, "Back on Sol");

@@ -591,11 +591,6 @@ export interface CacheWarmerDeps {
 	decide?: (event: CacheWarmingDecisionEvent) => Promise<CacheWarmingAction>;
 	/** Bridge compaction; without it a streaming wait is only rented or left to expire. */
 	bridge?: CacheBridgeCompactor;
-	/**
-	 * Whether a request to `model` must not be sent now: a cyber-policy refusal holds its route closed.
-	 * A replay sends the refused request's content again, so the warmer stops instead.
-	 */
-	isRouteClosed?: (model: Model<Api>) => boolean;
 }
 
 /** A decision and, when it stops warming, why. */
@@ -989,10 +984,6 @@ export class CacheWarmer {
 		run.decisions++;
 		const action = await this.#decide(evaluation);
 		if (!this.#validateRun(run)) return;
-		if (this.#deps.isRouteClosed?.(run.model)) {
-			this.#stop(CYBER_POLICY_STOP_REASON);
-			return;
-		}
 		const extensionOverride = action !== decision.action;
 		if (action === "stop") {
 			this.#stop(extensionOverride ? "stopped by extension" : stopReason, { decision, extensionOverride });

@@ -1,11 +1,10 @@
 import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AudioCapture } from "@oh-my-pi/pi-natives";
 import { prompt, toError } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { AgentSession } from "../session/agent-session";
-import { cyberPolicyHoldMessage } from "../session/cyber-policy-closure";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../session/messages";
 import agentFinalMessageTemplate from "./prompts/agent-final-message.md" with { type: "text" };
@@ -27,24 +26,6 @@ import { rmsLevel } from "../stt/wav";
 
 const MIN_BARGE_IN_LEVEL = 0.04;
 const OUTPUT_ECHO_RATIO = 0.65;
-
-/**
- * Why the live call to `route` may send nothing now, or `undefined` when it may. The call carries the session's text,
- * so while the session tree's cyber-policy closure is active (OpenAI refused the tree's content) none of the
- * session's text goes out and no call opens; the hold's message names `route`, the route the call goes to (Codex
- * realtime, a `live.endpoint` server, or GPT-Live with the `openai` provider's key, `OPENAI_LIVE_ROUTE`). It is read
- * where each of those sends happens: the transport reads it (`holdReason` in either transport's options) in the same
- * synchronous step as the request that opens the call (it carries the instructions), as GPT-Live's sideband attach
- * (it carries the key), and as every sideband frame but `session.close`; the controller reads it before it builds
- * the transport and again once the call has connected, before any audio or text, and closes a held call.
- * `session.close`, which only ends the call, is not held.
- */
-export function liveCallHoldReason(
-	session: Pick<AgentSession, "cyberPolicyClosure">,
-	route: Pick<Model, "provider" | "id">,
-): string | undefined {
-	return session.cyberPolicyClosure.active ? cyberPolicyHoldMessage(route) : undefined;
-}
 
 /** Why a start ends when a stop is asked for before the call is up. */
 const STOPPED_WHILE_CONNECTING = "The live call was stopped while it connected";
@@ -226,23 +207,12 @@ export class LiveSessionController {
 			this.#unsubscribeSession = this.#session.subscribe(event =>
 				this.#guardEvent(() => this.#handleSessionEvent(event)),
 			);
-			// The call carries this tree's text on every route, also when a custom endpoint relays it.
-			const route = openai
-				? OPENAI_LIVE_ROUTE
-				: this.#endpoint
-					? { provider: "live", id: this.#endpoint.baseUrl }
-					: CODEX_LIVE_ROUTE;
-			const held = liveCallHoldReason(this.#session, route);
-			if (held) throw new Error(held);
 			const user = currentUser();
 			const instructions = prompt.render(this.#instructionsTemplate, user);
 			const callbacks = {
 				onEvent: (event: LiveServerEvent) => this.#guardEvent(() => this.#handleLiveEvent(event)),
 				onOutputLevel: (level: number) => this.#guardEvent(() => this.#handleOutputLevel(level)),
 			};
-			// Read by the transport in the step of each send to OpenAI: the request that opens the call, GPT-Live's
-			// sideband attach (it carries the key), and every frame but `session.close`.
-			const holdReason = () => liveCallHoldReason(this.#session, route);
 			const transport = openai
 				? new OpenAILiveTransport({
 						registry: this.#session.modelRegistry,
@@ -251,7 +221,6 @@ export class LiveSessionController {
 						sdpOffer: this.#sdpOffer,
 						signal: this.#transportAbort.signal,
 						callbacks,
-						holdReason,
 					})
 				: new LiveTransport({
 						authStorage: this.#session.modelRegistry.authStorage,
@@ -262,7 +231,6 @@ export class LiveSessionController {
 						sdpOffer: this.#sdpOffer,
 						signal: this.#transportAbort.signal,
 						callbacks,
-						holdReason,
 					});
 			this.#transport = transport;
 			await transport.connect();
@@ -270,10 +238,6 @@ export class LiveSessionController {
 				throw this.#failure ?? new Error("The live session stopped while connecting.");
 			}
 			this.#assertProviderAllowed();
-			// A refusal recorded while the call connected (after the POST went out) closes it before any audio
-			// or session text: the catch below stops the call and closes the transport.
-			const heldOnConnect = liveCallHoldReason(this.#session, route);
-			if (heldOnConnect) throw new Error(heldOnConnect);
 			if (this.#muted) await transport.setMuted(true);
 			if (this.#stopped) {
 				throw this.#failure ?? new Error("The live session stopped before recording began.");

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { generateImage } from "@oh-my-pi/pi-ai/images";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-catalog/types";
@@ -200,6 +201,25 @@ describe("auth gateway images", () => {
 			error: { code: 404, type: "invalid_request_error", message: "Unknown model: missing-image-model" },
 		});
 		expect(gw.calls).toHaveLength(0);
+	});
+
+	// OpenAI's `cyber_policy` refusal keeps its code through the gateway, also when OpenAI's message does not name
+	// it: an omp client behind the gateway reads the error body with the shared reader and recognizes the refusal,
+	// so it sends the prompt to no other OpenAI image route.
+	it("relays an upstream cyber_policy refusal so the client's shared reader recognizes it", async () => {
+		await using gw = await imageGateway(imageModel("openai", "gpt-image-test"), () =>
+			Response.json(
+				{ error: { type: "invalid_request_error", code: "cyber_policy", message: "Request rejected." } },
+				{ status: 400 },
+			),
+		);
+		const response = await gw.post("/v1/images/generations", {
+			model: "gpt-image-test",
+			prompt: "paint a lighthouse",
+			response_format: "b64_json",
+		});
+		expect(response.status).toBe(400);
+		expect(AIError.responseErrorCode(await response.text())).toBe("cyber_policy");
 	});
 
 	it("downloads URL image responses into canonical inline bytes", async () => {

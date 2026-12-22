@@ -34,7 +34,8 @@ function jsonBodyError(label: string, text: string, headers: Headers): SpeechApi
 	return new SpeechApiError(
 		`${label} speech API returned an error body: ${detail.slice(0, 300)}`,
 		status ?? UNREPORTED_ERROR_BODY_STATUS,
-		{ headers },
+		// The numeric code is the status above; the body's machine code goes through the shared body reader.
+		{ headers, code: AIError.responseErrorCode(body) },
 	);
 }
 
@@ -69,9 +70,8 @@ export async function postSpeechRequest(
 				throw new SpeechApiError(
 					`${label} speech API failed (${response.status}): ${detail.slice(0, 300)}`,
 					response.status,
-					{
-						headers: response.headers,
-					},
+					// The body's code (`cyber_policy`, say) travels on the error, also when the text above is cut.
+					{ headers: response.headers, code: AIError.responseErrorCode(detail) },
 				);
 			}
 			if (response.headers.get("content-type")?.includes("json")) {
