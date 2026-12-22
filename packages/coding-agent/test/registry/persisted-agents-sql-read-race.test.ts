@@ -7,7 +7,7 @@
  * bounded windows of the transcript (`metadataWindowChunks` in
  * registry/persisted-agent-prefix.ts) once its init lies past the first MiB,
  * and a rewrite between two windows changes the size the first one saw, which
- * fails it with `MetadataWindowConflictError`. Either read then starts again
+ * fails it with `SessionReadConflictError` too. Either read then starts again
  * from the transcript's start, so the row shows one body's metadata and
  * metrics, never none; a history read raced on every pass leaves that one row
  * without metrics and the others hydrated. Runs on SQLite always, and on
@@ -17,7 +17,9 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { metadataWindowChunks } from "@oh-my-pi/pi-coding-agent/registry/persisted-agent-prefix";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { SessionReadConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { line, MiB, raceAfterFirstChunk, TIMESTAMP } from "../session/chunked-read-race";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, STILL } from "../session/sql-session-lease-fixture";
@@ -152,6 +154,25 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await registerPersistedSubagents(registry, sessionFile, { hydrateHistory: false, storage: reader });
 
 				expect(race.ran).toBe(true);
+				expect(["scout", "reviewer"]).toContain(registry.get("Worker")?.history?.agent ?? "no row");
+			}, 120_000);
+
+			it("fails a window read raced by a rewrite with the shared read conflict, which the roster reads again", async () => {
+				// If this regresses, a caller that reads a transcript again on `SessionReadConflictError` (as
+				// `retryRacedRead` does) fails outright on a metadata window read another store's rewrite cut short.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const body = (agent: string, fill: string) => [header, pad(fill), sessionInit(agent), userTurn];
+				const bodies = [body("reviewer", "b"), body("scout", "a")];
+				const { sessionFile, workerFile, reader, rewrite, registry } = await roster(db, body("scout", "a"));
+				let rewrites = 0;
+				const race = raceAfterFirstWindow(reader, workerFile, () => rewrite(bodies[rewrites++ % 2]));
+
+				const read = Array.fromAsync(metadataWindowChunks(reader, workerFile, MiB));
+
+				await expect(read).rejects.toBeInstanceOf(SessionReadConflictError);
+				race.ran = false;
+				await registerPersistedSubagents(registry, sessionFile, { hydrateHistory: false, storage: reader });
+				expect(rewrites).toBe(2);
 				expect(["scout", "reviewer"]).toContain(registry.get("Worker")?.history?.agent ?? "no row");
 			}, 120_000);
 

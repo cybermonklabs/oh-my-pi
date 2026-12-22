@@ -13,6 +13,7 @@ import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import * as sessionArchive from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import {
 	archiveRestoreCommand,
+	findArchivedSessionFiles,
 	getArchivedSessionsDir,
 	restoreArchivedSession,
 	restoreArchivedSessionLocked,
@@ -316,6 +317,20 @@ test("gc --restore refuses an id prefix that matches two archived sessions", asy
 	expect(result.restore?.errors.join("\n")).toContain("matches 2 archived sessions");
 	expect(await Bun.file(archiveFile).exists()).toBe(true);
 	expect(await Bun.file(archivePathFor(second)).exists()).toBe(true);
+});
+
+test("an exact archive lookup finds only the session whose id is the whole argument", async () => {
+	// If this regresses, an id typed in full also matches every archived session whose id it begins.
+	const longer = path.join(path.dirname(sessionFile), `2026-01-02T00-00-00-000Z_${SESSION_ID}-2.jsonl`);
+	for (const file of [sessionFile, longer]) {
+		await Bun.write(archivePathFor(file), gzipSync(Buffer.from(sessionBody(SESSION_ID, PROMPT, root))));
+	}
+
+	const exact = await findArchivedSessionFiles(SESSION_ID, root, true);
+	const prefix = await findArchivedSessionFiles(SESSION_ID, root);
+
+	expect(exact).toEqual([archiveFile]);
+	expect(prefix).toEqual([archivePathFor(longer), archiveFile]);
 });
 
 test("gc --restore dry run reports the refusal instead of promising a restore", async () => {

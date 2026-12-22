@@ -40,7 +40,7 @@ import {
 	sessionFileBelongsToRoot,
 } from "./persisted-agents";
 import { getAgentTombstonePath } from "./agent-tombstone";
-import { MetadataWindowConflictError, metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-prefix";
+import { metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-prefix";
 
 /** Maximum prefix entries inspected for task metadata. */
 const MAX_METADATA_LINES = 64;
@@ -203,11 +203,7 @@ function isFilesystemError(error: unknown): boolean {
 
 /** Storage faults and exhausted rewrite races invalidate a roster latch rather than inventing empty metadata. */
 function isReadFailure(error: unknown): boolean {
-	return (
-		isFilesystemError(error) ||
-		error instanceof SessionReadConflictError ||
-		error instanceof MetadataWindowConflictError
-	);
+	return isFilesystemError(error) || error instanceof SessionReadConflictError;
 }
 
 async function readPersistedAgentHistory(
@@ -524,11 +520,7 @@ async function readPersistedAgentMetadata(
 						await scan(windows);
 						break;
 					} catch (error) {
-						if (
-							!(error instanceof MetadataWindowConflictError || error instanceof SessionReadConflictError) ||
-							retries >= METADATA_WINDOW_RETRIES
-						)
-							throw error;
+						if (!(error instanceof SessionReadConflictError) || retries >= METADATA_WINDOW_RETRIES) throw error;
 					}
 				}
 			}

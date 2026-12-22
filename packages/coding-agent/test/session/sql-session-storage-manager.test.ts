@@ -6,8 +6,12 @@
 
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { type SessionIdCreation, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	defaultSessionStorage,
+	SessionWriteConflictError,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	type SqlSessionStorageAdapter,
 	SqlSessionStorage,
@@ -282,6 +286,45 @@ describe("SqlSessionStorage drains of two sessions sharing one store (SQLite)", 
 		await b.close();
 		await a.close().catch(() => undefined);
 		await client.end();
+	});
+
+	it("answers a new session id's check while another session's queued write failed, and leaves that failure to its drain", async () => {
+		// If this fails, the check for another session holding a new id drains the whole store: session A's
+		// refused write fails the launch that creates a session by id, and A's own drain no longer reports it.
+		const client = new SQL("sqlite::memory:");
+		const failingClient = new PathFailingSqlClient(client);
+		const storage = await SqlSessionStorage.create({ client: failingClient });
+		await storage.refresh();
+		const sessionDir = virtualDir("/sessions/shared-drain");
+		const a = SessionManager.create("/cwd", sessionDir, storage);
+		a.appendMessage(assistant("a stored"));
+		await a.flush();
+		const aFile = a.getSessionFile() as string;
+		const aFailed = Promise.withResolvers<void>();
+		a.onPersistenceError(() => aFailed.resolve());
+		failingClient.failing = aFile;
+		a.appendMessage(assistant("a refused"));
+		await aFailed.promise;
+		failingClient.failing = undefined;
+		const previous = defaultSessionStorage();
+		setDefaultSessionStorage(storage);
+		let creation: SessionIdCreation | undefined;
+		try {
+			creation = await SessionManager.createWithSessionId(
+				"/cwd",
+				sessionDir,
+				"019ea530-5e55-7000-8000-0000000052d2",
+				async () => false,
+			);
+
+			expect(creation.status).toBe("created");
+			await expect(storage.drain(aFile)).rejects.toThrow("synthetic refusal of a write to");
+		} finally {
+			if (creation?.status === "created") await creation.manager.close();
+			setDefaultSessionStorage(previous);
+			await a.close().catch(() => undefined);
+			await client.end();
+		}
 	});
 });
 

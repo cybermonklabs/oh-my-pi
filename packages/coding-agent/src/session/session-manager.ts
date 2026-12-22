@@ -9631,7 +9631,7 @@ export class SessionManager {
 
 	/** Another named transcript holds this id after this manager's header became durable. */
 	async #anotherSessionNamesThisId(): Promise<boolean> {
-		await this.#storage.drain();
+		await this.#storage.drain(this.#sessionFile);
 		await this.#storage.refresh?.();
 		const suffix = `_${this.#sessionId}.jsonl`;
 		const own = this.#sessionFile ? path.resolve(this.#sessionFile) : undefined;
