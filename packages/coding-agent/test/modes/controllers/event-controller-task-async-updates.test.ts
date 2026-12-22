@@ -185,7 +185,11 @@ describe("EventController async update finalization", () => {
 	it("keeps later output in scrollback after replaying a running background task", async () => {
 		const fixture = setup();
 		const running = taskResult("running", "Spawned background worker.");
-		fixture.ctx.viewSession.activeToolExecutionUpdates = () => [update("tc-task", "task", running) as never];
+		const frame = update("tc-task", "task", running);
+		fixture.ctx.viewSession.activeToolExecutionUpdates = () => [frame as never];
+		fixture.ctx.viewSession.toolExecutionUpdate = (toolCallId: string) =>
+			toolCallId === "tc-task" ? (frame as never) : undefined;
+		fixture.ctx.viewSession.getAsyncJobSnapshot = () => ({ running: [{ id: "Job1" }] }) as never;
 		const reply = assistantMessage(Array.from({ length: 30 }, (_, i) => `Output paragraph ${i + 1}.`).join("\n\n"));
 		fixture.replayHelpers().renderSessionContext({
 			messages: [
@@ -195,6 +199,8 @@ describe("EventController async update finalization", () => {
 			],
 		} as SessionContext);
 		await Promise.resolve();
+		// Control: the replayed task card is parked, so the scrollback check runs past a running card.
+		expect(fixture.pending.has("tc-task")).toBe(true);
 
 		const term = createTestTerminal(() => ({}), { surface: fixture.ctx.shell.surface, columns: 100, rows: 12 });
 		try {
