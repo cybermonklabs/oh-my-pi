@@ -28,7 +28,15 @@ import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
 import { getCodingAgentApi } from "../host-api";
 import type { SendUserMessageOptions } from "../../session/agent-session";
+import {
+	type CarryRule,
+	type CarryRuleOptions,
+	type CarryRuleSpec,
+	noteSessionReadingTool,
+	registerCarryRule as registerEntryCarryRule,
+} from "../../session/cold-entry-policy";
 import type { CustomMessagePayload } from "../../session/messages";
+import { registerSessionReducer, type SessionReducer } from "../../session/session-reducers";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import { isFilesystemSourcePath } from "../../tools/path-utils";
 import { NATIVE_TODO_BACKEND } from "../../tools/settings";
@@ -265,6 +273,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		private readonly runtime: IExtensionRuntime,
 		private readonly cwd: string,
 		public readonly events: EventBus,
+		private readonly reducerOwner: string,
 	) {
 		// Extensions destructure `pi.on` or forward API methods as callbacks, so every
 		// prototype method must keep its receiver when detached. Walk the prototype
@@ -291,6 +300,9 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 			sourceInfo: extensionToolSourceInfo(tool, this.extension.resolvedPath),
 		};
 		this.extension.tools.set(tool.name, registered);
+		// A tool whose `onSession` reads the session gets its results carried wherever they lie, unless it declares
+		// a rule for them (`registerCarryRule`).
+		if (tool.onSession) noteSessionReadingTool(tool.name);
 		for (const listener of this.extension.toolRegistrationListeners ?? []) listener(tool.name);
 	}
 
@@ -465,6 +477,28 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		this.runtime.appendEntry(customType, data);
 	}
 
+	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void {
+		registerEntryCarryRule(name, rule, options, this.extension.moduleHash);
+	}
+
+	registerSessionReducer<State, Answer, Query = void>(
+		reducer: SessionReducer<State, Answer, Query>,
+		settings?: unknown,
+	): void {
+		if (reducer.id.startsWith("core.")) {
+			throw new Error(
+				`Extensions cannot replace a core session reducer: "${reducer.id}" belongs to "host", ` +
+					`not "${this.extension.resolvedPath}"`,
+			);
+		}
+		registerSessionReducer(reducer, {
+			owner: this.reducerOwner,
+			moduleHash: this.extension.moduleHash,
+			settings,
+		});
+		(this.extension.sessionReducerIds ??= new Set()).add(reducer.id);
+	}
+
 	agentsList() {
 		return this.runtime.agentsList();
 	}
@@ -543,6 +577,18 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 }
 
 /**
+ * Hash the module before import. Prepared factories keep this value, so rebinding cannot accidentally name bytes
+ * that changed on disk after the code was loaded. Inline factories have no module file.
+ */
+async function extensionModuleHash(resolvedPath: string): Promise<string | undefined> {
+	try {
+		return new Bun.CryptoHasher("sha256").update(await Bun.file(resolvedPath).bytes()).digest("hex");
+	} catch {
+		return undefined;
+	}
+}
+
+/**
  * Create an Extension object with empty collections.
  */
 function createExtension(extensionPath: string, resolvedPath: string): Extension {
@@ -601,6 +647,7 @@ export async function importExtensionModule(
 	const { path: extensionPath, scope } = toExtensionPathEntry(input);
 	const resolvedPath = resolvePath(extensionPath, cwd);
 	try {
+		const moduleHash = await extensionModuleHash(resolvedPath);
 		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath))) as LoadedExtensionModule;
 		const factory = getExtensionFactory(module);
 
@@ -614,7 +661,7 @@ export async function importExtensionModule(
 			};
 		}
 
-		return { path: extensionPath, scope, factory, resolvedPath, error: null };
+		return { path: extensionPath, scope, factory, resolvedPath, moduleHash, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		return {
@@ -640,7 +687,11 @@ async function bindExtension(
 	}
 	try {
 		const extension = createExtension(extensionPath, imported.resolvedPath);
-		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
+		extension.moduleHash = imported.moduleHash;
+		// A host's inline factory has no module path: a child session rebinds it at `inline` scope, under the owner
+		// that factory already has.
+		const owner = imported.scope === "inline" ? inlineReducerOwner(factory, extensionPath) : imported.resolvedPath;
+		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus, owner);
 		await withHostGuard(() => runExtensionFactory(factory, api, runtime));
 
 		return { extension, error: null };
@@ -648,6 +699,23 @@ async function bindExtension(
 		const message = err instanceof Error ? err.message : String(err);
 		return { extension: null, error: `Failed to load extension: ${message}` };
 	}
+}
+
+/** Inline factories have no module path: their ownership lasts for that factory, not for its display name. */
+const inlineReducerOwners = new WeakMap<ExtensionFactory, string>();
+
+/**
+ * The reducer owner of inline factory `factory`: the process-local identity its first binding gave it, kept for every
+ * later binding of the same factory (a child session's included), whatever its display name; another factory under
+ * the same `name` gets its own.
+ */
+function inlineReducerOwner(factory: ExtensionFactory, name: string): string {
+	let owner = inlineReducerOwners.get(factory);
+	if (owner === undefined) {
+		owner = `${name} (${crypto.randomUUID()})`;
+		inlineReducerOwners.set(factory, owner);
+	}
+	return owner;
 }
 
 /**
@@ -661,7 +729,7 @@ export async function loadExtensionFromFactory(
 	name = "<inline>",
 ): Promise<Extension> {
 	const extension = createExtension(name, name);
-	const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
+	const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus, inlineReducerOwner(factory, name));
 	await runExtensionFactory(factory, api, runtime);
 	return extension;
 }

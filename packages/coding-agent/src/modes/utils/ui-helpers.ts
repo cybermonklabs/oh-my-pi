@@ -984,6 +984,12 @@ export class UiHelpers {
 	async #renderInitialMessages(options: RenderInitialMessagesOptions, generation: number): Promise<void> {
 		if (generation !== this.#replayGeneration) return;
 		const ctx = this.ctx;
+		// The replay reads the session's branch and counts its compactions: a session read from its newest compaction
+		// on reads the entries before the cut first, or both meet its fence.
+		if (ctx.viewSession.sessionManager.isHistoryLoaded?.() === false) {
+			await ctx.viewSession.sessionManager.loadHistory?.();
+			if (generation !== this.#replayGeneration) return;
+		}
 		const transcript = ctx.shell.transcript;
 		// Collapsed replay keeps in-flight calls so pending tools remain routable during mid-turn rebuilds.
 		const buildContext = (): SessionContext =>

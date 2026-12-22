@@ -8,7 +8,8 @@
  * later request.
  */
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai";
-import type { SessionEntry } from "./session-entries";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import type { SessionReducer } from "./session-reducers";
 
 export const PROVIDER_REFUSAL_CUSTOM_TYPE = "provider_refusal";
 
@@ -60,20 +61,30 @@ export function providerRefusalData(message: AssistantMessage): ProviderRefusalD
 	};
 }
 
-/**
- * `provider/id` of the models `entries` record a `reasoning_extraction`
- * refusal from, of a request that replayed other models' reasoning as text:
- * the refusal after which a session leaves that reasoning out, so a resumed
- * session can pick the choice back up.
- */
-export function demotedReasoningRefusals(entries: readonly SessionEntry[]): Set<string> {
-	const models = new Set<string>();
-	for (const entry of entries) {
-		if (entry.type !== "custom" || entry.customType !== PROVIDER_REFUSAL_CUSTOM_TYPE) continue;
-		const data = entry.data as Partial<ProviderRefusalData> | undefined;
-		if (data?.category === "reasoning_extraction" && (data.demotedReasoningBlocks ?? 0) > 0) {
-			models.add(`${data.provider}/${data.model}`);
-		}
-	}
-	return models;
+/** State of {@link demotedReasoningRefusalsReducer}: `provider/id` of each model it found, in the order found. */
+interface DemotedReasoningRefusalsState {
+	models: string[];
 }
+
+/**
+ * `provider/id` of the models the branch records a `reasoning_extraction` refusal from, of a request that replayed
+ * other models' reasoning as text: the refusal after which a session leaves that reasoning out, so a resumed session,
+ * also one read from its newest compaction on, picks the choice back up.
+ */
+export const demotedReasoningRefusalsReducer: SessionReducer<DemotedReasoningRefusalsState, Set<string>> = {
+	id: "core.demoted-reasoning-refusals",
+	version: 1,
+	scope: "path",
+	retains: "the models the branch records a reasoning-extraction refusal of replayed reasoning from",
+	init: () => ({ models: [] }),
+	step(state, entry) {
+		if (entry.type !== "custom" || entry.customType !== PROVIDER_REFUSAL_CUSTOM_TYPE) return;
+		const data = entry.data as Partial<ProviderRefusalData> | undefined;
+		if (data?.category !== "reasoning_extraction" || (data.demotedReasoningBlocks ?? 0) <= 0) return;
+		const model = `${data.provider}/${data.model}`;
+		if (!state.models.includes(model)) state.models.push(model);
+	},
+	read: state => new Set(state.models),
+	validate: (state): state is DemotedReasoningRefusalsState =>
+		isRecord(state) && Array.isArray(state.models) && state.models.every(model => typeof model === "string"),
+};

@@ -42,7 +42,9 @@ function save(content: string, context?: string) {
 }
 
 function sessionWithFile(sessionFile: string) {
-	return { sessionManager: { getSessionFile: () => sessionFile, getBranch: () => [], appendCustomEntry: () => "" } };
+	return {
+		sessionManager: { getSessionFile: () => sessionFile, readReducer: () => undefined, appendCustomEntry: () => "" },
+	};
 }
 
 function prompt(session?: Parameters<typeof buildMemoryToolDeveloperInstructions>[3]) {
@@ -182,7 +184,7 @@ describe("learned-lesson read-back", () => {
 		const session = {
 			sessionManager: {
 				getSessionFile: () => "session-active-startup.jsonl",
-				getBranch: () => [],
+				readReducer: () => undefined,
 				appendCustomEntry: () => "",
 			},
 			agent: { state: { messages: [{ role: "user" }] } },

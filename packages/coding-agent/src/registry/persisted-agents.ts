@@ -207,11 +207,11 @@ function latchStillValid(registry: AgentRegistryApi, latch: PersistedRosterLatch
 	return true;
 }
 
-function resolveRootSessionFile(
+async function resolveRootSessionFile(
 	registry: AgentRegistryApi,
 	storage: SessionStorage,
 	hint?: string | null,
-): string | undefined {
+): Promise<string | undefined> {
 	const mainFile = registry.get(MAIN_AGENT_ID)?.sessionFile;
 	const candidate =
 		typeof hint === "string" && hint.endsWith(".jsonl")
@@ -223,10 +223,16 @@ function resolveRootSessionFile(
 	let current: string = path.resolve(candidate);
 	// The climb is unbounded: a subagent can nest arbitrarily deep (there is no
 	// fixed depth ceiling in this tree), and stopping early would make parked
-	// top-level siblings invisible to deep children.
+	// top-level siblings invisible to deep children. A key-indexed store that
+	// has not loaded a parent (that of a top-level session lies outside its
+	// directory) is asked by its key; every other store answers at once, so no
+	// I/O wait separates concurrent callers from their latches.
 	for (;;) {
 		const parentFile: string = `${path.dirname(current)}.jsonl`;
-		if (parentFile === current || !storage.existsSync(parentFile)) return current;
+		if (parentFile === current) return current;
+		const present =
+			storage.isLoaded?.(parentFile) === false ? await storage.exists(parentFile) : storage.existsSync(parentFile);
+		if (!present) return current;
 		current = parentFile;
 	}
 }
@@ -327,7 +333,7 @@ export async function ensurePersistedRoster(
 ): Promise<string | undefined> {
 	let root: string | undefined;
 	try {
-		root = resolveRootSessionFile(registry, storage, sessionFileHint);
+		root = await resolveRootSessionFile(registry, storage, sessionFileHint);
 	} catch (error) {
 		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
 			error: rosterScanError(error),

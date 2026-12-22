@@ -920,6 +920,44 @@ describe("ACP agent", () => {
 		expect(listed.sessions.map(info => info.sessionId)).toContain(sessionId);
 	});
 
+	it("fills each session/list page with conversations past more unprompted stubs than a page holds", async () => {
+		// If this regresses, stubs newer than every conversation take a page's places before session/list drops them,
+		// so a client gets a short or empty page and a cursor to the conversations behind them.
+		const harness = await createHarness();
+		const dir = SessionManager.getDefaultSessionDir(harness.cwdA);
+		await fs.promises.mkdir(dir, { recursive: true });
+		const store = async (minute: number, prompted: boolean): Promise<string> => {
+			const id = Bun.randomUUIDv7();
+			const at = new Date(Date.UTC(2026, 0, 1, 0, minute));
+			const stamp = at.toISOString();
+			const entries: object[] = [{ type: "session", version: 3, id, cwd: harness.cwdA, timestamp: stamp }];
+			if (prompted) {
+				const prompt = { ...userMessage(`prompt ${minute}`), timestamp: at.getTime() };
+				const reply = { ...makeAssistantMessage(`reply ${minute}`), timestamp: at.getTime() };
+				entries.push(
+					{ type: "message", id: "u1", parentId: null, timestamp: stamp, message: prompt },
+					{ type: "message", id: "a1", parentId: "u1", timestamp: stamp, message: reply },
+				);
+			}
+			const file = path.join(dir, `${stamp.replace(/[:.]/g, "-")}_${id}.jsonl`);
+			await Bun.write(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+			await fs.promises.utimes(file, at, at);
+			return id;
+		};
+		const conversations: string[] = [];
+		for (let minute = 0; minute < 55; minute++) conversations.push(await store(minute, true));
+		// Newer than every conversation, and more of them than one page holds.
+		for (let minute = 55; minute < 115; minute++) await store(minute, false);
+		const newestFirst = conversations.toReversed();
+
+		const first = await harness.agent.listSessions({ cwd: harness.cwdA });
+		expect(first.sessions.map(info => info.sessionId)).toEqual(newestFirst.slice(0, 50));
+		expect(first.nextCursor).toBeDefined();
+		const second = await harness.agent.listSessions({ cwd: harness.cwdA, cursor: first.nextCursor });
+		expect(second.sessions.map(info => info.sessionId)).toEqual(newestFirst.slice(50));
+		expect(second.nextCursor).toBeUndefined();
+	});
+
 	it("stops the jobs of a session it closes while it serves others, and lets its exit cut them off", async () => {
 		// If this regresses, closing one ACP session while the server goes on cuts off its jobs and those of the idle
 		// subagents its end releases, as the server's exit does: their subagents record a process exit that did not

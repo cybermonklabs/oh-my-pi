@@ -480,7 +480,7 @@ const kContextWindowResolution = Symbol("model-registry.contextWindowResolution"
 const kProviderOverrideBuild = Symbol("model-registry.providerOverrideBuild");
 /** A row rebuilt by `#applyProviderTransportOverrideToModel`. */
 const kTransportOverrideBuild = Symbol("model-registry.transportOverrideBuild");
-/** A replacement row's capacity merge in `#mergeResolvedModels`. */
+/** A replacement row's capacity merge in `#mergeResolvedModelSteps`. */
 const kCapacityMerge = Symbol("model-registry.capacityMerge");
 /** A discovered row's `mergeDiscoveredModel` result (`#mergeDiscoveredModelMemoized`). */
 const kDiscoveredMerge = Symbol("model-registry.discoveredMerge");
@@ -2324,10 +2324,6 @@ export class ModelRegistry {
 	}
 
 	/** Built-in and cached models, before runtime discoveries and every projection. */
-	#composeCachedBaseModels(providerFilter?: ReadonlySet<string>): Model<Api>[] {
-		return runToCompletion(this.#cachedBaseModelSteps(providerFilter));
-	}
-
 	*#cachedBaseModelSteps(providerFilter?: ReadonlySet<string>): Generator<void, Model<Api>[], undefined> {
 		const startup = providerFilter ? undefined : this.#startupCatalog;
 		yield;
@@ -2667,10 +2663,6 @@ export class ModelRegistry {
 		const built = buildModel(spec);
 		tagModel(model, kProviderOverrideBuild, { override: providerOverride, built, ruleRevision, validUntil });
 		return built;
-	}
-
-	#mergeResolvedModels(baseModels: Model<Api>[], replacementModels: Model<Api>[]): Model<Api>[] {
-		return runToCompletion(this.#mergeResolvedModelSteps(baseModels, replacementModels));
 	}
 
 	*#mergeResolvedModelSteps(

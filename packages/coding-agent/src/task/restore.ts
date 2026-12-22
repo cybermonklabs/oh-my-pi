@@ -157,6 +157,9 @@ async function findRevivals(
 ): Promise<{ revivals: Revival[]; skipped: RestoreSkippedCalls }> {
 	const sessionFile = session.sessionManager.getSessionFile();
 	if (!sessionFile) return { revivals: [], skipped: {} };
+	// The spawn records and the cut-off branch it reads lie anywhere in the session: the entries before its newest
+	// compaction's cut are read first.
+	if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 	const previous = previousActivation(session.sessionManager.getEntries());
 	if (previous === undefined) {
 		logger.debug("Previous session activation unknown; subagents not restored");

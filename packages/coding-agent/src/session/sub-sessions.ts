@@ -118,8 +118,11 @@ export async function listSubSessionFiles(sessionFile: string, scope: SubSession
 		scope.includeCompressed && sessionFile.endsWith(".jsonl.gz") ? sessionFile.slice(0, -3) : sessionFile;
 	if (!transcriptName.endsWith(".jsonl")) return found;
 	const storage = scope.storage ?? defaultSessionStorage();
-	await storage.refresh?.();
-	await listSubSessionDir(transcriptName.slice(0, -6), null, found, scope, storage);
+	const subdirectory = transcriptName.slice(0, -6);
+	// A key-indexed store lists only directories it loaded: the session's own subdirectory, with every level under it,
+	// read again so the listing holds what other processes wrote there.
+	await storage.refresh?.({ dirs: [subdirectory] });
+	await listSubSessionDir(subdirectory, null, found, scope, storage);
 	return found;
 }
 

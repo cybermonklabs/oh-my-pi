@@ -17,6 +17,7 @@ import { convertToLlm } from "./messages";
 import { cfgCompactionV2RetainedMessageBudget } from "./context-settings";
 import {
 	getReadableCompactionEntry,
+	modelContextReducer,
 	type SessionContext,
 	type TranscriptSessionContextOptions,
 } from "./session-context";
@@ -131,7 +132,12 @@ export class SessionProviderBoundary {
 	 * provider-native compaction the other can), so the context built for one does not serve the other.
 	 */
 	readsOtherCompaction(a: Model | undefined, b: Model | undefined): boolean {
-		const branch = this.#host.sessionManager.getBranch();
+		const manager = this.#host.sessionManager;
+		if (!manager.isHistoryLoaded()) {
+			manager.readReducer(modelContextReducer, { model: a });
+			manager.readReducer(modelContextReducer, { model: b });
+		}
+		const branch = manager.isHistoryLoaded() ? manager.getBranchView() : manager.getBranchFromCut();
 		return getReadableCompactionEntry(branch, a) !== getReadableCompactionEntry(branch, b);
 	}
 
