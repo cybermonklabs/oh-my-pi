@@ -7837,7 +7837,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 				}
 				const selectedRecord = esmWalkFirst ? esmRecord : commonJsRecord;
 				for (const [reach, got] of [hostReaches[0], hostReaches[2]]) {
-					expect(
+					expect<unknown>(
 						got,
 						`${noThirdRecord}: no load that tags shared.js is in flight, so host code's reaches of the plain path must get the record of ${first}'s load, which started first, itself, but ${reach} got ${observedObject(got, named)}; ${observed}`,
 					).toBe(selectedRecord);
