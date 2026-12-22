@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -13,6 +13,10 @@ import type { WorkerPeer } from "../../src/thread/services";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import { cfgCompactionThresholdPercent } from "../../src/session/context-settings";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+
+// Each test cold-starts a worker whose fixture loads much of the coding agent's source module graph, which on a
+// CPU-contended box takes longer than Bun's 5s default.
+setDefaultTimeout(30_000);
 
 const THRESHOLD = cfgCompactionThresholdPercent.id;
 

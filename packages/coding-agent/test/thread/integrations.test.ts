@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -29,6 +29,10 @@ import type { IntegrationsProbe } from "../fixtures/integrations-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 import { generateSession, MiB, recordsWithOffsets } from "../session/resume-tail-fixture";
+
+// beforeEach cold-starts a worker whose fixture loads the coding agent's source module graph, which on a CPU-contended
+// box takes longer than Bun's 5s default; the hooks get the 20s the tests already have.
+setDefaultTimeout(20_000);
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
 

@@ -1,8 +1,12 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { holdSharedLsp, isSharedLspEnabled, onSharedLspChange } from "../../src/lsp/client";
 import { lspThreadService } from "../../src/thread/services/lsp";
 import type { LspModeProbe } from "../fixtures/lsp-mode-worker";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
+
+// Two tests cold-start a worker whose fixture loads much of the coding agent's source module graph, which on a
+// CPU-contended box takes longer than Bun's 5s default.
+setDefaultTimeout(30_000);
 
 const FIXTURE = new URL("../fixtures/lsp-mode-worker.ts", import.meta.url);
 

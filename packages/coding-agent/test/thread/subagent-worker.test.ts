@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "bun:test";
+import { describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as path from "node:path";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { RpcClosedError } from "../../src/thread/rpc";
@@ -11,6 +11,11 @@ import {
 	type SubagentWorkerPoolOptions,
 } from "../../src/thread/subagent-worker";
 import { useWorkerTests } from "./worker-test-helpers";
+
+// A worker's cold start loads the coding agent's source module graph, which on a CPU-contended box takes longer than
+// Bun's 5s default. Allow more than the worker's own start bound (subagent-worker DEFAULT_INIT_TIMEOUT_MS, 30s), so a
+// start that hangs fails with the worker's error, not the test's timeout.
+setDefaultTimeout(60_000);
 
 const { cleanups, startWorker, nextRecord } = useWorkerTests();
 

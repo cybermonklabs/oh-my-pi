@@ -3,7 +3,7 @@
  * real focus controller, composer submit path, and status line drive the main
  * thread's `RemoteAgentSession` mirror of a real worker-homed `AgentSession`.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -42,6 +42,11 @@ import * as runStatus from "../../src/utils/run-status";
 import type { FocusProbe, FocusProbeGlobals } from "../fixtures/focus-view-worker";
 import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+
+// Each test cold-starts a subagent worker, which loads the coding agent's source module graph: on a CPU-contended box
+// that takes longer than Bun's 5s default. Allow more than the worker's own start bound (`initTimeoutMs` in
+// `startWorker`, 60s), so a start that hangs fails with the worker's error, not the test's timeout.
+setDefaultTimeout(120_000);
 
 const cleanups: Array<() => unknown> = [];
 let settingsState: SettingsTestState | undefined;

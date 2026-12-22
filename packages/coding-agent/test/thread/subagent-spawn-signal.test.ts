@@ -111,6 +111,9 @@ describe("SubagentSpawnSignal", () => {
 describe("prewarmSubagentWorker", () => {
 	afterEach(() => setSubagentWorkerPoolForTests(undefined));
 
+	// The worker's cold start loads the coding agent's source module graph, which on a CPU-contended box takes longer
+	// than Bun's 5s default. Allow more than the worker's own start bound (subagent-worker DEFAULT_INIT_TIMEOUT_MS, 30s),
+	// so a start that hangs fails with the worker's error, not the test's timeout.
 	it("starts a worker in the background once the coming spawns reach a worker bracket", async () => {
 		const pool = new SubagentWorkerPool({ maxWorkers: () => 4 });
 		setSubagentWorkerPoolForTests(pool);
@@ -135,7 +138,7 @@ describe("prewarmSubagentWorker", () => {
 		} finally {
 			pool.dispose();
 		}
-	});
+	}, 60_000);
 });
 
 describe("AgentSession subagent worker prewarm", () => {

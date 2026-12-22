@@ -4,7 +4,7 @@
  * per provider in each thread, whatever registry or worker asked, while an unrestricted session still waits for one.
  * A subagent's worker thread, whose own sessions API answers through the main thread's, behaves the same.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import {
 	AuthStorage,
 	type AuthStorageBackend,
@@ -17,6 +17,10 @@ import { ModelRegistry, resetUnreadablePoolWarningsForTests } from "@oh-my-pi/pi
 import { authService } from "@oh-my-pi/pi-coding-agent/thread/services/auth";
 import type { AuthProbe } from "./fixtures/auth-service-worker";
 import { startServiceWorker } from "./helpers/service-worker";
+
+// The subagent-thread tests cold-start a worker whose fixture loads much of the coding agent's source module graph,
+// which on a CPU-contended box takes longer than Bun's 5s default.
+setDefaultTimeout(30_000);
 
 const cleanups: Array<() => unknown> = [];
 

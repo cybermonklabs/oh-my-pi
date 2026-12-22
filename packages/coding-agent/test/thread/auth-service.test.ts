@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -12,6 +12,10 @@ import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { WorkerPeer } from "../../src/thread/services";
 import { authService } from "../../src/thread/services/auth";
 import type { AuthProbe, AuthTestGlobals } from "../fixtures/auth-service-worker";
+
+// beforeEach cold-starts a worker whose fixture loads much of the coding agent's source module graph, which on a
+// CPU-contended box takes longer than Bun's 5s default.
+setDefaultTimeout(30_000);
 
 const PROVIDER = "unit-oauth-thread";
 const LANE = "cred:thread-test";

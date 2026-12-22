@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,6 +11,10 @@ import { type FetchSeen, scriptedFetch } from "../fixtures/model-registry-mirror
 import type { MirrorProbe, StreamRecord } from "../fixtures/model-registry-mirror-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
+
+// beforeEach cold-starts a worker whose fixture loads much of the coding agent's source module graph, which on a
+// CPU-contended box takes longer than Bun's 5s default.
+setDefaultTimeout(30_000);
 
 const PROVIDER = "unit-runtime-mirror";
 const SOURCE = "unit-runtime-mirror-extension";
