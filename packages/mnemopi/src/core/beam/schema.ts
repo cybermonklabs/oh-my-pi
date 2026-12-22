@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { initializeSqliteSchema, logger, writeIfUnlocked } from "@oh-my-pi/pi-utils";
+import { createIndexesIfUnlocked, initializeSqliteSchema, logger, writeIfUnlocked } from "@oh-my-pi/pi-utils";
 import { sha256Hex16 } from "../../util/ids";
 
 type PragmaTableInfoRow = {
@@ -54,25 +54,6 @@ function replaceTrigger(db: Database, name: string, sql: string): void {
 	if (stored?.sql === sql) return;
 	if (stored) db.run(`DROP TRIGGER ${name}`);
 	db.run(sql);
-}
-
-/**
- * Makes the indexes of `indexes` (name, statement) that the store lacks, without waiting for the write lock. Each
- * only speeds reads: while another process holds the lock the open goes on without them, their reads read as they
- * did before them, and a later open makes them. A store that holds them all takes no lock.
- */
-function createIndexesIfUnlocked(
-	db: Database,
-	indexes: ReadonlyArray<readonly [name: string, statement: string]>,
-): void {
-	const missing = indexes.filter(([name]) => !indexExists(db, name));
-	if (missing.length > 0)
-		writeIfUnlocked(db, () =>
-			runAll(
-				db,
-				missing.map(([, statement]) => statement),
-			),
-		);
 }
 
 /**

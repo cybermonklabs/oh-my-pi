@@ -10,7 +10,7 @@ import {
 	hasRecurringTariff,
 } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
-import { $envpos, getConfigRootDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
+import { $envpos, createIndexesIfUnlocked, getConfigRootDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
 import { ChunkedInsert, rowsPerStatement, updateFromValues, valuesList } from "./chunked-insert";
 import { classifyAgentType, type ParseSessionResult, readResetFork, type SessionParserState } from "./parser";
 import { ensureRollupSchema, getDailyActivityFromRollup } from "./rollup";
@@ -819,17 +819,30 @@ function calculateNoCacheInputCost(
 	return calculateUncachedInputCost(cost, promptInputTokens, timestamp);
 }
 
+// The rows each backfill reads. Just before its read, each backfill makes a partial index of exactly these rows, keyed
+// by a column its WHERE fixes, so the read searches the index instead of scanning `messages`. The open finds that index
+// by name alone, so a WHERE edited under the old name leaves a store's old index in place and the read scans again:
+// change the index name with its WHERE.
+const CATALOG_COST_BACKFILL_ROWS = "cost_total = 0 AND total_tokens > 0";
+const NO_CACHE_INPUT_BACKFILL_ROWS = "cost_no_cache_input IS NULL";
+
 function backfillMissingCatalogCosts(database: Database): void {
 	const ran = database.query("SELECT value FROM meta WHERE key = ?").get(CATALOG_COST_BACKFILL_KEY) as
 		| { value: string }
 		| undefined;
 	if (ran?.value === VERSION) return;
+	createIndexesIfUnlocked(database, [
+		[
+			"idx_messages_cost_missing",
+			`CREATE INDEX IF NOT EXISTS idx_messages_cost_missing ON messages(cost_total) WHERE ${CATALOG_COST_BACKFILL_ROWS}`,
+		],
+	]);
 	const markRan = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
 	const rows = database
 		.query(`
 			SELECT id, provider, model, timestamp, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
 			FROM messages
-			WHERE cost_total = 0 AND total_tokens > 0
+			WHERE ${CATALOG_COST_BACKFILL_ROWS}
 		`)
 		.all() as CostBackfillRow[];
 
@@ -883,12 +896,18 @@ function backfillNoCacheInputCosts(database: Database): void {
 		| { value: string }
 		| undefined;
 	if (row?.value === BACKFILL_COMPLETE) return;
+	createIndexesIfUnlocked(database, [
+		[
+			"idx_messages_no_cache_input_missing",
+			`CREATE INDEX IF NOT EXISTS idx_messages_no_cache_input_missing ON messages(cost_no_cache_input) WHERE ${NO_CACHE_INPUT_BACKFILL_ROWS}`,
+		],
+	]);
 	const markComplete = database.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
 	const rows = database
 		.query(`
 			SELECT id, provider, model, timestamp, input_tokens, cache_read_tokens, cache_write_tokens
 			FROM messages
-			WHERE cost_no_cache_input IS NULL
+			WHERE ${NO_CACHE_INPUT_BACKFILL_ROWS}
 		`)
 		.all() as NoCacheInputCostBackfillRow[];
 

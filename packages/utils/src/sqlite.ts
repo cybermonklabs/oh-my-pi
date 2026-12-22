@@ -901,6 +901,24 @@ export function writeIfUnlocked(db: Database, fn: () => void): boolean {
 }
 
 /**
+ * Makes the indexes of `indexes` (name, statement) that the store lacks, in one {@link writeIfUnlocked} transaction.
+ * Each must only speed reads: while another connection holds a lock, or when the store cannot be written, the open goes
+ * on without them, their reads read as they did before them, and a later open makes them. Each is looked up by name,
+ * so a store that holds them all takes no lock, and a store that holds a name never runs that name's statement again.
+ */
+export function createIndexesIfUnlocked(
+	db: Database,
+	indexes: ReadonlyArray<readonly [name: string, statement: string]>,
+): void {
+	const lookup = db.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?");
+	const missing = indexes.filter(([name]) => lookup.get(name) === null);
+	if (missing.length === 0) return;
+	writeIfUnlocked(db, () => {
+		for (const [, statement] of missing) db.run(statement);
+	});
+}
+
+/**
  * The whole `SQLITE_READONLY` family: unlike {@link isSqliteReadOnlyError}, also the extended codes a store that
  * cannot be written gives, such as `SQLITE_READONLY_CANTINIT` for a read-only WAL store.
  */
