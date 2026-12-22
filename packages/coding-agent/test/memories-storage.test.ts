@@ -14,6 +14,7 @@ import {
 	markGlobalPhase2Failed,
 	markGlobalPhase2FailedUnowned,
 	openMemoryDb,
+	type Stage1Claim,
 	tryClaimGlobalPhase2Job,
 	upsertThreads,
 } from "@oh-my-pi/pi-coding-agent/memories/storage";
@@ -154,6 +155,64 @@ describe("memories/storage", () => {
 			expect(first.map(claim => claim.threadId)).toEqual(["old", "older"]);
 			expect(second.map(claim => claim.threadId)).toEqual(["oldest"]);
 			expect(new Set([...first, ...second].map(claim => claim.ownershipToken)).size).toBe(3);
+		}));
+
+	// If this regresses, a startup skips eligible threads after another connection takes its first candidates.
+	test("claimStage1Jobs replaces candidates claimed by another connection before its transaction", () =>
+		withDb(db => {
+			upsertThreads(
+				db,
+				["t1", "t2", "t3", "t4"].map((id, index) => thread(id, NOW - 13 * 3600 - index)),
+			);
+			const params = {
+				nowSec: NOW,
+				threadScanLimit: 100,
+				maxRolloutsPerStartup: 2,
+				maxRolloutAgeDays: 30,
+				minRolloutIdleHours: 12,
+				leaseSeconds: 120,
+				runningConcurrencyCap: 4,
+				workerId: "test-worker",
+			};
+			const peer = openMemoryDb(dbPath);
+			const transaction = db.transaction;
+			let peerClaims: Stage1Claim[] = [];
+			let interleaved = false;
+			const begin = vi.spyOn(db, "transaction").mockImplementation(function (
+				this: Database,
+				...args: Parameters<typeof transaction>
+			) {
+				// The first candidates have been read, but this connection has not taken the write lock yet.
+				if (!interleaved) {
+					interleaved = true;
+					peerClaims = claimStage1Jobs(peer, { ...params, workerId: "peer-worker" });
+				}
+				return transaction.apply(this, args);
+			} as typeof transaction);
+			try {
+				const claims = claimStage1Jobs(db, params);
+				const jobs = db
+					.query<{ job_key: string; worker_id: string; ownership_token: string }, []>(
+						"SELECT job_key, worker_id, ownership_token FROM jobs WHERE kind = 'memory_stage1' ORDER BY job_key",
+					)
+					.all();
+
+				expect(peerClaims.map(claim => claim.threadId)).toEqual(["t1", "t2"]);
+				expect(claims.map(claim => claim.threadId)).toEqual(["t3", "t4"]);
+				expect(jobs).toEqual(
+					[
+						...peerClaims.map(claim => ({ ...claim, workerId: "peer-worker" })),
+						...claims.map(claim => ({ ...claim, workerId: "test-worker" })),
+					].map(claim => ({
+						job_key: claim.threadId,
+						worker_id: claim.workerId,
+						ownership_token: claim.ownershipToken,
+					})),
+				);
+			} finally {
+				begin.mockRestore();
+				closeMemoryDb(peer);
+			}
 		}));
 
 	// If this regresses, a claim with nothing to claim waits on another process's write past its busy
