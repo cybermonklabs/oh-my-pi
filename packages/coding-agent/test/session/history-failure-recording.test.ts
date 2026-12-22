@@ -1,12 +1,21 @@
 /**
  * Contract: a guard failure a session manager throws from its own reads of the stored history (a reducer window's
- * range read, a branch fallback's refusal), not only from its fence or an ended guard, is recorded in its ledger, so a
- * catch that swallows it still costs a late report, never a lost one.
+ * range read, a branch fallback's refusal, a reducer read over the older entries a window's whole read cached), not
+ * only from its fence or an ended guard, is recorded in its ledger, so a catch that swallows it still costs a late
+ * report, never a lost one.
  */
 import { afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
 import { memoryTranscriptReducer, readMemoryTranscript } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
-import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
-import { unmatchedReducerBody } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import {
+	type HistoryGuardFailure,
+	HistoryGuardRevokedError,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
+import {
+	type SessionReducer,
+	SessionReducerWindowCache,
+	unmatchedReducerBody,
+} from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
@@ -92,4 +101,62 @@ describe("a session manager's own history-guard failures", () => {
 		expect(error).toBe(refusal);
 		expect(sink.reports).toEqual([{ work: expect.stringContaining("refused"), error: refusal }]);
 	});
+});
+
+/** Counts the entries it folds and answers `read` of the count. No registry serves it, so its window reads them all. */
+function entryCounter(read: (count: number) => number): SessionReducer<{ count: number }, number> {
+	return {
+		id: "test-entry-counter",
+		version: 1,
+		scope: "file",
+		retains: "the count of entries",
+		init: () => ({ count: 0 }),
+		step: state => {
+			state.count++;
+		},
+		read: state => read(state.count),
+		validate: (state): state is { count: number } =>
+			typeof state === "object" && state !== null && "count" in state && typeof state.count === "number",
+	};
+}
+
+const READ_FAILURES: Array<[string, (reducer: { readonly id: string }) => HistoryGuardFailure]> = [
+	["SessionHistoryNotLoadedError", reducer => unmatchedReducerBody(reducer, "an entry its state names by id alone")],
+	["HistoryGuardRevokedError", reducer => new HistoryGuardRevokedError(`read ${reducer.id} through an ended guard`)],
+];
+
+describe("a reducer read over the older entries a window's whole read cached", () => {
+	// If this regresses, the read throws a guard failure no ledger holds: a caller that swallows it loses it.
+	it.each(READ_FAILURES)(
+		"records a %s it throws, so a swallowed one reaches the sink at close",
+		async (_name, fail) => {
+			opened = await openFromCut(fixtureFile, fixtureDir.path());
+			const manager = opened.manager;
+			const operation = new SessionReducerWindowCache();
+			const counter = entryCounter(count => count);
+			const plan = { entries: [], coalesceGap: 0, byteLimit: 0 };
+			const whole = await manager.readReducerWindow(counter, undefined, () => plan, Date.now(), operation);
+			expect(whole).toBeGreaterThan(320);
+			const thrown = fail(counter);
+			const failing = entryCounter(() => {
+				throw thrown;
+			});
+			const sink = captureHistoryFailureSink();
+			let error: unknown;
+			try {
+				try {
+					manager.readReducer(failing, undefined, Date.now(), operation);
+				} catch (caught) {
+					error = caught;
+				}
+				opened = undefined;
+				await manager.close();
+			} finally {
+				sink.restore();
+			}
+
+			expect(error).toBe(thrown);
+			expect(sink.reports).toEqual([{ work: expect.stringContaining("refused"), error: thrown }]);
+		},
+	);
 });

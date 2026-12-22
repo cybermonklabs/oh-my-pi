@@ -3,9 +3,11 @@
  * joined (events, entries and state refreshes are all skipped), the first
  * frame after a guest's welcome reaches it, and the state dedupe baseline
  * restarts from the welcome so a change made while the room was empty is not
- * mistaken for one guests already have.
+ * mistaken for one guests already have. A history-guard failure a writable
+ * guest's interrupt meets goes to that guest in an error frame while the room
+ * can still reach it, and to the process sink once when it cannot.
  */
-import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
@@ -17,6 +19,17 @@ import {
 	HistoryGuardRevokedError,
 	SessionHistoryNotLoadedError,
 } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import {
+	captureHistoryFailureSink,
+	HISTORY_FAILURE_KINDS,
+	type HistoryFailureKind,
+	macrotask,
+	meetHistoryFailure,
+	type OpenedFromCut,
+	openFromCut,
+	writeSessionReadFromItsCut,
+} from "../helpers/history-failure";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 interface Fixture {
@@ -124,6 +137,15 @@ function frameType(frame: CollabFrame | string): string | undefined {
 	return typeof frame === "string" ? /^\{"t":"([a-z-]+)"/.exec(frame)?.[1] : frame.t;
 }
 
+/** A guest that joins with the room's write token, then asks to interrupt the turn. */
+function interruptAsWriter(transport: CollabSocket): void {
+	const parsed = parseCollabLink(host!.link);
+	if ("error" in parsed) throw new Error(parsed.error);
+	const writeToken = parsed.writeToken ? Buffer.from(parsed.writeToken).toString("base64url") : undefined;
+	transport.onFrame!({ t: "hello", proto: COLLAB_PROTO, name: "writer", writeToken }, 1);
+	transport.onFrame!({ t: "abort" }, 1);
+}
+
 describe("collab host with no joined guest", () => {
 	it("mirrors no events or entries until a guest joins, then delivers the first frame after its welcome", async () => {
 		const fixture = makeFixture();
@@ -194,12 +216,7 @@ describe("collab host guest interrupt failures", () => {
 			const transport = await startHost(fixture);
 			const send = spyOn(transport, "send").mockImplementation(() => {});
 			spyOn(transport, "sendBatch").mockImplementation(() => {});
-			const parsed = parseCollabLink(host!.link);
-			if ("error" in parsed) throw new Error(parsed.error);
-			const writeToken = parsed.writeToken ? Buffer.from(parsed.writeToken).toString("base64url") : undefined;
-
-			transport.onFrame!({ t: "hello", proto: COLLAB_PROTO, name: "writer", writeToken }, 1);
-			transport.onFrame!({ t: "abort" }, 1);
+			interruptAsWriter(transport);
 			await abortSettled.promise;
 			const settled = Promise.withResolvers<void>();
 			setImmediate(settled.resolve);
@@ -211,4 +228,85 @@ describe("collab host guest interrupt failures", () => {
 			);
 		});
 	}
+});
+
+describe("a writable guest's interrupt that meets a recorded history-guard failure", () => {
+	let fixtureDir: TempDir;
+	let fixtureFile: string;
+	let opened: OpenedFromCut | undefined;
+
+	beforeAll(async () => {
+		fixtureDir = TempDir.createSync("@omp-collab-abort-history-failure-");
+		fixtureFile = await writeSessionReadFromItsCut(fixtureDir.path());
+		return () => fixtureDir.remove();
+	});
+
+	afterEach(async () => {
+		await opened?.manager.close();
+		opened = undefined;
+	});
+
+	/**
+	 * A writable guest asks to interrupt; after `end`, the session's abort rejects with `kind`'s failure as a session
+	 * manager throws and records it, and that manager's ledger flushes as a turn's end does. Answers the failure, the
+	 * frames sent from its rejection on, and the sink's reports.
+	 */
+	async function interruptThenFail(kind: HistoryFailureKind, end?: (fixture: Fixture) => Promise<void> | void) {
+		opened = await openFromCut(fixtureFile, fixtureDir.path());
+		const fixture = makeFixture();
+		const asked = Promise.withResolvers<void>();
+		const abort = Promise.withResolvers<void>();
+		Object.assign(fixture.ctx.session, {
+			abort: () => {
+				asked.resolve();
+				return abort.promise;
+			},
+		});
+		const transport = await startHost(fixture);
+		const send = spyOn(transport, "send").mockImplementation(() => {});
+		spyOn(transport, "sendBatch").mockImplementation(() => {});
+		interruptAsWriter(transport);
+		await asked.promise;
+		await end?.(fixture);
+		const sink = captureHistoryFailureSink();
+		try {
+			const error = meetHistoryFailure(kind, opened);
+			const sent = send.mock.calls.length;
+			abort.reject(error);
+			await macrotask();
+			opened.manager.flushHistoryFailures();
+			return { error, frames: send.mock.calls.slice(sent), reports: sink.reports };
+		} finally {
+			sink.restore();
+		}
+	}
+
+	const ENDINGS: Record<string, (fixture: Fixture) => Promise<void> | void> = {
+		"the room stopped": () => host!.stop("the host ended the room"),
+		"the session changed": fixture => {
+			spyOn(fixture.ctx.sessionManager, "getSessionId").mockReturnValue("another-session");
+		},
+	};
+	const LATE: Array<[HistoryFailureKind, string]> = Object.keys(ENDINGS).flatMap(ending =>
+		HISTORY_FAILURE_KINDS.map((kind): [HistoryFailureKind, string] => [kind, ending]),
+	);
+
+	// If this regresses, a failure whose frame no guest can receive counts as reported, so it reaches nobody.
+	it.each(LATE)("sends a %s the abort meets after %s to the process sink once, in no frame", async (kind, ending) => {
+		const { error, frames, reports } = await interruptThenFail(kind, ENDINGS[ending]);
+
+		expect(frames).toEqual([]);
+		expect(reports).toEqual([{ work: expect.stringContaining("abort"), error }]);
+	});
+
+	// If this regresses, a guest that can receive the failure gets no frame, or the failure is reported a second time.
+	it.each(HISTORY_FAILURE_KINDS)(
+		"answers a %s the abort meets in one error frame and reports it nowhere else",
+		async kind => {
+			const { error, frames, reports } = await interruptThenFail(kind);
+
+			expect(frames).toEqual([[{ t: "error", message: expect.stringContaining(error.message) }, 1]]);
+			expect(reports).toEqual([]);
+		},
+	);
 });

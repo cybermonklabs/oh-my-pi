@@ -1,6 +1,7 @@
 /**
- * Contract: `omp compress` subscribes no host to its sessions, so it writes their `error` notices to stderr itself,
- * naming the file, and a history-guard failure that ends a file's run reports the file `failed`, never `cancelled`.
+ * Contract: `omp compress` subscribes no host to its sessions, so it writes an `error` notice that carries a
+ * history-guard failure to stderr itself, naming the file, and no other notice; a history-guard failure that ends a
+ * file's run reports the file `failed`, never `cancelled`.
  */
 import { afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
@@ -52,16 +53,25 @@ async function compressWith(resumed: ResumedSession) {
 }
 
 describe("omp compress and a history-guard failure", () => {
-	// If this regresses, a failure its session reports as a notice reaches no one until the session's close.
-	it.each(HISTORY_FAILURE_KINDS)("writes the error notice of a %s its session met to stderr", async kind => {
+	// If this regresses, a failure its session reports as a notice reaches no one until the session's close, or compress
+	// writes error notices it never showed, such as a setting that failed to apply.
+	it.each(HISTORY_FAILURE_KINDS)("writes only the error notice of a %s its session met to stderr", async kind => {
 		const resumed = await openResumedSession(fixtureFile, fixtureDir.path());
 		const { thrown } = failAssistantStore(kind, resumed);
+		const ordinary = "Refreshing the model list failed: the network is down";
+		const causeless = "Failed to apply external thinking: Error: no think tool";
+		const prompt = resumed.session.prompt.bind(resumed.session);
+		spyOn(resumed.session, "prompt").mockImplementation((text, options) => {
+			resumed.session.emitNotice("error", ordinary, "session", new Error("the network is down"));
+			resumed.session.emitNotice("error", causeless);
+			return prompt(text, options);
+		});
 		const { lines, sink } = await compressWith(resumed);
 
 		expect(thrown).toHaveLength(1);
-		expect(lines.filter(line => line.includes(thrown[0]!.message))).toEqual([
-			`  ${shortenPath(target)}: Handling the agent's message_end event failed: ${thrown[0]!.message}`,
-		]);
+		const guard = `Handling the agent's message_end event failed: ${thrown[0]!.message}`;
+		const written = lines.filter(line => [ordinary, causeless, guard].some(text => line.includes(text)));
+		expect(written).toEqual([`  ${shortenPath(target)}: ${guard}`]);
 		expect(sink.reports).toEqual([]);
 	});
 
