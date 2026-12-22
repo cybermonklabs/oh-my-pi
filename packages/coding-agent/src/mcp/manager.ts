@@ -278,6 +278,23 @@ function isAbortedHandshake(signal: AbortSignal, error: unknown): boolean {
 }
 
 /**
+ * How {@link MCPManager} retries a remote server whose startup failed after
+ * that attempt left out a header because its `!command` returned no value. A
+ * credential helper that waits for a sign-in or an approval fails until the
+ * user acts, and in an idle session nothing else would connect the server
+ * again. One quiet attempt follows after `retryBaseMs`, and each failure
+ * doubles the wait up to `retryMaxMs`, until the server connects or is
+ * disconnected or reconfigured. Each attempt is a full connect that runs the
+ * header commands again; a reconnect requested meanwhile shares it.
+ */
+export interface MCPStartupRetryPolicy {
+	readonly retryBaseMs: number;
+	readonly retryMaxMs: number;
+}
+
+const DEFAULT_STARTUP_RETRY_POLICY: MCPStartupRetryPolicy = { retryBaseMs: 15_000, retryMaxMs: 5 * 60_000 };
+
+/**
  * Surface of an {@link MCPManager} that sessions reusing a manager (subagents, `mcp://` and
  * `skill://` handlers) use. Subagent worker threads receive a remote implementation whose calls
  * run on the main thread's manager, so connections and server processes stay single-owner.
@@ -543,6 +560,7 @@ export class MCPManager implements MCPManagerApi {
 	#epoch = 0;
 	/** Aborts the handshakes of the current epoch; replaced on disconnectAll. */
 	#connectAbort = new AbortController();
+	#startupRetries = new Map<string, NodeJS.Timeout>();
 	/**
 	 * Views open now, each with the number of its open; each leaves at {@link closeToolScope},
 	 * when its session is disposed. A call grants its view only while the open it started in
@@ -579,6 +597,8 @@ export class MCPManager implements MCPManagerApi {
 		private idleMs: number = MCP_DEFAULT_IDLE_MS,
 		/** Where this manager's servers are hosted; the process-wide host when absent. Tests script their own. */
 		private hostAccess?: McpHostAccess,
+		/** Pacing of the retry of a remote startup that left out a header command's value. Tests shorten it. */
+		private startupRetry: MCPStartupRetryPolicy = DEFAULT_STARTUP_RETRY_POLICY,
 	) {}
 
 	/**
@@ -1154,16 +1174,22 @@ export class MCPManager implements MCPManagerApi {
 			if (config.lazy) this.#startupServers.delete(name);
 
 			// Save config early so reconnection works even if the initial connect times out.
+			// A new config supersedes a startup retry still trying the old one.
+			this.#forgetStartupRetry(name);
 			this.#serverConfigs.set(name, config);
 			const connectionEpoch = this.#epoch;
 			const scope = this.#beginConnect(name);
 			const connectSignal = scope.signal;
+			let headerCommandFailed = false;
 
 			// Dormant startup may read stored credentials, but must not run helpers or refresh OAuth.
 			const connectionPromise = (async () => {
 				const resolvedConfig = await this.#resolveAuthConfig(config, {
 					signal: connectSignal,
 					cacheOnly: config.lazy === true,
+					onHeaderCommandFailure: () => {
+						headerCommandFailed = true;
+					},
 				});
 				return this.#connect(name, config, resolvedConfig, scope, config.lazy === true);
 			})().then(
@@ -1192,6 +1218,15 @@ export class MCPManager implements MCPManagerApi {
 				error => {
 					if (this.#pendingConnections.get(name) === connectionPromise) {
 						this.#pendingConnections.delete(name);
+						// disconnectAll aborts this connect before it forgets the config: a teardown is not a failure.
+						if (
+							headerCommandFailed &&
+							connectionEpoch === this.#epoch &&
+							!connectSignal.aborted &&
+							this.#serverConfigs.get(name) === config
+						) {
+							this.#scheduleStartupRetry(name, this.startupRetry.retryBaseMs);
+						}
 					}
 					throw error;
 				},
@@ -1695,7 +1730,7 @@ export class MCPManager implements MCPManagerApi {
 	 *
 	 * Updates both the stored definition and any live connection's `config`
 	 * ({@link reconnectServer} prefers the live connection's copy over the
-	 * stored map).
+	 * stored map), and ends a startup retry still trying the old definition.
 	 *
 	 * Returns the in-flight reconnection for the server, if one was pending:
 	 * it captured the old definition and aborts on its next identity check.
@@ -1707,6 +1742,7 @@ export class MCPManager implements MCPManagerApi {
 		this.#serverConfigs.set(name, config);
 		const connection = this.#connections.get(name);
 		if (connection) connection.config = config;
+		this.#forgetStartupRetry(name);
 		return this.#pendingReconnections.get(name);
 	}
 
@@ -2031,6 +2067,7 @@ export class MCPManager implements MCPManagerApi {
 		this.#pendingConnections.delete(name);
 		this.#pendingToolLoads.delete(name);
 		this.#pendingReconnections.delete(name);
+		this.#forgetStartupRetry(name);
 		this.#sources.delete(name);
 		this.#serverConfigs.delete(name);
 		this.#pendingResourceRefresh.delete(name);
@@ -2078,6 +2115,10 @@ export class MCPManager implements MCPManagerApi {
 		this.#epoch++;
 		this.#connectAbort.abort();
 		this.#connectAbort = new AbortController();
+		// End every startup retry first: one that fired during the teardown
+		// below would start in the new epoch and outlive it.
+		for (const timer of this.#startupRetries.values()) clearTimeout(timer);
+		this.#startupRetries.clear();
 		const promises = Array.from(this.#connections, ([name, connection]) => this.#discardConnection(name, connection));
 		await Promise.allSettled(promises);
 
@@ -2131,9 +2172,16 @@ export class MCPManager implements MCPManagerApi {
 		name: string,
 		options?: MCPReconnectOptions & { manual?: boolean },
 	): Promise<MCPServerConnection | null> {
+		return this.#reconnect(name, options ?? {});
+	}
+
+	async #reconnect(
+		name: string,
+		options: MCPReconnectOptions & { manual?: boolean; scheduled?: boolean },
+	): Promise<MCPServerConnection | null> {
 		const pending = this.#pendingReconnections.get(name);
 		if (pending) return pending;
-		const attempt = this.#doReconnect(name, options ?? {});
+		const attempt = this.#doReconnect(name, options);
 		this.#pendingReconnections.set(name, attempt);
 		try {
 			return await attempt;
@@ -2144,7 +2192,7 @@ export class MCPManager implements MCPManagerApi {
 
 	async #doReconnect(
 		name: string,
-		options: MCPReconnectOptions & { manual?: boolean },
+		options: MCPReconnectOptions & { manual?: boolean; scheduled?: boolean },
 	): Promise<MCPServerConnection | null> {
 		const connection = this.#connections.get(name);
 		let config = connection?.config ?? this.#serverConfigs.get(name);
@@ -2187,6 +2235,7 @@ export class MCPManager implements MCPManagerApi {
 				live = await this.#connectAndWireServer(name, config, source, reconnectEpoch);
 			}
 			logger.debug("MCP reconnected", { path: `mcp:${name}`, tools: live.tools?.length ?? 0 });
+			this.#forgetStartupRetry(name);
 			if (!live.transport.cacheOnly) this.#emitConnectionStatus({ type: "connected", serverName: name });
 			return live;
 		} catch (error) {
@@ -2198,13 +2247,38 @@ export class MCPManager implements MCPManagerApi {
 				});
 				return null;
 			}
+			const msg = error instanceof Error ? error.message : String(error);
+			if (options.scheduled) {
+				// The startup reported this failure already; a report per attempt would repaint the
+				// server's status and log an error every few minutes for as long as it stays down.
+				logger.debug("MCP startup retry failed", { path: `mcp:${name}`, error: msg });
+				return null;
+			}
 			// Stale tools stay registered so they remain selected: a later call
 			// retries the reconnect, or the user runs /mcp reconnect <name>.
-			const msg = error instanceof Error ? error.message : String(error);
 			logger.error("MCP reconnect failed", { path: `mcp:${name}`, error: msg });
 			this.#emitConnectionStatus({ type: "failed", serverName: name, error: msg });
 			return null;
 		}
+	}
+
+	#scheduleStartupRetry(name: string, delayMs: number): void {
+		clearTimeout(this.#startupRetries.get(name));
+		const timer = setTimeout(() => {
+			void this.#reconnect(name, { scheduled: true }).then(connection => {
+				if (!connection && this.#startupRetries.get(name) === timer) {
+					this.#scheduleStartupRetry(name, Math.min(delayMs * 2, this.startupRetry.retryMaxMs));
+				}
+			});
+		}, delayMs);
+		timer.unref();
+		this.#startupRetries.set(name, timer);
+		logger.debug("MCP startup retry scheduled", { path: `mcp:${name}`, delayMs });
+	}
+
+	#forgetStartupRetry(name: string): void {
+		clearTimeout(this.#startupRetries.get(name));
+		this.#startupRetries.delete(name);
 	}
 
 	/** Bring a connected server's link back in line with its config and the current host, then reload what the server offers. */
@@ -2780,10 +2854,17 @@ export class MCPManager implements MCPManagerApi {
 	 * `oauth: false` skips credential injection (reauth's unauthenticated probe);
 	 * `forceRefresh` bypasses the expiry buffer (401/403 auth-error hook).
 	 * `cacheOnly` keeps command references unresolved and uses stored OAuth without refreshing.
+	 * `onHeaderCommandFailure` runs for each header `!command` that returned no value, so its header is left out.
 	 */
 	async #resolveAuthConfig(
 		config: MCPServerConfig,
-		opts?: { forceRefresh?: boolean; oauth?: boolean; signal?: AbortSignal; cacheOnly?: boolean },
+		opts?: {
+			forceRefresh?: boolean;
+			oauth?: boolean;
+			signal?: AbortSignal;
+			cacheOnly?: boolean;
+			onHeaderCommandFailure?: () => void;
+		},
 	): Promise<MCPServerConfig> {
 		const signal = opts?.signal;
 		let resolved: MCPServerConfig = { ...config };
@@ -2874,6 +2955,7 @@ export class MCPManager implements MCPManagerApi {
 				for (const [key, value] of Object.entries(resolved.headers)) {
 					const resolvedValue = await resolveValue(value);
 					if (resolvedValue) nextHeaders[key] = resolvedValue;
+					else if (isCommandConfigValue(value)) opts?.onHeaderCommandFailure?.();
 				}
 				resolved = { ...resolved, headers: nextHeaders };
 			}

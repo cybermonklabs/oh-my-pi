@@ -33,6 +33,8 @@ export function startFlakyHttpMcpServer(
 		log?: (line: string) => void;
 		/** When set, MCP requests whose `Authorization` header differs from its current value get 401. */
 		authorization?: () => string;
+		/** Hold an MCP request before the normal fixture response. */
+		beforeRequest?: (request: Request) => Promise<void>;
 	} = {},
 ): FlakyHttpMcpServer {
 	const log = options.log ?? (() => {});
@@ -57,6 +59,7 @@ export function startFlakyHttpMcpServer(
 				setDown(false);
 				return new Response("up\n");
 			}
+			if (options.beforeRequest) await options.beforeRequest(request);
 			if (state.down) {
 				if (request.method === "POST") state.refusals += 1;
 				return new Response("restarting", { status: 503 });
