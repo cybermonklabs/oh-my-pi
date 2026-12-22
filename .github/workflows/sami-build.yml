@@ -682,10 +682,15 @@ jobs:
     # name.
     # The complete UTF-8 release body is the verified carry-notes.md file:
     # Previous release first, then Automated build and Commit information,
-    # carry findings and disclosures. No prefix or suffix may be added.
-    # Automatic publication requires the shared action at the ref below to
-    # support both tag-first creation and body_path without shell interpolation.
-    # Until both are available, use the approved manual procedure:
+    # carry findings and disclosures. No prefix or suffix may be added, so
+    # the release step gets that file as body_path and no body text.
+    # The release step sets no target_commitish: for a tag that does not
+    # exist the release API would create it at the default branch, so the
+    # tag step creates it at the built commit first.
+    # After the job publishes, compare the SHA256 of the release body with
+    # that of the attested file, hashed as step 4 says. If the job stops
+    # before the release exists, or the hashes differ, use the approved
+    # manual procedure:
     # 1. Download the same candidate run's artifacts and run the checks above
     #    on the exact built commit. Use the two archives and carry-notes.md
     #    copied into candidate/publish/ by release-candidate.sh verify.
@@ -704,6 +709,7 @@ jobs:
     #    the releases API, decoded without JSON quoting or an added newline.
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' }}
     runs-on: ubuntu-22.04
+    environment: sami-release-tag
     # One publish at a time: a second push to sami waits for the first, and
     # then its notes check sees the release the first one published. GitHub
     # keeps one waiting run per group; a third push cancels the waiting one,
@@ -752,8 +758,16 @@ jobs:
         env:
           RUN_ID: ${{ steps.candidate.outputs.run_id }}
         run: bash .github/sami/release-candidate.sh verify
-      - uses: sjawhar/.github/.github/actions/sami-release@v1
+      - name: Tag the verified commit over SSH
+        shell: bash
+        env:
+          TAG: ${{ steps.verify.outputs.tag }}
+          SAMI_RELEASE_TAG_SSH_KEY: ${{ secrets.SAMI_RELEASE_TAG_SSH_KEY }}
+        run: bash .github/sami/push-release-tag.sh
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          tag: ${{ steps.verify.outputs.tag }}
+          tag_name: ${{ steps.verify.outputs.tag }}
+          name: sami build ${{ steps.verify.outputs.tag }}
+          prerelease: false
           files: ${{ steps.verify.outputs.files }}
           body_path: ${{ steps.verify.outputs.notes_path }}

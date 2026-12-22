@@ -16,6 +16,8 @@
 #   - rust-test-tmpdir.sh, and libtest-bound.py (its own selftest) under it.
 #   - release-candidate.sh, publish's checks, by release-candidate-harness.sh
 #     with a stub in place of gh (cases RC-*).
+#   - push-release-tag.sh, the SSH tag transport and credential cleanup, by
+#     push-release-tag-harness.sh with offline transports (ST-ssh-tag-harness).
 #   - carry-check.sh, against committed Git fixtures (cases CC-*); includes
 #     partial-content disclosure, previous-release binding and legacy gates.
 #   - sami-build.yml and .github/actions/bun-install: only release_binary
@@ -23,6 +25,13 @@
 #     actions: write and only attest id-token: write, and neither runs
 #     member code (cache_lint); and sami-rust-test.yml, whose jobs run the
 #     tests: none of them may use the cache or hold either permission.
+#   - sami-build.yml's publish: its tag step, which runs push-release-tag.sh,
+#     comes before its one release step, softprops/action-gh-release pinned by
+#     commit with body_path the verified notes; each of the two is exactly the
+#     lines publish_lint allows, so no if:, continue-on-error, body text or
+#     folded value gets in; the workflow names publish and its steps once and
+#     is written so that each line's indentation fixes its place in the YAML,
+#     so those steps are the ones GitHub reads (publish_lint, W73 to W88).
 #   - the candidate branch: every file that names the branch a candidate is
 #     pushed to names the same one (candidate_lint, cases C*).
 #   - the build seed: gate-seed.sh, against stubs of bazelisk and gh (its
@@ -1611,6 +1620,13 @@ $got"
 	fi
 fi
 
+if [ -z "$only" ] || [[ ST-ssh-tag-harness =~ $only ]]; then
+	out="$(bash "$here/push-release-tag-harness.sh" 2>&1)"
+	rc=$?
+	verdict ST-ssh-tag-harness 0 "$rc" '^push-release-tag harness: 6 passed, 0 failed$' "$out"
+	[ "$rc" = 0 ] || printf '%s\n' "$out" | sed 's/^/    | /'
+fi
+
 # --- carry-check.sh -------------------------------------------------------------
 # Upstream has the line A in source; the previous release adds B and C in one
 # commit. The default candidate removes only B, keeps C, and keeps the previous
@@ -2275,6 +2291,224 @@ wlint W64-attest-artifact-ids-folded 1 'attest has a line that is not a key, whi
 wlint W65-attest-subject-path-folded 1 'attest has a line that is not a key, which YAML folds into the value of the key above it: \[            ,\$\{\{ runner\.temp \}\}/attest/mise-\*/\*\.tar\.gz\]' 's|^          subject-path: \${{ runner.temp }}/attest/release-notes/carry-notes.md$|&\n            ,${{ runner.temp }}/attest/mise-*/*.tar.gz|' ''
 wlint W66-attest-artifact-ids-quoted-hash 1 "attest's artifact-ids line has a quote or a #, and inside quotes \" #\" is part of the value, so this lint cannot read which ids it downloads: \\[          artifact-ids: \"\\\$\\{\\{ needs\\.carry\\.outputs\\.notes-artifact-id \\}\\},.* #,12345\"\\]" '/^  attest:$/,/^  release_cache_prune:$/s/^          artifact-ids: \(.*\)$/          artifact-ids: "\1 #,12345"/' ''
 wlint W67-attest-artifact-ids-quoted-hash-folded 1 "attest's artifact-ids line has a quote or a #, and inside quotes \" #\" is part of the value, so this lint cannot read which ids it downloads: \\[          artifact-ids: \"\\\$\\{\\{ needs\\.carry\\.outputs\\.notes-artifact-id \\}\\},.*artifact-id \\}\\}\\]" '/^  attest:$/,/^  release_cache_prune:$/s/^          artifact-ids: \(.*\)$/          artifact-ids: "\1\n            #,12345"/' ''
+# publish_lint <workflow>: publish makes the release tag at the built commit
+# before the release exists, and the release body is the attested notes file
+# alone. The lint holds publish's tag step and its one
+# softprops/action-gh-release step to exactly the lines below, the action's
+# commit pin aside, with the tag step first: without the tag, the release API
+# would create it at the default branch. Each step is matched whole, not key by
+# key, because a line-by-line reading of YAML misses what decides the outcome:
+# an if: such as always() on the release step, a continue-on-error, a `|| true`
+# folded into run:, or a quoted value whose next lines look like keys.
+# The lint reads the workflow one line at a time, which is sound only where each
+# line's place in the YAML follows from its indentation alone. yaml_lines holds
+# the whole workflow to that form: plain keys, no tab, no anchor, alias, tag or
+# document marker, no escape in a double-quoted value (an escape could spell
+# any name), no Unicode line break that a YAML 1.1 reader would split a line
+# at, no quoted scalar or flow collection that runs past its line, no quote or
+# comment inside a flow collection, and no value continued on the next line.
+# Otherwise a skipped step's `run: '` or a root `run-name: |` could hold an
+# apparent publish job or tag step, a quoted or tab-separated key could rename
+# the real one, and a comment line could close the quote. A block scalar's
+# lines are its text and are not read as keys. The workflow names publish
+# once, under jobs, and publish names steps once: a second key of either could
+# replace the first. The whole workflow names action-gh-release once, and no
+# line runs gh release or names a releases path of gh api or api.github.com,
+# so the step held to the block below is the one release the workflow makes
+# in its own lines; a script that makes a release under another spelling is
+# beyond what a line reader sees.
+publish_tag_step='      - name: Tag the verified commit over SSH
+        shell: bash
+        env:
+          TAG: ${{ steps.verify.outputs.tag }}
+          SAMI_RELEASE_TAG_SSH_KEY: ${{ secrets.SAMI_RELEASE_TAG_SSH_KEY }}
+        run: bash .github/sami/push-release-tag.sh'
+publish_release_step='      - uses: softprops/action-gh-release@<commit>
+        with:
+          tag_name: ${{ steps.verify.outputs.tag }}
+          name: sami build ${{ steps.verify.outputs.tag }}
+          prerelease: false
+          files: ${{ steps.verify.outputs.files }}
+          body_path: ${{ steps.verify.outputs.notes_path }}'
+# step_diff <want> <file>: the lines that differ, [- wanted] and [+ found].
+step_diff() {
+	diff <(printf '%s\n' "$1") "$2" | sed -n 's/^< /- /p; s/^> /+ /p' | awk '{ printf "%s[%s]", (NR > 1 ? " " : ""), $0 }'
+}
+# yaml_lines <file>: each line that is YAML structure, as <line number> TAB
+# <line>, or BAD TAB <line number> TAB <why> TAB <line> for a line outside the
+# form the lint reads. Comment-only and blank lines, and a block scalar's text
+# (its lines while indented as deep as its first, which is deeper than its
+# key), are not printed.
+yaml_lines() {
+	LC_ALL=C awk -v sq="'" '
+	function qend(s, q,   i, c) {
+		for (i = 2; i <= length(s); i++) {
+			c = substr(s, i, 1)
+			if (q == "\"" && c == "\\") { i++; continue }
+			if (c != q) continue
+			if (q == sq && substr(s, i + 1, 1) == q) { i++; continue }
+			return i
+		}
+		return 0
+	}
+	function flow_closed(s,   i, c, d) {
+		d = 0
+		for (i = 1; i <= length(s); i++) {
+			c = substr(s, i, 1)
+			if (c == "[" || c == "{") d++
+			if (c == "]" || c == "}") { d--; if (d == 0) return substr(s, i + 1) ~ /^ *$/ }
+		}
+		return 0
+	}
+	function bad(why,   l) { l = $0; gsub(/\t/, "<tab>", l); print "BAD\t" NR "\t" why "\t" l }
+	# vcol is the column of the key or entry whose value the last structure line
+	# held, or -1 when it held none: a later line indented past it continues
+	# that value, which YAML reads as text whatever it looks like.
+	BEGIN { vcol = -1 }
+	/\302\205|\342\200\250|\342\200\251|\357\273\277/ { bad("next line, line or paragraph separator or byte order mark, which a YAML 1.1 reader takes as a break"); next }
+	/\r/ { bad("carriage return"); next }
+	{
+		if (inblock) {
+			match($0, /^ */)
+			ind = RLENGTH
+			if ($0 ~ /^[ \t]*$/) next
+			if (!bind) {
+				if (ind > bcol) { bind = ind; next }
+				inblock = 0
+			} else if (ind >= bind) {
+				next
+			} else {
+				inblock = 0
+			}
+		}
+	}
+	/\t/ { bad("tab"); next }
+	/^ *(#.*)?$/ { next }
+	/^(---|\.\.\.)( |$)/ { bad("document marker"); next }
+	{
+		s = $0
+		sub(/^ +/, "", s)
+		pc = length($0) - length(s)
+		if (vcol >= 0 && pc > vcol) { bad("a line continues the value above it"); next }
+		while (s ~ /^- / || s == "-") {
+			pc = length($0) - length(s)
+			s = substr(s, 3)
+			sub(/^ +/, "", s)
+		}
+		if (s ~ /^[A-Za-z0-9_][A-Za-z0-9_.-]*:( |$)/) {
+			pc = length($0) - length(s)
+			sub(/^[^:]*: */, "", s)
+		} else if (!(s ~ /^[^ ]/ && $0 ~ /^ *- /)) {
+			bad("not a plain key or a sequence entry")
+			next
+		}
+		c = substr(s, 1, 1)
+		if (s == "" || c == "#") { vcol = -1; print NR "\t" $0; next }
+		if (c ~ /[&*!?%@`|>]/ && s !~ /^[|>][-+]?( +#.*)?$/) { bad("anchor, alias, tag, reserved indicator or block indentation"); next }
+		if (c == "|" || c == ">") { inblock = 1; bcol = pc; bind = 0; vcol = pc; print NR "\t" $0; next }
+		if (c == "\"" || c == sq) {
+			e = qend(s, c)
+			if (!e) { bad("quoted value not closed on its line"); next }
+			if (substr(s, e + 1) !~ /^ *(#.*)?$/) { bad("text after a quoted value"); next }
+			if (c == "\"" && index(substr(s, 2, e - 2), "\\")) { bad("escape in a double-quoted value"); next }
+		} else if (c == "[" || c == "{") {
+			# Inside a flow collection a quote may open a scalar or sit in a plain
+			# one; with neither quotes nor comments, its brackets are what YAML reads.
+			if (index(s, "\"") || index(s, sq) || index(s, "#")) { bad("flow collection holding a quote or a #"); next }
+			if (s ~ /[[{,] *[&*!?%@`|>]/ || s ~ /: +[&*!?%@`|>]/) { bad("anchor, alias, tag or indicator in a flow collection"); next }
+			if (!flow_closed(s)) { bad("flow collection not closed on its line"); next }
+		} else if (s ~ /: / || s ~ /:$/) {
+			bad("a plain value holds \": \"")
+			next
+		}
+		vcol = pc
+		print NR "\t" $0
+	}' "$1"
+}
+publish_lint() {
+	local wf="$1" rc=0 d rel n tag s
+	d="$(mktemp -d "$scratch/publish.XXXXXX")"
+	yaml_lines "$wf" >"$d/lines.tsv"
+	if grep -q '^BAD' "$d/lines.tsv"; then
+		echo "the workflow has lines outside the form this lint reads line by line: $(grep '^BAD' "$d/lines.tsv" | cut -f 2- | awk -F'\t' '{ printf "%s[%s: %s: %s]", (NR > 1 ? " " : ""), $1, $2, $3 }')"
+		return 1
+	fi
+	cut -f 2- "$d/lines.tsv" >"$d/structure.yml"
+	n="$(awk '/^[^ ]/ { root = $0 } $0 == "  publish:" { n++; if (root != "jobs:") n += 100 } END { print n + 0 }' "$d/structure.yml")"
+	if [ "$n" != 1 ]; then
+		echo "the workflow does not name publish exactly once, under jobs: ($n)"
+		return 1
+	fi
+	# GitHub reads an action's owner and name without regard to case.
+	n="$(grep -vE '^ *#' "$wf" | grep -ciE 'action-gh-release' || true)"
+	if [ "$n" != 1 ] || grep -vE '^ *#' "$wf" | grep -qiE 'gh +release +(create|upload|edit|delete)|(gh +api|api\.github\.com).*/releases'; then
+		echo "the workflow names action-gh-release $n times, not once, or writes a release through gh or the REST API"
+		return 1
+	fi
+	awk -v j="  publish:" '$0 == j { on = 1; next } on { match($0, /^ */); if (RLENGTH <= 2) exit; print }' "$d/structure.yml" >"$d/publish.txt"
+	n="$(grep -c '^    steps:$' "$d/publish.txt" || true)"
+	if [ "$n" != 1 ]; then
+		echo "publish has $n lines [    steps:], not 1"
+		return 1
+	fi
+	# One file per publish step, its softprops pin and the comment after it
+	# written as <commit>.
+	sed -E 's/^(      - uses: softprops\/action-gh-release@)[0-9a-f]{40}( +#.*)?$/\1<commit>/' "$d/publish.txt" |
+		awk -v d="$d" '$0 == "    steps:" { on = 1; next } on && /^    [^ ]/ { on = 0 } on && /^      - / { n++ } on && n { print > (d "/" n ".yml") }'
+	rel="$(grep -il 'action-gh-release' "$d"/[0-9]*.yml 2>/dev/null | sed 's|.*/||; s|\.yml$||' | sort -n)"
+	if [ -z "$rel" ]; then
+		echo "publish has no step that names action-gh-release"
+		return 1
+	fi
+	tag=''
+	for s in $(seq 1 $((rel - 1))); do
+		if [ "$(cat "$d/$s.yml")" = "$publish_tag_step" ]; then
+			tag="$s"
+			break
+		fi
+	done
+	if [ -z "$tag" ]; then
+		s="$(grep -l 'push-release-tag\.sh' "$d"/[0-9]*.yml 2>/dev/null | head -n 1 || true)"
+		echo "publish has no step before its release step that is exactly the tag step this lint allows, so the release could be made without the tag at the built commit: ${s:+$(step_diff "$publish_tag_step" "$s")}"
+		rc=1
+	fi
+	if [ "$(cat "$d/$rel.yml")" != "$publish_release_step" ]; then
+		echo "publish's release step is not exactly the one this lint allows: $(step_diff "$publish_release_step" "$d/$rel.yml")"
+		rc=1
+	fi
+	if [ "$rc" = 0 ]; then
+		echo "publish: its tag step runs push-release-tag.sh before its one release step, and each is exactly the step this lint allows: softprops pinned by commit, body_path the verified notes, no if:, continue-on-error, body or folded value"
+	fi
+	return "$rc"
+}
+# plint <name> <want> <message regex> <sed for sami-build.yml>: publish_lint on
+# the repository's workflow, edited by the sed script (an empty one leaves it
+# as it is).
+plint() {
+	local name="$1" want="$2" msg="$3" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/plint.XXXXXX")"
+	sed -e "${4:-p;d}" "$repo/.github/workflows/sami-build.yml" >"$w/sami-build.yml"
+	out="$(publish_lint "$w/sami-build.yml" 2>&1)"
+	rc=$?
+	verdict "$name" "$want" "$rc" "$msg" "$out"
+}
+plint W73-publish-tags-first-and-releases-the-notes-file 0 '^publish: its tag step runs push-release-tag\.sh before its one release step' ''
+plint W74-release-step-runs-after-a-failed-tag 1 "^publish's release step is not exactly the one this lint allows: \\[\\+ {9}if: \\\$\\{\\{ always\\(\\) \\}\\}\\]$" 's|^      - uses: softprops/action-gh-release@.*$|&\n        if: ${{ always() }}|'
+plint W75-tag-step-continue-on-error 1 "^publish has no step before its release step that is exactly the tag step this lint allows, so the release could be made without the tag at the built commit: \\[\\+ {9}continue-on-error: true\\]$" '/^      - name: Tag the verified commit over SSH$/,/push-release-tag/s|^        shell: bash$|&\n        continue-on-error: true|'
+plint W76-tag-shell-quoted-over-two-lines 1 "^the workflow has lines outside the form this lint reads line by line: \\[[0-9]+: quoted value not closed on its line:         shell: \"bash -c 'source \\{0\\}\\]" "/^      - name: Tag the verified commit over SSH\$/,/push-release-tag/s|^        shell: bash\$|        shell: \"bash -c 'source {0}\\n          ignored: \\|\\| true'\"|"
+plint W77-run-name-quotes-a-fake-publish 1 "^the workflow has lines outside the form this lint reads line by line: \\[2: quoted value not closed on its line: run-name: \"\\\$\\{\\{ '\\]$" "s|^name: Build sami branch\$|&\\nrun-name: \"\${{ '\\n  #' }}\"|"
+plint W78-publish-names-steps-twice 1 '^publish has 2 lines \[    steps:\], not 1$' 's|^      - uses: softprops/action-gh-release@|    steps:\n&|'
+plint W79-second-release-step-in-other-case 1 '^the workflow names action-gh-release 2 times, not once, or writes a release through gh or the REST API$' 's|^          body_path: \${{ steps\.verify\.outputs\.notes_path }}$|&\n      - uses: SoftProps/Action-GH-Release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65\n        with:\n          tag_name: x|'
+plint W80-tag-run-folds-in-a-true 1 '^the workflow has lines outside the form this lint reads line by line: \[[0-9]+: a line continues the value above it:           ; true\]$' 's|^        run: bash \.github/sami/push-release-tag\.sh$|&\n          ; true|'
+plint W81-quoted-publish-key 1 "^the workflow has lines outside the form this lint reads line by line: \\[[0-9]+: not a plain key or a sequence entry:   'publish':\\]$" "s|^  publish:\$|  'publish':|"
+plint W82-tab-after-a-key 1 '^the workflow has lines outside the form this lint reads line by line: \[1: tab: name:<tab>Build sami branch\]$' $'s|^name: |name:\t|'
+plint W83-publish-outside-jobs 1 '^the workflow does not name publish exactly once, under jobs: \(101\)$' 's|^jobs:$|x:\n  publish:\n    steps:\n      - run: "true"\njobs:|;s|^  publish:$|  publish2:|'
+plint W84-escaped-second-release-step 1 '^the workflow has lines outside the form this lint reads line by line: \[[0-9]+: escape in a double-quoted value:       - uses: "softprops/action-gh-\\u0072elease@' 's|^          body_path: \${{ steps\.verify\.outputs\.notes_path }}$|&\n      - uses: "softprops/action-gh-\\u0072elease@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65"\n        with:\n          tag_name: x|'
+plint W85-flow-step-with-a-comment 1 '^the workflow has lines outside the form this lint reads line by line: \[[0-9]+: flow collection holding a quote or a #:       - \{ # \}\]$' 's|^          body_path: \${{ steps\.verify\.outputs\.notes_path }}$|&\n      - { # }\n        name: x}|'
+plint W86-sequence-line-continues-a-value 1 '^the workflow has lines outside the form this lint reads line by line: \[2: a line continues the value above it:   - continued\]$' 's|^name: Build sami branch$|&\n  - continued|'
+plint W87-alias-in-a-flow-collection 1 '^the workflow has lines outside the form this lint reads line by line: \[2: anchor, alias, tag or indicator in a flow collection: env2: \{A: &shared value, B: \*shared\}\]$' 's|^name: Build sami branch$|&\nenv2: {A: \&shared value, B: *shared}|'
+plint W88-run-posts-a-release-through-gh-api 1 '^the workflow names action-gh-release 1 times, not once, or writes a release through gh or the REST API$' 's|^          body_path: \${{ steps\.verify\.outputs\.notes_path }}$|&\n      - run: gh api -X POST repos/o/r/releases -f tag_name=x|'
 
 # --- the candidate branch's name -------------------------------------------------
 # candidate_lint <dir>: every place that names the branch a release candidate
