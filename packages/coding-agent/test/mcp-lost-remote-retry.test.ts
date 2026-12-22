@@ -21,6 +21,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { invalidateCommandConfig, resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { MCPManager, type MCPReconnectPolicy } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { McpConnectionStatusEvent } from "@oh-my-pi/pi-coding-agent/mcp/startup-events";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
@@ -178,27 +179,146 @@ describe("MCP lost remote server retry schedule", () => {
 		expect((await ping.execute("call-1", {}, noop, noCtx)).isError).toBeFalsy();
 	});
 
-	it("a never-connected server whose !command succeeded is still not scheduled", async () => {
+	it("does not retry a startup aborted while disconnectAll is closing another server", async () => {
 		workDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-mcp-lost-remote-"));
-		const commandRan = path.join(workDir, "command-ran");
-		flaky = startFlakyHttpMcpServer();
-		flaky.setDown(true);
+		const readyFile = path.join(workDir, "approved");
+		const allowClose = Promise.withResolvers<void>();
+		const allowStartupResponse = Promise.withResolvers<void>();
+		let closing = false;
+		let startupHeld = false;
+		flaky = startFlakyHttpMcpServer({
+			beforeRequest: async request => {
+				if (request.method === "DELETE") {
+					closing = true;
+					await allowClose.promise;
+				}
+				return undefined;
+			},
+		});
+		const startup = startFlakyHttpMcpServer({
+			authorization: () => "Bearer ok",
+			beforeRequest: async request => {
+				if (request.method === "POST" && !request.headers.has("Authorization")) {
+					startupHeld = true;
+					await allowStartupResponse.promise;
+				}
+				return undefined;
+			},
+		});
+		manager = new MCPManager(workDir, null, undefined, STARTUP_RETRY);
+		let disconnect: Promise<void> | undefined;
+		try {
+			await manager.connectServers({ closing: { type: "http", url: flaky.url } }, {}, undefined, 0);
+			expect(manager.getConnectionStatus("closing")).toBe("connected");
+			const connecting = manager.connectServers(
+				{
+					startup: {
+						type: "http",
+						url: startup.url,
+						headers: { Authorization: `!sh -c 'test -f "$1" && printf "Bearer ok"' sh '${readyFile}'` },
+					},
+				},
+				{},
+				undefined,
+				0,
+			);
+			await until(() => startupHeld, "the unauthenticated startup POST");
+			await Bun.write(readyFile, "");
+
+			disconnect = manager.disconnectAll();
+			await until(() => closing, "the other server's session DELETE");
+			await connecting;
+			// Keep the session DELETE open long enough for a real retry to reach the server.
+			await Bun.sleep(STARTUP_RETRY.retryMaxMs * 4);
+			expect(startup.initializes).toBe(0);
+		} finally {
+			allowClose.resolve();
+			allowStartupResponse.resolve();
+			await disconnect;
+			await manager.disconnectAll();
+			startup.stop();
+		}
+	});
+
+	it("does not retry a startup with a successful header when another resolution of its command fails", async () => {
+		workDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-mcp-lost-remote-"));
+		const readyFile = path.join(workDir, "approved");
+		fs.writeFileSync(readyFile, "");
+		const command = `!sh -c 'test -f "$1" && printf "Bearer ok"' sh '${readyFile}'`;
+		const allowRefusal = Promise.withResolvers<void>();
+		let startupHeaders: Headers | undefined;
+		flaky = startFlakyHttpMcpServer({
+			beforeRequest: async request => {
+				if (request.method === "POST" && !startupHeaders) {
+					startupHeaders = request.headers;
+					await allowRefusal.promise;
+				}
+				return undefined;
+			},
+		});
 		manager = new MCPManager(workDir, null, undefined, STARTUP_RETRY);
 		const config: MCPHttpServerConfig = {
 			type: "http",
 			url: flaky.url,
 			timeout: GUARD_MS,
-			headers: { Authorization: `!sh -c ': > "$1" && printf "Bearer ok"' sh '${commandRan}'` },
+			headers: { Authorization: command },
 		};
-		await manager.connectServers({ flaky: config }, {});
-		expect((await manager.waitForStartup(0)).failed).toEqual([
-			{ name: "flaky", error: expect.stringContaining("503") },
-		]);
-		expect(await Bun.file(commandRan).exists()).toBe(true);
+		try {
+			const connecting = manager.connectServers({ flaky: config }, {}, undefined, 0);
+			await until(() => startupHeaders !== undefined, "the authenticated startup POST");
+			expect(startupHeaders?.get("Authorization")).toBe("Bearer ok");
+			fs.unlinkSync(readyFile);
+			invalidateCommandConfig(command);
+			expect(await resolveConfigValue(command)).toBeUndefined();
+			flaky.setDown(true);
+			allowRefusal.resolve();
+			await connecting;
+			expect((await manager.waitForStartup(0)).failed).toEqual([
+				{ name: "flaky", error: expect.stringContaining("503") },
+			]);
 
-		await Bun.sleep(1_000); // longer than the maximum delay of any armed retry
-		expect(flaky.refusals).toBe(1);
-		expect(manager.getConnectionStatus("flaky")).toBe("disconnected");
+			// An erroneous retry has to run the shell command again before its POST.
+			await Bun.sleep(2_000);
+			expect(flaky.refusals).toBe(1);
+			expect(manager.getConnectionStatus("flaky")).toBe("disconnected");
+		} finally {
+			allowRefusal.resolve();
+		}
+	});
+
+	it("does not retry a queued startup after its config is replaced with a lazy server", async () => {
+		workDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-mcp-lost-remote-"));
+		flaky = startFlakyHttpMcpServer({ authorization: () => "Bearer ok" });
+		const replacement = startFlakyHttpMcpServer();
+		const policy = { ladderMs: [], retryBaseMs: 250, retryMaxMs: 250 };
+		manager = new MCPManager(workDir, null, undefined, policy);
+		try {
+			await manager.connectServers(
+				{
+					flaky: {
+						type: "http",
+						url: flaky.url,
+						headers: { Authorization: `!false '${workDir}'` },
+					},
+				},
+				{},
+				undefined,
+				0,
+			);
+			expect((await manager.waitForStartup(0)).failed).toEqual([
+				{ name: "flaky", error: expect.stringContaining("401") },
+			]);
+			await manager.connectServers({ flaky: { type: "http", url: replacement.url, lazy: true } }, {});
+
+			// A leaked timer would make a real HTTP handshake against the replacement.
+			await Bun.sleep(policy.retryMaxMs * 4);
+			expect(replacement.initializes).toBe(0);
+			expect(await manager.reconnectServer("flaky", { manual: true })).not.toBeNull();
+			expect(replacement.initializes).toBe(1);
+		} finally {
+			await manager.disconnectAll();
+			replacement.stop();
+		}
 	});
 
 	it("does not schedule a server that never connected", async () => {

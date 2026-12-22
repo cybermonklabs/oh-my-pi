@@ -9,12 +9,7 @@ import * as url from "node:url";
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
-import {
-	commandFailureRetryAfterMs,
-	invalidateCommandConfig,
-	isCommandConfigValue,
-	resolveConfigValue,
-} from "../config/resolve-config-value";
+import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } from "../config/resolve-config-value";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { AuthStorage } from "../session/auth-storage";
 import {
@@ -1052,6 +1047,7 @@ export class MCPManager implements MCPManagerApi {
 				// exit) about a server nobody asked to connect yet. A lazy config
 				// that fails validation stays in the set and reports its error.
 				this.#startupServers.delete(name);
+				this.#forgetLostServer(name);
 				this.#serverConfigs.set(name, config);
 				lazyServers.push({ name, config });
 				continue;
@@ -1078,8 +1074,14 @@ export class MCPManager implements MCPManagerApi {
 			const connectSignal = this.#connectAbort.signal;
 
 			// Resolve auth config before connecting, but do so per-server in parallel.
+			let headerCommandFailed = false;
 			const connectionPromise = (async () => {
-				const resolvedConfig = await this.#resolveAuthConfig(config, { signal: connectSignal });
+				const resolvedConfig = await this.#resolveAuthConfig(config, {
+					signal: connectSignal,
+					onHeaderCommandFailure: () => {
+						headerCommandFailed = true;
+					},
+				});
 				return connectToServer(name, resolvedConfig, {
 					signal: connectSignal,
 					onNotification: (method, params) => {
@@ -1124,8 +1126,10 @@ export class MCPManager implements MCPManagerApi {
 					if (this.#pendingConnections.get(name) === connectionPromise) {
 						this.#pendingConnections.delete(name);
 						if (
-							(config.type === "http" || config.type === "sse") &&
-							commandValues(config).some(value => commandFailureRetryAfterMs(value) !== undefined)
+							headerCommandFailed &&
+							connectionEpoch === this.#epoch &&
+							!connectSignal.aborted &&
+							this.#serverConfigs.get(name) === config
 						) {
 							this.#lostRemoteServers.set(name, { timer: undefined, delayMs: this.reconnectPolicy.retryBaseMs });
 							this.#scheduleLostServerRetry(name);
@@ -2062,7 +2066,7 @@ export class MCPManager implements MCPManagerApi {
 			// From here the live remote connection is gone: the server is lost
 			// until a reconnect succeeds, and the schedule outlives this attempt.
 			// Stdio stops at the ladder. A remote that never connected only starts
-			// the schedule when a header command was backing off at startup.
+			// the schedule when its own startup could not resolve a header command.
 			if ((config.type === "http" || config.type === "sse") && !this.#lostRemoteServers.has(name)) {
 				this.#lostRemoteServers.set(name, { timer: undefined, delayMs: this.reconnectPolicy.retryBaseMs });
 			}
@@ -2504,7 +2508,7 @@ export class MCPManager implements MCPManagerApi {
 	 */
 	async #resolveAuthConfig(
 		config: MCPServerConfig,
-		opts?: { forceRefresh?: boolean; oauth?: boolean; signal?: AbortSignal },
+		opts?: { forceRefresh?: boolean; oauth?: boolean; signal?: AbortSignal; onHeaderCommandFailure?: () => void },
 	): Promise<MCPServerConfig> {
 		const signal = opts?.signal;
 		let resolved: MCPServerConfig = { ...config };
@@ -2590,6 +2594,7 @@ export class MCPManager implements MCPManagerApi {
 				for (const [key, value] of Object.entries(resolved.headers)) {
 					const resolvedValue = await untilAborted(signal, () => resolveConfigValue(value));
 					if (resolvedValue) nextHeaders[key] = resolvedValue;
+					else if (isCommandConfigValue(value)) opts?.onHeaderCommandFailure?.();
 				}
 				resolved = { ...resolved, headers: nextHeaders };
 			}

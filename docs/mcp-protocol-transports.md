@@ -295,7 +295,7 @@ They fail fast and propagate errors.
 
 `MCPManager` wires `transport.onClose` for managed connections and runs `reconnectServer(name)` when a transport closes unexpectedly. Reconnect tears down the stale connection, re-resolves auth/config values, retries with backoff (`500`, `1000`, `2000`, `4000` ms), reloads tools, and preserves stale tools while reconnecting.
 
-For previously connected HTTP/SSE servers that remain unavailable after that ladder, the manager schedules quiet reconnect attempts after 15s, doubling up to 5 minutes until recovery, disconnect, or reconfiguration. A remote server that fails its first connection while a `!command` header is in failure backoff also starts this schedule. Stdio and other first-connection failures do not. A per-server crash-storm breaker limits rapid reconnect invocations; manual reconnect resets it.
+For previously connected HTTP/SSE servers that remain unavailable after that ladder, the manager schedules quiet reconnect attempts after 15s, doubling up to 5 minutes until recovery, disconnect, or reconfiguration. A remote server also starts this schedule if its first connection fails after that attempt omitted a header because its `!command` returned no value. Aborted attempts, stdio, and other first-connection failures do not start the schedule. A per-server crash-storm breaker limits rapid reconnect invocations; manual reconnect resets it.
 
 `MCPTool` and `DeferredMCPTool` also attempt one reconnect + retry for retriable connection errors during a tool call. This is tool availability recovery, not transport-level retry.
 

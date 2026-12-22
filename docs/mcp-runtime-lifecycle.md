@@ -67,7 +67,7 @@ So startup does not fail the whole agent session when individual MCP servers fai
 - `#sources: Map<string, SourceMeta>` — provider/source metadata even before connect completes.
 - `#pendingReconnections: Map<string, Promise<MCPServerConnection | null>>` — reconnects in progress after a dropped transport or explicit reconnect.
 - `#startupUpdates`, `#startupServers`, and `#startupFailures` — track tool registration/callback completion for startup readiness barriers.
-- `#lostRemoteServers` — scheduled recovery state for HTTP/SSE servers that lost a connection or failed to connect while a header command was in failure backoff.
+- `#lostRemoteServers` — scheduled recovery state for HTTP/SSE servers that lost a connection or failed their first connection after a header command returned no value for that attempt.
 - `#serverConfigs: Map<string, MCPServerConfig>` — original unresolved configs preserved so reconnect can re-resolve credentials without leaking resolved tokens.
 - `#reconnectHistory: Map<string, number[]>` plus `#epoch` — per-server crash-window accounting and invalidation of reconnect attempts that outlive a global disconnect.
 - listener/callback state, including a bounded pending-notification FIFO and tracked resource subscriptions/refreshes.
@@ -200,7 +200,7 @@ Current runtime behavior is connection-event driven:
 - **No autonomous polling health monitor** in manager/client.
 - **Automatic reconnect is wired to `transport.onClose`** for managed connections.
 - Reconnect retries with backoff (`500`, `1000`, `2000`, `4000` ms), reloads tools, and notifies consumers on success. A crash-storm circuit breaker suspends automatic reconnects for a server after more than 5 reconnect attempts within 30s; manual `/mcp reconnect` resets that history.
-- If a previously connected HTTP/SSE server remains unavailable after the retry ladder, quiet scheduled probes continue after 15s, doubling up to 5 minutes until recovery, explicit disconnect, or reconfiguration. An HTTP/SSE server that fails its first connection while a `!command` header is in failure backoff starts the same schedule without waiting for the ladder. Each scheduled probe makes one full connection attempt, including re-running header commands; concurrent reconnect callers share the attempt. Stdio and other first-connection failures do not start this schedule.
+- If a previously connected HTTP/SSE server remains unavailable after the retry ladder, quiet scheduled probes continue after 15s, doubling up to 5 minutes until recovery, explicit disconnect, or reconfiguration. A first connection failure starts the same schedule without waiting for the ladder only if that attempt omitted a header because its `!command` returned no value. An aborted attempt does not start the schedule, and replacing a config cancels its pending retry even if the replacement connects only on demand. Each scheduled probe makes one full connection attempt, including re-running header commands; concurrent reconnect callers share the attempt. Stdio and other first-connection failures do not start this schedule.
 - Initial connection timeouts trigger a reconnect attempt; print-mode readiness includes these attempts.
 - Tool calls that see retriable connection errors also attempt one reconnect + retry; calls already dispatched under the boundaries above are not replayed after connection loss.
 - Reconnect is also explicit via `/mcp reconnect <name>` or broader `/mcp reload`.
@@ -246,7 +246,7 @@ Top-level sessions own managers they create. `AgentSession.dispose()` disconnect
 | Late background tool-load failure                                       | Logged after startup gate                                                                                                 | Best-effort logging             |
 | Runtime dropped transport                                               | Manager attempts reconnect; stale tools remain while reconnecting and future calls may retry once or fail with MCP errors | Best-effort automatic recovery  |
 | Previously connected remote server still unavailable after retry ladder | Quiet single-attempt probes continue from 15s up to 5-minute intervals until recovery/disconnect/reconfiguration          | Best-effort background recovery |
-| Remote server fails startup while a header command is in failure backoff | The same probes re-run the header command and connect when the server accepts it                                         | Best-effort background recovery |
+| Remote startup omits a command-backed header and fails to connect       | The same probes re-run the header command and connect when the server accepts it                                         | Best-effort background recovery |
 | More than 5 reconnect invocations within 30s                            | Circuit breaker closes/removes the stale connection but leaves tools registered; manual reconnect resets the history      | Automatic reconnect suspended   |
 | Owning session disposal                                                 | Owned manager disconnect is awaited for up to 3s; failure is logged                                                       | Bounded best-effort cleanup     |
 
