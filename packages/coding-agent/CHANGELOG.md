@@ -113,6 +113,7 @@
 
 ### Fixed
 
+- On PostgreSQL, a restarted session can reclaim an expired lease after its previous process left a write idle between round trips or before `COMMIT`. Writes use the shorter of the store's idle bound (10 s by default) and the backend's positive default, up to PostgreSQL's maximum. A claim retries a busy session advisory lock until its wait ends instead of joining the lock queue. The idle limit does not cancel a statement still running or waiting for a lock.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.

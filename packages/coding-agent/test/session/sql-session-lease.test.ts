@@ -13,6 +13,9 @@ import * as path from "node:path";
 import { SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
+	postgresWriteIdleCapMs,
+	SESSION_LEASE_EXPIRY_MS,
+	SESSION_LEASE_HEARTBEAT_MS,
 	SESSION_OPEN_CLAIM_WAIT_MS,
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
@@ -54,7 +57,7 @@ const LOCK_SLACK_MS = 3500;
 
 /**
  * Session {@link ID} claimed by a store whose next write stalls inside its
- * transaction, right after its fence share-locked the lease row, until
+ * transaction, right after its fence locked the lease row, until
  * `holdMs` passed or `finish()` runs; with `stale`, the lease was aged past
  * its expiry first, so the holder looks dead to the database clock.
  */
@@ -454,16 +457,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		}
 
 		/**
-		 * The row below waits on no lock. The write is held before its fence (a
-		 * held claim's fence takes no lock before its read), so the taker's claim
-		 * meets no lock of the write, and the fence then reads the row the taker
-		 * committed; each of these statements took under 50 ms. The row's time
-		 * is two store start-ups, its writes and the tables' drop: at most 0.8 s
-		 * (median 0.3 s) in 90 runs with two trees on one server at a load
-		 * average of 200-385 on 288 cores, and at most 2.4 s in 40 runs beside
-		 * another tree's whole lease file at 312-474. Two of the reviewer's runs
-		 * under parallel load went past bun's 5 s default (MySQL, move), so the
-		 * margin is taken from those: 16 s, over three times 5 s.
+		 * Hold the write before any fence lock so the taker can commit before the
+		 * fence reads the new holder. The margin covers two store start-ups and
+		 * fixture cleanup on a loaded test host.
 		 */
 		const TAKEOVER_MID_WRITE_TIMEOUT_MS = 16_000;
 		for (const write of FENCED_WRITES) {
@@ -472,6 +468,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				async () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					let gate: GatedClient | undefined;
+					// The held fence locks the row with this read.
 					const fence = new RegExp(
 						`^SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `,
 					);
@@ -874,7 +871,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						commitIdx === -1 ? undefined : commitIdx + 1,
 					);
 					expect(tx.map(({ protocol, sql }) => ({ protocol, sql }))).toEqual([
-						{ protocol: "query", sql: pgOpening("write", present) },
+						{ protocol: "query", sql: pgOpening("write", present, postgresWriteIdleCapMs(lease)) },
 						{
 							protocol: "query",
 							sql: "SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'",
@@ -1572,7 +1569,14 @@ function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): S
  * The openings of the store's PostgreSQL transactions where the probe finds none of the conditional parameters, as
  * the fake's does: `BEGIN` and `SET LOCAL` of session settings, which any login may run.
  */
-const NON_OWNER_OPENINGS: ReadonlySet<string> = new Set([pgOpening("write", new Set()), pgOpening("read", new Set())]);
+const NON_OWNER_OPENINGS: ReadonlySet<string> = new Set([
+	pgOpening(
+		"write",
+		new Set(),
+		postgresWriteIdleCapMs({ expiryMs: SESSION_LEASE_EXPIRY_MS, heartbeatMs: SESSION_LEASE_HEARTBEAT_MS }),
+	),
+	pgOpening("read", new Set()),
+]);
 
 /** What a login that owns none of the tables may run at start-up: no-op creates, reads, and transaction settings. */
 const NON_OWNER_STARTUP: readonly RegExp[] = [

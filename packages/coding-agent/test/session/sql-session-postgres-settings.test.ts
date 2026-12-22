@@ -338,6 +338,18 @@ describe("pgOpening", () => {
 		expect(opening).toEndWith("; SET LOCAL work_mem TO DEFAULT; SET LOCAL role TO DEFAULT");
 	});
 
+	it("caps only writes, after the resets, and rejects invalid write caps", () => {
+		const present = new Set(CONDITIONAL_ORDER);
+		const resets = pgOpening("write", present);
+		expect(pgOpening("write", present, 2000)).toBe(
+			`${resets}; SELECT pg_catalog.set_config('idle_in_transaction_session_timeout', CAST(CASE WHEN d.ms OPERATOR(pg_catalog.>) 0 AND d.ms OPERATOR(pg_catalog.<) d.cap THEN d.ms ELSE d.cap END AS pg_catalog.text), true) FROM (SELECT CAST(s.reset_val AS pg_catalog.int8) AS ms, CASE WHEN CAST(s.max_val AS pg_catalog.int8) OPERATOR(pg_catalog.<) 2000 THEN CAST(s.max_val AS pg_catalog.int8) ELSE 2000 END AS cap FROM pg_catalog.pg_settings s WHERE s.name OPERATOR(pg_catalog.=) 'idle_in_transaction_session_timeout') d`,
+		);
+		expect(pgOpening("read", present, 2000)).toBe(pgOpening("read", present));
+		for (const cap of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+			expect(() => pgOpening("write", present, cap)).toThrow("positive");
+		}
+	});
+
 	for (const [label, present, write] of cases) {
 		it(`the server having ${label}: the write opening, and the read opening with READ ONLY`, () => {
 			expect(pgOpening("write", present)).toBe(write);

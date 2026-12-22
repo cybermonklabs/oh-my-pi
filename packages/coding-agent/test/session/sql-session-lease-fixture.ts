@@ -79,7 +79,7 @@ export const ROW_LEASE_BACKENDS = LEASE_BACKENDS.filter(backend => backend.adapt
 export const STILL = { expiryMs: 600_000, heartbeatMs: 300_000 };
 
 /** Milliseconds since the epoch on the database clock, as the store writes lease times. */
-const DB_NOW: Record<SqlSessionStorageAdapter, string> = {
+export const DB_NOW: Record<SqlSessionStorageAdapter, string> = {
 	postgres: "(extract(epoch from clock_timestamp()) * 1000)::bigint",
 	mysql: "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)",
 	sqlite: "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",

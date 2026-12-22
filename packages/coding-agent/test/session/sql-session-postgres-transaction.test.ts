@@ -39,6 +39,9 @@ import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/sess
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
+	postgresWriteIdleCapMs,
+	SESSION_LEASE_EXPIRY_MS,
+	SESSION_LEASE_HEARTBEAT_MS,
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
 	type SqlSessionStorageOptions,
@@ -124,7 +127,7 @@ const LOCK_BLOBS_SHARED = /^SELECT sha256 FROM "public"\.omp_session_files_blobs
 const LOCK_BLOBS_EXCLUSIVE = /^SELECT sha256 FROM "public"\.omp_session_files_blobs WHERE .* FOR UPDATE$/;
 const INSERT_REF = /^INSERT INTO "public"\.omp_session_files_refs /;
 const CLAIM_BOUND = /^SET LOCAL lock_timeout = \d+$/;
-const CLAIM_LOCK = /^SELECT pg_catalog\.pg_advisory_xact_lock\(\d+, /;
+const CLAIM_LOCK = /^SELECT pg_catalog\.pg_try_advisory_xact_lock\(\d+, .* AS locked$/;
 const CLAIM = /^INSERT INTO "public"\.omp_session_leases .* RETURNING holder$/;
 const FENCE_BOUND = "SET LOCAL lock_timeout = 2000";
 const FENCE_RESET = "SET LOCAL lock_timeout TO DEFAULT";
@@ -240,6 +243,8 @@ interface FakeServer {
 	sessions: Map<string, number>;
 	/** Sessions whose lease this store's claim statement took. */
 	claimed: Set<string>;
+	/** How many exclusive try-locks the fake refuses before granting one. */
+	busyClaims: number;
 	/** Sessions whose lease another holder keeps fresh. */
 	foreign: Set<string>;
 	/** Whether the heartbeat's UPDATE finds the lease rows it refreshes. */
@@ -264,6 +269,8 @@ interface FakePostgres {
 	readonly client: SqlSessionStorageClient;
 	readonly server: FakeServer;
 	readonly connections: Connection[];
+	/** Exact write openings of the stores this test opens on this fake. */
+	readonly writeOpenings: Set<string>;
 	/** Each `reserve()` call: the connection it reserved, or `"refused"`. */
 	readonly reserves: Array<number | "refused">;
 	/** Each call of the client's own `unsafe()` or `transaction()`. */
@@ -328,6 +335,11 @@ function answer(
 		);
 	}
 	if (sql === READ_ONLY_SETTINGS) return reply([{ ...server.readOnly }]);
+	// This fake has PostgreSQL's zero idle timeout default and its signed 32-bit millisecond maximum.
+	const cap = sql.startsWith("SELECT pg_catalog.set_config('idle_in_transaction_session_timeout',")
+		? /ELSE (\d+) END AS cap FROM /.exec(sql)?.[1]
+		: undefined;
+	if (cap !== undefined) return reply([{ set_config: String(Math.min(Number(cap), 2_147_483_647)) }]);
 	if (LOOK.test(sql)) {
 		const there = server.tables;
 		return reply([
@@ -503,13 +515,18 @@ function answer(
 		return reply(server.sessions.has(path) ? [{ path }] : []);
 	}
 
+	if (CLAIM_LOCK.test(sql)) {
+		const locked = server.busyClaims === 0;
+		if (!locked) server.busyClaims--;
+		return reply([{ locked }]);
+	}
 	if (sql.startsWith(`INSERT INTO ${LEASES} `)) {
 		if (server.foreign.has(first)) return reply([]);
 		server.claimed.add(first);
 		return reply([{ holder: String(bound[1]) }]);
 	}
 	if (sql.startsWith(`SELECT holder FROM ${LEASES} `)) {
-		if (sql.endsWith(" FOR SHARE")) return reply(server.claimed.has(first) ? [{ holder: String(bound[1]) }] : []);
+		if (HELD.test(sql)) return reply(server.claimed.has(first) ? [{ holder: String(bound[1]) }] : []);
 		return reply(server.foreign.has(first) ? [{ holder: "another holder" }] : []);
 	}
 	if (sql.startsWith("SELECT host, pid, CASE ")) {
@@ -627,6 +644,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		readOnly: { setting: "off", reset_val: "off" },
 		sessions: new Map(),
 		claimed: new Set(),
+		busyClaims: 0,
 		foreign: new Set(),
 		heartbeatFinds: true,
 		blobs: new Map(),
@@ -718,6 +736,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		client,
 		server: state,
 		connections,
+		writeOpenings: new Set(),
 		reserves,
 		bare,
 		script: (...next) => {
@@ -770,6 +789,13 @@ function mentions(calls: unknown[][], text: string): boolean {
 
 const PRESENT: ReadonlySet<string> = new Set(PG_CONDITIONAL_PARAMETERS);
 const WRITE_OPENING = pgOpening("write", PRESENT);
+const DEFAULT_CAP = postgresWriteIdleCapMs({
+	expiryMs: SESSION_LEASE_EXPIRY_MS,
+	heartbeatMs: SESSION_LEASE_HEARTBEAT_MS,
+});
+const CLAIM_WRITE_OPENING = pgOpening("write", PRESENT, DEFAULT_CAP);
+const FAST_LEASE = { expiryMs: 2000, heartbeatMs: 20 };
+const HEARTBEAT_OPENING = pgOpening("write", PRESENT, postgresWriteIdleCapMs(FAST_LEASE));
 const READ_OPENING = pgOpening("read", PRESENT);
 const PROBE_OPENING = pgOpening("read", new Set());
 /** A title update's transaction. */
@@ -782,6 +808,8 @@ async function openStore(
 	fake: FakePostgres,
 	options: Partial<SqlSessionStorageOptions> = {},
 ): Promise<SqlSessionStorage> {
+	const cap = options.claims ? (options.lease ? postgresWriteIdleCapMs(options.lease) : DEFAULT_CAP) : undefined;
+	fake.writeOpenings.add(pgOpening("write", new Set(fake.server.parameters), cap));
 	const storage = await SqlSessionStorage.create({ ...options, client: fake.client });
 	opened.push(storage);
 	return storage;
@@ -828,7 +856,7 @@ async function expectOneRepair(
 
 /** A store that claims sessions and beats every 20 ms, holding the claim of {@link ID} at {@link FILE}. */
 async function beating(server: Partial<FakeServer> = {}) {
-	const { fake, storage } = await openOnFake(server, { claims: true, lease: { expiryMs: 2000, heartbeatMs: 20 } });
+	const { fake, storage } = await openOnFake(server, { claims: true, lease: FAST_LEASE });
 	const release = await storage.acquireSessionClaim?.(ID, FILE);
 	expect(release).toBeFunction();
 	return { fake, storage, release };
@@ -1217,7 +1245,7 @@ describe("the transaction runner's state table", () => {
 		});
 		const [beat] = afterClaim(fake);
 		expect(sqls(beat)).toEqual([
-			WRITE_OPENING,
+			HEARTBEAT_OPENING,
 			READ_ONLY_SETTINGS,
 			HEARTBEAT_BOUNDS,
 			expect.stringMatching(HEARTBEAT),
@@ -1249,7 +1277,7 @@ describe("the transaction runner's state table", () => {
 			pollMs: STATE_POLL_MS,
 		});
 		const beat = fake.connections[from];
-		expect(sqls(beat)).toEqual([WRITE_OPENING, READ_ONLY_SETTINGS, "ROLLBACK"]);
+		expect(sqls(beat)).toEqual([HEARTBEAT_OPENING, READ_ONLY_SETTINGS, "ROLLBACK"]);
 		expect(ends(beat)).toEqual({ releases: 1, closes: 0 });
 		expect(mentions(debug.mock.calls, READ_ONLY_REFUSAL)).toBe(true);
 		fake.server.readOnly = { setting: "off", reset_val: "off" };
@@ -1293,7 +1321,7 @@ describe("the open", () => {
 		const made = fake.connections.filter(connection => connection.messages.some(({ sql }) => sql === SCHEMA));
 		expect(made).toHaveLength(1);
 		expect(sqls(made[0])).toEqual([
-			WRITE_OPENING,
+			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
 			START_UP_LOCK,
 			expect.stringMatching(LOOK),
@@ -1305,16 +1333,27 @@ describe("the open", () => {
 });
 
 describe("the lease", () => {
-	it("a claim sends the opening, then SET LOCAL lock_timeout", async () => {
-		const { fake, storage } = await openOnFake({}, { claims: true });
+	it("ends a busy claim attempt without an upsert, then takes the lock and bounds the upsert on a new connection", async () => {
+		const { fake, storage } = await openOnFake({ busyClaims: 1 }, { claims: true });
 		const release = await storage.acquireSessionClaim?.(ID, FILE);
-		expect(sqls(connectionWith(fake, CLAIM))).toEqual([
-			WRITE_OPENING,
-			READ_ONLY_SETTINGS,
-			expect.stringMatching(CLAIM_BOUND),
-			expect.stringMatching(CLAIM_LOCK),
-			expect.stringMatching(CLAIM),
-			"COMMIT",
+		expect(release).toBeFunction();
+		const attempts = fake.connections.filter(connection =>
+			connection.messages.some(({ sql }) => CLAIM_LOCK.test(sql)),
+		);
+		expect(attempts.map(sqls)).toEqual([
+			[CLAIM_WRITE_OPENING, READ_ONLY_SETTINGS, expect.stringMatching(CLAIM_LOCK), "COMMIT"],
+			[
+				CLAIM_WRITE_OPENING,
+				READ_ONLY_SETTINGS,
+				expect.stringMatching(CLAIM_LOCK),
+				expect.stringMatching(CLAIM_BOUND),
+				expect.stringMatching(CLAIM),
+				"COMMIT",
+			],
+		]);
+		expect(attempts.map(ends)).toEqual([
+			{ releases: 1, closes: 0 },
+			{ releases: 1, closes: 0 },
 		]);
 		release?.();
 	});
@@ -1325,7 +1364,7 @@ describe("the lease", () => {
 		release?.();
 		await storage.drain();
 		expect(sqls(connectionWith(fake, RELEASE))).toEqual([
-			WRITE_OPENING,
+			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
 			RELEASE_BOUND,
 			expect.stringMatching(RELEASE),
@@ -1343,7 +1382,7 @@ describe("the lease", () => {
 		const claimed = fake.connections.length;
 		await storage.updateSessionTitle(FILE, TITLE);
 		expect(sqls(fake.connections[claimed])).toEqual([
-			WRITE_OPENING,
+			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
 			FENCE_BOUND,
 			expect.stringMatching(HELD),
@@ -1355,7 +1394,7 @@ describe("the lease", () => {
 		const unclaimed = fake.connections.length;
 		await storage.updateSessionTitle(OTHER_FILE, TITLE);
 		expect(sqls(fake.connections[unclaimed])).toEqual([
-			WRITE_OPENING,
+			CLAIM_WRITE_OPENING,
 			READ_ONLY_SETTINGS,
 			FENCE_BOUND,
 			expect.stringMatching(FENCE_LOCK),
@@ -1400,7 +1439,7 @@ describe("the lease", () => {
 		});
 		const ended = fake.connections.find(connection => connection.closes > 0);
 		expect(sqls(ended)).toEqual([
-			WRITE_OPENING,
+			HEARTBEAT_OPENING,
 			READ_ONLY_SETTINGS,
 			HEARTBEAT_BOUNDS,
 			expect.stringMatching(HEARTBEAT),
@@ -1412,7 +1451,7 @@ describe("the lease", () => {
 			pollMs: STATE_POLL_MS,
 		});
 		expect(sqls(fake.connections[after])).toEqual([
-			WRITE_OPENING,
+			HEARTBEAT_OPENING,
 			READ_ONLY_SETTINGS,
 			HEARTBEAT_BOUNDS,
 			expect.stringMatching(HEARTBEAT),
@@ -1821,7 +1860,7 @@ const OPERATIONS = {
 	},
 	heartbeat: {
 		async drive(fake) {
-			const storage = await claiming(fake, { lease: { expiryMs: 2000, heartbeatMs: 20 } });
+			const storage = await claiming(fake, { lease: FAST_LEASE });
 			const release = await storage.acquireSessionClaim?.(ID, FILE);
 			await until(
 				() =>
@@ -1855,14 +1894,16 @@ const OPERATIONS = {
 
 /** Each way a reserved connection of `fake` departs from the runner's shape. */
 function transactionProblems(fake: FakePostgres): string[] {
-	const present = new Set(fake.server.parameters);
-	const openings = [pgOpening("read", present), pgOpening("write", present)];
+	const readOpening = pgOpening("read", new Set(fake.server.parameters));
 	const problems: string[] = [];
 	for (const connection of fake.connections) {
 		const [first, second] = connection.messages;
 		const last = connection.messages.at(-1);
-		const allowed = second !== undefined && PROBE.test(second.sql) ? [PROBE_OPENING] : openings;
-		if (!first || !allowed.includes(first.sql) || first.values !== undefined) {
+		const probe = second !== undefined && PROBE.test(second.sql);
+		const opened = probe
+			? first?.sql === PROBE_OPENING
+			: first !== undefined && (first.sql === readOpening || fake.writeOpenings.has(first.sql));
+		if (!first || !opened || first.values !== undefined) {
 			problems.push(`connection ${connection.number} opened with ${first?.sql}`);
 		}
 		if (!last || !(last.sql === "COMMIT" || last.sql === "ROLLBACK")) {
@@ -1879,14 +1920,16 @@ function transactionProblems(fake: FakePostgres): string[] {
 
 /** The sites no connection of `fake` opened in the site's mode carried. */
 function missingSites(fake: FakePostgres, sites: Driver["sites"]): string[] {
-	const present = new Set(fake.server.parameters);
+	const readOpening = pgOpening("read", new Set(fake.server.parameters));
+	const opened = (connection: Connection, mode: "read" | "write"): boolean => {
+		const first = connection.messages[0]?.sql;
+		return first !== undefined && (mode === "read" ? first === readOpening : fake.writeOpenings.has(first));
+	};
 	return sites
 		.filter(
 			([sql, mode]) =>
 				!fake.connections.some(
-					connection =>
-						connection.messages[0]?.sql === pgOpening(mode, present) &&
-						connection.messages.some(message => sql.test(message.sql)),
+					connection => opened(connection, mode) && connection.messages.some(message => sql.test(message.sql)),
 				),
 		)
 		.map(([sql, mode]) => `${mode} ${sql}`);
