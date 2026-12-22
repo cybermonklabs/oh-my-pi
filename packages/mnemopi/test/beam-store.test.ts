@@ -638,7 +638,9 @@ describe("store written by an earlier release", () => {
 					fact.run(`fact-${i}`, `team ${i % 31}`, `weekly rollouts of service ${i % 97}`);
 				}
 			})();
-			earlier.close();
+			// `true` finalizes the prepared statements and closes now: a connection this process kept open would hold a
+			// lock on the store while the two sessions open it.
+			earlier.close(true);
 
 			const script = join(dir, "session.ts");
 			writeFileSync(
