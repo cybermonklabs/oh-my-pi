@@ -1,0 +1,16 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+7 | skipped: device absent
+1 | export function throwFromHelper() {
+2 | 	throw new Error("the helper failed");
+                                        ^
+error: the helper failed
+      at throwFromHelper (/mnt/scratch/sami/session-tmp/bunskip10.wNaWG6/gen/retry-print-before-excerpt/helper.ts:2:37)
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunskip10.wNaWG6/gen/retry-print-before-excerpt/case.test.ts:8:3)
+(pass) backs up (attempt 2) [0.02ms]
+
+ 1 pass
+ 0 fail
+ 1 expect() calls
+Ran 1 test across 1 file. [32.00ms]

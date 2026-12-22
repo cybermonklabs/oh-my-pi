@@ -77,7 +77,10 @@ const FIRST_LINES: ReadonlyArray<{ name: string; line: string }> = [
 async function withSqliteStorage(run: (storage: SqlSessionStorage) => Promise<void>): Promise<void> {
 	const client = new SQL("sqlite::memory:");
 	try {
-		await run(await SqlSessionStorage.create({ client }));
+		const storage = await SqlSessionStorage.create({ client });
+		// A store loads no row when it opens; the cases write and check paths synchronously.
+		await storage.refresh();
+		await run(storage);
 	} finally {
 		await client.end();
 	}

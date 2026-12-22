@@ -74,6 +74,21 @@ describe("resolveResumableSession", () => {
 		expect(match?.session.id).toBe(expected);
 		if (expected) expect(match?.scope).toBe("local");
 	});
+
+	it("matches sessions staged into the dir as symlinks", async () => {
+		const id = "sym1234";
+		const stagedDir = path.join(tempDir, "staged");
+		fs.mkdirSync(stagedDir);
+		// A stored header ends its line: a lookup judges a header by the id rows' rule, which reads only a whole line.
+		fs.writeFileSync(path.join(stagedDir, `${id}.jsonl`), `${header(id, "/tmp/project")}\n`);
+		fs.symlinkSync(path.join(stagedDir, `${id}.jsonl`), path.join(sessionDir, `2025-01-01_${id}.jsonl`));
+		fs.symlinkSync(path.join(stagedDir, "missing.jsonl"), path.join(sessionDir, "dangling.jsonl"));
+
+		const match = await resolveResumableSession("sym", "/tmp/project", sessionDir);
+
+		expect(match?.scope).toBe("local");
+		expect(match?.session.id).toBe(id);
+	});
 });
 
 describe("SessionManager with an isolated agent dir", () => {

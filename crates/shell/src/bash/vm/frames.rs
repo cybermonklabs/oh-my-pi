@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 44;
+pub const FRAMES_VERSION: u32 = 45;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -284,6 +284,8 @@ struct ProcImage {
 	procsubs:      Vec<(u32, i32)>,
 	coprocs:       Vec<super::proc::Coproc>,
 	restore_opts:  Vec<BString>,
+	/// [`super::proc::VprocRare::chld_unreaped`].
+	chld_unreaped: Vec<Vpid>,
 	trace_base:    u32,
 	/// `$BASH_SUBSHELL`.
 	subshell:      u32,
@@ -338,6 +340,9 @@ struct Fields {
 	last_bg:    super::proc::LastBg,
 	getopts:    super::proc::GetoptsState,
 	rlimits:    Vec<(crate::bash::host::Rlimit, Option<u64>, Option<u64>)>,
+	/// [`super::proc::VprocRare::chld_held`].
+	#[serde(default)]
+	chld_held:  u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -356,8 +361,6 @@ struct RunImage {
 	started:           bool,
 	exit_trap_started: bool,
 	callout:           bool,
-	too_long_to_host:  bool,
-	refusals_to_host:  bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -709,6 +712,7 @@ impl Shell {
 				last_bg: p.last_bg,
 				getopts: p.getopts().clone(),
 				rlimits: p.rlimits().to_vec(),
+				chld_held: p.chld_held(),
 			});
 			procs.push(ProcImage {
 				vpid: p.vpid,
@@ -725,6 +729,7 @@ impl Shell {
 				procsubs: p.procsubs().to_vec(),
 				coprocs: p.coprocs().to_vec(),
 				restore_opts: p.rare().restore_opts.clone(),
+				chld_unreaped: p.rare().chld_unreaped.clone(),
 				trace_base: p.trace_base,
 				subshell: p.subshell,
 				outer_loops: p.outer_loops,
@@ -873,6 +878,8 @@ impl Shell {
 			orphans: Vec::new(),
 			taking_in: Vec::new(),
 			fresh: Vec::new(),
+			ops: 0,
+			chld_in: Vec::new(),
 		};
 		let mut report = RestoreReport::default();
 		let mut restored = false;
@@ -1051,6 +1058,7 @@ impl Shell {
 				vp.last_bg = f.last_bg;
 				vp.set_getopts(f.getopts);
 				vp.set_rlimits(f.rlimits);
+				vp.set_chld_held(f.chld_held);
 				vp
 			} else {
 				let mut vp = Vproc::new(vpid, p.parent, fds, loaded.cwd.clone(), None, p.transient);
@@ -1060,17 +1068,23 @@ impl Shell {
 				vp.last_bg = loaded.last_bg;
 				vp.set_getopts(loaded.getopts().clone());
 				vp.set_rlimits(loaded.rlimits().to_vec());
+				vp.set_chld_held(loaded.chld_held());
 				vp
 			};
 			vp.out = p.out.into();
 			vp.pending_traps = p.pending_traps;
 			vp.stopped = p.stopped;
 			vp.exit_trap_due = p.exit_trap_due;
-			if !p.procsubs.is_empty() || !p.coprocs.is_empty() || !p.restore_opts.is_empty() {
+			if !p.procsubs.is_empty()
+				|| !p.coprocs.is_empty()
+				|| !p.restore_opts.is_empty()
+				|| !p.chld_unreaped.is_empty()
+			{
 				let rare = vp.rare_mut();
 				rare.procsubs = p.procsubs;
 				rare.coprocs = p.coprocs;
 				rare.restore_opts = p.restore_opts;
+				rare.chld_unreaped = p.chld_unreaped;
 			}
 			vp.trace_base = p.trace_base;
 			vp.subshell = p.subshell;
@@ -1111,6 +1125,8 @@ impl Shell {
 				};
 				super::proc::Blocked { key, at: if exact { at } else { u64::MAX } }
 			});
+			vp.held_write =
+				matches!(blocked, Some(super::proc::Blocked { key: WaitKey::Write { .. }, .. }));
 			vp.blocked = blocked;
 			for r in p.runs {
 				vp.runs.push_back(Run {
@@ -1128,8 +1144,8 @@ impl Shell {
 					started:           r.started,
 					exit_trap_started: r.exit_trap_started,
 					callout:           r.callout,
-					too_long_to_host:  r.too_long_to_host,
-					refusals_to_host:  r.refusals_to_host,
+					too_long_to_host:  false,
+					refusals_to_host:  false,
 				});
 			}
 			report.runs += vp.runs.len() as u32;
@@ -1382,8 +1398,6 @@ fn run_image(r: &Run) -> RunImage {
 		started:           r.started,
 		exit_trap_started: r.exit_trap_started,
 		callout:           r.callout,
-		too_long_to_host:  r.too_long_to_host,
-		refusals_to_host:  r.refusals_to_host,
 	}
 }
 
@@ -1599,7 +1613,17 @@ mod tests {
 	use std::task::{Context, Poll, Waker};
 
 	use super::{FRAMES_VERSION, FdImager, FdRebuild, Header, IR_VERSION, MAGIC, check};
-	use crate::bash::{engine::Engine, error::Incompatibility, fd::FdRef, mem::MemObj};
+	use crate::{
+		bash::{
+			Budget, Cx, Engine, EngineConfig, Incompatibility, MemStore, RestoreError, RestoreOpts,
+			Script, Shell, StateStore, Step, fd::FdRef, mem::MemObj, store::BlobSlot,
+		},
+		testkit::{
+			FakeHost,
+			fault::skeleton_init,
+			run::{Stop, advance},
+		},
+	};
 
 	/// A blob of this IR but another frames layout is refused as another
 	/// build's; one of another IR names both versions.
@@ -1618,6 +1642,104 @@ mod tests {
 			check(&header(IR_VERSION - 1, FRAMES_VERSION)),
 			Err(Incompatibility::IrVersion { found: IR_VERSION - 1, expected: IR_VERSION })
 		);
+	}
+
+	#[test]
+	fn a_saved_run_keeps_only_its_callout_flag() {
+		let engine = Engine::new(EngineConfig::default());
+		let mut host = FakeHost::new();
+		let mut store = MemStore::new();
+		let mut shell =
+			Shell::create(&engine, &mut Cx { host: &mut host, store: &mut store }, skeleton_init(&[]))
+				.unwrap();
+		let id = shell.submit(Script {
+			too_long_to_host: true,
+			refusals_to_host: true,
+			..Script::command(&b"trap 'echo debug' DEBUG; for i in 1 2 3; do echo $i; done"[..])
+		});
+		// No `Script` field sets it; only a callout's `ShellApi` subshell does.
+		shell.procs[0].runs[0].callout = true;
+		assert_eq!(
+			advance(&mut shell, &mut host, &mut store, id, Budget { max_ops: 4, max_ns: u64::MAX }),
+			Stop::Yield
+		);
+		let run = &shell.procs[0].runs[0];
+		assert!(run.started && run.callout && run.too_long_to_host && run.refusals_to_host);
+		shell.control().request_suspend();
+		let mut cx = Cx { host: &mut host, store: &mut store };
+		assert!(matches!(shell.step(&mut cx, Budget::default()), Step::SuspendReady));
+		shell.externalize(&mut cx).unwrap();
+		let saved = store.to_bytes();
+		let blob = store.get_blob(BlobSlot::Frames).unwrap();
+		let run = &mut shell.procs[0].runs[0];
+		run.too_long_to_host = false;
+		run.refusals_to_host = false;
+		shell
+			.externalize(&mut Cx { host: &mut host, store: &mut store })
+			.unwrap();
+		assert_eq!(store.get_blob(BlobSlot::Frames).unwrap(), blob);
+		drop(shell);
+		let mut store = MemStore::from_bytes(&saved).unwrap();
+		let engine = Engine::new(EngineConfig::default());
+		let (mut shell, report) = Shell::restore(
+			&engine,
+			&mut Cx { host: &mut host, store: &mut store },
+			RestoreOpts::default(),
+		)
+		.unwrap();
+		assert_eq!(report.runs, 1);
+		let run = &shell.procs[0].runs[0];
+		assert_eq!((run.callout, run.too_long_to_host, run.refusals_to_host), (true, false, false));
+		assert!(shell.procs[0].frames[0].flags.no_debug_trap());
+		assert_eq!(advance(&mut shell, &mut host, &mut store, id, Budget::default()), Stop::Done(0));
+		assert_eq!(host.stdout.bytes(), b"1\n2\n3\n");
+		assert!(host.stderr.bytes().is_empty());
+	}
+
+	fn header_only(frames: u32, build: [u8; 32]) -> Vec<u8> {
+		let header = Header { magic: MAGIC, ir: IR_VERSION, frames, build, runs: Vec::new() };
+		postcard::to_stdvec(&header).unwrap()
+	}
+
+	#[test]
+	fn restore_refuses_the_host_refusal_flags_layout_before_its_body() {
+		let engine = Engine::new(EngineConfig::default());
+		let mut host = FakeHost::new();
+		let mut store = MemStore::new();
+		let shell =
+			Shell::create(&engine, &mut Cx { host: &mut host, store: &mut store }, skeleton_init(&[]))
+				.unwrap();
+		drop(shell);
+		let mut hasher = blake3::Hasher::new();
+		hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+		hasher.update(&IR_VERSION.to_le_bytes());
+		hasher.update(&44u32.to_le_bytes());
+		let build_44 = *hasher.finalize().as_bytes();
+		let mut other_build = Engine::build_id();
+		other_build[0] ^= 1;
+		for bytes in [header_only(44, build_44), header_only(FRAMES_VERSION, other_build)] {
+			store.put_blob(BlobSlot::Frames, &bytes).unwrap();
+			let err = Shell::restore(
+				&engine,
+				&mut Cx { host: &mut host, store: &mut store },
+				RestoreOpts::default(),
+			)
+			.err();
+			assert!(
+				matches!(err, Some(RestoreError::Incompatible { why: Incompatibility::Build })),
+				"{err:?}"
+			);
+			assert_eq!(store.get_blob(BlobSlot::Frames).unwrap(), Some(bytes));
+		}
+		let bytes = header_only(FRAMES_VERSION, Engine::build_id());
+		store.put_blob(BlobSlot::Frames, &bytes).unwrap();
+		let err = Shell::restore(
+			&engine,
+			&mut Cx { host: &mut host, store: &mut store },
+			RestoreOpts::default(),
+		)
+		.err();
+		assert!(matches!(err, Some(RestoreError::Corrupt(_))), "{err:?}");
 	}
 
 	#[test]
@@ -1656,5 +1778,48 @@ mod tests {
 		assert!(r.poll_read(&mut cx, &mut buf).is_pending(), "the duplicate writer keeps it open");
 		drop(w2);
 		assert!(matches!(r.poll_read(&mut cx, &mut buf), Poll::Ready(Ok(0))), "then EOF");
+	}
+
+	/// The root's held `CHLD` runs ([`VprocRare::chld_held`]) survive a
+	/// snapshot and full frames restore, and a second one: the restore
+	/// keeps them in the root vproc, so the sync after it does not delete
+	/// their record.
+	///
+	/// [`VprocRare::chld_held`]: crate::bash::vm::proc::VprocRare::chld_held
+	#[test]
+	fn the_roots_held_chld_runs_survive_a_restore() {
+		use crate::{
+			bash::Script,
+			testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
+		};
+		let mut rig = Rig::new(FakeHost::default(), skeleton_init(&[]));
+		assert_eq!(rig.run(Script::command(b":".to_vec()), Fault::None), 0);
+		rig.shell().procs[0].set_chld_held(2);
+		for round in 1..=2 {
+			rig.snapshot();
+			assert_eq!(rig.shell().procs[0].chld_held(), 2, "after restore {round}");
+		}
+	}
+
+	/// The jobs that ended unreaped while a `CHLD` trap ran
+	/// ([`VprocRare::chld_unreaped`]) survive a snapshot and full frames
+	/// restore: a `wait` for one after it still reaps.
+	///
+	/// [`VprocRare::chld_unreaped`]: crate::bash::vm::proc::VprocRare::chld_unreaped
+	#[test]
+	fn the_jobs_a_chld_trap_left_unreaped_survive_a_restore() {
+		use crate::{
+			bash::{Script, Vpid},
+			testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
+		};
+		let mut rig = Rig::new(FakeHost::default(), skeleton_init(&[]));
+		assert_eq!(rig.run(Script::command(b":".to_vec()), Fault::None), 0);
+		let jobs = vec![Vpid(7), Vpid(9)];
+		rig.shell().procs[0]
+			.rare_mut()
+			.chld_unreaped
+			.clone_from(&jobs);
+		rig.snapshot();
+		assert_eq!(rig.shell().procs[0].rare().chld_unreaped, jobs);
 	}
 }

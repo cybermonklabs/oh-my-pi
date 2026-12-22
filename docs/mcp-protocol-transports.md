@@ -44,11 +44,11 @@ Declared in `src/mcp/host/contract.ts`; the host strips `omp/*` `_meta` keys bef
 | `omp/roots` | session → host | the session's roots, for a handshake-era server's `roots/list` |
 | `omp/credentials { requestId }` | host → session request | a handshake-era server refused to resume the stream of accepted request `requestId` with `401`/`403`; the session answers `{ headers }` with refreshed request headers or `{}` |
 
-A session uses the daemon's host only when the daemon advertises the `mcp` module version (`MCP_MODULE_VERSION`, now 2) the session was built with; any other version, older or newer, means the in-process host. `omp/credentials` arrived with version 2, so neither end ever receives a request it cannot answer.
+A session uses the daemon's host only when the daemon advertises the `mcp` module version (`MCP_MODULE_VERSION`, now 5) the session was built with; any other version, older or newer, means the in-process host. `omp/credentials` arrived with version 2, so neither end ever receives a request it cannot answer. Version 5 hosts never follow a redirect of a `tools/call` and report `requestSent`, so a session never uses an older host that could send a call again after it ran.
 
 ### Errors
 
-A server's JSON-RPC error passes through both hops with its code, message and data. Failures of the upstream itself (spawn failure, exit, HTTP status, timeout) are sent as JSON-RPC error `1001` whose `data` is an `MCPTransportError` field for field (`transport`, `stage`, `failure`, `retryable`, `code`, `data`, `traceId`, and the exit code and stderr tail when a process died); the link rebuilds the same error object. Tool diagnostics and retry classification therefore work as they did when transports lived in the session.
+A server's JSON-RPC error passes through both hops with its code, message and data. Failures of the upstream itself (spawn failure, exit, HTTP status, timeout) are sent as JSON-RPC error `1001` whose `data` is an `MCPTransportError` field for field (`transport`, `stage`, `failure`, `retryable`, `requestSent`, `code`, `data`, `traceId`, and the exit code and stderr tail when a process died); the link rebuilds the same error object. A server error that failed the upstream's start, such as a refused `initialize`, travels in that envelope too, as `rpc` with `requestSent: false`, because the request never reached the server. Tool diagnostics and retry classification therefore work as they did when transports lived in the session.
 
 ### Deadlines, progress, abort
 
@@ -114,15 +114,15 @@ A resume GET refused with `401`/`403` is the one place an upstream asks for cred
 
 A shared fetch that obtains fresh resume credentials stops accepting new waiters and does not cache its result under the old unit's identity. Its existing waiters still receive the result of the request they already shared.
 
-The session uses the same credential hook and shared refresh as below. It answers only for a request still pending on the asking attachment. When credentials arrive, the link checks which requests still wait, regardless of which request started the refresh. While an accepted request waits to resume, the link moves later work to the refreshed identity without failing in-flight requests. An ordinary refused request sharing that refresh is sent again on the new attachment. Existing requests finish on their old attachment within their original deadlines; its subscriptions end as on any re-attach, and it closes after its last request settles.
+The session uses the same credential hook and shared refresh as below. It answers only for a request still pending on the asking attachment. When credentials arrive, the link checks which requests still wait, regardless of which request started the refresh. While an accepted request waits to resume, the link moves later work to the refreshed identity without failing in-flight requests. An ordinary refused request sharing that refresh, other than a tool call, is sent again on the new attachment. Existing requests finish on their old attachment within their original deadlines; its subscriptions end as on any re-attach, and it closes after its last request settles.
 
 If no accepted request still waits to resume, a refresh that an ordinary refused request joined retargets as before, even if that request gave up meanwhile. Only credentials that resumed requests alone asked for are dropped when all of them settled first; they are never sent for a request that already settled.
 
-Both modes: generated headers win over configured ones case-insensitively; origin-locked headers are dropped on cross-origin redirects; headers a session answered for a resume pass the same policy. A non-OK response becomes `HTTP <status>: <text>` with `WWW-Authenticate` and `Mcp-Auth-Server` hints appended. The transport never refreshes the credentials of a refused POST: on `401`/`403` the session's refresh hook resolves new headers, the link retargets to that identity, and the request is retried once.
+Both modes: generated headers win over configured ones case-insensitively; origin-locked headers are dropped on cross-origin redirects; headers a session answered for a resume pass the same policy. A non-OK response becomes `HTTP <status>: <text>` with `WWW-Authenticate` and `Mcp-Auth-Server` hints appended. The transport never refreshes the credentials of a refused POST: on `401`/`403` the session's refresh hook resolves new headers and the link retargets to that identity; a request other than a tool call is retried once, and a tool call fails with an unknown outcome. A `tools/call` POST never follows a redirect: the redirect fails the call, which may have run where it was sent. A successful request that followed a same-origin redirect moves later requests to its target; an `initialize` redirected to another origin is refused. Every failure carries `requestSent`, false only when the request provably never left: not connected, an upstream the host could not start, or a connection that could not be opened (`ECONNREFUSED`, `ENOTFOUND` and the like) before a `tools/call` was written.
 
 ### Legacy HTTP+SSE (`host/sse-upstream.ts`)
 
-Revision 2024-11-05: GET the configured URL, read the `endpoint` event (same origin required), POST JSON-RPC there, receive responses on the stream. Stream loss fails accepted requests as non-retryable.
+Revision 2024-11-05: GET the configured URL, read the `endpoint` event (same origin required), POST JSON-RPC there, receive responses on the stream. Stream loss fails accepted requests as non-retryable. POSTs follow the redirect, endpoint and `requestSent` rules of Streamable HTTP above.
 
 ## Legacy adapter
 
@@ -143,7 +143,8 @@ Server requests are answered in the adapter: `ping` with `{}`, `roots/list` with
 
 ## Who retries what
 
-- **Upstream transports**: nothing.
-- **Host unit**: starts a stopped or crashed server on the next request, subject to the crash guard.
-- **Link**: one retry after a credential refresh on `401`/`403`.
-- **Tool bridge**: one reconnect and retry for failures marked retryable; never for a request that may have reached the server.
+- **Upstream transports**: nothing, except that a modern HTTP peer sends a `tools/call` refused with `HeaderMismatch` (`-32020`) once more after it fetches the tool list again. The protocol defines that refusal as coming before the tool runs.
+- **Host unit**: starts a stopped or crashed server on the next request, subject to the crash guard. A request that fails before it reaches the upstream (a start that failed, a wait for the tool's schema) is reported with `requestSent: false`.
+- **Link**: after a credential refresh on `401`/`403`, retries a request other than `tools/call` once; a refused `tools/call` fails and the refreshed credentials serve the next call. A request that fails before it is written to the tunnel is reported with `requestSent: false`.
+- **Manager**: retries a remote server whose first connection failed after that attempt left out a header because its `!command` returned no value: after 15 s, then doubling up to 5 minutes, until it connects, is disconnected or is reconfigured; each retry runs the header commands again. Aborted attempts, stdio and other first-connection failures get no retry.
+- **Tool bridge**: one reconnect and retry only for a failure with `requestSent: false`; any other failure of a sent call reports an unknown outcome (`mcpOutcome: "unknown"`).

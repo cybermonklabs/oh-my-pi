@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="2" assertions="1" failures="1" skipped="0" time="0.046922018">
+  <testsuite name="case.test.ts" file="case.test.ts" tests="2" assertions="1" failures="1" skipped="0" time="0.004245906" hostname="sami-devbox">
+    <testcase name="streams the rows" classname="" time="0.00072" file="case.test.ts" line="3" assertions="0">
+      <failure type="AbortError" message="The operation was aborted.">AbortError: The operation was aborted.&#10;      at case.test.ts:6&#10;</failure>
+    </testcase>
+    <testcase name="passes plain" classname="" time="0.000057" file="case.test.ts" line="10" assertions="1" />
+  </testsuite>
+</testsuites>

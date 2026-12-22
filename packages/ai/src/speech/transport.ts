@@ -3,6 +3,7 @@ import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { requestBaseUrl } from "../utils/request-base-url";
 import { SPEECH_FORMAT_MIME_TYPES, type SpeechFormat, type SpeechOptions, type SpeechResult } from "./types";
 
 const SPEECH_TIMEOUT_MS = 60_000;
@@ -34,7 +35,8 @@ function jsonBodyError(label: string, text: string, headers: Headers): SpeechApi
 	return new SpeechApiError(
 		`${label} speech API returned an error body: ${detail.slice(0, 300)}`,
 		status ?? UNREPORTED_ERROR_BODY_STATUS,
-		{ headers },
+		// The numeric code is the status above; the body's machine code goes through the shared body reader.
+		{ headers, code: AIError.responseErrorCode(body) },
 	);
 }
 
@@ -48,12 +50,13 @@ export async function postSpeechRequest(
 	const timeoutSignal = AbortSignal.timeout(SPEECH_TIMEOUT_MS);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
 	const fetchImpl = options.fetch ?? fetch;
+	const url = `${requestBaseUrl(model)}${path}`;
 	const label = `${model.provider}/${model.id}`;
 	const audio = await withAuth(
 		options.apiKey,
 		async key => {
 			const configuredHeaders = model.resolveHeaders ? await model.resolveHeaders(signal) : model.headers;
-			const response = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}${path}`, {
+			const response = await fetchImpl(url, {
 				method: "POST",
 				headers: {
 					...configuredHeaders,
@@ -69,9 +72,8 @@ export async function postSpeechRequest(
 				throw new SpeechApiError(
 					`${label} speech API failed (${response.status}): ${detail.slice(0, 300)}`,
 					response.status,
-					{
-						headers: response.headers,
-					},
+					// The body's code (`cyber_policy`, say) travels on the error, also when the text above is cut.
+					{ headers: response.headers, code: AIError.responseErrorCode(detail) },
 				);
 			}
 			if (response.headers.get("content-type")?.includes("json")) {

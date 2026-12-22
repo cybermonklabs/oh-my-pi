@@ -8,6 +8,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { sessionReducerReader } from "./helpers/session-reducer-reader";
 
 // Mnemopi is lazy-loaded at runtime; preload it for synchronous state construction.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
@@ -27,6 +28,17 @@ function startSession(overrides: Record<string, unknown>): { state: MnemopiSessi
 		"mnemopi.llmMode": "none",
 		...overrides,
 	});
+	// Reducer reads go through `getEntries`, so a test that stubs it gives the reducers the same entries. A retain
+	// records its cursor as a custom entry, which this double does not keep.
+	const sessionManager = {
+		getEntries: (): unknown[] => [],
+		getCwd: () => dir.path(),
+		appendCustomEntry: () => "",
+	};
+	Object.assign(
+		sessionManager,
+		sessionReducerReader(() => sessionManager.getEntries()),
+	);
 	const state = new MnemopiSessionState({
 		sessionId: SESSION_ID,
 		config: loadMnemopiConfig(settings, dir.path()),
@@ -37,7 +49,7 @@ function startSession(overrides: Record<string, unknown>): { state: MnemopiSessi
 				getApiKeyForProvider: async () => undefined,
 				resolver: () => async () => undefined,
 			} as never,
-			sessionManager: { getEntries: () => [], getCwd: () => dir.path() } as never,
+			sessionManager: sessionManager as never,
 			emitNotice: () => {},
 			getHindsightSessionState: () => undefined,
 			subscribe: () => () => {},

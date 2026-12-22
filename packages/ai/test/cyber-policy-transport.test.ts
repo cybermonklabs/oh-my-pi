@@ -20,6 +20,8 @@ import { mockFetch } from "./helpers/fetch-mock";
 const SENTENCE = "This content was flagged for possible cybersecurity risk.";
 /** The model a transport request is for: `postOpenAIStream` reads the model-call guards before each resend. */
 const MODEL = createMockModel({ id: "gpt-5.5", handler: { content: [] } });
+/** The reason a test guard gives when it refuses a call. */
+const HELD = "held: the route is cooling";
 
 beforeEach(() => {
 	vi.spyOn(piUtils, "getInstallId").mockReturnValue("00000000-0000-4000-8000-000000000001");
@@ -182,15 +184,15 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 		expect(error).toBeInstanceOf(AIError.ProviderHttpError);
 	});
 
-	// The model-call guards are read again before each transport resend: a hold that began while the first
-	// attempt was out (here, during its 503) holds the resend, and its error leaves unretried and unwrapped.
+	// The model-call guards are read again before each transport resend: a guard that starts refusing while the
+	// first attempt was out (here, during its 503) holds the resend, and its error leaves unretried and unwrapped.
 	it.each([
-		["holds the resend of an ordinary 503 when a hold begins meanwhile", true, 1],
-		["resends an ordinary 503 when no hold begins (control)", false, 3],
+		["holds the resend of an ordinary 503 when a guard starts refusing meanwhile", true, 1],
+		["resends an ordinary 503 when no guard refuses (control)", false, 3],
 	])("%s", async (_label, holdDuringAttempt, expected) => {
 		let attempts = 0;
 		let held = false;
-		const removeGuard = addModelCallGuard({ refuse: () => (held ? "held: cyber_policy" : undefined) });
+		const removeGuard = addModelCallGuard({ refuse: () => (held ? HELD : undefined) });
 		const fetch = mockFetch(() => {
 			attempts++;
 			held = holdDuringAttempt;
@@ -222,7 +224,7 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 	});
 
 	// A native judgment retries 408, 429 and 5xx inside one guarded call; a refusal a gateway relays as a 503
-	// ends it at once, so the guard around `judge` records it after one request.
+	// ends it at once, after one request.
 	it.each([
 		["a refusal relayed as a 503", { error: { code: "cyber_policy", message: SENTENCE } }, 1],
 		["an ordinary 503", { error: { type: "server_error", message: "upstream unavailable" } }, 3],
@@ -253,14 +255,14 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 		expect(error).toBeInstanceOf(Error);
 	});
 
-	// A Codex request retries a 429 after a backoff. A hold that begins while the first attempt is out (another
-	// call of the tree meets a refusal) holds the retry: the tree's content is not sent again.
+	// A Codex request retries a 429 after a backoff. A guard that starts refusing during the backoff (another
+	// session cools the route) holds the retry.
 	it.each([
-		["holds the retry of a Codex 429 when a hold begins during its backoff", true, 1],
-		["retries a Codex 429 when no hold begins (control)", false, 2],
+		["holds the retry of a Codex 429 when a guard starts refusing during its backoff", true, 1],
+		["retries a Codex 429 when no guard refuses (control)", false, 2],
 	])("%s", async (_label, holdDuringBackoff, expected) => {
 		let held = false;
-		const removeGuard = addModelCallGuard({ refuse: () => (held ? "held: cyber_policy" : undefined) });
+		const removeGuard = addModelCallGuard({ refuse: () => (held ? HELD : undefined) });
 		const { requests, fetch } = codexFetch(() => {
 			held = holdDuringBackoff;
 			return new Response(
@@ -284,12 +286,12 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 		}
 	});
 
-	// A native judgment retries an ordinary 503 inside one guarded call; a hold that begins while the first
-	// attempt is out holds the retry. The ordinary 503 above, with no hold, is sent three times (the control).
-	it("holds a native judgment's retry when a hold begins during its backoff", async () => {
+	// A native judgment retries an ordinary 503 inside one guarded call; a guard that starts refusing while the
+	// first attempt is out holds the retry. The ordinary 503 above, with no guard refusing, is sent three times.
+	it("holds a native judgment's retry when a guard starts refusing during its backoff", async () => {
 		let attempts = 0;
 		let held = false;
-		const removeGuard = addModelCallGuard({ refuse: () => (held ? "held: cyber_policy" : undefined) });
+		const removeGuard = addModelCallGuard({ refuse: () => (held ? HELD : undefined) });
 		const judge = new NativeJudge({
 			api: "typesafe",
 			provider: "typesafe",
@@ -321,19 +323,19 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 	});
 
 	// A replay-safe stream retry sends the whole request again after a wait (here, after an empty completion).
-	// A hold that begins during that wait holds the retry: one request, and the call ends on the held error.
+	// A guard that starts refusing during that wait holds the retry: one request, and the call ends on its error.
 	describe("a replay-safe stream retry", () => {
 		const MOCK_API_SOURCE = "test/cyber-policy-transport";
 		beforeEach(() => registerMockApi(MOCK_API_SOURCE));
 		afterEach(() => unregisterCustomApis(MOCK_API_SOURCE));
 
 		it.each([
-			["holds the retry of an empty completion when a hold begins during its wait", true, 1],
-			["retries an empty completion when no hold begins (control)", false, 3],
+			["holds the retry of an empty completion when a guard starts refusing during its wait", true, 1],
+			["retries an empty completion when no guard refuses (control)", false, 3],
 		])("%s", async (_label, holdDuringWait, expected) => {
 			const empty = createMockModel({ id: "gpt-5.5", handler: { content: [] } });
 			let held = false;
-			const removeGuard = addModelCallGuard({ refuse: () => (held ? "held: cyber_policy" : undefined) });
+			const removeGuard = addModelCallGuard({ refuse: () => (held ? HELD : undefined) });
 			try {
 				const result = await withReplaySafeStreamRetry(
 					empty,
@@ -349,7 +351,7 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 				).result();
 
 				expect(empty.calls).toHaveLength(expected);
-				if (holdDuringWait) expect(result.errorMessage).toContain("held: cyber_policy");
+				if (holdDuringWait) expect(result.errorMessage).toContain(HELD);
 			} finally {
 				removeGuard();
 			}

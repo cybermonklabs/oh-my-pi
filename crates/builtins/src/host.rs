@@ -947,6 +947,8 @@ pub(crate) fn process_umask() -> u32 {
 mod umask_tests {
 	use std::cell::Cell;
 
+	use super::{GLIBC_SIGNALS, raw_mask};
+
 	thread_local! {
 		/// The processes this thread forked while [`forks_while`] watched it.
 		static FORKS: Cell<Option<usize>> = const { Cell::new(None) };
@@ -1031,23 +1033,6 @@ mod umask_tests {
 		assert_eq!(forks, 0, "the read forked a process");
 		assert!(mask.is_some(), "no mask read");
 		assert_eq!(mask, super::umask_without_fork(), "the read and the clone route disagree");
-	}
-
-	/// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
-	const GLIBC_SIGNALS: u64 = (1 << (32 - 1)) | (1 << (33 - 1));
-
-	/// Change the calling thread's mask by `how` with `set` through the system
-	/// call, which takes glibc's signals 32 and 33 too (`pthread_sigmask`
-	/// leaves them out); the mask it had, as the kernel holds it. `SIG_BLOCK`
-	/// with an empty set only reads it.
-	fn raw_mask(how: libc::c_int, set: u64) -> u64 {
-		let mut old = 0u64;
-		// SAFETY: the kernel's 64-signal sets, valid for the call.
-		let rc = unsafe {
-			libc::syscall(libc::SYS_rt_sigprocmask, how, &raw const set, &raw mut old, size_of::<u64>())
-		};
-		assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
-		old
 	}
 
 	/// Failure mode: the clone read of the mask puts the thread's signal mask
@@ -1627,7 +1612,7 @@ impl Host {
 	/// - Any other shell failure (bad working directory, redirection error).
 	pub fn run_command(&mut self, command: ShellCommand) -> io::Result<CommandStatus> {
 		let (requests, request, response) = self.enqueue(command, false)?;
-		requests.send(request).map_err(|_| cancelled_command())?;
+		send_request(&requests, request)?;
 		response.recv().map_err(|_| cancelled_command())?
 	}
 
@@ -1652,8 +1637,14 @@ impl Host {
 			return Err(cancelled_command());
 		};
 		let (id, done) = (finished.id, link.finished.1.clone());
-		requests.send(request).map_err(|_| cancelled_command())?;
-		Ok(RunningCommand { response, id, done })
+		send_request(&requests, request)?;
+		Ok(RunningCommand {
+			response,
+			id,
+			done,
+			#[cfg(test)]
+			waiting: link.waiting.clone(),
+		})
 	}
 
 	/// Async twin of [`Host::run_command`]; the adapter keeps serving command
@@ -1674,7 +1665,7 @@ impl Host {
 	pub async fn spawn_command_async(&mut self, command: ShellCommand) -> io::Result<RunningCommandAsync> {
 		let _ = self.drain_output(true).await;
 		let (requests, request, response) = self.enqueue(command, false)?;
-		requests.send_async(request).await.map_err(|_| cancelled_command())?;
+		send_request(&requests, request)?;
 		Ok(RunningCommandAsync { response })
 	}
 
@@ -1685,7 +1676,11 @@ impl Host {
 		&mut self,
 		mut command: ShellCommand,
 		tracked: bool,
-	) -> io::Result<(flume::Sender<CommandRequest>, CommandRequest, flume::Receiver<io::Result<CommandStatus>>)> {
+	) -> io::Result<(
+		flume::WeakSender<CommandRequest>,
+		CommandRequest,
+		flume::Receiver<io::Result<CommandStatus>>,
+	)> {
 		let Some(link) = self.commands.as_mut() else {
 			return Err(io::Error::new(
 				io::ErrorKind::Unsupported,
@@ -1701,9 +1696,23 @@ impl Host {
 	}
 }
 
+/// Sends `request` into the adapter's queue ([`Requests`]); fails with
+/// [`cancelled_command`] once the adapter has stopped serving. The strong
+/// sender lives for the send alone: kept, it would keep the queue, and a
+/// request in it, past the adapter's end.
+fn send_request(
+	requests: &flume::WeakSender<CommandRequest>,
+	request: CommandRequest,
+) -> io::Result<()> {
+	let requests = requests.upgrade().ok_or_else(cancelled_command)?;
+	requests.send(request).map_err(|_| cancelled_command())
+}
+
 /// A host's end of the adapter's command requests ([`Host::run_command`]).
 struct CommandLink {
-	requests: flume::Sender<CommandRequest>,
+	/// The adapter's queue, held weakly: the adapter owns it ([`Requests`]),
+	/// so the requests still in it go when the adapter stops serving.
+	requests: flume::WeakSender<CommandRequest>,
 	/// The ids of the commands started with [`Host::spawn_command`] whose
 	/// reply is in (or will never come), in the order they finished: what
 	/// [`RunningCommand::try_wait_any`] reads instead of asking every
@@ -1711,11 +1720,28 @@ struct CommandLink {
 	finished: (flume::Sender<u64>, flume::Receiver<u64>),
 	/// The id of the next command started.
 	next:     u64,
+	/// Test-only: what each command started calls before the utility waits
+	/// for it ([`Host::on_command_wait`]).
+	#[cfg(test)]
+	waiting:  Option<WaitHook>,
+	/// Test-only: the queue's one strong sender where no adapter owns the
+	/// queue ([`Host::queue_commands`]): the host's sends upgrade while the
+	/// host lives, and dropping the host ends [`CommandQueue::answer_all`].
+	#[cfg(test)]
+	_open:    Option<flume::Sender<CommandRequest>>,
 }
 
 impl CommandLink {
-	fn new(requests: flume::Sender<CommandRequest>) -> Self {
-		Self { requests, finished: flume::unbounded(), next: 0 }
+	fn new(requests: flume::WeakSender<CommandRequest>) -> Self {
+		Self {
+			requests,
+			finished: flume::unbounded(),
+			next: 0,
+			#[cfg(test)]
+			waiting: None,
+			#[cfg(test)]
+			_open: None,
+		}
 	}
 
 	/// The [`Finished`] of the next command started.
@@ -1726,9 +1752,88 @@ impl CommandLink {
 	}
 }
 
+/// Test-only: the commands a test host starts ([`Host::queue_commands`]),
+/// for the test to answer in place of the adapter: an answer is the
+/// command's reply, and only then does the command count as finished, as
+/// in the adapter's `drive`.
+#[cfg(test)]
+pub(crate) struct CommandQueue(flume::Receiver<CommandRequest>);
+
+#[cfg(test)]
+impl CommandQueue {
+	/// Answers the oldest command started and not answered yet, if one is
+	/// waiting: `None` when none is. Returns its command line.
+	pub(crate) fn answer_next(
+		&self,
+		answer: impl FnOnce(&[OsString]) -> io::Result<CommandStatus>,
+	) -> Option<Vec<OsString>> {
+		self
+			.0
+			.try_recv()
+			.ok()
+			.map(|request| answer_request(request, answer))
+	}
+
+	/// Answers every command still waiting or started later, on a thread of
+	/// its own, and sends each one's command line to `served` once answered.
+	/// The thread ends once the host is dropped.
+	pub(crate) fn answer_all(
+		self,
+		mut answer: impl FnMut(&[OsString]) -> io::Result<CommandStatus> + Send + 'static,
+		served: flume::Sender<Vec<OsString>>,
+	) -> std::thread::JoinHandle<()> {
+		std::thread::spawn(move || {
+			for request in &self.0 {
+				let _ = served.send(answer_request(request, &mut answer));
+			}
+		})
+	}
+}
+
+/// Sends `request` its reply from `answer`, then marks it finished.
+#[cfg(test)]
+fn answer_request(
+	request: CommandRequest,
+	answer: impl FnOnce(&[OsString]) -> io::Result<CommandStatus>,
+) -> Vec<OsString> {
+	let CommandRequest { command, reply, finished } = request;
+	let argv = command.args().to_vec();
+	let _ = reply.send(answer(&argv));
+	drop(finished);
+	argv
+}
+
+/// Test-only: what [`RunningCommand::wait_any`] calls before it waits
+/// ([`Host::on_command_wait`]).
+#[cfg(test)]
+type WaitHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+impl Host {
+	/// Sends the commands this host starts ([`Host::spawn_command`],
+	/// [`Host::run_command`]) to the returned [`CommandQueue`] instead of an
+	/// adapter.
+	pub(crate) fn queue_commands(&mut self) -> CommandQueue {
+		let (open, queue) = flume::unbounded();
+		let mut link = CommandLink::new(open.downgrade());
+		link._open = Some(open);
+		self.commands = Some(link);
+		CommandQueue(queue)
+	}
+
+	/// Calls `waiting` on the utility's thread each time it is about to wait
+	/// for one of the commands it started ([`RunningCommand::wait_any`]),
+	/// before it waits: a test sees that the utility waits, and can answer a
+	/// command there so the wait ends. Set after [`Host::queue_commands`].
+	pub(crate) fn on_command_wait(&mut self, waiting: impl Fn() + Send + Sync + 'static) {
+		let link = self.commands.as_mut().expect("commands queued first");
+		link.waiting = Some(Arc::new(waiting));
+	}
+}
+
 /// Sends its command's id to its host's [`CommandLink::finished`] when
 /// dropped: after the adapter sent the command's reply, or with the
-/// adapter, which then never sends it.
+/// adapter's queue ([`Requests`]) or the adapter, which then never sends it.
 struct Finished {
 	id: u64,
 	to: flume::Sender<u64>,
@@ -1764,6 +1869,9 @@ pub(crate) struct RunningCommand {
 	/// Its id in its host's [`CommandLink::finished`], and that channel.
 	id:       u64,
 	done:     flume::Receiver<u64>,
+	/// Test-only: the host's [`CommandLink::waiting`].
+	#[cfg(test)]
+	waiting:  Option<WaitHook>,
 }
 
 impl RunningCommand {
@@ -1815,6 +1923,10 @@ impl RunningCommand {
 	///
 	/// As for [`Host::run_command`], for the command that finished.
 	pub fn wait_any(running: &mut Vec<Self>) -> Option<(usize, io::Result<CommandStatus>)> {
+		#[cfg(test)]
+		if let Some(waiting) = running.first().and_then(|command| command.waiting.clone()) {
+			waiting();
+		}
 		loop {
 			let id = running.first()?.done.recv().ok()?;
 			if let Some(finished) = Self::take(running, id) {
@@ -2447,6 +2559,16 @@ pub trait CommandRunner: Send {
 	/// to start its program for a command that asks for that
 	/// ([`ShellCommand::refusal_is_error`]).
 	fn start(&mut self, command: ShellCommand) -> BoxFuture<'static, io::Result<CommandStatus>>;
+
+	/// A test hook: what the adapter calls once `command`'s reply has gone
+	/// out and the utility can take its end in (before its next start,
+	/// `xargs -P 0`); asked for just before [`CommandRunner::start`]. A test
+	/// waits for it to see that moment with no deadline. It runs inside the
+	/// adapter's loop, so it must return at once and never block. The
+	/// default asks for nothing, as every runner outside tests should.
+	fn on_finished(&mut self, _command: &ShellCommand) -> Option<Box<dyn FnOnce() + Send>> {
+		None
+	}
 }
 
 /// Buffered writer for a utility's output streams, with a flush policy
@@ -2464,7 +2586,7 @@ pub trait CommandRunner: Send {
 /// Construct via [`Host::stdout_writer`]; [`StreamWriter::line`] and
 /// [`StreamWriter::block`] force a policy. An async utility writes to
 /// [`StreamWriter::Async`] instead and asks the host when to deliver
-/// ([`Host::flush_output`], [`Host::sync_output`]).
+/// ([`Host::flush_output`], [`Host::pace_output`], [`Host::sync_output`]).
 pub(crate) enum StreamWriter {
 	/// Block-buffered: flushed when full, on drop, and on explicit `flush`.
 	Block(BufWriter<OpenFile>),
@@ -2863,17 +2985,44 @@ pub unsafe fn prefer_oom_kill() {
 #[cfg(all(test, target_os = "linux"))]
 const ALONE: &str = "OMP_BUILTINS_TEST_ALONE";
 
+/// Set in the process [`alone`] starts, to the file where its test says it
+/// skipped ([`say_skip`]).
+#[cfg(all(test, target_os = "linux"))]
+const ALONE_SKIPS: &str = "OMP_BUILTINS_TEST_ALONE_SKIPS";
+
 /// How long a test run alone ([`alone`]) may take before it is killed.
 #[cfg(all(test, target_os = "linux"))]
 const ALONE_FOR: Duration = Duration::from_secs(120);
+
+/// Says that the running test checked nothing, and why: `skipping: <why>`
+/// in its record, and, in a process [`alone`] started, in the file the test
+/// that started it reads back, which says it in its own record. libtest
+/// keeps a passing test's output to itself, so a skip said only there would
+/// reach no reader, and the summary would read a check that could not fail
+/// as a pass. Only this call says a skip there: the other output of the
+/// body stays in its process, whatever its words.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn say_skip(why: &str) {
+	use std::io::Write as _;
+
+	eprintln!("skipping: {why}");
+	if let Some(path) = std::env::var_os(ALONE_SKIPS) {
+		let mut skips = std::fs::OpenOptions::new()
+			.append(true)
+			.open(&path)
+			.unwrap_or_else(|e| panic!("open {path:?}, the file alone named: {e}"));
+		writeln!(skips, "{}", why.replace('\n', " ")).unwrap();
+	}
+}
 
 /// Run test `name` of module `module` (its `module_path!()`) again, alone,
 /// in a process of its own whose environment adds `env`, and fail where it
 /// fails there; true in that process, where the caller runs the test's
 /// body. A change of the process's state there (its OOM adjustment, its
 /// `PATH`) reaches no other test: under libtest (`cargo test`, Bazel) the
-/// tests share their process. The process is killed and reaped where it
-/// outlasts [`ALONE_FOR`], and ends with this one.
+/// tests share their process. A skip the body says there ([`say_skip`]) is
+/// said here too. The process is killed and reaped where it outlasts
+/// [`ALONE_FOR`], and ends with this one.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
 	use std::{
@@ -2887,11 +3036,15 @@ pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) 
 	}
 	// The test's path below the crate.
 	let module = module.split_once("::").map_or("", |(_, below)| below);
+	let skips = tempfile::NamedTempFile::new().unwrap();
 	let mut command = Command::new(std::env::current_exe().unwrap());
 	command
 		.arg("--exact")
 		.arg(format!("{module}::{name}"))
+		// The test may be one that runs only in a child process (#[ignore]).
+		.arg("--include-ignored")
 		.env(ALONE, "1")
+		.env(ALONE_SKIPS, skips.path())
 		.envs(env.iter().copied())
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
@@ -2942,32 +3095,59 @@ pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) 
 	let status = status.unwrap_or_else(|| panic!("the test alone ran past {ALONE_FOR:?}: {said}"));
 	assert!(status.success(), "the test alone failed: {said}");
 	assert!(said.contains("1 passed"), "the process ran no test: {said}");
+	// The body's skip is this test's skip: say it here, in this test's
+	// record.
+	for why in std::fs::read_to_string(skips.path()).unwrap().lines() {
+		eprintln!("skipping: {why}");
+	}
 	false
 }
 
 /// For test `name` of module `module` (its `module_path!()`): its OOM
 /// adjustment in a process of its own ([`alone`]), lowered there below 1000
-/// where it was 1000; `None` in the process that ran it there, and where
-/// the kernel keeps it at 1000 (a privileged writer set that as the
-/// minimum), so a test that reads 1000 in a child cannot tell whether the
-/// child's spawn set it. A test that a tool process of this build runs (a
+/// where it was 1000 ([`lowered_score`]); `None` in the process that ran it
+/// there, and where that gives no baseline, where the test skips and says
+/// why ([`say_skip`]). A test that a tool process of this build runs (a
 /// bash tool command) starts at 1000; the value of the test runner itself
 /// never changes.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn below_tool_score(module: &str, name: &str) -> Option<String> {
+	below_tool_score_at(module, name, std::path::Path::new("/proc/self/oom_score_adj"))
+}
+
+/// [`below_tool_score`], with the OOM adjustment read from `score`.
+#[cfg(all(test, target_os = "linux"))]
+fn below_tool_score_at(module: &str, name: &str, score: &std::path::Path) -> Option<String> {
 	if !alone(module, name, &[]) {
 		return None;
 	}
-	let score = "/proc/self/oom_score_adj";
-	if std::fs::read_to_string(score).ok()?.trim() == "1000" {
+	match lowered_score(score) {
+		Ok(baseline) => Some(baseline),
+		Err(why) => {
+			say_skip(&why);
+			None
+		},
+	}
+}
+
+/// The OOM adjustment in `score`, lowered from 1000 to 999 where it was
+/// 1000, as read back; `Err` with the reason to skip where it stays at 1000
+/// (the kernel keeps it there: a privileged writer set that as the
+/// minimum), so a test that reads 1000 in a child cannot tell whether the
+/// child's spawn set it, and where the file cannot be read.
+#[cfg(all(test, target_os = "linux"))]
+fn lowered_score(score: &std::path::Path) -> Result<String, String> {
+	let read = || {
+		std::fs::read_to_string(score).map_err(|e| format!("the OOM adjustment in {score:?} cannot be read: {e}"))
+	};
+	if read()?.trim() == "1000" {
 		let _ = std::fs::write(score, "999");
 	}
-	let baseline = std::fs::read_to_string(score).ok()?;
+	let baseline = read()?;
 	if baseline.trim() == "1000" {
-		eprintln!("skipping: this process's OOM adjustment cannot go below 1000");
-		return None;
+		return Err("this process's OOM adjustment cannot go below 1000".to_owned());
 	}
-	Some(baseline)
+	Ok(baseline)
 }
 
 impl ChildEnv {
@@ -3531,9 +3711,11 @@ pub(crate) async fn run_utility<U: Utility>(invocation: Invocation) -> i32 {
 	});
 
 	// Respect shell abort/`timeout`. On cancel `drive` sets the host's cancel
-	// flag, which makes a blocked stdin read return EOF, and drops the runner,
-	// which fails any later `spawn_command`; the utility unwinds cleanly
-	// (flushing what it already produced) and the blocking task completes.
+	// flag, which makes a blocked stdin read fail as cancelled, and drops the
+	// runner and the queue of requests ([`Requests`]): a later `spawn_command`
+	// fails, and a command still queued never starts and its wait ends. The
+	// utility unwinds cleanly (flushing what it already produced) and the
+	// blocking task completes.
 	// The blocking thread cannot be dropped, so it is always awaited: no
 	// detached thread keeps writing to the builtin's descriptors.
 	drive(spec, cancel, cancel_flag, commands, async { handle.await.ok() }, false).await
@@ -3556,7 +3738,28 @@ pub(crate) async fn run_async_utility<U: AsyncUtility>(invocation: Invocation) -
 }
 
 /// The runner serving a utility's command requests, and the requests.
-type Commands = (Box<dyn CommandRunner>, flume::Receiver<CommandRequest>);
+type Commands = (Box<dyn CommandRunner>, Requests);
+
+/// The queue of a utility's command requests, which the adapter owns: the
+/// host only holds a weak sender ([`CommandLink::requests`]), so dropping
+/// this (the run was cancelled, or its task aborted) drops every request
+/// still in it. Each takes its reply and its [`Finished`] along, which ends
+/// the utility's wait for it as [`cancelled_command`]; its command never
+/// starts. A queue the host kept open would hold them, and that wait, for
+/// good.
+struct Requests {
+	queue: flume::Receiver<CommandRequest>,
+	/// The queue's only strong sender: the host's sends upgrade from it.
+	_open: flume::Sender<CommandRequest>,
+}
+
+#[cfg(test)]
+impl Requests {
+	/// Whether no request waits to be served.
+	fn is_empty(&self) -> bool {
+		self.queue.is_empty()
+	}
+}
 
 /// A utility ready to run: parsed arguments, its host, and the adapter's
 /// cancellation and command-serving state.
@@ -3603,9 +3806,9 @@ fn prepare<P: clap::Parser>(invocation: Invocation, spec: Spec) -> Result<Prepar
 	let cancel_flag = host.cancel_flag();
 	let cancel_on_drop = CancelOnDrop(Arc::clone(&cancel_flag));
 	let commands = runner.map(|runner| {
-		let (sender, requests) = flume::unbounded();
-		host.commands = Some(CommandLink::new(sender));
-		(runner, requests)
+		let (open, queue) = flume::unbounded();
+		host.commands = Some(CommandLink::new(open.downgrade()));
+		(runner, Requests { queue, _open: open })
 	});
 	Ok(Prepared { parsed, host, commands, cancel, cancel_flag, _cancel_on_drop: cancel_on_drop })
 }
@@ -3640,6 +3843,8 @@ async fn drive(
 			biased;
 			() = &mut cancelled => {
 				cancel_flag.store(true, Ordering::Relaxed);
+				// Nothing more starts, and each request still queued goes
+				// unanswered, which ends the utility's wait for it.
 				drop(commands.take());
 				if abandon && !spec.owns_cancellation {
 					drain(&mut running).await;
@@ -3657,16 +3862,20 @@ async fn drive(
 				let interrupted = cancel.as_ref().is_some_and(CancellationToken::is_cancelled);
 				break final_status(spec.owns_cancellation, interrupted, result);
 			},
-			Some(request) = next_request(commands.as_ref().map(|(_, requests)| requests)) => {
+			Some(request) = next_request(commands.as_ref().map(|(_, requests)| &requests.queue)) => {
 				if let Some((runner, _)) = commands.as_mut() {
 					// The answer goes nowhere once the utility stopped waiting
 					// (it was cancelled); the command still runs to its end.
 					let CommandRequest { command, reply, finished } = request;
+					let on_finished = runner.on_finished(&command);
 					let started = runner.start(command);
 					running.push(async move {
 						let _ = reply.send(started.await);
 						// After the reply: whoever reads the id finds it in.
 						drop(finished);
+						if let Some(on_finished) = on_finished {
+							on_finished();
+						}
 					});
 				}
 			},
@@ -3698,8 +3907,8 @@ async fn drain<F: Future>(running: &mut FuturesUnordered<F>) {
 	while running.next().await.is_some() {}
 }
 
-/// The next [`Host::spawn_command`] request, or `None` once the utility has
-/// dropped its host (or never had a runner).
+/// The next [`Host::spawn_command`] request; `None` only without a runner,
+/// since the adapter keeps its queue open ([`Requests`]).
 async fn next_request(requests: Option<&flume::Receiver<CommandRequest>>) -> Option<CommandRequest> {
 	match requests {
 		Some(requests) => requests.recv_async().await.ok(),
@@ -4313,15 +4522,178 @@ mod testing {
 		super::tool_process(command, None, super::ToolEnv::Cleared).output()
 	}
 
-	/// An executable file `name` in `dir` holding `body`.
-	#[cfg(target_os = "linux")]
-	pub(crate) fn executable(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
-		use std::os::unix::fs::PermissionsExt as _;
+	/// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	pub(crate) const GLIBC_SIGNALS: u64 = (1 << (32 - 1)) | (1 << (33 - 1));
 
-		let file = dir.join(name);
-		std::fs::write(&file, body).unwrap();
-		std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-		file
+	/// Change the calling thread's mask by `how` with `set` through the system
+	/// call, which takes glibc's signals 32 and 33 too (`pthread_sigmask`
+	/// leaves them out); the mask it had, as the kernel holds it. `SIG_BLOCK`
+	/// with an empty set only reads it.
+	///
+	/// `set` and the result use bit `n - 1` for signal `n`. The kernel uses
+	/// native `unsigned long` words, not a native `u64`: on 32-bit
+	/// big-endian machines such as powerpc, a `u64` puts the high word
+	/// first. Pack and unpack the words in signal-number order so signals
+	/// 32 and 33 cannot become 64 and 1.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	pub(crate) fn raw_mask(how: libc::c_int, set: u64) -> u64 {
+		const WIDE: usize = libc::c_ulong::BITS as usize;
+		const WORDS: usize = 64 / WIDE;
+		let mut new: [libc::c_ulong; WORDS] = [0; WORDS];
+		for (word, value) in new.iter_mut().enumerate() {
+			*value = (set >> (word * WIDE)) as libc::c_ulong;
+		}
+		let mut old: [libc::c_ulong; WORDS] = [0; WORDS];
+		// SAFETY: the kernel's 64-signal sets, valid for the call.
+		let rc = unsafe {
+			libc::syscall(libc::SYS_rt_sigprocmask, how, new.as_ptr(), old.as_mut_ptr(), size_of_val(&new))
+		};
+		assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+		let mut mask = 0;
+		for (word, value) in old.into_iter().enumerate() {
+			mask |= (value as u64) << (word * WIDE);
+		}
+		mask
+	}
+
+	/// The fixture of [`a_skip_in_the_process_run_alone_is_said_by_its_test`]:
+	/// a test whose body, run alone, prints an ordinary line that starts
+	/// like a skip, and then skips.
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "run as a child process by a_skip_in_the_process_run_alone_is_said_by_its_test"]
+	fn a_body_that_skips_alone() {
+		if !super::alone(module_path!(), "a_body_that_skips_alone", &[]) {
+			return;
+		}
+		println!("skipped: this line is the body's own output, not a skip");
+		println!("skipping: this line is the body's own output, not a skip");
+		super::say_skip("this fixture's body checks no property");
+	}
+
+	/// Failure mode: a test whose body skips in the process
+	/// [`super::alone`] ran it in passes in silence, so its row reads a
+	/// check that could not fail as a pass; or the body's ordinary output
+	/// reaches the test's record, where a line that starts like a skip
+	/// reads as one. The fixture ([`a_body_that_skips_alone`]) runs as its
+	/// own test, which runs its body alone, as any test does.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_skip_in_the_process_run_alone_is_said_by_its_test() {
+		let output = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--ignored", "--exact", "host::testing::a_body_that_skips_alone", "--show-output"])
+			.env_remove(super::ALONE)
+			.env_remove(super::ALONE_SKIPS)
+			.stdin(std::process::Stdio::null())
+			.output()
+			.unwrap();
+		let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+		assert!(output.status.success() && said.contains("1 passed"), "the fixture did not pass: {said}");
+		assert!(
+			said.lines().any(|line| line == "skipping: this fixture's body checks no property"),
+			"the skip of the process run alone is not in its test's record: {said}"
+		);
+		assert!(!said.contains("the body's own output"), "the body's own output reached its test's record: {said}");
+	}
+
+	/// The fixture of [`a_score_that_cannot_be_read_is_said_by_its_test`]: a
+	/// score test whose OOM adjustment, run alone, cannot be read.
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "run as a child process by a_score_that_cannot_be_read_is_said_by_its_test"]
+	fn a_body_whose_score_cannot_be_read() {
+		let missing = std::path::Path::new("/proc/self/no_oom_score_adj");
+		let baseline = super::below_tool_score_at(module_path!(), "a_body_whose_score_cannot_be_read", missing);
+		assert_eq!(baseline, None, "a baseline was taken from a file that does not exist");
+	}
+
+	/// Failure mode: an OOM adjustment that cannot be read gives no
+	/// baseline and the score tests return in silence, a check that could
+	/// not fail read as a pass, where they must skip and say why in their
+	/// own record. The fixture ([`a_body_whose_score_cannot_be_read`]) runs
+	/// as its own test, which runs its body alone, as the score tests do.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_score_that_cannot_be_read_is_said_by_its_test() {
+		let output = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--ignored", "--exact", "host::testing::a_body_whose_score_cannot_be_read", "--show-output"])
+			.env_remove(super::ALONE)
+			.env_remove(super::ALONE_SKIPS)
+			.stdin(std::process::Stdio::null())
+			.output()
+			.unwrap();
+		let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+		assert!(output.status.success() && said.contains("1 passed"), "the fixture did not pass: {said}");
+		assert!(
+			said.lines().any(|line| line.starts_with("skipping: the OOM adjustment in") && line.contains("cannot be read")),
+			"the unreadable score is not said in its test's record: {said}"
+		);
+	}
+
+	/// A file that reads what it was given and refuses every writer, root
+	/// included: a memfd sealed against writes, opened again by its path
+	/// below `/proc/self/fd`. It stands for a `/proc/<pid>/oom_score_adj`
+	/// the kernel keeps at 1000 (a minimum a privileged writer set), which
+	/// a file of mode 0444 does not: root writes that one.
+	#[cfg(target_os = "linux")]
+	struct SealedScore(std::fs::File);
+
+	#[cfg(target_os = "linux")]
+	impl SealedScore {
+		/// A sealed file holding `text`.
+		fn new(text: &[u8]) -> Self {
+			use std::{io::Write as _, os::fd::FromRawFd as _};
+
+			// SAFETY: a static C name; the call returns an owned fd or -1.
+			let fd = unsafe { libc::memfd_create(c"oom_score_adj".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+			assert!(fd >= 0, "memfd_create: {}", io::Error::last_os_error());
+			// SAFETY: the fd is fresh from memfd_create and nothing else owns it.
+			let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+			file.write_all(text).unwrap();
+			let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+			// SAFETY: F_ADD_SEALS takes an int argument and the fd is open.
+			let sealed = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_ADD_SEALS, seals) };
+			assert_eq!(sealed, 0, "F_ADD_SEALS: {}", io::Error::last_os_error());
+			Self(file)
+		}
+
+		/// The path that opens the file again: its read gives the text, and
+		/// every write through it is refused.
+		fn path(&self) -> PathBuf {
+			PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&self.0)))
+		}
+	}
+
+	/// Failure mode: an OOM adjustment that cannot be lowered from 1000
+	/// passes as a baseline, and the score tests then pass where a child
+	/// only inherits the 1000 its host has. A sealed file stands for the
+	/// refused write, so the rule is checked as every user, root included.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_score_that_stays_at_1000_is_no_baseline() {
+		let score = SealedScore::new(b"1000\n");
+		let why = super::lowered_score(&score.path()).expect_err("a baseline of 1000 was taken");
+		assert!(why.contains("cannot go below 1000"), "the reason names another fault: {why}");
+		assert_eq!(
+			std::fs::read_to_string(score.path()).unwrap(),
+			"1000\n",
+			"the seal let the write through, so the file stands for no refusal"
+		);
+	}
+
+	/// Failure mode: [`super::lowered_score`] takes no baseline where the
+	/// value can be lowered, so every test that needs one skips on a host
+	/// that could run it. The control of
+	/// [`a_score_that_stays_at_1000_is_no_baseline`] and
+	/// [`a_score_that_cannot_be_read_is_said_by_its_test`].
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_score_that_can_be_lowered_is_the_baseline() {
+		let dir = tempfile::tempdir().unwrap();
+		let score = dir.path().join("oom_score_adj");
+		std::fs::write(&score, "1000\n").unwrap();
+		assert_eq!(super::lowered_score(&score).unwrap().trim(), "999");
 	}
 
 	/// Failure mode: a program a builtin starts, its child included, keeps
@@ -4366,7 +4738,8 @@ mod testing {
 			("no-interpreter", "#!/nonexistent/interpreter\n", libc::ENOENT),
 			("no-shebang", "echo ran as shell code\n", libc::ENOEXEC),
 		] {
-			let script = executable(dir.path(), name, body);
+			let script = dir.path().join(name);
+			crate::testprog::write(&script, body);
 			let wrapped = errno(tool_output(&mut host.child_env().command(&script).unwrap()));
 			let unwrapped = errno(std::process::Command::new(&script).output());
 			assert_eq!((wrapped, unwrapped), (Some(expected), Some(expected)), "{name}");
@@ -4417,7 +4790,7 @@ mod testing {
 		// SAFETY: as above.
 		unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1 as libc::c_ulong) };
 		if !refused {
-			eprintln!("skipping: a process that is not dumpable still writes its own OOM adjustment here");
+			super::say_skip("a process that is not dumpable still writes its own OOM adjustment here");
 			return;
 		}
 		let output = output.unwrap();
@@ -4475,7 +4848,10 @@ mod testing {
 			return;
 		}
 		let dir = tempfile::tempdir().unwrap();
-		executable(dir.path(), "tool", "#!/bin/sh\nprintf '%s ' \"$0\"; /bin/cat /proc/self/oom_score_adj\n");
+		crate::testprog::write(
+			&dir.path().join("tool"),
+			"#!/bin/sh\nprintf '%s ' \"$0\"; /bin/cat /proc/self/oom_score_adj\n",
+		);
 		for (program, path) in [("tool", ""), ("tool", "/nonexistent::/bin"), ("./tool", "/bin")] {
 			let mut command = Command::new(program);
 			command.current_dir(dir.path()).env("PATH", path);
@@ -4701,8 +5077,10 @@ mod testing {
 		let (done, completed) = flume::unbounded();
 		let (first_reply, first_response) = flume::bounded(1);
 		let (second_reply, second_response) = flume::bounded(1);
-		let mut first = vec![RunningCommand { response: first_response, id: 0, done: completed.clone() }];
-		let mut second = vec![RunningCommand { response: second_response, id: 1, done: completed }];
+		let mut first =
+			vec![RunningCommand { response: first_response, id: 0, done: completed.clone(), waiting: None }];
+		let mut second =
+			vec![RunningCommand { response: second_response, id: 1, done: completed, waiting: None }];
 
 		second_reply.send(Ok(CommandStatus::Signaled(15))).unwrap();
 		done.send(1).unwrap();
@@ -6578,7 +6956,13 @@ mod testing {
 	/// with `DEADLINE fired: {deadline}` when it sent nothing by then, and
 	/// says so when the thread ended without sending: it panicked, and its
 	/// message is above.
-	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
+	#[cfg(any(
+		all(
+			target_os = "linux",
+			any(feature = "util.cat", feature = "util.rg", feature = "util.find")
+		),
+		feature = "util.xargs"
+	))]
 	pub(crate) fn sent_within_5s<T>(finished: &std::sync::mpsc::Receiver<T>, deadline: &str) -> T {
 		use std::sync::mpsc::RecvTimeoutError;
 
@@ -6681,6 +7065,105 @@ mod testing {
 		});
 		sent_within_5s(&finished, "cat --help outlived the run's cancellation");
 		drop(reader);
+	}
+
+	/// A runner that counts the commands it is asked to start and reports
+	/// each one as having exited 0 at once.
+	#[cfg(feature = "util.xargs")]
+	struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+
+	#[cfg(feature = "util.xargs")]
+	impl super::CommandRunner for Counting {
+		fn start(
+			&mut self,
+			_command: super::ShellCommand,
+		) -> futures::future::BoxFuture<'static, io::Result<super::CommandStatus>> {
+			self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			Box::pin(std::future::ready(Ok(super::CommandStatus::Exited(0))))
+		}
+	}
+
+	/// The run is cancelled while a command xargs asked for still waits in
+	/// the adapter's queue: the command never starts, xargs's wait for it
+	/// ends, and the run ends with the cancellation's status.
+	///
+	/// This is the order of a real abort of `producer | xargs cmd`: the
+	/// cancellation kills the producer, xargs reads the end of its input
+	/// before the adapter raised the flag `Host::is_cancelled` reads, asks
+	/// for the command of the arguments it holds, and the adapter, woken by
+	/// both, takes the cancellation first. The test fixes that order before
+	/// the adapter is first polled: xargs (input `/dev/null`) has asked for
+	/// `echo`, then the token fires, then `drive` runs. A queued request
+	/// that outlives the adapter's end of the queue keeps its reply and its
+	/// finished id from ever coming, and xargs waits in
+	/// `RunningCommand::wait_any` for good: the runtime thread never sends,
+	/// and the test fails at its 5 s bound rather than hanging.
+	#[cfg(feature = "util.xargs")]
+	#[test]
+	fn a_command_still_queued_when_the_run_is_cancelled_never_starts_and_ends_its_wait() {
+		use std::sync::{
+			atomic::{AtomicUsize, Ordering},
+			mpsc::channel,
+		};
+
+		use crate::xargs::Xargs;
+
+		let started = Arc::new(AtomicUsize::new(0));
+		let mut invocation = crate::extras::Invocation::new(
+			vec![OsString::from("xargs"), OsString::from("echo")],
+			std::env::temp_dir(),
+			omp_vfs::Fs::native(),
+		);
+		let null =
+			std::fs::File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }).expect("null device");
+		invocation.stdio[0] = crate::extras::Fd::File(null);
+		let token = tokio_util::sync::CancellationToken::new();
+		invocation.cancel = Some(token.clone());
+		invocation.commands = Some(Box::new(Counting(Arc::clone(&started))));
+		let (done, finished) = channel();
+		std::thread::spawn(move || {
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.expect("runtime");
+			let status = runtime.block_on(async {
+				let spec = Spec::of_sync::<Xargs>();
+				let Ok(super::Prepared {
+					parsed,
+					mut host,
+					commands,
+					cancel,
+					cancel_flag,
+					_cancel_on_drop,
+				}) = super::prepare::<Xargs>(invocation, spec)
+				else {
+					panic!("`xargs echo` did not parse");
+				};
+				let body = tokio::task::spawn_blocking(move || run_caught::<Xargs>(parsed, &mut host));
+				// xargs reads the end of its input at once and asks for `echo`;
+				// nothing serves the queue before `drive` runs.
+				while commands
+					.as_ref()
+					.is_some_and(|(_, requests)| requests.is_empty())
+				{
+					std::thread::yield_now();
+				}
+				token.cancel();
+				super::drive(spec, cancel, cancel_flag, commands, async { body.await.ok() }, false)
+					.await
+			});
+			let _ = done.send(status);
+		});
+		let status = sent_within_5s(
+			&finished,
+			"xargs still waited for a command the cancelled run never started",
+		);
+		assert_eq!(status, super::INTERRUPTED_EXIT_CODE, "a cancelled run reports 130");
+		assert_eq!(
+			started.load(Ordering::SeqCst),
+			0,
+			"a command asked for after the cancellation started"
+		);
 	}
 
 	/// The real async adapter, `rg` with each explicit buffering flag, into a
@@ -6839,6 +7322,5 @@ pub(crate) use testing::SwapTree;
 #[cfg(all(test, unix))]
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
 pub(crate) use testing::widowed_pipe;
-#[cfg(all(test, target_os = "linux"))]
-#[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
-pub(crate) use testing::executable;
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+pub(crate) use testing::{GLIBC_SIGNALS, raw_mask};

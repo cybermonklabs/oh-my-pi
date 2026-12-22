@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use super::{
-	Engine, GrepError, GrepOptions, GrepResult, MAX_FILE_BYTES, Match, Mode,
+	Engine, FileVersion, GrepError, GrepOptions, GrepResult, MAX_FILE_BYTES, Match, Mode,
 	scan::{
 		STREAM_LINE_LIMIT, ScanOutcome, ScanParams, Scanner, StreamCollector, scan_reader,
 		stream_searcher,
@@ -130,6 +130,22 @@ fn attach(path: String, matches: impl Iterator<Item = Match>, out: &mut Vec<Matc
 	}
 }
 
+/// The version an open file's matches carry: `None`, so callers compare
+/// instead of trusting it, unless every change to the file yields another
+/// version (fine local timestamps, [`File::stable_stamps`]) and the version
+/// names a real inode and ctime ([`FileVersion::is_distinct`]).
+pub(super) fn version_of(file: &File, info: FileInfo) -> Option<FileVersion> {
+	let version = FileVersion::from(info);
+	(version.is_distinct() && file.stable_stamps(&info.stamp)).then_some(version)
+}
+
+/// Marks `matches` as read from a file of `version`.
+fn stamp(matches: &mut [Match], version: Option<FileVersion>) {
+	for m in matches {
+		m.version = version;
+	}
+}
+
 /// The entry a matching file contributes outside content mode.
 fn file_entry(mode: Mode, path: String, count: u64) -> Match {
 	Match {
@@ -141,6 +157,7 @@ fn file_entry(mode: Mode, path: String, count: u64) -> Match {
 		truncated: false,
 		column: None,
 		count: (mode == Mode::Count).then_some(count),
+		version: None,
 	}
 }
 
@@ -191,6 +208,7 @@ async fn file_root<M: Matcher + Sync>(
 	sink: Option<&mpsc::Sender<Vec<Match>>>,
 	types: Option<&TypeFilter>,
 	halt: &AtomicBool,
+	scoped: Option<&walk::Stop>,
 ) -> Result<GrepResult, GrepError> {
 	if let Some(types) = types {
 		let name = omp_vfs::file_name(root);
@@ -202,6 +220,9 @@ async fn file_root<M: Matcher + Sync>(
 	let Ok((mut file, info)) = session.open_file(root).await else {
 		return Ok(GrepResult::default());
 	};
+	let mut version = version_of(&file, info);
+	#[cfg(test)]
+	crate::fs::seam::fire(crate::fs::seam::last(root), crate::fs::seam::Open::Read);
 	let mut buf = Vec::new();
 	let haystack = if info.size > MAX_FILE_BYTES {
 		if search.multiline {
@@ -223,7 +244,10 @@ async fn file_root<M: Matcher + Sync>(
 			Haystack::Bytes
 		} else {
 			match session.open_file(root).await {
-				Ok((file, _)) => Haystack::Stream(file),
+				Ok((file, reopened)) => {
+					version = version_of(&file, reopened);
+					Haystack::Stream(file)
+				},
 				Err(_) => return Ok(skipped),
 			}
 		}
@@ -244,7 +268,8 @@ async fn file_root<M: Matcher + Sync>(
 			.scan(search.matcher, search.multiline, search.spans, &buf, &params, &mut matches)
 			.map_err(|err| GrepError::Search(err.to_string()))?,
 		Haystack::Stream(mut file) => {
-			let streamed = stream_file(search.matcher, &mut file, &params, &mut matches, halt).await;
+			let streamed =
+				stream_file(search.matcher, &mut file, &params, &mut matches, halt, scoped).await;
 			streamed.map_err(|err| {
 				GrepError::Search(format!(
 					"{err} (a line longer than {} MiB cannot be searched; use read for this file)",
@@ -256,6 +281,7 @@ async fn file_root<M: Matcher + Sync>(
 	if outcome.count == 0 {
 		return Ok(GrepResult { files_searched: 1, ..GrepResult::default() });
 	}
+	stamp(&mut matches, version);
 	let path = root.to_string_lossy().into_owned();
 	let (total, limit_reached) = if fast {
 		(1, false)
@@ -306,9 +332,10 @@ async fn stream_file<M: Matcher + Sync>(
 	params: &ScanParams,
 	matches: &mut Vec<Match>,
 	halt: &AtomicBool,
+	scoped: Option<&walk::Stop>,
 ) -> io::Result<ScanOutcome> {
 	if let Some(reader) = file.native_reader() {
-		return scan_reader(matcher, Halting { reader, halt }, params, matches);
+		return scan_reader(matcher, Halting { reader, halt, scoped }, params, matches);
 	}
 	let mut searcher = stream_searcher(params);
 	let mut sink = StreamCollector::new(matcher, params, matches);
@@ -332,15 +359,18 @@ async fn stream_file<M: Matcher + Sync>(
 	Ok(sink.outcome())
 }
 
-/// A reader that fails once the search is halted.
+/// A reader that fails once the search is halted or its scope is stopped.
+/// The search's own task reads synchronously, so a scope stop set from the
+/// caller's runtime is the one that reaches it before the file ends.
 struct Halting<'a, R> {
 	reader: R,
 	halt:   &'a AtomicBool,
+	scoped: Option<&'a walk::Stop>,
 }
 
 impl<R: io::Read> io::Read for Halting<'_, R> {
 	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-		if self.halt.load(Ordering::Relaxed) {
+		if self.halt.load(Ordering::Relaxed) || self.scoped.is_some_and(walk::Stop::stopped) {
 			return Err(io::Error::other("grep stopped"));
 		}
 		self.reader.read(buf)
@@ -389,6 +419,7 @@ async fn search_candidate<M: Matcher + Sync>(
 	if file.read_into(&mut scratch.buf, limit).await.is_err() {
 		return unreadable;
 	}
+	let version = version_of(&file, info);
 	drop(file);
 	if !prefix && scratch.buf.len() as u64 > MAX_FILE_BYTES {
 		return Outcome::Defer;
@@ -398,6 +429,7 @@ async fn search_candidate<M: Matcher + Sync>(
 	if outcome.count == 0 {
 		return Outcome::Searched { hit: None, binary_match: outcome.binary_match };
 	}
+	stamp(&mut matches, version);
 	let hit = FileHit {
 		path: String::from_utf8_lossy(rel).into_owned(),
 		matches,
@@ -705,7 +737,8 @@ pub async fn grep(fs: &Fs, root: &Path, mut opts: GrepOptions) -> Result<GrepRes
 				&task.opts,
 				sink.as_ref(),
 				task.filter.types.as_ref(),
-				&task.halt
+				&task.halt,
+				task.scoped.as_ref()
 			)
 			.await)
 		});
@@ -884,6 +917,7 @@ async fn search_directory<M: Matcher + Sync>(
 			found.oversized += u64::from(oversized);
 			continue;
 		}
+		let version = version_of(&file, info);
 		drop(file);
 		if scratch.buf.len() as u64 > MAX_FILE_BYTES {
 			scratch.buf.truncate(MAX_FILE_BYTES as usize);
@@ -898,6 +932,7 @@ async fn search_directory<M: Matcher + Sync>(
 				.push(String::from_utf8_lossy(&candidate.rel).into_owned());
 		}
 		if outcome.count > 0 {
+			stamp(&mut matches, version);
 			found.hits.push(FileHit {
 				path: String::from_utf8_lossy(&candidate.rel).into_owned(),
 				matches,

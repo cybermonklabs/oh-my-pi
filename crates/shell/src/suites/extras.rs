@@ -674,6 +674,16 @@ fn lines_tried(stderr: &str, program: &str) -> usize {
 		.count()
 }
 
+/// The number of lines of `stderr` that are `marker` alone: the lines a
+/// trap, alias or function that echoes `marker` wrote. A count of `marker`
+/// anywhere in `stderr` also counts it in the lines `-t` traced, whose
+/// program path ([`sh_at_a_long_path`]) holds a temporary directory's random
+/// name, which can hold `marker` (`.tmpDBGWJU` once).
+#[cfg(target_os = "linux")]
+fn lines_said(stderr: &str, marker: &str) -> usize {
+	stderr.lines().filter(|line| *line == marker).count()
+}
+
 /// No function of the caller's runs in the commands xargs runs, as no
 /// function of a shell runs in a real xargs' children: not one named `exec`,
 /// `builtin` or `command` in place of the words a callout generates
@@ -698,7 +708,7 @@ async fn no_function_of_the_callers_runs_for_the_words_xargs_generates() {
 		let ran = run(&mut s, &format!("{function}; xargs -t -a words {sh} {SHOW_ARGS}")).await;
 		let tried = lines_tried(&ran.stderr, &sh);
 		assert!(tried > 2, "{function}: no line was refused and split: {tried} tried");
-		let side = ran.stderr.matches("SIDE").count();
+		let side = lines_said(&ran.stderr, "SIDE");
 		assert_eq!((ran.status, side), (0, 0), "{function}: the function ran: {}", ran.stderr);
 		assert!(
 			lines_run(&ran.stdout).concat() == words,
@@ -801,7 +811,7 @@ async fn the_words_a_callout_generates_take_no_alias_or_disabled_builtin() {
 			.filter(|line| line.starts_with(&format!("{wrapper}{sh}")))
 			.count();
 		assert!(tried > 2, "alias {alias}: no line was refused and split: {tried} tried");
-		let side = ran.stderr.matches("SIDE").count();
+		let side = lines_said(&ran.stderr, "SIDE");
 		assert_eq!((ran.status, side), (0, 0), "alias {alias} ran: {}", ran.stderr);
 		assert!(
 			lines_run(&ran.stdout).concat() == words,
@@ -1978,7 +1988,11 @@ async fn a_refused_line_is_split_through_ifne() {
 /// splits it for the program `timeout`, each piece under a `timeout` of its
 /// own, through a nested wrapper too; one argument refused alone is xargs'
 /// error. Outside a callout the refusal stays `timeout`'s: the shell's
-/// diagnostic, status 126.
+/// diagnostic, status 126. Each check is of what comes before any deadline,
+/// so no `timeout` here expires: its deadline comes only when the test
+/// creates its gate ([`crate::tools::TIMEOUT_GATE_VAR`]), which it never
+/// does. With a real limit, a line a loaded host keeps running past it was
+/// killed, and read as a line that failed (`find` exits 1, saying nothing).
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_line_is_split_through_timeout() {
@@ -1988,7 +2002,9 @@ async fn a_refused_line_is_split_through_timeout() {
 	let dir = tempfile::tempdir().unwrap();
 	let words = words_past_a_full_line(dir.path());
 	let (_long, sh) = sh_at_a_long_path();
-	let mut s = session_in(dir.path(), &[]);
+	let never = dir.path().join("never");
+	let gate = (crate::tools::TIMEOUT_GATE_VAR, never.to_str().unwrap());
+	let mut s = session_in(dir.path(), &[gate]);
 	let full = assert_split_through(&mut s, &format!("{sh} {SHOW_ARGS}"), &sh, &words).await;
 	big_argument(dir.path(), full);
 	for wrapper in
@@ -2029,7 +2045,7 @@ async fn a_refused_line_is_split_through_timeout() {
 		.lines()
 		.count();
 	let pad = "x".repeat(16 * 1024);
-	let mut padded = session_in(dir.path(), &[("FIND_TEST_PAD", &pad)]);
+	let mut padded = session_in(dir.path(), &[("FIND_TEST_PAD", &pad), gate]);
 	let command = format!("find many -type f -exec timeout 5s /bin/sh {SHOW_ARGS} {{}} +");
 	let ran = run(&mut padded, &command).await;
 	assert_eq!(
@@ -2073,7 +2089,7 @@ async fn the_callers_debug_and_err_traps_do_not_run_in_xargs_commands() {
 	let ran = run(&mut session_in(dir.path(), &[]), &refused).await;
 	let tried = lines_tried(&ran.stderr, &sh);
 	assert!(tried > 2, "no line was refused and split: {tried} tried");
-	assert_eq!((ran.status, ran.stderr.matches("DBG").count()), (0, 1), "{}", ran.stderr);
+	assert_eq!((ran.status, lines_said(&ran.stderr, "DBG")), (0, 1), "{}", ran.stderr);
 	assert!(
 		lines_run(&ran.stdout).concat() == words,
 		"the arguments did not each run once, in order"
@@ -2430,11 +2446,11 @@ impl FileHandle for BytesHandle {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn utilities_read_provider_files() {
+/// A session in the current directory whose filesystem serves [`Notes`].
+fn notes_session() -> Session {
 	let vfs = VfsFs::new(omp_vfs::Fs::new(Arc::new(Notes)), tokio::runtime::Handle::current());
 	let cwd = std::env::current_dir().unwrap();
-	let mut s = Session::new(SessionConfig {
+	Session::new(SessionConfig {
 		env:             env_with(&[]),
 		cwd:             BString::from(cwd.as_os_str().as_bytes()),
 		fs:              Box::new(vfs.clone()),
@@ -2444,7 +2460,12 @@ async fn utilities_read_provider_files() {
 		output_decoding: None,
 		term_grace:      crate::host::TERM_GRACE,
 	})
-	.unwrap();
+	.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn utilities_read_provider_files() {
+	let mut s = notes_session();
 	assert_eq!(out(&mut s, "sort mem://notes").await, "apple\npear\n");
 	assert_eq!(out(&mut s, "head -n1 mem://notes").await, "pear\n");
 	assert_eq!(out(&mut s, "cat mem://notes | sort | head -n1").await, "apple\n");
@@ -2669,4 +2690,24 @@ async fn watchexec_filter_programs_decide_which_events_run_the_command() {
 	for line in ran.stdout.lines() {
 		assert!(line.ends_with(&format!(":{}", keep.display())), "{}", ran.stdout);
 	}
+}
+
+/// zsh's `sysseek` on a provider file that cannot take the seek (`-w end`:
+/// the provider's length is not the shell's to know) fails with status 2
+/// and records `ESPIPE`, so `syserror` prints the host's text for it
+/// (`Illegal seek`), as for a pipe, not errno 0's (`Success`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sysseek_on_an_unseekable_provider_file_records_espipe() {
+	let mut s = notes_session();
+	let ran = run(
+		&mut s,
+		"emulate zsh -c 'zmodload zsh/system; exec 3< mem://notes; sysseek -u 3 -w end 0; echo $?; \
+		 syserror'",
+	)
+	.await;
+	let espipe = crate::bash::diag::strerror(&io::Error::from_raw_os_error(libc::ESPIPE));
+	assert_eq!(
+		(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+		(0, "2\n", format!("{espipe}\n").as_str())
+	);
 }

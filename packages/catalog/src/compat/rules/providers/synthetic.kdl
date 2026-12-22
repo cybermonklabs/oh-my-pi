@@ -3,6 +3,8 @@
 provider "synthetic" {
 	default-model "hf:zai-org/GLM-5.3-Flash"
 	env "SYNTHETIC_API_KEY"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "api.synthetic.new"
 	dynamic-models-authoritative #true
 	discovery label="Synthetic"
 

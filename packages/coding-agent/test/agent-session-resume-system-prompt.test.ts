@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { reset as resetCapabilities } from "@oh-my-pi/pi-coding-agent/capability";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -19,6 +20,7 @@ import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import type { ObservedPromptCacheEntry } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-status";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionTools, type SessionToolsHost } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { reloadOverlay } from "./helpers/agent-session-setup";
@@ -197,6 +199,55 @@ function weakStoredBlocks(branch: readonly SessionEntry[]): WeakRef<object> {
 	return new WeakRef(blocks);
 }
 
+/** A weak reference to the manager's current branch view, taken here so that no local of the caller keeps it. */
+function weakBranchView(sessionManager: SessionManager): WeakRef<object> {
+	return new WeakRef(sessionManager.getBranchView());
+}
+
+/** A session tool surface over `sessionManager` alone, with no model, extensions or UI. */
+function standaloneSessionTools(sessionManager: SessionManager): SessionTools {
+	const host: SessionToolsHost = {
+		agent: new Agent({ initialState: { tools: [], messages: [], systemPrompt: [] } }),
+		sessionManager,
+		settings: Settings.isolated(),
+		effectiveExtensionRoots: () => ({}) as never,
+		modelRegistry: { getAll: () => [], getAvailable: () => [] } as never,
+		extensionRunner: () => undefined,
+		clientBridge: () => undefined,
+		agentKind: () => "main",
+		isDisposed: () => false,
+		isStreaming: () => false,
+		steeringArrivalSignal: () => new AbortController().signal,
+		steeringArrivalSeq: () => 0,
+		steeringArrivalAdmitted: () => undefined,
+		steeringArrivalRelease: () => {},
+		queuedMessageCount: () => 0,
+		planModeEnabled: () => false,
+		sessionSpawns: () => "*",
+		model: () => undefined,
+		memoryBackendSession: () => ({}) as never,
+		clearInheritedProviderPromptCacheKey: () => {},
+		transcriptPromptCacheLive: () => false,
+		toolDefinitionsDigest: tools => host.agent.declaredToolsFingerprint(host.model(), tools),
+		clearMemoryPromotionSnapshot: () => {},
+		captureMemoryPromotionSnapshot: () => {},
+		adoptMemoryRecall: () => {},
+		memoryRecall: () => undefined,
+		memoryRecallScope: () => undefined,
+		emitNotice: () => {},
+		mcpStartupMount: () => false,
+		notifyCommandMetadataChanged: () => {},
+		localProtocolOptions: () => ({}),
+		evalPreludes: () => [],
+		sessionAgents: () => [],
+		waitForUser: dialog => dialog(),
+	};
+	return new SessionTools(host, {
+		baseSystemPrompt: [],
+		rebuildSystemPrompt: async () => ({ systemPrompt: ["base"] }),
+	});
+}
+
 /**
  * Compacts the session from its newest prompt on, as a `/compact` that keeps only the newest turn does, and rebuilds
  * its context from the compaction, as after any compaction: what the earlier turns recorded lies before the cut.
@@ -333,6 +384,34 @@ describe("system prompt of a resumed session", () => {
 		expect(live.storedPrompts).toHaveLength(1);
 	}, 45_000);
 
+	// A `/tree` move, `/new` or a switch hands out another branch view. If this regresses, the lookup that finds a
+	// stored prompt by its digest keeps the last view it scanned, with every entry on it, until another lookup or the
+	// session's disposal; a session on a model that binds no prefix never looks a stored prompt up again.
+	it("lets a branch view the stored-prompt lookup scanned leave memory once the leaf moved off it", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const first = sessionManager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+		const requestSwitches = { pruneToolDescriptions: false, intentTracing: true };
+		sessionManager.appendCustomEntry("system-prompt", {
+			digest: "stored-digest",
+			blocks: ["Stored base prompt."],
+			toolNames: [],
+			toolCommandNames: [],
+			skills: [],
+			operatorDigest: "operator-digest",
+			requestSwitches,
+		});
+		sessionManager.appendCustomEntry("system-prompt-digest", "stored-digest");
+		const tools = standaloneSessionTools(sessionManager);
+		expect(tools.promptRequestSwitchesForReply(undefined)).toEqual(requestSwitches);
+		const view = weakBranchView(sessionManager);
+		sessionManager.branch(first);
+		const viewCollected = await collected(view, COLLECT_DEADLINE_MS);
+		// Read after the collection, so the surface and its manager stay alive through it. The new view records no
+		// digest, so this reads no stored prompt.
+		expect(tools.promptRequestSwitchesForReply(undefined)).toBeUndefined();
+		expect(viewCollected).toBe(true);
+	}, 45_000);
+
 	// A prompt is stored once per digest and exact request-switch pair, so after a compaction that keeps only the
 	// newest turn its only record lies before the cut. A lookup only from the cut on would lose the cached prefix.
 	it("R4: a restart after a compaction past the stored prompt's only record sends the stored prompt", async () => {
@@ -383,7 +462,7 @@ describe("system prompt of a resumed session", () => {
 			for (const id of ["claude-sonnet-4-5", "claude-opus-4-5"]) {
 				const model = getBundledModel("anthropic", id);
 				if (!model) throw new Error(`Expected the bundled anthropic/${id}`);
-				appendOnly.record(model, [`${id} prompt ${"x".repeat(4096)}`]);
+				appendOnly.record(model, [`${id} prompt ${"x".repeat(4096)}`], [`${id} prompt ${"x".repeat(4096)}`]);
 			}
 			await session.prompt("second");
 			compactFromNewestPrompt(session, sessionManager);
@@ -1864,6 +1943,7 @@ describe("system prompt of a resumed session", () => {
 		});
 	};
 
+	/** An extension whose tool is on from the start: the session lists it among its tool commands. */
 	const inboxExtension: ExtensionFactory = pi => {
 		pi.registerTool({
 			name: "fixture_inbox",
@@ -1876,9 +1956,11 @@ describe("system prompt of a resumed session", () => {
 		});
 	};
 
+	/** The CLI's startup after the session is built: the extensions' `session_start` handlers run. */
 	const startExtensions = (session: AgentSession) =>
 		initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
 
+	/** A card's arrival: a custom message that starts a run of its own, which the call waits out. */
 	async function deliverCard(session: AgentSession, text: string): Promise<void> {
 		await session.sendCustomMessage(
 			{ customType: "fixture-card", content: text, display: true },
@@ -1887,6 +1969,7 @@ describe("system prompt of a resumed session", () => {
 		await session.waitForIdle();
 	}
 
+	/** `eval`'s description in `request`'s tool definitions. */
 	function evalDescription(request: MessagesRequest | undefined): string | undefined {
 		return request?.tools?.find(tool => tool.name === "eval")?.description;
 	}
@@ -1898,6 +1981,7 @@ describe("system prompt of a resumed session", () => {
 		return inventory.split(", ");
 	}
 
+	/** Each tool-command inventory notice the messages of `request` carry. */
 	function mountNotices(request: MessagesRequest): string[] {
 		return textOf(request.messages)
 			.split("<system-notice>")
@@ -1906,6 +1990,11 @@ describe("system prompt of a resumed session", () => {
 			.map(rest => rest.slice(0, rest.indexOf("</system-notice>")));
 	}
 
+	// An extension turns `fixture_report` on at `session_start`, after the startup build, and the first run after a
+	// restart is a card's. The stored prompt is restored with the tool names its record lists, so `eval`'s description
+	// lists `fixture_report` as the transcript's last request did, and the cache entry stays readable. A rebuild before
+	// the extensions start that renders this process's own build again (a memory backend refreshing the prompt) keeps
+	// those names too: only a rebuild that changes the prompt takes in this process's.
 	for (const [startup, rebuildFirst] of [
 		["", false],
 		[" after a startup rebuild", true],
@@ -1934,6 +2023,7 @@ describe("system prompt of a resumed session", () => {
 			const lastBefore = live.requests.at(-1);
 			const [first] = resumed.requests;
 			if (!lastBefore || !first) throw new Error("Expected both processes' requests");
+			// Precondition: the transcript's last request listed `fixture_report` among the tools a cell calls.
 			expect(evalNames(lastBefore)).toContain("fixture_report");
 			expect({
 				continues: continuesCachedPrompt(lastBefore, first),
@@ -1946,6 +2036,7 @@ describe("system prompt of a resumed session", () => {
 			expect(notices).toHaveLength(1);
 			expect(notices[0]).toContain(tempDir.join("AGENTS.md"));
 			expect(notices[0]).toContain("Build with ninja.");
+			// Nothing changed in the tool set since the transcript's last request: no inventory notice.
 			expect(mountNotices(first)).toEqual([]);
 		}, 30_000);
 	}
@@ -1976,16 +2067,21 @@ describe("system prompt of a resumed session", () => {
 		const lastBefore = live.requests.at(-1);
 		const [first] = resumed.requests;
 		if (!lastBefore || !first) throw new Error("Expected both processes' requests");
+		// Precondition: the transcript's last request declared `fixture_report` at the top level and listed it to cells.
 		expect(lastBefore.tools?.map(tool => tool.name)).toContain("fixture_report");
 		expect(evalNames(lastBefore)).toContain("fixture_report");
 		expect(firstPromptDifference(lastBefore, first)).toBeUndefined();
-		const gone = lastBefore.tools?.at(-1)?.name;
+		// The extension's tool is the one this process never registers; built-in tools may follow it in the roster.
+		const gone = "fixture_report";
 		expect(copiesIn(first.messages.slice(lastBefore.messages.length), `No longer available: ${gone}.`)).toBe(1);
 		const notices = instructionSectionNotices(first);
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toContain("Build with ninja.");
 	}, 30_000);
 
+	// A tool command the stored record names that this process never registers (its extension is not loaded): the
+	// stored prompt and `eval`'s description list it as the transcript's last request did, so the cache entry stays
+	// readable, and the request's inventory notice tells the model it is gone.
 	it("R4: a restart without a command the stored prompt lists keeps the stored prompt and tells the model the command is gone", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
@@ -2009,6 +2105,7 @@ describe("system prompt of a resumed session", () => {
 		const lastBefore = live.requests.at(-1);
 		const [first] = resumed.requests;
 		if (!lastBefore || !first) throw new Error("Expected both processes' requests");
+		// Precondition: the transcript's last request offered the command in the system prompt and to cells.
 		expect(textOf(lastBefore.system)).toContain("`fixture_inbox`");
 		expect(evalNames(lastBefore)).toContain("fixture_inbox");
 		expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(lastBefore.system));
@@ -2059,10 +2156,12 @@ describe("system prompt of a resumed session", () => {
 			expect(copiesIn(opening.messages, removal)).toBe(0);
 			expect(copiesIn(withdrawn.messages, removal)).toBe(1);
 			expect(evalNames(withdrawn)).toContain("bash");
+			// Either way the request declares `bash` as the transcript's requests did, so it reads the cache entry.
 			expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(withdrawn.tools));
 			expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(withdrawn.system));
 			expect(firstPromptDifference(withdrawn, first)).toBeUndefined();
 			expect(instructionSectionNotices(first)).toEqual([expect.stringContaining("Build with ninja.")]);
+			// The inherited withdrawal is history; the new request tail only tells a tool available again.
 			const tail = first.messages.slice(withdrawn.messages.length);
 			expect(copiesIn(first.messages, removal)).toBe(1);
 			expect(copiesIn(tail, removal)).toBe(0);
@@ -2070,6 +2169,7 @@ describe("system prompt of a resumed session", () => {
 		}, 30_000);
 	}
 
+	/** An extension whose tool is on from the start, like {@link inboxExtension}: a second tool command. */
 	const sendExtension: ExtensionFactory = pi => {
 		pi.registerTool({
 			name: "fixture_send",
@@ -2082,6 +2182,11 @@ describe("system prompt of a resumed session", () => {
 		});
 	};
 
+	// A tool command the transcript's record does not list is mounted when this process starts: the live tool names a
+	// cell calls differ from the restored ones, while the system prompt keeps the stored bytes. A rebuild that renders
+	// the build the stored prompt stands in for again keeps those bytes and commits the tool definitions beside them;
+	// it keeps `eval`'s restored names, so the tool definitions stay as the transcript's last request declared them,
+	// and the inventory notice tells the model of the command.
 	it("R4: a rebuild that renders the stand-in build again keeps the restored eval names while a command the record lacks is mounted", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
@@ -2106,6 +2211,7 @@ describe("system prompt of a resumed session", () => {
 		const lastBefore = live.requests.at(-1);
 		const [first] = resumed.requests;
 		if (!lastBefore || !first) throw new Error("Expected both processes' requests");
+		// Preconditions: the transcript's prompt lists the one tool command, and so do the names a cell calls.
 		expect(textOf(lastBefore.system)).toContain("`fixture_inbox`");
 		expect(textOf(lastBefore.system)).not.toContain("fixture_send");
 		expect(evalNames(lastBefore)).toContain("fixture_inbox");
@@ -2118,7 +2224,9 @@ describe("system prompt of a resumed session", () => {
 		expect(mounted[0]).toContain("`fixture_send`");
 	}, 30_000);
 
+	/** The operator's custom system prompt: its render has no `# Tool Commands` section, mounted commands or not. */
 	const CUSTOM_PROMPT = "You are the parser review agent of this repository.";
+	/** An extension whose tool command is registered but off until a tool-set apply mounts it. */
 	const inactiveCommandExtension: ExtensionFactory = pi => {
 		pi.registerTool({
 			name: "fixture_send",
@@ -2132,6 +2240,12 @@ describe("system prompt of a resumed session", () => {
 		});
 	};
 
+	// A custom system prompt, whose render lists no tool command, under a held `includeModelInPrompt` change that the
+	// configuration set back before the restart: the resumed process restores the stored prompt for the held setting,
+	// its own build having the stored bytes. After the restore, a forced tool-set apply mounts a command and rebuilds
+	// the prompt, which keeps the stored bytes, so the kept stored prompt stays the base while the live tool names a
+	// cell calls gain the command. The commit keeps `eval`'s restored names, so the tool definitions stay as the
+	// transcript's last request declared them.
 	it("R4: a tool-set apply that mounts a command under a custom prompt keeps the restored eval names", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
@@ -2168,6 +2282,8 @@ describe("system prompt of a resumed session", () => {
 		const [stored, held] = live.requests;
 		const [first] = resumed.requests;
 		if (!stored || !held || !first) throw new Error("Expected both processes' requests");
+		// Preconditions: the custom prompt has no tool-command section and renders the model; the first process held the
+		// change on it; the command is not among the names a cell calls; the stored prompt is still kept after the apply.
 		expect(textOf(stored.system)).toContain(CUSTOM_PROMPT);
 		expect(textOf(stored.system)).toContain("- Model:");
 		expect(textOf(stored.system)).not.toContain("fixture_send");
@@ -2180,7 +2296,9 @@ describe("system prompt of a resumed session", () => {
 		expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(held.tools));
 	}, 30_000);
 
+	/** The block {@link appendingExtension} appends to the system prompt. */
 	const HOOK_BLOCK = "Use the fixture reference before reviewing the parser.";
+	/** An extension whose `before_agent_start` handler appends a block to the system prompt. */
 	const appendingExtension: ExtensionFactory = pi => {
 		pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, HOOK_BLOCK] }));
 	};
@@ -2237,6 +2355,10 @@ describe("system prompt of a resumed session", () => {
 		}, 30_000);
 	}
 
+	// Each run's preparation builds the extension's prompt on the base, the kept stored prompt after the resume. The
+	// compaction releases that prompt at the run's first request, after the preparation: the extension's prompt is
+	// rebased onto this process's own build, so the request carries the context file's current text and the hook's
+	// block, and the notice that told the file while the stored prompt was kept is left out.
 	it("R4: the compaction under an extension's appended block sends the context file's current text with the block and no section notice", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
@@ -2267,12 +2389,15 @@ describe("system prompt of a resumed session", () => {
 		const [restored] = resumed.requests;
 		const afterCompaction = resumed.requests.at(-1);
 		if (!lastBefore || !restored || !afterCompaction) throw new Error("Expected both processes' requests");
+		// Preconditions: the stored prompt went out under the hook's block, and its notice told the file's new text; the
+		// compaction summarized the opening.
 		expect(withoutCacheControl(restored.system)).toBe(withoutCacheControl(lastBefore.system));
 		expect(copiesIn(restored.system, HOOK_BLOCK)).toBe(1);
 		const told = instructionSectionNotices(restored);
 		expect(told).toHaveLength(1);
 		expect(told[0]).toContain("Build with ninja.");
 		expect(copiesIn(afterCompaction.messages, "Read the parser module")).toBe(0);
+		// The request after the compaction carries the file's text and the hook's block, and no notice.
 		const system = withoutCacheControl(afterCompaction.system);
 		expect(system).toContain("Build with ninja.");
 		expect(system).not.toContain("Build with make.");
@@ -2282,6 +2407,11 @@ describe("system prompt of a resumed session", () => {
 		expect(keptNotices).toBe(1);
 	}, 60_000);
 
+	// A settings change held on the bound prompt under the same extension, in the process that holds it: each run's
+	// preparation builds the extension's prompt on the held base. The compaction leaves the cache entry unreadable, so
+	// the held rebuild goes out at the next run's first request, after that run's preparation: the extension's prompt
+	// is rebased onto the rebuilt base, and the request carries the change with the hook's block, as a process started
+	// on the changed settings sends it.
 	it("a held settings change that goes out at a compaction under an extension's appended block sends the rebuilt prompt with the block", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
@@ -2301,20 +2431,29 @@ describe("system prompt of a resumed session", () => {
 			await session.compact();
 			await session.prompt("after the compaction");
 		});
+		// What a process started on the changed settings sends.
 		const fresh = await runProcess(tempDir, inputs, ["a fresh session"], undefined, startExtensions);
 		const [opening, held] = live.requests;
 		const afterCompaction = live.requests.at(-1);
 		const changed = fresh.requests[0];
 		if (!opening || !held || !afterCompaction || !changed) throw new Error("Expected both processes' requests");
+		// Preconditions: the change was held on the bound prompt under the hook's block, and the compaction summarized
+		// the opening.
 		expect(withoutCacheControl(held.system)).toBe(withoutCacheControl(opening.system));
 		expect(copiesIn(opening.system, HOOK_BLOCK)).toBe(1);
 		expect(withoutCacheControl(changed.system)).not.toBe(withoutCacheControl(opening.system));
 		expect(copiesIn(afterCompaction.messages, "Read the parser module")).toBe(0);
+		// The request after the compaction carries the rebuilt prompt with the hook's block after it.
 		expect(withoutCacheControl(afterCompaction.system)).toBe(withoutCacheControl(changed.system));
 		expect(copiesIn(afterCompaction.system, HOOK_BLOCK)).toBe(1);
 		expect(textOf(afterCompaction.system).trimEnd().endsWith(HOOK_BLOCK)).toBe(true);
 	}, 60_000);
 
+	// The command restart above under the extension that appends a block to every run's system prompt, in both
+	// processes, its first run a prompt's: the request carries the stored prompt with the hook's block after it, so it
+	// and `eval`'s description list the command as the transcript's last request did. The extension's prompt holds the
+	// restored base, so it tells the model what the stored prompt lists, and the request's inventory notice tells the
+	// model the command is gone.
 	it("R4: a restart without a command the stored prompt lists, under an extension's appended block, tells the model the command is gone", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
@@ -2346,6 +2485,8 @@ describe("system prompt of a resumed session", () => {
 		const lastBefore = live.requests.at(-1);
 		const [first] = resumed.requests;
 		if (!lastBefore || !first) throw new Error("Expected both processes' requests");
+		// Preconditions: the transcript's last request offered the command in the system prompt and to cells, under the
+		// hook's block; the first resumed request keeps the stored prompt, the block and the tool definitions.
 		expect(textOf(lastBefore.system)).toContain("`fixture_status`");
 		expect(copiesIn(lastBefore.system, HOOK_BLOCK)).toBe(1);
 		expect(evalNames(lastBefore)).toContain("fixture_status");
@@ -2445,6 +2586,7 @@ describe("system prompt of a resumed session", () => {
 		}, 30_000);
 	}
 
+	/** A skill whose `SKILL.md` is written under `dir`, named after its directory. */
 	async function writeSkill(dir: string, name: string, description: string): Promise<Skill> {
 		const baseDir = `${dir}/${name}`;
 		const filePath = `${baseDir}/SKILL.md`;
@@ -2452,6 +2594,10 @@ describe("system prompt of a resumed session", () => {
 		return { name, description, filePath, baseDir, source: "extension:user" };
 	}
 
+	// An extension adds its skill directory in `resources_discover`, whose startup refresh rebuilds the prompt with the
+	// skills it holds. The stored prompt lists the skills the directory held then; a skill added to it since makes the
+	// refresh's build differ from the stored prompt in the `<skills>` section alone. The stored prompt is kept, and the
+	// first request's section notice gives the list as it is now.
 	it("R4: a skill an extension adds at the startup refresh keeps the stored prompt and tells the skills list in its section notice", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
@@ -2468,6 +2614,7 @@ describe("system prompt of a resumed session", () => {
 			skills: [parser],
 		};
 		const live = await runProcess(tempDir, inputs, ["first"], undefined, startExtensions);
+		// The extension's directory gains a skill while no process runs.
 		await writeSkill(extensionSkills, "fixture-phases", "Reports fixture phases.");
 		const resumed = await runProcess(tempDir, inputs, [], live.sessionFile, async session => {
 			await startExtensions(session);
@@ -2476,6 +2623,7 @@ describe("system prompt of a resumed session", () => {
 		const lastBefore = live.requests.at(-1);
 		const [first] = resumed.requests;
 		if (!lastBefore || !first) throw new Error("Expected both processes' requests");
+		// Precondition: the stored prompt lists the skills the directory held then.
 		expect(textOf(lastBefore.system)).toContain("- fixture-cards: Answers fixture cards.");
 		expect(textOf(lastBefore.system)).not.toContain("fixture-phases");
 		expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(lastBefore.system));
@@ -2498,6 +2646,7 @@ describe("system prompt of a resumed session", () => {
 		const skillsExtension: ExtensionFactory = pi => {
 			pi.on("resources_discover", () => ({ skillPaths: [extensionSkills] }));
 		};
+		// This sentence stays in the template below </skills>; only its copy in the appended preamble changes.
 		const repeated = "Most FS/bash tools resolve these; path selectors: `read` docs.";
 		const changed = "Use the fixture reference for path selectors.";
 		const inputs = { extensions: [skillsExtension], skills: [skill] };

@@ -136,6 +136,37 @@ describe("HostLink", () => {
 		expect(await Promise.all([first, kept])).toEqual([{ content: [] }, { content: [] }]);
 	});
 
+	it("reports a tool call that times out while it waits for the tunnel as never sent, and never writes it", async () => {
+		const link = await connected({ timeout: 30 });
+		const tunnel = host.tunnel;
+		// The line that finds the tunnel full is accepted; the next one waits for room.
+		tunnel.full = true;
+		const first = rejectionOf(link.request("tools/call", { name: "first" }));
+		const queued = rejectionOf(link.request("tools/call", { name: "queued" }));
+
+		expect(await first).toMatchObject({ failure: "timeout", requestSent: true });
+		expect(await queued).toMatchObject({ failure: "timeout", requestSent: false });
+		tunnel.drain();
+		await settled();
+		const calls = tunnel.sent.filter(message => message.method === "tools/call");
+		expect(calls.map(call => paramsOf(call).name)).toEqual(["first"]);
+	});
+
+	it("reports a tool call whose attachment is lost while it waits for the tunnel as never sent, and never writes it", async () => {
+		const link = await connected();
+		const tunnel = host.tunnel;
+		tunnel.full = true;
+		const first = rejectionOf(link.request("tools/call", { name: "first" }));
+		const queued = rejectionOf(link.request("tools/call", { name: "queued" }));
+
+		tunnel.drop();
+		expect(await first).toMatchObject({ failure: "closed", requestSent: true });
+		expect(await queued).toMatchObject({ failure: "closed", requestSent: false });
+		await settled();
+		const calls = host.tunnels.flatMap(each => each.sent).filter(message => message.method === "tools/call");
+		expect(calls.map(call => paramsOf(call).name)).toEqual(["first"]);
+	});
+
 	it("rebuilds the host's transport failure as the error the upstream raised", async () => {
 		const link = await connected();
 		const raised = new MCPTransportError({
@@ -178,7 +209,7 @@ describe("HostLink", () => {
 		});
 	});
 
-	it("refreshes credentials on a 401, retargets to them and retries the request once", async () => {
+	it("refreshes credentials on a 401, retargets to them and retries a request that is not a tool call once", async () => {
 		const link = await connected();
 		let refreshes = 0;
 		let reattached = 0;
@@ -188,23 +219,53 @@ describe("HostLink", () => {
 		};
 		link.onReattach = () => void reattached++;
 
-		const pending = link.request("tools/call", { name: "whoami" });
+		const pending = link.request("resources/read", { uri: "res://whoami" });
 		const first = host.tunnel;
-		const request = await first.next("tools/call");
+		const request = await first.next("resources/read");
 		first.push({ id: request.id, error: encodeHostError(unauthorized(401)) });
 
 		const second = await host.attached(2);
-		const retry = await second.next("tools/call");
-		second.push({ id: retry.id, result: { content: [{ type: "text", text: "ok" }] } });
+		const retry = await second.next("resources/read");
+		second.push({ id: retry.id, result: { contents: [{ uri: "res://whoami", text: "ok" }] } });
 
-		expect(await pending).toEqual({ content: [{ type: "text", text: "ok" }] });
+		expect(await pending).toEqual({ contents: [{ uri: "res://whoami", text: "ok" }] });
 		expect(refreshes).toBe(1);
 		expect(reattached).toBe(1);
 		expect(first.closed).toBe(true);
 		expect(first.released).toBe(true);
 		expect(second.request.spec).toEqual({ ...REMOTE_SPEC, headers: { Authorization: "Bearer new" } });
-		expect(paramsOf(retry).name).toBe("whoami");
+		expect(paramsOf(retry).uri).toBe("res://whoami");
 		expect(retry.id).not.toBe(request.id);
+	});
+
+	it("refreshes credentials on a 401 to a tool call for the next call, without sending the refused call again", async () => {
+		const link = await connected();
+		let refreshes = 0;
+		link.onAuthError = async () => {
+			refreshes++;
+			return { Authorization: "Bearer new" };
+		};
+
+		const outcome = rejectionOf(link.request("tools/call", { name: "whoami" }));
+		const first = host.tunnel;
+		const request = await first.next("tools/call");
+		first.push({ id: request.id, error: encodeHostError(unauthorized(401)) });
+
+		const second = await host.attached(2);
+		await settled();
+		expect(second.request.spec).toEqual({ ...REMOTE_SPEC, headers: { Authorization: "Bearer new" } });
+		expect(second.sent.filter(message => message.method === "tools/call")).toEqual([]);
+		const error = await outcome;
+		expect(error).toBeInstanceOf(MCPTransportError);
+		expect(error).toMatchObject({ failure: "http_status", code: 401, requestSent: true });
+		expect(refreshes).toBe(1);
+
+		const next = link.request("tools/call", { name: "whoami" });
+		const sent = await second.next("tools/call");
+		second.push({ id: sent.id, result: { content: [{ type: "text", text: "ok" }] } });
+		expect(await next).toEqual({ content: [{ type: "text", text: "ok" }] });
+		expect(first.sent.filter(message => message.method === "tools/call")).toHaveLength(1);
+		expect(refreshes).toBe(1);
 	});
 
 	it("gives up after one retry when the refreshed credentials are refused too", async () => {

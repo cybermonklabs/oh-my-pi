@@ -269,8 +269,9 @@ export function streamMock(
 		return stream;
 	}
 
+	const sentAt = Date.now();
 	model.calls.push({ context, options });
-	notifyRequestDispatched(options?.beforeDispatch);
+	notifyRequestDispatched(options?.beforeDispatch, sentAt);
 	void runMock(stream, model, context, options);
 	return stream;
 }

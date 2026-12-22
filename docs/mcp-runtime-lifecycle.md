@@ -53,7 +53,7 @@ The first use of a tool-only seed resolves the real era and reloads discovery an
 
 ### Manager state
 
-`MCPManager` keeps connections, pending connects, tools in stable name order, source metadata, unresolved configs (so reconnect can re-resolve credentials), listeners, per-session tool scopes, tracked resource subscriptions, and the latest upstream status per server. Each manager owns one instance id, sent with every attach; it identifies the manager's private unit for handshake-era servers.
+`MCPManager` keeps connections, pending connects, tools in stable name order, source metadata, unresolved configs (so reconnect can re-resolve credentials), listeners, per-session tool scopes, tracked resource subscriptions, the latest upstream status per server, and the startup retries described under [Reconnect](#reconnect). Each manager owns one instance id, sent with every attach; it identifies the manager's private unit for handshake-era servers.
 
 `getConnectionStatus(name)` reports `connected` once discovery and `tools/list` succeeded on the link's current attachment, `connecting` during a connect, reconnect or re-attach, and `disconnected` otherwise; `waitForStartup` and print-mode readiness use the same test, so a server whose reload failed is not counted as ready even though its previous tools stay registered. `getServerRuntime(name)` returns the host's view (`McpUpstreamStatus`): era, `idle`/`starting`/`running`/`failed`, pid, how many sessions are attached, and the last exit. `/mcp list` shows it.
 
@@ -61,18 +61,19 @@ A dormant lazy link reports `disconnected` even though its stored tools are avai
 
 ### Tool calls
 
-`MCPTool` calls through the connection's link. Deadlines, progress-based deadline extension and abort live in the link; on abort or deadline it sends `notifications/cancelled`. A failure the host marks retryable (the request never reached the server) is retried once after a reconnect; a request that may have reached the server is never replayed. A tool-result auth challenge can trigger the auth handler and one retry.
+`MCPTool` calls through the connection's link. Deadlines, progress-based deadline extension and abort live in the link; on abort or deadline it sends `notifications/cancelled`. A call is sent again, once, after a reconnect only when the failure carries proof that it was never sent (`requestSent: false`): the link or upstream was not connected, the host could not start the upstream, the connection could not be opened, or the call failed while it still waited for activation, a re-attach, the tool's schema or room in the tunnel. Any other failure, and a tool-result auth challenge, which may trigger the auth handler, makes the result an unknown outcome (`details.mcpOutcome: "unknown"`); the call is never sent again, and whatever the failure repaired serves the next call. An unsent failure reports `mcpOutcome: "not_sent"`. The one call sent again after it reached the server is one refused with `HeaderMismatch`, which MCP 2026-07-28 defines as refused before the tool runs: the host fetches the tool list and sends it once more.
 
 ### Reconnect
 
-There is no reconnect ladder, crash breaker or background retry schedule in the session; restarting servers is the host's job.
+There is no reconnect ladder or crash breaker in the session; restarting servers is the host's job. The session retries one case in the background: a remote server whose first connection failed after a header `!command` returned no value.
 
 - `reconnectServer(name, { manual })` re-resolves credentials. If they changed, the link retargets to the new identity. A manual reconnect (`/mcp reconnect`) additionally sends `omp/restart`, which stops the upstream and clears the host's crash guard; automatic recovery never restarts an upstream, because a modern one is shared with other sessions. Then discovery and catalogs are reloaded.
 - If the tunnel is lost (daemon restart), the link fails its in-flight requests as non-retryable, re-attaches, re-sends its roots, and the manager re-opens subscriptions and reloads catalogs.
-- A 401/403 from a remote server, including one from the first era probe, calls the manager's refresh hook once; fresh headers retarget the link and the request is retried once. Resource subscriptions of the old identity are not replayed; the manager re-derives them from the reloaded catalog.
+- A 401/403 from a remote server, including one from the first era probe, calls the manager's refresh hook once; fresh headers retarget the link. A request other than a tool call is then retried once; a refused tool call fails with an unknown outcome, and the next call uses the fresh headers. A step-up challenge (`403` with `insufficient_scope`) asks for consent the same way: the scope granted serves the next call. Resource subscriptions of the old identity are not replayed; the manager re-derives them from the reloaded catalog.
 - A handshake-era HTTP server that accepted a request and then refuses to resume its stream with `401`/`403` makes the host ask the session (`omp/credentials`). The same hook refreshes once; the host sends only the resume GET again with the fresh headers, never the request, and the link moves later requests to the refreshed identity while requests already sent finish on the old unit. The request's own deadline and abort bound the whole wait.
-- A handshake-era HTTP server that expired its session answers 404: the host retires that session and the retried call opens a new one.
+- A handshake-era HTTP server that expired its session answers 404: the host retires that session, the call fails with an unknown outcome, and the next call opens a new session.
 - `/mcp test`, the OAuth discovery probe and other one-off connections pass `live: true`, which sends the `no-store` hint so every answer comes from the server, not the store.
+- A remote server whose first connection fails after that attempt left out a header because its `!command` returned no value is retried after 15 s, then at double the wait after each failure, up to 5 minutes, until it connects, is disconnected, or its config is replaced, even by one that connects only on demand. A failed retry is not reported again, since the startup already reported the failure. Each retry is a full connection attempt that runs the header commands again; a reconnect requested meanwhile shares it. An aborted attempt, a header command that failed only for another request, stdio, and other first-connection failures start no retry.
 
 ### Notifications
 
@@ -137,6 +138,7 @@ Subprocess units survive a daemon re-exec with their pipes; sessions re-attach a
 | Config discovery throws | empty tool set plus a synthetic `.mcp.json` error; the session starts |
 | Invalid server config | that server is skipped with a validation error |
 | Server cannot start or connect | error recorded for that server; status `failed` with exit code and stderr tail; others continue |
+| Remote startup leaves out a command-backed header and fails to connect | retried from 15 s, doubling up to 5 minutes; each retry runs the header command again and connects once the server accepts it |
 | Server slower than the startup window | no tools at startup; they register when it answers |
 | Server exits with requests in flight | those requests fail (non-retryable) with exit code and stderr; the next request starts a new process |
 | Server crashes repeatedly | crash guard: requests fail immediately for 30 s; `/mcp reconnect` clears it |

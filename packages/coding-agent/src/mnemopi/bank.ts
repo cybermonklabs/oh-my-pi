@@ -37,6 +37,8 @@ const SMOKE_TEST_TIMEOUT_MS = 30_000;
 class RemoteMnemopiBank extends remoteClass<MnemopiBankProtocol>()({
 	remember: "call",
 	get: "call",
+	factSourceRetired: "call",
+	memoryRowRetired: "call",
 	update: "call",
 	forget: "call",
 	invalidate: "call",
@@ -180,6 +182,16 @@ export class MnemopiBank {
 
 	get(id: string): Promise<MnemopiStoredMemoryRow | null> {
 		return this.#run(bank => bank.get(id));
+	}
+
+	/** Whether recall hides the fact `factId` because its source is retired. */
+	factSourceRetired(factId: string): Promise<boolean> {
+		return this.#run(bank => bank.factSourceRetired(factId));
+	}
+
+	/** Whether recall hides a working or episodic row {@link get} returned: superseded, or expired. */
+	memoryRowRetired(row: MnemopiStoredMemoryRow): Promise<boolean> {
+		return this.#run(bank => bank.memoryRowRetired(row));
 	}
 
 	update(id: string, content: string | null, importance: number | null): Promise<boolean> {

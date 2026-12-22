@@ -42,7 +42,7 @@ import {
 	isHindsightAppendPendingEntryData,
 } from "./append-entry";
 import type { HindsightMessage } from "./content";
-import { extractMessageEntries } from "./transcript";
+import { type HindsightMessageEntry, messageEntryAt } from "./transcript";
 
 export const HINDSIGHT_RETAIN_ENTRY_TYPE = "hindsight_retain";
 
@@ -146,7 +146,7 @@ function markerOf(entry: SessionEntry, scope: string): HindsightRetainEntryData 
 }
 
 /** The entry a marker of `scope` names, of either type; undefined for any other entry. */
-function markerPosition(entry: SessionEntry, scope: string): string | undefined {
+export function markerPosition(entry: SessionEntry, scope: string): string | undefined {
 	const marker = markerOf(entry, scope);
 	if (marker) return marker.lastEntryCodes ? fromCodes(marker.lastEntryCodes) : marker.lastEntryId;
 	const appendMarker = appendMarkerOf(entry, scope);
@@ -292,6 +292,21 @@ export type PendingRecord =
 	| { kind: "append"; data: HindsightAppendPendingEntryData };
 
 /**
+ * The pending record of `scope` that `entry` is, of either mode, whatever entries the session holds; undefined for
+ * any other entry.
+ */
+export function pendingRecordOf(entry: SessionEntry, scope: string): PendingRecord | undefined {
+	if (entry.type === "custom" && entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE) {
+		const data = entry.data;
+		return isHindsightRetainPendingEntryData(data) && codesMatch(data.scopeCodes, scope)
+			? { kind: "retain", data }
+			: undefined;
+	}
+	const data = appendClaimOf(entry, scope);
+	return data ? { kind: "append", data } : undefined;
+}
+
+/**
  * A pending record of `scope` counts only while the session still holds its window's last entry.
  * Finding the unfinished window and completing a record both read it, so they cannot disagree.
  */
@@ -300,15 +315,7 @@ function countedPending(
 	entries: readonly SessionEntry[],
 	scope: string,
 ): (PendingRecord & { lastIndex: number }) | undefined {
-	let record: PendingRecord | undefined;
-	if (entry.type === "custom" && entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE) {
-		const data = entry.data;
-		if (isHindsightRetainPendingEntryData(data) && codesMatch(data.scopeCodes, scope))
-			record = { kind: "retain", data };
-	} else {
-		const data = appendClaimOf(entry, scope);
-		if (data) record = { kind: "append", data };
-	}
+	const record = pendingRecordOf(entry, scope);
 	if (!record) return undefined;
 	const lastEntryId = fromCodes(record.data.lastEntryCodes);
 	const lastIndex = entries.findIndex(candidate => candidate.id === lastEntryId);
@@ -373,7 +380,7 @@ export function nextDocumentTime(entries: readonly SessionEntry[], now: number):
 }
 
 /** Each scope that a marker or a pending record of either mode names, and whether a marker names it. */
-function retainScopes(entries: readonly SessionEntry[]): Map<string, boolean> {
+export function retainScopes(entries: readonly SessionEntry[]): Map<string, boolean> {
 	const scopes = new Map<string, boolean>();
 	for (const entry of entries) {
 		if (entry.type !== "custom") continue;
@@ -538,49 +545,89 @@ export interface RetainWindowOptions {
  * window starts at or before the last entry of a window that a marker of `scope`, of either
  * type, says the bank refused ({@link refusedThrough}): the bank would refuse that text again,
  * and the new messages sent with it. Undefined when there is nothing to send.
+ *
+ * The messages are read back from the newest entry, no further than the window reaches
+ * (without a marker, to one user turn before it, which tells whether the session holds more
+ * user turns than the window), so a body the session keeps out of memory is not read back.
  */
 export function nextRetainWindow(
 	entries: readonly SessionEntry[],
 	scope: string,
 	options: RetainWindowOptions,
 ): RetainWindow | undefined {
-	const records = extractMessageEntries(entries);
-	if (records.length === 0) return undefined;
 	const retained = retainedPosition(entries, scope);
-	const lastTurnsStart = startOfLastUserTurns(records, options.everyNTurns + options.overlapTurns, records.length);
-	let start: number;
+	const lastTurns = options.everyNTurns + options.overlapTurns;
+	const back = new MessagesFromEnd(entries);
+	let size: number;
 	if (retained.index === -1 && !retained.start) {
-		const firstUser = records.findIndex(record => record.message.role === "user");
-		start = lastTurnsStart <= firstUser ? 0 : lastTurnsStart;
+		if (lastTurns <= 0) return undefined;
+		size = back.reachUserTurn(lastTurns + 1) ? back.sizeThroughUserTurn(lastTurns) : back.records.length;
 	} else {
-		let firstNew = records.findIndex(record => record.index > retained.index);
-		if (firstNew === -1) firstNew = records.length;
-		if (!options.forced && firstNew >= records.length) return undefined;
-		start = startOfLastUserTurns(records, options.overlapTurns, firstNew);
-		if (options.forced) start = Math.min(start, lastTurnsStart);
+		back.readAfter(retained.index);
+		size = back.records.length;
+		if (!options.forced && size === 0) return undefined;
+		if (options.overlapTurns > 0) size = back.sizeThroughUserTurn(back.userTurnsRead + options.overlapTurns);
+		if (options.forced && lastTurns > 0) size = Math.max(size, back.sizeThroughUserTurn(lastTurns));
 	}
-	if (start >= records.length) return undefined;
+	if (size === 0) return undefined;
 	// No window starts at or before the last entry of a window the bank refused: the floor is read
 	// from the window's first entry on.
-	const refused = refusedThrough(entries, scope, records[start].index);
-	while (start < records.length && records[start].index <= refused) start++;
-	if (start >= records.length) return undefined;
+	const refused = refusedThrough(entries, scope, back.records[size - 1]!.index);
+	if (refused !== -1) {
+		let kept = 0;
+		while (kept < size && back.records[kept]!.index > refused) kept++;
+		size = kept;
+		if (size === 0) return undefined;
+	}
+	const window = back.records.slice(0, size).reverse();
 	return {
-		messages: records.slice(start).map(record => record.message),
-		firstEntryId: records[start].entryId,
-		lastEntryId: records[records.length - 1].entryId,
+		messages: window.map(record => record.message),
+		firstEntryId: back.records[size - 1]!.entryId,
+		lastEntryId: back.records[0]!.entryId,
 	};
 }
 
-/**
- * Index of the `turns`-th user message counted back from just before `end`, or 0 when fewer
- * user messages precede `end`; `end` itself when `turns` is 0.
- */
-function startOfLastUserTurns(records: readonly { message: HindsightMessage }[], turns: number, end: number): number {
-	if (turns <= 0) return end;
-	let seen = 0;
-	for (let index = end - 1; index >= 0; index--) {
-		if (records[index].message.role === "user" && ++seen === turns) return index;
+/** A session's messages read back from its newest entry, as far as asked and no further. */
+class MessagesFromEnd {
+	/** The messages read, newest first. */
+	readonly records: HindsightMessageEntry[] = [];
+	/** Positions in {@link records} of the user messages, newest first. */
+	readonly #userPositions: number[] = [];
+	/** Position in `entries` of the next entry to read. */
+	#next: number;
+
+	constructor(readonly entries: readonly SessionEntry[]) {
+		this.#next = entries.length - 1;
 	}
-	return 0;
+
+	/** User messages read so far. */
+	get userTurnsRead(): number {
+		return this.#userPositions.length;
+	}
+
+	/** Reads every message after `entries[index]`. */
+	readAfter(index: number): void {
+		while (this.#next > index) this.#readOne();
+	}
+
+	/** Reads back to the `turns`-th user message from the newest; false when the session holds fewer. */
+	reachUserTurn(turns: number): boolean {
+		while (this.#userPositions.length < turns && this.#next >= 0) this.#readOne();
+		return this.#userPositions.length >= turns;
+	}
+
+	/**
+	 * How many of the newest messages reach back to the `turns`-th user message from the
+	 * newest; every message, read back to the session's start, when it holds fewer.
+	 */
+	sizeThroughUserTurn(turns: number): number {
+		return this.reachUserTurn(turns) ? this.#userPositions[turns - 1]! + 1 : this.records.length;
+	}
+
+	#readOne(): void {
+		const record = messageEntryAt(this.entries, this.#next--);
+		if (!record) return;
+		if (record.message.role === "user") this.#userPositions.push(this.records.length);
+		this.records.push(record);
+	}
 }

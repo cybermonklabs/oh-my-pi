@@ -195,7 +195,8 @@ pub mod sys {
 		/// A pidfd of whichever process holds the pid now; callers pin
 		/// identity by re-checking [`start_time`] after the open.
 		Open(OwnedFd),
-		/// No process has the pid (`ESRCH`).
+		/// No process has the pid: `ESRCH`, or before Linux 6.16 an `EINVAL`
+		/// for a pid no task has ([`pidfd_open`]).
 		Gone,
 		/// This system gives no pidfd: `ENOSYS` (kernels before 5.3) or
 		/// `EPERM` (a seccomp or LSM filter).
@@ -203,12 +204,23 @@ pub mod sys {
 	}
 
 	/// `pidfd_open(pid, 0)`: a pidfd of whichever process holds `pid` now, or
-	/// what kept it from one ([`Pidfd::Gone`] on `ESRCH`,
-	/// [`Pidfd::Unavailable`] on `ENOSYS` or `EPERM`).
+	/// what kept it from one ([`Pidfd::Gone`], [`Pidfd::Unavailable`]).
+	///
+	/// A process that exited and was reaped is gone, however the kernel says
+	/// it: `ESRCH` when nothing uses the pid any more. Before Linux 6.16 the
+	/// kernel says `EINVAL` when the pid still names a process group or a
+	/// session whose leader was reaped while members remain
+	/// (`pidfd_prepare` in kernel/fork.c: no task leads a thread group with
+	/// the pid); a session sweep meets it when the leader it read running is
+	/// reaped before the signal goes out. The same `EINVAL` also comes for
+	/// the pid of a thread that leads no process, so it is gone only when no
+	/// task has the pid: `kill(pid, 0)` fails with `ESRCH`. Linux 6.16 says
+	/// `ESRCH` for the reaped leader and `ENOENT` for the thread.
 	///
 	/// # Errors
 	///
-	/// Any other `pidfd_open` failure.
+	/// Any other `pidfd_open` failure: the thread's `EINVAL` or `ENOENT`
+	/// among them.
 	pub fn pidfd_open(pid: i32) -> io::Result<Pidfd> {
 		// SAFETY: pidfd_open takes scalar arguments and returns a new owned fd.
 		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
@@ -219,9 +231,17 @@ pub mod sys {
 		let error = io::Error::last_os_error();
 		match error.raw_os_error() {
 			Some(libc::ESRCH) => Ok(Pidfd::Gone),
+			Some(libc::EINVAL) if pid > 0 && no_task(pid) => Ok(Pidfd::Gone),
 			Some(libc::ENOSYS | libc::EPERM) => Ok(Pidfd::Unavailable),
 			_ => Err(error),
 		}
+	}
+
+	/// Whether no task has the pid `pid`: `kill(pid, 0)` fails with `ESRCH`.
+	fn no_task(pid: i32) -> bool {
+		// SAFETY: signal 0 sends nothing; it only checks the pid.
+		let refused = unsafe { libc::kill(pid, 0) } != 0;
+		refused && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 	}
 
 	/// Sends `signal` through `pidfd`, which can never reach a recycled pid.
@@ -1434,7 +1454,6 @@ mod proc_snapshot {
 pub mod sys {
 	use std::{
 		ffi::c_void,
-		io,
 		os::windows::io::{AsRawHandle, HandleOrInvalid, HandleOrNull, OwnedHandle, RawHandle},
 		sync::Arc,
 	};
@@ -1609,45 +1628,6 @@ pub mod sys {
 				return None;
 			}
 			Some(self.entry)
-		}
-	}
-
-	/// `GetLastError` of a `Process32NextW` past the snapshot's last entry.
-	const ERROR_NO_MORE_FILES: i32 = 18;
-	/// `GetLastError` of an `OpenProcess` for a pid no process holds.
-	const ERROR_INVALID_PARAMETER: i32 = 87;
-
-	/// Every process, from one Toolhelp snapshot taken now, for a walk that
-	/// must not miss one: an error when the snapshot could not be taken, or
-	/// not read to its end (`processes` ends silently on either).
-	pub fn process_table() -> io::Result<Vec<ProcessEntry>> {
-		let snapshot = toolhelp_snapshot(TH32CS_SNAPPROCESS).ok_or_else(io::Error::last_os_error)?;
-		// SAFETY: the all-zero record is valid; its ABI size is set below.
-		let mut entry = unsafe { std::mem::zeroed::<ProcessEntry>() };
-		entry.size = size_of::<ProcessEntry>() as u32;
-		let mut table = Vec::new();
-		// SAFETY: the snapshot is open and the entry carries its ABI size.
-		let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &raw mut entry) };
-		while found != 0 {
-			table.push(entry);
-			// SAFETY: as above.
-			found = unsafe { Process32NextW(snapshot.as_raw_handle(), &raw mut entry) };
-		}
-		let error = io::Error::last_os_error();
-		if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) { Ok(table) } else { Err(error) }
-	}
-
-	/// Opens `pid` with `access`, as [`open_process`] does: `Ok(None)` when
-	/// no process holds `pid` (`ERROR_INVALID_PARAMETER`), `Err` when it could
-	/// not be opened for another reason (`ERROR_ACCESS_DENIED`, no memory or
-	/// handle left).
-	pub fn try_open_process(pid: u32, access: u32) -> io::Result<Option<OwnedHandle>> {
-		match open_process(pid, access) {
-			Some(handle) => Ok(Some(handle)),
-			None => {
-				let error = io::Error::last_os_error();
-				if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) { Ok(None) } else { Err(error) }
-			},
 		}
 	}
 
@@ -2739,6 +2719,69 @@ mod tests {
 		let _ = child.wait();
 		let found = found.expect("the process named p\\377q is in the snapshot");
 		assert_eq!((found.ppid(), start.is_some()), (Some(i32::try_from(std::process::id()).unwrap()), true));
+	}
+
+	/// `pidfd_open` of a group leader's pid once its parent reaped it, while
+	/// a member of its group runs on, is `Gone`: the pid still names the
+	/// group, but no process. Linux before 6.16 answers `EINVAL` there, 6.16
+	/// on `ESRCH`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_reaped_group_leaders_pid_is_gone_while_its_group_lives_on() {
+		use std::{io::BufRead as _, os::unix::process::CommandExt as _};
+
+		let script = format!("{} 600 & echo $!; wait", crate::host::on_path("sleep"));
+		let mut leader = std::process::Command::new("/bin/sh")
+			.args(["-c", &script])
+			.process_group(0)
+			.stdout(std::process::Stdio::piped())
+			.spawn()
+			.unwrap();
+		let pid = i32::try_from(leader.id()).unwrap();
+		let mut line = String::new();
+		std::io::BufReader::new(leader.stdout.take().unwrap())
+			.read_line(&mut line)
+			.unwrap();
+		let member: i32 = line.trim().parse().unwrap();
+		let _ = leader.kill();
+		let _ = leader.wait();
+		// SAFETY: plain syscalls without pointer arguments. The member runs
+		// (`sleep 600`) until the kill, so its pid names it.
+		let group = unsafe { libc::getpgid(member) };
+		let opened = super::sys::pidfd_open(pid);
+		// SAFETY: as above.
+		unsafe { libc::kill(member, libc::SIGKILL) };
+		assert_eq!(group, pid, "the member is in the reaped leader's group");
+		assert!(
+			matches!(opened, Ok(super::sys::Pidfd::Gone)),
+			"pidfd_open of the reaped leader: {opened:?}"
+		);
+	}
+
+	/// The control of the rule above: `pidfd_open` of the id of a thread that
+	/// leads no process stays an error. A task has that pid, so no reaped
+	/// process does; Linux before 6.16 answers `EINVAL` there too, 6.16 on
+	/// `ENOENT`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_pid_that_names_a_thread_but_no_process_stays_an_error() {
+		let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+		let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+		let thread = std::thread::spawn(move || {
+			// SAFETY: gettid takes no arguments.
+			tid_tx.send(unsafe { libc::gettid() }).unwrap();
+			let _ = end_rx.recv();
+		});
+		let tid = tid_rx.recv().unwrap();
+		let opened = super::sys::pidfd_open(tid);
+		drop(end_tx);
+		thread.join().unwrap();
+		assert_ne!(tid, i32::try_from(std::process::id()).unwrap(), "the thread leads the process");
+		let errno = opened.as_ref().err().and_then(std::io::Error::raw_os_error);
+		assert!(
+			matches!(errno, Some(libc::EINVAL | libc::ENOENT)),
+			"pidfd_open of a thread: {opened:?}"
+		);
 	}
 
 	/// The threads of a process whose name is no UTF-8 are listed (`ps -M`):

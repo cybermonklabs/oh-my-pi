@@ -180,7 +180,7 @@ mod tests {
 		assert_eq!(answered.unwrap(), 7);
 	}
 
-	/// Every portal caller (libei input init and PipeWire capture) must borrow
+	/// Every portal caller (libei input init and `PipeWire` capture) must borrow
 	/// one persistent runtime; a regression to per-call runtimes would return
 	/// distinct instances and re-open the orphaned-connection bug (#7886).
 	#[test]
@@ -193,7 +193,7 @@ mod tests {
 		);
 	}
 
-	/// The orphaned RemoteDesktop token written by pre-#7884 builds must be
+	/// The orphaned `RemoteDesktop` token written by pre-#7884 builds must be
 	/// removed, and a second removal on the now-missing file must stay a no-op.
 	#[test]
 	fn removes_orphaned_remote_desktop_token() {

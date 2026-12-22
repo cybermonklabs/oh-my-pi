@@ -4,6 +4,7 @@ import * as os from "node:os";
 import { type } from "@oh-my-pi/omptype";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as mcp from "@oh-my-pi/pi-coding-agent/mcp";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPToolDefinition } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -179,9 +180,18 @@ describe("createAgentSession MCP catalog handoff", () => {
 				kit.dir.join(".mcp.json"),
 				JSON.stringify({ mcpServers: { fund: { type: "http", url: `${fund.server.url}mcp` } } }),
 			);
+			let discoveredManager: MCPManager | undefined;
+			const discoverAndLoadMCPTools = mcp.discoverAndLoadMCPTools;
+			spyOn(mcp, "discoverAndLoadMCPTools").mockImplementation(async (...args) => {
+				const result = await discoverAndLoadMCPTools(...args);
+				discoveredManager = result.manager;
+				return result;
+			});
 			const changeToolsDuringLoad: ExtensionFactory = async () => {
-				const manager = MCPManager.instance();
-				if (!(manager instanceof MCPManager)) throw new Error("MCP manager is not installed while extensions load");
+				const manager = discoveredManager;
+				if (!(manager instanceof MCPManager)) {
+					throw new Error("MCP discovery has not finished before extension loading");
+				}
 				// Return only once the manager holds the changed catalog, so the change lands inside the covered window.
 				const adopted = Promise.withResolvers<void>();
 				const unsubscribe = manager.addToolsChangedListener(() => {
@@ -197,7 +207,7 @@ describe("createAgentSession MCP catalog handoff", () => {
 				settings: Settings.isolated({ "mcp.enableProjectConfig": true, "mcp.startupTimeoutMs": 0 }),
 				hasUI: false,
 				enableMCP: true,
-				extensions: [changeToolsDuringLoad],
+				topLevelExtensions: [changeToolsDuringLoad],
 				rules: [],
 			});
 			expect(session.getToolByName("mcp__fund_probe")?.description).toBe(expected);

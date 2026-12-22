@@ -112,11 +112,12 @@ async function seeded(db: SqliteDb, content: string) {
 function raceAfterFirstChunk(reader: SqlSessionStorage, race: () => Promise<void>): () => boolean {
 	const readChunks = reader.readChunks.bind(reader);
 	let raced = false;
-	spyOn(reader, "readChunks").mockImplementation((chunkPath: string, fromByte?: number) =>
+	spyOn(reader, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) =>
 		(async function* () {
-			for await (const chunk of readChunks(chunkPath, fromByte)) {
+			for await (const chunk of Reflect.apply(readChunks, reader, [chunkPath, ...rest])) {
 				yield chunk;
-				if (raced) continue;
+				// After the first chunk of bytes: a stored read's start record holds none.
+				if (raced || !(chunk instanceof Uint8Array)) continue;
 				raced = true;
 				await race();
 			}
@@ -223,13 +224,13 @@ describe("streamed loads of a SQL session that another store rewrites", () => {
 		// The check reads the whole transcript: the first read that ends; the rewrite lands before the next.
 		let wholeReads = 0;
 		let raced = false;
-		spyOn(reader, "readChunks").mockImplementation((chunkPath: string, fromByte?: number) =>
+		spyOn(reader, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) =>
 			(async function* () {
 				if (wholeReads > 0 && !raced) {
 					raced = true;
 					await rewrite(holder, db.file, padBody("i"));
 				}
-				yield* readChunks(chunkPath, fromByte);
+				yield* Reflect.apply(readChunks, reader, [chunkPath, ...rest]);
 				wholeReads++;
 			})(),
 		);

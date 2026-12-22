@@ -131,6 +131,7 @@ const OPTION_COMPARES = {
 	// Replaced at a revive by the stored model.
 	modelPattern: "data",
 	modelPatternParentFallback: "data",
+	modelPatternFromAgentDefinition: "flag",
 	modelPatternFallbackRole: "data",
 	modelPatternDefaultFallbackChain: "data",
 	modelPatternChainFallback: "flag",
@@ -158,6 +159,7 @@ const OPTION_COMPARES = {
 	deferHintCompression: "data",
 	deferUsageReserveConfirmation: "data",
 	deferredExtensionPaths: "data",
+	deferredPlanYolo: "data",
 	deferredPrewalk: "data",
 	hydrateStartupModelCaches: "data",
 	deferStartupModelCacheHydration: "data",
@@ -170,6 +172,7 @@ const OPTION_COMPARES = {
 	lspReadOnly: "data",
 	modelRole: "data",
 	modelSpeed: "data",
+	onModelRoleSelected: "data",
 	onPrewalkWarning: "data",
 	openAIServiceTier: "data",
 	planYolo: "data",
@@ -207,7 +210,6 @@ const OPTION_COMPARES = {
 	hasUI: "flag",
 	// Live inputs of the process: the spawner's at the spawn and a warm revive, the live parent's at a cold revive.
 	costGate: "data",
-	cyberPolicyClosure: "data",
 	authStorage: "data",
 	modelRegistry: "data",
 	getApiKey: "data",

@@ -228,9 +228,12 @@ class Db {
 		}
 	}
 
-	open(longest?: Longest): Promise<SqlSessionStorage> {
+	async open(longest?: Longest): Promise<SqlSessionStorage> {
 		const options = { client: this.client, table: this.table };
-		return longest ? openWatched(options, longest) : SqlSessionStorage.create(options);
+		const storage = await (longest ? openWatched(options, longest) : SqlSessionStorage.create(options));
+		// A store loads no row when it opens; the cases check the stored session synchronously.
+		await storage.refresh();
+		return storage;
 	}
 
 	/** Store a long session at {@link SESSION}; its size and SHA-256. */

@@ -755,32 +755,42 @@ mod tests {
 	/// with a `poll(2)` for no event, which reports `POLLERR` once the pipe
 	/// has no reader. The wait for the readiness thread to take the watch
 	/// into its wait is bounded at 10 s.
+	///
+	/// It runs in a process of its own, where nothing else wakes the thread:
+	/// another test's watch or timer would end a wait that the drop left
+	/// running, and so hide that fault.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn closing_a_watched_read_end_gives_its_writer_a_broken_pipe() {
-		let (r, w) = io::pipe().unwrap();
-		let watch = watch(r.as_raw_fd(), READ, Waker::noop()).unwrap();
-		let deadline = Instant::now() + Duration::from_secs(10);
-		while !POLLER.polling.lock().ids.contains(&watch.0) {
-			assert!(
-				POLLER.entries.lock().iter().any(|e| e.id == watch.0),
-				"the reader of an empty pipe was ready"
-			);
-			assert!(
-				Instant::now() < deadline,
-				"the readiness thread's wait did not take in the watch on `r` within 10 s"
-			);
-			thread::yield_now();
-		}
-		drop(watch);
-		drop(r);
-		let mut pfd = libc::pollfd { fd: w.as_raw_fd(), events: 0, revents: 0 };
-		// SAFETY: one valid pollfd for our open descriptor.
-		let n = unsafe { libc::poll(&raw mut pfd, 1, 2000) };
-		assert!(
-			n == 1 && pfd.revents & libc::POLLERR != 0,
-			"the pipe still had a reader 2 s after its only read end closed (poll {n}, revents {:#x})",
-			pfd.revents
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::closing_a_watched_read_end_gives_its_writer_a_broken_pipe"),
+			|| {
+				let (r, w) = io::pipe().unwrap();
+				let watch = watch(r.as_raw_fd(), READ, Waker::noop()).unwrap();
+				let deadline = Instant::now() + Duration::from_secs(10);
+				while !POLLER.polling.lock().ids.contains(&watch.0) {
+					assert!(
+						POLLER.entries.lock().iter().any(|e| e.id == watch.0),
+						"the reader of an empty pipe was ready"
+					);
+					assert!(
+						Instant::now() < deadline,
+						"the readiness thread's wait did not take in the watch on `r` within 10 s"
+					);
+					thread::yield_now();
+				}
+				drop(watch);
+				drop(r);
+				let mut pfd = libc::pollfd { fd: w.as_raw_fd(), events: 0, revents: 0 };
+				// SAFETY: one valid pollfd for our open descriptor.
+				let n = unsafe { libc::poll(&raw mut pfd, 1, 2000) };
+				assert!(
+					n == 1 && pfd.revents & libc::POLLERR != 0,
+					"the pipe still had a reader 2 s after its only read end closed (poll {n}, revents \
+					 {:#x})",
+					pfd.revents
+				);
+			},
 		);
 	}
 

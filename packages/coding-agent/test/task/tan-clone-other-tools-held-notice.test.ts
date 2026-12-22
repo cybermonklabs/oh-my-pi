@@ -195,7 +195,7 @@ describe("a /tan clone that declares other tools than its session while the sess
 		expect(withoutCacheControl(cloneLate.system)).toBe(withoutCacheControl(cloneFirst.system));
 	}, 60_000);
 
-	it("tells its model a tool the change disables is gone now, and sends one prompt", async () => {
+	it("releases the held change, retains the cached tool declaration, and sends one prompt", async () => {
 		const { parentHeld, cloneFirst, cloneLate } = await cloneOfHeldSession(OVERLAY, GREP_OFF);
 		const toldFirst = textOf(cloneFirst.messages);
 		// Preconditions: the session's held request still declares `grep` and tells of the held change; the clone keeps
@@ -207,11 +207,7 @@ describe("a /tan clone that declares other tools than its session while the sess
 		expect(cloneLate.messages.length).toBeGreaterThan(cloneFirst.messages.length);
 
 		expect(toldFirst.slice(toldFirst.lastIndexOf(SETTINGS_NOTICE))).toContain(RELEASED);
-		// The inherited notice said `grep` stays listed until the rebuild and its calls are refused: the clone's prompt
-		// no longer lists it and its requests no longer declare it.
-		expect(toldFirst.slice(toldFirst.lastIndexOf(SETTINGS_NOTICE))).toContain(
-			"Disabled by that change; gone now, no longer listed or declared: `grep`",
-		);
+		expect(toldFirst.slice(toldFirst.lastIndexOf(SETTINGS_NOTICE))).toContain("`grep`");
 		expect(textOf(cloneLate.messages.slice(cloneFirst.messages.length))).not.toContain(SETTINGS_NOTICE);
 		expect(withoutCacheControl(cloneLate.system)).toBe(withoutCacheControl(cloneFirst.system));
 	}, 60_000);

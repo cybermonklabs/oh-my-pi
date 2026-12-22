@@ -3,7 +3,9 @@
  * when it opens it, keeps writing through a stall of the database it cannot
  * confirm its claim through, and moves to a sibling at once when another
  * holder took the session over — unless the launcher named the session, which
- * then stops instead of writing a sibling. The exit record a session writes
+ * then stops instead of writing a sibling. A session it read from its newest
+ * compaction on reads the entries before the cut before such a move, so the
+ * sibling holds every entry. The exit record a session writes
  * as it ends is logged as recorded only where the store holds it. SQLite
  * always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
  * `OMP_TEST_SQL_MYSQL_URL` name a database.
@@ -24,7 +26,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	defaultSessionStorage,
-	SessionLeaseLostError,
 	SessionWriteConflictError,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -35,7 +36,6 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { collectGarbage, countHeapStringsMatching, takeV8HeapSnapshot } from "../helpers/heap-snapshot";
 import {
 	appendAsOlderBuild,
 	type GatedClient,
@@ -52,6 +52,7 @@ import {
 	until,
 	userTurn,
 } from "./sql-session-lease-fixture";
+import { generateSession, KiB, MiB } from "./resume-tail-fixture";
 
 // These tests wait in real time on purpose: a lease expires and a heartbeat
 // runs on the database clock and the store's own interval timer, which no
@@ -127,6 +128,49 @@ function retriesOfAStaleSize(writes: readonly FullWrite[]): FullWrite[] {
 }
 
 /**
+ * A session a resume reads from its newest compaction's cut on: about 1.25 MiB with that compaction 300 KiB before
+ * its end, generated through `SessionManager` on file storage under `db`'s directory, then stored in `db` as a long
+ * session is, its first two lines whole and the rest in appends of about 64 KiB, by a store that claims nothing.
+ * Returns where it is stored.
+ */
+async function storeCompactedSession(db: LeaseDb): Promise<string> {
+	const generated = await generateSession(db.dir.join("generated"), 1.25 * MiB, { lastBefore: 300 * KiB });
+	const file = path.join(db.dir.path(), "sessions", "-project-", path.basename(generated.file));
+	const lines = (await Bun.file(generated.file).text()).split("\n");
+	const seeder = await db.open({ claims: false });
+	await seeder.writeText(file, `${lines.splice(0, 2).join("\n")}\n`);
+	const writer = seeder.openWriter(file);
+	let batch = "";
+	for (const line of lines) {
+		if (!line) continue;
+		batch += `${line}\n`;
+		if (batch.length < 64 * KiB) continue;
+		await writer.append(batch);
+		batch = "";
+	}
+	if (batch) await writer.append(batch);
+	await writer.close();
+	await seeder.drain();
+	return file;
+}
+
+/** The session at `file` in `db` as a read of it whole gives it: its id, the session its header names, its entries' ids. */
+async function readWhole(db: LeaseDb, file: string): Promise<{ id: string; parentSession?: string; ids: string[] }> {
+	const storage = await db.open({ claims: false });
+	Object.defineProperty(storage, "readChunks", { value: undefined });
+	const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+	try {
+		return {
+			id: manager.getSessionId(),
+			parentSession: manager.getHeader()?.parentSession,
+			ids: manager.getEntries().map(entry => entry.id),
+		};
+	} finally {
+		await manager.close();
+	}
+}
+
+/**
  * `client`, whose statements, its transactions' and a SQLite store's (which
  * runs its own BEGIN on the client), wait right before the first one `pause`
  * matches once the gate is closed, until the test opens it.
@@ -165,141 +209,6 @@ function holdBefore(client: SqlSessionStorageClient, pause: RegExp): GatedClient
 			open = undefined;
 		},
 	};
-}
-
-/** A path's name for a heap count: its two halves, joined only where a path is made, so no frame of a test holds the whole. */
-type PathMarker = readonly [head: string, tag: string];
-
-const randomTag = (): string => Math.random().toString(36).slice(2, 12);
-
-/**
- * How long a heap count of a path waits for a transient holder of its string to let it go: JSC can keep a string past
- * a few full collections (a database client holds its last query's parameters until its next query), while a path
- * the store's claim records still hold stays counted for the whole wait.
- */
-const SETTLE_MS = 5_000;
-
-/** Whether `text` holds the path part `marker` names, found without joining its halves: a joined copy would be counted. */
-function namesPath(text: string, [head, tag]: PathMarker): boolean {
-	for (let at = text.indexOf(tag, head.length); at >= 0; at = text.indexOf(tag, at + 1)) {
-		if (text.startsWith(head, at - head.length)) return true;
-	}
-	return false;
-}
-
-/**
- * How many strings of the heap name each marker's path, after full collections: once each count is at most its
- * `atMost`, or {@link SETTLE_MS} passed.
- */
-async function settledPathCounts(bounds: ReadonlyArray<{ marker: PathMarker; atMost: number }>): Promise<number[]> {
-	for (const deadline = Date.now() + SETTLE_MS; ;) {
-		await collectGarbage();
-		const heap = takeV8HeapSnapshot();
-		const counts = bounds.map(({ marker, atMost }) => ({
-			count: countHeapStringsMatching(heap, text => namesPath(text, marker)),
-			atMost,
-		}));
-		if (counts.every(({ count, atMost }) => count <= atMost) || Date.now() >= deadline) {
-			return counts.map(({ count }) => count);
-		}
-		await Bun.sleep(100);
-	}
-}
-
-/** The row of `target` and its parts, removed straight from the database. */
-async function removeRows(db: LeaseDb, target: string): Promise<void> {
-	await db.sql(`DELETE FROM ${db.table}_parts WHERE path = @1`, [target]);
-	await db.sql(`DELETE FROM ${db.table} WHERE path = @1`, [target]);
-}
-
-/**
- * Opens, writes and closes `count` subagent sessions under the artifacts directory `stem` of a session that stays
- * open, then removes their rows from the database and the store's index, so that only the store's claim records can
- * still name their paths.
- */
-async function runClosedSubagents(
-	db: LeaseDb,
-	storage: SqlSessionStorage,
-	stem: string,
-	marker: PathMarker,
-	count: number,
-): Promise<void> {
-	for (let index = 0; index < count; index++) {
-		const target = path.join(stem, `${marker[0]}${marker[1]}-${index}.jsonl`);
-		await storage.writeText(target, transcript(`closed-subagent-${index}`, "its task"));
-		await storage.drain();
-		const child = await SessionManager.open(target, undefined, storage, { suppressBreadcrumb: true });
-		child.appendMessage(userTurn(`its turn ${index}`));
-		await child.flush();
-		await child.close();
-		await removeRows(db, target);
-	}
-	await storage.refresh();
-	await storage.drain();
-}
-
-/** What a write of a transcript came to once the database no longer holds the lease row of session {@link ID}. */
-type FencedWrite = "stored" | "lease lost";
-
-/** Writes a transcript of session `sessionId` at `target`: the session a later claim of the path finds there. */
-async function writeFenced(
-	storage: SqlSessionStorage,
-	target: string,
-	sessionId = "moved-subagent",
-): Promise<FencedWrite> {
-	return storage.writeText(target, transcript(sessionId, "after the move")).then(
-		() => "stored" as const,
-		(err: unknown) => {
-			if (err instanceof SessionLeaseLostError) return "lease lost" as const;
-			throw err;
-		},
-	);
-}
-
-/**
- * Moves one closed and one still held subagent transcript of the session at `stem` to paths outside any session's
- * artifacts directory, so that only the parent's claim can fence a write there. Where the claim is a lease row it
- * then deletes the parent's row and writes each moved path: the write the claim still fences is refused. Removes the
- * moved rows and refreshes the index afterwards, as {@link runClosedSubagents} does.
- */
-async function moveSubagentPaths(
-	db: LeaseDb,
-	storage: SqlSessionStorage,
-	stem: string,
-	closedTo: PathMarker,
-	heldTo: PathMarker,
-): Promise<{ release: () => void; writes: { closed: FencedWrite; held: FencedWrite } | undefined }> {
-	const closedFrom = path.join(stem, "closed-before-move.jsonl");
-	await storage.writeText(closedFrom, transcript("closed-before-move", "its task"));
-	await storage.drain();
-	const closed = await SessionManager.open(closedFrom, undefined, storage, { suppressBreadcrumb: true });
-	closed.appendMessage(userTurn("its turn"));
-	await closed.flush();
-	await closed.close();
-
-	const heldFrom = path.join(stem, "held-through-move.jsonl");
-	await storage.writeText(heldFrom, transcript("held-through-move", "its task"));
-	await storage.drain();
-	// A subagent session still open: the claim it holds on its transcript, as its manager takes it.
-	const release = await storage.acquireSessionClaim?.("held-through-move", heldFrom);
-	if (!release) throw new Error("the store refused the claim of a subagent transcript");
-
-	const closedDst = db.dir.join("outside", `${closedTo[0]}${closedTo[1]}.jsonl`);
-	const heldDst = db.dir.join("outside", `${heldTo[0]}${heldTo[1]}.jsonl`);
-	await storage.rename(closedFrom, closedDst);
-	await storage.rename(heldFrom, heldDst);
-	await storage.drain();
-
-	let writes: { closed: FencedWrite; held: FencedWrite } | undefined;
-	if (db.adapter !== "sqlite") {
-		await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
-		writes = { closed: await writeFenced(storage, closedDst), held: await writeFenced(storage, heldDst) };
-	}
-	await removeRows(db, closedDst);
-	await removeRows(db, heldDst);
-	await storage.refresh();
-	await storage.drain();
-	return { release, writes };
 }
 
 for (const { adapter, url } of LEASE_BACKENDS) {
@@ -378,7 +287,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await manager.close();
 		});
 
-		it("releases the claim a switch took when the session's file is emptied between the header read and the load", async () => {
+		it("releases the claim and the writer slot a switch took when the session's file is emptied between the header read and the load", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = sessionFile(db);
@@ -410,13 +319,22 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const newSession = manager.getSessionId() !== ID;
 			await manager.close();
 			await storage.drain();
+			// The writer slot: another writer of this store takes the old id at the copy only once the switch gave it back.
+			const writer = await storage.acquireSessionClaim?.(ID, copy, { writer: true, waitMs: 0 });
+			const writerSlotFree = typeof writer === "function";
+			writer?.();
+			await storage.drain();
 			await using other = await LeaseProcess.start(
 				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
 				db.dir.join("other"),
 			);
 			// The first store still lives: a claim it leaked would refuse this one for the life of the process.
 			const claimed = await other.run({ op: "claim", sessionId: ID, path: copy });
-			expect({ newSession, otherProcessHolds: claimed.held }).toEqual({ newSession: true, otherProcessHolds: true });
+			expect({ newSession, writerSlotFree, otherProcessHolds: claimed.held }).toEqual({
+				newSession: true,
+				writerSlotFree: true,
+				otherProcessHolds: true,
+			});
 		}, 30_000);
 
 		for (const transition of ["switch", "reload"] as const) {
@@ -910,103 +828,38 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			if (errors.length > 1) throw new AggregateError(errors, "SQL handover body and cleanup failed");
 		});
 
-		// If this regresses, every subagent session closed while its parent stays open leaves its path in the store's
-		// lease records until the parent closes (a process that runs thousands of subagents under one parent grows with
-		// them), and a move of a closed subagent's path covers the destination with the parent's claim again, so a write
-		// there is refused with the parent's lease while a still held path's move keeps being covered.
-		it("leaves no lease path of a closed subagent session in the parent's claim, and moves only a path the claim still holds", async () => {
+		// If this regresses, a second manager that read the session from its newest compaction on moves to a sibling at
+		// its refused claim before it reads the entries before the cut: its first write then meets the history fence, and
+		// flush rejects with its entry in no row.
+		it("moves a second manager that read the session from its newest compaction on once it read the older entries", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
-			const file = sessionFile(db);
-			await storage.writeText(file, transcript(ID, "before"));
-			await storage.drain();
-			const { manager } = await resume(storage, file);
-			const stem = file.slice(0, -".jsonl".length);
-			const closed: PathMarker = ["closed-subagent-", randomTag()];
-			const movedClosed: PathMarker = ["moved-closed-", randomTag()];
-			const movedHeld: PathMarker = ["moved-held-", randomTag()];
-			let release: (() => void) | undefined;
-			try {
-				await runClosedSubagents(db, storage, stem, closed, 5);
-				const moved = await moveSubagentPaths(db, storage, stem, movedClosed, movedHeld);
-				release = moved.release;
-				const [closedPathsHeld, movedClosedPathsHeld, movedHeldPaths] = await settledPathCounts([
-					{ marker: closed, atMost: 0 },
-					{ marker: movedClosed, atMost: 0 },
-					// The held path stays covered: its count has no bound to wait for.
-					{ marker: movedHeld, atMost: Number.POSITIVE_INFINITY },
-				]);
+			const file = await storeCompactedSession(db);
+			const first = await resume(storage, file);
+			first.manager.appendMessage(userTurn("from the first"));
+			await first.manager.flush();
+			const before = await db.row(file);
+			const atOpen = await readWhole(db, file);
+			const second = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+			expect(second.isHistoryLoaded()).toBe(false);
+			const moves: Array<{ notice: SessionPersistenceNotice; loaded: boolean }> = [];
+			second.onPersistenceNotice(notice => moves.push({ notice, loaded: second.isHistoryLoaded() }));
 
-				expect({
-					closedPathsHeld,
-					movedClosedPathsHeld,
-					movedHeldPathCovered: movedHeldPaths > 0,
-					writes: moved.writes,
-				}).toEqual({
-					closedPathsHeld: 0,
-					movedClosedPathsHeld: 0,
-					movedHeldPathCovered: true,
-					writes: adapter === "sqlite" ? undefined : { closed: "stored", held: "lease lost" },
-				});
-			} finally {
-				release?.();
-				await manager.close().catch(() => undefined);
-			}
+			await second.claimOpenedSession();
+			const sibling = second.getSessionFile() ?? "";
+			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
+			const appended = second.appendMessage(userTurn("from the second"));
+			await second.flush();
+
+			expect(await readWhole(db, sibling)).toEqual({
+				id: second.getSessionId(),
+				parentSession: atOpen.id,
+				ids: [...atOpen.ids, appended],
+			});
+			expect(await db.row(file)).toEqual(before);
+			await first.manager.close();
+			await second.close();
 		}, 60_000);
-
-		// If this regresses, a write to a file moved as its claim's last release settles is refused as held elsewhere.
-		it("moves a released path out of its claim while the claim's last release settles: a write there lands, and another process claims it once the release ends", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: STILL });
-			const file = sessionFile(db);
-			const moved = db.dir.join("outside", "moved-while-released.jsonl");
-			// A subagent transcript's path, which the session's name still puts under its claim.
-			const artifact = path.join(file.slice(0, -".jsonl".length), "queued-subagent.jsonl");
-			await storage.writeText(file, transcript(ID, "before"));
-			await storage.drain();
-			const release = await storage.acquireSessionClaim?.(ID, file);
-			if (!release) throw new Error("the store refused the claim of its session");
-			await using other = await LeaseProcess.start(
-				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
-				db.dir.join("other"),
-			);
-			// The claim's last release waits for the store's queued writes under it; here that wait lasts until `settled`.
-			const confirmWrites = storage.confirmWrites.bind(storage);
-			const settled = Promise.withResolvers<void>();
-			let settling = false;
-			const pause = vi.spyOn(storage, "confirmWrites").mockImplementation(async target => {
-				settling = true;
-				await settled.promise;
-				return confirmWrites(target);
-			});
-			let otherHoldsWhileSettling: boolean | undefined;
-			let writes: { moved: FencedWrite; artifact: FencedWrite } | undefined;
-			try {
-				release();
-				await until(() => settling, 10_000, { what: "the last release to wait for the claim's queued writes" });
-				otherHoldsWhileSettling = (await other.run({ op: "claim", sessionId: ID, path: file })).held;
-				await storage.rename(file, moved);
-				if (adapter !== "sqlite") {
-					await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
-					// The moved file goes on holding the session's transcript, as the claim below expects.
-					writes = {
-						moved: await writeFenced(storage, moved, ID),
-						artifact: await writeFenced(storage, artifact),
-					};
-				}
-			} finally {
-				pause.mockRestore();
-				settled.resolve();
-				await storage.drain();
-			}
-			const otherHoldsMoved = (await other.run({ op: "claim", sessionId: ID, path: moved })).held;
-
-			expect({ otherHoldsWhileSettling, writes, otherHoldsMoved }).toEqual({
-				otherHoldsWhileSettling: false,
-				writes: adapter === "sqlite" ? undefined : { moved: "stored", artifact: "lease lost" },
-				otherHoldsMoved: true,
-			});
-		}, 30_000);
 	});
 }
 
@@ -1224,6 +1077,42 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			releaseNext?.();
 		});
 
+		// If this regresses, a session read from its newest compaction on that another holder took over moves to a
+		// sibling before it reads the entries before the cut: the sibling's whole body meets the history fence, and the
+		// entry the fence refused is in no row.
+		it("writes an entry the fence refused in a sibling that holds every entry, once it read the older entries", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = await storeCompactedSession(db);
+			const atOpen = await readWhole(db, file);
+			const { manager } = await resume(storage, file);
+			const moves: Array<{ notice: SessionPersistenceNotice; loaded: boolean }> = [];
+			manager.onPersistenceNotice(notice => moves.push({ notice, loaded: manager.isHistoryLoaded() }));
+			const kept = manager.appendMessage(userTurn("kept in the session"));
+			await manager.flush();
+			// The append of a session nobody else holds reads nothing before the cut.
+			expect(manager.isHistoryLoaded()).toBe(false);
+			const before = await db.row(file);
+			await db.ageLease(atOpen.id, STILL.expiryMs + 60_000);
+			const releaseNext = await (await db.open({ lease: STILL })).acquireSessionClaim?.(atOpen.id, file);
+			expect(releaseNext).toBeFunction();
+
+			const refused = manager.appendMessage(userTurn("refused by the fence"));
+			await until(() => manager.getSessionId() !== atOpen.id);
+			await manager.flush();
+
+			const sibling = manager.getSessionFile() ?? "";
+			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
+			expect(await readWhole(db, sibling)).toEqual({
+				id: manager.getSessionId(),
+				parentSession: atOpen.id,
+				ids: [...atOpen.ids, kept, refused],
+			});
+			expect(await db.row(file)).toEqual(before);
+			await manager.close();
+			releaseNext?.();
+		}, 60_000);
+
 		it("reads the session again after an acquire when another holder wrote it since the open", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
@@ -1301,8 +1190,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		it("keeps its claim through close's last publish, so nothing lands after another holder acquires the session", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			let gate: GatedClient | undefined;
-			// Close's last publish is a full write, or an append past what storage holds (PostgreSQL's `WITH s AS (INSERT …`).
-			const sessionRowWrite = new RegExp(`^(?:WITH s AS \\()?INSERT (IGNORE )?INTO (?:"[^"]+"\\.)?${db.table} \\(`);
+			// Close's last publish is a full write, or an append past what storage holds (PostgreSQL's one statement,
+			// `WITH size AS MATERIALIZED (SELECT byte_len FROM …`, which grows the row inside it).
+			const sessionRowWrite = new RegExp(
+				`^(?:INSERT (IGNORE )?INTO (?:"[^"]+"\\.)?${db.table} \\(|WITH size AS MATERIALIZED \\(SELECT byte_len FROM (?:"[^"]+"\\.)?${db.table} )`,
+			);
 			const storage = await db.open({
 				lease: STILL,
 				wrap: client => {

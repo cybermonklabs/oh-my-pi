@@ -1,4 +1,9 @@
-import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import type {
+	SqlSessionStorageAdapter,
+	SqlSessionStorageClient,
+	SqlSessionStorageResult,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import type { SQL } from "bun";
 
 type SqlClient = InstanceType<typeof SQL>;
@@ -63,7 +68,7 @@ export async function dropSessionStoreTables(
 	table: string,
 	...extra: string[]
 ): Promise<void> {
-	for (const name of [`${table}_parts`, `${table}_blobs`, `${table}_refs`, table, ...extra]) {
+	for (const name of [`${table}_parts`, `${table}_blobs`, `${table}_refs`, `${table}_ids`, table, ...extra]) {
 		await client.unsafe(`DROP TABLE IF EXISTS ${name}`);
 	}
 }
@@ -79,4 +84,67 @@ export async function readOnlyDefault(client: SqlClient): Promise<{ setting: str
 		"SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'",
 	)) as Array<{ setting: string; reset_val: string }>;
 	return rows[0];
+}
+
+/**
+ * `client` handing the next title update the store sends (`UPDATE <table> SET title = …`, in a transaction or not)
+ * to `race`, once, with its statement and bound values: `race` runs the update itself through `update` when it is
+ * due, so another client's write lands right before or right after it, before the store's next statement. No
+ * `reserve()`: the store's reads through it run in `transaction()`.
+ */
+export function racingTitleUpdate(
+	client: SqlSessionStorageClient,
+	race: (
+		update: () => Promise<SqlSessionStorageResult>,
+		query: string,
+		values: unknown[],
+	) => Promise<SqlSessionStorageResult>,
+): SqlSessionStorageClient {
+	let due = true;
+	const exec = (executor: SqlSessionStorageTransaction, query: string, values: unknown[] = []) => {
+		if (!due || !/^UPDATE \S+ SET title = /.test(query)) return executor.unsafe(query, values);
+		due = false;
+		return race(() => executor.unsafe(query, values), query, values);
+	};
+	return {
+		options: client.options,
+		unsafe: (query, values) => exec(client, query, values),
+		transaction: callback =>
+			client.transaction(transaction => callback({ unsafe: (query, values) => exec(transaction, query, values) })),
+		end: () => client.end?.() ?? Promise.resolve(),
+	};
+}
+
+/**
+ * A SQLite client that holds, once, the statement starting with {@link holdQueryPrefix} (its first write's, by
+ * default a full rewrite's) when {@link holdNextReplace} is set: the statement waits until the case resolves
+ * {@link allowReplace}, and {@link replaceStarted} resolves when it waits. A store's first write then stays in flight,
+ * as a remote store's does until the store acknowledges it. SQLite runs the store's statements on the client itself,
+ * not in `transaction()` or a reserved connection, so the hold sits in `unsafe`.
+ */
+export class HeldSqlClient implements SqlSessionStorageClient {
+	readonly options: SqlSessionStorageClient["options"];
+	holdNextReplace = false;
+	holdQueryPrefix = "UPDATE omp_session_files SET content";
+	readonly replaceStarted = Promise.withResolvers<void>();
+	readonly allowReplace = Promise.withResolvers<void>();
+	readonly #client: SqlClient;
+
+	constructor(client: SqlClient) {
+		this.#client = client;
+		this.options = client.options;
+	}
+
+	unsafe(query: string, values?: unknown[]) {
+		if (this.holdNextReplace && query.startsWith(this.holdQueryPrefix)) {
+			this.holdNextReplace = false;
+			this.replaceStarted.resolve();
+			return this.allowReplace.promise.then(() => this.#client.unsafe(query, values));
+		}
+		return this.#client.unsafe(query, values);
+	}
+
+	transaction(callback: (transaction: SqlSessionStorageClient) => Promise<void>): Promise<void> {
+		return this.#client.transaction(transaction => callback(transaction));
+	}
 }

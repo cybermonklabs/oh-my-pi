@@ -975,6 +975,8 @@ describe("ExtensionAPI agents", () => {
 			settings: Settings.isolated(),
 			enableLsp: true,
 		});
+		// Set before any revive, as ACP sets its root's: a cold-revived agent's own actions inherit this scope.
+		topSessionStub.agentActionsScope = { reviverFactory, idleTtlMs: 0 };
 
 		// Real extension runtime for B's revived session — `initializeExtensions`
 		// early-returns without an `extensionRunner`, which would hide the bug.

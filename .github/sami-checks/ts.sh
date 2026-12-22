@@ -2,10 +2,11 @@
 # The TypeScript rows, in the tree after `bun install` with the natives job's addon in
 # packages/natives/native (the only addon a workspace load reads). Each `bun test` runs as the gate
 # kit ran it (kit-tsx driver.sh): env -i with bun on PATH and a fresh HOME, stdin /dev/null, a JUnit
-# report; sc.py bun reads it with bun's own summary line. When a test that known-failures.txt names
-# `flaky: ` fails, the unit's whole `bun test` runs again (the same files, flags and order), at most
-# twice, while such a test has not passed; the summary reads its failure KNOWN only when it passed in
-# such a retry.
+# report; sc.py bun reads it with bun's log: its summary line, and each skip line of the tests' console
+# output, which the report does not hold. When a test that known-failures.txt names `flaky: ` fails,
+# the unit's whole `bun test` runs again (the same files, flags and order), at most twice, while such a
+# test has not passed; each retry is read with its report and its log, and the summary reads its
+# failure KNOWN only when it passed in such a retry.
 #   ts.sh small           the suites sc.py's TS_SMALL lists, one after another
 #   ts.sh ca SHARD        coding-agent --isolate, the files whose index (sorted) mod N is SHARD - 1
 #   ts.sh checkts         bun run check:ts
@@ -28,7 +29,7 @@ omp_timeout=${omp_timeout:-30}
 echo "TIMEOUT bun test --timeout=$((omp_timeout * 1000)) (OMP_TEST_TIMEOUT=$omp_timeout, the tree's ci.yml or its runner's default)"
 
 one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
-	local row=$1 unit=$2 dir=$3 bound=$4 safe log junit s rc secs try rj t got
+	local row=$1 unit=$2 dir=$3 bound=$4 safe log junit s rc rrc secs try rj t got
 	shift 4
 	safe=$(printf '%s' "$row-$unit" | tr -c 'A-Za-z0-9_.-' '_')
 	log=$SC/res/logs/$safe.log
@@ -46,9 +47,10 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 		[ "${#flaky[@]}" -gt 0 ] || break
 		rj=$SC/res/logs/$safe.retry$try.xml
 		bunrun "$dir" "$bound" "$rj" "$SC/res/logs/$safe.retry$try.log" "$@"
+		rrc=$?
 		left=()
 		for t in "${flaky[@]}"; do
-			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" "the unit again: bun test, its $# arguments")
+			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" "the unit again: bun test, its $# arguments" --exit "$rrc")
 			echo "RETRY $row $unit $t: try $try of 2 (the whole unit): $got"
 			[ "$got" = pass ] || left+=("$t")
 		done

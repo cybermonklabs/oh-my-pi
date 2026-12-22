@@ -1,0 +1,7 @@
+import {test, expect} from "bun:test";
+let n = 0;
+test("reads the device", () => {
+	n++;
+	if (n === 1) throw new Error("first attempt");
+	console.log("  at offset 0x10 (skipped: no map) 0x10:20:30");
+}, { retry: 2 });

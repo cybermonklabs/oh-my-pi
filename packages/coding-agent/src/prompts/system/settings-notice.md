@@ -14,7 +14,7 @@ These settings changed after a settings notice above, and the change it describe
 {% endfor %}
 {% endif %}
 {% if disabledTools %}
-{% if released %}Disabled by that change; gone now, no longer listed or declared: {% else %}Disabled by this change; they stay listed until the rebuild, and calls to them are refused from now on: {% endif %}{% for tool in disabledTools sep ", " %}`{{tool}}`{% endfor %}
+{% if released %}These tools are unavailable because of that change. Calls to them are refused: {% else %}Disabled by this change; they stay listed until the rebuild, and calls to them are refused from now on: {% endif %}{% for tool in disabledTools sep ", " %}`{{tool}}`{% endfor %}
 {% endif %}
 {% if unlistedDisabledTools %}
 Disabled by this change; calls to them are refused from now on: {% for tool in unlistedDisabledTools sep ", " %}`{{tool}}`{% endfor %}

@@ -16,11 +16,11 @@ import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-coding-agent/thinking/l
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	advisorBatch,
-	CYBER_POLICY,
 	clockAt,
 	HOUR_MS,
 	OK,
 	OPUS_ROUTE,
+	OVERLOADED,
 	type RouteRequest,
 	reopen,
 	requestedOf,
@@ -358,9 +358,11 @@ describe("model-route rows: review round 4", () => {
 		const { live, requests } = rows.session({
 			model: rows.sol,
 			chains: { [SOL_ROUTE]: [OPUS_ROUTE] },
+			maxRetries: 0,
 			settings: { "compaction.methodOrder": ["soft"] },
 			seed: manager => seedRemoteCompaction(manager, rows.sol, 300),
-			answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
+			// An ordinary outage of Sol walks the turn to Claude at once.
+			answer: model => (model.identity.class === "openai" ? OVERLOADED : { content: ["answered by Claude"] }),
 		});
 		const timestamp = Date.now();
 		const writeNote = (content: string) => {

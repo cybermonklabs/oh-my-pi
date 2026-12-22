@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentOptions, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentOptions, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
@@ -24,11 +24,12 @@ import {
 	cfgCompactionHandoffSaveToDisk,
 	cfgCompactionMethodOrder,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { gateStoredPromptApply } from "./helpers/maintenance-guard";
+import { rejectionMessage, rejectionOf } from "./helpers/rejection";
 
 const HANDOFF_SECRET = "HANDOFF_SECRET_TOKEN_12345";
 const HANDOFF_ARTIFACTS = new Bun.Glob("**/handoff-*.md");
@@ -258,37 +259,33 @@ describe("AgentSession handoff", () => {
 		expect(countEvents("auto_compaction_end")).toBe(0);
 	});
 
-	it("dispatches a prompt only after background handoff commits its compaction", async () => {
+	it("runs an idle prompt's turn while background handoff generates, then commits it without losing that turn", async () => {
 		const { started, document } = pendingHandoff();
-		const mock = useMock([{ content: ["post-handoff answer"] }]);
-		const enteredAdmission = Promise.withResolvers<void>();
-		let admissionSettled = false;
-		const waitForCleanup = SessionMaintenance.prototype.waitForMaintenanceCleanup;
-		vi.spyOn(SessionMaintenance.prototype, "waitForMaintenanceCleanup").mockImplementation(function (
-			this: SessionMaintenance,
-		) {
-			const waiting = waitForCleanup.call(this);
-			enteredAdmission.resolve();
-			void waiting.then(() => {
-				admissionSettled = true;
-			});
-			return waiting;
-		});
+		const mock = useMock([{ content: ["answer during handoff"] }]);
 		const handoff = session.compact(undefined, { mode: "handoff" });
 		expect(session.isBackgroundCompacting).toBe(true);
 		await started;
-		const prompt = session.prompt("next task");
-		await enteredAdmission.promise;
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(admissionSettled).toBe(false);
-		expect(session.isStreaming).toBe(false);
-		expect(mock.calls).toHaveLength(0);
+		// The prompt does not wait for the summary: its turn runs to its end while the handoff is still pending.
+		await session.prompt("next task");
+		expect(mock.calls).toHaveLength(1);
+		expect(session.isBackgroundCompacting).toBe(true);
+		expect(hasCompaction()).toBe(false);
+
 		document.resolve("## Goal\nContinue from handoff");
 		await handoff;
-		await prompt;
-		expect(mock.calls).toHaveLength(1);
-		expect(JSON.stringify(mock.calls[0]?.context)).toContain("Continue from handoff");
+		await drainMaintenance();
+
+		expect(lastCompaction().summary).toContain("Continue from handoff");
+		const occurrences = (messages: readonly AgentMessage[], role: AgentMessage["role"], text: string) =>
+			messages.filter(message => message.role === role && JSON.stringify(message).includes(text)).length;
+		const stored = sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		const rebuilt = sessionManager.buildSessionContext().messages;
+		for (const messages of [stored, rebuilt, session.agent.state.messages]) {
+			expect(occurrences(messages, "user", "next task")).toBe(1);
+			expect(occurrences(messages, "assistant", "answer during handoff")).toBe(1);
+		}
+		expect(rebuilt.some(message => message.role === "compactionSummary")).toBe(true);
+		expect(session.agent.state.messages.some(message => message.role === "compactionSummary")).toBe(true);
 	});
 
 	it("releases a waiting prompt when background handoff fails", async () => {
@@ -303,6 +300,135 @@ describe("AgentSession handoff", () => {
 		expect(session.isBackgroundCompacting).toBe(false);
 		expect(hasCompaction()).toBe(false);
 		expect(mock.calls).toHaveLength(1);
+	});
+
+	it("takes the compaction slot in the same tick as a handoff call, before its first await settles", async () => {
+		// An RPC client or an extension can call again right after it calls a handoff, before the handoff's first
+		// await settles: a second handoff or a /compact then meets the handoff instead of running beside it.
+		const finish = Promise.withResolvers<string>();
+		const mock = useMock([{ content: ["answer during handoff"] }]);
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockReturnValue(finish.promise);
+
+		const handoff = session.compact(undefined, { mode: "handoff" });
+		const secondHandoff = rejectionMessage(session.compact(undefined, { mode: "handoff" }));
+		const compact = rejectionMessage(session.compact());
+		expect(session.isBackgroundCompacting).toBe(true);
+		await session.prompt("next task");
+		expect(mock.calls).toHaveLength(1);
+
+		finish.resolve("## Goal\nContinue from handoff");
+		await handoff;
+		expect(await secondHandoff).toBe("Compaction already in progress");
+		expect(await compact).toBe("Compaction already in progress");
+		expect(lastCompaction().summary).toContain("Continue from handoff");
+	});
+
+	it("holds the handoff's compaction slot while it applies the stored prompt", async () => {
+		// A resumed session's stored-prompt apply reads byte ranges from disk: a second handoff or a /compact sent
+		// while it reads meets the handoff instead of running beside it.
+		const order: string[] = [];
+		const apply = gateStoredPromptApply(session, order);
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
+			order.push("generate");
+			return "## Goal\nContinue from handoff";
+		});
+
+		const handoff = session.compact(undefined, { mode: "handoff" });
+		await apply.applying;
+		expect(session.isBackgroundCompacting).toBe(true);
+		const secondHandoff = rejectionMessage(session.compact(undefined, { mode: "handoff" }));
+		const compact = rejectionMessage(session.compact());
+
+		apply.release();
+		await handoff;
+		expect(await secondHandoff).toBe("Compaction already in progress");
+		expect(await compact).toBe("Compaction already in progress");
+		// The handoff applies the stored prompt once, before it generates its document; the refused calls apply none.
+		expect(order.slice(0, 3)).toEqual(["apply stored prompt compact", "applied", "generate"]);
+		expect(order.filter(entry => entry === "apply stored prompt compact")).toHaveLength(1);
+		expect(lastCompaction().summary).toContain("Continue from handoff");
+	});
+
+	it("cancels a handoff whose cancel arrives while it applies the stored prompt", async () => {
+		// The TUI's Esc cancels active context maintenance (`abortCompaction`) while a handoff runs in the background.
+		const apply = gateStoredPromptApply(session);
+		const generateHandoffSpy = vi
+			.spyOn(compactionModule, "generateHandoffFromContext")
+			.mockResolvedValue("## Goal\nContinue from handoff");
+
+		const handoff = rejectionMessage(session.compact(undefined, { mode: "handoff" }));
+		await apply.applying;
+		session.abortCompaction();
+		apply.release();
+
+		expect(await handoff).toBe("Compaction cancelled");
+		expect(generateHandoffSpy).not.toHaveBeenCalled();
+		expect(session.isBackgroundCompacting).toBe(false);
+		expect(hasCompaction()).toBe(false);
+	});
+
+	it("surfaces the harness reason when the session aborts a handoff that is applying the stored prompt", async () => {
+		const apply = gateStoredPromptApply(session);
+		const generateHandoffSpy = vi
+			.spyOn(compactionModule, "generateHandoffFromContext")
+			.mockResolvedValue("## Goal\nContinue from handoff");
+
+		const handoff = rejectionOf(session.compact(undefined, { mode: "handoff" }));
+		await apply.applying;
+		const aborted = session.abort({ reason: "Harness stopped the session" });
+		apply.release();
+		await aborted;
+
+		expect(await handoff).toMatchObject({ message: "Compaction cancelled", cause: "Harness stopped the session" });
+		expect(generateHandoffSpy).not.toHaveBeenCalled();
+		expect(hasCompaction()).toBe(false);
+	});
+
+	it("reads no older entries for a handoff cancelled while it applies the stored prompt", async () => {
+		// An SDK or RPC handoff on a session opened from its newest compaction: the older entries are read inside the
+		// handoff, after the stored prompt is applied. A cancel during the apply ends it before that read.
+		const apply = gateStoredPromptApply(session);
+		const generateHandoffSpy = vi
+			.spyOn(compactionModule, "generateHandoffFromContext")
+			.mockResolvedValue("## Goal\nContinue from handoff");
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValue(false);
+		const loadHistory = vi.spyOn(sessionManager, "loadHistory").mockImplementation(async () => {});
+
+		const handoff = rejectionMessage(session.compact(undefined, { mode: "handoff" }));
+		await apply.applying;
+		session.abortCompaction();
+		apply.release();
+
+		expect(await handoff).toBe("Compaction cancelled");
+		expect(loadHistory).not.toHaveBeenCalled();
+		expect(generateHandoffSpy).not.toHaveBeenCalled();
+	});
+
+	it("ends a handoff cancelled while it reads the older entries as a cancellation, not as nothing to hand off", async () => {
+		// A second handoff right after a first one has nothing to hand off: a cancel during its read of a resumed
+		// session's older entries must still end it as a cancellation, not as that refusal.
+		const generateHandoffSpy = vi
+			.spyOn(compactionModule, "generateHandoffFromContext")
+			.mockResolvedValue("## Goal\nContinue from handoff");
+		await session.compact(undefined, { mode: "handoff" });
+		await drainMaintenance();
+		const reading = Promise.withResolvers<void>();
+		const readGate = Promise.withResolvers<void>();
+		let loaded = false;
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockImplementation(() => loaded);
+		vi.spyOn(sessionManager, "loadHistory").mockImplementation(async () => {
+			reading.resolve();
+			await readGate.promise;
+			loaded = true;
+		});
+
+		const handoff = rejectionMessage(session.compact(undefined, { mode: "handoff" }));
+		await reading.promise;
+		session.abortCompaction();
+		readGate.resolve();
+
+		expect(await handoff).toBe("Compaction cancelled");
+		expect(generateHandoffSpy).toHaveBeenCalledTimes(1);
 	});
 
 	it("applies the handoff before the next tool-loop request without losing its result or queued input", async () => {

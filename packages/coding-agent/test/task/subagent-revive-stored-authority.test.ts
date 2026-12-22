@@ -21,7 +21,6 @@ import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/setti
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { cfgWorkspaceAdditionalDirectories } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
-import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { cfgTaskMaxRecursionDepth, cfgTaskSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/settings";
@@ -343,7 +342,7 @@ it("refuses retired consult revival without changing retained data, while ordina
 	}
 }, 60_000);
 
-describe("a cold revive of a record whose stored list of live inputs leaves out costGate, cyberPolicyClosure, preloadedPreparedExtensions and extensionRoots, under an explicit-only root with one explicit path", () => {
+describe("a cold revive of a record whose stored list of live inputs leaves out costGate, preloadedPreparedExtensions and extensionRoots, under an explicit-only root with one explicit path", () => {
 	const id = "StoredLiveInputs";
 	let env: ReviveEnv | undefined;
 	let root: LiveParent | undefined;
@@ -357,8 +356,6 @@ describe("a cold revive of a record whose stored list of live inputs leaves out 
 			(opening, parent) => {
 				// The tree's cost gate, which every spawner passes on.
 				parent.toolSession.costGate = new CostGate(opening.settings, 0, () => {});
-				// The tree's cyber-policy closure, which every spawner passes on.
-				parent.toolSession.cyberPolicyClosure = new CyberPolicyClosure();
 			},
 			undefined,
 			opening => ({
@@ -370,7 +367,7 @@ describe("a cold revive of a record whose stored list of live inputs leaves out 
 		);
 		env = opened.env;
 		root = opened.root;
-		const dropped = ["costGate", "cyberPolicyClosure", "preloadedPreparedExtensions", "extensionRoots"];
+		const dropped = ["costGate", "preloadedPreparedExtensions", "extensionRoots"];
 		await editStoredSpawnSpecs(opened.sessionFile, spec => {
 			const names = Array.isArray(spec.liveInputs) ? spec.liveInputs : [];
 			spec.liveInputs = names.filter(name => !dropped.includes(name));
@@ -386,12 +383,6 @@ describe("a cold revive of a record whose stored list of live inputs leaves out 
 		expect(failure).toBeUndefined();
 		expect(root?.toolSession.costGate).toBeDefined();
 		expect(revived?.build.options.costGate).toBe(root?.toolSession.costGate);
-	});
-
-	it("cyberPolicyClosure: the tree's, so a cyber-policy hold on the tree still holds the revived subagent", () => {
-		expect(failure).toBeUndefined();
-		expect(root?.toolSession.cyberPolicyClosure).toBeDefined();
-		expect(revived?.build.options.cyberPolicyClosure).toBe(root?.toolSession.cyberPolicyClosure);
 	});
 
 	it("preloadedPreparedExtensions: the live parent's, whatever the list names, so the revive discovers no extensions of its own", () => {

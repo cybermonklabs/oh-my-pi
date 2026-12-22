@@ -1,0 +1,6 @@
+import {test, expect, describe, beforeAll} from "bun:test";
+test("new Function", () => { new Function("throw new RangeError('from eval, skipping')")(); });
+test("multi-line message", () => { throw new Error("line one\nline two skipped: x"); });
+test("custom error", () => { class MyThing extends Error { name = "MyThing"; }; throw new MyThing("Skipping"); });
+test("passes plain", () => { expect(1).toBe(1); });
+describe("hooked", () => { beforeAll(() => { throw new Error("hook skipped: z"); }); test("inner", () => { expect(1).toBe(1); }); });

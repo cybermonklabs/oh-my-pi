@@ -246,16 +246,7 @@ fn events_diag_of_a_killed_command_holds_the_command() {
 	// (`j_strsignal`) and obash on this platform: glibc's `Killed`, Darwin's
 	// `Killed: 9`. Windows has no `strsignal`: obash prints glibc's there.
 	#[cfg(unix)]
-	let desc = {
-		// SAFETY: strsignal returns null or a NUL-terminated string, copied
-		// out at once; nothing else in this process calls it.
-		let desc = unsafe { libc::strsignal(libc::SIGKILL) };
-		assert!(!desc.is_null(), "strsignal(SIGKILL) returned null");
-		// SAFETY: a NUL-terminated string, read before any other call.
-		unsafe { std::ffi::CStr::from_ptr(desc) }
-			.to_string_lossy()
-			.into_owned()
-	};
+	let desc = super::strsignal(libc::SIGKILL);
 	#[cfg(not(unix))]
 	let desc = "Killed";
 	let notice = format!("   77 {desc:<27}/x/k one");

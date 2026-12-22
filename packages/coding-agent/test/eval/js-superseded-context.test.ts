@@ -43,6 +43,7 @@ function makeSession(cwd: string, sessionFile: string): ToolSession {
 async function contextId(cwd: string, sessionId: string, ownerId: string): Promise<string> {
 	const sessionFile = path.join(cwd, "session.jsonl");
 	const result = await executeJs(
+		// oxlint-disable-next-line no-template-curly-in-string -- the cell's source holds a template literal
 		"globalThis.__contextMark ??= `ctx-${Math.random()}`; return globalThis.__contextMark;",
 		{ cwd, sessionId, kernelOwnerId: ownerId, session: makeSession(cwd, sessionFile), timeoutMs: 30_000 },
 	);

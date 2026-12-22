@@ -19,6 +19,7 @@ import { DEFAULT_TTS_VOICE, TTS_LOCAL_VOICES } from "../tts/models";
 import { cfgTtsLocalSpeed, cfgTtsLocalVoice } from "../tts/settings";
 import { ttsClient } from "../tts/tts-client";
 import { encodeWav } from "../tts/wav";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
 
 import { pauseHeldFetch } from "./pause-held-fetch";
@@ -197,7 +198,10 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 		if (candidates.length === 0) return textResult("No available speech model matches the speech role.");
 
 		const failures: string[] = [];
-		for (const { model } of candidates) {
+		// After OpenAI refuses the text with `cyber_policy`, this request's walk skips its other OpenAI and
+		// unknown-family speech models (`refusal-walk.ts`).
+		const walk = new RefusalWalk();
+		for (const { model } of walk.candidates(candidates, candidate => candidate.model)) {
 			const label = `${model.provider}/${model.id}`;
 			if (cfgOffline.get(settingsInstance) && model.provider !== ctx.model?.provider) {
 				failures.push(`${label}: not the active session provider in offline mode`);
@@ -215,10 +219,10 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 				}
 				return await synthesizeCloud(model, modelCodec);
 			} catch (error) {
-				if (signal?.aborted || !(error instanceof MissingApiKeyError || error instanceof ProviderHttpError)) {
-					throw error;
-				}
-				failures.push(`${label}: ${error.message}`);
+				if (signal?.aborted) throw error;
+				const refused = walk.note(model, error);
+				if (!refused && !(error instanceof MissingApiKeyError || error instanceof ProviderHttpError)) throw error;
+				failures.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
 			}
 		}
 		return textResult(`Speech synthesis failed for every candidate: ${failures.join("; ")}`);

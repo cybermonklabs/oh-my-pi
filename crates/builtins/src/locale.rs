@@ -1634,24 +1634,41 @@ fn start_locale_utility(
 		exit_signal: u64::try_from(libc::SIGCHLD).unwrap_or_default(),
 		..CloneArgs::default()
 	};
-	// SAFETY: both sets are filled in by the calls that take them. A block
-	// that did not happen must not be "restored": `held` would be the empty
-	// set, and putting that on would unblock everything the caller had
-	// blocked and deliver whatever was pending.
+	// SAFETY: `every` is filled in by `sigfillset`, and `held` by the
+	// kernel over a zeroed set: the kernel writes its own
+	// [`KERNEL_SIGSET_BYTES`], and the child copies the whole set, so the
+	// bytes past those are zeroes rather than never written. A block that
+	// did not happen must not be "restored": `held` would be the empty set,
+	// and putting that on would unblock everything the caller had blocked
+	// and deliver whatever was pending. `SIG_BLOCK`, not `SIG_SETMASK`:
+	// `sigfillset` leaves the library's own signals out of `every` (32 and
+	// 33 on glibc, 32 to 34 on musl), so setting the mask would unblock them
+	// where the caller had blocked them (with the system call); blocking
+	// leaves them as they are, and `held`, the kernel's answer, carries them.
 	let held = unsafe {
 		let mut every = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
-		let mut held = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+		let mut held: libc::sigset_t = std::mem::zeroed();
 		if libc::sigfillset(every.as_mut_ptr()) != 0 {
 			return Err(std::io::Error::last_os_error());
 		}
-		// `pthread_sigmask` *returns* its error number and does not set
-		// `errno`, so reading `errno` here reported whatever the capability
-		// probe had left behind.
-		let blocked = libc::pthread_sigmask(libc::SIG_SETMASK, every.as_ptr(), held.as_mut_ptr());
+		// The old mask is read through the kernel's own call, as the
+		// restore below puts it back, and not through `pthread_sigmask`:
+		// musl's clears its signals 32 to 34 in the old set it hands back
+		// (`src/thread/pthread_sigmask.c`), so `held` would lose a block the
+		// caller had on them and the restore would lift it. The call sets
+		// `errno` where it fails, where `pthread_sigmask` returns the error
+		// number instead.
+		let blocked = libc::syscall(
+			libc::SYS_rt_sigprocmask,
+			libc::SIG_BLOCK,
+			every.as_ptr(),
+			&raw mut held,
+			KERNEL_SIGSET_BYTES,
+		);
 		if blocked != 0 {
-			return Err(std::io::Error::from_raw_os_error(blocked));
+			return Err(std::io::Error::last_os_error());
 		}
-		held.assume_init()
+		held
 	};
 	// SAFETY: the argument block is initialised and outlives the call; the
 	// kernel writes `handle` in this process. The child branch below ends in
@@ -1889,8 +1906,7 @@ fn start_locale_utility(
 			libc::pid_t::try_from(child).unwrap_or_default(),
 		)
 	});
-	// Read before the mask call below, which reports through its return
-	// value and leaves `errno` as it finds it.
+	// Read before the mask call below, which sets `errno` where it fails.
 	let spawned = match (child < 0, started.is_some()) {
 		(true, _) => Err(std::io::Error::last_os_error()),
 		// A child with no handle: not something either call with
@@ -1901,8 +1917,22 @@ fn start_locale_utility(
 		(false, false) => Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
 		(false, true) => Ok(()),
 	};
-	// SAFETY: putting back the mask this thread had before the clone.
-	let restored = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const held, std::ptr::null_mut()) };
+	// SAFETY: putting back the mask this thread had before the clone,
+	// through the kernel's own call: `pthread_sigmask` would leave glibc's
+	// signals 32 and 33 out of it, and unblock them where the caller had
+	// blocked them.
+	let restored = match unsafe {
+		libc::syscall(
+			libc::SYS_rt_sigprocmask,
+			libc::SIG_SETMASK,
+			&raw const held,
+			std::ptr::null_mut::<libc::sigset_t>(),
+			KERNEL_SIGSET_BYTES,
+		)
+	} {
+		0 => 0,
+		_ => std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL),
+	};
 	// A restoration that failed leaves the caller with nearly every signal
 	// blocked, and that is reported on every way out of here. Returning
 	// the clone's own refusal first lost it: a denied clone and a denied

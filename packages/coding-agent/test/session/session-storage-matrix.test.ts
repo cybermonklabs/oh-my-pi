@@ -113,7 +113,10 @@ async function openFixture(kind: Kind): Promise<Fixture> {
 		const open = async (): Promise<SessionStorage> => {
 			const client = new SQL(url);
 			clients.push(client);
-			return SqlSessionStorage.create({ client });
+			const opened = await SqlSessionStorage.create({ client });
+			// A store loads no row when it opens; a launch in the project loads its session directory first.
+			await opened.refresh({ dirs: [sessionDir] });
+			return opened;
 		};
 		storage = await open();
 		otherClient = open;
