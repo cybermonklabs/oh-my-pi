@@ -633,6 +633,11 @@ export class CacheWarmer {
 	onRefreshStart?: (refresh: CacheWarmingRefreshStart) => void;
 	/** Called exactly once after each onRefreshStart, unless the host cleared it (dispose) while the refresh was in flight. */
 	onRefreshEnd?: (refresh: CacheWarmingRefreshEnd) => void;
+	/**
+	 * @internal Whether an accepted refusal of the host's run holds every automatic model call: a refresh due meanwhile
+	 * is not sent, and warming stops as `agent run refused`. Only AgentSession sets it.
+	 */
+	refusalInForce?: () => boolean;
 
 	constructor(deps: CacheWarmerDeps) {
 		this.#deps = deps;
@@ -867,6 +872,11 @@ export class CacheWarmer {
 		this.#stop("inactive");
 	}
 
+	/** @internal Stop warming the armed request, keeping the confirmed entry its replies left. */
+	stop(reason: string): void {
+		this.#stop(reason);
+	}
+
 	#delayFor(model: Model<Api>, tier: PromptCacheTier): number | undefined {
 		const seconds = model.promptCache?.[tier];
 		return seconds === undefined ? undefined : getCacheWarmingDelayMs(seconds * 1000);
@@ -1048,6 +1058,10 @@ export class CacheWarmer {
 	async #send(run: ActiveRun, method: CacheWarmingRentMethod, extensionOverride: boolean): Promise<boolean> {
 		run.extensionOverride = extensionOverride;
 		run.refreshSentAt = undefined;
+		if (this.refusalInForce?.()) {
+			this.#stop("agent run refused");
+			return;
+		}
 		const refresh: CacheWarmingRefreshStart = {
 			phase: run.phase,
 			method,
@@ -1130,7 +1144,7 @@ export class CacheWarmer {
 				prewarm: true,
 				signal: run.controller.signal,
 				// A refresh owns its lifetime; it must not reuse the ended turn's hold.
-				beforeDispatch: agentPauseGate.dispatchHold(run.controller.signal),
+				dispatchHold: agentPauseGate.dispatchHold(run.controller.signal),
 				onPayload: (payload, model, signal) => {
 					run.refreshSentAt = Date.now();
 					return onPayload?.(payload, model, signal);
@@ -1172,7 +1186,7 @@ export class CacheWarmer {
 			// The armed options carry the agent loop's own hold, bound to a turn
 			// that has ended and to its pause reporting. A refresh is a request of
 			// the warmer's, so `/pause` holds it on the warmer's own lifetime.
-			beforeDispatch: agentPauseGate.dispatchHold(replaySignal),
+			dispatchHold: agentPauseGate.dispatchHold(replaySignal),
 			onPayload: (payload, model, signal) => {
 				run.refreshSentAt = Date.now();
 				return onPayload?.(payload, model, signal);

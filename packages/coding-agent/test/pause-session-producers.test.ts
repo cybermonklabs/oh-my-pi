@@ -43,7 +43,7 @@ async function untilSentOrIdle(sent: readonly unknown[], turns = 200): Promise<v
 /** The provider layer's contract: await the request's hold, then put it on the wire. */
 function heldCompletion(sent: boolean[], text: string) {
 	return async (model: Model<Api>, _context: unknown, options?: SimpleStreamOptions): Promise<AssistantMessage> => {
-		await options?.beforeDispatch?.();
+		await options?.dispatchHold?.();
 		sent.push(agentPauseGate.paused);
 		return reply(model, text);
 	};
@@ -94,7 +94,7 @@ describe("session compaction under /pause", () => {
 				streamSimple(m, c, {
 					...o,
 					fetch: async () => {
-						sent.push({ paused: agentPauseGate.paused, hasHold: !!o?.beforeDispatch });
+						sent.push({ paused: agentPauseGate.paused, hasHold: !!o?.dispatchHold });
 						const frames = [
 							{ type: "response.created", response: { id: "compact" } },
 							{
@@ -454,14 +454,14 @@ describe("cache warming under /pause", () => {
 			loopHoldCalls++;
 		};
 		warmer.start(
-			{ model: warmModel, context: { messages: [] }, options: { beforeDispatch: loopHold } },
+			{ model: warmModel, context: { messages: [] }, options: { dispatchHold: loopHold } },
 			() => undefined,
 		);
 		vi.advanceTimersByTime(4.5 * 60_000);
 		for (let i = 0; i < 100; i++) await Promise.resolve();
 		expect(replays).toHaveLength(1);
 		expect(replays[0]?.prewarm).toBe(method === "prewarm" ? true : undefined);
-		const replayHold = replays[0]?.beforeDispatch;
+		const replayHold = replays[0]?.dispatchHold;
 		expect(replayHold).toBeDefined();
 		expect(replayHold).not.toBe(loopHold);
 

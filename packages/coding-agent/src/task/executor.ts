@@ -542,6 +542,11 @@ export interface ExecutorOptions {
 	 * session's ledger: a function still reaches the parent when the run is placed in a worker.
 	 */
 	journalTaskLabel?: CompletionJournal;
+	/**
+	 * Whether an accepted refusal on the spawning session holds its automatic side requests, the label request among
+	 * them. A function like {@link journalTaskLabel}: a run placed in a worker calls it on the parent, asynchronously.
+	 */
+	taskLabelHeld?: () => boolean | Promise<boolean>;
 	/** Set for a per-call `model`; every model the child sends to must stay approved by these grants. */
 	perCallModelGrants?: PerCallModelGrants;
 	/** The dispatched model pattern is the exact selector the caller supplied, not a spawn-hook replacement. */
@@ -1469,6 +1474,8 @@ interface RunMonitorArgs {
 	parentActiveProvider?: string;
 	/** See {@link ExecutorOptions.journalTaskLabel}. */
 	journalTaskLabel?: CompletionJournal;
+	/** See {@link ExecutorOptions.taskLabelHeld}. */
+	taskLabelHeld?: () => boolean | Promise<boolean>;
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
@@ -2116,6 +2123,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			args.parentActiveModelPattern,
 			args.parentActiveProvider,
 			args.journalTaskLabel,
+			args.taskLabelHeld,
 		)
 			.then(label => {
 				if (!label || abortSignal.aborted || progress.description) return;
@@ -3122,7 +3130,9 @@ async function driveSessionToResult(
 		for (let attempt = 1; attempt <= MAX_PROMPT_DISPATCH_ATTEMPTS; attempt++) {
 			if (forceFinalYield) session.forcedFinalYield = true;
 			try {
-				await awaitAbortable(session.prompt(text, { ...promptOptions, runCommands: false, throwOnDrop: true }));
+				await awaitAbortable(
+					session.prompt(text, { origin: "inside", ...promptOptions, runCommands: false, throwOnDrop: true }),
+				);
 				return;
 			} catch (err) {
 				if (!(err instanceof PromptDroppedError)) throw err;
@@ -3181,7 +3191,8 @@ async function driveSessionToResult(
 			for (;;) {
 				try {
 					if (restore) await awaitAbortable(session.restoreInterruptedTurn(restoreSkipped));
-					else await dispatchPrompt(task, { attribution: "agent", solutionSpace }, "initial prompt");
+					else
+						await dispatchPrompt(task, { attribution: "agent", solutionSpace, hostTurn: true }, "initial prompt");
 					return;
 				} catch (error) {
 					promptAttempts++;
@@ -3405,7 +3416,11 @@ async function driveSessionToResult(
 			recordStepsSent(session.sessionManager, next + 1);
 			const stepPrompt = steps.prompts[next];
 			await runTurn(() =>
-				dispatchPrompt(stepPrompt, { attribution: "agent", solutionSpace }, `step prompt ${next + 1}`),
+				dispatchPrompt(
+					stepPrompt,
+					{ attribution: "agent", solutionSpace, hostTurn: true },
+					`step prompt ${next + 1}`,
+				),
 			);
 			await settle();
 		}
@@ -5280,6 +5295,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		parentActiveModelPattern: options.parentActiveModelPattern,
 		parentActiveProvider: options.parentActiveProvider,
 		journalTaskLabel: options.journalTaskLabel,
+		taskLabelHeld: options.taskLabelHeld,
 		modelOverride,
 		modelRole,
 		modelRoute: options.modelRoute,

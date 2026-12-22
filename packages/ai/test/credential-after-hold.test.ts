@@ -217,7 +217,7 @@ describe("the chokepoint re-resolves a caller's key that a pause may have outliv
 			{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
 			{
 				apiKey: resolver,
-				beforeDispatch: pause.hold,
+				dispatchHold: pause.hold,
 			},
 		).result();
 
@@ -242,7 +242,7 @@ describe("the chokepoint re-resolves a caller's key that a pause may have outliv
 			{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
 			{
 				apiKey: resolver,
-				beforeDispatch: pause.hold,
+				dispatchHold: pause.hold,
 			},
 		).result();
 
@@ -283,7 +283,7 @@ describe("the chokepoint re-resolves a caller's key that a pause may have outliv
 				{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
 				{
 					apiKey: resolver,
-					beforeDispatch: pause.hold,
+					dispatchHold: pause.hold,
 					fetch: recordingFetch(wire),
 				},
 			).result();
@@ -310,7 +310,7 @@ describe("the chokepoint re-resolves a caller's key that a pause may have outliv
 			{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
 			{
 				apiKey: resolver,
-				beforeDispatch: pause.hold,
+				dispatchHold: pause.hold,
 				fetch: recordingFetch(wire),
 			},
 		).result();
@@ -392,7 +392,7 @@ describe("after a hold, the retry driver and the provider see the credential the
 		};
 		const result = streamSimple(openai, context, {
 			apiKey: resolver,
-			beforeDispatch: pause.hold,
+			dispatchHold: pause.hold,
 			fetch: authCheckingFetch(wire, key => key === "invalid-B"),
 		}).result();
 
@@ -425,7 +425,7 @@ describe("after a hold, the retry driver and the provider see the credential the
 		};
 		const result = streamSimple(openai, context, {
 			apiKey: resolver,
-			beforeDispatch: pause.hold,
+			dispatchHold: pause.hold,
 			fetch: authCheckingFetch(wire, key => key === "invalid-B"),
 		}).result();
 
@@ -461,7 +461,7 @@ describe("after a hold, the retry driver and the provider see the credential the
 		};
 		const result = streamSimple(openai, context, {
 			apiKey: resolver,
-			beforeDispatch: pause.hold,
+			dispatchHold: pause.hold,
 			fetch: authCheckingFetch(wire, key => key === "k1" || key === "k3"),
 		}).result();
 
@@ -508,7 +508,7 @@ describe("after a hold, the retry driver and the provider see the credential the
 			let settled = false;
 			const result = streamSimple(openai, context, {
 				apiKey: resolver,
-				beforeDispatch: gate.hold,
+				dispatchHold: gate.hold,
 				// The first request is refused; any later one is answered.
 				fetch: authCheckingFetch(wire, () => wire.length === 1),
 			})
@@ -565,7 +565,7 @@ describe("after a hold, the retry driver and the provider see the credential the
 					oauthIdentity: { orgId: calls === 1 ? "old-org" : "new-org" },
 				};
 			},
-			beforeDispatch: pause.hold,
+			dispatchHold: pause.hold,
 		}).result();
 
 		await settleUntil(() => calls > 0);
@@ -600,7 +600,7 @@ describe("after a hold, the retry driver and the provider see the credential the
 							: { orgId: "org-eu", region: "eu", inferenceRegion: "us" },
 				};
 			},
-			beforeDispatch: pause.hold,
+			dispatchHold: pause.hold,
 			fetch: captureFetch(captured, completionsChunks("OK", model.id)),
 		}).result();
 

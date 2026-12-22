@@ -134,7 +134,13 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 		}
 
 		try {
-			const send = transportFetch(model, options.fetch, options.beforeDispatch, options.wrapTransport);
+			const send = transportFetch(
+				model,
+				options.fetch,
+				options.beforeDispatch,
+				options.dispatchHold,
+				options.wrapTransport,
+			);
 			response = await send(`${options.proxyUrl}/api/stream`, {
 				method: "POST",
 				headers: {

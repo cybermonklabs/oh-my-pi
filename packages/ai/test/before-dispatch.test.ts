@@ -1,10 +1,10 @@
 /**
- * `StreamOptions.beforeDispatch`: the hold a caller puts on every request this
+ * `StreamOptions.dispatchHold`: the hold a caller puts on every request this
  * layer puts on the wire. It runs at the provider-dispatch chokepoint
  * (`withProviderInFlightLimit`), after the credential, any command-backed
  * headers and the in-flight slot, and before the transport — the retries this
  * layer makes itself (thinking-loop continuation, rotated credential) pass
- * through it, and a throw from it fails that attempt instead of hanging.
+ * through it, and a hold that rejects cancels the request instead of hanging.
  */
 import { afterEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { clearCustomApis, registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
@@ -113,7 +113,7 @@ afterEach(() => {
 	__providerInFlightForTesting.setWaitObserver(undefined);
 });
 
-describe("beforeDispatch", () => {
+describe("dispatchHold", () => {
 	test("runs after command-backed headers resolve and before the transport", async () => {
 		const order: string[] = [];
 		registerCustomApi(
@@ -139,7 +139,7 @@ describe("beforeDispatch", () => {
 		} as Model<Api>;
 
 		const message = await streamSimple(headerModel, context(), {
-			beforeDispatch: () => {
+			dispatchHold: () => {
 				order.push("hold");
 			},
 		}).result();
@@ -176,7 +176,7 @@ describe("beforeDispatch", () => {
 		});
 		const second = streamSimple(mock.model, context(), {
 			maxInFlightRequests: { tests: 1 },
-			beforeDispatch: () => {
+			dispatchHold: () => {
 				holds += 1;
 			},
 		});
@@ -200,7 +200,7 @@ describe("beforeDispatch", () => {
 		let holds = 0;
 
 		const result = completeSimple(mock.model, context(), {
-			beforeDispatch: async () => {
+			dispatchHold: async () => {
 				holds += 1;
 				if (holds === 2) {
 					continuationHeld.resolve();
@@ -246,7 +246,7 @@ describe("beforeDispatch", () => {
 
 		const stream = streamSimple(model(), context(), {
 			apiKey: async ctx => (ctx.error === undefined ? "old-key" : "refresh-key"),
-			beforeDispatch: async () => {
+			dispatchHold: async () => {
 				holds += 1;
 				if (holds === 2) await held.promise;
 			},
@@ -269,7 +269,7 @@ describe("beforeDispatch", () => {
 		expect(message.content).toEqual([{ type: "text", text: "ok" }]);
 	});
 
-	test("fails the attempt when the hold throws, instead of leaving the stream open", async () => {
+	test("cancels the request when the hold rejects, instead of leaving the stream open", async () => {
 		registerCustomApi(
 			API,
 			() => {
@@ -280,7 +280,7 @@ describe("beforeDispatch", () => {
 
 		const stream = streamSimple(model(), context(), {
 			apiKey: async () => "old-key",
-			beforeDispatch: () => {
+			dispatchHold: () => {
 				throw new Error("held and refused");
 			},
 		});
@@ -292,7 +292,8 @@ describe("beforeDispatch", () => {
 			Bun.sleep(1_000).then(() => "hung"),
 		]);
 
-		expect(settled).toBe("held and refused");
+		// A hold only waits: its rejection cancels the request rather than failing it with the hold's error.
+		expect(settled).toBe("Request cancelled: its dispatch hold ended before it was sent");
 	});
 
 	// `gitlab-duo-agent` dispatched outside `withProviderInFlightLimit` and
@@ -317,7 +318,7 @@ describe("beforeDispatch", () => {
 			} as Model<Api>;
 			const stream = streamSimple(duoModel, context(), {
 				apiKey: "duo-token",
-				beforeDispatch: () => {
+				dispatchHold: () => {
 					order.push("hold");
 				},
 			});
@@ -354,7 +355,7 @@ describe("beforeDispatch", () => {
 				order.push("request");
 				return new Response("{}", { status: 400 });
 			},
-			beforeDispatch: () => {
+			dispatchHold: () => {
 				order.push("hold");
 			},
 		}).result();
@@ -391,7 +392,7 @@ describe("beforeDispatch", () => {
 				order.push(`request-${attempts}`);
 				return new Response("{}", { status: attempts === 1 ? 529 : 400 });
 			},
-			beforeDispatch: () => {
+			dispatchHold: () => {
 				order.push("hold");
 			},
 		}).result();
@@ -412,8 +413,8 @@ describe("beforeDispatch", () => {
 		const hold = () => {
 			calls.push("hold");
 		};
-		const once = transportFetch(model(), base, hold);
-		expect(transportFetch(model(), once, hold)).toBe(once);
+		const once = transportFetch(model(), base, undefined, hold);
+		expect(transportFetch(model(), once, undefined, hold)).toBe(once);
 
 		await once("https://example.invalid/v1/messages", { method: "POST" });
 
@@ -441,7 +442,7 @@ describe("beforeDispatch", () => {
 
 		const result = streamSimple(model(), context(), {
 			signal: abort.signal,
-			beforeDispatch: () => {
+			dispatchHold: () => {
 				entered.resolve();
 				return held.promise;
 			},
@@ -498,7 +499,7 @@ describe("beforeDispatch", () => {
 					refreshing.resolve();
 					return refreshed.promise;
 				},
-				beforeDispatch: () => {
+				dispatchHold: () => {
 					parked.resolve();
 					return held.promise;
 				},
@@ -549,6 +550,7 @@ describe("beforeDispatch", () => {
 					sentWhileHeld.push(gate.closed);
 					return new Response("{}", { status: 200 });
 				},
+				undefined,
 				() => {
 					if (!gate.closed) return;
 					queueMicrotask(() => {
@@ -582,8 +584,8 @@ describe("beforeDispatch", () => {
 		const second = () => {
 			calls.push("second");
 		};
-		const once = transportFetch(model(), base, first);
-		const twice = transportFetch(model(), once, second);
+		const once = transportFetch(model(), base, undefined, first);
+		const twice = transportFetch(model(), once, undefined, second);
 
 		expect(twice).not.toBe(once);
 		await twice("https://example.invalid/v1/messages", { method: "POST" });
@@ -591,8 +593,8 @@ describe("beforeDispatch", () => {
 		expect(calls).toEqual(["first", "second", "request"]);
 
 		calls.length = 0;
-		expect(transportFetch(model(), twice, second)).toBe(twice);
-		expect(transportFetch(model(), twice, first)).toBe(twice);
+		expect(transportFetch(model(), twice, undefined, second)).toBe(twice);
+		expect(transportFetch(model(), twice, undefined, first)).toBe(twice);
 		await twice("https://example.invalid/v1/messages", { method: "POST" });
 		expect(calls).toEqual(["first", "second", "request"]);
 	});
@@ -636,7 +638,7 @@ describe("beforeDispatch", () => {
 				onPayload: () => {
 					gate.closed = true;
 				},
-				beforeDispatch: () => {
+				dispatchHold: () => {
 					if (!gate.closed) return;
 					queueMicrotask(() => {
 						gate.closed = false;
@@ -723,7 +725,7 @@ describe("beforeDispatch", () => {
 				apiKey: "codex-token",
 				sessionId: "before-dispatch-ws",
 				providerSessionState: new Map(),
-				beforeDispatch: () => {
+				dispatchHold: () => {
 					if (!gate.closed) return;
 					queueMicrotask(() => {
 						gate.closed = false;
@@ -807,7 +809,7 @@ describe("beforeDispatch", () => {
 				apiKey: "codex-token",
 				sessionId: "before-dispatch-ws-connect",
 				providerSessionState: new Map(),
-				beforeDispatch: () => {
+				dispatchHold: () => {
 					holds += 1;
 					// The pause lands right after the chokepoint hold released,
 					// while Codex is still resolving its attestation header.
@@ -845,6 +847,7 @@ describe("beforeDispatch", () => {
 				abortedAtWire = init?.signal?.aborted ?? false;
 				return new Response("{}", { status: 200 });
 			},
+			undefined,
 			() => Bun.sleep(holdMs),
 		);
 
@@ -897,11 +900,11 @@ describe("beforeDispatch", () => {
 				return inner(input, init);
 			};
 
-			const once = transportFetch(model(), base, hold);
-			const observed = transportFetch(model(), once, hold, wrap);
+			const once = transportFetch(model(), base, undefined, hold);
+			const observed = transportFetch(model(), once, undefined, hold, wrap);
 			expect(observed).not.toBe(once);
 			// Supplying the same wrapper again changes nothing.
-			expect(transportFetch(model(), observed, hold, wrap)).toBe(observed);
+			expect(transportFetch(model(), observed, undefined, hold, wrap)).toBe(observed);
 
 			const response = await observed("https://example.invalid/v1/messages", { method: "POST" });
 			expect(response.status).toBe(200);
@@ -954,7 +957,7 @@ describe("beforeDispatch", () => {
 				sentWhileClosed.push(gate.closed);
 				return new Response("{}", { status: 200 });
 			}) satisfies FetchImpl;
-			const fetch = transportFetch(model(), transportFetch(model(), base, first), second);
+			const fetch = transportFetch(model(), transportFetch(model(), base, undefined, first), undefined, second);
 
 			const sent = fetch("https://example.invalid/v1/messages", { method: "POST" });
 			await entered.promise;
@@ -991,7 +994,7 @@ describe("beforeDispatch", () => {
 			calls.push("second");
 			await Promise.resolve();
 		};
-		const fetch = transportFetch(model(), transportFetch(model(), base, first), second);
+		const fetch = transportFetch(model(), transportFetch(model(), base, undefined, first), undefined, second);
 
 		await fetch("https://example.invalid/v1/messages", { method: "POST" });
 
@@ -1014,7 +1017,7 @@ describe("beforeDispatch", () => {
 		const second = () => {
 			calls.push("second");
 		};
-		const fetch = transportFetch(model(), transportFetch(model(), base, first), second);
+		const fetch = transportFetch(model(), transportFetch(model(), base, undefined, first), undefined, second);
 
 		await fetch("https://example.invalid/v1/messages", { method: "POST" });
 
@@ -1037,7 +1040,8 @@ describe("beforeDispatch", () => {
 		};
 		const fetch = transportFetch(
 			model(),
-			transportFetch(model(), base, () => {}),
+			transportFetch(model(), base, undefined, () => {}),
+			undefined,
 			pacer,
 		);
 
@@ -1070,10 +1074,10 @@ describe("beforeDispatch", () => {
 		const hold = () => {
 			calls.push("hold");
 		};
-		const observed = transportFetch(model(), base, undefined, wrap);
+		const observed = transportFetch(model(), base, undefined, undefined, wrap);
 		await observed("https://example.invalid/v1/messages", { method: "POST" });
 
-		const held = transportFetch(model(), observed, hold);
+		const held = transportFetch(model(), observed, undefined, hold);
 		expect(held).toBe(observed);
 		expect(builds).toBe(1);
 		await held("https://example.invalid/v1/messages", { method: "POST" });
@@ -1109,11 +1113,11 @@ describe("beforeDispatch", () => {
 			calls.push("hold");
 		};
 
-		const once = transportFetch(model(), base, hold, first);
-		const twice = transportFetch(model(), once, hold, second);
+		const once = transportFetch(model(), base, undefined, hold, first);
+		const twice = transportFetch(model(), once, undefined, hold, second);
 		expect(twice).not.toBe(once);
-		expect(transportFetch(model(), twice, hold, second)).toBe(twice);
-		expect(transportFetch(model(), twice, hold, first)).toBe(twice);
+		expect(transportFetch(model(), twice, undefined, hold, second)).toBe(twice);
+		expect(transportFetch(model(), twice, undefined, hold, first)).toBe(twice);
 		await twice("https://example.invalid/v1/messages", { method: "POST" });
 
 		expect(builds).toEqual(["first", "second"]);
@@ -1137,14 +1141,14 @@ describe("beforeDispatch", () => {
 		const hold = () => {
 			calls.push("hold");
 		};
-		const observed = transportFetch(model(), base, undefined, wrap);
+		const observed = transportFetch(model(), base, undefined, undefined, wrap);
 		const cleanup = withoutDispatchHold(observed);
 
-		expect(transportFetch(model(), observed, hold)).toBe(observed);
+		expect(transportFetch(model(), observed, undefined, hold)).toBe(observed);
 		expect(withoutDispatchHold(observed)).toBe(cleanup);
 		// The cleanup transport is not live: a hold given for it builds a new
 		// transport rather than gating the cleanup one.
-		expect(transportFetch(model(), cleanup, hold)).not.toBe(cleanup);
+		expect(transportFetch(model(), cleanup, undefined, hold)).not.toBe(cleanup);
 
 		await cleanup("https://example.invalid/v1/workflows/1", { method: "PATCH" });
 		expect(calls).toEqual(["request"]);

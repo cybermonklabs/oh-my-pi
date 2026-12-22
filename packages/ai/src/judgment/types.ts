@@ -155,10 +155,10 @@ export interface JudgeOptions {
 	/**
 	 * Awaited immediately before each request the judgment puts on the wire,
 	 * retries and split chunks included, and ended by {@link signal}; see
-	 * `StreamOptions.beforeDispatch`. A cached answer sends nothing and waits
+	 * `StreamOptions.dispatchHold`. A cached answer sends nothing and waits
 	 * on nothing.
 	 */
-	beforeDispatch?: DispatchHold;
+	dispatchHold?: DispatchHold;
 }
 
 /** Answers typed questions about a state. Implementations are stateless and safe to share. */

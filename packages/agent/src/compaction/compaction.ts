@@ -33,6 +33,7 @@ import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/open
 import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
+import { rootDispatchOptions } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { calculateOpenAIUsageAccounting, filterAppendOnlyMessages } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { isAnthropicMessagesModel, isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
@@ -813,6 +814,10 @@ export interface SummaryOptions {
 	fetch?: FetchImpl;
 	/** Inspect or replace a generic remote-compaction payload before it is sent. */
 	onPayload?: SimpleStreamOptions["onPayload"];
+	/** Synchronous final admission, including remote/native requests that bypass completeImpl. */
+	beforeDispatch?: SimpleStreamOptions["beforeDispatch"];
+	/** Observe a native dispatch refusal; it is terminal, even when the observer throws. */
+	onDispatchRefusal?: SimpleStreamOptions["onDispatchRefusal"];
 	/**
 	 * Optional completion transport override for host-level request wrappers
 	 * (e.g. the coding-agent provider-concurrency limiter). When provided,
@@ -840,9 +845,9 @@ export interface SummaryOptions {
 	 * (Responses V1 and V2, and `remoteEndpoint`). Only the oneshots reach
 	 * {@link completeImpl}; the remote requests fetch on their own, so a host
 	 * that gates its requests (omp's `/pause`) must hold them here rather than
-	 * in a completion wrapper. See `StreamOptions.beforeDispatch`.
+	 * in a completion wrapper. See `StreamOptions.dispatchHold`.
 	 */
-	beforeDispatch?: DispatchHold;
+	dispatchHold?: DispatchHold;
 	/**
 	 * Transient-failure retry for the summarization oneshots (`generateSummary`,
 	 * `generateShortSummary`, `generateTurnPrefixSummary`).
@@ -983,6 +988,8 @@ export async function generateSummary(
 	options?: SummaryOptions,
 ): Promise<string> {
 	const maxTokens = regularSummaryMaxTokens(model, reserveTokens, options?.summaryMaxTokens);
+	// One root spans every window: a refusal of any window's request ends the fold, replanning nothing.
+	const { root: fold, options: windowOptions } = rootDispatchOptions(options, signal);
 
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
@@ -1041,9 +1048,10 @@ export async function generateSummary(
 				apiKey,
 				signal,
 				customInstructions,
-				options,
+				windowOptions,
 			);
 		} catch (error) {
+			fold?.throwIfRefused();
 			// The catalog window can overstate what the provider actually accepts:
 			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
 			// credentials (see `anthropic.ts` — the 1M beta is never advertised).
@@ -1070,7 +1078,7 @@ export async function generateSummary(
 	return carriedSummary ?? "";
 }
 
-/** Summarizes `promptText` through the configured remote compaction endpoint. */
+/** Summarizes `promptText` through the configured remote compaction endpoint, its credential retries under one root. */
 async function requestRemoteSummary(
 	endpoint: string,
 	promptText: string,
@@ -1078,25 +1086,30 @@ async function requestRemoteSummary(
 	maxTokens: number,
 	apiKey: ApiKey,
 	signal: AbortSignal | undefined,
-	options: SummaryOptions,
+	summaryOptions: SummaryOptions,
 ): Promise<string> {
+	const { root, options } = rootDispatchOptions(summaryOptions, signal);
 	const remote = await withAuth(
 		apiKey,
 		key =>
 			requestRemoteCompaction(
 				endpoint,
 				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
-				signal,
+				root?.signal ?? signal,
 				{
 					fetch: options.fetch,
 					model,
 					apiKey: key,
-					beforeDispatch: options.beforeDispatch,
+					dispatchHold: options.dispatchHold,
 					onPayload: options.onPayload,
+					beforeDispatch: options.beforeDispatch,
+					onDispatchRefusal: options.onDispatchRefusal,
 				},
 			),
-		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
-	);
+		{ signal, missingKeyMessage: "Remote compaction credentials unavailable", dispatchRefusal: root },
+	).catch(error => {
+		throw root ? root.outcome(error) : error;
+	});
 	return remote.summary;
 }
 
@@ -1124,11 +1137,12 @@ function completeSummaryPrompt(
 			initiatorOverride: options?.initiatorOverride,
 			metadata: options?.metadata,
 			fetch: options?.fetch,
+			beforeDispatch: options?.beforeDispatch,
 			sessionId: options?.sessionId,
 			promptCacheKey: options?.promptCacheKey,
 			providerSessionState: options?.providerSessionState,
 			codexCompaction: localCodexCompaction(options),
-			beforeDispatch: options?.beforeDispatch,
+			dispatchHold: options?.dispatchHold,
 		},
 		{
 			telemetry: options?.telemetry,
@@ -1384,6 +1398,14 @@ export async function generateHandoff(
 /** Result of the short-summary request before it is mapped to the optional field. */
 type ShortSummaryOutcome = { kind: "text"; text: string } | { kind: "failed"; error: string } | { kind: "aborted" };
 
+function summaryFailureText(value: unknown): string {
+	try {
+		return value instanceof Error ? value.message : String(value);
+	} catch {
+		return "<unprintable summary failure>";
+	}
+}
+
 /**
  * Generate the optional display summary. Cancellation propagates as an
  * `AbortError`; every other failure or an empty answer yields `undefined`, so
@@ -1443,11 +1465,12 @@ async function generateShortSummary(
 					initiatorOverride: options?.initiatorOverride,
 					metadata: options?.metadata,
 					fetch: options?.fetch,
+					beforeDispatch: options?.beforeDispatch,
 					sessionId: options?.sessionId,
 					promptCacheKey: options?.promptCacheKey,
 					providerSessionState: options?.providerSessionState,
 					codexCompaction: localCodexCompaction(options),
-					beforeDispatch: options?.beforeDispatch,
+					dispatchHold: options?.dispatchHold,
 				},
 				{
 					telemetry: options?.telemetry,
@@ -1479,9 +1502,7 @@ async function generateShortSummary(
 			}
 		}
 	} catch (err) {
-		outcome = signal?.aborted
-			? { kind: "aborted" }
-			: { kind: "failed", error: err instanceof Error ? err.message : String(err) };
+		outcome = signal?.aborted ? { kind: "aborted" } : { kind: "failed", error: summaryFailureText(err) };
 	}
 
 	if (signal?.aborted) outcome = { kind: "aborted" };
@@ -1525,6 +1546,8 @@ export interface CompactionPreparation {
 	recentEntryIds?: string[];
 	/** Last entry before the kept tail; a remote compaction that cannot fit the tail covers history through it. */
 	lastSummarizedEntryId?: string;
+	/** @internal The retained tail contains protected entries: native compaction must not absorb or replace it. */
+	preserveRecentMessages?: boolean;
 	/** Whether this is a split turn (cut point in middle of turn) */
 	isSplitTurn: boolean;
 	tokensBefore: number;
@@ -1651,9 +1674,11 @@ export function prepareCompaction(
 	settings: CompactionSettings,
 	activeModel?: Model,
 	tokenizer: Tokenizer = new Tokenizer(activeModel),
+	/** @internal Entries the summary must not take: the cut precedes them, leaving them in the retained tail. */
+	keepUnsummarized?: (entry: SessionEntry) => boolean,
 ): CompactionPreparation | undefined {
 	return withLoopPhase("compaction.prepare", () =>
-		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer),
+		prepareCompactionUnlabeled(pathEntries, settings, activeModel, tokenizer, keepUnsummarized),
 	);
 }
 
@@ -1662,6 +1687,7 @@ function prepareCompactionUnlabeled(
 	settings: CompactionSettings,
 	activeModel: Model | undefined,
 	tokenizer: Tokenizer,
+	keepUnsummarized: ((entry: SessionEntry) => boolean) | undefined,
 ): CompactionPreparation | undefined {
 	const lastEntry = pathEntries[pathEntries.length - 1];
 	// A speculative native record may leave uncovered messages before the record.
@@ -1756,7 +1782,12 @@ function prepareCompactionUnlabeled(
 		}
 	}
 
-	const cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	let cutPoint = findCutPoint(compactionEntries, tokenizer, 0, compactionEntries.length, keepRecentTokens);
+	const firstKept = keepUnsummarized ? compactionEntries.findIndex(keepUnsummarized) : -1;
+	if (firstKept >= 0 && cutPoint.firstKeptEntryIndex > firstKept) {
+		// The latest valid cut at or before that entry: nothing after it is summarized.
+		cutPoint = findCutPoint(compactionEntries, tokenizer, 0, firstKept + 1, 0);
+	}
 
 	// Get ID of first kept entry
 	const firstKeptEntry = compactionEntries[cutPoint.firstKeptEntryIndex];
@@ -1799,6 +1830,7 @@ function prepareCompactionUnlabeled(
 		recentMessages,
 		recentEntryIds,
 		lastSummarizedEntryId: compactionEntries[cutPoint.firstKeptEntryIndex - 1]?.id,
+		...(firstKept >= 0 ? { preserveRecentMessages: true } : {}),
 		isSplitTurn: cutPoint.isSplitTurn,
 		tokensBefore,
 		previousSummary: previousCompaction?.summary,
@@ -1957,6 +1989,7 @@ export async function compact(
 		recentMessages,
 		recentEntryIds,
 		lastSummarizedEntryId,
+		preserveRecentMessages,
 		isSplitTurn,
 		tokensBefore,
 		previousSummary,
@@ -1968,7 +2001,7 @@ export async function compact(
 	const reserveTokens = settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
 	const convert = options?.convertToLlm ?? defaultConvertToLlm;
 
-	const summaryOptions: SummaryOptions = {
+	const callerSummaryOptions: SummaryOptions = {
 		promptOverride: options?.promptOverride,
 		extraContext: options?.extraContext,
 		remoteEndpoint: settings.remoteEnabled === false ? undefined : settings.remoteEndpoint,
@@ -2000,13 +2033,19 @@ export async function compact(
 		tools: options?.tools,
 		fetch: options?.fetch,
 		onPayload: options?.onPayload,
+		beforeDispatch: options?.beforeDispatch,
+		onDispatchRefusal: options?.onDispatchRefusal,
 		completeImpl: options?.completeImpl,
 		onRemoteUsage: options?.onRemoteUsage,
-		beforeDispatch: options?.beforeDispatch,
+		dispatchHold: options?.dispatchHold,
 		// The caller's opt-out must reach every summarization oneshot, otherwise
 		// an outer retry loop multiplies with the inner one (see SummaryOptions).
 		oneshotRetry: options?.oneshotRetry,
 	};
+	// One root for the whole compaction: every request of it, with its native, prefix and credential retries and the
+	// protocol fallbacks, admits through it, so a refusal ends the compaction with the refused value whatever its text
+	// resembles.
+	const { root, options: summaryOptions } = rootDispatchOptions(callerSummaryOptions, signal);
 	let extraContextLoaded = false;
 	const ensureExtraContext = async (): Promise<void> => {
 		if (extraContextLoaded || !options?.loadExtraContext) return;
@@ -2136,6 +2175,7 @@ export async function compact(
 		try {
 			await sendWhole();
 		} catch (err) {
+			root?.throwIfRefused();
 			if (
 				signal?.aborted ||
 				!canCompactBeforeTail ||
@@ -2320,19 +2360,21 @@ export async function compact(
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
 						codexCompaction: summaryOptions.codexCompaction,
+						dispatchHold: summaryOptions.dispatchHold,
 						beforeDispatch: summaryOptions.beforeDispatch,
+						onDispatchRefusal: summaryOptions.onDispatchRefusal,
 					}),
-				{ signal },
+				{ signal, dispatchRefusal: root },
 			);
 			reportRemoteUsage(remote.usage, startedAt);
 			preserveData = { ...preserveData, ...storeCompactionV2PreserveData(remote, model) };
 		};
 		// The input build awaits the host's live context: a failure there falls back too.
 		try {
-			const whole = await buildV2Input(true);
+			const whole = await buildV2Input(!preserveRecentMessages);
 			if (whole.hasHistory) {
 				await sendRemoteCompaction(
-					() => sendV2(whole, !canCompactBeforeTail),
+					() => sendV2(whole, preserveRecentMessages === true || !canCompactBeforeTail),
 					async () => {
 						const prefix = await buildV2Input(false);
 						if (!prefix.hasHistory) return false;
@@ -2341,8 +2383,10 @@ export async function compact(
 					},
 				);
 				usedRemoteCompaction = true;
+				if (preserveRecentMessages) remoteReplayThroughEntryId = lastSummarizedEntryId;
 			}
 		} catch (err) {
+			root?.throwIfRefused();
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
@@ -2393,9 +2437,11 @@ export async function compact(
 						providerSessionState: summaryOptions.providerSessionState,
 						codexCompaction: summaryOptions.codexCompaction,
 						rewriteOutputs,
+						dispatchHold: summaryOptions.dispatchHold,
 						beforeDispatch: summaryOptions.beforeDispatch,
+						onDispatchRefusal: summaryOptions.onDispatchRefusal,
 					}),
-				{ signal },
+				{ signal, dispatchRefusal: root },
 			);
 			reportRemoteUsage(usage, startedAt);
 			preserveData = withOpenAiRemoteCompactionPreserveData(preserveData, remote);
@@ -2418,10 +2464,11 @@ export async function compact(
 		};
 		// The input build awaits the host's live context: a failure there falls back too.
 		try {
-			const whole = await buildV1Input(true);
+			const whole = await buildV1Input(!preserveRecentMessages);
 			if (whole.history.length > 0) {
 				await sendRemoteCompaction(
-					() => sendV1(whole.history, whole.instructions, !canCompactBeforeTail),
+					() =>
+						sendV1(whole.history, whole.instructions, preserveRecentMessages === true || !canCompactBeforeTail),
 					async () => {
 						const prefix = await buildV1Input(false);
 						if (prefix.history.length === 0) return false;
@@ -2430,8 +2477,10 @@ export async function compact(
 					},
 				);
 				usedRemoteCompaction = true;
+				if (preserveRecentMessages) remoteReplayThroughEntryId = lastSummarizedEntryId;
 			}
 		} catch (err) {
+			root?.throwIfRefused();
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
@@ -2484,6 +2533,9 @@ export async function compact(
 			nativeCut > originalCut && nativeCut < allMessages.length && !recentEntryIds?.[nativeCut - originalCut]
 				? allMessages.length
 				: nativeCut;
+		if (preserveRecentMessages && safeCut > originalCut) {
+			throw new Error("Native compaction cannot move its boundary across the protected retained tail");
+		}
 		nativeFirstKeptEntryId =
 			safeCut === allMessages.length
 				? ""
@@ -2557,11 +2609,13 @@ export async function compact(
 					initiatorOverride: summaryOptions.initiatorOverride,
 					metadata: summaryOptions.metadata,
 					fetch: summaryOptions.fetch,
+					beforeDispatch: summaryOptions.beforeDispatch,
+					onDispatchRefusal: summaryOptions.onDispatchRefusal,
 					sessionId: summaryOptions.sessionId,
 					promptCacheKey: summaryOptions.promptCacheKey,
 					providerSessionState: summaryOptions.providerSessionState,
 					completeImpl: summaryOptions.completeImpl,
-					beforeDispatch: summaryOptions.beforeDispatch,
+					dispatchHold: summaryOptions.dispatchHold,
 					telemetry: summaryOptions.telemetry,
 					retry: summaryOneshotRetry(summaryOptions),
 				},
@@ -2572,6 +2626,7 @@ export async function compact(
 			nativeUsedTokens = calculatePromptTokens(remote.usage);
 			usedRemoteCompaction = true;
 		} catch (err) {
+			root?.throwIfRefused();
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.

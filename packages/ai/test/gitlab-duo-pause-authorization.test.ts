@@ -2,7 +2,7 @@
  * GitLab Duo authorizes its paid traffic with short-lived tokens GitLab mints:
  * the `direct_access` token the AI gateway proxy takes (cached 25 minutes),
  * and the workflow token a Duo Workflow socket opens with (two hours, stated
- * as `token_expires_at`). A `/pause` (`StreamOptions.beforeDispatch`) lasts as
+ * as `token_expires_at`). A `/pause` (`StreamOptions.dispatchHold`) lasts as
  * long as a human wants, so a token minted before the hold can be dead when
  * the request it authorizes leaves. Each token is therefore taken, and minted
  * afresh when it has aged out, after the hold has answered.
@@ -73,7 +73,7 @@ describe("GitLab Duo direct_access token under a dispatch hold", () => {
 			};
 
 			await resumeAfter(
-				streamSimple(model, context, { apiKey: "gitlab-token", fetch, beforeDispatch: gate.hold }).result(),
+				streamSimple(model, context, { apiKey: "gitlab-token", fetch, dispatchHold: gate.hold }).result(),
 				gate,
 				30 * MINUTE_MS,
 				events,
@@ -105,7 +105,7 @@ describe("GitLab Duo direct_access token under a dispatch hold", () => {
 		};
 
 		await resumeAfter(
-			streamSimple(model, context, { apiKey: "gitlab-token", fetch, beforeDispatch: gate.hold }).result(),
+			streamSimple(model, context, { apiKey: "gitlab-token", fetch, dispatchHold: gate.hold }).result(),
 			gate,
 			MINUTE_MS,
 			[],
@@ -187,7 +187,7 @@ describe("GitLab Duo Workflow token under a dispatch hold", () => {
 				rootNamespaceId: "gid://gitlab/Group/1",
 				fetch,
 				webSocketFactory,
-				beforeDispatch: gate.hold,
+				dispatchHold: gate.hold,
 			}).result(),
 			gate,
 			pauseMs,

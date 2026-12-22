@@ -27,6 +27,7 @@ import {
 	trimRemoteCompactionInputToContextWindow,
 } from "@oh-my-pi/pi-agent-core/compaction/openai";
 import * as ai from "@oh-my-pi/pi-ai";
+import type { ApiKeyResolveContext, ApiKeyResolver } from "@oh-my-pi/pi-ai";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { clearAwsCredentialCache } from "@oh-my-pi/pi-ai/providers/aws-credentials";
@@ -49,10 +50,15 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
+import { lastDispatchOrigin, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import { refusingAdmission } from "../../ai/test/helpers/refusing-admission";
+import { sse as sseResponse } from "../../ai/test/helpers/tai10-copilot";
+import { compactionEvents, compactionSse, v1Response } from "./helpers/compaction-responses";
+import { withEnvValues as withEnv } from "./helpers/uagent2";
 
 import { nestedChain, nestedChainJson } from "../../ai/test/helpers/deep-nesting";
 const { isRecord } = piUtils;
@@ -152,31 +158,6 @@ function v2Request(model: Model, context?: { sessionId?: string; promptCacheKey?
 	return buildCompactionV2Request(model, turnBody(model, [userInput()], "instructions", context), context);
 }
 
-function sseResponse(events: Array<Record<string, unknown>>): Response {
-	const body = events.map(event => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`).join("");
-	return new Response(body, { headers: { "content-type": "text/event-stream" } });
-}
-
-function compactionEvents(
-	item: Record<string, unknown> | string = "enc",
-	usage: Record<string, unknown> = { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
-	doneType = "response.completed",
-): Array<Record<string, unknown>> {
-	const compactionItem = typeof item === "string" ? { type: "compaction", encrypted_content: item } : item;
-	return [
-		{ type: "response.output_item.done", output_index: 0, item: compactionItem },
-		{ type: doneType, response: { id: `response-${String(compactionItem.encrypted_content)}`, usage } },
-	];
-}
-
-function compactionSse(item?: Record<string, unknown> | string, usage?: Record<string, unknown>): Response {
-	return sseResponse(compactionEvents(item, usage));
-}
-
-function v1Response(encryptedContent = "enc"): Response {
-	return Response.json({ output: [{ type: "compaction", encrypted_content: encryptedContent }] });
-}
-
 /** A streamed assistant text turn, terminated the way the Codex backend ends a response. */
 function assistantTextEvents(text: string, id: string): Array<Record<string, unknown>> {
 	const item = { type: "message", id: `message-${id}`, role: "assistant" };
@@ -274,27 +255,6 @@ async function compactBothProtocols(model: Model, apiKey: string, fetch: FetchIm
 	);
 }
 
-async function withEnv<T>(
-	env: Record<string, string | undefined>,
-	run: () => Promise<T>,
-	reset: () => void = () => {},
-): Promise<T> {
-	const previous = Object.keys(env).map(key => [key, Bun.env[key]] as const);
-	const apply = (entries: Iterable<readonly [string, string | undefined]>) => {
-		for (const [key, value] of entries) {
-			if (value === undefined) delete Bun.env[key];
-			else Bun.env[key] = value;
-		}
-		reset();
-	};
-	apply(Object.entries(env));
-	try {
-		return await run();
-	} finally {
-		apply(previous);
-	}
-}
-
 function assistantMsg(content: AssistantMessage["content"], extra: Partial<AssistantMessage> = {}): AssistantMessage {
 	return {
 		role: "assistant",
@@ -351,9 +311,9 @@ function makePreparation(
 	};
 }
 
-/** `compact()` with the test key, no custom instructions and no abort signal. */
-function runCompact(preparation: CompactionPreparation, model: Model, options?: SummaryOptions) {
-	return compact(preparation, model, "test-key", undefined, undefined, options);
+/** `compact()` with the test key, no custom instructions, and `signal` as its abort signal. */
+function runCompact(preparation: CompactionPreparation, model: Model, options?: SummaryOptions, signal?: AbortSignal) {
+	return compact(preparation, model, "test-key", undefined, signal, options);
 }
 
 function headerValues(headers: Headers, ...names: string[]): Record<string, string | null> {
@@ -1375,6 +1335,36 @@ describe("requestCompactionV2Streaming", () => {
 		expect(result.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc_123" });
 	});
 
+	test("keeps V2 admission refusal terminal even when its message resembles a transient error", async () => {
+		const model = v2Model();
+		const { fetch, requests } = recordFetch();
+		let withdrawn = true;
+		let publication = "WITHDRAWN MEMORY";
+		const refusal = new RangeError("network error: ECONNRESET");
+		const request = () => buildCompactionV2Request(model, turnBody(model, [userInput(publication)], publication));
+		const options = {
+			fetch,
+			beforeDispatch: () => {
+				if (withdrawn) throw refusal;
+			},
+			retryWait: async () => {
+				throw new Error("admission refusal entered the transient retry wait");
+			},
+		};
+		const outcome = await requestCompactionV2Streaming(model, "test-key", request(), undefined, options).catch(
+			error => error,
+		);
+		expect(requests).toHaveLength(0);
+		expect(outcome).toBe(refusal);
+		withdrawn = false;
+		publication = "RECOVERED MEMORY";
+		const recovered = await requestCompactionV2Streaming(model, "test-key", request(), undefined, options);
+		expect(recovered.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc" });
+		expect(requests).toHaveLength(1);
+		expect(JSON.stringify(requests[0]?.body)).toContain("RECOVERED MEMORY");
+		expect(JSON.stringify(requests[0]?.body)).not.toContain("WITHDRAWN MEMORY");
+	});
+
 	test("does not select Codex's unsupported V1 compact endpoint by default or without explicit opt-in", () => {
 		expect(shouldUseOpenAiRemoteCompaction(v2Model({ provider: "openai-codex" }))).toBe(false);
 		const customCodex = makeModel("openai-codex-responses", {
@@ -1854,6 +1844,59 @@ describe("Responses Lite remote compaction", () => {
 		});
 	});
 
+	test("refuses invalidated WebSocket-to-SSE compaction replay without retrying the refusal, then recovers", async () => {
+		let withdrawn = false;
+		const refusal = new RangeError("network error: publication withdrawn before SSE replay");
+		const respond: CodexSocketResponder = (emit, _request, socket) => {
+			withdrawn = true;
+			emit(compactionEvents("discarded-partial")[0]!);
+			socket.terminate();
+		};
+		await withCodexSocketServer(respond, async ({ baseUrl, connections }, providerSessionState) => {
+			const model = makeCodexLiteModel({ preferWebsockets: true, baseUrl });
+			const { fetch, requests } = recordFetch(() => compactionSse("recovered-sse"));
+			const request = (publication: string) =>
+				buildCompactionV2Request(model, turnBody(model, [userInput(publication)], publication), {
+					sessionId: "refused-fallback",
+				});
+			const options = {
+				fetch,
+				providerSessionState,
+				preferWebsockets: true,
+				codexCompaction: TEST_CODEX_COMPACTION,
+				beforeDispatch: () => {
+					if (withdrawn) throw refusal;
+				},
+				retryWait: async () => {
+					throw new Error("admission refusal entered the native retry wait");
+				},
+			};
+			const outcome = await requestCompactionV2Streaming(
+				model,
+				"test-key",
+				request("WITHDRAWN MEMORY"),
+				undefined,
+				options,
+			).catch(error => error);
+			expect(connections.map(sent => sent.length)).toEqual([1]);
+			expect(requests).toHaveLength(0);
+			expect(outcome).toBe(refusal);
+			withdrawn = false;
+			const recovered = await requestCompactionV2Streaming(
+				model,
+				"test-key",
+				request("RECOVERED MEMORY"),
+				undefined,
+				options,
+			);
+			expect(recovered.compactionItem).toEqual({ type: "compaction", encrypted_content: "recovered-sse" });
+			expect(requests).toHaveLength(1);
+			expect(JSON.stringify(requests[0]?.body)).toContain("RECOVERED MEMORY");
+			expect(JSON.stringify(requests[0]?.body)).not.toContain("WITHDRAWN MEMORY");
+			expect(connections.map(sent => sent.length)).toEqual([1]);
+		});
+	});
+
 	test("V2 compaction over WebSocket keeps the first mid-turn x-codex-turn-state", async () => {
 		let responseCount = 0;
 		// A later turn-state value must not replace the turn's first sticky token.
@@ -2216,6 +2259,41 @@ describe("requestRemoteCompaction wire formats", () => {
 		expect(requests[0]?.headers.get("authorization")).toBeNull();
 		expect(requests[0]?.body).toEqual(request);
 	});
+
+	// Failure mode: an admission rebuilt the caller's plain fetch on the chat provider's inference transport, so a
+	// custom compaction endpoint left through that provider's proxy and became its recorded dispatch origin.
+	test.each([false, true])(
+		"sends a custom endpoint through the caller's plain fetch as it is (admission: %p)",
+		async admitted => {
+			const model = makeModel("openai-completions", {
+				provider: "compaction-plain-fetch",
+				baseUrl: "https://chat.example.test/v1",
+			});
+			const { fetch, requests } = recordFetch(() => Response.json({ summary: "generic summary" }));
+			let admissions = 0;
+			const result = await withEnv(
+				{ PI_PROXY_COMPACTION_PLAIN_FETCH: "http://proxy.example.test:8080" },
+				() =>
+					requestRemoteCompaction("https://compaction.example.test/summarize", request, undefined, {
+						fetch,
+						model,
+						apiKey: "unused-for-generic",
+						beforeDispatch: admitted
+							? () => {
+									admissions++;
+								}
+							: undefined,
+					}),
+				__resetProxyCache,
+			);
+			expect(result.summary).toBe("generic summary");
+			expect(admissions).toBe(admitted ? 1 : 0);
+			expect(requests).toHaveLength(1);
+			expect(requests[0]?.proxy).toBeUndefined();
+			expect(requests[0]?.headers.get("user-agent")).toBeNull();
+			expect(lastDispatchOrigin(model)).toBeUndefined();
+		},
+	);
 });
 
 /** A session branch where a compaction entry sits between the original turn and two newer ones. */
@@ -2246,6 +2324,59 @@ function compactedBranch(summary: string, preserveData: CompactionPreparation["p
 }
 
 describe("compact() remote compaction", () => {
+	// A withheld record must remain in the raw retained tail, not disappear into provider replacement history.
+	test.each(["v1", "v2", "codex-v2"])("compacts only before a protected retained tail (%s)", async protocol => {
+		const { model, preparation } = protocolCase(protocol, {
+			lastSummarizedEntryId: "last-before-held",
+			preserveRecentMessages: true,
+			recentMessages: [{ role: "user", content: "record waiting for explicit input", timestamp: 2 }],
+		});
+		const { fetch, requests } = recordFetch();
+
+		const result = await runCompact(preparation, model, { fetch });
+
+		expect(requests).toHaveLength(1);
+		const input = JSON.stringify(requests[0]?.body.input);
+		expect(input).toContain("long history");
+		expect(input).not.toContain("record waiting for explicit input");
+		expect(result.firstKeptEntryId).toBe("kept-1");
+		expect(result.providerReplayThroughEntryId).toBe("last-before-held");
+	});
+
+	test.each(["v1", "v2", "codex-v2"])(
+		"keeps caller admission refusal out of prefix and protocol fallback (%s)",
+		async protocol => {
+			const { model, preparation } = protocolCase(protocol, { lastSummarizedEntryId: "old-prefix" });
+			const { fetch, requests } = recordFetch();
+			let withdrawn = true;
+			const refusal = new RangeError("maximum context length exceeded; network error ECONNRESET");
+			let permits = 1;
+			const admit = () => {
+				if (withdrawn) throw refusal;
+				if (permits-- <= 0) throw new Error("one payload spent its admission twice");
+			};
+			const options = {
+				fetch: transportFetch(model, fetch, admit),
+				beforeDispatch: admit,
+				onDispatchRefusal: () => {
+					throw new Error("observer must not replace caller refusal");
+				},
+				remoteSystemPrompt: ["RECOVERED MEMORY"],
+			};
+			// Bounds a head that retries the refusal as a transient error, so the assertions below report it.
+			const outcome = await runCompact(preparation, model, options, AbortSignal.timeout(2_000)).catch(
+				error => error,
+			);
+			expect(requests).toHaveLength(0);
+			expect(outcome).toBe(refusal);
+			withdrawn = false;
+			const recovered = await runCompact(preparation, model, options);
+			expect(recovered.preserveData).toBeDefined();
+			expect(requests).toHaveLength(1);
+			expect(JSON.stringify(requests[0]?.body)).toContain("RECOVERED MEMORY");
+		},
+	);
+
 	test("V1 compact drops mixed-provider Anthropic state and keeps unrelated preserve data", async () => {
 		const compactionItem = { type: "compaction", encrypted_content: "enc-current-v1" };
 		const preparation = makePreparation({
@@ -2909,6 +3040,128 @@ describe("compact() remote compaction", () => {
 			"Remote compaction failed",
 		);
 		expect(completeSpy).not.toHaveBeenCalled();
+	});
+});
+
+describe("compact() credential retry after the operation's admission refuses", () => {
+	const ENDPOINT = "https://summary.example.test/v1/chat/completions";
+	const AUTH_REFUSAL = "401 Unauthorized: invalid api key";
+	const USAGE_LIMIT_REFUSAL = "You have hit your ChatGPT usage limit (pro plan). Try again in ~158 min.";
+
+	/** Offers `key-a`, then `key-b` on every retry; `retried` lists each retry's resolve. */
+	function rotatingKeys(): { apiKey: ApiKeyResolver; retried: ApiKeyResolveContext[] } {
+		const retried: ApiKeyResolveContext[] = [];
+		const apiKey: ApiKeyResolver = ctx => {
+			if (ctx.error === undefined) return "key-a";
+			retried.push(ctx);
+			return "key-b";
+		};
+		return { apiKey, retried };
+	}
+
+	const WRAPPERS = ["V2", "V1", "history endpoint", "short summary endpoint"] as const;
+	type Wrapper = (typeof WRAPPERS)[number];
+
+	/** A compaction through one auth-retried request: the native V2 or V1 request, or a remote endpoint's summary. */
+	function wrapperCase(wrapper: Wrapper) {
+		if (wrapper === "V2" || wrapper === "V1") {
+			const { model, preparation } = protocolCase(wrapper === "V2" ? "v2" : "v1");
+			return { model, preparation, refusing: 1, respond: nativeResponder };
+		}
+		const respond: Responder = (_url, attempt) =>
+			Response.json({ choices: [{ message: { content: `remote summary ${attempt}` } }] });
+		return {
+			model: makeModel("openai-completions", {
+				provider: "summary-endpoint",
+				baseUrl: "https://chat.example.test/v1",
+			}),
+			preparation: makePreparation({}, { remoteEndpoint: ENDPOINT }),
+			// The endpoint summarizes the history first, then the short summary.
+			refusing: wrapper === "short summary endpoint" ? 2 : 1,
+			respond,
+		};
+	}
+
+	// Failure mode: `withAuth` reads a credential-looking refusal of the compaction's admission as a provider auth or
+	// usage failure, resolves another key and sends the refused request with it once the admission passes.
+	test.each(
+		WRAPPERS.flatMap((wrapper): [Wrapper, string, unknown][] => [
+			[wrapper, "an auth-looking Error", Object.assign(new Error(AUTH_REFUSAL), { status: 401 })],
+			[wrapper, "a usage-limit-looking string", USAGE_LIMIT_REFUSAL],
+		]),
+	)("ends a %s request its admission refused with %s, trying no other key", async (wrapper, _, refusal) => {
+		const { model, preparation, refusing, respond } = wrapperCase(wrapper);
+		const { fetch, requests } = recordFetch(respond);
+		const { apiKey, retried } = rotatingKeys();
+		const admission = refusingAdmission(refusal, refusing);
+		const beforeDispatch = admission.beforeDispatch;
+		let rejected: { error: unknown } | undefined;
+		const result = await compact(preparation, model, apiKey, undefined, undefined, { fetch, beforeDispatch }).catch(
+			(error: unknown) => {
+				rejected = { error };
+			},
+		);
+		expect(retried).toEqual([]);
+		expect(requests.map(request => request.headers.get("authorization"))).not.toContain("Bearer key-b");
+		expect(admission.calls()).toBe(refusing);
+		if (wrapper === "short summary endpoint") {
+			// The optional short summary is skipped, as any failed one is: the history summary sent before it stands.
+			expect(requests).toHaveLength(1);
+			expect(result?.summary).toContain("remote summary 1");
+			expect(result).not.toHaveProperty("shortSummary");
+		} else {
+			expect(requests).toHaveLength(0);
+			expect(rejected).toBeDefined();
+			expect(rejected?.error).toBe(refusal);
+		}
+		// A later explicit compaction is a new operation.
+		const sent = requests.length;
+		await compact(preparation, model, apiKey, undefined, undefined, { fetch, beforeDispatch });
+		expect(requests.length).toBeGreaterThan(sent);
+	});
+
+	// Failure mode: an admission that throws once the caller cancelled is recorded as the compaction's refusal and
+	// told to its observer, or its auth-looking error is retried with another key.
+	test("ends a compaction cancelled before its admission throws as cancelled, telling no refusal", async () => {
+		const { model, preparation } = protocolCase("v2");
+		const { fetch, requests } = recordFetch();
+		const { apiKey, retried } = rotatingKeys();
+		const controller = new AbortController();
+		const reason = new Error("compaction cancelled");
+		const told: unknown[] = [];
+		let rejected: { error: unknown } | undefined;
+		await compact(preparation, model, apiKey, undefined, controller.signal, {
+			fetch,
+			beforeDispatch: () => {
+				controller.abort(reason);
+				throw Object.assign(new Error(AUTH_REFUSAL), { status: 401 });
+			},
+			onDispatchRefusal: error => told.push(error),
+		}).catch((error: unknown) => {
+			rejected = { error };
+		});
+		expect(told).toEqual([]);
+		expect(rejected?.error).toBe(reason);
+		expect(retried).toEqual([]);
+		expect(requests).toHaveLength(0);
+	});
+
+	test("still retries a real endpoint 401 with the next key while the admission admits", async () => {
+		const { model, preparation } = protocolCase("v2");
+		const { fetch, requests } = recordFetch((url, attempt) =>
+			attempt === 1 ? new Response("invalid api key", { status: 401 }) : nativeResponder(url, attempt),
+		);
+		const { apiKey } = rotatingKeys();
+		let admissions = 0;
+		const result = await compact(preparation, model, apiKey, undefined, undefined, {
+			fetch,
+			beforeDispatch: () => {
+				admissions++;
+			},
+		});
+		expect(result.preserveData).toBeDefined();
+		expect(requests.map(request => request.headers.get("authorization"))).toEqual(["Bearer key-a", "Bearer key-b"]);
+		expect(admissions).toBe(2);
 	});
 });
 

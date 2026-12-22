@@ -39,7 +39,7 @@ function afterMicrotasks(depth: number, fn: () => void): void {
 const MAX_DEPTH = 24;
 
 // Speech synthesis and image generation take a `fetch` but no
-// `beforeDispatch`, so the `tts` and `generate_image` tools sent their
+// `dispatchHold`, so the `tts` and `generate_image` tools sent their
 // requests while `/pause` was engaged.
 describe("pauseHeldFetch", () => {
 	// The model each request calls; its guards are read as it goes out, and no guard holds it here.
@@ -250,7 +250,7 @@ describe("session prewarm under /pause", () => {
 			apiKey: "fake",
 			sessionId: "prewarm-pause",
 			providerSessionState: states,
-			beforeDispatch: codexPrewarmHold,
+			dispatchHold: codexPrewarmHold,
 		});
 		// The prewarm awaits its attestation before it connects: `/pause` lands there.
 		agentPauseGate.pause();

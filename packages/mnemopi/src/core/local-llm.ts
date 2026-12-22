@@ -137,7 +137,7 @@ export async function callConfiguredCompletion(
 						apiKey: llmApiKey() || undefined,
 						maxTokens: opts.maxTokens ?? llmMaxTokens(),
 						temperature,
-						beforeDispatch: activeDispatchHold(),
+						dispatchHold: activeDispatchHold(),
 					},
 				),
 			{ provider: model.provider },

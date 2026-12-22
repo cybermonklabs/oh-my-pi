@@ -123,7 +123,7 @@ export class SpeechEnhancer {
 							// engaged once its deadline runs can still expire it, and
 							// that block falls back to the mechanical cleanup, as any
 							// slow rewrite does.
-							beforeDispatch: agentPauseGate.dispatchHold(requestSignal),
+							dispatchHold: agentPauseGate.dispatchHold(requestSignal),
 						},
 					);
 					// Reported per attempt: a transient retry was billed too and would otherwise be replaced.

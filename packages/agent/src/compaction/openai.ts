@@ -64,7 +64,7 @@ import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { admittedFetch, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
@@ -974,6 +974,8 @@ export function requestOpenAiRemoteCompaction(
 export interface OpenAiRemoteCompactionOptions {
 	fetch?: FetchImpl;
 	timeoutMs?: number;
+	beforeDispatch?: SimpleStreamOptions["beforeDispatch"];
+	onDispatchRefusal?: SimpleStreamOptions["onDispatchRefusal"];
 	sessionId?: string;
 	/**
 	 * Explicit prompt-cache identity. Feeds the Go family affinity header
@@ -986,8 +988,8 @@ export interface OpenAiRemoteCompactionOptions {
 	codexCompaction?: CodexCompactionContext;
 	/** Forwarded to {@link trimRemoteCompactionInputToContextWindow}. */
 	rewriteOutputs?: boolean;
-	/** Awaited immediately before the request goes out; see `SummaryOptions.beforeDispatch`. */
-	beforeDispatch?: DispatchHold;
+	/** Awaited immediately before the request goes out; see `SummaryOptions.dispatchHold`. */
+	dispatchHold?: DispatchHold;
 }
 
 async function sendOpenAiRemoteCompaction(
@@ -1004,12 +1006,20 @@ async function sendOpenAiRemoteCompaction(
 	const redirected = isRedirectedOpenAIModel(model);
 	model = await withResolvedHeaders(model, signal);
 	let fetchImpl: FetchImpl = vendorRequestFetch(opts?.fetch, redirected, fetch);
+	let beforeDispatch = opts?.beforeDispatch;
+	let onDispatchRefusal = opts?.onDispatchRefusal;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
-		// Bedrock's fetch signs the request on its way to the wire, so the send
-		// below is not one synchronous call: the hold rides into the transport
-		// too, which reads it again where the signed request leaves.
-		const heldFetch = transportFetch(model, opts?.fetch, opts?.beforeDispatch);
-		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, heldFetch, signal));
+		// Bedrock's fetch signs the request on its way to the wire, so the send below is not one synchronous call: the
+		// hold and the admission ride into the transport beneath the signer, which waits and admits where the signed
+		// request leaves, and not again above it.
+		const heldFetch = transportFetch(model, opts?.fetch, undefined, opts?.dispatchHold);
+		({
+			model,
+			apiKey,
+			fetch: fetchImpl,
+		} = await prepareBedrockCompactionRequest(model, apiKey, heldFetch, signal, beforeDispatch, onDispatchRefusal));
+		beforeDispatch = undefined;
+		onDispatchRefusal = undefined;
 	}
 	const endpoint = resolveOpenAiCompactEndpoint(model);
 	const requestModel = resolveOpenAiCompactModel(model);
@@ -1130,8 +1140,9 @@ async function sendOpenAiRemoteCompaction(
 	// signing above both await — and it ends on the caller's signal. The fetch
 	// starts in the same synchronous step as the last read of the hold's probe,
 	// so a gate that closed after the hold answered still holds it. The
-	// model-call guards are read in that step too, so a refusal recorded while
-	// the request waited (a `/pause`, the attestation) holds it.
+	// model-call guards and the request's admission are read in that step too,
+	// so a refusal recorded while the request waited (a `/pause`, the
+	// attestation) holds it.
 	//
 	// The timeout bounds the provider, not a `/pause`: armed before the hold, a
 	// pause would fail a held compaction instead of sending it on resume. It is
@@ -1143,13 +1154,14 @@ async function sendOpenAiRemoteCompaction(
 	// Codex's DeviceCheck attestation is ephemeral, so it is minted after the
 	// hold answers, and again on every round a closed gate sends the request
 	// back to wait.
+	const send = admittedFetch(model, fetchImpl, beforeDispatch, onDispatchRefusal);
 	let wireHeaders = headers;
 	const response = await dispatchWhenOpen(
-		opts?.beforeDispatch,
+		opts?.dispatchHold,
 		signal,
 		() => {
 			assertModelCallAllowed(guardedModel);
-			return fetchImpl(endpoint, {
+			return send(endpoint, {
 				method: "POST",
 				headers: wireHeaders,
 				body: stringifyJson(isCodexResponses ? withCodexRoutingFieldsFirst(request) : request),
@@ -1239,8 +1251,10 @@ export async function requestRemoteCompaction(
 		timeoutMs?: number;
 		model: Model;
 		apiKey?: string;
-		beforeDispatch?: DispatchHold;
+		dispatchHold?: DispatchHold;
 		onPayload?: SimpleStreamOptions["onPayload"];
+		beforeDispatch?: SimpleStreamOptions["beforeDispatch"];
+		onDispatchRefusal?: SimpleStreamOptions["onDispatchRefusal"];
 	},
 ): Promise<RemoteCompactionResponse> {
 	return guardModelRequest(opts.model, () => postRemoteCompaction(endpoint, request, signal, opts));
@@ -1287,10 +1301,11 @@ async function postRemoteCompaction(
 	// Held before the timeout is armed, sent in the same synchronous step as the
 	// last read of the hold's probe, and timed by a pre-response guard a
 	// holding transport stops, like the Responses request above. The model-call
-	// guards are read in that step too.
-	const response = await dispatchWhenOpen(opts.beforeDispatch, signal, () => {
+	// guards and the request's admission are read in that step too.
+	const send = admittedFetch(opts.model, opts.fetch ?? fetch, opts.beforeDispatch, opts.onDispatchRefusal);
+	const response = await dispatchWhenOpen(opts.dispatchHold, signal, () => {
 		assertModelCallAllowed(model);
-		return (opts.fetch ?? fetch)(endpoint, {
+		return send(endpoint, {
 			method: "POST",
 			headers,
 			body: stringifyJson(body),

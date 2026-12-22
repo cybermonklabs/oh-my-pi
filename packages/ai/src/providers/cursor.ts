@@ -1137,10 +1137,10 @@ function streamCursorWithWireMode(
 				// proxy tunnel and the hold. A held request fails like any other send error and ends with the
 				// output streamed so far.
 				runTransport = await stream.trackLocalWork(
-					dispatchWhenOpen(options?.beforeDispatch, options?.signal, () => {
+					dispatchWhenOpen(options?.dispatchHold, options?.signal, () => {
 						assertModelCallAllowed(model);
 						const request = client.request(requestHeaders);
-						notifyRequestDispatched(options?.beforeDispatch);
+						notifyRequestDispatched(options?.dispatchHold);
 						return wrapHttp2RunTransport(request);
 					}),
 				);
@@ -1154,7 +1154,7 @@ function streamCursorWithWireMode(
 					headers: requestHeaders,
 					requestId,
 					signal: options?.signal,
-					fetch: transportFetch(model, options?.fetch, options?.beforeDispatch),
+					fetch: transportFetch(model, options?.fetch, undefined, options?.dispatchHold),
 					heldWork: stream,
 				});
 			}

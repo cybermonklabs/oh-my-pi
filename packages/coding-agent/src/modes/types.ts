@@ -144,8 +144,9 @@ export type SubmittedUserInput = {
 	dispatched?: boolean;
 	/**
 	 * `"outside"` for input a person typed or the CLI passed; unset for loop iterations, goal continuations
-	 * and other submissions the mode makes. The session's prompt carries it, and it changes no behaviour: no
-	 * input ends the session's cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 * and other submissions the mode makes. Preserved from the actual producer through pending-input and main-loop
+	 * dispatch into the session's prompt: after a refused run, only outside input starts a model call. No input ends
+	 * the session's cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
 	 */
 	origin?: InputOrigin;
 	cancelled: boolean;
@@ -914,6 +915,7 @@ export interface InteractiveModeContext {
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			followUps?: PromptFollowUp[];
+			/** @internal */
 			origin?: InputOrigin;
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },

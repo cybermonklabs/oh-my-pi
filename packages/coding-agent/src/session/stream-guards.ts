@@ -51,6 +51,11 @@ export interface StreamGuardsHost {
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>): void;
 	/** Continue the agent loop as a session-owned run, ending that run's prepared prompt with it. */
 	continueAgent(): Promise<void>;
+	/**
+	 * Whether an accepted refusal holds automatic work: the run in progress accepted one, or the run that ended last
+	 * ended on one. Nothing continues it automatically.
+	 */
+	refusalInForce(): boolean;
 }
 
 /** Guards streamed edit calls against invalid final previews. */
@@ -159,7 +164,7 @@ export class StreamingEditGuard {
 			if (signal.aborted || this.#host.isDisposed()) return;
 			if (this.#host.promptGeneration() !== generation || this.#host.promptSequence() !== sequence) return;
 			await this.#host.agent.waitForIdle();
-			if (signal.aborted || this.#host.isDisposed()) return;
+			if (signal.aborted || this.#host.isDisposed() || this.#host.refusalInForce()) return;
 			if (this.#host.promptGeneration() !== generation || this.#host.promptSequence() !== sequence) return;
 			const content = prompt.render(streamingEditRecoveryTemplate, { diagnostic });
 			const recovery: CustomMessage = {

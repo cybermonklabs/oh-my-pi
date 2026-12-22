@@ -4,11 +4,12 @@ import { Agent, AgentPauseGate, agentLoop, agentPauseGate } from "@oh-my-pi/pi-a
 import type { AgentLoopConfig, AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { Api, DispatchHold, FetchImpl, Message, Model } from "@oh-my-pi/pi-ai";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { createUserMessage } from "./helpers";
+import { createUserMessage, refusalDisplayRows } from "./helpers";
 
 const SOURCE_ID = "pause-gate-test";
 
@@ -291,24 +292,42 @@ describe("agentPauseGate", () => {
 		expect(agent.state.isStreaming).toBe(false);
 	});
 
-	it("keeps a parked prompt running when a pause listener throws", async () => {
-		const mock = createMockModel({ responses: [{ content: ["done"] }] });
-		const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
-		const transitions: boolean[] = [];
-		agent.onPauseChange(paused => {
-			transitions.push(paused);
-			throw new Error("observer failed");
-		});
-		agentPauseGate.pause();
-		const prompt = agent.prompt("hi");
-		await gateWait.parked;
-		expect(agent.isPaused).toBe(true);
-		agentPauseGate.resume();
-		await prompt;
-		expect(transitions).toEqual([true, false]);
-		expect(agent.state.error).toBeUndefined();
-		expect(mock.calls).toHaveLength(1);
-	});
+	it.each(refusalDisplayRows())(
+		"keeps a parked prompt running when a %s pause listener throws",
+		async (_label, failure) => {
+			const mock = createMockModel({ responses: [{ content: ["done"] }] });
+			const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
+			const transitions: boolean[] = [];
+			const laterTransitions: boolean[] = [];
+			const first = agent.onPauseChange(paused => {
+				transitions.push(paused);
+				throw failure;
+			});
+			const second = agent.onPauseChange(paused => laterTransitions.push(paused));
+			agentPauseGate.pause();
+			const prompt = agent.prompt("hi").then(
+				() => ({ rejected: false }),
+				() => ({ rejected: true }),
+			);
+			try {
+				await Promise.race([gateWait.parked, prompt]);
+				expect(laterTransitions).toEqual([true]);
+				expect(agent.isPaused).toBe(true);
+				agentPauseGate.resume();
+				expect(await prompt).toEqual({ rejected: false });
+				expect(transitions).toEqual([true, false]);
+				expect(laterTransitions).toEqual([true, false]);
+				expect(agent.state.error).toBeUndefined();
+				expect(mock.calls).toHaveLength(1);
+			} finally {
+				first();
+				second();
+				agentPauseGate.resume();
+				agent.abort();
+				await prompt;
+			}
+		},
+	);
 
 	// The loop polls the gate before a model call, then resolves the credential,
 	// the metadata and the provider-bound context. A pause engaged during any of
@@ -443,6 +462,7 @@ describe("AgentPauseGate.dispatchHold at the wire", () => {
 		const fetch = transportFetch(
 			model,
 			base,
+			undefined,
 			gate.dispatchHold(undefined, () => {
 				asked += 1;
 				entered.resolve();
@@ -478,10 +498,11 @@ describe("AgentPauseGate.dispatchHold at the wire", () => {
 				if (gate.paused) sentWhilePaused.push(pauseOnCall);
 				return new Response("ok");
 			}) satisfies FetchImpl;
-			const first = transportFetch(model, base, gate.dispatchHold(), inner => inner);
+			const first = transportFetch(model, base, undefined, gate.dispatchHold(), inner => inner);
 			const fetch = transportFetch(
 				model,
 				first,
+				undefined,
 				async () => {
 					calls += 1;
 					await Promise.resolve();
@@ -522,6 +543,7 @@ describe("AgentPauseGate.dispatchHold at the wire", () => {
 		const owned = transportFetch(
 			model,
 			base,
+			undefined,
 			gate.dispatchHold(lifetime.signal, next),
 		)(endpoint, {
 			method: "POST",
@@ -530,12 +552,22 @@ describe("AgentPauseGate.dispatchHold at the wire", () => {
 			(error: unknown) => error,
 		);
 		// A sibling waiting on the same caller's hold under no lifetime.
-		const sibling = transportFetch(model, base, gate.dispatchHold(undefined, next))(endpoint, { method: "POST" });
+		const sibling = transportFetch(
+			model,
+			base,
+			undefined,
+			gate.dispatchHold(undefined, next),
+		)(endpoint, {
+			method: "POST",
+		});
 
 		await entered.promise;
 		const reason = new Error("session disposed");
 		lifetime.abort(reason);
-		expect(await Promise.race([owned, loopTurn().then(() => "still parked")])).toBe(reason);
+		const outcome = await Promise.race([owned, loopTurn().then(() => "still parked")]);
+		// A hold only waits: its lifetime's end cancels the request, carrying the lifetime's reason.
+		expect(outcome).toBeInstanceOf(AIError.AbortError);
+		expect((outcome as Error).cause).toBe(reason);
 		expect(wires).toBe(0);
 
 		shared.resolve();

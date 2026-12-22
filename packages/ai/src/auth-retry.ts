@@ -8,6 +8,7 @@ import type {
 	OAuthRequestIdentity,
 } from "./auth/types";
 import type { ServiceTier } from "./types";
+import type { DispatchRefusalRecord } from "./utils/transport-fetch";
 import * as AIError from "./error";
 import { isAuthRetryableError, isInvalidatedOAuthTokenError, isRevokedOAuthBearerError } from "./error/auth-classify";
 import { getHeadersFromError, getRetryAfterMsFromHeaders } from "./utils/retry-after";
@@ -422,6 +423,13 @@ export type WithAuthOptions = {
 	isAuthError?: (error: unknown) => boolean;
 	signal?: AbortSignal;
 	missingKeyMessage?: string;
+	/**
+	 * The record of the logical request `attempt` sends for. A failure after it recorded a refusal is that refusal,
+	 * rethrown as the refused value: it is never read as an auth failure, so no other key is resolved for it.
+	 *
+	 * @internal Shared with this repository's agent package (compaction); not part of the SDK surface.
+	 */
+	dispatchRefusal?: DispatchRefusalRecord;
 };
 
 /**
@@ -481,6 +489,7 @@ export async function withAuth<T>(
 	}
 
 	const state = createAuthRetryKeyState();
+	const record = opts?.dispatchRefusal;
 	let lastError: unknown;
 	// `attempt` sends the key it is handed, so each is recorded as it starts.
 	recordAuthRetryKeySent(state, initialKey);
@@ -488,6 +497,7 @@ export async function withAuth<T>(
 	try {
 		return await attempt(initialKey);
 	} catch (error) {
+		record?.throwIfRefused();
 		if (!isAuthError(error)) throw error;
 		lastError = error;
 		reportedError = error;
@@ -500,6 +510,7 @@ export async function withAuth<T>(
 		try {
 			return await attempt(nextKey);
 		} catch (error) {
+			record?.throwIfRefused();
 			if (!isAuthError(error)) throw error;
 			lastError = error;
 			reportedError = preferAuthRetryError(reportedError, error);

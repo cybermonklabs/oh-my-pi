@@ -4,7 +4,7 @@
  * hidden settings notice and in the session's records of the hold, not the value this process started with. A stored
  * prompt recorded without them behaves as before, and a credential is stored by its id alone. It stores the digest of
  * the operator's prompt inputs but the appended text too; a prompt recorded without it is sent again only under
- * unchanged operator inputs.
+ * unchanged operator inputs. A prompt recorded without the digest of the memory it embeds is not sent again.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -270,6 +270,29 @@ describe("a resumed process that keeps the stored prompt and holds a change", ()
 			expect(resumed.promptDigest).toBe(live.promptDigest);
 		}, 60_000);
 	});
+
+	// Failure mode: a resumed process sends a stored prompt whose record names no memory digest (a record written
+	// before the digest was stored), so the memory it embeds may be memory this process no longer publishes.
+	it("does not send again a stored prompt recorded without its memory digest", async () => {
+		using dir = TempDir.createSync("@pi-restored-prompt-built-values-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const live = await runProcess(dir, "default", undefined, async session => {
+			await session.prompt("first");
+		});
+		// Precondition: the stored prompt names the memory it embeds; the rewrite removes that.
+		expect(storedPromptField(live.sessionFile, "memoryDigest")).toEqual([expect.any(String)]);
+		withoutStoredPromptField(live.sessionFile, "memoryDigest");
+		// The configuration moved `personality` while no process ran: this process's own build differs.
+		const resumed = await runProcess(dir, "pragmatic", live.sessionFile, async session => {
+			await session.prompt("second");
+		});
+
+		const [first] = resumed.requests;
+		if (!first) throw new Error("Expected the resumed process's request");
+		// "is sent again when the operator inputs are unchanged" above is the control: with the digest, it restores.
+		expect(withoutCacheControl(first.system)).not.toBe(withoutCacheControl(live.requests[0]?.system));
+		expect(resumed.promptDigest).not.toBe(live.promptDigest);
+	}, 60_000);
 });
 
 describe("the stored prompt's record of its build's reads", () => {

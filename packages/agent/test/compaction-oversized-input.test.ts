@@ -12,6 +12,7 @@ import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
 import type { Context, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { refusalRows, refusingAdmission } from "../../ai/test/helpers/refusing-admission";
 import { sonnet, spyComplete, textReply } from "./helpers/tagent2";
 
 const model = (contextWindow: number): Model => ({ ...sonnet(), contextWindow });
@@ -157,6 +158,93 @@ describe("summarization input budget", () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockRejectedValue(new Error("provider exploded"));
 		await expect(generateSummary(turns(12), model(40_000), 16_384, "test-key")).rejects.toThrow("provider exploded");
 		expect(spy).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("summarization fold under the caller's admission", () => {
+	const OVERFLOW = "400 prompt is too long: 250000 tokens > 200000 maximum";
+
+	/** Answers each summary request its admission lets through; returns the prompts that were sent. */
+	function spyAdmittedProvider(): string[] {
+		const sent: string[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+			options?.beforeDispatch?.();
+			sent.push(promptOf(context));
+			return textReply("summary");
+		});
+		return sent;
+	}
+
+	// Failure mode: the fold reads a refusal worded as a context overflow as the provider's, halves the window and
+	// sends the history again once the admission passes.
+	test.each(
+		refusalRows(new Error(OVERFLOW), ["an overflow-looking Error", "an overflow-looking string", "undefined"]).slice(
+			0,
+			2,
+		),
+	)("ends the fold on a summary its admission refused with %s, replanning nothing", async (_, refusal) => {
+		const sent = spyAdmittedProvider();
+		const admission = refusingAdmission(refusal);
+		const beforeDispatch = admission.beforeDispatch;
+		// One window, well above the smallest one worth replanning.
+		const history = turns(12);
+		let rejected: { error: unknown } | undefined;
+		await generateSummary(history, model(200_000), 16_384, "k", undefined, undefined, undefined, {
+			beforeDispatch,
+		}).catch((error: unknown) => {
+			rejected = { error };
+		});
+		expect(sent).toEqual([]);
+		expect(admission.calls()).toBe(1);
+		expect(rejected).toBeDefined();
+		expect(rejected?.error).toBe(refusal);
+		// A later explicit summary is a new operation.
+		expect(
+			await generateSummary(history, model(200_000), 16_384, "k", undefined, undefined, undefined, {
+				beforeDispatch,
+			}),
+		).toBe("summary");
+		expect(sent).toHaveLength(1);
+	});
+
+	// Failure mode: an admission that throws once the caller cancelled is told to the caller as a refusal, or its
+	// overflow-looking error replans the fold.
+	test("ends a fold cancelled before its admission throws as cancelled, telling no refusal", async () => {
+		const sent = spyAdmittedProvider();
+		const controller = new AbortController();
+		const reason = new Error("compaction cancelled");
+		const told: unknown[] = [];
+		let rejected: { error: unknown } | undefined;
+		await generateSummary(turns(12), model(200_000), 16_384, "k", controller.signal, undefined, undefined, {
+			beforeDispatch: () => {
+				controller.abort(reason);
+				throw new Error(OVERFLOW);
+			},
+			onDispatchRefusal: error => told.push(error),
+		}).catch((error: unknown) => {
+			rejected = { error };
+		});
+		expect(told).toEqual([]);
+		expect(sent).toEqual([]);
+		expect(rejected?.error).toBe(reason);
+	});
+
+	test("still replans the fold on a real provider overflow while the admission admits", async () => {
+		let calls = 0;
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
+			options?.beforeDispatch?.();
+			if (++calls === 1) throw new Error(OVERFLOW);
+			return textReply("summary");
+		});
+		let admissions = 0;
+		const summary = await generateSummary(turns(12), model(200_000), 16_384, "k", undefined, undefined, undefined, {
+			beforeDispatch: () => {
+				admissions++;
+			},
+		});
+		expect(summary).toBe("summary");
+		expect(calls).toBeGreaterThan(1);
+		expect(admissions).toBe(calls);
 	});
 });
 

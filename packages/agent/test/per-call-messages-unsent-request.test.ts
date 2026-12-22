@@ -47,7 +47,7 @@ async function runWithUnsentSecondRequest(unsent: Unsent): Promise<Context[]> {
 				agent.abort();
 			}
 			// As a transport does: the dispatch hold runs before anything is sent and throws on an aborted signal.
-			await options?.beforeDispatch?.();
+			await options?.dispatchHold?.();
 			return mock.stream(model, context, options);
 		},
 		transformContext: async messages => {
@@ -93,7 +93,7 @@ async function runAfterAnsweredHold(stop: "abort" | "re-pause"): Promise<Context
 	const agent: Agent = new Agent({
 		initialState: { model: mock.model },
 		streamFn: async (model, context, options) => {
-			const original = options?.beforeDispatch;
+			const original = options?.dispatchHold;
 			const hold: DispatchHold = async () => {
 				if (closed) {
 					parked.resolve();
@@ -116,13 +116,14 @@ async function runAfterAnsweredHold(stop: "abort" | "re-pause"): Promise<Context
 			await transportFetch(
 				model,
 				wire,
+				undefined,
 				hold,
 			)("https://example.invalid/inference", {
 				method: "POST",
 				signal: options?.signal,
 			});
 			// The HTTP stand-in above is this request's send. The mock supplies only its response.
-			return mock.stream(model, context, { ...options, beforeDispatch: undefined });
+			return mock.stream(model, context, { ...options, dispatchHold: undefined });
 		},
 		transformContext: async messages => {
 			const status: AgentMessage = { role: "user", content: note, timestamp: 0 };
@@ -180,18 +181,18 @@ function legacyProvider(second: LegacyReply) {
 		initialState: { model: createMockModel({}).model },
 		streamFn: async (model, context, options) => {
 			contexts.push(context);
-			if (options?.beforeDispatch) {
-				const physical = options.beforeDispatch.onDispatch;
+			if (options?.dispatchHold) {
+				const physical = options.dispatchHold.onDispatch;
 				const notify = () => {
 					physicalNotifications++;
 					physical?.();
 				};
-				options.beforeDispatch.onDispatch = notify;
+				options.dispatchHold.onDispatch = notify;
 				dispatches.push(notify);
 			}
 			const kind = contexts.length === 2 ? second : "done";
 			const localFailure = kind === "start-error" || kind === "handshake-error" || kind === "empty-delta-error";
-			if (!localFailure) await options?.beforeDispatch?.();
+			if (!localFailure) await options?.dispatchHold?.();
 			const stream = new AssistantMessageEventStream();
 			if (kind === "result") {
 				stream.end(createAssistantMessage([]));

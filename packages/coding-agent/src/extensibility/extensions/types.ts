@@ -644,9 +644,10 @@ export interface CompactOptions {
 	 */
 	readerModel?: Model;
 	/**
-	 * `"outside"` when a person (`/compact` typed) or an RPC client asked for this compaction; unset for
-	 * compactions the session starts. It changes no behaviour: no input of either origin ends the session's
-	 * cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 * Where the compaction request came from. `"outside"` marks an explicit host request (`/compact`, RPC compact or
+	 * handoff): after a refused run the session runs no other compaction, unless a command the user ran asks for it
+	 * while its handler runs. An extension's `ctx.compact()` cannot set it: every host binding drops it. No input of
+	 * either origin ends the session's cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
 	 */
 	origin?: InputOrigin;
 }
@@ -993,9 +994,8 @@ export interface ExtensionContext {
 	 * `input.role` selects an approval's execution tier, matched against `plan_review_requested`'s
 	 * `tiers` by role name; without it the approval runs on the tier selected in the
 	 * overlay's model slider. `role` applies only to approvals (`execute`, `compact`, `keep`).
-	 * Pass `input.origin: "outside"` only when the answer relays a person's pick; an extension's own answer
-	 * leaves it unset. The approval or refinement the answer starts carries it, and it changes no behaviour:
-	 * no input of either origin ends the session's `cyber_policy` hold, which ends only at its deadline
+	 * `input.origin: "outside"` marks an extension relaying a person's choice; an unflagged extension pick is automatic.
+	 * No input of either origin ends the session's `cyber_policy` hold, which ends only at its deadline
 	 * (`retry.cyberPolicyCooldownMs`).
 	 * False when that review is not open, the choice is disabled (with `input.role`, on that tier) or
 	 * missing its feedback, `input.role` names no selectable tier or accompanies a non-approval choice,

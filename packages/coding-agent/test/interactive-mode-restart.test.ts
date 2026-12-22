@@ -106,7 +106,7 @@ describe("InteractiveMode restart", () => {
 		try {
 			expect(resumed.getSessionFile()).toBe(path.resolve(file));
 			expect(resumed.getSessionId()).toBe(id);
-			expect(resumed.buildSessionContext().messages).toEqual(messages);
+			expect(structuredClone(resumed.buildSessionContext().messages)).toEqual(structuredClone(messages));
 		} finally {
 			await resumed.close();
 		}

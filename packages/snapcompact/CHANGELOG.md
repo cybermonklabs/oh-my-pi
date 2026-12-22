@@ -6,6 +6,10 @@
 
 - `redrawFrames()` draws an archive's frames again from its kept source text (`Archive.text`) with each frame's recorded ink, line repeat, layout, columns and rows, using one installed font for the archive, and returns only the frames the caller's byte check accepts.
 
+### Fixed
+
+- A snapcompact compaction no longer drops messages that an extension, hook or background job added from its archive, so they stay in the model's context; the archive marks them `¶note:`, apart from your own messages ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

@@ -270,7 +270,7 @@ export function streamMock(
 	}
 
 	model.calls.push({ context, options });
-	notifyRequestDispatched(options?.beforeDispatch);
+	notifyRequestDispatched(options?.dispatchHold);
 	void runMock(stream, model, context, options);
 	return stream;
 }

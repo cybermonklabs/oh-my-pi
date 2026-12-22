@@ -6,7 +6,7 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { type CompactionPreparation, resolveThresholdTokens, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
@@ -750,6 +750,40 @@ describe("AgentSession auto-compaction progress guard", () => {
 		await reloaded.close();
 	});
 
+	// Failure mode: a cache-warmer bridge decision taken while the run streamed arrives once the run settled refused,
+	// and its bridge compaction starts a handoff model call for the run the refusal ended.
+	it("starts no bridge compaction after a refused run", async () => {
+		cfgCompactionMethodOrder.set(session.settings, ["handoff"]);
+		cfgCompactionAsyncEnabled.set(session.settings, true);
+		cfgCompactionKeepRecentTokens.set(session.settings, 1);
+		cfgContextPromotionEnabled.set(session.settings, false);
+		compactHookEnabled = false;
+		const handoff = vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(HANDOFF_DOC);
+		// The refusal is accepted where it happens: a dequeue check refuses the queued follow-up once.
+		const refusal = new RangeError("memory withdrawn before the request");
+		let refused = false;
+		session.agent.addBeforeQueuedMessageDequeueHook((_signal, onRefusal) => {
+			if (refused) return;
+			refused = true;
+			onRefusal?.(refusal);
+			throw refusal;
+		});
+		queueFollowUp();
+		await expect(Agent.prototype.continue.call(session.agent, undefined, { queuedOnly: true })).rejects.toBe(refusal);
+		emitTurn(
+			assistant({
+				content: [],
+				stopReason: "error",
+				errorMessage: "memory withdrawn before the request",
+				errorDispatchRefused: true,
+			}),
+		);
+		await session.waitForIdle();
+
+		expect(await session.startBridgeCompaction()).toBe("failed-unaccepted");
+		expect(handoff).not.toHaveBeenCalled();
+	});
+
 	describe("length stop overlapping a speculative handoff", () => {
 		/** Start an async speculative handoff from a sub-threshold turn and leave it running. */
 		async function startSpeculativeHandoff(generate: () => Promise<string>) {
@@ -885,6 +919,39 @@ describe("AgentSession auto-compaction progress guard", () => {
 
 			expect(resume).toHaveBeenCalledTimes(1);
 			expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "compaction" });
+		});
+
+		// Failure mode: a turn its own admission refused, worded as a context overflow, waits for the running handoff as
+		// a real overflow does, so it does not end until the handoff does, and a newer prompt during that wait skips the
+		// refused turn's own cleanup and `session_stop`. Nor may the handoff, a model call, go on after the refusal.
+		it("ends a refused overflow-worded turn before the speculative handoff settles, cancelling it", async () => {
+			const handoffResult = Promise.withResolvers<string>();
+			const { resume, trigger } = await startSpeculativeHandoff(() => handoffResult.promise);
+			const refused: AssistantMessage = {
+				...overflow(),
+				content: [],
+				errorDispatchRefused: true,
+				timestamp: trigger.timestamp + 1,
+			};
+			let speculationAtEnd: string | undefined;
+			const ended = Promise.withResolvers<void>();
+			session.subscribe(event => {
+				if (event.type === "agent_end") {
+					speculationAtEnd = session.compactionSpeculation;
+					ended.resolve();
+				}
+			});
+			try {
+				session.agent.emitExternalEvent({ type: "message_end", message: refused });
+				await scheduler.yield();
+				session.agent.emitExternalEvent({ type: "agent_end", messages: [refused] });
+				await withTimeout(ended.promise, 2_000, "The refused turn did not end while the handoff ran");
+				expect(speculationAtEnd).toBe("idle");
+			} finally {
+				handoffResult.resolve(HANDOFF_DOC);
+			}
+			await session.waitForIdle();
+			expect(resume).not.toHaveBeenCalled();
 		});
 	});
 

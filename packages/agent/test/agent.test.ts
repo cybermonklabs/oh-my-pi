@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import {
 	Agent,
@@ -29,7 +29,19 @@ import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/moc
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { createAssistantMessage, createUserMessage, earlierSettledOf, withToolCall } from "./helpers";
+import { logger } from "@oh-my-pi/pi-utils";
+import { refusalRows, settled as settleOutcome } from "../../ai/test/helpers/refusing-admission";
+import {
+	afterQueuedJobs,
+	createAssistantMessage,
+	createUserMessage,
+	earlierSettledOf,
+	onceStringifiedRefusal,
+	refusalDisplayRows,
+	gate,
+	refusedTurns,
+	withToolCall,
+} from "./helpers";
 
 const baseModel = createMockModel({ responses: [] }).model;
 const gatewayModel: Model = { ...baseModel, transport: "pi-native", baseUrl: "http://gateway.internal" };
@@ -40,6 +52,8 @@ const codexRejection = () => new Error(`code=${AIError.CODEX_NATIVE_LANE_STEER_R
 const valueSchema = type({ value: type("string") });
 const emptySchema = type({});
 type ValueTool = AgentTool<typeof valueSchema, { value: string }>;
+
+afterEach(() => vi.restoreAllMocks());
 
 /** Tool answering `name:value`; `onExecute` observes each call first. */
 function valueTool(name: string, onExecute?: (value: string) => void, extra: Partial<ValueTool> = {}): ValueTool {
@@ -237,6 +251,23 @@ function steering(attribution: "agent" | "user", customType?: string): AgentMess
 }
 
 describe("Agent", () => {
+	it.each(refusalDisplayRows())(
+		"notifies later Agent subscribers after a %s subscriber failure",
+		async (_label, failure) => {
+			const { agent } = mockAgent([{ content: ["subscriber survived"] }]);
+			agent.subscribe(() => {
+				throw failure;
+			});
+			const events = record(agent);
+			await agent.prompt("Notify subscribers.");
+			expect(events.at(-1)?.type).toBe("agent_end");
+			expect(lastAssistant(agent)).toMatchObject({
+				content: [{ type: "text", text: "subscriber survived" }],
+				stopReason: "stop",
+			});
+		},
+	);
+
 	it.each([
 		{
 			label: "agent-authored steering as a parent steering message",
@@ -889,6 +920,44 @@ describe("Agent", () => {
 		expect(toolResults(agent)).toMatchObject([{ toolCallId: call.id, toolName: call.name, ...expected }]);
 	});
 
+	it.each(refusalDisplayRows())(
+		"keeps the Cursor result and sanitized warning after a %s transformer failure",
+		async (_label, failure) => {
+			const call = cursorCall("cursor-failure");
+			let transformed: Promise<unknown> | undefined;
+			const warnings: unknown[] = [];
+			vi.spyOn(logger, "warn").mockImplementation((message, context) => {
+				if (message === "agent: cursor tool result transform failed") warnings.push(context?.error);
+			});
+			const agent = scriptedAgent(
+				(stream, options) => {
+					transformed = Promise.resolve(options?.cursorOnToolResult?.(resultFor(call, "reserved result"))).then(
+						result => ({ result }),
+						error => ({ error }),
+					);
+					finish(stream, createAssistantMessage([call]));
+				},
+				{
+					cursorOnToolResult: async () => {
+						throw failure;
+					},
+					sanitizeToolText: text => text.replaceAll("original refusal", "MASKED"),
+				},
+			);
+			const outcome = await settleOutcome(agent.prompt("Transform this result."));
+			// The buffered result must still reach the transcript after the catch.
+			expect(await transformed).toMatchObject({ result: { content: [{ type: "text", text: "reserved result" }] } });
+			expect(outcome.rejected).toBe(false);
+			expect(toolResults(agent)).toMatchObject([
+				{ toolCallId: call.id, content: [{ type: "text", text: "reserved result" }] },
+			]);
+			expect(warnings).toHaveLength(1);
+			expect(typeof warnings[0]).toBe("string");
+			expect(warnings[0]).not.toBe(failure);
+			expect(warnings[0]).not.toContain("original refusal");
+		},
+	);
+
 	it("masks Cursor results before and after the host callback", async () => {
 		const secret = "private-cursor-value";
 		const redact = (text: string) => text.replaceAll(secret, "@@keyed@@");
@@ -1151,6 +1220,433 @@ describe("Agent", () => {
 				{ role: "toolResult" },
 				{ role: "developer", content: [{ type: "text", text: "cursor passive context" }] },
 			]);
+		},
+	);
+
+	for (const settlement of ["fulfilled", "rejected"] as const) {
+		for (const order of ["no cancellation", "refusal first", "cancellation first"] as const) {
+			const refusals = refusalRows();
+			it.each(order === "cancellation first" ? refusals.slice(0, 1) : refusals)(
+				`selects %s after the failed provider's ${settlement} Cursor join (${order})`,
+				async (_, refusal, text) => {
+					const finalizing = gate();
+					const call = cursorCall("cursor-completed-before-error");
+					const transformFailure = new Error("output boundary failed");
+					const providerFailure = new AIError.AuthGatewayError("Bad gateway response", 502);
+					let refuse: ((error: unknown) => void) | undefined;
+					let cursorResult: Promise<unknown> | undefined;
+					const logged: unknown[] = [];
+					const unregister = logger.registerLogSink(event => {
+						if (event.message === "Agent run threw") logged.push(event.context?.error);
+					});
+					const agent = scriptedAgent(
+						(stream, options) => {
+							refuse = options?.onDispatchRefusal;
+							cursorResult = settleOutcome(
+								Promise.resolve(options?.cursorOnToolResult?.(resultFor(call, "original"))),
+							);
+							stream.push({ type: "start", partial: createAssistantMessage([call]) });
+							stream.fail(providerFailure);
+						},
+						{
+							cursorOnToolResult: async message => {
+								await finalizing.wait();
+								return { ...message, content: [{ type: "text", text: "rewritten" }] };
+							},
+							transformToolResult: result => {
+								if (
+									settlement === "rejected" &&
+									result.content.some(block => block.type === "text" && block.text === "rewritten")
+								)
+									throw transformFailure;
+								return result;
+							},
+						},
+					);
+					const events = record(agent);
+					const running = agent.prompt("trigger");
+					try {
+						await finalizing.entered;
+						// All runnable provider/error work finishes; only the transform's gate holds the catch open.
+						await afterQueuedJobs();
+						if (!refuse) throw new Error("provider refusal channel was not offered");
+						if (order === "cancellation first") agent.abort("caller cancelled first");
+						refuse(refusal);
+						refuse(new Error("later refusal"));
+						if (order === "refusal first") agent.abort("caller cancelled later");
+						finalizing.release();
+						const completion = await settleOutcome(running);
+						await cursorResult;
+						if (order === "cancellation first" && settlement === "rejected") {
+							expect(completion.rejected).toBe(true);
+							expect(completion.error).toBe(transformFailure);
+							expect(events.filter(event => event.type === "agent_end")).toEqual([]);
+							expect(logged).toEqual([]);
+							return;
+						}
+
+						expect(completion.rejected).toBe(false);
+						const terminal = events.findLast(
+							event => event.type === "message_end" && event.message.role === "assistant",
+						);
+						expect(terminal).toMatchObject({
+							type: "message_end",
+							message:
+								order === "cancellation first"
+									? {
+											stopReason: "aborted",
+											errorMessage: "caller cancelled first",
+										}
+									: { stopReason: "error", errorMessage: text, errorDispatchRefused: true },
+						});
+						if (terminal?.type !== "message_end" || terminal.message.role !== "assistant") {
+							throw new Error("terminal assistant was not published");
+						}
+						expect(terminal.message.errorStatus).toBeUndefined();
+						expect(terminal.message.errorId).toBeUndefined();
+						expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+						if (order === "cancellation first") expect(terminal.message.errorDispatchRefused).toBeUndefined();
+						if (order !== "cancellation first") {
+							expect(logged).toHaveLength(1);
+							expect(logged[0]).toBe(refusal);
+							expect(toolResults(agent)).toMatchObject([
+								{
+									toolCallId: call.id,
+									isError: false,
+									content: [{ type: "text", text: settlement === "fulfilled" ? "rewritten" : "original" }],
+								},
+							]);
+						}
+						expect(agent.state.isStreaming).toBe(false);
+					} finally {
+						finalizing.release();
+						unregister();
+					}
+				},
+			);
+		}
+	}
+
+	it.each(["fulfilled", "callback rejected", "output rejected"] as const)(
+		"keeps genuine provider/transform failure behavior at a %s Cursor join",
+		async settlement => {
+			const finalizing = gate();
+			const call = cursorCall("cursor-provider-failure-control");
+			const failure = new Error("transform rejected without refusal");
+			let cursorResult: Promise<unknown> | undefined;
+			const agent = scriptedAgent(
+				(stream, options) => {
+					cursorResult = Promise.resolve(options?.cursorOnToolResult?.(resultFor(call, "original"))).catch(
+						error => error,
+					);
+					stream.push({ type: "start", partial: createAssistantMessage([call]) });
+					stream.fail(new AIError.AuthGatewayError("Bad gateway response", 502));
+				},
+				{
+					cursorOnToolResult: async message => {
+						await finalizing.wait();
+						if (settlement === "callback rejected") throw failure;
+						return { ...message, content: [{ type: "text", text: "rewritten" }] };
+					},
+					transformToolResult: result => {
+						if (
+							settlement === "output rejected" &&
+							result.content.some(block => block.type === "text" && block.text === "rewritten")
+						)
+							throw failure;
+						return result;
+					},
+				},
+			);
+			const events = record(agent);
+			const running = agent.prompt("trigger");
+			await finalizing.entered;
+			await afterQueuedJobs();
+			finalizing.release();
+			if (settlement === "output rejected") {
+				await expect(running).rejects.toBe(failure);
+				expect(events.filter(event => event.type === "agent_end")).toEqual([]);
+			} else {
+				await running;
+				const terminal = events.findLast(
+					event => event.type === "message_end" && event.message.role === "assistant",
+				);
+				expect(terminal).toMatchObject({
+					message: {
+						stopReason: "error",
+						errorMessage: "Bad gateway response",
+						errorStatus: 502,
+						errorId: TRANSIENT,
+					},
+				});
+				expect(
+					terminal?.type === "message_end" &&
+						terminal.message.role === "assistant" &&
+						terminal.message.errorDispatchRefused,
+				).toBeUndefined();
+				expect(toolResults(agent)).toMatchObject([
+					{
+						toolCallId: call.id,
+						content: [{ type: "text", text: settlement === "fulfilled" ? "rewritten" : "original" }],
+					},
+				]);
+			}
+			await cursorResult;
+		},
+	);
+
+	it.each(refusalRows())(
+		"reads %s after every Cursor transform settles, even when an earlier transform rejected",
+		async (_, refusal, text) => {
+			const rejecting = gate();
+			const remaining = gate();
+			const rejected = Promise.withResolvers<void>();
+			const first = cursorCall("cursor-rejected-boundary");
+			const second = cursorCall("cursor-still-transforming");
+			const failure = new Error("first output boundary failed");
+			let refuse: ((error: unknown) => void) | undefined;
+			let sinks: Promise<unknown>[] = [];
+			const agent = scriptedAgent(
+				(stream, options) => {
+					refuse = options?.onDispatchRefusal;
+					sinks = [first, second].map(call =>
+						Promise.resolve(options?.cursorOnToolResult?.(resultFor(call, "original"))).catch(error => {
+							if (call.id === first.id) rejected.resolve();
+							return error;
+						}),
+					);
+					stream.push({ type: "start", partial: createAssistantMessage([first, second]) });
+					stream.fail(new AIError.AuthGatewayError("Bad gateway response", 502));
+				},
+				{
+					cursorOnToolResult: async message => {
+						await (message.toolCallId === first.id ? rejecting.wait() : remaining.wait());
+						return { ...message, content: [{ type: "text", text: `rewritten:${message.toolCallId}` }] };
+					},
+					transformToolResult: result => {
+						if (result.content.some(block => block.type === "text" && block.text === `rewritten:${first.id}`)) {
+							throw failure;
+						}
+						return result;
+					},
+				},
+			);
+			const completion = settleOutcome(agent.prompt("trigger"));
+			try {
+				await rejecting.entered;
+				await remaining.entered;
+				await afterQueuedJobs();
+				rejecting.release();
+				await rejected.promise;
+				await afterQueuedJobs();
+				if (!refuse) throw new Error("provider refusal channel was not offered");
+				refuse(refusal);
+				remaining.release();
+				const settled = await completion;
+				await Promise.all(sinks);
+
+				expect(settled.rejected).toBe(false);
+				expect(agent.state.messages.find(message => message.role === "assistant")).toMatchObject({
+					stopReason: "error",
+					errorMessage: text,
+					errorDispatchRefused: true,
+					errorStatus: undefined,
+					errorId: undefined,
+				});
+				expect(toolResults(agent)).toMatchObject([
+					{ toolCallId: first.id, content: [{ type: "text", text: "original" }], isError: false },
+					{ toolCallId: second.id, content: [{ type: "text", text: `rewritten:${second.id}` }], isError: false },
+				]);
+			} finally {
+				rejecting.release();
+				remaining.release();
+			}
+		},
+	);
+
+	it("does not consume a refusal's usable display for absent telemetry", async () => {
+		const { refusal, text } = onceStringifiedRefusal();
+		const logged: unknown[] = [];
+		const unregister = logger.registerLogSink(event => {
+			if (event.message === "Agent run threw") logged.push(event.context?.error);
+		});
+		const agent = scriptedAgent((stream, options) => {
+			options?.onDispatchRefusal?.(refusal);
+			stream.fail(new Error("later provider failure"));
+		});
+		const events = record(agent);
+		try {
+			await agent.prompt("refuse without telemetry");
+
+			expect(lastAssistant(agent)).toMatchObject({
+				stopReason: "error",
+				errorDispatchRefused: true,
+				errorMessage: text,
+			});
+			expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+			expect(logged).toHaveLength(1);
+			expect(logged[0]).toBe(refusal);
+		} finally {
+			unregister();
+		}
+	});
+
+	it.each(refusalDisplayRows())(
+		"projects a live provider's %s refusal without losing its original or terminal boundary",
+		async (_, refusal, text) => {
+			let calls = 0;
+			let offered = false;
+			const logged: Array<{ error: unknown; caught: unknown }> = [];
+			const unregister = logger.registerLogSink(event => {
+				if (event.message === "Agent run threw")
+					logged.push({ error: event.context?.error, caught: event.context?.err });
+			});
+			const agent = scriptedAgent((stream, options) => {
+				if (++calls > 1) {
+					finish(stream, createAssistantMessage([{ type: "text", text: "later request answered" }]));
+					return;
+				}
+				offered = typeof options?.onDispatchRefusal === "function";
+				options?.onDispatchRefusal?.(refusal);
+				stream.fail(new Error("later provider failure"));
+			});
+			const events = record(agent);
+			try {
+				const completion = await settleOutcome(agent.prompt("refuse while live"));
+
+				expect(offered).toBe(true);
+				expect(completion.rejected).toBe(false);
+				expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+				expect(lastAssistant(agent)).toMatchObject({
+					stopReason: "error",
+					errorDispatchRefused: true,
+					errorMessage: text,
+					errorStatus: undefined,
+					errorId: undefined,
+				});
+				expect(logged).toHaveLength(1);
+				expect(logged[0].error).toBe(refusal);
+				expect(logged[0].caught).toBe(refusal);
+				expect(agent.state.isStreaming).toBe(false);
+				await agent.prompt("later explicit input");
+				expect(calls).toBe(2);
+				expect(events.filter(event => event.type === "agent_end")).toHaveLength(2);
+				expect(lastAssistant(agent)).toMatchObject({
+					stopReason: "stop",
+					content: [{ type: "text", text: "later request answered" }],
+				});
+			} finally {
+				unregister();
+			}
+		},
+	);
+
+	it.each(refusalDisplayRows().slice(1))(
+		"retains ordinary %s provider conversion failure without inventing a refusal",
+		async (_, failure, _text, conversionError) => {
+			let calls = 0;
+			const agent = scriptedAgent(stream => {
+				if (++calls === 1) stream.fail(failure);
+				else finish(stream, createAssistantMessage([{ type: "text", text: "later request answered" }]));
+			});
+			const events = record(agent);
+			const completion = await settleOutcome(agent.prompt("ordinary failure"));
+
+			expect(completion.rejected).toBe(true);
+			if (conversionError) expect(completion.error).toBe(conversionError);
+			else expect(completion.error).toBeInstanceOf(TypeError);
+			expect(events.filter(event => event.type === "agent_end")).toHaveLength(0);
+			expect(refusedTurns(agent.state.messages).length > 0).toBe(false);
+			expect(agent.state.isStreaming).toBe(false);
+			await agent.prompt("later explicit input");
+			expect(calls).toBe(2);
+			expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+			expect(lastAssistant(agent)).toMatchObject({ stopReason: "stop" });
+		},
+	);
+
+	it.each(["fulfilled", "rejected"] as const)(
+		"publishes nothing from a superseded provider catch after its %s Cursor join",
+		async settlement => {
+			const finalizing = gate();
+			const preparing = gate();
+			const successor = gate();
+			const opened = Promise.withResolvers<void>();
+			const call = cursorCall("superseded-cursor-result");
+			let calls = 0;
+			let claiming: Promise<unknown> | undefined;
+			let cursorResult: Promise<unknown> | undefined;
+			const agent = scriptedAgent(
+				async (stream, options) => {
+					if (++calls > 1) {
+						await successor.wait();
+						finish(stream, createAssistantMessage([{ type: "text", text: "successor answered" }]));
+						return;
+					}
+					const live = options?.liveSteering;
+					const signal = options?.signal;
+					if (!live || !signal) throw new Error("live steering was not offered");
+					opened.resolve();
+					await live.wait(signal);
+					claiming = live.claim(signal);
+					await preparing.entered;
+					cursorResult = Promise.resolve(options?.cursorOnToolResult?.(resultFor(call, "original"))).catch(
+						error => error,
+					);
+					stream.push({ type: "start", partial: createAssistantMessage([call]) });
+					stream.fail(new Error("superseded provider failed"));
+				},
+				{
+					cursorOnToolResult: async message => {
+						await finalizing.wait();
+						return { ...message, content: [{ type: "text", text: "rewritten" }] };
+					},
+					transformToolResult: result => {
+						if (
+							settlement === "rejected" &&
+							result.content.some(block => block.type === "text" && block.text === "rewritten")
+						)
+							throw new Error("superseded output transform failed");
+						return result;
+					},
+				},
+			);
+			agent.prepareQueuedMessages = async () => {
+				await preparing.wait();
+				return undefined;
+			};
+			const events = record(agent);
+			const firstRun = agent.prompt("first");
+			await opened.promise;
+			agent.steer(createUserMessage("pending claim"));
+			await finalizing.entered;
+			await afterQueuedJobs();
+			agent.reset();
+			const successorPrompt = createUserMessage("next");
+			const nextRun = agent.prompt(successorPrompt);
+			await successor.entered;
+			await afterQueuedJobs();
+			const checkpoint = events.length;
+			try {
+				finalizing.release();
+				const completion = await settleOutcome(firstRun);
+				await cursorResult;
+
+				expect(completion.rejected).toBe(false);
+				expect(events.slice(checkpoint)).toEqual([]);
+				expect(agent.state.messages).toEqual([successorPrompt]);
+				expect(agent.state.isStreaming).toBe(true);
+				expect(agent.state.error).toBeUndefined();
+			} finally {
+				preparing.release();
+				await claiming;
+				successor.release();
+				await nextRun;
+			}
+			expect(lastAssistant(agent)).toMatchObject({
+				stopReason: "stop",
+				content: [{ type: "text", text: "successor answered" }],
+			});
 		},
 	);
 

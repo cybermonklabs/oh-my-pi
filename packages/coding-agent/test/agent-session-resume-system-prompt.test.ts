@@ -417,7 +417,11 @@ describe("system prompt of a resumed session", () => {
 		};
 	}
 
-	/** Appends an older-format record without removing its conversation, notices or earlier metadata. */
+	/**
+	 * Appends an older-format record without removing its conversation, notices or earlier metadata. It keeps the live
+	 * record's `memoryDigest`: these cases test the stored prompt's legacy key names, and a record without a memory
+	 * digest is never sent again.
+	 */
 	function appendLegacyPrompt(
 		manager: SessionManager,
 		reads: Array<{ id: string; value?: unknown }>,
@@ -425,8 +429,13 @@ describe("system prompt of a resumed session", () => {
 		const entry = manager
 			.getBranchView()
 			.findLast(item => item.type === "custom" && item.customType === "system-prompt");
-		if (entry?.type !== "custom" || !isRecord(entry.data) || !Array.isArray(entry.data.toolCommandNames)) {
-			throw new Error("Expected the SDK request's stored prompt and tool-command metadata");
+		if (
+			entry?.type !== "custom" ||
+			!isRecord(entry.data) ||
+			!Array.isArray(entry.data.toolCommandNames) ||
+			typeof entry.data.memoryDigest !== "string"
+		) {
+			throw new Error("Expected the SDK request's stored prompt, its tool-command metadata and its memory digest");
 		}
 		const data = entry.data;
 		const legacy: Record<string, unknown> = {

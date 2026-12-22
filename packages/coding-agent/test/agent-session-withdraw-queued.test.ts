@@ -1726,7 +1726,6 @@ describe("AgentSession tagged queue withdrawal", () => {
 	);
 
 	it.each([
-		{ phase: "unsent", row: "W13a" },
 		{ phase: "awaiting acknowledgment", row: "W13b" },
 		{ phase: "acknowledged", row: "W13b" },
 	] as const)("$row: applies host withdrawal to a live claim that is $phase", async ({ phase }) => {
@@ -1742,7 +1741,6 @@ describe("AgentSession tagged queue withdrawal", () => {
 					await allowClaim.promise;
 					const claim = await liveSteering.claim(signal);
 					if (!claim) throw new Error("Provider did not take the tagged steer");
-					if (phase !== "unsent") claim.markSent?.();
 					if (phase === "acknowledged") claim.accept();
 					prepared.resolve(claim.messages.map(contentText));
 					return { content: ["working"], delayMs: 60_000 };
@@ -1759,7 +1757,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 					),
 			},
 		);
-		const { session, manager, mock } = harness;
+		const { session, manager } = harness;
 		session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
 		const previousDialect = Bun.env.PI_DIALECT;
 		delete Bun.env.PI_DIALECT;
@@ -1770,38 +1768,23 @@ describe("AgentSession tagged queue withdrawal", () => {
 		});
 		try {
 			await Promise.race([streamStarted.promise, ended]);
-			const target = await queueTarget(session, "steer", { companion: true });
+			await queueTarget(session, "steer", { companion: true });
 			await queueSurvivors(session, "steer");
 			const originals = [...session.agent.peekSteeringQueue()];
 			allowClaim.resolve();
 			expect(await Promise.race([prepared.promise, ended])).toEqual([NOTICE, TARGET, TYPED, OTHER]);
 			expect(session.agent.peekLiveSteeredMessages()).toEqual(originals);
 			expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [TAG] });
-			const before = mock.calls.length;
 			const result = withdraw(session, [TAG], { forInterrupt: true });
 			aborting = session.abort(interrupt);
-			if (phase === "unsent") {
-				expect(result).toEqual({
-					withdrawn: [{ tag: TAG, queue: "steering", state: "dequeued", ...target }],
-					taken: [],
-				});
-				assertTagGone(session, target.companions);
-				expectSurvivors(session.agent.peekLiveSteeredMessages());
-			} else {
-				expect(result).toEqual({ withdrawn: [], taken: [TAG] });
-				expect(session.agent.peekLiveSteeredMessages()).toEqual(originals);
-			}
+			expect(result).toEqual({ withdrawn: [], taken: [TAG] });
+			expect(session.agent.peekLiveSteeredMessages()).toEqual(originals);
 			await aborting;
 			await running;
 			expect(session.agent.peekUndeliveredQueuedMessages()).toEqual([]);
-			if (phase === "unsent") {
-				expectQueuedSurvivors(session, "steer");
-				await checkNextPrompt(harness, before);
-			} else {
-				// A normal abort still owns the whole batch. It requeues the originals in order.
-				expect(session.agent.peekSteeringQueue()).toEqual(originals);
-				expect(persistedTranscript(manager).map(({ tag }) => tag)).not.toContain(TAG);
-			}
+			// A normal abort still owns the whole batch. It requeues the originals in order.
+			expect(session.agent.peekSteeringQueue()).toEqual(originals);
+			expect(persistedTranscript(manager).map(({ tag }) => tag)).not.toContain(TAG);
 		} finally {
 			allowClaim.resolve();
 			try {

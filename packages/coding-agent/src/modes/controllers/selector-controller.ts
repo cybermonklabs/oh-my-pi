@@ -5,7 +5,7 @@ import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
-import type { RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
+import type { RichText, RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
 	errorMessage,
@@ -1670,7 +1670,8 @@ export class SelectorController {
 			links: composer.pendingImageLinks.slice(),
 		};
 		try {
-			if (turn || this.ctx.session.isBusyForSnapshot) {
+			const abort = turn !== undefined || this.ctx.session.isBusyForSnapshot;
+			if (abort) {
 				if (this.ctx.loopModeEnabled) this.ctx.pauseLoop();
 				this.ctx.cancelGoalContinuation();
 				this.ctx.cancelPendingSubmission();
@@ -1678,54 +1679,12 @@ export class SelectorController {
 				this.ctx.compactionQueueOrigin = undefined;
 				this.ctx.compactionQueuedMessages = [];
 				this.ctx.updatePendingMessagesDisplay();
-				await this.ctx.session.abortForRewind();
 			}
-			// Before the first token the bubble exists, but the session may only record
-			// its user entry as the abort unwinds. Never substitute another turn by text.
-			const entry =
-				typeof target === "string"
-					? this.ctx.sessionManager.getEntry(target)
-					: this.ctx.sessionManager
-							.getBranch()
-							.findLast(
-								e =>
-									e.type === "message" &&
-									e.message.role === "user" &&
-									e.message.timestamp === target.submittedAt,
-							);
-			if (!entry || !isTranscriptEntry(entry)) {
-				if (typeof target !== "string") {
-					// Cancelled before dispatch: there is no persisted turn to rewind past.
-					await this.#rebuildEditedTranscript();
-					if (target.richText) composer.setRichText(target.richText, target.images ?? [], target.imageLinks);
-					else composer.setDraft(target.text, target.images);
-					if (turn === "retry") this.ctx.composer.submit();
-				}
-				done();
-				return;
-			}
-			const entryId = entry.id;
-			const isUserTarget = isUserRequestEntry(entry);
-			// Undo must return to the settled leaf, including any interrupted tool result or partial answer.
-			const realLeafId = this.ctx.sessionManager.getLeafId();
-			if (entryId === realLeafId && !isUserTarget) {
-				done();
-				this.ctx.showStatus("Already at this point");
-				return;
-			}
-			const treeRewind = turn ? undefined : this.#treeRewindBoundary(entryId, realLeafId);
-			const branch = this.ctx.sessionManager.getBranch();
-			const at = branch.findIndex(e => e.id === entryId);
-			const dropped =
-				at < 0 ? 0 : branch.slice(isUserTarget ? at : at + 1).filter(e => isUserRequestEntry(e)).length;
-			// Undo resumes the file the rewind leaves; an unpersisted session has none to return to.
-			const sourceFile = this.ctx.sessionManager.isSessionOnDisk()
-				? this.ctx.sessionManager.getSessionFile()
-				: undefined;
-			await this.ctx.prepareSessionSwitch();
-			const result = isUserTarget
-				? await this.ctx.session.branch(entryId, { requireIdle: true, trigger: turn ?? "rewind" })
-				: { cancelled: !(await this.ctx.session.fork(entryId, { trigger: "rewind" })) };
+			const moved = await this.ctx.session.withRewind(abort, () => this.#pickAndBranch(target, done, turn));
+			// Sent once the rewind has released the deliveries it held, so they go out with the retried prompt.
+			if (moved === "submit") composer.submit();
+			if (!moved || moved === "submit") return;
+			const { result, isUserTarget, treeRewind, dropped, sourceFile } = moved;
 			if (result.cancelled) {
 				done();
 				this.ctx.showStatus("Rewind cancelled");
@@ -1770,6 +1729,79 @@ export class SelectorController {
 			done();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		}
+	}
+
+	/**
+	 * The part of a rewind that {@link AgentSession.withRewind} runs after its abort, with queue drains held: the target
+	 * entry and the branch onto a new file. Undefined when the rewind ends without a move; "submit" when it restored a
+	 * prompt cancelled before dispatch that a retry sends again.
+	 */
+	async #pickAndBranch(
+		target: string | SubmittedUserInput,
+		done: () => void,
+		turn: "edit" | "retry" | undefined,
+	): Promise<
+		| {
+				result:
+					| {
+							selectedText: string;
+							selectedRichText?: RichText;
+							selectedImages: ImageContent[];
+							cancelled: boolean;
+					  }
+					| { cancelled: boolean };
+				isUserTarget: boolean;
+				treeRewind: { message: AgentMessage; expectedLeafId: string } | undefined;
+				dropped: number;
+				sourceFile: string | undefined;
+		  }
+		| "submit"
+		| undefined
+	> {
+		const composer = this.ctx.composer;
+		// Before the first token the bubble exists, but the session may only record
+		// its user entry as the abort unwinds. Never substitute another turn by text.
+		const entry =
+			typeof target === "string"
+				? this.ctx.sessionManager.getEntry(target)
+				: this.ctx.sessionManager
+						.getBranch()
+						.findLast(
+							e =>
+								e.type === "message" && e.message.role === "user" && e.message.timestamp === target.submittedAt,
+						);
+		if (!entry || !isTranscriptEntry(entry)) {
+			if (typeof target !== "string") {
+				// Cancelled before dispatch: there is no persisted turn to rewind past.
+				await this.#rebuildEditedTranscript();
+				if (target.richText) composer.setRichText(target.richText, target.images ?? [], target.imageLinks);
+				else composer.setDraft(target.text, target.images);
+			}
+			done();
+			return typeof target !== "string" && turn === "retry" ? "submit" : undefined;
+		}
+		const entryId = entry.id;
+		const isUserTarget = isUserRequestEntry(entry);
+		// Undo must return to the settled leaf, including any interrupted tool result or partial answer.
+		const realLeafId = this.ctx.sessionManager.getLeafId();
+		if (entryId === realLeafId && !isUserTarget) {
+			done();
+			this.ctx.showStatus("Already at this point");
+			return;
+		}
+		const treeRewind = turn ? undefined : this.#treeRewindBoundary(entryId, realLeafId);
+		const branch = this.ctx.sessionManager.getBranch();
+		const at = branch.findIndex(e => e.id === entryId);
+		const dropped = at < 0 ? 0 : branch.slice(isUserTarget ? at : at + 1).filter(e => isUserRequestEntry(e)).length;
+		// Undo resumes the file the rewind leaves; an unpersisted session has none to return to.
+		const sourceFile = this.ctx.sessionManager.isSessionOnDisk()
+			? this.ctx.sessionManager.getSessionFile()
+			: undefined;
+		await this.ctx.prepareSessionSwitch();
+		const result = isUserTarget
+			? await this.ctx.session.branch(entryId, { requireIdle: true, trigger: turn ?? "rewind" })
+			: { cancelled: !(await this.ctx.session.fork(entryId, { trigger: "rewind" })) };
+		return { result, isUserTarget, treeRewind, dropped, sourceFile };
 	}
 
 	async #rebuildEditedTranscript(): Promise<void> {
@@ -1947,82 +1979,86 @@ export class SelectorController {
 					// one and the tail can be dropped in place.
 					const treeRewind = this.#treeRewindBoundary(entryId, realLeafId);
 
-					// Loop until user makes a complete choice or cancels to tree.
 					// Shift+Enter in the tree selector pre-answers "Summarize" and
 					// skips the prompt entirely.
 					let wantsSummary = options.summarize;
 					let customInstructions: string | undefined;
-
-					const branchSummariesEnabled = cfgBranchSummaryEnabled.get(settings);
-
-					while (!wantsSummary && branchSummariesEnabled) {
-						const summaryChoice = await this.ctx.showHookSelector("Summarize branch?", [
-							"No summary",
-							"Summarize",
-							"Summarize with custom prompt",
-						]);
-
-						if (summaryChoice === undefined) {
-							// User pressed escape - re-show tree selector
-							void this.showTreeSelector();
-							return;
-						}
-
-						wantsSummary = summaryChoice !== "No summary";
-
-						if (summaryChoice === "Summarize with custom prompt") {
-							customInstructions = await this.ctx.showHookEditor("Custom summarization instructions");
-							if (customInstructions === undefined) {
-								// User cancelled - loop back to summary selector
-								continue;
-							}
-						}
-
-						// User made a complete choice
-						break;
-					}
-
 					// While summarizing, the interrupt key aborts the summary and the status row says so.
 					let removeEscape: (() => void) | undefined;
-					if (wantsSummary) {
-						removeEscape = this.ctx.composer.addKeyHandler(key => {
-							if (!this.ctx.keybindings.matches(key, "app.interrupt")) return false;
-							this.ctx.session.abortBranchSummary();
-							return true;
-						});
-						this.ctx.showWorking("maintenance", {
-							label: "Summarizing branch…",
-							startedAt: Date.now(),
-							interruptKey: this.ctx.maintenanceInterruptKey(),
-						});
-					}
 
 					try {
-						let result = await this.ctx.session.navigateTree(entryId, {
-							summarize: wantsSummary,
-							customInstructions,
-							allowAskReopen: true,
-							// A person's `/tree` pick: input from outside the session.
-							origin: "outside",
-						});
+						// The summary choice, both navigations and the `ask` form between them run inside the rewind, so a
+						// background delivery waits for the history the move lands on.
+						const result = await this.ctx.session.withRewind(false, async () => {
+							const branchSummariesEnabled = cfgBranchSummaryEnabled.get(settings);
 
-						// Selecting an `ask` toolResult doesn't land the leaf directly —
-						// re-open the original form first, then
-						// complete the navigation as a new sibling branch (issue #5642).
-						if (result.reopenAsk) {
-							const reanswer = await this.#reanswerAsk(result.reopenAsk.html);
+							// Loop until user makes a complete choice or cancels to tree.
+							while (!wantsSummary && branchSummariesEnabled) {
+								const summaryChoice = await this.ctx.showHookSelector("Summarize branch?", [
+									"No summary",
+									"Summarize",
+									"Summarize with custom prompt",
+								]);
+
+								if (summaryChoice === undefined) {
+									// User pressed escape - re-show tree selector
+									void this.showTreeSelector();
+									return undefined;
+								}
+
+								wantsSummary = summaryChoice !== "No summary";
+
+								if (summaryChoice === "Summarize with custom prompt") {
+									customInstructions = await this.ctx.showHookEditor("Custom summarization instructions");
+									if (customInstructions === undefined) {
+										// User cancelled - loop back to summary selector
+										continue;
+									}
+								}
+
+								// User made a complete choice
+								break;
+							}
+
+							if (wantsSummary) {
+								removeEscape = this.ctx.composer.addKeyHandler(key => {
+									if (!this.ctx.keybindings.matches(key, "app.interrupt")) return false;
+									this.ctx.session.abortBranchSummary();
+									return true;
+								});
+								this.ctx.showWorking("maintenance", {
+									label: "Summarizing branch…",
+									startedAt: Date.now(),
+									interruptKey: this.ctx.maintenanceInterruptKey(),
+								});
+							}
+
+							const navigated = await this.ctx.session.navigateTree(entryId, {
+								summarize: wantsSummary,
+								customInstructions,
+								allowAskReopen: true,
+								// A person's `/tree` pick: input from outside the session.
+								origin: "outside",
+							});
+
+							// Selecting an `ask` toolResult doesn't land the leaf directly —
+							// re-open the original form first, then
+							// complete the navigation as a new sibling branch (issue #5642).
+							if (!navigated.reopenAsk) return navigated;
+							const reanswer = await this.#reanswerAsk(navigated.reopenAsk.html);
 							if (!reanswer) {
 								this.ctx.showStatus("Re-answer cancelled");
-								return;
+								return undefined;
 							}
-							result = await this.ctx.session.navigateTree(entryId, {
+							return this.ctx.session.navigateTree(entryId, {
 								summarize: wantsSummary,
 								customInstructions,
 								allowAskReopen: true,
 								reanswerAskResult: reanswer,
 								origin: "outside",
 							});
-						}
+						});
+						if (!result) return;
 
 						if (result.aborted) {
 							// Summarization aborted - re-show tree selector

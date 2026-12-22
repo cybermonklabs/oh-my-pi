@@ -179,6 +179,14 @@ export interface ToolCallPreflight {
 export const EXTENSION_HANDLER_TIMEOUT_MS = 30_000;
 let extensionHandlerTimeoutMs = EXTENSION_HANDLER_TIMEOUT_MS;
 
+function extensionFailureText(value: unknown): string {
+	try {
+		return value instanceof Error ? value.message : String(value);
+	} catch {
+		return "<unprintable extension failure>";
+	}
+}
+
 function throwUnsupportedServiceTierAction(): never {
 	throw new Error("This extension host does not support service-tier actions");
 }
@@ -2326,6 +2334,8 @@ export class ExtensionRunner {
 								? (delta: string) => this.#ephemeralTurnBlocker.exit(() => onTextDelta(delta))
 								: undefined,
 							signal: signals.length ? AbortSignal.any(signals) : undefined,
+							// An extension's side turn is no explicit host request.
+							origin: undefined,
 						};
 						return await this.#ephemeralTurnBlocker.run("ephemeral turn", () => runEphemeralTurn(request));
 					}
@@ -2502,8 +2512,7 @@ export class ExtensionRunner {
 			return onFailure?.("timeout", error);
 		}
 		if (handlerFailure) {
-			const message =
-				handlerFailure.error instanceof Error ? handlerFailure.error.message : String(handlerFailure.error);
+			const message = extensionFailureText(handlerFailure.error);
 			const stack = handlerFailure.error instanceof Error ? handlerFailure.error.stack : undefined;
 			this.emitError({
 				extensionPath: ext.path,

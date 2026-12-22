@@ -93,7 +93,8 @@ The two user-facing commands differ in session scope:
 
 - `/tree` opens the entry-tree selector with filters, labels, and optional summaries, staying in the current session file.
 - `/branch` (alias `/rewind`) opens the fullscreen transcript rewind selector and moves onto a new session, leaving the original session file unchanged.
-- Transcript rewind calls `AgentSession.branch(entryId, { requireIdle: true })` for user-request targets, copying the conversation before the request and replacing the editor draft. For other targets it calls `AgentSession.fork(entryId)`, keeping the selected message and any additional recorded tool results needed to complete its tool-call batch.
+- Transcript rewind, and a turn's Edit and Retry actions, run through `AgentSession.withRewind(abort, move)`: running work stops first (always for Edit and Retry), and background deliveries wait until the move ends and then go to the history it landed on. The move calls `AgentSession.branch(entryId, { requireIdle: true })` for user-request targets, copying the conversation before the request and replacing the editor draft. For other targets it calls `AgentSession.fork(entryId)`, keeping the selected message and any additional recorded tool results needed to complete its tool-call batch.
+- `/tree` runs the summary prompt, its navigation, and the `ask` re-answer between its two navigations inside `AgentSession.withRewind(false, move)`, which stops no work.
 - `doubleEscapeAction` controls only the empty-editor double-Escape shortcut: `rewind` (default), `tree`, or `none`. It does not change `/branch` routing.
 
 The `AgentSession.branch(entryId)` API, also used by extension/hook command contexts, creates a new file (or an in-memory replacement):

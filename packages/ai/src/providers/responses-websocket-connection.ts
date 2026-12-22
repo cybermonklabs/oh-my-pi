@@ -399,7 +399,8 @@ export class ResponsesWebSocketConnection {
 	 * Streams one request over the socket. `onOwned` runs when the request takes the socket: for a read (an attach),
 	 * at once; for a send, in the step its frame goes out, so a frame the model-call guards hold (or an abort or a
 	 * failed request dump before it) takes nothing the socket holds for its next frame, such as Codex's accepted
-	 * steering.
+	 * steering. `beforeSend` is the request's own admission, run in that step after the hold and the guards: its
+	 * refusal sends nothing and takes nothing.
 	 */
 	async *streamRequest(
 		exchange: ResponsesWebSocketExchange,
@@ -407,6 +408,7 @@ export class ResponsesWebSocketConnection {
 		signal?: AbortSignal,
 		observer?: (event: RawSseEvent) => void,
 		onOwned?: () => void,
+		beforeSend?: () => void,
 	): AsyncGenerator<Record<string, unknown>> {
 		if (!this.isOpen())
 			throw new ResponsesWebSocketTransportError("unavailable", "stream", "websocket connection is unavailable");
@@ -444,16 +446,18 @@ export class ResponsesWebSocketConnection {
 				// The debug dump above outlasts a `/pause` engaged while it runs, and
 				// this frame is what the provider bills. It goes out in the same
 				// synchronous step as the hold's last check, so a pause landing after
-				// the hold answered still stops it. The model-call guards are read in
-				// that step too: the dump and the hold can outlast the caller's own
-				// read, and a resend (a stale anchor's complete replay) has none of its
-				// own. A held frame is not sent, and the request fails with the hold's
-				// error; it takes nothing the socket holds for its next frame
-				// (`onOwned`), which the request whose frame does go out takes.
+				// the hold answered still stops it. The model-call guards and the
+				// request's admission are read in that step too: the dump and the hold
+				// can outlast the caller's own read, and a resend (a stale anchor's
+				// complete replay) has none of its own. A held or refused frame is not
+				// sent, and the request fails with the hold's error or the refusal; it
+				// takes nothing the socket holds for its next frame (`onOwned`), which
+				// the request whose frame does go out takes.
 				const frame = exchange.send;
 				const model = exchange.model;
 				await dispatchWhenOpen(exchange.hold, signal, () => {
 					assertModelCallAllowed(model);
+					beforeSend?.();
 					onOwned?.();
 					this.sendControl(frame, exchange.hold);
 				});
@@ -542,13 +546,13 @@ export class ResponsesWebSocketConnection {
 	}
 
 	/**
-	 * Hand `frame` to the socket, mark the successful send, then tell the raw-stream observer.
+	 * Hand `frame` to the socket, then tell the raw-stream observer.
 	 * Callers run this in the same synchronous step as a dispatch hold's last
 	 * check, and the observer is caller code: told before the send, it could
 	 * close the gate on a frame that goes out anyway, and it would hear of a
 	 * frame the socket then refused. A send that throws tells it nothing.
 	 */
-	sendControl(frame: Record<string, unknown>, dispatch?: DispatchHold, onSent?: () => void): void {
+	sendControl(frame: Record<string, unknown>, dispatch?: DispatchHold): void {
 		const payload = JSON.stringify(frame);
 		const socket = this.#socket;
 		if (!socket || socket.readyState !== WebSocket.OPEN || this.#closedError) {
@@ -569,7 +573,6 @@ export class ResponsesWebSocketConnection {
 					{ cause: error },
 				);
 			}
-			onSent?.();
 			notifyRequestDispatched(dispatch);
 			notifyFrame(this.#streamObserver, frame, payload, "→");
 		} finally {

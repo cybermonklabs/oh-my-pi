@@ -12,6 +12,7 @@ import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import type { WakeSources } from "../../session/agent-session-events";
+import { COST_GATE_NOTICE_SOURCE } from "../../session/cost-gate";
 import {
 	isSilentAbort,
 	isUserInterruptAbort,
@@ -377,6 +378,8 @@ export class EventController {
 		| { live: AssistantMessage; atPin: Pick<AssistantMessage, "errorMessage" | "errorDisplayMessage"> }
 		| undefined = undefined;
 	#restorePinnedErrorInline = true;
+	/** The latest cost-cap refusal notice shown: the refused reply that repeats it is not shown again. */
+	#costCapNotice: string | undefined;
 	#retrySupersededAssistantComponents = new Map<string, AssistantView>();
 	#retrySupersededAssistantQueue: AssistantView[] = [];
 	// Set when `auto_retry_start` fires and cleared by `auto_retry_end` (both
@@ -590,6 +593,11 @@ export class EventController {
 			// standing above the prompt after they were sent.
 			queue_update: async () => {
 				this.ctx.updatePendingMessagesDisplay();
+			},
+			// Records the transcript gained or lost away from its tail come with no message events to draw them in
+			// place; the rebuild keeps the reply still streaming and the running tool cards live.
+			transcript_rewritten: async () => {
+				this.ctx.rebuildChatFromMessages();
 			},
 		} satisfies AgentSessionEventHandlers;
 	}
@@ -1804,6 +1812,7 @@ export class EventController {
 	async #handleNotice(event: Extract<AgentSessionEvent, { type: "notice" }>): Promise<void> {
 		const message = event.source ? `${event.source}: ${event.message}` : event.message;
 		if (event.level === "error") {
+			if (event.source === COST_GATE_NOTICE_SOURCE) this.#costCapNotice = event.message;
 			this.ctx.showError(message);
 		} else if (event.level === "warning") {
 			this.ctx.showWarning(message);
@@ -2251,7 +2260,11 @@ export class EventController {
 			// session recovery continues, but retain the component so a terminal
 			// retry-cap event can promote its final error into the one banner.
 			if (event.message.stopReason === "error" && event.message.errorMessage && !isSilentAbort(event.message)) {
+				const costCapRefusal =
+					event.message.errorDispatchRefused === true && event.message.errorMessage === this.#costCapNotice;
+				if (costCapRefusal) this.#costCapNotice = undefined;
 				const recoverableEmptyOutput =
+					!costCapRefusal &&
 					!event.message.errorMessage.startsWith("Retry budget exhausted") &&
 					AIError.is(AIError.classifyMessage(event.message), AIError.Flag.EmptyResponse);
 				lastAssistant.errorPinned.set(true);
@@ -2263,8 +2276,10 @@ export class EventController {
 						errorDisplayMessage: event.message.errorDisplayMessage,
 					},
 				};
-				this.#restorePinnedErrorInline = !recoverableEmptyOutput;
-				if (!recoverableEmptyOutput) {
+				// The cost-gate notice already told the person the cap was reached, and an empty-output attempt is
+				// discarded by recovery: neither reply is shown again, inline or pinned.
+				this.#restorePinnedErrorInline = !recoverableEmptyOutput && !costCapRefusal;
+				if (!recoverableEmptyOutput && !costCapRefusal) {
 					const usageLimit = AIError.is(AIError.classifyMessage(event.message), AIError.Flag.UsageLimit);
 					const model = this.ctx.viewSession.model;
 					this.ctx.showPinnedError(

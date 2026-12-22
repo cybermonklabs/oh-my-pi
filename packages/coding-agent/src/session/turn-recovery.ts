@@ -648,6 +648,16 @@ export interface TurnRecoveryHost {
 		shouldContinue?: () => boolean;
 		onSkip?: () => void;
 		onError?: (error: unknown) => void;
+		/** An explicit host request, which still runs after an accepted refusal. */
+		explicit?: boolean;
+		/** The refusal generation the explicit request stamped at its entry: its run's first request takes that release. */
+		release?: number;
+		/**
+		 * Runs once the start passed its checks, before its run claims the agent: a blocked start skips it. It hands each
+		 * change it makes to `record`, which puts that change back if the run then does not start, and each write that
+		 * must wait for the run to `onStart`, which makes it as the run starts (`agent_start`) and never otherwise.
+		 */
+		prepareRun?: (record: (restore: () => void) => void, onStart: (commit: () => void) => void) => Promise<void>;
 	}): void;
 	/** Waits for `message`'s `message_end` persistence (any role: a refused reply's trailing tool results too). */
 	waitForSessionMessagePersistence(message: AgentMessage): Promise<void>;
@@ -690,6 +700,8 @@ export interface TurnRecoveryHost {
 	): Promise<RecoveryCompactionResult>;
 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
 	withBashBranchTransition<T>(operation: () => T): T;
+	/** Whether a side request started now waits for an explicit request (the session's side-call rule). */
+	sideCallHeld?(): boolean;
 }
 
 /** Construction-time retry options. */
@@ -1308,9 +1320,9 @@ export class TurnRecovery {
 		const retriedTurn = this.#retriedTurn;
 		const saga = this.#takeRetrySaga();
 		try {
-			// The usage check refused the retry before its request, as it does before dispatch: the retry failed locally.
+			// An admission refused the retry before its request (the usage check among them): the retry failed locally.
 			await this.#host.emitSessionEvent(
-				retriedTurn && this.#isUsagePreflightBlocked(message)
+				retriedTurn && this.isTerminalRefusal(message)
 					? {
 							type: "auto_retry_end",
 							success: false,
@@ -1428,6 +1440,8 @@ export class TurnRecovery {
 			this.#streamStallContinueCount = 0;
 			return false;
 		}
+		// A refusal is the model's decision, not a dropped stream: continuing asks the same model again.
+		if (this.isClassifierRefusal(message)) return false;
 		if (!this.autoRetryEnabled || this.#host.abortInProgress() || this.#host.isDisposed()) return false;
 		if (!this.#host.textOutputCommitted() || !isTextOnlyTurn(message)) return false;
 
@@ -1609,8 +1623,16 @@ export class TurnRecovery {
 	}
 
 	/** Applies model fallback policy from live usage health before a turn starts. */
-	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
-		return this.#maybeApplyUsageAwareFallback(signal, confirmer);
+	maybeApplyUsageAwareFallback(
+		signal: AbortSignal,
+		confirmer?: UsageFallbackConfirmer,
+		/**
+		 * @internal AgentSession's own: a fail-closed denial is recorded through it before it is thrown, so its owner
+		 * ends the request it guards on that record, not on its text.
+		 */
+		onDenial?: (error: unknown) => void,
+	): Promise<boolean> {
+		return this.#maybeApplyUsageAwareFallback(signal, confirmer, onDenial);
 	}
 
 	/** Applies automatic retry, credential rotation, and model fallback policy. */
@@ -1712,13 +1734,16 @@ export class TurnRecovery {
 
 	/** Prompts after transient overlap with a prior agent run. `onClaimed` fires synchronously
 	 *  right after a successful `agent.prompt` claim (before the run is awaited), letting the
-	 *  caller mark the exact moment its own run went live. */
+	 *  caller mark the exact moment its own run went live. `claim`, when given, makes each claim:
+	 *  it calls the `agent.prompt` call it receives and returns its promise. */
 	promptAgentWithIdleRetry(
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
+		/** @internal */
+		claim?: (prompt: () => Promise<void>) => Promise<void>,
 	): Promise<void> {
-		return this.#promptAgentWithIdleRetry(messages, options, onClaimed);
+		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, claim);
 	}
 
 	/**
@@ -1868,14 +1893,13 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Durably record a terminal empty error turn (`stopReason: "error"` with no
-	 * substantive content) that `#persistSessionMessageIfMissing` skipped, so the
-	 * session JSONL keeps a record of why the run stopped instead of ending at the
-	 * last tool result. A no-op for non-empty/non-error turns and idempotent via
-	 * the already-persisted guard; the turn is dropped from active context by the
-	 * caller (or `isProviderRefusalMessage`/`isEmptyErrorTurn` filters) so it is
-	 * never replayed on the wire. Used by the retry-lifecycle dead-ends and the
-	 * non-retry terminal error tail.
+	 * Durably record a terminal empty error turn (`isEmptyErrorTurn`) that `#persistSessionMessageIfMissing`
+	 * skipped, so the session JSONL records why the run stopped instead of ending at the last tool result. A
+	 * no-op for other turns; idempotent via the already-persisted guard. Saving leaves the active context
+	 * alone: a retry removes the failed turn itself (`#applyRetryPolicy`), and a terminal turn stays in the
+	 * live agent state, where `getLastAssistantMessage` reads its error, so the next request's context holds
+	 * it until a rebuild leaves it out (`buildBranchContext`). Whether it reaches the wire is the provider
+	 * replay's decision (`transformMessages`).
 	 */
 	async #persistTerminalEmptyErrorTurn(message: AssistantMessage): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
@@ -2204,6 +2228,11 @@ export class TurnRecovery {
 				this.#unexpectedStopRetryCount = 0;
 				return false;
 			}
+			// The judge is a side request: it starts only with the authority the session gives one now.
+			if (this.#host.sideCallHeld?.() === true) {
+				this.#unexpectedStopRetryCount = 0;
+				return false;
+			}
 			const controller = new AbortController();
 			const timeout = setTimeout(() => controller.abort(), this.#unexpectedStopJudgeTimeoutMs);
 			// Esc/session teardown must interrupt the extended judge wait: link the
@@ -2249,17 +2278,35 @@ export class TurnRecovery {
 			return false;
 		}
 
-		this.#host.agent.appendMessage({
-			role: "developer",
-			content: [{ type: "text", text: this.#unexpectedStopRetryReminder() }],
-			attribution: "agent",
-			timestamp: Date.now(),
-		});
-		this.#host.scheduleAgentContinue({
-			source: "unexpected-stop-retry",
-			generation: this.#host.promptGeneration(),
-		});
+		this.#continueWithReminder(
+			"unexpected-stop-retry",
+			this.#host.promptGeneration(),
+			this.#unexpectedStopRetryReminder(),
+		);
 		return true;
+	}
+
+	/**
+	 * Schedules the continuation a stop `reminder` asks for. The reminder joins the context only once the continuation's
+	 * start passed its checks, and leaves it if the run then does not start: a held continuation leaves none behind.
+	 */
+	#continueWithReminder(source: string, generation: number, reminder: string): void {
+		this.#host.scheduleAgentContinue({
+			source,
+			generation,
+			prepareRun: async record => {
+				const message: AgentMessage = {
+					role: "developer",
+					content: [{ type: "text", text: reminder }],
+					attribution: "agent",
+					timestamp: Date.now(),
+				};
+				this.#host.agent.appendMessage(message);
+				record(() =>
+					this.#host.agent.replaceMessages(this.#host.agent.state.messages.filter(kept => kept !== message)),
+				);
+			},
+		});
 	}
 
 	/** The operator's latest typed request, which a text-only stop is judged against. */
@@ -2560,8 +2607,17 @@ export class TurnRecovery {
 		return id;
 	}
 
-	#isUsagePreflightBlocked(message: AssistantMessage): boolean {
-		return message.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true;
+	/**
+	 * Whether `message` ended a request an admission refused: the request's own `beforeDispatch`, a hook before the
+	 * model call (memory, the usage preflight) or a queued preparation, whose refusal the agent run recorded where it was
+	 * produced and projected as `errorDispatchRefused`. A refusal can also come after a send (a refused Codex steer
+	 * frame). The refusal ended the request, so no retry, credential rotation or bookkeeping, model fallback, compaction
+	 * or continuation acts on it; a later explicit request is a new request. Error text proves nothing either way: a
+	 * provider error worded like a refusal is a provider error.
+	 * @internal Only AgentSession calls it.
+	 */
+	isTerminalRefusal(message: AssistantMessage): boolean {
+		return message.stopReason === "error" && message.errorDispatchRefused === true;
 	}
 	/**
 	 * Retry an empty, reason-less provider abort: a turn with no content that
@@ -2651,7 +2707,7 @@ export class TurnRecovery {
 	 */
 	isRetryableError(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
-		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.isTerminalRefusal(message)) return false;
 		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
 		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return false;
 
@@ -3618,7 +3674,11 @@ export class TurnRecovery {
 		return candidates.filter(candidate => provider !== undefined && candidate.provider === provider);
 	}
 
-	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
+	async #maybeApplyUsageAwareFallback(
+		signal: AbortSignal,
+		confirmer: UsageFallbackConfirmer | undefined,
+		onDenial: ((error: unknown) => void) | undefined,
+	): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
@@ -3666,12 +3726,14 @@ export class TurnRecovery {
 			// Before a run, the session hands this `no_route` stop to the run, whose route hook ends it with the stop;
 			// inside a run, the refused call ends the run.
 			const condition = health.state === "reserve" ? "reserve reached" : "usage depleted";
-			throw new ModelCooldownError(
+			const denial = new ModelCooldownError(
 				noRouteStop(
 					this.#host.requestedModel() ?? currentModel,
 					`${USAGE_PREFLIGHT_BLOCKED_PREFIX} ${condition} for ${currentSelector}; reserve policy is fail-closed.`,
 				),
 			);
+			onDenial?.(denial);
+			throw denial;
 		}
 		if (
 			reservePolicy === "confirm" &&
@@ -4070,7 +4132,7 @@ export class TurnRecovery {
 		const model = this.#activeFireworksFastModel();
 		if (!model) return false;
 		if (message.stopReason !== "error") return false;
-		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.isTerminalRefusal(message)) return false;
 		if (this.#hasReplayUnsafeOutput(message)) return false;
 		// A content refusal/sensitivity stop is the model's decision, not a route
 		// failure — switching to the base model would just re-trigger it.
@@ -4099,7 +4161,7 @@ export class TurnRecovery {
 	 */
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
-		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.isTerminalRefusal(message)) return false;
 		const model = this.#host.model();
 		if (!model) return false;
 		if (AIError.isSignedContentRejection(model.api, message)) return false;
@@ -4948,6 +5010,7 @@ export class TurnRecovery {
 			delayMs,
 			errorMessage,
 			errorId: message.errorId,
+			preserveFailedTurn,
 		});
 		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
 			// A newer prompt alone supersedes the retry: the turn goes on in that prompt.
@@ -5170,6 +5233,7 @@ export class TurnRecovery {
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
+		claim?: (prompt: () => Promise<void>) => Promise<void>,
 	): Promise<void> {
 		const deadline = Date.now() + 30_000;
 		for (;;) {
@@ -5181,7 +5245,8 @@ export class TurnRecovery {
 			// still surfaces at the await below.
 			let claimFailed = false;
 			try {
-				const claim = this.#host.agent.prompt(messages, options).then(undefined, error => {
+				const prompt = () => this.#host.agent.prompt(messages, options);
+				const claimed = (claim ? claim(prompt) : prompt()).then(undefined, error => {
 					claimFailed = true;
 					throw error;
 				});
@@ -5190,7 +5255,7 @@ export class TurnRecovery {
 				// `claimFailed` is settled by the time we resume.
 				await Promise.resolve();
 				if (!claimFailed) onClaimed?.();
-				await claim;
+				await claimed;
 				return;
 			} catch (err) {
 				if (!(err instanceof AgentBusyError)) {
@@ -5286,10 +5351,63 @@ export class TurnRecovery {
 	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
-	async retry(prunedTerminalFailure?: AssistantMessage, options?: { replayTools?: boolean }): Promise<boolean> {
+	async retry(
+		prunedTerminalFailure?: AssistantMessage,
+		options?: {
+			replayTools?: boolean;
+			/**
+			 * @internal AgentSession's own: drops the failed turn only once the retry's run starts, past its checks, so a
+			 * retry whose start is blocked leaves it (a refused turn's record stands until an explicit run replaces it).
+			 */
+			dropAtRunStart?: boolean;
+			/**
+			 * @internal AgentSession's own: the retry's entry stamp; the first request its run sends takes what refusals up
+			 * to it held.
+			 */
+			release?: number;
+		},
+	): Promise<boolean> {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
 		const replayTools = options?.replayTools !== false;
+		const messages = this.#host.agent.state.messages;
+		if (
+			retryDecision(messages, () => this.#retryableStoredAssistantTurn(), prunedTerminalFailure, replayTools) ===
+			undefined
+		) {
+			return false;
+		}
+		const dropFailedTurn = (record?: (restore: () => void) => void, onStart?: (commit: () => void) => void) =>
+			this.#dropFailedTurn(prunedTerminalFailure, replayTools, record, onStart);
+		if (!options?.dropAtRunStart) await dropFailedTurn();
+
+		// Reset retry budget for a fresh attempt
+		this.#retryAttempt = 0;
+		this.#continuingCommittedText = false;
+
+		// Re-attempt the turn
+		this.#host.scheduleAgentContinue({
+			source: "manual-retry",
+			delayMs: 1,
+			explicit: true,
+			...(options?.dropAtRunStart ? { prepareRun: dropFailedTurn } : {}),
+			...(options?.release !== undefined ? { release: options.release } : {}),
+		});
+
+		return true;
+	}
+
+	/**
+	 * Drops the failed turn a retry re-attempts, or strips only its failed tool results when they can be replayed.
+	 * `record` receives how to put the drop back in the active context, for a retry whose run then does not start;
+	 * `onStart`, when given, takes the durable mark that Retry replaced the turn, so a run that never starts leaves none.
+	 */
+	async #dropFailedTurn(
+		prunedTerminalFailure: AssistantMessage | undefined,
+		replayTools: boolean,
+		record?: (restore: () => void) => void,
+		onStart?: (commit: () => void) => void,
+	): Promise<void> {
 		const messages = this.#host.agent.state.messages;
 		const decision = retryDecision(
 			messages,
@@ -5297,44 +5415,51 @@ export class TurnRecovery {
 			prunedTerminalFailure,
 			replayTools,
 		);
-		if (decision === undefined) return false;
+		if (decision === undefined) return;
 		if (decision.replayStart !== undefined) {
 			// The intact failed batch is the tail (in a restored session too, whose boundary is already gone from
 			// active context): replay the tools directly.
-			await this.#stripForToolReplay(messages, decision.replayStart);
+			await this.#stripForToolReplay(messages, decision.replayStart, record);
 		} else if (decision.turnEnd !== undefined) {
 			// Durably record that Retry replaced this failed turn so a later reopen
 			// never resurrects it even when a non-turn custom row sits between them.
-			if (decision.selected) await this.#recordRetryReplacedTurn(decision.selected);
+			if (decision.selected) await this.#recordRetryReplacedTurn(decision.selected, { onStart });
 			// Remove the failed/aborted assistant message plus its synthetic tool
 			// results (same as auto-retry does before re-attempting), keeping the
 			// trailing context deliveries the continuation is sent with.
 			const selectedIndex = decision.turnEnd - 1;
 			const selected = messages[selectedIndex] as AssistantMessage;
 			const callIds = new Set(selected.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])));
-			this.#host.agent.replaceMessages(
-				messages.filter(
-					(message, index) =>
-						index !== selectedIndex &&
-						!(index > selectedIndex && message.role === "toolResult" && callIds.has(message.toolCallId)),
-				),
+			const kept = messages.filter(
+				(message, index) =>
+					index !== selectedIndex &&
+					!(index > selectedIndex && message.role === "toolResult" && callIds.has(message.toolCallId)),
 			);
+			this.#host.agent.replaceMessages(kept);
+			record?.(() => this.#restoreDroppedTurn(messages, kept));
 		} else if (decision.selected) {
-			await this.#recordRetryReplacedTurn(decision.selected);
+			await this.#recordRetryReplacedTurn(decision.selected, { onStart });
 			const stripped = this.#removeSelectedLeftOutTurn(messages, decision.selected);
-			if (stripped) this.#host.agent.replaceMessages(stripped);
+			if (stripped) {
+				this.#host.agent.replaceMessages(stripped);
+				record?.(() => this.#restoreDroppedTurn(messages, stripped));
+			}
 		} else if (decision.stored) {
 			// The live context holds nothing of the stored turn: only the mark goes.
-			await this.#recordRetryReplacedTurn(decision.stored);
+			await this.#recordRetryReplacedTurn(decision.stored, { onStart });
 		}
-		// Reset retry budget for a fresh attempt
-		this.#retryAttempt = 0;
-		this.#continuingCommittedText = false;
+	}
 
-		// Re-attempt the turn
-		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });
-
-		return true;
+	/**
+	 * Puts back what a retry's drop removed from the active context, in its place: `before` was the context and `kept`
+	 * what the drop left. Once the context no longer starts with `kept`, history was rewritten since, and nothing goes
+	 * back; `branchBack` moves the persisted leaf back first.
+	 */
+	#restoreDroppedTurn(before: readonly AgentMessage[], kept: readonly AgentMessage[], branchBack?: () => void): void {
+		const current = this.#host.agent.state.messages;
+		if (current.length < kept.length || kept.some((message, index) => current[index] !== message)) return;
+		branchBack?.();
+		this.#host.agent.replaceMessages([...before, ...current.slice(kept.length)]);
 	}
 	/**
 	 * Ready a bare resume of the prompt the model still owes a reply — an Esc or
@@ -5393,9 +5518,13 @@ export class TurnRecovery {
 
 	/**
 	 * Durably records that Retry replaced `message` (or, with `dropped: true`, that the live context dropped it without
-	 * a Retry replacing it) so later rebuilds never resurrect it.
+	 * a Retry replacing it) so later rebuilds never resurrect it. With `onStart`, the record waits for the retry's run to
+	 * start.
 	 */
-	async #recordRetryReplacedTurn(message: AssistantMessage, options?: { dropped?: boolean }): Promise<void> {
+	async #recordRetryReplacedTurn(
+		message: AssistantMessage,
+		options?: { dropped?: boolean; onStart?: (commit: () => void) => void },
+	): Promise<void> {
 		try {
 			await this.#host.waitForSessionMessagePersistence(message);
 		} catch (err) {
@@ -5403,7 +5532,9 @@ export class TurnRecovery {
 				error: err instanceof Error ? err.message : String(err),
 			});
 		}
-		this.#appendRetryReplacedEntry(message, options);
+		const append = () => this.#appendRetryReplacedEntry(message, options);
+		if (options?.onStart) options.onStart(append);
+		else append();
 	}
 
 	#appendRetryReplacedEntry(message: AssistantMessage, options?: { dropped?: boolean }): void {
@@ -5489,8 +5620,13 @@ export class TurnRecovery {
 	 * dropped results cannot resurface on reload or pair duplicate toolCallIds
 	 * on replay — then cut the active context to the same point. Trailing eval
 	 * snapshots go too: none may sit between the calls and their re-run results.
+	 * `record` receives how to put the strip back, for a retry whose run then does not start.
 	 */
-	async #stripForToolReplay(messages: readonly AgentMessage[], replayStart: number): Promise<void> {
+	async #stripForToolReplay(
+		messages: readonly AgentMessage[],
+		replayStart: number,
+		record?: (restore: () => void) => void,
+	): Promise<void> {
 		const tail = messages[conversationEnd(messages) - 1];
 		if (tail?.role === "assistant") {
 			try {
@@ -5504,11 +5640,27 @@ export class TurnRecovery {
 		const anchor = messages[replayStart - 1] as AssistantMessage;
 		const branch = this.#host.sessionManager.getBranchView();
 		const anchorEntry = this.#assistantBranchEntry(branch, anchor);
+		const before = this.#host.agent.state.messages;
+		const leaf = this.#host.sessionManager.getLeafId();
 		if (anchorEntry) {
 			this.#host.withBashBranchTransition(() => {
 				this.#host.sessionManager.branch(anchorEntry.id);
 			});
 		}
-		this.#host.agent.replaceMessages(messages.slice(0, replayStart));
+		const kept = messages.slice(0, replayStart);
+		this.#host.agent.replaceMessages(kept);
+		record?.(() => {
+			if (!anchorEntry) {
+				this.#restoreDroppedTurn(before, kept);
+				return;
+			}
+			// The leaf goes back only while nothing was appended under the anchor since the strip.
+			if (leaf === null || this.#host.sessionManager.getLeafId() !== anchorEntry.id) return;
+			this.#restoreDroppedTurn(before, kept, () =>
+				this.#host.withBashBranchTransition(() => {
+					this.#host.sessionManager.branch(leaf);
+				}),
+			);
+		});
 	}
 }

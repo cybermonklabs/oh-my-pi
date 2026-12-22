@@ -58,6 +58,7 @@
 - Fixed `extractRetryHint` ignoring a wait or reset window stated as a Go duration such as `try again in 6m0s`, `try again in 1m30s` or `resets in 1h30m`: its parts now add up, so a caller waits the time the provider states instead of its own backoff
 - Fixed `extractRetryHint` ignoring a wait stated in seconds (`Try again in 90 seconds.`, `try again in 45 secs`) or as `Please retry after 20 seconds.`, so a caller waits the time the provider states instead of its own backoff
 - `getNativesDir()` and `getNativeGrammarsDir()` now share the addon's process-stable, profile-independent resolver while retaining native, download, config-root and config-directory overrides.
+- Fixed `withTimeout` leaving the wrapped promise's rejection unhandled when its abort signal was already aborted ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.8] - 2026-12-07
 

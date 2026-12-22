@@ -187,7 +187,7 @@ describe("Vertex takes its access token where a held request leaves", () => {
 			};
 			const result = stream(route.model, { messages: [{ role: "user", content: "hi", timestamp: 0 }] }, {
 				...route.options,
-				beforeDispatch: pause.hold,
+				dispatchHold: pause.hold,
 				fetch,
 			} as OptionsForApi<Api>).result();
 

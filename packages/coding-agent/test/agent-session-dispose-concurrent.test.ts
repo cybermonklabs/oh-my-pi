@@ -1,12 +1,19 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type AgentSessionConfig, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../src/session/agent-session-types";
-import { assistantMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { assistantMessage, inlineExtensionRunner, useSessionHarness } from "./helpers/agent-session-8";
 import { appendConfig, expectEachOnce, FakeBank, heldRequest, messageTexts, turn } from "./hindsight-retain-harness";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 describe("AgentSession concurrent disposal", () => {
 	const harness = useSessionHarness();
@@ -17,6 +24,105 @@ describe("AgentSession concurrent disposal", () => {
 		vi.useRealTimers();
 		AsyncJobManager.resetForTests();
 	});
+
+	async function callbackSession(factory: ExtensionFactory) {
+		const manager = SessionManager.inMemory(harness.cwd);
+		const runner = await inlineExtensionRunner(harness, manager, factory);
+		const model = createMockModel({ handler: { content: ["done"] } });
+		let disconnected = 0;
+		const session = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [] }, streamFn: model.stream }),
+			sessionManager: manager,
+			modelRegistry: harness.modelRegistry,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			extensionRunner: runner,
+			disconnectOwnedMcpManager: async () => {
+				disconnected++;
+			},
+		});
+		return { session, runner, manager, disconnected: () => disconnected };
+	}
+
+	// Failure mode: a shutdown error-listener warning aborts disposal before independent writers disconnect.
+	it.each(refusalDisplayRows())(
+		"continues disposal after a %s shutdown error-listener failure",
+		async (_label, failure) => {
+			const fixture = await callbackSession(pi => {
+				pi.on("session_shutdown", () => {
+					throw new Error("shutdown handler failed");
+				});
+			});
+			const unsubscribe = fixture.runner.onError(() => {
+				throw failure;
+			});
+			try {
+				const outcome = await fixture.session.dispose().then(
+					() => ({ rejected: false }),
+					() => ({ rejected: true }),
+				);
+				expect(fixture.disconnected()).toBe(1);
+				expect(outcome).toEqual({ rejected: false });
+			} finally {
+				unsubscribe();
+				await fixture.session.dispose().catch(() => {});
+				await fixture.manager.close();
+			}
+		},
+	);
+
+	// Failure mode: closing a pending todo resync reports a callback failure and skips shutdown and writer cleanup.
+	it.each(refusalDisplayRows())(
+		"continues disposal after a %s todo-close callback failure",
+		async (_label, failure) => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let shutdowns = 0;
+			const fixture = await callbackSession(pi => {
+				pi.registerTodoBackend({
+					id: "pending",
+					apply: async () => {
+						entered.resolve();
+						await release.promise;
+						return { block: false };
+					},
+					replace: async () => {},
+				});
+				pi.on("session_shutdown", () => {
+					shutdowns++;
+				});
+			});
+			const abort = new AbortController();
+			try {
+				await fixture.runner.emit({ type: "session_start" });
+				const applying = fixture.runner.applyTodoBackend({
+					backend: "pending",
+					change: { op: "init", previous: [], next: [] },
+					current: () => [],
+					commit: () => {},
+					closing: () => fixture.session.isDisposed,
+					selected: () => {
+						if (fixture.session.isDisposed) throw failure;
+						return "pending";
+					},
+					signal: abort.signal,
+				});
+				await entered.promise;
+				abort.abort();
+				await applying;
+				const outcome = await fixture.session.dispose().then(
+					() => ({ rejected: false }),
+					() => ({ rejected: true }),
+				);
+				expect(shutdowns).toBe(1);
+				expect(fixture.disconnected()).toBe(1);
+				expect(outcome).toEqual({ rejected: false });
+			} finally {
+				release.resolve();
+				await fixture.session.dispose().catch(() => {});
+				await fixture.manager.close();
+			}
+		},
+	);
 
 	it.each([
 		["tags an owner's jobs with the shutdown reason before disposing the manager", false],

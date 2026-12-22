@@ -37,6 +37,7 @@ import { toolArgumentsText, TtsrToolInspector } from "./ttsr-outputs";
 type TtsrContinueSkipReason =
 	| "aborted"
 	| "stale-generation"
+	| "refused"
 	| "session-unavailable"
 	| "should-continue-false"
 	| "post-restore-unavailable";
@@ -86,6 +87,11 @@ export interface TtsrCoordinatorHost {
 	scheduleAgentContinue(options: TtsrContinueOptions): void;
 	/** Queued input that may start a turn, excluding steers held for the next run. */
 	hasDrainableQueuedMessages(): boolean;
+	/**
+	 * Whether an accepted refusal holds automatic work: the run in progress accepted one, or the run that ended last
+	 * ended on one. Nothing continues it automatically.
+	 */
+	refusalInForce(): boolean;
 	promptGeneration(): number;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
 	ruleJudge(): Judge | undefined;
@@ -625,6 +631,7 @@ export class TtsrCoordinator {
 					this.resolveResume();
 					return false;
 				}
+				// Only deliverable input starts delivery; input a refused request withheld waits for an explicit request.
 				if (!this.#host.hasDrainableQueuedMessages()) {
 					releaseReservation();
 					return false;
@@ -663,6 +670,8 @@ export class TtsrCoordinator {
 		if (!manager) return;
 		const candidates = await manager.judgedCandidates(output.content, output.context);
 		if (candidates.length === 0) return;
+		// A judge request is a model call: none starts while an accepted refusal holds.
+		if (this.#host.refusalInForce()) return;
 		const judge = this.#host.ruleJudge();
 		if (!judge) return;
 		const flagged = await judgeRules(judge, output, candidates);
@@ -819,7 +828,9 @@ export class TtsrCoordinator {
 					signal.aborted ||
 					!this.#abortPending ||
 					this.#host.promptGeneration() !== generation ||
-					targetAssistantIndex === -1
+					targetAssistantIndex === -1 ||
+					// Read before the discard below deletes the refused run's last assistant.
+					this.#host.refusalInForce()
 				) {
 					this.#abortPending = false;
 					this.#pendingInjections = [];

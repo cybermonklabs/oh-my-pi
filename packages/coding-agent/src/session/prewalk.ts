@@ -945,6 +945,7 @@ export class PrewalkCoordinator {
 			this.#host.agent.replaceQueue(
 				"steering",
 				steering.filter(message => !isPendingNudge(message)),
+				"pending",
 			);
 		}
 	}

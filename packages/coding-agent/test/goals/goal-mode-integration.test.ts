@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as path from "node:path";
 import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -13,6 +14,8 @@ import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { normalizeCustomMessagePayload, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { createRatchetPrelude } from "@oh-my-pi/pi-coding-agent/ratchet/prelude-definition";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BUILTIN_MODE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-modes";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
@@ -22,6 +25,9 @@ import { initTheme } from "../../src/ui/theme/service";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal } from "../helpers/mode-terminal";
 import { getTestModel } from "../helpers/model-fixtures";
+import { refuseFirstPreparation } from "../../../agent/test/helpers";
+import { tuiSlash } from "../helpers/codingagen-29";
+import { hold, recordedUserMessages } from "../helpers/queued-message-fixtures";
 
 interface InputWaiter {
 	done: Promise<void>;
@@ -671,6 +677,39 @@ describe("InteractiveMode goal mode integration", () => {
 			expect(clearedBeforeTurnFinished).toBe(1);
 		});
 
+		// Failure mode: a person's mode prompt that invokes a skill after a refused run is held as automatic input, so no
+		// request goes out and the input the refusal held stays behind with it.
+		it.each(skillModes)("carries held input with an inline /skill from /%s", async (_name, handler, flag) => {
+			const retained = "refused task before mode skill";
+			const marker = "MODE-SKILL-ORIGIN-ARGS";
+			const mock = createMockModel({ responses: [{ content: ["seeded"] }], handler: { content: ["answered"] } });
+			session.agent.streamFn = mock.stream;
+			await session.prompt("seed");
+			refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
+			await session.followUp(retained);
+			await session.waitForIdle();
+			expect(recordedUserMessages(session.messages, retained)).toBe(0);
+			const callsBefore = mock.calls.length;
+
+			await mode[handler](`/skill:grilling ${marker}`);
+			await session.waitForIdle();
+
+			expect(mode[flag]).toBe(true);
+			// This harness's agent sends no custom message to the model, so the skill prompt is read from the transcript.
+			const sent = mock.calls.slice(callsBefore).map(call => JSON.stringify(call.context.messages));
+			expect(sent.filter(messages => messages.includes(retained))).toHaveLength(1);
+			const skillAt = session.messages.findIndex(
+				message => message.role === "custom" && message.customType === SKILL_PROMPT_MESSAGE_TYPE,
+			);
+			expect(session.messages[skillAt]).toMatchObject({ details: { name: "grilling", args: marker } });
+			expect(recordedUserMessages(session.messages, retained)).toBe(1);
+			const retainedAt = session.messages.findIndex(
+				message => message.role === "user" && JSON.stringify(message.content).includes(retained),
+			);
+			expect(retainedAt).toBeGreaterThan(skillAt);
+			expect(session.agent.hasQueuedMessages()).toBe(false);
+		});
+
 		it("propagates a failed skill dispatch so the detached draft can be restored", async () => {
 			const skill = mode.skillCommands.get("skill:grilling");
 			if (!skill) throw new Error("Expected grilling skill");
@@ -823,5 +862,129 @@ describe("InteractiveMode goal mode integration", () => {
 
 			expect(mode.isGuidedGoalInterviewActive()).toBe(false);
 		});
+	});
+
+	describe("synthetic UI action release ownership", () => {
+		it.each([
+			{ action: "plan approval", route: "idle" },
+			{ action: "plan approval", route: "streaming" },
+			{ action: "plan approval", route: "busy fallback" },
+			{ action: "guided-goal", route: "idle" },
+			{ action: "guided-goal", route: "streaming" },
+			{ action: "guided-goal", route: "busy fallback" },
+			{ action: "ratchet", route: "idle" },
+			{ action: "ratchet", route: "streaming" },
+			{ action: "ratchet", route: "busy fallback" },
+		])(
+			"releases retained input once for $action on the $route route without relabeling its directive",
+			async ({ action, route }) => {
+				const retained = "refused task before UI action";
+				const marker = "UI-RELEASE-ORIGIN-DIRECTIVE";
+				const images = [
+					image("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD3sAAAAASUVORK5CYII="),
+				];
+				const wake = hold();
+				const mock = createMockModel({
+					responses: [{ content: ["seeded"] }, ...(route !== "idle" ? [wake.response] : [])],
+					handler: { content: ["answered"] },
+				});
+				session.agent.streamFn = mock.stream;
+				await session.prompt("seed");
+				refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
+				await session.followUp(retained);
+				await session.waitForIdle();
+				const userMessages = session.getSessionStatsWithoutAiu().userMessages;
+				expect(recordedUserMessages(session.messages, retained)).toBe(0);
+				let waking: Promise<boolean> | undefined;
+				const startWake = async () => {
+					// A host turn has its own authority under the standing refusal, so a run is live when the UI action
+					// arrives, and it carries none of the held input.
+					waking = session.prompt("background wake", {
+						synthetic: true,
+						attribution: "agent",
+						expandPromptTemplates: false,
+						hostTurn: true,
+					});
+					await wake.reached;
+				};
+				if (route === "busy fallback") {
+					const prompt = session.prompt.bind(session);
+					vi.spyOn(session, "prompt").mockImplementationOnce(async (text, options) => {
+						// The UI chose idle dispatch, but another client-owned automatic prompt wins before it enters.
+						waking = prompt("automatic competing request", { synthetic: true, origin: "inside", hostTurn: true });
+						await wake.reached;
+						return prompt(text, options);
+					});
+				}
+				vi.spyOn(mode, "addMessageToChat").mockReturnValue([]);
+				vi.spyOn(mode, "ensureWorkingRow").mockImplementation(() => {});
+				try {
+					if (action === "plan approval") {
+						const planFilePath = "local://RELEASE-PLAN.md";
+						const planPath = resolveLocalUrlToPath(planFilePath, {
+							getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+							getSessionId: () => session.sessionManager.getSessionId(),
+						});
+						await Bun.write(planPath, `# Plan\n\n${marker}`);
+						mode.planModeEnabled = true;
+						mode.planModePlanFilePath = planFilePath;
+						vi.spyOn(session, "getContextUsage").mockReturnValue(undefined);
+						vi.spyOn(mode, "showPlanReview").mockImplementation(async () => {
+							if (route === "streaming") await startWake();
+							return "keep";
+						});
+						await mode.handlePlanApproval(
+							{ planFilePath, planExists: true, title: "Release plan" },
+							{ abortTurn: false },
+						);
+					} else {
+						if (route === "streaming") await startWake();
+						if (action === "guided-goal") {
+							expect(await mode.handleGuidedGoalCommand(marker, { images })).toBe(true);
+						} else {
+							const enabled = session.getEnabledToolNames.bind(session);
+							vi.spyOn(session, "getEnabledToolNames").mockImplementation(() => [...enabled(), "eval", "task"]);
+							vi.spyOn(session, "getEvalPreludes").mockReturnValue([createRatchetPrelude(toolSession)]);
+							expect(
+								await tuiSlash({ session, settings: session.settings }).run(`/ratchet ${marker}`, {
+									input: { images },
+								}),
+							).toBe(true);
+						}
+					}
+					wake.release();
+					await waking;
+					await session.waitForIdle();
+
+					expect(recordedUserMessages(session.messages, retained)).toBe(1);
+					const directives = session.messages.filter(
+						message =>
+							message.role === "developer" &&
+							message.synthetic &&
+							JSON.stringify(message.content).includes(marker),
+					);
+					expect(directives).toHaveLength(1);
+					expect(directives[0]).toMatchObject({ attribution: "agent" });
+					if (directives[0]?.role === "developer") expect(directives[0].userInitiated).not.toBe(true);
+					expect(session.getSessionStatsWithoutAiu().userMessages).toBe(userMessages + 1);
+					if (action !== "plan approval") {
+						const request = mock.calls.find(call => JSON.stringify(call.context.messages).includes(marker));
+						expect(
+							request?.context.messages.some(
+								message =>
+									Array.isArray(message.content) && message.content.some(part => part.type === "image"),
+							),
+						).toBe(true);
+					}
+					expect(session.agent.hasQueuedMessages()).toBe(false);
+					await session.followUp("next explicit input");
+					await session.waitForIdle();
+					expect(recordedUserMessages(session.messages, retained)).toBe(1);
+				} finally {
+					wake.release();
+					await waking;
+				}
+			},
+		);
 	});
 });

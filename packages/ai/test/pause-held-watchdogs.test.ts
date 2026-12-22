@@ -306,7 +306,7 @@ describe("held time is excluded from every watchdog before the wire", () => {
 					maxHttpAttempts: 1,
 					maxRetryDelayMs: 1,
 					providerRetryWait: async () => {},
-					beforeDispatch: pause.hold,
+					dispatchHold: pause.hold,
 					fetch,
 				} as OptionsForApi<Api>),
 			);
@@ -351,6 +351,7 @@ describe("held time is excluded from every watchdog before the wire", () => {
 				wired.resolve();
 				return silentBody(init?.signal);
 			},
+			undefined,
 			pause.hold,
 		);
 		const tracked = track(
@@ -429,7 +430,7 @@ describe("Cursor HTTP/2: held time is excluded from the stream watchdog", () => 
 					streamFirstEventTimeoutMs: BUDGET_MS,
 					streamIdleTimeoutMs: BUDGET_MS,
 					providerRetryWait: async () => {},
-					beforeDispatch: pause.hold,
+					dispatchHold: pause.hold,
 				} as OptionsForApi<Api>,
 			),
 		);
@@ -470,6 +471,7 @@ describe("held follow-up requests keep their budgets off the hold", () => {
 		const fetchImpl = transportFetch(
 			responsesModel,
 			async () => new Response(JSON.stringify({ id: "resp_held", status: "completed", output: [] })),
+			undefined,
 			pause.hold,
 		);
 		let adopted: Record<string, unknown> | undefined;
@@ -499,6 +501,7 @@ describe("held follow-up requests keep their budgets off the hold", () => {
 			responsesModel,
 			async () =>
 				new Response(JSON.stringify({ data: { id: "gen_held", native_finish_reason: "MALFORMED_FUNCTION_CALL" } })),
+			undefined,
 			pause.hold,
 		);
 		let found: string | undefined;
@@ -599,7 +602,7 @@ describe("credential lookups are not held", () => {
 				{
 					streamFirstEventTimeoutMs: 600_000,
 					maxHttpAttempts: 1,
-					beforeDispatch: pause.hold,
+					dispatchHold: pause.hold,
 					fetch,
 				} as OptionsForApi<Api>,
 			),

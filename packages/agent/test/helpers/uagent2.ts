@@ -21,12 +21,27 @@ export function setEnv(key: string, value: string | undefined): void {
 
 /** Runs `fn` with `key` set to `value`, restoring the previous value afterwards. */
 export async function withEnv(key: string, value: string | undefined, fn: () => unknown): Promise<void> {
-	const saved = Bun.env[key];
-	setEnv(key, value);
-	try {
+	await withEnvValues({ [key]: value }, async () => {
 		await fn();
+	});
+}
+
+/** Runs `run` with `env` applied, restoring every value and resetting dependent caches before and after it. */
+export async function withEnvValues<T>(
+	env: Record<string, string | undefined>,
+	run: () => Promise<T>,
+	reset: () => void = () => {},
+): Promise<T> {
+	const previous = Object.keys(env).map(key => [key, Bun.env[key]] as const);
+	const apply = (entries: Iterable<readonly [string, string | undefined]>) => {
+		for (const [key, value] of entries) setEnv(key, value);
+		reset();
+	};
+	apply(Object.entries(env));
+	try {
+		return await run();
 	} finally {
-		setEnv(key, saved);
+		apply(previous);
 	}
 }
 

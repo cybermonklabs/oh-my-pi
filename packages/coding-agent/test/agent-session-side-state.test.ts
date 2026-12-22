@@ -273,7 +273,7 @@ describe("one-shot side request state", () => {
 	it("carries a pause-gate hold the side request's own dispatch runs through", async () => {
 		let hold: (() => Promise<void> | void) | undefined;
 		const session = answeringSideSession(options => {
-			hold = (options as { beforeDispatch?: () => Promise<void> | void } | undefined)?.beforeDispatch;
+			hold = (options as { dispatchHold?: () => Promise<void> | void } | undefined)?.dispatchHold;
 		});
 
 		const turn = await session.runEphemeralTurn({ promptText: "Side question" });

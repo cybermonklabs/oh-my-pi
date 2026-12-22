@@ -35,6 +35,7 @@ import { cfgSessionMaxCost, cfgSessionWarnCost } from "@oh-my-pi/pi-coding-agent
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { rejectionOf } from "./helpers/rejection";
+import { stubRemoteCompaction } from "./helpers/remote-compaction-stub";
 
 /** The test model's catalog fields, for registering it as a provider's model. */
 const costModelSpec = {
@@ -358,6 +359,53 @@ describe("cost gate in a running session", () => {
 		return notices;
 	}
 
+	/** A reply that reports 150k input tokens: past the compaction threshold, half of the 200k-token window. */
+	function overThreshold(cost: number): AssistantMessage {
+		const message = response(cost);
+		message.usage.input = 150_000;
+		message.usage.totalTokens = 150_000;
+		return message;
+	}
+
+	/** A capped session that compacts automatically, with `soft`, after a reply past the threshold. */
+	async function autoCompactingSession(): Promise<{
+		session: AgentSession;
+		compacted: Promise<Extract<AgentSessionEvent, { type: "auto_compaction_end" }>>;
+	}> {
+		// The 4096-token test model is too small for automatic maintenance to make room in.
+		const spec = { ...costModelSpec, contextWindow: 200_000 };
+		const session = await createSession(
+			{
+				"session.maxCost": 1,
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": false,
+				"compaction.thresholdPercent": 50,
+				"compaction.keepRecentTokens": 1,
+				"compaction.autoContinue": false,
+				"compaction.methodOrder": ["soft"],
+			},
+			{
+				model: buildModel({
+					...spec,
+					api,
+					provider: "llama.cpp",
+					baseUrl: "http://127.0.0.1:8080/v1",
+				} as ModelSpec<Api>) as Model<Api>,
+			},
+		);
+		session.modelRegistry.registerProvider("llama.cpp", {
+			api,
+			baseUrl: "http://127.0.0.1:8080/v1",
+			apiKey: "test-key",
+			models: [spec],
+		});
+		const compacted = Promise.withResolvers<Extract<AgentSessionEvent, { type: "auto_compaction_end" }>>();
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end") compacted.resolve(event);
+		});
+		return { session, compacted: compacted.promise };
+	}
+
 	it("refuses the next request of a turn once a response reaches the cap", async () => {
 		const provider = scriptedProvider(response(1.5, true), response(0.1));
 		const session = await createSession();
@@ -440,6 +488,102 @@ describe("cost gate in a running session", () => {
 
 		expect(provider()).toBe(1);
 		expect(session.costCapRefusal?.spent).toBe(1.2);
+	});
+
+	// Failure mode: a request sent after an abort skips the cap check, so retrying the interrupted turn is billed past
+	// the cap.
+	it("refuses the request a retry sends after an abort once the cap is reached", async () => {
+		let calls = 0;
+		const streaming = Promise.withResolvers<void>();
+		registerCustomApi(api, (_model, _context, options) => {
+			if (calls++ > 0) return streamOf(response(0.1));
+			const stream = new AssistantMessageEventStream();
+			const partial = createAssistantMessage("");
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial });
+				streaming.resolve();
+			});
+			options?.signal?.addEventListener(
+				"abort",
+				() => stream.push({ type: "error", reason: "aborted", error: { ...partial, stopReason: "aborted" } }),
+				{ once: true },
+			);
+			return stream;
+		});
+		const session = await createSession();
+		const running = session.prompt("first");
+		await streaming.promise;
+		session.costGate.record(1.2);
+		await session.abort();
+		await running;
+		await session.waitForIdle();
+
+		expect(await session.retry()).toBe(true);
+		await session.waitForIdle();
+
+		expect(calls).toBe(1);
+		expect(session.costCapRefusal?.spent).toBe(1.2);
+	});
+
+	// Failure mode: a compaction past the cap still sends its summary request, or tries another model or method, and is
+	// billed past the cap the person set.
+	it("sends no compaction request once a response reaches the cap", async () => {
+		let sent = 0;
+		registerCustomApi(api, (_model, _context, options) => {
+			const stream = new AssistantMessageEventStream();
+			try {
+				// A provider admits its request right before it sends it.
+				options?.beforeDispatch?.();
+			} catch (error) {
+				queueMicrotask(() => stream.fail(error));
+				return stream;
+			}
+			const message = overThreshold(sent++ === 0 ? 1.2 : 0.1);
+			queueMicrotask(() => stream.push({ type: "done", reason: "stop", message }));
+			return stream;
+		});
+		const { session, compacted } = await autoCompactingSession();
+
+		await prompt(session, "first");
+		const end = await compacted;
+		await session.waitForIdle();
+
+		expect(sent).toBe(1);
+		expect(end.errorMessage).toContain("Cost cap reached");
+	});
+
+	describe("remote compaction", () => {
+		// Failure mode: a remote compaction is billed without counting toward the cap, so requests past it still go out.
+		it("counts a manual remote compaction's reported cost toward the cap", async () => {
+			scriptedProvider(response(0.2), response(0.2));
+			const sent = stubRemoteCompaction(0.3);
+			const session = await createSession({
+				...cap,
+				"compaction.keepRecentTokens": 1,
+				"compaction.methodOrder": ["soft"],
+			});
+			enableRegistryModel(session);
+			await prompt(session, "first");
+			await prompt(session, "second");
+
+			await session.compact();
+
+			expect(sent).toHaveLength(1);
+			expect(session.costGate.spent).toBeCloseTo(0.7, 10);
+		});
+
+		it("counts an automatic remote compaction's reported cost toward the cap", async () => {
+			scriptedProvider(overThreshold(0.2));
+			const sent = stubRemoteCompaction(0.3);
+			const { session, compacted } = await autoCompactingSession();
+
+			await prompt(session, "first");
+			await compacted;
+			await session.waitForIdle();
+
+			expect(sent).toHaveLength(1);
+			expect(session.costGate.spent).toBeCloseTo(0.5, 10);
+		});
 	});
 
 	it("sends no title request once the session is at its cap", async () => {
@@ -548,9 +692,10 @@ describe("cost gate in a running session", () => {
 			const session = await createSession();
 			const output = captureOutput();
 
-			expect(await runPrintMode(session, { mode: "text", initialMessage: "first" })).toBe(
-				PRINT_MODE_COST_CAP_EXIT_CODE,
-			);
+			// Print mode disposes its session when it ends, and a disposed session refuses prompts: the capped first run
+			// goes through the session directly, so the second print run still has a live session.
+			await prompt(session, "first");
+			expect(session.costCapRefusal).toBeDefined();
 			cfgSessionMaxCost.override(session.settings, 10);
 			expect(await runPrintMode(session, { mode: "text", initialMessage: "second" })).toBe(0);
 			expect(output.stdout.join("")).toContain("Answer");

@@ -1435,7 +1435,7 @@ async function runGitLabDuoWorkflow(
 			// the model-call guards in that same step, after the hold, and the socket reads them again in the
 			// step of the goal; a held run throws out of the loop, and the `finally` below stops the workflow.
 			lastSocketResult = await dispatchWhenOpen(
-				options.beforeDispatch,
+				options.dispatchHold,
 				options.signal,
 				() => {
 					assertModelCallAllowed(model);
@@ -2191,14 +2191,14 @@ export function runGitLabDuoWorkflowSocket(
 			try {
 				for (const frame of frames) {
 					ws.send(JSON.stringify(frame));
-					notifyRequestDispatched(options.beforeDispatch);
+					notifyRequestDispatched(options.dispatchHold);
 				}
 			} catch (error) {
 				close();
 				settle("closed", error);
 			}
 		};
-		const hold = options.beforeDispatch;
+		const hold = options.dispatchHold;
 		// Without a gate the frame goes out on the caller's tick, exactly as an
 		// ungated workflow always ran.
 		if (!hold) {

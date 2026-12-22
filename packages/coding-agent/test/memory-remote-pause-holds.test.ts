@@ -313,7 +313,7 @@ describe("Mnemopi managed completion under /pause", () => {
 		const sent: boolean[] = [];
 		vi.spyOn(ai, "completeSimple").mockImplementation(async (candidate, _context, options) => {
 			// The provider layer's contract: await the request's hold, then send.
-			await options?.beforeDispatch?.();
+			await options?.dispatchHold?.();
 			sent.push(agentPauseGate.paused);
 			return memoryModelReply(candidate);
 		});

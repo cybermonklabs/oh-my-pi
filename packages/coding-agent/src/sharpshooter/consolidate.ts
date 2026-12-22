@@ -255,7 +255,7 @@ async function consolidateLocked(
 						toolChoice: "required",
 						// The scheduler fires on a timer, outside any agent loop, so
 						// `/pause` holds the request here until the resume.
-						beforeDispatch: agentPauseGate.dispatchHold(),
+						dispatchHold: agentPauseGate.dispatchHold(),
 					},
 				);
 			},

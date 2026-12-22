@@ -142,7 +142,7 @@ describe("Bedrock signs a held request when it leaves", () => {
 			const pause = pauseAfter(1);
 			const wire: WireRequest[] = [];
 			const result = stream(converseModel, context, {
-				beforeDispatch: pause.hold,
+				dispatchHold: pause.hold,
 				fetch: recordingFetch(wire, terminal),
 			} as OptionsForApi<Api>).result();
 
@@ -178,7 +178,7 @@ describe("Bedrock signs a held request when it leaves", () => {
 				});
 			};
 			const result = stream(converseModel, context, {
-				beforeDispatch: pause.hold,
+				dispatchHold: pause.hold,
 				fetch: recordingFetch(wire, terminal, credentials),
 			} as OptionsForApi<Api>).result();
 
@@ -221,7 +221,7 @@ describe("Bedrock signs a held request when it leaves", () => {
 			const pause = pauseAfter(1);
 			const wire: WireRequest[] = [];
 			const result = stream(mantleModel, context, {
-				beforeDispatch: pause.hold,
+				dispatchHold: pause.hold,
 				fetch: recordingFetch(wire, terminal),
 				maxTokens: 16,
 			} as OptionsForApi<Api>).result();
@@ -261,6 +261,7 @@ describe("fetchAuthorizedAtWire", () => {
 				wire.push(new Headers(init?.headers).get("x-signed"));
 				return new Response("ok");
 			},
+			undefined,
 			hold,
 		);
 		let signings = 0;

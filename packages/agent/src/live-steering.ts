@@ -5,7 +5,11 @@
  * Responses `response.steer`) pulls queued steering through a
  * {@link LiveSteeringChannel}. The loop records what the provider accepted right
  * after that response, so the transcript matches what the model saw; anything
- * it declined is injected at the next boundary like ordinary steering.
+ * it declined is injected at the next boundary like ordinary steering. Steering
+ * the call's own admission refused is not: the refusal ends the request, and
+ * the agent keeps that input queued, withheld, for a later explicit request.
+ * Steering the provider accepted before the refusal was delivered, and stays
+ * recorded.
  */
 import type { LiveSteerClaim, LiveSteering, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -22,13 +26,27 @@ export interface LiveSteeringQueue {
 	wait(signal: AbortSignal): Promise<void>;
 	/** Dequeues the next steering batch. */
 	take(signal: AbortSignal): Promise<AgentMessage[]>;
-	/** Marks the original messages sent, independently of acknowledgment. */
-	onSent?(messages: readonly AgentMessage[]): void;
 	/**
 	 * Provider view of `messages` appended to the in-flight call's context, or
 	 * `undefined` when that view is not purely user messages.
 	 */
 	toProvider(messages: AgentMessage[], signal: AbortSignal): Promise<PreparedLiveSteering | undefined>;
+	/**
+	 * @internal Called as a claim is about to hand `messages` to the provider for the in-flight response. False when a
+	 * withdrawal took them back: the claim hands nothing over. Otherwise they are written from here, until the provider
+	 * declines them. Only the agent loop implements it.
+	 */
+	write?(messages: AgentMessage[]): boolean;
+	/**
+	 * @internal Told of steering the provider declined for the in-flight response: it did not reach the model. Only the
+	 * agent loop implements it.
+	 */
+	declined?(messages: AgentMessage[]): void;
+	/**
+	 * @internal Told of steering the provider delivered into the in-flight response, as it accepts it. Only the agent
+	 * loop implements it.
+	 */
+	accepted?(messages: AgentMessage[]): void;
 }
 
 /** One provider call's {@link LiveSteering} source. */
@@ -63,7 +81,7 @@ export class LiveSteeringChannel implements LiveSteering {
 		} catch (error) {
 			// The queue restores what it could not hand over.
 			logger.debug("Live steering dequeue failed", {
-				error: error instanceof Error ? error.message : String(error),
+				error,
 			});
 			return undefined;
 		}
@@ -73,17 +91,17 @@ export class LiveSteeringChannel implements LiveSteering {
 			provider = await this.#queue.toProvider(messages, signal);
 		} catch (error) {
 			logger.debug("Live steering conversion failed", {
-				error: error instanceof Error ? error.message : String(error),
+				error,
 			});
 		}
 		if (!provider) {
 			this.deferred.push(...messages);
 			return undefined;
 		}
+		if (this.#queue.write?.(messages) === false) return undefined;
 		let settled = false;
 		return {
 			messages: provider.messages,
-			markSent: () => this.#queue.onSent?.(messages),
 			accept: () => {
 				if (settled) return;
 				settled = true;
@@ -92,11 +110,13 @@ export class LiveSteeringChannel implements LiveSteering {
 					const accepted = (this.acceptedReplacements ??= new Map());
 					for (const [original, replacement] of provider.replacements) accepted.set(original, replacement);
 				}
+				this.#queue.accepted?.(messages);
 			},
 			reject: () => {
 				if (settled) return;
 				settled = true;
 				this.deferred.push(...messages);
+				this.#queue.declined?.(messages);
 			},
 		};
 	}

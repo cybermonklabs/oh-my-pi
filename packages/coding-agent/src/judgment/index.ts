@@ -904,7 +904,7 @@ function pauseHeld(judge: Judge): Judge {
 		judge<Q extends Questions>(request: JudgmentRequest<Q>, options?: JudgeOptions): Promise<JudgmentResult<Q>> {
 			return judge.judge(request, {
 				...options,
-				beforeDispatch: agentPauseGate.dispatchHold(options?.signal, options?.beforeDispatch),
+				dispatchHold: agentPauseGate.dispatchHold(options?.signal, options?.dispatchHold),
 			});
 		},
 	};
@@ -1099,7 +1099,7 @@ function nativeJudge(
 							signal: options?.signal,
 							// Each request is priced at the model its own route reports, before a split judgment sums them.
 							priceUsage: (usage, route) => calculateCost((route && servedModel(route)) ?? model, usage),
-							beforeDispatch: options?.beforeDispatch,
+							dispatchHold: options?.dispatchHold,
 							onPartialUsage: usage => {
 								partial = usage;
 							},

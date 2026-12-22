@@ -410,7 +410,7 @@ export async function attemptEditAutoRepair(options: {
 						// engaged once the budget runs still sends nothing, and a
 						// pause that outlasts the budget skips the repair, leaving
 						// the edit with its parse warning, as any slow repair does.
-						beforeDispatch: agentPauseGate.dispatchHold(signal),
+						dispatchHold: agentPauseGate.dispatchHold(signal),
 					},
 				);
 				session.costGate?.record(attempt.usage.cost.total);

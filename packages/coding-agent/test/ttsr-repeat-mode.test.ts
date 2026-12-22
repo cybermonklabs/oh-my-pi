@@ -60,6 +60,7 @@ function harness(frontmatter: string, { retryTaskFirst = false }: { retryTaskFir
 		},
 		scheduleAgentContinue,
 		hasDrainableQueuedMessages: () => queued.length > 0,
+		refusalInForce: () => false,
 		promptGeneration: () => 0,
 		persistAppendedMessage: vi.fn(),
 		recordDroppedTurn: vi.fn(),

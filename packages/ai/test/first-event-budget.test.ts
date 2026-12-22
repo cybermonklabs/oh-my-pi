@@ -407,7 +407,7 @@ function start(entry: BudgetCase, server: Endpoint, hold?: Pause["hold"]): Track
 		maxHttpAttempts: 1,
 		maxRetryDelayMs: 1,
 		providerRetryWait: async () => {},
-		beforeDispatch: hold,
+		dispatchHold: hold,
 		fetch: server.fetch,
 	};
 	return track(stream(model, context, options as OptionsForApi<Api>));

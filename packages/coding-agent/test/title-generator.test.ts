@@ -204,13 +204,13 @@ describe("title generator", () => {
 		const complete = mockComplete("<title>Hooked Title</title>");
 
 		expect(await titleWith(sonnet(), "Investigate the resolver")).toBe("Hooked Title");
-		const options = complete.mock.calls[0]?.[2] as { beforeDispatch?: () => Promise<void> } | undefined;
-		const beforeDispatch = options?.beforeDispatch;
-		if (!beforeDispatch) throw new Error("the title request carries no dispatch hold");
+		const options = complete.mock.calls[0]?.[2] as { dispatchHold?: () => Promise<void> } | undefined;
+		const dispatchHold = options?.dispatchHold;
+		if (!dispatchHold) throw new Error("the title request carries no dispatch hold");
 
 		agentPauseGate.pause();
 		let released = false;
-		const held = beforeDispatch().then(() => {
+		const held = dispatchHold().then(() => {
 			released = true;
 		});
 		await drainMicrotasks();

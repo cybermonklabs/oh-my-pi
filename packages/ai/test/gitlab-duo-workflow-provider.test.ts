@@ -810,7 +810,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		};
 
 		const result = await streamDuo(duoFetch().fetch, webSocketFactory, {
-			beforeDispatch: () => {
+			dispatchHold: () => {
 				order.push("hold");
 			},
 		}).result();
@@ -840,7 +840,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			const result = streamDuo(rest.fetch, webSocketFactory, {
 				// The REST setup goes through `rest.fetch` unheld, so the first hold
 				// the provider asks is the one right before its socket.
-				beforeDispatch: probe.holdClosingAfter(depth, () => true),
+				dispatchHold: probe.holdClosingAfter(depth, () => true),
 			}).result();
 			const message = await resumeUntilSettled(
 				result,
@@ -876,7 +876,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			{ stream: new AssistantMessageEventStream(), output: assistant(), started: true },
 			{
 				apiKey: "redacted",
-				beforeDispatch: () => {
+				dispatchHold: () => {
 					if (!gate.closed) return;
 					queueMicrotask(() => {
 						gate.closed = false;
@@ -916,7 +916,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		});
 
 		const outcome = await Promise.race([
-			streamDuo(transportFetch(model, rest.fetch, hold), sockets.factory, { beforeDispatch: hold })
+			streamDuo(transportFetch(model, rest.fetch, undefined, hold), sockets.factory, { dispatchHold: hold })
 				.result()
 				.then(
 					() => "settled",
@@ -981,7 +981,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 					return socket;
 				};
 				const stream = streamDuo(
-					transportFetch(model, base, hold, next => (input, init) => {
+					transportFetch(model, base, undefined, hold, next => (input, init) => {
 						const url = String(input);
 						attempted.push(url);
 						if (!parkedOnce && url.includes("/api/v4/ai/duo_workflows/direct_access")) {
@@ -1075,7 +1075,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 				socketState(),
 				{
 					apiKey: "redacted",
-					beforeDispatch: hold,
+					dispatchHold: hold,
 				},
 				actionResponse,
 			);
@@ -1113,7 +1113,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 							{
 								apiKey: "redacted",
 								idleTimeoutMs: 1_000,
-								beforeDispatch: held
+								dispatchHold: held
 									? Object.assign(() => undefined, { onDispatch: () => observed++ })
 									: undefined,
 							},
@@ -1169,7 +1169,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 				const held = Promise.withResolvers<void>();
 				const stale = runGitLabDuoWorkflowSocket(socket, startRequest(), socketState(), {
 					apiKey: "redacted",
-					beforeDispatch: () => held.promise,
+					dispatchHold: () => held.promise,
 				});
 				socket.open();
 				socket.frame(mcpRead("req-1", { path: "file.ts" }));
@@ -1218,7 +1218,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 						{
 							apiKey: "redacted",
 							idleTimeoutMs: 1_000,
-							beforeDispatch: probe.holdClosingAfter(depth, () => true),
+							dispatchHold: probe.holdClosingAfter(depth, () => true),
 						},
 						frame === "actionResponse" ? actionResponse : undefined,
 					);
@@ -1255,7 +1255,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 					const run = runGitLabDuoWorkflowSocket(socket, startRequest(), socketState(), {
 						apiKey: "redacted",
 						idleTimeoutMs: 30,
-						beforeDispatch: () => gate.promise,
+						dispatchHold: () => gate.promise,
 					});
 					vi.advanceTimersByTime(10);
 					socket.open();
@@ -1280,7 +1280,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 						socket,
 						startRequest(),
 						socketState(),
-						{ apiKey: "redacted", idleTimeoutMs: 30, beforeDispatch: () => gate.promise },
+						{ apiKey: "redacted", idleTimeoutMs: 30, dispatchHold: () => gate.promise },
 						actionResponse,
 					);
 					vi.advanceTimersByTime(500);
@@ -1555,7 +1555,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 					? streamGitLabDuoWorkflow(model, secondContext, {
 							...options,
 							apiKey: "not-a-secret",
-							beforeDispatch: async () => {
+							dispatchHold: async () => {
 								await Bun.sleep(1);
 								// Another call of the session meets a refusal while this result waits on the hold.
 								held = true;
@@ -1606,7 +1606,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			refuse: candidate => (held && candidate.id === model.id ? "held: cyber_policy" : undefined),
 		});
 		let holdCalls = 0;
-		const beforeDispatch: DispatchHold = async () => {
+		const dispatchHold: DispatchHold = async () => {
 			holdCalls++;
 			await Bun.sleep(1);
 			// The first hold gates the socket's open, the second the goal: another call of the session meets a
@@ -1641,7 +1641,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 				rootNamespaceId: "gid://gitlab/Group/1",
 				fetch: freshWorkflowFetch(stops),
 				webSocketFactory,
-				beforeDispatch,
+				dispatchHold,
 			}).result();
 
 			expect(holdCalls).toBe(2);

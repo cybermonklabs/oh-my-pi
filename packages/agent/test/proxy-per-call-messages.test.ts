@@ -100,20 +100,20 @@ describe("streamProxy as an Agent's stream function", () => {
 			initialState: { model: createMockModel().model },
 			streamFn: (model, context, options) => {
 				sent.push(context);
-				const original = options?.beforeDispatch;
-				const beforeDispatch: DispatchHold = async () => {
+				const original = options?.dispatchHold;
+				const dispatchHold: DispatchHold = async () => {
 					await original?.();
 					// The hold answered, but the transport has not sent yet. Its signal probe must stop the send.
 					if (stopBeforeWire) agent.abort();
 				};
-				beforeDispatch.isClosed = original?.isClosed;
-				beforeDispatch.onDispatch = original?.onDispatch;
+				dispatchHold.isClosed = original?.isClosed;
+				dispatchHold.onDispatch = original?.onDispatch;
 				return streamProxy(model, context, {
 					...options,
 					authToken: "not-a-secret",
 					proxyUrl: PROXY_URL,
 					fetch: server.fetch,
-					beforeDispatch,
+					dispatchHold,
 				});
 			},
 			transformContext: async messages => {

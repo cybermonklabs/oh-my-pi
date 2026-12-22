@@ -24,6 +24,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import type { DispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { AppendOnlyContextManager } from "./append-only-context";
 import type { RepeatedPerCallMessages } from "./repeated-per-call-messages";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
@@ -109,11 +110,17 @@ export interface PreparedModelCall {
 /** Which agent queue a batch came from: steering amends the running task, follow-ups start the next one. */
 export type QueuedMessageQueue = "steering" | "followUp";
 
-/** Prepare an exclusively claimed batch. Undefined delivers unchanged; the signal also aborts when the claim is cancelled. */
+/**
+ * Prepare an exclusively claimed batch. Undefined delivers unchanged; the signal also aborts when the claim is cancelled.
+ * A preparation that refuses the batch's request records its refusal through `onRefusal` before it throws it. A refusal
+ * recorded while the claim still owns the batch and before any cancellation is accepted at once: the batch loses
+ * automatic delivery, and the run that dequeued it ends as refused (`errorDispatchRefused`), whatever cancellation follows.
+ */
 export type PrepareQueuedMessages = (
 	messages: readonly AgentMessage[],
 	signal: AbortSignal,
 	queue: QueuedMessageQueue,
+	onRefusal?: (error: unknown) => void,
 ) => QueuedMessagePreparation | undefined | Promise<QueuedMessagePreparation | undefined>;
 
 /**
@@ -148,7 +155,14 @@ export type CommittableAsideMessage = AgentMessage & {
  * let the producer make the final inject-or-drop decision against current state
  * (e.g. dropping late diagnostics a newer edit superseded).
  */
-export type AsideMessage = CommittableAsideMessage | (() => CommittableAsideMessage | null);
+export type AsideMessage = CommittableAsideMessage | AsideThunk;
+
+/**
+ * A lazily built aside. If the loop leaves it uncalled after a refusal or an earlier thunk throws, its discard hook
+ * returns drained input. Calling a thunk transfers ownership: even if it throws, its hook is not called. A message
+ * it returns settles through that message's own commit or discard hook.
+ */
+export type AsideThunk = (() => CommittableAsideMessage | null) & { [ASIDE_MESSAGE_DISCARD]?: (error: Error) => void };
 
 /** Where the loop polls asides: after a tool batch (`"work"`) or after a turn without tool calls (`"stop"`). */
 export type AsideBoundary = "work" | "stop";
@@ -168,6 +182,12 @@ export interface AgentTurnEndContext {
 	willContinue: boolean;
 	/** Tool calls in `message` that resolved to no tool (unknown name), so nothing ran. */
 	unresolvedToolCallIds?: string[];
+	/**
+	 * The run's {@link AgentOperationOwner.canStart}: false once the run accepted a refusal or was cancelled, also while
+	 * the hook awaits. Work the hook would start for the run checks it after its awaits. Absent when the host builds
+	 * the context.
+	 */
+	canStart?: () => boolean;
 }
 
 export interface AgentPreModelCallStop {
@@ -440,6 +460,27 @@ export interface AgentToolCallingOptions {
 }
 
 /**
+ * @internal A run's refusal record ({@link DispatchRefusalRecord}) and the signal its active model call stops on, shared
+ * by `Agent` with its own loop. `refuse` accepts a refusal only while the run still owns its work and no cancellation
+ * came first; the first refusal it accepts stays the run's outcome, whatever cancellation follows.
+ */
+export interface AgentRunRefusal extends DispatchRefusalRecord {
+	/** Aborted once the record holds a refusal, never by cancellation: it stops the active call's private work. */
+	readonly refusalSignal: AbortSignal;
+}
+
+/**
+ * The captured request authority shared by completion and every start or commit boundary.
+ * Its signal cancels private request work, never the caller's session or an ordinary tool already executing.
+ */
+export interface AgentOperationOwner {
+	readonly signal: AbortSignal;
+	canStart(): boolean;
+	/** Restore an accepted refusal after awaited finalization or cleanup, before publishing a terminal outcome. */
+	complete(): void;
+}
+
+/**
  * Delivery-time substitutions keyed by the original queued records.
  */
 export type InputMessageReplacements = ReadonlyMap<AgentMessage, readonly AgentMessage[]>;
@@ -662,8 +703,6 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * unrecorded for the host to requeue.
 	 */
 	onLiveSteeringTaken?: (messages: AgentMessage[]) => void;
-	/** Called synchronously on socket send with the original messages taken for the live frame. */
-	onLiveSteeringSent?: (messages: readonly AgentMessage[]) => void;
 
 	/**
 	 * Peeks whether a queued IRC message should interrupt the running batch.
@@ -827,6 +866,19 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * the task to another model in a new run stops only where `turnBoundary` is true.
 	 */
 	beforeModelCall?: AgentBeforeModelCall;
+
+	/**
+	 * Whether a `beforeModelCall` gate is installed now. When given, the loop asks it at each model call: it calls
+	 * `beforeModelCall` only while this is true, and only then does an abort before the request end the run as a gate
+	 * stop. Without it, a defined `beforeModelCall` counts as installed for the whole run.
+	 */
+	hasBeforeModelCall?: () => boolean;
+
+	/**
+	 * Called once per provider request as it is handed to the stream function: after `beforeModelCall`, cancellation
+	 * checks and provider-context transforms. Its send admission may still refuse it.
+	 */
+	onModelCallHandoff?: () => void;
 
 	/**
 	 * Per-call owned-dialect resolver, read once per LLM call with the model
@@ -1123,6 +1175,8 @@ export interface SpeculativeLaunchContext {
 
 /** Turn-scoped launch gate handed to a stream session; delegates to {@link SpeculativeExecutionHost.authorizeLaunch}. */
 export interface SpeculativeLaunchAuthorizer {
+	/** Present when launches belong to an agent request; standalone launch sessions can have no request owner. */
+	readonly owner?: AgentOperationOwner;
 	authorizeLaunch(context: SpeculativeLaunchContext): Promise<SpeculativeAuthorization>;
 }
 

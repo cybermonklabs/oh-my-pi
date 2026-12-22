@@ -16,6 +16,7 @@ import type {
 	AgentContext,
 	AgentEvent,
 	AgentLoopConfig,
+	AgentRunRefusal,
 	AgentMessage,
 	AgentTool,
 	AgentToolContext,
@@ -52,16 +53,28 @@ import {
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
-import { withTimeout } from "@oh-my-pi/pi-utils";
+import { createDispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { DEEP_LEVELS, nestedChain, nestedChainJson, nestingOf } from "../../ai/test/helpers/deep-nesting";
+import { refusalRows, settled as settleOutcome } from "../../ai/test/helpers/refusing-admission";
+import { toLlm as identityConverter } from "./helpers/uagent2";
 import {
+	afterQueuedJobs,
 	createAssistantMessage,
 	createHarmonyMitigationModel,
 	createUserMessage,
 	earlierSettledOf,
+	gate,
+	refusalDisplayRows,
 	withToolCall,
 } from "./helpers";
+
+/** The loop's internal key for a run's refusal authority, the one `Agent` sets. */
+const RUN_REFUSAL: unique symbol = Symbol.for("@oh-my-pi/pi-agent-core/loop-run-refusal");
+
+/** A loop config carrying a run's refusal authority under the loop's internal key, as `Agent` builds it. */
+type RefusalLoopConfig = AgentLoopConfig & { readonly [RUN_REFUSAL]?: AgentRunRefusal };
 
 declare module "@oh-my-pi/pi-agent-core/types" {
 	interface CustomAgentMessages {
@@ -74,11 +87,6 @@ declare module "@oh-my-pi/pi-agent-core/types" {
 			timestamp: number;
 		};
 	}
-}
-
-// Simple identity converter for tests - just passes through standard messages
-function identityConverter(messages: AgentMessage[]): Message[] {
-	return messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
 }
 
 /** Narrow a tool result's first text block for pairing assertions. */
@@ -155,7 +163,7 @@ function call(name: string, args: Record<string, unknown> = {}, id?: string) {
 
 const DONE: MockResponse = { content: ["done"] };
 
-interface LoopSetup extends Partial<AgentLoopConfig> {
+interface LoopSetup extends Partial<RefusalLoopConfig> {
 	/** Scripted provider; defaults to a mock over `responses`. */
 	mock?: MockModel;
 	responses?: MockResponseSource;
@@ -283,13 +291,6 @@ function developerConverter(messages: AgentMessage[]): Message[] {
 			message.role === "assistant" ||
 			message.role === "toolResult",
 	) as Message[];
-}
-
-/** Resolves after one macrotask, once already-queued timers and I/O callbacks ran. */
-function macrotask(): Promise<void> {
-	const { promise, resolve } = Promise.withResolvers<void>();
-	setImmediate(resolve);
-	return promise;
 }
 
 type AsideHook = "hasIrcInterrupts" | "hasBackgroundCompletions" | "hasQueuedAsides";
@@ -1014,7 +1015,7 @@ describe("agentLoop with AgentMessage", () => {
 			expect(toolResults(messages).map(result => result.toolCallId)).toEqual(["tool-complete"]);
 		});
 
-		it("does not recover a wrapped refusal after dropping an incomplete sibling", async () => {
+		it("does not recover a refusal after dropping an incomplete sibling, keeping its stop details", async () => {
 			const executed: string[] = [];
 			const streamFn = interruptedSecondCall("provider refused output", {
 				type: "refusal",
@@ -1029,11 +1030,7 @@ describe("agentLoop with AgentMessage", () => {
 			expect(errorTurn.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []))).toEqual([
 				"tool-complete",
 			]);
-			expect(errorTurn.stopDetails).toEqual({
-				type: "stream_interrupted_after_content",
-				category: "refusal",
-				explanation: "Unexpected end of JSON input",
-			});
+			expect(errorTurn.stopDetails).toEqual({ type: "refusal", explanation: "Unexpected end of JSON input" });
 		});
 
 		it.each([
@@ -1502,7 +1499,7 @@ describe("agentLoop with AgentMessage", () => {
 		const settledNow = async (promise: Promise<void>) => {
 			let settled = false;
 			void promise.then(() => (settled = true));
-			await macrotask();
+			await afterQueuedJobs();
 			return settled;
 		};
 		const run = runLoop({
@@ -1754,7 +1751,7 @@ describe("agentLoop with AgentMessage", () => {
 				name: "work",
 				async execute() {
 					await waitAborted.promise;
-					await macrotask();
+					await afterQueuedJobs();
 					workSoftAborted = steeringSignal?.aborted === true;
 					return { content: [{ type: "text", text: "worked" }] };
 				},
@@ -1844,7 +1841,7 @@ describe("agentLoop with AgentMessage", () => {
 				name: "ask",
 				async execute(_toolCallId, _params, signal) {
 					await peeked.promise;
-					await macrotask();
+					await afterQueuedJobs();
 					abortedBeforeCancel = signal?.aborted === true;
 					controller.abort();
 					throw new Error("Ask tool was cancelled by the user");
@@ -1888,7 +1885,7 @@ describe("agentLoop with AgentMessage", () => {
 					async execute() {
 						// One macrotask after the batch watch peeked, any abort it raised has landed.
 						await peeked.promise;
-						await macrotask();
+						await afterQueuedJobs();
 						softAborted = steeringSignal?.aborted === true;
 						return { content: [{ type: "text", text: "ran inline" }] };
 					},
@@ -1927,7 +1924,7 @@ describe("agentLoop with AgentMessage", () => {
 				name: "run",
 				async execute() {
 					await peeked.promise;
-					await macrotask();
+					await afterQueuedJobs();
 					softAbortedBeforeSteer = steeringSignal?.aborted === true;
 					steerQueued = true;
 					steeringWatch.resolve();
@@ -2867,6 +2864,62 @@ describe("agentLoop pre-model-call gate", () => {
 		await aborted;
 
 		expect(mock.calls).toHaveLength(0);
+	});
+
+	// Failure mode: a gate added while a run is in flight (a host that starts disposing, or a hold that comes into force)
+	// is never asked by that run, so its next call goes out.
+	it("stops a run's next call at a gate added while the run is in flight", async () => {
+		const executing = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const mock = createMockModel({ responses: [{ content: [call("probe", {}, "tool-1")] }, DONE] });
+		const agent = new Agent({ streamFn: mock.stream });
+		agent.setTools([
+			tool({
+				name: "probe",
+				execute: async () => {
+					executing.resolve();
+					await proceed.promise;
+					return { content: [{ type: "text", text: "probed" }] };
+				},
+			}),
+		]);
+
+		const prompt = agent.prompt("start");
+		await executing.promise;
+		agent.addBeforeModelCall(() => ({ stop: true, reason: "added mid-run" }));
+		proceed.resolve();
+		await prompt;
+
+		expect(mock.calls).toHaveLength(1);
+	});
+
+	// Failure mode: an abort before the next request ends the run as a clean stop instead of an aborted reply, so
+	// `/retry` finds no interrupted turn to take: with no gate installed (the abort lands in a pre-model hook), or while
+	// an installed gate waits.
+	it.each([
+		{ name: "no gate installed", gated: false },
+		{ name: "a gate waiting", gated: true },
+	])("ends an abort before the next request with $name as an interrupted turn", async row => {
+		const mock = createMockModel({ responses: [{ content: ["should not be reached"] }] });
+		const agent = new Agent({ streamFn: mock.stream });
+		const entered = Promise.withResolvers<void>();
+		const waitForAbort = async (signal: AbortSignal | undefined) => {
+			entered.resolve();
+			await abortedWithin(signal, 60_000);
+		};
+		if (row.gated) agent.addBeforeModelCall((_context, signal) => waitForAbort(signal));
+		else agent.addBeforeModelCallHook(signal => waitForAbort(signal));
+
+		const prompt = agent.prompt("start");
+		await entered.promise;
+		agent.abort();
+		await prompt;
+
+		const last = agent.state.messages.at(-1);
+		expect({ calls: mock.calls.length, last: last?.role === "assistant" ? last.stopReason : last?.role }).toEqual({
+			calls: 0,
+			last: "aborted",
+		});
 	});
 
 	const softChoice = (reminder: AgentMessage, toolName = "resolve") => ({
@@ -4540,4 +4593,890 @@ describe("speculative tool execution", () => {
 		cleanup.resolve();
 		await closing;
 	});
+});
+
+describe("direct-loop StreamFn refusal ownership", () => {
+	const refusals = refusalRows(new RangeError("custom stream refused"), ["Error", "string", "undefined"]);
+
+	for (const cancellation of ["external cancellation", "deadline expiry"] as const) {
+		describe(cancellation, () => {
+			async function cancelDuringStream(report: "before" | "after" | "none", refusal?: unknown) {
+				const settlement = gate();
+				const controller = new AbortController();
+				const cleanupError = new Error("custom stream cleanup failed");
+				const notifications: unknown[] = [];
+				let now = Date.now();
+				const deadline = now + 60_000;
+				const timers = cancellation === "deadline expiry" ? vi.spyOn(globalThis, "setTimeout") : undefined;
+				if (timers) vi.spyOn(Date, "now").mockImplementation(() => now);
+				const streamFn: StreamFn = async (_model, _context, options) => {
+					if (report === "before") options?.onDispatchRefusal?.(refusal);
+					await settlement.wait();
+					if (report === "after") options?.onDispatchRefusal?.(refusal);
+					throw cleanupError;
+				};
+				const loop = startLoop({
+					signal: controller.signal,
+					...(timers ? { deadline } : {}),
+					onDispatchRefusal: error => notifications.push(error),
+					streamFn,
+				});
+				const finished = settleOutcome(Array.fromAsync(loop.stream));
+				try {
+					await settlement.entered;
+					if (timers) {
+						const expire = timers.mock.calls[0]?.[0];
+						if (typeof expire !== "function") throw new Error("deadline timer was not armed");
+						now = deadline;
+						expire();
+					} else {
+						controller.abort(new Error("external cancellation"));
+					}
+					settlement.release();
+					return { outcome: await finished, notifications, cleanupError };
+				} finally {
+					settlement.release();
+					await finished;
+					vi.restoreAllMocks();
+				}
+			}
+
+			it.each(refusals)("ignores a late %s refusal from an async StreamFn", async (_, refusal) => {
+				const { outcome, notifications, cleanupError } = await cancelDuringStream("after", refusal);
+
+				expect(notifications).toHaveLength(0);
+				expect(outcome.rejected).toBe(true);
+				expect(outcome.error).toBe(cleanupError);
+			});
+
+			it("keeps an async StreamFn cleanup error with no refusal report", async () => {
+				const { outcome, notifications, cleanupError } = await cancelDuringStream("none");
+
+				expect(notifications).toHaveLength(0);
+				expect(outcome.rejected).toBe(true);
+				expect(outcome.error).toBe(cleanupError);
+			});
+
+			it.each(refusals)("keeps the %s refusal accepted before cancellation", async (_, refusal) => {
+				const { outcome, notifications } = await cancelDuringStream("before", refusal);
+
+				expect(notifications).toEqual([refusal]);
+				expect(outcome.rejected).toBe(true);
+				expect(outcome.error).toBe(refusal);
+			});
+		});
+	}
+});
+
+describe("tool starts owned by a refused run", () => {
+	const refusals = refusalRows(new RangeError("tool owner refused"), ["Error", "string", "undefined"]);
+
+	/** The same shared record/private cancellation channel an Agent supplies, without a provider in the replay path. */
+	function owner(signal?: AbortSignal): AgentRunRefusal {
+		const lifetime = new AbortController();
+		const record = createDispatchRefusalRecord(() => lifetime.abort());
+		const refuse = record.refuse;
+		record.refuse = error => {
+			if (!signal?.aborted) refuse(error);
+		};
+		return Object.assign(record, { refusalSignal: lifetime.signal });
+	}
+
+	const asynchronousHooks = ["opening steering", "provider preparation"] as const;
+
+	for (const hook of asynchronousHooks) {
+		it.each(refusals)(
+			`surfaces %s instead of a late ${hook} cleanup error after cancellation`,
+			async (_, refusal) => {
+				const controller = new AbortController();
+				const runRefusal = owner(controller.signal);
+				const settlement = gate();
+				const cleanupError = new Error(`${hook} cleanup failed`);
+				const reject = async () => {
+					runRefusal.refuse(refusal);
+					await settlement.wait();
+					throw cleanupError;
+				};
+				const loop = startLoop({
+					[RUN_REFUSAL]: runRefusal,
+					signal: controller.signal,
+					...(hook === "opening steering" ? { getSteeringMessages: reject } : { beforeModelCall: reject }),
+				});
+				const finished = settleOutcome(Array.fromAsync(loop.stream));
+				try {
+					await settlement.entered;
+					controller.abort(new Error("external cancellation after refusal"));
+				} finally {
+					settlement.release();
+				}
+				const outcome = await finished;
+
+				expect(outcome.rejected).toBe(true);
+				expect(outcome.error).toBe(refusal);
+				expect(loop.mock.calls).toHaveLength(0);
+			},
+		);
+
+		it(`keeps cancellation before a late ${hook} refusal and cleanup error`, async () => {
+			const controller = new AbortController();
+			const runRefusal = owner(controller.signal);
+			const settlement = gate();
+			const cancellation = new Error("external cancellation first");
+			const reject = async () => {
+				await settlement.wait();
+				runRefusal.refuse(undefined);
+				throw new Error(`${hook} cleanup failed after cancellation`);
+			};
+			const loop = startLoop({
+				[RUN_REFUSAL]: runRefusal,
+				signal: controller.signal,
+				isUndeliveredQueuedMessage: () => true,
+				...(hook === "opening steering" ? { getSteeringMessages: reject } : { beforeModelCall: reject }),
+			});
+			const events = Array.fromAsync(loop.stream);
+			try {
+				await settlement.entered;
+				controller.abort(cancellation);
+			} finally {
+				settlement.release();
+			}
+
+			expect(eventsOf(await events, "message_end").map(event => event.message)).toMatchObject([
+				{ role: "assistant", stopReason: "aborted", errorMessage: cancellation.message },
+			]);
+			expect(runRefusal.refusal).toBeUndefined();
+			expect(loop.mock.calls).toHaveLength(0);
+		});
+
+		it(`keeps an ordinary ${hook} error when no refusal was accepted`, async () => {
+			const failure = new Error(`${hook} failed without refusal`);
+			const reject = async () => {
+				throw failure;
+			};
+			const loop = startLoop(
+				hook === "opening steering" ? { getSteeringMessages: reject } : { beforeModelCall: reject },
+			);
+
+			await expect(Array.fromAsync(loop.stream)).rejects.toBe(failure);
+			expect(loop.mock.calls).toHaveLength(0);
+		});
+
+		it.each(refusals)(`keeps Agent's %s outcome when ${hook} cleanup throws another error`, async (_, refusal) => {
+			const mock = createMockModel({ responses: [DONE] });
+			const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+			const settlement = gate();
+			const reject = async (onRefusal: ((error: unknown) => void) | undefined) => {
+				onRefusal?.(refusal);
+				await settlement.wait();
+				throw new Error(`${hook} cleanup failed`);
+			};
+			if (hook === "opening steering") {
+				agent.steer(createUserMessage("queued before the run"));
+				agent.addBeforeQueuedMessageDequeueHook((_signal, onRefusal) => reject(onRefusal));
+			} else {
+				agent.addBeforeModelCallHook((_signal, _context, onRefusal) => reject(onRefusal));
+			}
+			const running = agent.prompt("start");
+			try {
+				await settlement.entered;
+				agent.abort();
+			} finally {
+				settlement.release();
+				await running;
+			}
+
+			expect(agent.state.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "error",
+				errorDispatchRefused: true,
+				errorMessage: refusal instanceof Error ? refusal.message : String(refusal),
+			});
+			expect(mock.calls).toHaveLength(0);
+		});
+	}
+
+	it.each(refusals)("surfaces %s instead of a tool-choice rejection cleanup error", async (_, refusal) => {
+		const controller = new AbortController();
+		const runRefusal = owner(controller.signal);
+		const cleanupError = new Error("tool-choice rejection cleanup failed");
+		const mock = createMockModel({ responses: [DONE] });
+		// This synchronous host callback owns the run's public refusal channel. No promise can settle between the
+		// completed preparation and this callback; its own accepted decision must survive its cleanup failure.
+		const config: RefusalLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			[RUN_REFUSAL]: runRefusal,
+			beforeModelCall: () => ({ stop: true }),
+			onToolChoiceRejected: () => {
+				runRefusal.refuse(refusal);
+				controller.abort(new Error("external cancellation after refusal"));
+				throw cleanupError;
+			},
+		};
+		const stream = agentLoopContinue(
+			{ systemPrompt: [""], messages: [createUserMessage("continue")] },
+			config,
+			controller.signal,
+			mock.stream,
+		);
+		const outcome = await settleOutcome(Array.fromAsync(stream));
+
+		expect(outcome.rejected).toBe(true);
+		expect(outcome.error).toBe(refusal);
+		expect(mock.calls).toHaveLength(0);
+	});
+
+	it.each(refusals)("does not execute replay-tail calls resumed after %s", async (_, refusal) => {
+		const runRefusal = owner();
+		const executed: string[] = [];
+		const parked = Promise.withResolvers<void>();
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [
+				createUserMessage("resume"),
+				createAssistantMessage(
+					[call("echo", { value: "first" }, "tail-1"), call("echo", { value: "second" }, "tail-2")],
+					"toolUse",
+				),
+			],
+			tools: [echoTool(executed)],
+		};
+		const mock = createMockModel({ responses: [DONE] });
+		agentPauseGate.pause();
+		const config: RefusalLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			[RUN_REFUSAL]: runRefusal,
+			onPauseChange: paused => {
+				if (paused) parked.resolve();
+			},
+		};
+		const stream = agentLoopContinue(context, config, undefined, mock.stream);
+		const events: AgentEvent[] = [];
+		const outcome = (async () => {
+			try {
+				for await (const event of stream) events.push(event);
+				return { refused: false, error: undefined };
+			} catch (error) {
+				return { refused: true, error };
+			}
+		})();
+		try {
+			await parked.promise;
+			runRefusal.refuse(refusal);
+			agentPauseGate.resume();
+			const settled = await outcome;
+
+			expect(executed).toEqual([]);
+			expect(
+				toolResults(eventsOf(events, "message_end").map(event => event.message)).map(result => [
+					result.toolCallId,
+					result.isError,
+				]),
+			).toEqual([
+				["tail-1", true],
+				["tail-2", true],
+			]);
+			expect(settled.refused).toBe(true);
+			expect(settled.error).toBe(refusal);
+			expect(mock.calls).toHaveLength(0);
+		} finally {
+			agentPauseGate.resume();
+		}
+	});
+
+	it.each(refusals)("does not start a tool whose context callback accepts %s", async (_, refusal) => {
+		const runRefusal = owner();
+		const executed: string[] = [];
+		const loop = startLoop({
+			responses: [{ content: [call("echo", { value: "not started" }, "context-1")] }],
+			tools: [echoTool(executed)],
+			[RUN_REFUSAL]: runRefusal,
+			getToolContext: () => {
+				runRefusal.refuse(refusal);
+				return {};
+			},
+		});
+		const events: AgentEvent[] = [];
+		const settled = await (async () => {
+			try {
+				for await (const event of loop.stream) events.push(event);
+				return { refused: false, error: undefined };
+			} catch (error) {
+				return { refused: true, error };
+			}
+		})();
+
+		expect(executed).toEqual([]);
+		expect(toolResults(eventsOf(events, "message_end").map(event => event.message))).toMatchObject([
+			{ toolCallId: "context-1", isError: true },
+		]);
+		expect(settled.refused).toBe(true);
+		expect(settled.error).toBe(refusal);
+		expect(loop.mock.calls).toHaveLength(1);
+	});
+
+	for (const route of ["prompt", "continue"] as const) {
+		for (const hook of ["turn end", "before yield", "aside thunk", "follow-up"] as const) {
+			it.each(refusals)(
+				`returns the original %s after exceptional ${hook} completion (${route})`,
+				async (_, refusal) => {
+					const runRefusal = owner();
+					const finalizing = gate();
+					const cleanupError = new Error(`${hook} cleanup failed`);
+					const reject = async () => {
+						await finalizing.wait();
+						throw cleanupError;
+					};
+					const mock = createMockModel({ responses: [DONE] });
+					const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+					const config: RefusalLoopConfig = {
+						model: mock.model,
+						convertToLlm: identityConverter,
+						[RUN_REFUSAL]: runRefusal,
+						...(hook === "turn end" ? { onTurnEnd: reject } : {}),
+						...(hook === "before yield" ? { onBeforeYield: reject } : {}),
+						...(hook === "follow-up" ? { getFollowUpMessages: reject } : {}),
+						...(hook === "aside thunk"
+							? {
+									getAsideMessages: async () => {
+										await finalizing.wait();
+										return [
+											() => {
+												throw cleanupError;
+											},
+										];
+									},
+								}
+							: {}),
+					};
+					const prompt = createUserMessage("start");
+					const stream =
+						route === "prompt"
+							? agentLoop([prompt], context, config, undefined, mock.stream)
+							: agentLoopContinue({ ...context, messages: [prompt] }, config, undefined, mock.stream);
+					const outcome = settleOutcome(Array.fromAsync(stream));
+					await finalizing.entered;
+					runRefusal.refuse(refusal);
+					runRefusal.refuse(new Error("later refusal"));
+					finalizing.release();
+					const settled = await outcome;
+
+					expect(settled.rejected).toBe(true);
+					expect(settled.error).toBe(refusal);
+					expect(mock.calls).toHaveLength(1);
+				},
+			);
+		}
+	}
+
+	it.each(refusals)(
+		"keeps %s when awaited stream cleanup rejects after completion already threw it",
+		async (_, refusal) => {
+			const runRefusal = owner();
+			const transforming = gate();
+			const cleanup = gate();
+			const failure = new Error("stream cleanup rejected");
+			const close = SpeculativeOperationCoordinator.prototype.close;
+			vi.spyOn(SpeculativeOperationCoordinator.prototype, "close").mockImplementation(async function (
+				this: SpeculativeOperationCoordinator,
+				reason,
+			) {
+				await close.call(this, reason);
+				await cleanup.wait();
+				throw failure;
+			});
+			try {
+				const loop = startLoop({
+					[RUN_REFUSAL]: runRefusal,
+					responses: [DONE],
+					speculativeToolExecution: { enabled: true },
+					transformAssistantMessage: transforming.wait,
+				});
+				const outcome = settleOutcome(Array.fromAsync(loop.stream));
+				await transforming.entered;
+				runRefusal.refuse(refusal);
+				transforming.release();
+				await cleanup.entered;
+				cleanup.release();
+				const settled = await outcome;
+
+				expect(settled.rejected).toBe(true);
+				expect(settled.error).toBe(refusal);
+				expect(loop.mock.calls).toHaveLength(1);
+			} finally {
+				transforming.release();
+				cleanup.release();
+				vi.restoreAllMocks();
+			}
+		},
+	);
+
+	for (const boundary of ["turn", "provider"] as const) {
+		it.each(refusals)(
+			`performs no resumed ${boundary}-boundary request work after %s during a pause`,
+			async (_, refusal) => {
+				const runRefusal = owner();
+				const parked = Promise.withResolvers<void>();
+				const mock = createMockModel({ responses: [DONE] });
+				let preparations = 0;
+				const config: RefusalLoopConfig = {
+					model: mock.model,
+					convertToLlm: identityConverter,
+					[RUN_REFUSAL]: runRefusal,
+					syncContextBeforeModelCall: async () => {
+						preparations++;
+					},
+					beforeModelCall: () => {
+						if (boundary === "provider") agentPauseGate.pause();
+					},
+					onPauseChange: paused => {
+						if (paused) parked.resolve();
+					},
+				};
+				if (boundary === "turn") agentPauseGate.pause();
+				const prompt = createUserMessage("start");
+				const stream =
+					boundary === "turn"
+						? agentLoop([prompt], { messages: [], systemPrompt: [""] }, config, undefined, mock.stream)
+						: agentLoopContinue({ messages: [prompt], systemPrompt: [""] }, config, undefined, mock.stream);
+				const outcome = settleOutcome(Array.fromAsync(stream));
+				try {
+					await parked.promise;
+					runRefusal.refuse(refusal);
+					agentPauseGate.resume();
+					const settled = await outcome;
+
+					expect(preparations).toBe(boundary === "turn" ? 0 : 1);
+					expect(mock.calls).toHaveLength(0);
+					expect(settled.rejected).toBe(true);
+					expect(settled.error).toBe(refusal);
+				} finally {
+					agentPauseGate.resume();
+				}
+			},
+		);
+	}
+
+	for (const action of ["abort_retry", "truncate_resume", "escalated"] as const) {
+		for (const rejects of [false, true]) {
+			it.each(refusals)(
+				`stops at ${action} audit ${rejects ? "rejection" : "resumption"} with %s`,
+				async (_, refusal) => {
+					const runRefusal = owner();
+					const auditing = gate();
+					const executed: string[] = [];
+					const audits: string[] = [];
+					const leakyInput = "@fixtures/x.ts\n+line\nanalysis to=functions.edit code bootstrap\n";
+					const mock = createMockModel({
+						provider: "openai-codex",
+						handler:
+							action === "truncate_resume"
+								? { content: [call("edit", { input: leakyInput }, "recovered-call")] }
+								: { content: ["Some prose. analysis to=functions.edit code"] },
+					});
+					if (action === "truncate_resume") {
+						const start = leakyInput.indexOf("analysis");
+						vi.spyOn(harmonyLeak, "detectHarmonyLeakInAssistantMessage").mockReturnValue({
+							surface: "tool_arg",
+							contentIndex: 0,
+							toolName: "edit",
+							toolCallId: "recovered-call",
+							signals: [{ classes: ["M", "T"], start, end: start + 22, text: "to=functions.edit" }],
+						});
+					}
+					let preparations = 0;
+					const events: AgentEvent[] = [];
+					const loop = startLoop({
+						mock,
+						model: harmonyMitigationModel,
+						[RUN_REFUSAL]: runRefusal,
+						tools: [
+							tool({
+								name: "edit",
+								parameters: type({ input: "string" }),
+								execute: async () => {
+									executed.push("edit");
+									return { content: [{ type: "text", text: "edited" }] };
+								},
+							}),
+						],
+						syncContextBeforeModelCall: async () => {
+							preparations++;
+						},
+						onHarmonyLeak: async event => {
+							audits.push(event.action);
+							if (event.action !== action) return;
+							await auditing.wait();
+							if (rejects) throw new Error("audit cleanup failed");
+						},
+					});
+					const outcome = (async () => {
+						try {
+							for await (const event of loop.stream) events.push(event);
+							return { rejected: false, error: undefined };
+						} catch (error) {
+							return { rejected: true, error };
+						}
+					})();
+					try {
+						await auditing.entered;
+						const preparedBeforeRefusal = preparations;
+						runRefusal.refuse(refusal);
+						auditing.release();
+						const settled = await outcome;
+
+						expect(settled.rejected).toBe(true);
+						expect(settled.error).toBe(refusal);
+						expect(preparations).toBe(preparedBeforeRefusal);
+						expect(executed).toEqual([]);
+						expect(
+							eventsOf(events, "message_end").filter(
+								({ message }) => message.role === "assistant" && message.stopReason !== "error",
+							),
+						).toEqual([]);
+						expect(audits.at(-1)).toBe(action);
+					} finally {
+						auditing.release();
+						vi.restoreAllMocks();
+					}
+				},
+			);
+		}
+	}
+
+	for (const boundary of ["yield", "steering", "aside"] as const) {
+		it.each(refusals)(
+			`performs no later queue effects after %s during ${boundary} settlement`,
+			async (_, refusal) => {
+				const runRefusal = owner();
+				const settling = gate();
+				const laterEffects: string[] = [];
+				let steeringPolls = 0;
+				const loop = startLoop({
+					[RUN_REFUSAL]: runRefusal,
+					responses: [DONE],
+					onBeforeYield: async () => {
+						if (boundary === "yield") await settling.wait();
+					},
+					getSteeringMessages: async () => {
+						steeringPolls++;
+						if (steeringPolls === 1) return [];
+						if (boundary === "steering") await settling.wait();
+						if (runRefusal.refusal) laterEffects.push("steering");
+						return [];
+					},
+					getAsideMessages: async () => {
+						if (boundary === "aside") await settling.wait();
+						return [
+							() => {
+								if (runRefusal.refusal) laterEffects.push("aside projection");
+								return null;
+							},
+						];
+					},
+					getFollowUpMessages: async () => {
+						if (runRefusal.refusal) laterEffects.push("follow-up");
+						return [];
+					},
+				});
+				const outcome = settleOutcome(Array.fromAsync(loop.stream));
+				await settling.entered;
+				runRefusal.refuse(refusal);
+				settling.release();
+				const settled = await outcome;
+
+				expect(laterEffects).toEqual(boundary === "steering" ? ["steering"] : []);
+				expect(settled.rejected).toBe(true);
+				expect(settled.error).toBe(refusal);
+				expect(loop.mock.calls).toHaveLength(1);
+			},
+		);
+	}
+
+	it.each(refusals)(
+		"keeps completed and unstarted tool results when post-join cleanup rejects after %s",
+		async (_, refusal) => {
+			const runRefusal = owner();
+			const parked = Promise.withResolvers<void>();
+			const executed: string[] = [];
+			const cleanupError = new Error("post-join pause notification failed");
+			let transformedResults = 0;
+			const probe = echoTool(executed, {
+				async execute(_id, { value }) {
+					executed.push(value);
+					if (value === "first") agentPauseGate.pause();
+					return { content: [{ type: "text", text: `completed:${value}` }], details: { value } };
+				},
+			});
+			const loop = startLoop({
+				[RUN_REFUSAL]: runRefusal,
+				tools: [probe],
+				responses: [
+					{
+						content: [
+							call("echo", { value: "first" }, "completed"),
+							call("echo", { value: "second" }, "unstarted"),
+						],
+					},
+				],
+				transformToolResult: result => {
+					transformedResults++;
+					return result;
+				},
+				onPauseChange: paused => {
+					if (paused) parked.resolve();
+					if (!paused && runRefusal.refusal && transformedResults >= 2) throw cleanupError;
+				},
+			});
+			const events: AgentEvent[] = [];
+			const outcome = (async () => {
+				try {
+					for await (const event of loop.stream) events.push(event);
+					return { rejected: false, error: undefined };
+				} catch (error) {
+					return { rejected: true, error };
+				}
+			})();
+			try {
+				await parked.promise;
+				runRefusal.refuse(refusal);
+				agentPauseGate.resume();
+				const settled = await outcome;
+
+				expect(settled.rejected).toBe(true);
+				expect(settled.error).toBe(refusal);
+				expect(executed).toEqual(["first"]);
+				expect(toolResults(eventsOf(events, "message_end").map(event => event.message))).toMatchObject([
+					{ toolCallId: "completed", isError: false, content: [{ type: "text", text: "completed:first" }] },
+					{ toolCallId: "unstarted", isError: true },
+				]);
+				expect(loop.mock.calls).toHaveLength(1);
+			} finally {
+				agentPauseGate.resume();
+			}
+		},
+	);
+
+	for (const boundary of ["work", "stop"] as const) {
+		it.each([
+			...refusals,
+			...refusalDisplayRows()
+				.slice(1)
+				.map(([label, refusal, text]): [string, unknown, string] => [label, refusal, text]),
+		])(
+			`discards produced ${boundary} asides returned with %s without committing or starting thunks`,
+			async (_, refusal, text) => {
+				const runRefusal = owner();
+				const returning = gate();
+				const discarded: string[] = [];
+				const discardReasons: Error[] = [];
+				let commits = 0;
+				let thunkCalls = 0;
+				const first = Object.assign(createUserMessage("first ready aside"), {
+					[ASIDE_MESSAGE_COMMIT]: () => {
+						commits++;
+					},
+					[ASIDE_MESSAGE_DISCARD]: (reason: Error) => {
+						discardReasons.push(reason);
+						discarded.push("first");
+					},
+				});
+				const last = Object.assign(createUserMessage("last ready aside"), {
+					[ASIDE_MESSAGE_COMMIT]: () => {
+						commits++;
+					},
+					[ASIDE_MESSAGE_DISCARD]: (reason: Error) => {
+						discardReasons.push(reason);
+						discarded.push("last");
+					},
+				});
+				const unstarted = () => {
+					thunkCalls++;
+					return createUserMessage("unstarted aside");
+				};
+				const mock = createMockModel({
+					responses:
+						boundary === "work"
+							? [{ content: [call("echo", { value: "completed" }, "before-asides")] }, DONE]
+							: [DONE],
+				});
+				const prompt = createUserMessage("start");
+				const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool()] };
+				const config: RefusalLoopConfig = {
+					model: mock.model,
+					convertToLlm: identityConverter,
+					[RUN_REFUSAL]: runRefusal,
+					getAsideMessages: async at => {
+						if (at !== boundary) return [];
+						await returning.wait();
+						runRefusal.refuse(refusal);
+						return [unstarted, first, unstarted, last];
+					},
+				};
+				const stream =
+					boundary === "work"
+						? agentLoopContinue({ ...context, messages: [prompt] }, config, undefined, mock.stream)
+						: agentLoop([prompt], context, config, undefined, mock.stream);
+				const events: AgentEvent[] = [];
+				const outcome = (async () => {
+					try {
+						for await (const event of stream) events.push(event);
+						return { rejected: false, error: undefined };
+					} catch (error) {
+						return { rejected: true, error };
+					}
+				})();
+				await returning.entered;
+				returning.release();
+				const settled = await outcome;
+
+				expect(discarded).toEqual(["first", "last"]);
+				expect(discardReasons.map(reason => reason.message)).toEqual([text, text]);
+				if (text === "Request refused") {
+					for (const reason of discardReasons) expect(reason.cause).toBe(refusal);
+				}
+				expect(commits).toBe(0);
+				expect(thunkCalls).toBe(0);
+				expect(eventsOf(events, "message_end").map(event => event.message)).not.toContain(first);
+				expect(eventsOf(events, "message_end").map(event => event.message)).not.toContain(last);
+				expect(settled.rejected).toBe(true);
+				expect(settled.error).toBe(refusal);
+				expect(mock.calls).toHaveLength(1);
+			},
+		);
+	}
+
+	for (const acceptsRefusal of [true, false]) {
+		it.each(acceptsRefusal ? refusals : refusals.slice(0, 1))(
+			`finishes mandatory cleanup after discard logging throws (${acceptsRefusal ? "%s accepted" : "ordinary failure"})`,
+			async (_, refusal) => {
+				const runRefusal = owner();
+				const draining = gate();
+				const cleanupError = new Error("discard logging failed");
+				const softState: NonNullable<AgentLoopConfig["softToolRequirementState"]> = {
+					id: "pending requirement",
+					forcedToolChoice: { type: "function", name: "echo" },
+					escalations: 2,
+				};
+				let discarded = false;
+				const aside = Object.assign(createUserMessage("pending aside"), {
+					[ASIDE_MESSAGE_COMMIT]: () => {
+						throw new Error("aside commit failed");
+					},
+					[ASIDE_MESSAGE_DISCARD]: () => {
+						discarded = true;
+						throw new Error("aside discard failed");
+					},
+				});
+				const timers = vi.spyOn(globalThis, "setTimeout");
+				const clear = vi.spyOn(globalThis, "clearTimeout");
+				vi.spyOn(logger, "error").mockImplementation(() => {
+					throw cleanupError;
+				});
+				const loop = startLoop({
+					[RUN_REFUSAL]: runRefusal,
+					deadline: Date.now() + 60_000,
+					softToolRequirementState: softState,
+					getSteeringMessages: async () => {
+						await draining.wait();
+						if (acceptsRefusal) runRefusal.refuse(refusal);
+						return [aside];
+					},
+				});
+				const deadlineResult = timers.mock.results[0];
+				const deadlineTimer = deadlineResult?.type === "return" ? deadlineResult.value : undefined;
+				const outcome = settleOutcome(Array.fromAsync(loop.stream));
+				try {
+					await draining.entered;
+					draining.release();
+					const settled = await outcome;
+
+					expect(discarded).toBe(true);
+					expect(softState).toEqual({ id: undefined, forcedToolChoice: undefined, escalations: 0 });
+					expect(deadlineTimer).toBeDefined();
+					expect(clear).toHaveBeenCalledWith(deadlineTimer);
+					expect(settled.rejected).toBe(true);
+					expect(settled.error).toBe(acceptsRefusal ? refusal : cleanupError);
+					expect(loop.mock.calls).toHaveLength(0);
+				} finally {
+					draining.release();
+					clearTimeout(deadlineTimer);
+					vi.restoreAllMocks();
+				}
+			},
+		);
+	}
+
+	it.each(refusalDisplayRows().slice(1))(
+		"discards ready asides when a follow-up refuses with %s before rejecting",
+		async (_, refusal, text) => {
+			const runRefusal = owner();
+			const followingUp = gate();
+			const discarded: Error[] = [];
+			let commits = 0;
+			const aside = Object.assign(createUserMessage("ready before follow-up"), {
+				[ASIDE_MESSAGE_COMMIT]: () => {
+					commits++;
+				},
+				[ASIDE_MESSAGE_DISCARD]: (reason: Error) => {
+					discarded.push(reason);
+				},
+			});
+			const loop = startLoop({
+				[RUN_REFUSAL]: runRefusal,
+				responses: [DONE],
+				getAsideMessages: async () => [aside],
+				getFollowUpMessages: async () => {
+					await followingUp.wait();
+					runRefusal.refuse(refusal);
+					throw refusal;
+				},
+			});
+			const completion = settleOutcome(Array.fromAsync(loop.stream));
+			await followingUp.entered;
+			followingUp.release();
+			const settled = await completion;
+
+			expect(discarded).toHaveLength(1);
+			expect(discarded[0].message).toBe(text);
+			expect(discarded[0].cause).toBe(refusal);
+			expect(commits).toBe(0);
+			expect(settled.rejected).toBe(true);
+			expect(settled.error).toBe(refusal);
+			expect(loop.mock.calls).toHaveLength(1);
+		},
+	);
+
+	it.each(refusalDisplayRows().slice(1))(
+		"retains an ordinary %s aside failure without a refusal fallback",
+		async (_, failure) => {
+			// The ready aside was drained from its source; its discard hook is the route that gives it back.
+			const source: AgentMessage[] = [];
+			const drained = createUserMessage("ready before an ordinary thunk error");
+			const aside = Object.assign(drained, {
+				[ASIDE_MESSAGE_DISCARD]: () => {
+					source.push(drained);
+				},
+			});
+			const loop = startLoop({
+				responses: [DONE],
+				getAsideMessages: async () => [
+					aside,
+					() => {
+						throw failure;
+					},
+				],
+			});
+			const settled = await settleOutcome(Array.fromAsync(loop.stream));
+
+			expect(settled.rejected).toBe(true);
+			// Converting an unprintable failure never throws, so the failure itself ends the run, not a refusal, and the
+			// ready aside is discarded like any aside the failure strands: back to its source once, nothing lost.
+			expect(settled.error).toBe(failure);
+			expect(source).toHaveLength(1);
+			expect(source[0]).toBe(drained);
+			expect(loop.mock.calls).toHaveLength(1);
+		},
+	);
 });

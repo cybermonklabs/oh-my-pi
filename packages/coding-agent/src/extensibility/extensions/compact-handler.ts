@@ -17,8 +17,11 @@ export async function runExtensionCompact(
 	instructionsOrOptions: string | CompactOptions | undefined,
 ): Promise<void> {
 	const instructions = typeof instructionsOrOptions === "string" ? instructionsOrOptions : undefined;
+	// An extension's compaction is never an explicit host request.
 	const options =
-		instructionsOrOptions && typeof instructionsOrOptions === "object" ? instructionsOrOptions : undefined;
+		instructionsOrOptions && typeof instructionsOrOptions === "object"
+			? { ...instructionsOrOptions, origin: undefined }
+			: undefined;
 	await session.compact(instructions, options);
 }
 

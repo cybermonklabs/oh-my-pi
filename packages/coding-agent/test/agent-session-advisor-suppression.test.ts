@@ -4,7 +4,7 @@
  * so they re-enter context when the user resumes. Internal (non-user) aborts keep
  * the prior behavior — advisor advice stays in the auto-continue path.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import {
@@ -19,10 +19,12 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Snowflake, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
+import { refuseFirstPreparation } from "../../agent/test/helpers";
+import { hold, recordedUserMessages, requestsCarrying } from "./helpers/queued-message-fixtures";
 
 const ADVISOR_TYPE = "advisor";
 const BACKGROUND_TYPE = "test-background";
@@ -124,6 +126,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			await session?.dispose();
 		} finally {
 			for (const authStorage of authStorages.splice(0)) authStorage.close();
+			vi.restoreAllMocks();
 		}
 	});
 
@@ -145,6 +148,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 				getApiKey: () => "test-key",
 				initialState: { model: MODEL, systemPrompt: ["Test"], tools: opts.tools ?? [] },
 				streamFn: mock.stream,
+				convertToLlm,
 			}),
 			sessionManager,
 			settings,
@@ -728,5 +732,309 @@ describe("AgentSession advisor auto-resume suppression", () => {
 
 		expect(mock.calls).toHaveLength(2);
 		expect(session.agent.state.messages.at(-1)?.role).toBe("assistant");
+	});
+
+	// The unrelated wake is automatic: while the refusal's hold stands it starts no run, so neither the advisor's note
+	// nor the refused steering reaches the model until the next explicit request carries both, once.
+	it.each(["streaming delivery", "queued custom message", "custom prompt"] as const)(
+		"delivers real advisor input through %s during an unrelated wake without releasing refused steering",
+		async route => {
+			const advice = hold();
+			const routed = Promise.withResolvers<void>();
+			const retained = "refused steering task";
+			const { session, mock, advisorMock } = await createSession({
+				mock: {
+					responses: [{ content: ["seeded"] }],
+					handler: { content: ["answered"] },
+				},
+				advisor: {
+					responses: [
+						async () => {
+							await advice.wait();
+							return { content: [adviseCall("actual advisor note", "concern")] };
+						},
+					],
+					handler: () => SILENT,
+				},
+				settings: { "advisor.syncBacklog": "off", "advisor.immuneTurns": 0 },
+			});
+			await session.prompt("seed");
+			refuseFirstPreparation(session.agent, new RangeError("steering preparation refused"));
+			await session.steer(retained, undefined, { origin: "outside" });
+			await session.waitForIdle();
+			expect(session.agent.hasDeliverableQueuedMessages()).toBe(false);
+			const callsBeforeWake = mock.calls.length;
+			await session.sendCustomMessage(
+				{
+					customType: "unrelated-wake",
+					content: "background wake",
+					display: false,
+					attribution: "agent",
+				},
+				{ triggerTurn: true },
+			);
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(callsBeforeWake);
+
+			const send = session.sendCustomMessage.bind(session);
+			vi.spyOn(session, "sendCustomMessage").mockImplementation(async (message, options) => {
+				if (typeof message === "string" || message.customType !== ADVISOR_TYPE) return send(message, options);
+				if (message.content === undefined) throw new Error("advisor message content missing");
+				// The payload comes from the real advisor's advise tool, not a hand-built test card.
+				const result =
+					route === "streaming delivery"
+						? await send(message, options)
+						: await session.promptCustomMessage(
+								{
+									customType: message.customType,
+									content: message.content,
+									display: message.display ?? false,
+									details: message.details,
+									attribution: message.attribution,
+								},
+								{ streamingBehavior: "steer" },
+							);
+				routed.resolve();
+				return result;
+			});
+			expect(session.setAdvisorEnabled(true)).toBe(true);
+			const reviewing = session.getAdvisorAgent()!.prompt("review this unrelated wake");
+			await advice.reached;
+			advice.release();
+			await reviewing;
+			await routed.promise;
+			await session.waitForIdle();
+
+			expect(mock.calls).toHaveLength(callsBeforeWake);
+			expect(advisorMock?.calls.length).toBeGreaterThan(0);
+			expect(recordedUserMessages(session.messages, retained)).toBe(0);
+			expect(session.agent.hasQueuedMessages()).toBe(true);
+			expect(session.agent.hasDeliverableQueuedMessages()).toBe(false);
+			session.setAdvisorEnabled(false);
+			await session.followUp("explicit release", undefined, { origin: "outside" });
+			await session.waitForIdle();
+			const released = JSON.stringify(mock.calls.at(-1)?.context.messages ?? []);
+			const at = released.indexOf("explicit release");
+			expect(
+				["actual advisor note", retained].map(text => ({
+					text,
+					count: released.split(text).length - 1,
+					behind: released.indexOf(text) > at,
+				})),
+			).toEqual([
+				{ text: "actual advisor note", count: 1, behind: true },
+				{ text: retained, count: 1, behind: true },
+			]);
+			expect(recordedUserMessages(session.messages, retained)).toBe(1);
+			expect(customMessages(session, ADVISOR_TYPE)).toHaveLength(1);
+			expect(session.agent.hasQueuedMessages()).toBe(false);
+		},
+	);
+
+	// While the refusal's hold stands, eligible queued input and the later background completion are automatic: they
+	// are held, and the explicit release carries them.
+	it.each([
+		{ name: "only withheld input", eligible: false },
+		{ name: "eligible input as well", eligible: true },
+	])("idle Esc distinguishes withheld custody from eligible work: $name", async ({ eligible }) => {
+		const retained = "withheld idle input";
+		const { session, mock } = await createSession({
+			mock: { handler: { content: ["answered"] } },
+		});
+		await session.prompt("seed");
+		refuseFirstPreparation(session.agent, new RangeError("preparation refused"));
+		await session.followUp(retained, undefined, { origin: "outside" });
+		await session.waitForIdle();
+		let background: Promise<unknown> | undefined;
+		await session.withQueueDrainPaused(async () => {
+			if (eligible)
+				session.agent.replaceQueue("followUp", [
+					{ role: "user", content: "eligible idle input", timestamp: Date.now() },
+					...session.agent.peekFollowUpQueue(),
+				]);
+			expect(session.agent.hasQueuedMessages()).toBe(true);
+			expect(session.agent.hasDeliverableQueuedMessages()).toBe(eligible);
+			await session.abort({ reason: USER_INTERRUPT_LABEL });
+			background = session.yieldQueue.enqueueWithReceipt(BACKGROUND_TYPE, "later background completion");
+			await session.waitForIdle();
+		});
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(1);
+		expect(recordedUserMessages(session.messages, retained)).toBe(0);
+		expect(customMessages(session, BACKGROUND_TYPE)).toHaveLength(0);
+		await session.followUp("explicit release", undefined, { origin: "outside" });
+		await session.waitForIdle();
+		await background;
+		expect(customMessages(session, BACKGROUND_TYPE)).toHaveLength(1);
+		expect(recordedUserMessages(session.messages, retained)).toBe(1);
+		if (eligible) expect(recordedUserMessages(session.messages, "eligible idle input")).toBe(1);
+		expect(session.agent.hasQueuedMessages()).toBe(false);
+	});
+
+	it.each([
+		{ name: "only withheld input", eligible: false },
+		{ name: "eligible input as well", eligible: true },
+	])("classifies late advisor concerns using delivery eligibility: $name", async ({ eligible }) => {
+		const retained = "withheld advisor input";
+		const { session, mock, persisted } = await completedAdvisorSession("concern", {
+			"advisor.continueSeverity": "blocker",
+			"advisor.syncBacklog": "off",
+		});
+		await session.prompt("seed");
+		refuseFirstPreparation(session.agent, new RangeError("preparation refused"));
+		await session.followUp(retained, undefined, { origin: "outside" });
+		await session.waitForIdle();
+		await session.withQueueDrainPaused(async () => {
+			if (eligible)
+				session.agent.replaceQueue("followUp", [
+					{ role: "user", content: "eligible advisor input", timestamp: Date.now() },
+					...session.agent.peekFollowUpQueue(),
+				]);
+			expect(session.agent.hasQueuedMessages()).toBe(true);
+			expect(session.agent.hasDeliverableQueuedMessages()).toBe(eligible);
+			expect(session.setAdvisorEnabled(true)).toBe(true);
+			await session.getAdvisorAgent()!.prompt("review the completed answer");
+			await session.waitForIdle();
+		});
+		await session.waitForIdle();
+
+		// The eligible input is automatic: the refusal's hold keeps it, and the advisor's concern, out of any request.
+		expect(mock.calls).toHaveLength(1);
+		expect(persisted).toEqual([expect.stringContaining("Fixture verdict confirmed")]);
+		expect(recordedUserMessages(session.messages, retained)).toBe(0);
+		if (eligible) expect(recordedUserMessages(session.messages, "eligible advisor input")).toBe(0);
+		session.setAdvisorEnabled(false);
+		await session.followUp("explicit release", undefined, { origin: "outside" });
+		await session.waitForIdle();
+		expect(recordedUserMessages(session.messages, retained)).toBe(1);
+		if (eligible) {
+			const released = JSON.stringify(mock.calls.at(-1)?.context.messages ?? []);
+			expect(released.split("eligible advisor input").length - 1).toBe(1);
+			expect(released.indexOf("eligible advisor input")).toBeGreaterThan(released.indexOf("explicit release"));
+			expect(recordedUserMessages(session.messages, "eligible advisor input")).toBe(1);
+		}
+		expect(session.agent.hasQueuedMessages()).toBe(false);
+	});
+
+	// Failure mode: a next-turn item that stays held after its hold ended counts as queued work, so an advisor note
+	// against the primary's final answer is routed as if work waited: one at `advisor.continueSeverity` wakes nothing
+	// and one below it wakes the primary. While the hold stands, its gate keeps the wake from starting a run.
+	it.each([
+		{
+			name: "a note at continueSeverity wakes the primary once the hold ended",
+			severity: "nit",
+			continueSeverity: "nit",
+			holdStands: false,
+			wakes: true,
+		},
+		{
+			name: "a note below continueSeverity stays a card once the hold ended",
+			severity: "concern",
+			continueSeverity: "blocker",
+			holdStands: false,
+			wakes: false,
+		},
+		{
+			name: "a note at continueSeverity starts no run while the hold stands",
+			severity: "nit",
+			continueSeverity: "nit",
+			holdStands: true,
+			wakes: false,
+		},
+	] as const)("routes an advisor note beside a held next-turn item: $name", async row => {
+		const note = "Advisor note on the final answer";
+		const heldContext = "next-turn context a refusal holds";
+		let kept: Promise<boolean> | undefined;
+		const keepContext = () => {
+			kept = session.promptCustomMessage({ customType: "held-next-turn", content: heldContext, display: false });
+		};
+		const { mock, persisted } = await createSession({
+			mock: {
+				responses: [
+					{ content: ["EXACT VERDICT"], stopReason: "stop" },
+					() => {
+						// The release's request already took the held input it carries, and until the provider accepts it the
+						// refusal still holds input without authority: this context stays held after the hold ends.
+						keepContext();
+						return { content: ["released answer"], stopReason: "stop" };
+					},
+				],
+				handler: { content: ["acted on the advice"], stopReason: "stop" },
+			},
+			advisor: { responses: [{ content: [adviseCall(note, row.severity)] }], handler: () => SILENT },
+			settings: { "advisor.continueSeverity": row.continueSeverity, "advisor.syncBacklog": "off" },
+		});
+		await session.prompt("seed");
+		refuseFirstPreparation(session.agent, new RangeError("preparation refused"));
+		await session.followUp("withheld follow-up", undefined, { origin: "outside" });
+		await session.waitForIdle();
+		if (row.holdStands) keepContext();
+		else {
+			await session.followUp("explicit release", undefined, { origin: "outside" });
+			await session.waitForIdle();
+			expect(recordedUserMessages(session.messages, "withheld follow-up")).toBe(1);
+		}
+		expect(await kept).toBe(false);
+		const sent = mock.calls.map(call => call.context);
+		expect(requestsCarrying(sent, heldContext)).toBe(0);
+
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		await session.getAdvisorAgent()!.prompt("review the final answer");
+		await session.waitForIdle();
+
+		const after = mock.calls.slice(sent.length).map(call => call.context);
+		expect({ requests: after.length, carrying: requestsCarrying(after, note) }).toEqual(
+			row.wakes ? { requests: 1, carrying: 1 } : { requests: 0, carrying: 0 },
+		);
+		expect(persisted.some(card => card.includes(note))).toBe(!row.holdStands);
+	});
+
+	// Failure mode: an advisor review is a model call; the advisor reviews the work of a run whose next request was
+	// refused, after the refusal, although nobody asked for another request.
+	it("starts no advisor review while the primary's last run stands refused, until the next explicit request", async () => {
+		const noopTool: AgentTool = {
+			name: "noop",
+			label: "Noop",
+			description: "Does nothing",
+			parameters: type({}),
+			execute: async () => ({ content: [{ type: "text" as const, text: "done" }] }),
+		};
+		const { session, mock, advisorMock } = await createSession({
+			mock: {
+				responses: [
+					{ content: [{ type: "toolCall", id: "call_noop", name: "noop", arguments: {} }], stopReason: "toolUse" },
+					{ content: ["answered after the refusal"], stopReason: "stop" },
+				],
+			},
+			advisor: {
+				responses: [{ content: [adviseCall("Review of the tool call", "nit")] }],
+				handler: () => SILENT,
+			},
+			tools: [noopTool],
+			settings: { "advisor.syncBacklog": "off", "advisor.immuneTurns": 0 },
+		});
+		let modelCalls = 0;
+		session.agent.addBeforeModelCallHook(async (_signal, _context, onRefusal) => {
+			// The run's request after its tool call is refused.
+			if (++modelCalls !== 2) return;
+			const refusal = new RangeError("refused before the request");
+			onRefusal?.(refusal);
+			throw refusal;
+		});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+
+		await session.prompt("first request", { origin: "outside" });
+		await session.waitForIdle();
+		await session.waitForAdvisorCatchup(500);
+		expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", errorDispatchRefused: true });
+		expect(mock.calls).toHaveLength(1);
+		expect(advisorMock?.calls).toHaveLength(0);
+
+		await session.prompt("next request", { origin: "outside" });
+		await session.waitForIdle();
+		await session.waitForAdvisorCatchup(1000);
+		expect(mock.calls).toHaveLength(2);
+		expect(advisorMock?.calls.length).toBeGreaterThan(0);
 	});
 });

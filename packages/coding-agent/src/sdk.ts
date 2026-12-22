@@ -227,6 +227,12 @@ import {
 	recallsIntoConversation,
 	withoutDeliveredRecall,
 } from "./memory-backend/recall-entry";
+import {
+	type AdvisorMemoryBuild,
+	isPublishedMemoryCurrent,
+	memoryContentDigest,
+	memoryPublicationStamp,
+} from "./memory-backend/publication";
 import { cfgMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import { shutdownMnemopiEmbedClient } from "./mnemopi/embed-client";
@@ -253,6 +259,7 @@ import {
 } from "./secrets";
 import {
 	AgentSession,
+	type AutolearnCaptureHold,
 	type InitialRetryFallbackState,
 	MCP_DISCOVERY_TURN_WAIT_MS,
 	type PlanYolo,
@@ -2030,11 +2037,14 @@ function skillMutationFromDetails(
 	return { name, action };
 }
 
-/** Build a private capture runner over a detached message snapshot and provider session. */
+/**
+ * Build a private capture runner over a detached message snapshot and provider session. A session's capture passes
+ * the session's refusal `hold` ({@link AgentSession.runAutolearnCapture}).
+ */
 export function createAutoLearnCaptureRunner(
 	options: AutoLearnCaptureRunnerOptions,
-): (content: string, signal?: AbortSignal) => Promise<void> {
-	return async (content, signal) => {
+): (content: string, signal?: AbortSignal, hold?: AutolearnCaptureHold) => Promise<void> {
+	return async (content, signal, hold) => {
 		const captureTools = options.captureTools();
 		if (captureTools.length === 0 || signal?.aborted) return;
 		// One snapshot of the source turn before any await: the primary keeps running while a capture is built.
@@ -2063,7 +2073,7 @@ export function createAutoLearnCaptureRunner(
 		const stripInheritedReasoning =
 			captureModel.api === "openai-responses" ||
 			(captureModel.api === "openrouter" && $env.PI_OPENROUTER_RESPONSES !== "0");
-		const captureMessages = sourceMessages.map((message): AgentMessage => {
+		const captureMessages = (hold?.sendable(sourceMessages) ?? sourceMessages).map((message): AgentMessage => {
 			if (message.role === "assistant") {
 				let content = message.content;
 				if (
@@ -2111,6 +2121,7 @@ export function createAutoLearnCaptureRunner(
 			onPayload: options.onPayload,
 			onResponse: options.onResponse,
 		});
+		if (hold) captureAgent.addBeforeModelCall(hold.beforeModelCall);
 		captureAgent.setMetadataResolver(provider => options.sourceAgent.metadataForProvider(provider));
 		// The capture runs detached from the primary session, so its tool cards never reach the UI.
 		// Forward a successful skill mutation to the host so an automatic mint stays visible.
@@ -3130,6 +3141,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			get agentActionsScope() {
 				return session?.agentActionsScope;
 			},
+			sideRequestHeld: () => session?.sideRequestHeld() === true,
 			isToolActive: name => activeToolNames.has(name),
 			setActiveToolNames,
 			toolRegistry,
@@ -4982,11 +4994,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The settings the requests read: the live ones, or while a held settings change keeps the bound prompt, the
 		// ones it was sent with.
 		const requestSettings = (): Settings => (hasSession ? session.requestSettings : settings);
-		// Latest memory backend instructions rendered for advisor system prompts.
-		// Populated by the initial rebuildSystemPrompt below (before the session is
-		// constructed) and refreshed on every later rebuild via
-		// `setAdvisorMemoryPrompt`.
-		let advisorMemoryPrompt: string | undefined;
 		// The process agent dir uses the process-wide store; a session rooted in
 		// another agent dir keeps its own, closed when the session is disposed.
 		// Either opens only when a hint is first looked up, so a session that
@@ -5036,13 +5043,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (!own || own.size === 0) return hosted;
 			return new Map([...own, ...hosted].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
 		};
+		const memoryOwner = { sessionManager };
 		const renderSystemPrompt: SystemPromptRebuilder = async (
 			toolNames,
 			tools,
 			toolCommands,
 			listedSkills,
 			promptModel,
-		): Promise<BuildSystemPromptResult & { pruneToolDescriptions: boolean; intentTracing: boolean }> => {
+		): Promise<
+			BuildSystemPromptResult & {
+				pruneToolDescriptions: boolean;
+				intentTracing: boolean;
+				advisorMemory: AdvisorMemoryBuild;
+			}
+		> => {
 			// The model this build renders for, read before the first await (`SessionTools` passes the one it records
 			// the prompt as rendered for): the Model line, the template, the delegation wording, the tool dialect and the
 			// inline-descriptor decision are all that model's, whichever model serves once the awaits below end.
@@ -5116,6 +5130,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			}
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
+			const memoryStamp = memoryPublicationStamp(memoryOwner);
 			const backendInstructions = memoryBackend
 				? await memoryBackend.buildDeveloperInstructions(agentDir, sessionManager.getCwd(), settings, session, {
 						taskDepth,
@@ -5124,9 +5139,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: undefined;
 			// Advisors get the backend's memory block (sharpshooter decisions, mnemopi/
 			// hindsight instructions) wrapped as shared background knowledge; the
-			// tool-availability caveat lives in the wrapper template.
-			advisorMemoryPrompt = formatAdvisorMemoryPrompt(backendInstructions);
-			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
+			// tool-availability caveat lives in the wrapper template. It goes out with
+			// this build's commit, never for a build the session refuses or keeps out.
+			const advisorMemory = {
+				prompt: isPublishedMemoryCurrent(memoryOwner, memoryStamp)
+					? formatAdvisorMemoryPrompt(backendInstructions)
+					: undefined,
+				stamp: memoryStamp,
+				digest: memoryContentDigest(backendInstructions),
+			};
 			const inlineToolDescriptors = resolveInlineToolDescriptors(renderSettings, renderModel);
 			// Report the request switches with the build, rather than mutating the agent while rendering a candidate.
 			// SessionTools applies them only when that prompt commits; a held rebuild keeps the bound prompt's switches.
@@ -5167,6 +5188,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					toolCommandCatalogNames: handedToolCommandCatalogNames(blocks),
 					pruneToolDescriptions: options.systemPromptRequestSwitches?.pruneToolDescriptions ?? false,
 					intentTracing: options.systemPromptRequestSwitches?.intentTracing ?? intentTracing,
+					advisorMemory,
 				};
 			}
 			// Advisors keep the recall; the prompt leaves out the one the conversation carries itself, on every branch:
@@ -5377,6 +5399,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					systemPrompt: withRecallBlock(defaultPrompt.systemPrompt),
 					pruneToolDescriptions: defaultPrompt.inlinedToolInventory !== undefined,
 					intentTracing,
+					advisorMemory,
 				};
 			}
 			const catalogBlock =
@@ -5410,6 +5433,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				inlinedToolInventory: carriesInventory ? inventory : undefined,
 				pruneToolDescriptions: captured?.pruneToolDescriptions ?? carriesInventory,
 				intentTracing: captured?.intentTracing ?? intentTracing,
+				advisorMemory,
 			};
 		};
 		// Each build reports every setting it read, with the value it read: a bound prompt holds a change of any of
@@ -5607,6 +5631,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			settingsRead: baseSettingsRead,
 			pruneToolDescriptions,
 			intentTracing,
+			advisorMemory,
 		} = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
@@ -5999,13 +6024,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequest = undefined;
+				// A refusal here comes before the stream installs its refusal callback: the capture records it first.
+				const memoryReady = session.capturePublishedMemoryRequest(
+					streamOptions?.signal,
+					streamOptions?.onDispatchRefusal,
+				);
 				options.assertDispatchModel?.(streamModel);
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
 				const refusal = currentCostGate()?.check();
 				if (refusal) {
 					session.reportCostCapRefusal(refusal);
-					return Promise.reject(new CostCapError(refusal));
+					const error = new CostCapError(refusal);
+					streamOptions?.onDispatchRefusal?.(error);
+					return Promise.reject(error);
 				}
 				if (notifyFirstChatDispatch) {
 					const cb = notifyFirstChatDispatch;
@@ -6031,6 +6063,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					omitDemotedReasoning: session?.omitsDemotedReasoning(streamModel) || streamOptions?.omitDemotedReasoning,
 					// The warmer's tool-choice rule reads the model the request goes out as in this format.
 					kimiApiFormat: resolveKimiApiFormat(settings, streamOptions?.kimiApiFormat),
+					// The memory check admits first, then the loop's own admission.
+					beforeDispatch: () => {
+						memoryReady();
+						streamOptions?.beforeDispatch?.();
+					},
 				};
 				const request = {
 					provider: streamModel.provider,
@@ -6039,7 +6076,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				};
 				mainRequest = request;
 				mainRequestImagePlaceholder = convertedImagePlaceholder;
-				const loopHold = merged.beforeDispatch;
+				const loopHold = merged.dispatchHold;
 				const markDispatched = () => {
 					loopHold?.onDispatch?.();
 					request.dispatched = true;
@@ -6047,13 +6084,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					session.markPrimaryCallDispatched();
 					session.recordDispatchedSystemPrompt(streamModel, context);
 				};
-				const beforeDispatch = loopHold
+				const dispatchHold = loopHold
 					? Object.assign(() => loopHold(), { isClosed: loopHold.isClosed, onDispatch: markDispatched })
 					: Object.assign(() => {}, { onDispatch: markDispatched });
 				const openAIResponsesPrefix = session.openAIResponsesPrefix(streamModel, context);
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
-					beforeDispatch,
+					dispatchHold,
 					openAIResponsesPrefix,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 				});
@@ -6451,7 +6488,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			cyberPolicyClosure: options.cyberPolicyClosure,
 			advisorWatchdogPrompt,
 			advisorContextPrompt,
-			advisorMemoryPrompt,
+			advisorMemoryPrompt: advisorMemory?.prompt,
+			memoryPublication: advisorMemory?.stamp,
+			memoryDigest: advisorMemory?.digest,
 			advisorSharedInstructions: discoveredAdvisors.sharedInstructions,
 			advisorSharedMaxNotesPerUpdate: discoveredAdvisors.sharedMaxNotesPerUpdate,
 			advisorConfigs: discoveredAdvisors.advisors,
@@ -7285,7 +7324,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							providerSessionState: session.providerSessionState,
 							captureResponseHeaders: extensionRunner.hasHandlers("after_provider_response"),
 							serviceTier,
-							beforeDispatch: codexPrewarmHold,
+							dispatchHold: codexPrewarmHold,
 						});
 					} catch (error) {
 						const errorMessage = error instanceof Error ? error.message : String(error);
@@ -7511,7 +7550,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				new AutoLearnController({
 					session,
 					settings,
-					capture: content => session.runAutolearnCapture(signal => runAutoLearnCapture(content, signal)),
+					capture: content =>
+						session.runAutolearnCapture((signal, hold) => runAutoLearnCapture(content, signal, hold)),
 				});
 			}
 		}

@@ -238,7 +238,7 @@ describe("a gateway request that waits past its token's life", () => {
 					"peer",
 					resolved => accounts.push(resolveGatewayAccount(resolved)),
 				),
-				beforeDispatch: gate.hold,
+				dispatchHold: gate.hold,
 				fetch: provider(wire),
 			}).result();
 			for (let turn = 0; turn < 10; turn++) await nextTurn();

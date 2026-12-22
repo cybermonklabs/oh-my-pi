@@ -85,6 +85,7 @@ export function fakePrintSession(overrides: Record<string, unknown> = {}, reply?
 		},
 		setTextOutputCommitted: () => {},
 		disableStopTimeTodoReminders: () => {},
+		setPromptDropped: () => {},
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForIdle: async () => {},

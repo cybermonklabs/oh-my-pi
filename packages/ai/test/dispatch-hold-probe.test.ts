@@ -101,7 +101,7 @@ describe("dispatch hold probe", () => {
 				return new Response("{}", { status: 200 });
 			}) satisfies FetchImpl;
 
-			const sent = transportFetch(model(), base, hold)(ENDPOINT, { method: "POST" });
+			const sent = transportFetch(model(), base, undefined, hold)(ENDPOINT, { method: "POST" });
 			if (await heldForATurn(sent)) {
 				heldAt.push(depth);
 				gate.open();
@@ -133,8 +133,8 @@ describe("dispatch hold probe", () => {
 				if (calls === closeOnCall) gate.close();
 			};
 			const passThrough: TransportWrapper = inner => inner;
-			const first = transportFetch(model(), base, gate.hold, passThrough);
-			const fetch = transportFetch(model(), first, later, inner => inner);
+			const first = transportFetch(model(), base, undefined, gate.hold, passThrough);
+			const fetch = transportFetch(model(), first, undefined, later, inner => inner);
 
 			const sent = fetch(ENDPOINT, { method: "POST" });
 			if (await heldForATurn(sent)) {
@@ -166,12 +166,12 @@ describe("dispatch hold probe", () => {
 				armed = false;
 				afterMicrotasks(depth, () => {
 					events.push("joined");
-					transportFetch(model(), live, () => {
+					transportFetch(model(), live, undefined, () => {
 						events.push("late");
 					});
 				});
 			};
-			const live = transportFetch(model(), base, first, inner => inner);
+			const live = transportFetch(model(), base, undefined, first, inner => inner);
 
 			await live(ENDPOINT, { method: "POST" });
 			await loopTurn();
@@ -225,7 +225,7 @@ describe("dispatch hold probe", () => {
 			calls.push("request");
 			return new Response("{}", { status: 200 });
 		}) satisfies FetchImpl;
-		const fetch = transportFetch(model(), transportFetch(model(), base, first), async () => {
+		const fetch = transportFetch(model(), transportFetch(model(), base, undefined, first), undefined, async () => {
 			calls.push("second");
 			await loopTurn();
 		});
@@ -440,7 +440,7 @@ describe("unheld transport", () => {
 			calls.push("request");
 			return new Response("{}", { status: 200 });
 		}) satisfies FetchImpl;
-		const observed = transportFetch(model(), base, undefined, wrap);
+		const observed = transportFetch(model(), base, undefined, undefined, wrap);
 		await observed(ENDPOINT, { method: "POST" });
 		await expect(observed(ENDPOINT, { method: "POST" })).rejects.toThrow("attempt budget spent");
 
@@ -475,7 +475,7 @@ describe("actual inference dispatch observation", () => {
 			events.push("send");
 			return response;
 		};
-		const received = await transportFetch(model(), base, hold)(ENDPOINT, { method: "POST" });
+		const received = await transportFetch(model(), base, undefined, hold)(ENDPOINT, { method: "POST" });
 		expect(events).toEqual(["send", "observed"]);
 		expect(received).toBe(response);
 		expect(received.status).toBe(503);
@@ -496,7 +496,7 @@ describe("actual inference dispatch observation", () => {
 			return new Response();
 		};
 		await expect(
-			transportFetch(model(), base, hold)(ENDPOINT, { method: "POST", signal: abort.signal }),
+			transportFetch(model(), base, undefined, hold)(ENDPOINT, { method: "POST", signal: abort.signal }),
 		).rejects.toBe(reason);
 		expect({ sent, observed }).toEqual({ sent: 0, observed: 0 });
 	});
@@ -519,7 +519,7 @@ describe("actual inference dispatch observation", () => {
 			sent++;
 			return new Response();
 		};
-		const pending = transportFetch(model(), base, hold)(ENDPOINT, { method: "POST" });
+		const pending = transportFetch(model(), base, undefined, hold)(ENDPOINT, { method: "POST" });
 		try {
 			expect(await heldForATurn(pending)).toBe(true);
 			expect({ sent, observed }).toEqual({ sent: 0, observed: 0 });
@@ -538,12 +538,14 @@ describe("actual inference dispatch observation", () => {
 		const sync: FetchImpl = () => {
 			throw failure;
 		};
-		await expect(transportFetch(model(), sync, hold)(ENDPOINT, { method: "POST" })).rejects.toBe(failure);
+		await expect(transportFetch(model(), sync, undefined, hold)(ENDPOINT, { method: "POST" })).rejects.toBe(failure);
 		expect(observed).toBe(0);
 		const asyncFailure: FetchImpl = async () => {
 			throw failure;
 		};
-		await expect(transportFetch(model(), asyncFailure, hold)(ENDPOINT, { method: "POST" })).rejects.toBe(failure);
+		await expect(transportFetch(model(), asyncFailure, undefined, hold)(ENDPOINT, { method: "POST" })).rejects.toBe(
+			failure,
+		);
 		expect(observed).toBe(1);
 	});
 
@@ -556,7 +558,7 @@ describe("actual inference dispatch observation", () => {
 		};
 		const response = new Response("ok", { status: 200 });
 		const base: FetchImpl = async () => response;
-		expect(await transportFetch(model(), base, hold)(ENDPOINT, { method: "POST" })).toBe(response);
+		expect(await transportFetch(model(), base, undefined, hold)(ENDPOINT, { method: "POST" })).toBe(response);
 		expect(observed).toBe(1);
 	});
 
@@ -568,7 +570,7 @@ describe("actual inference dispatch observation", () => {
 		first.onDispatch = notify;
 		second.onDispatch = notify;
 		const base: FetchImpl = async () => new Response();
-		const fetch = transportFetch(model(), transportFetch(model(), base, first), second);
+		const fetch = transportFetch(model(), transportFetch(model(), base, undefined, first), undefined, second);
 		await fetch(ENDPOINT, { method: "POST" });
 		expect(observed).toBe(1);
 	});
@@ -585,7 +587,7 @@ describe("actual inference dispatch observation", () => {
 			calls.push("send");
 			return new Response();
 		};
-		const fetch = transportFetch(model(), base, hold, inner => {
+		const fetch = transportFetch(model(), base, undefined, hold, inner => {
 			builds++;
 			return (input, init) => {
 				calls.push("wrap");
@@ -593,7 +595,7 @@ describe("actual inference dispatch observation", () => {
 			};
 		});
 		const setup = withoutDispatchObservation(fetch);
-		transportFetch(model(), fetch, () => {
+		transportFetch(model(), fetch, undefined, () => {
 			calls.push("late");
 		});
 		await setup(ENDPOINT, { method: "POST" });
@@ -615,7 +617,7 @@ describe("actual inference dispatch observation", () => {
 			calls.push("send");
 			return new Response();
 		};
-		const fetch = transportFetch(model(), base, gate.hold, inner => (input, init) => {
+		const fetch = transportFetch(model(), base, undefined, gate.hold, inner => (input, init) => {
 			calls.push("wrap");
 			return inner(input, init);
 		});

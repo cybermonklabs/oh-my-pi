@@ -31,6 +31,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { AnySetting } from "../config/registry";
 import type { Settings } from "../config/settings";
+import type { MemoryPublicationStamp } from "../memory-backend/publication";
 import type { ThinkingLevelCeiling } from "../thinking/levels";
 import type { SkillsSettings } from "../extensibility/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
@@ -575,6 +576,13 @@ export interface AgentSessionConfig {
 	advisorContextPrompt?: string;
 	/** Memory backend developer instructions rendered for advisor sessions. */
 	advisorMemoryPrompt?: string;
+	/** @internal Clear generation read before the SDK's first memory instruction read; set by `createAgentSession`. */
+	memoryPublication?: MemoryPublicationStamp;
+	/**
+	 * @internal Digest of the memory block the SDK's first build embeds (`memoryContentDigest`); a persisted head is
+	 * reused only when it embeds the same memory. Set by `createAgentSession`.
+	 */
+	memoryDigest?: string;
 	/** Advisors discovered from WATCHDOG.yml. */
 	advisorConfigs?: AdvisorConfig[];
 	/** Config problems collected during WATCHDOG.yml discovery. */
@@ -605,12 +613,13 @@ export interface AgentSessionConfig {
 }
 
 /**
- * Where a piece of input came from, set only where it crosses the session's outer boundary.
- * `"outside"`: a person, or the harness or an RPC client on their behalf (typed input, an RPC
- * prompt, steer, follow-up or skill command, the CLI's initial message, the `.`/`c` continue, an
- * extension relaying a person's turn). Anything else, unset included, came from inside the session:
- * its extensions, loops, job results, queued drains, other agents. No input of either kind ends a
- * route's cooldown or the cyber-policy hold: each ends at its deadline.
+ * Where input came from, set where it crosses the session's outer boundary. `"outside"` means a person, a harness or
+ * RPC client acting for them, or an extension relaying their request. `"inside"` means extensions, loops, job results,
+ * queued drains and other agents. Origin does not change attribution or user-turn accounting, and no input of either
+ * kind ends a route's cooldown or the cyber-policy hold: each ends at its deadline. After a run whose request was
+ * refused, only outside input (or a command the user runs, while it runs) starts a model call: a person's prompt, steer
+ * or follow-up carries the input the refusal held back once, while outside input relayed through the extension send API
+ * starts a run of its own. Input without an origin is automatic and waits.
  */
 export type InputOrigin = "outside" | "inside";
 
@@ -625,15 +634,12 @@ export interface QueuedInputAdmission {
 	/** Stop tracking admission. Transfer staged effects only if the input entered the queue. */
 	finish(admitted?: boolean): void;
 }
-
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
 	/** The submitted document. The string input is only its routing projection. */
 	richText?: readonly RichTextPart[];
 	/** Original submission time when the host has already displayed the prompt. */
 	submittedAt?: number;
-	/** Where this prompt came from; see {@link InputOrigin}. Default: inside. */
-	origin?: InputOrigin;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/**
@@ -671,6 +677,14 @@ export interface PromptOptions {
 	synthetic?: boolean;
 	/** Whether this prompt is a deliberate user action. */
 	userInitiated?: boolean;
+	/** Where this input came from; unflagged input is automatic. See {@link InputOrigin}. */
+	origin?: InputOrigin;
+	/**
+	 * @internal A turn the host sends on the session's own behalf (the task executor's assignment to its subagent, an
+	 * omp compress round, a `/schedule` prompt its timer fires). After a refused run it starts a fresh run with its own
+	 * input only; it carries and releases nothing a refused request held back.
+	 */
+	hostTurn?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Caller correlation id recorded as `tag` on the user message this prompt submits (see `sendUserInput`). */
@@ -692,13 +706,15 @@ export interface PromptOptions {
 	 * is routed to an extension command, before its handler runs. Admission is
 	 * not proof that a model call will occur. A prompt dropped, cancelled, or
 	 * failed before admission still only settles through the returned promise.
+	 * Not called for a prompt a refusal hold keeps: that prompt resolves `false`.
 	 */
 	onPromptAdmitted?: () => void;
 	/**
 	 * Called synchronously when this prompt is pushed onto the steer or
-	 * follow-up queue, just before {@link onPromptAdmitted}, with the messages it
-	 * pushed (its hidden companions, then the prompt), so a caller can tell them
-	 * from other queued work. Not called when the prompt starts its own turn or
+	 * follow-up queue, with the messages it pushed (its hidden companions, then
+	 * the prompt), so a caller can tell them from other queued work. Normally
+	 * {@link onPromptAdmitted} follows; a refusal hold queues the prompt and calls
+	 * only this callback. Not called when the prompt starts its own turn or
 	 * is queued as an aside.
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
@@ -725,9 +741,9 @@ export interface IdleSteerOptions {
 }
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
- *  before it reached the agent (an abort or usage preflight denial raced turn
- *  setup), so it was never persisted to the session. A prompt carrying
- *  {@link PromptOptions.followUps} is also reported when its setup throws or the
+ *  before it reached the agent (an abort or a prompt-generation change superseded
+ *  turn setup), so it was never persisted to the session. A prompt carrying
+ *  {@link PromptOptions.followUps} is also reported when its setup throws (as a usage preflight denial does) or the
  *  extension command it ran fails, so the follow-ups are never lost with it. */
 export interface DroppedPrompt {
 	/** Original structured draft, when supplied. */
@@ -749,14 +765,14 @@ export type PromptFollowUp = string | { text: string; richText: readonly RichTex
 export interface FollowUpOptions {
 	/** Structured prompt brought back to the editor on dequeue. */
 	richText?: readonly RichTextPart[];
-	/** Where this follow-up came from; see {@link InputOrigin}. Default: inside. */
-	origin?: InputOrigin;
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Where this input came from; unflagged follow-ups are automatic. See {@link InputOrigin}. */
+	origin?: InputOrigin;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 }
@@ -765,10 +781,10 @@ export interface FollowUpOptions {
 export interface SteerOptions {
 	/** Structured prompt brought back to the editor on dequeue. */
 	richText?: readonly RichTextPart[];
-	/** Where this steer came from; see {@link InputOrigin}. Default: inside. */
-	origin?: InputOrigin;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Where this input came from; unflagged steering is automatic. See {@link InputOrigin}. */
+	origin?: InputOrigin;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 	/**
@@ -808,7 +824,7 @@ export interface SendUserMessageOptions {
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
-	/** Where this message came from; see {@link InputOrigin}. Default: inside. */
+	/** Where this extension message came from; unset input is inside. See {@link InputOrigin}. */
 	origin?: InputOrigin;
 }
 
@@ -978,6 +994,12 @@ export interface EphemeralTurnOptions {
 	servingRouteOnly?: boolean;
 	/** UTF-8 byte cap of the deduped reply (default 4 KiB); `Infinity` keeps a long answer whole. */
 	replyMaxBytes?: number;
+	/**
+	 * `"outside"` marks an explicit host request (`/btw`, `/omfg`). After a refused run no other side turn starts, unless a
+	 * command the user ran asks for it while its handler runs: it rejects before inference, also when the refusal lands
+	 * before it sends. Extension bindings drop it.
+	 */
+	origin?: InputOrigin;
 }
 
 /**

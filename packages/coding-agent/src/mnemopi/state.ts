@@ -270,7 +270,7 @@ export function renderMnemopiInstructions(settings: Settings, subagent: boolean)
 	return prompt.render(mnemopiInstructions, { autoRetain: !subagent && cfgMnemopiAutoRetain.get(settings) });
 }
 
-/** A transcript's recall and retention tracking. */
+/** @internal The outgoing transcript's recall and retention state, restored only when no clear intervened. */
 export interface MnemopiConversationTracking {
 	readonly lastRetainedTurn: number;
 	readonly hasRecalledForFirstTurn: boolean;
@@ -368,14 +368,14 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	}
 
 	resetConversationTracking(): void {
-		this.#recallGeneration++;
-		this.lastRetainedTurn = 0;
-		this.#retentionCursor = undefined;
-		this.hasRecalledForFirstTurn = false;
-		this.lastRecallSnippet = undefined;
+		this.restoreConversationTracking({
+			lastRetainedTurn: 0,
+			hasRecalledForFirstTurn: false,
+			lastRecallSnippet: undefined,
+		});
 	}
 
-	/** What {@link resetConversationTracking} resets, for {@link restoreConversationTracking}. */
+	/** @internal The tracking a failed session switch restores ({@link restoreConversationTracking}). */
 	conversationTracking(): MnemopiConversationTracking {
 		return {
 			lastRetainedTurn: this.lastRetainedTurn,

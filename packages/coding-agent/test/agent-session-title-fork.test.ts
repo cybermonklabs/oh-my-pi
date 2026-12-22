@@ -16,6 +16,7 @@ import {
 	useSessionHarness,
 	useTitlingEnabled,
 } from "./helpers/agent-session-8";
+import { afterQueuedJobs, refusalDisplayRows } from "../../agent/test/helpers";
 
 const harness = useSessionHarness();
 useTitlingEnabled();
@@ -129,6 +130,39 @@ describe("AgentSession auto-titling", () => {
 		expect(target.sessionName).toBe(CARD_TITLE);
 		expect(titleInputs).toEqual(requests.map(input => expect.stringContaining(input)));
 	});
+
+	// Failure mode: the fork failure's debug conversion skips clearing the in-flight marker and the title-model fallback.
+	it.each(refusalDisplayRows())(
+		"uses the title-model fallback after a %s fork context conversion failure",
+		async (_label, failure) => {
+			const { target } = createSession({
+				settings: { "title.icons": "boring" },
+				config: {
+					convertToLlm: async () => {
+						throw failure;
+					},
+				},
+			});
+			const inputs = stubTitleModel("<title>Fallback after failed fork</title>");
+			const forkSettled = Promise.withResolvers<void>();
+			const run = target.runEphemeralTurn.bind(target);
+			vi.spyOn(target, "runEphemeralTurn").mockImplementation(args => {
+				const promise = run(args);
+				void promise.then(
+					() => forkSettled.resolve(),
+					() => forkSettled.resolve(),
+				);
+				return promise;
+			});
+			const titled = nextTitle(target);
+			await target.prompt(FIRST_MESSAGE);
+			await forkSettled.promise;
+			await afterQueuedJobs();
+			expect(inputs, "The failed fork must still start its title-model fallback").toHaveLength(1);
+			await titled;
+			expect(target.sessionName).toBe("Fallback after failed fork");
+		},
+	);
 
 	it("keeps the fork's card when a todo replan lands while the fork is still naming the session", async () => {
 		// The first reply opens with a todo init; its replan refresh ran on the fast title

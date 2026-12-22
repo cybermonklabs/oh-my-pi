@@ -20,7 +20,7 @@
  * A request issued outside an agent loop — a compaction summary, a memory
  * extraction, an edit repair, a judge question — never reaches those two
  * boundaries, so it carries {@link AgentPauseGate.dispatchHold} as its
- * `beforeDispatch` instead, and the provider layer parks it there.
+ * `dispatchHold` instead, and the provider layer parks it there.
  */
 
 import type { DispatchHold } from "@oh-my-pi/pi-ai";
@@ -101,10 +101,11 @@ export class AgentPauseGate {
 	}
 
 	/**
-	 * The `beforeDispatch` hold for a request issued outside an agent loop. It
-	 * parks the request until the gate is released, then runs `next` — the
-	 * caller's own hold — so a caller's check of what changed under the pause
-	 * runs after the wait, not before it. A pause engaged while `next` waits
+	 * The `dispatchHold` for a request issued outside an agent loop. It parks
+	 * the request until the gate is released, then runs `next` — the caller's
+	 * own hold. A check of what changed under the pause is not a hold: it is
+	 * the request's `beforeDispatch` admission, which the transport runs after
+	 * this wait, in the step of the send. A pause engaged while `next` waits
 	 * parks the request again once `next` answers, and `next` runs again after
 	 * that resume too, so the hold settles only when the gate is open as `next`
 	 * answers.
@@ -119,7 +120,7 @@ export class AgentPauseGate {
 	 * hold then rejects with its reason; once it has aborted the hold rejects
 	 * as soon as it is asked, gate open or not. Pass the request's own signal,
 	 * so a cancelled request unparks, or a wider lifetime that includes it (a
-	 * session's), so a request whose owner went away fails instead of
+	 * session's), so a request whose owner went away ends cancelled instead of
 	 * dispatching. `next` itself keeps running when the wait ends this way: it
 	 * is the caller's, and other requests may share it. With the gate open and
 	 * `next` answering at once the hold costs a request no microtask, and a

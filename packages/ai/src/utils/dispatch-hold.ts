@@ -17,11 +17,13 @@ import { raceWithSignal } from "./abort";
  *
  * An indefinite hold is legitimate (`/pause` holds until a human resumes); an
  * indefinite hold after the request was cancelled is not. `signal` therefore
- * ends the wait with the caller's own abort reason, which fails that attempt
- * like any other dispatch error and lets its caller release whatever it holds
- * (a provider in-flight permit, a socket). The hold itself keeps running — it
- * is the caller's shared gate, not this request's — and stays observed, so a
- * later rejection is never unhandled.
+ * ends the wait with the caller's own abort reason, which cancels the request
+ * and lets its caller release whatever it holds (a provider in-flight permit,
+ * a socket). A hold that rejects (its own lifetime ended, for one) cancels the
+ * request too, with an {@link AIError.AbortError}: a hold only waits and never
+ * refuses, so no credential rotation or retry sends the request again. The
+ * hold itself keeps running — it is the caller's shared gate, not this
+ * request's — and stays observed, so a later rejection is never unhandled.
  *
  * It returns once the hold has answered and its probe, if it has one
  * ({@link DispatchHold.isClosed}), reads open, asking the hold again while the
@@ -209,9 +211,17 @@ async function askHold(
 	// The marker only observes the hold; it must not keep a process alive.
 	marker?.unref();
 	try {
-		const pending = hold();
-		const late = observe && pending !== undefined && Bun.peek.status(pending) === "pending";
-		if (pending) await raceWithSignal(pending, signal ?? undefined);
+		let late = false;
+		try {
+			const pending = hold();
+			late = observe && pending !== undefined && Bun.peek.status(pending) === "pending";
+			if (pending) await raceWithSignal(pending, signal ?? undefined);
+		} catch (error) {
+			throwIfAborted(signal);
+			throw new AIError.AbortError("Request cancelled: its dispatch hold ended before it was sent", {
+				cause: error,
+			});
+		}
 		throwIfAborted(signal);
 		return parked ? "parked" : late ? "late" : "now";
 	} finally {

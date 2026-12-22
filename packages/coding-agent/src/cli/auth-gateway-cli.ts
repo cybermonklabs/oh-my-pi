@@ -746,7 +746,7 @@ async function probeOneModel(
 			// Only `omp auth-gateway check --strict` sends this, and that process
 			// never engages `/pause`, so the hold is always open. It is here so no
 			// completion omp issues outside an agent loop goes out unheld.
-			beforeDispatch: agentPauseGate.dispatchHold(attemptSignal),
+			dispatchHold: agentPauseGate.dispatchHold(attemptSignal),
 		},
 	);
 	const latencyMs = Date.now() - start;

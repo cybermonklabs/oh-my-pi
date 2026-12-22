@@ -105,7 +105,10 @@ import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withResolvedHeaders } from "./utils/model-headers";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import {
+	type DispatchRefusalFence,
 	fetchAuthorizedAtWire,
+	rootDispatchOptions,
+	transportFetch,
 	type WireAuthorization,
 	withoutDispatchHold,
 	withTransportFetch,
@@ -340,12 +343,18 @@ function dispatchApiKey(options: { apiKey?: unknown } | undefined, fallback: str
 	return typeof options?.apiKey === "string" && options.apiKey ? options.apiKey : fallback;
 }
 
+/**
+ * `admission: "dispatch"` leaves `beforeDispatch` to `dispatch`, which admits the request at its actual send or at
+ * entry ({@link streamDispatch}); otherwise it runs here once the slot is acquired and the hold has opened, in the step
+ * of `dispatch`.
+ */
 function withProviderInFlightLimit<
-	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch">,
+	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch" | "dispatchHold">,
 >(
 	model: Model<Api>,
 	options: TOptions | undefined,
 	dispatch: (limited: boolean, options: TOptions | undefined) => AssistantMessageEventStream,
+	admission: "entry" | "dispatch" = "entry",
 ): AssistantMessageEventStream {
 	// Leaked-thinking healing folds in here — the one shared provider-dispatch
 	// chokepoint — so the loop guard (which wraps this) sees healed events and all
@@ -356,12 +365,13 @@ function withProviderInFlightLimit<
 	// before the request reaches the transport, so nothing it gates — a
 	// resolved credential, a command-backed header, an in-flight slot — can
 	// have been awaited after it.
-	const hold = options?.beforeDispatch;
+	const hold = options?.dispatchHold;
 	const credential = resolvedCredentialOf(options);
 	if (limit === undefined && !hold && !credential) {
 		// The guards' second read: a hold that began while this call waited (a key, its headers) holds it.
 		const held = heldModelCall(model);
 		if (held) return held;
+		if (admission === "entry") options?.beforeDispatch?.();
 		return healLeakedThinking(model, dispatch(false, options));
 	}
 
@@ -394,6 +404,7 @@ function withProviderInFlightLimit<
 					// marked sent, and the slot is released once that message is read.
 					const held = heldModelCall(model);
 					if (held) return held;
+					if (admission === "entry") options?.beforeDispatch?.();
 					let dispatched = options;
 					if (credential && options) {
 						dispatched = withCurrentCredential(options, credential);
@@ -566,34 +577,92 @@ function withResolvedModelHeaders<TApi extends Api>(
 	return outer;
 }
 
+/**
+ * Gives one logical request its root ({@link rootDispatchOptions}) over the caller's `beforeDispatch` and the
+ * admissions its transport fetch retained from an earlier pass, above every automatic attempt of it: the loop guard's
+ * continuation, credential rotation, thinking negotiation, header resolution and each provider send admit through it.
+ * Its first refusal, of any value, ends the request with the refused value, and is told to the caller's
+ * `onDispatchRefusal` once; nothing beneath retries, falls back from or resends it. `dispatch` gets the options the
+ * request's attempts carry, and the root the layers beneath consult.
+ */
+function withDispatchRoot<
+	TOptions extends Pick<StreamOptions, "signal" | "beforeDispatch" | "onDispatchRefusal" | "fetch"> | undefined,
+>(
+	options: TOptions,
+	dispatch: (options: TOptions, root: DispatchRefusalFence | undefined) => AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	const { root, options: rooted } = rootDispatchOptions(options, options?.signal);
+	if (!root) return dispatch(options, undefined);
+	let inner: AssistantMessageEventStream;
+	try {
+		// The root tells the caller of its refusal; the layers beneath only report to it through its admission.
+		inner = dispatch({ ...rooted, signal: root.signal }, root);
+	} catch (error) {
+		throw root.outcome(error);
+	}
+	return restoreDispatchRefusal(root, inner);
+}
+
+/**
+ * Forwards `inner`, the stream of a request under `root`, until the root records a refusal: the request then ends
+ * with the refused value, not the abort, connection error or error event the provider reported after it.
+ */
+function restoreDispatchRefusal(
+	root: DispatchRefusalFence,
+	inner: AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	const outer = new AssistantMessageEventStream();
+	outer.forwardLocalWorkFrom(inner);
+	void (async () => {
+		try {
+			for await (const event of inner) {
+				if (root.refusal && (event.type === "error" || event.type === "done")) break;
+				outer.push(event);
+				if (outer.done) return;
+			}
+			if (root.refusal) outer.fail(root.refusal.error);
+			else if (!outer.done) outer.end(await inner.result());
+		} catch (error) {
+			outer.fail(root.outcome(error));
+		}
+	})();
+	return outer;
+}
+
 export function stream<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
 	return guardModelCall(model, () =>
-		withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts)),
+		withDispatchRoot(options, (rooted, root) =>
+			withThinkingLoopGuard(model, context, rooted, (ctx, opts) => streamUnguarded(model, ctx, opts, root)),
+		),
 	);
 }
 
 /**
- * {@link stream} without the loop guard and the model-call guard's first read; {@link streamSimple} guards
- * the whole request itself.
+ * {@link stream} without the loop guard, the model-call guard's first read or a root of its own; {@link streamSimple}
+ * owns them for the whole request.
  */
 function streamUnguarded<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options: OptionsForApi<TApi> | undefined,
+	root: DispatchRefusalFence | undefined,
 ): AssistantMessageEventStream {
 	model = withOpenAIVendorBaseUrl(model);
 	if (model.resolveHeaders) {
 		return withResolvedModelHeaders(model, options?.signal, resolvedModel =>
-			streamUnguarded(resolvedModel, context, options),
+			streamUnguarded(resolvedModel, context, options, root),
 		);
 	}
 	if (!model.requiresGlyphTokenization) {
-		return withProviderInFlightLimit(model, options, (limited, opts) =>
-			streamDispatch(model, context, opts, limited),
+		return withProviderInFlightLimit(
+			model,
+			options,
+			(limited, opts) => streamDispatch(model, context, opts, limited, root),
+			"dispatch",
 		);
 	}
 	const codec = applyGlyphCodec(context);
@@ -601,8 +670,11 @@ function streamUnguarded<TApi extends Api>(
 	const wireOptions: OptionsForApi<TApi> | undefined =
 		execHandlers === undefined ? options : { ...options, execHandlers: codec.wrapCursorExecHandlers(execHandlers) };
 	return codec.wrap(
-		withProviderInFlightLimit(model, wireOptions, (limited, opts) =>
-			streamDispatch(model, codec.context, opts, limited),
+		withProviderInFlightLimit(
+			model,
+			wireOptions,
+			(limited, opts) => streamDispatch(model, codec.context, opts, limited, root),
+			"dispatch",
 		),
 	);
 }
@@ -614,11 +686,57 @@ function prepareProviderRequest(model: Model<Api>, options: StreamOptions): Prep
 	return definition?.prepareRequest?.(requestModel, options) ?? { model: requestModel, options };
 }
 
+/**
+ * APIs whose every model payload leaves through the request's transport fetch (HTTP) or an instrumented WebSocket
+ * send; {@link withSendAdmission} admits those at the send itself.
+ */
+const SEND_ADMITTED_APIS: Partial<Record<Api, true>> = {
+	"anthropic-messages": true,
+	"openai-completions": true,
+	openrouter: true,
+	"openai-responses": true,
+	"azure-openai-responses": true,
+	"openai-codex-responses": true,
+	"google-generative-ai": true,
+	"google-interactions": true,
+	"ollama-chat": true,
+};
+
+/**
+ * Admits the request at its actual send, through its root: the transport fetch runs the root's admission for each
+ * model-payload POST after the request is built and recorded, and a WebSocket transport right before it sends; once
+ * per send attempt, retries and resends included. Every admission the transport retained from an earlier pass runs
+ * through the root as well ({@link transportFetch}). A refusal aborts the root's signal, so no SDK or `fetchWithRetry`
+ * loop replays it, and the stream fails with the refusal itself, never a provider abort or connection error.
+ */
+function withSendAdmission<TOptions extends StreamOptions>(
+	model: Model<Api>,
+	options: TOptions,
+	root: DispatchRefusalFence | undefined,
+	dispatch: (options: TOptions) => AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	if (!root) return dispatch(options);
+	// An attempt's own signal (the loop guard's, a probe's) stops on the root's refusal. It already follows the request's
+	// cancellation; a shared probe's through its flight, which ends with the request that started it.
+	const signal =
+		options.signal && options.signal !== root.signal
+			? AbortSignal.any([options.signal, root.refusalSignal])
+			: root.signal;
+	const inner = dispatch({
+		...options,
+		signal,
+		fetch: transportFetch(model, options.fetch, root.beforeDispatch),
+		beforeDispatch: root.beforeDispatch,
+	});
+	return restoreDispatchRefusal(root, inner);
+}
+
 function streamDispatch<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options: OptionsForApi<TApi> | undefined,
 	limited: boolean,
+	root: DispatchRefusalFence | undefined,
 ): AssistantMessageEventStream {
 	// A provider turned off in its auth rules is never called, even with a key passed in directly.
 	assertProviderEnabled(model.provider);
@@ -627,10 +745,13 @@ function streamDispatch<TApi extends Api>(
 		withTransportFetch(model, (options || {}) as StreamOptions),
 	) as OptionsForApi<TApi>;
 	assertExplicitOpenAIResponsesPromptCacheSupport(model, requestOptions);
+	// A route without an instrumented send admits the request here, once, as it dispatches.
+	const admitAtEntry = (): void => (requestOptions as StreamOptions).beforeDispatch?.();
 
 	// A provider hook owns every request to the provider, ahead of api-level dispatch.
 	const hooks = getProviderHooks(model.provider);
 	if (hooks?.stream) {
+		admitAtEntry();
 		const prepared = prepareProviderRequest(model, requestOptions as StreamOptions);
 		return hooks.stream(prepared.model, context, {
 			...prepared.options,
@@ -642,6 +763,7 @@ function streamDispatch<TApi extends Api>(
 	// Check custom API registry first (extension-provided APIs like "vertex-claude-api")
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
+		admitAtEntry();
 		return customApiProvider.stream(model, context, { ...requestOptions, waitForTerminalDrain: limited });
 	}
 
@@ -650,6 +772,7 @@ function streamDispatch<TApi extends Api>(
 		if (!apiKey) {
 			throw new AIError.MissingApiKeyError(model.provider);
 		}
+		admitAtEntry();
 		return streamGitLabDuo(model, context, {
 			...(requestOptions as SimpleStreamOptions),
 			apiKey,
@@ -662,6 +785,7 @@ function streamDispatch<TApi extends Api>(
 		if (!apiKey) {
 			throw new AIError.MissingApiKeyError(model.provider);
 		}
+		admitAtEntry();
 		return streamGitLabDuoWorkflow(model as Model<"gitlab-duo-agent">, context, {
 			...(requestOptions as StreamOptions | undefined),
 			apiKey,
@@ -670,9 +794,11 @@ function streamDispatch<TApi extends Api>(
 
 	// Vertex AI and Bedrock Converse authenticate outside the generic API-key path.
 	if (model.api === "google-vertex") {
+		admitAtEntry();
 		return streamGoogleVertex(model as Model<"google-vertex">, context, requestOptions as GoogleVertexOptions);
 	}
 	if (model.api === "bedrock-converse-stream") {
+		admitAtEntry();
 		return streamBedrock(model as Model<"bedrock-converse-stream">, context, requestOptions as BedrockOptions);
 	}
 	if (model.api === "factory-droid-agent") {
@@ -698,6 +824,27 @@ function streamDispatch<TApi extends Api>(
 			}
 		: { ...preparedOptions, apiKey };
 
+	// A fetch the provider preparation replaced (Vertex ADC, signed Bedrock Mantle) also carries auth requests, and an
+	// injected Anthropic client sends through its own fetch: those keep the entry admission.
+	if (
+		SEND_ADMITTED_APIS[providerModel.api] !== true ||
+		providerOptions.fetch !== (requestOptions as StreamOptions).fetch ||
+		(providerOptions as AnthropicOptions).client !== undefined
+	) {
+		admitAtEntry();
+		return streamProviderApi(providerModel, context, providerOptions, limited);
+	}
+	return withSendAdmission(providerModel, providerOptions, root, admitted =>
+		streamProviderApi(providerModel, context, admitted, limited),
+	);
+}
+
+function streamProviderApi(
+	providerModel: Model<Api>,
+	context: Context,
+	providerOptions: StreamOptions,
+	limited: boolean,
+): AssistantMessageEventStream {
 	const api: Api = providerModel.api;
 	if (api === "openrouter" && $env.PI_OPENROUTER_RESPONSES !== "0") {
 		return streamOpenAIResponses(
@@ -932,23 +1079,24 @@ export function streamSimple<TApi extends Api>(
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
 	return guardModelCall(model, () =>
-		withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
-			streamSimpleAttempt(model, ctx, opts),
+		withDispatchRoot(withInferenceSessionId(options), (rooted, root) =>
+			withThinkingLoopGuard(model, context, rooted, (ctx, opts) => streamSimpleAttempt(model, ctx, opts, root)),
 		),
 	);
 }
 
-/** One {@link streamSimple} request, inside the loop guard and the model-call guard that wrap it. */
+/** One {@link streamSimple} request, inside the loop guard, the request root and the model-call guard that wrap it. */
 function streamSimpleAttempt<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options: SimpleStreamOptions,
+	root: DispatchRefusalFence | undefined,
 ): AssistantMessageEventStream {
 	// Requests without an effort keep unknown thinking controls off the wire.
 	const effortRequested = options.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff;
 	if (!effortRequested) model = withoutUnverifiedThinking(model);
 	if (!model.requiresGlyphTokenization) {
-		return streamSimpleRequest(model, context, options);
+		return streamSimpleRequest(model, context, options, root);
 	}
 	const codec = applyGlyphCodec(context);
 	const execHandlers = options.cursorExecHandlers ?? options.execHandlers;
@@ -961,7 +1109,7 @@ function streamSimpleAttempt<TApi extends Api>(
 					execHandlers: wrappedExecHandlers,
 					cursorExecHandlers: wrappedExecHandlers,
 				};
-	return codec.wrap(streamSimpleRequest(model, codec.context, wireOptions));
+	return codec.wrap(streamSimpleRequest(model, codec.context, wireOptions, root));
 }
 
 /**
@@ -987,7 +1135,8 @@ function forwardBedrockUserAgent(
 function streamSimpleRequest<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
-	options?: SimpleStreamOptions,
+	options: SimpleStreamOptions | undefined,
+	root: DispatchRefusalFence | undefined,
 ): AssistantMessageEventStream {
 	model = withOpenAIVendorBaseUrl(model);
 	const requestOptions = withSupportedSamplingParams(
@@ -1004,7 +1153,9 @@ function streamSimpleRequest<TApi extends Api>(
 		const signal = requestOptions?.signal;
 		// One inner attempt against a resolved key, or against the Bedrock AWS
 		// credential chain when its optional resolver has no stored bearer key.
-		// Retryable auth failures are buffered until replay is safe.
+		// Retryable auth failures are buffered until replay is safe. A failure
+		// after the request's root recorded a refusal is that refusal, never a
+		// credential failure: it ends the request on this key.
 		const runAttempt = async (credential?: ResolvedCredential): Promise<AuthRetryFailure | undefined> => {
 			const bufferedEvents: AssistantMessageEvent[] = [];
 			let emittedReplayUnsafeEvent = false;
@@ -1027,7 +1178,7 @@ function streamSimpleRequest<TApi extends Api>(
 					oauthIdentity: credential?.oauthIdentity,
 					[RESOLVED_CREDENTIAL]: credential,
 				};
-				const inner = streamSimpleRequest(model, context, attemptOptions);
+				const inner = streamSimpleRequest(model, context, attemptOptions, root);
 				for await (const event of inner) {
 					// Read per event: the chokepoint may have resolved the key again.
 					const credentialId = credential?.credentialId;
@@ -1044,6 +1195,7 @@ function streamSimpleRequest<TApi extends Api>(
 					if (
 						!emittedReplayUnsafeEvent &&
 						event.type === "error" &&
+						!root?.refusal &&
 						isRetryableUpstreamError(
 							model,
 							event.error,
@@ -1073,6 +1225,7 @@ function streamSimpleRequest<TApi extends Api>(
 			} catch (error) {
 				if (
 					!emittedReplayUnsafeEvent &&
+					!root?.refusal &&
 					isRetryableUpstreamError(
 						model,
 						error,
@@ -1189,17 +1342,24 @@ function streamSimpleRequest<TApi extends Api>(
 
 	if (model.resolveHeaders) {
 		return withResolvedModelHeaders(model, requestOptions.signal, resolvedModel =>
-			streamSimpleRequest(resolvedModel, context, requestOptions),
+			streamSimpleRequest(resolvedModel, context, requestOptions, root),
 		);
 	}
 
-	return withProbedThinking(model, context, requestOptions, streamSimpleDispatch);
+	return withProbedThinking(
+		model,
+		context,
+		requestOptions,
+		(probeModel, probeContext, probeOptions) => streamSimpleDispatch(probeModel, probeContext, probeOptions, root),
+		root,
+	);
 }
 
 function streamSimpleDispatch<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	requestOptions: SimpleStreamOptions,
+	root: DispatchRefusalFence | undefined,
 ): AssistantMessageEventStream {
 	// Pi-native transport short-circuits the per-provider dispatch entirely:
 	// the gateway resolves provider + credential server-side, so we don't
@@ -1236,7 +1396,7 @@ function streamSimpleDispatch<TApi extends Api>(
 	if (getProviderHooks(model.provider)?.stream) {
 		const providerModel = getProviderDefinition(model.provider)?.prepareModel?.(model) ?? model;
 		const apiKey = typeof requestOptions.apiKey === "string" ? requestOptions.apiKey : getEnvApiKey(model.provider);
-		return streamUnguarded(providerModel, context, mapOptionsForApi(providerModel, requestOptions, apiKey));
+		return streamUnguarded(providerModel, context, mapOptionsForApi(providerModel, requestOptions, apiKey), root);
 	}
 
 	// Check custom API registry (extension-provided APIs)
@@ -1250,18 +1410,18 @@ function streamSimpleDispatch<TApi extends Api>(
 	// Vertex AI uses Application Default Credentials, not API keys
 	if (model.api === "google-vertex") {
 		const providerOptions = mapOptionsForApi(model, requestOptions, undefined);
-		return streamUnguarded(model, context, providerOptions);
+		return streamUnguarded(model, context, providerOptions, root);
 	} else if (model.api === "bedrock-converse-stream") {
 		// Bedrock doesn't have any API keys instead it sources credentials from standard AWS env variables or from given AWS profile.
 		const providerOptions = mapOptionsForApi(model, requestOptions, undefined);
-		return streamUnguarded(model, context, providerOptions);
+		return streamUnguarded(model, context, providerOptions, root);
 	} else if (getProviderDefinition(model.provider)?.allowsMissingApiKey) {
 		const providerOptions = mapOptionsForApi(
 			model,
 			requestOptions,
 			typeof requestOptions.apiKey === "string" ? requestOptions.apiKey : getEnvApiKey(model.provider),
 		);
-		return streamUnguarded(model, context, providerOptions);
+		return streamUnguarded(model, context, providerOptions, root);
 	}
 
 	// The resolver form is handled by the wrapper above; only a static string
@@ -1328,7 +1488,7 @@ function streamSimpleDispatch<TApi extends Api>(
 	}
 	const providerModel = getProviderDefinition(model.provider)?.prepareModel?.(model) ?? model;
 	const providerOptions = mapOptionsForApi(providerModel, requestOptions, apiKey);
-	return streamUnguarded(providerModel, context, providerOptions);
+	return streamUnguarded(providerModel, context, providerOptions, root);
 }
 
 export async function completeSimple<TApi extends Api>(
@@ -1641,8 +1801,10 @@ function mapOptionsForApi<TApi extends Api>(
 		liveSteering: options?.liveSteering,
 		maxInFlightRequests: options?.maxInFlightRequests,
 		// A mapped provider reaches the dispatch chokepoint through this object,
-		// so the caller's hold has to travel in it; without it every ordinary
-		// Anthropic/OpenAI/Google request dispatched with `undefined`.
+		// so the caller's hold and the request's admission have to travel in it;
+		// without them every ordinary Anthropic/OpenAI/Google request dispatched
+		// with `undefined`.
+		dispatchHold: options?.dispatchHold,
 		beforeDispatch: options?.beforeDispatch,
 		// And the key it was resolved with, which the chokepoint resolves again
 		// when the hold outlived it.

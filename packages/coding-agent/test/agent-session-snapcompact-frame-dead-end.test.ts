@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
-import { RESCUE_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core";
+import { Agent, RESCUE_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -465,6 +465,44 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		// The steer waits for the session's next run; no queued-message continuation starts one for it.
 		expect(resume).not.toHaveBeenCalled();
 		expect(session.removeQueuedMessage("Also check the README.", "steering")).toBe(true);
+	});
+
+	// Failure mode: a follow-up whose dequeue check refused it stays deliverable, so a frame rescue that frees too little
+	// schedules its queued-message continuation, which sends the follow-up although no new input asked for it.
+	it("schedules no queued-message continuation for a follow-up whose dequeue check refused it", async () => {
+		const { session, userId, resume, compact } = await setup({ stuck: true });
+		compact.mockResolvedValue(archiveResult(userId, 4));
+		// A continuation the rescue schedules takes the queued input, as the real one would deliver it.
+		resume.mockImplementation(async () => {
+			session.agent.clearFollowUpQueue();
+		});
+		let refused = false;
+		const refusal = new RangeError("usage denied");
+		session.agent.addBeforeQueuedMessageDequeueHook((_signal, onRefusal) => {
+			if (refused) return;
+			refused = true;
+			onRefusal?.(refusal);
+			throw refusal;
+		});
+		const followUp = "Queued behind the refused check.";
+		session.agent.followUp({ role: "user", content: followUp, timestamp: Date.now() });
+		// The check refuses the follow-up's dequeue before any run (the session's `continue` is stubbed, so the agent's
+		// own runs here): the follow-up stays queued.
+		await expect(Agent.prototype.continue.call(session.agent, undefined, { queuedOnly: true })).rejects.toBe(refusal);
+		expect(session.getQueuedMessages().followUp).toEqual([followUp]);
+		let compactionStarted = false;
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start") compactionStarted = true;
+		});
+		// The accepted refusal holds automatic maintenance: the turn's end starts no compaction to wait for.
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistant(SONNET, "Done.", 190_000, 1000)] });
+		await session.waitForIdle();
+		expect(compactionStarted).toBe(false);
+
+		expect(resume).not.toHaveBeenCalled();
+		expect(session.getQueuedMessages().followUp).toEqual([followUp]);
+		expect(session.takeQueuedMessage(followUp, "followUp")).toBeDefined();
+		expect(session.getQueuedMessages().followUp).toEqual([]);
 	});
 
 	it("identifies irreducible fixed context instead of blaming tool output", async () => {

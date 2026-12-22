@@ -41,7 +41,7 @@ import type {
 	ServiceTier,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
+import { isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -114,6 +114,7 @@ import {
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ClientBridge } from "./client-bridge";
 import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction-methods";
+import type { CostGateApi } from "./cost-gate";
 import {
 	type CustomMessage,
 	type CustomMessagePayload,
@@ -574,6 +575,10 @@ export interface SessionAdvisorsHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
+	/** The session's side transport: advisor compaction requests go through it, as the primary's do. */
+	sideStreamFn: StreamFn;
+	/** The session tree's current cost gate: a remote advisor compaction admits against it, and its cost is added to it. */
+	costGate(): CostGateApi;
 	yieldQueue: YieldQueue;
 	obfuscator(): SecretObfuscator | undefined;
 	/** Input-image descriptions; an advisor model that cannot see images reads them in its transcript. */
@@ -586,6 +591,8 @@ export interface SessionAdvisorsHost {
 	onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	isDisposed(): boolean;
 	abortInProgress(): boolean;
+	/** Whether the primary's latest reply is a refusal it accepted: no advisor review starts a model call until it answers again. */
+	primaryRefused(): boolean;
 	planModeState(): PlanModeState | undefined;
 	clientBridge(): ClientBridge | undefined;
 	getJudge?(purpose: string, settingsOverride?: Settings): Judge | undefined;
@@ -597,7 +604,8 @@ export interface SessionAdvisorsHost {
 	preserveAdvisorCard(card: CustomMessage): void;
 	/** Queued input that may start a turn, excluding steers held for the next run. */
 	hasDrainableQueuedMessages(): boolean;
-	hasPendingNextTurnMessages(): boolean;
+	/** Whether a pending next-turn message waits that no refusal holds: held ones wait for an explicit request. */
+	hasDeliverableNextTurnMessages(): boolean;
 	convertToLlmForSideRequest(messages: AgentMessage[], reader: Model): Message[];
 	effectiveServiceTier(model: Model): ServiceTier | undefined;
 	resolveContextPromotionTarget(
@@ -1800,6 +1808,7 @@ export class SessionAdvisors {
 				withImageDescriptions: message => this.#host.imageDescriptions?.withDescriptions(message) ?? message,
 				includeReasoning: descriptor.config.includeReasoning,
 				getModelIdentity: () => formatModelString(advisorRef.agent.state.model),
+				reviewHeld: () => this.#host.primaryRefused(),
 				beginAdvisorUpdate: inProgress => {
 					advisorRef.recorder.beginTurn();
 					// Flushes the deferred backlog on the in-progress→completed
@@ -1938,9 +1947,10 @@ export class SessionAdvisors {
 		return this.#advisors.length > 0;
 	}
 
-	/** Whether the primary's tail (past advisor cards) is a terminal answer with no queued input that starts a turn. */
+	/** Whether the primary's tail (past advisor cards) is a terminal answer with no deliverable work that starts a turn. */
 	#hasTerminalTextAnswerWithoutQueuedWork(): boolean {
-		if (this.#host.hasDrainableQueuedMessages() || this.#host.hasPendingNextTurnMessages()) return false;
+		// Input a refusal holds stays queued or pending but is no work a continuation would take.
+		if (this.#host.hasDrainableQueuedMessages() || this.#host.hasDeliverableNextTurnMessages()) return false;
 		const messages = this.#host.agent.state.messages;
 		let tail = messages.length - 1;
 		while (tail >= 0 && isAdvisorCard(messages[tail])) tail--;
@@ -2544,6 +2554,9 @@ export class SessionAdvisors {
 		);
 		const assistantFailure = failedMessage?.stopReason === "error" ? failedMessage : undefined;
 		if (assistantFailure?.content.some(block => block.type === "toolCall")) return false;
+		// A request its admission refused (the session's cost cap, the only admission on advisor requests) ends the turn:
+		// another model would be refused the same way, and the refusal says nothing about this model's health.
+		if (assistantFailure?.errorDispatchRefused) return false;
 
 		const currentModel = advisor.agent.state.model;
 		const message = assistantFailure?.errorMessage ?? (error instanceof Error ? error.message : String(error));
@@ -3125,16 +3138,22 @@ export class SessionAdvisors {
 						textVerbosity: cfgTextVerbosity.get(this.#host.settings),
 						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 						codexCompaction,
-						// The default transport, wrapped so every provider attempt is journaled.
+						// Remote requests bypass `completeImpl`: they admit here and report their spend through `onRemoteUsage`.
+						beforeDispatch: () => this.#host.costGate().admit(),
+						// The session's side transport, wrapped so every provider attempt is journaled.
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const message = await completeSimple(requestModel, requestContext, requestOptions);
+							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+							const message = await stream.result();
 							journal?.(message);
 							return message;
 						},
-						onRemoteUsage: journal,
+						onRemoteUsage: message => {
+							this.#host.costGate().record(message.usage.cost.total);
+							journal?.(message);
+						},
 						// The advisor's loop holds its own turns at `/pause`, but this
 						// one-shot bypasses it: hold every request the pass sends.
-						beforeDispatch: agentPauseGate.dispatchHold(signal),
+						dispatchHold: agentPauseGate.dispatchHold(signal),
 					},
 				);
 				break;
@@ -3393,6 +3412,11 @@ export class SessionAdvisors {
 	 */
 	setMemoryPrompt(memoryPrompt: string | undefined): void {
 		this.#advisorMemoryPrompt = memoryPrompt;
+	}
+
+	/** @internal The memory block advisor runtimes build their system prompts with ({@link setMemoryPrompt}). */
+	get memoryPrompt(): string | undefined {
+		return this.#advisorMemoryPrompt;
 	}
 
 	/**

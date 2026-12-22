@@ -81,6 +81,8 @@ export type AgentSessionEvent =
 			delayMs: number;
 			errorMessage: string;
 			errorId?: number;
+			/** True when the failed assistant turn and its tool results stay in the retry's request; false when the retry drops that turn. */
+			preserveFailedTurn: boolean;
 	  }
 	| {
 			type: "auto_retry_end";
@@ -123,7 +125,11 @@ export type AgentSessionEvent =
 	// leads its list until the transcript records it; `liveSteered` counts the
 	// leading `steering` entries among it, which `remove_queued_message` cannot
 	// reach.
-	| { type: "queue_update"; steering: string[]; followUp: string[]; liveSteered: number };
+	| { type: "queue_update"; steering: string[]; followUp: string[]; liveSteered: number }
+	// The transcript (`AgentSession.messages`) changed somewhere other than its tail, with no message events for the
+	// records it gained or lost there: a live loop's reply put records a branch or tree navigation left out back ahead
+	// of itself, or a tool result was taken out until the next reply. Views draw the transcript again.
+	| { type: "transcript_rewritten" };
 
 /**
  * What can still resume a session's run without user input once its model loop

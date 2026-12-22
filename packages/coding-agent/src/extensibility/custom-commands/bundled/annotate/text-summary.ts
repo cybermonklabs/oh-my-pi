@@ -37,7 +37,7 @@ export async function generateTextReviewContextSummary(
 			signal: requestSignal,
 			// Held at the provider boundary too. A pause engaged once the budget
 			// runs can still expire it, and the review then has no summary.
-			beforeDispatch: agentPauseGate.dispatchHold(requestSignal),
+			dispatchHold: agentPauseGate.dispatchHold(requestSignal),
 		},
 	);
 	journal?.(message, sourceText);

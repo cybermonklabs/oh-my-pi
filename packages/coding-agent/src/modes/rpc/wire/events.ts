@@ -115,6 +115,10 @@ export const eventDefs = {
 		delayMs: "number.integer",
 		errorMessage: "string",
 		"errorId?": "number.integer",
+		"preserveFailedTurn?": doc(
+			"boolean",
+			"True when the failed assistant turn and its tool results stay in the retry's request; false when the retry drops that turn. Absent from servers that predate it: unknown.",
+		),
 	},
 	AutoRetryEndEvent: {
 		type: "'auto_retry_end'",
@@ -210,6 +214,10 @@ export const eventDefs = {
 		},
 		"Coalesced snapshot of the displayable steering/follow-up queue, sent whenever it changes.",
 	),
+	TranscriptRewrittenEvent: doc(
+		{ type: "'transcript_rewritten'" },
+		"The transcript changed somewhere other than its tail, with no message events for what moved: a live run put records a branch or tree navigation left out back ahead of its reply, or took a tool result out until its next reply. Fetch the messages again to draw it.",
+	),
 
 	RpcAgentEvent: doc(
 		[
@@ -246,6 +254,7 @@ export const eventDefs = {
 			"ThinkingLevelChangedEvent",
 			"GoalUpdatedEvent",
 			"QueueUpdateEvent",
+			"TranscriptRewrittenEvent",
 		].join(" | "),
 		"A session event, discriminated by `type`; `set_event_filter` selects which are sent.",
 	),

@@ -468,7 +468,7 @@ async function generateTitleOnlineWithModels(
 							// this one, a thinking-loop re-sample, an attempt with a
 							// rotated credential — holds here, immediately before the
 							// transport, where no credential or header await follows.
-							beforeDispatch: agentPauseGate.dispatchHold(signal),
+							dispatchHold: agentPauseGate.dispatchHold(signal),
 							signal,
 						},
 					);

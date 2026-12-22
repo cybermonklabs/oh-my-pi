@@ -38,6 +38,12 @@ export interface StoredSystemPrompt {
 	settingsRead?: HeldSettingRecord[];
 	/** Exact request switches, or undefined when an older record does not establish both original decisions. */
 	requestSwitches?: CommittedPromptRequestSwitches;
+	/**
+	 * `memoryContentDigest` of the memory the blocks embed (`SessionTools.memoryDigest`): a resumed process sends them
+	 * again only while that is the memory it publishes. Absent from records written before it was added, which are not
+	 * sent again.
+	 */
+	memoryDigest?: string;
 }
 
 /**
@@ -86,7 +92,8 @@ export function isHeldSettingRecords(value: unknown): value is HeldSettingRecord
 /**
  * The prompt a branch entry stores, or `undefined` when it is no such record or a malformed one: one without the
  * mounted commands and skills it lists cannot tell the mount and skill notices what the model holds. A record whose
- * {@link StoredSystemPrompt.settingsRead} or {@link StoredSystemPrompt.operatorFrameDigest} is missing or malformed is
+ * {@link StoredSystemPrompt.settingsRead}, {@link StoredSystemPrompt.operatorFrameDigest} or
+ * {@link StoredSystemPrompt.memoryDigest} is missing or malformed is
  * read without it. A record written before the mounted commands were named so is read by its `xdevNames`, and one of
  * those that names no request switches gets them from the settings its build read where those prove both.
  */
@@ -94,8 +101,17 @@ export function storedPromptOfEntry(entry: SessionEntry): StoredSystemPrompt | u
 	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE || !isRecord(entry.data)) {
 		return undefined;
 	}
-	const { digest, blocks, toolNames, skills, operatorDigest, operatorFrameDigest, settingsRead, requestSwitches } =
-		entry.data;
+	const {
+		digest,
+		blocks,
+		toolNames,
+		skills,
+		operatorDigest,
+		operatorFrameDigest,
+		settingsRead,
+		requestSwitches,
+		memoryDigest,
+	} = entry.data;
 	// The historical key is read only; new records and runtime state use command metadata.
 	const toolCommandNames = entry.data.toolCommandNames ?? entry.data.xdevNames;
 	// An append-only model's record (`AppendOnlySystemPrompt.record`) carries a `modelKey`.
@@ -104,6 +120,7 @@ export function storedPromptOfEntry(entry: SessionEntry): StoredSystemPrompt | u
 	if (!isStringList(blocks) || !isStringList(toolNames) || !isStringList(toolCommandNames)) return undefined;
 	const stored: StoredSystemPrompt = { digest, blocks, toolNames, toolCommandNames, skills, operatorDigest };
 	if (typeof operatorFrameDigest === "string") stored.operatorFrameDigest = operatorFrameDigest;
+	if (typeof memoryDigest === "string") stored.memoryDigest = memoryDigest;
 	if (isHeldSettingRecords(settingsRead)) stored.settingsRead = settingsRead;
 	if (
 		isRecord(requestSwitches) &&

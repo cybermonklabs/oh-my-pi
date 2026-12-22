@@ -38,6 +38,8 @@ type SkillPromptOptions = {
 
 interface InvokeSkillCommandOptions {
 	propagateErrors?: boolean;
+	/** @internal Where the invocation came from; a person's (or the CLI's) is `"outside"`, unset is automatic. */
+	origin?: InputOrigin;
 	queueOnly?: boolean;
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
@@ -55,8 +57,6 @@ interface InvokeSkillCommandOptions {
 	 * If the skill fails before reaching the session, it goes back to the editor with them as one list.
 	 */
 	followUps?: DroppedPrompt["followUps"];
-	/** Where the command came from; see {@link InputOrigin}. Default: inside. */
-	origin?: InputOrigin;
 }
 
 /** Built custom-message payload and delivery options for a `/skill:` command. */
@@ -198,7 +198,7 @@ export async function invokeSkillCommandFromText(
 			);
 		}
 		reachedSession = true;
-		await ctx.session.promptCustomMessage(built.message, promptOptions);
+		await ctx.session.promptCustomMessage(built.message, { ...promptOptions, origin: options?.origin });
 		return true;
 	} catch (err) {
 		if (optimistic) ctx.clearOptimisticSkillMessage();

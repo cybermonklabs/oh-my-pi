@@ -518,7 +518,7 @@ export class NativeJudge implements Judge {
 						signal,
 						imageAssets: chunkAssets,
 						priceUsage: options?.priceUsage,
-						beforeDispatch: options?.beforeDispatch,
+						dispatchHold: options?.dispatchHold,
 					});
 				} catch (error) {
 					failed.abort(error);
@@ -569,7 +569,7 @@ export class NativeJudge implements Judge {
 		const signal = options?.signal;
 		const { payload, headers } = await withAuth(
 			this.#apiKey,
-			key => this.#attempt(body, key, signal, requestHeaders, options?.beforeDispatch),
+			key => this.#attempt(body, key, signal, requestHeaders, options?.dispatchHold),
 			{ signal },
 		);
 		const decoded = this.#wire.decode(payload, request);
@@ -615,7 +615,7 @@ export class NativeJudge implements Judge {
 		key: string,
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
-		hold: JudgeOptions["beforeDispatch"],
+		hold: JudgeOptions["dispatchHold"],
 	): Promise<{ payload: unknown; headers: Headers }> {
 		const target = this.#wire.target(this.baseUrl, this.model, key);
 		const headers: Record<string, string> = {

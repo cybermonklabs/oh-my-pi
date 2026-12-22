@@ -113,3 +113,9 @@ export function resolveSubagentCommand(name: string, args: string): SubagentComm
 	const spec = SUBAGENT_COMMANDS[name];
 	return spec?.allow(args) ? spec : undefined;
 }
+
+/**
+ * Subagent commands whose handler starts a run of the session's agent rather than local work only: `/retry` continues
+ * the failed turn as an explicit request of its own.
+ */
+export const SUBAGENT_RUN_COMMANDS: Readonly<Record<string, true>> = { retry: true };

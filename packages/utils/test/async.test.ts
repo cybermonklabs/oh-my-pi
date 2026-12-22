@@ -102,3 +102,29 @@ describe("sleepLong", () => {
 		}
 	}, 20_000);
 });
+
+describe("withTimeout", () => {
+	// Failure mode: the caller has already started the wrapped promise when the signal is already aborted, so the
+	// wrapped promise's later rejection reaches no handler and the process reports an unhandled rejection.
+	it("observes the wrapped promise's later rejection when the signal is already aborted", async () => {
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const controller = new AbortController();
+			const reason = new Error("cancelled before the call");
+			controller.abort(reason);
+			const work = Promise.withResolvers<void>();
+			const wrapped = withTimeout(work.promise, 1_000, "timed out", controller.signal);
+			work.reject(new Error("the wrapped work failed later"));
+			await expect(wrapped).rejects.toBe(reason);
+			await new Promise(resolve => setTimeout(resolve, 10));
+
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+	});
+});

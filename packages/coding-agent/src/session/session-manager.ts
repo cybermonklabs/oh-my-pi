@@ -1132,6 +1132,8 @@ interface SessionManagerStateSnapshot {
 	coldStore: ColdEntryStore | undefined;
 	/** The model the cut was last computed for, which the agent's context was built for. */
 	coldCutModel: Model | undefined;
+	/** The selected leaf: a tree navigation moves it without appending, so the entries alone do not give it back. */
+	leafId: string | null;
 }
 
 /** {@link SessionManager.coldStoreStats}: how much of the session lives in its cold entry store. */
@@ -2162,7 +2164,7 @@ export class SessionManager {
 			observer(value);
 		} catch (callbackError) {
 			logger.warn("Session persistence observer failed", {
-				error: toError(callbackError).message,
+				error: callbackError,
 			});
 		}
 	}
@@ -4607,7 +4609,7 @@ export class SessionManager {
 			try {
 				callback(entry);
 			} catch (err) {
-				logger.warn("collab entry hook failed", { error: String(err) });
+				logger.warn("collab entry hook failed", { error: err });
 			}
 		}
 	}
@@ -5010,6 +5012,7 @@ export class SessionManager {
 			entries: [...this.#entries],
 			coldStore: this.#coldStore,
 			coldCutModel: this.#coldCutModel,
+			leafId: this.#index.leafId(),
 		};
 	}
 
@@ -5113,6 +5116,7 @@ export class SessionManager {
 		// stale, recomputed at the next build or recool, keeps whole what that
 		// context holds.
 		this.#coldCutModel = snapshot.coldCutModel;
+		if (snapshot.leafId === null || this.#index.has(snapshot.leafId)) this.#index.setLeaf(snapshot.leafId);
 		this.#additionalDirectories = snapshot.header.additionalDirectories ?? [];
 		this.#sessionName = snapshot.sessionName;
 		// A rolled-back switch gives up the claim it took on the session it opened.
@@ -8951,6 +8955,19 @@ export class SessionManager {
 
 	getLeafId(): string | null {
 		return this.#index.leafId();
+	}
+
+	/**
+	 * Whether the leaf is still `leafId`, as a caller captured it: the leaf is that entry, or a chain of `model_usage`
+	 * entries hanging off it, since journaling a side call's spend ({@link appendModelUsage}) changes no conversation.
+	 */
+	isLeafUnchanged(leafId: string): boolean {
+		let entry = this.#index.leafEntry();
+		while (entry && entry.id !== leafId) {
+			if (entry.type !== "model_usage" || entry.parentId === null) return false;
+			entry = this.#index.get(entry.parentId);
+		}
+		return entry !== undefined;
 	}
 
 	getLeafEntry(): SessionEntry | undefined {

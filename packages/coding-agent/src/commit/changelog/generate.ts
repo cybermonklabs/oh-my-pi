@@ -73,7 +73,7 @@ export async function generateChangelogEntries({
 					maxTokens: 1200,
 					reasoning: toReasoningEffort(thinkingLevel),
 					// Like the commit message itself: held in a paused session, free otherwise.
-					beforeDispatch: agentPauseGate.dispatchHold(),
+					dispatchHold: agentPauseGate.dispatchHold(),
 				},
 			),
 		{ provider: model.provider },

@@ -10,12 +10,14 @@ import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/m
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
+import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
+import { MemoryPublicationError } from "@oh-my-pi/pi-coding-agent/memory-backend/publication";
 
 import {
 	cfgCompaction,
@@ -109,10 +111,14 @@ describe("async speculative compaction", () => {
 			"compaction.autoContinue": false,
 			"compaction.experimentalContextManagement": experimental,
 		});
+		const costGate = new CostGate(maintenanceSettings, 0, () => {});
 		const fields: Record<string, unknown> = {
 			agent,
 			sessionManager,
 			settings: maintenanceSettings,
+			costGate: () => costGate,
+			refusalInForce: () => false,
+			prepareMemoryRequest: async (signal?: AbortSignal) => () => signal?.throwIfAborted(),
 			modelRegistry,
 			extensionRunner: undefined,
 			sideStreamFn: async () => {
@@ -893,6 +899,53 @@ describe("async speculative compaction", () => {
 		await maintenance.speculationCompletion();
 		expect(endpointCalls()).toBe(2);
 		expect(generateHandoffDocument).not.toHaveBeenCalled();
+	});
+
+	// Failure mode: a summarizer failure that carries the memory refusal's type and text, although no memory admission
+	// refused the request, is read as a memory refusal: the automatic pass tries no other candidate or method.
+	it("falls back to the next method when an automatic summary fails like a memory refusal no admission recorded", async () => {
+		maintenance = createMaintenance({ methodOrder: ["soft", "snapcompact"] });
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockRejectedValue(new MemoryPublicationError());
+		const snapSpy = stubSnapcompact();
+
+		await runThreshold();
+
+		expect(compactSpy).toHaveBeenCalled();
+		expect(snapSpy).toHaveBeenCalledTimes(1);
+		expect(lastCompaction()?.method).toBe("snapcompact");
+	});
+
+	// Failure mode: the same unrecorded failure stops a manual compaction from falling back to its next method.
+	it("falls back to the next method when a manual summary fails like a memory refusal no admission recorded", async () => {
+		maintenance = createMaintenance({ methodOrder: ["soft", "snapcompact"] });
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new MemoryPublicationError());
+		const snapSpy = stubSnapcompact();
+
+		const outcome = await maintenance.compact().then(
+			result => result,
+			error => error,
+		);
+
+		expect(snapSpy).toHaveBeenCalledTimes(1);
+		expect(outcome).toMatchObject({ summary: "snapcompact archive" });
+		expect(lastCompaction()?.method).toBe("snapcompact");
+	});
+
+	// Failure mode: a native speculation that failed for good with an error of the memory refusal's type, which no
+	// memory admission recorded, keeps the remote method, so every later boundary re-sends the failing request.
+	it("drops the remote method after a native speculation fails like a memory refusal no admission recorded", async () => {
+		useModel("anthropic", "claude-sonnet-4-6", ["remote", "snapcompact"]);
+		const compactSpy = vi
+			.spyOn(compactionModule, "compact")
+			.mockRejectedValue(new compactionModule.NativeCompactionError(new MemoryPublicationError()));
+
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		await maintenance.speculationCompletion();
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START + 500, CONTEXT_WINDOW);
+		expect(maintenance.speculationState).toBe("idle");
+		expect(compactSpy).toHaveBeenCalledTimes(1);
 	});
 
 	describe("handoff speculation", () => {

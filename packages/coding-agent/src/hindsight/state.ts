@@ -345,6 +345,24 @@ export class HindsightRetainQueue {
 }
 
 /**
+ * @internal The outgoing transcript's recall, mental models and retention cache. No numeric generation is restored.
+ */
+export interface HindsightConversationTracking {
+	readonly lastRetainedTurn: number;
+	readonly hasRecalledForFirstTurn: boolean;
+	readonly lastRecallSnippet: string | undefined;
+	readonly retryRecallAfterFailure: boolean;
+	readonly lastRetainedMessageIndex: number;
+	readonly cachedTranscript: string;
+	readonly lastRetainedPrefixKey: string;
+	readonly turnsAtTrackingStart: number;
+	readonly mentalModelsSnippet: string | undefined;
+	readonly mentalModelsLoadedAt: number | undefined;
+	/** The entries the full-session transcript cache covers; undefined when it covers none. */
+	readonly retainedEntries: RetainedEntries | undefined;
+}
+
+/**
  * Rolling hash of messages[0, to) for retention-cache validation (see #lastRetainedPrefixKey),
  * continued from `key` = the rolling hash of messages[0, from).
  */
@@ -355,21 +373,6 @@ function extendRetentionPrefixKey(key: string, messages: HindsightMessage[], fro
 		key = Bun.hash(`${key}\u0000${m.role}\u0000${m.content}\u0000${m.timestamp ?? ""}`).toString(36);
 	}
 	return key;
-}
-
-/** A transcript's recall, retention and mental-model tracking ({@link HindsightSessionState.conversationTracking}). */
-export interface HindsightConversationTracking {
-	readonly lastRetainedTurn: number;
-	readonly hasRecalledForFirstTurn: boolean;
-	readonly lastRecallSnippet: string | undefined;
-	readonly retryRecallAfterFailure: boolean;
-	readonly lastRetainedMessageIndex: number;
-	readonly cachedTranscript: string;
-	readonly lastRetainedPrefixKey: string;
-	readonly mentalModelsSnippet: string | undefined;
-	readonly mentalModelsLoadedAt: number | undefined;
-	/** The entries the full-session transcript cache covers; undefined when it covers none. */
-	readonly retainedEntries: RetainedEntries | undefined;
 }
 
 /** Entries in the retention span already covered by the full-session transcript cache. */
@@ -510,6 +513,40 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#resetRetentionCache();
 	}
 
+	/** @internal The tracking a failed session switch restores ({@link restoreConversationTracking}). */
+	conversationTracking(): HindsightConversationTracking {
+		return {
+			lastRetainedTurn: this.lastRetainedTurn,
+			hasRecalledForFirstTurn: this.hasRecalledForFirstTurn,
+			lastRecallSnippet: this.lastRecallSnippet,
+			retryRecallAfterFailure: this.#retryRecallAfterFailure,
+			lastRetainedMessageIndex: this.#lastRetainedMessageIndex,
+			cachedTranscript: this.#cachedTranscript,
+			lastRetainedPrefixKey: this.#lastRetainedPrefixKey,
+			turnsAtTrackingStart: this.#turnsAtTrackingStart,
+			mentalModelsSnippet: this.mentalModelsSnippet,
+			mentalModelsLoadedAt: this.mentalModelsLoadedAt,
+			retainedEntries: this.#retainedEntries,
+		};
+	}
+
+	/** @internal Restores what {@link conversationTracking} captured. */
+	restoreConversationTracking(tracking: HindsightConversationTracking): void {
+		this.#recallGeneration++;
+		this.#mentalModelsLoadGeneration++;
+		this.lastRetainedTurn = tracking.lastRetainedTurn;
+		this.hasRecalledForFirstTurn = tracking.hasRecalledForFirstTurn;
+		this.lastRecallSnippet = tracking.lastRecallSnippet;
+		this.#retryRecallAfterFailure = tracking.retryRecallAfterFailure;
+		this.#lastRetainedMessageIndex = tracking.lastRetainedMessageIndex;
+		this.#cachedTranscript = tracking.cachedTranscript;
+		this.#lastRetainedPrefixKey = tracking.lastRetainedPrefixKey;
+		this.#retainedEntries = tracking.retainedEntries;
+		this.#turnsAtTrackingStart = tracking.turnsAtTrackingStart;
+		this.mentalModelsSnippet = tracking.mentalModelsSnippet;
+		this.mentalModelsLoadedAt = tracking.mentalModelsLoadedAt;
+	}
+
 	resetConversationTracking(): void {
 		this.#recallGeneration++;
 		this.lastRetainedTurn = 0;
@@ -525,42 +562,6 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
 		this.#retainedEntries = undefined;
-	}
-
-	/** What {@link resetConversationTracking} and a transcript's mental-model reload change, for {@link restoreConversationTracking}. */
-	conversationTracking(): HindsightConversationTracking {
-		return {
-			lastRetainedTurn: this.lastRetainedTurn,
-			hasRecalledForFirstTurn: this.hasRecalledForFirstTurn,
-			lastRecallSnippet: this.lastRecallSnippet,
-			retryRecallAfterFailure: this.#retryRecallAfterFailure,
-			lastRetainedMessageIndex: this.#lastRetainedMessageIndex,
-			cachedTranscript: this.#cachedTranscript,
-			lastRetainedPrefixKey: this.#lastRetainedPrefixKey,
-			mentalModelsSnippet: this.mentalModelsSnippet,
-			mentalModelsLoadedAt: this.mentalModelsLoadedAt,
-			retainedEntries: this.#retainedEntries,
-		};
-	}
-
-	/**
-	 * Puts back the tracking of a transcript the session returns to (a session switch that failed after it reset the
-	 * tracking for the target): its first turn already recalled, and its prompt keeps the mental models it was sent
-	 * with. A recall or a mental-model reload still running for the target is dropped.
-	 */
-	restoreConversationTracking(tracking: HindsightConversationTracking): void {
-		this.#recallGeneration++;
-		this.#mentalModelsLoadGeneration++;
-		this.lastRetainedTurn = tracking.lastRetainedTurn;
-		this.hasRecalledForFirstTurn = tracking.hasRecalledForFirstTurn;
-		this.lastRecallSnippet = tracking.lastRecallSnippet;
-		this.#retryRecallAfterFailure = tracking.retryRecallAfterFailure;
-		this.#lastRetainedMessageIndex = tracking.lastRetainedMessageIndex;
-		this.#cachedTranscript = tracking.cachedTranscript;
-		this.#lastRetainedPrefixKey = tracking.lastRetainedPrefixKey;
-		this.#retainedEntries = tracking.retainedEntries;
-		this.mentalModelsSnippet = tracking.mentalModelsSnippet;
-		this.mentalModelsLoadedAt = tracking.mentalModelsLoadedAt;
 	}
 
 	/**

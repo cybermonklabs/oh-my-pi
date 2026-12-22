@@ -240,7 +240,7 @@ export async function completeWidgetRequest(
 			{
 				apiKey: modelRegistry.resolver(model, sessionId),
 				signal,
-				beforeDispatch: agentPauseGate.dispatchHold(signal),
+				dispatchHold: agentPauseGate.dispatchHold(signal),
 				// Widget specs and captions are formatting work; a forced tool call also rules out thinking on some providers.
 				disableReasoning: true,
 				maxTokens: request.maxTokens,

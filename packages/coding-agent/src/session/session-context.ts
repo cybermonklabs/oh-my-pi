@@ -1,4 +1,5 @@
 import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
+import { markSessionEntry } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import { customMessageEntryMessage, isUserRequestEntry, textContent } from "./transcript/transcript-entry";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import {
@@ -813,6 +814,7 @@ export function buildSessionContext(
 			} else {
 				keepLeftOutTurns();
 			}
+			markSessionEntry(message, entry.id);
 			pushMessage(message);
 		} else if (entry.type === "custom_message") {
 			keepLeftOutTurns();
@@ -826,7 +828,10 @@ export function buildSessionContext(
 				return;
 			}
 			const message = customMessageEntryMessage(entry);
-			if (message) pushMessage(message);
+			if (message) {
+				markSessionEntry(message, entry.id);
+				pushMessage(message);
+			}
 		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
 			keepLeftOutTurns();
 			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));

@@ -57,7 +57,7 @@ describe("the transport fetch behind a dispatch hold", () => {
 			return new Response("{}", { status: 200 });
 		};
 		try {
-			const fetchImpl = transportFetch(model, base, hold);
+			const fetchImpl = transportFetch(model, base, undefined, hold);
 			const request = fetchImpl("https://api.example.test/v1/responses", { method: "POST", body: "{}" });
 			if (refused) {
 				await expect(request).rejects.toBeInstanceOf(ModelCallRefusedError);
@@ -135,7 +135,6 @@ describe("a Codex steer behind a dispatch hold", () => {
 				claimed = true;
 				return {
 					messages: [{ role: "user", content: "steer", timestamp: 1 }],
-					markSent: () => settled.push("sent"),
 					accept: () => settled.push("accepted"),
 					reject: () => settled.push("rejected"),
 				};
@@ -143,9 +142,8 @@ describe("a Codex steer behind a dispatch hold", () => {
 		};
 		const steers: unknown[] = [];
 		const socket = {
-			steer: async (previousResponseId: string, input: unknown[], _dispatch?: unknown, onSent?: () => void) => {
+			steer: async (previousResponseId: string, input: unknown[]) => {
 				steers.push({ previousResponseId, input });
-				onSent?.();
 				return { accepted: true as const, id: "steer_1" };
 			},
 		};
@@ -163,7 +161,7 @@ describe("a Codex steer behind a dispatch hold", () => {
 				expect(outcome.submitted).toBe(false);
 			} else {
 				expect(steers).toHaveLength(1);
-				expect(settled).toEqual(["sent", "accepted"]);
+				expect(settled).toEqual(["accepted"]);
 			}
 		} finally {
 			removeGuard();
@@ -217,7 +215,7 @@ describe("the provider-dispatch chokepoint behind a dispatch hold", () => {
 		);
 		const { hold, removeGuard } = holdThatRefuses(chokepointModel, refused);
 		try {
-			const result = await stream(chokepointModel, context, { beforeDispatch: hold }).result();
+			const result = await stream(chokepointModel, context, { dispatchHold: hold }).result();
 			if (refused) {
 				expect(dispatched).toBe(0);
 				expect(result.stopReason).toBe("error");

@@ -119,6 +119,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"requestBodyReadTimeoutFullReplay",
 		"errorFromAgentLoop",
 		"credentialUnavailable",
+		"errorDispatchRefused",
 		"duration",
 		"ttft",
 		"dt",

@@ -526,7 +526,7 @@ async function executeCompletion(
 					},
 					// An eval cell already running when `/pause` lands still runs,
 					// but its `completion()` call is a new request: hold it here.
-					beforeDispatch: agentPauseGate.dispatchHold(signal),
+					dispatchHold: agentPauseGate.dispatchHold(signal),
 				},
 				{ telemetry, oneshotKind: "eval_completion" },
 			);

@@ -183,7 +183,7 @@ function finished(): AssistantMessageEventStream {
 	return events;
 }
 
-function runLoop(beforeDispatch: DispatchHold, streamFn: StreamFn, signal?: AbortSignal) {
+function runLoop(dispatchHold: DispatchHold, streamFn: StreamFn, signal?: AbortSignal) {
 	return agentLoop(
 		[createUserMessage("hi")],
 		{ systemPrompt: ["Test"], messages: [], tools: [] },
@@ -191,7 +191,7 @@ function runLoop(beforeDispatch: DispatchHold, streamFn: StreamFn, signal?: Abor
 			model,
 			convertToLlm: (messages: AgentMessage[]) =>
 				messages.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[],
-			beforeDispatch,
+			dispatchHold,
 		},
 		signal,
 		streamFn,
@@ -215,7 +215,8 @@ describe("the main loop's dispatch hold", () => {
 						onWire();
 						return new Response("{}");
 					},
-					options?.beforeDispatch,
+					undefined,
+					options?.dispatchHold,
 				);
 				await fetch(ENDPOINT, { method: "POST", signal: options?.signal });
 				return finished();
@@ -232,7 +233,7 @@ describe("the main loop's dispatch hold", () => {
 		await runLoop(
 			() => {},
 			(_model, _context, options) => {
-				captured = options?.beforeDispatch;
+				captured = options?.dispatchHold;
 				return finished();
 			},
 			abort.signal,
@@ -375,7 +376,7 @@ describe("remote compaction sends only while no probed gate reads closed", () =>
 				undefined,
 				{
 					model: compactionModel,
-					beforeDispatch: hold,
+					dispatchHold: hold,
 					fetch: async () => {
 						onWire();
 						return Response.json({ summary: "summary" });
@@ -391,7 +392,7 @@ describe("remote compaction sends only while no probed gate reads closed", () =>
 	test("OpenAI Responses compaction (V1)", async () => {
 		const { closedFirst, sentClosed } = await closeAtEachDepth(probedGate, (hold, onWire) =>
 			requestOpenAiRemoteCompaction(compactionModel, "test-key", [userItem], "compact", undefined, {
-				beforeDispatch: hold,
+				dispatchHold: hold,
 				fetch: async () => {
 					onWire();
 					return Response.json({ output: [{ type: "compaction_summary", summary: "compact" }] });
@@ -407,7 +408,7 @@ describe("remote compaction sends only while no probed gate reads closed", () =>
 		const request = v2Request(compactionModel, "s");
 		const { closedFirst, sentClosed } = await closeAtEachDepth(probedGate, (hold, onWire) =>
 			requestCompactionV2Streaming(compactionModel, "test-key", request, undefined, {
-				beforeDispatch: hold,
+				dispatchHold: hold,
 				fetch: async () => {
 					onWire();
 					return compactionStream();
@@ -426,7 +427,7 @@ describe("remote compaction sends only while no probed gate reads closed", () =>
 		const { closedFirst, sentClosed } = await withAwsCredentials(() =>
 			closeAtEachDepth(probedGate, (hold, onWire) =>
 				requestOpenAiRemoteCompaction(mantleModel, NO_AUTH_SENTINEL, [userItem], "compact", undefined, {
-					beforeDispatch: hold,
+					dispatchHold: hold,
 					fetch: async () => {
 						onWire();
 						return Response.json({ output: [{ type: "compaction_summary", summary: "compact" }] });
@@ -444,7 +445,7 @@ describe("remote compaction sends only while no probed gate reads closed", () =>
 		const { closedFirst, sentClosed } = await withAwsCredentials(() =>
 			closeAtEachDepth(probedGate, (hold, onWire) =>
 				requestCompactionV2Streaming(mantleModel, NO_AUTH_SENTINEL, request, undefined, {
-					beforeDispatch: hold,
+					dispatchHold: hold,
 					fetch: async () => {
 						onWire();
 						return compactionStream();
@@ -505,7 +506,7 @@ describe("a Bedrock compaction held where it leaves is not failed by its own tim
 	test("OpenAI Responses compaction (V1)", async () => {
 		const { outcomes } = await holdPastTimeoutAtEachDepth(hold =>
 			requestOpenAiRemoteCompaction(mantleModel, NO_AUTH_SENTINEL, [userItem], "compact", undefined, {
-				beforeDispatch: hold,
+				dispatchHold: hold,
 				timeoutMs: TIMEOUT_MS,
 				fetch: async () => Response.json({ output: [{ type: "compaction_summary", summary: "compact" }] }),
 			}),
@@ -518,7 +519,7 @@ describe("a Bedrock compaction held where it leaves is not failed by its own tim
 		const request = v2Request(mantleModel);
 		const { outcomes, retries } = await holdPastTimeoutAtEachDepth((hold, retried) =>
 			requestCompactionV2Streaming(mantleModel, NO_AUTH_SENTINEL, request, undefined, {
-				beforeDispatch: hold,
+				dispatchHold: hold,
 				timeoutMs: TIMEOUT_MS,
 				// A timed-out attempt is retried, which would hide the failure.
 				retryWait: async () => retried(),
@@ -571,7 +572,7 @@ describe("Codex compaction mints its attestation after the hold", () => {
 
 	function compactCodex(hold: DispatchHold, events: string[]): Promise<unknown> {
 		return requestOpenAiRemoteCompaction(codexModel, codexToken, [userItem], "compact", undefined, {
-			beforeDispatch: hold,
+			dispatchHold: hold,
 			fetch: async (_input, init) => {
 				events.push(`wire:${new Headers(init?.headers).get("x-oai-attestation")}`);
 				return Response.json({ output: [{ type: "compaction_summary", summary: "compact" }] });

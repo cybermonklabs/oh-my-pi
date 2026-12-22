@@ -232,6 +232,7 @@ const unsubscribe = session.subscribe(event => {
 - `notice`
 - `goal_updated`
 - `queue_update` (displayable `steering` and `followUp` string-array snapshots)
+- `transcript_rewritten` (`session.messages` changed somewhere other than its tail, with no message events for what moved: draw it again)
 - `cache_warming_start` / `cache_warming_end`
 - `config_warnings_changed`
 - `advisor_cost_changed` / `advisor_yielded`
@@ -278,7 +279,7 @@ Behavior:
 Related APIs:
 
 - `sendUserMessage(content, { deliverAs?, attribution?, origin? })`
-- `steer(text, images?, { attribution?, origin? })`
+- `steer(text, images?, { attribution?, origin? })` (`SteerOptions`)
 - `followUp(text, images?, { synthetic?, attribution?, origin? })`
 - `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn?, origin? })`
 - `prompt(text, { ..., origin? })`, `resume({ origin? })`
@@ -306,6 +307,18 @@ A turn whose every model is cooling past `retry.maxDelayMs` sends nothing: its r
 
 `origin: "outside"` marks input that crossed the session's outer boundary: a person, or a harness or RPC client on their behalf. After an OpenAI `cyber_policy` refusal, the session holds every route to an OpenAI model (and to models the catalog cannot classify) for the whole session tree, every model call included; only outside input to the root session ends that hold. Another session tree in the same process is not held; a call the host makes outside every session is held while any tree's hold stands. Unset, input counts as made inside the session (loops, job results, extensions, other agents) and keeps it. The TUI, print mode, RPC and ACP set it on what a person or client sends.
 
+`origin` says where input entered the session. It changes neither attribution nor turn accounting. It decides what input may do once the session accepts a refusal (memory, cost-cap, usage-preflight, queued-preparation or send-time admission). From then on nothing automatic starts a model call, and the input the refusal held back stays held until an explicit request carries it:
+
+- `origin: "outside"` on `prompt()`, `steer()`, `followUp()`, `joinActiveTurn()` or `promptCustomMessage()` is explicit, as `resume()` and `retry()` are. The carrying request places held queued input after its explicit input, while held transcript records retain their original positions. Live steering carries nothing held.
+- `origin: "outside"` on `sendUserMessage()` or `sendCustomMessage()` relays outside input: it starts work with its own input only, and the held input stays held.
+- `"inside"` and unflagged input are held for the next explicit request too, whatever their attribution or delivery mode.
+
+A request refused or stopped before the provider accepts it carries nothing, and the input it took stays held. Within the same live `AgentSession`, an abort, history change or compaction does not end the hold. Held transcript records stay displayed but are excluded from provider history until carried. `Agent.refusalGeneration` counts the refusals the agent accepted. `Agent.onInputSent` reports input once the provider accepts the request that carries it; `AgentSession` sets it on its own agent, so do not replace it there. A late acceptance after that run's own refusal is ignored.
+
+Held transcript records belong to the session that recorded them. A new session or a completed switch parks the old session's held records until a switch back restores them; a request in the new session cannot carry them. A session with no saved file is not parked, and a parked set is discarded once its file is gone.
+
+[Non-compaction auto-retry policy](./non-compaction-retry-policy.md) covers the rest of the rule: live steering's next-full-request requirement, the host turns, IRC messages and job results that also send only their own input, side requests, background work, and the loss of held state across process restarts.
+
 ## Idle maintenance
 
 A session starts no autonomous idle work until its owner opts in with `session.enableIdleMaintenance({ isBlocked?, scheduledTurn?, onRecap? })`; the interactive TUI does, SDK, RPC and print sessions do not. After a turn whose last message is a generated assistant reply (text, thinking or a tool call, even if the turn was then aborted), once nothing is live, admitted, queued or scheduled, the session generates the idle recap (`recap.*` settings), journals it in the history database and passes the full nonblank reply to `onRecap`; the recap never enters the transcript or model context. Idle compaction (`compaction.idle*` settings) also waits until no background job or delivery can wake the session. `isBlocked` says the owner wants no autonomous work (a draft being composed, a view that left, startup unfinished); `scheduledTurn` says the owner has decided to start a turn it has not yet admitted. Call `session.refreshIdleMaintenance()` when either answer changes: work that is no longer wanted is dropped and what the stretch still owes is re-armed with a fresh delay. Repeated activation keeps the first owner's options; session disposal owns cleanup.
@@ -314,13 +327,24 @@ A session starts no autonomous idle work until its owner opts in with `session.e
 
 Call `await session.dispose()` when the embedder is completely done with a session. `dispose()` starts disposal itself and is idempotent: repeated or concurrent calls receive the same teardown promise, so shutdown events and owned resources are not drained twice.
 
-`beginDispose()` is the synchronous admission barrier for wrappers that must await their own teardown before calling `dispose()`. Call it before the wrapper's first `await`; otherwise deferred work can enter the gap. It immediately marks the session disposed, cancels memory startup, title generation, and auto-learn capture, clears queued yield/asides, stops advisor runtime, detaches aside delivery, and rejects new eval executions. Deferred session work checks the disposed state and is dropped or skipped. `beginDispose()` is also idempotent, and the later `dispose()` call remains required to finish asynchronous cleanup.
+`beginDispose()` is the synchronous teardown boundary for wrappers that must await their own teardown before calling `dispose()`. Call it before the wrapper's first `await`; otherwise deferred work can enter the gap. It immediately marks the session disposed, cancels memory startup, title generation, a branch summary in progress, cache warming, and auto-learn capture, clears queued steers, follow-ups, next-turn messages, and yield/asides, stops advisor runtime, detaches aside delivery, and rejects new eval executions. Deferred session work admitted before this boundary checks the disposed state and is dropped or skipped. `beginDispose()` is also idempotent, and the later `dispose()` call remains required to finish asynchronous cleanup.
+
+Once disposal begins, the session starts nothing: no run, no model call, and no side request, whenever the call lands, before or after `dispose()` settles. Every entry refuses at once:
+
+- `prompt()` and `promptCustomMessage()` hand the prompt back through `setPromptDropped` with a reason, and resolve as a dropped prompt does (`true`), or reject with `PromptDroppedError` under `throwOnDrop`.
+- `steer()` and `followUp()` hand the text back through `setPromptDropped` and queue nothing.
+- `joinActiveTurn()` resolves `false`, so the caller keeps its content.
+- `resume()`, `sendUserMessage()`, and `sendCustomMessage()` (every `deliverAs`) reject with `PromptDroppedError`.
+- `retry()` resolves `false`.
+- `runEphemeralTurn()`, `compact()`, `navigateTree()` with `summarize`, and `branchFromBtw()` reject with `Session is disposed.`
+
+Input that entered before disposal ends where disposal finds it, and the run in flight makes no further agent-loop model call. A tool, custom command, MCP prompt command or async job already running when disposal begins may still send its own requests until `dispose()` aborts the run, or, for an async job, until `dispose()` cancels the session's jobs later in its teardown. Each such request records at most one usage entry in the session, before `dispose()` seals the session file; nothing is written to the file after that. A `prompt()` still in its setup, or still waiting to start its run, is handed back through `setPromptDropped` with the same reason. A `promptCustomMessage()` that ends there is reported through `setPromptDropped` only when it has follow-ups, also with that reason. A `navigateTree()` with `summarize` rejects with `Session is disposed.` while its `session_before_tree` hooks run, and resolves as aborted (`{ cancelled: true, aborted: true }`) once its summary is under way; either way the conversation branch is unchanged, and a summary request already in flight still records its usage entry. Disposal does not erase an accepted refusal.
 
 ```ts
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent";
 
 async function closeEmbeddedSession(session: AgentSession, closeHostInputAndUi: () => Promise<void>): Promise<void> {
-	session.beginDispose(); // no new deferred work may enter after this point
+	session.beginDispose();
 	await closeHostInputAndUi();
 	await session.dispose();
 }

@@ -42,6 +42,7 @@ describe("EventController run status at turn end", () => {
 			maxAttempts: 3,
 			delayMs: 100,
 			errorMessage: "overloaded",
+			preserveFailedTurn: false,
 		});
 		await controller.handleEvent(agentEnd([assistant("error", "overloaded")]));
 		expect(report).toHaveBeenLastCalledWith({ state: "idle" });

@@ -1,7 +1,7 @@
 /** Session memory backend lifecycle and transcript resets. */
 
 import type { Agent, AgentTool } from "@oh-my-pi/pi-agent-core";
-import { logger, once } from "@oh-my-pi/pi-utils";
+import { logger, once, untilAborted } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	type AnySetting,
@@ -22,6 +22,13 @@ import {
 } from "../memory-backend/recall-entry";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendId, MemoryBackendStartOptions } from "../memory-backend/types";
+import {
+	isPublishedMemoryCurrent,
+	type MemoryPublicationStamp,
+	memoryPublicationStamp,
+	refuseMemoryRequest,
+	waitForMemoryClears,
+} from "../memory-backend/publication";
 import { loadMnemopiBankConfig } from "../mnemopi/config";
 import { getMnemopiRecallScope, type MnemopiConversationTracking, type MnemopiSessionState } from "../mnemopi/state";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
@@ -82,11 +89,14 @@ export function memoryRecallScope(settings: Settings, cwd: string, agentDir: str
 }
 
 /**
- * What a transcript leaves in the session's memory state ({@link SessionMemory.conversationTracking}): the base prompt
- * captured before a per-turn memory promotion, the recall the conversation carries, and each memory backend's tracking
- * of the transcript.
+ * What a transcript leaves in the session's memory state ({@link SessionMemory.conversationTracking}), never a
+ * candidate or a restorable generation history: the memory generation it was read under, the base prompt captured
+ * before a per-turn memory promotion, the recall the conversation carries, and each memory backend's tracking of the
+ * transcript.
  */
 export interface ConversationTracking {
+	/** The memory generation the tracked state was read under; a later clear makes it stale. */
+	readonly publication: MemoryPublicationStamp;
 	readonly promotionSnapshot: BaseSystemPromptState | undefined;
 	readonly recall: ConversationRecall | undefined;
 	readonly recallChanges: readonly RecallChangesReport[];
@@ -94,6 +104,8 @@ export interface ConversationTracking {
 	readonly mnemopi: MnemopiConversationTracking | undefined;
 }
 
+/** The prompt a request sends: the installed one (a per-turn override when one is active) or only the base. */
+type MemoryRequestPrompt = "installed" | "base";
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMemoryHost {
 	agent: Agent;
@@ -116,6 +128,15 @@ export interface SessionMemoryHost {
 	 * Rebuilds the base prompt; with `settingsChange` a bound prompt holds the rebuild.
 	 */
 	refreshBaseSystemPrompt(options?: SettingsChangeOptions): Promise<void>;
+	/** The installed prompt's publication; none while an active per-turn override carries older memory. */
+	requestMemoryPublication(): MemoryPublicationStamp | undefined;
+	/** The base prompt's publication. */
+	baseMemoryPublication(): MemoryPublicationStamp;
+	/**
+	 * Republishes the base prompt after a clear (`SessionTools.refreshBaseSystemPrompt` with `memoryRepair`); an active
+	 * per-turn override built from other base bytes stays stale, so its turn stays refused.
+	 */
+	repairMemoryPublication(): Promise<void>;
 	/** Swaps memory tools, holding a settings-driven change while the prompt is bound. */
 	replaceMemoryTools(tools: AgentTool[], options?: SettingsChangeOptions): Promise<void>;
 }
@@ -276,6 +297,73 @@ export class SessionMemory {
 		return this.#memoryBackendTransition;
 	}
 
+	/**
+	 * Admit every prompt consumer against the canonical publication, not a refresh promise's completion.
+	 * Clear waits happen here, outside both lifecycle queues. A render gets one attempt, never a stale fallback.
+	 * A refusal is recorded through `onRefusal`, the refused request's record, before it is thrown; a cancelled wait
+	 * records nothing and throws its cancellation.
+	 * @internal Only AgentSession calls it.
+	 */
+	async ensurePublishedMemory(
+		signal?: AbortSignal,
+		prompt: MemoryRequestPrompt = "installed",
+		onRefusal?: (error: unknown) => void,
+	): Promise<void> {
+		await untilAborted(signal, this.transition);
+		const session = this.#host.memoryBackendSession();
+		if (isPublishedMemoryCurrent(session, this.#publication(prompt))) return;
+		await waitForMemoryClears(session, signal);
+		try {
+			await untilAborted(signal, () => this.#host.repairMemoryPublication());
+		} catch (error) {
+			signal?.throwIfAborted();
+			// The refusal never carries the repair's failure as its cause: classifiers read causes, and a transient- or
+			// auth-looking one would make retry, fallback and credential handling act on a request that was never sent.
+			logger.warn("Memory repair failed; refusing the request until memory is republished", { error });
+			throw refuseMemoryRequest(onRefusal);
+		}
+		signal?.throwIfAborted();
+		if (!isPublishedMemoryCurrent(session, this.#publication(prompt))) throw refuseMemoryRequest(onRefusal);
+	}
+
+	/**
+	 * Capture admission before reading an installed prompt, then reject clears during asynchronous request building.
+	 * Every refusal, the returned send-time check's included, is recorded through `onRefusal`, captured here, so a check
+	 * that runs late reports only to the request it admitted.
+	 * @internal Only AgentSession calls it.
+	 */
+	async prepareMemoryRequest(
+		signal?: AbortSignal,
+		prompt: MemoryRequestPrompt = "installed",
+		onRefusal?: (error: unknown) => void,
+	): Promise<() => void> {
+		await this.ensurePublishedMemory(signal, prompt, onRefusal);
+		return this.#capturePublishedMemoryRequest(signal, prompt, onRefusal);
+	}
+
+	/** Synchronous final check for transports whose beforeDispatch callback cannot await a repair. */
+	#capturePublishedMemoryRequest(
+		signal: AbortSignal | undefined,
+		prompt: MemoryRequestPrompt,
+		onRefusal: ((error: unknown) => void) | undefined,
+	): () => void {
+		const session = this.#host.memoryBackendSession();
+		const stamp = this.#publication(prompt);
+		const ready = () => {
+			signal?.throwIfAborted();
+			const current = this.#publication(prompt);
+			if (current?.generation !== stamp?.generation || !isPublishedMemoryCurrent(session, stamp)) {
+				throw refuseMemoryRequest(onRefusal);
+			}
+		};
+		ready();
+		return ready;
+	}
+
+	#publication(prompt: MemoryRequestPrompt): MemoryPublicationStamp | undefined {
+		return prompt === "base" ? this.#host.baseMemoryPublication() : this.#host.requestMemoryPublication();
+	}
+
 	/** Clears the per-turn memory promotion after a canonical prompt rebuild. */
 	clearPromotionSnapshot(): void {
 		this.#baseSystemPromptBeforeMemoryPromotion = undefined;
@@ -375,11 +463,16 @@ export class SessionMemory {
 		return true;
 	}
 
-	/** What a new transcript resets ({@link resetContextForNewTranscript}), for a failed session switch to put back. */
+	/**
+	 * What a new transcript resets ({@link resetContextForNewTranscript}), for a failed session switch to put back, taken
+	 * under the backend-independent clear fence.
+	 * @internal
+	 */
 	conversationTracking(): ConversationTracking {
 		const hindsight = this.#host.getHindsightSessionState();
 		const mnemopi = this.#host.getMnemopiSessionState();
 		return {
+			publication: memoryPublicationStamp(this.#host.memoryBackendSession()),
 			promotionSnapshot: this.#baseSystemPromptBeforeMemoryPromotion,
 			recall: this.#recall,
 			recallChanges: this.#recallChanges,
@@ -388,12 +481,24 @@ export class SessionMemory {
 		};
 	}
 
-	/** Puts back the state {@link conversationTracking} took, while rolling back a failed session switch. */
-	restoreConversationTracking(tracking: ConversationTracking): void {
+	/**
+	 * Puts back the state {@link conversationTracking} took, while rolling back a failed session switch, and tells whether
+	 * it did: a clear since then wins without waiting for its deletion, and the promotion snapshot and the recall it
+	 * withdrew stay withdrawn.
+	 * @internal
+	 */
+	restoreConversationTracking(tracking: ConversationTracking): boolean {
+		const kept = isPublishedMemoryCurrent(this.#host.memoryBackendSession(), tracking.publication);
+		if (!kept) {
+			this.#baseSystemPromptBeforeMemoryPromotion = undefined;
+			this.adoptRecall(undefined, []);
+			return false;
+		}
 		this.#baseSystemPromptBeforeMemoryPromotion = tracking.promotionSnapshot;
 		this.adoptRecall(tracking.recall, tracking.recallChanges);
 		if (tracking.hindsight) this.#host.getHindsightSessionState()?.restoreConversationTracking(tracking.hindsight);
 		if (tracking.mnemopi) this.#host.getMnemopiSessionState()?.restoreConversationTracking(tracking.mnemopi);
+		return true;
 	}
 
 	/** Resets transcript-scoped memory counters and removes a promoted prompt. */

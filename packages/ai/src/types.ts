@@ -544,7 +544,7 @@ export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 
 /**
  * A caller's hold on one request, awaited at each site that puts that request
- * on the wire. See {@link StreamOptions.beforeDispatch}.
+ * on the wire. See {@link StreamOptions.dispatchHold}.
  *
  * Awaiting a hold proves only that it was open when it answered. In
  * single-threaded JavaScript a gate can still close in any microtask between
@@ -556,7 +556,7 @@ export type DiscardedAttemptReason = "empty-completion" | "provider-error";
  * hold without one the transport promises the wait and nothing more: it may
  * close again after it answered and the request still goes out.
  *
- * Several holds on one transport (a `beforeDispatch` given with a `fetch`
+ * Several holds on one transport (a `dispatchHold` given with a `fetch`
  * that already carries another) are awaited in order and then probed
  * together, and a hold may be asked more than once per attempt: every hold is
  * asked again whenever a probe reads closed at the send, and a hold without a
@@ -646,8 +646,12 @@ export interface StreamOptions {
 	 * request; each GitLab Duo workflow socket it opens, and each
 	 * `startRequest` and `actionResponse` frame it sends. A caller whose
 	 * requests are gated (omp's `/pause`) holds them there, where no await of
-	 * this layer's own can still follow. It cannot change the request, and a
-	 * throw from it fails that attempt like any other dispatch error.
+	 * this layer's own can still follow. It cannot change the request, and it
+	 * never refuses it: a rejection, an abort of {@link signal} or of the hold's
+	 * own lifetime, ends the request as cancelled, which no credential rotation,
+	 * retry or fallback sends again. The request's own admission
+	 * ({@link beforeDispatch}) runs after the wait, in the same synchronous step
+	 * as the send, so a check is never made before a long pause.
 	 *
 	 * A hold that carries a probe ({@link DispatchHold.isClosed}) is also read
 	 * at each of those sites in the same synchronous step as its wire
@@ -664,12 +668,12 @@ export interface StreamOptions {
 	 * earlier request is still held. A caller that needs its requests to reach
 	 * the provider in order must serialize them itself.
 	 */
-	beforeDispatch?: DispatchHold;
+	dispatchHold?: DispatchHold;
 	/**
 	 * Wraps the transport this layer builds for the request, outside everything
 	 * it does: the User-Agent default, the CA bundle, the proxy, the
-	 * `PI_REQ_DEBUG` dump and {@link beforeDispatch}, which stays the last step
-	 * before the wire. A caller that must *see* each HTTP attempt and its
+	 * `PI_REQ_DEBUG` dump, {@link dispatchHold} and {@link beforeDispatch}, which
+	 * stay the last steps before the wire. A caller that must *see* each HTTP attempt and its
 	 * response uses it — answering a provider SDK's own retry loop, whose
 	 * budget is a constructor literal, is not expressible as a hold. An
 	 * attempt the wrapper declines costs no hold, no debug dump and no traffic.
@@ -875,6 +879,30 @@ export interface StreamOptions {
 	 * are not covered.
 	 */
 	maxInFlightRequests?: Record<string, number>;
+	/**
+	 * Synchronous admission, called once per send attempt after the provider slot is acquired. Where the request leaves
+	 * through the transport fetch or an instrumented WebSocket send, it runs as the last step before the payload is
+	 * sent (after `onPayload`, auth and request recording), retries, resends and live-steering frames included; any
+	 * other provider route calls it once, as the request is dispatched to that provider.
+	 *
+	 * A throw refuses the logical request this library runs for the call, whatever value is thrown: its credential
+	 * attempts, thinking negotiation, protocol attempts and completion retries, the compaction windows and methods of
+	 * an operation, its model candidates and the automatic recovery of an agent turn share one terminal state. The
+	 * request fails with the thrown value; nothing automatic retries it, falls back from it, replans after it or sends
+	 * it again, and the admission is not called again for it. A compaction's optional short summary is the exception:
+	 * refused, it is skipped like any failed one, and the compaction result stands. A later explicit request is a new
+	 * request. A refusal does not undo sends made before it, and cancels no unrelated operation. A throw once
+	 * {@link signal} aborted refused nothing: the request ends as that cancellation.
+	 */
+	beforeDispatch?: () => void;
+	/**
+	 * Told the value {@link beforeDispatch} refused the request with, once, before the request fails with it; an
+	 * admission a {@link fetch} built by `transportFetch` retained from an earlier pass refuses the request the same way.
+	 * An owner that decides what a failed request means (a retry, another credential, model or method, a recovery or
+	 * continuation) reads this record before it reads the failure: a string or `undefined` is a refusal as an Error is.
+	 * A throw once the request was cancelled is not told.
+	 */
+	onDispatchRefusal?: (error: unknown) => void;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;
 	/**
@@ -914,7 +942,7 @@ export interface StreamOptions {
 	 * semantic stream event. Response headers do not renew it: the pre-response
 	 * guard bounds the wait for headers, and the wait for the first event after
 	 * them gets only what is left. Time spent preparing the request or parked on
-	 * `beforeDispatch` is not counted (see `armPreResponseTimeout`). Set to `0`
+	 * `dispatchHold` is not counted (see `armPreResponseTimeout`). Set to `0`
 	 * to disable the watchdog for this request. After the first semantic event
 	 * arrives, `streamIdleTimeoutMs` governs inter-event stalls. Falls back to
 	 * `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and then to a 900 s default, which a
@@ -1039,11 +1067,13 @@ export interface LiveSteering {
  */
 export interface LiveSteerClaim {
 	readonly messages: readonly UserMessage[];
-	/** Optional notification of a successful socket send, before observers or an acknowledgment. */
-	markSent?(): void;
 	/** The server owns the input: the caller records it right after the current response. */
 	accept(): void;
-	/** Not delivered: the caller sends the input with its next request. */
+	/**
+	 * Not delivered: the caller sends the input with its next request. A claim the request's own admission refused is
+	 * rejected too, and the request then fails with that refusal: the caller keeps the input, but no automatic
+	 * continuation of the refused request sends it; a later explicit request does.
+	 */
 	reject(): void;
 }
 
@@ -1748,6 +1778,12 @@ export interface AssistantMessage {
 	 * provider, so a resume can go on with the turn.
 	 */
 	credentialUnavailable?: true;
+	/**
+	 * True when the request's own `beforeDispatch` admission refused it ({@link StreamOptions.onDispatchRefusal}): the
+	 * refusal ended the request, and `errorMessage` is the refused value's, not a provider's, so no retry, credential
+	 * change, fallback, recovery compaction or continuation acts on it.
+	 */
+	errorDispatchRefused?: boolean;
 	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection

@@ -200,7 +200,7 @@ export async function askImageQuestion(
 				reasoning,
 				// Each attempt holds at the provider boundary too, so a pause
 				// engaged once the budget runs still sends nothing.
-				beforeDispatch: agentPauseGate.dispatchHold(effectiveSignal),
+				dispatchHold: agentPauseGate.dispatchHold(effectiveSignal),
 			},
 			{ telemetry, oneshotKind: "image_question", completeImpl },
 		);

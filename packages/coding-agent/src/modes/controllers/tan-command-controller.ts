@@ -89,7 +89,9 @@ async function generateTanName(session: AgentSession, work: string): Promise<str
 	try {
 		const context = tanNameContext(work, session.messages);
 		// The race bounds the wait even where a request path ignores the signal.
-		const title = await untilAborted(timeout, () => session.generateTitle(context, TAN_NAME_SYSTEM_PROMPT, timeout));
+		const title = await untilAborted(timeout, () =>
+			session.generateTitle(context, TAN_NAME_SYSTEM_PROMPT, timeout, "outside"),
+		);
 		return title ? tanNameFromTitle(title) : undefined;
 	} catch (error) {
 		logger.debug("tan: name generation failed", { error: error instanceof Error ? error.message : String(error) });
@@ -521,7 +523,7 @@ export class TanCommandController {
 								subagentEventBus,
 								sessionFile: cloneFile,
 							});
-							await clone.prompt(trimmedWork, { attribution: "user", images });
+							await clone.prompt(trimmedWork, { attribution: "user", images, origin: "outside" });
 							await clone.waitForIdle();
 							// Descendant work (jobs, child agents) keeps the run open; the tan answers once it ends.
 							if (clone.isRunActive) await untilAborted(signal, clone.waitForRunEnd());

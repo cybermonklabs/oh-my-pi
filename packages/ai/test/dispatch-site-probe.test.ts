@@ -171,7 +171,7 @@ describe("the provider-dispatch chokepoint", () => {
 		const { closedFirst, sentClosed } = await closeAtEachDepth((hold, onWire) => {
 			hold.onDispatch = () => observed++;
 			onDispatch = onWire;
-			return stream(model, context, { beforeDispatch: hold }).result();
+			return stream(model, context, { dispatchHold: hold }).result();
 		});
 
 		expect(sentClosed).toEqual([]);
@@ -248,7 +248,7 @@ describe("Cursor HTTP/2", () => {
 				return streamCursor(model, context, {
 					apiKey: "fake",
 					transport: "http2",
-					beforeDispatch: hold,
+					dispatchHold: hold,
 					signal: abort.signal,
 				}).result();
 			});
@@ -307,7 +307,7 @@ describe("Cursor HTTP/2", () => {
 				const message = await stream(model, context, {
 					apiKey: "fake",
 					transport: "http2",
-					beforeDispatch: hold,
+					dispatchHold: hold,
 					signal: abort.signal,
 				}).result();
 				// The turn settles on the cancellation by itself; the provider's
@@ -356,7 +356,7 @@ describe("native judge", () => {
 			onFetch = onWire;
 			return judge.judge(
 				{ state: "s", questions: { urgent: { type: "noul", instructions: "Urgent?" } } },
-				{ beforeDispatch: hold },
+				{ dispatchHold: hold },
 			);
 		});
 

@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { gzipSync } from "node:zlib";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, AgentBusyError, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
@@ -44,6 +44,7 @@ import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/p
 import type { AgentSessionEvent, UsageFallbackConfirmation } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
+	convertToLlm,
 	type CustomMessage,
 	SILENT_ABORT_MARKER,
 	USER_INTERRUPT_LABEL,
@@ -82,6 +83,8 @@ import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp"
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { rejectionOf } from "./helpers/rejection";
+import { refuseFirstPreparation } from "../../agent/test/helpers";
+import { recordedUserMessages } from "./helpers/queued-message-fixtures";
 
 import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
@@ -183,6 +186,7 @@ class FakeAgentSession {
 	customCommands: unknown[] = [];
 	extensionRunner: ExtensionRunner | undefined = undefined;
 	isStreaming = false;
+	messages: AgentMessage[] = [];
 	queuedMessageCount = 0;
 	systemPrompt = "system";
 	disposed = false;
@@ -855,6 +859,23 @@ describe("ACP agent without session persistence (--no-session)", () => {
 });
 
 describe("ACP agent", () => {
+	// Failure mode: a transcript rewrite sends no message events, so a record whose own `message_end` reached no prompt
+	// turn never reaches the client, or a record the client already got live reaches it a second time.
+	it("sends a transcript rewrite's records the client never got live once, and none it got live", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const unseen = makeAssistantMessage("answered while no prompt was open");
+		session.emit({ type: "message_end", message: unseen });
+		const live = makeAssistantMessage("pong");
+		scriptPrompt(session, () => {
+			session.emit(textDelta(live, "pong"), { type: "message_end", message: live });
+			session.messages = [unseen, live];
+			session.emit({ type: "transcript_rewritten" }, { type: "transcript_rewritten" });
+			session.emit({ type: "agent_end", messages: [live] });
+		});
+		await promptText(harness, sessionId, "ping");
+
+		expect(chunkTexts(harness, sessionId)).toEqual(["pong", "answered while no prompt was open"]);
+	});
 	it("keeps the ACP handle after the durable session changes", async () => {
 		const elicitations: CreateElicitationRequest[] = [];
 		const permissions: RequestPermissionRequest[] = [];
@@ -3763,4 +3784,66 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			database.close();
 		}
 	}, 20_000);
+});
+
+describe("ACP skill origin release authority", () => {
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await disposeTestSessions();
+	});
+
+	it("releases a refused cohort once when an ACP client invokes a skill", async () => {
+		const cwd = harnessDir().path();
+		const filePath = harnessDir().join("origin", "SKILL.md");
+		const marker = "ACP-ORIGIN-SKILL-BODY";
+		const retained = "retained before ACP skill";
+		await Bun.write(filePath, `---\nname: origin\ndescription: Origin test\n---\n${marker}\n`);
+		const { session, mock } = createTestSession({
+			mock: { handler: { content: ["answered"] } },
+			agent: { convertToLlm },
+			sessionManager: SessionManager.inMemory(cwd),
+			config: {
+				skillsSettings: { enableSkillCommands: true },
+				skills: [{ name: "origin", description: "", filePath, baseDir: path.dirname(filePath), source: "test" }],
+			},
+		});
+		await session.prompt("seed");
+		refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
+		await session.followUp(retained);
+		await session.waitForIdle();
+		expect(recordedUserMessages(session.messages, retained)).toBe(0);
+		const clientToAgent = new TransformStream<Uint8Array>();
+		const agentToClient = new TransformStream<Uint8Array>();
+		const client = new ClientSideConnection(
+			() => ({
+				requestPermission: async () => ({ outcome: { outcome: "selected", optionId: "allow_once" } }),
+				sessionUpdate: async () => {},
+			}),
+			ndJsonStream(clientToAgent.writable, agentToClient.readable),
+		);
+		const server = createAcpConnection(
+			ndJsonStream(agentToClient.writable, clientToAgent.readable),
+			async () => session,
+		);
+		try {
+			await client.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
+
+			await client.prompt({ sessionId, prompt: [{ type: "text", text: "/skill:origin inspect" }] });
+			await session.waitForIdle();
+
+			expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes(marker))).toBe(true);
+			expect(recordedUserMessages(session.messages, retained)).toBe(1);
+			await client.prompt({ sessionId, prompt: [{ type: "text", text: "later explicit request" }] });
+			await session.waitForIdle();
+			expect(recordedUserMessages(session.messages, retained)).toBe(1);
+			expect(session.agent.hasQueuedMessages()).toBe(false);
+			await client.closeSession({ sessionId });
+		} finally {
+			await clientToAgent.writable.close();
+			await server.closed;
+			await agentToClient.writable.close();
+			await client.closed;
+		}
+	});
 });

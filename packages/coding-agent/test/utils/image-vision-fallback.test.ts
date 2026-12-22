@@ -457,12 +457,12 @@ describe("describeAttachedImagesForTextModel", () => {
 		// so the request carries a hook each of them goes through.
 		const stub = makeCompleteStub("A man holding a red balloon.");
 		await describeAttachedImagesForTextModel([TINY], makeDeps([textModel, visionModel], stub.fn));
-		const beforeDispatch = stub.calls[0]?.[2]?.beforeDispatch;
-		if (!beforeDispatch) throw new Error("the vision request carries no dispatch hold");
+		const dispatchHold = stub.calls[0]?.[2]?.dispatchHold;
+		if (!dispatchHold) throw new Error("the vision request carries no dispatch hold");
 
 		agentPauseGate.pause();
 		let released = false;
-		const held = Promise.resolve(beforeDispatch()).then(() => {
+		const held = Promise.resolve(dispatchHold()).then(() => {
 			released = true;
 		});
 		// A macrotask turn: every continuation a released hold would run has run by then.
@@ -486,17 +486,17 @@ describe("describeAttachedImagesForTextModel", () => {
 			controller.signal,
 		);
 		expect(received[0]?.text).toContain("a description from the first request");
-		const options = described.calls[0]?.[2] as { beforeDispatch?: () => void | Promise<void> } | undefined;
-		const beforeDispatch = options?.beforeDispatch;
-		if (!beforeDispatch) throw new Error("the vision request carries no dispatch hold");
+		const options = described.calls[0]?.[2] as { dispatchHold?: () => void | Promise<void> } | undefined;
+		const dispatchHold = options?.dispatchHold;
+		if (!dispatchHold) throw new Error("the vision request carries no dispatch hold");
 
 		agentPauseGate.pause();
-		const retry = beforeDispatch();
+		const retry = dispatchHold();
 		const cancelled = new DOMException("queued input withdrawn", "AbortError");
 		controller.abort(cancelled);
 		await expect(retry).rejects.toBe(cancelled);
 		agentPauseGate.resume();
-		await expect(beforeDispatch()).rejects.toBe(cancelled);
+		await expect(dispatchHold()).rejects.toBe(cancelled);
 	});
 });
 

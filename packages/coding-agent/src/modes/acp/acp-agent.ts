@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { AgentBusyError, type AgentMessage, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -432,6 +432,9 @@ type ManagedSessionRecord = {
 	liveMessageId: string | undefined;
 	liveMessageProgress: { textEmitted: boolean; thoughtEmitted: boolean } | undefined;
 	toolArgsById: Map<string, unknown>;
+	// Records whose `message_end` came while no prompt turn could deliver it (an autonomous turn, a cancelled or
+	// settled one). A `transcript_rewritten` sends no message events, so it sends those it holds then.
+	undeliveredMessages: WeakSet<AgentMessage>;
 	extensionsConfigured: boolean;
 	// Capture at registration, independently of prompt turns. Delivery opens
 	// after the bootstrap guard or a client prompt proves the session is known.
@@ -1890,7 +1893,10 @@ export class AcpAgent implements Agent {
 		const queue = steeringQueueFromMeta(params._meta);
 
 		try {
-			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, { queue });
+			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, {
+				queue,
+				origin: "outside",
+			});
 			if (!admitted) {
 				// Not admitted only when no client prompt owns the turn:
 				// idle (nothing to inject into — the host resubmits
@@ -2101,6 +2107,7 @@ export class AcpAgent implements Agent {
 			liveMessageId: undefined,
 			liveMessageProgress: undefined,
 			toolArgsById: new Map(),
+			undeliveredMessages: new WeakSet(),
 			extensionsConfigured: false,
 			closedError: undefined,
 			promptEventHandlers: new Set(),
@@ -2114,6 +2121,10 @@ export class AcpAgent implements Agent {
 	}
 
 	#handleLifetimeEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
+		const turn = record.promptTurn;
+		if (event.type === "message_end" && (!turn || turn.settled || turn.cancelRequested)) {
+			record.undeliveredMessages.add(event.message);
+		}
 		const sessionId = record.protocolSessionId;
 		let notification: AcpCompactionNotification;
 		if (event.type === "auto_compaction_start") {
@@ -2242,6 +2253,10 @@ export class AcpAgent implements Agent {
 		if (!promptTurn || promptTurn.settled || promptTurn.cancelRequested) {
 			return;
 		}
+		if (event.type === "transcript_rewritten") {
+			await this.#sendUndeliveredRecords(record, promptTurn);
+			return;
+		}
 
 		if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
 			record.toolArgsById.set(event.toolCallId, event.args);
@@ -2305,6 +2320,31 @@ export class AcpAgent implements Agent {
 				stopReason: outcome,
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
 			});
+		}
+	}
+
+	/**
+	 * A transcript rewrite puts records back with no message events: send those the client never got live, each once,
+	 * appended after what it already shows rather than in their place.
+	 */
+	async #sendUndeliveredRecords(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
+		// Taken out before any delivery awaits, so a second rewrite cannot send them again.
+		const undelivered = record.session.messages.filter(message => record.undeliveredMessages.has(message));
+		for (const message of undelivered) record.undeliveredMessages.delete(message);
+		const cwd = record.session.sessionManager.getCwd();
+		const toolCallIds = new Set<string>();
+		const toolCallArgs = new Map<string, unknown>();
+		for (const message of undelivered) {
+			for (const notification of this.#messageToReplayNotifications(
+				record.protocolSessionId,
+				message as ReplayableMessage,
+				cwd,
+				toolCallIds,
+				toolCallArgs,
+			)) {
+				if (record.promptTurn !== promptTurn || promptTurn.settled) return;
+				await this.#connection.sessionUpdate(notification);
+			}
 		}
 	}
 

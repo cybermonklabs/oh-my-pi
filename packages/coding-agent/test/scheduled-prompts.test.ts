@@ -3,7 +3,8 @@
  * user turn once due (behind a running turn), keeps it across a reopen of the session file, and never
  * sends a cancelled one.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import * as path from "node:path";
 import { scheduler as eventLoop } from "node:timers/promises";
 import type { UsageLimit } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -18,7 +19,10 @@ import {
 	resolveScheduleWhen,
 } from "@oh-my-pi/pi-coding-agent/session/scheduled-prompts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
+import { refuseFirstPreparation, refusalDisplayRows } from "../../agent/test/helpers";
+import { recordedUserMessages, requestsCarrying } from "./helpers/queued-message-fixtures";
 
 afterEach(disposeTestSessions);
 
@@ -239,4 +243,167 @@ describe("AgentSession scheduled prompts", () => {
 			});
 		expect(turns).toEqual(["first", "first answer", "scheduled hello", "second answer"]);
 	});
+});
+
+// Failure mode: the scheduled prompt's timer firing counts as the person answering the refusal, so its run carries the
+// input the refusal withheld; that input waits for the person's next prompt.
+it("keeps a refused cohort for the person's next prompt when their scheduled prompt fires", async () => {
+	const retained = "scheduled retained request";
+	const scheduled = "scheduled explicit request";
+	const delivered = Promise.withResolvers<void>();
+	const { session, mock } = createTestSession({ mock: { handler: { content: ["answered"] } } });
+	await session.prompt("seed");
+	refuseFirstPreparation(session.agent, new RangeError("scheduled preparation refused"));
+	await session.followUp(retained);
+	await session.waitForIdle();
+	session.subscribe(event => {
+		if (
+			event.type === "message_end" &&
+			event.message.role === "user" &&
+			JSON.stringify(event.message.content).includes(scheduled)
+		) {
+			delivered.resolve();
+		}
+	});
+	session.scheduledPrompts.add(scheduled, Date.now() - 1);
+	session.scheduledPrompts.start();
+	await delivered.promise;
+	await session.waitForIdle();
+
+	expect(recordedUserMessages(session.messages, retained)).toBe(0);
+	expect(recordedUserMessages(session.messages, scheduled)).toBe(1);
+	const contexts = () => mock.calls.map(call => call.context);
+	expect(requestsCarrying(contexts(), scheduled, true)).toBeGreaterThan(0);
+	expect(requestsCarrying(contexts(), retained, true)).toBe(0);
+	await session.prompt("later scheduled control", { origin: "outside" });
+	await session.waitForIdle();
+	expect(recordedUserMessages(session.messages, retained)).toBe(1);
+	expect(recordedUserMessages(session.messages, scheduled)).toBe(1);
+});
+
+// Runs in a child: bun test fails the running test on an unhandled rejection, even one a process listener takes, and a
+// delivery catch that throws rejects the scheduler's detached timer task.
+const isolatedSchedulerProgram = `
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { refusalDisplayRows } from ${JSON.stringify(path.join(import.meta.dir, "../../agent/test/helpers.ts"))};
+process.stdout.write("ready\\n");
+await Bun.stdin.text();
+const label = process.argv[1];
+const cwd = process.argv[2];
+const [, failure] = refusalDisplayRows().find(([name]) => name === label);
+const auth = await AuthStorage.create(":memory:");
+auth.keys.setRuntime("anthropic", "test-key");
+const manager = SessionManager.inMemory(cwd);
+const registry = new ModelRegistry(auth);
+const runner = new ExtensionRunner([], new ExtensionRuntime(), cwd, manager, registry);
+const done = Promise.withResolvers();
+const dropped = [];
+const session = new AgentSession({
+  agent: new Agent({ initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5"), systemPrompt: ["Test"], tools: [] } }),
+  sessionManager: manager, modelRegistry: registry, extensionRunner: runner,
+  settings: Settings.isolated({ "compaction.enabled": false }),
+  customCommands: [{ path: "scheduled-broken", resolvedPath: "scheduled-broken", source: "bundled",
+    command: { name: "scheduled-broken", description: "Fails before prompt admission",
+      execute: async () => { throw new Error("scheduled command failed"); } } }],
+});
+const unhandled = () => done.resolve();
+process.on("unhandledRejection", unhandled);
+session.setPromptDropped(prompt => dropped.push({ text: prompt.text, reasonIsText: typeof prompt.reason === "string" }));
+runner.onError(() => { session.scheduledPrompts.stop(); throw failure; });
+session.scheduledPrompts.subscribe(() => {
+  if (session.scheduledPrompts.prompts.length === 0) done.resolve();
+});
+session.scheduledPrompts.add("/scheduled-broken", Date.now() - 1);
+session.scheduledPrompts.start();
+await done.promise;
+const remaining = session.scheduledPrompts.prompts.length;
+await session.dispose();
+process.off("unhandledRejection", unhandled);
+auth.close();
+process.stdout.write(JSON.stringify({ dropped, remaining }));
+`;
+
+const READY = "ready\n";
+
+interface WarmScheduler {
+	run(): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+	stop(): Promise<void>;
+}
+
+/** Starts a child through its imports; it runs its scheduler once `run()` closes its stdin. */
+async function startWarmScheduler(label: string): Promise<WarmScheduler> {
+	const dir = TempDir.createSync("pi-scheduled-failure-");
+	const child = Bun.spawn([process.execPath, "-e", isolatedSchedulerProgram, label, dir.path()], {
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const stderr = new Response(child.stderr as ReadableStream<Uint8Array>).text();
+	const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
+	const decoder = new TextDecoder();
+	let stdout = "";
+	const readChunk = async (): Promise<boolean> => {
+		const { done, value } = await reader.read();
+		if (!done) stdout += decoder.decode(value, { stream: true });
+		return !done;
+	};
+	while (!stdout.includes(READY)) {
+		if (!(await readChunk())) {
+			const exitCode = await child.exited;
+			dir.removeSync();
+			throw new Error(`The scheduler child exited ${exitCode} before its imports finished: ${await stderr}`);
+		}
+	}
+	stdout = stdout.slice(stdout.indexOf(READY) + READY.length);
+	return {
+		async run() {
+			child.stdin.end();
+			let more = true;
+			while (more) more = await readChunk();
+			return { stdout, stderr: await stderr, exitCode: await child.exited };
+		},
+		async stop() {
+			child.kill();
+			await child.exited;
+			dir.removeSync();
+		},
+	};
+}
+
+// A child's cold start (the spawn and its module imports) is setup under the hook's own bound: on a loaded machine it
+// alone can outlast a case's 5 s clock, which then times only the scheduler's work.
+describe("scheduled prompt after an outside command failure", () => {
+	const labels = refusalDisplayRows().map(([label]) => label);
+	const children = new Map<string, WarmScheduler>();
+	beforeAll(async () => {
+		const started = await Promise.all(labels.map(async label => [label, await startWarmScheduler(label)] as const));
+		for (const [label, warm] of started) children.set(label, warm);
+	}, 60_000);
+	afterAll(async () => {
+		await Promise.all([...children.values()].map(warm => warm.stop()));
+	});
+
+	// Failure mode: an unprintable error-listener failure escapes the delivery catch, so the prompt is neither reported
+	// dropped nor retired.
+	it.each(labels)(
+		"reports the scheduled prompt dropped and retires it after a %s outside command failure",
+		async label => {
+			const warm = children.get(label);
+			if (!warm) throw new Error(`No warmed scheduler child for ${label}`);
+			const { stdout, stderr, exitCode } = await warm.run();
+			expect(exitCode, stderr).toBe(0);
+			expect(JSON.parse(stdout)).toEqual({
+				dropped: [{ text: "/scheduled-broken", reasonIsText: true }],
+				remaining: 0,
+			});
+		},
+	);
 });

@@ -1,6 +1,6 @@
 /**
  * The `tts` and `generate_image` tools send paid provider requests through
- * clients that take a `fetch` but no `beforeDispatch`, so `/pause` holds each
+ * clients that take a `fetch` but no `dispatchHold`, so `/pause` holds each
  * of those requests in `pauseHeldFetch`. Resuming answers the parked hold, and
  * the request used to reach the wire some microtasks later: a pause that
  * returned in between went unseen, and the tool's request went out while the

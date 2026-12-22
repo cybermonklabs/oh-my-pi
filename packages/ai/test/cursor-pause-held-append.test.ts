@@ -197,7 +197,7 @@ describe("Cursor HTTP/1: a pause holding an append", () => {
 					streamFirstEventTimeoutMs: BUDGET_MS,
 					streamIdleTimeoutMs: BUDGET_MS,
 					fetch: server.fetch,
-					beforeDispatch: pause.hold,
+					dispatchHold: pause.hold,
 					execHandlers: {
 						async read(args) {
 							// The pause lands while the tool runs, so its result is the
@@ -265,7 +265,7 @@ describe("Cursor HTTP/1: a pause holding an append", () => {
 						streamFirstEventTimeoutMs: idleMs,
 						streamIdleTimeoutMs: idleMs,
 						fetch: server.fetch,
-						beforeDispatch: pause.hold,
+						dispatchHold: pause.hold,
 					},
 				),
 			);

@@ -10,14 +10,15 @@
  * the two the server will do.
  *
  * Steering is new input, so each submission passes the request's dispatch hold
- * (`StreamOptions.beforeDispatch`) like a request does: a steer the server
- * accepts can start a successor response on its own. Reading a successor the
- * server already started sends nothing and is not held.
+ * (`StreamOptions.dispatchHold`) like a request does, and then the request's
+ * own admission in the step of the frame: a steer the server accepts can start
+ * a successor response on its own. Reading a successor the server already
+ * started sends nothing and is not held.
  *
  * @example
  * ```ts ignore
  * const pump = new CodexSteerPump(options.liveSteering, connection, toSteerInput, {
- * 	hold: options.beforeDispatch,
+ * 	hold: options.dispatchHold,
  * 	signal: requestSignal,
  * });
  * pump.start(responseId); // on `response.created`
@@ -32,8 +33,14 @@ import type { InputItem } from "./request-transformer";
 
 /** The request a pump steers on behalf of, as its submissions see it. */
 export interface CodexSteerDispatch {
-	/** The request's `StreamOptions.beforeDispatch`, awaited before each submission. */
+	/** The request's `StreamOptions.dispatchHold`, awaited before each submission. */
 	hold?: DispatchHold;
+	/**
+	 * The request's own admission, run after the hold and the guards, in the same step as each `response.steer` frame:
+	 * its refusal ends that request (the request's root records it), so the pump stops and hands the claimed input back
+	 * unsent.
+	 */
+	admit?: () => void;
 	/** The request's signal: cancelling it stops the pump, a held submission included. */
 	signal?: AbortSignal;
 	/**
@@ -51,17 +58,11 @@ export type CodexSteerAck = { accepted: true; id: string } | { accepted: false; 
 export interface CodexSteerSocket {
 	/**
 	 * Sends `response.steer` at once; resolves on the matching acknowledgement,
-	 * rejects when the socket closes first. Calls `onSent` synchronously after a
-	 * successful send, before telling observers. The pump calls this method in the
+	 * rejects when the socket closes first. The pump calls this method in the
 	 * same synchronous step as the dispatch hold's last check, without calling caller code before the send.
 	 * The transport also reports successful submission through `dispatch` after its send returns.
 	 */
-	steer(
-		previousResponseId: string,
-		input: InputItem[],
-		dispatch?: DispatchHold,
-		onSent?: () => void,
-	): Promise<CodexSteerAck>;
+	steer(previousResponseId: string, input: InputItem[], dispatch?: DispatchHold): Promise<CodexSteerAck>;
 }
 
 /** Steering the server accepted, with the exact input items it queued. */
@@ -172,6 +173,7 @@ export class CodexSteerPump {
 				// still stops it.
 				let sentAt = 0;
 				let held = false;
+				let refused = false;
 				const submitted = await this.#whenOpen(responseId, signal, () => {
 					// The input's conversion read the model-call guards, but this hold can
 					// outlast that read: a refusal recorded meanwhile holds the frame.
@@ -180,18 +182,17 @@ export class CodexSteerPump {
 						held = true;
 						return undefined;
 					}
+					try {
+						this.#dispatch.admit?.();
+					} catch {
+						refused = true;
+						return undefined;
+					}
 					sentAt = performance.now();
 					this.#submitted = true;
-					return this.#submit(responseId, input, () => {
-						try {
-							claim.markSent?.();
-						} catch {
-							// A notification cannot turn a successful wire send into a rejection.
-							logger.warn("Codex steering send notification failed", { responseId });
-						}
-					});
+					return this.#submit(responseId, input);
 				});
-				if (!submitted || held) {
+				if (!submitted || held || refused) {
 					claim.reject();
 					return;
 				}
@@ -254,12 +255,9 @@ export class CodexSteerPump {
 	 * none arrives, so the server may or may not hold the input. The frame goes
 	 * out before the first await, and the acknowledgement clock starts with it.
 	 */
-	async #submit(responseId: string, input: InputItem[], onSent: () => void): Promise<CodexSteerAck | undefined> {
+	async #submit(responseId: string, input: InputItem[]): Promise<CodexSteerAck | undefined> {
 		try {
-			return await withTimeout(
-				this.#socket.steer(responseId, input, this.#dispatch.hold, onSent),
-				STEER_ACK_TIMEOUT_MS,
-			);
+			return await withTimeout(this.#socket.steer(responseId, input, this.#dispatch.hold), STEER_ACK_TIMEOUT_MS);
 		} catch (error) {
 			logger.debug("Codex steering acknowledgement missing", {
 				responseId,

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import { COST_GATE_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { workingMessage, type WorkingSpec } from "../src/ui/dock/working";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
@@ -104,6 +105,26 @@ describe("EventController error banner", () => {
 		expect(showPinnedError).not.toHaveBeenCalled();
 	});
 
+	// Failure mode: a run the cost cap refused shows the cap twice, as the cost-gate notice and as a pinned banner (or,
+	// once the next turn starts, an inline error row) repeating it.
+	it("shows a mid-run cost-cap stop once, as the cost-gate notice", async () => {
+		const cap =
+			"Cost cap reached: this session spent $1.20 of its $1.00 cap (--max-cost / session.maxCost), so the next model request was not sent.";
+		const message = errorReply(cap, { errorDispatchRefused: true });
+		const { controller, showError, showPinnedError, setErrorPinned } = createFixture(message);
+
+		await emit(controller, "notice", { level: "error", message: cap, source: COST_GATE_NOTICE_SOURCE });
+		await emit(controller, "message_end", { message });
+
+		expect(showError.mock.calls).toEqual([[`${COST_GATE_NOTICE_SOURCE}: ${cap}`]]);
+		expect(showPinnedError).not.toHaveBeenCalled();
+		expect(setErrorPinned).toHaveBeenCalledWith(true);
+		setErrorPinned.mockClear();
+
+		await emit(controller, "agent_start");
+		expect(setErrorPinned).not.toHaveBeenCalledWith(false);
+	});
+
 	it("shows the same Beijing-time quota reset in the banner and retry row", async () => {
 		setSystemTime(new Date("2026-01-05T00:00:00Z"));
 		const errorMessage = "Usage limit reached. Your limit will reset at 2026-01-05 09:00:00";
@@ -117,6 +138,7 @@ describe("EventController error banner", () => {
 			delayMs: 3_600_000,
 			errorMessage,
 			errorId: message.errorId,
+			preserveFailedTurn: false,
 		});
 		expect(ctx.showWorking).toHaveBeenCalledWith(
 			"retry",
@@ -257,6 +279,7 @@ describe("EventController error banner", () => {
 			delayMs: 0,
 			errorMessage: providerError,
 			errorId: message.errorId,
+			preserveFailedTurn: false,
 		});
 		expect(clearPinnedError).toHaveBeenCalled();
 		showPinnedError.mockClear();
@@ -295,6 +318,7 @@ describe("EventController error banner", () => {
 			delayMs: 500,
 			errorMessage,
 			errorId: message.errorId,
+			preserveFailedTurn: false,
 		});
 
 		expect(clearPinnedError).toHaveBeenCalledTimes(1);

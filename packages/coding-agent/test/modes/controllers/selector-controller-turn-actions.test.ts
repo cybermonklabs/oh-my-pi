@@ -36,6 +36,13 @@ function harness(draft = "") {
 		selectedText: prompts[id] ?? "",
 		selectedImages: [],
 	}));
+	/** "rewind resolved" when the promise `withRewind` returned resolves, "submit" when the composer sends. */
+	const order: string[] = [];
+	const withRewind = vi.fn((_abort: boolean, move: () => Promise<unknown>) => {
+		const rewound = move();
+		void rewound.then(() => order.push("rewind resolved"));
+		return rewound;
+	});
 	const ctx = {
 		sessionManager: {
 			getBranch: () => branch,
@@ -44,7 +51,7 @@ function harness(draft = "") {
 			isSessionOnDisk: () => true,
 			getSessionFile: () => SOURCE_FILE,
 		},
-		session: { branch: branchSession, isBusyForSnapshot: false, abortForRewind: async () => {} },
+		session: { branch: branchSession, isBusyForSnapshot: false, withRewind },
 		eventController: { resetTranscriptAnchors: () => {} },
 		statusLine: { refresh: () => {} },
 		prepareSessionSwitch: async () => {},
@@ -69,6 +76,7 @@ function harness(draft = "") {
 			submit: () => {
 				editor.submitted.push(editor.text);
 				editor.text = "";
+				order.push("submit");
 			},
 		},
 		truncateTranscriptFromMessage: () => false,
@@ -82,7 +90,7 @@ function harness(draft = "") {
 	} as unknown as InteractiveModeContext;
 	const controller = new SelectorController(ctx);
 	const resume = vi.spyOn(controller, "handleResumeSession").mockResolvedValue(true);
-	return { controller, branchSession, resume, editor, statuses, undone: undone.promise };
+	return { controller, branchSession, withRewind, resume, editor, statuses, order, undone: undone.promise };
 }
 
 describe("SelectorController turn actions", () => {
@@ -92,6 +100,8 @@ describe("SelectorController turn actions", () => {
 		await h.controller.runTurnAction("retry", { role: "assistant", at: 21 });
 
 		expect(h.branchSession).toHaveBeenCalledWith("u2", { requireIdle: true, trigger: "retry" });
+		// A turn's rewind stops the run first, also on an idle session.
+		expect(h.withRewind).toHaveBeenCalledWith(true, expect.any(Function));
 		expect(h.editor.submitted).toEqual(["second prompt"]);
 		expect(h.statuses.map(([message]) => message)).toEqual(["Retrying the turn"]);
 	});
@@ -111,6 +121,7 @@ describe("SelectorController turn actions", () => {
 		await h.controller.runTurnAction("edit", { role: "user", at: 10 });
 
 		expect(h.branchSession).toHaveBeenCalledWith("u1", { requireIdle: true, trigger: "edit" });
+		expect(h.withRewind).toHaveBeenCalledWith(true, expect.any(Function));
 		expect(h.editor).toMatchObject({ text: "first prompt", submitted: [] });
 		const [message, options] = h.statuses.at(-1)!;
 		expect(message).toBe("Rewound 2 turns in a new session");
@@ -120,5 +131,20 @@ describe("SelectorController turn actions", () => {
 		await h.undone;
 		expect(h.resume).toHaveBeenCalledWith(SOURCE_FILE);
 		expect(h.editor.text).toBe("half-typed");
+	});
+
+	// Failure mode: the prompt is sent while the rewind still holds queue drains, before the deliveries it held go out.
+	it("retries a prompt cancelled before dispatch: sends it again only after the rewind resolved", async () => {
+		const h = harness();
+
+		await h.controller.runTurnAction(
+			"retry",
+			{ role: "user", at: 30 },
+			{ text: "cancelled prompt", submittedAt: 30, cancelled: false, started: false },
+		);
+
+		expect(h.branchSession).not.toHaveBeenCalled();
+		expect(h.editor.submitted).toEqual(["cancelled prompt"]);
+		expect(h.order).toEqual(["rewind resolved", "submit"]);
 	});
 });

@@ -14,6 +14,30 @@ import branchSummaryContextPrompt from "./prompts/branch-summary-context.md" wit
 import compactionSummaryContextPrompt from "./prompts/compaction-summary-context.md" with { type: "text" };
 import handoffSummaryContextPrompt from "./prompts/handoff-summary-context.md" with { type: "text" };
 
+const SESSION_ENTRY_ID: unique symbol = Symbol("sessionEntryId");
+type EntryTagged = { [SESSION_ENTRY_ID]?: string };
+
+/** @internal The session entry a message was recorded as or rebuilt from, if known. */
+export function sessionEntryIdOf(message: AgentMessage): string | undefined {
+	return (message as EntryTagged)[SESSION_ENTRY_ID];
+}
+
+/** @internal Keep the entry identity when persisted custom fields are rebuilt as a new message object. */
+export function markSessionEntry(message: AgentMessage, entryId: string): void {
+	(message as EntryTagged)[SESSION_ENTRY_ID] = entryId;
+}
+
+/**
+ * @internal Strict deep equality of two messages, ignoring the session entry each is tagged with: a message shown
+ * live and its copy rebuilt from the saved entry hold the same content, though only one of them may carry the tag.
+ */
+export function equalsIgnoringSessionEntry(a: AgentMessage, b: AgentMessage): boolean {
+	if (sessionEntryIdOf(a) === sessionEntryIdOf(b)) return Bun.deepEquals(a, b, true);
+	const { [SESSION_ENTRY_ID]: _a, ...untaggedA } = a as AgentMessage & EntryTagged;
+	const { [SESSION_ENTRY_ID]: _b, ...untaggedB } = b as AgentMessage & EntryTagged;
+	return Bun.deepEquals(untaggedA, untaggedB, true);
+}
+
 export interface CustomMessage<T = unknown> {
 	role: "custom";
 	customType: string;
@@ -350,6 +374,7 @@ export function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
  */
 export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 	if (entry.type === "message") {
+		markSessionEntry(entry.message, entry.id);
 		return entry.message;
 	}
 	if (entry.type === "custom_message" && !entry.excludeFromContext) {
@@ -362,6 +387,7 @@ export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefin
 			entry.attribution,
 		);
 		if (entry.startedTurn !== undefined) message.startedTurn = entry.startedTurn;
+		markSessionEntry(message, entry.id);
 		return message;
 	}
 	if (entry.type === "branch_summary") {

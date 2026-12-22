@@ -22,6 +22,9 @@ import { createResolvedReviewTarget } from "@oh-my-pi/pi-coding-agent/extensibil
 import type { SendUserMessageOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { initTheme } from "../../../src/ui/theme/service";
+import { refuseFirstPreparation } from "../../../../agent/test/helpers";
+import { hold, recordedUserMessages, requestsCarrying } from "../../helpers/queued-message-fixtures";
+import { createTestSession, disposeTestSessions } from "../../helpers/t-agent-session-7";
 
 const DIFF = `diff --git a/src/value.ts b/src/value.ts
 --- a/src/value.ts
@@ -76,6 +79,8 @@ beforeAll(() => {
 afterEach(() => {
 	vi.restoreAllMocks();
 });
+
+afterEach(disposeTestSessions);
 
 describe("annotations API: submit", () => {
 	it("quotes the addressed source line and pastes the same feedback /annotate would", async () => {
@@ -398,4 +403,110 @@ describe("annotations API: open", () => {
 		expect(await scoped.annotations.open({ source: { kind: "text", text: "line" } })).toBeUndefined();
 		expect(scopedCustom).toHaveBeenCalledTimes(1);
 	});
+});
+
+describe("annotation delivery release authority", () => {
+	for (const kind of ["text", "diff"] as const) {
+		for (const busy of [false, true]) {
+			it.each(["open", "submit"] as const)(
+				`${kind} %s delivery ${busy ? "behind a running turn" : "while idle"} releases only operator input`,
+				async action => {
+					const retained = "annotation retained request";
+					const note = "annotation closure feedback";
+					const wake = hold();
+					const { session, sessionManager, mock } = createTestSession({
+						responses: [{ content: ["seeded"] }, ...(busy ? [wake.response] : [])],
+						mock: { handler: { content: ["answered"] } },
+					});
+					await session.prompt("seed");
+					refuseFirstPreparation(session.agent, new RangeError("annotation preparation refused"));
+					await session.followUp(retained);
+					await session.waitForIdle();
+					// A host turn runs its own input under the standing refusal, so a run is live when the delivery arrives.
+					const waking = busy
+						? session.prompt("background wake", {
+								synthetic: true,
+								attribution: "agent",
+								expandPromptTemplates: false,
+								hostTurn: true,
+							})
+						: Promise.resolve();
+					const ctx = {
+						mode: "tui",
+						hasUI: true,
+						cwd: process.cwd(),
+						sessionManager,
+						isIdle: () => !session.isStreaming,
+						ui: { supportsEditor: true, pasteToEditor: vi.fn(), notify: vi.fn() },
+					} as unknown as AnnotationContext;
+					let delivery: Promise<unknown> = Promise.resolve();
+					const api = createAnnotationsAPI(
+						() => ctx,
+						(text, options) => {
+							delivery = session.sendUserMessage(text, options);
+						},
+					);
+					try {
+						if (busy) await wake.reached;
+						if (action === "open" && kind === "text") {
+							spyOn(fullscreen, "showTextReviewOverlay").mockResolvedValue({
+								action: "paste",
+								annotations: [{ scope: "text", note }],
+							});
+						} else if (action === "open") {
+							spyOn(fullscreen, "showCodeReviewOverlay").mockResolvedValue({
+								action: "review",
+								annotations: [{ scope: "file", path: "src/value.ts", occurrence: 1, note }],
+							});
+						}
+						if (action === "open" && kind === "text") {
+							await api.open({ source: { kind: "text", text: "reviewed line" }, deliver: "send" });
+						} else if (action === "open") {
+							await api.open({ source: { kind: "diff", diff: DIFF }, deliver: "send" });
+						} else if (kind === "text") {
+							await api.submit({
+								source: { kind: "text", text: "reviewed line" },
+								notes: [{ note }],
+								deliver: "send",
+							});
+						} else {
+							await api.submit({
+								source: { kind: "diff", diff: DIFF },
+								notes: [{ path: "src/value.ts", note }],
+								deliver: "send",
+							});
+						}
+						wake.release();
+						await delivery;
+						await waking;
+						await session.waitForIdle();
+
+						// Only outside prompt-family input carries held input: the outside send (open) runs only its own
+						// input, and the unflagged send (submit) is held with the retained input.
+						expect(recordedUserMessages(session.messages, retained)).toBe(0);
+						const carrying = requestsCarrying(
+							mock.calls.map(call => call.context),
+							note,
+							true,
+						);
+						if (action === "open") expect(carrying).toBeGreaterThan(0);
+						else expect(carrying).toBe(0);
+						const callsBefore = mock.calls.length;
+						await session.prompt("later outside annotation request", { origin: "outside" });
+						await session.waitForIdle();
+						expect(recordedUserMessages(session.messages, retained)).toBe(1);
+						if (action === "submit") {
+							const later = mock.calls.slice(callsBefore).map(call => call.context);
+							expect(requestsCarrying(later, note, true)).toBe(1);
+							expect(requestsCarrying(later, retained, true)).toBe(1);
+						}
+					} finally {
+						wake.release();
+						await delivery;
+						await waking;
+					}
+				},
+			);
+		}
+	}
 });

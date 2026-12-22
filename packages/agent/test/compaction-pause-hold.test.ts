@@ -83,9 +83,9 @@ function v2Request(model: Model, sessionId?: string) {
 
 // The remote-compaction requests fetch on their own and never reach a
 // completion wrapper, so a host that gates its requests (`/pause`) could not
-// hold them: each one went out while the caller's `beforeDispatch` was still
+// hold them: each one went out while the caller's `dispatchHold` was still
 // pending. Every remote transport now awaits the hold before its fetch.
-describe("remote compaction holds every request at the caller's beforeDispatch", () => {
+describe("remote compaction holds every request at the caller's dispatchHold", () => {
 	test("compact() holds a remoteEndpoint summary until the hold opens", async () => {
 		const { state, hold, open } = gate();
 		const sent: string[] = [];
@@ -109,7 +109,7 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 		if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
 
 		const pending = compact(preparation, model, "test-key", undefined, undefined, {
-			beforeDispatch: hold,
+			dispatchHold: hold,
 			fetch: async input => {
 				sent.push(String(input));
 				return Response.json({ summary: "summary" });
@@ -132,7 +132,7 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 			undefined,
 			{
 				model: openAiModel,
-				beforeDispatch: hold,
+				dispatchHold: hold,
 				fetch: async () => {
 					sent++;
 					return Response.json({ summary: "summary" });
@@ -156,7 +156,7 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 		};
 		const pending = requestOpenAiRemoteCompaction(openAiModel, "test-key", [userItem], "compact", undefined, {
 			fetch,
-			beforeDispatch: hold,
+			dispatchHold: hold,
 		});
 		await settle();
 		expect({ sent, awaited: state.awaited }).toEqual({ sent: 0, awaited: 1 });
@@ -183,7 +183,7 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 		};
 		const pending = requestCompactionV2Streaming(openAiModel, "test-key", request, undefined, {
 			fetch,
-			beforeDispatch: hold,
+			dispatchHold: hold,
 		});
 		await settle();
 		expect({ sent, awaited: state.awaited }).toEqual({ sent: 0, awaited: 1 });
@@ -208,7 +208,7 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 			{
 				timeoutMs: 20,
 				model: openAiModel,
-				beforeDispatch: hold,
+				dispatchHold: hold,
 				fetch: async (_input, init) => {
 					sent++;
 					if (state.awaited === 0 || !opened) sentWhileHeld++;
@@ -236,7 +236,7 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 			abort.signal,
 			{
 				model: openAiModel,
-				beforeDispatch: hold,
+				dispatchHold: hold,
 				fetch: async () => {
 					sent++;
 					return Response.json({ summary: "summary" });

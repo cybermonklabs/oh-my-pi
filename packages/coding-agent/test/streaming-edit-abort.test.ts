@@ -21,6 +21,7 @@ function createGuard(settings = Settings.isolated({ "edit.streamingAbort": true 
 		emitNotice() {},
 		schedulePostPromptTask() {},
 		continueAgent: async () => {},
+		refusalInForce: () => false,
 	});
 	return { guard, aborts };
 }

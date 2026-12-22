@@ -673,7 +673,6 @@ describe("task spawn routing", () => {
 					await liveSteering.wait(signal);
 					const claim = await liveSteering.claim(signal);
 					if (!claim) throw new Error("Expected to claim the tagged steer");
-					claim.markSent?.();
 					claim.accept();
 					accepted.resolve(claim.messages.map(contentText).join("\n"));
 					return {

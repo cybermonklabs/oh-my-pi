@@ -130,7 +130,7 @@ export async function generateCommitMessage(
 							reasoning: toReasoningEffort(candidate.thinkingLevel),
 							// An isolated task commits from beside the agent loop, so
 							// `/pause` holds the request here.
-							beforeDispatch: agentPauseGate.dispatchHold(),
+							dispatchHold: agentPauseGate.dispatchHold(),
 						},
 					);
 					// Reported per attempt: a transient retry was billed too and would otherwise be replaced.

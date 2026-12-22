@@ -145,7 +145,7 @@ export class OmpCommitInference implements CommitInference {
 						signal,
 						// Held at the provider boundary too; an open gate costs nothing,
 						// so the CLI path needs no branch of its own.
-						beforeDispatch: agentPauseGate.dispatchHold(signal),
+						dispatchHold: agentPauseGate.dispatchHold(signal),
 					},
 				);
 				// Before the checks below: a provider error or an unparseable reply was billed as well.

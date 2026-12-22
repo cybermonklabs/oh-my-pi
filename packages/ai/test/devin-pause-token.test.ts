@@ -198,7 +198,7 @@ describe("Devin authorizes a held chat request where it leaves", () => {
 		});
 		const result = stream(devinModel({}, "claude-sonnet-4-5"), context, {
 			apiKey: "token",
-			beforeDispatch: pause.hold,
+			dispatchHold: pause.hold,
 			fetch: server.fetch,
 		}).result();
 
@@ -226,7 +226,7 @@ describe("Devin authorizes a held chat request where it leaves", () => {
 		});
 		const result = stream(devinModel({ modelRouter: true }, "adaptive"), context, {
 			apiKey: "token",
-			beforeDispatch: pause.hold,
+			dispatchHold: pause.hold,
 			fetch: server.fetch,
 		}).result();
 
@@ -249,7 +249,7 @@ describe("Devin authorizes a held chat request where it leaves", () => {
 
 		await stream(devinModel({ modelRouter: true }, "adaptive"), context, {
 			apiKey: "token",
-			beforeDispatch: pause.hold,
+			dispatchHold: pause.hold,
 			fetch: server.fetch,
 		}).result();
 
@@ -267,7 +267,7 @@ describe("Devin authorizes a held chat request where it leaves", () => {
 
 		await stream(devinModel({}, "claude-sonnet-4-5"), context, {
 			apiKey: "token",
-			beforeDispatch: pause.hold,
+			dispatchHold: pause.hold,
 			fetch: server.fetch,
 		}).result();
 

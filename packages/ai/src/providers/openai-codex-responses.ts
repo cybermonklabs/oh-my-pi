@@ -79,7 +79,13 @@ import { getProxyForUrl } from "../utils/proxy";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
-import { fetchAuthorizedAtWire, type WireAuthorization } from "../utils/transport-fetch";
+import {
+	admitDispatch,
+	admittedFetch,
+	fetchAuthorizedAtWire,
+	rootDispatchOptions,
+	type WireAuthorization,
+} from "../utils/transport-fetch";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
 import { compactGrammarDefinition } from "./grammar";
 import {
@@ -182,6 +188,13 @@ import {
 	ResponsesWebSocketTransportError,
 } from "./responses-websocket-connection";
 import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
+
+function dispatchAdmission(
+	beforeDispatch: (() => void) | undefined,
+	onDispatchRefusal: ((error: unknown) => void) | undefined,
+): (() => void) | undefined {
+	return beforeDispatch ? () => admitDispatch(beforeDispatch, onDispatchRefusal) : undefined;
+}
 
 export interface OpenAICodexResponsesOptions extends StreamOptions {
 	reasoning?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -762,6 +775,12 @@ interface CodexRequestSetup {
 	firstEventTimeoutMs: number | undefined;
 	websocketIdleTimeoutMs: number | undefined;
 	websocketFirstEventTimeoutMs: number | undefined;
+	/**
+	 * The caller's `beforeDispatch`, checked once at each actual WebSocket send or attachment and each HTTP attempt,
+	 * for normal turns and native compaction alike; a thrown refusal ends the request unsent.
+	 */
+	beforeDispatch?: () => void;
+	onDispatchRefusal?: (error: unknown) => void;
 }
 
 interface CodexOpenItem {
@@ -1278,6 +1297,7 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 		firstEventTimeoutMs,
 		websocketIdleTimeoutMs,
 		websocketFirstEventTimeoutMs,
+		beforeDispatch: options?.beforeDispatch,
 	};
 }
 
@@ -1587,6 +1607,7 @@ export async function openCodexCompactionEventStream(
 	options: OpenAICodexCompactionStreamOptions,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const requestSetup = createRequestSetup(options);
+	requestSetup.onDispatchRefusal = options.onDispatchRefusal;
 	let requestContext: CodexRequestContext;
 	let initial: {
 		eventStream: AsyncGenerator<Record<string, unknown>>;
@@ -1760,7 +1781,7 @@ async function openCodexWebSocketTransport(
 		websocketHeaders,
 		model.provider,
 		{ signal: requestSetup.requestSignal, captureResponseHeaders: options?.onResponse !== undefined },
-		options?.beforeDispatch,
+		options?.dispatchHold,
 		attest,
 	);
 	let releaseReservation = websocketConnection.reserveForRequest();
@@ -1808,6 +1829,8 @@ async function openCodexWebSocketTransport(
 						onSseEvent,
 						onOwned,
 						releaseReservation,
+						requestSetup.beforeDispatch,
+						requestSetup.onDispatchRefusal,
 					),
 					requestBodyForState: cloneJsonTree(requestContext.transformedBody),
 					transport: "websocket",
@@ -1834,7 +1857,7 @@ async function openCodexWebSocketTransport(
 					websocketHeaders,
 					model.provider,
 					{ signal: requestSetup.requestSignal, captureResponseHeaders: options?.onResponse !== undefined },
-					options?.beforeDispatch,
+					options?.dispatchHold,
 					attest,
 				);
 				releaseReservation = websocketConnection.reserveForRequest();
@@ -1905,12 +1928,14 @@ async function openCodexWebSocketTransport(
 		// again in the same step as the frame, after its request dump.
 		assertModelCallAllowed(model);
 		const eventStream = websocketConnection.streamRequest(
-			{ send: withCodexRoutingFieldsFirst(websocketRequest), model, hold: options?.beforeDispatch },
+			{ send: withCodexRoutingFieldsFirst(websocketRequest), model, hold: options?.dispatchHold },
 			timeouts,
 			requestSetup.requestSignal,
 			onSseEvent,
 			onOwned,
 			releaseReservation,
+			requestSetup.beforeDispatch,
+			requestSetup.onDispatchRefusal,
 		);
 		return {
 			eventStream,
@@ -1960,35 +1985,53 @@ async function openCodexSseTransport(
 	requestBodyForState: RequestBody;
 	transport: CodexTransport;
 }> {
+	// Admission sits below compression, so the uncompressed resend and every retry are admitted too. A refusal, by the
+	// request's admission or one its fetch retained, aborts the request, so the retry loop stops instead of retrying it
+	// as a network failure.
+	const { root: fence } = rootDispatchOptions(
+		{
+			beforeDispatch: requestSetup.beforeDispatch,
+			fetch: options?.fetch,
+			onDispatchRefusal: (error: unknown) => {
+				requestSetup.requestAbortController.abort(error);
+				requestSetup.onDispatchRefusal?.(error);
+			},
+		},
+		requestSetup.requestSignal,
+	);
+	const transport = admittedFetch(model, options?.fetch ?? fetch, fence?.beforeDispatch);
 	const open = async (wireBody: RequestBody) => {
 		// Keep the 400 dump honest: record the body actually sent on the wire.
 		requestContext.rawRequestDump.body = wireBody;
-		const { events, firstEventBudgetLeftMs } = await openCodexSseEventStream(
-			model,
-			requestContext.url,
-			requestContext.requestHeaders,
-			requestContext.accountId,
-			requestContext.apiKey,
-			requestContext.transportSessionId,
-			wireBody,
-			state,
-			requestContext.turnState,
-			requestContext.responsesLite,
-			requestContext.codexClientVersion,
-			requestContext.requestMetadata,
-			requestSetup.requestSignal,
-			requestSetup.firstEventTimeoutMs,
-			options?.codexSseMaxAttempts,
-			event => options?.onSseEvent?.(event, model),
-			wrapFetchForRequestCompression(
-				withCodexAttestationAtWire(options?.fetch ?? fetch, requestContext.accountId),
+		let opened: { events: AsyncGenerator<Record<string, unknown>>; firstEventBudgetLeftMs: number | undefined };
+		try {
+			opened = await openCodexSseEventStream(
 				model,
-			),
-			options?.onResponse
-				? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
-				: undefined,
-		);
-		return requestSetup.wrapCodexSseStream(events, firstEventBudgetLeftMs);
+				requestContext.url,
+				requestContext.requestHeaders,
+				requestContext.accountId,
+				requestContext.apiKey,
+				requestContext.transportSessionId,
+				wireBody,
+				state,
+				requestContext.turnState,
+				requestContext.responsesLite,
+				requestContext.codexClientVersion,
+				requestContext.requestMetadata,
+				requestSetup.requestSignal,
+				requestSetup.firstEventTimeoutMs,
+				options?.codexSseMaxAttempts,
+				event => options?.onSseEvent?.(event, model),
+				wrapFetchForRequestCompression(withCodexAttestationAtWire(transport, requestContext.accountId), model),
+				options?.onResponse
+					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
+					: undefined,
+			);
+		} catch (error) {
+			// The retry loop reports the abort as a network failure; the caller's refusal is the outcome.
+			throw fence ? fence.outcome(error) : error;
+		}
+		return requestSetup.wrapCodexSseStream(opened.events, opened.firstEventBudgetLeftMs);
 	};
 	const canAppendBeforeRequest = state?.canAppend === true;
 	let wireBody = body;
@@ -2425,6 +2468,9 @@ class CodexStreamProcessor {
 		// Each steer is also a send into the response in flight, so it reads the model-call guards: when it
 		// is converted, and again in the same step as its frame goes out, after the hold. A held steer is
 		// handed back (no input), so the session delivers it with its next request, which they hold.
+		// A steer is a send of this request: after the hold it is admitted by the request's own admission (its
+		// root's, under `stream`), so a refusal ends this request with the refused value and leaves the input with
+		// the caller.
 		this.#steerPump = new CodexSteerPump(
 			source,
 			connection,
@@ -2432,7 +2478,12 @@ class CodexStreamProcessor {
 				modelCallHoldReason(this.model) === undefined
 					? toSteerInputItems(convertMessages(this.model, { messages: [...messages] }))
 					: undefined,
-			{ hold: this.options?.beforeDispatch, signal: this.requestSetup.requestSignal, model: this.model },
+			{
+				hold: this.options?.dispatchHold,
+				admit: dispatchAdmission(this.options?.beforeDispatch, this.options?.onDispatchRefusal),
+				signal: this.requestSetup.requestSignal,
+				model: this.model,
+			},
 		);
 		this.#steerPump.start(responseId);
 	}
@@ -3352,7 +3403,7 @@ export async function prewarmOpenAICodexResponses(
 		| "headers"
 		| "sessionId"
 		| "signal"
-		| "beforeDispatch"
+		| "dispatchHold"
 		| "preferWebsockets"
 		| "providerSessionState"
 		| "responsesLite"
@@ -3431,7 +3482,7 @@ export async function prewarmOpenAICodexResponses(
 			headers,
 			model.provider,
 			{ signal: options?.signal, captureResponseHeaders: options?.captureResponseHeaders },
-			options?.beforeDispatch,
+			options?.dispatchHold,
 			() => getCodexAttestationHeader(accountId),
 		);
 	} catch (error) {
@@ -4017,9 +4068,12 @@ class CodexWebSocketConnection {
 		onSseEvent?: (event: RawSseEvent) => void,
 		onOwned?: () => void,
 		releaseReservation?: () => void,
+		beforeDispatch?: () => void,
+		onDispatchRefusal?: (error: unknown) => void,
 	): AsyncGenerator<Record<string, unknown>> {
 		releaseReservation?.();
 		let owned = false;
+		const admit = dispatchAdmission(beforeDispatch, onDispatchRefusal);
 		try {
 			yield* this.#channel.streamRequest(
 				"send" in exchange ? exchange : { receive: true },
@@ -4027,6 +4081,7 @@ class CodexWebSocketConnection {
 				signal,
 				onSseEvent,
 				() => {
+					if ("attachSteerIds" in exchange) admit?.();
 					owned = true;
 					onOwned?.();
 					if ("attachSteerIds" in exchange) {
@@ -4036,6 +4091,7 @@ class CodexWebSocketConnection {
 						}
 					}
 				},
+				"send" in exchange ? admit : undefined,
 			);
 		} catch (error) {
 			CODEX_DEBUG &&
@@ -4055,12 +4111,7 @@ class CodexWebSocketConnection {
 	 * calls this in the same synchronous step as the hold's last check, and the
 	 * raw-stream observer hears of the frame only after the send.
 	 */
-	steer(
-		previousResponseId: string,
-		input: InputItem[],
-		dispatch?: DispatchHold,
-		onSent?: () => void,
-	): Promise<CodexSteerAck> {
+	steer(previousResponseId: string, input: InputItem[], dispatch?: DispatchHold): Promise<CodexSteerAck> {
 		if (!this.#channel.isOpen()) {
 			return Promise.reject(new CodexWebSocketTransportError("websocket connection is unavailable"));
 		}
@@ -4071,7 +4122,6 @@ class CodexWebSocketConnection {
 			this.#channel.sendControl(
 				{ type: "response.steer", previous_response_id: previousResponseId, input },
 				dispatch,
-				onSent,
 			);
 		} catch (error) {
 			const index = this.#steerWaiters.indexOf(waiter);

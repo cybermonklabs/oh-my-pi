@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -20,6 +21,7 @@ import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
+	convertToLlm,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	type SkillPromptDetails,
 	USER_INTERRUPT_LABEL,
@@ -29,6 +31,9 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { Composer } from "../src/ui/composer/composer";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { createInputContext, pngImage, submitDraft } from "./helpers/tcodingagen16";
+import { createModeHarness } from "./helpers/tcodingagen19";
+import { refuseFirstPreparation } from "../../agent/test/helpers";
+import { hold, recordedUserMessages } from "./helpers/queued-message-fixtures";
 
 type SkillMessage = {
 	customType?: string;
@@ -97,16 +102,74 @@ describe("InputController skill queue chip metadata", () => {
 	] as const)(
 		"passes slash-form queueChipText (streaming=%p, %s) and keeps it out of persisted details",
 		async (isStreaming, via, streamingBehavior) => {
-			const t = createStub({ isStreaming });
-			await t[via](SKILL_INPUT);
-			expect(t.promptCustomMessage).toHaveBeenCalledTimes(1);
-			expect(t.promptCustomMessage.mock.calls[0]?.[1]).toEqual({
-				streamingBehavior,
-				queueChipText: SKILL_INPUT,
-				origin: "outside",
+			const retained = "retained task before controller skill";
+			const wake = hold();
+			const mock = createMockModel({
+				responses: [{ content: ["seeded"] }, ...(isStreaming ? [wake.response] : [])],
+				handler: { content: ["answered"] },
 			});
-			expect(t.promptCustomMessage.mock.calls[0]?.[0].details.__queueChipText).toBeUndefined();
-			if (isStreaming && via === "submit") expect(t.ctx.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
+			const harness = await createModeHarness({
+				agent: { streamFn: mock.stream, convertToLlm },
+				setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+				session: () => ({ settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }) }),
+			});
+			const { session, mode } = harness;
+			let running: Promise<boolean> | undefined;
+			try {
+				for (const [name, skill] of skillCommands) mode.skillCommands.set(name, skill);
+				await session.prompt("seed");
+				refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
+				await session.followUp(retained);
+				await session.waitForIdle();
+				if (isStreaming) {
+					// A host turn runs its own input under the standing refusal, so a run is live when the skill arrives.
+					running = session.prompt("background wake", {
+						synthetic: true,
+						attribution: "agent",
+						expandPromptTemplates: false,
+						hostTurn: true,
+					});
+					await wake.reached;
+				}
+				const update = vi.spyOn(mode, "updatePendingMessagesDisplay");
+				const promptCustomMessage = vi.spyOn(session, "promptCustomMessage");
+				const controller = new InputController(mode);
+				controller.setupEditorSubmitHandler();
+				mode.composer.setText(SKILL_INPUT);
+				if (via === "submit") await submitDraft(mode.composer, SKILL_INPUT);
+				else await controller.handleFollowUp();
+				expect(promptCustomMessage).toHaveBeenCalledTimes(1);
+				expect(promptCustomMessage.mock.calls[0]?.[1]).toEqual({
+					streamingBehavior,
+					queueChipText: SKILL_INPUT,
+					origin: "outside",
+				});
+				if (isStreaming) {
+					expect(session.getQueuedMessages().steering).toEqual(streamingBehavior === "steer" ? [SKILL_INPUT] : []);
+					expect(session.getQueuedMessages().followUp).toEqual(
+						streamingBehavior === "followUp" ? [retained, SKILL_INPUT] : [retained],
+					);
+					if (via === "submit") expect(update).toHaveBeenCalledTimes(1);
+				}
+				wake.release();
+				await running;
+				await session.waitForIdle();
+				const persisted = session.sessionManager
+					.getEntries()
+					.flatMap(entry =>
+						entry.type === "custom_message" && entry.customType === SKILL_PROMPT_MESSAGE_TYPE ? [entry] : [],
+					);
+				expect(persisted).toHaveLength(1);
+				expect(persisted[0]?.details).not.toHaveProperty("__queueChipText");
+				expect(persisted[0]).toMatchObject({ attribution: "user" });
+				expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes("Do the thing."))).toBe(true);
+				expect(recordedUserMessages(session.messages, retained)).toBe(1);
+				expect(session.getSessionStatsWithoutAiu().userMessages).toBe(2);
+			} finally {
+				wake.release();
+				await running;
+				await harness.dispose();
+			}
 		},
 	);
 
@@ -539,5 +602,47 @@ describe("EventController custom queued-message refresh", () => {
 		await none.controller.handleEvent(skillStart(details));
 		expect(none.reconcile).not.toHaveBeenCalled();
 		expect(none.addMessageToChat).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("compaction skill replay origin release authority", () => {
+	it("releases a refused cohort once when compaction flush replays a skill", async () => {
+		const retained = "retained before compaction skill replay";
+		const replay = hold();
+		const mock = createMockModel({
+			responses: [{ content: ["seeded"] }, replay.response],
+			handler: { content: ["answered"] },
+		});
+		const harness = await createModeHarness({
+			agent: { streamFn: mock.stream, convertToLlm },
+			setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+			session: () => ({ settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }) }),
+		});
+		const { mode, session } = harness;
+		try {
+			for (const [name, skill] of skillCommands) mode.skillCommands.set(name, skill);
+			await session.prompt("seed");
+			refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
+			await session.followUp(retained);
+			await session.waitForIdle();
+			expect(recordedUserMessages(session.messages, retained)).toBe(0);
+
+			mode.compactionQueuedMessages = [{ text: SKILL_INPUT, mode: "steer" }];
+			await new UiHelpers(mode).flushCompactionQueue({ willRetry: false });
+			await replay.reached;
+			replay.release();
+			await session.waitForIdle();
+
+			expect(mock.calls.some(call => JSON.stringify(call.context.messages).includes("Do the thing."))).toBe(true);
+			expect(recordedUserMessages(session.messages, retained)).toBe(1);
+			expect(mode.compactionQueuedMessages).toEqual([]);
+			await session.followUp("later explicit request");
+			await session.waitForIdle();
+			expect(recordedUserMessages(session.messages, retained)).toBe(1);
+			expect(session.agent.hasQueuedMessages()).toBe(false);
+		} finally {
+			replay.release();
+			await harness.dispose();
+		}
 	});
 });

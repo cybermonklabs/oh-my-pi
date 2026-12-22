@@ -112,6 +112,7 @@ const WIRE_AGENT_EVENT_TYPES: Record<WireAgentEvent["type"], true> = {
 	auto_retry_start: true,
 	auto_retry_end: true,
 	thinking_level_changed: true,
+	transcript_rewritten: true,
 };
 
 const WIRE_SESSION_ENTRY_TYPES: Record<Exclude<WireSessionEntry["type"], "custom">, true> = {
@@ -1300,7 +1301,7 @@ export class CollabHost {
 					details,
 					attribution: "user",
 				},
-				{ streamingBehavior: followUp ? "followUp" : "steer", queueChipText: text },
+				{ streamingBehavior: followUp ? "followUp" : "steer", queueChipText: text, origin: "outside" },
 			)
 			.then(dispatched => {
 				if (dispatched === false) return this.#notifyPromptDropped(fromPeer);
@@ -1558,7 +1559,7 @@ export class CollabHost {
 					.ensureLive(agentId)
 					.then(session => {
 						if (!this.#guestTrafficAllowed() || !this.#guestActionsReady()) return;
-						return session.prompt(trimmed, { streamingBehavior: "steer" });
+						return session.prompt(trimmed, { streamingBehavior: "steer", origin: "outside" });
 					})
 					.catch(fail);
 				break;

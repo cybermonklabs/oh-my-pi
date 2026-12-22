@@ -6,6 +6,7 @@ import { streamSimple } from "@oh-my-pi/pi-ai";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { type as schemaType } from "@oh-my-pi/omptype";
 import { streamOpenAIResponses, type OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { StandardResponsesWebSocketSession } from "@oh-my-pi/pi-ai/providers/openai-responses-session";
 import type {
 	AssistantMessage,
 	AssistantMessageEventStream,
@@ -417,6 +418,63 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		const f = endpoint(undefined, { rejectUpgrade: () => new Response("WebSocket unavailable", { status: 403 }) });
 		expect((await f.run()).stopReason).toBe("error");
 		expect(f.counts()).toEqual({ ws: 0, upgrades: 1, http: 0 });
+	});
+
+	// Failure mode: a payload whose admission was withdrawn after provider entry still leaves on the socket, or the
+	// refused WebSocket send falls back to HTTP and leaves there.
+	it("admits each WebSocket send once, at the send, and neither retries nor reroutes a refusal", async () => {
+		const f = endpoint();
+		let withdrawn = false;
+		const refusal = new RangeError("publication withdrawn");
+		const beforeDispatch = mock(() => {
+			if (withdrawn) throw refusal;
+		});
+		// The admission is withdrawn after the provider entered, while it builds the payload.
+		const onPayload = () => {
+			withdrawn = true;
+			return undefined;
+		};
+		const outcome = await f.simple({ beforeDispatch, onPayload }).catch(error => error);
+		expect(f.counts()).toMatchObject({ ws: 0, http: 0 });
+		expect(outcome).toBe(refusal);
+		expect(beforeDispatch).toHaveBeenCalledTimes(1);
+		withdrawn = false;
+		expectText(await f.simple({ beforeDispatch }), "WS");
+		expect(f.counts()).toMatchObject({ ws: 1, http: 0 });
+		expect(beforeDispatch).toHaveBeenCalledTimes(2);
+	});
+
+	// Failure mode: a frame its send admission refused is recorded as sent, so the request reads a later validation
+	// error against input that never left.
+	it("records a frame's input as sent only once its admission accepted it", async () => {
+		const f = endpoint();
+		const session = new StandardResponsesWebSocketSession(
+			f.model.baseUrl,
+			{ authorization: "Bearer test-key" },
+			undefined,
+			1000,
+		);
+		resources.push(async () => session.connection.close("test done"));
+		await session.connection.connect();
+		const sent: unknown[] = [];
+		const refusal = new RangeError("publication withdrawn");
+		const body = { model: "gpt-5-mini", input: [{ role: "user" as const, content: "Hello" }] };
+		const refused = (async () => {
+			for await (const _ of session.events(body, {
+				signal: new AbortController().signal,
+				chain: false,
+				beforeSend: () => {
+					throw refusal;
+				},
+				onSend: input => sent.push(input),
+			})) {
+				// Nothing streams for a refused frame.
+			}
+		})();
+
+		expect(await refused.catch(error => error)).toBe(refusal);
+		expect(sent).toEqual([]);
+		expect(f.counts()).toMatchObject({ ws: 0 });
 	});
 
 	it("finishes response.done even when local handling crosses the first-event deadline", async () => {
@@ -938,7 +996,7 @@ describe("standard OpenAI Responses WebSocket dispatch hold", () => {
 				...fixture.options,
 				preferWebsockets: true,
 				streamFirstEventTimeoutMs: 200,
-				beforeDispatch: hold,
+				dispatchHold: hold,
 			};
 			// A fresh socket: the handshake itself waits for the hold.
 			const first = streamOpenAIResponses(fixture.model, fixture.context, options).result();

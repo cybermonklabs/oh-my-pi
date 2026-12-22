@@ -1,6 +1,6 @@
 /**
  * The Codex websocket's traffic beyond `response.create` and the dispatch hold
- * (`StreamOptions.beforeDispatch`, omp's `/pause`). A live `response.steer`
+ * (`StreamOptions.dispatchHold`, omp's `/pause`). A live `response.steer`
  * carries new user input and can make the server start a successor response,
  * so it is held like a request; reading a successor the server already started
  * sends nothing and is not. Every socket the transport opens passes a hold
@@ -17,6 +17,7 @@
  * cannot leave a stale one on the wire.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { prewarmOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -66,7 +67,7 @@ class PauseGate {
 		this.#gate = undefined;
 	}
 
-	/** Installed as `beforeDispatch`. */
+	/** Installed as `dispatchHold`. */
 	hold = (): Promise<void> | void => this.#gate?.promise;
 }
 
@@ -217,7 +218,6 @@ function untilAborted(signal: AbortSignal): Promise<void> {
 function typedSteering(text: string, observe: (event: string) => void) {
 	const queued = Promise.withResolvers<void>();
 	let claimed = false;
-	let sent = false;
 	let outcome: "accepted" | "rejected" | undefined;
 	const source: LiveSteering = {
 		wait: signal => (claimed ? untilAborted(signal) : Promise.race([queued.promise, untilAborted(signal)])),
@@ -227,9 +227,6 @@ function typedSteering(text: string, observe: (event: string) => void) {
 			observe("claim");
 			return {
 				messages: [{ role: "user", content: text, timestamp: Date.now() }],
-				markSent: () => {
-					sent = true;
-				},
 				accept: () => {
 					outcome = "accepted";
 				},
@@ -239,7 +236,7 @@ function typedSteering(text: string, observe: (event: string) => void) {
 			};
 		},
 	};
-	return { source, queue: () => queued.resolve(), claimed: () => claimed, sent: () => sent, settled: () => outcome };
+	return { source, queue: () => queued.resolve(), claimed: () => claimed, settled: () => outcome };
 }
 
 let gate: PauseGate;
@@ -257,7 +254,7 @@ function requestOptions(liveSteering?: LiveSteering) {
 		sessionId: "codex-pause-dispatch",
 		providerSessionState: sessions,
 		signal: controller.signal,
-		beforeDispatch: gate.hold,
+		dispatchHold: gate.hold,
 		liveSteering,
 		fetch: vi.fn(async () => {
 			throw new Error("SSE fallback should not run");
@@ -532,8 +529,8 @@ describe("Codex websocket connects under a dispatch hold", () => {
 	});
 
 	// A session does not prewarm while paused: its prewarm hold rejects rather
-	// than wait. That fails the attempt before any socket exists and leaves
-	// nothing behind for the next request to clean up.
+	// than wait. A hold that rejects cancels the prewarm before any socket
+	// exists and leaves nothing behind for the next request to clean up.
 	it("opens no socket for a prewarm whose hold rejects", async () => {
 		installSocket({
 			connect: (socket, index) => {
@@ -550,11 +547,11 @@ describe("Codex websocket connects under a dispatch hold", () => {
 			apiKey: createToken(),
 			sessionId: "codex-pause-dispatch",
 			providerSessionState: sessions,
-			beforeDispatch: () => {
+			dispatchHold: () => {
 				if (gate.paused) throw new Error("connection prewarm skipped while paused");
 			},
 		});
-		await expect(prewarm).rejects.toThrow("connection prewarm skipped while paused");
+		await expect(prewarm).rejects.toBeInstanceOf(AIError.AbortError);
 		gate.resume();
 		const message = await request([user]);
 
@@ -598,7 +595,7 @@ describe("Codex sends nothing while a probed gate reads closed", () => {
 			const result = streamSimple(
 				createModel(),
 				{ systemPrompt: SYSTEM, messages: [user] },
-				{ ...requestOptions(), beforeDispatch: hold, onSseEvent: outboundObserver(type => told.push(type)) },
+				{ ...requestOptions(), dispatchHold: hold, onSseEvent: outboundObserver(type => told.push(type)) },
 			).result();
 			const message = await resumeUntilSettled(
 				result,
@@ -635,7 +632,7 @@ describe("Codex sends nothing while a probed gate reads closed", () => {
 				apiKey: createToken(),
 				sessionId: "codex-pause-dispatch",
 				providerSessionState: sessions,
-				beforeDispatch: probe.holdClosingAfter(depth, () => true),
+				dispatchHold: probe.holdClosingAfter(depth, () => true),
 			});
 			await resumeUntilSettled(
 				prewarm,
@@ -684,7 +681,7 @@ describe("Codex sends nothing while a probed gate reads closed", () => {
 				{ systemPrompt: SYSTEM, messages: [user] },
 				{
 					...requestOptions(steering.source),
-					beforeDispatch: hold,
+					dispatchHold: hold,
 					onSseEvent: outboundObserver(type => told.push(type)),
 				},
 			).result();
@@ -739,7 +736,7 @@ describe("Codex tells the raw-stream observer of a frame only once it is on the 
 		return streamSimple(
 			createModel(),
 			{ systemPrompt: SYSTEM, messages: [user] },
-			{ ...requestOptions(liveSteering), beforeDispatch: probe.hold, onSseEvent },
+			{ ...requestOptions(liveSteering), dispatchHold: probe.hold, onSseEvent },
 		).result();
 	}
 
@@ -856,7 +853,6 @@ describe("Codex tells the raw-stream observer of a frame only once it is on the 
 			{ event: "wire:response.create", closed: false },
 			{ event: "told:response.create", closed: false },
 		]);
-		expect(steering.sent()).toBe(false);
 		expect(steering.settled()).toBe("rejected");
 		expect(message.stopReason).toBe("stop");
 	});
@@ -879,7 +875,6 @@ describe("Codex tells the raw-stream observer of a frame only once it is on the 
 		});
 		const steering = typedSteering("use tabs", () => {});
 		const result = startStreaming(event => {
-			if (event.event === "response.steer") timeline.push(`marked sent: ${steering.sent()}`);
 			timeline.push(event.raw[0]!);
 		}, steering.source);
 		await created.promise;
@@ -890,11 +885,7 @@ describe("Codex tells the raw-stream observer of a frame only once it is on the 
 		const steer = timeline.indexOf(": ws → response.steer");
 		expect(timeline.slice(0, 2)).toEqual([": ws → response.create", ": ws ← response.created"]);
 		expect(steer).toBeGreaterThan(1);
-		expect(timeline.slice(steer - 1, steer + 2)).toEqual([
-			"marked sent: true",
-			": ws → response.steer",
-			": ws ← response.steer.accepted",
-		]);
+		expect(timeline.slice(steer, steer + 2)).toEqual([": ws → response.steer", ": ws ← response.steer.accepted"]);
 		expect(steering.settled()).toBe("accepted");
 		expect(message.stopReason).toBe("stop");
 	});
@@ -941,7 +932,7 @@ describe("Codex attestation is minted after the dispatch hold", () => {
 		const result = streamSimple(
 			createModel(),
 			{ systemPrompt: SYSTEM, messages: [user] },
-			{ ...requestOptions(), beforeDispatch: probe.hold },
+			{ ...requestOptions(), dispatchHold: probe.hold },
 		).result();
 		const message = await resumeLogging(result, probe, events);
 
@@ -970,7 +961,7 @@ describe("Codex attestation is minted after the dispatch hold", () => {
 		const result = streamSimple(
 			model,
 			{ systemPrompt: SYSTEM, messages: [user] },
-			{ ...requestOptions(), fetch, beforeDispatch: probe.hold },
+			{ ...requestOptions(), fetch, dispatchHold: probe.hold },
 		).result();
 		const message = await resumeLogging(result, probe, events);
 

@@ -812,7 +812,7 @@ const streamOpenAIResponsesOnce = (
 			// `response.create` frame. The wait is ours, not the provider's: `stream`
 			// reports it as local work so no stream watchdog runs through it, and
 			// the first-event deadline below moves back by as much.
-			const dispatchHold = options?.beforeDispatch;
+			const dispatchHold = options?.dispatchHold;
 			let webSocketHeldMs = 0;
 			const webSocketHold: DispatchHold | undefined = dispatchHold
 				? Object.assign(
@@ -1038,6 +1038,7 @@ const streamOpenAIResponsesOnce = (
 							supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 							onSseEvent: rawSseObserver,
 							onChainResult: accepted => lease.recordChainResult(accepted),
+							beforeSend: options?.beforeDispatch,
 						});
 					}
 					const headersWithTimeout = withStainlessTimeout(

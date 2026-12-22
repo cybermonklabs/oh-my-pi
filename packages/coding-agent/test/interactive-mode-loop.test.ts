@@ -1,6 +1,8 @@
 import { beforeAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { settings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import * as loopCondition from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
@@ -8,7 +10,10 @@ import type { LoopConditionVerdict } from "@oh-my-pi/pi-coding-agent/modes/loop-
 import { cfgLoopMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { useModeHarness } from "./helpers/tcodingagen19";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { refuseFirstPreparation } from "../../agent/test/helpers";
+import { recordedUserMessages } from "./helpers/queued-message-fixtures";
+import { createModeHarness, useModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode loop auto-submit", () => {
 	const harness = useModeHarness({}, "all");
@@ -284,5 +289,61 @@ describe("InteractiveMode loop auto-submit", () => {
 		await tick();
 		expect(resolved.map(input => input.text)).toEqual([prompt]);
 		expect(mode.addMessageToChat).toHaveBeenCalledTimes(rows);
+	});
+});
+
+describe("interactive loop origin release authority", () => {
+	it("keeps a refused cohort withheld when the interactive loop submits its next prompt", async () => {
+		const retained = "retained before automatic loop prompt";
+		const marker = "LOOP-ORIGIN-PROMPT";
+		const mock = createMockModel({ handler: { content: ["answered"] } });
+		const harness = await createModeHarness({
+			agent: { streamFn: mock.stream, convertToLlm },
+			setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+			session: () => ({ settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }) }),
+		});
+		const { mode, session } = harness;
+		try {
+			await session.prompt("seed");
+			refuseFirstPreparation(session.agent, new RangeError("queued task refused"));
+			await session.followUp(retained, undefined, { origin: "outside" });
+			await session.waitForIdle();
+			expect(recordedUserMessages(session.messages, retained)).toBe(0);
+
+			cfgLoopMode.set(settings, "prompt");
+			vi.useFakeTimers();
+			mode.loopModeEnabled = true;
+			mode.loopPrompt = marker;
+			const pendingInput = mode.getUserInput();
+			vi.advanceTimersByTime(800);
+			const input = await pendingInput;
+			vi.useRealTimers();
+			mode.disableLoopMode();
+			await submitInteractiveInput(mode, session, input);
+			await session.waitForIdle();
+
+			// The loop's prompt is inside input: the standing refusal holds it with the retained input.
+			const carries = (messages: unknown) => JSON.stringify(messages).includes(marker);
+			expect(input.origin).toBe("inside");
+			expect(mock.calls.some(call => carries(call.context.messages))).toBe(false);
+			expect(recordedUserMessages(session.messages, marker)).toBe(0);
+			expect(recordedUserMessages(session.messages, retained)).toBe(0);
+			const callsBefore = mock.calls.length;
+			await session.followUp("later explicit request", undefined, { origin: "outside" });
+			await session.waitForIdle();
+			// The explicit request carries the held loop prompt exactly once, behind the held input.
+			const carriers = mock.calls.slice(callsBefore).filter(call => carries(call.context.messages));
+			expect(carriers).toHaveLength(1);
+			const sent = JSON.stringify(carriers[0]!.context.messages);
+			expect(sent.split(marker).length - 1).toBe(1);
+			expect(sent.indexOf(retained)).toBeGreaterThanOrEqual(0);
+			expect(sent.indexOf(retained)).toBeLessThan(sent.indexOf(marker));
+			expect(recordedUserMessages(session.messages, marker)).toBe(1);
+			expect(recordedUserMessages(session.messages, retained)).toBe(1);
+			expect(session.agent.hasQueuedMessages()).toBe(false);
+		} finally {
+			vi.useRealTimers();
+			await harness.dispose();
+		}
 	});
 });
