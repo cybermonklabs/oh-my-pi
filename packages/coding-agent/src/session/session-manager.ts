@@ -7394,58 +7394,24 @@ export class SessionManager {
 
 	/**
 	 * One more write of this live session's entries after the store refused
-	 * them: the full rewrite its next append would make, on its own disk queue
-	 * and under its atomic persistence lock, so it never overlaps this
-	 * session's own writes or repair, and settled before this resolves. A
-	 * session that wrote meanwhile, or is closing, is left alone. Only a
-	 * publish that carries every entry settles the latched refusal, and with it
-	 * the session's place in the queue (see {@link #recordPublish}): a rewrite
-	 * another write superseded leaves the session queued, and one that hands
-	 * its refusal to the queued-conflict recovery settles with that recovery.
+	 * them: the write its next append would make (the missing tail, or the
+	 * whole body where the durable frontier is lost), under its atomic
+	 * persistence lock so it never overlaps a repair, and settled before this
+	 * resolves. A session that wrote meanwhile, or is closing, is left alone.
 	 * Never rejects: a refusal is latched and keeps the session queued.
 	 */
 	async #resendRefusedEntries(): Promise<void> {
 		try {
 			await this.#withAtomicPersistenceLock(async () => {
-				// As in #rewriteAtomically, do not publish a size while recovery reads the stored size again.
+				// A recovery in flight reads the stored size again and publishes this transcript itself: a write
+				// now would extend the view that recovery replaces.
 				if (this.#queuedConflictRecovery) await this.#queuedConflictRecovery;
-				if (this.#released || !this.#diskFailure || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
-				const startEpoch = this.#diskEpoch;
-				const outcome: FencedRewriteOutcome =
-					(await this.#scheduleDiskWork(
-						async () => {
-							// The writer whose append the store refused keeps that error; the
-							// rewrite replaces the file, and the next append opens a new one, as
-							// a synchronous rewrite does.
-							this.#closeWriterEventually();
-							this.#fileIsCurrent = false;
-							this.#rewriteRequired = true;
-							const rewrite = await this.#runFencedAtomicRewrite(startEpoch);
-							if (rewrite === "published") {
-								this.#fileIsCurrent = true;
-								this.#materializeBreadcrumb();
-								this.#hasTitleSlot = true;
-							}
-							return rewrite;
-						},
-						{ epoch: startEpoch },
-					)) ?? "skipped";
-				switch (outcome) {
-					case "published":
-						// Entries recorded while it published follow it as one append, confirmed before this resolves.
-						if (!this.#released && this.#hasUnsavedEntries()) this.#appendToCurrentSessionFile();
-						await Promise.all(this.#pendingAppendConfirmations);
-						return;
-					case "handedOver":
-						await this.#queuedConflictRecovery;
-						await Promise.all(this.#pendingAppendConfirmations);
-						return;
-					case "skipped":
-						return;
-				}
+				if (this.#released || this.#atomicEntryBatch || !this.#sessionFile || !this.#hasUnsavedEntries()) return;
+				this.#appendToCurrentSessionFile();
+				await Promise.all(this.#pendingAppendConfirmations);
 			});
 		} catch {
-			// Latched by the disk queue; a refusal keeps this session queued.
+			// Latched by the write path; a refusal keeps this session queued.
 		}
 	}
 
