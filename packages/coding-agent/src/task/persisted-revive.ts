@@ -23,7 +23,7 @@ import { extensionPathKey, importExtensionModule } from "../extensibility/extens
 import type { ExtensionPathEntry, ExtensionScope } from "../extensibility/extensions/types";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import unavailableCustomToolsPrompt from "../prompts/system/unavailable-custom-tools.md" with { type: "text" };
-import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
+import type { ColdReviveOptions, PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentAncestors, bareAgentId, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { discoverSessionExtensionPaths } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
@@ -276,17 +276,12 @@ export interface PersistedReviveSpec {
 	 */
 	readonly hostMcp: { readonly manager: MCPManagerApi | undefined } | undefined;
 	/**
-	 * The factory that built this revive, handed to the revived agent's own extension
-	 * `agents` actions so its persisted children stay cold-revivable without a
-	 * process-global factory (ACP). Crosses to a worker as a callback into main.
+	 * Cold-revive support for the revived agent's own extension `agents` actions: the factory that built this
+	 * revive and the TTL its root's scope fixes, so its persisted children stay revivable without a
+	 * process-global factory (ACP). `undefined` when the root has no scope: those actions then revive through
+	 * the global factory at its live TTL. The factory crosses to a worker as a callback into main.
 	 */
-	readonly reviverFactory: PersistedSubagentReviverFactory;
-	/**
-	 * Idle TTL for agents {@link reviverFactory} cold-revives through those actions: the
-	 * session-scoped TTL {@link root} hands its descendants (ACP), read on main per revive.
-	 * `undefined` where a global factory is installed, so those revivals keep its live TTL.
-	 */
-	readonly agentIdleTtlMs: number | undefined;
+	readonly agentActionsScope: ColdReviveOptions | undefined;
 }
 
 /** A cold revive before the main thread prepared it. */
@@ -405,8 +400,9 @@ export function createPersistedSubagentReviverFactory(
 				resumeCwd,
 				settings: ctx.settings,
 				hostMcp: ctx.mcpManager ? { manager: ctx.mcpManager() } : undefined,
-				reviverFactory: factory,
-				agentIdleTtlMs: root.agentActionsScope?.idleTtlMs,
+				agentActionsScope: root.agentActionsScope
+					? { reviverFactory: factory, idleTtlMs: root.agentActionsScope.idleTtlMs }
+					: undefined,
 			};
 			const spec: PersistedReviveSpec = { ...target, prepared: await prepareColdRevive(ctx, target, init) };
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker), except one that builds on
@@ -1203,7 +1199,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			heldInit: init,
 			expectedAgentRef: expectedRef,
 			legacy,
-			agentActionsScope: { reviverFactory: spec.reviverFactory, idleTtlMs: spec.agentIdleTtlMs },
+			agentActionsScope: spec.agentActionsScope,
 		},
 	});
 	if (spawnSpec.perCallModel) {

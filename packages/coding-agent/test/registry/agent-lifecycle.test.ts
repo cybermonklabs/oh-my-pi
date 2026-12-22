@@ -4,6 +4,7 @@ import * as path from "node:path";
 import {
 	type AgentLifecycleApi,
 	AgentLifecycleManager,
+	type ColdReviveOptions,
 	type PersistedSubagentReviverFactory,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import {
@@ -411,38 +412,39 @@ describe("AgentLifecycleManager", () => {
 		expect(onRelease).toHaveBeenCalledTimes(1);
 	});
 
-	it("uses prior then live-global TTL for an omitted scoped TTL, but keeps numeric scoped-host overrides", async () => {
+	it("disables parking for a scoped revive without a TTL, but keeps a scoped TTL and an unscoped revive's prior or global TTL", async () => {
 		vi.useFakeTimers();
 		const reviverFactory: PersistedSubagentReviverFactory = async () => async () => makeSessionStub().session;
 		coldFactory(reviverFactory, TTL * 5);
-		const cases = [
-			{ id: "Prior-Untimed", prior: 0, scoped: undefined },
-			{ id: "Prior-Timed", prior: TTL, scoped: undefined },
-			{ id: "Global-Timed", prior: undefined, scoped: undefined },
-			{ id: "Scoped-Untimed", prior: TTL, scoped: 0 },
-			{ id: "Scoped-Timed", prior: 0, scoped: TTL },
+		const cases: { id: string; prior?: number; coldRevive?: ColdReviveOptions }[] = [
+			{ id: "Scoped-Prior", prior: TTL, coldRevive: { reviverFactory } },
+			{ id: "Scoped-Global", coldRevive: { reviverFactory } },
+			{ id: "Scoped-Untimed", prior: TTL, coldRevive: { reviverFactory, idleTtlMs: 0 } },
+			{ id: "Scoped-Timed", prior: 0, coldRevive: { reviverFactory, idleTtlMs: TTL } },
+			{ id: "Unscoped-Prior", prior: TTL },
+			{ id: "Unscoped-Global" },
 		];
-		for (const { id, prior, scoped } of cases) {
+		for (const { id, prior, coldRevive } of cases) {
 			const ref = prior === undefined ? sub(id) : registerIdleSub(id, makeSessionStub().session);
 			if (prior !== undefined) {
 				lifecycle.adopt(id, { idleTtlMs: prior }, ref);
 				await lifecycle.park(id);
 			}
-			await lifecycle.ensureLive(id, { reviverFactory, idleTtlMs: scoped });
+			await lifecycle.ensureLive(id, coldRevive);
 		}
 
 		vi.advanceTimersByTime(TTL);
 		await flushAsync();
-		for (const id of ["Prior-Timed", "Scoped-Timed"]) {
+		for (const id of ["Scoped-Timed", "Unscoped-Prior"]) {
 			expect(registry.get(id)).toMatchObject({ status: "parked", session: null });
 		}
-		for (const id of ["Prior-Untimed", "Scoped-Untimed", "Global-Timed"]) {
+		for (const id of ["Scoped-Prior", "Scoped-Global", "Scoped-Untimed", "Unscoped-Global"]) {
 			expect(registry.get(id)?.status).toBe("idle");
 		}
 		vi.advanceTimersByTime(TTL * 4);
 		await flushAsync();
-		expect(registry.get("Global-Timed")).toMatchObject({ status: "parked", session: null });
-		for (const id of ["Prior-Untimed", "Scoped-Untimed"]) {
+		expect(registry.get("Unscoped-Global")).toMatchObject({ status: "parked", session: null });
+		for (const id of ["Scoped-Prior", "Scoped-Global", "Scoped-Untimed"]) {
 			expect(registry.get(id)?.status).toBe("idle");
 		}
 	});

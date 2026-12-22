@@ -89,7 +89,7 @@ export interface ExtensionAgentActionsScope {
 	reviverFactory?: PersistedSubagentReviverFactory;
 	/**
 	 * TTL applied to call-scoped cold revivals, fixed per session by a host without a global factory
-	 * (ACP). Omitted, a revival keeps the global path's TTL: the prior adoption's, else the live one.
+	 * (ACP). Omitted, it is 0: automatic parking is disabled.
 	 */
 	idleTtlMs?: number;
 }
