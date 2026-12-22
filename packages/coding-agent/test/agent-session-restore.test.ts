@@ -139,7 +139,130 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		return { session, mock };
 	}
 
-	it("goes on with a turn a crash cut off mid tool call, running the cut-off call again", async () => {
+	it.each([false, true])("persists a child receipt without replaying an unknown sibling (closed=%s)", async closed => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+		const persisted: Message[] = [
+			{ role: "user", content: "run the probes", timestamp: Date.now() },
+			assistant(model, {
+				content: [
+					{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "child" } },
+					{ type: "toolCall", id: "call_2", name: "probe", arguments: { value: "write" } },
+				],
+				stopReason: "toolUse",
+			}),
+		];
+		const previousError = { type: "text" as const, text: "The request failed after the job started" };
+		const history = closed
+			? closedByExitRecovery(persisted).map(message =>
+					message.role === "toolResult" && message.toolCallId === "call_1"
+						? { ...message, content: [previousError] }
+						: message,
+				)
+			: persisted;
+		const executed: string[] = [];
+		const { session, mock } = reopen(
+			model,
+			history,
+			[probeTool(executed)],
+			[{ content: ["recovered"], stopReason: "stop" }],
+		);
+		const forecast = restoreRunsBatchAgain(session.sessionManager.getBranch(), new Set(["call_1", "call_2"]));
+		await expect(session.restoreInterruptedTurn({ relaunched: { call_1: ["Worker"] } })).resolves.toBe(true);
+		await session.waitForIdle();
+		expect({ forecast, executed }).toEqual({ forecast: false, executed: [] });
+		const modelMessages = mock.calls[0]?.context.messages;
+		expect(
+			modelMessages?.find(message => message.role === "toolResult" && message.toolCallId === "call_2"),
+		).toMatchObject({
+			isError: true,
+			content: [{ type: "text", text: expect.stringContaining("outcome is unknown") }],
+		});
+		expect(
+			modelMessages?.find(message => message.role === "toolResult" && message.toolCallId === "call_1"),
+		).toMatchObject({
+			isError: true,
+			content: [
+				{ type: "text", text: expect.stringContaining("Subagent Worker it started was relaunched") },
+				closed ? previousError : { type: "text", text: expect.stringContaining("outcome is unknown") },
+			],
+		});
+		const entry = session.sessionManager
+			.getBranch()
+			.findLast(
+				entry =>
+					entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === "call_1",
+			);
+		expect(entry?.type === "message" && isRestoreSkippedCallResult(entry.message)).toBe(true);
+	});
+
+	it.each([{ __synthetic: true, executed: false }, { mcpOutcome: "not_sent" }])(
+		"forecasts and replays a batch with explicit proof of non-dispatch: %j",
+		async details => {
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+			const persisted = closedByExitRecovery([
+				{ role: "user", content: "run the probe", timestamp: Date.now() },
+				assistant(model, {
+					content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "again" } }],
+					stopReason: "toolUse",
+				}),
+			]).map(message => (message.role !== "toolResult" ? message : { ...message, details }));
+			const executed: string[] = [];
+			const { session } = reopen(model, persisted, [probeTool(executed)], [{ content: ["done"] }]);
+			expect(restoreRunsBatchAgain(session.sessionManager.getBranch(), new Set(["call_1"]))).toBe(true);
+			await expect(session.restoreInterruptedTurn()).resolves.toBe(true);
+			await session.waitForIdle();
+			expect(executed).toEqual(["again"]);
+		},
+	);
+
+	it("updates an earlier child receipt in the saved transcript without duplicating its tool result", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+		const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "restore-receipt"));
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session file");
+		for (const message of closedByExitRecovery([
+			{ role: "user", content: "run the probe", timestamp: Date.now() },
+			assistant(model, {
+				content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "write" } }],
+				stopReason: "toolUse",
+			}),
+		])) {
+			manager.appendMessage(
+				message.role === "toolResult"
+					? {
+							...message,
+							content: [{ type: "text", text: "Earlier child receipt" }, ...message.content],
+							details: { restoreSkippedCall: true, existingEvidence: "previous restore" },
+						}
+					: message,
+			);
+		}
+		const executed: string[] = [];
+		const { session } = open(model, manager, [probeTool(executed)], [{ content: ["done"] }]);
+		await expect(session.restoreInterruptedTurn({ ran: { call_1: ["Worker"] } })).resolves.toBe(true);
+		await session.waitForIdle();
+		await manager.flush();
+		const reloaded = await SessionManager.open(file);
+		const results = reloaded
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []));
+		expect(results).toHaveLength(1);
+		expect(results[0]).toMatchObject({
+			toolCallId: "call_1",
+			isError: true,
+			content: [
+				{ type: "text", text: expect.stringContaining("read it with `read agent://Worker`") },
+				{ type: "text", text: expect.stringContaining("outcome is unknown") },
+			],
+			details: { restoreSkippedCall: true, existingEvidence: "previous restore" },
+		});
+		expect(executed).toEqual([]);
+	});
+
+	it("goes on with a crash-cut turn without replaying the call whose outcome is unknown", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
 		const executed: string[] = [];
@@ -160,28 +283,25 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		await expect(session.restoreInterruptedTurn()).resolves.toBe(true);
 		await session.waitForIdle();
 
-		expect(executed).toEqual(["again"]);
+		expect(executed).toEqual([]);
+		expect(mock.calls[0]?.context.messages.at(-1)).toMatchObject({
+			role: "toolResult",
+			toolCallId: "call_1",
+			isError: true,
+			content: [{ type: "text", text: expect.stringContaining("outcome is unknown") }],
+		});
 		expect(mock.calls.length).toBe(1);
 		const last = session.agent.state.messages.at(-1);
 		expect(last?.role === "assistant" && last.content).toContainEqual({ type: "text", text: "done after restore" });
 	});
 
-	for (const [label, skipped, ran] of [
-		[
-			"does not run again a cut-off call whose subagent restore relaunched, gives it a result naming the subagent, and runs the batch's other call again",
-			{ relaunched: { call_1: ["Worker"] } },
-			["second"],
-		],
+	for (const [label, skipped] of [
+		["records a relaunched subagent without rerunning either crash-cut call", { relaunched: { call_1: ["Worker"] } }],
 		[
 			"does not run again a cut-off call an earlier restore did not run again, whose subagent ran since, and says where its result is",
 			{ ran: { call_1: ["Worker"] } },
-			["second"],
 		],
-		[
-			"control: runs every call of the cut-off batch again when restore relaunched no subagent",
-			{ relaunched: {} },
-			["first", "second"],
-		],
+		["reports ordinary unknown outcomes when restore relaunched no subagent", { relaunched: {} }],
 	] as const) {
 		it(label, async () => {
 			// If this regresses, a call that started a subagent `--restore` relaunched, now or at an earlier restore,
@@ -209,7 +329,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 			await expect(session.restoreInterruptedTurn(skipped)).resolves.toBe(true);
 			await session.waitForIdle();
 
-			expect(executed).toEqual([...ran]);
+			expect(executed).toEqual([]);
 			expect(mock.calls.length).toBe(1);
 			const first = session.agent.state.messages.findLast(
 				message => message.role === "toolResult" && message.toolCallId === "call_1",
@@ -297,7 +417,15 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		await expect(session.restoreInterruptedTurn()).resolves.toBe(true);
 		await session.waitForIdle();
 
-		expect(executed).toEqual(["again"]);
+		expect(executed).toEqual([]);
+		expect(
+			mock.calls[0]?.context.messages.find(
+				message => message.role === "toolResult" && message.toolCallId === "call_1",
+			),
+		).toMatchObject({
+			isError: true,
+			content: [{ type: "text", text: expect.stringContaining("outcome is unknown") }],
+		});
 		expect(mock.calls.length).toBe(1);
 		const last = session.agent.state.messages.at(-1);
 		expect(last?.role === "assistant" && last.content).toContainEqual({ type: "text", text: "done after restore" });
@@ -359,7 +487,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 	it("goes on again with a restored turn a second shutdown cut off", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
-		let started = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
 		const hang: AgentTool<typeof probeSchema> = {
 			name: "probe",
 			label: "Probe",
@@ -387,14 +515,26 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		await first.dispose({ reason: postmortem.Reason.EXIT });
 		await running;
 
-		// The restored turn replays the cut-off call (a scheduled continuation), and the next shutdown cuts it off too.
-		started = Promise.withResolvers<void>();
-		const second = open(model, await SessionManager.open(file), [hang as AgentTool], []).session;
+		// Shutdown cuts the restored model request off after it reads the original tool result.
+		const resumed = Promise.withResolvers<void>();
+		const executed: string[] = [];
+		const { session: second, mock: secondMock } = open(
+			model,
+			await SessionManager.open(file),
+			[probeTool(executed)],
+			[
+				() => {
+					resumed.resolve();
+					return { content: ["next reply"], delayMs: 60_000 };
+				},
+			],
+		);
 		await expect(second.restoreInterruptedTurn()).resolves.toBe(true);
-		await started.promise;
+		await resumed.promise;
+		const interruptedResult = secondMock.calls[0]?.context.messages.at(-1);
+		expect(interruptedResult).toMatchObject({ role: "toolResult", isError: true });
 		await second.dispose({ reason: postmortem.Reason.EXIT });
 
-		const executed: string[] = [];
 		const { session: third, mock } = open(
 			model,
 			await SessionManager.open(file),
@@ -403,7 +543,8 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		);
 		await expect(third.restoreInterruptedTurn()).resolves.toBe(true);
 		await third.waitForIdle();
-		expect(executed).toEqual(["again"]);
+		expect(executed).toEqual([]);
+		expect(mock.calls[0]?.context.messages.at(-1)).toEqual(interruptedResult);
 		expect(mock.calls.length).toBe(1);
 	});
 
@@ -473,13 +614,13 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
 		const shapes: Array<{ label: string; after: (manager: SessionManager) => void; runsAgain: boolean }> = [
-			{ label: "nothing after the reply (a crash mid call)", after: () => {}, runsAgain: true },
+			{ label: "nothing after the reply (a crash mid call)", after: () => {}, runsAgain: false },
 			{
 				label: "a model change (a /retry replay's fallback revert), then a kill",
 				after: manager => {
 					manager.appendModelChange(`${model.provider}/${model.id}`);
 				},
-				runsAgain: true,
+				runsAgain: false,
 			},
 			{
 				label: "exit recovery's closing, then the startup snapshot",
@@ -487,7 +628,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 					appendDisposeExit(manager);
 					appendProcessStart(manager);
 				},
-				runsAgain: true,
+				runsAgain: false,
 			},
 			{
 				label: "an eval snapshot (a /tree move to the reply), then a kill",
@@ -503,7 +644,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 					appendDisposeExit(manager);
 					appendProcessStart(manager);
 				},
-				runsAgain: true,
+				runsAgain: false,
 			},
 			{
 				label: "a model change, then a quit, omp -c and a /restart with no input, in a session with no eval call",

@@ -2266,13 +2266,13 @@ describe("restoreSession (omp --restore)", () => {
 
 	for (const [label, afterFork, relaunched] of [
 		[
-			"leaves it when a replay's model change was followed by a quit: the restoring process's exit recovery closes the reply's calls, and restore runs the batch again",
+			"relaunches it when exit recovery closes a replay's unknown calls without running the batch again",
 			(main: SessionManager) => {
 				main.appendModelChange("anthropic/claude-haiku-4-5");
 				appendDisposeExit(main); // the quit: a normal exit that lists the reply's calls as pending
 				appendProcessStart(main); // the --restore process
 			},
-			false,
+			true,
 		],
 		[
 			"relaunches it when a replay's model change was followed by a kill: the restoring process's startup writes its eval snapshot after it, and restore asks the model again",
@@ -2319,13 +2319,9 @@ describe("restoreSession (omp --restore)", () => {
 		],
 	] as const) {
 		it(label, async () => {
-			// What a replay or a later writer put under the reply before the batch's first call, and what the restoring
-			// process writes as it starts, decide whether restore runs that batch again: it closes the turn and replays
-			// the batch only when the batch's results then follow the reply in the context (`toolReplayAnchor`). A record
-			// (a fallback revert's model change, an exit record) keeps that; an eval snapshot or a later reply, or a
-			// closing that gives the reply's calls no results, makes restore ask the model again. The reply calls an eval
-			// cell, so each process that starts on the session writes its eval snapshot. If this regresses, either Worker
-			// is relaunched beside a cell the batch runs again, or it is left while no cell runs its work again.
+			// Closing an unfinished batch supplies unknown outcomes, not proof its calls never ran.
+			// A model change or startup snapshot does not establish that proof either. Restore
+			// asks the model again and relaunches Worker instead of expecting the batch to do it.
 			const { outcome } = await restoreAfterCutOffReplay({ afterFork });
 
 			expect(outcome.subagents).toEqual(relaunched ? ["Worker"] : []);
@@ -2363,12 +2359,12 @@ describe("restoreSession (omp --restore)", () => {
 
 	for (const [label, afterFork, relaunched] of [
 		[
-			"leaves it when a /retry replay's fallback revert wrote a model change under a task reply before its first call, then the process was killed",
+			"relaunches it when a fallback revert preceded a crash and the task call outcome is unknown",
 			(main: SessionManager) => {
 				main.appendModelChange("anthropic/claude-haiku-4-5");
 				appendExitRecovery(main); // the --restore process: nothing to recover after a kill
 			},
-			false,
+			true,
 		],
 		[
 			"relaunches it when a replay's model change under a task reply was followed by a quit, omp -c and a /restart with no input: restore resumes no turn",
@@ -2383,11 +2379,8 @@ describe("restoreSession (omp --restore)", () => {
 		],
 	] as const) {
 		it(label, async () => {
-			// Restore closes a turn a kill cut off and runs the batch again, so a `task` reply's first run is read and
-			// Worker, whose failure the call got, is left. After a quit the next start's exit recovery closes the turn,
-			// and a normal exit after that turn leaves restore no turn to resume, so the batch does not run again and
-			// Worker is relaunched. If this regresses, either Worker is relaunched beside a call the batch runs again, or
-			// it is left while no call runs its work again.
+			// Neither a model change nor an exit record proves the task call never ran.
+			// Restore relaunches Worker rather than counting on the old batch to do it.
 			const { outcome } = await restoreAfterTaskReplay(afterFork);
 
 			expect(outcome.subagents).toEqual(relaunched ? ["Worker"] : []);

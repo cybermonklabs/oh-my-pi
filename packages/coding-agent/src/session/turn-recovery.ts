@@ -25,7 +25,7 @@ import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-cred
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
+import { isRecord, isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { isApiKeyCommandFailureMessage } from "../config/api-key-resolver";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
@@ -206,18 +206,11 @@ function abortedToolCallTail(messages: readonly AgentMessage[]): boolean {
  * Index of the first trailing failed tool result to strip for a tool replay,
  * or undefined when the tail does not qualify.
  *
- * Qualifies when the transcript ends in a fully failed/aborted tool batch
- * whose anchor assistant turn completed with runnable arguments
- * (`toolUse`/`stop`) — optionally followed by an aborted boundary with no tool
- * calls of its own (a live Esc; a restored session has already dropped it).
- * Stripping from the returned index leaves that assistant as the transcript
- * tail, which `Agent.continue()` resumes by re-executing the calls. A
- * partially successful batch never qualifies: re-running a completed call
- * would repeat its side effects. Synthetic placeholder tails never qualify
- * either — their anchor is the aborted turn itself and its arguments may be
- * truncated, so those are re-generated via a fresh model call instead. Nor
- * does a tail carrying a delivery other than an eval snapshot: the strip
- * would erase it from history, while a fresh model call keeps it in context.
+ * The anchor must have complete arguments (`toolUse`/`stop`) and each
+ * result must prove that its call never ran. A failed result alone is not
+ * proof: the operation could have written before losing its reply. A
+ * non-eval context delivery after the batch also prevents replay, since
+ * stripping the tail would erase the delivery.
  */
 function toolReplayStart(messages: readonly AgentMessage[]): number | undefined {
 	let end = conversationEnd(messages);
@@ -243,7 +236,14 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 	if (end - start !== callIds.size) return undefined;
 	for (let i = start; i < end; i++) {
 		const result = messages[i];
-		if (result.role !== "toolResult" || result.isError !== true || !callIds.has(result.toolCallId)) {
+		if (result.role !== "toolResult" || result.isError !== true || !callIds.delete(result.toolCallId)) {
+			return undefined;
+		}
+		const details = result.details;
+		if (
+			!isRecord(details) ||
+			!((details.__synthetic === true && details.executed === false) || details.mcpOutcome === "not_sent")
+		) {
 			return undefined;
 		}
 	}

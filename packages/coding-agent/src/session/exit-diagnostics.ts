@@ -1,5 +1,6 @@
 import { createSyntheticToolResultMessage, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "../async/job-manager";
 import type { SessionEntry } from "./session-entries";
 
@@ -419,6 +420,33 @@ export function isRestoreSkippedCallResult(message: AgentMessage): boolean {
 		details !== null &&
 		(details as Record<string, unknown>)[RESTORE_SKIPPED_CALL_DETAIL] === true
 	);
+}
+
+/** Adds the child's receipt to a failed call before the model sees the restored turn. */
+export function restoreSkippedCallResult(
+	result: ToolResultMessage,
+	options: RestoreSkippedCalls,
+): ToolResultMessage | undefined {
+	if (!result.isError) return undefined;
+	const relaunched = options.relaunched?.[result.toolCallId] ?? [];
+	const ran = options.ran?.[result.toolCallId] ?? [];
+	if (relaunched.length === 0 && ran.length === 0) return undefined;
+	const details: Record<string, unknown> = {
+		...(isRecord(result.details) ? result.details : {}),
+		[RESTORE_SKIPPED_CALL_DETAIL]: true,
+	};
+	// A call known to have started children cannot also be proven never run.
+	delete details.__synthetic;
+	delete details.executed;
+	if (details.mcpOutcome === "not_sent") delete details.mcpOutcome;
+	return {
+		...result,
+		content: [
+			{ type: "text", text: restoreSkippedCallReason(relaunched, ran) },
+			...(isRestoreSkippedCallResult(result) ? result.content.slice(1) : result.content),
+		],
+		details,
+	};
 }
 
 /** Pairs unresolved calls at the end of an interrupted turn with result messages. */

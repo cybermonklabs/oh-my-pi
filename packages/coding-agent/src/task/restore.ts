@@ -811,7 +811,7 @@ function replyStreamStartedAt(
 
 /**
  * The entries off the selected `branch` that a tool replay left there. A replay (a restored
- * turn's, or `/retry`'s, of a batch whose every result is an error) moves the leaf back to the
+ * turn's, or `/retry`'s, of a batch whose results prove no call ran) moves the leaf back to the
  * batch's reply and runs its calls again, so the batch's first run lies on a branch of its own
  * that forks at that reply. A branch off the selected one is a replay's when both sides say so:
  * - its own contents: it forks at a reply with tool calls, holds a result of one of them, and holds

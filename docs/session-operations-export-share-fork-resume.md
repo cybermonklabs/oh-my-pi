@@ -516,9 +516,10 @@ The subagents of the other sessions the process serves go on.
    cut off without a `session_exit` record (a crash, SIGKILL or power loss records
    none) is first closed the way exit recovery closes one whose exit was recorded:
    unfinished tool calls get "outcome unknown" results and an interrupted-turn
-   abort ends it. That turn is then retried as `/retry` does: a batch whose every
-   call was cut off runs again; otherwise the model answers from where the
-   transcript stops.
+   abort ends it. Restore follows `/retry`: a tool batch runs again only when
+   every result proves that the call never ran. Otherwise the model sees the
+   saved results and continues from there. A call that started a relaunched or
+   already-run subagent gets a result that names that subagent.
 
 A turn that ended because no request could resolve its provider key, even after
 its retries (a `!command` apiKey that produced nothing, stored credentials that

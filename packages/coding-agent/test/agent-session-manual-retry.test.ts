@@ -288,8 +288,7 @@ describe("AgentSession manual retry", () => {
 			totalTokens: 0,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		};
-		// Esc landed during tool execution: complete tool-calling turn, errored
-		// result, aborted boundary.
+		// Esc landed after the arguments finished streaming but before the tool started.
 		const toolTurn: AssistantMessage = {
 			role: "assistant",
 			content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "again" } }],
@@ -315,6 +314,7 @@ describe("AgentSession manual retry", () => {
 						toolName: "probe",
 						content: [{ type: "text", text: "Execution interrupted" }],
 						isError: true,
+						details: { __synthetic: true, executed: false, source: "interrupt_skipped" },
 						timestamp: Date.now(),
 					},
 					{
@@ -657,9 +657,7 @@ describe("AgentSession manual retry", () => {
 				if (context.messages.at(-1)?.role === "user") {
 					return { content: [{ type: "toolCall", name: "probe", arguments: {} }] };
 				}
-				if (transcript.includes("probed")) return { content: ["done after retry"] };
-				// The interrupted run's follow-up call after the aborted tool; the abort cancels it.
-				return { content: ["unreachable"], delayMs: 60_000 };
+				return { content: ["done after retry"] };
 			},
 		});
 		const agent = new Agent({
@@ -685,7 +683,7 @@ describe("AgentSession manual retry", () => {
 		await session.waitForIdle();
 		await expect(session.retry()).resolves.toBe(true);
 		await session.waitForIdle();
-		expect(probeRuns).toBe(2);
+		expect(probeRuns).toBe(1);
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "done after retry" });
 
 		// The resumed run finished; a late aside must wake the agent, not stay folded
