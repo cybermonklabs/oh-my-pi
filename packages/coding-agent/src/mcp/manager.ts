@@ -192,11 +192,12 @@ const RECONNECT_BURST_LIMIT = 5;
  * makes before giving up; every caller that awaits a reconnect (tool calls,
  * `/mcp reconnect`, {@link MCPManager.waitForConnection}) is bounded by it.
  *
- * After the ladder fails for a lost `http`/`sse` server, or after a remote
- * startup fails while a header command is backing off, the manager keeps
- * trying on its own: one quiet attempt after `retryBaseMs`, doubling up to
- * `retryMaxMs`, until recovery, disconnect, or reconfiguration. Without
- * these probes an idle session cannot recover its tools and subscriptions.
+ * After the ladder fails for a lost `http`/`sse` server, or a remote startup
+ * fails and that attempt omitted a header because its command returned no
+ * value, the manager keeps trying on its own: one quiet attempt after
+ * `retryBaseMs`, doubling up to `retryMaxMs`, until recovery, disconnect, or
+ * reconfiguration. Without these probes an idle session cannot recover its
+ * tools and subscriptions.
  * Each scheduled attempt is a full connect — auth
  * resolution included — lasting up to the server's `timeout`; a reconnect
  * requested meanwhile shares it, and the server reads `connecting` for that
