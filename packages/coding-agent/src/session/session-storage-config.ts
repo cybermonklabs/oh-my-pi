@@ -28,7 +28,7 @@ import { toError } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
 import { FileSessionStorage, type SessionStorage, setDefaultSessionStorage } from "./session-storage";
-import { SqlSessionStorage } from "./sql-session-storage";
+import { SESSION_LEASE_HEARTBEAT_MS, SqlSessionStorage } from "./sql-session-storage";
 import { cfgSessionSqlDsnFile, cfgSessionStorage } from "./storage-settings";
 
 const SESSION_STORAGE_ENV = "OMP_SESSION_STORAGE";
@@ -44,8 +44,9 @@ const SESSION_SQL_DSN_FILE_SETTING = cfgSessionSqlDsnFile.id;
 
 // Bun opens every connection in a pool on its first query. Two connections let
 // a separate-path append proceed while a rename holds its transaction, without
-// spending Bun's default ten database backends for every omp process. Return
-// them between turns; a lifetime cap would only churn actively used connections.
+// spending Bun's default ten connections for every omp process. Keep the
+// heartbeat's connection alive through its next interval, with one interval
+// of slack for delayed work. An unused spare can still close.
 //
 // No connection-level setting is sent: PgBouncer before 1.26 in transaction
 // mode refuses a `search_path` startup parameter, and a transaction-mode pool
@@ -55,7 +56,7 @@ const SESSION_SQL_DSN_FILE_SETTING = cfgSessionSqlDsnFile.id;
 // included (see sql-session-postgres-settings.ts), which the pool keeps within
 // that transaction.
 const SESSION_SQL_POOL_MAX = 2;
-const SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS = 5;
+const SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS = (2 * SESSION_LEASE_HEARTBEAT_MS) / 1000;
 
 /** A session-storage configuration the process refuses to start with. */
 export class SessionStorageConfigError extends Error {
