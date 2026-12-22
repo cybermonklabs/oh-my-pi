@@ -1995,6 +1995,8 @@ export interface BeforeAgentStartEventResult {
 	message?: CustomMessagePayload;
 	/** Replace policy for the next request and its continuations, until the next preparation. Extensions chain in order. */
 	systemPrompt?: string[];
+	/** Start a fresh Responses prefix when this replacement changes the leading policy. */
+	replaceSystemPromptPrefix?: boolean;
 }
 
 export interface BeforeSubagentSpawnEventResult {

@@ -9065,7 +9065,9 @@ export class SessionManager {
 
 	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
-	 * the full-history display transcript, from the current leaf path.
+	 * the full-history display transcript, from the current leaf path. For a
+	 * request-only replay policy, pass `measureOnly: true` to leave the agent's
+	 * cold cut alone.
 	 */
 	buildSessionContext(options?: SessionContextBuildOptions): SessionContext {
 		// Entries the new cut keeps become whole before the build reads them;

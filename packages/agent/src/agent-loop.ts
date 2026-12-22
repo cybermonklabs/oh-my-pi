@@ -3113,6 +3113,7 @@ async function prepareProviderCall(
 		// The transformed standby definitions, when no request has declared tools yet.
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
+	if (context.replaceSystemPromptPrefix) llmContext.replaceSystemPromptPrefix = true;
 	return {
 		model,
 		reasoning,

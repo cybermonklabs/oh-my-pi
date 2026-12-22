@@ -202,4 +202,25 @@ describe("append-only system prompt scan", () => {
 			await manager.close();
 		}
 	}, 60_000);
+
+	it("reads a reasoning boundary changed in place once rewriteEntries announces the edit", async () => {
+		// If this regresses, a re-anchored request after a rewrite keeps the old cutoff and epoch, so it replays or drops
+		// reasoning by a boundary the session no longer records.
+		const manager = SessionManager.inMemory();
+		const prompt = new AppendOnlySystemPrompt(manager);
+		const model = bundledModel();
+		prompt.record(model, ["policy"], ["policy"], { through: 1, epoch: "epoch-a" });
+		expect(prompt.reasoningBoundary(model)).toEqual({ through: 1, epoch: "epoch-a" });
+		const recorded = manager
+			.getBranchView()
+			.findLast(entry => entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE);
+		const entry = recorded && manager.getEntry(recorded.id);
+		if (entry?.type !== "custom" || !isRecord(entry.data)) throw new Error("Expected the recorded prompt entry");
+		const branch = manager.getBranchView();
+		entry.data.reasoningBoundary = { through: 2, epoch: "epoch-b" };
+		await manager.rewriteEntries();
+		// Precondition: the rewrite leaves the branch view in place.
+		expect(manager.getBranchView()).toBe(branch);
+		expect(prompt.reasoningBoundary(model)).toEqual({ through: 2, epoch: "epoch-b" });
+	});
 });

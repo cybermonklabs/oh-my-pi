@@ -594,6 +594,10 @@ A restart or a switch back to that model uses those blocks even if the cache ent
 changed. If the session store masked the blocks, the request uses the stored markers. If there is no usable record,
 the session sends its current build and records the items the accepted request sent.
 
+An accepted prefix replacement records the new leading blocks with `reasoningBoundary: { through, epoch }`.
+The epoch identifies replies produced under the replacement policy.
+Old opaque reasoning and old policy notices are excluded from the new request, while visible conversation remains in context.
+
 On these models, the session does not hold prompt settings changes. The next request sends one hidden
 `system-prompt-change` message listing the new text of each changed section and naming any removed sections.
 The session compares the current build with the recorded build (`built`, else `blocks`) and all later changes for that model. It compares

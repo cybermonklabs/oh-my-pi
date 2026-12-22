@@ -64,6 +64,7 @@ export interface PreparedInputDelivery {
 export interface PreparedInputContext {
 	systemPrompt: string[];
 	baseSystemPrompt: string[];
+	replaceSystemPromptPrefix?: boolean;
 	/** Later inputs in this request prepare against this base instead of performing their own first recall. */
 	claimsRecall: boolean;
 	messages: readonly AgentMessage[];
@@ -89,6 +90,8 @@ export interface AgentInputPreparation {
 export interface QueuedMessagePreparation {
 	/** Append context after the originals; undefined stops this attempt, retaining originals unless explicitly removed. */
 	commit(): readonly AgentMessage[] | undefined;
+	/** A direct preparation that may need visible history before its policy is committed. */
+	replaceSystemPromptPrefix?: boolean;
 	/** Policy that still belongs to these originals after this queue claim is handed to the run. */
 	inputContext?: AgentInputPreparation;
 	/** This queue batch installed its system prompt without staging it. */
@@ -1580,6 +1583,7 @@ export interface AgentTool<
 // AgentContext is like Context but uses AgentTool
 export interface AgentContext {
 	systemPrompt: string[];
+	replaceSystemPromptPrefix?: boolean;
 	messages: AgentMessage[];
 	tools?: AgentTool<any>[];
 	/**

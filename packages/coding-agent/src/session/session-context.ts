@@ -322,6 +322,12 @@ export interface BuildSessionContextOptions {
 	 */
 	model?: Model;
 	/**
+	 * Set to `false` to treat OpenAI-native compactions as unreadable and
+	 * re-expand history as an incompatible model would. Neither the replacement
+	 * items nor the placeholder summary are replayed. Ignored for transcripts.
+	 */
+	allowOpenAiNativeCompactionReplay?: boolean;
+	/**
 	 * Token budget for user-written prompts kept as plain text beside a snapcompact
 	 * archive (`compaction.v2RetainedMessageBudget`). Unset: {@link V2_RETAINED_MESSAGE_TOKEN_BUDGET}.
 	 * A compaction that saved {@link RETAINED_PROMPT_BUDGET_KEY} keeps at most that many.
@@ -506,17 +512,21 @@ export function isOrphanedSyntheticResult(branch: () => readonly SessionEntry[],
 }
 
 /**
- * The newest compaction on `path` that `model` can read (see
- * {@link BuildSessionContextOptions.model}), or null when there is none.
- * Without a model the newest compaction is the boundary.
+ * The newest compaction on `path` allowed by the replay policy and readable by
+ * `model`, or null when there is none. Without a model, only the replay policy
+ * applies.
  */
 export function getReadableCompactionEntry(
 	path: readonly SessionEntry[],
 	model: Model | undefined,
+	allowOpenAiNativeCompactionReplay = true,
 ): CompactionEntry | null {
 	for (let i = path.length - 1; i >= 0; i--) {
 		const entry = path[i];
 		if (entry.type !== "compaction") continue;
+		if (allowOpenAiNativeCompactionReplay === false && entry.preserveData?.openaiRemoteCompaction !== undefined) {
+			continue;
+		}
 		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return entry;
 	}
 	return null;
@@ -656,8 +666,8 @@ export function buildSessionContext(
 	const mode = lastModeChange === undefined || lastModeChange.mode === "plan_paused" ? "none" : lastModeChange.mode;
 	const modeData = lastModeChange?.data;
 
-	if (options?.model && !options.transcript) {
-		compaction = getReadableCompactionEntry(path, options.model);
+	if (!options?.transcript && (options?.model || options?.allowOpenAiNativeCompactionReplay === false)) {
+		compaction = getReadableCompactionEntry(path, options?.model, options?.allowOpenAiNativeCompactionReplay);
 	}
 	const injectedTtsrRules = Array.from(injectedTtsrRulesSet);
 

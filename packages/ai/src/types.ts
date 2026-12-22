@@ -1765,6 +1765,8 @@ export interface AssistantMessage {
 	requestControls?: AnthropicRequestControls;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
+	/** Local provenance of a Responses reply after a deliberate prompt-prefix replacement. */
+	responsesReasoningEpoch?: string;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */
 	fallbackCreditHandle?: AnthropicFallbackCreditHandle;
 	/** On a refusal: how many of other models' reasoning blocks the refused request replayed as text. */
@@ -2145,6 +2147,8 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 
 export interface Context {
 	systemPrompt?: string[];
+	/** A prepared main request explicitly opted into replacing the leading Responses policy. */
+	replaceSystemPromptPrefix?: boolean;
 	messages: Message[];
 	tools?: Tool[];
 	/**

@@ -29,6 +29,7 @@
 
 ### Added
 
+- An extension can set `replaceSystemPromptPrefix` with a `before_agent_start` system prompt override. On prefix-bound Responses models, a changed override starts a fresh chain with the new policy and normal conversation history, without the previous chain's reasoning items.
 - Print events, TTSR checks, extension rewrites, ACP approval comparisons and HTML exports handle deeply nested tool arguments.
 - Persistence rebuilds retain the first value read from each getter, including reentrant writes, and preserve encrypted compaction items only in provider replay slots.
 - Side-question history keeps Date and Map values alongside deeply nested JSON.

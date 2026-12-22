@@ -2251,7 +2251,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * that ends it while disconnected, a session transition, or a prompt ending before its run starts clears it,
 	 * so a batch starting a later run is prepared for that run.
 	 */
-	#preparedRun: { systemPrompt: string[] | undefined } | undefined;
+	#preparedRun: { systemPrompt: string[] | undefined; replaceSystemPromptPrefix?: boolean } | undefined;
+	#visibleCompactionPreview: PreparedInputContext | undefined;
+	#visibleCompactionRecoveryGeneration: number | undefined;
 	/** A continuation prepares a wake only if no open turn or delivered batch governs it. */
 	#continueNeedsWakePreparation = false;
 	#pendingWithdrawnBatchRestore: (() => Promise<void>) | undefined;
@@ -4751,6 +4753,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			disconnectFromAgent: () => this.#disconnectFromAgent(),
 			reconnectToAgent: () => this.#reconnectToAgent(),
 			drainStrandedQueuedMessages: () => this.#drainStrandedQueuedMessages(),
+			requiresVisibleCompaction: () => {
+				const model = this.model;
+				return (
+					model !== undefined &&
+					isAppendOnlyModel(model) &&
+					(this.#tools.appendOnlyPrompt.replaces(
+						model,
+						this.agent.state.systemPrompt,
+						this.#preparedRun?.replaceSystemPromptPrefix === true,
+						this.messages,
+					) ||
+						this.#visibleCompactionPreview?.isCurrent() === true ||
+						this.#visibleCompactionRecoveryGeneration === this.#promptGeneration ||
+						this.#tools.appendOnlyPrompt.hasReasoningBoundary(model))
+				);
+			},
+			buildVisibleCompactionContext: (includeUnpersisted = true) =>
+				this.#buildVisibleCompactionContext(includeUnpersisted ? this.agent.state.messages : []),
 			buildDisplaySessionContext: (model, options) => this.buildDisplaySessionContext(model, options),
 			replaceMessagesFromSessionContext: messages => this.replaceMessagesFromSessionContext(messages),
 			appendEvalStateContext: () => this.#appendLiveEvalStateContext(),
@@ -7495,6 +7515,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const stopState = this.#agentRunStopState;
 		if (event.type === "agent_end") {
 			this.#preparedRun = undefined;
+			this.#visibleCompactionPreview = undefined;
 			stopState.deferredEnd = undefined;
 			stopState.droppedContinuation = undefined;
 			if (this.#activeAgentContinue) this.#activeAgentContinue.turnEnded = true;
@@ -9845,7 +9866,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	openAIResponsesPrefix(model: Model, context: Context): OpenAIResponsesPrefixStore | undefined {
-		return isAppendOnlyModel(model) ? this.#appendOnlyResponses.store(model, context) : undefined;
+		if (!isAppendOnlyModel(model)) return undefined;
+		return this.#appendOnlyResponses.store(model, context, context.replaceSystemPromptPrefix);
 	}
 
 	withdrawnResponsesToolRefusal(name: string): string | undefined {
@@ -11082,6 +11104,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#sessionGeneration++;
 		this.#discardOutgoingIrcRecords(true);
 		this.#preparedRun = undefined;
+		this.#visibleCompactionPreview = undefined;
 		this.#clearPendingNextTurnMessages();
 		this.#pendingExcludedRows = [];
 		this.#experimentalContextNotesReminder = undefined;
@@ -12018,6 +12041,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		preview?: PreparedMemoryRecall,
 		promptOwner?: PreparedInputContext,
 	): Promise<AgentMessage[]> {
+		const optedIn = promptOwner
+			? promptOwner.replaceSystemPromptPrefix === true
+			: this.#preparedRun?.replaceSystemPromptPrefix === true;
+		const model = this.model;
+		const replacesPrefix =
+			model !== undefined &&
+			isAppendOnlyModel(model) &&
+			this.#tools.appendOnlyPrompt.replaces(model, context.systemPrompt, optedIn, context.messages);
+		this.#visibleCompactionPreview = replacesPrefix ? promptOwner : undefined;
+		if (
+			model &&
+			isAppendOnlyModel(model) &&
+			(replacesPrefix || this.#tools.appendOnlyPrompt.hasReasoningBoundary(model)) &&
+			context.messages.some(
+				message =>
+					message.role === "compactionSummary" && message.providerPayload?.type === "openaiResponsesHistory",
+			)
+		) {
+			const restored = await this.#buildVisibleCompactionContext(context.messages);
+			context.messages = restored.messages;
+		}
 		const missing: AgentMessage[] = [];
 		// The request rebuilds provisional notices from their surviving owners.
 		// The queued previews are not history and must not trigger a removal.
@@ -12110,16 +12154,63 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (isSessionAgentNotice(notice)) this.#inFlightSessionAgentNotices.add(notice);
 		}
 		missing.push(...notices);
-		const model = this.model;
+		context.replaceSystemPromptPrefix = replacesPrefix || (optedIn && !isAppendOnlyModel(model)) || undefined;
 		if (model && isAppendOnlyModel(model)) {
 			const { appendOnlyPrompt } = this.#tools;
-			const change = appendOnlyPrompt.change(model, context.systemPrompt, context.messages);
-			if (change) missing.push(change);
-			const addition = this.#appendOnlyResponses.addition(model, context.tools ?? [], context.messages);
-			if (addition) missing.push(addition);
-			context.systemPrompt = appendOnlyPrompt.leading(model) ?? context.systemPrompt;
+			if (!replacesPrefix) {
+				const change = appendOnlyPrompt.change(model, context.systemPrompt, context.messages);
+				if (change) missing.push(change);
+				const addition = this.#appendOnlyResponses.addition(model, context.tools ?? [], context.messages);
+				if (addition) missing.push(addition);
+				context.systemPrompt = appendOnlyPrompt.leading(model) ?? context.systemPrompt;
+				context.replaceSystemPromptPrefix = undefined;
+			}
 		}
 		return missing;
+	}
+
+	/** Restore the persisted visible prefix, interleaved with messages still owned by the current run. */
+	async #buildVisibleCompactionContext(live: readonly AgentMessage[]): Promise<SessionContext> {
+		const restored = this.#providerBoundary.buildDisplaySessionContext(this.model, {
+			measureOnly: true,
+			allowOpenAiNativeCompactionReplay: false,
+		});
+		const positions = new Map<string, number[]>();
+		const keyOf = (message: AgentMessage) =>
+			sessionMessagePersistenceKey(message) ?? `${message.role}:${message.timestamp}`;
+		for (const [index, message] of restored.messages.entries()) {
+			const key = keyOf(message);
+			const matches = positions.get(key);
+			if (matches) matches.push(index);
+			else positions.set(key, [index]);
+		}
+		const merged: AgentMessage[] = [];
+		let liveTail: AgentMessage[] = [];
+		let cursor = 0;
+		for (const message of live) {
+			if (message.role === "compactionSummary" && message.providerPayload?.type === "openaiResponsesHistory")
+				continue;
+			const index = positions.get(keyOf(message))?.find(position => {
+				if (position < cursor) return false;
+				const stored = restored.messages[position]!;
+				if (stored.role === "branchSummary" && message.role === "branchSummary") {
+					return stored.fromId === message.fromId && stored.summary === message.summary;
+				}
+				return sameMessageContent(stored, message);
+			});
+			if (index === undefined) {
+				liveTail.push(message);
+				continue;
+			}
+			for (; cursor < index; cursor++) merged.push(restored.messages[cursor]!);
+			for (const pending of liveTail) merged.push(pending);
+			merged.push(message);
+			liveTail = [];
+			cursor = index + 1;
+		}
+		for (; cursor < restored.messages.length; cursor++) merged.push(restored.messages[cursor]!);
+		for (const pending of liveTail) merged.push(pending);
+		return { ...restored, messages: merged };
 	}
 
 	/**
@@ -14782,6 +14873,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				rendered?: {
 					base: string[];
 					override: string[] | undefined;
+					replaceSystemPromptPrefix?: boolean;
 					companions: AgentMessage[];
 				};
 			};
@@ -14838,13 +14930,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const base = basePreparation?.systemPrompt ?? staging?.recallBase ?? sourceBase;
 			const rendered = cache?.rendered;
 			let override: string[] | undefined;
+			let replaceSystemPromptPrefix: boolean | undefined;
 			let companions: AgentMessage[];
 			if (rendered && sameItems(rendered.base, base)) {
-				({ override, companions } = rendered);
+				({ override, companions, replaceSystemPromptPrefix } = rendered);
 			} else {
 				const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, base, reason, signal);
 				if (!isCurrent()) return cancelled;
 				override = result?.systemPrompt;
+				replaceSystemPromptPrefix = result?.replaceSystemPromptPrefix;
 				companions = [];
 				const attribution = "attribution" in message ? message.attribution : undefined;
 				for (const payload of reason === "prompt" ? (result?.messages ?? []) : []) {
@@ -14869,7 +14963,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					);
 					if (!isCurrent()) return cancelled;
 				}
-				if (cache) cache.rendered = { base, override, companions };
+				if (cache) cache.rendered = { base, override, companions, replaceSystemPromptPrefix };
 			}
 			// Overrides are opaque replacements, not string patches. Re-run only policy preparation
 			// against the winning base; discard this attempt's returned context and staged memory.
@@ -14900,13 +14994,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					this.#tools.setTurnBasePrompt();
 				}
-				this.#preparedRun = { systemPrompt: override };
+				this.#preparedRun = { systemPrompt: override, replaceSystemPromptPrefix };
 				return true;
 			};
 			if (staging) {
 				const preview: PreparedInputContext = {
 					systemPrompt: override ?? base,
 					baseSystemPrompt: base,
+					replaceSystemPromptPrefix,
 					claimsRecall: basePreparation?.recall !== undefined,
 					messages,
 					isCurrent: recordAborted =>
@@ -14955,6 +15050,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return {
 				publishedSystemPrompt: true,
+				replaceSystemPromptPrefix:
+					replaceSystemPromptPrefix === true &&
+					this.model !== undefined &&
+					isAppendOnlyModel(this.model) &&
+					this.#tools.appendOnlyPrompt.replaces(this.model, override ?? base, true, this.messages),
 				commit: () => {
 					// No await may separate ownership validation from publishing memory and policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
@@ -15169,7 +15269,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				!options?.skipCompactionCheck &&
 				(lastAssistant.stopReason === "error" || lastAssistant.stopReason === "length")
 			) {
-				await this.#maintenance.checkCompaction(lastAssistant, false, false);
+				if (preparation.replaceSystemPromptPrefix) this.#visibleCompactionRecoveryGeneration = generation;
+				try {
+					await this.#maintenance.checkCompaction(lastAssistant, false, false);
+				} finally {
+					if (this.#visibleCompactionRecoveryGeneration === generation) {
+						this.#visibleCompactionRecoveryGeneration = undefined;
+					}
+				}
 			}
 
 			await this.#prewalk.armPlanYoloIfNeeded();
@@ -15323,12 +15430,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// Maintenance can absorb a delta into the prompt. Derive notices only afterwards: exact previews and
 			// removal-only subsets fit its estimate; other command changes wait for the next prompt's estimate.
+			const promptModel = this.model;
+			const appendOnly = promptModel && isAppendOnlyModel(promptModel);
+			const replacesPrefix =
+				appendOnly &&
+				this.#tools.appendOnlyPrompt.replaces(
+					promptModel,
+					this.agent.state.systemPrompt,
+					this.#preparedRun?.replaceSystemPromptPrefix === true,
+					this.messages,
+				);
 			const hiddenNotices = [
-				this.model && isAppendOnlyModel(this.model)
-					? this.#tools.appendOnlyPrompt.change(this.model, this.agent.state.systemPrompt, this.messages)
+				appendOnly && !replacesPrefix
+					? this.#tools.appendOnlyPrompt.change(promptModel, this.agent.state.systemPrompt, this.messages)
 					: undefined,
-				this.model && isAppendOnlyModel(this.model)
-					? this.#appendOnlyResponses.addition(this.model, this.agent.state.tools, this.messages)
+				appendOnly && !replacesPrefix
+					? this.#appendOnlyResponses.addition(promptModel, this.agent.state.tools, this.messages)
 					: undefined,
 				this.#tools.takeToolCommandMountNotice(previewToolCommandMountNotice),
 				this.#tools.takeToolRosterNotice(),

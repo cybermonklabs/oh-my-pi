@@ -2175,6 +2175,8 @@ export interface BuildResponsesInputOptions<TApi extends Api> extends DemotedRea
 		 */
 		replay: boolean;
 		filterReasoning: boolean;
+		reasoningCutoff?: number;
+		reasoningEpoch?: string;
 	};
 	includeThinkingSignatures?: boolean;
 	developerStringContent?: boolean;
@@ -2458,12 +2460,6 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 			relocateDemotedReasoning: options.relocateDemotedReasoning,
 		},
 	);
-	const filterReasoning = <T extends { type?: string }>(items: T[], dropEncrypted: boolean): T[] =>
-		options.nativeHistory?.filterReasoning
-			? items.filter(item => item?.type !== "reasoning")
-			: dropEncrypted
-				? items.filter(item => !isEncryptedReasoningItem(item))
-				: items;
 	// Turns before this index replay no encrypted reasoning: the server refused
 	// it once, and the turn that recovered (it carries the floor marker) was
 	// requested without it. Later turns' blobs were issued after the refusal.
@@ -2487,6 +2483,18 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 	for (let position = 0; position < transformedMessages.length; position++) {
 		const msg = transformedMessages[position];
 		const dropEncryptedReasoning = position < encryptedReasoningFloor;
+		const cutoff = options.nativeHistory?.reasoningCutoff;
+		const beforeBoundary = cutoff !== undefined && msg.timestamp <= cutoff;
+		const epoch = options.nativeHistory?.reasoningEpoch;
+		const previousPrefix =
+			epoch !== undefined && msg.role === "assistant" ? msg.responsesReasoningEpoch !== epoch : beforeBoundary;
+		const filterReasoning = <T extends { type?: string }>(items: T[]): T[] =>
+			previousPrefix || options.nativeHistory?.filterReasoning
+				? items.filter(item => item?.type !== "reasoning")
+				: dropEncryptedReasoning
+					? items.filter(item => !isEncryptedReasoningItem(item))
+					: items;
+		if (previousPrefix && msg.role === "developer" && (msg.promptChange || msg.additionalTools)) continue;
 		if (msg.role === "user" || msg.role === "developer") {
 			if (msg.role === "developer" && msg.additionalTools && options.convertAdditionalTools) {
 				const tools = options.convertAdditionalTools(msg.additionalTools);
@@ -2498,22 +2506,21 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 			const historyItems = options.nativeHistory
 				? getOpenAIResponsesHistoryItems(providerPayload, options.model.provider)
 				: undefined;
-			const shouldReplayPayloadItems =
-				options.nativeHistory?.replay ||
-				(historyItems?.some(item => {
-					if (!item || typeof item !== "object") return false;
-					const candidate = item as { type?: unknown };
-					return candidate.type === "compaction" || candidate.type === "compaction_summary";
-				}) ??
-					false);
-			if (historyItems && shouldReplayPayloadItems) {
-				const sanitizedItems = sanitizeOpenAIResponsesHistoryItemsForReplay(
-					filterReasoning(historyItems, dropEncryptedReasoning),
-					{
-						supportsImageDetailOriginal,
-						supportsComputerUse: options.model.supportsComputerUse === true,
-					},
-				);
+			const hasCompaction = historyItems?.some(item => {
+				if (!item || typeof item !== "object") return false;
+				const candidate = item as { type?: unknown };
+				return candidate.type === "compaction" || candidate.type === "compaction_summary";
+			});
+			// A provider's opaque compaction has no local policy provenance. Use its visible summary after a restart.
+			if (
+				historyItems &&
+				(options.nativeHistory?.replay || hasCompaction) &&
+				!(hasCompaction && epoch !== undefined)
+			) {
+				const sanitizedItems = sanitizeOpenAIResponsesHistoryItemsForReplay(filterReasoning(historyItems), {
+					supportsImageDetailOriginal,
+					supportsComputerUse: options.model.supportsComputerUse === true,
+				});
 				const replayItems = adaptResponsesReplayItemsForModel(
 					sanitizedItems,
 					supportsCustomToolCalls,
@@ -2563,7 +2570,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 			let suppressHiddenEmptyFallback = false;
 			if (historyItems) {
 				const rawSanitizedHistoryItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(
-					filterReasoning(historyItems, dropEncryptedReasoning),
+					filterReasoning(historyItems),
 					{
 						supportsImageDetailOriginal,
 						supportsComputerUse: options.model.supportsComputerUse === true,
@@ -2609,8 +2616,8 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 					const sanitizedHistoryItems = ensureRequiredResponsesReasoningReplay(
 						turnItems,
 						assistantMsg.stopReason,
-						options.requiresReasoningReplayForAllTurns ?? false,
-						options.requiresReasoningReplayForToolCalls ?? false,
+						!previousPrefix && (options.requiresReasoningReplayForAllTurns ?? false),
+						!previousPrefix && (options.requiresReasoningReplayForToolCalls ?? false),
 					);
 					// Model-owned replay items can carry reserved control-token
 					// spellings as data (the model writing *about* Harmony); escape the
@@ -2641,14 +2648,14 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				msgIndex,
 				knownCallIds,
 				// A thinking signature embeds the turn's reasoning item, blob included.
-				suppressHiddenEmptyFallback || dropEncryptedReasoning ? false : includeThinkingSignatures,
+				!suppressHiddenEmptyFallback && !dropEncryptedReasoning && !previousPrefix && includeThinkingSignatures,
 				customCallIds,
 				options.preserveAssistantMessageIds,
 				supportsCustomToolCalls,
 				customToolWireNameMap,
 				computerCallIds,
-				options.requiresReasoningReplayForAllTurns ?? false,
-				options.requiresReasoningReplayForToolCalls ?? false,
+				!previousPrefix && (options.requiresReasoningReplayForAllTurns ?? false),
+				!previousPrefix && (options.requiresReasoningReplayForToolCalls ?? false),
 				options.toolNaming,
 			);
 			const outputItems = suppressHiddenEmptyFallback

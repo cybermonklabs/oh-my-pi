@@ -115,7 +115,7 @@ export class SessionProviderBoundary {
 	 */
 	buildDisplaySessionContext(
 		model = this.#host.model(),
-		options?: Pick<SessionContextBuildOptions, "measureOnly">,
+		options?: Pick<SessionContextBuildOptions, "measureOnly" | "allowOpenAiNativeCompactionReplay">,
 	): SessionContext {
 		return this.#host.sessionManager.buildSessionContext({
 			inFlightToolCallIds: this.#inFlightToolCallIds(),
@@ -123,6 +123,7 @@ export class SessionProviderBoundary {
 			model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
 			measureOnly: options?.measureOnly,
+			allowOpenAiNativeCompactionReplay: options?.allowOpenAiNativeCompactionReplay,
 		});
 	}
 

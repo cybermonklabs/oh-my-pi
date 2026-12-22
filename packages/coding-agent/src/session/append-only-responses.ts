@@ -4,9 +4,10 @@ import type {
 	OpenAIResponsesPrefix,
 	OpenAIResponsesPrefixStore,
 } from "@oh-my-pi/pi-ai/providers/openai-responses-prefix";
+import { normalizeSystemPrompts } from "@oh-my-pi/pi-ai/utils";
 import { isRecord, isStringList, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import { declaredTools } from "../utils/tool-declarations";
-import type { AppendOnlySystemPrompt } from "./append-only-system-prompt";
+import { type AppendOnlySystemPrompt, systemPromptDigest } from "./append-only-system-prompt";
 import { ADDITIONAL_TOOLS_MESSAGE_TYPE, type AdditionalToolsDetails, type CustomMessage } from "./messages";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -81,6 +82,8 @@ export class AppendOnlyResponses {
 		const branch = this.#scanRecords(epoch);
 		const position = this.#records.get(modelKey);
 		if (position === undefined) return undefined;
+		const replacement = this.prompt.replacement(modelKey);
+		if (replacement && position < replacement.position) return undefined;
 		const entry = branch[position];
 		if (entry.type !== "custom") return undefined;
 		const data = entry.data;
@@ -96,25 +99,48 @@ export class AppendOnlyResponses {
 		return this.#records.size > 0 || this.prompt.keepsPrompt();
 	}
 
-	store(model: Model, context: Context): OpenAIResponsesPrefixStore {
+	store(model: Model, context: Context, replaceSystemPromptPrefix = false): OpenAIResponsesPrefixStore {
 		const modelKey = promptCacheModelKey(model, undefined);
 		const epoch = this.prompt.epoch;
 		const sessionId = this.session.getSessionId();
 		const current = () => this.session.getSessionId() === sessionId && this.prompt.epoch === epoch;
-		let previous = this.#recordFor(modelKey, epoch);
+		const replacing = replaceSystemPromptPrefix;
+		const saved = this.prompt.reasoningBoundary(model);
+		const reasoningCutoff = replacing
+			? context.messages.reduce((last, message) => Math.max(last, message.timestamp), saved?.through ?? 0)
+			: this.prompt.replacement(modelKey)?.through;
+		const epochId = replacing ? crypto.randomUUID() : saved?.epoch;
+		const reasoningEpoch =
+			epochId === undefined
+				? undefined
+				: `${epochId}:${modelKey}:${systemPromptDigest(normalizeSystemPrompts(context.systemPrompt))}`;
+		let previous = replacing ? undefined : this.#recordFor(modelKey, epoch);
 		return {
 			get previous() {
 				return previous;
 			},
-			keepsSystemPrompt: this.prompt.leading(model) !== undefined,
+			keepsSystemPrompt: replacing || this.prompt.leading(model) !== undefined,
+			startsFreshChain: replacing,
+			reasoningCutoff,
+			reasoningEpoch,
 			recordSystemPrompt: (sent, built) => {
-				if (current()) this.prompt.record(model, sent, built);
+				if (current()) {
+					this.prompt.record(
+						model,
+						sent,
+						built,
+						replacing && epochId && reasoningCutoff !== undefined
+							? { through: reasoningCutoff, epoch: epochId }
+							: undefined,
+					);
+				}
 			},
 			record: prefix => {
 				if (!current()) return;
 				const active = new Set(context.tools?.map(tool => tool.name));
 				const declared = new Set(prefix.toolNames);
 				for (const message of context.messages) {
+					if (reasoningCutoff !== undefined && message.timestamp <= reasoningCutoff) continue;
 					if (message.role === "developer") {
 						for (const tool of message.additionalTools ?? []) declared.add(tool.name);
 					}
@@ -138,7 +164,9 @@ export class AppendOnlyResponses {
 		const previous = this.#recordFor(modelKey, epoch);
 		if (!previous) return undefined;
 		const declared = new Set(previous.toolNames);
+		const cutoff = this.prompt.replacement(modelKey)?.through;
 		for (const message of messages) {
+			if (cutoff !== undefined && message.timestamp <= cutoff) continue;
 			for (const tool of additionalTools(message, modelKey, epoch) ?? []) declared.add(tool.name);
 		}
 		const candidates = tools.filter(tool => !declared.has(tool.name));

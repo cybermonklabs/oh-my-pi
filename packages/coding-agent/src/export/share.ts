@@ -40,6 +40,7 @@ import { obfuscateToolArguments } from "../secrets/message-transform";
 import type { JsonValue, SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "../secrets/placeholder-scan";
+import { SYSTEM_PROMPT_CUSTOM_TYPE } from "../session/append-only-system-prompt";
 import { type SessionEntry, type SessionHeader, TITLE_CHANGE_ENTRY_TYPE } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { OutputMeta } from "../tools/output-meta-format";
@@ -107,7 +108,23 @@ export interface ShareSessionResult {
 /** Build the snapshot that gets sealed and uploaded, redacted when an obfuscator is provided. */
 export function buildShareSnapshot(sm: SessionManager, options?: ShareSessionOptions): SessionData {
 	const data = buildSessionData(sm, options?.state);
-	return options?.obfuscator?.hasSecrets() ? redactSessionDataForShare(options.obfuscator, data) : data;
+	const obfuscator = options?.obfuscator?.hasSecrets() ? options.obfuscator : undefined;
+	// The viewer does not need local replay provenance. Replace entries in the snapshot's array, not in the journal.
+	for (let index = 0; index < data.entries.length; index++) {
+		const entry = data.entries[index];
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			if (!Object.hasOwn(entry.message, "responsesReasoningEpoch")) continue;
+			const { responsesReasoningEpoch: _localEpoch, ...message } = entry.message;
+			data.entries[index] = { ...entry, message };
+		} else if (!obfuscator && entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE) {
+			// Obfuscated shares already drop custom entry data without reading it from cold storage.
+			const prompt = entry.data;
+			if (!isRecord(prompt) || !Object.hasOwn(prompt, "reasoningBoundary")) continue;
+			const { reasoningBoundary: _localBoundary, ...sharedPrompt } = prompt;
+			data.entries[index] = { ...entry, data: sharedPrompt };
+		}
+	}
+	return obfuscator ? redactSessionDataForShare(obfuscator, data) : data;
 }
 
 /**
