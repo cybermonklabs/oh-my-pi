@@ -113,6 +113,8 @@
 
 ### Fixed
 
+- Retrying a failed turn does not rerun a tool batch unless every result confirms that its tool never ran.
+- `omp --restore` keeps the result that names a relaunched or already-run subagent even when the interrupted batch does not run again.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.

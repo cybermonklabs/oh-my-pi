@@ -529,8 +529,7 @@ import {
 	recordSessionActivation,
 	restoreTerminatedBashJobs,
 	ownedJobsAbortReason,
-	RESTORE_SKIPPED_CALL_DETAIL,
-	restoreSkippedCallReason,
+	restoreSkippedCallResult,
 	type RestoreSkippedCalls,
 	plainTurnAbortReason,
 	SESSION_EXIT_CUSTOM_TYPE,
@@ -1824,18 +1823,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#cancelExitRecorder?: () => void;
 	#cancelFatalRecoveryHint?: () => void;
 	#exitRecorded = false;
-	/**
-	 * Cut-off calls `restoreInterruptedTurn` does not run again, each with the subagents it
-	 * started that `omp --restore` relaunched and those it relaunched earlier that are not
-	 * running now ({@link RestoreSkippedCalls}); {@link #beforeToolCall} blocks each once.
-	 * Cleared when the continuation's run ends.
-	 */
-	#restoreSkippedCalls: Map<string, { relaunched: readonly string[]; ran: readonly string[] }> | undefined;
-	/**
-	 * The calls {@link #beforeToolCall} blocked as restore skips, until {@link #afterToolCall} marks
-	 * each one's result with {@link RESTORE_SKIPPED_CALL_DETAIL}.
-	 */
-	readonly #restoreSkippedResults = new Set<string>();
 	/** Last observed `workspace.additionalDirectories`, diffed on change to add/remove only settings-seeded roots. */
 	#settingsWorkspaceDirectories: readonly string[] = [];
 	/** Last observed auto-QA gate; the system prompt advertises `report_issue` only while it holds. */
@@ -7902,9 +7889,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Check auto-retry and auto-compaction after agent completes
 		if (event.type === "agent_end" && endSnapshot) {
-			// The calls a restored turn skips are its first batch's; nothing later can repeat their ids.
-			this.#restoreSkippedCalls = undefined;
-			this.#restoreSkippedResults.clear();
 			const runContinueSource = this.#runContinueSource;
 			this.#runContinueSource = undefined;
 			// A run the route hook ended before any request: its caller reads the stop ({@link #handleAgentEvent}
@@ -9143,19 +9127,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#synchronouslyTerminatedYieldToolCallIds.add(ctx.toolCall.id);
 			this.agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
 		}
-		let result = this.#ttsr.afterToolCall(ctx);
-		if (this.#restoreSkippedResults.delete(ctx.toolCall.id)) {
-			// The skip's result is read by its flag, not its text: `omp --restore` keeps a later restore from
-			// running the call again only on it (isRestoreSkippedCallResult).
-			const details = result?.details ?? ctx.result.details;
-			result = {
-				...result,
-				details: {
-					...(typeof details === "object" && details !== null ? details : {}),
-					[RESTORE_SKIPPED_CALL_DETAIL]: true,
-				},
-			};
-		}
+		const result = this.#ttsr.afterToolCall(ctx);
 		// The loop appends the tool result once this returns: hold it until the storage admits more appends. A
 		// failed wait must not throw here, where the loop would replace a completed tool's result with the error.
 		const admission = this.sessionManager.waitForAppendAdmission(signal);
@@ -9204,12 +9176,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * non-loop execution still emit there).
 	 */
 	async #beforeToolCall(ctx: BeforeToolCallContext, signal?: AbortSignal): Promise<BeforeToolCallResult | undefined> {
-		const skipped = this.#restoreSkippedCalls?.get(ctx.toolCall.id);
-		if (skipped) {
-			this.#restoreSkippedCalls?.delete(ctx.toolCall.id);
-			this.#restoreSkippedResults.add(ctx.toolCall.id);
-			return { block: true, reason: restoreSkippedCallReason(skipped.relaunched, skipped.ran) };
-		}
 		const heldRefusal = this.#tools.heldToolRefusal(ctx.tool.name);
 		if (heldRefusal) return { block: true, reason: heldRefusal };
 		const runner = this.#extensionRunner;
@@ -20588,13 +20554,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A turn cut off without an exit record (a crash, SIGKILL or power loss records
 	 * none) is first closed the way exit recovery closes one whose exit was recorded:
 	 * its unfinished tool calls get "outcome unknown" results and an interrupted-turn
-	 * abort ends it. That turn is then retried as `/retry` does: a batch whose every
-	 * call was cut off before any call started runs again; a recorded start keeps the
-	 * model answering from the outcome instead, since the call's effects may have landed.
-	 * Within an unstarted batch, calls in `options.relaunched` or `options.ran` are
-	 * skipped once and receive a durable result naming their subagents. The other calls
-	 * run again. A turn whose provider key could not be resolved is retried the same
-	 * way, even after a normal exit.
+	 * abort ends it. As with `/retry`, only a batch whose results all prove that
+	 * its tools never ran can run again, and a recorded start keeps it from running
+	 * again even then. The others stay in the transcript for the model. The result
+	 * for a call in `options.relaunched` or `options.ran`, which started subagents,
+	 * also records that child's disposition ({@link restoreSkippedCallResult}). A turn
+	 * whose provider key could not be resolved is retried the same way, even after a
+	 * normal exit.
 	 *
 	 * @returns whether a continuation was scheduled; false while a turn runs, without
 	 * a model, or with nothing left unfinished.
@@ -20609,23 +20575,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			{ api: model.api, provider: model.provider, model: model.id },
 			{ assumeExit: true },
 		);
+		let updated = false;
 		if (abort) {
-			for (const result of createInterruptedToolResults(branch)) this.sessionManager.appendMessage(result);
+			for (const result of createInterruptedToolResults(branch)) {
+				this.sessionManager.appendMessage(restoreSkippedCallResult(result, options) ?? result);
+			}
 			this.sessionManager.appendMessage(abort);
-			this.replaceMessagesFromSessionContext(this.buildDisplaySessionContext().messages);
 		}
+		if (options.relaunched || options.ran) {
+			// Startup can already have closed this batch. Update its existing
+			// results in place instead of appending a second result with the same call ID.
+			for (let i = branch.length - 1; i >= 0; i--) {
+				const entry = branch[i];
+				if (entry.type !== "message") continue;
+				const message = entry.message;
+				if (message.role === "toolResult") {
+					const receipt = restoreSkippedCallResult(message, options);
+					if (receipt) {
+						entry.message = receipt;
+						updated = true;
+					}
+					continue;
+				}
+				if (
+					message.role === "user" ||
+					(message.role === "assistant" && message.errorMessage !== INTERRUPTED_TURN_ERROR)
+				)
+					break;
+			}
+			if (updated) await this.sessionManager.rewriteEntries();
+		}
+		if (abort || updated) this.replaceMessagesFromSessionContext(this.buildDisplaySessionContext().messages);
 		const replayTools = !lastBatchStarted(branch);
 		const ids = continuingFromLastBatch(branch, options.relaunched ?? {});
-		const skipped = new Map<string, { relaunched: readonly string[]; ran: readonly string[] }>();
-		for (const [callId, ids] of Object.entries(options.relaunched ?? {})) {
-			if (ids.length > 0) skipped.set(callId, { relaunched: ids, ran: [] });
-		}
-		for (const [callId, ids] of Object.entries(options.ran ?? {})) {
-			if (ids.length > 0) skipped.set(callId, { relaunched: skipped.get(callId)?.relaunched ?? [], ran: ids });
-		}
-		this.#restoreSkippedCalls = replayTools && skipped.size > 0 ? skipped : undefined;
 		const restored = await this.#retry({ replayTools });
-		if (!restored) this.#restoreSkippedCalls = undefined;
 		if (ids.length > 0) {
 			const notice: CustomMessage = {
 				role: "custom",

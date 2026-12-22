@@ -41,7 +41,13 @@ const abortedBoundary = () =>
 	assistant({ content: [{ type: "text", text: "" }], stopReason: "aborted", errorMessage: "Interrupted by user" });
 
 /** Esc during tool execution: the tool-calling turn, its result, then the aborted boundary. */
-function interruptedToolTurn(name: string, args: Record<string, unknown>, resultText: string, isError = true) {
+function interruptedToolTurn(
+	name: string,
+	args: Record<string, unknown>,
+	resultText: string,
+	isError = true,
+	details?: Record<string, unknown>,
+) {
 	return [
 		assistant({ content: [{ type: "toolCall", id: "call_1", name, arguments: args }], stopReason: "toolUse" }),
 		{
@@ -50,6 +56,7 @@ function interruptedToolTurn(name: string, args: Record<string, unknown>, result
 			toolName: name,
 			content: [{ type: "text", text: resultText }],
 			isError,
+			details,
 			timestamp: Date.now(),
 		},
 		abortedBoundary(),
@@ -392,7 +399,7 @@ describe("AgentSession manual retry", () => {
 		expect(session.hasAbortedToolCallTail).toBe(expected);
 	});
 
-	it("re-executes the aborted tool call instead of re-issuing it via the model", async () => {
+	it("executes a tool skipped before dispatch instead of re-issuing it via the model", async () => {
 		const executed: string[] = [];
 		// One response only: the retry must re-run the tool directly, spending the
 		// single model call on the continuation after the fresh result.
@@ -401,7 +408,12 @@ describe("AgentSession manual retry", () => {
 			tools: [recordingTool("probe", executed)],
 			messages: [
 				user("run the probe"),
-				...interruptedToolTurn("probe", { value: "again" }, "Execution interrupted"),
+				// Esc landed after the arguments finished streaming but before the tool started.
+				...interruptedToolTurn("probe", { value: "again" }, "Execution interrupted", true, {
+					__synthetic: true,
+					executed: false,
+					source: "interrupt_skipped",
+				}),
 			],
 		});
 
@@ -651,9 +663,7 @@ describe("AgentSession manual retry", () => {
 				if (context.messages.at(-1)?.role === "user") {
 					return { content: [{ type: "toolCall", name: "probe", arguments: {} }] };
 				}
-				if (transcript.includes("probed")) return { content: ["done after retry"] };
-				// The interrupted run's follow-up call after the aborted tool; the abort cancels it.
-				return { content: ["unreachable"], delayMs: 60_000 };
+				return { content: ["done after retry"] };
 			},
 		});
 		const session = startSession(mock, { tools: [probeTool], convertToLlm });
@@ -666,7 +676,7 @@ describe("AgentSession manual retry", () => {
 		await session.waitForIdle();
 		await expect(session.retry()).resolves.toBe(true);
 		await session.waitForIdle();
-		expect(probeRuns).toBe(2);
+		expect(probeRuns).toBe(1);
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "done after retry" });
 
 		// The resumed run finished; a late aside must wake the agent, not stay folded

@@ -577,14 +577,13 @@ The subagents of the other sessions the process serves go on.
    cut off without a `session_exit` record (a crash, SIGKILL or power loss records
    none) is first closed the way exit recovery closes one whose exit was recorded:
    unfinished tool calls get "outcome unknown" results and an interrupted-turn
-   abort ends it. That turn is then retried as `/retry` does. A batch with no
-   started call is replayed. Individual calls are skipped when their subagents
-   were relaunched, or an earlier restore skip says those subagents ran. Calls
-   are matched through `spawnCallId` in `session_init`, with `parentToolCallId`
-   as a legacy fallback. Other calls in that unstarted batch run again. Once
-   any call started, the batch is not replayed: the model answers from the saved
-   or unknown outcomes. Whenever subagents were relaunched, a hidden
-   `restored-subagents` notice names them, whether the batch replays or not.
+   abort ends it. Restore follows `/retry`: a tool batch runs again only when
+   every result proves that the call never ran, and not once any call started.
+   Otherwise the model sees the saved results and continues from there. A call
+   that started a relaunched or already-run subagent gets a result that names
+   that subagent; calls are matched through `spawnCallId` in `session_init`,
+   with `parentToolCallId` as a legacy fallback. Whenever subagents were
+   relaunched, a hidden `restored-subagents` notice names them as well.
    Restored subagents get the same rule for their own children.
 
 A turn that ended because no request could resolve its provider key, even after
@@ -623,7 +622,7 @@ a result written before the subagent's last turn began (its task prompt, or the
 message that woke it again): that result answered an earlier turn, and the
 parent waits on this one. A parent that holds the failed result acts on it
 itself. A restored turn, or `/retry`, that runs a batch again whose every result
-is an error leaves the batch's first run on a branch of its own, below the
+proves its call never ran leaves the batch's first run on a branch of its own, below the
 batch's reply; for a subagent spawned in the current conversation (its spawn
 record names a call there), a handover on such a branch counts too, also when
 the replay itself was cut off before its first result. Such a branch is known
@@ -638,7 +637,8 @@ branch the conversation went on with starts one of that reply's calls again
 before any new input, or `--restore` itself is about to run that batch again: it
 resumes the branch's turn, closes it (results for the calls left unfinished,
 then the interrupted-turn abort), and the batch's error results then follow the
-reply in the context, which is when `/retry` replays a batch. Records between
+reply in the context, which is when `/retry` replays a batch whose results prove
+its calls never ran. Records between
 them, such as a fallback revert's model change or an exit record, keep that; a
 context message between them (the eval snapshot a `/tree` move, a start or a
 compaction writes, a branch summary), a later reply, or a closing that gives the

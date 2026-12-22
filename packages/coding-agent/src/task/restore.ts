@@ -756,7 +756,7 @@ function replyStreamStartedAt(
 
 /**
  * The entries off the selected `branch` that a tool replay left there. A replay (a restored
- * turn's, or `/retry`'s, of a batch whose every result is an error) moves the leaf back to the
+ * turn's, or `/retry`'s, of a batch whose results prove no call ran) moves the leaf back to the
  * batch's reply and runs its calls again, so the batch's first run lies on a branch of its own
  * that forks at that reply. A branch off the selected one is a replay's when both sides say so:
  * - its own contents: it forks at a reply with tool calls, holds a result of one of them, and holds
@@ -920,15 +920,15 @@ function isDroppedReply(entry: SessionEntry): boolean {
 /**
  * Whether `entry` is one a tool replay leaves on the branch of the batch's first run, where
  * `calls` are the calls of the batch's reply and of the dropped replies there: a result of one of
- * those calls, an error (the replay runs a batch only when every result is an error, and the calls
- * of a dropped reply have error results: a cut-off's placeholders, or a `length` stop's); a dropped
- * reply ({@link isDroppedReply}), with or without calls; the empty-stop retry's marker (the empty
- * `branch_summary` `discardEntryDurably` writes); a compaction (an overflow or length-stop
- * recovery's, or a retry's before its request); or a record that is no turn of the conversation
- * (execution starts, job, exit and discard records, a retry's model and thinking changes, usage,
- * labels, eval snapshots). A turn input (a prompt, a delivery, an IRC message), a `/clear`, another
- * branch summary, a reply that completed, and a result that is no error or of another call are
- * turns the conversation took on that branch.
+ * those calls, an error (the replay runs a batch only when every result is an error proving its
+ * call never ran, and the calls of a dropped reply have error results: a cut-off's placeholders,
+ * or a `length` stop's); a dropped reply ({@link isDroppedReply}), with or without calls; the
+ * empty-stop retry's marker (the empty `branch_summary` `discardEntryDurably` writes); a
+ * compaction (an overflow or length-stop recovery's, or a retry's before its request); or a record
+ * that is no turn of the conversation (execution starts, job, exit and discard records, a retry's
+ * model and thinking changes, usage, labels, eval snapshots). A turn input (a prompt, a delivery,
+ * an IRC message), a `/clear`, another branch summary, a reply that completed, and a result that
+ * is no error or of another call are turns the conversation took on that branch.
  */
 function leftByReplay(entry: SessionEntry, calls: ReadonlySet<string>): boolean {
 	if (entry.type === "message") {

@@ -1,7 +1,6 @@
 /**
- * `omp --restore` end to end for a subagent: a transcript a crash cut off mid tool
- * call is revived from disk, its cut-off call runs again, the agent answers, and the
- * parent receives the answer as the subagent's job.
+ * `omp --restore` revives a subagent with an unfinished read. The model sees
+ * the unknown outcome, chooses to read again, and delivers its answer to the parent.
  */
 import { expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -37,7 +36,7 @@ const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as co
 /**
  * Writes a main session whose subagent died inside its `read` call (no tool result, no
  * exit record), restores the session, and returns the answer the parent received with
- * the `read` results and efforts each model saw when the cut-off call ran again, and
+ * the `read` results and efforts each model saw when the model requested a fresh read, and
  * the id of every job the parent received once all settled.
  * `handoff` records a prewalk handoff to `high` effort before the cut-off call;
  * `fallback` follows that handoff with a retry fallback hop back to the spawn model.
@@ -172,6 +171,7 @@ async function restoreInterruptedChild(
 	const readResults: Record<string, string[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
 	const readEfforts: Record<string, (string | undefined)[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
 	let historySeen = false;
+	const requestedAgain: string[] = [];
 	const mocks = [SPAWN_MODEL, HANDOFF_MODEL].map(id =>
 		Object.assign(
 			createMockModel({
@@ -180,6 +180,10 @@ async function restoreInterruptedChild(
 				handler: (context, streamOptions) => {
 					const last = context.messages.at(-1);
 					if (last?.role === "toolResult" && last.toolName === "yield") return { content: ["done"] };
+					if (last?.role === "toolResult" && last.toolName === "read" && last.isError) {
+						requestedAgain.push(last.toolCallId);
+						return { content: [{ type: "toolCall", name: "read", arguments: { path: "notes.txt" } }] };
+					}
 					if (options.pause) {
 						const seen = JSON.stringify(last);
 						for (const [cue, data] of [
@@ -282,17 +286,18 @@ async function restoreInterruptedChild(
 		background.resolve(BACKGROUND_RESULT);
 		await workspace.manager.waitForAll();
 		await workspace.manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID }, timeoutMs: 5_000 });
-		return { delivered: text, deliveredIds, readResults, readEfforts, historySeen };
+		return { delivered: text, deliveredIds, readResults, readEfforts, historySeen, requestedAgain };
 	} finally {
 		await active.close();
 		authStorage.close();
 	}
 }
 
-it("revives a subagent a crash cut off mid tool call, runs the call again, and delivers its answer to the parent", async () => {
-	const { delivered, readResults } = await restoreInterruptedChild();
+it("revives a subagent a crash cut off mid-call and delivers the result of its new read", async () => {
+	const { delivered, readResults, requestedAgain } = await restoreInterruptedChild();
 
 	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
+	expect(requestedAgain).toEqual(["call_read"]);
 	expect(readResults[SPAWN_MODEL]).toHaveLength(1);
 	expect(readResults[SPAWN_MODEL]![0]).toContain("the answer is 42");
 }, 20_000);
