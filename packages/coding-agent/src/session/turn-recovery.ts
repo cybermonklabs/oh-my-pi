@@ -44,10 +44,16 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import { isApiKeyCommandFailureMessage } from "../config/api-key-resolver";
 import type { ModelRegistry } from "../config/model-registry";
 import {
+	disabledProviderIds,
+	enabledProviderModels,
 	formatModelStringWithRouting,
+	normalizeModelPatternList,
+	resolveConfiguredModelPatterns,
+	resolveExplicitModelRole,
 	resolveModelOverride,
 	resolveSpawnModelIdentity,
 } from "../config/model-resolver";
+import { formatModelRoleAlias } from "../config/model-roles";
 
 import type { Settings } from "../config/settings";
 import type { ContextUsage } from "../extensibility/extensions/types";
@@ -60,6 +66,7 @@ import streamStallContinueTemplate from "../prompts/system/stream-stall-continue
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import modelFallbackNoticeTemplate from "../prompts/system/model-fallback-notice.md" with { type: "text" };
 import { previewLine } from "../utils/render-utils";
+import { formatModelSelectorValue } from "../config/model-selector";
 import { escapeHarnessTags } from "./harness-tags";
 import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "./refusal-retries";
 import { AUTO_THINKING } from "../thinking/levels";
@@ -94,6 +101,7 @@ import {
 	type CustomMessage,
 	isEmptyAssistantStop,
 	isUserAuthoredMessage,
+	MODEL_FALLBACK_NOTICE_TYPE,
 	operatorTitleText,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
 	withoutLeftOutTurns,
@@ -113,6 +121,7 @@ import {
 	resolveRetryFallbackChainKey,
 	retryFallbackAdmits,
 	type ServingModel,
+	selectorChainContinuation,
 	validateRetryFallbackChains,
 } from "./retry-fallback-chains";
 import {
@@ -122,7 +131,13 @@ import {
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry, isTranscriptEntry } from "./session-context";
-import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
+import {
+	type CustomMessageEntry,
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type ModelFallbackOf,
+	SELECTOR_FALLBACK_SERVED_ENTRY_TYPE,
+	type SessionEntry,
+} from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
@@ -142,7 +157,6 @@ import {
 	cfgRetryUsageReservePolicy,
 } from "./settings";
 
-export const MODEL_FALLBACK_NOTICE_TYPE = "model-fallback-notice";
 const MODEL_FALLBACK_REASON_MAX_CHARS = 400;
 
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
@@ -718,9 +732,15 @@ export interface RetryFallbackStateSnapshot {
 	 * The fallback route the session served on and the run's kept fallback, as the same objects: a turn the fallback
 	 * served meanwhile stays served, so its one `retry_fallback_succeeded` does not go out again. The routed fallback
 	 * also keeps whether its move was recorded, so rollback preserves the matching return-record decision.
+	 * `selectorOf` is set, to the session id, where the route is the requested model serving a selector's fallback,
+	 * and `changeId` to the model change that recorded that fallback.
 	 */
-	routedFallback: { role: string; served: boolean; recorded: boolean } | undefined;
-	runFallback: { routed: { role: string; served: boolean }; sessionId: string } | undefined;
+	routedFallback:
+		| { role: string; served: boolean; recorded: boolean; selectorOf?: string; changeId?: string }
+		| undefined;
+	runFallback:
+		| { routed: { role: string; served: boolean; selectorOf?: string; changeId?: string }; sessionId: string }
+		| undefined;
 	servingChange:
 		| { fromSelector: string; fromIdentity: string; reason: string | undefined; sessionId: string }
 		| undefined;
@@ -933,12 +953,15 @@ export class TurnRecovery {
 	#retryPromise: Promise<void> | undefined;
 	#retryResolve: (() => void) | undefined;
 	/**
-	 * Set while the session serves on a route other than its requested model (`onRouteInstalled`): the
-	 * chain key that names it, whether a turn on it has settled (gates the one-shot
+	 * Set while the session serves on a route other than its requested model (`onRouteInstalled`), or on a requested
+	 * model that serves a selector's fallback (`selectorOf`, the session id; `changeId`, the model change that recorded
+	 * the fallback): the chain key that names it, whether a turn on it has settled (gates the one-shot
 	 * `retry_fallback_succeeded`), and whether the transcript recorded a move to it (`recorded`: the return
 	 * then records itself too).
 	 */
-	#routedFallback: { role: string; served: boolean; recorded: boolean } | undefined;
+	#routedFallback:
+		| { role: string; served: boolean; recorded: boolean; selectorOf?: string; changeId?: string }
+		| undefined;
 	/**
 	 * Routes the saga's walk held back (`#routeAfterFailure`): each route it walked away from (the requested
 	 * model only until the next walk, which may go back to it once its cooldown ends), and each route it held
@@ -1023,7 +1046,31 @@ export class TurnRecovery {
 	 * state already follows the new requested model. The next run's route ({@link onRouteInstalled},
 	 * {@link onRouteKept}) and a change between runs end it. Anchored like {@link #lastServed}.
 	 */
-	#runFallback: { routed: { role: string; served: boolean }; sessionId: string } | undefined;
+	#runFallback:
+		| { routed: { role: string; served: boolean; selectorOf?: string; changeId?: string }; sessionId: string }
+		| undefined;
+	/**
+	 * The model change whose selector fallback ({@link requestedSelectorFallback}) the session announced as
+	 * `retry_fallback_applied`, by session id and entry id: it is announced once per change and transcript, as a
+	 * runtime fallback is once per move.
+	 */
+	#selectorFallbackAnnounced: string | undefined;
+	/**
+	 * The session, by id, whose requested model changed while a run was in flight, until a selector fallback's first
+	 * announcement reads it ({@link #announceSelectorFallback}) or the session's next choice between runs. The run in
+	 * flight keeps the route its hook chose ({@link onRequestedModelChanged}), so the replies it gives after the
+	 * change's entry are the earlier route's, not the fallback's the change names; and no earlier session process acted
+	 * on a change this one made. That announcement reads no record from the transcript.
+	 */
+	#changedDuringRun: string | undefined;
+	/**
+	 * Memoized {@link #servingSelectorFallback} answer, keyed by the transcript's leaf and the serving and requested
+	 * models: `servingModel` is polled per streaming event and per render, and the transcript changes only by an
+	 * appended entry, which moves the leaf.
+	 */
+	#selectorFallbackCache:
+		| { leafId: string | null; model: Model | undefined; requested: Model | undefined; value: boolean }
+		| undefined;
 	/**
 	 * Session whose requests leave other models' reasoning out instead of
 	 * replaying it as text, after a `reasoning_extraction` refusal of a request
@@ -1105,6 +1152,51 @@ export class TurnRecovery {
 		this.#fallbackRoutedFor = this.#host.sessionManager.getSessionId();
 	}
 
+	/**
+	 * The selector the session's requested model serves in place of: the session's last model change says so
+	 * (`ModelChangeEntry.fallbackOf`: startup, `/model`, `/switch` or a prewalk handoff served that selector's chain,
+	 * because it named no model the session may start on) and the session still requests that change's model. The
+	 * transcript holds it, so a resume reads it back. A later model change ends it. `role` and `entryId` are that
+	 * change's.
+	 */
+	requestedSelectorFallback(
+		requested: Model | undefined = this.#host.requestedModel(),
+	): { fallbackOf: ModelFallbackOf; role: string | undefined; entryId: string } | undefined {
+		if (!requested) return undefined;
+		const change = this.#host.sessionManager.getLastModelChange?.();
+		if (!change?.fallbackOf) return undefined;
+		if (
+			change.model !== formatModelStringWithRouting(requested) &&
+			change.model !== `${requested.provider}/${requested.id}`
+		) {
+			return undefined;
+		}
+		return { fallbackOf: change.fallbackOf, role: change.role, entryId: change.id };
+	}
+
+	/**
+	 * Whether the route serving now is the requested model, and that model serves a selector's fallback. A session
+	 * manager that cannot say what its last model change was (a test host) records none.
+	 */
+	#servingSelectorFallback(): boolean {
+		const sessionManager = this.#host.sessionManager;
+		if (typeof sessionManager.getLastModelChange !== "function") return false;
+		const leafId = sessionManager.getLeafId();
+		const model = this.#host.model();
+		const requested = this.#host.requestedModel();
+		const cached = this.#selectorFallbackCache;
+		if (cached && cached.leafId === leafId && cached.model === model && cached.requested === requested) {
+			return cached.value;
+		}
+		const value =
+			model !== undefined &&
+			requested !== undefined &&
+			formatModelStringWithRouting(model) === formatModelStringWithRouting(requested) &&
+			this.requestedSelectorFallback(requested) !== undefined;
+		this.#selectorFallbackCache = { leafId, model, requested, value };
+		return value;
+	}
+
 	#servingThinkingLevel(): ThinkingLevel | undefined {
 		return this.#host.servingThinkingLevel ? this.#host.servingThinkingLevel() : this.#host.thinkingLevel();
 	}
@@ -1129,7 +1221,10 @@ export class TurnRecovery {
 		// Polled per streaming event and per render, so the pre-first-turn window
 		// must not format a selector on every call.
 		const level = this.#servingThinkingLevel();
-		const routed = this.#fallbackRouted || this.#runFallback?.sessionId === this.#host.sessionManager.getSessionId();
+		const routed =
+			this.#fallbackRouted ||
+			this.#runFallback?.sessionId === this.#host.sessionManager.getSessionId() ||
+			this.#servingSelectorFallback();
 		const cached = this.#bootstrapCache;
 		if (cached && cached.model === model && cached.level === level && cached.routed === routed) {
 			return cached.value;
@@ -1178,6 +1273,9 @@ export class TurnRecovery {
 		}
 		if (this.#demotedReasoningOmittedFor === previousSessionId) {
 			this.#demotedReasoningOmittedFor = sessionId;
+		}
+		if (this.#changedDuringRun === previousSessionId) {
+			this.#changedDuringRun = sessionId;
 		}
 	}
 
@@ -1268,7 +1366,7 @@ export class TurnRecovery {
 					selector: formatRetryFallbackSelector(model, level),
 					modelIdentity: formatModelStringWithRouting(model),
 					thinkingLevel: level,
-					isFallback: this.#fallbackRouted || runFallback !== undefined,
+					isFallback: this.#fallbackRouted || runFallback !== undefined || this.#servingSelectorFallback(),
 					contextWindow: model.contextWindow,
 				},
 				sessionId,
@@ -1282,6 +1380,13 @@ export class TurnRecovery {
 		const routedFallback = runFallback ?? this.#routedFallback;
 		if (routedFallback && !routedFallback.served && model) {
 			routedFallback.served = true;
+			// A selector's fallback records its first answer, so a resumed session reads it back
+			// ({@link #announceSelectorFallback}) and takes no reply another route gave after the change for it.
+			if (routedFallback.changeId !== undefined) {
+				this.#host.sessionManager.appendCustomEntry(SELECTOR_FALLBACK_SERVED_ENTRY_TYPE, {
+					entryId: routedFallback.changeId,
+				});
+			}
 			await this.#host.emitSessionEvent({
 				type: "retry_fallback_succeeded",
 				model:
@@ -2957,9 +3062,10 @@ export class TurnRecovery {
 	}
 
 	#getRetryFallbackResolutionContext(): RetryFallbackResolutionContext {
+		const ownRole = this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
 		return {
 			chains: this.#getRetryFallbackChains(),
-			getModelRole: role => this.#roleSelector(role),
+			getModelRole: role => (role === ownRole ? this.#ownRoleSelector(role) : this.#roleSelector(role)),
 			modelLookup: this.#host.modelRegistry,
 		};
 	}
@@ -2983,6 +3089,59 @@ export class TurnRecovery {
 	#roleSelector(role: string): string | undefined {
 		const candidates = this.#modelCandidates;
 		return candidates?.role === role ? candidates.primary : this.#host.settings.getModelRole(role);
+	}
+
+	/**
+	 * What the session's own role (the role its last model change records, as `--model @review` records `review`)
+	 * names, as one model however `modelRoles` spells it: a single `provider/id` as that one pattern (a stray comma
+	 * dropped: `anthropic/claude-sonnet-4-5,` is anthropic/claude-sonnet-4-5); an alias (`@default`), a bare id
+	 * (`gpt-4o`), a list (`openai/gpt-4.1,claude-sonnet-4-5`, whatever its first entry) or, for a role left
+	 * unset, the value it inherits (`smol` reads `default`), read as the session's requested model where the role's
+	 * patterns resolve to that model as startup resolves them ({@link #resolveRole}), that is, where the role
+	 * supplied it. The role's chain key and its chain's first model are then read the same way for every spelling: its
+	 * own `retry.fallbackChains` key where it has one, an empty list stopping there, else the `default` chain. A role
+	 * whose patterns resolve to another model, or to none (a model chosen apart from the role, recorded under the
+	 * implicit `default`), stays as written, so an unparsed `default` value leaves the chain's first model to the
+	 * current one, as before. A pattern that only matches the requested model loosely (`gpt-4` for openai/gpt-4o, a
+	 * bare id another provider serves first) does not count.
+	 */
+	#ownRoleSelector(role: string): string | undefined {
+		const configured = this.#roleSelector(role);
+		const [only, ...more] = normalizeModelPatternList(configured);
+		if (only !== undefined && more.length === 0 && parseRetryFallbackSelector(only, this.#host.modelRegistry)) {
+			return only;
+		}
+		const requested = this.#host.requestedModel();
+		if (!requested) return configured;
+		const alias = formatModelRoleAlias(role);
+		const patterns =
+			configured !== undefined
+				? resolveConfiguredModelPatterns([configured], this.#host.settings)
+				: resolveExplicitModelRole(alias, this.#host.settings) !== undefined
+					? resolveConfiguredModelPatterns([alias], this.#host.settings)
+					: [];
+		const resolved = this.#resolveRole(patterns);
+		if (!resolved.model || !routedModelsAreEqual(resolved.model, requested)) return configured;
+		return formatModelSelectorValue(
+			formatModelStringWithRouting(requested),
+			resolved.explicitThinkingLevel ? resolved.thinkingLevel : undefined,
+		);
+	}
+
+	/**
+	 * What a role's `patterns` name, in startup's order (`resolveCliModel`): among the models with credentials, else
+	 * among every model of an enabled provider. A role whose only model has no key still names that model, so it
+	 * still owns the session's model, and its own `retry.fallbackChains` key replaces `default`'s. A model-selector or
+	 * `provider/*` key for that model still applies after it.
+	 */
+	#resolveRole(patterns: string[]) {
+		const keyed = resolveModelOverride(patterns, this.#host.modelRegistry, this.#host.settings);
+		if (patterns.length === 0 || keyed.model) return keyed;
+		const enabled = enabledProviderModels(
+			this.#host.modelRegistry.getAll(),
+			disabledProviderIds(this.#host.settings),
+		);
+		return resolveModelOverride(patterns, { getAvailable: () => enabled }, this.#host.settings);
 	}
 
 	/**
@@ -3125,22 +3284,47 @@ export class TurnRecovery {
 			if (standard) add({ model: standard, spelling: formatModelStringWithRouting(standard) });
 		}
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return candidates;
+		// A model on a provider the settings disable is no route, as a typed selector's chain reads it
+		// (`resolveUnservedSelectorChain`): a chain entry, or a role's model it names, is skipped there.
+		const disabled = disabledProviderIds(this.#host.settings);
 		const walked: Array<{ selector: string; model: Model }> = [{ selector: requestedSelector, model: requested }];
 		// The session's own role (a list's or a spawn's, recorded with the requested model) leads the requested
 		// model's chains: its own chain key, possibly empty, does not hide the candidates the list gave it.
 		const sessionRole = this.#sessionListRole();
+		// While the requested model serves a selector's fallback, the rest of that selector's chain follows it, as when
+		// startup served the chain: a failure of the served entry moves on to the selector's next usable entry, not
+		// only to the served model's own chain. A session held to its own chain walks that chain alone.
+		const selectorFallback =
+			this.#exclusiveRetryFallbackRole === undefined ? this.requestedSelectorFallback(requested) : undefined;
 		for (let index = 0; index < walked.length; index++) {
 			const { selector, model: from } = walked[index];
+			if (index === 0 && selectorFallback) {
+				for (const { model, candidate } of selectorChainContinuation({
+					fallbackOf: selectorFallback.fallbackOf,
+					served: requested,
+					settings: this.#host.settings,
+					modelRegistry: registry,
+				})) {
+					const autoThinking = candidate.thinkingLevel === AUTO_THINKING;
+					const thinkingLevel = candidate.thinkingLevel === AUTO_THINKING ? undefined : candidate.thinkingLevel;
+					if (add({ model, spelling: candidate.raw, thinkingLevel, autoThinking }))
+						walked.push({ selector: candidate.raw, model });
+				}
+			}
 			const roles =
 				index === 0 && sessionRole
 					? this.retryFallbackChainKeys(selector, from, { pinnedRole: sessionRole })
 					: this.retryFallbackChainKeys(selector, from);
 			for (const role of roles) {
-				for (const entry of this.findRetryFallbackCandidates(role, selector, from)) {
+				// The session's own role (the role `--model <role>` or a list gave the requested model) starts its chain
+				// with that model where the role's value names no model itself (an alias such as `@default`, an unset
+				// role that inherits one, a bare id): the rule the `default` chain follows.
+				const allowMissingPrimary = index === 0 && role === sessionRole;
+				for (const entry of this.findRetryFallbackCandidates(role, selector, from, { allowMissingPrimary })) {
 					const model =
 						resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
 						registry.find(entry.provider, entry.id);
-					if (!model || !registry.hasConfiguredAuth(model)) continue;
+					if (!model || disabled.has(model.provider) || !registry.hasConfiguredAuth(model)) continue;
 					const autoThinking = entry.thinkingLevel === AUTO_THINKING;
 					const thinkingLevel = entry.thinkingLevel === AUTO_THINKING ? undefined : entry.thinkingLevel;
 					if (add({ model, spelling: entry.raw, thinkingLevel, autoThinking }))
@@ -3155,7 +3339,8 @@ export class TurnRecovery {
 			const model =
 				resolveModelOverride([selector], registry, this.#host.settings).model ??
 				resolveSpawnModelIdentity(selector, registry);
-			if (model && registry.hasConfiguredAuth(model)) add({ model, spelling: selector });
+			if (model && !disabled.has(model.provider) && registry.hasConfiguredAuth(model))
+				add({ model, spelling: selector });
 		}
 		return candidates;
 	}
@@ -3379,6 +3564,9 @@ export class TurnRecovery {
 				this.#noteServingChange(fromSelector, from, "The primary model is available again.");
 				if (requested && recorded) this.#recordReturn(toRoute);
 			}
+			// The requested model may itself serve a selector's fallback: that is announced once, whatever route led here.
+			const selectorFallback = this.requestedSelectorFallback(requested);
+			if (selectorFallback) await this.#announceSelectorFallback(selectorFallback, to);
 			return;
 		}
 		this.#markFallbackRouted();
@@ -3423,7 +3611,8 @@ export class TurnRecovery {
 	 * resume or startup installed without a hook. The run's attribution then matches its route, as an installed
 	 * route's does ({@link onRouteInstalled}): a route other than the requested model is a fallback of it, the move
 	 * announced from the requested model as `retry_fallback_applied`, and a route that is the requested model ends
-	 * any fallback.
+	 * any routed fallback. Where that requested model serves a selector's fallback
+	 * ({@link requestedSelectorFallback}), the run is that fallback's, announced on its first run.
 	 */
 	async onRouteKept(
 		route: Model,
@@ -3439,9 +3628,11 @@ export class TurnRecovery {
 		const returning = this.#fallbackRouted;
 		const recorded = this.#routedFallback?.recorded === true;
 		this.#fallbackRoutedFor = undefined;
-		this.#routedFallback = undefined;
+		const selectorFallback = this.requestedSelectorFallback(requested);
+		if (!selectorFallback) this.#routedFallback = undefined;
 		// A route back on the requested model that no hook installed: the transcript keeps the return all the same.
 		if (returning && recorded && requested) this.#recordReturn(formatModelStringWithRouting(route));
+		if (selectorFallback) await this.#announceSelectorFallback(selectorFallback, route);
 	}
 
 	/**
@@ -3476,16 +3667,84 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Announces, once per model change and transcript, that `route` serves a selector's fallback: the session's
+	 * `retry_fallback_applied` from the selector it was asked for, under the chain that served it, with the notice the
+	 * session showed as the reason, and the fallback's first answer reports `retry_fallback_succeeded`, as a runtime
+	 * fallback's does. Each run on it owns the route as a runtime fallback's run does (`selectorOf`): a change of the
+	 * requested model while the run is in flight keeps that run's attribution ({@link onRequestedModelChanged}). The
+	 * first run of a change in this session process reads what an earlier process already did from the transcript,
+	 * each item from its own record after the change (`SessionManager.getAfterLastModelChange`; the change is the
+	 * branch's newest, {@link requestedSelectorFallback}): the `retry.fallbackNotice` notice is skipped only where a
+	 * delivered notice follows the change, and the event and the first answer's success only where the fallback
+	 * recorded its first answer (`SELECTOR_FALLBACK_SERVED_ENTRY_TYPE`, naming the change). A notice still queued in
+	 * memory, or an answer that never came, is not in the transcript. A change made while a run was in flight is read
+	 * from no record ({@link #changedDuringRun}): the replies after its entry are that run's, and no earlier process
+	 * acted on a change this one made. No move is recorded for a selector's fallback (`recorded`): its route is the
+	 * requested model, so a return from it writes no return record.
+	 */
+	async #announceSelectorFallback(
+		{ fallbackOf, entryId }: { fallbackOf: ModelFallbackOf; entryId: string },
+		route: Model,
+	): Promise<void> {
+		const sessionId = this.#host.sessionManager.getSessionId();
+		const key = `${sessionId}\0${entryId}`;
+		if (this.#selectorFallbackAnnounced === key) {
+			// A later run of the same fallback keeps the route its first run made, with its `served`; one whose route
+			// state a move cleared takes it again, already announced, served as far as the transcript records its first
+			// answer: a move before that answer left none, and the fallback's first answer reports and records it.
+			if (this.#routedFallback?.selectorOf !== sessionId) {
+				this.#routedFallback = {
+					role: fallbackOf.chainKey,
+					served: this.#host.sessionManager.getAfterLastModelChange().served,
+					recorded: false,
+					selectorOf: sessionId,
+					changeId: entryId,
+				};
+			}
+			return;
+		}
+		this.#selectorFallbackAnnounced = key;
+		const changedDuringRun = this.#changedDuringRun === sessionId;
+		if (changedDuringRun) this.#changedDuringRun = undefined;
+		const record = changedDuringRun
+			? { served: false, noticed: false }
+			: this.#host.sessionManager.getAfterLastModelChange();
+		this.#routedFallback = {
+			role: fallbackOf.chainKey,
+			served: record.served,
+			recorded: false,
+			selectorOf: sessionId,
+			changeId: entryId,
+		};
+		// With `retry.fallbackNotice` on, the model is told it answers for the selector, as for a runtime move.
+		if (!record.noticed) this.#noteServingChange(fallbackOf.selector, undefined, fallbackOf.notice);
+		if (record.served) return;
+		await this.#host.emitSessionEvent({
+			type: "retry_fallback_applied",
+			from: fallbackOf.selector,
+			to: formatModelStringWithRouting(route),
+			role: fallbackOf.chainKey,
+			reason: fallbackOf.notice,
+		});
+	}
+
+	/**
 	 * The requested model changed (a person's, an extension's or prewalk's choice): the session no longer
 	 * serves on a fallback of the model before, and a move no turn was served on owes no notice. A run in flight
 	 * (`runInFlight`) keeps the route its hook chose: the fallback it serves on stays its own ({@link #runFallback}),
-	 * so the turns it still serves are that fallback's, until the next run's route.
+	 * so the turns it still serves are that fallback's, until the next run's route. The replies it gives after the
+	 * change's entry are therefore the earlier route's, not a fallback's the change names ({@link #changedDuringRun}).
 	 */
 	onRequestedModelChanged(runInFlight: boolean): void {
+		const sessionId = this.#host.sessionManager.getSessionId();
 		if (!runInFlight) {
 			this.#runFallback = undefined;
-		} else if (this.#fallbackRouted && this.#routedFallback) {
-			this.#runFallback = { routed: this.#routedFallback, sessionId: this.#host.sessionManager.getSessionId() };
+			if (this.#changedDuringRun === sessionId) this.#changedDuringRun = undefined;
+		} else {
+			this.#changedDuringRun = sessionId;
+			if (this.#routedFallback && (this.#fallbackRouted || this.#routedFallback.selectorOf === sessionId)) {
+				this.#runFallback = { routed: this.#routedFallback, sessionId };
+			}
 		}
 		this.#fallbackRoutedFor = undefined;
 		this.#routedFallback = undefined;
@@ -3586,16 +3845,17 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Live session role for chain lookup, provided its assignment still matches the active model.
-	 * Temporary switches record the `fallback` role; skipping them keeps the assigned role (e.g. a
-	 * subagent's own, possibly empty, chain) once the session is back on that role's model.
+	 * Live session role for chain lookup, provided its assignment still matches the active model, however
+	 * `modelRoles` spells it ({@link #ownRoleSelector}), and also where that model has no key ({@link #resolveRole}).
+	 * Temporary switches record the `fallback` role; skipping them keeps the assigned role (e.g. a subagent's own,
+	 * possibly empty, chain) once the session is back on that role's model.
 	 */
 	#liveRetryRoleHint(currentModel: Model | null | undefined): string | undefined {
 		const role = this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
 		if (!role || !currentModel) return undefined;
-		const configured = this.#roleSelector(role);
+		const configured = this.#ownRoleSelector(role);
 		if (!configured) return undefined;
-		const resolved = resolveModelOverride([configured], this.#host.modelRegistry, this.#host.settings);
+		const resolved = this.#resolveRole([configured]);
 		return resolved.model && routedModelsAreEqual(resolved.model, currentModel) ? role : undefined;
 	}
 
@@ -3604,7 +3864,7 @@ export class TurnRecovery {
 		role: string,
 		currentSelector: string,
 		currentModel: Model | null | undefined = this.#host.model(),
-		options?: { wrapAround?: boolean },
+		options?: { wrapAround?: boolean; allowMissingPrimary?: boolean },
 	): RetryFallbackSelector[] {
 		const candidates = findRetryFallbackCandidates(
 			this.#getRetryFallbackResolutionContext(),
@@ -4145,7 +4405,10 @@ export class TurnRecovery {
 		return this.#host.contextFitsModel(model, message);
 	}
 
-	/** Records that a runtime move left `fromSelector`; ignored unless `retry.fallbackNotice` is on. */
+	/**
+	 * Records that a runtime move, or a selector's fallback, left `fromSelector`; ignored unless `retry.fallbackNotice`
+	 * is on.
+	 */
 	#noteServingChange(fromSelector: string, fromModel: Model | undefined, reason: string | undefined): void {
 		if (!cfgRetryFallbackNotice.get(this.#host.settings)) return;
 		const sessionId = this.#host.sessionManager.getSessionId();

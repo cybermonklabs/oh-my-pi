@@ -1,12 +1,17 @@
 import { afterAll, afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
+import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { removeSyncWithRetries, Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { withoutAmbientCredentials } from "./helpers/ambient-credentials";
 
 // An id the startup catalog lacks may still come from an extension or account discovery, so
 // `--provider p --model id` defers like `--model p/id` instead of exiting before either has run.
@@ -82,6 +87,78 @@ describe("--model with a colon in a model id the startup catalog lacks", () => {
 
 	test("still fails at once on an unknown id with a thinking suffix", async () => {
 		await expect(build(["--model", "ext-gateway/unknown-model:high"])).rejects.toThrow("exited with 1");
+	});
+});
+
+describe("--model whose provider-qualified value its usable provider lacks", () => {
+	/**
+	 * buildSessionOptions for `args` with only `keyedProvider` holding a key; with
+	 * `emptyRoster`, that provider's endpoint lists no model, as a gateway that
+	 * has not answered yet.
+	 */
+	const sessionOptions = (args: string[], keyedProvider: string, settings: Settings, emptyRoster = false) =>
+		withoutAmbientCredentials(async () => {
+			const tempDir = path.join(os.tmpdir(), `pi-cli-role-swap-${Snowflake.next()}`);
+			fs.mkdirSync(tempDir, { recursive: true });
+			try {
+				const authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+				try {
+					authStorage.keys.setRuntime(keyedProvider, "test-key");
+					const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+					expect([...new Set(modelRegistry.getAvailable().map(model => model.provider))]).toEqual([keyedProvider]);
+					if (emptyRoster) {
+						const all = modelRegistry.getAll.bind(modelRegistry);
+						const available = modelRegistry.getAvailable.bind(modelRegistry);
+						vi.spyOn(modelRegistry, "getAll").mockImplementation(kind =>
+							all(kind).filter(model => model.provider !== keyedProvider),
+						);
+						vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind =>
+							available(kind).filter(model => model.provider !== keyedProvider),
+						);
+					}
+					vi.spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
+						throw new Error(`buildSessionOptions exited with ${code}`);
+					});
+					vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+					return await buildSessionOptions(
+						parseArgs(args),
+						[],
+						SessionManager.inMemory(),
+						modelRegistry,
+						settings,
+					);
+				} finally {
+					vi.restoreAllMocks();
+					authStorage.close();
+				}
+			} finally {
+				removeSyncWithRetries(tempDir);
+			}
+		});
+
+	test("a role does not start the session on another provider's flat id", async () => {
+		// `openai` is keyed and lacks `<x>`; bundled providers with no key list the flat
+		// id `openai/<x>`. main.ts starts on whatever model the role resolves to.
+		const flat = getBundledModels("kilo").find(
+			model => model.id.startsWith("openai/") && !getBundledModel("openai", model.id.slice(7) as never),
+		);
+		if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+		const options = await sessionOptions(
+			["--model", "@review"],
+			"openai",
+			Settings.isolated({ modelRoles: { review: flat.id } }),
+		);
+		expect([options.model, options.modelPattern]).toEqual([undefined, "@review"]);
+	});
+
+	test("a refused aggregator id is deferred until extensions load, also with a colon", async () => {
+		// An extension may still register kilo's key; exiting here would refuse a launch
+		// the post-extension resolution can serve.
+		const selector = "deepseek/deepseek-v3.1-terminus:exacto";
+		expect(getBundledModel("kilo", selector as never)).toBeDefined();
+		expect(getBundledModel("deepseek", "deepseek-v3.1-terminus:exacto" as never)).toBeUndefined();
+		const options = await sessionOptions(["--model", selector], "deepseek", Settings.isolated({}), true);
+		expect([options.model, options.modelPattern]).toEqual([undefined, selector]);
 	});
 });
 

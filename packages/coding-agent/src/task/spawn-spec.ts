@@ -289,6 +289,7 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	oauthAccountPools: "L",
 	model: "S",
 	modelRole: "N",
+	onModelRoleSelected: "N",
 	rebindModelAfterDiscovery: "N",
 	deferRetryFallbackValidation: "N",
 	hydrateStartupModelCaches: "N",
@@ -296,6 +297,7 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	deferInteractiveStartupWork: "N",
 	modelPattern: "R",
 	modelPatternParentFallback: "R",
+	modelPatternFromAgentDefinition: "R",
 	modelPatternFallbackRole: "R",
 	modelPatternDefaultFallbackChain: "R",
 	// Passed by the spawn's first build only where it left the model to the session; a revive starts on the

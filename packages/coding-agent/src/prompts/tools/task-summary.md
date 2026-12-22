@@ -3,6 +3,9 @@
 {% if modelFallback %}
 <model served="{{modelFallback.served}}"{% if modelFallback.requested %} requested="{{modelFallback.requested}}"{% endif %} fallback="true"{% if modelFallback.reason %}>{{modelFallback.reason}}</model>{% else %} />{% endif %}
 {% endif %}
+{% if modelNotice %}
+<model-notice>{{modelNotice}}</model-notice>
+{% endif %}
 {% if abortReason %}
 <abort-reason>{{abortReason}}{% if resumable %} — the agent is still live with its full context; message it via `write agent://{{id}}` to resume instead of redoing the work.{% endif %}</abort-reason>
 {% elif budgetCrossed %}
