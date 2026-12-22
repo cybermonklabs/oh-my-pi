@@ -28,12 +28,43 @@ const CHAT_COMPLETIONS = "https://api.kimi.com/coding/v1/chat/completions";
 /** Prompt tokens each reply reports, enough for the warmer's economics to refresh an idle session's entry. */
 const PROMPT_TOKENS = 800_000;
 
+/** When the warmer refreshes an entry that lives 11 seconds: ten seconds before it expires. */
+const REFRESH_DELAY_MS = 1_000;
+
+/** How long the test waits for the warmer to send a refresh or stop before it reads what happened. */
+const WAIT_LIMIT_MS = 8_000;
+
 /**
- * How long the test waits for a refresh: the warmer sends one a second after the reply on an 11-second lifetime. The
- * warmer schedules it on the platform clock inside a whole session, which fake timers would also stop; the test waits
- * for the refresh request itself and gives up after this long, so a warmer that sends none passes as well.
+ * Holds the session's wall clock (`Date.now`) still, so the warmer reads the time the test sets. A whole session runs
+ * on platform timers, which fake timers would also stop, so the warmer's timer still fires in real time. `fireLate`,
+ * called as a main request reaches the endpoint, moves the clock half a refresh delay later to `late` ms past the
+ * moment the timer for that request's entry is due: the warmer's decision then reads exactly that lateness, however
+ * late the platform runs its timer.
  */
-const REFRESH_WINDOW_MS = 8_000;
+function holdClock(): { fireLate(late: number): void } {
+	const realNow = Date.now.bind(Date);
+	let held = realNow();
+	let step: { at: number; to: number } | undefined;
+	const read = (): number => {
+		if (step && realNow() >= step.at) {
+			held = step.to;
+			step = undefined;
+		}
+		return held;
+	};
+	vi.spyOn(Date, "now").mockImplementation(read);
+	return {
+		fireLate(late) {
+			step = { at: realNow() + REFRESH_DELAY_MS / 2, to: read() + REFRESH_DELAY_MS + late };
+		},
+	};
+}
+
+/** Polls `condition`: the warmer stopping at its timer emits no session event to wait on. */
+async function until(condition: () => boolean): Promise<void> {
+	const deadline = performance.now() + WAIT_LIMIT_MS;
+	while (!condition() && performance.now() < deadline) await Bun.sleep(10);
+}
 
 function sse(events: readonly Record<string, unknown>[], named: boolean): Response {
 	const body = events
@@ -111,8 +142,11 @@ describe("the cache warmer of a Kimi Code session whose providers.kimiApiFormat 
 		vi.restoreAllMocks();
 	});
 
-	/** The endpoints a session's requests went to: one prompt, then `switchTo` (if any), then the refresh window. */
-	async function run(switchTo: "openai" | undefined): Promise<string[]> {
+	/**
+	 * A Kimi Code session on the test's clock. `prompt(text, late)` sends one main request, and the warmer's timer for
+	 * the entry it writes fires `late` ms past its slot. `urls` lists the endpoints the session's requests went to.
+	 */
+	async function startSession() {
 		const dir = TempDir.createSync("@pi-kimi-format-switch-warm-refresh-");
 		cleanups.push(() => dir.remove());
 		const k3 = getBundledModel<"openai-completions">("kimi-code", "k3");
@@ -124,13 +158,15 @@ describe("the cache warmer of a Kimi Code session whose providers.kimiApiFormat 
 			promptCache: { short: 11, long: 11 },
 		};
 		const urls: string[] = [];
-		const refreshed = Promise.withResolvers<void>();
+		const clock = holdClock();
+		let mainRequestLate: number | undefined;
 		const spy = vi.spyOn(globalThis, "fetch").mockImplementation(
 			asGlobalFetch(async input => {
 				const url = String(input instanceof Request ? input.url : input);
 				if (url !== MESSAGES && url !== CHAT_COMPLETIONS) throw new Error(`Unexpected request to ${url}`);
 				urls.push(url);
-				if (urls.length === 2) refreshed.resolve();
+				if (mainRequestLate !== undefined) clock.fireLate(mainRequestLate);
+				mainRequestLate = undefined;
 				return url === MESSAGES ? messagesAnswer(urls.length) : completionsAnswer(urls.length);
 			}),
 		);
@@ -160,22 +196,54 @@ describe("the cache warmer of a Kimi Code session whose providers.kimiApiFormat 
 			skipPythonPreflight: true,
 		});
 		cleanups.push(() => session.dispose());
-
-		await session.prompt("first");
-		if (switchTo) cfgProvidersKimiApiFormat.set(settings, switchTo);
-		await Promise.race([refreshed.promise, Bun.sleep(REFRESH_WINDOW_MS)]);
-		await session.dispose();
-		return urls;
+		return {
+			session,
+			settings,
+			urls,
+			async prompt(text: string, late: number): Promise<void> {
+				mainRequestLate = late;
+				await session.prompt(text);
+			},
+			/** Waits until the session sends a request after its first `sent`, or the warmer stops. */
+			settle: (sent: number) => until(() => urls.length > sent || session.cacheWarmingStatus?.state === "inactive"),
+		};
 	}
 
-	it("refreshes the entry on the endpoint the next request reads while the setting stays", async () => {
-		const urls = await run(undefined);
+	it("refreshes the entry on the endpoint the next request reads while the setting stays, from a timer 2 s late", async () => {
+		const { session, urls, prompt, settle } = await startSession();
+		await prompt("first", 2_000);
+		await settle(1);
+		await session.dispose();
 
 		expect(urls.slice(0, 2)).toEqual([MESSAGES, MESSAGES]);
 	}, 30_000);
 
+	it("refuses the refresh a timer 6 s late would send, and warms the entry again after the next request", async () => {
+		const { session, urls, prompt, settle } = await startSession();
+		await prompt("first", 6_000);
+		await settle(1);
+
+		// Four seconds left of the 11-second entry, under the five-second floor.
+		expect(urls).toEqual([MESSAGES]);
+		expect(session.cacheWarmingStatus).toMatchObject({
+			state: "inactive",
+			reason: "cache expiry safety margin reached",
+		});
+
+		await prompt("second", 0);
+		await settle(2);
+		await session.dispose();
+
+		expect(urls.slice(0, 3)).toEqual([MESSAGES, MESSAGES, MESSAGES]);
+	}, 30_000);
+
 	it("sends no refresh to the endpoint the setting moved away from", async () => {
-		const urls = await run("openai");
+		const { session, settings, urls, prompt } = await startSession();
+		await prompt("first", 0);
+		cfgProvidersKimiApiFormat.set(settings, "openai");
+		// The warmer reports the change at once but keeps its timer: wait for the refresh it might send.
+		await until(() => urls.length > 1);
+		await session.dispose();
 
 		// Precondition: the prompt went to the endpoint the catalog's format names.
 		expect(urls[0]).toBe(MESSAGES);

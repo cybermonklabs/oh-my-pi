@@ -1031,12 +1031,7 @@ for (const added of [true, false]) {
 	);
 }
 
-/**
- * An 11-second cache entry is refreshed after one second, exactly at the ten-second expiry margin.
- * Timer drift can put the warmer past that margin. Rewind the session clock after the main prompt resolves,
- * before the warmer's timer fires: dispatch and any strict-fallback retry have recorded the entry's touch,
- * so only the refresh decision reads the earlier clock.
- */
+/** An 11-second cache entry, refreshed one second after each request, and an extension that always decides to warm it. */
 function cacheWarmingFixture(): Pick<Row, "bindPrompt" | "modelsYml" | "options"> {
 	const extension: ExtensionFactory = pi => {
 		pi.on("cache_warming_decision", () => ({ action: "warm" }));
@@ -1073,7 +1068,7 @@ inventory(
 					{ status: 400 },
 				);
 			},
-			async drive({ session, settings, setClock }) {
+			async drive({ session, settings }) {
 				await session.prompt("Record the initial strict declarations.");
 				const replay = Promise.withResolvers<void>();
 				const unsubscribe = session.subscribe(event => {
@@ -1082,7 +1077,6 @@ inventory(
 				try {
 					cfgProvidersCacheWarming.override(settings, "idle");
 					await session.prompt("Reject a kept strict declaration.");
-					setClock(-1);
 					recordsAfterMain = responsePrefixRecords(session);
 					await withTimeout(replay.promise, 8_000, "Warmer did not finish its replay");
 				} finally {
@@ -1121,7 +1115,7 @@ inventory(
 				if (turn === 3) replayed.resolve();
 				return undefined;
 			},
-			async drive({ session, settings, setClock }) {
+			async drive({ session, settings }) {
 				session.setThinkingLevel(ThinkingLevel.High);
 				await session.prompt("Before adding a tool and changing effort.");
 				await session.refreshRpcHostTools([lookupTool()]);
@@ -1129,7 +1123,6 @@ inventory(
 				cfgProvidersCacheWarming.override(settings, "idle");
 				// The live agent turn uses timers itself. Wait for the real replay's fetch, not a fixed sleep.
 				await session.prompt("After adding the tool and changing effort.");
-				setClock(-1);
 				try {
 					await withTimeout(replayed.promise, 8_000, "Warmer did not send a replay");
 				} catch (cause) {
