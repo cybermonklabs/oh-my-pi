@@ -150,31 +150,32 @@ const EVENT_JSON = { probeDepth: true } as const;
  */
 class SerialStdout {
 	#tail: Promise<void> = Promise.resolve();
+	/** The first write error. The chain itself never rejects: no handler waits on it before {@link drained}. */
+	#failure: { error: unknown } | undefined;
 
 	/** Queues `text`; answers whether stdout wrote it: false for a write that fails or follows a failed one. */
 	writeLine(text: string): Promise<boolean> {
 		const written = Promise.withResolvers<boolean>();
-		this.#tail = this.#tail.then(
-			() => {
-				const { promise, resolve, reject } = Promise.withResolvers<void>();
-				process.stdout.write(text, err => {
-					written.resolve(!err);
-					if (err) reject(err);
-					else resolve();
-				});
-				return promise;
-			},
-			(error: unknown) => {
+		this.#tail = this.#tail.then(() => {
+			if (this.#failure) {
 				written.resolve(false);
-				throw error;
-			},
-		);
+				return;
+			}
+			const { promise, resolve } = Promise.withResolvers<void>();
+			process.stdout.write(text, err => {
+				if (err) this.#failure = { error: err };
+				written.resolve(!err);
+				resolve();
+			});
+			return promise;
+		});
 		return written.promise;
 	}
 
 	/** Settles once every line written so far has drained; rejects with the first write error. */
-	drained(): Promise<void> {
-		return this.#tail;
+	async drained(): Promise<void> {
+		await this.#tail;
+		if (this.#failure) throw this.#failure.error;
 	}
 }
 

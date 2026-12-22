@@ -21,6 +21,7 @@ import {
 	type PromptOptions,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
+	deliverHistoryFailure,
 	type HistoryGuardFailure,
 	HistoryGuardRevokedError,
 	isHistoryFailureReported,
@@ -250,6 +251,74 @@ describe("runSubprocess guard failures that settle after the result went out", (
 			expect(sunk).toEqual([failure]);
 		});
 	});
+
+	// If this regresses, a late failure of the abandoned prompt that a route already delivered goes to the sink as well:
+	// two reports of one failure.
+	it.each(GUARD_FAILURES)(
+		"does not report %s again from a prompt the cancellation abandoned once a route delivered it",
+		async (_name, Failure) => {
+			await withSink(async sunk => {
+				const failure = new Failure("persist the abandoned turn");
+				const controller = new AbortController();
+				const prompted = Promise.withResolvers<void>();
+				const turn = Promise.withResolvers<boolean>();
+				const session = mockSession(() => ({
+					prompt: () => {
+						prompted.resolve();
+						return turn.promise;
+					},
+				}));
+				vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(sessionResult(session));
+				const run = runSubprocess({
+					...baseOptions(`late-delivered-prompt-${Failure.name}`),
+					signal: controller.signal,
+				});
+				await prompted.promise;
+				controller.abort();
+				expect((await run).aborted).toBe(true);
+
+				expect(deliverHistoryFailure(failure, () => true)).toBe(true);
+				turn.reject(failure);
+				await settleObservers();
+				expect(sunk).toEqual([]);
+			});
+		},
+	);
+
+	// If this regresses, a late disposal failure that a route already delivered goes to the sink as well: two reports of
+	// one failure.
+	it.each(GUARD_FAILURES)(
+		"does not report %s again from disposing a late session once a route delivered it",
+		async (_name, Failure) => {
+			await withSink(async sunk => {
+				const failure = new Failure("dispose the late session");
+				const controller = new AbortController();
+				const creation = Promise.withResolvers<CreateAgentSessionResult>();
+				vi.spyOn(sdkModule, "createAgentSession").mockImplementation(() => {
+					controller.abort();
+					return creation.promise;
+				});
+				const result = await runSubprocess({
+					...baseOptions(`late-delivered-dispose-${Failure.name}`),
+					signal: controller.signal,
+				});
+				expect(result.aborted).toBe(true);
+
+				expect(deliverHistoryFailure(failure, () => true)).toBe(true);
+				creation.resolve(
+					sessionResult(
+						mockSession(() => ({
+							dispose: async () => {
+								throw failure;
+							},
+						})),
+					),
+				);
+				await settleObservers();
+				expect(sunk).toEqual([]);
+			});
+		},
+	);
 
 	// If this regresses, a prepared fork's deferred session shutdown that meets a guard failure is reported by the
 	// deferred cleanup and again by the fork's removal, which waits on the same shutdown.

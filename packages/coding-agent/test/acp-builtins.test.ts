@@ -23,6 +23,14 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { holdSubagentStarts, startSubagentRun } from "@oh-my-pi/pi-coding-agent/session/subagent-start-gate";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import { headlessSlashCommandHost } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
+import {
+	captureHistoryFailureSink,
+	HISTORY_FAILURE_KINDS,
+	meetHistoryFailure,
+	openFromCut,
+	writeSessionReadFromItsCut,
+} from "./helpers/history-failure";
 import { getProjectDir, removeWithRetries, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 
@@ -791,6 +799,33 @@ describe("ACP builtin slash commands", () => {
 			};
 			await expect(executeAcpBuiltinSlashCommand("/dump", runtime)).rejects.toBe(outputFailure);
 			expect(isHistoryFailureReported(lost)).toBe(false);
+		});
+	}
+
+	for (const kind of HISTORY_FAILURE_KINDS) {
+		// If this regresses, /dump marks its failure reported though a host with no output showed nothing, so the
+		// failure reaches no one.
+		it(`dump: a ${kind} a host with no output receives stays for the session's ledger, which sends it to the sink`, async () => {
+			const dir = TempDir.createSync("@omp-dump-headless-");
+			const opened = await openFromCut(await writeSessionReadFromItsCut(dir.path()), dir.path());
+			const sink = captureHistoryFailureSink();
+			try {
+				const failure = meetHistoryFailure(kind, opened);
+				const { runtime } = createRuntime();
+				runtime.session.formatSessionAsText = () => "Transcript retained";
+				runtime.session.dumpLlmRequestToTmpDir = async () => {
+					throw failure;
+				};
+				runtime.output = headlessSlashCommandHost(runtime.session).output;
+				await executeAcpBuiltinSlashCommand("/dump", runtime);
+				expect(isHistoryFailureReported(failure)).toBe(false);
+				opened.manager.flushHistoryFailures();
+				expect(sink.reports).toEqual([{ work: expect.any(String), error: failure }]);
+			} finally {
+				sink.restore();
+				await opened.manager.close();
+				dir.removeSync();
+			}
 		});
 	}
 

@@ -962,6 +962,87 @@ describe("runSubprocess soft request budget", () => {
 		expect((await relayed)?.body).toContain(failure.message);
 		expect(reports).toEqual([]);
 	});
+
+	// If this regresses, a wake turn whose result is queued for an owner that has no delivery sink counts the failure
+	// that result carries as delivered, though the job manager dead-letters the result.
+	it.each([
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const)(
+		"sends %s of a wake turn whose result has no delivery sink to the process sink",
+		async (_name, Failure) => {
+			const id = `WakeDeadLetter${Failure.name}`;
+			const failure = new Failure("finish the wake turn");
+			const handle = createMockSession(() => {});
+			const publishCompleted = vi.fn(() => id);
+			Object.assign(handle.session, { asyncJobManager: { publishCompleted, hasDeliverySink: () => false } });
+			AgentRegistry.global().register({
+				id: "OwnerAgent",
+				displayName: "OwnerAgent",
+				kind: "sub",
+				session: null,
+				status: "idle",
+			});
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				session: handle.session,
+				sessionFile: null,
+				status: "running",
+				parentId: "OwnerAgent",
+			});
+			attachIrcWakeTurnMonitor(handle.session, {
+				id,
+				agent: baseAgent,
+				eventBus: new EventBus(),
+				storeMaskCwd: "/tmp",
+				structured: false,
+				artifactsDir: tempDir.path(),
+			});
+			const finishTurn = handle.wakeObserver()?.([
+				{
+					role: "user",
+					content: "status?",
+					attribution: "user",
+					timestamp: Date.now(),
+				} as unknown as CustomMessage,
+			]);
+			if (!finishTurn) throw new Error("Expected the wake observer to watch the turn");
+			const yieldMessage = {
+				role: "assistant" as const,
+				content: [
+					{
+						type: "toolCall" as const,
+						id: "tool-dead-letter-yield",
+						name: "yield",
+						arguments: { data: "status" },
+					},
+				],
+				stopReason: "toolUse" as const,
+			};
+			handle.pushMessage(yieldMessage);
+			handle.emit({ type: "message_end", message: yieldMessage } as unknown as AgentSessionEvent);
+			handle.emit({
+				type: "tool_execution_end",
+				toolCallId: "tool-dead-letter-yield",
+				toolName: "yield",
+				result: {
+					content: [{ type: "text", text: "Result submitted." }],
+					details: { status: "success", data: "status" },
+				},
+				isError: false,
+			} as AgentSessionEvent);
+			const sink = captureHistoryFailureSink();
+			try {
+				await finishTurn(failure);
+				expect(publishCompleted).toHaveBeenCalledTimes(1);
+				expect(sink.reports).toEqual([{ work: "Subagent wake turn", error: failure }]);
+			} finally {
+				sink.restore();
+			}
+		},
+	);
 });
 
 describe("resolveSoftRequestBudget", () => {

@@ -24,6 +24,7 @@ import {
 	type SecurityScanBundle,
 	SecurityStore,
 } from "../../src/security";
+import * as storeModule from "../../src/security/store";
 import type { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionDisposeOptions } from "../../src/session/agent-session-types";
 import { SessionManager } from "../../src/session/session-manager";
@@ -288,6 +289,35 @@ describe("native security coordinator", () => {
 			expect(await restarted.status(started.operationId)).toMatchObject(failed);
 			// A failed operation is no delivery to a person: the failure stays unmarked for the session's ledger.
 			expect(isHistoryFailureReported(failure)).toBeFalse();
+		},
+	);
+
+	// If this regresses, a failed output-directory write rejects the scan's run: with no job manager nothing handles
+	// that rejection, which ends the process, and the operation never settles failed.
+	test.each([
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const)(
+		"keeps the store's failure on %s when marking the published output failed cannot be written",
+		async (_name, Failure) => {
+			const failure = new Failure("finish the published security turn");
+			const writeBundle = storeModule.writeSecurityBundleToDirectory;
+			const refused: string[] = [];
+			vi.spyOn(storeModule, "writeSecurityBundleToDirectory").mockImplementation(async (directory, bundle) => {
+				if (bundle.scan.status !== "failed") return writeBundle(directory, bundle);
+				refused.push(directory);
+				throw new Error("ENOSPC: the output directory is full");
+			});
+			const { coordinator, mock } = publishingCoordinator(failure);
+			const plan = await coordinator.preflight({ credentialId, model: mock.model });
+			const started = await coordinator.start({ planId: plan.id });
+			await expect(coordinator.wait(started.operationId)).resolves.toMatchObject({
+				phase: "failed",
+				error: failure.message,
+			});
+			expect(refused).toEqual([plan.output.root]);
+			const bundle = await (await storeFactory()).getBundle(started.scanId);
+			expect(bundle?.scan).toMatchObject({ status: "failed", error: failure.message });
 		},
 	);
 
