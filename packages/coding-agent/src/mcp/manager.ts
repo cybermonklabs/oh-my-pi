@@ -186,21 +186,19 @@ const RECONNECT_BURST_WINDOW_MS = 30_000;
 const RECONNECT_BURST_LIMIT = 5;
 
 /**
- * How {@link MCPManager} paces reconnects after a transport is lost.
+ * How {@link MCPManager} paces reconnects.
  *
  * `ladderMs` are the sleeps between the attempts one `reconnectServer` call
  * makes before giving up; every caller that awaits a reconnect (tool calls,
  * `/mcp reconnect`, {@link MCPManager.waitForConnection}) is bounded by it.
  *
- * When the ladder fails for an `http`/`sse` server that was connected and
- * then lost, the manager keeps trying on its own: one quiet attempt after
- * `retryBaseMs`, doubling up to `retryMaxMs`, until the server answers or the
- * server is disconnected or reconfigured. A remote server that is merely
- * restarting (a redeploy, a laptop waking with the network not yet back)
- * comes back on its own schedule, and until it does the manager's resource
- * subscriptions are dead while nothing else would reconnect them: without the
- * schedule the server stays "not connected" until a tool call happens to hit
- * it or the user notices. Each scheduled attempt is a full connect — auth
+ * After the ladder fails for a lost `http`/`sse` server, or a remote startup
+ * fails and that attempt omitted a header because its command returned no
+ * value, the manager keeps trying on its own: one quiet attempt after
+ * `retryBaseMs`, doubling up to `retryMaxMs`, until recovery, disconnect, or
+ * reconfiguration. Without these probes an idle session cannot recover its
+ * tools and subscriptions.
+ * Each scheduled attempt is a full connect — auth
  * resolution included — lasting up to the server's `timeout`; a reconnect
  * requested meanwhile shares it, and the server reads `connecting` for that
  * long. Stdio servers stop at the ladder: a process that exited is not
@@ -504,12 +502,10 @@ export class MCPManager implements MCPManagerApi {
 	/** Aborts the handshakes of the current epoch; replaced on disconnectAll. */
 	#connectAbort = new AbortController();
 	/**
-	 * Remote servers that were connected and then lost, with the backoff
-	 * schedule that keeps trying to bring them back (see
-	 * {@link MCPReconnectPolicy}). An entry exists from the moment a live
-	 * connection is being replaced until a reconnect succeeds or the server
-	 * is disconnected or reconfigured; `timer` is set while a scheduled
-	 * attempt is pending.
+	 * Retry schedules for lost remote connections and failed command-backed
+	 * remote startups (see {@link MCPReconnectPolicy}). Entries last until
+	 * recovery, disconnect, or reconfiguration; `timer` is set while a
+	 * scheduled attempt is pending.
 	 */
 	#lostRemoteServers = new Map<string, { timer: NodeJS.Timeout | undefined; delayMs: number }>();
 	/**
@@ -1052,6 +1048,7 @@ export class MCPManager implements MCPManagerApi {
 				// exit) about a server nobody asked to connect yet. A lazy config
 				// that fails validation stays in the set and reports its error.
 				this.#startupServers.delete(name);
+				this.#forgetLostServer(name);
 				this.#serverConfigs.set(name, config);
 				lazyServers.push({ name, config });
 				continue;
@@ -1078,8 +1075,14 @@ export class MCPManager implements MCPManagerApi {
 			const connectSignal = this.#connectAbort.signal;
 
 			// Resolve auth config before connecting, but do so per-server in parallel.
+			let headerCommandFailed = false;
 			const connectionPromise = (async () => {
-				const resolvedConfig = await this.#resolveAuthConfig(config, { signal: connectSignal });
+				const resolvedConfig = await this.#resolveAuthConfig(config, {
+					signal: connectSignal,
+					onHeaderCommandFailure: () => {
+						headerCommandFailed = true;
+					},
+				});
 				return connectToServer(name, resolvedConfig, {
 					signal: connectSignal,
 					onNotification: (method, params) => {
@@ -1123,6 +1126,15 @@ export class MCPManager implements MCPManagerApi {
 				error => {
 					if (this.#pendingConnections.get(name) === connectionPromise) {
 						this.#pendingConnections.delete(name);
+						if (
+							headerCommandFailed &&
+							connectionEpoch === this.#epoch &&
+							!connectSignal.aborted &&
+							this.#serverConfigs.get(name) === config
+						) {
+							this.#lostRemoteServers.set(name, { timer: undefined, delayMs: this.reconnectPolicy.retryBaseMs });
+							this.#scheduleLostServerRetry(name);
+						}
 					}
 					throw error;
 				},
@@ -2054,9 +2066,8 @@ export class MCPManager implements MCPManagerApi {
 		if (oldConnection) {
 			// From here the live remote connection is gone: the server is lost
 			// until a reconnect succeeds, and the schedule outlives this attempt.
-			// Stdio stops at the ladder (see MCPReconnectPolicy). A server that
-			// never connected is not lost — a startup timeout or a typo'd URL
-			// stays a one-shot failure.
+			// Stdio stops at the ladder. A remote that never connected only starts
+			// the schedule when its own startup could not resolve a header command.
 			if ((config.type === "http" || config.type === "sse") && !this.#lostRemoteServers.has(name)) {
 				this.#lostRemoteServers.set(name, { timer: undefined, delayMs: this.reconnectPolicy.retryBaseMs });
 			}
@@ -2498,7 +2509,7 @@ export class MCPManager implements MCPManagerApi {
 	 */
 	async #resolveAuthConfig(
 		config: MCPServerConfig,
-		opts?: { forceRefresh?: boolean; oauth?: boolean; signal?: AbortSignal },
+		opts?: { forceRefresh?: boolean; oauth?: boolean; signal?: AbortSignal; onHeaderCommandFailure?: () => void },
 	): Promise<MCPServerConfig> {
 		const signal = opts?.signal;
 		let resolved: MCPServerConfig = { ...config };
@@ -2584,6 +2595,7 @@ export class MCPManager implements MCPManagerApi {
 				for (const [key, value] of Object.entries(resolved.headers)) {
 					const resolvedValue = await untilAborted(signal, () => resolveConfigValue(value));
 					if (resolvedValue) nextHeaders[key] = resolvedValue;
+					else if (isCommandConfigValue(value)) opts?.onHeaderCommandFailure?.();
 				}
 				resolved = { ...resolved, headers: nextHeaders };
 			}

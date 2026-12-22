@@ -130,6 +130,7 @@
 
 ### Fixed
 
+- Remote MCP servers can recover without a restart when their first connection fails after a header command returns no value. A command failure from another request does not trigger a retry, and disconnecting or replacing the server with an on-demand config cancels its retry.
 - An interrupted reinstall of the same marketplace plugin version no longer leaves the installed plugin pointing to a missing cache directory.
 - A completed assistant reply stays in the journal when the user interrupts while its request capture settles. HTTP capture skips requests whose local send throws before accepting them.
 - On PostgreSQL, a restarted session can reclaim an expired lease after its previous process left a write idle between round trips or before `COMMIT`. Writes use the shorter of the store's idle bound (10 s by default) and the backend's positive default, up to PostgreSQL's maximum. A claim retries a busy session advisory lock until its wait ends instead of joining the lock queue. The idle limit does not cancel a statement still running or waiting for a lock.
