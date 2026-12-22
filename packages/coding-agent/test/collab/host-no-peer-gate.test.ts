@@ -215,6 +215,7 @@ describe("collab host guest interrupt failures", () => {
 			});
 			const transport = await startHost(fixture);
 			const send = spyOn(transport, "send").mockImplementation(() => true);
+			const delivered = spyOn(transport, "sendDelivered");
 			spyOn(transport, "sendBatch").mockImplementation(() => {});
 			interruptAsWriter(transport);
 			await abortSettled.promise;
@@ -222,7 +223,7 @@ describe("collab host guest interrupt failures", () => {
 			setImmediate(settled.resolve);
 			await settled.promise;
 
-			const errors = send.mock.calls.filter(([frame]) => frameType(frame) === "error");
+			const errors = [...send.mock.calls, ...delivered.mock.calls].filter(([frame]) => frameType(frame) === "error");
 			expect(errors).toEqual(
 				reported ? [[{ t: "error", message: expect.stringContaining(failure.message) }, 1]] : [],
 			);
@@ -248,8 +249,8 @@ describe("a writable guest's interrupt that meets a recorded history-guard failu
 
 	/**
 	 * A writable guest asks to interrupt; after `end`, the session's abort rejects with `kind`'s failure as a session
-	 * manager throws and records it, and that manager's ledger flushes as a turn's end does. Answers the failure, the
-	 * frames sent from its rejection on, and the sink's reports.
+	 * manager throws and records it, and once the socket's real queue settled the error frame, that manager's ledger
+	 * flushes as a turn's end does. Answers the failure, the frames sent from its rejection on, and the sink's reports.
 	 */
 	async function interruptThenFail(kind: HistoryFailureKind, end?: (fixture: Fixture) => Promise<void> | void) {
 		opened = await openFromCut(fixtureFile, fixtureDir.path());
@@ -264,6 +265,7 @@ describe("a writable guest's interrupt that meets a recorded history-guard failu
 		});
 		const transport = await startHost(fixture);
 		const send = spyOn(transport, "send").mockImplementation(() => true);
+		const delivered = spyOn(transport, "sendDelivered");
 		spyOn(transport, "sendBatch").mockImplementation(() => {});
 		interruptAsWriter(transport);
 		await asked.promise;
@@ -274,8 +276,10 @@ describe("a writable guest's interrupt that meets a recorded history-guard failu
 			const sent = send.mock.calls.length;
 			abort.reject(error);
 			await macrotask();
+			await Promise.all(delivered.mock.results.map(result => result.value as Promise<boolean>));
+			await macrotask();
 			opened.manager.flushHistoryFailures();
-			return { error, frames: send.mock.calls.slice(sent), reports: sink.reports };
+			return { error, frames: [...send.mock.calls.slice(sent), ...delivered.mock.calls], reports: sink.reports };
 		} finally {
 			sink.restore();
 		}

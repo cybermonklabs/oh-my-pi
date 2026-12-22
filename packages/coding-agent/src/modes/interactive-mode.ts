@@ -6526,8 +6526,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				} catch (rollbackError) {
 					if (isHistoryGuardFailure(rollbackError)) {
 						deliverHistoryFailure(rollbackError, () => {
-							this.showError(rollbackError.message);
-							return true;
+							return this.showError(rollbackError.message) !== false;
 						});
 					}
 					logger.warn("Failed to restore plan model after plan exit failure", {
@@ -9180,7 +9179,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#uiHelpers.showStatus(message, options);
 	}
 
-	showError(message: string): void {
+	showError(message: string): boolean | void {
 		this.#pendingSubmittedInput = undefined;
 		this.#pendingSubmissionPreservesDraft = false;
 		this.clearOptimisticUserMessage();
@@ -9189,6 +9188,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#stopLoadingAnimation(true);
 		}
 		this.#uiHelpers.showError(message);
+		// `stop()` clears it: an error shown after the TUI stopped reaches no screen.
+		return this.isInitialized;
 	}
 
 	showPinnedError(message: string): void {

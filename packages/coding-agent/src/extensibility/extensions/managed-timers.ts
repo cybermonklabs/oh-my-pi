@@ -16,8 +16,13 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 
-/** Callback invoked when a managed timer's callback throws or rejects. */
-export type ManagedTimerErrorHandler = (event: string, error: string, stack?: string) => void;
+/** Callback invoked when a managed timer's callback throws or rejects; `cause` is what it threw. */
+export type ManagedTimerErrorHandler = (
+	event: string,
+	error: string,
+	stack: string | undefined,
+	cause: unknown,
+) => void;
 
 export class ManagedTimers {
 	readonly #timers = new Set<Timer>();
@@ -78,6 +83,6 @@ export class ManagedTimers {
 		const message = err instanceof Error ? err.message : String(err);
 		const stack = err instanceof Error ? err.stack : undefined;
 		logger.warn("Extension timer callback threw", { event: `${kind}_callback`, error: message });
-		this.onError(`${kind}_callback`, message, stack);
+		this.onError(`${kind}_callback`, message, stack, err);
 	}
 }

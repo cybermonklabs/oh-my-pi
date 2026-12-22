@@ -158,6 +158,7 @@ import type { SessionManager, SessionReducerBranchSnapshot } from "./session-man
 import {
 	answerHistoryFence,
 	answerHistoryFenceAsync,
+	holdHistoryFence,
 	isHistoryGuardFailure,
 	SessionHistoryNotLoadedError,
 } from "./session-history-error";
@@ -5305,6 +5306,9 @@ export class SessionTools {
 	 */
 	leaveRestoredTranscript(): void {
 		this.#restoredTranscript = undefined;
+		// The left transcript's prompt apply never runs: nothing was decided on its fence, which the close drops.
+		const leftFence = this.#promptApplyPlan?.fence;
+		if (leftFence) holdHistoryFence(leftFence);
 		this.#promptApplyPlan = undefined;
 		this.#promptApplied = this.#host.sessionManager.isHistoryLoaded();
 		this.#resolvedPromptListings.clear();

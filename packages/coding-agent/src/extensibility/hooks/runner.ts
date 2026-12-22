@@ -244,7 +244,15 @@ export class HookRunner {
 		return {
 			...this.#createContext(),
 			waitForIdle: () => this.#waitForIdleFn(),
-			newSession: options => this.#newSessionHandler(options),
+			newSession: options => {
+				const setup = options?.setup;
+				if (!setup) return this.#newSessionHandler(options);
+				// A hook's setup reads the new session through the extension view, as its context does.
+				return this.#newSessionHandler({
+					...options,
+					setup: sessionManager => setup(sessionManager.extensionView()),
+				});
+			},
 			branch: entryId => this.#branchHandler(entryId),
 			navigateTree: (targetId, options) => this.#navigateTreeHandler(targetId, options),
 		};

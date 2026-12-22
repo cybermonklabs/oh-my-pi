@@ -687,6 +687,153 @@ describe("async speculative compaction", () => {
 					sink.restore();
 				}
 			});
+
+			// If this regresses, a claim whose read of the entries before the cut loads and whose check then throws leaves
+			// the grace-ready check's fence pending, so no turn end reports it.
+			it("reports the grace-ready check's fence where the claim's read loads and its check then throws", async () => {
+				const session = await writeSession({ native: true });
+				const sink = captureHistoryFailureSink();
+				const reported = () =>
+					sink.reports.filter(report => report.error.message.includes("before its first held entry")).length;
+				try {
+					const runs = await onBothOpens(session, true, async () => {
+						const fenced = await armThenFence();
+						maintenance.deferThresholdCompactionToSpeculation(THRESHOLD + 1_000, CONTEXT_WINDOW);
+						const manager = sessionManager;
+						const getBranchFromCut = manager.getBranchFromCut.bind(manager);
+						vi.spyOn(manager, "getBranchFromCut").mockImplementation(() => {
+							if (manager.isHistoryLoaded()) throw new Error("the branch cannot be read");
+							return getBranchFromCut();
+						});
+						await maintenance
+							.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 })
+							.catch(() => {});
+						manager.reportUndeliveredHistoryFailures();
+						await macrotask();
+						return { fenced: fenced() > 0, reported: reported() };
+					});
+
+					expect(runs[0]?.result).toEqual({ fenced: true, reported: 1 });
+				} finally {
+					sink.restore();
+				}
+			});
+		});
+
+		describe("where the threshold pass reads the entries before the cut for the visible-only check", () => {
+			// The pass meets its fence ten frames below maintenance: only a longer stack tells it from the test's own reads.
+			let stackTraceLimit: number;
+			beforeAll(() => {
+				stackTraceLimit = Error.stackTraceLimit;
+				Error.stackTraceLimit = 50;
+			});
+			afterAll(() => {
+				Error.stackTraceLimit = stackTraceLimit;
+			});
+			const reportedBy = (sink: ReturnType<typeof captureHistoryFailureSink>) => () =>
+				sink.reports.filter(report => report.error.stack?.includes("session-maintenance.ts") === true).length;
+
+			/** Leaves the visible-only check's fence to the threshold pass, as a speculation start does. */
+			function deferVisibleFence(): boolean {
+				replacementPrepared = true;
+				buildContextForAnthropic();
+				const fenced = fromCutFenced();
+				maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+				return fenced;
+			}
+
+			// If this regresses, a pass whose read loads and whose check then throws leaves its fence pending, so no turn
+			// end reports it.
+			it("reports the fence where the read loads and the check then throws", async () => {
+				const session = await writeSession({ native: true });
+				const sink = captureHistoryFailureSink();
+				const reported = reportedBy(sink);
+				try {
+					const runs = await onBothOpens(session, true, async () => {
+						const fenced = deferVisibleFence();
+						const manager = sessionManager;
+						const replaces = AppendOnlySystemPrompt.prototype.replaces;
+						vi.spyOn(AppendOnlySystemPrompt.prototype, "replaces").mockImplementation(function (
+							this: AppendOnlySystemPrompt,
+							...args: Parameters<AppendOnlySystemPrompt["replaces"]>
+						) {
+							if (manager.isHistoryLoaded()) throw new Error("the replacement's policy cannot be read");
+							return replaces.apply(this, args);
+						});
+						await maintenance
+							.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 })
+							.catch(() => {});
+						manager.reportUndeliveredHistoryFailures();
+						await macrotask();
+						return { fenced, reported: reported() };
+					});
+
+					expect(runs[0]?.result).toEqual({ fenced: true, reported: 1 });
+				} finally {
+					sink.restore();
+				}
+			});
+
+			// If this regresses, closing a healthy resumed session while its threshold pass reads the older entries
+			// reports that pass's fence as an error, though the close ended the pass and nothing waited for its answer.
+			it("drops the pass's fence unreported where the session closes during the read", async () => {
+				const session = await writeSession({ native: true });
+				const sink = captureHistoryFailureSink();
+				const reported = reportedBy(sink);
+				try {
+					const runs = await onBothOpens(session, true, async () => {
+						const fenced = deferVisibleFence();
+						const manager = sessionManager;
+						const gate = Promise.withResolvers<void>();
+						const load = manager.loadHistory.bind(manager);
+						const loading = Promise.withResolvers<void>();
+						vi.spyOn(manager, "loadHistory").mockImplementation(async reason => {
+							loading.resolve();
+							await gate.promise;
+							return load(reason);
+						});
+						const pass = maintenance
+							.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 })
+							.catch(() => {});
+						if (fenced) await loading.promise;
+						await manager.close();
+						const reportedAtClose = reported();
+						gate.resolve();
+						await pass;
+						return { fenced, reportedAtClose };
+					});
+
+					expect(runs.map(run => run.result)).toEqual([
+						{ fenced: true, reportedAtClose: 0 },
+						{ fenced: false, reportedAtClose: 0 },
+					]);
+				} finally {
+					sink.restore();
+				}
+			});
+
+			// If this regresses, a pass whose load failed before the close loses its fence at the close.
+			it("reports the pass's fence where its load failed before the close", async () => {
+				const session = await writeSession({ native: true });
+				const sink = captureHistoryFailureSink();
+				const reported = reportedBy(sink);
+				try {
+					const runs = await onBothOpens(session, true, async () => {
+						const fenced = deferVisibleFence();
+						const manager = sessionManager;
+						vi.spyOn(manager, "loadHistory").mockRejectedValue(new Error("the older entries cannot be read"));
+						await maintenance
+							.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 })
+							.catch(() => {});
+						await manager.close();
+						return { fenced, reported: reported() };
+					});
+
+					expect(runs[0]?.result).toEqual({ fenced: true, reported: 1 });
+				} finally {
+					sink.restore();
+				}
+			});
 		});
 	});
 

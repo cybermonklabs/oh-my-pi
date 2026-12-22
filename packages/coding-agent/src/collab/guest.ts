@@ -428,8 +428,7 @@ export class CollabGuestLink {
 						else this.#restoreAfterDisconnect(err);
 					} else if (isHistoryGuardFailure(err)) {
 						deliverHistoryFailure(err, () => {
-							this.#ctx.showError(`Collab frame failed: ${err.message}`);
-							return true;
+							return this.#ctx.showError(`Collab frame failed: ${err.message}`) !== false;
 						});
 					}
 				});
@@ -1012,8 +1011,7 @@ export class CollabGuestLink {
 			.then(() => {
 				if (isHistoryGuardFailure(error)) {
 					deliverHistoryFailure(error, () => {
-						this.#ctx.showError(`Collab resync failed: ${error.message}`);
-						return true;
+						return this.#ctx.showError(`Collab resync failed: ${error.message}`) !== false;
 					});
 				}
 			});

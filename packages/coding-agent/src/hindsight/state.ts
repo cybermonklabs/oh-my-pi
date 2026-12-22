@@ -950,10 +950,19 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
 			// The reducer window reads the turns before the cut, as a full open counts them.
-			userTurns = await answerHistoryFenceAsync(error, async () => {
-				const read = await readMemoryTranscript(sessionManager, { recallTurns: 0, metadataOnly: true });
-				return read.userTurns;
-			});
+			try {
+				userTurns = await answerHistoryFenceAsync(error, async () => {
+					const read = await readMemoryTranscript(sessionManager, { recallTurns: 0, metadataOnly: true });
+					return read.userTurns;
+				});
+			} catch (readError) {
+				// The held retain timer starts this pass and awaits nothing: a rejection would end the process. The fence
+				// stays in the ledger, which reports it.
+				logger.warn("Hindsight: auto-retain could not count the turns before the cut", {
+					error: readError instanceof Error ? readError.message : String(readError),
+				});
+				return;
+			}
 			if (userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns) return;
 		}
 		if (this.config.retainMode === "last-turn") {

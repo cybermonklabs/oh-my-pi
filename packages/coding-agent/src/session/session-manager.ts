@@ -6866,13 +6866,35 @@ export class SessionManager {
 		if (isHistoryGuardFailure(error)) this.#historyFailures.release(error);
 	}
 
+	/**
+	 * Records `error` again where it is a guard failure that extension code let escape into a core catch (a handler,
+	 * a tool, a command, a fallback): the extension view released it as it left this manager, and no extension caught
+	 * it. One still recorded keeps its first label.
+	 */
+	recordExtensionHistoryFailure(error: unknown): void {
+		if (isHistoryGuardFailure(error)) this.#recordHistoryFailure("a read an extension did not catch", error);
+	}
+
+	/** Members of this manager that only core code calls: the extension view answers none of them. */
+	static readonly #coreOnlyMembers: ReadonlySet<PropertyKey> = new Set([
+		"flushHistoryFailures",
+		"reportUndeliveredHistoryFailures",
+		"heldHistoryNotLoaded",
+		"recordExtensionHistoryFailure",
+	]);
+
 	#extensionView: SessionManager | undefined;
+	/** Every manager's extension view: a view a member answers reaches the extension as it is. */
+	static readonly #views = new WeakSet<SessionManager>();
 
 	/**
 	 * This manager as an extension sees it, one view per manager. Every member is this manager's own, read and called
-	 * on it. A history-guard failure that a member call throws, that a promise it answers rejects with, or that a
-	 * property read throws leaves this manager's ledger as it reaches the extension: the extension's own catch owns it.
-	 * `loadHistory`'s failures stay recorded: they are the load's own reads, which are core reads.
+	 * on it, except the ledger's core-only members, which the view does not answer. A history-guard failure that a
+	 * member call throws, that a promise it answers rejects with, or that a property read throws leaves this manager's
+	 * ledger as it reaches the extension: the extension's own catch owns it, and a core catch the extension let it
+	 * escape to records it again ({@link recordExtensionHistoryFailure}). `loadHistory`'s failures stay recorded: they
+	 * are the load's own reads, which are core reads. A member, or a function assigned through the view, that answers
+	 * the manager itself or is called on it answers and sees the view.
 	 */
 	extensionView(): SessionManager {
 		if (this.#extensionView) return this.#extensionView;
@@ -6880,16 +6902,20 @@ export class SessionManager {
 			this.#releaseHistoryFailure(error);
 			throw error;
 		};
+		// A manager a member answers (this one, a `cloneCurrentSession()` copy) reaches the extension as its view.
+		const own = (answer: unknown): unknown =>
+			answer instanceof SessionManager && !SessionManager.#views.has(answer) ? answer.extensionView() : answer;
 		const wrappers = new Map<PropertyKey, { member: (...args: unknown[]) => unknown; wrapper: unknown }>();
 		const view = new Proxy(this, {
 			get: (target, prop) => {
+				if (SessionManager.#coreOnlyMembers.has(prop)) return undefined;
 				let value: unknown;
 				try {
 					value = Reflect.get(target, prop, target);
 				} catch (error) {
 					return release(error);
 				}
-				if (value === target) return view;
+				if (value instanceof SessionManager) return own(value);
 				// `constructor` is the class, whose statics (the history counters) an extension reads.
 				if (typeof value !== "function" || prop === "constructor") return value;
 				const member = value as (...args: unknown[]) => unknown;
@@ -6904,16 +6930,25 @@ export class SessionManager {
 						if (core) throw error;
 						return release(error);
 					}
-					// A member that answers the manager itself (`valueOf`, a chaining return) answers the view.
-					const own = (answer: unknown): unknown => (answer === target ? view : answer);
 					if (result instanceof Promise) return core ? result.then(own) : result.then(own, release);
 					return own(result);
 				};
 				wrappers.set(prop, { member, wrapper });
 				return wrapper;
 			},
-			set: (target, prop, value) => Reflect.set(target, prop, value, target),
+			has: (target, prop) => !SessionManager.#coreOnlyMembers.has(prop) && Reflect.has(target, prop),
+			set: (target, prop, value) => {
+				if (typeof value !== "function") return Reflect.set(target, prop, value, target);
+				const assigned = value as (...args: unknown[]) => unknown;
+				// Core calls an assigned callback on the manager itself; the extension that assigned it sees the view.
+				const asView = function (this: unknown, ...args: unknown[]): unknown {
+					return own(Reflect.apply(assigned, this === target ? view : this, args));
+				};
+				return Reflect.set(target, prop, asView, target);
+			},
+			defineProperty: () => false,
 		});
+		SessionManager.#views.add(view);
 		this.#extensionView = view;
 		return view;
 	}
@@ -8107,6 +8142,26 @@ export class SessionManager {
 	}
 
 	/**
+	 * A read retried after the load `older` asked for met `newer`, another fence (a session switch during the load
+	 * brought in another session read from its newest compaction on). The read's outcome is now `newer`'s, which stays
+	 * recorded here for its route or the next flush, so `older` is answered by it and reports nothing of its own.
+	 */
+	#supersedeFence(older: SessionHistoryNotLoadedError, newer: SessionHistoryNotLoadedError): void {
+		this.#recordHistoryFailure("a read past the history fence", newer);
+		answerHistoryFence(older, () => undefined);
+	}
+
+	/** Runs `read` again after the load `older` asked for: a fence it meets stands for `older` ({@link #supersedeFence}). */
+	#retryGuarded<T>(older: SessionHistoryNotLoadedError, read: (guard: HistoryGuard) => T): T {
+		try {
+			return runGuarded(read, this.#recordRevokedGuard);
+		} catch (error) {
+			if (error instanceof SessionHistoryNotLoadedError) this.#supersedeFence(older, error);
+			throw error;
+		}
+	}
+
+	/**
 	 * Retry only a side-effect-free reader after it asks for history outside the loaded tail. `read` gets a guard that
 	 * ends when it returns, so a read it hands on to settle later throws {@link HistoryGuardRevokedError}.
 	 */
@@ -8117,7 +8172,7 @@ export class SessionManager {
 			if (!(error instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw error;
 			return answerHistoryFenceAsync(error, async () => {
 				await this.loadHistory(error.message);
-				return runGuarded(read, this.#recordRevokedGuard);
+				return this.#retryGuarded(error, read);
 			});
 		}
 	}
@@ -8127,7 +8182,15 @@ export class SessionManager {
 	 * switch can land while the entries are read and bring in another session read from its newest compaction on,
 	 * whose fence the next read meets: that session's entries are read the same way.
 	 */
-	async withHistoryAsync<T>(read: (guard: HistoryGuard) => Promise<T>): Promise<T> {
+	withHistoryAsync<T>(read: (guard: HistoryGuard) => Promise<T>): Promise<T> {
+		return this.#withHistoryAsync(read, undefined);
+	}
+
+	/** {@link withHistoryAsync}, run again after the load `older` asked for. */
+	async #withHistoryAsync<T>(
+		read: (guard: HistoryGuard) => Promise<T>,
+		older: SessionHistoryNotLoadedError | undefined,
+	): Promise<T> {
 		const guard = new HistoryGuard(this.#recordRevokedGuard);
 		let failure: unknown;
 		try {
@@ -8137,11 +8200,12 @@ export class SessionManager {
 		} finally {
 			guard.end();
 		}
+		if (older && failure instanceof SessionHistoryNotLoadedError) this.#supersedeFence(older, failure);
 		if (!(failure instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw failure;
 		const fence = failure;
 		return answerHistoryFenceAsync(fence, async () => {
 			await this.loadHistory(fence.message);
-			return this.withHistoryAsync(read);
+			return this.#withHistoryAsync(read, fence);
 		});
 	}
 
@@ -8162,7 +8226,7 @@ export class SessionManager {
 			if (!(error instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw error;
 			return answerHistoryFenceAsync(error, async () => {
 				await this.loadHistory(error.message);
-				return runGuarded(write, this.#recordRevokedGuard);
+				return this.#retryGuarded(error, write);
 			});
 		}
 		if (reason !== undefined && !this.isHistoryLoaded()) await this.loadHistory(reason);

@@ -352,6 +352,10 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return id;
 	}
 
+	hasDeliverySink(ownerId: string | undefined): boolean {
+		return this.#remote.callSync("hasDeliverySink", ownerId);
+	}
+
 	cancel(id: string, filter?: AsyncJobFilter, reason?: unknown): boolean {
 		return this.#remote.callSync("cancel", id, filter, toWireReason(reason));
 	}

@@ -1780,13 +1780,9 @@ export class EventController {
 	async #handleNotice(event: Extract<AgentSessionEvent, { type: "notice" }>): Promise<void> {
 		const message = event.source ? `${event.source}: ${event.message}` : event.message;
 		deliverHistoryFailure(event.cause, () => {
-			if (event.level === "error") {
-				this.ctx.showError(message);
-			} else if (event.level === "warning") {
-				this.ctx.showWarning(message);
-			} else {
-				this.ctx.showStatus(message);
-			}
+			if (event.level === "error") return this.ctx.showError(message) !== false;
+			if (event.level === "warning") this.ctx.showWarning(message);
+			else this.ctx.showStatus(message);
 			return true;
 		});
 	}
@@ -2968,8 +2964,7 @@ export class EventController {
 		} catch (error) {
 			if (isHistoryGuardFailure(error)) {
 				deliverHistoryFailure(error, () => {
-					this.ctx.showError(error.message);
-					return true;
+					return this.ctx.showError(error.message) !== false;
 				});
 			}
 			logger.warn("Ending the background-job wait failed", { error: String(error) });

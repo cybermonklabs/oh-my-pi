@@ -1159,14 +1159,20 @@ export class CommandController {
 				await this.#mmList(primary);
 				return;
 			case "show":
-				if (!arg) return this.ctx.showError("Usage: /memory mm show <id>");
+				if (!arg) {
+					this.ctx.showError("Usage: /memory mm show <id>");
+					return;
+				}
 				await this.#mmShow(primary, arg);
 				return;
 			case "refresh":
 				await this.#mmRefresh(primary, arg);
 				return;
 			case "history":
-				if (!arg) return this.ctx.showError("Usage: /memory mm history <id>");
+				if (!arg) {
+					this.ctx.showError("Usage: /memory mm history <id>");
+					return;
+				}
 				await this.#mmHistory(primary, arg);
 				return;
 			case "seed":
@@ -1177,7 +1183,10 @@ export class CommandController {
 				return;
 			case "delete":
 			case "remove":
-				if (!arg) return this.ctx.showError("Usage: /memory mm delete <id>");
+				if (!arg) {
+					this.ctx.showError("Usage: /memory mm delete <id>");
+					return;
+				}
 				await this.#mmDelete(primary, arg);
 				return;
 			default:

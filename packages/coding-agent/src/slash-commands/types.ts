@@ -77,8 +77,11 @@ export interface SlashCommandRuntime {
 	cwd: string;
 	/** Cancellation of the host prompt/request, when supported. */
 	signal?: AbortSignal;
-	/** Emit text to the operator. TUI maps to `ctx.showStatus`, ACP to `sessionUpdate`. */
-	output: (text: string) => Promise<void> | void;
+	/**
+	 * Emit text to the operator. TUI maps to `ctx.showStatus`, ACP to `sessionUpdate`. Answers `false` when nothing
+	 * received it (a host with no output, an ACP client that does not know the session yet).
+	 */
+	output: (text: string) => Promise<boolean | void> | boolean | void;
 	/**
 	 * `"outside"` when a client or a person typed the command over RPC, ACP or print, or when an extension
 	 * relays a person's command through `sendUserInput` with that origin; commands that send the history to

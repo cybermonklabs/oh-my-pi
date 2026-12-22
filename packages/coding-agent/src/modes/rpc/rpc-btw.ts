@@ -43,7 +43,8 @@ function toRpcRecord({ title: _title, ...record }: BtwHistoryRecord): RpcBtwHist
 
 export class RpcBtwController {
 	readonly #session: Pick<AgentSession, "model" | "runEphemeralTurn" | "sessionManager">;
-	readonly #output: (frame: RpcBtwOutputFrame) => void;
+	/** Sends a frame and answers whether the writer took it; an answer of `false` means it did not. */
+	readonly #output: (frame: RpcBtwOutputFrame) => unknown;
 	#store: BtwHistoryStore | undefined;
 	/** `sessionId \0 artifactsDir` the store was opened for. */
 	#storeKey: string | undefined;
@@ -59,7 +60,7 @@ export class RpcBtwController {
 
 	constructor(
 		session: Pick<AgentSession, "model" | "runEphemeralTurn" | "sessionManager">,
-		output: (frame: RpcBtwOutputFrame) => void,
+		output: (frame: RpcBtwOutputFrame) => unknown,
 	) {
 		this.#session = session;
 		this.#output = output;
@@ -242,15 +243,16 @@ export class RpcBtwController {
 			const patch = { status: "error" as const, error: toError(error).message, updatedAt: Date.now() };
 			const recorded = deliverHistoryFailure(error, () => this.#finish(running, patch));
 			if (!recorded && isHistoryGuardFailure(error)) {
-				deliverHistoryFailure(error, () => {
-					this.#output({
-						type: "notice",
-						level: "error",
-						message: `/btw failed: ${error.message}`,
-						source: "btw-history",
-					});
-					return true;
-				});
+				deliverHistoryFailure(
+					error,
+					() =>
+						this.#output({
+							type: "notice",
+							level: "error",
+							message: `/btw failed: ${error.message}`,
+							source: "btw-history",
+						}) !== false,
+				);
 			}
 		}
 	}
@@ -264,7 +266,7 @@ export class RpcBtwController {
 		this.#running = undefined;
 		running.record = patchLatestBtwTurn(running.record, patch);
 		running.notices = notices;
-		this.#output({ type: "btw_record", record: toRpcRecord(running.record) });
+		const sent = this.#output({ type: "btw_record", record: toRpcRecord(running.record) }) !== false;
 		const write = running.store.upsert(running.record, running.notices).then(
 			() => {
 				this.#unsaved.delete(running.record.id);
@@ -278,6 +280,6 @@ export class RpcBtwController {
 		);
 		this.#writes.add(write);
 		void write.finally(() => this.#writes.delete(write));
-		return true;
+		return sent;
 	}
 }

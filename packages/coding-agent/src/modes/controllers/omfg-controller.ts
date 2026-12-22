@@ -135,8 +135,7 @@ export class OmfgController {
 				(!this.#isActiveRequest(request) || request.abortController.signal.aborted)
 			) {
 				deliverHistoryFailure(error, () => {
-					this.ctx.showError(error.message);
-					return true;
+					return this.ctx.showError(error.message) !== false;
 				});
 			}
 			if (!this.#isActiveRequest(request)) {

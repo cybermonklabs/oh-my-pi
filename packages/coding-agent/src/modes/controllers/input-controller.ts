@@ -1989,8 +1989,7 @@ export class InputController {
 	#showHistoryFailure(error: unknown): void {
 		if (!isHistoryGuardFailure(error)) throw error;
 		deliverHistoryFailure(error, () => {
-			this.ctx.showError(error.message);
-			return true;
+			return this.ctx.showError(error.message) !== false;
 		});
 	}
 
@@ -3273,15 +3272,26 @@ export class InputController {
 				// Bound once at startup; a live `disabledExtensions` edit may have suspended the owner since.
 				if (!runner.isExtensionActive(shortcut.extensionPath)) return;
 				const ctx = runner.createCommandContext(shortcut);
-				try {
-					runner.runScoped(() => shortcut.handler(ctx));
-				} catch (err) {
+				const report = (err: unknown): void => {
+					runner.recordExtensionFailure(err);
 					runner.emitError({
 						extensionPath: shortcut.extensionPath,
 						event: "shortcut",
 						error: err instanceof Error ? err.message : String(err),
 						stack: err instanceof Error ? err.stack : undefined,
 					});
+				};
+				try {
+					const handled = runner.runScoped(() => shortcut.handler(ctx));
+					// An async handler's guard failure would otherwise be lost; its other rejections stay as they were.
+					if (handled instanceof Promise) {
+						void handled.catch((err: unknown) => {
+							if (!isHistoryGuardFailure(err)) throw err;
+							report(err);
+						});
+					}
+				} catch (err) {
+					report(err);
 				}
 			});
 		}

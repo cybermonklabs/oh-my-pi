@@ -62,7 +62,8 @@ export function headlessSlashCommandHost(
 	mcp?: Pick<SlashCommandHost, "mcpManager" | "reconnectMcpServer">,
 ): SlashCommandHost {
 	return {
-		output: () => {},
+		// No host shows it: the extension that sent the input receives the text in its result.
+		output: () => false,
 		// Nothing to re-advertise to; `refreshSkillsAndCommands()` still fires `subscribeCommandMetadataChanged`.
 		refreshCommands: () => {},
 		reloadPlugins: async () => {

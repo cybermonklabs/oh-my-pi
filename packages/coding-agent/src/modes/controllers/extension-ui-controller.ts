@@ -696,6 +696,7 @@ export class ExtensionUiController {
 						compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
 					});
 				} catch (err) {
+					runner?.recordExtensionFailure(err);
 					this.showToolError(registeredTool.definition.name, err instanceof Error ? err.message : String(err));
 				}
 			}

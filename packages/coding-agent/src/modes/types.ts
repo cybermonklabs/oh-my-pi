@@ -478,7 +478,8 @@ export interface InteractiveModeContext {
 	showStatus(message: string, options?: ShowStatusOptions): void;
 	/** Show the ctrl+p role chip track above the editor, `activeIndex` filled. */
 	showModelCycleTrack(segments: readonly TrackSegment[], activeIndex: number): void;
-	showError(message: string): void;
+	/** Shows an error; answers `false` when nothing can show it (the TUI stopped). */
+	showError(message: string): boolean | void;
 	showPinnedError(message: string): void;
 	clearPinnedError(): void;
 	showWarning(message: string, options?: { hideWithToolActivity?: boolean }): void;

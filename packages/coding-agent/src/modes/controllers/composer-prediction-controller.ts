@@ -257,8 +257,7 @@ export class ComposerPredictionController {
 			if (isHistoryGuardFailure(error)) {
 				outcome = "error";
 				deliverHistoryFailure(error, () => {
-					this.#ctx.showError(`Composer prediction failed: ${error.message}`);
-					return true;
+					return this.#ctx.showError(`Composer prediction failed: ${error.message}`) !== false;
 				});
 			} else {
 				outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";

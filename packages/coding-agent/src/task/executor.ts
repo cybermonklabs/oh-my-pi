@@ -117,7 +117,7 @@ import {
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { SessionManager } from "../session/session-manager";
 import {
-	deliverHistoryFailure,
+	awaitHistoryFailureDelivery,
 	type HistoryGuardFailure,
 	isHistoryFailureReported,
 	isHistoryGuardFailure,
@@ -1582,8 +1582,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let terminalError: string | undefined;
 	let guardFailure: string | undefined;
 	let resultPublished = false;
-	/** The guard failures the result carries, each with its work, until a route delivers the result or none does. */
-	const resultGuardFailures = new Map<HistoryGuardFailure, string>();
+	/**
+	 * The guard failures the result carries, each awaiting delivery ({@link awaitHistoryFailureDelivery}) until a route
+	 * delivers the result or none does.
+	 */
+	const resultGuardFailures = new Map<HistoryGuardFailure, (delivered: boolean) => void>();
 	const reportedGuardFailures = new WeakSet<HistoryGuardFailure>();
 	let consecutiveYieldToolErrors = 0;
 	let lastAssistantSalvageText: string | undefined;
@@ -1958,14 +1961,16 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		failWithError(message);
 		guardFailure ??= message;
 		if (guardFailure !== message) return false;
-		resultGuardFailures.set(error, work);
+		if (!resultGuardFailures.has(error)) resultGuardFailures.set(error, awaitHistoryFailureDelivery(error, work));
 		return true;
 	};
 
 	const failWithGuardFailure = (work: string, error: HistoryGuardFailure): void => {
 		if (reportedGuardFailures.has(error)) return;
 		reportedGuardFailures.add(error);
-		if (!failResultWith(work, error.message, error)) reportOrphanedHistoryFailure(work, error);
+		if (!failResultWith(work, error.message, error) && !isHistoryFailureReported(error)) {
+			reportOrphanedHistoryFailure(work, error);
+		}
 	};
 
 	const reportGuardFailure = (work: string, error: HistoryGuardFailure): void => {
@@ -1973,7 +1978,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		reportedGuardFailures.add(error);
 		const message = `${work} failed: ${error.message}`;
 		emitSubagentEvent({ type: "notice", level: "error", message, source: "task" });
-		if (!failResultWith(work, message, error)) reportOrphanedHistoryFailure(work, error);
+		if (!failResultWith(work, message, error) && !isHistoryFailureReported(error)) {
+			reportOrphanedHistoryFailure(work, error);
+		}
 	};
 
 	const recordExtractedToolData = (toolName: string, data: unknown): void => {
@@ -2553,11 +2560,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		},
 		settleResultGuardFailures: delivered => {
 			resultPublished = true;
-			for (const [error, work] of resultGuardFailures) {
-				if (!deliverHistoryFailure(error, () => delivered) && !isHistoryFailureReported(error)) {
-					reportOrphanedHistoryFailure(work, error);
-				}
-			}
+			for (const settle of resultGuardFailures.values()) settle(delivered);
 			resultGuardFailures.clear();
 		},
 		hasExplicitAbortReason: () =>
@@ -3899,7 +3902,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					try {
 						session.asyncJobManager.publishCompleted("task", id, { text }, { id, agentId: id, ownerId });
-						outcomeDelivered = true;
+						outcomeDelivered = session.asyncJobManager.hasDeliverySink(ownerId);
 					} catch (error) {
 						logger.warn("User-resumed subagent result delivery failed", {
 							id,
@@ -4423,10 +4426,13 @@ async function driveFollowUpTurn(
 			storeMaskSettings: session.settings,
 			storeMaskCwd: options.storeMaskCwd,
 		});
-		// The caller that awaits this turn takes its result.
-		monitor.settleResultGuardFailures(true);
+		// The caller that awaits this turn takes its result, unless the turn was cancelled: a job's cancellation stores
+		// the result where no one reads it.
+		monitor.settleResultGuardFailures(!signal?.aborted);
 		return result;
 	} finally {
+		// A turn that threw returns no result: what it would have carried goes to the sink.
+		monitor.settleResultGuardFailures(false);
 		releaseIrcWakes();
 	}
 }
@@ -5819,10 +5825,13 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		});
 		// A launch that never held its id records nothing on the agent that holds it.
 		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
-		// The caller that awaits this run takes its result.
-		monitor.settleResultGuardFailures(true);
+		// The caller that awaits this run takes its result, unless a detached run's job was cancelled: the job then only
+		// stores the result.
+		monitor.settleResultGuardFailures(!(options.detached && signal?.aborted));
 		return result;
 	} finally {
+		// A run that threw returns no result: what it would have carried goes to the sink.
+		monitor.settleResultGuardFailures(false);
 		// The result is published: messages held during the run get their own
 		// turns, unless the caller still has work to finish first.
 		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);

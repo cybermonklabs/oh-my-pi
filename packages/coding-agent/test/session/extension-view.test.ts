@@ -155,8 +155,9 @@ describe("the session manager's extension view", () => {
 		expect(reports).toEqual([{ work: expect.any(String), error: refused as SessionHistoryNotLoadedError }]);
 	});
 
-	// If this regresses, a member added later, or a getter, hands an extension a failure the ledger still reports.
-	it("releases a guard failure from every function and getter member but the load's own", async () => {
+	// If this regresses, a member added later, or a getter, hands an extension a failure the ledger still reports, or the
+	// view answers one of the ledger's core-only members.
+	it("releases a guard failure from every function and getter member but the load's own, and hides the ledger's", async () => {
 		const opened = await openFromCut(file, dir.path());
 		const sink = captureHistoryFailureSink();
 		const makeFence = opened.manager.heldHistoryNotLoaded.bind(opened.manager);
@@ -174,6 +175,7 @@ describe("the session manager's extension view", () => {
 			members.set(name, Object.getOwnPropertyDescriptor(opened.manager, name)!);
 		}
 		const unreleased: string[] = [];
+		const hidden: string[] = [];
 		try {
 			for (const [name, descriptor] of members) {
 				const isGetter = descriptor.get !== undefined;
@@ -198,22 +200,31 @@ describe("the session manager's extension view", () => {
 								},
 							},
 				);
+				let answered = true;
 				try {
 					const member = Reflect.get(view, name);
-					if (!isGetter) (member as () => unknown)();
+					answered = member !== undefined;
+					if (answered && !isGetter) (member as () => unknown)();
 				} catch (error) {
 					expect(error).toBe(fence);
 				} finally {
 					delete (opened.manager as unknown as Record<string, unknown>)[name];
 				}
 				flush();
-				if (sink.reports.some(report => report.error === fence)) unreleased.push(name);
+				if (!answered) hidden.push(name);
+				else if (sink.reports.some(report => report.error === fence)) unreleased.push(name);
 			}
 		} finally {
 			sink.restore();
 			await opened.manager.close();
 		}
 		expect(unreleased).toEqual(["loadHistory"]);
+		expect(hidden.sort()).toEqual([
+			"flushHistoryFailures",
+			"heldHistoryNotLoaded",
+			"recordExtensionHistoryFailure",
+			"reportUndeliveredHistoryFailures",
+		]);
 	});
 
 	// If this regresses, a session hands extensions a new view at each call, so an extension's cached manager and the

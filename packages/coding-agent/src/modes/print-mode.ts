@@ -24,7 +24,11 @@ import {
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
 import { isSilentAbort } from "../session/messages";
-import { deliverHistoryFailure, isHistoryGuardFailure } from "../session/session-history-error";
+import {
+	deliverHistoryFailure,
+	deliverHistoryFailureAsync,
+	isHistoryGuardFailure,
+} from "../session/session-history-error";
 import { SessionExclusiveStopError } from "../session/session-manager";
 import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../session/storage-user-warnings";
 import { flushTelemetryExport } from "../telemetry-export";
@@ -147,15 +151,25 @@ const EVENT_JSON = { probeDepth: true } as const;
 class SerialStdout {
 	#tail: Promise<void> = Promise.resolve();
 
-	writeLine(text: string): void {
-		this.#tail = this.#tail.then(() => {
-			const { promise, resolve, reject } = Promise.withResolvers<void>();
-			process.stdout.write(text, err => {
-				if (err) reject(err);
-				else resolve();
-			});
-			return promise;
-		});
+	/** Queues `text`; answers whether stdout wrote it: false for a write that fails or follows a failed one. */
+	writeLine(text: string): Promise<boolean> {
+		const written = Promise.withResolvers<boolean>();
+		this.#tail = this.#tail.then(
+			() => {
+				const { promise, resolve, reject } = Promise.withResolvers<void>();
+				process.stdout.write(text, err => {
+					written.resolve(!err);
+					if (err) reject(err);
+					else resolve();
+				});
+				return promise;
+			},
+			(error: unknown) => {
+				written.resolve(false);
+				throw error;
+			},
+		);
+		return written.promise;
 	}
 
 	/** Settles once every line written so far has drained; rejects with the first write error. */
@@ -376,10 +390,9 @@ async function runPrintModeCore(
 		else if (event.type === "agent_end") lastRunRouteStop = event.stop;
 		// In JSON mode, output all events
 		if (mode === "json") {
-			deliverHistoryFailure(event.type === "notice" ? event.cause : undefined, () => {
-				stdout.writeLine(`${stringifyDeepJson(printableEvent(event), EVENT_JSON)}\n`);
-				return true;
-			});
+			void deliverHistoryFailureAsync(event.type === "notice" ? event.cause : undefined, () =>
+				stdout.writeLine(`${stringifyDeepJson(printableEvent(event), EVENT_JSON)}\n`),
+			);
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||

@@ -293,10 +293,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 					`LLM request JSON: ${sidecarPath}`,
 					"This file persists on disk and may contain raw context/secrets — treat accordingly.",
 				);
-			await deliverHistoryFailureAsync(dumpFailure, async () => {
-				await runtime.output(lines.join("\n"));
-				return true;
-			});
+			await deliverHistoryFailureAsync(dumpFailure, async () => (await runtime.output(lines.join("\n"))) !== false);
 			return commandConsumed();
 		},
 		handleTui: async (command, runtime) => {

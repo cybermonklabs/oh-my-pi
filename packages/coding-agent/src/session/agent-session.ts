@@ -14889,7 +14889,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return "ran";
 		} catch (err) {
 			// The prompt's own route reports a fence or an ended guard: an extension error has no listener in ACP.
-			if (isHistoryGuardFailure(err)) throw err;
+			if (isHistoryGuardFailure(err)) {
+				this.sessionManager.recordExtensionHistoryFailure(err);
+				throw err;
+			}
 			this.#extensionRunner.emitError({
 				extensionPath: `command:${commandName}`,
 				event: "command",
@@ -14899,17 +14902,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	#createCommandContext(): ExtensionCommandContext {
+	/** A custom command's context; a `bundled` one (omp's own) reads the session manager itself, as built-ins do. */
+	#createCommandContext(bundled: boolean): ExtensionCommandContext {
 		if (this.#extensionRunner) {
-			return this.#extensionRunner.createCommandContext();
+			return this.#extensionRunner.createCommandContext(bundled ? "bundled" : undefined);
 		}
+		const sessionManager = bundled ? this.sessionManager : this.sessionManager.extensionView();
 
 		return {
 			ui: noOpUIContext,
 			mode: "print",
 			hasUI: false,
 			cwd: this.sessionManager.getCwd(),
-			sessionManager: this.sessionManager,
+			sessionManager,
 			modelRegistry: this.#modelRegistry,
 			isProjectTrusted: () => true,
 			// Used only when the session has no extension runner. `createAgentSession` always builds
@@ -14952,7 +14957,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return { cancelled: true };
 				}
 				if (options?.setup) {
-					await options.setup(this.sessionManager);
+					await options.setup(sessionManager);
 				}
 				return { cancelled: false };
 			},
@@ -14990,9 +14995,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Lazily create the runner-less command-context timer registry (#5664). */
 	#fallbackTimers(): ManagedTimers {
-		this.#fallbackExtensionTimers ??= new ManagedTimers((event, error) =>
-			logger.warn("Extension timer callback threw", { event, error }),
-		);
+		this.#fallbackExtensionTimers ??= new ManagedTimers((event, error, _stack, cause) => {
+			this.sessionManager.recordExtensionHistoryFailure(cause);
+			logger.warn("Extension timer callback threw", { event, error });
+		});
 		return this.#fallbackExtensionTimers;
 	}
 
@@ -15016,11 +15022,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		admission?.finish();
 
 		// Get command context from extension runner (includes session control methods)
-		const baseCtx = this.#createCommandContext();
+		const baseCtx = this.#createCommandContext(loaded.source === "bundled");
 		const ctx = {
 			...baseCtx,
-			// omp's bundled commands read under the core rule: their fences stay recorded in the ledger.
-			...(loaded.source === "bundled" ? { sessionManager: this.sessionManager } : {}),
 			get withdrawQueued() {
 				return baseCtx.withdrawQueued;
 			},
@@ -15036,7 +15040,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// If void/undefined, command handled everything
 			return result ?? "";
 		} catch (err) {
-			if (isHistoryGuardFailure(err)) throw err;
+			if (isHistoryGuardFailure(err)) {
+				this.sessionManager.recordExtensionHistoryFailure(err);
+				throw err;
+			}
 			if (this.#extensionRunner) {
 				this.#extensionRunner.emitError({
 					extensionPath: `custom-command:${commandName}`,

@@ -372,6 +372,35 @@ describe("runSubprocess guard failures its result carries", () => {
 		});
 	});
 
+	// If this regresses, a background run whose job was cancelled marks the failure its result carries as delivered,
+	// though the cancelled job only stores that result and no one reads it.
+	it.each(GUARD_FAILURES)(
+		"reports %s a cancelled detached run's result carries to the sink once",
+		async (_name, Failure) => {
+			await withSink(async sunk => {
+				const failure = new Failure("dispose the cancelled task");
+				const cancel = new AbortController();
+				const session = mockSession(() => ({
+					prompt: async () => {
+						cancel.abort(new Error("the job was cancelled"));
+						return true;
+					},
+					dispose: async () => {
+						throw failure;
+					},
+				}));
+				vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(sessionResult(session));
+				const result = await runSubprocess({
+					...baseOptions(`cancelled-detached-${Failure.name}`),
+					detached: true,
+					signal: cancel.signal,
+				});
+				expect(result.error).toContain(failure.message);
+				expect(sunk).toEqual([failure]);
+			});
+		},
+	);
+
 	// If this regresses, a failure thrown by the run's setup fails the result but stays unreported for the ledger.
 	it.each(GUARD_FAILURES)("marks %s from the run's setup as reported", async (_name, Failure) => {
 		await withSink(async sunk => {

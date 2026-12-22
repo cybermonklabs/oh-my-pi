@@ -593,7 +593,16 @@ export class SecurityCoordinator {
 		bundle.scan.error = snapshot.error;
 		bundle.scan.completedAt ??= toIsoTimestamp(this.#now);
 		await store.putBundle(bundle);
-		if (outputRoot !== undefined) await writeSecurityBundleToDirectory(outputRoot, bundle);
+		if (outputRoot === undefined) return;
+		try {
+			await writeSecurityBundleToDirectory(outputRoot, bundle);
+		} catch (error) {
+			// The store holds the failure; a run with no job manager has nothing to catch this rejection.
+			logger.warn("Security scan could not mark its published output failed", {
+				outputRoot,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 
 	async #run(

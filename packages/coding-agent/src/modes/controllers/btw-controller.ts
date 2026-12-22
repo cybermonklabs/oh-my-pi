@@ -387,8 +387,7 @@ export class BtwController {
 						if (reclaimed) {
 							if (isHistoryGuardFailure(error)) {
 								deliverHistoryFailure(error, () => {
-									this.ctx.showError(sanitizeErrorLine(error.message));
-									return true;
+									return this.ctx.showError(sanitizeErrorLine(error.message)) !== false;
 								});
 							}
 							return;
@@ -888,8 +887,7 @@ export class BtwController {
 				(!running || request.abortController.signal.aborted || !this.#isActiveRequest(request))
 			) {
 				deliverHistoryFailure(error, () => {
-					this.ctx.showError(sanitizeErrorLine(error.message));
-					return true;
+					return this.ctx.showError(sanitizeErrorLine(error.message)) !== false;
 				});
 			}
 			if (!running) return;

@@ -102,8 +102,8 @@ export class CleanseCommandController {
 					printError: (text, cause) => {
 						if (this.#active !== run && cause === undefined) return;
 						deliverHistoryFailure(cause, () => {
-							if (this.#active === run) run.panel.logError(text);
-							else this.ctx.showError(text);
+							if (this.#active !== run) return this.ctx.showError(text) !== false;
+							run.panel.logError(text);
 							return true;
 						});
 					},
@@ -120,8 +120,7 @@ export class CleanseCommandController {
 			if (this.#active !== run) {
 				if (isHistoryGuardFailure(error)) {
 					deliverHistoryFailure(error, () => {
-						this.ctx.showError(error.message);
-						return true;
+						return this.ctx.showError(error.message) !== false;
 					});
 				}
 				return;

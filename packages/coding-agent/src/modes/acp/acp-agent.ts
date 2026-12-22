@@ -1551,7 +1551,9 @@ export class AcpAgent implements Agent {
 	#slashCommandHost(record: ManagedSessionRecord, clientHasSession: () => boolean = () => true): SlashCommandHost {
 		return {
 			output: async output => {
-				if (clientHasSession()) await this.#emitCommandOutput(record, output);
+				if (!clientHasSession()) return false;
+				await this.#emitCommandOutput(record, output);
+				return true;
 			},
 			refreshCommands: async () => {
 				if (clientHasSession()) await this.#emitAvailableCommandsUpdate(record);

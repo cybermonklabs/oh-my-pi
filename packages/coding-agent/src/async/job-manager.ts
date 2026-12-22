@@ -356,6 +356,8 @@ export interface AsyncJobManagerApi {
 		result: AsyncJobRunResult,
 		options: { id?: string; ownerId?: string; agentId?: string },
 	): string;
+	/** Whether a delivery for `ownerId` has a sink now: one with none is dead-lettered. */
+	hasDeliverySink(ownerId: string | undefined): boolean;
 	/**
 	 * Cancel one running job, aborting it with `reason`; a filter whose owner does not
 	 * match reads as not-found.
@@ -1464,6 +1466,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#deliveries.shift();
 			void this.#deliverDelivery(delivery);
 		}
+	}
+
+	/** Whether a delivery for `ownerId` has a sink now ({@link #resolveDeliverySink}): one with none is dead-lettered. */
+	hasDeliverySink(ownerId: string | undefined): boolean {
+		return this.#resolveDeliverySink(ownerId) !== undefined;
 	}
 
 	/**

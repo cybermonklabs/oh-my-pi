@@ -155,4 +155,71 @@ describe("a fence a read answers by loading the older history", () => {
 			sink.restore();
 		}
 	});
+
+	/**
+	 * Reads past the cut through `read` on a manager whose loads leave the older history unread, as a session switch
+	 * during the load to another session read from its newest compaction on leaves it: the retry meets a newer fence.
+	 * The second load rejects. Answers every fence the reads met and the read's outcome.
+	 */
+	async function readAcrossASwitch(opened: OpenedFromCut, through: "withHistory" | "withHistoryAsync") {
+		const fences: SessionHistoryNotLoadedError[] = [];
+		const loadFailure = new Error("the switched-to session's older entries cannot be read");
+		let loads = 0;
+		spyOn(opened.manager, "loadHistory").mockImplementation(async () => {
+			if (++loads > 1) throw loadFailure;
+		});
+		const readEntries = () => {
+			try {
+				return opened.manager.getEntries().length;
+			} catch (error) {
+				if (error instanceof SessionHistoryNotLoadedError) fences.push(error);
+				throw error;
+			}
+		};
+		const read =
+			through === "withHistory"
+				? opened.manager.withHistory(readEntries)
+				: opened.manager.withHistoryAsync(async () => readEntries());
+		const outcome = await read.then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		return { fences, outcome, loadFailure };
+	}
+
+	// If this regresses, a read whose retry after a session switch meets the other session's fence reports both fences:
+	// the first one's read is the same read, whose outcome the second carries.
+	it("reports only the newer fence where a withHistory retry after a switch meets it", async () => {
+		const sink = captureSink();
+		const opened = await openFromCut(file, dir.path());
+		try {
+			const { fences, outcome } = await readAcrossASwitch(opened, "withHistory");
+			expect(fences).toHaveLength(2);
+			expect(outcome).toBe(fences[1]);
+			opened.manager.reportUndeliveredHistoryFailures();
+			await macrotask();
+			expect(sink.reports).toEqual([{ work: expect.stringContaining(LABELS.fence), error: fences[1] }]);
+		} finally {
+			await opened.manager.close();
+			sink.restore();
+		}
+	});
+
+	// If this regresses, a withHistoryAsync read whose retry after a switch meets the other session's fence, whose load
+	// then fails, reports both fences for one failed read.
+	it("reports only the newer fence where a withHistoryAsync retry after a switch meets it and its load fails", async () => {
+		const sink = captureSink();
+		const opened = await openFromCut(file, dir.path());
+		try {
+			const { fences, outcome, loadFailure } = await readAcrossASwitch(opened, "withHistoryAsync");
+			expect(fences).toHaveLength(2);
+			expect(outcome).toBe(loadFailure);
+			opened.manager.reportUndeliveredHistoryFailures();
+			await macrotask();
+			expect(sink.reports).toEqual([{ work: expect.stringContaining(LABELS.fence), error: fences[1] }]);
+		} finally {
+			await opened.manager.close();
+			sink.restore();
+		}
+	});
 });

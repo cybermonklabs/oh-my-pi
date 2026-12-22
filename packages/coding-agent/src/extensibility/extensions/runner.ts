@@ -306,6 +306,9 @@ function createHandlerUIContext(
 /** What an extension registers and is handed a context for: its command, shortcut or tool. */
 type ContextOwnerItem = RegisteredCommand | ExtensionShortcut | RegisteredTool;
 
+/** Who a context is handed to: an extension, an item it registered, or a custom command omp bundles (`"bundled"`). */
+type ContextOwner = Extension | ContextOwnerItem | "bundled";
+
 function isExtension(owner: Extension | ContextOwnerItem): owner is Extension {
 	return "handlers" in owner;
 }
@@ -727,9 +730,10 @@ export class ExtensionRunner {
 	 * whole session (issue #5664). Handles are `unref`'d and every outstanding
 	 * timer is cleared on session teardown via {@link clearManagedTimers}.
 	 */
-	#managedTimers = new ManagedTimers((event, error, stack) =>
-		this.emitError({ extensionPath: "<timer>", event, error, stack }),
-	);
+	#managedTimers = new ManagedTimers((event, error, stack, cause) => {
+		this.recordExtensionFailure(cause);
+		this.emitError({ extensionPath: "<timer>", event, error, stack });
+	});
 	/**
 	 * Disposers for the trampolines installed via {@link addFileWriteFallback} and
 	 * {@link addFileDeleteFallback} — one per extension per seam it registered for.
@@ -1260,9 +1264,9 @@ export class ExtensionRunner {
 	 *
 	 * One trampoline per extension per seam, not per handler: the list is walked
 	 * at mutation time so a handler this extension adds later still takes effect,
-	 * and `createContext()` takes no extension argument, so within one invocation
-	 * a single context is all any of this extension's handlers would have
-	 * received anyway.
+	 * and every handler of one extension gets the same context (its owner is the
+	 * extension), so within one invocation a single context is all any of this
+	 * extension's handlers would have received anyway.
 	 *
 	 * The context is built PER INVOCATION rather than captured here, matching
 	 * every other dispatch site. `createContext()` materializes `cwd` and
@@ -1289,6 +1293,7 @@ export class ExtensionRunner {
 						try {
 							if (await handler(req, ctx)) return true;
 						} catch (error) {
+							this.recordExtensionFailure(error);
 							logger.warn("Extension file write fallback handler threw; trying next handler", {
 								extension: ext.path,
 								error: error instanceof Error ? error.message : String(error),
@@ -1308,6 +1313,7 @@ export class ExtensionRunner {
 						try {
 							if (await handler(req, ctx)) return true;
 						} catch (error) {
+							this.recordExtensionFailure(error);
 							logger.warn("Extension file delete fallback handler threw; trying next handler", {
 								extension: ext.path,
 								error: error instanceof Error ? error.message : String(error),
@@ -1756,10 +1762,12 @@ export class ExtensionRunner {
 							const presentation = readTranscriptPresentation(answer);
 							if (presentation !== null) return presentation;
 							// An async presenter: nothing awaits its Promise, so a rejection must not go unhandled.
-							if (answer instanceof Promise) answer.catch(() => {});
+							if (answer instanceof Promise)
+								answer.catch((error: unknown) => this.recordExtensionFailure(error));
 							if (!reported)
 								report({ error: `Unknown transcript presentation ${Bun.inspect(answer, { depth: 1 })}` });
 						} catch (error) {
+							this.recordExtensionFailure(error);
 							if (!reported) {
 								report(
 									error instanceof Error
@@ -1829,6 +1837,7 @@ export class ExtensionRunner {
 			try {
 				await this.runScoped(() => handler(event, ctx));
 			} catch (error) {
+				this.recordExtensionFailure(error);
 				const message = error instanceof Error ? error.message : String(error);
 				logger.warn("link_activate handler failed", { extensionPath: owner.path, url, error: message });
 				this.emitError({
@@ -1902,8 +1911,8 @@ export class ExtensionRunner {
 	 * `agent` replaces this runner's identity as `ctx.agent` for work done on behalf of another
 	 * agent that shares the runner (the advisor's toolset, see `ExtensionToolWrapper`).
 	 *
-	 * `owner` is the extension, or the command, shortcut or tool one registered, that the context is handed to: it
-	 * picks the session manager the context holds ({@link #sessionManagerFor}).
+	 * `owner` is the extension, or the command, shortcut or tool one registered, or the bundled custom command, that the
+	 * context is handed to: it picks the session manager the context holds ({@link #sessionManagerFor}).
 	 */
 	createContext(
 		model?: Model,
@@ -1917,7 +1926,7 @@ export class ExtensionRunner {
 			toolCallId?: string;
 		},
 		agent: ExtensionAgentIdentity = this.agent,
-		owner?: Extension | ContextOwnerItem,
+		owner?: ContextOwner,
 	): ExtensionContext {
 		// A context made for no particular model reads the route serving the session the runner serves.
 		const getModel = model ? () => model : () => this.#cooldowns().current?.() ?? this.#getModel();
@@ -2017,13 +2026,29 @@ export class ExtensionRunner {
 	}
 
 	/**
-	 * The session manager a context handed to `owner` holds. omp's built-in extensions read the manager itself, so a
-	 * history-guard failure their read meets stays in its ledger as a core read's does. Any other extension reads the
+	 * Whether `owner` reads the session manager itself: omp's built-in extensions and its bundled custom commands, so
+	 * a history-guard failure their read meets stays in its ledger as a core read's does. Any other extension reads the
 	 * manager's extension view, which leaves a guard failure to the extension's own catch.
 	 */
-	#sessionManagerFor(owner: Extension | ContextOwnerItem | undefined): ReadonlySessionManager {
+	#readsManagerItself(owner: ContextOwner | undefined): boolean {
+		if (owner === "bundled") return true;
 		const extension = owner === undefined || isExtension(owner) ? owner : this.#extensionOf(owner);
-		return extension?.builtIn ? this.sessionManager : this.sessionManager.extensionView();
+		return extension?.builtIn === true;
+	}
+
+	/** The session manager a context handed to `owner` holds ({@link #readsManagerItself}). */
+	#sessionManagerFor(owner: ContextOwner | undefined): ReadonlySessionManager {
+		return this.#readsManagerItself(owner) ? this.sessionManager : this.sessionManager.extensionView();
+	}
+
+	/** `options` with its `setup` handed the new session's manager as `owner` reads it ({@link #readsManagerItself}). */
+	#ownedSetup<Options extends { setup?: (sessionManager: SessionManager) => Promise<void> }>(
+		owner: ContextOwner | undefined,
+		options: Options | undefined,
+	): Options | undefined {
+		const setup = options?.setup;
+		if (!setup || this.#readsManagerItself(owner)) return options;
+		return { ...options, setup: (sessionManager: SessionManager) => setup(sessionManager.extensionView()) };
 	}
 
 	/** The extension of this runner that registered `item`. */
@@ -2033,6 +2058,14 @@ export class ExtensionRunner {
 			return false;
 		};
 		return this.extensions.find(ext => holds(ext.commands) || holds(ext.shortcuts) || holds(ext.tools));
+	}
+
+	/**
+	 * Records `error` in the session manager's ledger again where it is a guard failure an extension let escape into
+	 * this catch: the extension view released it as it left the manager ({@link SessionManager.extensionView}).
+	 */
+	recordExtensionFailure(error: unknown): void {
+		this.sessionManager.recordExtensionHistoryFailure(error);
 	}
 
 	/**
@@ -2062,7 +2095,7 @@ export class ExtensionRunner {
 		for (const dispose of this.#fileFallbackDisposers.splice(0)) dispose();
 	}
 
-	createCommandContext(owner?: RegisteredCommand | ExtensionShortcut): ExtensionCommandContext {
+	createCommandContext(owner?: RegisteredCommand | ExtensionShortcut | "bundled"): ExtensionCommandContext {
 		const runner = this;
 		return {
 			...this.createContext(undefined, undefined, undefined, owner),
@@ -2072,7 +2105,7 @@ export class ExtensionRunner {
 			},
 			getContextUsage: () => this.#getContextUsageFn(),
 			waitForIdle: () => this.#waitForIdleFn(),
-			newSession: options => this.#newSessionHandler(options),
+			newSession: options => this.#newSessionHandler(this.#ownedSetup(owner, options)),
 			branch: entryId => this.#branchHandler(entryId),
 			navigateTree: (targetId, options) => this.#navigateTreeHandler(targetId, options),
 			switchSession: sessionPath => this.#switchSessionHandler(sessionPath),
@@ -2215,6 +2248,7 @@ export class ExtensionRunner {
 			return onFailure?.("timeout", error);
 		}
 		if (handlerFailure) {
+			this.recordExtensionFailure(handlerFailure.error);
 			const message =
 				handlerFailure.error instanceof Error ? handlerFailure.error.message : String(handlerFailure.error);
 			const stack = handlerFailure.error instanceof Error ? handlerFailure.error.stack : undefined;

@@ -281,8 +281,7 @@ export class TanCommandController {
 							if (!clone) return;
 							observeHistoryFailure(clone.abort(), "Aborting the /tan clone", error => {
 								deliverHistoryFailure(error, () => {
-									this.ctx.showError(`Aborting the /tan clone failed: ${error.message}`);
-									return true;
+									return this.ctx.showError(`Aborting the /tan clone failed: ${error.message}`) !== false;
 								});
 							});
 						};

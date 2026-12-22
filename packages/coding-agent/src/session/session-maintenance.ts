@@ -146,6 +146,7 @@ import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from
 import {
 	answerHistoryFence,
 	answerHistoryFenceAsync,
+	type FenceAnswerOwner,
 	holdHistoryFence,
 	isHistoryGuardFailure,
 	SessionHistoryNotLoadedError,
@@ -775,37 +776,61 @@ function mayHoldArchive(message: CompactionSummaryMessage): boolean {
 }
 
 /**
- * The fences a check met whose caller decided nothing on them and left the decision to a later pass of the same check
- * (a speculation that does not start, a probe that reads closed). Each is held ({@link holdHistoryFence}) until the
- * pass starts its read of the history ({@link read}), and from then pending ({@link answerHistoryFenceAsync}) until
- * that read answers, or stops being pending, for the next flush to report, where that read fails. A later read of the
- * check that answers without a load answers the held fences too.
+ * The fence a check met whose caller decided nothing on it and left the decision to a later pass of the same check (a
+ * speculation that does not start, a probe that reads closed). It is held ({@link holdHistoryFence}) until a pass
+ * starts its read of the history ({@link read}), and from then in flight ({@link answerHistoryFenceAsync}) until that
+ * pass answers or fails. A later read of the check that answers without a load answers the held fence too. One fence
+ * is held at a time: a newer fence of the check stands for the one before it, which it answers.
  */
 class DeferredFences {
-	readonly #held: Array<{ fence: SessionHistoryNotLoadedError; release: () => void }> = [];
-	readonly #reading: PromiseWithResolvers<void>[] = [];
+	#held: { fence: SessionHistoryNotLoadedError; release: () => void } | undefined;
 
 	defer(fence: SessionHistoryNotLoadedError): void {
-		this.#held.push({ fence, release: holdHistoryFence(fence) });
+		const older = this.#held;
+		this.#held = { fence, release: holdHistoryFence(fence) };
+		if (older) answerHistoryFence(older.fence, older.release);
 	}
 
-	/** The pass starts its read of the history: each held fence's answer is in flight until {@link answer}. */
-	read(): void {
-		for (const { fence, release } of this.#held.splice(0)) {
-			const answered = Promise.withResolvers<void>();
-			this.#reading.push(answered);
-			void answerHistoryFenceAsync(fence, () => answered.promise).catch(() => {});
-			release();
+	/**
+	 * A pass starts its read of the history: it takes the held fence, whose answer is in flight until the pass settles.
+	 * `pass`, a pass already reading, takes it in addition to what it took before.
+	 */
+	read(owner: FenceAnswerOwner, pass = new FencePass(owner)): FencePass {
+		const held = this.#held;
+		this.#held = undefined;
+		if (held) {
+			pass.take(held.fence);
+			held.release();
 		}
+		return pass;
+	}
+
+	/** A read of the check answered: the held fence is answered. */
+	answer(): void {
+		const held = this.#held;
+		this.#held = undefined;
+		if (held) answerHistoryFence(held.fence, held.release);
+	}
+}
+
+/** The fences one pass of a check took ({@link DeferredFences.read}), answered or failed by that pass alone. */
+class FencePass {
+	readonly #readings: PromiseWithResolvers<void>[] = [];
+
+	constructor(readonly owner: FenceAnswerOwner) {}
+
+	take(fence: SessionHistoryNotLoadedError): void {
+		const answered = Promise.withResolvers<void>();
+		this.#readings.push(answered);
+		void answerHistoryFenceAsync(fence, () => answered.promise, this.owner).catch(() => {});
 	}
 
 	answer(): void {
-		for (const { fence, release } of this.#held.splice(0)) answerHistoryFence(fence, release);
-		for (const reading of this.#reading.splice(0)) reading.resolve();
+		for (const reading of this.#readings.splice(0)) reading.resolve();
 	}
 
 	fail(error: unknown): void {
-		for (const reading of this.#reading.splice(0)) reading.reject(error);
+		for (const reading of this.#readings.splice(0)) reading.reject(error);
 	}
 }
 
@@ -948,22 +973,29 @@ export class SessionMaintenance {
 	 */
 	#requiresVisibleCompaction(): boolean | Promise<boolean> {
 		const required = this.#visibleCompactionRequiredNow();
-		return typeof required === "boolean" ? required : this.#requiresVisibleCompactionAfterHistory();
+		return typeof required === "boolean" ? required : this.#requiresVisibleCompactionAfterHistory("maintenance");
 	}
 
-	/** Reads the entries before the cut and asks the visible-only requirement again, as a full open asks it. */
-	async #requiresVisibleCompactionAfterHistory(): Promise<boolean> {
-		// A switch to another session during a read leaves that session's entries before its cut to read.
-		for (;;) {
-			try {
-				this.#visibleChecks.read();
+	/**
+	 * Reads the entries before the cut and asks the visible-only requirement again, as a full open asks it. `owner` is
+	 * who awaits the answer: a manual compaction's caller, or the maintenance pass alone.
+	 */
+	async #requiresVisibleCompactionAfterHistory(owner: FenceAnswerOwner): Promise<boolean> {
+		let pass: FencePass | undefined;
+		try {
+			// A switch to another session during a read leaves that session's entries before its cut to read.
+			for (;;) {
+				pass = this.#visibleChecks.read(owner, pass);
 				await this.#host.sessionManager.loadHistory(VISIBLE_COMPACTION_CHECK);
-			} catch (error) {
-				this.#visibleChecks.fail(error);
-				throw error;
+				const required = this.#visibleCompactionRequiredNow();
+				if (typeof required === "boolean") {
+					pass.answer();
+					return required;
+				}
 			}
-			const required = this.#visibleCompactionRequiredNow();
-			if (typeof required === "boolean") return required;
+		} catch (error) {
+			pass?.fail(error);
+			throw error;
 		}
 	}
 
@@ -1884,7 +1916,7 @@ export class SessionMaintenance {
 			// A read at the call that met the fence is answered here, before the abort below can clear an unaccepted
 			// replacement.
 			if (visibleOnly instanceof SessionHistoryNotLoadedError) {
-				visibleOnly = await this.#requiresVisibleCompactionAfterHistory();
+				visibleOnly = await this.#requiresVisibleCompactionAfterHistory("caller");
 			}
 			if (ownsCompactionController) {
 				// A manual compaction aborts the live turn, tool loop included. Without a
@@ -3334,26 +3366,33 @@ export class SessionMaintenance {
 		this.#armedClaimAbortController?.abort();
 		const controller = new AbortController();
 		this.#armedClaimAbortController = controller;
+		const pass = this.#armedChecks.read("maintenance");
 		try {
-			this.#armedChecks.read();
-			await manager.loadHistory(ARMED_SPECULATION_CHECK);
+			try {
+				await manager.loadHistory(ARMED_SPECULATION_CHECK);
+			} finally {
+				if (this.#armedClaimAbortController === controller) this.#armedClaimAbortController = undefined;
+			}
+			if (
+				controller.signal.aborted ||
+				this.#host.sessionManager !== manager ||
+				manager.getSessionId() !== sessionId
+			) {
+				// The pass applies nothing, as a full open's aborted pass would not.
+				pass.answer();
+				logger.debug("Armed speculative compaction dropped: the pass was aborted while it read the history", {
+					method: armed.method,
+					snapshotLeafId: armed.snapshotLeafId,
+				});
+				return "aborted";
+			}
+			const valid = this.#armedSpeculationValid(armed, settings, triggerContextTokens, pendingContextTokens);
+			pass.answer();
+			return valid === true ? armed : this.#discardArmedSpeculation(armed);
 		} catch (error) {
-			this.#armedChecks.fail(error);
+			pass.fail(error);
 			throw error;
-		} finally {
-			if (this.#armedClaimAbortController === controller) this.#armedClaimAbortController = undefined;
 		}
-		if (controller.signal.aborted || this.#host.sessionManager !== manager || manager.getSessionId() !== sessionId) {
-			// The pass applies nothing, as a full open's aborted pass would not.
-			this.#armedChecks.answer();
-			logger.debug("Armed speculative compaction dropped: the pass was aborted while it read the history", {
-				method: armed.method,
-				snapshotLeafId: armed.snapshotLeafId,
-			});
-			return "aborted";
-		}
-		const valid = this.#armedSpeculationValid(armed, settings, triggerContextTokens, pendingContextTokens);
-		return valid === true ? armed : this.#discardArmedSpeculation(armed);
 	}
 
 	#discardArmedSpeculation(armed: ArmedSpeculation): undefined {

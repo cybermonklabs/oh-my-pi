@@ -73,8 +73,7 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 			} catch (error) {
 				if (isHistoryGuardFailure(error)) {
 					deliverHistoryFailure(error, () => {
-						ctx.showError(error.message);
-						return true;
+						return ctx.showError(error.message) !== false;
 					});
 				}
 				throw error;

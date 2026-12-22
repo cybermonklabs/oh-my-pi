@@ -48,7 +48,13 @@ export * from "./session/redis-session-storage";
 export * from "./session/session-context";
 export * from "./session/session-dump-format";
 export * from "./session/session-entries";
-export * from "./session/session-history-error";
+// The ledger's states are core-only: extensions see the errors and the guard test.
+export {
+	type HistoryGuardFailure,
+	HistoryGuardRevokedError,
+	isHistoryGuardFailure,
+	SessionHistoryNotLoadedError,
+} from "./session/session-history-error";
 export * from "./session/session-listing";
 export * from "./session/session-loader";
 export * from "./session/session-manager";

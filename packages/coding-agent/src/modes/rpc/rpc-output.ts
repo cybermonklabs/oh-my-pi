@@ -49,8 +49,12 @@ export class RpcOutputWriter {
 		process.once("exit", this.#onExit);
 	}
 
-	write(frames: Iterable<string>): void {
-		if (this.#failure || this.#closing) return;
+	/**
+	 * Writes or spools `frames`. Answers whether the writer took them: false once it failed or began closing, or when
+	 * the write itself fails (the writer then fails).
+	 */
+	write(frames: Iterable<string>): boolean {
+		if (this.#failure || this.#closing) return false;
 		try {
 			for (const line of frames) {
 				if (this.#pumping || this.#spool || this.#queuedBytes >= this.memoryBacklogBytes) this.#append(line);
@@ -58,7 +62,9 @@ export class RpcOutputWriter {
 			}
 		} catch (error) {
 			this.#fail(error);
+			return false;
 		}
+		return this.#failure === undefined;
 	}
 
 	async close(): Promise<void> {
