@@ -968,6 +968,45 @@ describe("extension transcript presenters", () => {
 		expectText(buffer(), ["First reply."], ["MSG-ROW"]);
 	});
 
+	it("replays the scrollback once when turning presenters off redraws a compact card and message in it", async () => {
+		// Regression guard: the opt-in flip redrawing only the blocks still on screen, so the compact rows
+		// of a tool card and a custom message already in terminal history stayed there.
+		await installExtensions(
+			presenter(block =>
+				block.type === "toolCall"
+					? { compact: { label: `ROW-${block.id}` } }
+					: block.type === "message" && block.message.role === "custom"
+						? { compact: { label: "MSG-ROW" } }
+						: undefined,
+			),
+		);
+		pushIntoScrollback(() => {
+			appendToolCall("call1", 10);
+			appendCustom("advisor", { notes: [] }, 12);
+		});
+		await startRendered();
+		await term.waitFor(
+			() =>
+				screen().includes("Filler paragraph 19.") && buffer().includes("ROW-call1") && buffer().includes("MSG-ROW"),
+		);
+
+		const resets = replays();
+		cfgExtensionTranscriptPresenters.set(mode.settings, false);
+		const cleared = await term
+			.waitFor(() => !buffer().includes("ROW-call1") && !buffer().includes("MSG-ROW"), 2000)
+			.then(
+				() => true,
+				() => false,
+			);
+		await term.settle();
+		const kept = ["First reply.", "OUTPUT-call1", "Filler paragraph 0."];
+		expect({
+			cleared,
+			replays: resets.mock.calls.length,
+			shown: kept.filter(text => buffer().includes(text)),
+		}).toEqual({ cleared: true, replays: 1, shown: kept });
+	});
+
 	it("draws a compact `!` run's command without its control sequences", async () => {
 		// Regression guard: omp's own compact head writing a recorded command's escape sequences
 		// (a terminal title, a bell) straight to the terminal.

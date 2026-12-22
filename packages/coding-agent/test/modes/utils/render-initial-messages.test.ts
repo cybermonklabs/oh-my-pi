@@ -22,6 +22,7 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ZERO_USAGE } from "../../helpers/agent-session-9";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
+import { blockText, transcriptText } from "../../helpers/transcript-text";
 
 const restoreTheme = currentTheme();
 
@@ -319,6 +320,244 @@ describe("UiHelpers.renderInitialMessages — responsiveness", () => {
 		await harness.helpers.renderInitialMessages();
 		expect(harness.transcriptSpy).toHaveBeenCalledTimes(passes);
 		expect(harness.ctx.initialChatRendered).toBeTrue();
+	});
+});
+
+describe("UiHelpers.renderInitialMessages — incremental replay", () => {
+	/** Every block's rows (no viewport cuts the top off) after the synchronous rebuild of `messages`. */
+	function synchronousText(messages: AgentMessage[]): string {
+		const harness = makeRenderCtx(transcriptWith(messages));
+		harness.helpers.renderSessionContext(transcriptWith(messages));
+		return transcriptText(harness.ctx.shell);
+	}
+
+	it("draws a tool result that lands 1,000 blocks after its call as the synchronous rebuild does", async () => {
+		const history: AgentMessage[] = [
+			assistant([
+				{ type: "text", text: "CALL" },
+				{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "sleep 60" } },
+			]),
+			...Array.from(
+				{ length: 1000 },
+				(_, index) =>
+					({
+						role: "custom",
+						customType: "review-notice",
+						display: true,
+						content: `NOTICE${index}`,
+						timestamp: 0,
+					}) as AgentMessage,
+			),
+			toolResult("call-1", "bash", "RESULT_MARKER"),
+		];
+		const text = transcriptText((await rendered(history)).ctx.shell);
+		expect({ results: count(text, "RESULT_MARKER"), asSynchronous: text === synchronousText(history) }).toEqual({
+			results: 1,
+			asSynchronous: true,
+		});
+	});
+
+	it("draws a read group that spans many replay chunks as one group, as the synchronous rebuild does", async () => {
+		const history = Array.from({ length: 300 }, (_, index) => [
+			toolCall(`read-${index}`, "read", { path: `/work/FILE${index}.ts` }),
+			toolResult(`read-${index}`, "read", `result ${index}`),
+		]).flat();
+		const harness = await rendered(history);
+		const text = transcriptText(harness.ctx.shell);
+		const groups = harness.ctx.shell.transcript.blocks().filter(block => {
+			const entry = harness.ctx.transcriptEntry(block);
+			return entry?.kind === "tool" && entry.tool.group !== undefined;
+		});
+		expect({ groups: groups.length, asSynchronous: text === synchronousText(history) }).toEqual({
+			groups: 1,
+			asSynchronous: true,
+		});
+	});
+
+	it("collapses an unbilled wait that found every job running into the next one across a replay chunk", async () => {
+		// Only the message-count bound ends a chunk, so the first boundary lands between the two polls.
+		spyOn(performance, "now").mockReturnValue(0);
+		const poll = (id: string): AgentMessage[] => [
+			toolCall(id, "wait", {}),
+			toolResult(id, "wait", "", {
+				details: {
+					op: "wait",
+					jobs: ["j0", "j1"].map(job => ({
+						id: job,
+						type: "task",
+						status: "running",
+						label: job,
+						durationMs: 1000,
+					})),
+				},
+			}),
+		];
+		const harness = makeRenderCtx(
+			transcriptWith([
+				...users("filler ", 30),
+				...poll("wait-1"),
+				...poll("wait-2"),
+				{ role: "user", content: "HISTORY-END", timestamp: 40 },
+			]),
+		);
+		const polls = () => count(transcriptText(harness.ctx.shell), "waiting on");
+		const boundaries: number[] = [];
+		const renderIncrementally = harness.ctx.renderSessionContextIncrementally;
+		harness.ctx.renderSessionContextIncrementally = (context, options) =>
+			renderIncrementally(context, options, () => boundaries.push(polls()));
+
+		await harness.helpers.renderInitialMessages();
+
+		expect({
+			split: boundaries[0],
+			polls: polls(),
+			end: transcriptText(harness.ctx.shell).includes("HISTORY-END"),
+		}).toEqual({ split: 1, polls: 1, end: true });
+	});
+
+	it("keeps a reply's reaction on its prompt past 255 notices, as the synchronous rebuild does", async () => {
+		const history: AgentMessage[] = [
+			{ role: "user", content: "REACTION-TARGET", timestamp: 0 },
+			...Array.from(
+				{ length: 255 },
+				(_, index) =>
+					({
+						role: "custom",
+						customType: "review-notice",
+						display: true,
+						content: `NOTICE${index}`,
+						timestamp: 0,
+					}) as AgentMessage,
+			),
+			assistant([{ type: "text", text: "👍 REACTION-ANSWER" }], { timestamp: 1 }),
+		];
+		const harness = await rendered(history);
+		const blocks = harness.ctx.shell.transcript.blocks().map(block => blockText(block));
+		expect({
+			prompt: blocks.find(text => text.includes("REACTION-TARGET"))?.includes("👍"),
+			reply: blocks.find(text => text.includes("REACTION-ANSWER"))?.includes("👍"),
+			asSynchronous: transcriptText(harness.ctx.shell) === synchronousText(history),
+		}).toEqual({ prompt: true, reply: false, asSynchronous: true });
+	});
+
+	it("draws the messages before a context reset only when the full transcript is selected", async () => {
+		const session = SessionManager.inMemory();
+		for (const index of [0, 1, 2]) {
+			session.appendMessage({ role: "user", content: `BEFORE-CLEAR-${index}`, timestamp: index });
+		}
+		session.appendResetBoundary();
+		session.appendMessage({ role: "user", content: "AFTER-CLEAR", timestamp: 3 });
+		const drawn: Record<string, string[]> = {};
+		for (const collapse of [false, true]) {
+			resetSettingsForTest();
+			await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": collapse } });
+			const harness = makeRenderCtx(transcriptWith());
+			harness.transcriptSpy.mockImplementation(options =>
+				session.buildSessionContext({
+					transcript: true,
+					collapseCompactedHistory: options?.collapseCompactedHistory,
+				}),
+			);
+			await harness.helpers.renderInitialMessages();
+			drawn[collapse ? "collapsed" : "full"] =
+				transcriptText(harness.ctx.shell).match(/(?:BEFORE|AFTER)-CLEAR(?:-\d)?/g) ?? [];
+		}
+		expect(drawn).toEqual({
+			full: ["BEFORE-CLEAR-0", "BEFORE-CLEAR-1", "BEFORE-CLEAR-2", "AFTER-CLEAR"],
+			collapsed: ["AFTER-CLEAR"],
+		});
+	});
+
+	it("keeps a reply's reaction on the prompt before it when a replay chunk boundary separates them", async () => {
+		// Only the message-count bound ends a chunk, so the first boundary lands right after the prompt.
+		spyOn(performance, "now").mockReturnValue(0);
+		const harness = makeRenderCtx(
+			transcriptWith([
+				...users("question ", 31),
+				{ role: "user", content: "REACTION-TARGET", timestamp: 31 },
+				assistant([{ type: "text", text: "👍 REACTION-ANSWER" }], { timestamp: 32 }),
+			]),
+		);
+		const boundaries: string[] = [];
+		const renderIncrementally = harness.ctx.renderSessionContextIncrementally;
+		harness.ctx.renderSessionContextIncrementally = (context, options) =>
+			renderIncrementally(context, options, () => boundaries.push(transcriptText(harness.ctx.shell)));
+
+		await harness.helpers.renderInitialMessages();
+
+		const split = boundaries.some(text => text.includes("REACTION-TARGET") && !text.includes("REACTION-ANSWER"));
+		const blocks = harness.ctx.shell.transcript.blocks().map(block => blockText(block));
+		expect({
+			split,
+			prompt: blocks.find(text => text.includes("REACTION-TARGET"))?.includes("👍"),
+			reply: blocks.find(text => text.includes("REACTION-ANSWER"))?.includes("👍"),
+		}).toEqual({ split: true, prompt: true, reply: false });
+	});
+
+	it("keeps a reply's reaction on its prompt in the full transcript when a compaction keeps only the reply", async () => {
+		const session = SessionManager.inMemory();
+		session.appendMessage({ role: "user", content: "PROMPT-SPLIT", timestamp: 1 });
+		const reply = session.appendMessage(assistant([{ type: "text", text: "👍 ANSWER-SPLIT" }], { timestamp: 2 }));
+		session.appendCompaction("summary", undefined, reply, 100);
+		session.appendMessage({ role: "user", content: "AFTER-SPLIT", timestamp: 3 });
+		const harness = makeRenderCtx(session.buildSessionContext({ transcript: true }));
+
+		await harness.helpers.renderInitialMessages();
+
+		const blocks = harness.ctx.shell.transcript.blocks().map(block => blockText(block));
+		const at = (marker: string) => blocks.findIndex(text => text.includes(marker));
+		expect({
+			prompt: blocks[at("PROMPT-SPLIT")]?.includes("👍"),
+			reply: blocks[at("ANSWER-SPLIT")]?.includes("👍"),
+			inOrder:
+				at("PROMPT-SPLIT") >= 0 &&
+				at("PROMPT-SPLIT") < at("ANSWER-SPLIT") &&
+				at("ANSWER-SPLIT") < at("AFTER-SPLIT"),
+		}).toEqual({ prompt: true, reply: false, inOrder: true });
+	});
+
+	it("disposes the image replies of a transcript a replay replaces, and those a superseded replay staged", async () => {
+		const imageReplies = (prefix: string): AgentMessage[] =>
+			Array.from({ length: 3 }, (_, index) =>
+				assistant([pngImage, { type: "text", text: `${prefix}-${index}` }], { timestamp: index }),
+			);
+		let current = transcriptWith(imageReplies("OLD"));
+		const harness = makeRenderCtx(current);
+		harness.transcriptSpy.mockImplementation(() => current);
+		await harness.helpers.renderInitialMessages();
+		const shown = harness.ctx.shell.transcript.blocks().filter(block => blockText(block).includes(IMAGE_LABEL));
+
+		// Superseded only once built: its image blocks then sit in no shown list, so only the abort can release them.
+		const built = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		const renderIncrementally = harness.ctx.renderSessionContextIncrementally;
+		harness.ctx.renderSessionContextIncrementally = async (context, options) => {
+			harness.ctx.renderSessionContextIncrementally = renderIncrementally;
+			await renderIncrementally(context, options);
+			built.resolve();
+			await proceed.promise;
+		};
+		current = transcriptWith(imageReplies("STAGED"));
+		const superseded = harness.helpers.renderInitialMessages();
+		await built.promise;
+		const staged = harness.ctx.shell.transcript.blocks().filter(block => blockText(block).includes(IMAGE_LABEL));
+		current = transcriptWith(imageReplies("NEW"));
+		const latest = harness.helpers.renderInitialMessages();
+		proceed.resolve();
+		await Promise.all([superseded, latest]);
+
+		const text = transcriptText(harness.ctx.shell);
+		expect({
+			shown: shown.map(block => block.node.disposed),
+			staged: staged.map(block => block.node.disposed),
+			images: count(text, IMAGE_LABEL),
+			drawn: text.match(/(?:OLD|STAGED|NEW)-\d/g),
+		}).toEqual({
+			shown: [true, true, true],
+			staged: [true, true, true],
+			images: 3,
+			drawn: ["NEW-0", "NEW-1", "NEW-2"],
+		});
 	});
 });
 

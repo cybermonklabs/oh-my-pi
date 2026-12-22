@@ -337,6 +337,74 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 		expect(toolEntries()).toHaveLength(1);
 	});
 
+	it("keeps a returned background task's latest frame across a mid-stream rebuild and fills its card with later ones", async () => {
+		const args = { tasks: [{ name: "Bg", agent: "task", task: "background work" }] };
+		const task = call("task", args);
+		const details = (state: "running" | "completed", marker: string) => ({
+			projectAgentsDir: null,
+			results: [],
+			totalDurationMs: 20,
+			progress: [
+				{
+					index: 0,
+					id: "Bg",
+					agent: "task",
+					agentSource: "bundled",
+					status: "running",
+					task: "Background work",
+					description: "Background work",
+					currentTool: "grep",
+					currentToolArgs: marker,
+					recentTools: [],
+					recentOutput: [],
+					toolCount: 1,
+					requests: 1,
+					tokens: 10,
+					cost: 0,
+					durationMs: 20,
+				},
+			],
+			async: { state, jobId: "job-1", type: "task" },
+		});
+		const frame = (state: "running" | "completed", marker: string) =>
+			mode.eventController.handleEvent({
+				type: "tool_execution_update",
+				toolCallId: task.id,
+				toolName: task.name,
+				args,
+				partialResult: {
+					content: [{ type: "text", text: `Background task Bg: ${marker}` }],
+					details: details(state, marker),
+				},
+			} as Extract<AgentSessionEvent, { type: "tool_execution_update" }>);
+		const spawned = toolResult(task, "Spawned agent `Bg`...", details("running", "SPAWNED"));
+		mockReplay([task], spawned);
+		presentLive(task);
+		// The call returns while its job keeps running: the card parks for the job's frames.
+		await mode.eventController.handleEvent({
+			type: "tool_execution_end",
+			toolCallId: task.id,
+			toolName: task.name,
+			result: { content: spawned.content, details: spawned.details },
+			isError: false,
+		} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
+		await frame("running", "FRAME-1");
+
+		mode.rebuildChatFromMessages();
+		const afterRebuild = transcriptText(mode.shell);
+		await frame("running", "FRAME-2");
+		const progressed = transcriptText(mode.shell);
+		await frame("completed", "FRAME-DONE");
+
+		expect({
+			kept: afterRebuild.includes("FRAME-1"),
+			progressed: progressed.includes("FRAME-2"),
+			done: transcriptText(mode.shell).includes("FRAME-DONE"),
+			cards: toolEntries().length,
+			parked: mode.pendingTools.has(task.id),
+		}).toEqual({ kept: true, progressed: true, done: true, cards: 1, parked: false });
+	});
+
 	it("keeps a shared read group attached while a sibling read is still in flight", () => {
 		const first = call("read", { path: "a.txt" });
 		const second = call("read", { path: "b.txt" }, "call-2");
