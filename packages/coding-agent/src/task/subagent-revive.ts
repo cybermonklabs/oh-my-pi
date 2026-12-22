@@ -25,7 +25,8 @@ import {
 } from "../session/retry-fallback-chains";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { maskStoredData } from "../session/session-entry-mask";
-import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
+import { sessionFactsReducer } from "../session/open-facts";
+import { extractSessionInit, SessionManager } from "../session/session-manager";
 import type { SessionStorage } from "../session/session-storage";
 import type { PerCallModelGrants } from "./model-approval";
 import {
@@ -224,7 +225,7 @@ export async function reopenParkedSubagent(
 		suppressBreadcrumb: true,
 		throwIfMissing: true,
 	});
-	if (!hasConversationalHistory(reopened.getEntries())) {
+	if (!(await reopened.withHistory(() => reopened.readReducer(sessionFactsReducer))).conversationalHistory) {
 		await reopened.close();
 		throw new Error(
 			`Cannot revive subagent "${id}": session file "${sessionFile}" has no message history ` +
@@ -392,7 +393,8 @@ export async function reviveWarmSubagent(expectedAgentRef: AgentRef, state: Warm
 	}
 	const { storage, live, perCallGrants, allowedProvider, cache } = state;
 	const reopened = await reopenParkedSubagent(id, sessionFile, storage);
-	const heldInit = extractSessionInit(reopened.getEntries());
+	const newestInit = reopened.readReducer(sessionFactsReducer).sessionInit;
+	const heldInit = newestInit ? extractSessionInit([newestInit]) : null;
 	const stored = heldInit?.spawnSpec;
 	// The spec as the spawn built it: the values JSON cannot store come back from the state.
 	const spec =

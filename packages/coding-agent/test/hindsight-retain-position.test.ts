@@ -19,6 +19,7 @@ import { SQL } from "bun";
 import {
 	APPEND_DOC_ID_RE,
 	APPEND_MARKER,
+	APPEND_PENDING,
 	appendConfig,
 	arrival,
 	type BankRequest,
@@ -40,9 +41,12 @@ import {
 	isPendingRecord,
 	isWindowId,
 	jsonLines,
+	makeConfig,
 	markerForms,
 	markerScope,
 	markersIn,
+	type MaskedStore,
+	maskedStore,
 	messageTexts,
 	messageTextsOf,
 	newestAnyPendingId,
@@ -1269,6 +1273,322 @@ function expectForkThenParentResend(run: ResendRun): void {
 	expectEachOnce(run.bank, run.mustHold);
 }
 
+/** The word that q2's reply holds in the rows whose store mask matches part of a message. */
+const MASKED_WORD = "marigolds";
+/** q2's reply in those rows, the only message that holds {@link MASKED_WORD}. */
+const MASKED_REPLY = `reply to question two about ${MASKED_WORD}`;
+/** The leading digits of each document number a row of the controlled clock sends, as its clock starts at {@link T0}. */
+const TIME_DIGITS = String(T0).slice(0, 8);
+/** The bank and the tag a state retains to in the rows whose store mask matches part of each. */
+const MASKED_BANK = "acme-memory-bank";
+const MASKED_TAG = "project:acme-widgets";
+/** The parts of {@link MASKED_BANK} and {@link MASKED_TAG} that the store mask holds. */
+const BANK_PART = "memory-bank";
+const TAG_PART = "acme-widgets";
+/** The routing of a {@link Process} that retains to {@link MASKED_BANK} under {@link MASKED_TAG}. */
+const MASKED_ROUTING = { bankId: MASKED_BANK, retainTags: [MASKED_TAG] };
+/** The scope such a process retains to. */
+const MASKED_SCOPE = JSON.stringify(["hindsight", makeConfig().hindsightApiUrl, MASKED_BANK, [MASKED_TAG]]);
+
+/** The text that `codes` gives when it is a list of UTF-16 code units; undefined for any other value. */
+function decoded(codes: unknown): string | undefined {
+	return Array.isArray(codes) && codes.every(code => typeof code === "number")
+		? String.fromCharCode(...codes)
+		: undefined;
+}
+
+/** The text of each assistant message among a session file's lines, in file order. */
+function storedReplies(lines: readonly unknown[]): string[] {
+	return lines.flatMap(line => {
+		if (typeof line !== "object" || line === null || !("message" in line)) return [];
+		const message = line.message;
+		if (typeof message !== "object" || message === null || !("content" in message)) return [];
+		if (!Array.isArray(message.content)) return [];
+		return message.content.flatMap((block: unknown) =>
+			typeof block === "object" && block !== null && "text" in block && typeof block.text === "string"
+				? [block.text]
+				: [],
+		);
+	});
+}
+
+interface MaskedStopRun extends Lifecycle {
+	/** q2's request, which the bank held when the process stopped. */
+	held: BankRequest;
+	/** The requests after the resume, in order. */
+	resumed: BankRequest[];
+	/** The part of the session's id that the store mask holds. */
+	sessionPart: string;
+	/** q2's reply as the session file holds it. */
+	storedReply: string;
+	/** The pending record of q2's window as the session file holds it, where it holds one. */
+	storedRecord: PendingRecord | undefined;
+}
+
+/**
+ * A file-backed session whose store mask holds part of the session's id, the leading digits of
+ * the number that ends q2's document id and a word of q2's reply; q1 answered; q2's retain held
+ * (stored) and stopped; the file reopened with the same masking; q3.
+ */
+async function stopWithStoreMasked(): Promise<MaskedStopRun> {
+	const dir = tempDir();
+	const bank = new FakeBank();
+	const sessionManager = newSession(dir);
+	const sessionPart = sessionManager.getSessionId().slice(-12);
+	const store = maskedStore(dir.path());
+	store.hold({ SESSION_PART_TOKEN: sessionPart, TIME_PART_TOKEN: TIME_DIGITS, REPLY_WORD_TOKEN: MASKED_WORD });
+	store.bind(sessionManager);
+	const first = new Process(sessionManager, bank);
+	first.userTurn("question one");
+	await first.endTurn();
+	const held = bank.next("store-and-hold");
+	sessionManager.appendMessage({ role: "user", content: "question two", timestamp: Date.now() });
+	first.reply(MASKED_REPLY);
+	first.emitEnd();
+	await arrival(held, "the retain of question two");
+	const file = sessionFileOf(sessionManager);
+	await first.stop();
+	const resumedFrom = bank.requests.length;
+	const reopened = await reopen(dir, file);
+	store.bind(reopened);
+	const second = new Process(reopened, bank);
+	second.userTurn("question three");
+	await second.endTurn();
+	await second.exit();
+	const lines = jsonLines(await textOf(file));
+	const storedReply = storedReplies(lines).find(text => text.startsWith("reply to question two"));
+	if (storedReply === undefined) throw new Error("the session file holds no reply to question two");
+	return {
+		bank,
+		held: heldRequest(held),
+		resumed: bank.requests.slice(resumedFrom),
+		sessionPart,
+		storedReply,
+		storedRecord: pendingRecords(lines).find(record =>
+			messageTexts(record.transcriptParts.join("")).includes("question two"),
+		),
+		mustHold: [...turn("one"), "question two", storedReply, ...turn("three")],
+		mayRepeat: [],
+	};
+}
+
+/** A marker of a session file: its scope and last entry as strings and as decoded code units, and its document time. */
+interface StoredMarker {
+	scope: unknown;
+	scopeFromCodes: string | undefined;
+	lastEntryId: unknown;
+	lastEntryFromCodes: string | undefined;
+	documentTime: number | undefined;
+}
+
+/** The markers among a session file's lines, in file order. */
+function storedMarkers(lines: readonly unknown[]): StoredMarker[] {
+	return lines.flatMap(line => {
+		const data = customData(line, RETAIN_MARKER);
+		if (typeof data !== "object" || data === null) return [];
+		return [
+			{
+				scope: "scope" in data ? data.scope : undefined,
+				scopeFromCodes: "scopeCodes" in data ? decoded(data.scopeCodes) : undefined,
+				lastEntryId: "lastEntryId" in data ? data.lastEntryId : undefined,
+				lastEntryFromCodes: "lastEntryCodes" in data ? decoded(data.lastEntryCodes) : undefined,
+				documentTime: documentTimeOf(data),
+			},
+		];
+	});
+}
+
+interface ScopeMaskedRun extends Lifecycle {
+	/** q2's request, which the bank held when the process stopped. */
+	held: BankRequest;
+	/** The requests after the resume, in order. */
+	resumed: BankRequest[];
+	/** The scope the state retains to. */
+	scope: string;
+	/** q2's reply entry. */
+	replyTwo: string;
+	/** The markers of the session file once the last process ended. */
+	markers: StoredMarker[];
+}
+
+/** How the bank took q2's window, and whether the store mask holds q2's reply entry too, with each case's name. */
+const SCOPE_MASK_CASES: [mode: HoldMode, maskWindowEnd: boolean, name: string][] = [
+	["store-and-hold", false, "the bank stored the window"],
+	["drop-and-hold", false, "the bank did not store the window"],
+	["store-and-hold", true, "the bank stored the window, and the mask holds its last entry"],
+];
+
+/**
+ * A file-backed session whose store mask holds part of the bank and part of the tag the state
+ * retains to; q1 answered; q2's retain held as `mode` says and stopped, with the mask rebuilt,
+ * after q2's reply and before its turn's end, to hold that reply's entry id too when
+ * `maskWindowEnd`; the file reopened with the same masking; q3.
+ */
+async function stopWithScopeMasked(mode: HoldMode, maskWindowEnd: boolean): Promise<ScopeMaskedRun> {
+	const dir = tempDir();
+	const bank = new FakeBank();
+	const sessionManager = newSession(dir);
+	const store = maskedStore(dir.path());
+	const values = { BANK_PART_TOKEN: BANK_PART, TAG_PART_TOKEN: TAG_PART };
+	store.hold(values);
+	store.bind(sessionManager);
+	const first = new Process(sessionManager, bank, {}, MASKED_ROUTING);
+	first.userTurn("question one");
+	await first.endTurn();
+	const held = bank.next(mode);
+	first.userTurn("question two");
+	const replyTwo = entryIdOf(sessionManager, "reply to question two");
+	if (maskWindowEnd) store.hold({ ...values, REPLY_ENTRY_TOKEN: replyTwo });
+	first.emitEnd();
+	await arrival(held, "the retain of question two");
+	const file = sessionFileOf(sessionManager);
+	await first.stop();
+	const resumedFrom = bank.requests.length;
+	const reopened = await reopen(dir, file);
+	store.bind(reopened);
+	const second = new Process(reopened, bank, {}, MASKED_ROUTING);
+	second.userTurn("question three");
+	await second.endTurn();
+	await second.exit();
+	return {
+		bank,
+		held: heldRequest(held),
+		resumed: bank.requests.slice(resumedFrom),
+		scope: MASKED_SCOPE,
+		replyTwo,
+		markers: storedMarkers(jsonLines(await textOf(file))),
+		mustHold: [...turn("one"), ...turn("two"), ...turn("three")],
+		mayRepeat: [],
+	};
+}
+
+/** Each part of a stored record's text holds at most this many UTF-16 code units. */
+const PART_CHARS = 200_000;
+/** The dummy value that the store mask holds in the rows whose secret spans a cut; its marker is longer. */
+const CUT_SECRET = "k1-dummy-value-7f3a9c";
+/** A character outside the Basic Multilingual Plane: two UTF-16 code units, which no cut may part. */
+const SURROGATE_PAIR = "\u{1F600}";
+/** The window's last message in those rows: the reply to the long question. */
+const WINDOW_END = "reply to the long question, window-end-sentinel";
+
+interface SecretCutRun {
+	bank: FakeBank;
+	store: MaskedStore;
+	/** The long question, as the user sent it. */
+	question: string;
+	/** Where the secret starts in the window's text, unmasked (and, as nothing before it is masked, masked). */
+	secretAt: number;
+	/** The window's first send, which the bank held when the process stopped. */
+	held: BankRequest;
+	/** The requests after the resume, in order. */
+	resumed: BankRequest[];
+	/** The window's record (`hindsight_retain_pending` or `hindsight_append_pending`) as the file held it after the stop. */
+	record: Record<string, unknown>;
+	/** That record's parts. */
+	parts: string[];
+	/** The question's and the reply's entries. */
+	questionEntry: string;
+	replyEntry: string;
+	/** The part of the session's id that the store mask holds. */
+	sessionPart: string;
+	/** The session file's text once the first process stopped, and once the last one ended. */
+	stoppedText: string;
+	endedText: string;
+}
+
+/**
+ * A file-backed session in `mode`, retaining to {@link MASKED_BANK} under {@link MASKED_TAG}, whose
+ * store mask holds {@link CUT_SECRET}, part of the session's id, part of the bank and of the tag,
+ * and, from the window's end on, the reply's entry id (and, in the append mode, once the bank
+ * received it, part of the window's operation id). q1 answered; a question of about 400,000
+ * characters, whose window's text holds the secret across its first 200,000 cut and, after the
+ * mask lengthened the secret, a surrogate pair across the masked text's second cut; its retain
+ * held (stored) and stopped; the file reopened with the same masking; q3.
+ */
+async function stopWithSecretAcrossCut(mode: "last-turn" | "append"): Promise<SecretCutRun> {
+	const config = mode === "append" ? appendConfig() : {};
+	const dir = tempDir();
+	const bank = new FakeBank();
+	const sessionManager = newSession(dir);
+	const sessionPart = sessionManager.getSessionId().slice(-12);
+	const store = maskedStore(dir.path());
+	const values = {
+		CUT_SECRET_TOKEN: CUT_SECRET,
+		SESSION_PART_TOKEN: sessionPart,
+		BANK_PART_TOKEN: BANK_PART,
+		TAG_PART_TOKEN: TAG_PART,
+	};
+	store.hold(values);
+	store.bind(sessionManager);
+	const first = new Process(sessionManager, bank, config, MASKED_ROUTING);
+	first.userTurn("question one");
+	await first.endTurn();
+	// Where a window's first message text starts, after its role and timestamp lines.
+	const textAt = bank.requests.at(0)?.transcript.indexOf("question one") ?? 0;
+	const grown = store.mask(CUT_SECRET).length - CUT_SECRET.length;
+	const secretAt = PART_CHARS - Math.floor(CUT_SECRET.length / 2);
+	// The pair's first unit is the last one that two whole parts of the masked text hold.
+	const pairAt = 2 * PART_CHARS - 1 - grown;
+	const question = [
+		"x".repeat(secretAt - textAt),
+		CUT_SECRET,
+		"y".repeat(pairAt - secretAt - CUT_SECRET.length),
+		SURROGATE_PAIR,
+		"z".repeat(1_000),
+	].join("");
+	const held = bank.next("store-and-hold");
+	sessionManager.appendMessage({ role: "user", content: question, timestamp: Date.now() });
+	first.reply(WINDOW_END);
+	const questionEntry = entryIdOf(sessionManager, question);
+	const replyEntry = entryIdOf(sessionManager, WINDOW_END);
+	const windowValues = { ...values, REPLY_ENTRY_TOKEN: replyEntry };
+	store.hold(windowValues);
+	first.emitEnd();
+	await arrival(held, "the retain of the long question");
+	const operationId = heldRequest(held).operationId;
+	if (operationId) store.hold({ ...windowValues, OPERATION_PART_TOKEN: operationId.slice(-12) });
+	const file = sessionFileOf(sessionManager);
+	await first.stop();
+	const stoppedText = await textOf(file);
+	const recordType = mode === "append" ? APPEND_PENDING : RETAIN_PENDING;
+	const record = jsonLines(stoppedText)
+		.map(line => customData(line, recordType))
+		.find(
+			(data): data is Record<string, unknown> =>
+				typeof data === "object" &&
+				data !== null &&
+				"lastEntryCodes" in data &&
+				decoded(data.lastEntryCodes) === replyEntry,
+		);
+	if (!record) throw new Error("the session file holds no record of the long question's window");
+	const parts = mode === "append" ? record.parts : record.transcriptParts;
+	if (!Array.isArray(parts) || !parts.every(part => typeof part === "string")) {
+		throw new Error("the record of the long question's window holds no parts");
+	}
+	const resumedFrom = bank.requests.length;
+	const reopened = await reopen(dir, file);
+	store.bind(reopened);
+	const second = new Process(reopened, bank, config, MASKED_ROUTING);
+	second.userTurn("question three");
+	await second.endTurn();
+	await second.exit();
+	return {
+		bank,
+		store,
+		question,
+		secretAt,
+		held: heldRequest(held),
+		resumed: bank.requests.slice(resumedFrom),
+		record,
+		parts,
+		questionEntry,
+		replyEntry,
+		sessionPart,
+		stoppedText,
+		endedText: await textOf(file),
+	};
+}
+
 describe("Hindsight last-turn retain position", () => {
 	beforeEach(startClock);
 	afterEach(stopClock);
@@ -2376,6 +2696,29 @@ describe("Hindsight retain stopped between its send and its marker", () => {
 		expect(run.resumed.at(0)?.metadata?.session_id).toBe(run.sessionId);
 	});
 
+	it("with the session store masked, a resend after a stop keeps the first request's id and metadata and the window's messages in one document", async () => {
+		const run = await stopWithStoreMasked();
+
+		// The mask holds part of the session id and of the number that ends q2's document id, and a word of its reply.
+		expect(run.held.metadata?.session_id).toContain(run.sessionPart);
+		expect(String(documentNumber(run.held.documentId))).toContain(TIME_DIGITS);
+		expect(run.storedReply).not.toContain(MASKED_WORD);
+		const resend = run.resumed.at(0);
+		expect(resend?.documentId).toBe(run.held.documentId);
+		expect(resend?.metadata?.session_id).toBe(run.held.metadata?.session_id);
+		expect(run.bank.documentTexts().filter(document => document.includes("question two"))).toEqual([
+			["question two", run.storedReply],
+		]);
+		expect(messageTexts(run.bank.documents.get(run.held.documentId ?? "") ?? "")).toEqual([
+			"question two",
+			run.storedReply,
+		]);
+		expect(run.storedRecord?.documentTime).toBe(documentNumber(run.held.documentId));
+		expect<string | undefined>(String.fromCharCode(...(run.storedRecord?.sessionIdCodes ?? []))).toBe(
+			run.held.metadata?.session_id,
+		);
+	});
+
 	it("an enqueue right after a branch move back sends the window to the physical end, and a stop then leaves the next retain to send only what came after it", async () => {
 		const run = await enqueueAfterBranchBack();
 
@@ -2394,6 +2737,134 @@ describe("Hindsight retain stopped between its send and its marker", () => {
 		expect(run.resend?.metadata?.session_id).toBe(run.before);
 		expect(run.bank.documentTexts().filter(document => document.includes("question two"))).toEqual([turn("two")]);
 	});
+
+	it("with the store mask matching part of the bank, a tag and the window's end, a stop after a send leaves each message in one document and loses none", async () => {
+		for (const [mode, maskWindowEnd, name] of SCOPE_MASK_CASES) {
+			const run = await stopWithScopeMasked(mode, maskWindowEnd);
+
+			expect(run.bank.documentTexts().flat().sort(), name).toEqual([...run.mustHold].sort());
+			const resend = run.resumed.at(0);
+			expect(resend?.documentId, name).toBe(run.held.documentId);
+			expect(resend?.metadata?.session_id, name).toBe(run.held.metadata?.session_id);
+			expect(run.markers.length, name).toBeGreaterThan(0);
+			for (const marker of run.markers) {
+				expect(marker.scopeFromCodes, name).toBe(run.scope);
+				expect(String(marker.scope), name).not.toContain(BANK_PART);
+				expect(String(marker.scope), name).not.toContain(TAG_PART);
+			}
+			if (!maskWindowEnd) continue;
+			const completing = run.markers.find(marker => marker.documentTime === documentNumber(run.held.documentId));
+			expect(completing?.lastEntryFromCodes, name).toBe(run.replyTwo);
+			expect(String(completing?.lastEntryId), name).not.toContain(run.replyTwo);
+		}
+	});
+
+	it.each(["last-turn", "append"] as const)(
+		"with the store mask on, a secret across a 200,000 cut is masked whole in the stored parts (%s)",
+		async mode => {
+			const run = await stopWithSecretAcrossCut(mode);
+			const marker = run.store.mask(CUT_SECRET);
+			const maskedQuestion = run.store.mask(run.question);
+			// The long question by name, any other text cut to 100 characters: a failure prints no text of 400,000.
+			const named = (texts: readonly string[]): string[] =>
+				texts.map(text =>
+					text === maskedQuestion
+						? "the long question, masked"
+						: text === run.question
+							? "the long question, unmasked"
+							: text.slice(0, 100),
+				);
+
+			// The secret spans the first cut of the window's text, and the mask lengthens it.
+			expect(run.secretAt).toBeLessThan(PART_CHARS);
+			expect(run.secretAt + CUT_SECRET.length).toBeGreaterThan(PART_CHARS);
+			expect(marker.length).toBeGreaterThan(CUT_SECRET.length);
+			// The last-turn mode's first send is the window's text unmasked; the append mode's is its claim's.
+			if (mode === "last-turn") expect(run.held.transcript.indexOf(CUT_SECRET)).toBe(run.secretAt);
+			else expect(run.held.transcript.includes(CUT_SECRET)).toBe(false);
+
+			// The record read back after the stop: the masked text whole, cut after the mask, the pair kept in one part.
+			const joined = run.parts.join("");
+			expect(joined.indexOf(marker)).toBe(run.secretAt);
+			expect(joined.indexOf(SURROGATE_PAIR)).toBe(2 * PART_CHARS - 1);
+			expect(run.parts.map(part => part.length)).toEqual([
+				PART_CHARS,
+				PART_CHARS - 1,
+				joined.length - 2 * PART_CHARS + 1,
+			]);
+			expect(named(messageTexts(joined))).toEqual(["the long question, masked", WINDOW_END]);
+			const firstText = mode === "last-turn" ? run.store.mask(run.held.transcript) : run.held.transcript;
+			expect(joined.length).toBe(firstText.length);
+			expect(joined === firstText).toBe(true);
+			for (const piece of [CUT_SECRET.slice(0, 10), CUT_SECRET.slice(10)]) {
+				expect(
+					run.parts.some(part => part.includes(piece)),
+					piece,
+				).toBe(false);
+				expect(run.stoppedText.includes(piece), piece).toBe(false);
+				expect(run.endedText.includes(piece), piece).toBe(false);
+			}
+
+			// The resend sends those joined parts under the first send's ids.
+			const resend = run.resumed.at(0);
+			expect(resend?.documentId).toBe(run.held.documentId);
+			expect(resend?.metadata).toEqual(run.held.metadata);
+			expect(resend?.operationId).toBe(run.held.operationId);
+			expect(resend?.transcript.length).toBe(joined.length);
+			expect(resend?.transcript === joined).toBe(true);
+			expect(named(run.bank.documentTexts().flat()).sort()).toEqual(
+				named([...turn("one"), maskedQuestion, WINDOW_END, ...turn("three")]).sort(),
+			);
+
+			// Every id and code list reads back whole, though the mask matches part of the session id, the
+			// scope and the window's end (and, in the append mode, the operation id).
+			const { record } = run;
+			expect(run.held.metadata?.session_id).toContain(run.sessionPart);
+			expect(decoded(record.scopeCodes)).toBe(MASKED_SCOPE);
+			expect(decoded(record.lastEntryCodes)).toBe(run.replyEntry);
+			expect(decoded(record.sessionIdCodes)).toBe(run.held.metadata?.session_id);
+			if (mode === "append") {
+				expect(decoded(record.documentCodes)).toBe(run.held.documentId);
+				expect(decoded(record.operationCodes)).toBe(run.held.operationId);
+			} else {
+				expect(decoded(record.firstEntryCodes)).toBe(run.questionEntry);
+			}
+			const stored = jsonLines(run.endedText).flatMap(line =>
+				[RETAIN_MARKER, RETAIN_PENDING, APPEND_MARKER, APPEND_PENDING].flatMap(type => {
+					const data = customData(line, type);
+					return typeof data === "object" && data !== null ? [{ type, data }] : [];
+				}),
+			);
+			const codeLists = stored.flatMap(({ data }) =>
+				Object.entries(data).flatMap(([key, value]): unknown[] => {
+					if (key === "openOperationCodes" && Array.isArray(value)) return value;
+					return key.endsWith("Codes") ? [value] : [];
+				}),
+			);
+			expect(codeLists.length).toBeGreaterThan(0);
+			expect(codeLists.map(decoded).filter(text => text === undefined || text.includes("[REDACTED:"))).toEqual([]);
+			expect(stored.map(({ data }) => ("scopeCodes" in data ? decoded(data.scopeCodes) : undefined))).toEqual(
+				stored.map(() => MASKED_SCOPE),
+			);
+			const ending = stored.find(
+				({ type, data }) =>
+					(type === RETAIN_MARKER || type === APPEND_MARKER) &&
+					"lastEntryCodes" in data &&
+					decoded(data.lastEntryCodes) === run.replyEntry,
+			);
+			expect(ending?.type).toBe(mode === "append" ? APPEND_MARKER : RETAIN_MARKER);
+			if (mode === "append") {
+				const lastOperation =
+					ending && "lastOperationCodes" in ending.data ? ending.data.lastOperationCodes : undefined;
+				expect(decoded(lastOperation)).toBe(run.held.operationId);
+			}
+			// The strings hold none of those parts: a reader matches on the code lists alone.
+			const storedText = JSON.stringify(stored.map(({ data }) => data));
+			for (const value of [BANK_PART, TAG_PART, run.sessionPart, run.replyEntry]) {
+				expect(storedText.includes(value), value).toBe(false);
+			}
+		},
+	);
 
 	it("a fork at a reply whose window's record lies off the copied path counts that window as done, and the parent's resume sends it", async () => {
 		const run = await forkInsideHeldWindow("reply to question two", "store-and-hold");
@@ -2774,6 +3245,22 @@ describe("Hindsight retain: every way a session goes on sends each message", () 
 		["a /clear during a send's flush", BOTH, clearDuringFlush],
 		["a fork that edits a message again after an enqueue at a moved leaf", BOTH, forkToEditAfterMovedEnqueue],
 		["a copy whose newest record lost its window's last entry", BOTH, copyAtPassedOverRecord],
+		["a stop after a stored send, with the session store masked", LAST_TURN_ONLY, () => stopWithStoreMasked()],
+		[
+			"a stop with the store mask matching part of the bank and a tag, when the bank had stored the window",
+			LAST_TURN_ONLY,
+			() => stopWithScopeMasked("store-and-hold", false),
+		],
+		[
+			"a stop with the store mask matching part of the bank and a tag, when the bank had not stored the window",
+			LAST_TURN_ONLY,
+			() => stopWithScopeMasked("drop-and-hold", false),
+		],
+		[
+			"a stop with the store mask matching part of the bank, a tag and the window's end",
+			LAST_TURN_ONLY,
+			() => stopWithScopeMasked("store-and-hold", true),
+		],
 	];
 
 	const LIFECYCLE_RUNS: [

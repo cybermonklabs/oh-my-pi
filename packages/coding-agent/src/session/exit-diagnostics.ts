@@ -5,6 +5,8 @@ import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "../async/job-manager";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import type { SessionReducer } from "./session-reducers";
 
 export const TOOL_EXECUTION_START_CUSTOM_TYPE = "tool_execution_start";
 export const SESSION_EXIT_CUSTOM_TYPE = "session_exit";
@@ -168,6 +170,8 @@ export interface InterruptedTurnOptions {
 	 * crash, SIGKILL or power loss records none): `omp --restore` says so.
 	 */
 	assumeExit?: boolean;
+	/** The read's time (Unix ms): the time of an assumed exit. The clock's by default. */
+	now?: number;
 }
 
 /** A turn its process left unfinished: the branch's last message and when the process ended. */
@@ -248,7 +252,11 @@ function findUnfinishedTurn(
 	const { index: tailIndex, message: tail } = last;
 	if (!exit || tailIndex > exitIndex) {
 		if (!options?.assumeExit) return undefined;
-		exit = { reason: "restore", kind: "process_exit", recordedAt: new Date().toISOString() };
+		exit = {
+			reason: "restore",
+			kind: "process_exit",
+			recordedAt: new Date(options?.now ?? Date.now()).toISOString(),
+		};
 	} else if (exit.kind === "normal" && !exit.pendingToolCalls?.length) {
 		return undefined;
 	}
@@ -365,7 +373,229 @@ export function createInterruptedTurnAbortMessage(
 	if (!model) return undefined;
 
 	const recordedAt = Date.parse(turn.recordedAt);
-	return createTurnAbortRecord(model, INTERRUPTED_TURN_ERROR, Number.isFinite(recordedAt) ? recordedAt : Date.now());
+	return createTurnAbortRecord(
+		model,
+		INTERRUPTED_TURN_ERROR,
+		Number.isFinite(recordedAt) ? recordedAt : (options?.now ?? Date.now()),
+	);
+}
+
+/** What {@link restorableTurnReducer} keeps of a message that can be the branch's tail ({@link findTailIndex}). */
+interface RestorableTurnTail {
+	role: AgentMessage["role"];
+	hasToolCalls: boolean;
+	credentialUnavailable: boolean;
+	interrupted: boolean;
+	/** An answer that stopped (`stop`): an eval runtime snapshot after it does not stand for the tail by itself. */
+	finished: boolean;
+	/** An interrupted-turn abort that closed only an idle eval snapshot ({@link isFalseAbortAfterSnapshot}). */
+	falseAbort: boolean;
+}
+
+/** An eval runtime snapshot message as the branch's tail: nothing answered it. */
+const EVAL_SNAPSHOT_TAIL: RestorableTurnTail = {
+	role: "custom",
+	hasToolCalls: false,
+	credentialUnavailable: false,
+	interrupted: false,
+	finished: false,
+	falseAbort: false,
+};
+
+/**
+ * State of {@link restorableTurnReducer}. Since the branch's last `/clear`: the newest message that is no eval runtime
+ * snapshot; whether a snapshot message, and a custom message that can start a turn, follow it, from which
+ * {@link findTailIndex} takes the tail; whether an exit record, and a normal one, follows that message, and the newest
+ * snapshot; the newest assistant reply's model and stop reason; whether the newest message or custom message is a
+ * snapshot, and whether the branch up to it had a turn to go on with ({@link isFalseAbortAfterSnapshot}). Over the
+ * whole branch: the newest exit record.
+ */
+export interface RestorableTurnState {
+	message?: RestorableTurnTail;
+	snapshot: boolean;
+	customPrompt: boolean;
+	exitAfterMessage: boolean;
+	normalAfterMessage: boolean;
+	exitAfterSnapshot: boolean;
+	normalAfterSnapshot: boolean;
+	assistant?: AssistantModelMetadata & { stopReason: AssistantMessage["stopReason"] };
+	exit?: { kind: SessionExitData["kind"]; recordedAt: string; pending: boolean };
+	afterSnapshot: boolean;
+	snapshotRestorable: boolean;
+}
+
+/** The flags of a {@link RestorableTurnState} with no conversation since the last `/clear`. */
+function emptyRestorableTurn(): RestorableTurnState {
+	return {
+		snapshot: false,
+		customPrompt: false,
+		exitAfterMessage: false,
+		normalAfterMessage: false,
+		exitAfterSnapshot: false,
+		normalAfterSnapshot: false,
+		afterSnapshot: false,
+		snapshotRestorable: false,
+	};
+}
+
+/** The tail {@link findTailIndex} gives of the branch `state` folds, with whether an exit and a normal one follow it. */
+function restorableTail(
+	state: RestorableTurnState,
+): { tail: RestorableTurnTail; exitAfter: boolean; normalAfter: boolean } | undefined {
+	if (state.snapshot && (state.customPrompt || !state.message?.finished)) {
+		return { tail: EVAL_SNAPSHOT_TAIL, exitAfter: state.exitAfterSnapshot, normalAfter: state.normalAfterSnapshot };
+	}
+	return (
+		state.message && { tail: state.message, exitAfter: state.exitAfterMessage, normalAfter: state.normalAfterMessage }
+	);
+}
+
+/**
+ * Whether the tail `at` is a turn its process left unfinished ({@link findUnfinishedTurn}) once that process ended: a
+ * normal exit after it with nothing pending finishes it.
+ */
+function unfinishedTail(state: RestorableTurnState, at: { tail: RestorableTurnTail; exitAfter: boolean }): boolean {
+	const { tail, exitAfter } = at;
+	const { assistant, exit } = state;
+	return (
+		!(tail.role === "assistant" && !tail.hasToolCalls) &&
+		!(tail.role === "toolResult" && (assistant?.stopReason === "error" || assistant?.stopReason === "aborted")) &&
+		!(exitAfter && exit?.kind === "normal" && !exit.pending)
+	);
+}
+
+/** {@link hasRestorableTurn} of the branch `state` folds. */
+function restorableOf(state: RestorableTurnState, at = restorableTail(state)): boolean {
+	if (!at) return false;
+	const { tail, normalAfter } = at;
+	return (
+		tail.credentialUnavailable || (!normalAfter && (tail.interrupted ? !tail.falseAbort : unfinishedTail(state, at)))
+	);
+}
+
+/**
+ * What the recovery readers give: {@link hasRestorableTurn}, the model of the abort record
+ * {@link createInterruptedTurnAbortMessage} writes, and its time after a recorded exit and with `assumeExit`.
+ */
+export interface RestorableTurnAnswer {
+	restorable: boolean;
+	model?: AssistantModelMetadata;
+	recordedAbortAt?: number;
+	assumedAbortAt?: number;
+}
+
+/** {@link hasRestorableTurn} and {@link createInterruptedTurnAbortMessage} as a fold over the branch. */
+export const restorableTurnReducer: SessionReducer<RestorableTurnState, RestorableTurnAnswer> = {
+	id: "core.restorable-turn",
+	version: 2,
+	scope: "path",
+	retains:
+		"since the last /clear: the newest message that is no eval snapshot and its flags, whether a snapshot and a " +
+		"custom message prompt follow it, whether exit records follow it and the newest snapshot, the newest reply's " +
+		"model, and whether the branch up to a snapshot just before was restorable; the newest exit record",
+	init: emptyRestorableTurn,
+	step(state, entry) {
+		if (entry.type === "reset_boundary") {
+			delete state.message;
+			delete state.assistant;
+			Object.assign(state, emptyRestorableTurn());
+		} else if (entry.type === "message") {
+			const message = entry.message;
+			if (isEvalStateContext(message)) {
+				state.snapshot = true;
+				state.exitAfterSnapshot = false;
+				state.normalAfterSnapshot = false;
+				state.afterSnapshot = true;
+				state.snapshotRestorable = restorableOf(state);
+				return;
+			}
+			const interrupted = isInterruptedTurnAbort(message);
+			state.message = {
+				role: message.role,
+				hasToolCalls: message.role === "assistant" && message.content.some(isToolCallContent),
+				credentialUnavailable: isCredentialUnavailableTurn(message),
+				interrupted,
+				finished: message.role === "assistant" && message.stopReason === "stop",
+				falseAbort:
+					interrupted &&
+					message.role === "assistant" &&
+					message.completedAt === undefined &&
+					state.afterSnapshot &&
+					!state.snapshotRestorable,
+			};
+			if (message.role === "assistant") {
+				state.assistant = {
+					api: message.api,
+					provider: message.provider,
+					model: message.model,
+					stopReason: message.stopReason,
+				};
+			}
+			state.snapshot = false;
+			state.customPrompt = false;
+			state.exitAfterMessage = false;
+			state.normalAfterMessage = false;
+			state.afterSnapshot = false;
+		} else if (entry.type === "custom_message") {
+			if (entry.customType === EVAL_STATE_CONTEXT_TYPE) {
+				state.afterSnapshot = true;
+				state.snapshotRestorable = restorableOf(state);
+			} else {
+				state.afterSnapshot = false;
+				if (!entry.excludeFromContext) state.customPrompt = true;
+			}
+		} else {
+			const exit = readSessionExit(entry);
+			if (!exit) return;
+			state.exit = { kind: exit.kind, recordedAt: exit.recordedAt, pending: Boolean(exit.pendingToolCalls?.length) };
+			state.exitAfterMessage = true;
+			state.exitAfterSnapshot = true;
+			if (exit.kind === "normal") {
+				state.normalAfterMessage = true;
+				state.normalAfterSnapshot = true;
+			}
+		}
+	},
+	read(state, now) {
+		const { assistant, exit } = state;
+		const answer: RestorableTurnAnswer = { restorable: false };
+		if (assistant) answer.model = { api: assistant.api, provider: assistant.provider, model: assistant.model };
+		const at = restorableTail(state);
+		if (!at) return answer;
+		if (unfinishedTail(state, at)) {
+			const stamp = at.exitAfter && exit ? Date.parse(exit.recordedAt) : now;
+			answer.assumedAbortAt = Number.isFinite(stamp) ? stamp : now;
+			if (at.exitAfter) answer.recordedAbortAt = answer.assumedAbortAt;
+		}
+		answer.restorable = restorableOf(state, at);
+		return answer;
+	},
+	validate: (state): state is RestorableTurnState =>
+		isRecord(state) &&
+		(state.message === undefined || isRecord(state.message)) &&
+		[
+			state.snapshot,
+			state.customPrompt,
+			state.exitAfterMessage,
+			state.normalAfterMessage,
+			state.exitAfterSnapshot,
+			state.normalAfterSnapshot,
+			state.afterSnapshot,
+			state.snapshotRestorable,
+		].every(flag => typeof flag === "boolean"),
+};
+
+/** The abort record {@link createInterruptedTurnAbortMessage} gives, from {@link restorableTurnReducer}'s answer. */
+export function interruptedTurnAbortOf(
+	answer: RestorableTurnAnswer,
+	fallbackModel?: AssistantModelMetadata,
+	options?: InterruptedTurnOptions,
+): AssistantMessage | undefined {
+	const timestamp = options?.assumeExit ? answer.assumedAbortAt : answer.recordedAbortAt;
+	const model = answer.model ?? fallbackModel;
+	return timestamp === undefined || !model
+		? undefined
+		: createTurnAbortRecord(model, INTERRUPTED_TURN_ERROR, timestamp);
 }
 
 /**
@@ -537,6 +767,7 @@ export function isRestoreSkippedCallResult(message: AgentMessage): boolean {
 export function createInterruptedToolResults(
 	entries: readonly SessionEntry[],
 	context: "process-exit" | "fork" = "process-exit",
+	now = Date.now(),
 ): ToolResultMessage[] {
 	let tail: AgentMessage | undefined;
 	let assistant: AssistantMessage | undefined;
@@ -549,9 +780,23 @@ export function createInterruptedToolResults(
 			break;
 		}
 	}
-	if (!assistant || (context !== "fork" && tail?.role !== "assistant" && tail?.role !== "toolResult")) return [];
+	return interruptedToolResults(tail?.role, assistant, collectPendingToolCalls(entries), context, now);
+}
+
+/**
+ * The results {@link createInterruptedToolResults} pairs with the calls of the newest assistant reply `assistant` that
+ * are still `pending`, the newest message being of role `tailRole`, each stamped `now`.
+ */
+function interruptedToolResults(
+	tailRole: AgentMessage["role"] | undefined,
+	assistant: Pick<AssistantMessage, "content" | "stopReason"> | undefined,
+	pending: readonly PendingToolCallDiagnostic[],
+	context: "process-exit" | "fork",
+	now: number,
+): ToolResultMessage[] {
+	if (!assistant || (context !== "fork" && tailRole !== "assistant" && tailRole !== "toolResult")) return [];
 	const pendingById = new Map<string, PendingToolCallDiagnostic>();
-	for (const call of collectPendingToolCalls(entries)) {
+	for (const call of pending) {
 		if (call.toolCallId) pendingById.set(call.toolCallId, call);
 	}
 	const results: ToolResultMessage[] = [];
@@ -578,7 +823,7 @@ export function createInterruptedToolResults(
 				},
 			],
 			isError: true,
-			timestamp: Date.now(),
+			timestamp: now,
 		});
 	}
 	return results;
@@ -713,16 +958,22 @@ export function collectPendingToolCalls(entries: readonly SessionEntry[]): Pendi
 		0,
 		entries.findLastIndex(entry => entry.type === "message" && entry.message.role === "assistant"),
 	);
-	for (let index = start; index < entries.length; index++) {
-		const entry = entries[index]!;
-		if (entry.type === "message") {
-			applyMessageEntry(pending, entry.message);
-			continue;
-		}
-		const marker = readToolExecutionStart(entry);
-		if (marker) applyToolExecutionStart(pending, marker);
+	for (let index = start; index < entries.length; index++) stepPendingToolCalls(pending, entries[index]!);
+	return withoutKeys(pending.values());
+}
+
+/** Applies `entry` to the calls pending at the end of the entries before it ({@link collectPendingToolCalls}). */
+function stepPendingToolCalls(pending: Map<string, PendingToolCallRecord>, entry: SessionEntry): void {
+	if (entry.type === "message") {
+		applyMessageEntry(pending, entry.message);
+		return;
 	}
-	return [...pending.values()].map(({ key: _key, ...toolCall }) => toolCall);
+	const marker = readToolExecutionStart(entry);
+	if (marker) applyToolExecutionStart(pending, marker);
+}
+
+function withoutKeys(records: Iterable<PendingToolCallRecord>): PendingToolCallDiagnostic[] {
+	return [...records].map(({ key: _key, ...toolCall }) => toolCall);
 }
 
 function appendArgumentSummary(parts: string[], args: unknown): void {
@@ -745,7 +996,11 @@ function formatPendingToolCall(call: PendingToolCallDiagnostic): string {
 
 /** Builds the resume warning shown when a prior branch ended mid-tool-call. */
 export function describePendingToolCalls(entries: readonly SessionEntry[]): string | undefined {
-	const pending = collectPendingToolCalls(entries);
+	return pendingToolCallsWarning(collectPendingToolCalls(entries));
+}
+
+/** The warning {@link describePendingToolCalls} gives for `pending`; undefined when nothing is pending. */
+function pendingToolCallsWarning(pending: readonly PendingToolCallDiagnostic[]): string | undefined {
 	if (pending.length === 0) return undefined;
 	const formatted = pending.map(formatPendingToolCall).join(", ");
 	const noun = pending.length === 1 ? "tool call" : "tool calls";
@@ -848,3 +1103,83 @@ export function restoreTerminatedBashJobs(
 		);
 	}
 }
+
+/**
+ * State of {@link turnTailReducer}: the newest message's role, the newest assistant reply's tool calls and stop
+ * reason, the calls still pending ({@link collectPendingToolCalls}, in order), the newest exit record, and whether an
+ * exit record follows the newest message.
+ */
+export interface TurnTailState {
+	tailRole?: AgentMessage["role"];
+	assistant?: { stopReason: AssistantMessage["stopReason"]; content: AssistantMessage["content"] };
+	pending: PendingToolCallRecord[];
+	exit?: SessionExitData;
+	exitFollows: boolean;
+}
+
+/** What the readers of a branch's interrupted end give. */
+export interface TurnTailAnswer {
+	/** {@link collectPendingToolCalls}. */
+	pendingToolCalls: PendingToolCallDiagnostic[];
+	/** {@link describePendingToolCalls}. */
+	pendingWarning: string | undefined;
+	/** {@link createInterruptedToolResults} for the context the read names, each result stamped at the read. */
+	interruptedToolResults: ToolResultMessage[];
+	/** {@link sessionExitFollowsLastMessage}. */
+	exitFollowsLastMessage: boolean;
+	/** The newest exit record ({@link readSessionExit}). */
+	exit: SessionExitData | undefined;
+}
+
+/**
+ * The readers of a branch's interrupted end as a fold over the branch: the pending calls and their warning, the results
+ * an interrupted turn's calls get, and the exit records. Read with the context of {@link createInterruptedToolResults}.
+ */
+export const turnTailReducer: SessionReducer<TurnTailState, TurnTailAnswer, "process-exit" | "fork" | undefined> = {
+	id: "core.turn-tail",
+	version: 1,
+	scope: "path",
+	retains: "the newest assistant reply's tool calls, the calls still pending and the newest exit record",
+	init: () => ({ pending: [], exitFollows: false }),
+	step(state, entry) {
+		if (entry.type === "message") {
+			state.tailRole = entry.message.role;
+			state.exitFollows = false;
+			if (entry.message.role === "assistant") {
+				const content = entry.message.content.filter(block => block.type === "toolCall");
+				state.assistant = { stopReason: entry.message.stopReason, content };
+			}
+		} else {
+			const exit = readSessionExit(entry);
+			if (exit) {
+				state.exit = exit;
+				state.exitFollows = true;
+			}
+		}
+		if (entry.type !== "message" && readToolExecutionStart(entry) === undefined) return;
+		const pending = new Map(state.pending.map(record => [record.key, record]));
+		stepPendingToolCalls(pending, entry);
+		state.pending = [...pending.values()];
+	},
+	read(state, now, context) {
+		const pending = withoutKeys(state.pending);
+		return {
+			pendingToolCalls: pending,
+			pendingWarning: pendingToolCallsWarning(pending),
+			interruptedToolResults: interruptedToolResults(
+				state.tailRole,
+				state.assistant,
+				pending,
+				context ?? "process-exit",
+				now,
+			),
+			exitFollowsLastMessage: state.exitFollows,
+			exit: state.exit,
+		};
+	},
+	validate: (state): state is TurnTailState =>
+		isRecord(state) &&
+		Array.isArray(state.pending) &&
+		state.pending.every(record => isRecord(record) && typeof record.key === "string") &&
+		typeof state.exitFollows === "boolean",
+};

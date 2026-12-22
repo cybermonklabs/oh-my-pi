@@ -30,6 +30,7 @@ import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain"
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { currentLoopPhase, isEnoent, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { sessionReducerReader } from "./helpers/session-reducer-reader";
 
 // Mnemopi is lazy-loaded at runtime; preload it for synchronous state construction.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
@@ -118,7 +119,7 @@ function registerState(opts: RegisterStateOptions = {}): HindsightSessionState {
 		config: { ...loadHindsightConfig(Settings.isolated()), scoping: "global", globalScope: false, ...opts.config },
 		session: {
 			sessionId: TEST_SESSION_ID,
-			sessionManager: { getEntries: () => [], getBranch: () => [] } as never,
+			sessionManager: { ...sessionReducerReader(() => []), getEntries: () => [], getBranch: () => [] } as never,
 			emitNotice: opts.emitNotice ?? (() => {}),
 			getHindsightSessionState: () => registeredState,
 		} as never,
@@ -196,6 +197,7 @@ function hostSession(options: HostSessionOptions = {}): never {
 		settings: options.settings ?? Settings.isolated(MNEMOPI_SETTINGS),
 		modelRegistry: MODEL_REGISTRY,
 		sessionManager: {
+			...sessionReducerReader(entries),
 			getEntries: entries,
 			getBranch: entries,
 			appendCustomEntry: () => "",

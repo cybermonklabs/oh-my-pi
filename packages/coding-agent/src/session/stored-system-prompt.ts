@@ -3,13 +3,26 @@
  * ({@link SYSTEM_PROMPT_CUSTOM_TYPE} records), read by one rule for the
  * session's lookup of a stored prompt (`session-tools.ts`) and for the mark a
  * record keeps as it goes cold (`convertToColdEntry` in `cold-entries.ts`),
- * which loads no code of the session's tools.
+ * which loads no code of the session's tools; and the models the session
+ * stores them for ({@link isPromptRestoringModel}).
  */
+import type { Model } from "@oh-my-pi/pi-ai";
+import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isRecord, isStringList } from "@oh-my-pi/pi-utils";
 import { SYSTEM_PROMPT_CUSTOM_TYPE } from "./append-only-system-prompt";
 import { coldStoredPromptSummaryMark } from "./cold-message";
 import type { SessionEntry } from "./session-entries";
 import type { CommittedPromptRequestSwitches } from "./session-tools";
+
+/**
+ * Whether the session stores the prompt a reply under `model` was sent with, and sends a stored prompt again after a
+ * resume (`SessionTools`): a model that binds its signed thinking to the prompt prefix, unless it is an append-only
+ * Responses model, whose requests read their leading items from the branch. Any other model rebuilds its prompt
+ * freely, so nothing reads a stored one for it.
+ */
+export function isPromptRestoringModel(model: Model | undefined): boolean {
+	return model?.thinking?.prefixBinding === true && !isAppendOnlyModel(model);
+}
 
 /** Data of a {@link SYSTEM_PROMPT_CUSTOM_TYPE} entry: a prompt a resumed process may send again. */
 export interface StoredSystemPrompt {
@@ -84,22 +97,28 @@ export function isHeldSettingRecords(value: unknown): value is HeldSettingRecord
 }
 
 /**
- * The prompt a branch entry stores, or `undefined` when it is no such record or a malformed one: one without the
- * mounted commands and skills it lists cannot tell the mount and skill notices what the model holds. A record whose
+ * The prompt a branch entry stores, or `undefined` when it is no such record or a malformed one
+ * ({@link storedPromptOfData}).
+ */
+export function storedPromptOfEntry(entry: SessionEntry): StoredSystemPrompt | undefined {
+	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE) return undefined;
+	return storedPromptOfData(entry.data);
+}
+
+/**
+ * The prompt the `data` of a {@link SYSTEM_PROMPT_CUSTOM_TYPE} record stores, or `undefined` for a malformed one: one
+ * without the mounted commands and skills it lists cannot tell the mount and skill notices what the model holds, and
+ * an append-only model's record (`modelKey`, `AppendOnlySystemPrompt.record`) stores none. A record whose
  * {@link StoredSystemPrompt.settingsRead} or {@link StoredSystemPrompt.operatorFrameDigest} is missing or malformed is
  * read without it. A record written before the mounted commands were named so is read by its `xdevNames`, and one of
  * those that names no request switches gets them from the settings its build read where those prove both.
  */
-export function storedPromptOfEntry(entry: SessionEntry): StoredSystemPrompt | undefined {
-	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE || !isRecord(entry.data)) {
-		return undefined;
-	}
+export function storedPromptOfData(data: unknown): StoredSystemPrompt | undefined {
+	if (!isRecord(data) || data.modelKey !== undefined) return undefined;
 	const { digest, blocks, toolNames, skills, operatorDigest, operatorFrameDigest, settingsRead, requestSwitches } =
-		entry.data;
+		data;
 	// The historical key is read only; new records and runtime state use command metadata.
-	const toolCommandNames = entry.data.toolCommandNames ?? entry.data.xdevNames;
-	// An append-only model's record (`AppendOnlySystemPrompt.record`) carries a `modelKey`.
-	if (entry.data.modelKey !== undefined) return undefined;
+	const toolCommandNames = data.toolCommandNames ?? data.xdevNames;
 	if (typeof digest !== "string" || typeof operatorDigest !== "string" || !isListedSkills(skills)) return undefined;
 	if (!isStringList(blocks) || !isStringList(toolNames) || !isStringList(toolCommandNames)) return undefined;
 	const stored: StoredSystemPrompt = { digest, blocks, toolNames, toolCommandNames, skills, operatorDigest };
@@ -118,8 +137,8 @@ export function storedPromptOfEntry(entry: SessionEntry): StoredSystemPrompt | u
 	if (
 		requestSwitches === undefined &&
 		stored.requestSwitches === undefined &&
-		entry.data.toolCommandNames === undefined &&
-		isStringList(entry.data.xdevNames) &&
+		data.toolCommandNames === undefined &&
+		isStringList(data.xdevNames) &&
 		stored.settingsRead
 	) {
 		// The published pre-tool-command SDK chose these switches directly from these settings. Only explicit

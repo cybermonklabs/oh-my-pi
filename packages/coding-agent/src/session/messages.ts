@@ -110,6 +110,9 @@ import { formatExitCodeNotice } from "../tools/details/bash";
 import { formatOutputNotice } from "../tools/output-meta-format";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 
+/** Custom message type of the goal mode instructions. */
+export const GOAL_MODE_CONTEXT_MESSAGE_TYPE = "goal-mode-context";
+
 export function inputThinkingOwner(message: AgentMessage | Message): object | undefined {
 	return (message as InputThinkingOwner)[INPUT_THINKING_OWNER];
 }

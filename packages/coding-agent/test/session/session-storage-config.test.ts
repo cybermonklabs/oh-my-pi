@@ -16,6 +16,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveResumeTarget } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SessionIndexScopeError } from "@oh-my-pi/pi-coding-agent/session/session-storage-errors";
 import {
 	resolveSessionStorage,
 	SessionStorageConfigError,
@@ -188,6 +189,8 @@ describe("resolveSessionStorage", () => {
 		// Installed as the default, the factories reach the same table without a storage argument.
 		setDefaultSessionStorage(storage);
 		const sessionDir = "/sessions/proj";
+		// The store loads no row when it opens; the launch loads the directory its session manager writes in.
+		await storage.refresh?.({ dirs: [sessionDir] });
 		const manager = SessionManager.create("/cwd", sessionDir);
 		manager.appendMessage({
 			role: "assistant",
@@ -224,6 +227,8 @@ describe("resolveSessionStorage", () => {
 		const storage = await resolveSessionStorage({ settings, env: {} });
 		setDefaultSessionStorage(storage);
 		const sessionDir = "/sessions/proj";
+		// The store loads no row when it opens; the launch loads the directory its session manager writes in.
+		await storage.refresh?.({ dirs: [sessionDir] });
 		const manager = SessionManager.create("/cwd", sessionDir);
 		manager.appendMessage({
 			role: "assistant",
@@ -453,7 +458,7 @@ describe("resolveSessionStorage with openOnFirstUse", () => {
 		}
 	});
 
-	it("opens the database at its first use and keeps what was written before it", async () => {
+	it("opens the database at its first use, the load of the directory it writes in, and keeps what is written", async () => {
 		const dir = makeTempDir("@pi-session-storage-first-use-");
 		const databasePath = path.join(dir, "sessions.db");
 		const dsnFile = await writeDsnFile(`sqlite://${databasePath}\n`);
@@ -466,7 +471,11 @@ describe("resolveSessionStorage with openOnFirstUse", () => {
 		// may create the empty file when the client is made; that runs no statement.)
 		expect(sqliteTables(databasePath)).toEqual([]);
 
-		// A synchronous write is the first use; it lands once the deferred open has made the tables.
+		// A synchronous call before any load refuses the path: the store answers only for what it loaded.
+		expect(() => storage.writeTextSync("/sessions/p/a.jsonl", "x\n")).toThrow(SessionIndexScopeError);
+		expect(sqliteTables(databasePath)).toEqual([]);
+		// The load of the directory is the first use; it opens the store, and the write after it lands.
+		await storage.load?.({ dirs: ["/sessions/p"] });
 		storage.writeTextSync("/sessions/p/a.jsonl", '{"type":"session","id":"a"}\n');
 		await storage.drain();
 		expect(await storage.readText("/sessions/p/a.jsonl")).toBe('{"type":"session","id":"a"}\n');
@@ -475,7 +484,7 @@ describe("resolveSessionStorage with openOnFirstUse", () => {
 		const otherClient = new SQL(`sqlite://${databasePath}`);
 		try {
 			const other = await SqlSessionStorage.create({ client: otherClient });
-			expect(other.existsSync("/sessions/p/a.jsonl")).toBe(true);
+			expect(await other.exists("/sessions/p/a.jsonl")).toBe(true);
 		} finally {
 			await otherClient.end();
 		}

@@ -71,6 +71,7 @@ import {
 	type ReplicatedEntry,
 	serializeReplicatedEntry,
 	serializeReplicatedEvent,
+	withoutResumeRecord,
 } from "./replication-shrink";
 
 /** The fetch cap {@link CollabHost} serves transcripts by; defined in `./protocol`, which the session layer reads. */
@@ -1028,9 +1029,32 @@ export class CollabHost {
 		return true;
 	}
 
-	#handleHello(name: string, proto: number, writeToken: string | undefined, fromPeer: number): void {
+	#handleHello(
+		name: string,
+		proto: number,
+		writeToken: string | undefined,
+		fromPeer: number,
+		historyRead = false,
+	): void {
 		if (this.#ctx.session.isSessionTransitioning) {
 			this.#send({ t: "error", message: "Session transition in progress; join again when it completes" }, fromPeer);
+			return;
+		}
+		// The welcome's snapshot holds every entry: a session read from its newest compaction on reads the older ones
+		// first, and the join is handled again once it has them; one whose older entries a read left unread (a switch
+		// to another such session meanwhile) is refused, and the guest joins again.
+		const manager = this.#ctx.sessionManager;
+		if (manager.isHistoryLoaded?.() === false) {
+			const refuse = (reason: string) =>
+				this.#send({ t: "error", message: `Could not read the session's older entries: ${reason}` }, fromPeer);
+			if (historyRead) {
+				refuse("they are still unread; join again");
+				return;
+			}
+			manager.loadHistory().then(
+				() => this.#handleHello(name, proto, writeToken, fromPeer, true),
+				(error: unknown) => refuse(error instanceof Error ? error.message : String(error)),
+			);
 			return;
 		}
 		if (proto !== COLLAB_PROTO) {
@@ -1057,7 +1081,7 @@ export class CollabHost {
 		const snapshotEntries = this.#serializeSnapshotEntries(
 			snapshot.entries
 				.filter(isWireSessionEntry)
-				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
+				.map(entry => withoutResumeRecord(linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)))),
 		);
 		const state = this.#buildState();
 		const welcome = encodeFrame({

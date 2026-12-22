@@ -121,6 +121,17 @@ export function serializeTitleSlot(options: SessionTitleUpdate): string {
 	return line;
 }
 
+/**
+ * The title a reader reads back from the slot {@link serializeTitleSlot} makes
+ * of `update`: `update` with its title cut to fit the slot. A storage that
+ * keeps a session's title beside its stored bytes lays that slot over their
+ * head for display; a reader of the stored bytes takes this as the session's
+ * title, as a reader of the display bytes takes it from the slot.
+ */
+export function slottedTitle(update: SessionTitleUpdate): SessionTitleUpdate {
+	return titleUpdateFromSlot(parseTitleSlotFromContent(serializeTitleSlot(update))) ?? update;
+}
+
 /** Replace the physical fixed-width title slot in a full session body. */
 export function overlayTitleSlotContent(content: string, update: SessionTitleUpdate): string {
 	const slot = Buffer.from(serializeTitleSlot(update), "utf-8");

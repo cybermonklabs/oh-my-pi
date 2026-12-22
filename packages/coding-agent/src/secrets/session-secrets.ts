@@ -1,14 +1,59 @@
 import type { RichTextAtom } from "@oh-my-pi/pi-wire";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { collectSecretIdsFromRichText } from "../atoms/transform";
 import { readSkillPromptDetails, SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import type { Settings } from "../config/settings";
 import type { SessionEntry } from "../session/session-entries";
+import type { SessionReducer } from "../session/session-reducers";
 import { buildSecretObfuscator, getSecretPlaceholderKey } from "./index";
 import { SECRET_ID_RE } from "./id";
 import { type NamedSecretEntry, SecretObfuscator } from "./obfuscator";
 import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./settings";
 import { UserSecretStore } from "./store";
+
+/** The saved secret ids `entry` references: a user message's rich text, or a user-invoked skill prompt's. */
+function referencedSecretIds(entry: SessionEntry): Iterable<string> {
+	if (entry.type === "message") {
+		const message = entry.message;
+		return message.role === "user" && message.richText ? collectSecretIdsFromRichText(message.richText) : [];
+	}
+	if (
+		entry.type !== "custom_message" ||
+		entry.customType !== SKILL_PROMPT_MESSAGE_TYPE ||
+		entry.attribution !== "user"
+	) {
+		return [];
+	}
+	const details = readSkillPromptDetails(entry.details);
+	const ids = new Set<string>();
+	for (const rich of [details?.richText, details?.argsRichText]) {
+		if (rich) for (const id of collectSecretIdsFromRichText(rich)) ids.add(id);
+	}
+	return ids;
+}
+
+/** State of {@link secretIdsReducer}: each saved secret id in the order the branch first references it. */
+interface SecretIdsState {
+	ids: string[];
+}
+
+/**
+ * The saved secret ids the branch references, in the order first referenced: the ones {@link SessionSecrets.load}
+ * authorizes, so a session read from its newest compaction on reads no older entry for them.
+ */
+export const secretIdsReducer: SessionReducer<SecretIdsState, string[]> = {
+	id: "core.secret-ids",
+	version: 1,
+	scope: "path",
+	retains: "each saved secret id the branch's user messages and user-invoked skill prompts reference",
+	init: () => ({ ids: [] }),
+	step(state, entry) {
+		for (const id of referencedSecretIds(entry)) if (!state.ids.includes(id)) state.ids.push(id);
+	},
+	read: state => [...state.ids],
+	validate: (state): state is SecretIdsState =>
+		isRecord(state) && Array.isArray(state.ids) && state.ids.every(id => typeof id === "string"),
+};
 
 /** A session's authorized values, independent of all other sessions using the same store. */
 export class SessionSecrets {
@@ -43,32 +88,19 @@ export class SessionSecrets {
 		}));
 	}
 
-	/** Build a new transcript's registry using only its authorized references and explicit parent grants. */
-	async load(branch: readonly SessionEntry[], inherited: readonly NamedSecretEntry[] = []): Promise<void> {
+	/**
+	 * Build a new transcript's registry using only its authorized references (`referenced`, from
+	 * {@link secretIdsReducer}) and explicit parent grants.
+	 */
+	async load(referenced: readonly string[], inherited: readonly NamedSecretEntry[] = []): Promise<void> {
 		await this.#serialize(async () => {
 			const named = new Map(inherited.map(entry => [entry.id, entry]));
 			if (!this.enabled) {
 				this.restore(undefined);
 				return;
 			}
-			const ids = new Set<string>();
-			for (const entry of branch) {
-				if (entry.type === "message" && entry.message.role === "user" && entry.message.richText) {
-					for (const id of collectSecretIdsFromRichText(entry.message.richText)) if (!named.has(id)) ids.add(id);
-				} else if (
-					entry.type === "custom_message" &&
-					entry.customType === SKILL_PROMPT_MESSAGE_TYPE &&
-					entry.attribution === "user"
-				) {
-					const details = readSkillPromptDetails(entry.details);
-					if (!details) continue;
-					for (const rich of [details.richText, details.argsRichText]) {
-						if (!rich) continue;
-						for (const id of collectSecretIdsFromRichText(rich)) if (!named.has(id)) ids.add(id);
-					}
-				}
-			}
-			if (ids.size > 0) {
+			const ids = referenced.filter(id => !named.has(id));
+			if (ids.length > 0) {
 				try {
 					const store = await this.store;
 					for (const id of ids) {

@@ -17,17 +17,23 @@ The provider-facing prompt is an ordered block array. Static, cwd-independent bl
 
 On Anthropic, the system cache breakpoint lands on the last block before the first `<project-context>` (or `<memories>`) block, so sessions and subagent spawns of the same agent in different directories (for example one git worktree per task) share the static prompt as a cached prefix. Other providers receive the same ordered blocks.
 
+After a partial resume, an older stored prompt is represented by its digests, entry id and exact stored byte range, not another copy of its text. Open and SDK construction read no older prompt body. Before any extension handler receives an event at startup, buffered or not, admission and any full-history load required by a legacy startup hook finish, then the whole pending restore and queued startup rebuild commits settle. An admission or apply failure rejects delivery and leaves application pending for a later retry. Buffer contents, drain order and per-extension delivery order stay unchanged. Sessions that deliver no startup events apply before their first prompt-returning or writing operation, such as a request, RPC `get_state`, a side turn, compaction, handoff, `/tan`, subagent initialization or disposal. Forks, branches and `/btw` branch promotion settle any pending application before flushing and copying the transcript under a new identity.
+
+Restoration reads only when the open-time `needsBody` predicate requires it: equal digests need a live cache and recorded held settings; different digests need a live cache or a recorded, not-fully-told hold younger than five minutes. File and SQL storage read and verify only the selected stored line. Rebuilds during and after startup hooks commit immediately; reproducing another unread pre-cut stored prompt reads its recorded tool/device/skill listing once by exact range. Cached listings retain no historical prompt blocks, and later boundaries do not repeat restoration. Full opens and prompts resident after the compaction cut restore synchronously as before. Older resume records containing copied prompt text require a full open before a new compatible record is written. Redis keeps its existing full-open behavior.
+
+Storage masking has a separate digest for the actual stored blocks. A successful range verification still applies the same provider-prefix acceptance rule as a full open: masked blocks that no longer match the live prompt digest are not silently substituted for the provider's cached prefix. Partial-history reads whose restore declines installation are counted in `SessionTools.storedPromptRestoreDeclines` by fixed reason, without retaining prompt text, paths or setting values. A damaged range reports an integrity warning and uses one operation-local full read.
+
 ## Inputs and precedence
 
-| Input                                   | Source                 | Effect                                                                                                                             |
-| --------------------------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Input                                   | Source                 | Effect                                                                                                                           |
+| --------------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `--system-prompt-template <path>`       | CLI                    | Strictly reads `<path>` as template source and replaces the bundled default instruction block. Highest custom-prompt precedence. |
-| `--system-prompt <text-or-file>`        | CLI                    | Existing plain-text custom route. Highest custom-prompt precedence. Mutually exclusive with the template flag.                     |
+| `--system-prompt <text-or-file>`        | CLI                    | Existing plain-text custom route. Highest custom-prompt precedence. Mutually exclusive with the template flag.                   |
 | `SYSTEM_TEMPLATE.md`                    | Discovered config file | Raw template source. Used only when no explicit override and no discovered `SYSTEM.md` is supplied.                              |
-| `SYSTEM.md`                             | Discovered config file | Existing plain-text custom route. Used only when no explicit override is supplied.                                                 |
-| `--append-system-prompt <text-or-file>` | CLI                    | Adds plain text to the rendered prompt. Highest append precedence.                                                                 |
-| `APPEND_SYSTEM.md`                      | Discovered config file | Existing plain-text append route; used when the append flag is absent.                                                             |
-| `systemPromptTemplates`                 | `config.yml` setting   | Per-model template file. Used only when no custom prompt above applies. See [Per-model templates](#per-model-templates). |
+| `SYSTEM.md`                             | Discovered config file | Existing plain-text custom route. Used only when no explicit override is supplied.                                               |
+| `--append-system-prompt <text-or-file>` | CLI                    | Adds plain text to the rendered prompt. Highest append precedence.                                                               |
+| `APPEND_SYSTEM.md`                      | Discovered config file | Existing plain-text append route; used when the append flag is absent.                                                           |
+| `systemPromptTemplates`                 | `config.yml` setting   | Per-model template file. Used only when no custom prompt above applies. See [Per-model templates](#per-model-templates).         |
 
 **CLI precedence:** An explicit `--system-prompt` or `--system-prompt-template` flag wins over discovered `SYSTEM_TEMPLATE.md` and `SYSTEM.md`; an explicit `--append-system-prompt` wins over discovered `APPEND_SYSTEM.md`. The two custom-prompt flags are mutually exclusive, and supplying both fails clearly. An explicitly supplied empty `--system-prompt` literal still counts as explicit and suppresses custom-prompt discovery.
 
@@ -86,10 +92,10 @@ generated block — the append text is emitted unchanged, without a heading.
 Which automatic inputs reach each kind of session. An input applies only when it exists or is enabled, and Personality means the default template's personality block. Advisors build a dedicated prompt that also carries memory instructions and the shared and per-advisor instructions; `@path` imports in `WATCHDOG.md` are expanded.
 
 | Session type     | `AGENTS.md`   | `CLAUDE.md` | `APPEND_SYSTEM.md` / `--append-system-prompt` | MCP tools | MCP server instructions | `WATCHDOG.md` | Personality |
-| ---------------- | ------------- | ------------------------- | --------------------------------------------- | --------- | ----------------------- | ------------- | ----------- |
-| Main session     | Discovered    | Discovered                | Yes                                           | Yes       | Yes                     | No            | Configured  |
-| Task subagent    | Not inherited | Inherited                 | No                                            | Inherited | Inherited               | No            | `none`      |
-| Advisor/watchdog | Inherited     | Inherited                 | No                                            | No        | No                      | Yes           | None        |
+| ---------------- | ------------- | ----------- | --------------------------------------------- | --------- | ----------------------- | ------------- | ----------- |
+| Main session     | Discovered    | Discovered  | Yes                                           | Yes       | Yes                     | No            | Configured  |
+| Task subagent    | Not inherited | Inherited   | No                                            | Inherited | Inherited               | No            | `none`      |
+| Advisor/watchdog | Inherited     | Inherited   | No                                            | No        | No                      | Yes           | None        |
 
 1. Task subagents drop every context file whose basename is `agents.md` (case-insensitive), whether inherited from the parent or discovered for an additional workspace root, including the user-level `~/.omp/agent/AGENTS.md`. Text pulled in through `@` imports is not filtered.
 2. Context discovery selects one user file and one project file per directory depth, and higher-priority providers win. Other tools' home-directory files are never read. A standalone `CLAUDE.md` is supported.
@@ -112,11 +118,11 @@ The generated project/footer route already renders `contextFiles` and `appendPro
 Use effective session settings and live tool data rather than copying today's rendered prose. `subagent` is true when rendering a task subagent's prompt; the bundled templates use it to replace verification duties with a hand-off to the main agent. `eagerTasks` and `eagerTasksAlways` reflect task settings captured when the session starts, while `toolCommandDocs`, `toolInventory`, and `toolRefs` reflect mounted tool commands and tool state whenever the prompt rebuilds. `toolCommandDocs` also reflects the `tools.commandDocs` / `tools.commandInline` settings used for that rebuild.
 
 The language uses a Jinja-style subset plus three extensions: loop separators, nullish coalescing, and slots. `{{ expr }}` outputs an expression; `{% if %}` / `{% elif %}` / `{% else %}` / `{% endif %}`, `{% for %}` / `{% else %}` / `{% endfor %}`, `{% set %}`, `{% raw %}`, and `{# comments #}` are available. Expressions support literals; property and index access; `not`, `and`, `or`; comparisons; `in`; `+`, `-`, and `~`; conditional expressions; and defined tests. Filters are `join`, `length`, `default`, `tojson`, `plural`, `wrap`, `trim`, `yield_schema`, `format`, and `indent(width)`.
- 
+
 - `{% for x in xs if predicate sep ", " %}{{ x }}{% else %}none{% endfor %}` inserts the string separator between filtered iterations, never before the first or after the last. The filter is optional, as is `sep`; the separator expression is evaluated in the enclosing scope once when needed and must yield a string. Tag-only boundary lines around a separator loop body are layout: multiline and inline bodies render alike. Use `sep "\n\n"` for exactly one blank line between iterations. The `else` branch still runs when no items pass the filter.
 - `{{ value ?? "fallback" }}` uses the fallback only for null or undefined, evaluates it lazily, and keeps values such as `false`, `0`, and `""`. `??` associates right-to-left, with precedence below `or` and above inline `if … else`. By contrast, `value | default("fallback")` also substitutes for falsey values.
 - `{% slot name %}` declares an empty named block without an end tag. It behaves like `{% block name %}{% endblock %}` for append, prepend, replacement, metadata, and typing.
- 
+
 Values inserted into a template are data, not a second template pass: template-looking text inside `toolCommandDocs`, context files, tool descriptions, or other values is not recursively rendered.
 
 Treat both sides of this boundary as prompt input. Protect template files like other system-level configuration, and review workspace, extension, MCP, and mounted tool command descriptions before treating them as trusted policy; a dynamic command summary is third-party text. The CLI reads a template file once at launch. Programmatic raw source is already in memory. Later runtime prompt rebuilds re-render that in-memory source with current live data and settings, but do not re-read a changed file; restart OMP after editing the file.
@@ -204,16 +210,16 @@ Old block syntax is rejected with an error that names the new syntax. Plain `{{v
 
 From a source checkout, run `bun scripts/migrate-prompt.ts path/to/SYSTEM_TEMPLATE.md` to preview conversion, or `bun scripts/migrate-prompt.ts --write path/to/SYSTEM_TEMPLATE.md` to update the file in place. The converter reports unsupported constructs instead of guessing.
 
-| Old | New |
-| --- | --- |
-| `{{#if a}}…{{else}}…{{/if}}` | `{% if a %}…{% else %}…{% endif %}` |
-| `{{#unless a}}…{{/unless}}` | `{% if not a %}…{% endif %}` |
-| `{{#each xs}}{{name}}{{/each}}` | `{% for x in xs %}{{ x.name }}{% endfor %}` |
-| `{{#has tools "lsp"}}…{{/has}}` | `{% if "lsp" in tools %}…{% endif %}` |
-| `{{#ifAny a b}}…{{/ifAny}}` | `{% if a or b %}…{% endif %}` |
-| `{{#when a "==" b}}…{{/when}}` | `{% if a == b %}…{% endif %}` |
-| `{{#list xs}}{{this}}{{/list}}`, `{{join xs ", "}}` | `{{ xs \| join(", ") }}` |
-| `{{{raw}}}` | `{{ raw }}` |
+| Old                                                 | New                                         |
+| --------------------------------------------------- | ------------------------------------------- |
+| `{{#if a}}…{{else}}…{{/if}}`                        | `{% if a %}…{% else %}…{% endif %}`         |
+| `{{#unless a}}…{{/unless}}`                         | `{% if not a %}…{% endif %}`                |
+| `{{#each xs}}{{name}}{{/each}}`                     | `{% for x in xs %}{{ x.name }}{% endfor %}` |
+| `{{#has tools "lsp"}}…{{/has}}`                     | `{% if "lsp" in tools %}…{% endif %}`       |
+| `{{#ifAny a b}}…{{/ifAny}}`                         | `{% if a or b %}…{% endif %}`               |
+| `{{#when a "==" b}}…{{/when}}`                      | `{% if a == b %}…{% endif %}`               |
+| `{{#list xs}}{{this}}{{/list}}`, `{{join xs ", "}}` | `{{ xs \| join(", ") }}`                    |
+| `{{{raw}}}`                                         | `{{ raw }}`                                 |
 
 ### Per-model templates
 
@@ -221,8 +227,8 @@ From a source checkout, run `bun scripts/migrate-prompt.ts path/to/SYSTEM_TEMPLA
 
 ```yaml
 systemPromptTemplates:
-  "openrouter/qwen": ~/.omp/agent/prompts/qwen-openrouter.md
-  "qwen": ~/.omp/agent/prompts/qwen.md
+   "openrouter/qwen": ~/.omp/agent/prompts/qwen-openrouter.md
+   "qwen": ~/.omp/agent/prompts/qwen.md
 ```
 
 #### Start from the bundled template
@@ -284,18 +290,18 @@ The CLI flags and files do **not** set `systemPrompt`: they select the plain/tem
 
 ## Quick reference
 
-| Goal                                                                       | Use                                                                                                                    |
-| -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| Add instructions while keeping the complete default prompt                 | `APPEND_SYSTEM.md` or `--append-system-prompt`                                                                         |
-| Replace the default instruction block with plain text                      | `SYSTEM.md` or `--system-prompt`                                                                                       |
-| Replace the default instruction block with a template                      | `SYSTEM_TEMPLATE.md` or `--system-prompt-template <path>`                                                              |
-| Replace the default instruction block for specific models                  | `systemPromptTemplates` setting, starting from a copy of [`system-prompt.md`](https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/prompts/system/system-prompt.md) |
-| Supply raw template source through the programmatic API                    | `CreateAgentSessionOptions.systemPromptTemplate` or `buildSystemPrompt({ systemPromptTemplate })`                      |
-| Replace every provider-facing system block                                 | `CreateAgentSessionOptions.systemPrompt`                                                                               |
-| Customize automatic session titles                                         | `TITLE_SYSTEM.md`                                                                                                      |
-| Replace the personality block while keeping the rest of the default prompt | `PERSONALITY.md`                                                                                                       |
-| Use `{{cwd}}` or other internal variables in a plain user file             | Not supported; plain user content is inserted verbatim                                                                 |
-| Include live settings, tool inventory, or mounted tool command docs in a template          | Reference the corresponding fields, such as `{{eagerTasks}}`, `{{toolInventory}}`, and `{{toolCommandDocs}}`       |
-| Inherit selected default-template sections automatically                   | Not supported; a template must reference the data it needs                                                             |
-| Per-directory override                                                     | A supported project config base; native `.omp` and `.agent` / `.agents` custom prompts also support ancestor discovery |
-| Global override                                                            | The active native agent directory, or another supported user config base                                               |
+| Goal                                                                              | Use                                                                                                                                                                                    |
+| --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Add instructions while keeping the complete default prompt                        | `APPEND_SYSTEM.md` or `--append-system-prompt`                                                                                                                                         |
+| Replace the default instruction block with plain text                             | `SYSTEM.md` or `--system-prompt`                                                                                                                                                       |
+| Replace the default instruction block with a template                             | `SYSTEM_TEMPLATE.md` or `--system-prompt-template <path>`                                                                                                                              |
+| Replace the default instruction block for specific models                         | `systemPromptTemplates` setting, starting from a copy of [`system-prompt.md`](https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/prompts/system/system-prompt.md) |
+| Supply raw template source through the programmatic API                           | `CreateAgentSessionOptions.systemPromptTemplate` or `buildSystemPrompt({ systemPromptTemplate })`                                                                                      |
+| Replace every provider-facing system block                                        | `CreateAgentSessionOptions.systemPrompt`                                                                                                                                               |
+| Customize automatic session titles                                                | `TITLE_SYSTEM.md`                                                                                                                                                                      |
+| Replace the personality block while keeping the rest of the default prompt        | `PERSONALITY.md`                                                                                                                                                                       |
+| Use `{{cwd}}` or other internal variables in a plain user file                    | Not supported; plain user content is inserted verbatim                                                                                                                                 |
+| Include live settings, tool inventory, or mounted tool command docs in a template | Reference the corresponding fields, such as `{{eagerTasks}}`, `{{toolInventory}}`, and `{{toolCommandDocs}}`                                                                           |
+| Inherit selected default-template sections automatically                          | Not supported; a template must reference the data it needs                                                                                                                             |
+| Per-directory override                                                            | A supported project config base; native `.omp` and `.agent` / `.agents` custom prompts also support ancestor discovery                                                                 |
+| Global override                                                                   | The active native agent directory, or another supported user config base                                                                                                               |

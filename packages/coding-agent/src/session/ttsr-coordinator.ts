@@ -82,7 +82,11 @@ export interface TtsrCoordinatorHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
-	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }): void;
+	/** Runs `task` after the prompt's run; `onSkip` runs instead when a cancellation skips it before it starts. */
+	schedulePostPromptTask(
+		task: (signal: AbortSignal) => Promise<void>,
+		options?: { delayMs?: number; onSkip?: () => void },
+	): void;
 	scheduleAgentContinue(options: TtsrContinueOptions): void;
 	/** Queued input that may start a turn, excluding steers held for the next run. */
 	hasDrainableQueuedMessages(): boolean;
@@ -95,8 +99,11 @@ export interface TtsrCoordinatorHost {
 	sessionGeneration(): number;
 	/** Stores a message appended to the agent's context without a `message_end`, in emission order. */
 	persistAppendedMessage(message: AgentMessage): void;
-	/** Records that the live context dropped a stored failed turn, so a rebuild drops it too. */
-	recordDroppedTurn(message: AssistantMessage): void;
+	/**
+	 * Records that the live context dropped a stored failed turn, so a rebuild drops it too. Settles once the mark is
+	 * appended, the recorder finds nothing to mark, or its failure is logged; it never rejects.
+	 */
+	recordDroppedTurn(message: AssistantMessage): Promise<void>;
 }
 
 /** Coordinates TTSR stream matching, interruption, injection, and resume gates. */
@@ -413,6 +420,15 @@ export class TtsrCoordinator {
 		this.#resumeResolve();
 		this.#resumeResolve = undefined;
 		this.#resumePromise = undefined;
+	}
+
+	/** Ends the pending interrupt without a retry: clears its flag and pending injections and releases its gate. */
+	#releaseInterrupt(): void {
+		this.#abortPending = false;
+		this.#pendingInjections = [];
+		this.#pendingExcerpts = {};
+		this.#perToolInjections.clear();
+		this.resolveResume();
 	}
 
 	#ensureResumePromise(): void {
@@ -821,14 +837,9 @@ export class TtsrCoordinator {
 					this.#host.promptGeneration() !== generation ||
 					targetAssistantIndex === -1
 				) {
-					this.#abortPending = false;
-					this.#pendingInjections = [];
-					this.#pendingExcerpts = {};
-					this.#perToolInjections.clear();
-					this.resolveResume();
+					this.#releaseInterrupt();
 					return;
 				}
-				this.#abortPending = false;
 				this.#perToolInjections.clear();
 				if (this.#manager?.getSettings().contextMode === "discard") {
 					// Drop only the interrupted turn: the assistant, its tool results (an orphaned result is a
@@ -868,11 +879,30 @@ export class TtsrCoordinator {
 						}),
 					);
 					// No later live request holds a dropped turn and no retry answers it, whatever row the session
-					// stores after it: record the drop, so a rebuild drops the turn too.
+					// stores after it: record the drop, so a rebuild drops the turn too. The injection and the retry wait
+					// for those records: after a partial resume a record first reads the history before the newest
+					// compaction's cut, and its mark goes before the retry's entries, as in a session read whole.
+					const recorded: Promise<void>[] = [];
 					for (const turn of droppedTurns) {
-						if (turn.role === "assistant") this.#host.recordDroppedTurn(turn);
+						if (turn.role === "assistant") recorded.push(this.#host.recordDroppedTurn(turn));
+					}
+					await Promise.all(recorded);
+					// A newer interrupt, a cancelled task or a newer prompt while the records settled ends this retry, as
+					// the checks before the discard do.
+					if (this.#retryToken !== retryToken) {
+						this.resolveResume();
+						return;
+					}
+					if (signal.aborted || this.#host.promptGeneration() !== generation) {
+						this.#releaseInterrupt();
+						return;
 					}
 				}
+				// The interrupt owns its pending injection and resume gate until this synchronous step takes the injection,
+				// stores it and schedules the retry. While `#abortPending` holds, the interrupted reply's late
+				// `message_end` (the session delivers it after its own awaits) neither releases the gate nor clears the
+				// injection (`onAssistantMessageEnd`).
+				this.#abortPending = false;
 				const injection = this.#getInjectionContent(ttsrInterruptTemplate);
 				if (injection) {
 					const details = { rules: injection.rules.map(rule => rule.name), matched: injection.matched };
@@ -896,7 +926,14 @@ export class TtsrCoordinator {
 					onError: () => this.resolveResume(),
 				});
 			},
-			{ delayMs: 50 },
+			{
+				delayMs: 50,
+				// The task's own checks end the interrupt once it runs; a cancellation before it starts ends it here,
+				// unless a newer interrupt owns the flag and the pending injections by then.
+				onSkip: () => {
+					if (this.#retryToken === retryToken) this.#releaseInterrupt();
+				},
+			},
 		);
 		return true;
 	}

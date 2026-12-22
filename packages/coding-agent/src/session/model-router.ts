@@ -137,6 +137,12 @@ export interface RouteRequest<T extends RouteCandidate> {
 	/** Passes over a candidate before anything else is read: it neither serves nor counts for the wait. */
 	excludes?(candidate: T): boolean;
 	/**
+	 * Called with what {@link excludes} threw for a candidate the walk reached: true once the host made that test
+	 * answerable (it read what the test needs), and the test runs again for that candidate alone; false leaves the
+	 * error standing. The candidates before it are not read again, so no usage or key read repeats.
+	 */
+	recoverExcludes?(error: unknown): Promise<boolean>;
+	/**
 	 * The host's own test of a candidate that is not cooling, before its key is read: `false` passes it over,
 	 * `"reserve"` keeps it for when no candidate after it can serve (a coding plan at its usage reserve).
 	 */
@@ -403,7 +409,15 @@ export class ModelRouter {
 		const reserved: T[] = [];
 		for (const candidate of request.candidates) {
 			if (signal?.aborted) return ABORTED;
-			if (request.excludes?.(candidate)) continue;
+			let excluded: boolean;
+			try {
+				excluded = request.excludes?.(candidate) === true;
+			} catch (error) {
+				if (!(await request.recoverExcludes?.(error))) throw error;
+				if (signal?.aborted) return ABORTED;
+				excluded = request.excludes?.(candidate) === true;
+			}
+			if (excluded) continue;
 			const overCap = this.#overEffortCap(request, candidate);
 			if (overCap) {
 				passOver(overCap);
