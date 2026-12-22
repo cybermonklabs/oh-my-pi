@@ -508,10 +508,11 @@ describe.skipIf(process.platform !== "linux")("the requester an omp process name
 		using tempDir = TempDir.createSync("@omp-service-env-requester-");
 		await project(tempDir);
 		process.env[SERVICE_REQUESTER_ENV] = STALE_REQUESTER;
-		expect(serviceRequester()).toBe(await requesterOfPid(process.pid));
-		expect(brokerEnvFromParent({})[SERVICE_REQUESTER_ENV]).toBe(serviceRequester());
-		expect(withServiceRequester({ [SERVICE_REQUESTER_ENV]: STALE_REQUESTER })[SERVICE_REQUESTER_ENV]).toBe(
-			serviceRequester(),
-		);
+		// On Linux this process always names itself; a value missing here is a failure, not a match.
+		const requester = serviceRequester();
+		if (requester === undefined) throw new Error("this process names no requester");
+		expect(requester).toBe(await requesterOfPid(process.pid));
+		expect(brokerEnvFromParent({})[SERVICE_REQUESTER_ENV]).toBe(requester);
+		expect(withServiceRequester({ [SERVICE_REQUESTER_ENV]: STALE_REQUESTER })[SERVICE_REQUESTER_ENV]).toBe(requester);
 	});
 });
