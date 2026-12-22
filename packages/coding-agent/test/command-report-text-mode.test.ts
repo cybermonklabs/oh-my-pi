@@ -14,6 +14,9 @@ describe("text-mode command reports on a real terminal core", () => {
 	async function mountTranscript(rows: number): Promise<string> {
 		await h.mode.init({ suppressWelcomeIntro: true });
 		void h.mode.getUserInput();
+		// The status bar shows the context percent only once init's deferred startup work runs, after a
+		// quiet spell that keys postpone: a snapshot from before it can differ from the screen a test ends on.
+		await h.term.waitFor(() => h.mode.statusLine.facts().context.percent !== null);
 		await h.term.settle();
 		for (let i = 0; i < rows; i++) h.mode.present(() => jsx("text", { text: `TRANSCRIPT ${i}` }));
 		const last = `TRANSCRIPT ${rows - 1}`;
