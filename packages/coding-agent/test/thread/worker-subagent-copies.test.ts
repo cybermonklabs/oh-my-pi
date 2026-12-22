@@ -50,10 +50,13 @@ import {
 	takeV8HeapSnapshot,
 	type V8HeapSnapshot,
 } from "../helpers/heap-snapshot";
+import { OWN_PROCESS_PROBE, runInOwnProcess } from "../helpers/own-process";
 import { rejectionMessage } from "../helpers/rejection";
 import agentPromptTemplate from "./fixtures/worker-subagent-copies-agent.md" with { type: "text" };
 
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+/** The environment as this file loaded it, before setup replaced {@link ENV_KEYS}: where own-process rows start. */
+const envAtLoad = { ...process.env };
 const MODEL = "fake/fake-model";
 const TEST_TIMEOUT_MS = 300_000;
 const SCRIPT_ID = Bun.randomUUIDv7("hex");
@@ -677,23 +680,29 @@ function finalRequest(server: CopiesModelServer, running: Promise<RunEnd>): Prom
 	return Promise.race([server.finalHeld(), endsBefore(running, "its final model call")]);
 }
 
-/** How {@link runWatched} bounds the run's end, and whether main holds the run's result. */
+/** How {@link runWatched} bounds the run's end, whether main holds the run's result, and which heaps it reads. */
 interface WatchOptions {
 	/** The cap of the wait for the run's end once its final response is let go; the case's timeout without it. */
 	readonly completionMs?: number;
 	/** Holds the worker's reply that carries the run's result: the run ends there, and main's caller never hears. */
 	readonly replyHold?: RunReplyHold;
+	/** The heaps read near the run's end: both without it. */
+	readonly heaps?: "main and worker" | "worker";
 }
 
 /**
- * The run, watched from main as a focused view watches it, with both heaps read near its end (every result in,
+ * The run, watched from main as a focused view watches it, with its `heaps` read near its end (every result in,
  * the final model call in flight), and the run's own end after its final response within `completionMs` when
  * given. Whatever fails, the final response is let go, and a run that fails is aborted. The run is in
  * {@link acquired} from its start, and the release of the watch and the final response is in {@link cleanups}
  * from before the watch starts, for teardown. Its own frame holds the mirror, so nothing here keeps it once it
  * returns.
  */
-async function runWatched({ completionMs, replyHold }: WatchOptions = {}): Promise<WatchedRun> {
+async function runWatched({
+	completionMs,
+	replyHold,
+	heaps = "main and worker",
+}: WatchOptions = {}): Promise<WatchedRun> {
 	const server = need("server");
 	const abort = new AbortController();
 	const running = runSubprocess({ ...runOptions(), signal: abort.signal });
@@ -726,17 +735,20 @@ async function runWatched({ completionMs, replyHold }: WatchOptions = {}): Promi
 					.getEntries()
 					.filter(entry => entry.type === "message" && entry.message.role === "toolResult").length === RESULTS,
 		);
-		await collectGarbage();
-		const main = payloadCopies("main", new HeapGraph(takeV8HeapSnapshot()));
+		const copies: ThreadCopies[] = [];
+		if (heaps === "main and worker") {
+			await collectGarbage();
+			copies.push(payloadCopies("main", new HeapGraph(takeV8HeapSnapshot())));
+		}
 		const file = path.join(need("root"), "worker.heapsnapshot");
-		const inWorker = payloadCopies("worker", new HeapGraph(await workerSnapshot(worker.threadId, file)));
+		copies.push(payloadCopies("worker", new HeapGraph(await workerSnapshot(worker.threadId, file))));
 		letGo();
 		// Once main holds the run's result, the worker consumed the whole final response and ended the run.
 		await replyHold?.held();
 		const result = await (completionMs === undefined
 			? running
 			: withTimeout(running, completionMs, `run completion: missed its ${completionMs} ms deadline`));
-		return { worker, output: result.output, resultLengths, copies: [main, inWorker] };
+		return { worker, output: result.output, resultLengths, copies };
 	} catch (error) {
 		// A run left going keeps its worker and its model call busy into teardown.
 		abort.abort();
@@ -746,12 +758,26 @@ async function runWatched({ completionMs, replyHold }: WatchOptions = {}): Promi
 	}
 }
 
+/** The probe row: it snapshots main's heap, so it runs in a process of its own ({@link runInOwnProcess}). */
+const COPIES_PROBE = "worker subagent copies heap probe";
+
 describe("copies of a worker subagent's context", () => {
 	beforeEach(setUp, SETUP_TIMEOUT_MS);
 	afterEach(tearDown, TEARDOWN_TIMEOUT_MS);
 
-	it(
+	it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 		"holds at most five copies of a worker subagent's context across both heaps, and only its registry record once parked and its worker stopped",
+		async () => {
+			const output = await runInOwnProcess(import.meta.path, COPIES_PROBE, envAtLoad);
+			// The probe prints its copies report on every run, pass or fail, so that a run's record carries the copies
+			// it counted. Each line is marked, so that nothing that reads this run's summary reads the child's.
+			console.error(output.replace(/^/gm, "copies probe | "));
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.skipIf(OWN_PROCESS_PROBE !== COPIES_PROBE)(
+		COPIES_PROBE,
 		async () => {
 			// If this regresses, every worker subagent a session runs holds its tool output many times over across
 			// main and its worker while it runs, or main keeps its run after it parked and its worker stopped.
@@ -891,7 +917,8 @@ describe("the copies test's setup, teardown and controls", () => {
 			const pool = need("pool");
 			const replyHold = new RunReplyHold("copied", pool);
 			acquired.replyHold = replyHold;
-			const failed = await rejectionMessage(runWatched({ completionMs: 200, replyHold }));
+			// It counts no copies, so it takes no snapshot of this process's heap, which the test files before it share.
+			const failed = await rejectionMessage(runWatched({ completionMs: 200, replyHold, heaps: "worker" }));
 			const workers = pool.workers();
 			const run = need("run");
 			await tearDown();

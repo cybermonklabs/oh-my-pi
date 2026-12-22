@@ -36,6 +36,7 @@ import type {
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { collectGarbage, countHeapStringsMatching, takeV8HeapSnapshot } from "../helpers/heap-snapshot";
+import { OWN_PROCESS_PROBE, runInOwnProcess } from "../helpers/own-process";
 import {
 	appendAsOlderBuild,
 	type GatedClient,
@@ -910,49 +911,62 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			if (errors.length > 1) throw new AggregateError(errors, "SQL handover body and cleanup failed");
 		});
 
+		/** The probe row: it snapshots its process's heap, so it runs in a process of its own ({@link runInOwnProcess}). */
+		const leasePathsProbe = `closed subagent lease paths heap probe (${adapter})`;
+
 		// If this regresses, every subagent session closed while its parent stays open leaves its path in the store's
 		// lease records until the parent closes (a process that runs thousands of subagents under one parent grows with
 		// them), and a move of a closed subagent's path covers the destination with the parent's claim again, so a write
 		// there is refused with the parent's lease while a still held path's move keeps being covered.
-		it("leaves no lease path of a closed subagent session in the parent's claim, and moves only a path the claim still holds", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: STILL });
-			const file = sessionFile(db);
-			await storage.writeText(file, transcript(ID, "before"));
-			await storage.drain();
-			const { manager } = await resume(storage, file);
-			const stem = file.slice(0, -".jsonl".length);
-			const closed: PathMarker = ["closed-subagent-", randomTag()];
-			const movedClosed: PathMarker = ["moved-closed-", randomTag()];
-			const movedHeld: PathMarker = ["moved-held-", randomTag()];
-			let release: (() => void) | undefined;
-			try {
-				await runClosedSubagents(db, storage, stem, closed, 5);
-				const moved = await moveSubagentPaths(db, storage, stem, movedClosed, movedHeld);
-				release = moved.release;
-				const [closedPathsHeld, movedClosedPathsHeld, movedHeldPaths] = await settledPathCounts([
-					{ marker: closed, atMost: 0 },
-					{ marker: movedClosed, atMost: 0 },
-					// The held path stays covered: its count has no bound to wait for.
-					{ marker: movedHeld, atMost: Number.POSITIVE_INFINITY },
-				]);
+		it.skipIf(OWN_PROCESS_PROBE !== undefined)(
+			"leaves no lease path of a closed subagent session in the parent's claim, and moves only a path the claim still holds",
+			() => runInOwnProcess(import.meta.path, leasePathsProbe, process.env),
+			60_000,
+		);
 
-				expect({
-					closedPathsHeld,
-					movedClosedPathsHeld,
-					movedHeldPathCovered: movedHeldPaths > 0,
-					writes: moved.writes,
-				}).toEqual({
-					closedPathsHeld: 0,
-					movedClosedPathsHeld: 0,
-					movedHeldPathCovered: true,
-					writes: adapter === "sqlite" ? undefined : { closed: "stored", held: "lease lost" },
-				});
-			} finally {
-				release?.();
-				await manager.close().catch(() => undefined);
-			}
-		}, 60_000);
+		it.skipIf(OWN_PROCESS_PROBE !== leasePathsProbe)(
+			leasePathsProbe,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: STILL });
+				const file = sessionFile(db);
+				await storage.writeText(file, transcript(ID, "before"));
+				await storage.drain();
+				const { manager } = await resume(storage, file);
+				const stem = file.slice(0, -".jsonl".length);
+				const closed: PathMarker = ["closed-subagent-", randomTag()];
+				const movedClosed: PathMarker = ["moved-closed-", randomTag()];
+				const movedHeld: PathMarker = ["moved-held-", randomTag()];
+				let release: (() => void) | undefined;
+				try {
+					await runClosedSubagents(db, storage, stem, closed, 5);
+					const moved = await moveSubagentPaths(db, storage, stem, movedClosed, movedHeld);
+					release = moved.release;
+					const [closedPathsHeld, movedClosedPathsHeld, movedHeldPaths] = await settledPathCounts([
+						{ marker: closed, atMost: 0 },
+						{ marker: movedClosed, atMost: 0 },
+						// The held path stays covered: its count has no bound to wait for.
+						{ marker: movedHeld, atMost: Number.POSITIVE_INFINITY },
+					]);
+
+					expect({
+						closedPathsHeld,
+						movedClosedPathsHeld,
+						movedHeldPathCovered: movedHeldPaths > 0,
+						writes: moved.writes,
+					}).toEqual({
+						closedPathsHeld: 0,
+						movedClosedPathsHeld: 0,
+						movedHeldPathCovered: true,
+						writes: adapter === "sqlite" ? undefined : { closed: "stored", held: "lease lost" },
+					});
+				} finally {
+					release?.();
+					await manager.close().catch(() => undefined);
+				}
+			},
+			60_000,
+		);
 
 		// If this regresses, a write to a file moved as its claim's last release settles is refused as held elsewhere.
 		it("moves a released path out of its claim while the claim's last release settles: a write there lands, and another process claims it once the release ends", async () => {

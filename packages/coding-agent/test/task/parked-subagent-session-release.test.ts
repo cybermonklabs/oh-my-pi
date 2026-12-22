@@ -52,6 +52,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { getAgentDir, isRecord } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
+import { OWN_PROCESS_PROBE, runInOwnProcess } from "../helpers/own-process";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
 const AGENT_ID = "ParkedRelease";
@@ -61,15 +62,17 @@ const MOCK_API_SOURCE = "test/parked-subagent-session-release";
  * Set only in the process {@link checkReleaseInItsOwnProcess} starts, as `<what>:<reference>`: which release its probe
  * row checks (`session`: the parked subagent's session; `roster`: the peer roster the transcript recorded; `settings`:
  * the run's settings overlay; `model`: the model the registry replaced after the park; `skills`: the copy of a parent's
- * skill list that a released child held; `live`: the live inputs that parked children of one parent share), and which
- * reference the row keeps to it (`dropped`: none; `held`: one of its own, the control).
+ * skill list that a released child held), and which reference the row keeps to it (`dropped`: none; `held`: one of its
+ * own, the control).
  */
 const RELEASE_PROBE = process.env.OMP_TEST_PARKED_RELEASE_PROBE;
 /** The probe rows' own references, with `held`. */
 const heldByProbe: object[] = [];
-/** The keys {@link useMockWorkspace} replaces in each test, as the process had them when this file loaded. */
-const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
-const savedEnv: Record<string, string | undefined> = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
+/**
+ * The environment as this file loaded it, before {@link useMockWorkspace} replaced its home in each test: what an
+ * own-process row starts from.
+ */
+const envAtLoad = { ...process.env };
 
 const workspace = useMockWorkspace("@omp-parked-release-", MOCK_API_SOURCE);
 let root: string;
@@ -85,49 +88,23 @@ function weakRefToLiveSession(id: string): WeakRef<AgentSession> {
 }
 
 /**
- * Runs this file's probe row for `what` in a process of its own with concurrent JIT compilation off, and checks that
- * the row ran and passed. In a process whose earlier test files warmed the subagent code, an optimizing-JIT compile
- * plan on a background thread can keep the object a probe row watches (the parked subagent's session or roster, its
- * settings overlay through the extension runner that holds it, the model the registry replaced, the copy of a parent's
- * skill list) reachable past any deadline the check sets. So a collection there says nothing about what the parked
- * state holds: in whole `bun test` runs each check failed or passed with the set of test files before it.
- * `offline` also checks the session release with the `models.offline` dispatch guard.
+ * Runs this file's probe row for `what` in a process of its own ({@link runInOwnProcess}) and checks that the row ran
+ * and passed. In a process whose earlier test files warmed the subagent code, a JIT compile plan can keep the object a
+ * probe row watches (the parked subagent's session or roster, its settings overlay through the extension runner that
+ * holds it, the model the registry replaced, the copy of a parent's skill list) reachable: in whole `bun test` runs
+ * each check failed or passed with the set of test files before it. `offline` also checks the session release with
+ * the `models.offline` dispatch guard.
  */
 async function checkReleaseInItsOwnProcess(
-	what: "session" | "roster" | "settings" | "model" | "skills" | "live",
+	what: "session" | "roster" | "settings" | "model" | "skills",
 	reference: "dropped" | "held",
 	offline = false,
 ): Promise<void> {
-	const env: Record<string, string> = {};
-	for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
-	// The probe's own beforeEach makes its own home; it starts from the environment this file's beforeEach replaced.
-	for (const key of ENV_KEYS) {
-		const value = savedEnv[key];
-		if (value === undefined) delete env[key];
-		else env[key] = value;
-	}
-	env.BUN_JSC_useConcurrentJIT = "0";
-	env.OMP_TEST_PARKED_RELEASE_PROBE = `${what}:${reference}`;
-	env.OMP_TEST_PARKED_RELEASE_OFFLINE = offline ? "1" : "0";
-	const child = Bun.spawn(
-		[process.execPath, "test", import.meta.path, "--test-name-pattern", `parked ${what} probe`],
-		{
-			cwd: path.join(import.meta.dir, "../.."),
-			env,
-			stdout: "pipe",
-			stderr: "pipe",
-		},
-	);
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
-	const output = `${stdout}\n${stderr}`;
-	expect(exitCode, output).toBe(0);
-	// Exactly the probe row ran, and passed: a pattern that matched no row would exit 0 too.
-	expect(output).toMatch(/^\s*1 pass$/m);
-	expect(output).toMatch(/^\s*0 fail$/m);
+	await runInOwnProcess(import.meta.path, `parked ${what} probe`, {
+		...envAtLoad,
+		OMP_TEST_PARKED_RELEASE_PROBE: `${what}:${reference}`,
+		OMP_TEST_PARKED_RELEASE_OFFLINE: offline ? "1" : "0",
+	});
 }
 
 /** A WeakRef target read in a job stays alive until that job ends: collect from fresh event-loop turns. */
@@ -306,7 +283,7 @@ for (const { name, offline } of [
 	{ name: "default", offline: false },
 	{ name: "models.offline dispatch guard", offline: true },
 ]) {
-	it.skipIf(RELEASE_PROBE !== undefined)(
+	it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 		`releases a parked keep-alive subagent's session while the agent stays revivable (${name})`,
 		async () => {
 			await checkReleaseInItsOwnProcess("session", "dropped", offline);
@@ -314,7 +291,7 @@ for (const { name, offline } of [
 		30_000,
 	);
 
-	it.skipIf(RELEASE_PROBE !== undefined)(
+	it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 		`finds a parked subagent's session alive while something else still holds it (control, ${name})`,
 		async () => {
 			await checkReleaseInItsOwnProcess("session", "held", offline);
@@ -426,7 +403,7 @@ it("revives with the peer roster its transcript recorded", async () => {
 }, 30_000);
 
 // If this regresses, every parked subagent keeps a copy of its peer roster for the rest of the process.
-it.skipIf(RELEASE_PROBE !== undefined)(
+it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 	"keeps no copy of the peer roster its transcript recorded while parked",
 	async () => {
 		await checkReleaseInItsOwnProcess("roster", "dropped");
@@ -434,7 +411,7 @@ it.skipIf(RELEASE_PROBE !== undefined)(
 	60_000,
 );
 
-it.skipIf(RELEASE_PROBE !== undefined)(
+it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 	"finds a recorded roster alive while something else still holds it (control)",
 	async () => {
 		await checkReleaseInItsOwnProcess("roster", "held");
@@ -465,7 +442,7 @@ it.skipIf(!RELEASE_PROBE?.startsWith("roster:"))(
 
 // If this regresses, every parked subagent keeps its run's whole settings overlay (merged view, memoized values,
 // listener buckets) for as long as it stays adopted.
-it.skipIf(RELEASE_PROBE !== undefined)(
+it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 	"keeps no copy of the run's settings overlay while parked",
 	async () => {
 		await checkReleaseInItsOwnProcess("settings", "dropped");
@@ -473,7 +450,7 @@ it.skipIf(RELEASE_PROBE !== undefined)(
 	60_000,
 );
 
-it.skipIf(RELEASE_PROBE !== undefined)(
+it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 	"finds a run's settings overlay alive while something else still holds it (control)",
 	async () => {
 		await checkReleaseInItsOwnProcess("settings", "held");
@@ -813,7 +790,7 @@ function registryReplaced(modelRegistry: ModelRegistry, model: WeakRef<Model<Api
 // own copy of that model for the rest of the process once the model registry rebuilds its catalog after the park, as
 // it does when its configuration or credentials change; or a revived subagent runs on a model other than the one it
 // parked with.
-it.skipIf(RELEASE_PROBE !== undefined)(
+it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 	"keeps no model the registry replaced after the park, and revives on the registry's equal one",
 	async () => {
 		await checkReleaseInItsOwnProcess("model", "dropped");
@@ -821,7 +798,7 @@ it.skipIf(RELEASE_PROBE !== undefined)(
 	30_000,
 );
 
-it.skipIf(RELEASE_PROBE !== undefined)(
+it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 	"finds a model the registry replaced alive while something else still holds it (control)",
 	async () => {
 		await checkReleaseInItsOwnProcess("model", "held");
@@ -1242,7 +1219,7 @@ it("spawns children that autoload a skill their parent lacks with one list when 
 }, 60_000);
 // If this regresses, a parent that empties its skill list in place keeps its copy of the old list in memory for as long
 // as the list lives, even once no child holds that copy.
-it.skipIf(RELEASE_PROBE !== undefined)(
+it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 	"lets the copy of a parent's skill list go once a child spawns from the emptied list",
 	async () => {
 		await checkReleaseInItsOwnProcess("skills", "dropped");
@@ -1250,7 +1227,7 @@ it.skipIf(RELEASE_PROBE !== undefined)(
 	60_000,
 );
 
-it.skipIf(RELEASE_PROBE !== undefined)(
+it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 	"finds the copy of a parent's skill list alive while something else still holds it (control)",
 	async () => {
 		await checkReleaseInItsOwnProcess("skills", "held");
@@ -1457,72 +1434,118 @@ async function parkedChildRetention(
 	return { before, after };
 }
 
+/** The census probe rows: each snapshots its process's heap, so each runs in a process of its own. */
+const TASK_CHILDREN_PROBE = "parked task children census probe";
+const TASK_CHILDREN_COPIES_PROBE = "parked task children with copies census probe";
+const VIBE_WORKERS_PROBE = "parked vibe workers census probe";
+const VIBE_WORKERS_COPIES_PROBE = "parked vibe workers with copies census probe";
+
 // If this regresses, each `task` child a parent spawns on its thread gets a copy of the parent's whole skill list of its
 // own, and a parked one keeps it for as long as it can be revived.
-it("keeps no copy of its parent's skill list for each parked task child", async () => {
-	const fixture = markedSkills("fixture");
-	const parent = await skillParent(() => fixture.skills);
-	try {
-		const spawnChild = async (id: string) => {
-			await parent.spawn(id);
-			return id;
-		};
-		const retention = await parkedChildRetention(fixture, spawnChild, parent.releaseRecordings);
-		expect(retention.after.fixture - retention.before.fixture, JSON.stringify(retention)).toBeLessThan(
-			TRANSIENT_LISTS,
-		);
-	} finally {
-		parent.close();
-	}
-}, 120_000);
+it.skipIf(OWN_PROCESS_PROBE !== undefined)(
+	"keeps no copy of its parent's skill list for each parked task child",
+	() => runInOwnProcess(import.meta.path, TASK_CHILDREN_PROBE, envAtLoad),
+	120_000,
+);
+
+it.skipIf(OWN_PROCESS_PROBE !== TASK_CHILDREN_PROBE)(
+	TASK_CHILDREN_PROBE,
+	async () => {
+		const fixture = markedSkills("fixture");
+		const parent = await skillParent(() => fixture.skills);
+		try {
+			const spawnChild = async (id: string) => {
+				await parent.spawn(id);
+				return id;
+			};
+			const retention = await parkedChildRetention(fixture, spawnChild, parent.releaseRecordings);
+			expect(retention.after.fixture - retention.before.fixture, JSON.stringify(retention)).toBeLessThan(
+				TRANSIENT_LISTS,
+			);
+		} finally {
+			parent.close();
+		}
+	},
+	120_000,
+);
 
 // Control for the case above: if the census missed the copies parked children keep, both cases would pass.
-it("counts one skill list for each parked task child given a copy of its own", async () => {
-	const fixture = markedSkills("fixture");
-	// A new array on each read, as when each spawn copies the list: each child keeps a copy of its own.
-	const parent = await skillParent(() => [...fixture.skills]);
-	try {
-		const spawnChild = async (id: string) => {
-			await parent.spawn(id);
-			return id;
-		};
-		const retention = await parkedChildRetention(fixture, spawnChild, parent.releaseRecordings);
-		expect(retention.after.fixture - retention.before.fixture, JSON.stringify(retention)).toBeGreaterThan(
-			MEASURED_CHILDREN - TRANSIENT_LISTS,
-		);
-	} finally {
-		parent.close();
-	}
-}, 120_000);
+it.skipIf(OWN_PROCESS_PROBE !== undefined)(
+	"counts one skill list for each parked task child given a copy of its own",
+	() => runInOwnProcess(import.meta.path, TASK_CHILDREN_COPIES_PROBE, envAtLoad),
+	120_000,
+);
+
+it.skipIf(OWN_PROCESS_PROBE !== TASK_CHILDREN_COPIES_PROBE)(
+	TASK_CHILDREN_COPIES_PROBE,
+	async () => {
+		const fixture = markedSkills("fixture");
+		// A new array on each read, as when each spawn copies the list: each child keeps a copy of its own.
+		const parent = await skillParent(() => [...fixture.skills]);
+		try {
+			const spawnChild = async (id: string) => {
+				await parent.spawn(id);
+				return id;
+			};
+			const retention = await parkedChildRetention(fixture, spawnChild, parent.releaseRecordings);
+			expect(retention.after.fixture - retention.before.fixture, JSON.stringify(retention)).toBeGreaterThan(
+				MEASURED_CHILDREN - TRANSIENT_LISTS,
+			);
+		} finally {
+			parent.close();
+		}
+	},
+	120_000,
+);
 
 // If this regresses, each vibe worker a parent spawns on its thread gets a copy of the parent's whole skill list of its
 // own, and a parked one keeps it for as long as it can be revived.
-it("keeps no copy of its parent's skill list for each parked vibe worker", async () => {
-	const fixture = markedSkills("fixture");
-	const parent = await vibeParent(() => fixture.skills);
-	try {
-		const retention = await parkedChildRetention(fixture, parent.spawn, parent.releaseRecordings);
-		expect(retention.after.fixture - retention.before.fixture, JSON.stringify(retention)).toBeLessThan(
-			TRANSIENT_LISTS,
-		);
-		expect(await parent.tempArtifactDirs()).toEqual({ made: [], registered: [] });
-	} finally {
-		await parent.close();
-	}
-}, 120_000);
+it.skipIf(OWN_PROCESS_PROBE !== undefined)(
+	"keeps no copy of its parent's skill list for each parked vibe worker",
+	() => runInOwnProcess(import.meta.path, VIBE_WORKERS_PROBE, envAtLoad),
+	120_000,
+);
+
+it.skipIf(OWN_PROCESS_PROBE !== VIBE_WORKERS_PROBE)(
+	VIBE_WORKERS_PROBE,
+	async () => {
+		const fixture = markedSkills("fixture");
+		const parent = await vibeParent(() => fixture.skills);
+		try {
+			const retention = await parkedChildRetention(fixture, parent.spawn, parent.releaseRecordings);
+			expect(retention.after.fixture - retention.before.fixture, JSON.stringify(retention)).toBeLessThan(
+				TRANSIENT_LISTS,
+			);
+			expect(await parent.tempArtifactDirs()).toEqual({ made: [], registered: [] });
+		} finally {
+			await parent.close();
+		}
+	},
+	120_000,
+);
 
 // Control for the case above: if the census missed the copies parked workers keep, both cases would pass.
-it("counts one skill list for each parked vibe worker given a copy of its own", async () => {
-	const fixture = markedSkills("fixture");
-	// A new array on each read, as when each spawn copies the list: each worker keeps a copy of its own.
-	const parent = await vibeParent(() => [...fixture.skills]);
-	try {
-		const retention = await parkedChildRetention(fixture, parent.spawn, parent.releaseRecordings);
-		expect(retention.after.fixture - retention.before.fixture, JSON.stringify(retention)).toBeGreaterThan(
-			MEASURED_CHILDREN - TRANSIENT_LISTS,
-		);
-		expect(await parent.tempArtifactDirs()).toEqual({ made: [], registered: [] });
-	} finally {
-		await parent.close();
-	}
-}, 120_000);
+it.skipIf(OWN_PROCESS_PROBE !== undefined)(
+	"counts one skill list for each parked vibe worker given a copy of its own",
+	() => runInOwnProcess(import.meta.path, VIBE_WORKERS_COPIES_PROBE, envAtLoad),
+	120_000,
+);
+
+it.skipIf(OWN_PROCESS_PROBE !== VIBE_WORKERS_COPIES_PROBE)(
+	VIBE_WORKERS_COPIES_PROBE,
+	async () => {
+		const fixture = markedSkills("fixture");
+		// A new array on each read, as when each spawn copies the list: each worker keeps a copy of its own.
+		const parent = await vibeParent(() => [...fixture.skills]);
+		try {
+			const retention = await parkedChildRetention(fixture, parent.spawn, parent.releaseRecordings);
+			expect(retention.after.fixture - retention.before.fixture, JSON.stringify(retention)).toBeGreaterThan(
+				MEASURED_CHILDREN - TRANSIENT_LISTS,
+			);
+			expect(await parent.tempArtifactDirs()).toEqual({ made: [], registered: [] });
+		} finally {
+			await parent.close();
+		}
+	},
+	120_000,
+);

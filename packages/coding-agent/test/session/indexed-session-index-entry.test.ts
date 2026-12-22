@@ -36,6 +36,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient, SQL } from "bun";
+import { OWN_PROCESS_PROBE, runInOwnProcess } from "../helpers/own-process";
 import { reserveWrapped } from "./sql-session-lease-fixture";
 
 const TIMESTAMP = "2026-11-27T00:00:00.000Z";
@@ -612,12 +613,21 @@ async function titlesKeptInTables(marker: string): Promise<string[]> {
 	}
 }
 
+/** The probe row: it snapshots its process's heap, so it runs in a process of its own ({@link runInOwnProcess}). */
+const TITLES_PROBE = "index entry titles heap probe";
+
 describe("IndexedSessionStorage keeps no title in its index", () => {
 	// If this regresses, every session a process wrote, renamed, appended to or found in a refresh keeps a copy of
 	// its title, the title's source and its time in the index for as long as the process lives (a parked subagent's
 	// among them), or a reader stops giving the title the store holds.
-	it(
+	it.skipIf(OWN_PROCESS_PROBE !== undefined)(
 		"holds no title in an index entry after queued, awaited and atomic full writes, a title update, an append and a refresh, while every reader gives the stored title",
+		() => runInOwnProcess(import.meta.path, TITLES_PROBE, process.env),
+		CASE_TIMEOUT,
+	);
+
+	it.skipIf(OWN_PROCESS_PROBE !== TITLES_PROBE)(
+		TITLES_PROBE,
 		async () => {
 			await using cleanup = new AsyncDisposableStack();
 			const client = new SQL("sqlite::memory:");
