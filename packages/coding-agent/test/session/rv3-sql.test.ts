@@ -4,14 +4,19 @@ import type {
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
-const URL = process.env.OMP_TEST_SQL_MYSQL_URL!;
+// A missing URL fails these cases by name: Bun's SQL given none connects to PostgreSQL on localhost instead.
+function mysqlUrl(): string {
+	const url = process.env.OMP_TEST_SQL_MYSQL_URL;
+	if (!url) throw new Error("OMP_TEST_SQL_MYSQL_URL is not set: these cases need a MySQL 8 or MariaDB server");
+	return url;
+}
 const P = "/sessions/project/current.jsonl";
 const A = "01a1f600-0000-7000-8000-00000000000a";
 const B = "01a1f600-0000-7000-8000-00000000000b";
 const header = (id: string) => `${JSON.stringify({ type: "session", id })}\n`;
 for (const isolation of ["READ COMMITTED", "REPEATABLE READ"]) {
 	it(`a stale path delete preserves a newly written file and its row at ${isolation}`, async () => {
-		await using db = await openLeaseDb("mysql", URL);
+		await using db = await openLeaseDb("mysql", mysqlUrl());
 		const [before] = await db.sql("SELECT @@global.transaction_isolation AS level");
 		await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${isolation}`);
 		try {
@@ -23,7 +28,7 @@ for (const isolation of ["READ COMMITTED", "REPEATABLE READ"]) {
 				wrap: (client: SqlSessionStorageClient) => {
 					const wrap = (tx: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 						async unsafe(query, values) {
-							// Changed: a delete looks at the parts of only the paths whose session rows it locked, so its first parts look
+							// A delete looks at the parts of only the paths whose session rows it locked, so its first parts look
 							// here is the one of P's staging set (`WHERE path >= ...`), at the same point after its locks.
 							if (armed && query.startsWith(`SELECT 1 AS found FROM ${db.table}_parts WHERE path `)) {
 								armed = false;

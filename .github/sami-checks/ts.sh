@@ -7,7 +7,8 @@
 # twice, while such a test has not passed; the summary reads its failure KNOWN only when it passed in
 # such a retry.
 #   ts.sh small           the suites sc.py's TS_SMALL lists, one after another
-#   ts.sh ca SHARD        coding-agent --isolate, the files whose index (sorted) mod N is SHARD - 1
+#   ts.sh ca SHARD        coding-agent --isolate, the files whose index (sorted) mod N is SHARD - 1, but sql_files
+#   ts.sh sql             coding-agent --isolate, sql_files, given OMP_TEST_SQL_MYSQL_URL when it is set
 #   ts.sh checkts         bun run check:ts
 # The verdicts are the summary's: this script ends 0 once every unit wrote its result.
 set -uo pipefail
@@ -18,6 +19,12 @@ mkdir -p "$SC/res/logs"
 # The Chrome the browser tests launch: the pinned Chrome for Testing (bun.sh chrome), when set.
 chrome_env=()
 [ -n "${PUPPETEER_EXECUTABLE_PATH:-}" ] && chrome_env=(PUPPETEER_EXECUTABLE_PATH="$PUPPETEER_EXECUTABLE_PATH")
+# The MySQL-family server sql_files need (sami-checks.yml's ts-sql service), when set.
+sql_env=()
+[ -n "${OMP_TEST_SQL_MYSQL_URL:-}" ] && sql_env=(OMP_TEST_SQL_MYSQL_URL="$OMP_TEST_SQL_MYSQL_URL")
+# The coding-agent files whose cases need that server, and a login that may SET GLOBAL on it: ts.sh sql
+# runs them beside it, and ts.sh ca, whose job has no server, leaves them out.
+sql_files=(test/session/rv3-sql.test.ts test/session/rv4-rv3sql-trace.test.ts)
 # The per-test timeout the tree's own runner gives `bun test`: scripts/ci-test-ts.ts (testTimeoutMs,
 # applyChunkBudget) passes --timeout=OMP_TEST_TIMEOUT seconds, 30 when unset, and the tree's
 # .github/workflows/ci.yml sets OMP_TEST_TIMEOUT for its whole run (120 at 509a2d77). bun's own
@@ -63,7 +70,7 @@ bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one 
 	shift 4
 	home=$(mktemp -d "$SC/home.XXXXXXXXXX")
 	(cd "$SC_TREE/$dir" && timeout -k 10 "$bound" env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
-		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} \
+		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} ${sql_env[@]+"${sql_env[@]}"} \
 		"$bun" test --timeout="$((omp_timeout * 1000))" --reporter=junit --reporter-outfile="$junit" "$@" < /dev/null) > "$log" 2>&1
 	rc=$?
 	rm -rf "${home:?}"
@@ -93,13 +100,19 @@ small)
 ca)
 	shard=$2
 	mapfile -t files < <(cd "$SC_TREE/packages/coding-agent" && find test -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) | LC_ALL=C sort)
+	# sql_files keep their index, so every other file stays in the shard it had with them.
 	mine=()
 	for i in "${!files[@]}"; do
-		[ $((i % SC_CA_SHARDS + 1)) = "$shard" ] && mine+=("./${files[$i]}")
+		[ $((i % SC_CA_SHARDS + 1)) = "$shard" ] || continue
+		case " ${sql_files[*]} " in *" ${files[$i]} "*) continue ;; esac
+		mine+=("./${files[$i]}")
 	done
-	echo "SHARD coding-agent $shard/$SC_CA_SHARDS: ${#mine[@]} of ${#files[@]} files"
+	echo "SHARD coding-agent $shard/$SC_CA_SHARDS: ${#mine[@]} of ${#files[@]} files (ts.sh sql runs ${sql_files[*]})"
 	[ "${#mine[@]}" -gt 0 ] || { echo "::error::no coding-agent test file in this shard"; exit 1; }
 	one ts-ca "shard $shard/$SC_CA_SHARDS" packages/coding-agent 3000 --isolate "${mine[@]}"
+	;;
+sql)
+	one ts-sql mysql packages/coding-agent 900 --isolate "${sql_files[@]/#/./}"
 	;;
 checkts)
 	s=$(date +%s)
@@ -110,7 +123,7 @@ checkts)
 	tail -n 40 "$SC/res/logs/checkts.log"
 	;;
 *)
-	echo "usage: ts.sh small | ca SHARD | checkts" >&2
+	echo "usage: ts.sh small | ca SHARD | sql | checkts" >&2
 	exit 2
 	;;
 esac

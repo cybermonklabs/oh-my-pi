@@ -190,6 +190,7 @@ ROWS = (
     ("workspace, nextest (not omp-shell, omp-builtins)", "workspace"),
     ("TypeScript suites", "ts-small"),
     ("coding-agent --isolate", "ts-ca"),
+    ("coding-agent --isolate, the files that need a MySQL-family server (ts.sh sql), on a MariaDB service", "ts-sql"),
     ("check:ts", "checkts"),
     ("macOS: omp-shell, platform checks", "macos"),
     ("Windows: omp-shell, platform checks", "windows"),
@@ -251,7 +252,7 @@ SEED_CONTROL_EVERY = 5
 # The rows whose results hold their passing tests' output (libtest logs, JUnit reports), which the
 # skip prints row's run-time unit reads (sc.py skip-lines, passing_outputs). The gVisor set shards
 # also hold the gVisor lib and map-limit rows' logs.
-TEST_OUTPUT_ROWS = ("set-runner", "set-root", "builtins", "workspace", "ts-small", "ts-ca", "gv-set-uid1000",
+TEST_OUTPUT_ROWS = ("set-runner", "set-root", "builtins", "workspace", "ts-small", "ts-ca", "ts-sql", "gv-set-uid1000",
                     "gv-set-root", "gv-builtins-uid1000", "gv-builtins-root")
 
 
@@ -284,7 +285,7 @@ def all_job_names():
     names += [m["name"] for m in builtins_matrix()] + [m["name"] for m in ts_matrix()]
     # macos-bash is no job: it skips the macOS legs' Homebrew bash install (the platform checks'
     # skip_bash_install), whose check must then stop the legs, so the macOS row reads UNKNOWN.
-    names += ["ts-small", "checkts", "skip-forms", "platforms", "clippy", "macos-bash"]
+    names += ["ts-small", "ts-sql", "checkts", "skip-forms", "platforms", "clippy", "macos-bash"]
     names += [m["name"] for m in gvisor_matrix()]
     names += ["docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock"]
     return names
@@ -313,6 +314,7 @@ def row_work():
         "workspace": entries("workspace", workspace_matrix()),
         "ts-small": one("ts-small"),
         "ts-ca": entries("ts-ca", ts_matrix()),
+        "ts-sql": one("ts-sql"),
         "checkts": one("checkts"),
         "clippy": one("clippy"),
         "docs": one("docs"),
@@ -1466,6 +1468,7 @@ def expected_units(build_dir):
         exp.append(("ts-small", unit, "runner"))
     for s in range(1, CODING_AGENT_SHARDS + 1):
         exp.append(("ts-ca", f"shard {s}/{CODING_AGENT_SHARDS}", "runner"))
+    exp.append(("ts-sql", "mysql", "runner"))
     exp.append(("checkts", "check:ts", "runner"))
     for p in PLATFORMS:
         exp.append((p, PLATFORM_CRATES, "runner"))
@@ -4944,6 +4947,7 @@ def selftest():
     for rows, want_rows, want_jobs in (
             ("docs,changelog", "docs,changelog", ["docs", "changelog"]),
             ("ts-ca", "ts-ca", ["natives", "ts-ca"]),
+            ("ts-sql", "ts-sql", ["natives", "ts-sql"]),
             ("set-root", "set-runner,set-root,lib4", ["tools", "build", "set"]),
             ("lib4", "set-runner,set-root,lib4", ["tools", "build", "set"]),
             ("rust_test", "rust_test", ["build", "natives", "seed-linux", "rust-test", "rust-test-drift",
@@ -4951,9 +4955,9 @@ def selftest():
             ("rust_test_macos", "rust_test_macos", ["build", "seed-macos", "rust-test-macos"]),
             ("gv-orphan-root", "gv-set-uid1000,gv-set-root,gv-lib4-uid1000,gv-lib4-root,gv-orphan-uid1000,gv-orphan-root",
              ["tools", "build", "gvisor"]),
-            ("skipforms", "set-runner,set-root,lib4,builtins,workspace,ts-small,ts-ca,skipforms," + ",".join(
+            ("skipforms", "set-runner,set-root,lib4,builtins,workspace,ts-small,ts-ca,ts-sql,skipforms," + ",".join(
                 k for k in ROW_KEYS if k.startswith("gv-")),
-             ["tools", "build", "natives", "set", "builtins", "workspace", "ts-small", "ts-ca", "gvisor", "skip-forms"]),
+             ["tools", "build", "natives", "set", "builtins", "workspace", "ts-small", "ts-ca", "ts-sql", "gvisor", "skip-forms"]),
             ("windows", "windows", ["platforms"]),
             ("rustfmt", "rustfmt", ["rustfmt"]),
             ("membench", "membench", ["membench"]),

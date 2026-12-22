@@ -30,7 +30,7 @@
 # An entry whose test ran without skipping itself, or printed no line that starts so, is listed
 # for removal.
 # One per line, tab-separated: <row> <user> <unit> <test> <reason> [<skip line start>].
-# Rows: set-runner, set-root, builtins, workspace, ts-small, ts-ca, macos, windows, clippy (sc.py ROWS).
+# Rows: set-runner, set-root, builtins, workspace, ts-small, ts-ca, ts-sql, macos, windows, clippy (sc.py ROWS).
 # Source: runs 45245119907 (509a2d77) and 45245136412 (a72018dd); red at both trees.
 set-root	root	omp-shell::zsh_comp_pty	ambiguous_prefix_with_listambiguous	root's zsh prompt ends in '#', and the test waits for '%' (zsh_comp_pty.rs:103): a harness assumption in zsh mode; no fix planned
 set-root	root	omp-shell::zsh_comp_pty	ambiguous_prefix_without_autolist	root's zsh prompt ends in '#', and the test waits for '%' (zsh_comp_pty.rs:103): a harness assumption in zsh mode; no fix planned
