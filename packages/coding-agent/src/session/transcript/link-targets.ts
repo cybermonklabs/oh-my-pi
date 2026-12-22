@@ -35,15 +35,17 @@ function markdownLinkUrls(text: string): string[] {
 }
 
 /** Distinct Markdown link destinations authored in `message`'s text blocks (each block lexed once per revision). */
-function assistantMessageLinkHrefs(message: AssistantMessage): string[] {
+function assistantMessageLinkHrefs(message: AssistantMessage, cacheTextBlocks = true): string[] {
 	const hrefs = new Set<string>();
 	for (const content of message.content) {
 		if (content.type !== "text") continue;
 		const block: TextWithHrefs = content;
-		let memo = block[kHrefs];
+		// A cold body reads back from its store frozen, and a frozen block cannot hold the memo.
+		const cached = cacheTextBlocks && Object.isExtensible(block);
+		let memo = cached ? block[kHrefs] : undefined;
 		if (memo?.text !== block.text) {
 			memo = { text: block.text, hrefs: markdownLinkUrls(block.text) };
-			block[kHrefs] = memo;
+			if (cached) block[kHrefs] = memo;
 		}
 		for (const href of memo.hrefs) hrefs.add(href);
 	}
@@ -87,13 +89,17 @@ export function getAssistantMessageLinkTargets(host: Pick<LinkTargetHost, "viewS
 	return (host.viewSession as SessionWithTargets)[kLinkTargets] ?? EMPTY_LINK_TARGETS;
 }
 
-/** `targets` limited to the destinations `message` links to. */
+/**
+ * `targets` limited to the destinations `message` links to. Pass `cacheTextBlocks: false` for messages
+ * another owner keeps (a replay's): a memo written on their blocks would outlive the replay.
+ */
 export function assistantMessageLinkTargets(
 	message: AssistantMessage,
 	targets: ReadonlyMap<string, string>,
+	options?: { readonly cacheTextBlocks?: boolean },
 ): ReadonlyMap<string, string> {
 	const selected = new Map<string, string>();
-	for (const href of assistantMessageLinkHrefs(message)) {
+	for (const href of assistantMessageLinkHrefs(message, options?.cacheTextBlocks !== false)) {
 		const target = targets.get(href);
 		if (target) selected.set(href, target);
 	}
