@@ -188,7 +188,7 @@ describe("MCP Streamable HTTP request progress", () => {
 		}
 	});
 
-	it("allocates a new progress token for an HTTP auth retry", async () => {
+	it("allocates a new progress token for a new call after HTTP auth refresh", async () => {
 		const ids: (string | number)[] = [];
 		const tokens: unknown[] = [];
 		server = Bun.serve({
@@ -212,6 +212,10 @@ describe("MCP Streamable HTTP request progress", () => {
 		transport.onAuthError = async () => ({ Authorization: "Bearer refreshed" });
 		const updates: MCPProgress[] = [];
 		try {
+			await expect(
+				transport.request("tools/call", {}, { onProgress: progress => updates.push(progress) }),
+			).rejects.toThrow("HTTP 401");
+			expect(ids).toHaveLength(1);
 			await transport.request("tools/call", {}, { onProgress: progress => updates.push(progress) });
 			expect(ids).toHaveLength(2);
 			expect(ids[0]).not.toBe(ids[1]);

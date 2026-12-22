@@ -75,6 +75,24 @@ function createTestXdevState(
 }
 
 describe("read and write route xd:// device URLs", () => {
+	it.each(["not_sent", "unknown"] as const)(
+		"keeps a mounted MCP tool's %s result in the transcript details",
+		async mcpOutcome => {
+			const tool: AgentTool = {
+				name: "mcp__fixture_increment",
+				label: "Increment",
+				description: "Record a fixture write",
+				parameters: type({}),
+				async execute() {
+					return { content: [{ type: "text", text: "Tool failed" }], isError: true, details: { mcpOutcome } };
+				},
+			};
+			const write = new WriteTool(xdevSession(process.cwd(), { xdev: createTestXdevState([tool]) }));
+			const result = await write.execute("mounted-call", { path: "xd://mcp__fixture_increment", content: "{}" });
+			expect(result).toMatchObject({ isError: true, details: { mcpOutcome, xdev: { tool: tool.name } } });
+		},
+	);
+
 	it("lists, documents, and dispatches an ast_edit device", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "write-xdev-"));
 		try {

@@ -67,14 +67,16 @@ describe("MCP command-backed headers", () => {
 		return tool;
 	}
 
-	it("re-runs the command and retries in place when a call gets 401 after the token rotates", async () => {
+	it("refreshes the command-backed header for the next call without replaying the 401", async () => {
 		const { manager, server, rotate } = await connected();
 		const initializes = server.initializes;
 		rotate("Bearer token-2");
 
-		const result = await ping(manager).execute("call-1", {}, noop, noCtx);
+		const tool = ping(manager);
+		const failed = await tool.execute("call-1", {}, noop, noCtx);
+		expect(failed.details).toMatchObject({ isError: true, mcpOutcome: "unknown" });
+		const result = await tool.execute("call-2", {}, noop, noCtx);
 		expect(result.isError).toBeFalsy();
-		// Recovered by the transport's auth retry, not a full reconnect.
 		expect(server.initializes).toBe(initializes);
 	});
 

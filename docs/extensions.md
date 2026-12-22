@@ -370,6 +370,7 @@ Handlers and tool `execute` receive `ctx` with:
 - `localProtocolOptions` (optional calling-session `local://` root mapping for external tool bridges)
 - `getContextUsage()`
 - `getAsyncJobSnapshot()` returns the current session's read-only async-job snapshot, or `null` when no session owns the context
+- `pendingWork()` reports whether the session has an active turn or continuation, how many background jobs are running, and the earliest `ctx.setTimeout` or `ctx.setInterval` deadline as an ISO 8601 timestamp (or `null`). It does not inspect raw JavaScript timers.
 - `compact(instructionsOrOptions?)`: accepts summary focus text or `CompactOptions`, including one-off `mode: "soft" | "remote" | "snapcompact"`, `onComplete`, `onError`, and `suppressContinuation`
 - `isIdle()`, `hasPendingMessages()`, `abort()`
 - `shutdown()`

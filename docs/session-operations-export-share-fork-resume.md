@@ -501,9 +501,9 @@ a revived agent's turn the lifecycle teardown disposes.
    cut off without a `session_exit` record (a crash, SIGKILL or power loss records
    none) is first closed the way exit recovery closes one whose exit was recorded:
    unfinished tool calls get "outcome unknown" results and an interrupted-turn
-   abort ends it. That turn is then retried as `/retry` does: a batch whose every
-   call was cut off runs again; otherwise the model answers from where the
-   transcript stops.
+   abort ends it. Restore uses the same rule as `/retry`: it runs a tool batch
+   again only if every result records that the call never ran. Otherwise it
+   keeps those results in context and asks the model to continue.
 
 Nothing is continued when the last turn finished, failed, or the user interrupted
 it, or when a normal exit was recorded after it (the user quit with it

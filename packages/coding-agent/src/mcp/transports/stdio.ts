@@ -794,6 +794,7 @@ export class StdioTransport implements MCPTransport {
 				failure: "closed",
 				message: "Transport not connected",
 				retryable: true,
+				requestSent: false,
 			});
 		}
 
@@ -887,7 +888,7 @@ export class StdioTransport implements MCPTransport {
 
 		const failFromSend = (error: unknown) => {
 			if (settled) return;
-			const normalized = normalizeMCPTransportError(error, { transport: "stdio", stage: "send" });
+			const normalized = normalizeMCPTransportError(error, { transport: "stdio", stage: "send", requestSent: sent });
 			settle(sent ? nonRetryableMCPTransportError(normalized) : normalized);
 		};
 		try {

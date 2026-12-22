@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { MCPConnectionTimeoutError, connectToServer, listTools } from "@oh-my-pi/pi-coding-agent/mcp/client";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
-import { isRetriableConnectionError } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
+import { isRetriableConnectionError, MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { LegacySseTransport } from "@oh-my-pi/pi-coding-agent/mcp/transports/sse";
 import type { JsonRpcMessage, JsonRpcRequest } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import type { MCPProgress } from "@oh-my-pi/pi-tui/tools/mcp";
@@ -403,6 +403,82 @@ describe("legacy MCP HTTP+SSE transport", () => {
 			expect(isRetriableConnectionError(error)).toBe(false);
 		} finally {
 			await connection.transport.close();
+		}
+	});
+});
+
+describe("legacy SSE tools/call dispatch evidence", () => {
+	it.each(["auth", "redirect", "refused", "learn"] as const)("preserves dispatch evidence for %s", async fault => {
+		let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+		const writes: Array<{ path: string; authorization: string | null }> = [];
+		const reply = { content: [{ type: "text" as const, text: "written" }] };
+		server = Bun.serve({
+			port: 0,
+			async fetch(req) {
+				if (req.method === "GET") {
+					return new Response(
+						new ReadableStream<Uint8Array>({
+							start(controller) {
+								stream = controller;
+								controller.enqueue(encoder.encode("event: endpoint\ndata: /messages\n\n"));
+							},
+						}),
+						{ headers: { "Content-Type": "text/event-stream" } },
+					);
+				}
+				const body = (await req.json()) as JsonRpcRequest;
+				const path = new URL(req.url).pathname;
+				if (body.method === "initialize" && fault === "learn" && path === "/messages") {
+					return new Response(null, { status: 307, headers: { Location: "/canonical" } });
+				}
+				if (body.method === "tools/call") {
+					writes.push({ path, authorization: req.headers.get("Authorization") });
+					if (writes.length === 1 && fault === "auth") return new Response("expired", { status: 401 });
+					if ((writes.length === 1 && fault === "redirect") || (fault === "learn" && path === "/messages")) {
+						return new Response(null, { status: 307, headers: { Location: "/canonical" } });
+					}
+				}
+				const result = body.method === "initialize" ? {} : reply;
+				stream?.enqueue(
+					encoder.encode(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result })}\n\n`),
+				);
+				return new Response(null, { status: 202 });
+			},
+		});
+		const config = { type: "sse" as const, url: `http://127.0.0.1:${server.port}/sse`, timeout: 1500 };
+		const transport = new LegacySseTransport(config);
+		await transport.connect();
+		const tool = new MCPTool(
+			{ name: "fixture", transport, config, serverInfo: { name: "fixture", version: "1" }, capabilities: {} },
+			{ name: "write", inputSchema: { type: "object" } },
+		);
+		const context = {} as Parameters<MCPTool["execute"]>[3];
+		try {
+			await transport.request("initialize");
+			if (fault === "auth") transport.onAuthError = async () => ({ Authorization: "Bearer refreshed" });
+			if (fault === "refused") {
+				// Force only the pending POST to fail at connect; keep the actual GET stream and next POST.
+				const refuse = vi
+					.spyOn(globalThis, "fetch")
+					.mockRejectedValueOnce(Object.assign(new Error("Connection refused"), { code: "ECONNREFUSED" }));
+				try {
+					expect((await tool.execute("refused", {}, undefined, context)).details?.mcpOutcome).toBe("not_sent");
+					expect(writes).toHaveLength(0);
+				} finally {
+					refuse.mockRestore();
+				}
+			} else if (fault !== "learn") {
+				expect((await tool.execute("sent", {}, undefined, context)).details?.mcpOutcome).toBe("unknown");
+				expect(writes).toEqual([{ path: "/messages", authorization: null }]);
+			}
+			expect((await tool.execute("new", {}, undefined, context)).content).toEqual(reply.content);
+			expect(writes).toHaveLength(fault === "refused" || fault === "learn" ? 1 : 2);
+			expect(writes.at(-1)).toEqual({
+				path: fault === "learn" ? "/canonical" : "/messages",
+				authorization: fault === "auth" ? "Bearer refreshed" : null,
+			});
+		} finally {
+			await transport.close();
 		}
 	});
 });

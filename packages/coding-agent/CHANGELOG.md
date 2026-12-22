@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extensions can read the session's turn, background job count, and next managed timer deadline with `ctx.pendingWork()`.
+
+### Fixed
+
+- A remote tool call that may already have run now reports an unknown outcome instead of sending the call again.
+- Retrying a failed turn does not rerun a tool batch unless every result confirms that its tool never ran.
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

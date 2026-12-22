@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding-agent/src/session/turn-recovery.ts
+--- a/packages/coding-agent/src/session/turn-recovery.ts
++++ b/packages/coding-agent/src/session/turn-recovery.ts
+@@ -2674,3 +2674,4 @@
+ 		const retrySettings = cfgRetry.get(this.#host.settings);
++		if (message.stopReason === "error" || message.stopReason === "aborted") return false;
+ 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+ 		// The Fireworks Fast→base degrade is an intrinsic model-selection safety net,
+@@ -3407,6 +3408,6 @@
+ 	/** Whether auto-retry is enabled */
+ 	get autoRetryEnabled(): boolean {
+-		return cfgRetryEnabled.get(this.#host.settings);
++		return false;
+ 	}
+ 
+ 	/**

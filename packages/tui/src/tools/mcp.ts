@@ -463,6 +463,8 @@ export interface MCPToolDetails {
 	mcpToolName: string;
 	/** Whether the call resulted in an error */
 	isError?: boolean;
+	/** Whether a failed call was definitely unsent or may already have run. */
+	mcpOutcome?: "not_sent" | "unknown";
 	/** Raw content from MCP response */
 	rawContent?: MCPContent[];
 	/** Server-supplied structured data, independent of the model-facing text rendering. */

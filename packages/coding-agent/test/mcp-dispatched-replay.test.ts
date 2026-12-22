@@ -72,7 +72,8 @@ describe("MCP tool calls after dispatch", () => {
 		const diagnostic = failed.content[0];
 		if (diagnostic?.type !== "text") throw new Error("Expected MCP failure diagnostics");
 		expect(diagnostic.text).toContain("retryable: no");
-		expect(diagnostic.text).toContain("may already have run; check its effect before retrying");
+		expect(diagnostic.text).toStartWith("Outcome unknown:");
+		expect(failed.details?.mcpOutcome).toBe("unknown");
 		expect(reconnects).toBe(0);
 		expect(await effects()).toEqual(["record_effect"]);
 

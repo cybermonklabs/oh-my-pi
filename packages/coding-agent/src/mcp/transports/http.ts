@@ -19,6 +19,7 @@ import type {
 import { toJsonRpcError } from "../../mcp/types";
 import {
 	createMCPJsonRpcError,
+	isMCPPreDispatchFetchError,
 	type MCPFailureStage,
 	MCPTransportError,
 	mcpTraceIdFromHeaders,
@@ -34,7 +35,7 @@ import {
 	type MCPTimeoutOperation,
 	resolveMCPTimeoutMs,
 } from "../timeout";
-import { type MCPFetchInit, mcpFetch, withoutHeader } from "./header-policy";
+import { initializedMCPEndpoint, type MCPFetchInit, mcpFetch, withoutHeader } from "./header-policy";
 
 const HTTP_SSE_CONNECT_TIMEOUT_MS = 1_000;
 const DEFAULT_SSE_RETRY_MS = 3_000;
@@ -86,6 +87,7 @@ export function resolveSSEConnectTimeoutMs(configTimeout?: number): number {
 export class HttpTransport implements MCPTransport {
 	#connected = false;
 	#sessionId: string | null = null;
+	#endpointUrl: string | undefined;
 	#sseConnection: AbortController | null = null;
 	readonly #requestIds = new RequestIdAllocator();
 	readonly #progressCallbacks = new Map<string | number, NonNullable<MCPRequestOptions["onProgress"]>>();
@@ -126,7 +128,7 @@ export class HttpTransport implements MCPTransport {
 		const withVersion =
 			this.#protocolVersion === null ? generated : { "MCP-Protocol-Version": this.#protocolVersion, ...generated };
 		const request = mcpFetch(
-			this.config.url,
+			this.#endpointUrl ?? this.config.url,
 			init,
 			{ generated: withVersion, configured },
 			this.config.headerPolicy === "origin-locked",
@@ -419,11 +421,12 @@ export class HttpTransport implements MCPTransport {
 			// state-changing tool twice.
 			const status = error instanceof Error ? AIError.status(error) : undefined;
 			if (!(error instanceof SSEResumeError) && this.onAuthError && (status === 401 || status === 403)) {
-				const newHeaders = await this.onAuthError();
+				const refresh = this.onAuthError();
+				const newHeaders = await (method === "tools/call" ? refresh.catch(() => null) : refresh);
 				if (newHeaders) {
 					// Persist refreshed headers so subsequent requests use them directly
 					this.config = { ...this.config, headers: newHeaders };
-					return this.#executeRequest<T>(method, params, options);
+					if (method !== "tools/call") return this.#executeRequest<T>(method, params, options);
 				}
 			}
 			throw error;
@@ -442,6 +445,7 @@ export class HttpTransport implements MCPTransport {
 				failure: "closed",
 				message: "Transport not connected",
 				retryable: true,
+				requestSent: false,
 			});
 		}
 
@@ -485,11 +489,19 @@ export class HttpTransport implements MCPTransport {
 		try {
 			if (options?.onProgress) this.#progressCallbacks.set(id, options.onProgress);
 			const response = await this.#fetch(
-				{ method: "POST", body: JSON.stringify(body), signal: operation.signal },
+				{
+					method: "POST",
+					body: JSON.stringify(body),
+					signal: operation.signal,
+					redirect: method === "tools/call" ? "manual" : undefined,
+				},
 				generated,
 			);
 			stage = "receive";
 			traceId = mcpTraceIdFromHeaders(response.headers);
+			if (method === "initialize" && response.ok) {
+				this.#endpointUrl = await initializedMCPEndpoint(this.#endpointUrl ?? this.config.url, response);
+			}
 
 			// Check for session ID in response
 			const newSessionId = response.headers.get("Mcp-Session-Id");
@@ -564,7 +576,8 @@ export class HttpTransport implements MCPTransport {
 				});
 			}
 			if (error instanceof Error && error.name === "AbortError") throw error;
-			const normalized = normalizeMCPTransportError(error, { transport: "http", stage, traceId });
+			const requestSent = method !== "tools/call" || stage !== "send" || !isMCPPreDispatchFetchError(error);
+			const normalized = normalizeMCPTransportError(error, { transport: "http", stage, traceId, requestSent });
 			// A reset or EOF can follow the server reading the POST; connection-establishment failures prove it was not sent.
 			const lost = normalized.failure === "reset" || normalized.failure === "eof";
 			throw stage === "decode" || lost ? nonRetryableMCPTransportError(normalized) : normalized;
@@ -907,6 +920,7 @@ export class HttpTransport implements MCPTransport {
 			}
 			this.#sessionId = null;
 		}
+		this.#endpointUrl = undefined;
 
 		const onClose = this.onClose;
 		this.onClose = undefined;

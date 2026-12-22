@@ -20,30 +20,39 @@ import { logger } from "@oh-my-pi/pi-utils";
 export type ManagedTimerErrorHandler = (event: string, error: string, stack?: string) => void;
 
 export class ManagedTimers {
-	readonly #timers = new Set<Timer>();
+	readonly #timers = new Map<Timer, number>();
 
 	constructor(private readonly onError: ManagedTimerErrorHandler) {}
 
+	get earliestWakeup(): string | null {
+		let earliest = Infinity;
+		for (const deadline of this.#timers.values()) earliest = Math.min(earliest, deadline);
+		return earliest === Infinity ? null : new Date(earliest).toISOString();
+	}
+
 	/** Schedule a repeating callback whose throws are contained. */
 	setInterval(callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]): Timer {
-		const timer = setInterval(() => this.#run("interval", callback, args), ms, ...args);
+		const delay = this.#effectiveDelay(ms);
+		const deadline = Date.now() + delay;
+		const timer = setInterval(() => {
+			this.#timers.set(timer, Date.now() + delay);
+			this.#run("interval", callback, args);
+		}, delay);
 		timer.unref?.();
-		this.#timers.add(timer);
+		this.#timers.set(timer, deadline);
 		return timer;
 	}
 
 	/** Schedule a one-shot callback whose throws are contained. Deregisters after it fires. */
 	setTimeout(callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]): Timer {
-		const timer = setTimeout(
-			() => {
-				this.#timers.delete(timer);
-				this.#run("timeout", callback, args);
-			},
-			ms,
-			...args,
-		);
+		const delay = this.#effectiveDelay(ms);
+		const deadline = Date.now() + delay;
+		const timer = setTimeout(() => {
+			this.#timers.delete(timer);
+			this.#run("timeout", callback, args);
+		}, delay);
 		timer.unref?.();
-		this.#timers.add(timer);
+		this.#timers.set(timer, deadline);
 		return timer;
 	}
 
@@ -56,11 +65,15 @@ export class ManagedTimers {
 
 	/** Clear every outstanding managed timer. Called on session teardown. */
 	clearAll(): void {
-		for (const timer of this.#timers) {
+		for (const timer of this.#timers.keys()) {
 			clearInterval(timer);
 			clearTimeout(timer);
 		}
 		this.#timers.clear();
+	}
+
+	#effectiveDelay(ms = 1): number {
+		return ms >= 1 && ms <= 2_147_483_647 ? Math.trunc(ms) : 1;
 	}
 
 	#run(kind: "interval" | "timeout", callback: (...args: unknown[]) => void, args: unknown[]): void {

@@ -580,6 +580,7 @@ export class ExtensionRunner {
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
 	#getAsyncJobSnapshotFn: () => AsyncJobSnapshot | null = () => null;
+	#pendingWork: ExtensionContext["pendingWork"] | undefined;
 	#newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
 	#branchHandler: BranchHandler = async () => ({ cancelled: false });
 	#navigateTreeHandler: NavigateTreeHandler = async () => ({ cancelled: false });
@@ -1767,6 +1768,12 @@ export class ExtensionRunner {
 			getContextUsage: () => this.#getContextUsageFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#getAsyncJobSnapshotFn(),
+			pendingWork: () =>
+				this.#pendingWork?.() ?? {
+					turnRunning: !this.#isIdleFn(),
+					backgroundJobs: 0,
+					earliestWakeup: this.earliestManagedWakeup,
+				},
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,
@@ -1848,6 +1855,14 @@ export class ExtensionRunner {
 	 */
 	shutdown(): void {
 		this.#shutdownHandler();
+	}
+
+	bindPendingWork(read: ExtensionContext["pendingWork"]): void {
+		this.#pendingWork = read;
+	}
+
+	get earliestManagedWakeup(): string | null {
+		return this.#managedTimers.earliestWakeup;
 	}
 
 	/**

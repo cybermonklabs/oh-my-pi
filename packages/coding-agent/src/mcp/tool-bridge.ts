@@ -50,39 +50,13 @@ export type MCPReconnect = (options?: { authChallenge?: MCPAuthChallenge }) => P
  */
 export type MCPToolCallObserver = (toolCallId: string) => () => Promise<void>;
 
-/**
- * Network-level and stale-session errors that warrant a reconnect + single retry.
- * Conservative: only catches errors where the server is likely alive but the
- * connection object is stale (dead SSE, expired session, refused after restart).
- */
-const RETRIABLE_PATTERNS = [
-	"econnrefused",
-	"econnreset",
-	"epipe",
-	"enetunreach",
-	"ehostunreach",
-	"fetch failed",
-	"transport not connected",
-	"transport closed",
-	"network error",
-];
+/** Reconnect and replay only when the transport proved no request was sent. */
 export function isRetriableConnectionError(error: unknown): boolean {
-	if (!(error instanceof Error)) return false;
-	if (error instanceof MCPTransportError) {
-		if (
-			error.failure === "connect" ||
-			error.failure === "reset" ||
-			error.failure === "eof" ||
-			error.failure === "closed"
-		) {
-			return error.retryable;
-		}
-		return error.failure === "http_status" && (error.code === 404 || error.code === 502 || error.code === 503);
-	}
-	const msg = error.message.toLowerCase();
-	// Stale session (server restarted, old session ID is gone)
-	if (/^http (404|502|503):/.test(msg)) return true;
-	return RETRIABLE_PATTERNS.some(p => msg.includes(p));
+	return error instanceof MCPTransportError && !error.requestSent;
+}
+
+function isMissingHTTPSession(error: unknown): boolean {
+	return error instanceof MCPTransportError && error.failure === "http_status" && error.code === 404;
 }
 
 type MCPToolArgs = NonNullable<MCPToolCallParams["arguments"]>;
@@ -300,10 +274,13 @@ function buildResult(
 		providerName,
 	};
 	if (result.isError) {
+		const challenge = getMcpAuthChallenge(result);
+		if (challenge) details.mcpOutcome = "unknown";
+		const prefix = challenge ? UNKNOWN_OUTCOME : "Error:";
 		if (content[0]?.type === "text") {
-			content[0] = { type: "text", text: `Error: ${content[0].text}` };
+			content[0] = { type: "text", text: `${prefix} ${content[0].text}` };
 		} else {
-			content.unshift({ type: "text", text: "Error:" });
+			content.unshift({ type: "text", text: prefix });
 		}
 	}
 	const structured = result.structuredContent;
@@ -321,6 +298,8 @@ function buildResult(
 	return toolResult;
 }
 
+const UNKNOWN_OUTCOME = "Outcome unknown: Check whether the tool took effect before retrying.";
+
 /** Build an error CustomToolResult from a caught exception. */
 function buildErrorResult(
 	error: unknown,
@@ -328,19 +307,26 @@ function buildErrorResult(
 	mcpToolName: string,
 	provider?: string,
 	providerName?: string,
+	requestSent = !(error instanceof MCPTransportError) || error.requestSent,
 ): CustomToolResult<MCPToolDetails> {
-	const message = formatMCPToolFailure(error, serverName, mcpToolName);
+	const message = formatMCPToolFailure(error, serverName, mcpToolName, requestSent);
 	return {
-		content: [{ type: "text", text: message }],
-		details: { serverName, mcpToolName, isError: true, provider, providerName },
+		content: [{ type: "text", text: requestSent ? `${UNKNOWN_OUTCOME}\n${message}` : message }],
+		details: {
+			serverName,
+			mcpToolName,
+			isError: true,
+			provider,
+			providerName,
+			mcpOutcome: requestSent ? "unknown" : "not_sent",
+		},
 		isError: true,
 	};
 }
 
 type MCPToolCallAttempt = {
 	connection: MCPServerConnection;
-	result?: MCPToolCallResult;
-	error?: unknown;
+	result: MCPToolCallResult;
 };
 
 /** Minimum spacing between one call's progress updates; a burst coalesces to its newest progress. */
@@ -408,7 +394,7 @@ function getMcpAuthChallenge(result: MCPToolCallResult): MCPAuthChallenge | unde
 	return wwwAuthenticate.length > 0 ? { wwwAuthenticate } : undefined;
 }
 
-async function callToolWithAuthRetry(
+async function callToolAndRefreshAuth(
 	connection: MCPServerConnection,
 	toolName: string,
 	args: MCPToolArgs,
@@ -419,25 +405,9 @@ async function callToolWithAuthRetry(
 	const result = await callTool(connection, toolName, args, { signal, onProgress });
 	const authChallenge = getMcpAuthChallenge(result);
 	if (!authChallenge || !reconnect) return { connection, result };
-
-	let newConnection: MCPServerConnection | null;
-	try {
-		newConnection = await reconnectWithAbort(reconnect, signal, { authChallenge });
-	} catch (error) {
-		rethrowIfAborted(error, signal);
-		return { connection, error };
-	}
-	if (!newConnection) return { connection, result };
-
-	try {
-		return {
-			connection: newConnection,
-			result: await callTool(newConnection, toolName, args, { signal, onProgress }),
-		};
-	} catch (error) {
-		rethrowIfAborted(error, signal);
-		return { connection: newConnection, error };
-	}
+	// An authentication challenge can follow side effects inside the tool.
+	// Authorize the next call without replaying this one.
+	return { connection: (await reconnectWithAbort(reconnect, signal, { authChallenge })) ?? connection, result };
 }
 
 /** Re-throw abort-related errors so they bypass error-result handling. */
@@ -815,7 +785,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		const onProgress = progress?.onProgress;
 
 		try {
-			const attempt = await callToolWithAuthRetry(
+			const attempt = await callToolAndRefreshAuth(
 				this.connection,
 				this.tool.name,
 				args,
@@ -823,18 +793,6 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 				signal,
 				onProgress,
 			);
-			if (attempt.error !== undefined) {
-				return buildErrorResult(attempt.error, this.connection.name, this.tool.name, provider, providerName);
-			}
-			if (!attempt.result) {
-				return buildErrorResult(
-					new Error("MCP tool call returned no result"),
-					this.connection.name,
-					this.tool.name,
-					provider,
-					providerName,
-				);
-			}
 			this.connection = attempt.connection;
 			return buildResult(
 				attempt.result,
@@ -845,11 +803,13 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 			);
 		} catch (error) {
 			rethrowIfAborted(error, signal);
-			if (this.reconnect && isRetriableConnectionError(error)) {
+			const retry = isRetriableConnectionError(error);
+			if (this.reconnect && (retry || isMissingHTTPSession(error))) {
 				const newConn = await reconnectWithAbort(this.reconnect, signal);
 				if (newConn) {
 					// Rebind so subsequent calls on this instance use the fresh connection
 					this.connection = newConn;
+					if (!retry) return buildErrorResult(error, newConn.name, this.tool.name, provider, providerName);
 					const retryProvider = newConn._source?.provider ?? provider;
 					const retryProviderName = newConn._source?.providerName ?? providerName;
 					try {
@@ -980,7 +940,7 @@ export class DeferredMCPTool implements CustomTool<TSchema, MCPToolDetails> {
 			const connection = await untilAborted(signal, () => this.getConnection());
 			throwIfAborted(signal);
 			try {
-				const attempt = await callToolWithAuthRetry(
+				const attempt = await callToolAndRefreshAuth(
 					connection,
 					this.tool.name,
 					args,
@@ -988,24 +948,6 @@ export class DeferredMCPTool implements CustomTool<TSchema, MCPToolDetails> {
 					signal,
 					onProgress,
 				);
-				if (attempt.error !== undefined) {
-					return buildErrorResult(
-						attempt.error,
-						this.serverName,
-						this.tool.name,
-						attempt.connection._source?.provider ?? provider,
-						attempt.connection._source?.providerName ?? providerName,
-					);
-				}
-				if (!attempt.result) {
-					return buildErrorResult(
-						new Error("MCP tool call returned no result"),
-						this.serverName,
-						this.tool.name,
-						provider,
-						providerName,
-					);
-				}
 				return buildResult(
 					attempt.result,
 					this.serverName,
@@ -1034,6 +976,9 @@ export class DeferredMCPTool implements CustomTool<TSchema, MCPToolDetails> {
 							);
 						}
 					}
+				} else if (this.reconnect && isMissingHTTPSession(callError)) {
+					// Repair the manager's connection for the next intentional invocation.
+					await reconnectWithAbort(this.reconnect, signal);
 				}
 				return buildErrorResult(callError, this.serverName, this.tool.name, provider, providerName);
 			}
@@ -1060,7 +1005,7 @@ export class DeferredMCPTool implements CustomTool<TSchema, MCPToolDetails> {
 					}
 				}
 			}
-			return buildErrorResult(connError, this.serverName, this.tool.name, provider, providerName);
+			return buildErrorResult(connError, this.serverName, this.tool.name, provider, providerName, false);
 		} finally {
 			progress?.close();
 		}

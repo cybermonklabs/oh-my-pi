@@ -25,6 +25,7 @@ import type { ToolSession } from "../tools";
 import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
 import type { ProcReadDetails, ProcWriteDetails } from "@oh-my-pi/pi-tui/tools/proc-render";
 import type { CfgReadDetails, CfgWriteDetails } from "@oh-my-pi/pi-tui/tools/cfg-render";
+import type { MCPToolDetails } from "@oh-my-pi/pi-tui/tools/mcp";
 import type { XdevRenderDispatch } from "@oh-my-pi/pi-tui/tools/xdev";
 import type { SchemeWriteScope } from "@oh-my-pi/pi-tui/tools/url-scheme-host";
 
@@ -34,6 +35,7 @@ export interface InternalWriteDetails {
 	proc?: ProcWriteDetails;
 	cfg?: CfgWriteDetails;
 	xdev?: XdevRenderDispatch;
+	mcpOutcome?: MCPToolDetails["mcpOutcome"];
 	/** Absolute file the write landed in, for the transcript card's file link (conflict://). */
 	resolvedPath?: string;
 }

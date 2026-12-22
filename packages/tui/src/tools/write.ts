@@ -68,6 +68,7 @@ import {
 	renderReportIssueDeviceCall,
 } from "./report-tool-issue";
 import { pendingFileLinkPath } from "./read";
+import type { MCPToolDetails } from "./mcp";
 
 /** Details returned by the write tool for transcript rendering. */
 export interface WriteToolDetails {
@@ -80,6 +81,8 @@ export interface WriteToolDetails {
 	resolvedPath?: string;
 	/** Set when the write dispatched an `xd://` tool device; drives renderer delegation. */
 	xdev?: XdevRenderDispatch;
+	/** Dispatch evidence for a mounted MCP call, also read by turn recovery. */
+	mcpOutcome?: MCPToolDetails["mcpOutcome"];
 	message?: CoordinationDetails;
 	proc?: ProcWriteDetails;
 	cfg?: CfgWriteDetails;

@@ -40,6 +40,14 @@ function toolCallResult(text: string, isError = false): MCPToolCallResult {
 	return { content: [{ type: "text", text }], isError };
 }
 
+function unsentConnectionFailure(): MCPTransportError {
+	return normalizeMCPTransportError(new Error("ECONNREFUSED"), {
+		transport: "http",
+		stage: "connect",
+		requestSent: false,
+	});
+}
+
 function makeConnection(transport: MCPTransport, name = "test-server"): MCPServerConnection {
 	return {
 		name,
@@ -140,7 +148,7 @@ describe("createMCPToolName", () => {
 // ---------------------------------------------------------------------------
 
 describe("isRetriableConnectionError", () => {
-	const retriable = [
+	const untypedFailures = [
 		"ECONNREFUSED",
 		"ECONNRESET",
 		"EPIPE",
@@ -155,9 +163,9 @@ describe("isRetriableConnectionError", () => {
 		"Transport closed",
 	];
 
-	for (const msg of retriable) {
-		it(`matches: ${msg}`, () => {
-			expect(isRetriableConnectionError(new Error(msg))).toBe(true);
+	for (const msg of untypedFailures) {
+		it(`does not treat an untyped ${msg} as proof of non-dispatch`, () => {
+			expect(isRetriableConnectionError(new Error(msg))).toBe(false);
 		});
 	}
 
@@ -177,7 +185,7 @@ describe("isRetriableConnectionError", () => {
 		});
 	}
 
-	it("retries pre-dispatch DNS and socket-open failures identified by code or message", () => {
+	it("uses explicit dispatch evidence rather than the failure description", () => {
 		const failures = [
 			Object.assign(new TypeError("Unable to connect"), { code: "EAI_AGAIN" }),
 			Object.assign(new TypeError("Unable to connect"), { code: "FailedToOpenSocket" }),
@@ -185,12 +193,13 @@ describe("isRetriableConnectionError", () => {
 		];
 		for (const failure of failures) {
 			const error = normalizeMCPTransportError(failure, { transport: "http", stage: "send" });
-			expect(error).toMatchObject({ failure: "connect", retryable: true });
-			expect(isRetriableConnectionError(error)).toBe(true);
+			expect(error).toMatchObject({ failure: "connect", retryable: true, requestSent: true });
+			expect(isRetriableConnectionError(error)).toBe(false);
 		}
+		expect(isRetriableConnectionError(unsentConnectionFailure())).toBe(true);
 	});
 
-	it("uses typed transport metadata without retrying ambiguous timeouts", () => {
+	it("does not treat a reset or a timeout as proof of non-dispatch", () => {
 		expect(
 			isRetriableConnectionError(
 				new MCPTransportError({
@@ -201,7 +210,7 @@ describe("isRetriableConnectionError", () => {
 					retryable: true,
 				}),
 			),
-		).toBe(true);
+		).toBe(false);
 		expect(
 			isRetriableConnectionError(
 				new MCPTransportError({
@@ -309,7 +318,7 @@ describe("MCPTool.execute retry on connection error", () => {
 		let reconnects = 0;
 		const oldTransport = mockTransport(async () => {
 			oldCalls++;
-			throw new Error("ECONNREFUSED");
+			throw unsentConnectionFailure();
 		});
 		const newTransport = mockTransport(async () => {
 			newCalls++;
@@ -338,17 +347,18 @@ describe("MCPTool.execute retry on connection error", () => {
 
 	it("returns error result when reconnect returns null", async () => {
 		const failTransport = mockTransport(async () => {
-			throw new Error("ECONNRESET");
+			throw unsentConnectionFailure();
 		});
-		const reconnect: MCPReconnect = async () => null;
+		const reconnect = vi.fn<MCPReconnect>(async () => null);
 
 		const tool = new MCPTool(makeConnection(failTransport), TOOL_DEF, reconnect);
 		const result = await tool.execute("call-1", {}, noop, noCtx);
 
-		expect(result.details?.isError).toBe(true);
+		expect(reconnect).toHaveBeenCalledTimes(1);
+		expect(result.details).toMatchObject({ isError: true, mcpOutcome: "not_sent" });
 		expect(result.content[0]).toMatchObject({
 			type: "text",
-			text: expect.stringContaining("failure: reset"),
+			text: expect.stringContaining("failure: connect"),
 		});
 	});
 
@@ -466,7 +476,7 @@ describe("MCPTool.execute retry on connection error", () => {
 
 	it("returns error from retry when retry also fails", async () => {
 		const failTransport = mockTransport(async () => {
-			throw new Error("ECONNREFUSED");
+			throw unsentConnectionFailure();
 		});
 		const retryFailTransport = mockTransport(async () => {
 			throw new Error("HTTP 503: Service Unavailable");
@@ -485,7 +495,7 @@ describe("MCPTool.execute retry on connection error", () => {
 
 	it("preserves provider info from new connection on successful retry", async () => {
 		const failTransport = mockTransport(async () => {
-			throw new Error("fetch failed");
+			throw unsentConnectionFailure();
 		});
 		const successTransport = mockTransport(async () => toolCallResult("ok"));
 
@@ -503,7 +513,7 @@ describe("MCPTool.execute retry on connection error", () => {
 
 	it("falls back to original provider when new connection has no source", async () => {
 		const failTransport = mockTransport(async () => {
-			throw new Error("fetch failed");
+			throw unsentConnectionFailure();
 		});
 		const successTransport = mockTransport(async () => toolCallResult("ok"));
 
@@ -518,7 +528,7 @@ describe("MCPTool.execute retry on connection error", () => {
 		expect(result.details?.provider).toBe("orig");
 		expect(result.details?.providerName).toBe("Original");
 	});
-	it("reconnects once when a tool result carries an OAuth challenge", async () => {
+	it("uses the connection authorized by a tool challenge only for later calls", async () => {
 		let oldCalls = 0;
 		let newCalls = 0;
 		let challenge: unknown;
@@ -543,12 +553,14 @@ describe("MCPTool.execute retry on connection error", () => {
 		const result = await tool.execute("call-1", {}, noop, noCtx);
 
 		expect(oldCalls).toBe(1);
-		expect(newCalls).toBe(1);
+		expect(newCalls).toBe(0);
 		expect(challenge).toEqual({
 			wwwAuthenticate: ['Bearer resource_metadata="https://mcp.example/meta"'],
 		});
-		expect(result.details?.isError).toBeFalsy();
-		expect(result.content[0]).toEqual({ type: "text", text: "authorized" });
+		expect(result.details).toMatchObject({ isError: true, mcpOutcome: "unknown" });
+		const next = await tool.execute("call-2", {}, noop, noCtx);
+		expect(newCalls).toBe(1);
+		expect(next.content[0]).toEqual({ type: "text", text: "authorized" });
 	});
 
 	it("preserves the OAuth challenge metadata when no reconnect handler exists", async () => {
@@ -574,14 +586,19 @@ describe("reconnect abort propagation", () => {
 
 	it("throws ToolAbortError when MCPTool reconnect is aborted", async () => {
 		const failTransport = mockTransport(async () => {
-			throw new Error("ECONNRESET");
+			throw unsentConnectionFailure();
 		});
 		const { promise } = Promise.withResolvers<MCPServerConnection | null>();
-		const reconnect: MCPReconnect = async () => promise;
+		const started = Promise.withResolvers<void>();
+		const reconnect: MCPReconnect = async () => {
+			started.resolve();
+			return promise;
+		};
 
 		const tool = new MCPTool(makeConnection(failTransport), TOOL_DEF, reconnect);
 		const controller = new AbortController();
 		const pending = tool.execute("call-1", {}, noop, noCtx, controller.signal);
+		await started.promise;
 		controller.abort();
 
 		await expect(pending).rejects.toBeInstanceOf(ToolAbortError);
@@ -592,11 +609,16 @@ describe("reconnect abort propagation", () => {
 			throw new Error("MCP server not connected");
 		};
 		const { promise } = Promise.withResolvers<MCPServerConnection | null>();
-		const reconnect: MCPReconnect = async () => promise;
+		const started = Promise.withResolvers<void>();
+		const reconnect: MCPReconnect = async () => {
+			started.resolve();
+			return promise;
+		};
 
 		const tool = new DeferredMCPTool("test-server", TOOL_DEF, getConnection, undefined, reconnect);
 		const controller = new AbortController();
 		const pending = tool.execute("call-1", {}, noop, noDeferredCtx, controller.signal);
+		await started.promise;
 		controller.abort();
 
 		await expect(pending).rejects.toBeInstanceOf(ToolAbortError);

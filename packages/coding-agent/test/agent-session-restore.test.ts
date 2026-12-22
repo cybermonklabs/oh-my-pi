@@ -134,7 +134,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		return { session, mock };
 	}
 
-	it("goes on with a turn a crash cut off mid tool call, running the cut-off call again", async () => {
+	it("restores a crash-cut turn and gives the model the unknown tool result without replaying the call", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
 		const executed: string[] = [];
@@ -155,7 +155,13 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		await expect(session.restoreInterruptedTurn()).resolves.toBe(true);
 		await session.waitForIdle();
 
-		expect(executed).toEqual(["again"]);
+		expect(executed).toEqual([]);
+		expect(mock.calls[0]?.context.messages.at(-1)).toMatchObject({
+			role: "toolResult",
+			toolCallId: "call_1",
+			isError: true,
+			content: [{ type: "text", text: expect.stringContaining("outcome is unknown") }],
+		});
 		expect(mock.calls.length).toBe(1);
 		const last = session.agent.state.messages.at(-1);
 		expect(last?.role === "assistant" && last.content).toContainEqual({ type: "text", text: "done after restore" });
@@ -210,7 +216,15 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		await expect(session.restoreInterruptedTurn()).resolves.toBe(true);
 		await session.waitForIdle();
 
-		expect(executed).toEqual(["again"]);
+		expect(executed).toEqual([]);
+		expect(
+			mock.calls[0]?.context.messages.find(
+				message => message.role === "toolResult" && message.toolCallId === "call_1",
+			),
+		).toMatchObject({
+			isError: true,
+			content: [{ type: "text", text: expect.stringContaining("outcome is unknown") }],
+		});
 		expect(mock.calls.length).toBe(1);
 		const last = session.agent.state.messages.at(-1);
 		expect(last?.role === "assistant" && last.content).toContainEqual({ type: "text", text: "done after restore" });
@@ -272,7 +286,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 	it("goes on again with a restored turn a second shutdown cut off", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
-		let started = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
 		const hang: AgentTool<typeof probeSchema> = {
 			name: "probe",
 			label: "Probe",
@@ -300,14 +314,29 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		await first.dispose({ reason: postmortem.Reason.EXIT });
 		await running;
 
-		// The restored turn replays the cut-off call (a scheduled continuation), and the next shutdown cuts it off too.
-		started = Promise.withResolvers<void>();
-		const second = open(model, await SessionManager.open(file), [hang as AgentTool], []).session;
+		const resumed = Promise.withResolvers<void>();
+		const executed: string[] = [];
+		const { session: second, mock: secondMock } = open(
+			model,
+			await SessionManager.open(file),
+			[probeTool(executed)],
+			[
+				() => {
+					resumed.resolve();
+					return { content: ["next reply"], delayMs: 60_000 };
+				},
+			],
+		);
 		await expect(second.restoreInterruptedTurn()).resolves.toBe(true);
-		await started.promise;
+		await resumed.promise;
+		const interruptedResult = secondMock.calls[0]?.context.messages.at(-1);
+		expect(interruptedResult).toMatchObject({
+			role: "toolResult",
+			isError: true,
+			content: [{ type: "text", text: "probe aborted" }],
+		});
 		await second.dispose({ reason: postmortem.Reason.EXIT });
 
-		const executed: string[] = [];
 		const { session: third, mock } = open(
 			model,
 			await SessionManager.open(file),
@@ -316,7 +345,8 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		);
 		await expect(third.restoreInterruptedTurn()).resolves.toBe(true);
 		await third.waitForIdle();
-		expect(executed).toEqual(["again"]);
+		expect(executed).toEqual([]);
+		expect(mock.calls[0]?.context.messages.at(-1)).toEqual(interruptedResult);
 		expect(mock.calls.length).toBe(1);
 	});
 

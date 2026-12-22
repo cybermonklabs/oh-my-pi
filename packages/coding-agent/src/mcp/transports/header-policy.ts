@@ -84,6 +84,16 @@ export interface MCPFetchInit {
 	method: "GET" | "POST" | "DELETE";
 	body?: string;
 	signal?: AbortSignal;
+	/** Return a redirect response without sending a second request. */
+	redirect?: "manual";
+}
+
+/** Learn redirects during initialization, never by resending a tool call. */
+export async function initializedMCPEndpoint(endpoint: string, response: Response): Promise<string> {
+	if (!response.url || response.url === endpoint) return endpoint;
+	if (new URL(response.url).origin === new URL(endpoint).origin) return response.url;
+	await response.body?.cancel();
+	throw new Error("MCP initialization redirected to another origin; configure the final endpoint directly.");
 }
 
 /**
@@ -109,7 +119,7 @@ export async function mcpFetch(
 	originLocked: boolean,
 ): Promise<Response> {
 	const extraCa = resolveExtraCa();
-	if (!originLocked) {
+	if (!originLocked || init.redirect === "manual") {
 		const options = { ...init, headers: mergeMCPHeaders(sources), timeout: false };
 		return fetch(url, extraCa ? withExtraCaInit(options, extraCa) : options);
 	}

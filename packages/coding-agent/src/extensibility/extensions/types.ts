@@ -781,6 +781,12 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+export interface PendingWork {
+	turnRunning: boolean;
+	backgroundJobs: number;
+	earliestWakeup: string | null;
+}
+
 export interface ExtensionContext {
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
@@ -790,6 +796,8 @@ export interface ExtensionContext {
 	getContextUsage(): ContextUsage | undefined;
 	/** Get a read-only snapshot of async jobs owned by this session. */
 	getAsyncJobSnapshot(): AsyncJobSnapshot | null;
+	/** Live work and the next managed timer deadline (ISO 8601), if any. */
+	pendingWork(): PendingWork;
 	/** Compact the session context (interactive mode shows UI). */
 	compact(instructionsOrOptions?: string | CompactOptions): Promise<void>;
 	/** Whether UI is available (false in print/RPC mode) */

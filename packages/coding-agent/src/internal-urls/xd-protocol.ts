@@ -1,6 +1,7 @@
 import type { ToolApprovalDecision } from "@oh-my-pi/pi-agent-core";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { REPORT_ISSUE_DEVICE_NAME } from "@oh-my-pi/pi-tui/tools/report-tool-issue";
+import { MCP_TOOL_NAME_PREFIX } from "@oh-my-pi/pi-tui/tools/mcp";
 import { isResolutionDeviceName } from "@oh-my-pi/pi-tui/tools/resolve";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { parseXdTopicUrl, parseXdUrl } from "@oh-my-pi/pi-tui/tools/xd-url";
@@ -106,9 +107,12 @@ export class XdProtocolHandler implements ProtocolHandler {
 			// key so a wrapped inner tool does not ask the same question again.
 			toolCall.context ? { ...toolCall.context, xdevPolicyKey: name } : undefined,
 		);
+		const mcpOutcome =
+			name.startsWith(MCP_TOOL_NAME_PREFIX) && isRecord(result.details) ? result.details.mcpOutcome : undefined;
 		return {
 			content: result.content,
-			details: { xdev: dispatch },
+			details:
+				mcpOutcome === "not_sent" || mcpOutcome === "unknown" ? { xdev: dispatch, mcpOutcome } : { xdev: dispatch },
 			isError: result.isError,
 			useless: result.useless,
 		};

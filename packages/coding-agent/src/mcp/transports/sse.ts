@@ -12,6 +12,7 @@ import type {
 import { toJsonRpcError } from "../../mcp/types";
 import {
 	createMCPJsonRpcError,
+	isMCPPreDispatchFetchError,
 	MCPTransportError,
 	nonRetryableMCPTransportError,
 	normalizeMCPTransportError,
@@ -19,7 +20,7 @@ import {
 import { RequestIdAllocator } from "../request-id";
 import { routeProgressNotification, withProgressToken } from "../progress";
 import { createMCPTimeout, getNeverAbortSignal, resolveMCPTimeoutMs } from "../timeout";
-import { type MCPFetchInit, mcpFetch } from "./header-policy";
+import { initializedMCPEndpoint, type MCPFetchInit, mcpFetch } from "./header-policy";
 
 interface MCPTimeoutOperation {
 	signal?: AbortSignal;
@@ -250,7 +251,14 @@ export class LegacySseTransport implements MCPTransport {
 		options?: MCPRequestOptions,
 	): Promise<T> {
 		if (!this.#connected || !this.#endpointUrl) {
-			throw new Error("Transport not connected");
+			throw new MCPTransportError({
+				transport: "http",
+				stage: "connect",
+				failure: "closed",
+				message: "Transport not connected",
+				retryable: true,
+				requestSent: false,
+			});
 		}
 
 		const id = this.#requestIds.next(this.#config.requestIdFormat);
@@ -310,15 +318,14 @@ export class LegacySseTransport implements MCPTransport {
 			if (operation.isTimeoutAbort(error)) {
 				throw new Error(`Request timeout after ${timeout}ms`);
 			}
-			if (!posted && error instanceof Error && error.name !== "AbortError") {
-				// A reset or EOF can follow the server reading the POST; connection-establishment failures prove it was not sent.
-				const normalized = normalizeMCPTransportError(error, { transport: "http", stage: "send" });
-				if (normalized.failure === "connect") throw normalized;
-				if (normalized.failure === "reset" || normalized.failure === "eof") {
-					throw nonRetryableMCPTransportError(normalized);
-				}
-			}
-			throw error;
+			if (error instanceof Error && error.name === "AbortError") throw error;
+			const requestSent = method !== "tools/call" || posted || !isMCPPreDispatchFetchError(error);
+			const normalized = normalizeMCPTransportError(error, {
+				transport: "http",
+				stage: posted ? "receive" : "send",
+				requestSent,
+			});
+			throw requestSent ? nonRetryableMCPTransportError(normalized) : normalized;
 		}
 	}
 
@@ -364,16 +371,25 @@ export class LegacySseTransport implements MCPTransport {
 			Accept: "application/json, text/event-stream",
 		};
 		const payload = JSON.stringify(body);
-		let response = await this.#fetch(endpointUrl, { method: "POST", body: payload, signal }, generated);
+		const toolCall = "method" in body && body.method === "tools/call";
+		const response = await this.#fetch(
+			endpointUrl,
+			{ method: "POST", body: payload, signal, redirect: toolCall ? "manual" : undefined },
+			generated,
+		);
+		if ("method" in body && body.method === "initialize" && response.ok) {
+			this.#endpointUrl = await initializedMCPEndpoint(endpointUrl, response);
+		}
 		const status = AIError.status(response);
 		if (!this.onAuthError || (status !== 401 && status !== 403)) return response;
 
-		const refreshedHeaders = await this.onAuthError();
+		const refresh = this.onAuthError();
+		const refreshedHeaders = await (toolCall ? refresh.catch(() => null) : refresh);
 		if (!refreshedHeaders) return response;
-		await response.body?.cancel();
 		this.#config.headers = refreshedHeaders;
-		response = await this.#fetch(endpointUrl, { method: "POST", body: payload, signal }, generated);
-		return response;
+		if (toolCall) return response;
+		await response.body?.cancel();
+		return this.#fetch(endpointUrl, { method: "POST", body: payload, signal }, generated);
 	}
 
 	async #handleServerRequest(request: JsonRpcRequest): Promise<void> {

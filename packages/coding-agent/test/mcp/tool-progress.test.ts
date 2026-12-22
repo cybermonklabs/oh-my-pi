@@ -3,6 +3,7 @@ import * as os from "node:os";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import { DeferredMCPTool, MCPTool, PROGRESS_UPDATE_INTERVAL_MS } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type {
 	MCPRequestOptions,
@@ -155,10 +156,18 @@ describe("MCP tools/call progress updates", () => {
 
 	for (const kind of ["connected", "deferred"] as const) {
 		for (const failure of ["auth", "connection"] as const) {
-			it(`${kind}: retains progress on a ${failure} retry`, async () => {
+			it(`${kind}: keeps progress with its own call across ${failure} reconnects`, async () => {
 				const first = connectionFor(options => {
+					if (failure === "connection")
+						throw new MCPTransportError({
+							transport: "http",
+							stage: "connect",
+							failure: "closed",
+							message: "Transport closed",
+							retryable: true,
+							requestSent: false,
+						});
 					report(options, { progress: 1, message: "initial" });
-					if (failure === "connection") throw new Error("Transport closed");
 					return {
 						content: [{ type: "text", text: "authorize" }],
 						isError: true,
@@ -166,19 +175,21 @@ describe("MCP tools/call progress updates", () => {
 					};
 				});
 				const next = withSteps([{ progress: 2, message: "retry" }]);
+				let active = first;
+				const reconnect = async () => (active = next);
 				const tool =
 					kind === "connected"
-						? new MCPTool(first, definition, async () => next)
-						: new DeferredMCPTool(
-								first.name,
-								definition,
-								async () => first,
-								first._source,
-								async () => next,
-							);
+						? new MCPTool(first, definition, reconnect)
+						: new DeferredMCPTool(first.name, definition, async () => active, first._source, reconnect);
 				const messages: string[] = [];
 				await tool.execute("retry", {}, partial => messages.push(partial.details!.progress!.message!), context);
-				expect(messages).toEqual(["initial", "retry"]);
+				if (failure === "auth") {
+					expect(messages).toEqual(["initial"]);
+					await tool.execute("next", {}, partial => messages.push(partial.details!.progress!.message!), context);
+					expect(messages).toEqual(["initial", "retry"]);
+				} else {
+					expect(messages).toEqual(["retry"]);
+				}
 			});
 		}
 	}
