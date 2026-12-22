@@ -999,11 +999,24 @@ export class InteractiveMode implements InteractiveModeContext {
 				? { registry, unsubscribe: registry.subscribe(() => this.#queueHudPillsSync()) }
 				: undefined;
 		}
+		// The strip's rows and cards were mounted from a job snapshot, and a parked card waits for its job's frames: a
+		// job that ends without a result delivery or a last frame (cancelled, one consumed by `wait`) would otherwise
+		// stay shown as running until the next rebuild. A job's settle notifies a job-list change too.
 		if (this.#jobSettleListener?.manager !== manager) {
 			this.#jobSettleListener?.unsubscribe();
-			this.#jobSettleListener = manager
-				? { manager, unsubscribe: manager.onJobSettled(() => this.#queueHudPillsSync()) }
-				: undefined;
+			if (manager) {
+				const unsubscribeSettled = manager.onJobSettled(() => this.#queueHudPillsSync());
+				const unsubscribeChanged = manager.onJobsChanged(() => this.#eventController.settleRunningJobs());
+				this.#jobSettleListener = {
+					manager,
+					unsubscribe: () => {
+						unsubscribeSettled();
+						unsubscribeChanged();
+					},
+				};
+			} else {
+				this.#jobSettleListener = undefined;
+			}
 		}
 	}
 	#hudPillsSyncQueued = false;
@@ -3986,9 +3999,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				live.add(tool.block);
 			}
 		}
-		const context = this.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-		});
+		const { context, from } = this.#uiHelpers.buildTranscriptContext();
 		const preservedLiveToolCallIds = new Set<string>();
 		// A call whose result already landed in the replay is drawn by the replay (#6516), except a running
 		// background job's (later frames still fill its block, unless it follows the viewport only) and a read
@@ -4010,6 +4021,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 			live.delete(resolved.block);
 		}
+		// Every call still in `livePendingTools` keeps its live card across the rebuild, also one the replay does
+		// not draw (still executing, or behind the cap or the cut), so the strip after the transcript mounts no
+		// second card for it.
+		for (const toolCallId of livePendingTools.keys()) preservedLiveToolCallIds.add(toolCallId);
 		this.transcriptBlocks = new WeakMap();
 		this.#frame.welcomeBlock = undefined;
 		// One update for the whole replay: in Tern each update walks the whole transcript.
@@ -4021,7 +4036,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			try {
 				if (!cfgStartupQuiet.get(settings)) this.#frame.showWelcome();
 				this.#syncHeaderExtras();
-				this.renderSessionContext(context, { preservedLiveToolCallIds });
+				this.renderSessionContext(context, { preservedLiveToolCallIds, transcriptFromEntryId: from });
 			} finally {
 				transcript.setInsertionPoint(undefined);
 			}
@@ -6648,6 +6663,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			entries,
 			clipped,
 		);
+	}
+
+	historyBeforeTranscript(): readonly AgentMessage[] {
+		return this.#uiHelpers.historyBeforeTranscript();
 	}
 
 	presentMessage(

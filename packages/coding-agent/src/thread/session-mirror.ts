@@ -348,6 +348,11 @@ export interface SessionViewState {
 	 * starts a watch; main keeps it current from the forwarded event stream.
 	 */
 	activeToolExecutionUpdates: ToolExecutionUpdateEvent[];
+	/**
+	 * `AgentSession.toolCallsSettledUnseen`: the worker session dropped the frames of calls that ended while it was
+	 * away from its agent, whose events main saw none of either; main drops its own such frames when it moves.
+	 */
+	toolCallsSettledUnseen: number;
 }
 
 /** Payload of {@link SessionBridgeProtocol.opened}. */

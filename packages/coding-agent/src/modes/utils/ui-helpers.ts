@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
+import { isTurnStartEntry } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Usage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -12,10 +13,13 @@ import { settings } from "../../config/settings";
 import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
 import type { QueueSnapshot } from "../../session/agent-session-types";
+import { coldCutPathIndex, readCompactions } from "../../session/cold-entry-policy";
+import { customMessageOpensUserTurn } from "../../session/cold-message";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
 import { isUserTurnInitiator } from "../../session/messages";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
+import type { SessionEntry } from "../../session/session-entries";
 import { listSessionRecaps } from "../../session/session-index";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import {
@@ -27,9 +31,11 @@ import { groupedReadUsageCallIds, readArgsCollapseIntoGroup } from "../../sessio
 import { replyDisplayMessage, toolResultReplies } from "../../session/transcript/reply-write";
 import { ServedModelTracker } from "../../session/transcript/served-model-marker";
 import {
+	detailsNameJob,
 	followsViewportOnly,
 	isSettledJobFrame,
 	jobResults,
+	ownJobsState,
 	parksAsBackground,
 	readMediaPath,
 	settleWithJobFrame,
@@ -58,6 +64,7 @@ import {
 	cfgComposerRecallClearedDrafts,
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
+	cfgDisplayHistoryReplayMessages,
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
 	cfgTerminalShowImages,
@@ -134,6 +141,28 @@ const TRANSCRIPT_REPLAY_MAX_ATTEMPTS = 5;
 /** The assistant replies of `context` (their prose links resolve before a replay). */
 function assistantMessages(context: SessionContext): AssistantMessage[] {
 	return context.messages.filter((message): message is AssistantMessage => message.role === "assistant");
+}
+
+/**
+ * Where the full-history transcript of `branch` starts under `limit` (`display.historyReplayMessages`): the first
+ * entry of the newest turn a person's request opens that leaves at least `limit` stored messages before the live
+ * transcript, which starts at the first entry the newest compaction keeps ({@link coldCutPathIndex}), so the
+ * transcript opens on a prompt. Undefined shows the whole history: no limit, no compaction, or no more stored
+ * history than the limit. The walk reads only what an older entry keeps in memory (its type, a message's role, a
+ * custom message's `excludeFromContext` and its kind from its mark, {@link customMessageOpensUserTurn}); the
+ * transcript reads back from the store only the entries from its start on.
+ */
+function historyReplayStart(branch: readonly SessionEntry[], limit: number): string | undefined {
+	if (!(limit > 0)) return undefined;
+	const end = coldCutPathIndex(branch, readCompactions(branch, undefined));
+	let messages = 0;
+	for (let index = end - 1; index >= 0; index--) {
+		const entry = branch[index]!;
+		if (entry.type === "message" || entry.type === "custom_message") messages++;
+		if (messages < limit || !isTurnStartEntry(entry)) continue;
+		if (entry.type !== "custom_message" || customMessageOpensUserTurn(entry) === true) return entry.id;
+	}
+	return undefined;
 }
 
 function waitForImmediate(): Promise<void> {
@@ -441,8 +470,8 @@ export class UiHelpers {
 		const transcript = ctx.shell.transcript;
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		ctx.pendingTools.clear();
-		const activeToolExecutionUpdates = ctx.viewSession.activeToolExecutionUpdates?.() ?? [];
-		const runningAsyncJobs = ctx.viewSession.getAsyncJobSnapshot?.()?.running ?? [];
+		// The full settled list: the default one keeps only the five newest, and a cancelled job may be older.
+		const jobSnapshot = ctx.viewSession.getAsyncJobSnapshot?.({ recentLimit: Number.POSITIVE_INFINITY });
 		// Reseed the cache-invalidation baseline: this rebuild re-derives every
 		// turn's marker from usage, and the last turn becomes the live baseline.
 		ctx.lastAssistantUsage = undefined;
@@ -460,10 +489,24 @@ export class UiHelpers {
 		// transcript may never have drawn them): its link selection writes nothing to them.
 		const linkSelection = { cacheTextBlocks: !replica };
 		// When each replayed call began running: with its result's time it dates the card's run, as live.
-		const entries = ctx.viewSession.sessionManager.getEntries();
-		const toolStarts = toolExecutionStartTimes(entries);
-		// The last frames of jobs that settled after their calls returned: the calls' results predate them.
-		const settledJobs = jobResults(entries);
+		// A tool start marker keeps its data in the store while cold (cold-entry-policy.ts), and the transcript draws
+		// calls of the active branch only, from where it starts: the journal also holds the branches a rewind left.
+		const sessionEntries = ctx.viewSession.sessionManager.getEntries();
+		const from = options.transcriptFromEntryId;
+		const branch = ctx.viewSession.sessionManager.getBranch?.() ?? sessionEntries;
+		const branchStart =
+			from === undefined
+				? 0
+				: Math.max(
+						0,
+						branch.findIndex(entry => entry.id === from),
+					);
+		const toolStarts = toolExecutionStartTimes(branchStart > 0 ? branch.slice(branchStart) : branch);
+		// The last frames of jobs that settled after their calls returned: the calls' results predate them. A job
+		// can settle while another branch is shown, so its record may lie off the branch: the journal's, from the
+		// transcript's start, is read.
+		const firstShown = from === undefined ? -1 : sessionEntries.findIndex(entry => entry.id === from);
+		const settledJobs = jobResults(firstShown > 0 ? sessionEntries.slice(firstShown) : sessionEntries);
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
 			readGroup?.seal();
@@ -564,8 +607,11 @@ export class UiHelpers {
 		// Background job calls persist their initial `async.state === "running"`
 		// result, but the job keeps streaming progress afterwards. Parked here
 		// (not finalized) so replayed and live frames still route to the card;
-		// the ids are handed back to the controller after the loop (#10447).
-		const backgroundCallIds = new Set<string>();
+		// the ids are handed back to the controller after the loop (#10447), each with the details that name its job.
+		const backgroundCallIds = new Map<string, unknown>();
+		// The stored results of the replayed job calls still running by their own account: a running job one of them
+		// names has its card here, so the strip after the transcript draws no row for that job.
+		const tailJobDetails: unknown[] = [];
 		const native = ctx.shell.native();
 		const messages = sessionContext.messages;
 		const count = messages.length;
@@ -710,6 +756,9 @@ export class UiHelpers {
 					? turnElapsedMs(turnStartedAt, message)
 					: undefined;
 			} else if (message.role === "toolResult") {
+				if (!replica && parksAsBackground(message.toolName, message.details, native)) {
+					tailJobDetails.push(message.details);
+				}
 				if (options.preservedLiveToolCallIds?.has(message.toolCallId)) continue;
 				const errored = erroredCalls.get(message.toolCallId);
 				// The placeholder for a call that never ran keeps the turn's error.
@@ -760,18 +809,23 @@ export class UiHelpers {
 				const recorded = settledJobs.get(message.toolCallId)?.result;
 				const pending = ctx.pendingTools.get(message.toolCallId);
 				if (pending) {
-					const jobId = (message.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
 					// The job's latest frame in this process, else the last one the session recorded (a resume).
-					const frame =
-						activeToolExecutionUpdates.find(event => event.toolCallId === message.toolCallId)?.partialResult ??
-						recorded;
+					const frame = ctx.viewSession.toolExecutionUpdate?.(message.toolCallId)?.partialResult ?? recorded;
 					// A viewport-only card that froze in scrollback is redrawn from the job's latest frame too:
 					// the rebuild replays history, so no row of the old card remains to match.
+					// A card parks only while its job runs, or was cancelled and has not ended (it shows cancelled and
+					// still takes the job's last frame): a running frame whose job ended without a last frame (consumed
+					// by `wait`, or run by an earlier process) leaves the stored result final.
+					const jobs = ownJobsState(
+						jobSnapshot,
+						job => detailsNameJob(frame?.details, job) || detailsNameJob(message.details, job),
+					);
+					const cancelled = jobs === "cancelled";
 					const isBackground =
 						parksAsBackground(message.toolName, message.details, native) &&
-						(frame !== undefined || runningAsyncJobs.some(job => job.id === jobId));
+						(isSettledJobFrame(frame?.details) || jobs !== undefined);
 					const settled = isBackground && isSettledJobFrame(frame?.details);
-					const partial = isBackground && !followsViewportOnly(message.toolName, native);
+					const partial = isBackground && (cancelled || !followsViewportOnly(message.toolName, native));
 					// A background job call's persisted result is only its "still running"
 					// snapshot; the job's latest frame supersedes it. Until that frame
 					// settles, keep the card parked and in `pendingTools` so later live
@@ -791,7 +845,8 @@ export class UiHelpers {
 						pending.parkAsBackground();
 						// The call has returned; only the job is still running.
 						transcript.settle(pending.block);
-						backgroundCallIds.add(message.toolCallId);
+						backgroundCallIds.set(message.toolCallId, frame?.details ?? message.details);
+						if (cancelled) pending.seal();
 					} else {
 						ctx.pendingTools.delete(message.toolCallId);
 						if (renderToolName === "wait" && displaceableBy(pending) === "wait") {
@@ -914,6 +969,12 @@ export class UiHelpers {
 				ctx.pendingTools.delete(toolCallId);
 			}
 		}
+		if (!replica) {
+			ctx.eventController?.mountRunningJobs?.({
+				preserved: options.preservedLiveToolCallIds,
+				jobDetails: tailJobDetails,
+			});
+		}
 	}
 
 	/**
@@ -934,9 +995,7 @@ export class UiHelpers {
 		const cut = ctx.transcriptBlocks.get(message);
 		if (!cut || !ctx.shell.transcript.blocks().includes(cut)) return false;
 		// The cut message still present means the session was not actually rewound past it.
-		const context = ctx.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-		});
+		const { context } = this.buildTranscriptContext();
 		if (context.messages.includes(message)) return false;
 		if (!ctx.shell.transcript.truncate(cut, { replay: false })) return false;
 		// Reseed the cache-invalidation baseline from the surviving transcript
@@ -955,6 +1014,36 @@ export class UiHelpers {
 		ctx.statusLine.refresh();
 		ctx.updateEditorBorderColor();
 		return true;
+	}
+
+	/** All clearing rebuild paths share this bound so none can read the omitted history back. */
+	buildTranscriptContext(keepInFlightToolCalls?: boolean): {
+		readonly context: SessionContext;
+		readonly from: string | undefined;
+	} {
+		const session = this.ctx.viewSession;
+		const collapseCompactedHistory = cfgDisplayCollapseCompacted.get(settings);
+		const from = collapseCompactedHistory
+			? undefined
+			: historyReplayStart(session.sessionManager.getBranch(), cfgDisplayHistoryReplayMessages.get(settings));
+		const context = session.buildTranscriptSessionContext({
+			collapseCompactedHistory,
+			...(from !== undefined ? { transcriptFromEntryId: from } : {}),
+			...(keepInFlightToolCalls !== undefined ? { keepInFlightToolCalls } : {}),
+		});
+		return { context, from };
+	}
+
+	/**
+	 * The stored messages above the transcript the live chat shows under `display.historyReplayMessages`, read from
+	 * the session (none while it shows the whole history): what the debug transcript writes before the shown
+	 * blocks. The full transcript ends with the capped one's messages, so the rest of it is what the cap left out.
+	 */
+	historyBeforeTranscript(): AgentMessage[] {
+		const { context, from } = this.buildTranscriptContext();
+		if (from === undefined) return [];
+		const whole = this.ctx.viewSession.buildTranscriptSessionContext({ collapseCompactedHistory: false }).messages;
+		return whole.slice(0, whole.length - context.messages.length);
 	}
 
 	/**
@@ -989,12 +1078,7 @@ export class UiHelpers {
 		const ctx = this.ctx;
 		const transcript = ctx.shell.transcript;
 		// Collapsed replay keeps in-flight calls so pending tools remain routable during mid-turn rebuilds.
-		const buildContext = (): SessionContext =>
-			ctx.viewSession.buildTranscriptSessionContext({
-				collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-				keepInFlightToolCalls: ctx.viewSession.isStreaming,
-			});
-		let context = buildContext();
+		let { context, from } = this.buildTranscriptContext(ctx.viewSession.isStreaming);
 		let replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
 
 		// Build off-screen: incremental construction still yields to terminal input, while the
@@ -1003,7 +1087,7 @@ export class UiHelpers {
 		const previousPendingTools = ctx.pendingTools;
 		const previousLastAssistantUsage = ctx.lastAssistantUsage;
 		const previousServedModelTracker = ctx.servedModelTracker;
-		const renderOptions = { updateFooter: true };
+		const renderOptions: RenderSessionContextOptions = { updateFooter: true, transcriptFromEntryId: from };
 		let committed = false;
 		let replayAttempts = 0;
 		try {
@@ -1047,7 +1131,8 @@ export class UiHelpers {
 				// changed, while the transcript replay yielded. The display callback stayed gated by
 				// initialChatRendered; discard the stale partial tree and replay the current session
 				// once more instead of letting a reentrant synchronous rebuild interleave.
-				context = buildContext();
+				({ context, from } = this.buildTranscriptContext(ctx.viewSession.isStreaming));
+				renderOptions.transcriptFromEntryId = from;
 				replayEntryCount = ctx.viewSession.sessionManager.getEntries().length;
 				await refreshAssistantMessageLinkTargets(ctx, assistantMessages(context));
 				if (generation !== this.#replayGeneration) return;

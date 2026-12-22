@@ -177,7 +177,7 @@ async function rebuildCard(frame: ToolExecutionUpdateEvent, expanded: boolean): 
 	const ctx = createInteractiveModeContext({
 		session: {
 			buildTranscriptSessionContext: () => context,
-			activeToolExecutionUpdates: () => [frame],
+			toolExecutionUpdate: (toolCallId: string) => (toolCallId === frame.toolCallId ? frame : undefined),
 		},
 		initialChatRendered: false,
 	});

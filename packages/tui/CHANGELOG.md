@@ -20,6 +20,7 @@
 
 ### Fixed
 
+- The event-loop watchdog logs a block of a second or more that follows another block with no on-time tick between them; it logged only the first block of such a run
 - Space and Enter now dismiss the `/pause` screen on terminals that send keys as xterm `modifyOtherKeys` sequences, such as tmux with extended keys on ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 - Fixed stopping the terminal driver after a large write leaving restore bytes queued behind the resume hint, including when raw-mode restoration throws ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed shell cursor placement after discarded output or a quit during an in-place resize ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).

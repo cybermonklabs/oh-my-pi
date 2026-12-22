@@ -192,3 +192,90 @@ it.each([true, false])("keeps existing transcript blocks when an extension sends
 		expect(rendered.indexOf("FINAL_REPLY")).toBeLessThan(rendered.indexOf(IDLE_NOTICE));
 	}
 });
+
+/** A rendered transcript of one finished turn, with an extension's actions wired to it and the rebuild spied. */
+async function extensionTranscript() {
+	const h = createInteractiveTranscript([
+		{ role: "user", content: "FIRST_PROMPT", timestamp: 1 },
+		createAssistantMessage("FINAL_REPLY"),
+	]);
+	const { ctx, created } = h;
+	let actions: ExtensionActions | undefined;
+	const fakeRunner = {
+		initialize: (a: ExtensionActions) => {
+			actions = a;
+		},
+		onError: () => {},
+		emit: async () => undefined,
+		emitResourcesDiscover: async () => ({ skillPaths: [], promptPaths: [], themePaths: [] }),
+		hasHandlers: () => false,
+		setToolApprovalPreviewWaiter: () => () => {},
+		getMessageRenderer: () => undefined,
+		getAssistantThinkingRenderers: () => undefined,
+		getAssistantTextRenderers: () => [],
+		getComposerShapes: () => [],
+	};
+	Object.defineProperty(created, "extensionRunner", { value: fakeRunner, configurable: true });
+	const rebuild = vi.fn();
+	ctx.rebuildChatFromMessages = rebuild;
+	await new ExtensionUiController(ctx).initHooksAndCustomTools();
+	await ctx.renderInitialMessages({ preserveExistingChat: true });
+	const send = vi.spyOn(created, "sendCustomMessage");
+	return {
+		...h,
+		rebuild,
+		/** Starts an idle extension send of `content`; resolves once the controller's display callback has run. */
+		start: (display: boolean, options: { deliverAs?: "nextTurn" }, content: string): Promise<unknown> => {
+			actions!.sendMessage(
+				{ customType: "example.notice", content, display, attribution: "agent" },
+				{ ...options, triggerTurn: false },
+			);
+			// The controller registered its paint continuation on this promise before the caller's await.
+			return send.mock.results.at(-1)?.value as Promise<unknown>;
+		},
+	};
+}
+
+describe("an extension's idle display:true message with no deliverAs", () => {
+	it("is painted once from its message_start, with no rebuild", async () => {
+		await using h = await extensionTranscript();
+		const before = [...h.ctx.shell.transcript.blocks()];
+
+		await h.start(true, {}, IDLE_NOTICE);
+
+		expect(h.rebuild).not.toHaveBeenCalled();
+		const after = h.ctx.shell.transcript.blocks();
+		for (const [index, block] of before.entries()) expect(after[index]).toBe(block);
+		expect(h.copiesOf(IDLE_NOTICE)).toBe(1);
+		const rendered = renderTranscript(h.ctx).join("\n");
+		expect(rendered.indexOf("FINAL_REPLY")).toBeLessThan(rendered.indexOf(IDLE_NOTICE));
+	});
+
+	it("still lets a silent send beside it show: the controller rebuilds", async () => {
+		await using h = await extensionTranscript();
+
+		await Promise.all([
+			h.start(true, { deliverAs: "nextTurn" }, "SILENT-NOTICE"),
+			h.start(true, {}, "PAINTED-NOTICE"),
+		]);
+
+		expect(h.rebuild).toHaveBeenCalled();
+	});
+
+	it("leaves a silent send stamped in the same millisecond painted too", async () => {
+		await using h = await extensionTranscript();
+		const now = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+		try {
+			await h.start(true, {}, "PAINTED-NOTICE");
+			await h.start(true, { deliverAs: "nextTurn" }, "SILENT-NOTICE");
+		} finally {
+			now.mockRestore();
+		}
+
+		expect({
+			painted: h.copiesOf("PAINTED-NOTICE"),
+			silent: h.copiesOf("SILENT-NOTICE"),
+			rebuilt: h.rebuild.mock.calls.length,
+		}).toEqual({ painted: 1, silent: 1, rebuilt: 0 });
+	});
+});

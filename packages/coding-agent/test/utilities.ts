@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -33,6 +34,10 @@ export interface TestSessionOptions {
 	extensionRunner?: ExtensionRunner;
 	/** Secret obfuscator to wire into the session (e.g. to test deobfuscation of persisted tool arguments) */
 	obfuscator?: SecretObfuscator;
+	/** The session's store, in place of a new one */
+	sessionManager?: SessionManager;
+	/** The job manager the session's background jobs run in */
+	asyncJobManager?: AsyncJobManagerApi;
 }
 
 /**
@@ -106,9 +111,11 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 		},
 	});
 
-	const sessionManager = options.inMemory
-		? SessionManager.inMemory()
-		: SessionManager.create(tempDir, SessionManager.getDefaultSessionDir(tempDir, path.join(tempDir, "agent")));
+	const sessionManager =
+		options.sessionManager ??
+		(options.inMemory
+			? SessionManager.inMemory()
+			: SessionManager.create(tempDir, SessionManager.getDefaultSessionDir(tempDir, path.join(tempDir, "agent"))));
 	const settings = Settings.isolated(settingsOverrides);
 
 	const authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
@@ -120,6 +127,7 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 		modelRegistry,
 		extensionRunner: options.extensionRunner,
 		obfuscator: options.obfuscator,
+		asyncJobManager: options.asyncJobManager,
 	});
 
 	// Must subscribe to enable session persistence

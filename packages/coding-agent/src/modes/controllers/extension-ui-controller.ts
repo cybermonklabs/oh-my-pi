@@ -1855,7 +1855,7 @@ export class ExtensionUiController {
 				// to the session silently (no message_start/message_end), so nothing else
 				// paints it and nothing else in the transcript changed.
 				const silentAppend = options?.deliverAs === "nextTurn" && !startsTurn;
-				this.#applyCustomMessageDisplay(wasStreaming, normalized, silentAppend ? messageCountBefore : undefined);
+				this.#applyCustomMessageDisplay(wasStreaming, normalized, messageCountBefore, silentAppend);
 			})
 			.catch((err: unknown) => {
 				this.ctx.showError(`Extension sendMessage failed: ${errorMessage(err)}`);
@@ -1889,28 +1889,34 @@ export class ExtensionUiController {
 	};
 
 	/**
-	 * @param silentAppendBaseline message count before a silent idle `nextTurn` append,
-	 *   or `undefined` when the send was not such an append.
+	 * @param countBefore the session's message count when the send began.
+	 * @param silentAppend whether the send was a silent idle `nextTurn` append.
 	 */
 	#applyCustomMessageDisplay(
 		wasStreaming: boolean,
 		message: { customType: string; display?: boolean },
-		silentAppendBaseline: number | undefined,
+		countBefore: number,
+		silentAppend: boolean,
 	): void {
 		// Streaming cases update via message_end. Gate on initialChatRendered (#1955): a session_start
 		// sendMessage({display:true}) before renderInitialMessages would otherwise be duplicated.
 		if (wasStreaming || !message.display || !this.ctx.initialChatRendered) return;
-		if (silentAppendBaseline !== undefined && !this.ctx.session.isStreaming) {
-			// Append only the new message instead of replaying the whole transcript (#12183), unless
-			// it did not land as a plain append (queued behind a turn that began meanwhile).
+		if (!this.ctx.session.isStreaming) {
 			const messages = this.ctx.session.messages;
-			const appended = messages.at(-1);
-			if (
-				messages.length === silentAppendBaseline + 1 &&
-				appended?.role === "custom" &&
-				appended.customType === message.customType
-			) {
-				this.ctx.addMessageToChat(appended);
+			// When the send landed as an append, its message is one of these; a concurrent send of the
+			// same type can have appended others.
+			const sent = messages
+				.slice(countBefore)
+				.filter(appended => appended.role === "custom" && appended.customType === message.customType);
+			// An idle append that starts no turn and is not a silent `nextTurn` emits `message_start`, whose
+			// handler has already painted it: a rebuild would only replay the transcript it joined.
+			if (sent.length > 0 && sent.every(appended => this.ctx.eventController.hasPaintedCustomMessage(appended))) {
+				return;
+			}
+			// Append only the new message instead of replaying the whole transcript (#12183), unless it did
+			// not land as a plain append (queued behind a turn that began meanwhile, or another send appended too).
+			if (silentAppend && messages.length === countBefore + 1 && sent.length === 1) {
+				this.ctx.addMessageToChat(sent[0]!);
 				return;
 			}
 		}

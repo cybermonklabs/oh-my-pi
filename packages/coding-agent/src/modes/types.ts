@@ -414,6 +414,11 @@ export interface RenderSessionContextOptions {
 	updateFooter?: boolean;
 	/** Tool calls whose existing live block remains the sole render owner across a rebuild. */
 	preservedLiveToolCallIds?: ReadonlySet<string>;
+	/**
+	 * The entry the transcript starts at under `display.historyReplayMessages`: the replay reads no tool start
+	 * marker of the session before it.
+	 */
+	transcriptFromEntryId?: string;
 }
 
 export interface RenderInitialMessagesOptions {
@@ -812,6 +817,11 @@ export interface InteractiveModeContext {
 	 * open in may have started above them. Dispose it when the page closes.
 	 */
 	createTranscriptReplica(entries: readonly TranscriptEntryLike[], clipped: boolean): TranscriptReplica;
+	/**
+	 * The stored messages above the transcript shown under `display.historyReplayMessages`, read from the session;
+	 * empty while the transcript shows the whole history.
+	 */
+	historyBeforeTranscript(): readonly AgentMessage[];
 	/**
 	 * Mount a tool call's block: a tool card, or a reply block for a built-in `write` to a reply
 	 * URL (`out://`). Wired to the display flags; registers nothing in {@link pendingTools}.

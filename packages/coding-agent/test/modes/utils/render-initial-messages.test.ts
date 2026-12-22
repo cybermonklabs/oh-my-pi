@@ -555,6 +555,8 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 			sessionManager,
 			initialChatRendered: false,
 			setToolUIContext: vi.fn(),
+			// The session double's appends emit no events, so nothing is painted before the controller's own paint.
+			eventController: { hasPaintedCustomMessage: () => false },
 			session: {
 				getAgentId: () => undefined,
 				messages,

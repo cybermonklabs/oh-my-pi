@@ -29,6 +29,7 @@
 
 ### Added
 
+- `display.historyReplayMessages` (default 1000): with compacted history shown inline (`display.collapseCompacted: false`), replayed stored history starts at the newest turn that leaves at least this many stored messages before the live transcript, so it shows whole turns. Older messages leave the transcript, scrollback, fullscreen view and their searches. Set it to 0 for all history; the debug transcript, export, `/tree`, prompt-history search, resumed session state and compaction remain whole.
 - Print events, TTSR checks, extension rewrites, ACP approval comparisons and HTML exports handle deeply nested tool arguments.
 - Persistence rebuilds retain the first value read from each getter, including reentrant writes, and preserve encrypted compaction items only in provider replay slots.
 - Side-question history keeps Date and Map values alongside deeply nested JSON.
@@ -113,6 +114,12 @@
 
 ### Fixed
 
+- With compacted history shown inline (`display.collapseCompacted: false`), clearing redraws and resumed transcript displays stay responsive on large compacted sessions, including after a rewind.
+- An idle extension `sendMessage({ display: true })` paints once without rebuilding the transcript; concurrent silent messages still appear.
+- Text terminals keep running `bash` and `task` jobs visible after the transcript, with live cards or a row until the first frame arrives. These leave when a job ends, is consumed by `wait`, or is cancelled—even if the cancelled job ignores its abort. Rebuilds do not duplicate a preserved card.
+- A card inside the transcript shows `cancelled` as soon as its job is cancelled, even when the job ignores its abort, and still shows the job's final output if it arrives. Cards stop appearing active when their jobs end without a final frame, and rebuilds do not revive stale running cards.
+- A batch `task` card keeps updating while any of its agents' jobs still runs.
+- After manual compaction, local and worker-hosted sessions no longer revive calls that ended while compaction was in progress.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.

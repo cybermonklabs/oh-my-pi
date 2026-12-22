@@ -47,7 +47,12 @@ import {
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 	withoutLeftOutTurns,
 } from "./messages";
-import { type ColdLiveVoiceScope, coldLiveVoiceScopeMark, coldRolloverRequestMark } from "./cold-message";
+import {
+	type ColdLiveVoiceScope,
+	coldLiveVoiceScopeMark,
+	coldRolloverRequestMark,
+	inMemoryEntryField,
+} from "./cold-message";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
@@ -304,6 +309,15 @@ export interface BuildSessionContextOptions {
 	/** In transcript mode, elide entries replaced by the latest compaction. */
 	collapseCompactedHistory?: boolean;
 	/**
+	 * In a full transcript, emit no message before this entry: the transcript
+	 * of a long session shows only its newest stored history, since reading
+	 * every entry back from the store blocks the event loop for as long as the
+	 * session is large. The entries before it are read for their type and
+	 * mode alone. Unset, or naming no entry on the path, the transcript starts
+	 * at the path's first entry.
+	 */
+	transcriptFromEntryId?: string;
+	/**
 	 * Tool calls the live agent loop is still executing. They count as paired, so a
 	 * mid-turn rebuild keeps the in-flight assistant turn; the loop appends their results.
 	 */
@@ -342,7 +356,10 @@ function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undef
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
-export interface TranscriptSessionContextOptions extends Pick<BuildSessionContextOptions, "collapseCompactedHistory"> {
+export interface TranscriptSessionContextOptions extends Pick<
+	BuildSessionContextOptions,
+	"collapseCompactedHistory" | "transcriptFromEntryId"
+> {
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
 	 * so a mid-turn rebuild keeps them routable. Calls left unpaired by earlier
@@ -675,7 +692,7 @@ export function buildSessionContext(
 	const messages: AgentMessage[] = [];
 	const cacheMissExplainedAt: boolean[] = [];
 	let pendingReset = false;
-	let currentMode = "none";
+	let inPlanMode = false;
 	let lastAssistantModel: string | undefined;
 
 	const handleEntryResetTracking = (entry: SessionEntry) => {
@@ -684,11 +701,11 @@ export function buildSessionContext(
 		} else if (entry.type === "model_change") {
 			pendingReset = true;
 		} else if (entry.type === "mode_change") {
-			const isPlanTransition = (entry.mode === "plan") !== (currentMode === "plan");
-			if (isPlanTransition) {
-				pendingReset = true;
-			}
-			currentMode = entry.mode;
+			// A mode name too long to keep in memory reads back from the store, and is never "plan": a capped
+			// transcript passes the older mode changes before its start without reading one back.
+			const plan = inMemoryEntryField(entry, "mode") === "plan";
+			if (plan !== inPlanMode) pendingReset = true;
+			inPlanMode = plan;
 		}
 	};
 
@@ -839,7 +856,15 @@ export function buildSessionContext(
 		// TUI) at the point it fired, with any snapcompact frames re-attached so
 		// the component can report them. An immediate frame-rescue replacement is
 		// the same compaction point and supersedes its source entry below.
-		for (let index = 0; index < path.length; index++) {
+		const from =
+			options.transcriptFromEntryId === undefined
+				? 0
+				: Math.max(
+						0,
+						path.findIndex(entry => entry.id === options.transcriptFromEntryId),
+					);
+		for (let index = 0; index < from; index++) handleEntryResetTracking(path[index]);
+		for (let index = from; index < path.length; index++) {
 			const entry = path[index];
 			handleEntryResetTracking(entry);
 			if (entry.type === "compaction") {

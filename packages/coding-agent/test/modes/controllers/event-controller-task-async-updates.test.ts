@@ -251,7 +251,9 @@ describe("EventController async update finalization", () => {
 
 			// A rebuild drops the card's rows from scrollback (history is replayed), so it draws the
 			// job's latest frame, the one the frozen card dropped, and follows the job again.
-			ctx.viewSession.activeToolExecutionUpdates = () => [jobFrame("Off-screen sample") as never];
+			ctx.viewSession.toolExecutionUpdate = (toolCallId: string) =>
+				toolCallId === "tc-bash" ? (jobFrame("Off-screen sample") as never) : undefined;
+			ctx.viewSession.getAsyncJobSnapshot = () => ({ running: [{ id: "bash-1" }] }) as never;
 			const helpers = fixture.replayHelpers();
 			// What `InteractiveMode.rebuildChatFromMessages` does when no call is live.
 			transcript.retain(new Set());

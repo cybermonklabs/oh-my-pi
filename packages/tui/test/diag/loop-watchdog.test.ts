@@ -83,6 +83,14 @@ describe("LoopWatchdog", () => {
 		expect(h.warn.mock.calls).toEqual([warning(310, "render", { phaseMs: 310 }), warning(310)]);
 	});
 
+	test("logs a block of a second or more that follows another block with no on-time tick between", () => {
+		const h = harness();
+		h.wd.start(); // deadline at 250
+		h.tick(1_950); // a 1.7 s block, logged; next deadline 2,200
+		h.tick(34_700); // a 32.5 s block that starts before that deadline
+		expect(h.warn.mock.calls).toEqual([warning(1_700), warning(32_500)]);
+	});
+
 	test.each([
 		[0, 240, "unknown", {}],
 		[250, 600, "render", { phaseMs: 350 }],

@@ -166,6 +166,7 @@ import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "./transcript/messages";
 import {
 	asyncJobState,
+	callsSettledUnseen,
 	isSettledJobFrame,
 	JOB_RESULT_CUSTOM_TYPE,
 	type JobResultData,
@@ -1850,6 +1851,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastAppendOnlyResolution?: { enable: boolean; providerId: string | undefined };
 	#eventListeners: AgentSessionEventListener[] = [];
 	#activeToolExecutionUpdates = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
+	/** The calls of {@link #activeToolExecutionUpdates} whose newest update is no background job's last frame. */
+	#unsettledToolCalls = new Set<string>();
+	#toolCallsSettledUnseen = 0;
 	/**
 	 * Calls of this logical session that returned while their background job runs. The job's settled frame
 	 * is the call's final state, which {@link #recordJobResult} persists.
@@ -6763,12 +6767,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// terminal frame. Keep the latest update for future focus rebuilds;
 			// logical session transitions clear the cache.
 			this.#activeToolExecutionUpdates.set(event.toolCallId, keptToolExecutionUpdate(event));
+			if (isSettledJobFrame(event.partialResult.details)) this.#unsettledToolCalls.delete(event.toolCallId);
+			else this.#unsettledToolCalls.add(event.toolCallId);
 			if (isSettledJobFrame(event.partialResult.details) && this.#runningJobCalls.delete(event.toolCallId)) {
 				this.#recordJobResult(event);
 			}
 		} else if (event.type === "tool_execution_end") {
 			const frame = this.#activeToolExecutionUpdates.get(event.toolCallId);
 			this.#activeToolExecutionUpdates.delete(event.toolCallId);
+			this.#unsettledToolCalls.delete(event.toolCallId);
 			if (asyncJobState(event.result.details) === "running") {
 				// A job that settled before its call returned already sent its last frame.
 				if (frame && isSettledJobFrame(frame.partialResult.details)) this.#recordJobResult(frame);
@@ -9734,6 +9741,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * The updates of {@link activeToolExecutionUpdates} whose call is not settled: still executing, or returned with
+	 * a background job still running. A returned call keeps its settled frame for the session's life, so a reader of
+	 * the running ones alone reads this, which grows only with the calls still running.
+	 */
+	unsettledToolExecutionUpdates(): readonly Extract<AgentSessionEvent, { type: "tool_execution_update" }>[] {
+		return [...this.#unsettledToolCalls].flatMap(id => this.#activeToolExecutionUpdates.get(id) ?? []);
+	}
+
+	/** The update of {@link activeToolExecutionUpdates} kept for `toolCallId`, if any. */
+	toolExecutionUpdate(toolCallId: string): Extract<AgentSessionEvent, { type: "tool_execution_update" }> | undefined {
+		return this.#activeToolExecutionUpdates.get(toolCallId);
+	}
+
+	/**
 	 * Observe run-state transitions: `running` when a run opens, `idle` when it ends
 	 * (just before its `agent_end`) or a transition abandons it. A paused run stays
 	 * `running`. The registry mirrors these into the agent's ref status.
@@ -10316,10 +10337,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (disconnectGeneration !== undefined && disconnectGeneration !== this.#agentDisconnectGeneration) return;
 		if (this.#unsubscribeAgent) return; // Already connected
 		this.#disconnectedMessageCount = undefined;
+		this.#settleUnseenToolCalls();
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.#wakeQueueDrainWaiters();
 		this.#scheduleRunCheck();
+	}
+
+	/**
+	 * Drops the kept frame of each unsettled call that settled while this session was away from its agent
+	 * ({@link #disconnectFromAgent}), which saw neither its end nor its job's last frame ({@link callsSettledUnseen}).
+	 * A manual compaction disconnects before it aborts the turn, and keeps these caches. A mirror of this session saw
+	 * none of those events either: it drops the same frames when {@link toolCallsSettledUnseen} moves.
+	 */
+	#settleUnseenToolCalls(): void {
+		if (this.#unsettledToolCalls.size === 0) return;
+		const settled = callsSettledUnseen(
+			this.#unsettledToolCalls,
+			id => this.#activeToolExecutionUpdates.get(id),
+			this.agent.state.pendingToolCalls,
+			this.getAsyncJobSnapshot()?.running ?? [],
+		);
+		if (settled.length === 0) return;
+		for (const id of settled) {
+			this.#unsettledToolCalls.delete(id);
+			this.#activeToolExecutionUpdates.delete(id);
+			// Its job's last frame never reached this session, so no job result is left to record.
+			this.#runningJobCalls.delete(id);
+		}
+		this.#toolCallsSettledUnseen++;
+	}
+
+	/** How many times this session dropped the frames of calls that settled unseen ({@link #settleUnseenToolCalls}). */
+	get toolCallsSettledUnseen(): number {
+		return this.#toolCallsSettledUnseen;
 	}
 
 	#activeProviderSessionId(sessionId?: string): string {
@@ -12834,6 +12885,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// still-cached background-task snapshot from the old conversation must not
 		// survive to be replayed by a focus rebuild in the reset session (#10447).
 		this.#activeToolExecutionUpdates.clear();
+		this.#unsettledToolCalls.clear();
 		this.#runningJobCalls.clear();
 	}
 

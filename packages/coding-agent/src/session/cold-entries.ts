@@ -31,11 +31,13 @@ import {
 	COLD_ENTRY_MARKS,
 	COLD_EVAL_CALL,
 	COLD_LIVE_VOICE_SCOPE,
+	COLD_OPENS_USER_TURN,
 	COLD_OWNER,
 	COLD_ROLLOVER_REQUEST,
 	COLD_STORED_PROMPT_SUMMARY,
 	type ColdEntryMarkSlots,
 	type ColdMessageSlots,
+	customMessageOpensUserTurn,
 	isEvalActivityEntry,
 } from "./cold-message";
 import { belongsCold, type ColdBoundary, coldKindOf } from "./cold-entry-policy";
@@ -526,7 +528,7 @@ export function convertToColdEntry(
 	const record = former && store.holds(former, data) ? former : store.append(data);
 	delete slots[COLD_FORMER];
 	// Decided while every value is still in memory; see COLD_ROLLOVER_REQUEST, COLD_LIVE_VOICE_SCOPE,
-	// COLD_APPROVED_PLAN_FILE, COLD_EVAL_CALL and COLD_STORED_PROMPT_SUMMARY.
+	// COLD_OPENS_USER_TURN, COLD_APPROVED_PLAN_FILE, COLD_EVAL_CALL and COLD_STORED_PROMPT_SUMMARY.
 	if (entry.type === "custom_message") {
 		setHiddenSlot(entry, COLD_ROLLOVER_REQUEST, isRolloverRequestEntry(entry));
 		setHiddenSlot(entry, COLD_LIVE_VOICE_SCOPE, customMessageLiveVoiceScope(entry));
@@ -536,6 +538,8 @@ export function convertToColdEntry(
 	} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE) {
 		setHiddenSlot(entry, COLD_STORED_PROMPT_SUMMARY, summarizeStoredPrompt(entry));
 	}
+	const opensUserTurn = customMessageOpensUserTurn(entry);
+	if (opensUserTurn !== undefined) setHiddenSlot(entry, COLD_OPENS_USER_TURN, opensUserTurn);
 	setRecordSlots(entry, record);
 	for (const key of entryKeys) Object.defineProperty(entry, key, entryFieldAccessor(key));
 	if (shell && messageKeys.length > 0) {

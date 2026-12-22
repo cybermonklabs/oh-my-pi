@@ -47,6 +47,8 @@ import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
 import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
+import type { TranscriptEntryLike } from "../../session/transcript/transcript-entry";
+import type { TranscriptBlock } from "../../ui/shell";
 import { continuesConversation } from "../utils/conversation-position";
 import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
@@ -530,12 +532,35 @@ export class CommandController {
 			const width = Math.max(1, this.ctx.shell.size().columns);
 			const env = staticEnvironment(currentTheme());
 			const renderedLines: string[] = [];
-			for (const block of this.ctx.shell.transcript.blocks()) {
-				// The terminal draws a blank row between blocks unless both pack as compact rows.
-				if (renderedLines.length > 0 && !block.compact()) renderedLines.push("");
-				for (const row of renderBlock(block.node, width, { env }).rows)
-					renderedLines.push(replaceTabs(Bun.stripANSI(row)));
+			const render = (blocks: readonly TranscriptBlock[]): void => {
+				for (const block of blocks) {
+					// The terminal draws a blank row between blocks unless both pack as compact rows.
+					if (renderedLines.length > 0 && !block.compact()) renderedLines.push("");
+					for (const row of renderBlock(block.node, width, { env }).rows)
+						renderedLines.push(replaceTabs(Bun.stripANSI(row)));
+				}
+			};
+			// Under `display.historyReplayMessages` the transcript holds only the newest stored history: the rest is
+			// replayed from the session into a transcript of its own, so the dump stays whole.
+			const history = this.ctx.historyBeforeTranscript();
+			if (history.length > 0) {
+				const replica = this.ctx.createTranscriptReplica(
+					history.map((message, index): TranscriptEntryLike => ({
+						type: "message",
+						id: `history-${index}`,
+						parentId: null,
+						timestamp: "",
+						message,
+					})),
+					false,
+				);
+				try {
+					render(replica.blocks());
+				} finally {
+					replica.dispose();
+				}
 			}
+			render(this.ctx.shell.transcript.blocks());
 			const rendered = renderedLines.join("\n").trimEnd();
 			if (!rendered) {
 				this.ctx.showError("No messages to dump yet.");
