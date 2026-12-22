@@ -50,8 +50,14 @@ describe("prepared extension rebinding", () => {
 		const bindings = Reflect.get(globalThis, bindingsKey) as ExtensionAPI[];
 		expect(bindings).toHaveLength(2);
 		expect(bindings[0]).not.toBe(bindings[1]);
-		expect(bindings[0]?.events).toBe(parentEventBus);
-		expect(bindings[1]?.events).toBe(childEventBus);
+		// Each binding's bus is its own session's, which hands the extension's listeners to core bound.
+		const heard: string[] = [];
+		bindings[0]?.events.on("probe", () => heard.push("parent"));
+		bindings[1]?.events.on("probe", () => heard.push("child"));
+		childEventBus.emit("probe", undefined);
+		expect(heard).toEqual(["child"]);
+		parentEventBus.emit("probe", undefined);
+		expect(heard).toEqual(["child", "parent"]);
 		// Print cwd via Bun, not `pwd`: on Windows Git-for-Windows' pwd.exe reports MSYS paths (`/tmp/...`).
 		const printCwd = ["-e", "process.stdout.write(process.cwd())"];
 		const [parentPwd, childPwd] = await Promise.all([

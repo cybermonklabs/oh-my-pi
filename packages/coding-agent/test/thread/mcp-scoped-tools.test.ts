@@ -14,8 +14,9 @@ import type { IntegrationsProbe } from "../fixtures/integrations-worker";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 
 // beforeEach cold-starts a worker whose fixture loads the coding agent's source module graph, which on a CPU-contended
-// box takes longer than Bun's 5s default; the hooks get the 20s the tests already have.
-setDefaultTimeout(20_000);
+// box takes longer than Bun's 5s default. A file's default replaces the runner's `--timeout`, so the hooks get no
+// less than CI's 120s.
+setDefaultTimeout(120_000);
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
 

@@ -470,6 +470,37 @@ describe("runSubprocess guard failures its result carries", () => {
 		},
 	);
 
+	// If this regresses, a speculative run its task call discarded marks the failure its result carries as delivered,
+	// though no one reads that result.
+	it.each(GUARD_FAILURES)(
+		"reports %s a discarded speculative run's result carries to the sink once",
+		async (_name, Failure) => {
+			await withSink(async sunk => {
+				const failure = new Failure("dispose the discarded task");
+				const run = new AbortController();
+				const dropped = new AbortController();
+				const session = mockSession(() => ({
+					prompt: async () => {
+						dropped.abort("the call was discarded");
+						run.abort(new Error("the call was discarded"));
+						return true;
+					},
+					dispose: async () => {
+						throw failure;
+					},
+				}));
+				vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(sessionResult(session));
+				const result = await runSubprocess({
+					...baseOptions(`discarded-speculative-${Failure.name}`),
+					signal: run.signal,
+					resultDropped: dropped.signal,
+				});
+				expect(result.error).toContain(failure.message);
+				expect(sunk).toEqual([failure]);
+			});
+		},
+	);
+
 	// If this regresses, a failure thrown by the run's setup fails the result but stays unreported for the ledger.
 	it.each(GUARD_FAILURES)("marks %s from the run's setup as reported", async (_name, Failure) => {
 		await withSink(async sunk => {

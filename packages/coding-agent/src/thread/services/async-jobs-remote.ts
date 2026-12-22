@@ -352,10 +352,6 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return id;
 	}
 
-	hasDeliverySink(ownerId: string | undefined): boolean {
-		return this.#remote.callSync("hasDeliverySink", ownerId);
-	}
-
 	cancel(id: string, filter?: AsyncJobFilter, reason?: unknown): boolean {
 		return this.#remote.callSync("cancel", id, filter, toWireReason(reason));
 	}
@@ -431,6 +427,10 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 
 	waitForAll(): Promise<void> {
 		return this.#remote.call("waitForAll");
+	}
+
+	awaitDelivery(jobId: string): Promise<boolean> {
+		return this.#remote.call("awaitDelivery", jobId);
 	}
 
 	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink): () => void {

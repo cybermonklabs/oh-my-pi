@@ -25,6 +25,7 @@ import {
 	resolveSoftRequestBudget,
 	runSubprocess,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
+import * as resultSummaryModule from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import { cfgTaskAgentSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
@@ -963,83 +964,199 @@ describe("runSubprocess soft request budget", () => {
 		expect(reports).toEqual([]);
 	});
 
-	// If this regresses, a wake turn whose result is queued for an owner that has no delivery sink counts the failure
-	// that result carries as delivered, though the job manager dead-letters the result.
+	/**
+	 * Drives a user-prompted wake turn of `id`, owned by `OwnerAgent`, that yields and then ends on `failure`, with
+	 * `asyncJobManager` as its session's job manager, and answers the process sink's reports once the job manager has
+	 * settled every delivery.
+	 */
+	async function failYieldedWakeTurn(
+		id: string,
+		asyncJobManager: unknown,
+		failure: Error,
+	): Promise<{ reports: Array<{ work: string; error: unknown }>; thrown: unknown }> {
+		const handle = createMockSession(() => {});
+		Object.assign(handle.session, { asyncJobManager });
+		AgentRegistry.global().register({
+			id: "OwnerAgent",
+			displayName: "OwnerAgent",
+			kind: "sub",
+			session: null,
+			status: "idle",
+		});
+		AgentRegistry.global().register({
+			id,
+			displayName: id,
+			kind: "sub",
+			session: handle.session,
+			sessionFile: null,
+			status: "running",
+			parentId: "OwnerAgent",
+		});
+		attachIrcWakeTurnMonitor(handle.session, {
+			id,
+			agent: baseAgent,
+			eventBus: new EventBus(),
+			storeMaskCwd: "/tmp",
+			structured: false,
+			artifactsDir: tempDir.path(),
+		});
+		const finishTurn = handle.wakeObserver()?.([
+			{
+				role: "user",
+				content: "status?",
+				attribution: "user",
+				timestamp: Date.now(),
+			} as unknown as CustomMessage,
+		]);
+		if (!finishTurn) throw new Error("Expected the wake observer to watch the turn");
+		const yieldMessage = {
+			role: "assistant" as const,
+			content: [{ type: "toolCall" as const, id: "tool-wake-yield", name: "yield", arguments: { data: "status" } }],
+			stopReason: "toolUse" as const,
+		};
+		handle.pushMessage(yieldMessage);
+		handle.emit({ type: "message_end", message: yieldMessage } as unknown as AgentSessionEvent);
+		handle.emit({
+			type: "tool_execution_end",
+			toolCallId: "tool-wake-yield",
+			toolName: "yield",
+			result: {
+				content: [{ type: "text", text: "Result submitted." }],
+				details: { status: "success", data: "status" },
+			},
+			isError: false,
+		} as AgentSessionEvent);
+		const sink = captureHistoryFailureSink();
+		try {
+			const thrown = await Promise.resolve(finishTurn(failure)).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			// A finish that threw leaves its wake job running until the manager is disposed.
+			if (asyncJobManager instanceof AsyncJobManager && thrown === undefined) {
+				await asyncJobManager.waitForAll();
+				await asyncJobManager.drainDeliveries({ timeoutMs: 5_000 });
+			}
+			await new Promise<void>(resolve => setImmediate(resolve));
+			return { reports: sink.reports, thrown };
+		} finally {
+			sink.restore();
+		}
+	}
+
+	// If this regresses, a wake turn whose message result the job manager dead-letters counts the failure that result
+	// carries as delivered once it was published.
 	it.each([
 		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
 		["an ended history guard", HistoryGuardRevokedError],
 	] as const)(
-		"sends %s of a wake turn whose result has no delivery sink to the process sink",
+		"sends %s of a wake turn whose published result is dead-lettered to the process sink",
 		async (_name, Failure) => {
 			const id = `WakeDeadLetter${Failure.name}`;
 			const failure = new Failure("finish the wake turn");
-			const handle = createMockSession(() => {});
 			const publishCompleted = vi.fn(() => id);
-			Object.assign(handle.session, { asyncJobManager: { publishCompleted, hasDeliverySink: () => false } });
-			AgentRegistry.global().register({
-				id: "OwnerAgent",
-				displayName: "OwnerAgent",
-				kind: "sub",
-				session: null,
-				status: "idle",
-			});
-			AgentRegistry.global().register({
-				id,
-				displayName: id,
-				kind: "sub",
-				session: handle.session,
-				sessionFile: null,
-				status: "running",
-				parentId: "OwnerAgent",
-			});
-			attachIrcWakeTurnMonitor(handle.session, {
-				id,
-				agent: baseAgent,
-				eventBus: new EventBus(),
-				storeMaskCwd: "/tmp",
-				structured: false,
-				artifactsDir: tempDir.path(),
-			});
-			const finishTurn = handle.wakeObserver()?.([
-				{
-					role: "user",
-					content: "status?",
-					attribution: "user",
-					timestamp: Date.now(),
-				} as unknown as CustomMessage,
-			]);
-			if (!finishTurn) throw new Error("Expected the wake observer to watch the turn");
-			const yieldMessage = {
-				role: "assistant" as const,
-				content: [
-					{
-						type: "toolCall" as const,
-						id: "tool-dead-letter-yield",
-						name: "yield",
-						arguments: { data: "status" },
-					},
-				],
-				stopReason: "toolUse" as const,
-			};
-			handle.pushMessage(yieldMessage);
-			handle.emit({ type: "message_end", message: yieldMessage } as unknown as AgentSessionEvent);
-			handle.emit({
-				type: "tool_execution_end",
-				toolCallId: "tool-dead-letter-yield",
-				toolName: "yield",
-				result: {
-					content: [{ type: "text", text: "Result submitted." }],
-					details: { status: "success", data: "status" },
-				},
-				isError: false,
-			} as AgentSessionEvent);
-			const sink = captureHistoryFailureSink();
+			const awaitDelivery = vi.fn(async () => false);
+			const { reports, thrown } = await failYieldedWakeTurn(id, { publishCompleted, awaitDelivery }, failure);
+			expect(thrown).toBeUndefined();
+			expect(publishCompleted).toHaveBeenCalledTimes(1);
+			expect(awaitDelivery).toHaveBeenCalledWith(id);
+			expect(reports).toEqual([{ work: "Subagent wake turn", error: failure }]);
+		},
+	);
+
+	// If this regresses, a registered wake job whose owner has no delivery sink counts the failure its outcome carries
+	// as delivered, though the job manager dead-letters the outcome.
+	it.each([
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const)(
+		"sends %s of a wake job whose owner has no delivery sink to the process sink",
+		async (_name, Failure) => {
+			const id = `WakeJobNoSink${Failure.name}`;
+			const failure = new Failure("finish the wake turn");
+			const manager = new AsyncJobManager({});
 			try {
-				await finishTurn(failure);
-				expect(publishCompleted).toHaveBeenCalledTimes(1);
-				expect(sink.reports).toEqual([{ work: "Subagent wake turn", error: failure }]);
+				const { reports, thrown } = await failYieldedWakeTurn(id, manager, failure);
+				expect(thrown).toBeUndefined();
+				expect(manager.getJob(id)?.status).toBe("failed");
+				expect(reports).toEqual([{ work: "Subagent wake turn", error: failure }]);
 			} finally {
-				sink.restore();
+				await manager.dispose({ timeoutMs: 0 });
+			}
+		},
+	);
+
+	// If this regresses, a wake job's outcome counts as delivered because its owner had a sink when the job settled,
+	// though the sink was gone at the attempt that resolved it, which dead-letters the outcome.
+	it.each([
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const)(
+		"sends %s of a wake job whose owner's sink is gone at delivery to the process sink",
+		async (_name, Failure) => {
+			const id = `WakeJobSinkGone${Failure.name}`;
+			const failure = new Failure("finish the wake turn");
+			const manager = new AsyncJobManager({});
+			const unregister = manager.registerDeliverySink("OwnerAgent", () => {
+				unregister();
+				throw new Error("the owner is parking");
+			});
+			try {
+				const { reports, thrown } = await failYieldedWakeTurn(id, manager, failure);
+				expect(thrown).toBeUndefined();
+				expect(reports).toEqual([{ work: "Subagent wake turn", error: failure }]);
+			} finally {
+				await manager.dispose({ timeoutMs: 0 });
+			}
+		},
+	);
+
+	// If this regresses, a wake job whose owner's sink took the outcome sends the failure the outcome carries to the
+	// process sink as well.
+	it.each([
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const)("reports %s of a wake job only through the owner's sink that took it", async (_name, Failure) => {
+		const id = `WakeJobDelivered${Failure.name}`;
+		const failure = new Failure("finish the wake turn");
+		const manager = new AsyncJobManager({});
+		const received: string[] = [];
+		manager.registerDeliverySink("OwnerAgent", jobId => {
+			received.push(jobId);
+		});
+		try {
+			const { reports, thrown } = await failYieldedWakeTurn(id, manager, failure);
+			expect(thrown).toBeUndefined();
+			expect(received).toEqual([id]);
+			expect(reports).toEqual([]);
+		} finally {
+			await manager.dispose({ timeoutMs: 0 });
+		}
+	});
+
+	// If this regresses, a wake turn's finish that throws before it settles the failures its result carries leaves them
+	// waiting for a delivery that never comes, which every ledger flush skips, the close's included.
+	it.each([
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const)(
+		"sends %s of a wake turn whose finish throws before it settles to the process sink",
+		async (_name, Failure) => {
+			const id = `WakeFinishThrows${Failure.name}`;
+			const failure = new Failure("finish the wake turn");
+			const manager = new AsyncJobManager({});
+			manager.registerDeliverySink("OwnerAgent", () => {});
+			const summaryFailure = new Error("the summary could not be formatted");
+			vi.spyOn(resultSummaryModule, "formatTaskResultSummary").mockImplementation(() => {
+				throw summaryFailure;
+			});
+			try {
+				const { reports, thrown } = await failYieldedWakeTurn(id, manager, failure);
+				expect(thrown).toBe(summaryFailure);
+				expect(reports).toEqual([{ work: "Subagent wake turn", error: failure }]);
+			} finally {
+				vi.restoreAllMocks();
+				await manager.dispose({ timeoutMs: 0 });
 			}
 		},
 	);

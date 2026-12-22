@@ -34,6 +34,8 @@ export interface SpawnRunBody {
 	onArtifactsRetained: (cleanup: () => Promise<void>) => void;
 	/** The run's {@link SpawnRun.tools} tap. */
 	tools: TextTap;
+	/** Aborts when the run is discarded ({@link SpawnRun.discard}): nothing reads its result. */
+	resultDropped: AbortSignal;
 }
 
 /** Launch-time identity an adopter checks: the pre-claimed agent id and whether the run is job-detached. */
@@ -51,6 +53,7 @@ export interface SpawnRunOwner {
 
 export class SpawnRun {
 	readonly #controller = new AbortController();
+	readonly #dropped = new AbortController();
 	#onUpdate: AgentToolUpdateCallback<TaskToolDetails> | undefined;
 	#lastUpdate: AgentToolResult<TaskToolDetails> | undefined;
 	#onArtifactsRetained: ((cleanup: () => Promise<void>) => void) | undefined;
@@ -89,6 +92,7 @@ export class SpawnRun {
 						else this.#retainedCleanup = cleanup;
 					},
 					tools: this.tools,
+					resultDropped: this.#dropped.signal,
 				});
 			} finally {
 				permit.release();
@@ -132,6 +136,7 @@ export class SpawnRun {
 	 */
 	discard(reason: string, abortReason: unknown = new Error(reason)): void {
 		this.#discarded = true;
+		this.#dropped.abort(reason);
 		this.#controller.abort(abortReason);
 		const retained = this.#retainedCleanup;
 		this.#retainedCleanup = undefined;

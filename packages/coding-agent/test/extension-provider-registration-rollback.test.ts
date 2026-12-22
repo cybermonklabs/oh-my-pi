@@ -243,7 +243,8 @@ describe("extension provider registration rollback", () => {
 			}
 
 			await expect(authStorage.usage.reports()).resolves.toEqual([report]);
-			expect(authStorage.usage.providerFor(provider)).toBe(extensionUsage);
+			// The extension's usage provider answers the reports above; core holds it wrapped at the extension boundary.
+			expect(authStorage.usage.providerFor(provider)?.id).toBe(provider);
 
 			modelRegistry.unregisterProvider(provider);
 			expect(authStorage.usage.providerFor(provider)).toBeUndefined();

@@ -40,6 +40,7 @@ import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
+import { bindExtensionFunction, type ExtensionFailureRecorder } from "../extensibility/extensions/boundary";
 import { isSettingsInitialized, Settings } from "../config/settings";
 import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
 import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
@@ -227,6 +228,7 @@ import {
 import {
 	answerHistoryFence,
 	answerHistoryFenceAsync,
+	type FenceAnswerOwner,
 	type HistoryGuardFailure,
 	HistoryFailureLedger,
 	HistoryGuardRevokedError,
@@ -6881,20 +6883,32 @@ export class SessionManager {
 		"reportUndeliveredHistoryFailures",
 		"heldHistoryNotLoaded",
 		"recordExtensionHistoryFailure",
+		"withMaintenanceHistory",
 	]);
+
+	/** Callback members core calls on the manager that an extension may assign through the view. */
+	static readonly #assignableCallbacks: ReadonlySet<PropertyKey> = new Set(["onEntryAppended"]);
 
 	#extensionView: SessionManager | undefined;
 	/** Every manager's extension view: a view a member answers reaches the extension as it is. */
 	static readonly #views = new WeakSet<SessionManager>();
 
 	/**
-	 * This manager as an extension sees it, one view per manager. Every member is this manager's own, read and called
-	 * on it, except the ledger's core-only members, which the view does not answer. A history-guard failure that a
-	 * member call throws, that a promise it answers rejects with, or that a property read throws leaves this manager's
-	 * ledger as it reaches the extension: the extension's own catch owns it, and a core catch the extension let it
-	 * escape to records it again ({@link recordExtensionHistoryFailure}). `loadHistory`'s failures stay recorded: they
-	 * are the load's own reads, which are core reads. A member, or a function assigned through the view, that answers
-	 * the manager itself or is called on it answers and sees the view.
+	 * This manager as an extension sees it, one view per manager. A member this manager's class chain defines (below
+	 * `Object.prototype`) is read and called on the manager itself, which its private state needs, except the
+	 * ledger's core-only members, which the view does not answer. A member `Object.prototype` defines (`valueOf`,
+	 * `__defineGetter__`, `toString`, …) runs with the view as its receiver, so the view's traps apply to it. A
+	 * history-guard failure that a member call throws, that a promise it answers rejects with, or that a property read
+	 * throws leaves this manager's ledger as it reaches the extension: the extension's own catch owns it, and the
+	 * boundary that wraps the extension's functions records one it lets escape again
+	 * ({@link recordExtensionHistoryFailure}). `loadHistory`'s failures stay recorded: they are the load's own reads,
+	 * which are core reads. A function the extension hands to core through the view, as a member's argument or an
+	 * assigned callback, is bound at the extension boundary (`bindExtensionFunction`), which records a guard failure it
+	 * lets escape. A member, or a callback assigned through the view, that answers the manager itself or is
+	 * called on it answers and sees the view. The view keeps the manager's shape: it assigns only the assignable
+	 * callback members and keys the manager does not have (or that the view added), and refuses to assign any other
+	 * key (the class chain's, `__proto__` and the hidden core-only names included), to define or delete a property, to
+	 * set the prototype, and to prevent extensions.
 	 */
 	extensionView(): SessionManager {
 		if (this.#extensionView) return this.#extensionView;
@@ -6905,10 +6919,56 @@ export class SessionManager {
 		// A manager a member answers (this one, a `cloneCurrentSession()` copy) reaches the extension as its view.
 		const own = (answer: unknown): unknown =>
 			answer instanceof SessionManager && !SessionManager.#views.has(answer) ? answer.extensionView() : answer;
+		const definedOnClassChain = (target: SessionManager, prop: PropertyKey): boolean => {
+			for (let object: object | null = target; object && object !== Object.prototype;) {
+				if (Object.hasOwn(object, prop)) return true;
+				object = Object.getPrototypeOf(object);
+			}
+			return false;
+		};
+		const recorder: ExtensionFailureRecorder = {
+			recordExtensionFailure: error => this.recordExtensionHistoryFailure(error),
+		};
+		const guardViews = new WeakMap<HistoryGuard, HistoryGuard>();
+		// A guard an extension keeps past its callback throws an ended guard's failure to the extension, whose catch
+		// owns it as it owns a member's; one it lets escape into core is recorded again at the boundary.
+		const guardView = (guard: HistoryGuard): HistoryGuard => {
+			const known = guardViews.get(guard);
+			if (known) return known;
+			const assertOpen = (operation: string): void => {
+				try {
+					guard.assertOpen(operation);
+				} catch (error) {
+					release(error);
+				}
+			};
+			const seen = new Proxy(guard, {
+				get: (target, prop) => {
+					if (prop === "assertOpen") return assertOpen;
+					const value: unknown = Reflect.get(target, prop, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			guardViews.set(guard, seen);
+			return seen;
+		};
+		// A function an extension hands to a member: bound at the boundary, and called with the view and guard views.
+		const bindArgument = (fn: (...args: unknown[]) => unknown): unknown =>
+			bindExtensionFunction(function (this: unknown, ...args: unknown[]): unknown {
+				const seen = args.map(arg => (arg instanceof HistoryGuard ? guardView(arg) : own(arg)));
+				return Reflect.apply(fn, this, seen);
+			}, recorder);
+		const bindArguments = (args: unknown[]): unknown[] =>
+			args.some(arg => typeof arg === "function")
+				? args.map(arg => (typeof arg === "function" ? bindArgument(arg as (...args: unknown[]) => unknown) : arg))
+				: args;
 		const wrappers = new Map<PropertyKey, { member: (...args: unknown[]) => unknown; wrapper: unknown }>();
+		/** Keys the manager did not have that an extension assigned through the view. */
+		const added = new Set<PropertyKey>();
 		const view = new Proxy(this, {
 			get: (target, prop) => {
 				if (SessionManager.#coreOnlyMembers.has(prop)) return undefined;
+				if (!definedOnClassChain(target, prop)) return Reflect.get(target, prop, view);
 				let value: unknown;
 				try {
 					value = Reflect.get(target, prop, target);
@@ -6925,7 +6985,7 @@ export class SessionManager {
 				const wrapper = (...args: unknown[]): unknown => {
 					let result: unknown;
 					try {
-						result = Reflect.apply(member, target, args);
+						result = Reflect.apply(member, target, bindArguments(args));
 					} catch (error) {
 						if (core) throw error;
 						return release(error);
@@ -6938,15 +6998,27 @@ export class SessionManager {
 			},
 			has: (target, prop) => !SessionManager.#coreOnlyMembers.has(prop) && Reflect.has(target, prop),
 			set: (target, prop, value) => {
-				if (typeof value !== "function") return Reflect.set(target, prop, value, target);
-				const assigned = value as (...args: unknown[]) => unknown;
-				// Core calls an assigned callback on the manager itself; the extension that assigned it sees the view.
-				const asView = function (this: unknown, ...args: unknown[]): unknown {
-					return own(Reflect.apply(assigned, this === target ? view : this, args));
-				};
-				return Reflect.set(target, prop, asView, target);
+				const assignable =
+					SessionManager.#assignableCallbacks.has(prop) ||
+					added.has(prop) ||
+					(!SessionManager.#coreOnlyMembers.has(prop) && !Reflect.has(target, prop));
+				if (!assignable) return false;
+				let stored = value;
+				if (typeof value === "function") {
+					const assigned = value as (...args: unknown[]) => unknown;
+					// Core calls an assigned function on the manager itself; the extension that assigned it sees the view.
+					stored = bindExtensionFunction(function (this: unknown, ...args: unknown[]): unknown {
+						return own(Reflect.apply(assigned, this === target ? view : this, args));
+					}, recorder);
+				}
+				if (!Reflect.set(target, prop, stored, target)) return false;
+				if (!SessionManager.#assignableCallbacks.has(prop)) added.add(prop);
+				return true;
 			},
 			defineProperty: () => false,
+			deleteProperty: () => false,
+			setPrototypeOf: () => false,
+			preventExtensions: () => false,
 		});
 		SessionManager.#views.add(view);
 		this.#extensionView = view;
@@ -8165,15 +8237,31 @@ export class SessionManager {
 	 * Retry only a side-effect-free reader after it asks for history outside the loaded tail. `read` gets a guard that
 	 * ends when it returns, so a read it hands on to settle later throws {@link HistoryGuardRevokedError}.
 	 */
-	async withHistory<T>(read: (guard: HistoryGuard) => T): Promise<T> {
+	withHistory<T>(read: (guard: HistoryGuard) => T): Promise<T> {
+		return this.#withHistoryFor(read, "caller");
+	}
+
+	/**
+	 * {@link withHistory} for a read only the session's automatic maintenance awaits: its answer still in flight when the
+	 * manager closes is dropped ({@link answerHistoryFenceAsync}). Core only: the extension view does not answer it.
+	 */
+	withMaintenanceHistory<T>(read: (guard: HistoryGuard) => T): Promise<T> {
+		return this.#withHistoryFor(read, "maintenance");
+	}
+
+	async #withHistoryFor<T>(read: (guard: HistoryGuard) => T, owner: FenceAnswerOwner): Promise<T> {
 		try {
 			return runGuarded(read, this.#recordRevokedGuard);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw error;
-			return answerHistoryFenceAsync(error, async () => {
-				await this.loadHistory(error.message);
-				return this.#retryGuarded(error, read);
-			});
+			return answerHistoryFenceAsync(
+				error,
+				async () => {
+					await this.loadHistory(error.message);
+					return this.#retryGuarded(error, read);
+				},
+				owner,
+			);
 		}
 	}
 

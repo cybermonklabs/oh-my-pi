@@ -24,6 +24,14 @@ import { makeAssistantMessage } from "./session-manager/helpers";
 const reply = { role: "assistant", content: [] } as unknown as AgentMessage;
 const card = { role: "custom", customType: "advisor-card", content: "note" } as unknown as AgentMessage;
 
+/** A forwarder whose every frame, a guard notice's included, goes to `output`, each answered as written. */
+function forwarderTo(output: (frame: RpcProjectedSessionEventFrame) => unknown): RpcSessionEventForwarder {
+	return new RpcSessionEventForwarder(output, async frame => {
+		output(frame);
+		return true;
+	});
+}
+
 function messageEvent(
 	type: "message_start" | "message_end",
 	message: AgentMessage,
@@ -68,7 +76,7 @@ describe("RpcSessionEventForwarder", () => {
 			{ type: "error", reason: "error", error: message },
 		];
 		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		const forwarder = forwarderTo(frame => frames.push(frame));
 		forwarder.setFilter(null, "delta");
 		for (const assistantMessageEvent of events) {
 			const event = { type: "message_update" as const, message, assistantMessageEvent, extra: "preserved" };
@@ -99,7 +107,7 @@ describe("RpcSessionEventForwarder", () => {
 		const toolCall = { type: "toolCall" as const, id: "call-1", name: "read", arguments: { path: "file" } };
 		message.content = [text, thinking, image, toolCall] as unknown as typeof message.content;
 		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		const forwarder = forwarderTo(frame => frames.push(frame));
 		forwarder.setFilter(null, "delta");
 		const send = (assistantMessageEvent: AssistantMessageEvent) =>
 			forwarder.forward({ type: "message_update", message, assistantMessageEvent });
@@ -143,7 +151,7 @@ describe("RpcSessionEventForwarder", () => {
 		const message = makeAssistantMessage();
 		message.content = [{ type: "text", text, textSignature: "sig" }] as unknown as typeof message.content;
 		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		const forwarder = forwarderTo(frame => frames.push(frame));
 		forwarder.setFilter(null, "delta");
 		forwarder.forward({
 			type: "message_update",
@@ -164,7 +172,7 @@ describe("RpcSessionEventForwarder", () => {
 			{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "file" } },
 		] as unknown as typeof message.content;
 		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		const forwarder = forwarderTo(frame => frames.push(frame));
 		forwarder.setFilter(null, "delta");
 		for (const assistantMessageEvent of [
 			{ type: "thinking_start", contentIndex: 0, partial: message },
@@ -186,7 +194,7 @@ describe("RpcSessionEventForwarder", () => {
 	test("a contentIndex pointing at no block omits `block` instead of sending undefined", () => {
 		const message = makeAssistantMessage();
 		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		const forwarder = forwarderTo(frame => frames.push(frame));
 		forwarder.setFilter(null, "delta");
 		for (const assistantMessageEvent of [
 			{ type: "text_start", contentIndex: 5, partial: message },
@@ -199,7 +207,7 @@ describe("RpcSessionEventForwarder", () => {
 
 	test("switching projection mid-message keeps identity and omission restores byte-identical full updates", () => {
 		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		const forwarder = forwarderTo(frame => frames.push(frame));
 		const event = update();
 		forwarder.forward(messageEvent("message_start", reply));
 		forwarder.forward(event);
@@ -241,7 +249,7 @@ describe("RpcSessionEventForwarder", () => {
 		const encoder = new RpcFrameEncoder();
 		encoder.setProtocolVersion(2);
 		const lines: string[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => lines.push(...encoder.encodeFrames(frame)));
+		const forwarder = forwarderTo(frame => lines.push(...encoder.encodeFrames(frame)));
 		forwarder.setFilter(null, "delta");
 		forwarder.forward(event);
 		expect(lines).toHaveLength(1);
@@ -255,7 +263,7 @@ describe("RpcSessionEventForwarder", () => {
 	});
 	test("keeps one messageId per message while an external record nests inside a streaming reply", () => {
 		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		const forwarder = forwarderTo(frame => frames.push(frame));
 
 		forwarder.forward(messageEvent("message_start", reply));
 		forwarder.forward(update());
@@ -278,7 +286,7 @@ describe("RpcSessionEventForwarder", () => {
 
 	test("filters unlisted event types without shifting message ids, and null restores everything", () => {
 		const frames: RpcProjectedSessionEventFrame[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		const forwarder = forwarderTo(frame => frames.push(frame));
 
 		expect(forwarder.setFilter(["message_end", "agent_end"])).toEqual(["message_end", "agent_end"]);
 		forwarder.forward({ type: "agent_start" });
@@ -436,8 +444,8 @@ describe("delta message updates over a real session run", () => {
 			// Frames are serialized when emitted, as on the wire: the provider keeps mutating its partial afterwards.
 			const full: string[] = [];
 			const delta: string[] = [];
-			const fullForwarder = new RpcSessionEventForwarder(frame => full.push(JSON.stringify(frame)));
-			const deltaForwarder = new RpcSessionEventForwarder(frame => delta.push(JSON.stringify(frame)));
+			const fullForwarder = forwarderTo(frame => full.push(JSON.stringify(frame)));
+			const deltaForwarder = forwarderTo(frame => delta.push(JSON.stringify(frame)));
 			deltaForwarder.setFilter(null, "delta");
 			session.subscribe(event => {
 				fullForwarder.forward(event);

@@ -5,8 +5,9 @@ import type { LspModeProbe } from "../fixtures/lsp-mode-worker";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 
 // Two tests cold-start a worker whose fixture loads much of the coding agent's source module graph, which on a
-// CPU-contended box takes longer than Bun's 5s default.
-setDefaultTimeout(30_000);
+// CPU-contended box takes longer than Bun's 5s default. A file's default replaces the runner's `--timeout`, so it is
+// no lower than CI's 120s.
+setDefaultTimeout(120_000);
 
 const FIXTURE = new URL("../fixtures/lsp-mode-worker.ts", import.meta.url);
 

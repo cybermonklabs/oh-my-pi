@@ -57,7 +57,10 @@ describe("RPC mode's history-failure sink once its writer closed", () => {
 	it.each(KINDS)("sends a %s flushed after the writer closed to the earlier sink", async kind => {
 		const sink = captureSink();
 		const frames: object[] = [];
-		const restore = registerRpcHistoryFailureSink(frame => frames.push(frame));
+		const restore = registerRpcHistoryFailureSink(async frame => {
+			frames.push(frame);
+			return true;
+		});
 		const opened = await openFromCut(file, dir.path());
 		try {
 			await closeRpcOutput({ close: async () => {} }, restore);
@@ -79,14 +82,15 @@ describe("a fence a read answers by loading the older history", () => {
 	 * Starts `withHistory` on a manager opened from its cut, its read meeting the fence and its `loadHistory` waiting
 	 * for `gate` before it loads (or rejecting with `gate`'s failure). Answers the fence and the read's promise.
 	 */
-	function readPastTheCut(opened: OpenedFromCut, gate: Promise<void>) {
+	function readPastTheCut(opened: OpenedFromCut, gate: Promise<void>, owner: "caller" | "maintenance" = "caller") {
 		const fences: SessionHistoryNotLoadedError[] = [];
 		const load = opened.manager.loadHistory.bind(opened.manager);
 		spyOn(opened.manager, "loadHistory").mockImplementation(async reason => {
 			await gate;
 			return load(reason);
 		});
-		const read = opened.manager.withHistory(() => {
+		const through = owner === "caller" ? opened.manager.withHistory : opened.manager.withMaintenanceHistory;
+		const read = through.call(opened.manager, () => {
 			try {
 				return opened.manager.getEntries().length;
 			} catch (error) {
@@ -150,6 +154,23 @@ describe("a fence a read answers by loading the older history", () => {
 			void read.catch(() => {});
 			await opened.manager.close();
 			expect(sink.reports).toEqual([{ work: expect.stringContaining(LABELS.fence), error: fence }]);
+		} finally {
+			gate.resolve();
+			sink.restore();
+		}
+	});
+
+	// If this regresses, quitting a healthy resumed session while its automatic maintenance still loads the history a
+	// projection asked for shows that projection's fence as an error, though nothing waited for its answer.
+	it("drops a fence an automatic maintenance read still loads when the manager closes", async () => {
+		const sink = captureSink();
+		const opened = await openFromCut(file, dir.path());
+		const gate = Promise.withResolvers<void>();
+		try {
+			const { read } = readPastTheCut(opened, gate.promise, "maintenance");
+			void read.catch(() => {});
+			await opened.manager.close();
+			expect(sink.reports).toEqual([]);
 		} finally {
 			gate.resolve();
 			sink.restore();

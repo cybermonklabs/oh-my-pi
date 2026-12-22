@@ -84,6 +84,7 @@ import type { ComposerShapeDefinition } from "@oh-my-pi/pi-tui/overlays/composer
 import type { CodeReviewAnnotation, TextReviewAnnotation } from "@oh-my-pi/pi-tui/overlays/annotation-types";
 export type { ComposerShapeDefinition } from "@oh-my-pi/pi-tui/overlays/composer-shape-registry";
 import type { ModelRegistry } from "../../config/model-registry";
+import type { ExtensionFailureRecorder } from "./boundary";
 import type { BlockedKind } from "../../utils/run-status";
 import type { EditToolDetails } from "@oh-my-pi/pi-tui/tools/edit";
 import type { PythonResult } from "../../eval/py/executor";
@@ -2667,7 +2668,7 @@ export type GetServiceTiersHandler = () => ServiceTierByFamily;
 export type SetServiceTierHandler = (family: ServiceTierFamily, tier: ServiceTier | undefined) => void;
 
 /** Shared state created by loader, used during registration and runtime. */
-export interface ExtensionRuntimeState {
+export interface ExtensionRuntimeState extends ExtensionFailureRecorder {
 	flagValues: Map<string, boolean | string>;
 	/** Provider registrations queued during extension loading, processed during session initialization */
 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; sourceId: string }>;

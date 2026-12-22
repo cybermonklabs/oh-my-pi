@@ -8,6 +8,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { hookCapability } from "../../capability/hook";
 import type { Hook } from "../../discovery";
 import { loadCapability } from "../../discovery";
+import { bindExtensionFactory, bindExtensionFunction, type ExtensionFailureRecorder } from "../extensions/boundary";
 import { getCodingAgentApi } from "../host-api";
 import type { CustomMessagePayload } from "../../session/messages";
 import * as typebox from "../legacy-typebox";
@@ -56,6 +57,11 @@ export interface LoadedHook {
 	setSendMessageHandler: (handler: SendMessageHandler) => void;
 	/** Set the append entry handler for this hook's pi.appendEntry() */
 	setAppendEntryHandler: (handler: AppendEntryHandler) => void;
+	/**
+	 * Where a guard failure this hook's functions let escape goes: every function it registered is bound with it
+	 * (`extensions/boundary`), and the hook runner points it at its session manager.
+	 */
+	recorder?: ExtensionFailureRecorder;
 }
 
 /**
@@ -75,6 +81,7 @@ export interface LoadHooksResult {
 async function createHookAPI(
 	handlers: Map<string, HandlerFn[]>,
 	cwd: string,
+	recorder: ExtensionFailureRecorder,
 ): Promise<{
 	api: HookAPI;
 	messageRenderers: Map<string, HookMessageRenderer>;
@@ -94,7 +101,7 @@ async function createHookAPI(
 			if (!handlers.has(event)) {
 				handlers.set(event, []);
 			}
-			handlers.get(event)!.push(handler);
+			handlers.get(event)!.push(bindExtensionFunction(handler, recorder));
 		},
 		sendMessage<T = unknown>(
 			message: CustomMessagePayload<T>,
@@ -112,10 +119,10 @@ async function createHookAPI(
 			appendEntryHandler(customType, data);
 		},
 		registerMessageRenderer<T = unknown>(customType: string, renderer: HookMessageRenderer<T>): void {
-			messageRenderers.set(customType, renderer as HookMessageRenderer);
+			messageRenderers.set(customType, bindExtensionFactory(renderer as HookMessageRenderer, recorder));
 		},
 		registerCommand(name: string, options: { description?: string; handler: RegisteredCommand["handler"] }): void {
-			commands.set(name, { name, ...options });
+			commands.set(name, { name, ...options, handler: bindExtensionFunction(options.handler, recorder, options) });
 		},
 		exec(command: string, args: string[], options?: ExecOptions) {
 			return execCommand(command, args, options?.cwd ?? cwd, options);
@@ -160,9 +167,11 @@ async function loadHook(hookPath: string, cwd: string): Promise<{ hook: LoadedHo
 
 		// Create handlers map and API
 		const handlers = new Map<string, HandlerFn[]>();
+		const recorder: ExtensionFailureRecorder = {};
 		const { api, messageRenderers, commands, setSendMessageHandler, setAppendEntryHandler } = await createHookAPI(
 			handlers,
 			cwd,
+			recorder,
 		);
 
 		// Call factory to register handlers
@@ -177,6 +186,7 @@ async function loadHook(hookPath: string, cwd: string): Promise<{ hook: LoadedHo
 				commands,
 				setSendMessageHandler,
 				setAppendEntryHandler,
+				recorder,
 			},
 			error: null,
 		};

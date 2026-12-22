@@ -143,8 +143,11 @@ export const BUILTIN_SLASH_COMMANDS_INTERNAL: ReadonlyArray<SlashCommandSpec> = 
  */
 export function tuiSlashCommandHost(ctx: InteractiveModeContext): SlashCommandHost {
 	return {
+		// A status line shown after stop() reaches no screen.
 		output: (text: string) => {
+			const shown = ctx.isInitialized;
 			ctx.showStatus(text);
+			return shown;
 		},
 		refreshCommands: () => ctx.refreshSlashCommandState(),
 		reloadPlugins: () => reloadTuiPluginState(ctx),

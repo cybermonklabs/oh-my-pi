@@ -14,8 +14,9 @@ import { authService } from "../../src/thread/services/auth";
 import type { AuthProbe, AuthTestGlobals } from "../fixtures/auth-service-worker";
 
 // beforeEach cold-starts a worker whose fixture loads much of the coding agent's source module graph, which on a
-// CPU-contended box takes longer than Bun's 5s default.
-setDefaultTimeout(30_000);
+// CPU-contended box takes longer than Bun's 5s default. A file's default replaces the runner's `--timeout`, so it is
+// no lower than CI's 120s.
+setDefaultTimeout(120_000);
 
 const PROVIDER = "unit-oauth-thread";
 const LANE = "cred:thread-test";

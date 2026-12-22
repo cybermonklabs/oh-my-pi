@@ -44,6 +44,14 @@ import type { ReadonlySessionManager, SessionManager } from "../../session/sessi
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import { accumulateToolCallResult, buildAggregatedToolCallResult } from "../shared-events";
+import {
+	bindExtensionFactory,
+	bindExtensionFunction,
+	bindExtensionOptions,
+	bindOptionalExtensionFactory,
+	bindOptionalExtensionFunction,
+	overlay,
+} from "./boundary";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery, type ExtensionModelCooldowns } from "./model-api";
 import { ModelRouter } from "../../session/model-router";
@@ -639,6 +647,8 @@ export class ExtensionRunner {
 	#rawUiContext: ExtensionUIContext | undefined;
 	/** The last per-call wrapper handed out, so repeated contexts for one call share it. */
 	#callUiContext: { owner: UserWaitOwner; ui: ExtensionUIContext } | undefined;
+	/** The `ui` extension code reaches for each host `ui` ({@link extensionUI}). */
+	readonly #boundUIs = new WeakMap<ExtensionUIContext, ExtensionUIContext>();
 	#mode: ExtensionMode = "print";
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
 	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
@@ -730,10 +740,9 @@ export class ExtensionRunner {
 	 * whole session (issue #5664). Handles are `unref`'d and every outstanding
 	 * timer is cleared on session teardown via {@link clearManagedTimers}.
 	 */
-	#managedTimers = new ManagedTimers((event, error, stack, cause) => {
-		this.recordExtensionFailure(cause);
-		this.emitError({ extensionPath: "<timer>", event, error, stack });
-	});
+	#managedTimers = new ManagedTimers((event, error, stack) =>
+		this.emitError({ extensionPath: "<timer>", event, error, stack }),
+	);
 	/**
 	 * Disposers for the trampolines installed via {@link addFileWriteFallback} and
 	 * {@link addFileDeleteFallback} — one per extension per seam it registered for.
@@ -919,6 +928,7 @@ export class ExtensionRunner {
 		this.#createAnnotations = createAnnotations;
 		this.#getAsyncJobSnapshotFn = getAsyncJobSnapshot ?? (() => null);
 		this.runtime.getShortcutConflict = (shortcut, extensionPath) => this.getShortcutConflict(shortcut, extensionPath);
+		this.runtime.recordExtensionFailure = error => this.sessionManager.recordExtensionHistoryFailure(error);
 	}
 
 	/**
@@ -1293,7 +1303,6 @@ export class ExtensionRunner {
 						try {
 							if (await handler(req, ctx)) return true;
 						} catch (error) {
-							this.recordExtensionFailure(error);
 							logger.warn("Extension file write fallback handler threw; trying next handler", {
 								extension: ext.path,
 								error: error instanceof Error ? error.message : String(error),
@@ -1313,7 +1322,6 @@ export class ExtensionRunner {
 						try {
 							if (await handler(req, ctx)) return true;
 						} catch (error) {
-							this.recordExtensionFailure(error);
 							logger.warn("Extension file delete fallback handler threw; trying next handler", {
 								extension: ext.path,
 								error: error instanceof Error ? error.message : String(error),
@@ -1762,12 +1770,10 @@ export class ExtensionRunner {
 							const presentation = readTranscriptPresentation(answer);
 							if (presentation !== null) return presentation;
 							// An async presenter: nothing awaits its Promise, so a rejection must not go unhandled.
-							if (answer instanceof Promise)
-								answer.catch((error: unknown) => this.recordExtensionFailure(error));
+							if (answer instanceof Promise) answer.catch(() => {});
 							if (!reported)
 								report({ error: `Unknown transcript presentation ${Bun.inspect(answer, { depth: 1 })}` });
 						} catch (error) {
-							this.recordExtensionFailure(error);
 							if (!reported) {
 								report(
 									error instanceof Error
@@ -1832,12 +1838,13 @@ export class ExtensionRunner {
 		const event: LinkActivateEvent = { type: "link_activate", url, scheme };
 		const base = this.createContext(undefined, undefined, undefined, owner);
 		const ctx: ExtensionContext =
-			ui && ui !== this.#uiContext ? Object.create(base, { ui: { value: ui }, hasUI: { value: true } }) : base;
+			ui && ui !== this.#uiContext
+				? Object.create(base, { ui: { value: this.extensionUI(ui) }, hasUI: { value: true } })
+				: base;
 		for (const handler of handlers) {
 			try {
 				await this.runScoped(() => handler(event, ctx));
 			} catch (error) {
-				this.recordExtensionFailure(error);
 				const message = error instanceof Error ? error.message : String(error);
 				logger.warn("link_activate handler failed", { extensionPath: owner.path, url, error: message });
 				this.emitError({
@@ -1938,10 +1945,10 @@ export class ExtensionRunner {
 		const getSessionModes = () => this.#sessionModes;
 		const runner = this;
 		return {
-			ui: this.#uiForCall(delegation?.toolCallId, delegation?.context?.toolCall?.execution),
+			ui: this.extensionUI(this.#uiForCall(delegation?.toolCallId, delegation?.context?.toolCall?.execution)),
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),
-			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
+			compact: instructionsOrOptions => this.#compactFn(this.extensionCompactOptions(instructionsOrOptions)),
 			getAsyncJobSnapshot: () => this.#getAsyncJobSnapshotFn(),
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
@@ -1987,7 +1994,7 @@ export class ExtensionRunner {
 						// Only hooks reached inside the side-turn pipeline are blocked. The caller's own
 						// delivery callback runs outside the guard so work it starts (lazy subscriptions,
 						// timers) does not inherit a permanent block on later consultations.
-						const onTextDelta = options.onTextDelta;
+						const onTextDelta = bindOptionalExtensionFunction(options.onTextDelta, this.runtime);
 						const request = {
 							...options,
 							onTextDelta: onTextDelta
@@ -2006,8 +2013,10 @@ export class ExtensionRunner {
 			get annotations(): ExtensionAnnotationsAPI {
 				return createAnnotations ? createAnnotations(() => this, sendUserMessage) : UNAVAILABLE_ANNOTATIONS;
 			},
-			setInterval: (callback, ms, ...args) => this.#managedTimers.setInterval(callback, ms, ...args),
-			setTimeout: (callback, ms, ...args) => this.#managedTimers.setTimeout(callback, ms, ...args),
+			setInterval: (callback, ms, ...args) =>
+				this.#managedTimers.setInterval(bindExtensionFunction(callback, this.runtime), ms, ...args),
+			setTimeout: (callback, ms, ...args) =>
+				this.#managedTimers.setTimeout(bindExtensionFunction(callback, this.runtime), ms, ...args),
 			clearTimer: timer => this.#managedTimers.clear(timer),
 			addAdditionalContext: delegation?.context?.addAdditionalContext,
 			invokeTool:
@@ -2041,14 +2050,94 @@ export class ExtensionRunner {
 		return this.#readsManagerItself(owner) ? this.sessionManager : this.sessionManager.extensionView();
 	}
 
-	/** `options` with its `setup` handed the new session's manager as `owner` reads it ({@link #readsManagerItself}). */
+	/**
+	 * `options` with its `setup`, which an extension hands to core, bound ({@link bindExtensionFunction}) and handed the
+	 * new session's manager as `owner` reads it ({@link #readsManagerItself}).
+	 */
 	#ownedSetup<Options extends { setup?: (sessionManager: SessionManager) => Promise<void> }>(
 		owner: ContextOwner | undefined,
 		options: Options | undefined,
 	): Options | undefined {
 		const setup = options?.setup;
-		if (!setup || this.#readsManagerItself(owner)) return options;
-		return { ...options, setup: (sessionManager: SessionManager) => setup(sessionManager.extensionView()) };
+		if (!setup) return options;
+		const bound = bindExtensionFunction(setup, this.runtime);
+		if (this.#readsManagerItself(owner)) return { ...options, setup: bound };
+		return { ...options, setup: (sessionManager: SessionManager) => bound(sessionManager.extensionView()) };
+	}
+
+	/** `options` with the compaction callbacks an extension hands to core bound ({@link bindExtensionFunction}). */
+	extensionCompactOptions(
+		instructionsOrOptions: string | CompactOptions | undefined,
+	): string | CompactOptions | undefined {
+		if (instructionsOrOptions === undefined || typeof instructionsOrOptions === "string")
+			return instructionsOrOptions;
+		return {
+			...instructionsOrOptions,
+			onComplete: bindOptionalExtensionFunction(instructionsOrOptions.onComplete, this.runtime),
+			onError: bindOptionalExtensionFunction(instructionsOrOptions.onError, this.runtime),
+		};
+	}
+
+	/**
+	 * `ui` as extension code reaches it: every function it hands to a `ui` method (a terminal input listener, a dialog's
+	 * option callbacks) is bound ({@link bindExtensionFunction}), and every factory (a `custom` factory, a widget,
+	 * header, footer or editor factory, an autocomplete provider factory) is bound with the object it makes
+	 * ({@link bindExtensionFactory}). One view per `ui`.
+	 */
+	extensionUI(ui: ExtensionUIContext): ExtensionUIContext {
+		const cached = this.#boundUIs.get(ui);
+		if (cached) return cached;
+		const recorder = this.runtime;
+		const fn = <F extends (...args: never[]) => unknown>(f: F): F => bindExtensionFunction(f, recorder);
+		const make = <F extends (...args: never[]) => unknown>(f: F): F => bindExtensionFactory(f, recorder);
+		const maybe = <F extends (...args: never[]) => unknown>(f: F | undefined): F | undefined =>
+			bindOptionalExtensionFactory(f, recorder);
+		const opts = <T extends object>(options: T | undefined): T | undefined => bindExtensionOptions(options, recorder);
+		const overrides: Partial<ExtensionUIContext> = {
+			select: (title, options, dialogOptions) => ui.select(title, options, opts(dialogOptions)),
+			confirm: (title, message, dialogOptions) => ui.confirm(title, message, opts(dialogOptions)),
+			input: (title, placeholder, dialogOptions) => ui.input(title, placeholder, opts(dialogOptions)),
+			editor: (title, prefill, dialogOptions, editorOptions) =>
+				ui.editor(title, prefill, opts(dialogOptions), opts(editorOptions)),
+			custom: (factory, options) => ui.custom(make(factory), opts(options)),
+			onTerminalInput: handler => ui.onTerminalInput(fn(handler)),
+			setWidget: (key, content, options) =>
+				ui.setWidget(key, typeof content === "function" ? make(content) : content, options),
+			setFooter: factory => ui.setFooter(maybe(factory)),
+			setHeader: factory => ui.setHeader(maybe(factory)),
+			addAutocompleteProvider: factory => ui.addAutocompleteProvider(make(factory)),
+			setEditorComponent: factory => ui.setEditorComponent(maybe(factory)),
+		};
+		const bound = overlay(ui, overrides);
+		// A host may offer these dialogs only once it learns what its client supports, so each is read when used.
+		Object.defineProperties(bound, {
+			askDialog: {
+				get: () => {
+					const live = ui.askDialog;
+					return live && ((questions, dialogOptions) => live.call(ui, questions, opts(dialogOptions)));
+				},
+				enumerable: true,
+				configurable: true,
+			},
+			formDialog: {
+				get: () => {
+					const live = ui.formDialog;
+					return live && ((html, dialogOptions) => live.call(ui, html, opts(dialogOptions)));
+				},
+				enumerable: true,
+				configurable: true,
+			},
+			approve: {
+				get: () => {
+					const live = ui.approve;
+					return live && ((prompt, dialogOptions) => live.call(ui, prompt, opts(dialogOptions)));
+				},
+				enumerable: true,
+				configurable: true,
+			},
+		} satisfies { [K in "askDialog" | "formDialog" | "approve"]: TypedPropertyDescriptor<ExtensionUIContext[K]> });
+		this.#boundUIs.set(ui, bound);
+		return bound;
 	}
 
 	/** The extension of this runner that registered `item`. */
@@ -2058,14 +2147,6 @@ export class ExtensionRunner {
 			return false;
 		};
 		return this.extensions.find(ext => holds(ext.commands) || holds(ext.shortcuts) || holds(ext.tools));
-	}
-
-	/**
-	 * Records `error` in the session manager's ledger again where it is a guard failure an extension let escape into
-	 * this catch: the extension view released it as it left the manager ({@link SessionManager.extensionView}).
-	 */
-	recordExtensionFailure(error: unknown): void {
-		this.sessionManager.recordExtensionHistoryFailure(error);
 	}
 
 	/**
@@ -2110,7 +2191,7 @@ export class ExtensionRunner {
 			navigateTree: (targetId, options) => this.#navigateTreeHandler(targetId, options),
 			switchSession: sessionPath => this.#switchSessionHandler(sessionPath),
 			reload: () => this.#reloadHandler(),
-			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
+			compact: instructionsOrOptions => this.#compactFn(this.extensionCompactOptions(instructionsOrOptions)),
 		};
 	}
 
@@ -2248,7 +2329,6 @@ export class ExtensionRunner {
 			return onFailure?.("timeout", error);
 		}
 		if (handlerFailure) {
-			this.recordExtensionFailure(handlerFailure.error);
 			const message =
 				handlerFailure.error instanceof Error ? handlerFailure.error.message : String(handlerFailure.error);
 			const stack = handlerFailure.error instanceof Error ? handlerFailure.error.stack : undefined;

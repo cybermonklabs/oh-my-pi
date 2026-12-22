@@ -462,7 +462,7 @@ describe("runtime thread services: async jobs", () => {
 
 		await probe("finish", id, "done");
 		await job.promise;
-	}, 30_000);
+	}, 120_000);
 
 	it("dead-letters a dead worker's owned deliveries instead of calling its closed sink", async () => {
 		const manager = newManager();

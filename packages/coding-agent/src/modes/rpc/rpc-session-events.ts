@@ -4,7 +4,7 @@
  */
 import type { AssistantMessage, AssistantMessageEvent } from "@oh-my-pi/pi-ai";
 import type { AgentSessionEvent } from "../../session/agent-session";
-import { deliverHistoryFailure } from "../../session/session-history-error";
+import { deliverHistoryFailureAsync, isHistoryGuardFailure } from "../../session/session-history-error";
 import type {
 	RpcAgentSessionEventFrame,
 	RpcDeltaAssistantMessageEvent,
@@ -86,11 +86,16 @@ export class RpcSessionEventForwarder {
 	#messageCount = 0;
 	/** Ids of started, unfinished messages. External records (advisor cards, IRC) nest inside a streaming reply. */
 	#openMessageIds: string[] = [];
-	/** Sends a frame and answers whether the writer took it; an answer of `false` means it did not. */
-	readonly #output: (frame: RpcProjectedSessionEventFrame) => unknown;
+	readonly #output: (frame: RpcProjectedSessionEventFrame) => void;
+	/** Sends a frame and answers whether stdout wrote it: settles once its write completes. */
+	readonly #deliver: (frame: RpcProjectedSessionEventFrame) => Promise<boolean>;
 
-	constructor(output: (frame: RpcProjectedSessionEventFrame) => unknown) {
+	constructor(
+		output: (frame: RpcProjectedSessionEventFrame) => void,
+		deliver: (frame: RpcProjectedSessionEventFrame) => Promise<boolean>,
+	) {
 		this.#output = output;
+		this.#deliver = deliver;
 	}
 
 	/** Forward only the listed event types; `null` forwards everything. Returns the active selection. */
@@ -111,7 +116,9 @@ export class RpcSessionEventForwarder {
 			});
 			return;
 		}
-		deliverHistoryFailure(event.type === "notice" ? event.cause : undefined, () => this.#output(frame) !== false);
+		const cause = event.type === "notice" ? event.cause : undefined;
+		if (isHistoryGuardFailure(cause)) void deliverHistoryFailureAsync(cause, () => this.#deliver(frame));
+		else this.#output(frame);
 	}
 
 	#stamp(event: AgentSessionEvent): RpcAgentSessionEventFrame {

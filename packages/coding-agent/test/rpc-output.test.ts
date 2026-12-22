@@ -169,6 +169,57 @@ it("reports a truncated spool during delivery instead of completing a partial pr
 	sink.destroy();
 });
 
+/** `promise`'s value once the queued callbacks have run, or `"pending"`. */
+function settledOrPending<T>(promise: Promise<T>): Promise<T | "pending"> {
+	return Promise.race([promise, new Promise<"pending">(resolve => setImmediate(() => resolve("pending")))]);
+}
+
+// If this regresses, a frame counts as delivered once the writer took it, before the sink wrote it, and a later
+// callback error fails a frame already answered delivered.
+it("answers a frame delivered only once its write callback succeeded, and false once a later callback fails", async () => {
+	const callbacks: Array<(error?: Error | null) => void> = [];
+	const sink = new Writable({
+		write(_chunk, _encoding, callback) {
+			callbacks.push(callback);
+		},
+	});
+	sink.on("error", () => {});
+	const failures: Error[] = [];
+	const writer = new RpcOutputWriter(sink, error => failures.push(error));
+	const first = writer.writeDelivered(["first\n"]);
+	const second = writer.writeDelivered(["second\n"]);
+	expect(await settledOrPending(first)).toBe("pending");
+	callbacks.shift()?.();
+	expect(await first).toBe(true);
+	await new Promise<void>(resolve => setImmediate(resolve));
+	expect(await settledOrPending(second)).toBe("pending");
+	callbacks.shift()?.(new Error("EPIPE: the reader closed stdout"));
+	expect(await second).toBe(false);
+	expect(failures.map(error => error.message)).toEqual(["EPIPE: the reader closed stdout"]);
+	sink.destroy();
+});
+
+// If this regresses, a frame the writer spooled counts as delivered though the spool fails before it reaches the sink.
+it("answers false for a spooled frame the spool loses before the sink wrote it", async () => {
+	await using dir = await TempDir.create("@rpc-output-delivered-spool-");
+	spyOn(TempDir, "createSync").mockReturnValue(dir);
+	let release: (() => void) | undefined;
+	const sink = new Writable({
+		highWaterMark: 1,
+		write(_chunk, _encoding, callback) {
+			release = callback;
+		},
+	});
+	const writer = new RpcOutputWriter(sink, () => {}, 1);
+	writer.write(["first\n"]);
+	const spooled = writer.writeDelivered(["spooled\n"]);
+	expect(await Bun.file(dir.join("output")).exists()).toBe(true);
+	fs.truncateSync(dir.join("output"), 0);
+	release?.();
+	expect(await spooled).toBe(false);
+	sink.destroy();
+});
+
 it("keeps a large-frame burst in memory while the reader keeps up", async () => {
 	// Regression: v18.4.7 spilled every frame written while a sink write was
 	// pending, so a large-frame burst went through the disk even though the

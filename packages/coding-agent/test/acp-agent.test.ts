@@ -2869,6 +2869,61 @@ describe("ACP agent", () => {
 		harness.abortController.abort();
 	});
 
+	for (const Failure of [SessionHistoryNotLoadedError, HistoryGuardRevokedError]) {
+		// If this regresses, the output of a /dump an extension sends after the client's `session/close` counts as
+		// delivered once the frame went to the closed session id, which no client reads, and the failure is lost.
+		it(`leaves the history guard ${Failure.name} of a /dump sent after session/close unreported`, async () => {
+			let actions: ExtensionActions | undefined;
+			const bootstrapped = Promise.withResolvers<void>();
+			const failure = new Failure("write the LLM request sidecar");
+			const harness = await createHarness({
+				sessionUpdateHook: notification => {
+					if (notification.update.sessionUpdate === "session_info_update") bootstrapped.resolve();
+				},
+				decorateSession: session => {
+					Object.assign(session, {
+						titleGenerationSignal: new AbortController().signal,
+						formatSessionAsText: () => "Transcript retained",
+						dumpLlmRequestToTmpDir: async () => {
+							throw failure;
+						},
+						extensionRunner: {
+							sends: new ExtensionSendQueue(),
+							initialize: (extensionActions: ExtensionActions) => {
+								actions = extensionActions;
+							},
+							emit: async () => undefined,
+							hasHandlers: () => false,
+							getRegisteredCommands: () => [],
+						},
+					});
+				},
+			});
+			try {
+				vi.useFakeTimers();
+				const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+				if (!actions?.sendUserInput) throw new Error("expected ACP to wire the extension sendUserInput action");
+				await advanceBootstrapGuard();
+				await bootstrapped.promise;
+				vi.useRealTimers();
+				await harness.agent.closeSession({ sessionId: created.sessionId });
+				const before = harness.updates.length;
+
+				await actions.sendUserInput("/dump");
+
+				expect(
+					harness.updates
+						.slice(before)
+						.filter(notification => notification.update.sessionUpdate === "agent_message_chunk"),
+				).toEqual([]);
+				expect(isHistoryFailureReported(failure)).toBe(false);
+			} finally {
+				vi.useRealTimers();
+				harness.abortController.abort();
+			}
+		});
+	}
+
 	it("gives /mcp an extension sends through sendUserInput the session's live MCP manager, as typed input gets it", async () => {
 		// A client-declared server lives only in the session's MCP manager, in no config file. Typed
 		// `/mcp reauth broken` resolves it there (and answers with the stdio guidance); without the

@@ -14,8 +14,9 @@ import { useWorkerTests } from "./worker-test-helpers";
 
 // A worker's cold start loads the coding agent's source module graph, which on a CPU-contended box takes longer than
 // Bun's 5s default. Allow more than the worker's own start bound (subagent-worker DEFAULT_INIT_TIMEOUT_MS, 30s), so a
-// start that hangs fails with the worker's error, not the test's timeout.
-setDefaultTimeout(60_000);
+// start that hangs fails with the worker's error, not the test's timeout; a file's default replaces the runner's
+// `--timeout`, so it is no lower than CI's 120s.
+setDefaultTimeout(120_000);
 
 const { cleanups, startWorker, nextRecord } = useWorkerTests();
 

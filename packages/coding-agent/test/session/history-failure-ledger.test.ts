@@ -113,7 +113,13 @@ describe("the history-failure ledger of a session resumed from its newest compac
 		const sink = captureSink();
 		const opened = await openResumed();
 		const frames: object[] = [];
-		const forwarder = new RpcSessionEventForwarder(frame => frames.push(frame));
+		const forwarder = new RpcSessionEventForwarder(
+			frame => frames.push(frame),
+			async frame => {
+				frames.push(frame);
+				return true;
+			},
+		);
 		const { thrown } = failAssistantStore(kind, opened);
 		try {
 			opened.session.subscribe(event => forwarder.forward(event));
@@ -170,7 +176,10 @@ describe("RPC mode's history-failure sink", () => {
 	// If this regresses, an orphaned failure goes to stderr, which no RPC client reads.
 	it.each(KINDS)("sends a %s no route delivered as an error notice frame", async kind => {
 		const frames: object[] = [];
-		const restore = registerRpcHistoryFailureSink(frame => frames.push(frame));
+		const restore = registerRpcHistoryFailureSink(async frame => {
+			frames.push(frame);
+			return true;
+		});
 		const opened = await openResumed();
 		let error: HistoryGuardFailure | undefined;
 		try {

@@ -1484,13 +1484,21 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
+	 * Whether a frame for `record` can reach a live client: not once the client closed the session, the connection
+	 * ended or disposal began.
+	 */
+	#clientReachable(record: ManagedSessionRecord): boolean {
+		return !record.closedByClient && !this.#connection.signal.aborted && !this.#disposePromise;
+	}
+
+	/**
 	 * Sends `report` to the client, held until the client knows the session id, or to stderr once no client can receive
 	 * it: a session the client closed is no live client. Its guard failure counts as reported only once the frame is sent
 	 * or the line written.
 	 */
 	#deliverErrorReport(record: ManagedSessionRecord | undefined, report: ErrorReport): void {
 		const failure = "notice" in report ? report.cause : report.error;
-		if (record && !record.closedByClient && !this.#connection.signal.aborted && !this.#disposePromise) {
+		if (record && this.#clientReachable(record)) {
 			if (record.lifetimeUpdatesReady || record.closedError) {
 				const text = "notice" in report ? report.notice : `${report.work} failed: ${report.error.message}`;
 				const delivery = deliverHistoryFailureAsync(failure, async () => {
@@ -1550,8 +1558,10 @@ export class AcpAgent implements Agent {
 	 */
 	#slashCommandHost(record: ManagedSessionRecord, clientHasSession: () => boolean = () => true): SlashCommandHost {
 		return {
+			// Answers whether a live client received the text: a session the client closed, a lost connection or
+			// a disposal has none, as for an error report ({@link #deliverErrorReport}).
 			output: async output => {
-				if (!clientHasSession()) return false;
+				if (!clientHasSession() || !this.#clientReachable(record)) return false;
 				await this.#emitCommandOutput(record, output);
 				return true;
 			},

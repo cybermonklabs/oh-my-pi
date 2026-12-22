@@ -5,6 +5,12 @@ import { type AgentMessage, isNonBlankContext, joinAdditionalContext } from "@oh
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { SessionManager } from "../../session/session-manager";
+import {
+	bindExtensionFactory,
+	bindExtensionFunction,
+	type ExtensionFailureRecorder,
+	overlay,
+} from "../extensions/boundary";
 import { createNoOpUIContext } from "../utils";
 import { accumulateToolCallResult, buildAggregatedToolCallResult } from "../shared-events";
 import type {
@@ -59,14 +65,52 @@ export class HookRunner {
 	#branchHandler: BranchHandler = async () => ({ cancelled: false });
 	#navigateTreeHandler: NavigateTreeHandler = async () => ({ cancelled: false });
 
+	/** Where a guard failure a hook function lets escape goes: this runner's session manager's ledger. */
+	readonly #recorder: ExtensionFailureRecorder;
+	#boundUI: { ui: HookUIContext; bound: HookUIContext } | undefined;
+
 	constructor(
 		private readonly hooks: LoadedHook[],
 		private readonly cwd: string,
 		private readonly sessionManager: SessionManager,
 		private readonly modelRegistry: ModelRegistry,
 	) {
+		this.#recorder = { recordExtensionFailure: error => sessionManager.recordExtensionHistoryFailure(error) };
+		for (const hook of hooks) {
+			if (hook.recorder) hook.recorder.recordExtensionFailure = this.#recorder.recordExtensionFailure;
+			// A hook built without the loader (an SDK embedder's) has its functions bound here, so the stores hold
+			// only bound functions; one the loader already bound stays as it is.
+			for (const [event, handlers] of hook.handlers) {
+				hook.handlers.set(
+					event,
+					handlers.map(handler => bindExtensionFunction(handler, this.#recorder)),
+				);
+			}
+			for (const [customType, renderer] of hook.messageRenderers) {
+				hook.messageRenderers.set(customType, bindExtensionFactory(renderer, this.#recorder));
+			}
+			for (const [name, command] of hook.commands) {
+				hook.commands.set(name, {
+					...command,
+					handler: bindExtensionFunction(command.handler, this.#recorder, command),
+				});
+			}
+		}
 		this.#uiContext = createNoOpUIContext();
 		this.#hasUI = false;
+	}
+
+	/** The UI context a hook sees: a `custom` factory it hands to core is bound with the component it makes. */
+	#hookUI(): HookUIContext {
+		const ui = this.#uiContext;
+		if (this.#boundUI?.ui === ui) return this.#boundUI.bound;
+		const recorder = this.#recorder;
+		const bound = overlay(ui, {
+			custom: ((factory: Parameters<HookUIContext["custom"]>[0]) =>
+				ui.custom(bindExtensionFactory(factory, recorder))) as HookUIContext["custom"],
+		});
+		this.#boundUI = { ui, bound };
+		return bound;
 	}
 
 	/**
@@ -224,7 +268,7 @@ export class HookRunner {
 	 */
 	#createContext(): HookContext {
 		return {
-			ui: this.#uiContext,
+			ui: this.#hookUI(),
 			hasUI: this.#hasUI,
 			cwd: this.cwd,
 			sessionManager: this.sessionManager.extensionView(),
@@ -247,10 +291,11 @@ export class HookRunner {
 			newSession: options => {
 				const setup = options?.setup;
 				if (!setup) return this.#newSessionHandler(options);
+				const bound = bindExtensionFunction(setup, this.#recorder);
 				// A hook's setup reads the new session through the extension view, as its context does.
 				return this.#newSessionHandler({
 					...options,
-					setup: sessionManager => setup(sessionManager.extensionView()),
+					setup: sessionManager => bound(sessionManager.extensionView()),
 				});
 			},
 			branch: entryId => this.#branchHandler(entryId),

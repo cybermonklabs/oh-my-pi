@@ -148,7 +148,7 @@ const EVENT_JSON = { probeDepth: true } as const;
  * ordered and honor backpressure; shutdown blocks on {@link drained}. Same
  * truncation class as issue #5309 (issue #7635).
  */
-class SerialStdout {
+export class SerialStdout {
 	#tail: Promise<void> = Promise.resolve();
 	/** The first write error. The chain itself never rejects: no handler waits on it before {@link drained}. */
 	#failure: { error: unknown } | undefined;
@@ -162,11 +162,17 @@ class SerialStdout {
 				return;
 			}
 			const { promise, resolve } = Promise.withResolvers<void>();
-			process.stdout.write(text, err => {
-				if (err) this.#failure = { error: err };
-				written.resolve(!err);
-				resolve();
-			});
+			try {
+				process.stdout.write(text, err => {
+					if (err) this.#failure = { error: err };
+					written.resolve(!err);
+					resolve();
+				});
+			} catch (error) {
+				this.#failure = { error };
+				written.resolve(false);
+				return;
+			}
 			return promise;
 		});
 		return written.promise;
@@ -391,9 +397,11 @@ async function runPrintModeCore(
 		else if (event.type === "agent_end") lastRunRouteStop = event.stop;
 		// In JSON mode, output all events
 		if (mode === "json") {
-			void deliverHistoryFailureAsync(event.type === "notice" ? event.cause : undefined, () =>
-				stdout.writeLine(`${stringifyDeepJson(printableEvent(event), EVENT_JSON)}\n`),
-			);
+			// Built synchronously: an event JSON cannot write throws into the session's listener isolation, which logs it.
+			const line = `${stringifyDeepJson(printableEvent(event), EVENT_JSON)}\n`;
+			const cause = event.type === "notice" ? event.cause : undefined;
+			if (isHistoryGuardFailure(cause)) void deliverHistoryFailureAsync(cause, () => stdout.writeLine(line));
+			else void stdout.writeLine(line);
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
@@ -720,8 +728,13 @@ async function runPrintModeCore(
 
 	// Block shutdown until every serialized stdout write (including the final
 	// agent_end and late JSON advisor events) has drained; process.exit would
-	// otherwise discard the buffered tail and truncate the last record.
-	await stdout.drained();
+	// otherwise discard the buffered tail and truncate the last record. A failed
+	// write still lets the session dispose, which flushes its ledger; the write's
+	// failure is thrown after that.
+	const drainFailure = await stdout.drained().then(
+		() => undefined,
+		(error: unknown) => ({ error }),
+	);
 	// Dispose before returning the status instead of hard-exiting ahead of it:
 	// the awaited `dispose()` runs the browser reaper (releaseTabsForOwner), so
 	// an OMP-owned Chromium cannot survive the exit (issue #5643).
@@ -746,6 +759,7 @@ async function runPrintModeCore(
 			await stderrTail;
 		}
 	}
+	if (drainFailure) throw drainFailure.error;
 
 	// Text mode reports the terminal failure on stderr exactly as before: same
 	// line, same ordering after dispose, without terminating the process here.

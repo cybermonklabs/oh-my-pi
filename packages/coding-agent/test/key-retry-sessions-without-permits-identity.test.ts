@@ -19,8 +19,9 @@ import type { AuthProbe } from "./fixtures/auth-service-worker";
 import { startServiceWorker } from "./helpers/service-worker";
 
 // The subagent-thread tests cold-start a worker whose fixture loads much of the coding agent's source module graph,
-// which on a CPU-contended box takes longer than Bun's 5s default.
-setDefaultTimeout(30_000);
+// which on a CPU-contended box takes longer than Bun's 5s default. A file's default replaces the runner's `--timeout`,
+// so it is no lower than CI's 120s.
+setDefaultTimeout(120_000);
 
 const cleanups: Array<() => unknown> = [];
 

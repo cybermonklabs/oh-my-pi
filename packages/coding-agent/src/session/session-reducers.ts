@@ -180,6 +180,11 @@ export interface SessionReducerOptions {
 	readonly moduleHash?: string;
 	/** The settings `bound` and `read` depend on: a value, or a function read each time the digest is taken. */
 	readonly settings?: unknown;
+	/**
+	 * The reducer core folds in its own passes, made from the registered one (an extension's, with its functions bound
+	 * at the extension boundary). A read with the registered reducer still serves the states the bound one stored.
+	 */
+	readonly bind?: (reducer: AnySessionReducer) => AnySessionReducer;
 }
 
 /** States are compressed independently; strict record admission validates every one before consumption. */
@@ -256,14 +261,16 @@ export function registerSessionReducer<State, Answer, Query>(
 				`"${options.owner ?? "host"}" cannot register it`,
 		);
 	}
+	const declared = reducer as unknown as AnySessionReducer;
 	const registration: RegisteredReducer = {
-		reducer: reducer as unknown as AnySessionReducer,
+		reducer: options.bind ? options.bind(declared) : declared,
 		owner: options.owner,
 		moduleHash: options.moduleHash,
 		settings: options.settings,
 	};
 	registry.set(reducer.id, registration);
 	registrations.set(reducer, registration);
+	registrations.set(registration.reducer, registration);
 }
 
 /**

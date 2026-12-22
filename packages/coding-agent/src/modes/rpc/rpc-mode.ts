@@ -1552,18 +1552,17 @@ export function registerRpcPersistenceSurface(
 /**
  * Send each history-guard failure whose owner has ended (a subagent's, a disposed session's, one no route delivered)
  * as an error `notice` frame: stdout is the protocol, so the default stderr line would reach no client. A frame
- * `output` answers false for (a failed or closing writer) goes to the earlier sink. Answers the function that puts the
- * earlier sink back.
+ * `deliver` answers false for (stdout failed or the writer was closing before the frame was written) goes to the
+ * earlier sink. Answers the function that puts the earlier sink back.
  */
-export function registerRpcHistoryFailureSink(output: (frame: object) => unknown): () => void {
-	return setOrphanedHistoryFailureSink(
-		(work, error) =>
-			output({
-				type: "notice",
-				level: "error",
-				message: `${work} failed: ${error.message}`,
-				source: "session-history",
-			}) !== false,
+export function registerRpcHistoryFailureSink(deliver: (frame: object) => Promise<boolean>): () => void {
+	return setOrphanedHistoryFailureSink((work, error) =>
+		deliver({
+			type: "notice",
+			level: "error",
+			message: `${work} failed: ${error.message}`,
+			source: "session-history",
+		}),
 	);
 }
 
@@ -1662,13 +1661,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			supportsBashExcludeFromContext: true,
 		}),
 	);
-	/** Answers whether the writer took the frame ({@link RpcOutputWriter.write}). */
-	const output = (obj: RpcResponse | RpcExtensionUIRequest | object): boolean => {
-		const written = outputWriter.write(frameEncoder.encodeFrames(obj));
+	const output = (obj: RpcResponse | RpcExtensionUIRequest | object): void => {
+		outputWriter.write(frameEncoder.encodeFrames(obj));
 		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
 			frameEncoder.setProtocolVersion(2);
-		return written;
 	};
+	/** Writes a frame and answers whether stdout wrote it ({@link RpcOutputWriter.writeDelivered}). */
+	const outputDelivered = (frame: object): Promise<boolean> =>
+		outputWriter.writeDelivered(frameEncoder.encodeFrames(frame));
 	const emitRpcTitles = shouldEmitRpcTitles();
 
 	const success = <T extends RpcCommand["type"]>(
@@ -1688,7 +1688,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
 	const wordPredictor = new RpcWordPredictor();
-	const btw = new RpcBtwController(session, output);
+	const btw = new RpcBtwController(session, output, outputDelivered);
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
 	const goalController = new RpcGoalController(session, () => void settleWatcher.check());
 	// A scheduled or held goal turn will start a turn: every settle report treats it as busy,
@@ -1708,7 +1708,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		sessionSettled: () => settleWatcher.isSettled(),
 		settledWithoutRun: () => void settleWatcher.check(),
 	});
-	const sessionEvents = new RpcSessionEventForwarder(output);
+	const sessionEvents = new RpcSessionEventForwarder(output, outputDelivered);
 
 	const pendingExtensionRequests = new RpcPendingExtensionRequests();
 	const hostToolBridge = new RpcHostToolBridge(output);
@@ -2011,7 +2011,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return state;
 				}
 			: undefined,
-		output: commandOutput => output({ type: "command_output", text: commandOutput }),
+		output: commandOutput => outputDelivered({ type: "command_output", text: commandOutput }),
 		refreshCommands: emitAvailableCommandsUpdate,
 		reloadPlugins: reloadPluginState,
 		notifyTitleChanged: async () => {
@@ -2044,7 +2044,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		promptResults.observe(event);
 		settleWatcher.observe(event);
 	});
-	restoreHistoryFailureSink = registerRpcHistoryFailureSink(frame => output(frame));
+	restoreHistoryFailureSink = registerRpcHistoryFailureSink(outputDelivered);
 
 	// Discriminates a store failure from any other dispose rejection below.
 	let persistenceFailure: Error | undefined;

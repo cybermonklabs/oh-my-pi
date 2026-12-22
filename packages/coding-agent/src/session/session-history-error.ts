@@ -46,8 +46,9 @@ export function isHistoryGuardFailure(
 export type HistoryGuardFailure = SessionHistoryNotLoadedError | HistoryGuardRevokedError;
 
 /**
- * Where a guard failure goes once the owner that would have reported it has ended. A sink that answers `false` did not
- * deliver it (a closed writer), and the sink it replaced takes it.
+ * Where a guard failure goes once the owner that would have reported it has ended. A sink that answers `false`, or a
+ * promise that settles `false` (a buffered writer whose write failed), did not deliver it, and the sink it replaced
+ * takes it.
  */
 export type HistoryFailureSink = (work: string, error: HistoryGuardFailure) => unknown;
 
@@ -110,9 +111,11 @@ export function answerHistoryFence<T>(fence: SessionHistoryNotLoadedError, answe
 export type FenceAnswerOwner = "caller" | "maintenance";
 
 /**
- * {@link answerHistoryFence} for an answer that awaits its read. An answer the session's own maintenance pass runs
- * (`owner` "maintenance", no caller awaiting it) still in flight when its owner ends is dropped unreported: the close
- * ends the pass, and nothing waited for its answer. A caller's answer still in flight then is reported.
+ * {@link answerHistoryFence} for an answer that awaits its read. An answer only the session's automatic maintenance
+ * awaits (`owner` "maintenance": an automatic compaction's or a speculation's read, the Hindsight retain cadence) still
+ * in flight when its owner ends is dropped unreported: nothing waits for its answer, and the session it maintained has
+ * ended, though the load itself may still run on. A caller's answer still in flight then is reported, as is any answer
+ * a caller-initiated compaction awaits.
  */
 export async function answerHistoryFenceAsync<T>(
 	fence: SessionHistoryNotLoadedError,
@@ -172,12 +175,20 @@ export function isHistoryFailureReported(error: HistoryGuardFailure): boolean {
 
 /**
  * Installs the process's sink for guard failures whose owner has ended, in place of stderr, and answers the function
- * that puts the earlier sink back. A failure `sink` answers false for goes to the earlier sink.
+ * that puts the earlier sink back. A failure `sink` answers false for, now or once its promise settles, goes to the
+ * earlier sink.
  */
 export function setOrphanedHistoryFailureSink(sink: HistoryFailureSink): () => void {
 	const previous = orphanedFailureSink;
 	const installed: HistoryFailureSink = (work, error) => {
-		if (sink(work, error) === false) previous(work, error);
+		const delivered = sink(work, error);
+		if (delivered instanceof Promise) {
+			void delivered.then(answer => {
+				if (answer === false) previous(work, error);
+			});
+		} else if (delivered === false) {
+			previous(work, error);
+		}
 	};
 	orphanedFailureSink = installed;
 	return () => {

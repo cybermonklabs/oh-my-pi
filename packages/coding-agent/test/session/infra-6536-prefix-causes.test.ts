@@ -5554,10 +5554,14 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 	 */
 	async function askSaved(session: AgentSession, question: string, topicId?: string): Promise<RpcBtwHistoryRecord> {
 		const answered = Promise.withResolvers<RpcBtwHistoryRecord>();
-		const btw = new RpcBtwController(session, frame => {
+		const onFrame: ConstructorParameters<typeof RpcBtwController>[1] = frame => {
 			if (frame.type === "btw_record" && (frame.record.followUps?.at(-1) ?? frame.record).status !== "running") {
 				answered.resolve(frame.record);
 			}
+		};
+		const btw = new RpcBtwController(session, onFrame, async frame => {
+			onFrame(frame);
+			return true;
 		});
 		await btw.ask(question, topicId);
 		const record = await answered.promise;

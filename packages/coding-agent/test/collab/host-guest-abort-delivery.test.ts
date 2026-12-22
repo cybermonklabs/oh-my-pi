@@ -90,7 +90,11 @@ function hostContext(asked: PromiseWithResolvers<void>, abort: Promise<void>): I
 }
 
 /** What happens to the guest between its interrupt and the abort's rejection. */
-type GuestFate = "stays" | "leaves before the abort settles" | "leaves while the error frame is sealed";
+type GuestFate =
+	| "stays"
+	| "leaves before the abort settles"
+	| "leaves while the error frame is sealed"
+	| "leaves while sealed, after a turn end reported the failure";
 
 /**
  * A guest joins over the in-memory relay as peer 1 and, with the room's write token, asks to interrupt; the host's
@@ -99,7 +103,8 @@ type GuestFate = "stays" | "leaves before the abort settles" | "leaves while the
  * frames the host handed its socket, what the socket answered for each, and the sink's reports.
  */
 async function interruptThenFail(kind: HistoryFailureKind, fate: GuestFate) {
-	opened = await openFromCut(fixtureFile, fixtureDir.path());
+	const session = await openFromCut(fixtureFile, fixtureDir.path());
+	opened = session;
 	const asked = Promise.withResolvers<void>();
 	const abort = Promise.withResolvers<void>();
 	const originalConnect = CollabSocket.prototype.connect;
@@ -123,7 +128,8 @@ async function interruptThenFail(kind: HistoryFailureKind, fate: GuestFate) {
 	const delivered = spyOn(socket, "sendDelivered").mockImplementation((frame, peer) => {
 		const settled = sendDelivered(frame, peer);
 		// The relay's `peer-left` lands after the queue admitted the frame and before its sealed envelope is written.
-		if (fate === "leaves while the error frame is sealed") socket.dropPeer(peer ?? 0);
+		if (fate === "leaves while sealed, after a turn end reported the failure") session.manager.flushHistoryFailures();
+		if (fate !== "stays" && fate !== "leaves before the abort settles") socket.dropPeer(peer ?? 0);
 		return settled;
 	});
 	const parsed = parseCollabLink(host.link);
@@ -188,6 +194,21 @@ describe("a writable guest's interrupt that meets a recorded history-guard failu
 			expect(frames).toEqual([[{ t: "error", message: expect.stringContaining(error.message) }, 1]]);
 			expect(answers).toEqual([false]);
 			expect(reports).toEqual([{ work: "Collab guest abort", error }]);
+		},
+	);
+
+	// If this regresses, a frame dropped after a turn end's flush already reported its failure sends the failure to the
+	// sink a second time.
+	it.each(HISTORY_FAILURE_KINDS)(
+		"reports a %s once where a turn end reported it before its frame was dropped",
+		async kind => {
+			const { error, answers, reports } = await interruptThenFail(
+				kind,
+				"leaves while sealed, after a turn end reported the failure",
+			);
+
+			expect(answers).toEqual([false]);
+			expect(reports).toEqual([{ work: expect.stringContaining("Session"), error }]);
 		},
 	);
 });

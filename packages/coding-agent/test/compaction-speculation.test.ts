@@ -718,6 +718,75 @@ describe("async speculative compaction", () => {
 					sink.restore();
 				}
 			});
+
+			// If this regresses, a claim whose read resolved without the older entries checks once more, meets the fence
+			// again and holds it for a later check that never comes.
+			it("reads again where the claim's read left the older entries unread and its check meets the fence again", async () => {
+				const session = await writeSession({ native: true });
+				const sink = captureHistoryFailureSink();
+				const reported = () =>
+					sink.reports.filter(report => report.error.message.includes("before its first held entry")).length;
+				try {
+					const runs = await onBothOpens(session, true, async () => {
+						const fenced = await armThenFence();
+						maintenance.deferThresholdCompactionToSpeculation(THRESHOLD + 1_000, CONTEXT_WINDOW);
+						const manager = sessionManager;
+						const load = manager.loadHistory.bind(manager);
+						let loads = 0;
+						vi.spyOn(manager, "loadHistory").mockImplementation(async reason => {
+							// The first read resolves without the older entries, as one a session switch overtook does.
+							if (++loads === 1) return;
+							return load(reason);
+						});
+						await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 });
+						manager.reportUndeliveredHistoryFailures();
+						await macrotask();
+						return { fenced: fenced() > 0, loads, reported: reported() };
+					});
+
+					// The claim itself reads the older entries a second time and keeps the armed result.
+					expect(runs[0]).toEqual({
+						result: { fenced: true, loads: 2, reported: 0 },
+						fallbacks: { [ARMED_SPECULATION_CHECK]: 1 },
+					});
+				} finally {
+					sink.restore();
+				}
+			});
+
+			// If this regresses, an armed check that meets a fence with the history loaded holds it as a decision left to
+			// a later check, so no turn end reports a fence no load can answer.
+			it("reports a fence the armed check meets with the history loaded", async () => {
+				const session = await writeSession({ native: true });
+				const sink = captureHistoryFailureSink();
+				const reported = () =>
+					sink.reports.filter(report => report.error.message.includes("read a branch the load left")).length;
+				try {
+					const runs = await onBothOpens(session, true, async () => {
+						const fenced = await armThenFence();
+						maintenance.deferThresholdCompactionToSpeculation(THRESHOLD + 1_000, CONTEXT_WINDOW);
+						const manager = sessionManager;
+						const getLoadedBranch = manager.getLoadedBranch.bind(manager);
+						let thrown = false;
+						// The armed check's projection, the first loaded-branch read once the claim's load has run.
+						vi.spyOn(manager, "getLoadedBranch").mockImplementation(() => {
+							if (!manager.isHistoryLoaded() || thrown) return getLoadedBranch();
+							thrown = true;
+							throw manager.heldHistoryNotLoaded("read a branch the load left");
+						});
+						await maintenance
+							.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 })
+							.catch(() => {});
+						manager.reportUndeliveredHistoryFailures();
+						await macrotask();
+						return { fenced: fenced() > 0, reported: reported() };
+					});
+
+					expect(runs[0]?.result).toEqual({ fenced: true, reported: 1 });
+				} finally {
+					sink.restore();
+				}
+			});
 		});
 
 		describe("where the threshold pass reads the entries before the cut for the visible-only check", () => {
@@ -832,6 +901,54 @@ describe("async speculative compaction", () => {
 					expect(runs[0]?.result).toEqual({ fenced: true, reported: 1 });
 				} finally {
 					sink.restore();
+				}
+			});
+
+			// If this regresses, a manual /compact whose check after aborting the turn meets the fence runs that check as
+			// the session's own maintenance, so a close during its load drops the fence the /compact caller awaits.
+			it("reports the fence of a manual compaction's check after its abort where the session closes during the read", async () => {
+				const session = await writeSession({ native: true });
+				const sink = captureHistoryFailureSink();
+				const reported = reportedBy(sink);
+				await Bun.write(session.file, session.bytes);
+				sessionManager = await SessionManager.open(session.file, session.dir, new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				const manager = sessionManager;
+				try {
+					replacementPrepared = false;
+					const prompt = new AppendOnlySystemPrompt(manager);
+					const priorTurns = [assistantMessage("earlier turn", model)];
+					maintenance = createMaintenance({
+						methodOrder: ["remote"],
+						requiresVisibleCompaction: () =>
+							prompt.replaces(model, ["replaced policy"], replacementPrepared, priorTurns) ||
+							prompt.hasReasoningBoundary(model),
+						// The abort leaves a replacement the check must read the older entries to judge.
+						abort: async () => {
+							replacementPrepared = true;
+						},
+					});
+					const gate = Promise.withResolvers<void>();
+					const loading = Promise.withResolvers<void>();
+					const load = manager.loadHistory.bind(manager);
+					vi.spyOn(manager, "loadHistory").mockImplementation(async reason => {
+						loading.resolve();
+						await gate.promise;
+						return load(reason);
+					});
+					buildContextForAnthropic();
+					const compacting = maintenance.compact().catch(() => {});
+					await loading.promise;
+					await manager.close();
+					const reportedAtClose = reported();
+					gate.resolve();
+					await compacting;
+					expect(reportedAtClose).toBe(1);
+				} finally {
+					vi.restoreAllMocks();
+					sink.restore();
+					await manager.close();
 				}
 			});
 		});

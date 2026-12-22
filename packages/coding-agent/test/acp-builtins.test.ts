@@ -24,6 +24,8 @@ import {
 import { holdSubagentStarts, startSubagentRun } from "@oh-my-pi/pi-coding-agent/session/subagent-start-gate";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { headlessSlashCommandHost } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { tuiSlashCommandHost } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import {
 	captureHistoryFailureSink,
 	HISTORY_FAILURE_KINDS,
@@ -821,6 +823,39 @@ describe("ACP builtin slash commands", () => {
 				expect(isHistoryFailureReported(failure)).toBe(false);
 				opened.manager.flushHistoryFailures();
 				expect(sink.reports).toEqual([{ work: expect.any(String), error: failure }]);
+			} finally {
+				sink.restore();
+				await opened.manager.close();
+				dir.removeSync();
+			}
+		});
+	}
+
+	for (const kind of HISTORY_FAILURE_KINDS) {
+		// If this regresses, the TUI's command host answers a status line shown after the TUI stopped as delivered, so
+		// /dump marks a failure no screen showed.
+		it(`dump: a ${kind} the stopped TUI's host receives stays for the session's ledger, which sends it to the sink`, async () => {
+			const dir = TempDir.createSync("@omp-dump-tui-stopped-");
+			const opened = await openFromCut(await writeSessionReadFromItsCut(dir.path()), dir.path());
+			const sink = captureHistoryFailureSink();
+			try {
+				const failure = meetHistoryFailure(kind, opened);
+				const shown: string[] = [];
+				const tui = { isInitialized: false, showStatus: (text: string) => shown.push(text) };
+				const host = tuiSlashCommandHost(tui as unknown as InteractiveModeContext);
+				const { runtime } = createRuntime();
+				runtime.session.formatSessionAsText = () => "Transcript retained";
+				runtime.session.dumpLlmRequestToTmpDir = async () => {
+					throw failure;
+				};
+				runtime.output = host.output;
+				await executeAcpBuiltinSlashCommand("/dump", runtime);
+				expect(shown).toHaveLength(1);
+				expect(isHistoryFailureReported(failure)).toBe(false);
+				opened.manager.flushHistoryFailures();
+				expect(sink.reports).toEqual([{ work: expect.any(String), error: failure }]);
+				tui.isInitialized = true;
+				expect(await host.output("shown")).toBe(true);
 			} finally {
 				sink.restore();
 				await opened.manager.close();

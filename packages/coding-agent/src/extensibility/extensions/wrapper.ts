@@ -131,30 +131,24 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 		// call, so a bare `ctx.invokeTool(params)` keeps the caller's `toolCall`/provider metadata
 		// (write/edit LSP batching, computer safety acknowledgement), stops when the outer call is
 		// aborted, and still streams native progress.
-		try {
-			return await this.registeredTool.definition.execute(
-				toolCallId,
-				params,
-				signal,
-				onUpdate,
-				this.runner.createContext(
-					undefined,
-					{
-						toolName: this.registeredTool.definition.name,
-						context,
-						signal,
-						onUpdate,
-						toolCallId,
-					},
-					undefined,
-					this.registeredTool,
-				),
-			);
-		} catch (error) {
-			// The agent loop turns the throw into a tool result only the model reads.
-			this.runner.recordExtensionFailure(error);
-			throw error;
-		}
+		return this.registeredTool.definition.execute(
+			toolCallId,
+			params,
+			signal,
+			onUpdate,
+			this.runner.createContext(
+				undefined,
+				{
+					toolName: this.registeredTool.definition.name,
+					context,
+					signal,
+					onUpdate,
+					toolCallId,
+				},
+				undefined,
+				this.registeredTool,
+			),
+		);
 	}
 }
 

@@ -75,6 +75,21 @@ export function meetHistoryFailure(kind: HistoryFailureKind, opened: OpenedFromC
 	throw new Error(`expected the ${kind} to throw`);
 }
 
+/** The guard `view.withHistory` hands a plugin's read, kept past the read's end. */
+export async function keepGuard(view: SessionManager): Promise<HistoryGuard> {
+	let kept: HistoryGuard | undefined;
+	await view.withHistory(guard => {
+		kept = guard;
+	});
+	return kept!;
+}
+
+/** A synchronous read through `view` as `kind` asks: past the cut, or on `kept`, a guard whose read has ended. */
+export function readPastNow(kind: HistoryFailureKind, view: SessionManager, kept: HistoryGuard): void {
+	if (kind === "fence") view.getEntries();
+	else kept.assertOpen("read a plugin's kept guard");
+}
+
 /** The process sink swapped for a recorder; `restore` puts the earlier sink back. */
 export function captureHistoryFailureSink(): {
 	reports: Array<{ work: string; error: HistoryGuardFailure }>;

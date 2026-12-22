@@ -224,7 +224,68 @@ describe("the session manager's extension view", () => {
 			"heldHistoryNotLoaded",
 			"recordExtensionHistoryFailure",
 			"reportUndeliveredHistoryFailures",
+			"withMaintenanceHistory",
 		]);
+	});
+
+	// If this regresses, a member Object.prototype defines runs with the manager itself as its receiver, so it answers
+	// the manager to the plugin or changes the manager past the view's traps.
+	it("runs every member Object.prototype defines with the view as its receiver", async () => {
+		const opened = await openFromCut(file, dir.path());
+		try {
+			const view = opened.manager.extensionView();
+			const shape = Object.getOwnPropertyNames(opened.manager);
+			const leaked: string[] = [];
+			for (const name of Object.getOwnPropertyNames(Object.prototype)) {
+				if (name === "constructor" || name === "__proto__") continue;
+				const member: unknown = Reflect.get(view, name);
+				if (typeof member !== "function") continue;
+				let answer: unknown;
+				try {
+					answer = Reflect.apply(member, view, [
+						"probe",
+						function (this: unknown) {
+							return this;
+						},
+					]);
+				} catch {
+					continue;
+				}
+				if (answer === opened.manager) leaked.push(name);
+			}
+			expect(leaked).toEqual([]);
+			expect(Object.getOwnPropertyNames(opened.manager)).toEqual(shape);
+		} finally {
+			await opened.manager.close();
+		}
+	});
+
+	// If this regresses, `__defineGetter__` through the view installs a getter on the manager, which a later read runs
+	// with the manager itself as `this`; or a prototype set through the view replaces the manager's.
+	it("refuses a getter defined through an inherited member and a prototype set through it", async () => {
+		const opened = await openFromCut(file, dir.path());
+		try {
+			const view = opened.manager.extensionView() as SessionManager & {
+				__defineGetter__(name: string, getter: () => unknown): void;
+			};
+			let saved: unknown;
+			const probe = function (this: unknown) {
+				saved = this;
+				return 0;
+			};
+			expect(() => view.__defineGetter__("probe", probe)).toThrow(TypeError);
+			void Reflect.get(view, "probe");
+			expect(saved).toBeUndefined();
+			expect(Object.hasOwn(opened.manager, "probe")).toBe(false);
+			const replacement = Object.create(SessionManager.prototype, { probe: { get: probe } }) as object;
+			expect(Reflect.setPrototypeOf(view, replacement)).toBe(false);
+			expect(Reflect.set(view, "__proto__", replacement)).toBe(false);
+			void Reflect.get(view, "probe");
+			expect(saved).toBeUndefined();
+			expect(Object.getPrototypeOf(opened.manager)).toBe(SessionManager.prototype);
+		} finally {
+			await opened.manager.close();
+		}
 	});
 
 	// If this regresses, a session hands extensions a new view at each call, so an extension's cached manager and the

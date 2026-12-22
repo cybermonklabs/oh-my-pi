@@ -691,12 +691,12 @@ export class ExtensionUiController {
 				try {
 					await registeredTool.definition.onSession(event, {
 						...runner!.createContext(undefined, undefined, undefined, registeredTool),
-						ui: uiContext,
+						ui: runner!.extensionUI(uiContext),
 						hasUI: true,
-						compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
+						compact: instructionsOrOptions =>
+							this.#compactSession(runner!.extensionCompactOptions(instructionsOrOptions)),
 					});
 				} catch (err) {
-					runner?.recordExtensionFailure(err);
 					this.showToolError(registeredTool.definition.name, err instanceof Error ? err.message : String(err));
 				}
 			}

@@ -1277,6 +1277,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					run.tools,
 					spawn.spawnCallId,
 					spawn.acceptedModelAlias,
+					run.resultDropped,
 				),
 			{ agentId: spawn.agentId, detached: spawn.detached },
 		);
@@ -2235,6 +2236,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		tools?: TextTap,
 		spawnCallId: string = toolCallId,
 		acceptedModelAlias?: AcceptedModelAlias,
+		resultDropped?: AbortSignal,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = (params.task ?? "").trim();
@@ -2286,6 +2288,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
 				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
 				signal,
+				...(resultDropped ? { resultDropped } : {}),
 				...(tools ? { onToolResult: (result: SubagentToolResult) => appendToolResult(tools, result) } : {}),
 				onProgress: progress => {
 					latestProgress = { ...progress, ...taskFileMetadata, recentTools: progress.recentTools.slice() };

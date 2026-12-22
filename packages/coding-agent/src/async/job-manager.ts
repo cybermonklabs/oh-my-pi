@@ -356,8 +356,12 @@ export interface AsyncJobManagerApi {
 		result: AsyncJobRunResult,
 		options: { id?: string; ownerId?: string; agentId?: string },
 	): string;
-	/** Whether a delivery for `ownerId` has a sink now: one with none is dead-lettered. */
-	hasDeliverySink(ownerId: string | undefined): boolean;
+	/**
+	 * Answers whether `jobId`'s outcome reached its owner: true once a delivery attempt handed it to the owner's sink
+	 * or a foreground read consumed it, false once its delivery was dead-lettered (no sink at that attempt) or the job
+	 * was evicted or the manager disposed first.
+	 */
+	awaitDelivery(jobId: string): Promise<boolean>;
 	/**
 	 * Cancel one running job, aborting it with `reason`; a filter whose owner does not
 	 * match reads as not-found.
@@ -435,6 +439,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #supersededDeliveries = new Set<string>();
 	readonly #watchedJobs = new Set<string>();
 	readonly #consumedJobResults = new Set<string>();
+	/** Who awaits each job's delivery ({@link awaitDelivery}). */
+	readonly #deliveryWaiters = new Map<string, Array<(delivered: boolean) => void>>();
+	/** Each job's settled delivery, kept while its row lives ({@link #settleDelivery}). */
+	readonly #deliveryOutcomes = new Map<string, boolean>();
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
 	readonly #releasedForegroundJobs = new Set<string>();
 	/** Who hears that a released foreground job's row was discarded; dropped with the row or its promotion. */
@@ -1076,6 +1084,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#supersededDeliveries.clear();
 		this.#watchedJobs.clear();
 		this.#consumedJobResults.clear();
+		for (const jobId of this.#deliveryWaiters.keys()) this.#settleDelivery(jobId, false);
+		this.#deliveryOutcomes.clear();
 		this.#releasedForegroundJobs.clear();
 		this.#deliverySinks.clear();
 		this.widgets?.dispose();
@@ -1088,6 +1098,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (!job || job.status === "running" || this.#consumedJobResults.has(jobId)) return false;
 		if (job.resultText === undefined && job.errorText === undefined) return false;
 		this.#consumedJobResults.add(jobId);
+		this.#settleDelivery(jobId, true);
 		// The result reached its consumer (sink delivery or foreground snapshot):
 		// the row no longer needs to outlive the full retention window. Re-arm the
 		// eviction timer with the short consumed grace — but only when no delivery
@@ -1135,6 +1146,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#suppressedDeliveries.delete(id);
 		this.#supersededDeliveries.delete(id);
 		this.#consumedJobResults.delete(id);
+		this.#deliveryOutcomes.delete(id);
 		this.#releasedForegroundJobs.delete(id);
 		return id;
 	}
@@ -1263,6 +1275,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#supersededDeliveries.delete(jobId);
 		this.#watchedJobs.delete(jobId);
 		this.#consumedJobResults.delete(jobId);
+		this.#settleDelivery(jobId, false);
 		const job = this.#jobs.get(jobId);
 		if (job) {
 			this.#runRetainedArtifactsCleanup(job);
@@ -1270,6 +1283,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 		this.widgets?.forget(jobId);
 		const evicted = this.#jobs.delete(jobId);
+		this.#deliveryOutcomes.delete(jobId);
 		if (job?.agentId !== undefined) this.#forgetAgentWithoutJobs(job.agentId);
 		return evicted;
 	}
@@ -1358,7 +1372,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (index === -1) continue;
 			this.#deliveries.splice(index, 1);
 			this.#notifyDeliveryQueueChanged();
-			if (this.isDeliverySuppressed(selected.jobId)) continue;
+			if (this.isDeliverySuppressed(selected.jobId)) {
+				this.#settleDelivery(selected.jobId, true);
+				continue;
+			}
 
 			return this.#waitForDeliveryPromise(this.#deliverDelivery(selected), deadline);
 		}
@@ -1399,6 +1416,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#enqueueDelivery(jobId: string, text: string): void {
 		// Skip delivery if already acknowledged
 		if (this.isDeliverySuppressed(jobId)) {
+			this.#settleDelivery(jobId, true);
 			return;
 		}
 		const job = this.#jobs.get(jobId);
@@ -1448,6 +1466,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			const delivery = this.#deliveries[0];
 			if (this.isDeliverySuppressed(delivery.jobId)) {
 				this.#deliveries.shift();
+				this.#settleDelivery(delivery.jobId, true);
 				continue;
 			}
 			const waitMs = delivery.nextAttemptAt - Date.now();
@@ -1460,6 +1479,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			}
 			if (this.isDeliverySuppressed(delivery.jobId)) {
 				this.#deliveries.shift();
+				this.#settleDelivery(delivery.jobId, true);
 				continue;
 			}
 
@@ -1468,9 +1488,28 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 	}
 
-	/** Whether a delivery for `ownerId` has a sink now ({@link #resolveDeliverySink}): one with none is dead-lettered. */
-	hasDeliverySink(ownerId: string | undefined): boolean {
-		return this.#resolveDeliverySink(ownerId) !== undefined;
+	awaitDelivery(jobId: string): Promise<boolean> {
+		if (this.#consumedJobResults.has(jobId)) return Promise.resolve(true);
+		const settled = this.#deliveryOutcomes.get(jobId);
+		if (settled !== undefined) return Promise.resolve(settled);
+		if (!this.#jobs.has(jobId)) return Promise.resolve(false);
+		const { promise, resolve } = Promise.withResolvers<boolean>();
+		const waiters = this.#deliveryWaiters.get(jobId);
+		if (waiters) waiters.push(resolve);
+		else this.#deliveryWaiters.set(jobId, [resolve]);
+		return promise;
+	}
+
+	/**
+	 * Settles `jobId`'s delivery ({@link awaitDelivery}): kept until the job's row goes, so an await that starts after
+	 * a synchronous attempt still reads it. The first outcome stands.
+	 */
+	#settleDelivery(jobId: string, delivered: boolean): void {
+		if (!this.#deliveryOutcomes.has(jobId) && this.#jobs.has(jobId)) this.#deliveryOutcomes.set(jobId, delivered);
+		const waiters = this.#deliveryWaiters.get(jobId);
+		if (!waiters) return;
+		this.#deliveryWaiters.delete(jobId);
+		for (const settle of waiters) settle(delivered);
 	}
 
 	/**
@@ -1498,6 +1537,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				ownerId: delivery.ownerId,
 			});
 			delivery.promise = Promise.resolve();
+			this.#settleDelivery(delivery.jobId, false);
 			this.#notifyDeliverySettled(delivery);
 			return delivery.promise;
 		}
@@ -1523,6 +1563,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
 				if (!this.isDeliverySuppressed(delivery.jobId) && this.#jobs.has(delivery.jobId)) {
 					this.#queueDelivery(delivery);
+				} else {
+					this.#settleDelivery(delivery.jobId, this.isDeliverySuppressed(delivery.jobId));
 				}
 				logger.warn("Async job completion delivery failed", {
 					jobId: delivery.jobId,
@@ -1540,6 +1582,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (delivered && !this.#consumedJobResults.has(delivery.jobId)) {
 				this.#consumeJobResult(delivery.jobId);
 			}
+			if (delivered) this.#settleDelivery(delivery.jobId, true);
 			this.#notifyDeliverySettled(delivery);
 		})();
 		delivery.promise = promise;

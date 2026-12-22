@@ -42,6 +42,10 @@ describe("RPC /btw history guard failures", () => {
 						},
 					},
 					frame => frames.push(frame),
+					async frame => {
+						frames.push(frame);
+						return true;
+					},
 				);
 				vi.useFakeTimers();
 				try {
@@ -93,6 +97,10 @@ describe("RPC /btw history guard failures", () => {
 				},
 			},
 			frame => frames.push(frame),
+			async frame => {
+				frames.push(frame);
+				return true;
+			},
 		);
 		vi.useFakeTimers();
 		try {

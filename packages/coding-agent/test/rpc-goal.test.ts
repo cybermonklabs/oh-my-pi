@@ -449,7 +449,13 @@ describe("RpcGoalController continuation gate", () => {
 		// AgentSession's settle waits resolve once their flag clears, at once when it already has.
 		const settle = settleFlags();
 		const frames: object[] = [];
-		const events = new RpcSessionEventForwarder(frame => frames.push(frame));
+		const events = new RpcSessionEventForwarder(
+			frame => frames.push(frame),
+			async frame => {
+				frames.push(frame);
+				return true;
+			},
+		);
 		const session = {
 			settings: Settings.isolated({ "goal.continuationModes": ["rpc"] }),
 			// Provider-facing id pinned by the host: must not be used to detect a session change.

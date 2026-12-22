@@ -18,7 +18,7 @@ import {
 	getBtwLatestTurn,
 } from "../../session/btw-history";
 import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "../../session/btw-turn";
-import { deliverHistoryFailure, isHistoryGuardFailure } from "../../session/session-history-error";
+import { deliverHistoryFailureAsync, isHistoryGuardFailure } from "../../session/session-history-error";
 import type { RpcBtwDeltaFrame, RpcBtwHistoryRecord, RpcBtwRecordFrame } from "./rpc-types";
 
 type RpcBtwOutputFrame =
@@ -43,8 +43,9 @@ function toRpcRecord({ title: _title, ...record }: BtwHistoryRecord): RpcBtwHist
 
 export class RpcBtwController {
 	readonly #session: Pick<AgentSession, "model" | "runEphemeralTurn" | "sessionManager">;
-	/** Sends a frame and answers whether the writer took it; an answer of `false` means it did not. */
-	readonly #output: (frame: RpcBtwOutputFrame) => unknown;
+	readonly #output: (frame: RpcBtwOutputFrame) => void;
+	/** Sends a frame and answers whether stdout wrote it: settles once its write completes. */
+	readonly #deliver: (frame: RpcBtwOutputFrame) => Promise<boolean>;
 	#store: BtwHistoryStore | undefined;
 	/** `sessionId \0 artifactsDir` the store was opened for. */
 	#storeKey: string | undefined;
@@ -60,10 +61,12 @@ export class RpcBtwController {
 
 	constructor(
 		session: Pick<AgentSession, "model" | "runEphemeralTurn" | "sessionManager">,
-		output: (frame: RpcBtwOutputFrame) => unknown,
+		output: (frame: RpcBtwOutputFrame) => void,
+		deliver: (frame: RpcBtwOutputFrame) => Promise<boolean>,
 	) {
 		this.#session = session;
 		this.#output = output;
+		this.#deliver = deliver;
 	}
 
 	/**
@@ -99,7 +102,7 @@ export class RpcBtwController {
 			this.#output({ type: "btw_record", record: toRpcRecord(record) });
 			if (epoch !== this.#epoch) {
 				// Cancelled or the session changed while the first checkpoint was written.
-				this.#finish(running, { status: "cancelled", updatedAt: Date.now() });
+				void this.#finish(running, { status: "cancelled", updatedAt: Date.now() });
 				throw new Error(CANCELLED_WHILE_STARTING);
 			}
 			// A macrotask: the `btw` response is written first, so it never trails this turn's frames.
@@ -116,7 +119,7 @@ export class RpcBtwController {
 		if (running) {
 			if (recordId !== undefined && running.record.id !== recordId) return false;
 			this.#epoch++;
-			this.#finish(running, { status: "cancelled", updatedAt: Date.now() });
+			void this.#finish(running, { status: "cancelled", updatedAt: Date.now() });
 			running.abort.abort();
 			return true;
 		}
@@ -237,36 +240,38 @@ export class RpcBtwController {
 					this.#output({ type: "btw_delta", recordId: running.record.id, delta });
 				},
 			});
-			this.#finish(running, { answer: replyText, status: "complete", updatedAt: Date.now() }, notices);
+			void this.#finish(running, { answer: replyText, status: "complete", updatedAt: Date.now() }, notices);
 		} catch (error) {
 			// A frame carries it to the client: its record while the run is current, else this notice.
 			const patch = { status: "error" as const, error: toError(error).message, updatedAt: Date.now() };
-			const recorded = deliverHistoryFailure(error, () => this.#finish(running, patch));
-			if (!recorded && isHistoryGuardFailure(error)) {
-				deliverHistoryFailure(
-					error,
-					() =>
-						this.#output({
-							type: "notice",
-							level: "error",
-							message: `/btw failed: ${error.message}`,
-							source: "btw-history",
-						}) !== false,
-				);
-			}
+			const recorded = this.#finish(running, patch);
+			if (!isHistoryGuardFailure(error)) return;
+			void deliverHistoryFailureAsync(error, async () => {
+				if (recorded && (await recorded)) return true;
+				return this.#deliver({
+					type: "notice",
+					level: "error",
+					message: `/btw failed: ${error.message}`,
+					source: "btw-history",
+				});
+			});
 		}
 	}
 
 	/**
 	 * Record the turn's terminal state once, with the notices an answered turn sent; later outcomes are ignored.
-	 * Answers whether it sent the record's frame.
+	 * Answers whether stdout wrote the record's frame, or undefined when the turn was no longer current.
 	 */
-	#finish(running: RunningBtw, patch: Partial<BtwHistoryTurn>, notices?: SideConversationNotices): boolean {
-		if (this.#running !== running) return false;
+	#finish(
+		running: RunningBtw,
+		patch: Partial<BtwHistoryTurn>,
+		notices?: SideConversationNotices,
+	): Promise<boolean> | undefined {
+		if (this.#running !== running) return undefined;
 		this.#running = undefined;
 		running.record = patchLatestBtwTurn(running.record, patch);
 		running.notices = notices;
-		const sent = this.#output({ type: "btw_record", record: toRpcRecord(running.record) }) !== false;
+		const sent = this.#deliver({ type: "btw_record", record: toRpcRecord(running.record) });
 		const write = running.store.upsert(running.record, running.notices).then(
 			() => {
 				this.#unsaved.delete(running.record.id);

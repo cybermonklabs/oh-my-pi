@@ -30,6 +30,7 @@ import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/message
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
 import {
 	deliverHistoryFailureAsync,
+	isHistoryFailureReported,
 	isHistoryGuardFailure,
 	reportOrphanedHistoryFailure,
 } from "../session/session-history-error";
@@ -1250,7 +1251,7 @@ export class CollabHost {
 				const sent = await deliverHistoryFailureAsync(err, () =>
 					this.#sendDelivered({ t: "error", message: `abort failed: ${err.message}` }, fromPeer),
 				);
-				if (!sent) reportOrphanedHistoryFailure("Collab guest abort", err);
+				if (!sent && !isHistoryFailureReported(err)) reportOrphanedHistoryFailure("Collab guest abort", err);
 			});
 	}
 

@@ -42,6 +42,14 @@ import { isFilesystemSourcePath } from "../../tools/path-utils";
 import { InternalUrlRouter } from "../../internal-urls/router";
 import { EventBus } from "../../utils/event-bus";
 import * as TypeBox from "../legacy-typebox";
+import {
+	bindExtensionFactory,
+	bindExtensionFunction,
+	bindExtensionMembers,
+	bindExtensionOptions,
+	bindOptionalExtensionFunction,
+	extensionEventBus,
+} from "./boundary";
 import { resolveExtensionDirectory } from "./directory-resolution";
 import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/legacy-pi-compat";
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
@@ -263,13 +271,17 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 			this.runtime.agentsPrompt(id, text, options),
 	};
 
+	/** The event bus as this extension sees it: listeners it subscribes are bound ({@link extensionEventBus}). */
+	readonly events: EventBus;
+
 	constructor(
 		private readonly extension: Extension,
 		private readonly runtime: IExtensionRuntime,
 		private readonly cwd: string,
-		public readonly events: EventBus,
+		events: EventBus,
 		private readonly reducerOwner: string,
 	) {
+		this.events = extensionEventBus(events, runtime);
 		// Extensions destructure `pi.on` or forward API methods as callbacks, so every
 		// prototype method must keep its receiver when detached. Walk the prototype
 		// rather than listing methods: a new method is bound without touching this.
@@ -284,13 +296,13 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 
 	on<F extends HandlerFn>(event: string, handler: F): void {
 		const list = this.extension.handlers.get(event) ?? [];
-		list.push(handler);
+		list.push(this.#bind(handler));
 		this.extension.handlers.set(event, list);
 	}
 
 	registerTool<TParams extends TSchema = TSchema, TDetails = unknown>(tool: ToolDefinition<TParams, TDetails>): void {
 		const registered = {
-			definition: tool,
+			definition: bindExtensionMembers(tool, this.runtime),
 			extensionPath: this.extension.path,
 			sourceInfo: extensionToolSourceInfo(tool, this.extension.resolvedPath),
 		};
@@ -302,11 +314,16 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	}
 
 	registerFileWriteFallback(handler: FileWriteFallbackHandler): void {
-		this.extension.fileWriteFallbackHandlers.push(handler);
+		this.extension.fileWriteFallbackHandlers.push(this.#bind(handler));
 	}
 
 	registerFileDeleteFallback(handler: FileDeleteFallbackHandler): void {
-		this.extension.fileDeleteFallbackHandlers.push(handler);
+		this.extension.fileDeleteFallbackHandlers.push(this.#bind(handler));
+	}
+
+	/** `fn`, which this extension hands to core, wrapped at the boundary ({@link bindExtensionFunction}). */
+	#bind<F extends (...args: never[]) => unknown>(fn: F): F {
+		return bindExtensionFunction(fn, this.runtime);
 	}
 
 	registerCommand(
@@ -317,7 +334,12 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 			handler: RegisteredCommand["handler"];
 		},
 	): void {
-		this.extension.commands.set(name, { name, ...options });
+		this.extension.commands.set(name, {
+			name,
+			...options,
+			getArgumentCompletions: bindOptionalExtensionFunction(options.getArgumentCompletions, this.runtime, options),
+			handler: bindExtensionFunction(options.handler, this.runtime, options),
+		});
 	}
 
 	setLabel(label: string): void {
@@ -331,7 +353,12 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 			handler: (ctx: ExtensionContext) => Promise<void> | void;
 		},
 	): void {
-		this.extension.shortcuts.set(shortcut, { shortcut, extensionPath: this.extension.path, ...options });
+		this.extension.shortcuts.set(shortcut, {
+			shortcut,
+			extensionPath: this.extension.path,
+			...options,
+			handler: bindExtensionFunction(options.handler, this.runtime, options),
+		});
 	}
 
 	getShortcutConflict(shortcut: KeyId): ShortcutConflict | undefined {
@@ -349,11 +376,11 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	}
 
 	registerMessageRenderer<T>(customType: string, renderer: MessageRenderer<T>): void {
-		this.extension.messageRenderers.set(customType, renderer as MessageRenderer);
+		this.extension.messageRenderers.set(customType, bindExtensionFactory(renderer as MessageRenderer, this.runtime));
 	}
 
 	registerAssistantThinkingRenderer(renderer: AssistantThinkingRenderer): void {
-		this.extension.assistantThinkingRenderers.push(renderer);
+		this.extension.assistantThinkingRenderers.push(bindExtensionFactory(renderer, this.runtime));
 	}
 
 	registerAssistantTextRenderer(renderer: AssistantTextRenderer): void {
@@ -362,7 +389,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 				`registerAssistantTextRenderer expects a function, got ${typeof renderer} (extension ${this.extension.path})`,
 			);
 		}
-		this.extension.assistantTextRenderers.push(renderer);
+		this.extension.assistantTextRenderers.push(this.#bind(renderer));
 	}
 
 	registerTranscriptPresenter(presenter: TranscriptPresenter): () => void {
@@ -372,13 +399,14 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 			);
 		}
 		const presenters = this.extension.transcriptPresenters;
-		presenters.push(presenter);
+		const bound = this.#bind(presenter);
+		presenters.push(bound);
 		notifyTranscriptPresentersChanged();
 		let registered = true;
 		return () => {
 			if (!registered) return;
 			registered = false;
-			const index = presenters.indexOf(presenter);
+			const index = presenters.indexOf(bound);
 			if (index >= 0) presenters.splice(index, 1);
 			notifyTranscriptPresentersChanged();
 		};
@@ -409,7 +437,10 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		if (isBuiltinComposerStyle(id)) {
 			throw new Error(`Cannot replace built-in composer shape "${id}"`);
 		}
-		this.extension.composerShapes.set(id, definition);
+		this.extension.composerShapes.set(id, {
+			...definition,
+			style: bindExtensionMembers(definition.style, this.runtime),
+		});
 	}
 
 	getFlag(name: string): boolean | string | undefined {
@@ -440,7 +471,9 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	}
 
 	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void {
-		registerEntryCarryRule(name, rule, options, this.extension.moduleHash);
+		registerEntryCarryRule(name, rule, options, this.extension.moduleHash, fn =>
+			bindExtensionFunction(fn, this.runtime),
+		);
 	}
 
 	registerSessionReducer<State, Answer, Query = void>(
@@ -456,7 +489,11 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		registerSessionReducer(reducer, {
 			owner: this.reducerOwner,
 			moduleHash: this.extension.moduleHash,
-			settings,
+			settings:
+				typeof settings === "function"
+					? bindExtensionFunction(settings as (...args: never[]) => unknown, this.runtime)
+					: settings,
+			bind: declared => bindExtensionMembers(declared, this.runtime),
 		});
 		(this.extension.sessionReducerIds ??= new Set()).add(reducer.id);
 	}
@@ -530,7 +567,17 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 
 	registerProvider(name: string, config: ProviderConfig): void {
 		this.extension.registersProviders = true;
-		this.runtime.registerProvider(name, config, this.extension.path);
+		// The provider's stream, model fetch, login and usage functions are this extension's code that core calls.
+		const bound = bindExtensionOptions(config, this.runtime) ?? config;
+		this.runtime.registerProvider(
+			name,
+			{
+				...bound,
+				...(config.oauth ? { oauth: bindExtensionOptions(config.oauth, this.runtime) } : {}),
+				...(config.usage ? { usage: bindExtensionMembers(config.usage, this.runtime) } : {}),
+			},
+			this.extension.path,
+		);
 	}
 
 	unregisterProvider(name: string): void {

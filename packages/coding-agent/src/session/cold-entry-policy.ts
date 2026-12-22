@@ -417,6 +417,11 @@ export function coreCarryDigest(): string {
 const registeredCarryRules = new Map<string, CarryRuleSpec>();
 /** The module hash of the extension that declared each rule, where its loader gave one. */
 const registeredModuleHashes = new Map<string, string>();
+/**
+ * Each declared rule's functions as core calls them, bound where the declaring code is an extension's: apart from
+ * {@link registeredCarryRules}, whose source text the digest takes.
+ */
+const registeredCarryCalls = new Map<string, Pick<CarryRuleSpec, "accepts" | "key">>();
 /** Tools whose `onSession` reads the session: their results, with no rule declared, are carried wherever they lie. */
 const sessionReadingTools = new Set<string>();
 
@@ -430,7 +435,8 @@ const sessionReadingTools = new Set<string>();
  * ({@link noteSessionReadingTool}). A later declaration for the same name
  * replaces an earlier one; a record built under other declarations is not
  * built on ({@link carryRulesDigest}). `moduleHash` identifies the bytes of the declaring extension's module:
- * a record built under another hash is not read, whatever its functions' source text. Throws for a rule
+ * a record built under another hash is not read, whatever its functions' source text. `bind` makes the function core
+ * calls from each of the rule's functions (an extension's, bound at the extension boundary). Throws for a rule
  * that is none of them, for an option its form does not declare (`rule` and `accepts` belong to a
  * {@link CarryRuleSpec}, not to the short options), for options of another shape, and for a type the core
  * writes, which keeps the core's rule.
@@ -440,6 +446,7 @@ export function registerCarryRule(
 	rule: CarryRule | CarryRuleSpec,
 	options: CarryRuleOptions = {},
 	moduleHash?: string,
+	bind?: <F extends (...args: never[]) => unknown>(fn: F) => F,
 ): void {
 	if (options === null) throw new TypeError("registerCarryRule: CarryRuleOptions must not be null");
 	rejectUnknownCarryFields(options, CARRY_RULE_OPTION_FIELDS, "CarryRuleOptions");
@@ -465,6 +472,10 @@ export function registerCarryRule(
 		throw new Error(`registerCarryRule: "${name}" is a core entry type, whose carry rule is fixed`);
 	}
 	registeredCarryRules.set(name, { rule: spec.rule, key, untilField, maxAgeMs, version, accepts });
+	registeredCarryCalls.set(name, {
+		accepts: accepts && bind ? bind(accepts) : accepts,
+		key: typeof key === "function" && bind ? bind(key) : key,
+	});
 	if (moduleHash === undefined) registeredModuleHashes.delete(name);
 	else registeredModuleHashes.set(name, moduleHash);
 	registeredRulesDigest = undefined;
@@ -507,7 +518,8 @@ export function carryRulesDigest(): string {
  * `accepts` and `key` throw becomes a {@link CarryRuleError}.
  */
 function registeredSpec(name: string, spec: CarryRuleSpec, context: CarryContext): CarrySpec {
-	const { key, untilField, maxAgeMs, accepts } = spec;
+	const { untilField, maxAgeMs } = spec;
+	const { key, accepts } = registeredCarryCalls.get(name) ?? spec;
 	return {
 		rule: spec.rule,
 		takes: accepts && (entry => callCarryRule(name, "accepts", () => accepts(entry, context))),

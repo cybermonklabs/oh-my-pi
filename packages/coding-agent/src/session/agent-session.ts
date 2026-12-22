@@ -200,6 +200,12 @@ import type {
 } from "../extensibility/extensions";
 import { emitSessionShutdownEvent, TOP_LEVEL_AGENT, UNAVAILABLE_ANNOTATIONS } from "../extensibility/extensions";
 import { extensionEventFromSessionEvent } from "../extensibility/extensions/lifecycle-mirror";
+import {
+	bindExtensionFunction,
+	bindExtensionMembers,
+	bindExtensionOptions,
+	type ExtensionFailureRecorder,
+} from "../extensibility/extensions/boundary";
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
 import type {
@@ -1973,6 +1979,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	// Custom commands (TypeScript slash commands)
 	#customCommands: LoadedCustomCommand[] = [];
+	/** Records a guard failure a custom command or a runner-less context's callback let escape (`extensibility/extensions/boundary`). */
+	readonly #extensionFailures: ExtensionFailureRecorder = {
+		recordExtensionFailure: error => this.sessionManager.recordExtensionHistoryFailure(error),
+	};
 	/** MCP prompt commands (updated dynamically when prompts are loaded) */
 	#mcpPromptCommands: LoadedCustomCommand[] = [];
 
@@ -3750,7 +3760,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#getEvalPreludes = config.getEvalPreludes;
 		this.#reconcileBrowserMcpFilter = config.reconcileBrowserMcpFilter;
 		this.#setMcpServerInstructionsSource = config.setMcpServerInstructionsSource;
-		this.#customCommands = config.customCommands ?? [];
+		this.#customCommands = (config.customCommands ?? []).map(loaded => ({
+			...loaded,
+			command: bindExtensionMembers(loaded.command, this.#extensionFailures),
+		}));
 		const recoveryHost: TurnRecoveryHost = {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
@@ -14889,10 +14902,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return "ran";
 		} catch (err) {
 			// The prompt's own route reports a fence or an ended guard: an extension error has no listener in ACP.
-			if (isHistoryGuardFailure(err)) {
-				this.sessionManager.recordExtensionHistoryFailure(err);
-				throw err;
-			}
+			if (isHistoryGuardFailure(err)) throw err;
 			this.#extensionRunner.emitError({
 				extensionPath: `command:${commandName}`,
 				event: "command",
@@ -14957,7 +14967,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return { cancelled: true };
 				}
 				if (options?.setup) {
-					await options.setup(sessionManager);
+					await bindExtensionFunction(options.setup, this.#extensionFailures)(sessionManager);
 				}
 				return { cancelled: false };
 			},
@@ -14973,7 +14983,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const instructions = typeof instructionsOrOptions === "string" ? instructionsOrOptions : undefined;
 				const options =
 					instructionsOrOptions && typeof instructionsOrOptions === "object" ? instructionsOrOptions : undefined;
-				await this.compact(instructions, options);
+				await this.compact(instructions, bindExtensionOptions(options, this.#extensionFailures));
 			},
 			switchSession: async sessionPath => {
 				const success = await this.switchSession(sessionPath);
@@ -14987,18 +14997,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The SDK always builds a runner (which receives the annotations factory); this runner-less
 			// context only exists for directly constructed sessions, which have no `/annotate` wiring.
 			annotations: UNAVAILABLE_ANNOTATIONS,
-			setInterval: (callback, ms, ...args) => this.#fallbackTimers().setInterval(callback, ms, ...args),
-			setTimeout: (callback, ms, ...args) => this.#fallbackTimers().setTimeout(callback, ms, ...args),
+			setInterval: (callback, ms, ...args) =>
+				this.#fallbackTimers().setInterval(bindExtensionFunction(callback, this.#extensionFailures), ms, ...args),
+			setTimeout: (callback, ms, ...args) =>
+				this.#fallbackTimers().setTimeout(bindExtensionFunction(callback, this.#extensionFailures), ms, ...args),
 			clearTimer: timer => this.#fallbackTimers().clear(timer),
 		};
 	}
 
 	/** Lazily create the runner-less command-context timer registry (#5664). */
 	#fallbackTimers(): ManagedTimers {
-		this.#fallbackExtensionTimers ??= new ManagedTimers((event, error, _stack, cause) => {
-			this.sessionManager.recordExtensionHistoryFailure(cause);
-			logger.warn("Extension timer callback threw", { event, error });
-		});
+		this.#fallbackExtensionTimers ??= new ManagedTimers((event, error) =>
+			logger.warn("Extension timer callback threw", { event, error }),
+		);
 		return this.#fallbackExtensionTimers;
 	}
 
@@ -15040,10 +15051,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// If void/undefined, command handled everything
 			return result ?? "";
 		} catch (err) {
-			if (isHistoryGuardFailure(err)) {
-				this.sessionManager.recordExtensionHistoryFailure(err);
-				throw err;
-			}
+			if (isHistoryGuardFailure(err)) throw err;
 			if (this.#extensionRunner) {
 				this.#extensionRunner.emitError({
 					extensionPath: `custom-command:${commandName}`,

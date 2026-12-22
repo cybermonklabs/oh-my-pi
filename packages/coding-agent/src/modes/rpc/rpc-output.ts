@@ -37,6 +37,12 @@ export class RpcOutputWriter {
 	#failure: Error | undefined;
 	#closing = false;
 	#completion: { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void } | undefined;
+	/** Bytes taken by {@link write}, in the order they reach the sink. */
+	#taken = 0;
+	/** Bytes whose sink write callback succeeded; the sink calls back in order. */
+	#written = 0;
+	/** Each {@link writeDelivered} still waiting: the byte its frames end at, and how to answer it. */
+	readonly #deliveries: Array<{ end: number; settle: (delivered: boolean) => void }> = [];
 
 	constructor(
 		private readonly sink: Writable,
@@ -49,14 +55,31 @@ export class RpcOutputWriter {
 		process.once("exit", this.#onExit);
 	}
 
+	/** Writes or spools `frames`; does nothing once the writer failed or began closing. A write that throws fails the writer. */
+	write(frames: Iterable<string>): void {
+		this.#take(frames);
+	}
+
 	/**
-	 * Writes or spools `frames`. Answers whether the writer took them: false once it failed or began closing, or when
-	 * the write itself fails (the writer then fails).
+	 * {@link write}, answering whether the sink wrote `frames`: true once its write callback for their last byte
+	 * succeeded (spooled frames included, once the spool reached the sink), false when the writer had failed or begun
+	 * closing, or fails before then.
 	 */
-	write(frames: Iterable<string>): boolean {
+	writeDelivered(frames: Iterable<string>): Promise<boolean> {
+		if (!this.#take(frames)) return Promise.resolve(false);
+		const end = this.#taken;
+		if (this.#written >= end) return Promise.resolve(true);
+		const { promise, resolve } = Promise.withResolvers<boolean>();
+		this.#deliveries.push({ end, settle: resolve });
+		return promise;
+	}
+
+	/** Writes or spools `frames`; answers whether the writer took them. */
+	#take(frames: Iterable<string>): boolean {
 		if (this.#failure || this.#closing) return false;
 		try {
 			for (const line of frames) {
+				this.#taken += Buffer.byteLength(line);
 				if (this.#pumping || this.#spool || this.#queuedBytes >= this.memoryBacklogBytes) this.#append(line);
 				else this.#write(line);
 			}
@@ -87,8 +110,15 @@ export class RpcOutputWriter {
 		this.#blocked = !this.sink.write(bytes, error => {
 			this.#pendingWrites--;
 			this.#queuedBytes -= size;
-			if (error) this.#fail(error);
-			else this.#settle();
+			if (error) {
+				this.#fail(error);
+				return;
+			}
+			this.#written += size;
+			while (this.#deliveries.length > 0 && this.#deliveries[0]!.end <= this.#written) {
+				this.#deliveries.shift()!.settle(true);
+			}
+			this.#settle();
 		});
 	}
 
@@ -184,6 +214,7 @@ export class RpcOutputWriter {
 			);
 		}
 		this.#completion?.reject(this.#failure);
+		for (const delivery of this.#deliveries.splice(0)) delivery.settle(false);
 		process.off("exit", this.#onExit);
 		this.onFailure(this.#failure);
 	}
