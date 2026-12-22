@@ -629,6 +629,18 @@ export class CommandController {
 	}
 
 	async handleSessionCommand(): Promise<void> {
+		// The info counts every entry: those before the newest compaction's cut are read first.
+		const sessionManager = this.ctx.session.sessionManager;
+		if (sessionManager.isHistoryLoaded?.() === false) {
+			try {
+				await sessionManager.loadHistory();
+			} catch (error: unknown) {
+				this.ctx.showError(
+					`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
+				);
+				return;
+			}
+		}
 		const stats = this.ctx.session.getSessionStats();
 		const premiumRequests =
 			"premiumRequests" in stats && typeof stats.premiumRequests === "number"
@@ -1549,7 +1561,7 @@ export class CommandController {
 
 		// After a `/fork`, the current session ID is changed to the forked one,
 		// so the session ID before the fork is the one we want to show in the hint.
-		const previousSessionId = this.ctx.sessionManager.isSessionOnDisk()
+		const previousSessionId = (await this.ctx.sessionManager.isSessionOnDisk())
 			? this.ctx.sessionManager.getSessionId()
 			: undefined;
 
@@ -1721,7 +1733,7 @@ export class CommandController {
 	 * unconfirmed one is reported here rather than retried, since Tern may still open the fork.
 	 */
 	async #forkIntoTern(tern: TernPane, placement: "pane" | "window"): Promise<string | undefined> {
-		if (!this.ctx.sessionManager.isSessionOnDisk()) return "the current session has not been persisted yet";
+		if (!(await this.ctx.sessionManager.isSessionOnDisk())) return "the current session has not been persisted yet";
 		const client = new TernSocketClient({ socketPath: tern.socketPath });
 		let forked: TernForked;
 		try {
@@ -1940,6 +1952,7 @@ export class CommandController {
 	/** Relocate only while #withSessionMove holds the BTW gate; false means no successful move. */
 	async #relocateSession(resolvedPath: string): Promise<boolean> {
 		if (resolvedPath === path.resolve(this.ctx.sessionManager.getCwd())) return false;
+		if (this.ctx.sessionManager.isHistoryLoaded?.() === false) await this.ctx.sessionManager.loadHistory();
 
 		const previousState = this.ctx.sessionManager.captureState();
 		try {
@@ -2172,14 +2185,32 @@ export class CommandController {
 		this.ctx.statusLine.refreshVcs();
 	}
 
+	/**
+	 * The session's `message` entries, as `/compact` and `/handoff` count them before they refuse a session with fewer
+	 * than two. A session read from its newest compaction on reads the entries before the cut first
+	 * (`SessionManager.loadHistory`): a promise of the count then, undefined, with the error shown, when that read fails.
+	 */
+	#messageCountForCommand(): number | Promise<number | undefined> {
+		const sessionManager = this.ctx.sessionManager;
+		const countMessages = () => sessionManager.getEntries().filter(entry => entry.type === "message").length;
+		if (sessionManager.isHistoryLoaded()) return countMessages();
+		return sessionManager.loadHistory().then(countMessages, (error: unknown) => {
+			this.ctx.showError(
+				`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return undefined;
+		});
+	}
+
 	async handleCompactCommand(
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
 	): Promise<CompactionOutcome> {
-		const entries = this.ctx.sessionManager.getEntries();
-		const messageCount = entries.filter(e => e.type === "message").length;
+		const counted = this.#messageCountForCommand();
+		const messageCount = typeof counted === "number" ? counted : await counted;
+		if (messageCount === undefined) return "failed";
 
 		if (messageCount < 2) {
 			this.ctx.showWarning("Nothing to compact (no messages yet)");

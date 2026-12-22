@@ -36,6 +36,7 @@ import {
 	DEFAULT_SHAKE_CONFIG,
 	type CompactionSettings as EngineCompactionSettings,
 	effectiveReserveTokens,
+	getAnthropicCompactionPayload,
 	invalidateMessageCache,
 	isTranscriptUsageAnchor,
 	ManualCompactionNoOpError,
@@ -141,10 +142,12 @@ import {
 import type { BuildSessionContextOptions, SessionContext } from "./session-context";
 import {
 	buildSessionContext,
+	compactionContextStart,
 	getLatestCompactionEntry,
 	getOpenAiRemoteCompactionPayload,
 	getReadableCompactionEntry,
 	isTranscriptEntry,
+	modelContextReducer,
 	pendingRetainedPromptsBlock,
 	RETAINED_PROMPT_BUDGET_KEY,
 } from "./session-context";
@@ -1039,7 +1042,7 @@ export class SessionMaintenance {
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
 		if (contextTokens >= thresholdTokens) return;
 		if (thresholdTokens - contextTokens > resolveSpeculationLeadTokens(thresholdTokens)) return;
-		const branch = this.#host.sessionManager.getBranch();
+		const branch = this.#host.sessionManager.getBranchFromCut();
 		const boundaryId =
 			branch.findLast(entry => entry.type === "compaction" || entry.type === "reset_boundary")?.id ??
 			branch[0]?.id ??
@@ -1118,7 +1121,8 @@ export class SessionMaintenance {
 		this.#host.sessionManager.appendCustomEntry(TOOL_RESULT_PRUNE_CUSTOM_TYPE, toToolResultPruneData(result.pruned));
 		// Live copies (for example after deobfuscation) share persistence keys, not necessarily object identities.
 		const replacements = new Map<string, ToolResultMessage>();
-		for (const entry of this.#host.sessionManager.getBranchView()) {
+		// The pruned results are entries `#pruneHistory` read: in the part of the branch this manager holds.
+		for (const entry of this.#host.sessionManager.getLoadedBranch()) {
 			if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.prunedAt !== undefined) {
 				replacements.set(sessionMessagePersistenceKey(entry.message)!, entry.message);
 			}
@@ -1154,11 +1158,34 @@ export class SessionMaintenance {
 		return entry?.change === undefined ? entry : undefined;
 	}
 
+	/**
+	 * Raw entries the active model can replay, bounded by what this manager loaded. Do not pass an already-cut branch
+	 * through `historyAfterLatestReset`: its missing replay-through entry can make that helper skip a still-sent tail.
+	 */
+	#pruneHistory(model: Model | undefined): PassHistory<readonly SessionEntry[]> {
+		const manager = this.#host.sessionManager;
+		if (!manager.isHistoryLoaded()) manager.readReducer(modelContextReducer, { model });
+		const branch = manager.getLoadedBranch();
+		const compaction = getReadableCompactionEntry(branch, model);
+		const compactionIndex = compaction ? branch.indexOf(compaction) : -1;
+		const resetIndex = branch.findLastIndex(entry => entry.type === "reset_boundary");
+		let start = 0;
+		if (resetIndex > compactionIndex) {
+			start = resetIndex + 1;
+		} else if (compaction) {
+			const payload =
+				getOpenAiRemoteCompactionPayload(compaction) ?? getAnthropicCompactionPayload(compaction.preserveData);
+			start = compactionContextStart(branch, compaction, compactionIndex, payload);
+		}
+		const entries = start === 0 ? branch : branch.slice(start);
+		// The replay range is already sliced, so no additional boundary is needed. Resolving the compaction again
+		// could skip replayed entries when its snapshot lies outside this range.
+		return { entries, keepBoundaryId: undefined };
+	}
+
 	#pruneToolOutputs(): { prunedCount: number; tokensSaved: number } | undefined {
-		const { entries: branchEntries, keepBoundaryId } = historyAfterLatestReset(
-			this.#host.sessionManager.getBranchView(),
-		);
 		const model = this.#host.model();
+		const { entries: branchEntries, keepBoundaryId } = this.#pruneHistory(model);
 		const result = pruneToolOutputs(
 			branchEntries,
 			this.#tokenizer,
@@ -1199,10 +1226,8 @@ export class SessionMaintenance {
 	#pruneStaleToolResults(): { prunedCount: number; tokensSaved: number } | undefined {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
-		const { entries: branchEntries, keepBoundaryId } = historyAfterLatestReset(
-			this.#host.sessionManager.getBranchView(),
-		);
 		const model = this.#host.model();
+		const { entries: branchEntries, keepBoundaryId } = this.#pruneHistory(model);
 		const result = pruneSupersededToolResults(
 			branchEntries,
 			this.#tokenizer,
@@ -1250,6 +1275,7 @@ export class SessionMaintenance {
 	 * and skips the disk rewrite.
 	 */
 	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
+		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
 		const branchEntries = this.#host.sessionManager.getBranch();
 		const countOptions = { excludeEncryptedReasoning: true } as const;
 		const { isAnchored } = branchUsageAnchor(branchEntries);
@@ -1362,6 +1388,7 @@ export class SessionMaintenance {
 			toolResultsOnly?: boolean;
 		} = {},
 	): Promise<ShakeResult> {
+		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
 		if (mode === "images") {
 			const { removed, tokensFreed } = await this.#host.dropImages();
 			return { mode, toolResultsDropped: 0, blocksDropped: 0, imagesDropped: removed, tokensFreed };
@@ -1681,6 +1708,15 @@ export class SessionMaintenance {
 			throw new Error(`/compact ${compactMode.name} does not take focus instructions.`);
 		}
 		const manager = this.#host.sessionManager;
+		// A background mode snapshots the whole branch: a session read from its newest compaction on reads the
+		// entries before the cut first, or the read meets its fence.
+		if (background && !manager.isHistoryLoaded()) {
+			await manager.loadHistory();
+			if (this.isCompacting || this.#idleCompactionCleanup) throw new Error("Compaction already in progress");
+			if (this.#host.isSessionTransitioning() || this.#host.isDisposed()) {
+				throw new ManualCompactionNoOpError("Conversation is changing; cannot compact");
+			}
+		}
 		const snapshot = background
 			? {
 					entries: manager.getBranch(),
@@ -1876,6 +1912,9 @@ export class SessionMaintenance {
 					),
 				);
 			}
+			// Compaction prepares from the whole branch: a session read from its newest compaction on reads the
+			// entries before the cut first, or the read meets its fence.
+			if (!manager.isHistoryLoaded()) await manager.loadHistory();
 			const pathEntries = snapshot?.entries ?? manager.getBranch();
 			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
 			if (!preparation) {
@@ -2294,6 +2333,7 @@ export class SessionMaintenance {
 		signal: AbortSignal,
 		onCommitted: () => void,
 	): Promise<CompactionResult> {
+		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
 		const entries = this.#host.sessionManager.getBranch();
 		const settings = this.#compactionSettings;
 		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
@@ -2943,7 +2983,7 @@ export class SessionMaintenance {
 	 */
 	bridgeCompactionEstimate(promptTokens: number): CacheBridgeEstimate | undefined {
 		if (!this.#bridgeMethod()) return undefined;
-		const latest = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		const latest = getLatestCompactionEntry(this.#host.sessionManager.getBranchFromCut());
 		const keptTokens = latest?.tokensAfter ?? this.#compactionSettings.keepRecentTokens + BRIDGE_SUMMARY_TOKENS;
 		return { summaryTokens: BRIDGE_SUMMARY_TOKENS, keptTokens: Math.min(keptTokens, promptTokens) };
 	}
@@ -3039,6 +3079,7 @@ export class SessionMaintenance {
 
 	/** Produce and arm one speculative compaction result off a branch snapshot. */
 	async #runSpeculation(run: SpeculationRun, contextTokens: number): Promise<void> {
+		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
 		const { method } = run;
 		const clear = () => {
 			if (this.#speculation === run) this.#speculation = undefined;
@@ -3166,7 +3207,7 @@ export class SessionMaintenance {
 		) {
 			return false;
 		}
-		const branch = this.#host.sessionManager.getBranch();
+		const branch = this.#host.sessionManager.getBranchFromCut();
 		const leafIdx = findCompactionSnapshot(branch, armed.snapshotLeafId);
 		if (leafIdx < 0) return false;
 		const nativeAnthropic = isRecord(armed.result.preserveData?.anthropicCompaction);
@@ -3390,7 +3431,7 @@ export class SessionMaintenance {
 		if (!reader.withoutFrames) return undefined;
 		const live = this.#host.messages();
 		const unscanned = live.slice(this.#summaryScanStart(live, this.#summaryScanKey(model, reader)));
-		const read = this.#messagesAsRead(unscanned, this.#host.sessionManager.getBranchView(), model);
+		const read = this.#messagesAsRead(unscanned, this.#host.sessionManager.getLoadedBranch(), model);
 		if (read === unscanned) return undefined;
 		const opts = { excludeEncryptedReasoning: true } as const;
 		let tokens = 0;
@@ -3446,7 +3487,7 @@ export class SessionMaintenance {
 			const model = this.#model;
 			tokens += this.#tokenizer.countMessages(
 				model && archiveReader(model).withoutFrames
-					? this.#messagesAsRead([standingSummary], this.#host.sessionManager.getBranchView(), model)
+					? this.#messagesAsRead([standingSummary], this.#host.sessionManager.getLoadedBranch(), model)
 					: [standingSummary],
 			);
 		}
@@ -3796,7 +3837,7 @@ export class SessionMaintenance {
 		// The error shouldn't trigger another compaction since we already compacted.
 		// Example: opus fails -> switch to codex -> compact -> switch back to opus -> opus error
 		// is still in context but shouldn't trigger compaction again.
-		const compactionEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		const compactionEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranchFromCut());
 		const errorIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp < new Date(compactionEntry.timestamp).getTime();
 		const payloadRejection =
@@ -5157,7 +5198,7 @@ export class SessionMaintenance {
 	 */
 	#countProjectedMessages(
 		rebuilt: AgentMessage[],
-		entries: readonly SessionEntry[] = this.#host.sessionManager.getBranchView(),
+		entries: readonly SessionEntry[] = this.#host.sessionManager.getLoadedBranch(),
 	): number {
 		const messages = this.#messagesAsRead(rebuilt, entries);
 		const options = { excludeEncryptedReasoning: true } as const;
@@ -5185,7 +5226,7 @@ export class SessionMaintenance {
 	 * Current branch context tokens in the same `buildSessionContext` +
 	 * {@link #countProjectedMessages} domain as {@link #projectCompactionContextTokens}.
 	 */
-	#projectCurrentBranchContextTokens(branch: SessionEntry[] = this.#host.sessionManager.getBranch()): number {
+	#projectCurrentBranchContextTokens(branch: SessionEntry[] = this.#host.sessionManager.getBranchFromCut()): number {
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
 			this.#tokenizer,
@@ -5353,7 +5394,7 @@ export class SessionMaintenance {
 	 */
 	#readsArchiveText(
 		archive = snapcompact.getPreservedArchive(
-			getLatestCompactionEntry(this.#host.sessionManager.getBranchView())?.preserveData,
+			getLatestCompactionEntry(this.#host.sessionManager.getBranchFromCut())?.preserveData,
 		),
 	): boolean {
 		const reader = this.#model && archiveReader(this.#model);
@@ -5372,7 +5413,9 @@ export class SessionMaintenance {
 
 	/** Whether `reader` cannot replay the native compaction that the active model reads, nor hold the history behind it. */
 	overrunsNativeCompaction(reader: Model): boolean {
-		const entry = this.#model && getReadableCompactionEntry(this.#host.sessionManager.getBranch(), this.#model);
+		const manager = this.#host.sessionManager;
+		if (this.#model && !manager.isHistoryLoaded()) manager.readReducer(modelContextReducer, { model: this.#model });
+		const entry = this.#model && getReadableCompactionEntry(manager.getBranchFromCut(), this.#model);
 		return !!entry && !canReplayRemoteCompaction(entry.preserveData, reader) && !this.contextFitsModel(reader);
 	}
 
@@ -5417,7 +5460,10 @@ export class SessionMaintenance {
 		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
 			? this.#tokenizer
 			: new Tokenizer(model, tokenizerOptions);
-		const branch = this.#host.sessionManager.getBranch();
+		if (!this.#host.sessionManager.isHistoryLoaded()) {
+			this.#host.sessionManager.readReducer(modelContextReducer, { model });
+		}
+		const branch = this.#host.sessionManager.getBranchFromCut();
 		if (
 			this.#model &&
 			getReadableCompactionEntry(branch, model) !== getReadableCompactionEntry(branch, this.#model)
@@ -5442,9 +5488,14 @@ export class SessionMaintenance {
 				: -1;
 			const sentMessages =
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
+			// The reader can stand on a compaction before the active model's cut, whose archive entry the branch from
+			// that cut leaves out. The loaded branch holds it: on a partial manager the read above refuses a reader
+			// whose context reads an entry from before the loaded part.
 			const readerTokens =
 				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-				tokenizer.countMessages(this.#messagesAsRead(sentMessages, branch, model));
+				tokenizer.countMessages(
+					this.#messagesAsRead(sentMessages, this.#host.sessionManager.getLoadedBranch(), model),
+				);
 			return readerTokens <= fitBudget;
 		}
 		const anchor = findTranscriptUsageAnchor(messages);
@@ -5452,7 +5503,7 @@ export class SessionMaintenance {
 			this.#model?.api === model.api &&
 			modelsAreEqual(this.#model, model) &&
 			(!anchor || isSameModelTurn(anchor.message, model));
-		const readerMessages = this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model);
+		const readerMessages = this.#messagesAsRead(messages, this.#host.sessionManager.getLoadedBranch(), model);
 		if (!usageDescribesModel) {
 			// Without usage for this reader, include native content too: its local floor intentionally omits it.
 			const readerTokens =
@@ -6023,7 +6074,7 @@ export class SessionMaintenance {
 		if (!mayHoldArchive(message)) return false;
 		const known = this.#replaysThinking.get(message);
 		if (known !== undefined) return known;
-		const entry = this.#archiveEntry(message, this.#host.sessionManager.getBranchView());
+		const entry = this.#archiveEntry(message, this.#host.sessionManager.getLoadedBranch());
 		if (!entry) return false;
 		const replays = snapcompact.archiveIncludesThinking(
 			message.summary,
@@ -6075,7 +6126,9 @@ export class SessionMaintenance {
 	}
 
 	/** The compaction entry among `entries` whose snapcompact archive `message` was built from; an entry list
-	 *  without one is scanned once. */
+	 *  without one is scanned once. A read of the session's own branch passes the manager's branch memo
+	 *  (`getLoadedBranch()`), the same array until the branch changes: a fresh copy per call would scan on
+	 *  every request. */
 	#archiveEntry(message: CompactionSummaryMessage, entries: readonly SessionEntry[]): CompactionEntry | undefined {
 		const cached = this.#summaryEntries.get(message);
 		if (cached) return cached;
@@ -6098,7 +6151,7 @@ export class SessionMaintenance {
 		model: Model,
 		reader: ArchiveReader,
 	): Promise<CompactionSummaryMessage> {
-		const entry = this.#archiveEntry(message, this.#host.sessionManager.getBranchView());
+		const entry = this.#archiveEntry(message, this.#host.sessionManager.getLoadedBranch());
 		let view: snapcompact.ArchiveView | undefined;
 		if (entry) {
 			if (reader.withoutFrames) {
@@ -6477,6 +6530,7 @@ export class SessionMaintenance {
 		if (reason !== "idle" && !compactionSettings.enabled && !explicitNewContextRequest && options.routeFit !== true) {
 			return COMPACTION_CHECK_NONE;
 		}
+		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
 		// Every threshold caller and strategy goes through here, so the fixed-context gate lives here once.
 		if (reason === "threshold" && !explicitNewContextRequest) {
 			const deadEnd = this.#thresholdFixedContextDeadEnd();

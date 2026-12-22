@@ -1077,7 +1077,7 @@ export class RelayBridge {
 			this.#pendingRpc.delete(key);
 		}
 		const codePrefix = `${inst.code}:`;
-		for (const entry of [...this.#keys.values()]) {
+		for (const entry of this.#keys.values()) {
 			if (!entry.key.startsWith(codePrefix)) continue;
 			for (const sent of entry.attaches) if (sent.socket === socket) entry.attaches.delete(sent);
 			if (entry.committed?.socket === socket) entry.committed = null;

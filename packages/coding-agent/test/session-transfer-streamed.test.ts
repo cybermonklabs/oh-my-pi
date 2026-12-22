@@ -13,9 +13,9 @@ import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-st
 import {
 	packSession,
 	SESSION_ARCHIVE_VERSION,
-	SESSION_TRANSFER_MESSAGE_TYPE,
 	unpackSession,
 } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
+import { SESSION_TRANSFER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { formatBytes, getBlobsDir, getConfigRootDir, setAgentDir, VERSION } from "@oh-my-pi/pi-utils";
 import { ArchiveReader, encodeArchive, openArchive, readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
 import type { BunFile } from "bun";

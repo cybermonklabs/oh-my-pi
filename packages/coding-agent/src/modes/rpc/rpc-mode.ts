@@ -69,8 +69,7 @@ import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
 	assertSessionIdFormat,
-	findMostRecentNonEmptySession,
-	findRecentSessionContinuation,
+	findMostRecentSessionWithContinuation,
 	resolveResumeTarget,
 } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
@@ -1159,7 +1158,7 @@ export interface RpcOpenSessionTarget {
  * - `sessionDir` alone: the newest non-empty session there, or a fresh one there — the runtime equivalent of
  *   `--session-dir <dir> --continue`, so a host can bind a pre-spawned process to a conversation it keys by
  *   directory. Like `--continue`, it opens the copy the conversation went on in when that session moved off its
- *   file (see {@link findRecentSessionContinuation}).
+ *   file (see {@link findMostRecentSessionWithContinuation}).
  * - `sessionId`: the session with that id, found as `switch_session` finds it (only in `sessionDir` when given),
  *   or a fresh session under that id, in `sessionDir` when given — so a host can key conversations by its own ids.
  *
@@ -1180,8 +1179,8 @@ export async function findRpcOpenSessionTarget(
 	const current = path.resolve(session.sessionFile);
 	if (sessionId === undefined) {
 		if (dir === undefined) throw new Error("sessionDir or sessionId is required");
-		const recent = await findMostRecentNonEmptySession(dir);
-		const resume = recent ? ((await findRecentSessionContinuation(recent))?.session.path ?? recent) : null;
+		const recent = await findMostRecentSessionWithContinuation(dir);
+		const resume = recent ? (recent.continuation?.session.path ?? recent.path) : null;
 		const alreadyOpen = resume
 			? current === path.resolve(resume)
 			: path.dirname(current) === dir && session.messages.length === 0;
@@ -1857,6 +1856,22 @@ export function registerRpcPersistenceSurface(
 	return () => {
 		unsubscribeFailures();
 		unsubscribeNotices();
+	};
+}
+
+/** The prompt/tool portion of get_state, after its stored prompt has been applied. */
+export async function readRpcPromptState(
+	session: AgentSession,
+): Promise<Required<Pick<RpcSessionState, "systemPrompt" | "dumpTools">>> {
+	await session.applyPendingPrompt("stored prompt RPC get_state");
+	return {
+		systemPrompt: session.systemPrompt,
+		dumpTools: session.agent.state.tools.map(tool => ({
+			name: tool.name,
+			description: tool.description,
+			parameters: toolWireSchema(tool),
+			examples: tool.examples,
+		})),
 	};
 }
 
@@ -2830,6 +2845,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "get_state": {
 				// A goal exit triggered by the last turn restores tools asynchronously; report after it.
 				await goalController.settled();
+				const promptState = await readRpcPromptState(session);
 				const queuedMessages = session.getQueuedMessages();
 				const state: RpcSessionState = {
 					model: session.model,
@@ -2865,13 +2881,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					slowModeScope: session.getSlowModeScope(),
 					usageLimit: session.getUsageLimitState(),
 					messageCount: session.messages.length,
-					systemPrompt: session.systemPrompt,
-					dumpTools: session.agent.state.tools.map(tool => ({
-						name: tool.name,
-						description: tool.description,
-						parameters: toolWireSchema(tool),
-						examples: tool.examples,
-					})),
+					...promptState,
 					contextUsage: session.getContextUsage(),
 					goal: session.getGoalModeState() ?? null,
 				};
@@ -2917,6 +2927,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_entries": {
+				// The listing holds every entry: those before the newest compaction's cut are read first.
+				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				try {
 					return success(
 						id,
@@ -2933,6 +2945,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_tree": {
+				// The tree holds every entry: those before the newest compaction's cut are read first.
+				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				return success(id, "get_tree", {
 					tree: session.sessionManager.getTree(),
 					leafId: session.sessionManager.getLeafId(),
@@ -3248,6 +3262,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "get_session_stats": {
+				// The stats count every entry: those before the newest compaction's cut are read first.
+				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				// A resumed session's persisted subagents count toward its credits from the first call.
 				await session.hydratePersistedSubagents();
 				const stats = session.getSessionStats();
@@ -3274,6 +3290,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_branch_messages": {
+				// The branch's user messages reach back before the newest compaction's cut: those entries are read first.
+				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				const messages = session.getUserMessagesForBranching();
 				return success(id, "get_branch_messages", { messages });
 			}

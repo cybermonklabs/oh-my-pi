@@ -262,11 +262,15 @@ describe.skipIf(!POSTGRES_URL)("SIGTERM on SQL storage on PostgreSQL", () => {
 		}
 	}
 
-	/** What the store in `name` holds for `sessionFile`; empty when it holds nothing. */
+	/**
+	 * What the store in `name` holds for `sessionFile`; empty when it holds nothing. A store loads no row when it
+	 * opens: this one loads the file's own (none, for a file the host never wrote) before it asks for it.
+	 */
 	async function storedTranscript(name: string, sessionFile: string): Promise<string> {
 		const client = new SQL(url);
 		try {
 			const storage = await SqlSessionStorage.create({ client, table: name });
+			await storage.load({ paths: [sessionFile] });
 			return storage.existsSync(sessionFile) ? await storage.readText(sessionFile) : "";
 		} finally {
 			await client.end();

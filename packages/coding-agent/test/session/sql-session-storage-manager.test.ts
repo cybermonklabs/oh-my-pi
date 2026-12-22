@@ -17,14 +17,21 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import { createAssistantMessage as assistant } from "../helpers/agent-session-setup";
-import { readStoredSession } from "../helpers/sql-session-storage";
+import { HeldSqlClient, readStoredSession } from "../helpers/sql-session-storage";
+
+/** A store with every row loaded: a store loads none when it opens, and session managers write synchronously. */
+async function createLoaded(options: Parameters<typeof SqlSessionStorage.create>[0]): Promise<SqlSessionStorage> {
+	const storage = await SqlSessionStorage.create(options);
+	await storage.refresh();
+	return storage;
+}
 
 // Storage keys are platform paths; `/sessions/...` is only drive-relative on Windows,
 // so a resolved `open()` would address a different key than `create()` wrote.
 const virtualDir = (dir: string): string => path.resolve(dir);
 
 /** Records every statement and can hold the next one matching `holdQueryPrefix` until `allowReplace` resolves. */
-class HeldSqlClient implements SqlSessionStorageClient {
+class RecordingSqlClient implements SqlSessionStorageClient {
 	readonly options: SqlSessionStorageClient["options"];
 	holdNextReplace = false;
 	holdQueryPrefix = "INSERT INTO omp_session_files";
@@ -71,7 +78,7 @@ class HeldSqlClient implements SqlSessionStorageClient {
 describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 	it("persists appended messages into SQL, reloads via open(), and lists sessions for the cwd", async () => {
 		const client = new SQL("sqlite::memory:");
-		const storage = await SqlSessionStorage.create({ client });
+		const storage = await createLoaded({ client });
 		const sessionDir = virtualDir("/sessions/proj");
 		const files: string[] = [];
 		for (const text of ["alpha", "beta"]) {
@@ -106,11 +113,11 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 	it("rejects a stale rewrite after another SQL storage appends", async () => {
 		const client = new SQL("sqlite::memory:");
 		const sessionDir = virtualDir("/sessions/shared");
-		const first = SessionManager.create("/cwd", sessionDir, await SqlSessionStorage.create({ client }));
+		const first = SessionManager.create("/cwd", sessionDir, await createLoaded({ client }));
 		await first.ensureOnDisk();
 		const sessionFile = first.getSessionFile() as string;
 
-		const secondStorage = await SqlSessionStorage.create({ client });
+		const secondStorage = await createLoaded({ client });
 		const second = await SessionManager.open(sessionFile, sessionDir, secondStorage);
 		second.appendMessage({ role: "user", content: "durable SQL peer turn", timestamp: Date.now() });
 		await second.close();
@@ -122,7 +129,7 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 	it("recovers a fenced rewrite size conflict with the real SQLite backend", async () => {
 		const client = new SQL("sqlite::memory:");
 		const heldClient = new HeldSqlClient(client);
-		const storage = await SqlSessionStorage.create({ client: heldClient });
+		const storage = await createLoaded({ client: heldClient });
 		const manager = SessionManager.create("/cwd", virtualDir("/sessions/rewrite-race"), storage);
 		await manager.ensureOnDisk();
 		const sessionFile = manager.getSessionFile();
@@ -163,21 +170,19 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		// resume hint read in that window would advertise a session the exit then loses.
 		const client = new SQL("sqlite::memory:");
 		const heldClient = new HeldSqlClient(client);
-		const manager = SessionManager.create(
-			"/cwd",
-			virtualDir("/sessions/unconfirmed"),
-			await SqlSessionStorage.create({ client: heldClient }),
-		);
+		const storage = await createLoaded({ client: heldClient });
+		const manager = SessionManager.create("/cwd", virtualDir("/sessions/unconfirmed"), storage);
+		heldClient.holdQueryPrefix = "INSERT INTO omp_session_files";
 		heldClient.holdNextReplace = true;
 
 		const firstWrite = manager.ensureOnDisk();
 		await heldClient.replaceStarted.promise;
-		expect(manager.isSessionOnDisk()).toBe(true);
-		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
+		expect(await manager.isSessionOnDisk()).toBe(true);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(false);
 
 		heldClient.allowReplace.resolve();
 		await firstWrite;
-		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(true);
 		await manager.close();
 		await client.end();
 	});
@@ -187,7 +192,7 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		// and queues its own publish; until that publish lands the store holds nothing.
 		const client = new SQL("sqlite::memory:");
 		const heldClient = new HeldSqlClient(client);
-		const storage = await SqlSessionStorage.create({ client: heldClient });
+		const storage = await createLoaded({ client: heldClient });
 		const sessionFile = path.join(virtualDir("/sessions/superseded"), "s.jsonl");
 		let atomicStillCurrent = true;
 
@@ -196,6 +201,7 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		// The atomic write's optimistic index entry is in place, its publish not yet started.
 		expect(storage.existsSync(sessionFile)).toBe(true);
 		atomicStillCurrent = false;
+		heldClient.holdQueryPrefix = "INSERT INTO omp_session_files";
 		heldClient.holdNextReplace = true;
 		storage.writeTextSync(sessionFile, "sync\n");
 		await atomic;
@@ -255,7 +261,7 @@ describe("SqlSessionStorage drains of two sessions sharing one store (SQLite)", 
 		// session A's failure into session B and clears it, so A's own drain no longer reports it.
 		const client = new SQL("sqlite::memory:");
 		const failingClient = new PathFailingSqlClient(client);
-		const storage = await SqlSessionStorage.create({ client: failingClient });
+		const storage = await createLoaded({ client: failingClient });
 		const sessionDir = virtualDir("/sessions/shared-drain");
 		const a = SessionManager.create("/cwd", sessionDir, storage);
 		const b = SessionManager.create("/cwd", sessionDir, storage);
@@ -293,23 +299,24 @@ const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string |
 
 const WAITING_ENTRY = "entry recorded during the rewrite";
 
-/** A session of two stored turns whose SQL statements go through a {@link HeldSqlClient}. */
+/** A session of two stored turns whose SQL statements go through a {@link RecordingSqlClient}. */
 async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 	const raw = new SQL(url);
 	const table = `omp_rewrite_${Bun.randomUUIDv7().replaceAll("-", "").slice(-12)}`;
-	const client = new HeldSqlClient(raw);
+	const client = new RecordingSqlClient(raw);
 	const tableSql = adapter === "postgres" ? `"public".${table}` : table;
 	client.holdQueryPrefix = `INSERT INTO ${tableSql} (path, content, mtime_ms, title,`;
 	const close = async (): Promise<void> => {
 		client.allowReplace.resolve();
 		if (adapter !== "sqlite") {
 			await raw.unsafe(`DROP TABLE IF EXISTS ${table}_parts`).catch(() => undefined);
+			await raw.unsafe(`DROP TABLE IF EXISTS ${table}_ids`).catch(() => undefined);
 			await raw.unsafe(`DROP TABLE IF EXISTS ${table}`).catch(() => undefined);
 		}
 		await raw.end();
 	};
 	try {
-		const storage = await SqlSessionStorage.create({ client, adapter, table });
+		const storage = await createLoaded({ client, adapter, table });
 		const manager = SessionManager.create("/cwd", virtualDir(`/sessions/${table}`), storage);
 		const failures: string[] = [];
 		manager.onPersistenceError(error => failures.push(error.message));
@@ -327,8 +334,11 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 			failures,
 			/** A full write of the table's rows, stated against a size or not; an append never runs it. */
 			fullWrite: new RegExp(`^INSERT INTO ${tableSql} \\(path, content, mtime_ms, title,`),
+			// SQLite grows the session row with a plain upsert; PostgreSQL grows it inside its one append statement.
 			append: new RegExp(
-				`^(?:WITH s AS \\()?INSERT INTO ${tableSql} \\(path, content, mtime_ms, byte_len\\) VALUES`,
+				`^(?:(?:WITH s AS \\()?INSERT INTO ${tableSql} \\(path, content, mtime_ms, byte_len\\) VALUES|` +
+					`WITH size AS MATERIALIZED \\(SELECT byte_len FROM ${tableSql} WHERE path = .+? FOR UPDATE\\), ` +
+					`grown AS \\(INSERT INTO ${tableSql} \\(path, content, mtime_ms, byte_len\\) SELECT )`,
 			),
 			/**
 			 * Edit an entry in place and start `rewriteEntries()` (as `#markPendingRetryErrors` does); once its full write

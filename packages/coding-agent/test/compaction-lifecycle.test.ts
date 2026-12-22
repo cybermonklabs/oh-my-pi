@@ -27,7 +27,7 @@ describe("executeCompaction UI lifecycle", () => {
 			present: vi.fn(),
 			session: { compact },
 			// handleCompactCommand compacts only a session with at least two messages.
-			sessionManager: { getEntries: () => [{ type: "message" }, { type: "message" }] },
+			sessionManager: { isHistoryLoaded: () => true, getEntries: () => [{ type: "message" }, { type: "message" }] },
 			rebuildChatFromMessages: vi.fn(() => {
 				workingAtRebuild = working;
 			}),
@@ -179,6 +179,7 @@ describe("compaction queued for the next yield", () => {
 			getSessionId: () => "s1",
 			getBranch: () => sessionManager.branch,
 			getEntries: () => [{ type: "message" }],
+			isHistoryLoaded: () => true,
 		};
 		const ctx = {
 			session,

@@ -932,6 +932,107 @@ describe("AgentSession auto-prewalk", () => {
 			}
 		});
 
+		// An effort pick ends the prewalk's ownership of the selection. When it lands while the withdrawal reads the
+		// history for the restored route, the planning model stays requested, journaled and served next: the session
+		// never requests a restored model that the journal does not record.
+		it("keeps the planning model and its journal when an effort pick lands during a withdrawal's history read between runs", async () => {
+			stubJudge([PREWALK, PREWALK]);
+			const f = createFixture([...cycle(), done("independent request"), done("after withdrawal")], { auto: "on" });
+			await f.session.prompt(TASK);
+			const requestsBefore = f.requested.length;
+			const modelsBefore = f.session.sessionManager.getEntries().filter(entry => entry.type === "model_change");
+			const independent = "independent work before a follow-up";
+			const followUp = "start another planning task";
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const credentialsEntered = Promise.withResolvers<void>();
+			const credentials = Promise.withResolvers<string>();
+			const readEntered = Promise.withResolvers<void>();
+			const releaseRead = Promise.withResolvers<void>();
+			let holdCredentials = false;
+			const removeGate = f.session.agent.addBeforeModelCall(async context => {
+				const messages = JSON.stringify(context.messages);
+				if (messages.includes(followUp)) holdCredentials = true;
+				else if (messages.includes(independent)) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			f.session.agent.getApiKey = () => () => {
+				if (!holdCredentials) return "test-key";
+				credentialsEntered.resolve();
+				return credentials.promise;
+			};
+			const running = f.session.agent.prompt(independent);
+			const tag = "bridge-msg-1";
+			try {
+				await withTimeout(entered.promise, 2_000, "the independent request did not reach its model gate");
+				expect(await sendSessionUserInput(f.session, followUp, { tag, deliverAs: "followUp" })).toEqual({
+					handled: "prompt",
+				});
+				release.resolve();
+				await withTimeout(credentialsEntered.promise, 2_000, "the follow-up did not reach credentials");
+				// A user interrupt hands the unsent follow-up back to its queue and holds it there with its switch
+				// current, so the withdrawal runs between runs, where it reads the history for the restored route.
+				const aborting = f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				credentials.resolve("test-key");
+				await aborting;
+				await running;
+				await f.session.waitForIdle();
+				expect({ requested: f.session.requestedModel?.id, streaming: f.session.agent.state.isStreaming }).toEqual({
+					requested: f.primary.id,
+					streaming: false,
+				});
+
+				// A session resumed from its newest compaction reads the entries before that compaction's cut through
+				// `withHistory`; the read is held so the effort pick lands inside it.
+				const manager = f.session.sessionManager;
+				const withHistory = manager.withHistory.bind(manager);
+				let held = false;
+				const historyLoaded = vi.spyOn(manager, "isHistoryLoaded").mockReturnValue(false);
+				vi.spyOn(manager, "withHistory").mockImplementation((async (read: () => unknown) => {
+					if (!held) {
+						held = true;
+						readEntered.resolve();
+						await releaseRead.promise;
+					}
+					return withHistory(read);
+				}) as never);
+				expect(f.session.withdrawQueued([tag], { forInterrupt: true })).toEqual({
+					withdrawn: [expect.objectContaining({ tag, queue: "followUp", state: "queued" })],
+					taken: [],
+				});
+				await withTimeout(readEntered.promise, 2_000, "the withdrawal did not read the history");
+				historyLoaded.mockRestore();
+				f.session.setThinkingLevel(Effort.High);
+				releaseRead.resolve();
+				removeGate();
+				await f.session.agent.prompt("an unrelated request after the withdrawal");
+
+				const models = f.session.sessionManager.getEntries().filter(entry => entry.type === "model_change");
+				expect({
+					requested: f.session.requestedModel?.id,
+					effort: f.session.configuredThinkingLevel(),
+					journaled: models.slice(modelsBefore.length).map(entry => [entry.model, entry.role]),
+					requests: f.requested.slice(requestsBefore),
+					nextEffort: f.efforts.at(-1),
+				}).toEqual({
+					requested: f.primary.id,
+					effort: Effort.High,
+					journaled: [[`${f.primary.provider}/${f.primary.id}`, PREWALK_MODEL_CHANGE_ROLE]],
+					requests: [f.target.id, f.primary.id],
+					nextEffort: Effort.High,
+				});
+			} finally {
+				release.resolve();
+				credentials.resolve("test-key");
+				releaseRead.resolve();
+				removeGate();
+				if (f.session.isStreaming) await f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+			}
+		});
+
 		it.each(["none", "before rollback", "during rollback"] as const)(
 			"P2: the next request uses the owned cache key (new selection: %s)",
 			async selection => {

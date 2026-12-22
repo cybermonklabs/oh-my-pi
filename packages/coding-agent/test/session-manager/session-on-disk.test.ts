@@ -6,8 +6,8 @@ import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-
 it("reports the session on disk only once materialized, and never for in-memory sessions", async () => {
 	const session = SessionManager.create("/tmp/omp-on-disk", "/tmp/omp-on-disk/sessions", new MemorySessionStorage());
 	expect(session.getSessionFile()).toBeTruthy();
-	expect(session.isSessionOnDisk()).toBe(false);
+	expect(await session.isSessionOnDisk()).toBe(false);
 	await session.ensureOnDisk();
-	expect(session.isSessionOnDisk()).toBe(true);
-	expect(SessionManager.inMemory().isSessionOnDisk()).toBe(false);
+	expect(await session.isSessionOnDisk()).toBe(true);
+	expect(await SessionManager.inMemory().isSessionOnDisk()).toBe(false);
 });

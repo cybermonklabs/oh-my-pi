@@ -1073,7 +1073,7 @@ describe("batch model placement", () => {
 				{ task: "Do real work", solutionSpace: "c", agent: "task", name: "Real", model: "p/real" },
 			],
 		});
-		expect(lines.some(line => /^Task 1 model:/.test(line))).toBe(false);
+		expect(lines.some(line => line.startsWith("Task 1 model:"))).toBe(false);
 		expect(lines).toContain("Task 2 model: p/real");
 	});
 

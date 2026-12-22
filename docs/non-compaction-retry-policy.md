@@ -75,7 +75,6 @@ Retry removes only the selected failure and its paired results, preserving inter
 
 A classifier refusal gets at most two unchanged resends on each model, within `retry.maxRetries`, before the fallback walk. The unchanged mid-stream `reasoning_extraction` resample uses that same per-model allowance, not an additional retry. The repair that removes demoted reasoning changes the request and consumes no unchanged resend; it runs before unchanged resends and keeps its existing trigger, session lifetime and retry-budget checks. Neither refusal repair nor resampling overrides an account-policy denial: without a successful credential or model switch, that denial remains terminal. An advisor sends its two unchanged resends before stripping the primary's reasoning. OpenAI's `cyber_policy` denial is never resent to the model that refused it.
 
-
 `TurnRecovery.isRetryableError(...)` requires all of the following:
 
 - assistant `stopReason === "error"`
@@ -87,6 +86,8 @@ A classifier refusal gets at most two unchanged resends on each model, within `r
    - the normalized `AIError` classification is retryable (including stale Responses replay, transient transport/provider failures, and usage limits)
 
 Retry classification runs through `AIError.classifyMessage(...)`, using the persisted `errorId`/status when present and augmenting it from provider-aware message classification. It is not solely a regex policy, although legacy/string-only provider failures still use text classification.
+
+Recovery classifies only a failed turn: `stopReason` `"error"`, `"aborted"` for the empty-abort retry and interrupted-turn checks, and a Codex native-lane steer rejection (`AIError.isCodexSteerRejection`), which the committed-text stream-stall continuation admits whatever its `stopReason`. Classification writes its result to the reply's `errorId`, and a completed reply's entry is already stored at `message_end`: writing one there would make the live entry, and the resume record a compaction copies from it, differ from the session file.
 
 Retry additionally requires no replay-unsafe output: committed non-whitespace visible text, images, tool calls, and Anthropic server-tool blocks normally prevent replay. Thinking-only and whitespace-only partials are safe to discard and retry. Classifier refusals use the same veto.
 
@@ -132,8 +133,8 @@ Flow (`#handleRetryableError`):
 7. When allowed, consult configured model fallback chains. `retry.fallbackOn` decides whether this error class may (`any`, `usage-limit`, `except-usage-limit`). A switch uses delay `0`; once the same-model refusal allowance and demoted-reasoning repair are spent, classifier refusals otherwise only continue when a credential or model switch succeeds. Account-policy denials require such a switch regardless of refusal metadata. Thinking-loop redirects stay on the same model; for non-billing rate/usage limits, a temporarily blocked sibling credential within the wait cap is preferred over model fallback.
 8. If the current model's retry budget is exhausted, stop unless a model switch or confirmed credential reset permits continuation. A fallback model receives a fresh retry budget; credential recovery keeps the cumulative count. Known thinking-only stream-close routes have a one-retry cap rather than the full configured budget.
 9. If the final delay exceeds `retry.maxDelayMs` and no credential/model switch happened, emit final failure without sleeping, except an authoritative usage-reset wait explicitly allowed by `retry.waitForUsageReset`.
-10. Record the recoverable error, emit `auto_retry_start`, and remove the failed assistant from active context unless preserving a resolved interrupted tool turn or proven-unexecuted tool-call/result pairs.
-11. Sleep with abort support, then schedule `agent.continue()` through the post-prompt task scheduler for the same prompt generation.
+10.   Record the recoverable error, emit `auto_retry_start`, and remove the failed assistant from active context unless preserving a resolved interrupted tool turn or proven-unexecuted tool-call/result pairs.
+11.   Sleep with abort support, then schedule `agent.continue()` through the post-prompt task scheduler for the same prompt generation.
 
 Billing-cap errors (`billingCap`) still go through credential rotation and permitted reset recovery first. If those checks do not recover the request, `waitForSiblingCredential` does not block an otherwise permitted configured model fallback (`!waitForSiblingCredential || billingCap`). This exception does not assume that sibling credentials share a billing scope or cannot recover the requested model. If no credential recovery or permitted fallback succeeds, the billing error terminates rather than sleeping for a guessed reset.
 

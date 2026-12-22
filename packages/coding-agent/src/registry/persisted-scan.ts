@@ -687,6 +687,9 @@ async function registerPersistedSubagentsFromDir(
 	onCopiedRef?: (ref: AgentRef) => void,
 ): Promise<void> {
 	if (!shouldContinue()) return;
+	// A key-indexed store lists only a directory it loaded: one the launch's directory load did not cover (a session
+	// of another project's directory) is loaded here, once.
+	await storage.load?.({ dirs: [dir] });
 	const names = storage
 		.listFilesSync(dir, "*.jsonl")
 		.map(file => path.basename(file))

@@ -30,6 +30,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { setPatchedFields } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
 import {
 	cfgPersonality,
 	cfgRetryEnabled,
@@ -5564,12 +5565,13 @@ describe("AgentSession retry fallback", () => {
 
 	describe("when a retry saga's session write throws", () => {
 		// A saga annotates the attempts it retried on its way out (the give-up after an exhausted budget
-		// and the close of a successful retry) by appending one entry_patch record after setting the
-		// markers on the live entries. Appends record their own write failures instead of throwing, so
-		// the "record" rows inject a throw at that append, and the "error-turn" rows inject one at the
-		// append of an empty error turn, to cover every exit. The saga must close anyway and publish its
-		// auto_retry_end. Left open, prompt() hangs as in #5382, `isStreaming` stays true, and every
-		// later message (an extension's wake-up) is queued as a steer that never drains.
+		// and the close of a successful retry) by appending one entry_patch record
+		// (`SessionManager.patchEntries`) after setting the markers on the live entries. Appends record their
+		// own write failures instead of throwing, so the "record" rows inject a throw at that append, and the
+		// "error-turn" rows inject one at the append of an empty error turn, to cover every exit. The saga
+		// must close anyway and publish its auto_retry_end. Left open, prompt() hangs as in #5382,
+		// `isStreaming` stays true, and every later message (an extension's wake-up) is queued as a steer
+		// that never drains.
 		const delivery = "DELIVERY-1 from an extension";
 
 		it.each(SAGA_WRITE_FAILURES)("$name", async scenario => {
@@ -5588,9 +5590,15 @@ describe("AgentSession retry fallback", () => {
 
 			let failedWrites = 0;
 			if (scenario.failingWrite === "record") {
-				const appendCustomEntry = sessionManager.appendCustomEntry.bind(sessionManager);
-				vi.spyOn(sessionManager, "appendCustomEntry").mockImplementation((customType, data) => {
-					if (customType !== "entry_patch") return appendCustomEntry(customType, data);
+				// The saga's record write sets the markers on the live entries, then appends the record: the throw
+				// comes at that append, so the markers are set and no record lands.
+				vi.spyOn(sessionManager, "patchEntries").mockImplementation(async patches => {
+					for (const patch of patches) {
+						const target = sessionManager.getEntry(patch.entryId);
+						if (!target) throw new Error(`Expected session entry ${patch.entryId}`);
+						setPatchedFields(target, patch);
+					}
+					sessionManager.notifyBodyMutated();
 					failedWrites++;
 					throw new Error("EACCES: permission denied, open 'session.jsonl'");
 				});
