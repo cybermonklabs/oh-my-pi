@@ -35,8 +35,10 @@ export async function holdBeforeDispatch(hold: DispatchHold | undefined, signal?
 }
 
 /**
- * Report a successful invocation of the inference-send primitive. Call only after that operation, never from a hold or probe.
- * This observes local submission, not network acknowledgement. Observer errors cannot change a request already submitted.
+ * Tell each hold of one request that the request goes out ({@link DispatchHold.onDispatch}). Call it in the same
+ * synchronous step as the wire operation in {@link dispatchWhenOpen}'s `send`, after every guard that step reads, so
+ * no request a hold, a guard or an abort stopped is reported, and never from a hold or probe. This observes local
+ * submission, not network acknowledgement. A hold whose callback throws is logged, and the others are still told.
  */
 export function notifyRequestDispatched(hold: DispatchHold | readonly DispatchHold[] | undefined): void {
 	if (!hold) return;

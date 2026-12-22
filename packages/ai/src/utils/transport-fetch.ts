@@ -69,7 +69,8 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportFetchStamp };
  * are awaited in order and then probed together in the same synchronous step
  * that calls `fetchImpl` ({@link dispatchWhenOpen}): a request never goes out
  * while a hold that carries a probe reads closed. A hold without one is only
- * awaited.
+ * awaited. As the POST is handed to `fetchImpl`, in that same step, each hold
+ * is told it goes out ({@link DispatchHold.onDispatch}).
  *
  * `wrap` is the caller's `wrapTransport`: a wrapper around the built fetch,
  * for a caller that must *see* each attempt and its response — the only way
@@ -263,12 +264,13 @@ function buildTransportFetch(
 				// hold still gates or an abort cancelled.
 				if (method === "POST") recordDispatchOrigin(model, input);
 				deadline?.resume();
-				const holdCount = holds.length;
-				const pending = wireFetch(input, wireInit);
-				if (method === "POST" && observeDispatch) {
-					notifyRequestDispatched(holds.length === holdCount ? holds : holds.slice(0, holdCount));
-				}
-				return pending;
+				// Each hold hears of the request it held going out (`DispatchHold.onDispatch`), and of no request
+				// the step above stopped: nothing between this and the call can still stop it. Told as the
+				// request is handed to the fetch, not once the call returns: a fetch answers asynchronously, and
+				// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
+				// after the send, not ours.
+				if (method === "POST" && observeDispatch) notifyRequestDispatched(holds);
+				return wireFetch(input, wireInit);
 			},
 			// Authorized after the last wait, so what goes out was authorized
 			// for the moment it goes out (see `fetchAuthorizedAtWire`).
