@@ -52,12 +52,14 @@ describe("MCP command-backed headers", () => {
 		return { manager, server, config, rotate };
 	}
 
-	it("re-runs the command and retries the call when it gets 401 after the token rotates", async () => {
+	it("re-runs the command for the next call when a call gets 401 after the token rotates, without sending it again", async () => {
 		const { manager, server, rotate } = await connected();
 		rotate("Bearer token-2");
 
 		const ping = manager.getTools().find(tool => tool.mcpServerName === "minted")!;
-		const result = await ping.execute("call-1", {}, noop, noCtx);
+		const refused = await ping.execute("call-1", {}, noop, noCtx);
+		expect(refused.details).toMatchObject({ isError: true, mcpOutcome: "unknown" });
+		const result = await ping.execute("call-2", {}, noop, noCtx);
 
 		expect(result.isError).toBeFalsy();
 		expect(result.content[0]).toEqual({ type: "text", text: server.pong });

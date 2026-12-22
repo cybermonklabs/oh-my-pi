@@ -715,6 +715,7 @@ export class ExtensionRunner {
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
 	#asyncJobs?: ExtensionAsyncJobAccess;
+	#pendingWork: ExtensionContext["pendingWork"] | undefined;
 	#newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
 	#branchHandler: BranchHandler = async () => ({ cancelled: false });
 	#navigateTreeHandler: NavigateTreeHandler = async () => ({ cancelled: false });
@@ -2265,6 +2266,12 @@ export class ExtensionRunner {
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
 			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
+			pendingWork: () =>
+				this.#pendingWork?.() ?? {
+					turnRunning: !this.#isIdleFn(),
+					backgroundJobs: 0,
+					earliestWakeup: this.earliestManagedWakeup,
+				},
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,
@@ -2377,6 +2384,16 @@ export class ExtensionRunner {
 	 */
 	clearManagedTimers(): void {
 		this.#managedTimers.clearAll();
+	}
+
+	/** Read `ctx.pendingWork()` from the session this runner serves. */
+	bindPendingWork(read: ExtensionContext["pendingWork"]): void {
+		this.#pendingWork = read;
+	}
+
+	/** The earliest deadline of a `ctx.setTimeout` / `ctx.setInterval` timer, or null. */
+	get earliestManagedWakeup(): string | null {
+		return this.#managedTimers.earliestWakeup;
 	}
 
 	/**

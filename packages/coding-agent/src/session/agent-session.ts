@@ -237,6 +237,7 @@ import { createNoOpUIContext } from "../extensibility/extensions/noop-ui-context
 import type {
 	CompactOptions,
 	ContextUsage,
+	PendingWork,
 	WithdrawnQueuedInput,
 	WithdrawQueuedResult,
 } from "../extensibility/extensions/types";
@@ -3850,6 +3851,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
 		this.#extensionRunner = config.extensionRunner;
+		this.#extensionRunner?.bindPendingWork?.(() => this.pendingWork());
 		// `ctx.models.recordFailure` records a failure the extension classified with this session's router; it makes
 		// no switch, the next run's route hook chooses. `ctx.models.cooldownUntil` reads the same cooldowns, and
 		// `ctx.models.current()` the route serving the session.
@@ -5778,6 +5780,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** True while a submission has been admitted but has not yet started a turn, queued, or bailed. */
 	get hasAdmittedSubmission(): boolean {
 		return this.#admittedSubmissionCount > 0;
+	}
+
+	/** What an extension's `ctx.pendingWork()` reads: live work of this session and its next managed timer deadline. */
+	pendingWork(): PendingWork {
+		const manager = this.#asyncJobManager;
+		const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
+		return {
+			turnRunning:
+				this.isStreaming ||
+				this.hasAdmittedSubmission ||
+				this.isCompacting ||
+				this.isRetrying ||
+				this.hasPostPromptWork ||
+				(manager?.hasPendingDeliveries(ownerFilter) ?? false) ||
+				// Delivered but not injected yet: the result waits on the yield queue for its turn.
+				this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE),
+			backgroundJobs: manager?.getRunningJobs(ownerFilter).length ?? 0,
+			earliestWakeup:
+				this.#extensionRunner?.earliestManagedWakeup ?? this.#fallbackExtensionTimers?.earliestWakeup ?? null,
+		};
 	}
 
 	/** Whether a different submission can queue behind a running or preparing turn. */
@@ -15506,6 +15528,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(this),
 			getAsyncJobSnapshot: () => this.getAsyncJobSnapshot(),
 			cancelAsyncJob: id => this.cancelAsyncJob(id),
+			pendingWork: () => this.pendingWork(),
 			waitForIdle: () => this.waitForIdle(),
 			newSession: async options => {
 				const success = await this.newSession({ parentSession: options?.parentSession });

@@ -29,6 +29,7 @@
 
 ### Added
 
+- Extensions can read the session's turn, background job count, and next managed timer deadline with `ctx.pendingWork()`.
 - Print events, TTSR checks, extension rewrites, ACP approval comparisons and HTML exports handle deeply nested tool arguments.
 - Persistence rebuilds retain the first value read from each getter, including reentrant writes, and preserve encrypted compaction items only in provider replay slots.
 - Side-question history keeps Date and Map values alongside deeply nested JSON.
@@ -113,6 +114,7 @@
 
 ### Fixed
 
+- A remote tool call that may already have run now reports an unknown outcome instead of sending the call again. This includes a call refused with 401 or 403 (refreshed credentials serve the next call), a call refused for want of scope (the consented scope serves the next call), and a call sent on a session that a redeployed server no longer knows (a new session serves the next call). Tool calls no longer follow redirects; they go straight to the same-origin endpoint another request was redirected to. A session hosts its MCP servers in-process while the omp daemon runs an older build whose host still follows such redirects.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.

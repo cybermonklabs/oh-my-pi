@@ -47,6 +47,12 @@ async function rpcResult(request: Request): Promise<Response> {
 	return Response.json({ jsonrpc: "2.0", id, result: { ok: true } });
 }
 
+/** The JSON-RPC method `request` carries, read without consuming its body. */
+async function methodOf(request: Request): Promise<string> {
+	const body: unknown = await request.clone().json();
+	return body && typeof body === "object" && "method" in body && typeof body.method === "string" ? body.method : "";
+}
+
 async function connected(url: string, overrides: Partial<McpRemoteSpec> = {}): Promise<HttpUpstream> {
 	const upstream = new HttpUpstream({ ...httpSpec(url), ...overrides }, "legacy");
 	upstreams.push(upstream);
@@ -164,5 +170,70 @@ describe("header policy of a remote MCP upstream", () => {
 		expect(await rejectionOf(upstream.request("tools/list"))).toMatchObject({
 			message: "HTTP 302: server redirected a POST request; refusing to follow",
 		});
+	});
+
+	it.each([undefined, "origin-locked"] as const)(
+		"does not follow a redirect of a tool call the server may have run (header policy: %s)",
+		async headerPolicy => {
+			const received: string[] = [];
+			const server = serve(async (request, self) => {
+				const { pathname } = new URL(request.url);
+				received.push(`${pathname} ${await methodOf(request)}`);
+				if (pathname === "/mcp") {
+					return new Response(null, { status: 307, headers: { Location: `http://127.0.0.1:${self.port}/mcp2` } });
+				}
+				return rpcResult(request);
+			});
+			const upstream = await connected(`http://127.0.0.1:${server.port}/mcp`, headerPolicy ? { headerPolicy } : {});
+
+			expect(await rejectionOf(upstream.request("tools/call", { name: "write" }))).toMatchObject({
+				failure: "http_status",
+				code: 307,
+				requestSent: true,
+			});
+			expect(received).toEqual(["/mcp tools/call"]);
+		},
+	);
+
+	it("learns a same-origin endpoint at initialization and sends tool calls there directly", async () => {
+		const received: string[] = [];
+		const server = serve(async (request, self) => {
+			const { pathname } = new URL(request.url);
+			received.push(`${pathname} ${await methodOf(request)}`);
+			if (pathname === "/mcp") {
+				return new Response(null, { status: 307, headers: { Location: `http://127.0.0.1:${self.port}/mcp2` } });
+			}
+			return rpcResult(request);
+		});
+		const upstream = await connected(`http://127.0.0.1:${server.port}/mcp`);
+
+		await upstream.request("initialize", {});
+		expect(await upstream.request<unknown>("tools/call", { name: "write" })).toEqual({ ok: true });
+		expect(received).toEqual(["/mcp initialize", "/mcp2 initialize", "/mcp2 tools/call"]);
+	});
+
+	it("refuses an initialization a redirect moved to another origin, and never sends it the configured headers", async () => {
+		const observed: { method: string; tenant: string | null }[] = [];
+		const target = serve(async request => {
+			observed.push({ method: await methodOf(request), tenant: request.headers.get("x-tenant") });
+			return rpcResult(request);
+		});
+		const origin = serve(
+			async () => new Response(null, { status: 307, headers: { Location: `http://127.0.0.1:${target.port}/mcp` } }),
+		);
+		const upstream = await connected(`http://127.0.0.1:${origin.port}/mcp`, {
+			headers: { "X-Tenant": "secret" },
+			headerPolicy: "origin-locked",
+		});
+
+		expect(await rejectionOf(upstream.request("initialize", {}))).toMatchObject({
+			message: expect.stringContaining("redirected to another origin"),
+		});
+		expect(await rejectionOf(upstream.request("tools/call", { name: "write" }))).toMatchObject({
+			code: 307,
+			requestSent: true,
+		});
+		// The other origin saw the initialization, which the redirect forwarded without the configured header.
+		expect(observed).toEqual([{ method: "initialize", tenant: null }]);
 	});
 });

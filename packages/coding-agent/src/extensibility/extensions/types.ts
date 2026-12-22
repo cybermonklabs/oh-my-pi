@@ -941,6 +941,12 @@ export interface WithdrawQueuedResult {
 	readonly taken: readonly string[];
 }
 
+export interface PendingWork {
+	turnRunning: boolean;
+	backgroundJobs: number;
+	earliestWakeup: string | null;
+}
+
 export interface ExtensionContext {
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
@@ -957,6 +963,8 @@ export interface ExtensionContext {
 	 * does. Returns false when this session owns no running job by that id, or no session owns the context.
 	 */
 	cancelAsyncJob(id: string): boolean;
+	/** Live work and the next managed timer deadline (ISO 8601), if any. */
+	pendingWork(): PendingWork;
 	/** Compact the session context (interactive mode shows UI). */
 	compact(instructionsOrOptions?: string | CompactOptions): Promise<void>;
 	/** Whether UI is available (false in print/RPC mode) */

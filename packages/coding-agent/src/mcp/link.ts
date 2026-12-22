@@ -9,7 +9,13 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import { createMCPJsonRpcError, MCPTransportError, type MCPTransportKind } from "./errors";
+import {
+	createMCPJsonRpcError,
+	MCPTransportError,
+	type MCPTransportKind,
+	normalizeMCPTransportError,
+	unsentMCPTransportError,
+} from "./errors";
 import { mcpHostAccess } from "./host/access";
 import {
 	decodeHostError,
@@ -206,7 +212,8 @@ export class HostLink implements MCPTransport {
 	onReattach?: (change: HostLinkReattach) => void | Promise<void>;
 	/**
 	 * Called on a 401/403 from a remote server, at the era probe of an attach
-	 * or on a request; headers back retarget the link and retry once. Also
+	 * or on a request; headers back retarget the link and retry a request
+	 * other than a tool call once. Also
 	 * called when the server refuses to resume the stream of a request it
 	 * accepted: the host resumes it with the headers back, and the link moves
 	 * its later requests to them while those in flight finish where they are.
@@ -314,13 +321,18 @@ export class HostLink implements MCPTransport {
 			return await this.#exchange<T>(method, params, options, deadline, ran);
 		} catch (error) {
 			if (!isUnauthorized(error)) throw error;
-			const refreshed = await this.#awaitShared(
+			const refresh = this.#awaitShared(
 				this.#refreshAuth(ran.generation),
 				options?.signal,
 				deadline.timeoutMs,
 				Date.now(),
 			);
-			if (!refreshed) throw error;
+			// The server read the refused tool call, which may have acted first: fresh credentials serve the next call only.
+			if (method === "tools/call") {
+				await refresh.catch(() => false);
+				throw error;
+			}
+			if (!(await refresh)) throw error;
 			return await this.#exchange<T>(method, params, options, deadline, ran);
 		}
 	}
@@ -392,6 +404,7 @@ export class HostLink implements MCPTransport {
 			failure: "closed",
 			message: "Transport not connected",
 			retryable: true,
+			requestSent: false,
 		});
 	}
 
@@ -948,16 +961,23 @@ export class HostLink implements MCPTransport {
 	): Promise<T> {
 		const signal = options?.signal;
 		const startedAt = Date.now();
-		if (this.#activating) await this.#awaitShared(this.#activating, signal, deadline.timeoutMs, startedAt);
-		// A newer attachment may start being taken while this one is awaited.
-		while (this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
-		if (
-			this.#activationCatalog &&
-			method !== "server/discover" &&
-			method !== "tools/list" &&
-			method !== LISTEN_METHOD
-		) {
-			await this.#awaitShared(this.#activationCatalog, signal, deadline.timeoutMs, startedAt);
+		try {
+			if (this.#activating) await this.#awaitShared(this.#activating, signal, deadline.timeoutMs, startedAt);
+			// A newer attachment may start being taken while this one is awaited.
+			while (this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
+			if (
+				this.#activationCatalog &&
+				method !== "server/discover" &&
+				method !== "tools/list" &&
+				method !== LISTEN_METHOD
+			) {
+				await this.#awaitShared(this.#activationCatalog, signal, deadline.timeoutMs, startedAt);
+			}
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			throw error instanceof MCPTransportError
+				? unsentMCPTransportError(error)
+				: normalizeMCPTransportError(error, { transport: this.#kind, stage: "connect", requestSent: false });
 		}
 		const attached = this.#attached;
 		if (!attached) throw this.#notConnected();
@@ -983,6 +1003,7 @@ export class HostLink implements MCPTransport {
 				failure: "unknown",
 				message: `MCP request could not be serialized: ${error instanceof Error ? error.message : String(error)}`,
 				retryable: false,
+				requestSent: false,
 				cause: error,
 			});
 		}
@@ -1007,6 +1028,14 @@ export class HostLink implements MCPTransport {
 			else resolve(value as T);
 			return true;
 		};
+
+		/** Settle with `error`; a request still in the tunnel's backlog never reached the host. */
+		const fail = (error: Error): boolean =>
+			settle(
+				error instanceof MCPTransportError && attached.backlog.some(entry => entry.id === id)
+					? unsentMCPTransportError(error)
+					: error,
+			);
 
 		const sendCancellation = (reason: string): void => {
 			// A retired attachment that carries nothing else is closed, which cancels everything on it.
@@ -1036,7 +1065,7 @@ export class HostLink implements MCPTransport {
 			const limit = delay < deadline.timeoutMs ? deadline.maxTotalMs : deadline.timeoutMs;
 			clearTimeout(timer);
 			timer = setTimeout(() => {
-				if (settle(this.#timeoutError(limit))) sendCancellation(`Request timed out after ${limit}ms`);
+				if (fail(this.#timeoutError(limit))) sendCancellation(`Request timed out after ${limit}ms`);
 			}, delay);
 		};
 
@@ -1060,7 +1089,7 @@ export class HostLink implements MCPTransport {
 				settle(undefined, value);
 			},
 			reject: error => {
-				settle(error);
+				fail(error);
 			},
 		};
 		this.#pending.set(id, pending);
@@ -1080,6 +1109,7 @@ export class HostLink implements MCPTransport {
 					failure: "closed",
 					message: `MCP host tunnel rejected the request: ${error instanceof Error ? error.message : String(error)}`,
 					retryable: true,
+					requestSent: false,
 					cause: error,
 				}),
 			);

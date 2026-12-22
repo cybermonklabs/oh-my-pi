@@ -121,6 +121,16 @@ Initial MCP discovery uses a 250 ms window for eager connections while slower on
 
 Client-generated remote protocol headers take precedence over configured headers case-insensitively. Streamable HTTP owns `MCP-Protocol-Version` (and `Mcp-Method`/`Mcp-Name` for servers on the 2026-07-28 revision): configured copies are ignored. Portable Agent Plugins' configured headers are origin-locked and are not forwarded to another origin on redirects.
 
+Oh My Pi can learn a same-origin redirect from a request that is not a tool call, such as `initialize`. Configure the final URL directly if initialization redirects to another origin. It does not follow redirects on a tool call that was already sent.
+
+Oh My Pi automatically resends a tool call only when the call proves it was never sent: the connection could not be opened, the upstream could not be started, or the call failed while it still waited (for activation, the tool's schema, or room in the tunnel). The one exception is a header mismatch: MCP 2026-07-28 has the server refuse such a call before running it and the client fetch the tool list and retry, so Oh My Pi sends it once more. A lost reply, a gateway error such as 502, an expired session response, an authentication challenge from a tool, and a 401 or 403 refusal can each leave the outcome unknown. In each of these cases the failed call reports an unknown outcome and is not sent again:
+
+- After a 401 or 403, refreshed credentials serve the next call.
+- After an `insufficient_scope` step-up, the scope you consent to serves the next call.
+- After a server is redeployed and forgets the session, a new session serves the next call.
+
+Check whether the tool took effect before calling it again.
+
 Remote HTTP and SSE transports do not impose an additional socket-idle timeout. Without an applicable MCP deadline, a silent connection can wait indefinitely; cancel the call or close the transport to stop it. A quiet stream alone does not prove that its peer is still reachable.
 
 ## Where servers run, and when they are shared
@@ -432,7 +442,7 @@ Portable Agent Plugins use different secret semantics: only `${PLUGIN_ROOT}` and
 
 Before OMP launches a stdio server or makes an HTTP/SSE request, it resolves stdio `env` values and HTTP/SSE `headers` values like this:
 
-1. If a value starts with `!`, OMP runs the rest as a shell command in the project directory with a 10s timeout and uses trimmed stdout. Successful results are process-cached; concurrent resolutions share the same command execution. A server's commands run again when it reconnects (`/mcp reconnect`, an automatic reconnect, `/mcp reload`) and, for HTTP/SSE `headers`, when the server answers 401/403 — the request is then retried once with the new values. This keeps commands that mint short-lived tokens working past expiry.
+1. If a value starts with `!`, OMP runs the rest as a shell command in the project directory with a 10s timeout and uses trimmed stdout. Successful results are process-cached; concurrent resolutions share the same command execution. A server's commands run again when it reconnects (`/mcp reconnect`, an automatic reconnect, `/mcp reload`) and, for HTTP/SSE `headers`, when the server answers 401/403. OMP uses the new values for later tool calls; it does not repeat the tool call that received the error. Non-tool protocol requests can still retry once.
 2. If the command fails, times out, or prints only whitespace, that `env`/`headers` entry is omitted. Failed commands are retried on a later resolution after a 30s backoff.
 3. Otherwise OMP checks whether the whole value names an environment variable.
 4. If that environment variable is set to a non-empty value, OMP uses the environment value; otherwise it uses the string literally.
