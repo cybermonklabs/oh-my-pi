@@ -703,6 +703,12 @@ export interface PromptOptions {
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
+	 * Called synchronously just before this prompt claims the agent for its own run, and again before each retry
+	 * when another run still holds the agent. A successful claim lets no other run start first, so the first
+	 * `agent_start` after the last call is this prompt's own run. Not called when the prompt goes onto a queue.
+	 */
+	onRunClaim?: () => void;
+	/**
 	 * Text prompts that must run after this one, in order. The session holds them off the
 	 * queue until this prompt reaches the agent (its run goes live, it lands on a queue, or an
 	 * extension or custom command finishes handling it), then queues them right behind it, so

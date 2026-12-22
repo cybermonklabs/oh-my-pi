@@ -35,10 +35,15 @@ interface RunOutcome {
 }
 
 interface OpenPrompt {
-	/** `agent_start` count at acceptance; a later start begins a run this prompt may own. */
+	/**
+	 * `agent_start` count at acceptance, taken again just before each claim of the prompt's own run
+	 * ({@link RpcPromptResults.claiming}); a later start begins a run this prompt may own.
+	 */
 	startsAtBegin: number;
-	/** Outcome of the first run started after acceptance, once the agent yielded it. */
+	/** Outcome of the first run started after `startsAtBegin`, once the agent yielded it. */
 	ownOutcome?: RunOutcome;
+	/** The session admitted the prompt ({@link RpcPromptResults.admitted}); a drop before that never invoked the agent. */
+	admitted: boolean;
 	/** The prompt's own message on the steer or follow-up queue: the last message `onPromptQueued` reported. */
 	queuedMessage?: AgentMessage;
 	/** Settled before the yield that carries its work (see {@link RpcPromptResults.observe}). */
@@ -63,9 +68,11 @@ interface OpenPrompt {
  * a child agent (see {@link RpcSessionSettleWatcher}), which `sessionSettled`
  * on the frame reports.
  *
- * A prompt dispatched as a fresh turn owns the first run that starts after it
- * was accepted, so a late `agent_end` from an earlier run never settles it, and
- * it reports that run's yield even while a steer or follow-up stays queued. A
+ * A prompt dispatched as a fresh turn owns the first run that starts after its
+ * last claim of the agent (after its acceptance, when its dispatch reports no
+ * claim), so neither a late `agent_end` from an earlier run nor a run the agent
+ * started while the prompt waited or set up its turn settles it, and it
+ * reports that run's yield even while a steer or follow-up stays queued. A
  * prompt queued into a live run (steer/follow-up) resolves while that run
  * streams and reports at the first yield after its own message left the queue;
  * other queued input does not delay it, and a host queue edit that takes its
@@ -121,6 +128,7 @@ export class RpcPromptResults {
 		this.#open.set(ticket, {
 			startsAtBegin: this.#agentStarts,
 			refusalAtBegin: this.#costCapRefusal?.(),
+			admitted: false,
 			waiting: false,
 			ownRunStarted: false,
 		});
@@ -130,6 +138,24 @@ export class RpcPromptResults {
 	/** Drop a ticket whose command was rejected before it was accepted (no `prompt_result` is owed). */
 	discard(ticket: RpcPromptTicket): void {
 		this.#open.delete(ticket);
+	}
+
+	/** The session admitted the prompt (`PromptOptions.onPromptAdmitted`): a drop from now on invoked the agent. */
+	admitted(ticket: RpcPromptTicket): void {
+		const open = this.#open.get(ticket);
+		if (open) open.admitted = true;
+	}
+
+	/**
+	 * The prompt is about to claim the agent for its own run (`PromptOptions.onRunClaim`). A claim lets no other run
+	 * start first, so its own run is the first to start after the last call: a run the agent started while the prompt
+	 * waited for admission or set up its turn is not its outcome, even one that already yielded.
+	 */
+	claiming(ticket: RpcPromptTicket): void {
+		const open = this.#open.get(ticket);
+		if (!open) return;
+		open.startsAtBegin = this.#agentStarts;
+		open.ownOutcome = undefined;
 	}
 
 	/**
@@ -161,7 +187,7 @@ export class RpcPromptResults {
 			open.waiting = true;
 			open.ownRunStarted = this.#agentStarts > open.startsAtBegin;
 		} else {
-			// Idle with no run since acceptance: the cost gate refused the work, or an
+			// Idle with no run started since acceptance or its claim: the cost gate refused the work, or an
 			// abort won the race before it reached the agent. A prompt that reports its
 			// own drop goes through `dropped()` instead.
 			this.#report(ticket, true, this.#costCapOutcome(open.refusalAtBegin) ?? { status: "aborted" });
@@ -170,13 +196,14 @@ export class RpcPromptResults {
 	}
 
 	/**
-	 * The prompt was dropped before it reached the agent: `aborted`, or `cost_cap`
-	 * when the cost gate refused its own dispatch. No run carries it, so a run
-	 * that starts or yields later is not its outcome.
+	 * The prompt was dropped before a run carried it: `aborted`, or `cost_cap` when
+	 * the cost gate refused its own dispatch. A run that starts or yields later is
+	 * not its outcome. It invoked the agent only if the session had admitted it.
 	 */
 	dropped(ticket: RpcPromptTicket, refusal?: CostCapRefusal): void {
-		if (!this.#open.has(ticket)) return;
-		this.#report(ticket, true, refusal === undefined ? { status: "aborted" } : costCapOutcome(refusal));
+		const open = this.#open.get(ticket);
+		if (!open) return;
+		this.#report(ticket, open.admitted, refusal === undefined ? { status: "aborted" } : costCapOutcome(refusal));
 		this.#settledWithoutRun?.();
 	}
 
@@ -454,20 +481,30 @@ export function reportPromptResult(input: {
  * Start a prompt under extension-message tracking and report its `prompt_result`.
  *
  * `startPrompt` receives an admission callback to forward as
- * `PromptOptions.onPromptAdmitted`. The returned promise resolves once the
- * prompt is admitted, or once it settles without ever being admitted; it never
- * rejects, since drops and failures already report their `prompt_result`.
+ * `PromptOptions.onPromptAdmitted` and a claim callback to forward as
+ * `PromptOptions.onRunClaim`, which binds the result to the prompt's own run.
+ * The returned promise resolves once the prompt is admitted, or once it
+ * settles without ever being admitted; it never rejects, since drops and
+ * failures already report their `prompt_result`.
  * Await it to acknowledge the command only after admission.
  */
 export function watchAndReportPromptResult(input: {
 	ticket: RpcPromptTicket;
-	startPrompt: (onPromptAdmitted: () => void) => Promise<boolean>;
+	startPrompt: (onPromptAdmitted: () => void, onRunClaim: () => void) => Promise<boolean>;
 	results: RpcPromptResults;
 	onError: (error: Error) => void;
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
 }): Promise<void> {
 	const admitted = Promise.withResolvers<void>();
-	const trackedPrompt = input.extensionUserMessageTracker.watchPrompt(() => input.startPrompt(admitted.resolve));
+	const trackedPrompt = input.extensionUserMessageTracker.watchPrompt(() =>
+		input.startPrompt(
+			() => {
+				input.results.admitted(input.ticket);
+				admitted.resolve();
+			},
+			() => input.results.claiming(input.ticket),
+		),
+	);
 	reportPromptResult({
 		ticket: input.ticket,
 		prompt: trackedPrompt.prompt,

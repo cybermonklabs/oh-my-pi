@@ -1156,7 +1156,7 @@ describe("RPC session changes over RpcClient", () => {
 		await expectBusyUntilReleased(rpc, watch.frames);
 		const deleteId = await deleted;
 		expect(watch.frames).toMatchObject([
-			{ type: "prompt_result", id: deleteId, status: "aborted", agentInvoked: true },
+			{ type: "prompt_result", id: deleteId, status: "aborted", agentInvoked: false },
 			{ type: "session_settled" },
 		]);
 		expect((await rpc.getState()).sessionId).not.toBe(before.sessionId);

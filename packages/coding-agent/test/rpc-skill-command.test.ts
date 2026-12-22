@@ -325,7 +325,7 @@ describe("dispatchRpcSkillPrompt", () => {
 			expect(model.calls).toHaveLength(1);
 			expect(command.frames).toEqual([
 				{ type: "response", id: "cmd", data: { agentInvoked: true } },
-				expect.objectContaining({ type: "prompt_result", id: "cmd", agentInvoked: true, status: "aborted" }),
+				expect.objectContaining({ type: "prompt_result", id: "cmd", agentInvoked: !withImage, status: "aborted" }),
 			]);
 		},
 		45_000,
