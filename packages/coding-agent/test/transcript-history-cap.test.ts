@@ -283,8 +283,14 @@ async function showSession(options: {
 		text,
 		/** Entries of the stored history that are cold. */
 		coldEntries: (): number => sessionManager.coldStoreStats().coldEntries,
-		/** A clearing rebuild, as an extension's idle displayed message or a compaction's end makes; the records it read back. */
+		/**
+		 * A clearing rebuild, as an extension's idle displayed message or a compaction's end makes; the records it read
+		 * back. The store caches the last eight records read, so a rebuild's read-backs depend on what read the store
+		 * before it (a paint, a pause in the replay): a first rebuild sets that cache, and the count is a second
+		 * rebuild's own read-backs, in the same tick.
+		 */
 		rebuild: (): number => {
+			mode.rebuildChatFromMessages();
 			const before = reads();
 			mode.rebuildChatFromMessages();
 			return reads() - before;
