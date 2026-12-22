@@ -19,7 +19,12 @@ import { DAEMON_BROKER_WORKER_ARG } from "../../src/cli/worker-selectors";
 import { Settings } from "../../src/config/settings";
 import { closeDaemonClients, createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
 import * as brokerClients from "../../src/launch/client";
-import { canonicalProjectDir, daemonBrokerEndpoint, daemonRuntimeDir, probeBrokerEndpoint } from "../../src/launch/paths";
+import {
+	canonicalProjectDir,
+	daemonBrokerEndpoint,
+	daemonRuntimeDir,
+	probeBrokerEndpoint,
+} from "../../src/launch/paths";
 import { DAEMON_PROJECT_DIR_ENV, DAEMON_RUNTIME_DIR_ENV } from "../../src/launch/protocol";
 import { listServices, modeService, serviceLogs, startService, stopService } from "../../src/launch/services";
 import {
@@ -49,11 +54,12 @@ const HOST_NAMES = [
 /** What the broker's process holds and no session's: none of it may reach a service. */
 const BROKER_ENV = { OMP_SESSION_ID: "other-session", LEAK_PROBE: "broker" };
 /**
- * The line a service prints: its session, the broker's variables, its own HOME and PATH, and the
- * omp process it names as its requester.
+ * The line a service prints: its session, the broker's variables, its own HOME and PATH, the omp
+ * process it names as its requester, and last its own pid, which names the generation that
+ * printed it: a relaunched service's log still holds the previous generation's lines.
  */
 const PROBE_LINE =
-	'echo "sid=${OMP_SESSION_ID-unset} probe=${LEAK_PROBE-unset} scope=${OMP_DAEMON_PROJECT_DIR-unset} home=${HOME-unset} path=${PATH-unset} req=${OMP_SERVICE_REQUESTER-unset}"';
+	'echo "sid=${OMP_SESSION_ID-unset} probe=${LEAK_PROBE-unset} scope=${OMP_DAEMON_PROJECT_DIR-unset} home=${HOME-unset} path=${PATH-unset} req=${OMP_SERVICE_REQUESTER-unset} pid=$$"';
 /** PROBE_LINE, then a wait on stdin, which a PTY or pipe service holds open. */
 const PROBE = `${PROBE_LINE}; read answer`;
 /** An entry only this process's session has on its PATH (sessionPath), and no broker. */
@@ -64,10 +70,12 @@ const STALE_REQUESTER = "stale-boot:1:1";
 /**
  * The line PROBE_LINE prints for a service of session `sid` that has its session's environment
  * alone, its PATH with SESSION_PATH_MARK unchanged among them, and `requester` (this process,
- * unless another omp process asked for it) as its requester.
+ * unless another omp process asked for it) as its requester, up to the pid: with `pid`, the line
+ * of that one process.
  */
-function expectedLine(sid: string, requester = serviceRequester()): string {
-	return `sid=${sid} probe=unset scope=unset home=${process.env.HOME} path=${process.env.PATH} req=${requester}`;
+function expectedLine(sid: string, requester = serviceRequester(), pid?: number): string {
+	const line = `sid=${sid} probe=unset scope=unset home=${process.env.HOME} path=${process.env.PATH} req=${requester}`;
+	return pid === undefined ? line : `${line} pid=${pid}`;
 }
 
 /** Process `pid` as OMP_SERVICE_REQUESTER names it, read here from /proc on its own. */
@@ -256,7 +264,10 @@ function reapAfter(pid: number | undefined): void {
 }
 
 /** The spec the broker keeps on disk for `name` (`spec.json`), which a broker that recovers it reads. */
-async function storedSpec(projectDir: string, name: string): Promise<{ wholeEnv?: boolean; detached: boolean; persist: boolean }> {
+async function storedSpec(
+	projectDir: string,
+	name: string,
+): Promise<{ wholeEnv?: boolean; detached: boolean; persist: boolean }> {
 	return Bun.file(path.join(daemonRuntimeDir(projectDir), "daemons", name, "spec.json")).json();
 }
 
@@ -269,17 +280,54 @@ async function readyPid(projectDir: string, name: string): Promise<number | unde
 	return waited.daemon.pid;
 }
 
-/** Waits for `name`'s log to hold `line` `count` times, and checks it holds nothing of a broker's. */
+/**
+ * `name`'s output as the broker logged it, line by line. `serviceLogs` renders a PTY service's log
+ * on the PTY's DAEMON_PTY_COLUMNS-wide screen, one entry per screen row, so a line PROBE_LINE
+ * prints, longer than that, would come back broken into rows; the log the broker wrote holds it
+ * whole, for a PTY service as for a pipe one.
+ */
+async function brokerLog(session: ToolSession, name: string): Promise<string> {
+	const client = await brokerClients.daemonClientForProject(session.cwd);
+	const result = await client.request({
+		op: "logs",
+		name,
+		lines: 1_000,
+		head: false,
+		follow: false,
+		timeoutMs: 1_000,
+	});
+	if (result.op !== "logs") throw new Error(`unexpected ${result.op}`);
+	return result.text;
+}
+
+/**
+ * Whether `row`, one line of a service's log, is `line`: the whole line, its pid and all, where
+ * `line` names one (expectedLine with a pid, so `pid=123` never matches `pid=1234`), and any pid
+ * after it where `line` stops before the pid.
+ */
+function isLine(row: string, line: string): boolean {
+	const whole = row.replace(/\r$/, "");
+	return whole === line || whole.startsWith(`${line} pid=`);
+}
+
+/**
+ * Waits for `name`'s log to hold `line` `count` times, and checks it holds nothing of a broker's;
+ * a wait that ends without them says what the log held.
+ */
 async function logHolds(session: ToolSession, name: string, line: string, count = 1): Promise<void> {
 	let log = "";
-	await until(
-		async () => {
-			log = await serviceLogs(session, name);
-			return log.split(line).length - 1 >= count;
-		},
-		`${count} line(s) ${JSON.stringify(line)} in ${name}'s log`,
-		20_000,
-	);
+	try {
+		await until(
+			async () => {
+				log = await brokerLog(session, name);
+				return log.split("\n").filter(row => isLine(row, line)).length >= count;
+			},
+			`${count} line(s) ${JSON.stringify(line)} in ${name}'s log`,
+			20_000,
+		);
+	} catch (error) {
+		throw new Error(`${error instanceof Error ? error.message : String(error)}; it held ${JSON.stringify(log)}`);
+	}
 	expect(log).not.toContain("probe=broker");
 	expect(log).not.toContain("probe=second");
 	expect(log).not.toContain("sid=other-session");
@@ -296,7 +344,12 @@ describe.skipIf(process.platform !== "linux")("a session's supervised service", 
 			process.env[SERVICE_REQUESTER_ENV] = STALE_REQUESTER;
 			sessionPath();
 			const session = sessionIn(projectDir, "this-session");
-			const { daemon } = await startService(session, { name: "who", command: PROBE, pty, ready: { log: "sid=", timeout: 20 } });
+			const { daemon } = await startService(session, {
+				name: "who",
+				command: PROBE,
+				pty,
+				ready: { log: "sid=", timeout: 20 },
+			});
 			reapAfter(daemon.pid);
 			await logHolds(session, "who", expectedLine("this-session"));
 			expect((await storedSpec(projectDir, "who")).wholeEnv).toBe(true);
@@ -336,7 +389,12 @@ describe.skipIf(process.platform !== "linux")("a session's supervised service", 
 		// No session id: this process's client takes no completions, so it does not reconnect to
 		// start a broker of its own when the first one exits.
 		const session = sessionIn(projectDir);
-		const line = expectedLine("this-session");
+		// The log of a relaunch still holds the previous generation's output: each check is of the
+		// line the generation that is running printed, by its pid.
+		const line = (pid: number | undefined): string => {
+			if (pid === undefined) throw new Error("the generation has no pid");
+			return expectedLine("this-session", serviceRequester(), pid);
+		};
 		const { daemon } = await startService(session, {
 			name: "life",
 			command: `${PROBE_LINE}; sleep 600`,
@@ -344,7 +402,7 @@ describe.skipIf(process.platform !== "linux")("a session's supervised service", 
 			ready: { log: "sid=", timeout: 20 },
 		});
 		reapAfter(daemon.pid);
-		await logHolds(session, "life", line);
+		await logHolds(session, "life", line(daemon.pid));
 		// A mode change rewrites the spec on disk; the spec keeps naming its whole environment.
 		await modeService(session, "life", "persist");
 		expect(await storedSpec(projectDir, "life")).toMatchObject({ wholeEnv: true, persist: true });
@@ -353,24 +411,28 @@ describe.skipIf(process.platform !== "linux")("a session's supervised service", 
 		expect(await storedSpec(projectDir, "life")).toMatchObject({ wholeEnv: true, detached: true });
 		const detachedPid = await readyPid(projectDir, "life");
 		expect(detachedPid).not.toBe(daemon.pid);
-		await logHolds(session, "life", line);
+		await logHolds(session, "life", line(detachedPid));
 		// An explicit restart.
-		const restarted = await (await brokerClients.daemonClientForProject(projectDir)).request({ op: "restart", name: "life" });
+		const restarted = await (
+			await brokerClients.daemonClientForProject(projectDir)
+		).request({ op: "restart", name: "life" });
 		expect(restarted.op).toBe("restart");
 		const restartedPid = await readyPid(projectDir, "life");
 		expect(restartedPid).not.toBe(detachedPid);
-		await logHolds(session, "life", line);
+		await logHolds(session, "life", line(restartedPid));
 		// The broker exits; the detached service runs on, and the next broker, started by another
 		// process with a variable of its own, recovers it from the spec on disk and restarts it.
 		await closeDaemonClients();
 		await first.release();
 		expect(alive(restartedPid!)).toBe(true);
 		await heldBroker(projectDir, { ...BROKER_ENV, LEAK_PROBE: "second" });
-		const recovered = await (await brokerClients.daemonClientForProject(projectDir)).request({ op: "restart", name: "life" });
+		const recovered = await (
+			await brokerClients.daemonClientForProject(projectDir)
+		).request({ op: "restart", name: "life" });
 		expect(recovered.op).toBe("restart");
 		const recoveredPid = await readyPid(projectDir, "life");
 		expect(recoveredPid).not.toBe(restartedPid);
-		await logHolds(session, "life", line);
+		await logHolds(session, "life", line(recoveredPid));
 		await stopService(session, "life");
 	}, 90_000);
 
@@ -417,7 +479,10 @@ describe.skipIf(process.platform !== "linux")("an omp daemon's spec", () => {
 			spec: {
 				name: "omp-daemon",
 				application: "/bin/sh",
-				args: ["-c", 'echo "probe=${LEAK_PROBE-unset} own=${OWN-unset} req=${OMP_SERVICE_REQUESTER-unset}"; read answer'],
+				args: [
+					"-c",
+					'echo "probe=${LEAK_PROBE-unset} own=${OWN-unset} req=${OMP_SERVICE_REQUESTER-unset}"; read answer',
+				],
 				env: { OWN: "daemon" },
 				cwd: projectDir,
 				pty: false,

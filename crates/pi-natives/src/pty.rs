@@ -403,9 +403,9 @@ fn run_pty_sync(
 	// `CommandBuilder` starts from this process's C environment, which keeps
 	// what the JS side deleted from `process.env` and nothing it set there. A
 	// caller that passes the command's whole environment (`clearEnv`) gets that
-	// alone. Otherwise drop repo-location overrides before the explicit env below
-	// is applied: the terminal's `git` rediscovers the repository from `cwd`,
-	// while a caller-supplied value still wins.
+	// alone. Otherwise drop repo-location overrides before the explicit env
+	// below is applied: the terminal's `git` rediscovers the repository from
+	// `cwd`, while a caller-supplied value still wins.
 	if !config.inherit {
 		cmd.env_clear();
 	}
