@@ -5,7 +5,7 @@ import { logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import composerPredictionPrompt from "../../prompts/system/composer-prediction-user.md" with { type: "text" };
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { isAdvisorCard } from "../../session/queued-messages";
-import { markHistoryFailureReported } from "../../session/session-history-error";
+import { deliverHistoryFailure, isHistoryGuardFailure } from "../../session/session-history-error";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictions } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import {
@@ -254,9 +254,12 @@ export class ComposerPredictionController {
 			outcome = this.#offer(source, abort, choices);
 			if (outcome === "offered") offered = choices?.length;
 		} catch (error) {
-			if (markHistoryFailureReported(error)) {
+			if (isHistoryGuardFailure(error)) {
 				outcome = "error";
-				this.#ctx.showError(`Composer prediction failed: ${error.message}`);
+				deliverHistoryFailure(error, () => {
+					this.#ctx.showError(`Composer prediction failed: ${error.message}`);
+					return true;
+				});
 			} else {
 				outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
 				if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });

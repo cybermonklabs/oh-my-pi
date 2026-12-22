@@ -14882,7 +14882,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		onRouted?.();
 
 		// Get command context from extension runner (includes session control methods)
-		const ctx = this.#extensionRunner.createCommandContext();
+		const ctx = this.#extensionRunner.createCommandContext(command);
 
 		try {
 			await this.#extensionRunner.runScoped(() => command.handler(args, ctx));
@@ -15019,6 +15019,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const baseCtx = this.#createCommandContext();
 		const ctx = {
 			...baseCtx,
+			// omp's bundled commands read under the core rule: their fences stay recorded in the ledger.
+			...(loaded.source === "bundled" ? { sessionManager: this.sessionManager } : {}),
 			get withdrawQueued() {
 				return baseCtx.withdrawQueued;
 			},

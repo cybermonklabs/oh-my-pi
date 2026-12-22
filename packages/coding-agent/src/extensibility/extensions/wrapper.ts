@@ -136,13 +136,18 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 			params,
 			signal,
 			onUpdate,
-			this.runner.createContext(undefined, {
-				toolName: this.registeredTool.definition.name,
-				context,
-				signal,
-				onUpdate,
-				toolCallId,
-			}),
+			this.runner.createContext(
+				undefined,
+				{
+					toolName: this.registeredTool.definition.name,
+					context,
+					signal,
+					onUpdate,
+					toolCallId,
+				},
+				undefined,
+				this.registeredTool,
+			),
 		);
 	}
 }

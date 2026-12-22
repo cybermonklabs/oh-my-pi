@@ -144,8 +144,10 @@ import {
 } from "./session-context";
 import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
 import {
+	answerHistoryFence,
+	answerHistoryFenceAsync,
+	holdHistoryFence,
 	isHistoryGuardFailure,
-	markHistoryFailureReported,
 	SessionHistoryNotLoadedError,
 } from "./session-history-error";
 import type { HistoryGuard, SessionContextBuildOptions, SessionManager } from "./session-manager";
@@ -772,8 +774,47 @@ function mayHoldArchive(message: CompactionSummaryMessage): boolean {
 	return message.method === undefined || message.method === "snapcompact";
 }
 
+/**
+ * The fences a check met whose caller decided nothing on them and left the decision to a later pass of the same check
+ * (a speculation that does not start, a probe that reads closed). Each is held ({@link holdHistoryFence}) until the
+ * pass starts its read of the history ({@link read}), and from then pending ({@link answerHistoryFenceAsync}) until
+ * that read answers, or stops being pending, for the next flush to report, where that read fails. A later read of the
+ * check that answers without a load answers the held fences too.
+ */
+class DeferredFences {
+	readonly #held: Array<{ fence: SessionHistoryNotLoadedError; release: () => void }> = [];
+	readonly #reading: PromiseWithResolvers<void>[] = [];
+
+	defer(fence: SessionHistoryNotLoadedError): void {
+		this.#held.push({ fence, release: holdHistoryFence(fence) });
+	}
+
+	/** The pass starts its read of the history: each held fence's answer is in flight until {@link answer}. */
+	read(): void {
+		for (const { fence, release } of this.#held.splice(0)) {
+			const answered = Promise.withResolvers<void>();
+			this.#reading.push(answered);
+			void answerHistoryFenceAsync(fence, () => answered.promise).catch(() => {});
+			release();
+		}
+	}
+
+	answer(): void {
+		for (const { fence, release } of this.#held.splice(0)) answerHistoryFence(fence, release);
+		for (const reading of this.#reading.splice(0)) reading.resolve();
+	}
+
+	fail(error: unknown): void {
+		for (const reading of this.#reading.splice(0)) reading.reject(error);
+	}
+}
+
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
+	/** Fences of the visible-only requirement left to a later read of it ({@link #visibleCompactionRequiredNow}). */
+	readonly #visibleChecks = new DeferredFences();
+	/** Fences of an armed speculation's check left to a later check ({@link #armedSpeculationValid}). */
+	readonly #armedChecks = new DeferredFences();
 	#compactionAbortController: AbortController | undefined;
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
 	#manualCompactionCleanup: Promise<void> | undefined;
@@ -880,18 +921,24 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Whether compaction must stay visible-only ({@link SessionMaintenanceHost.requiresVisibleCompaction}), or undefined
-	 * where that read meets the history fence of a session read from its newest compaction on.
+	 * Whether compaction must stay visible-only ({@link SessionMaintenanceHost.requiresVisibleCompaction}), or the fence
+	 * that read met where it needs the entries before the cut of a session read from its newest compaction on. The fence
+	 * stays pending until a later read of the requirement answers, which answers every fence met before it: a caller that
+	 * decides nothing on the fence (a speculation that does not start, a probe that reads closed) leaves the decision to
+	 * that read ({@link #requiresVisibleCompactionAfterHistory}).
 	 */
-	#visibleCompactionRequiredNow(): boolean | undefined {
+	#visibleCompactionRequiredNow(): boolean | SessionHistoryNotLoadedError {
+		let required: boolean;
 		try {
-			return this.#host.requiresVisibleCompaction?.() === true;
+			required = this.#host.requiresVisibleCompaction?.() === true;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || this.#host.sessionManager.isHistoryLoaded())
 				throw error;
-			markHistoryFailureReported(error);
-			return undefined;
+			this.#visibleChecks.defer(error);
+			return error;
 		}
+		this.#visibleChecks.answer();
+		return required;
 	}
 
 	/**
@@ -900,15 +947,23 @@ export class SessionMaintenance {
 	 * nothing.
 	 */
 	#requiresVisibleCompaction(): boolean | Promise<boolean> {
-		return this.#visibleCompactionRequiredNow() ?? this.#requiresVisibleCompactionAfterHistory();
+		const required = this.#visibleCompactionRequiredNow();
+		return typeof required === "boolean" ? required : this.#requiresVisibleCompactionAfterHistory();
 	}
 
+	/** Reads the entries before the cut and asks the visible-only requirement again, as a full open asks it. */
 	async #requiresVisibleCompactionAfterHistory(): Promise<boolean> {
 		// A switch to another session during a read leaves that session's entries before its cut to read.
 		for (;;) {
-			await this.#host.sessionManager.loadHistory(VISIBLE_COMPACTION_CHECK);
+			try {
+				this.#visibleChecks.read();
+				await this.#host.sessionManager.loadHistory(VISIBLE_COMPACTION_CHECK);
+			} catch (error) {
+				this.#visibleChecks.fail(error);
+				throw error;
+			}
 			const required = this.#visibleCompactionRequiredNow();
-			if (required !== undefined) return required;
+			if (typeof required === "boolean") return required;
 		}
 	}
 
@@ -1061,7 +1116,7 @@ export class SessionMaintenance {
 			return buildSessionContext([...manager.getBranch(first.parentId), ...entries], undefined, undefined, options);
 		}
 		const branch = manager.readReducer(heldBranchContextReducer, entries);
-		if (!branch) throw new SessionHistoryNotLoadedError("build a branch's context from before its first held entry");
+		if (!branch) throw manager.heldHistoryNotLoaded("build a branch's context from before its first held entry");
 		return modelContextReducer.read(branch, Date.now(), options);
 	}
 
@@ -1082,13 +1137,17 @@ export class SessionMaintenance {
 	): Promise<string> {
 		const manager = this.#host.sessionManager;
 		if (!(error instanceof SessionHistoryNotLoadedError) || manager.isHistoryLoaded()) throw error;
-		markHistoryFailureReported(error);
 		const sessionId = manager.getSessionId();
-		await manager.loadHistory(error.message);
-		if (signal?.aborted || this.#host.sessionManager !== manager || manager.getSessionId() !== sessionId) {
-			throw new CompactionCancelledError(undefined, { cause: signal?.reason });
-		}
-		return append();
+		// A compaction cancelled or a session replaced during the read appends nothing, as a full open would not.
+		const id = await answerHistoryFenceAsync(error, async () => {
+			await manager.loadHistory(error.message);
+			if (signal?.aborted || this.#host.sessionManager !== manager || manager.getSessionId() !== sessionId) {
+				return undefined;
+			}
+			return append();
+		});
+		if (id === undefined) throw new CompactionCancelledError(undefined, { cause: signal?.reason });
+		return id;
 	}
 
 	/**
@@ -1751,7 +1810,7 @@ export class SessionMaintenance {
 		methodOffset = 0,
 		retryController?: AbortController,
 		onCommitted?: () => void,
-		visibleOnly: boolean | undefined = this.#visibleCompactionRequiredNow(),
+		visibleOnly: boolean | SessionHistoryNotLoadedError = this.#visibleCompactionRequiredNow(),
 	): Promise<CompactionResult> {
 		const ownsCompactionController = retryController === undefined;
 		if (
@@ -1824,7 +1883,9 @@ export class SessionMaintenance {
 		try {
 			// A read at the call that met the fence is answered here, before the abort below can clear an unaccepted
 			// replacement.
-			visibleOnly ??= await this.#requiresVisibleCompactionAfterHistory();
+			if (visibleOnly instanceof SessionHistoryNotLoadedError) {
+				visibleOnly = await this.#requiresVisibleCompactionAfterHistory();
+			}
 			if (ownsCompactionController) {
 				// A manual compaction aborts the live turn, tool loop included. Without a
 				// resume the agent sits idle on a half-finished loop (an autoresearch run,
@@ -2869,7 +2930,7 @@ export class SessionMaintenance {
 		// The method and the armed run's check follow the visible-only requirement. A start cannot wait to read the
 		// entries before the cut where that read needs them: the threshold pass decides then, reading them.
 		const visibleOnly = this.#visibleCompactionRequiredNow();
-		if (visibleOnly === undefined) return;
+		if (typeof visibleOnly !== "boolean") return;
 		const methodSettings = this.#resolveCompactionSettings(visibleOnly);
 		const current = this.#speculation;
 		if (current) {
@@ -2981,7 +3042,7 @@ export class SessionMaintenance {
 		// A deferral cannot wait to read the entries before the cut where the visible-only requirement's read needs
 		// them: the blocking pass decides then, reading them.
 		const visibleOnly = this.#visibleCompactionRequiredNow();
-		if (visibleOnly === undefined) return false;
+		if (typeof visibleOnly !== "boolean") return false;
 		const methodSettings = this.#resolveCompactionSettings(visibleOnly);
 		const method = resolveSpeculationMethod(model, methodSettings, {
 			skipRemote: this.#nativeSpeculationFailed(model),
@@ -3104,6 +3165,23 @@ export class SessionMaintenance {
 	}
 
 	/**
+	 * {@link #checkArmedSpeculation}. A fence the check meets stays pending until a later check tells, which answers
+	 * every fence met before it: a caller that keeps the armed run on the fence leaves the decision to the threshold
+	 * pass's claim, which reads the entries before the cut ({@link #claimArmedSpeculationAfterHistory}).
+	 */
+	#armedSpeculationValid(
+		armed: ArmedSpeculation,
+		settings: CompactionSettings,
+		triggerContextTokens?: number,
+		pendingContextTokens?: number,
+	): boolean | SessionHistoryNotLoadedError {
+		const valid = this.#checkArmedSpeculation(armed, settings, triggerContextTokens, pendingContextTokens);
+		if (typeof valid === "boolean") this.#armedChecks.answer();
+		else this.#armedChecks.defer(valid);
+		return valid;
+	}
+
+	/**
 	 * An armed result is committable only when the branch prefix it summarized
 	 * is still intact: its snapshot leaf is on the active path with no later
 	 * compaction or reset boundary, and any provider-native replay payload is
@@ -3111,15 +3189,15 @@ export class SessionMaintenance {
 	 *
 	 * When the branch has grown past the snapshot leaf, the speculation is only
 	 * valid if applying it would still create sufficient headroom under the
-	 * recovery band without net context expansion. Undefined where the projection needs the entries before the cut,
-	 * which this check cannot wait to read: it cannot tell.
+	 * recovery band without net context expansion. The fence the projection met where it needs the entries before the
+	 * cut, which this check cannot wait to read: it cannot tell.
 	 */
-	#armedSpeculationValid(
+	#checkArmedSpeculation(
 		armed: ArmedSpeculation,
 		settings: CompactionSettings,
 		triggerContextTokens?: number,
 		pendingContextTokens?: number,
-	): boolean | undefined {
+	): boolean | SessionHistoryNotLoadedError {
 		const model = this.#model;
 		if (!model) return false;
 		if (
@@ -3155,10 +3233,7 @@ export class SessionMaintenance {
 						: undefined),
 			});
 		} catch (error) {
-			if (error instanceof SessionHistoryNotLoadedError) {
-				markHistoryFailureReported(error);
-				return undefined;
-			}
+			if (error instanceof SessionHistoryNotLoadedError) return error;
 			throw error;
 		}
 		const branchCurrentTokens = this.#projectCurrentBranchContextTokens(branch);
@@ -3236,7 +3311,7 @@ export class SessionMaintenance {
 		if (settings.asyncEnabled === false) return undefined;
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return undefined;
 		const valid = this.#armedSpeculationValid(run.armed, settings, triggerContextTokens, pendingContextTokens);
-		if (valid === undefined) {
+		if (valid instanceof SessionHistoryNotLoadedError) {
 			return this.#claimArmedSpeculationAfterHistory(
 				run.armed,
 				settings,
@@ -3260,20 +3335,25 @@ export class SessionMaintenance {
 		const controller = new AbortController();
 		this.#armedClaimAbortController = controller;
 		try {
+			this.#armedChecks.read();
 			await manager.loadHistory(ARMED_SPECULATION_CHECK);
+		} catch (error) {
+			this.#armedChecks.fail(error);
+			throw error;
 		} finally {
 			if (this.#armedClaimAbortController === controller) this.#armedClaimAbortController = undefined;
 		}
 		if (controller.signal.aborted || this.#host.sessionManager !== manager || manager.getSessionId() !== sessionId) {
+			// The pass applies nothing, as a full open's aborted pass would not.
+			this.#armedChecks.answer();
 			logger.debug("Armed speculative compaction dropped: the pass was aborted while it read the history", {
 				method: armed.method,
 				snapshotLeafId: armed.snapshotLeafId,
 			});
 			return "aborted";
 		}
-		return this.#armedSpeculationValid(armed, settings, triggerContextTokens, pendingContextTokens)
-			? armed
-			: this.#discardArmedSpeculation(armed);
+		const valid = this.#armedSpeculationValid(armed, settings, triggerContextTokens, pendingContextTokens);
+		return valid === true ? armed : this.#discardArmedSpeculation(armed);
 	}
 
 	#discardArmedSpeculation(armed: ArmedSpeculation): undefined {

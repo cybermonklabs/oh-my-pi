@@ -156,8 +156,9 @@ import {
 } from "./session-reducers";
 import type { SessionManager, SessionReducerBranchSnapshot } from "./session-manager";
 import {
+	answerHistoryFence,
+	answerHistoryFenceAsync,
 	isHistoryGuardFailure,
-	markHistoryFailureReported,
 	SessionHistoryNotLoadedError,
 } from "./session-history-error";
 import {
@@ -2012,7 +2013,11 @@ interface RestoredTranscript {
 export const DEFERRED_PROMPT_RECALL_PAST_BOUND = "a deferred prompt restore's frozen recall from before the cut";
 
 /** Only the frozen recall read may request the deferred restore's planned whole read. */
-class FrozenPromptRecallPastBound extends Error {}
+class FrozenPromptRecallPastBound extends Error {
+	constructor(readonly fence: SessionHistoryNotLoadedError) {
+		super(fence.message, { cause: fence });
+	}
+}
 
 /** Open-time decisions retained without reading a pre-cut prompt body. */
 interface PromptRestoreInputs {
@@ -2048,6 +2053,8 @@ interface PromptApplyPlan {
 	readonly commits: PendingPromptCommit[];
 	restored: boolean;
 	signature?: string;
+	/** The fence the restore at construction met, which this plan's restore answers once it decides. */
+	readonly fence?: SessionHistoryNotLoadedError;
 }
 
 /**
@@ -4508,12 +4515,12 @@ export class SessionTools {
 			if (!(error instanceof SessionHistoryNotLoadedError) || !error.pastBound || !digest) throw error;
 			const restore = this.#restoreInputs(digest);
 			if (!restore) throw error;
-			markHistoryFailureReported(error);
 			this.#promptApplyPlan = {
 				sessionId: this.#host.sessionManager.getSessionId(),
 				restore,
 				commits: [],
 				restored: false,
+				fence: error,
 			};
 		}
 	}
@@ -4629,11 +4636,16 @@ export class SessionTools {
 						});
 					}
 					let decline: StoredPromptDeclineReason | undefined;
+					const { fence } = plan;
 					try {
-						decline = this.#restoreTranscriptPrompt(plan.restore, stored);
+						const restore = plan.restore;
+						decline = fence
+							? answerHistoryFence(fence, () => this.#restoreTranscriptPrompt(restore, stored))
+							: this.#restoreTranscriptPrompt(restore, stored);
 					} catch (error) {
 						if (!(error instanceof FrozenPromptRecallPastBound)) throw error;
-						const recallState = await this.#readOpenRecallState(plan.restore, label);
+						const fences = fence ? [error.fence, fence] : [error.fence];
+						const recallState = await this.#readOpenRecallState(plan.restore, label, fences);
 						if (this.#promptApplyPlan !== plan) return;
 						decline = this.#restoreTranscriptPrompt({ ...plan.restore, recallState }, stored);
 					}
@@ -4659,20 +4671,32 @@ export class SessionTools {
 		}
 	}
 
-	/** Read failure declines this restore, not the stored-prompt range read, whose failure still leaves apply pending. */
-	async #readOpenRecallState(inputs: PromptRestoreInputs, label: string): Promise<RecallState | undefined> {
+	/**
+	 * The recall state read in full for a deferred restore, which answers `fences`, the reads that asked for it. Read
+	 * failure declines this restore, not the stored-prompt range read, whose failure still leaves apply pending; the
+	 * fences then stay for the ledger.
+	 */
+	async #readOpenRecallState(
+		inputs: PromptRestoreInputs,
+		label: string,
+		fences: readonly SessionHistoryNotLoadedError[],
+	): Promise<RecallState | undefined> {
+		const read = fences.reduce<() => Promise<RecallState | undefined>>(
+			(answer, fence) => () => answerHistoryFenceAsync(fence, answer),
+			() =>
+				this.#host.sessionManager.readReducerBranchFallback(
+					recallStateReader,
+					{ scope: undefined },
+					inputs.branch,
+					inputs.now,
+					pastReducerBound(recallReducer, DEFERRED_PROMPT_RECALL_PAST_BOUND),
+					label,
+				),
+		);
 		try {
-			return await this.#host.sessionManager.readReducerBranchFallback(
-				recallStateReader,
-				{ scope: undefined },
-				inputs.branch,
-				inputs.now,
-				pastReducerBound(recallReducer, DEFERRED_PROMPT_RECALL_PAST_BOUND),
-				label,
-			);
+			return await read();
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			markHistoryFailureReported(error);
 			logger.warn("Stored prompt restore recall transcript unavailable", {
 				reason: "recall-unreadable",
 				label,
@@ -5038,8 +5062,7 @@ export class SessionTools {
 			return recallReducer.read(inputs.recallState, inputs.now, query).recorded[0] === true;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || !error.pastBound) throw error;
-			markHistoryFailureReported(error);
-			throw new FrozenPromptRecallPastBound(error.message, { cause: error });
+			throw new FrozenPromptRecallPastBound(error);
 		}
 	}
 

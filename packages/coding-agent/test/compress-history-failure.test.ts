@@ -85,6 +85,7 @@ describe("omp compress and a history-guard failure", () => {
 		expect(result.files).toEqual([{ path: target, status: "failed", rounds: 0, error: error.message }]);
 		expect(result.exitCode).toBe(1);
 		expect(lines.filter(line => line.includes(error.message))).toHaveLength(1);
-		expect(sink.reports).toEqual([]);
+		// The session closes before compress prints the file's result, so its close reports the failure as well.
+		expect(sink.reports).toEqual([{ work: expect.any(String), error }]);
 	});
 });

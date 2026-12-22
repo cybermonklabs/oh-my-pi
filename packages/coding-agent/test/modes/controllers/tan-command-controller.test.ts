@@ -21,6 +21,11 @@ import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { plainTurnAbortReason, turnAbortKind } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import {
+	HistoryGuardRevokedError,
+	isHistoryFailureReported,
+	SessionHistoryNotLoadedError,
+} from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { defaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -519,6 +524,46 @@ describe("TanCommandController", () => {
 			}),
 		);
 	});
+
+	// If this regresses, the history failure the clone's abort meets when the job is cancelled reaches no one: nothing
+	// awaits that abort.
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"shows %p the clone's abort meets when the background job signal aborts",
+		async GuardError => {
+			const failure = new GuardError("persist the tan clone's abort");
+			const harness = createContext({ agentId: MAIN_AGENT_ID });
+			vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
+			const promptStarted = Promise.withResolvers<void>();
+			const abortAsked = Promise.withResolvers<void>();
+			const { clone } = createCloneStub({
+				prompt: async () => {
+					promptStarted.resolve();
+					await abortAsked.promise;
+				},
+				abort: () => {
+					abortAsked.resolve();
+					return Promise.reject(failure);
+				},
+			});
+			vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
+				session: clone,
+			} as unknown as CreateAgentSessionResult);
+			const controller = new TanCommandController(harness.ctx);
+			await controller.start("follow the tangent");
+			const run = harness.capturedRun;
+			if (!run) throw new Error("run function was not captured");
+			const abortController = new AbortController();
+
+			const result = run({ jobId: "job-123", signal: abortController.signal, reportProgress: async () => {} });
+			await promptStarted.promise;
+			abortController.abort();
+			await result.catch(() => {});
+			await Promise.resolve();
+
+			expect(harness.ctx.showError).toHaveBeenCalledWith(`Aborting the /tan clone failed: ${failure.message}`);
+			expect(isHistoryFailureReported(failure)).toBe(true);
+		},
+	);
 
 	it("parents the tan clone to the spawning agent, not to the clone itself", async () => {
 		const harness = createContext({ agentId: "FocusedParent" });

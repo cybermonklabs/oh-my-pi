@@ -11,6 +11,7 @@ import type { EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agen
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { IdleMaintenance, type IdleMaintenanceSession } from "@oh-my-pi/pi-coding-agent/session/idle-maintenance";
 import {
+	deliverHistoryFailure,
 	HistoryGuardRevokedError,
 	isHistoryFailureReported,
 	SessionHistoryNotLoadedError,
@@ -409,6 +410,30 @@ describe("idle maintenance history failures", () => {
 				idle.maintenance.dispose();
 			}
 		});
+
+		// If this regresses, a failure a route already delivered is sent to the sink again once the owner has ended.
+		it.each(failures)(
+			"does not send %s from the idle recap again once a route delivered it",
+			async (_name, failure) => {
+				const error = failure();
+				deliverHistoryFailure(error, () => true);
+				const turn = Promise.withResolvers<EphemeralTurnResult>();
+				const idle = idleOver({ runEphemeralTurn: () => turn.promise }, recapSettings);
+				const orphaned = orphanedFailures();
+				try {
+					await settle();
+					vi.advanceTimersByTime(1_000);
+					await settle();
+					end(idle.maintenance, idle.session);
+					turn.reject(error);
+					await settle();
+					expect({ notices: idle.notices, orphaned: orphaned.reports }).toEqual({ notices: [], orphaned: [] });
+				} finally {
+					orphaned.restore();
+					idle.maintenance.dispose();
+				}
+			},
+		);
 	});
 
 	// If this regresses, a recap that disposal cancelled is reported as a failure.

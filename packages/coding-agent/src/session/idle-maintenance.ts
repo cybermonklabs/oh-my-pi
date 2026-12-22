@@ -26,6 +26,7 @@ import {
 } from "./context-settings";
 import {
 	type HistoryGuardFailure,
+	isHistoryFailureReported,
 	isHistoryGuardFailure,
 	reportOrphanedHistoryFailure,
 } from "./session-history-error";
@@ -384,7 +385,7 @@ export class IdleMaintenance {
 
 	#reportHistoryFailure(work: string, error: HistoryGuardFailure): void {
 		if (this.#disposed || this.#session.isDisposed) {
-			reportOrphanedHistoryFailure(work, error);
+			if (!isHistoryFailureReported(error)) reportOrphanedHistoryFailure(work, error);
 			return;
 		}
 		this.#session.emitNotice("error", `${work} failed: ${error.message}`, "session", error);

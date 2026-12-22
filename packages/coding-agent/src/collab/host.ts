@@ -29,8 +29,8 @@ import { CONTEXT_NOTES_ENTRY_TYPE } from "../session/context-notes";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
 import {
+	deliverHistoryFailure,
 	isHistoryGuardFailure,
-	markHistoryFailureReported,
 	reportOrphanedHistoryFailure,
 } from "../session/session-history-error";
 import { readSessionTextFrom } from "../session/session-storage";
@@ -798,14 +798,15 @@ export class CollabHost {
 	/**
 	 * Outbound path for frame objects; stop() deliberately bypasses it for the
 	 * final goodbye. Pre-serialized broadcasts gate on {@link #broadcastAllowed},
-	 * which applies the same liveness/session checks.
+	 * which applies the same liveness/session checks. Answers whether a socket
+	 * took the frame.
 	 */
-	#send(frame: CollabFrame, toPeer = 0): void {
+	#send(frame: CollabFrame, toPeer = 0): boolean {
 		// Ending an existing dialog contains only its old-room request ID, never
 		// current-session data. Do not strand guests if it settles during a
 		// provisional /resume that later rolls back. All other traffic stays gated.
-		if (this.ending || (!this.#sessionStillCurrent() && frame.t !== "ui-request-end")) return;
-		this.#socket?.send(frame, toPeer);
+		if (this.ending || (!this.#sessionStillCurrent() && frame.t !== "ui-request-end")) return false;
+		return this.#socket?.send(frame, toPeer) ?? false;
 	}
 
 	/**
@@ -1240,12 +1241,10 @@ export class CollabHost {
 			.catch(err => {
 				logger.warn("collab guest abort failed", { error: String(err) });
 				if (!isHistoryGuardFailure(err)) return;
-				if (this.#guestTrafficAllowed()) {
-					this.#send({ t: "error", message: `abort failed: ${err.message}` }, fromPeer);
-					markHistoryFailureReported(err);
-				} else {
-					reportOrphanedHistoryFailure("Collab guest abort", err);
-				}
+				const sent = deliverHistoryFailure(err, () =>
+					this.#send({ t: "error", message: `abort failed: ${err.message}` }, fromPeer),
+				);
+				if (!sent) reportOrphanedHistoryFailure("Collab guest abort", err);
 			});
 	}
 

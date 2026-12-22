@@ -14,7 +14,7 @@ import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionEntry, SessionMessageEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
-import { markHistoryFailureReported, SessionHistoryNotLoadedError } from "../session/session-history-error";
+import { answerHistoryFenceAsync, SessionHistoryNotLoadedError } from "../session/session-history-error";
 import { SessionReducerWindowCache } from "../session/session-reducers";
 import type { BasePromptRebuildOptions } from "../session/session-tools";
 import { resolveEditMode } from "../utils/edit-mode";
@@ -72,6 +72,9 @@ import { type DrainResult, HindsightOutbox, type RetainInput } from "./outbox";
 
 /** `notice` source of Hindsight recall/retain failures; print mode writes these to stderr. */
 export const HINDSIGHT_NOTICE_SOURCE = "Hindsight";
+
+/** The reason a full-session retain's read of every message counts under, where the record could not answer it. */
+const HINDSIGHT_WHOLE_RETAIN_READ = "read every message for a Hindsight full-session retain past the record's bound";
 
 /** Error text for a failure notice: it can carry server response text, so strip terminal controls and bound it. */
 function noticeErrorText(errorText: string): string {
@@ -765,6 +768,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		// Taken in the same tick as the full read's own snapshot of the manager's entries below, before it awaits.
 		const source = this.#retainSource(sessionManager);
 		const generation = this.#retentionGeneration;
+		let fence: SessionHistoryNotLoadedError | undefined;
 		try {
 			const read = sessionManager.readReducer(memoryTranscriptReducer, {
 				residentTail: { from: this.#retainedEntries?.lastOrder, id: this.#retainedEntries?.lastId },
@@ -775,34 +779,37 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			if (start > 0) return this.#retainFrom(source, entries, from, start, forced, read.userTurns, true);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			markHistoryFailureReported(error);
+			fence = error;
 		}
-		const ownership = { headerId: sessionManager.getHeader()?.id, sessionFile: sessionManager.getSessionFile() };
-		const full = await sessionManager.readFullRetentionMessages();
-		const messages = extractMessagesFrom(full.messages, 0);
-		const userTurns = messages.filter(message => message.role === "user").length;
-		if (
-			generation !== this.#retentionGeneration ||
-			!this.#ownsSession(sessionManager, ownership) ||
-			messages.length === 0 ||
-			(!forced && userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns)
-		)
-			return undefined;
-		const tail = full.residentTail;
-		const lastIndex = tail.length - 1;
-		const covers: RetainedEntries = {
-			...source,
-			lastId: tail[lastIndex]!.id,
-			lastOrder: full.residentFrom + lastIndex,
-			versionEntries: weakMessageEntries(tail, 0),
-			versions: full.residentVersions,
+		const retainWhole = async (): Promise<PendingRetain | undefined> => {
+			const ownership = { headerId: sessionManager.getHeader()?.id, sessionFile: sessionManager.getSessionFile() };
+			const full = await sessionManager.readFullRetentionMessages(fence && HINDSIGHT_WHOLE_RETAIN_READ);
+			const messages = extractMessagesFrom(full.messages, 0);
+			const userTurns = messages.filter(message => message.role === "user").length;
+			if (
+				generation !== this.#retentionGeneration ||
+				!this.#ownsSession(sessionManager, ownership) ||
+				messages.length === 0 ||
+				(!forced && userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns)
+			)
+				return undefined;
+			const tail = full.residentTail;
+			const lastIndex = tail.length - 1;
+			const covers: RetainedEntries = {
+				...source,
+				lastId: tail[lastIndex]!.id,
+				lastOrder: full.residentFrom + lastIndex,
+				versionEntries: weakMessageEntries(tail, 0),
+				versions: full.residentVersions,
+			};
+			this.#resetRetentionCache();
+			return {
+				retain: () => this.#retainEntryMessages(covers, messages, forced, generation),
+				messages: messages.length,
+				userTurns,
+			};
 		};
-		this.#resetRetentionCache();
-		return {
-			retain: () => this.#retainEntryMessages(covers, messages, forced, generation),
-			messages: messages.length,
-			userTurns,
-		};
+		return fence ? answerHistoryFenceAsync(fence, retainWhole) : retainWhole();
 	}
 
 	/** The session and its read and body revisions: what the transcript cache validates against. */
@@ -942,7 +949,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			if (userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns) return;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			markHistoryFailureReported(error);
+			// The reducer window reads the turns before the cut, as a full open counts them.
+			userTurns = await answerHistoryFenceAsync(error, async () => {
+				const read = await readMemoryTranscript(sessionManager, { recallTurns: 0, metadataOnly: true });
+				return read.userTurns;
+			});
+			if (userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns) return;
 		}
 		if (this.config.retainMode === "last-turn") {
 			await this.#retainSinceMarker(false);
@@ -1895,9 +1907,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			persisted = manager.readReducer(recallReducer, { scope }).persisted;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			markHistoryFailureReported(error);
-			if (!(await this.#loadRecallHistory(manager, recallReducer))) return undefined;
-			persisted = manager.readReducer(recallReducer, { scope }).persisted;
+			const read = await this.#readRecallHistory(manager, error, recallReducer, () =>
+				manager.readReducer(recallReducer, { scope }),
+			);
+			if (!read) return undefined;
+			persisted = read.persisted;
 		}
 		if (persisted !== undefined) {
 			const { text } = persisted;
@@ -1918,9 +1932,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				history = (await readMemoryTranscript(manager, recallTurns)).recallMessages!;
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-				markHistoryFailureReported(error);
-				if (!(await this.#loadRecallHistory(manager, memoryTranscriptReducer))) return undefined;
-				history = (await readMemoryTranscript(manager, recallTurns)).recallMessages!;
+				const read = await this.#readRecallHistory(manager, error, memoryTranscriptReducer, () =>
+					readMemoryTranscript(manager, recallTurns),
+				);
+				if (!read) return undefined;
+				history = read.recallMessages!;
 			}
 		}
 		const queryMessages = [...history, { role: "user" as const, content: latestPrompt }];
@@ -1937,14 +1953,25 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/**
-	 * Loads the entries before a partial resume's cut for a first-turn recall whose read of `reducer` met the history
-	 * fence, so the recall reads them as a full open does. False where they cannot be read: the recall fails, reported.
+	 * Answers `fence`, which a first-turn recall's read of `reducer` met: loads the entries before a partial resume's cut,
+	 * counted under the recall's refusal, and reads again with `read`, so the recall reads them as a full open does.
+	 * Undefined where they cannot be read: the recall fails, reported, and the fence stays for the ledger.
 	 */
-	async #loadRecallHistory(manager: SessionManager, reducer: { readonly id: string }): Promise<boolean> {
+	async #readRecallHistory<T>(
+		manager: SessionManager,
+		fence: SessionHistoryNotLoadedError,
+		reducer: { readonly id: string },
+		read: () => T | Promise<T>,
+	): Promise<T | undefined> {
+		let loaded = false;
 		try {
-			await manager.loadHistory(firstTurnRecallPastBound("Hindsight", reducer).message);
-			return true;
+			return await answerHistoryFenceAsync(fence, async () => {
+				await manager.loadHistory(firstTurnRecallPastBound("Hindsight", reducer).message);
+				loaded = true;
+				return read();
+			});
 		} catch (error) {
+			if (loaded) throw error;
 			const errorText = error instanceof Error ? error.message : String(error);
 			logger.warn("Hindsight: recall failed to read the session's older entries", {
 				bankId: this.bankId,
@@ -1955,7 +1982,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				`Memory recall failed to read the session's older entries: ${noticeErrorText(errorText)}`,
 				HINDSIGHT_NOTICE_SOURCE,
 			);
-			return false;
+			return undefined;
 		}
 	}
 

@@ -100,8 +100,8 @@ export type AgentSessionEvent =
 			message: string;
 			source?: string;
 			/**
-			 * The error the notice reports, non-enumerable so no frame or JSON line carries it. A host that delivers the
-			 * notice marks a history-guard failure here reported (`markHistoryFailureReported`).
+			 * The error the notice reports, non-enumerable so no frame or JSON line carries it. A host that shows the
+			 * notice delivers a history-guard failure here (`deliverHistoryFailure`).
 			 */
 			readonly cause?: unknown;
 	  }

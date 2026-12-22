@@ -28,6 +28,7 @@ import type { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionDisposeOptions } from "../../src/session/agent-session-types";
 import { SessionManager } from "../../src/session/session-manager";
 import {
+	deliverHistoryFailure,
 	HistoryGuardRevokedError,
 	isHistoryFailureReported,
 	SessionHistoryNotLoadedError,
@@ -275,6 +276,11 @@ describe("native security coordinator", () => {
 			const bundle = await (await storeFactory()).getBundle(started.scanId);
 			expect(bundle?.scan).toMatchObject({ status: "failed", error: failure.message });
 			expect(bundle?.findings).toHaveLength(1);
+			// The published output directory agrees with the store: its manifest no longer says completed.
+			const manifest = JSON.parse(await Bun.file(path.join(plan.output.root, "scan.json")).text()) as {
+				status?: string;
+			};
+			expect(manifest.status).toBe("failed");
 			const restarted = new SecurityCoordinator(
 				{ cwd: repositoryRoot, settings, authStorage, modelRegistry, activeModel: mock.model },
 				{ openStore: storeFactory, gitAdapter },
@@ -631,6 +637,30 @@ describe("native security coordinator", () => {
 					phase: "cancelled",
 					error: "Security scan cancelled",
 				});
+			} finally {
+				orphaned.restore();
+			}
+		},
+	);
+
+	// If this regresses, an abort failure a route already delivered is sent to the sink a second time.
+	test.each(guardFailures)(
+		"does not send %s from an abort that settles after its scan ended again once a route delivered it",
+		async (_name, Failure) => {
+			const failure = new Failure("persist the security scan's abort");
+			deliverHistoryFailure(failure, () => true);
+			const abortEnd = Promise.withResolvers<void>();
+			const { coordinator, startAndCancel } = abortableCoordinator(turn => {
+				turn.resolve(false);
+				return abortEnd.promise;
+			});
+			const orphaned = orphanedFailures();
+			try {
+				const started = await startAndCancel();
+				expect(await coordinator.wait(started.operationId)).toMatchObject({ phase: "cancelled" });
+				abortEnd.reject(failure);
+				await abortEnd.promise.catch(() => undefined);
+				expect(orphaned.reports).toEqual([]);
 			} finally {
 				orphaned.restore();
 			}

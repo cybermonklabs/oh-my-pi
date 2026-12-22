@@ -225,11 +225,12 @@ import {
 	sessionReducersDigest,
 } from "./session-reducers";
 import {
+	answerHistoryFence,
+	answerHistoryFenceAsync,
 	type HistoryGuardFailure,
 	HistoryFailureLedger,
 	HistoryGuardRevokedError,
 	isHistoryGuardFailure,
-	markHistoryFailureReported,
 	SessionHistoryNotLoadedError,
 } from "./session-history-error";
 import "./core-reducers";
@@ -6817,7 +6818,7 @@ export class SessionManager {
 
 	#recordHistoryFailure(where: string, error: HistoryGuardFailure): void {
 		this.#historyFailures.record(`Session ${this.#sessionId}: ${where}`, error);
-		if (this.#historyFailuresOwnerEnded) this.#historyFailures.flushSettled();
+		if (this.#historyFailuresOwnerEnded) this.#historyFailures.flushSettled(true);
 	}
 
 	/** A {@link SessionHistoryNotLoadedError} for `operation` a read of the stored history throws, recorded first. */
@@ -6837,6 +6838,17 @@ export class SessionManager {
 	}
 
 	/**
+	 * A {@link SessionHistoryNotLoadedError} for `operation` that a reader outside this manager meets where the entries
+	 * this manager holds cannot answer it (the held branch stops at the cut), recorded as one the manager throws is: one
+	 * that nothing answers or delivers reaches the process's sink.
+	 */
+	heldHistoryNotLoaded(operation: string): SessionHistoryNotLoadedError {
+		const error = new SessionHistoryNotLoadedError(operation);
+		this.#recordHistoryFailure("a read past the held entries", error);
+		return error;
+	}
+
+	/**
 	 * At the end of a turn: one macrotask from now, sends each guard failure this manager threw so far that no route
 	 * delivered to the process's sink ({@link HistoryFailureLedger.flushSettled}), and forgets them.
 	 */
@@ -6847,6 +6859,59 @@ export class SessionManager {
 	/** Sends each guard failure this manager threw that no route delivered to the process's sink now, and forgets all. */
 	flushHistoryFailures(): void {
 		this.#historyFailures.flush();
+	}
+
+	/** Drops `error` from this manager's ledger where it is a guard failure: an extension's catch owns it now. */
+	#releaseHistoryFailure(error: unknown): void {
+		if (isHistoryGuardFailure(error)) this.#historyFailures.release(error);
+	}
+
+	#extensionView: SessionManager | undefined;
+
+	/**
+	 * This manager as an extension sees it, one view per manager. Every member is this manager's own, read and called
+	 * on it. A history-guard failure that a member call throws, that a promise it answers rejects with, or that a
+	 * property read throws leaves this manager's ledger as it reaches the extension: the extension's own catch owns it.
+	 * `loadHistory`'s failures stay recorded: they are the load's own reads, which are core reads.
+	 */
+	extensionView(): SessionManager {
+		if (this.#extensionView) return this.#extensionView;
+		const release = (error: unknown): never => {
+			this.#releaseHistoryFailure(error);
+			throw error;
+		};
+		const wrappers = new Map<PropertyKey, { member: (...args: unknown[]) => unknown; wrapper: unknown }>();
+		const view = new Proxy(this, {
+			get: (target, prop) => {
+				let value: unknown;
+				try {
+					value = Reflect.get(target, prop, target);
+				} catch (error) {
+					return release(error);
+				}
+				// `constructor` is the class, whose statics (the history counters) an extension reads.
+				if (typeof value !== "function" || prop === "constructor") return value;
+				const member = value as (...args: unknown[]) => unknown;
+				const cached = wrappers.get(prop);
+				if (cached?.member === member) return cached.wrapper;
+				const core = prop === "loadHistory";
+				const wrapper = (...args: unknown[]): unknown => {
+					let result: unknown;
+					try {
+						result = Reflect.apply(member, target, args);
+					} catch (error) {
+						if (core) throw error;
+						return release(error);
+					}
+					return !core && result instanceof Promise ? result.then(undefined, release) : result;
+				};
+				wrappers.set(prop, { member, wrapper });
+				return wrapper;
+			},
+			set: (target, prop, value) => Reflect.set(target, prop, value, target),
+		});
+		this.#extensionView = view;
+		return view;
 	}
 
 	/**
@@ -8046,9 +8111,10 @@ export class SessionManager {
 			return runGuarded(read, this.#recordRevokedGuard);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw error;
-			markHistoryFailureReported(error);
-			await this.loadHistory(error.message);
-			return runGuarded(read, this.#recordRevokedGuard);
+			return answerHistoryFenceAsync(error, async () => {
+				await this.loadHistory(error.message);
+				return runGuarded(read, this.#recordRevokedGuard);
+			});
 		}
 	}
 
@@ -8058,20 +8124,21 @@ export class SessionManager {
 	 * whose fence the next read meets: that session's entries are read the same way.
 	 */
 	async withHistoryAsync<T>(read: (guard: HistoryGuard) => Promise<T>): Promise<T> {
-		for (;;) {
-			const guard = new HistoryGuard(this.#recordRevokedGuard);
-			let failure: unknown;
-			try {
-				return await read(guard);
-			} catch (error) {
-				failure = error;
-			} finally {
-				guard.end();
-			}
-			if (!(failure instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw failure;
-			markHistoryFailureReported(failure);
-			await this.loadHistory(failure.message);
+		const guard = new HistoryGuard(this.#recordRevokedGuard);
+		let failure: unknown;
+		try {
+			return await read(guard);
+		} catch (error) {
+			failure = error;
+		} finally {
+			guard.end();
 		}
+		if (!(failure instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw failure;
+		const fence = failure;
+		return answerHistoryFenceAsync(fence, async () => {
+			await this.loadHistory(fence.message);
+			return this.withHistoryAsync(read);
+		});
 	}
 
 	/**
@@ -8089,8 +8156,10 @@ export class SessionManager {
 			reason = runGuarded(prepare, this.#recordRevokedGuard);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw error;
-			markHistoryFailureReported(error);
-			reason = error.message;
+			return answerHistoryFenceAsync(error, async () => {
+				await this.loadHistory(error.message);
+				return runGuarded(write, this.#recordRevokedGuard);
+			});
 		}
 		if (reason !== undefined && !this.isHistoryLoaded()) await this.loadHistory(reason);
 		return runGuarded(write, this.#recordRevokedGuard);
@@ -10658,17 +10727,18 @@ export class SessionManager {
 			plan = planOf(state, query);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			markHistoryFailureReported(error);
-			return this.#memoryReducerFallback(
-				reducer,
-				query,
-				history,
-				structuredCloneDeep(this.#entries),
-				this.#index.leafId(),
-				now,
-				error,
-				cache,
-				operation,
+			return answerHistoryFenceAsync(error, () =>
+				this.#memoryReducerFallback(
+					reducer,
+					query,
+					history,
+					structuredCloneDeep(this.#entries),
+					this.#index.leafId(),
+					now,
+					error,
+					cache,
+					operation,
+				),
 			);
 		}
 		const bodies = new Map<string, SessionEntry>();
@@ -10685,17 +10755,18 @@ export class SessionManager {
 				return reducer.read(state, now, query, read, this.#streamEntries);
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-				markHistoryFailureReported(error);
-				return this.#memoryReducerFallback(
-					reducer,
-					query,
-					history,
-					structuredCloneDeep(this.#entries),
-					this.#index.leafId(),
-					now,
-					error,
-					cache,
-					operation,
+				return answerHistoryFenceAsync(error, () =>
+					this.#memoryReducerFallback(
+						reducer,
+						query,
+						history,
+						structuredCloneDeep(this.#entries),
+						this.#index.leafId(),
+						now,
+						error,
+						cache,
+						operation,
+					),
 				);
 			}
 		}
@@ -10856,8 +10927,9 @@ export class SessionManager {
 			} catch (error) {
 				if (error instanceof ReducerStreamMismatch) return fallback(error);
 				if (error instanceof SessionHistoryNotLoadedError && !this.#storage.readChunks) {
-					markHistoryFailureReported(error);
-					return fallback({ kind: "capability", reason: "storage lacks a chunked read from an offset" });
+					return answerHistoryFenceAsync(error, () =>
+						fallback({ kind: "capability", reason: "storage lacks a chunked read from an offset" }),
+					);
 				}
 				throw error;
 			}
@@ -10886,8 +10958,7 @@ export class SessionManager {
 			return answer;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			markHistoryFailureReported(error);
-			return fallback(error);
+			return answerHistoryFenceAsync(error, () => fallback(error));
 		}
 	}
 
@@ -11334,7 +11405,6 @@ export class SessionManager {
 		operation: string,
 	): Promise<Answer> {
 		if (!refusal.pastBound) throw refusal;
-		markHistoryFailureReported(refusal);
 		const history = snapshot.history;
 		const current = () =>
 			snapshot.provenance === this.#journalProvenance &&
@@ -11345,25 +11415,23 @@ export class SessionManager {
 			throw this.#historyNotLoaded(`read a ${operation} transcript after its snapshot changed`);
 		}
 		if (!history) {
-			return fullReadSessionReducer(
-				reducer,
-				snapshot.tail,
-				activeBranch(snapshot.tail, snapshot.leafId),
-				now,
-				query,
+			return answerHistoryFence(refusal, () =>
+				fullReadSessionReducer(reducer, snapshot.tail, activeBranch(snapshot.tail, snapshot.leafId), now, query),
 			);
 		}
-		return this.#memoryReducerFallback(
-			reducer,
-			query,
-			history,
-			structuredCloneDeep(snapshot.tail),
-			snapshot.leafId,
-			now,
-			refusal,
-			undefined,
-			operation,
-			current,
+		return answerHistoryFenceAsync(refusal, () =>
+			this.#memoryReducerFallback(
+				reducer,
+				query,
+				history,
+				structuredCloneDeep(snapshot.tail),
+				snapshot.leafId,
+				now,
+				refusal,
+				undefined,
+				operation,
+				current,
+			),
 		);
 	}
 
@@ -11374,9 +11442,10 @@ export class SessionManager {
 	 * With the messages come the entries the manager holds (`residentTail`, from a partial open's cut on), the file
 	 * order of the first of them (`residentFrom`: the count of entries before the cut, which the history load checks)
 	 * and their messages' estimate versions (`messageVersions`), all taken before the read awaits, for the cache to
-	 * cover.
+	 * cover. A read of the entries before the cut counts in {@link SessionManager.historyFallbacks} under `reason`, when
+	 * the caller gives one.
 	 */
-	async readFullRetentionMessages(): Promise<{
+	async readFullRetentionMessages(reason?: string): Promise<{
 		messages: SessionEntry[];
 		residentTail: SessionEntry[];
 		residentFrom: number;
@@ -11389,6 +11458,7 @@ export class SessionManager {
 			const messages = residentTail.filter(entry => entry.type === "message");
 			return { messages, residentTail, residentFrom: 0, residentVersions };
 		}
+		if (reason) SessionManager.historyFallbacks[reason] = (SessionManager.historyFallbacks[reason] ?? 0) + 1;
 		const tail = structuredCloneDeep(residentTail);
 		return {
 			messages: (await this.#memoryOperationEntries(history, tail)).filter(entry => entry.type === "message"),
@@ -13944,10 +14014,8 @@ export class SessionManager {
 				header.id,
 			);
 		} catch (error) {
-			if (error instanceof SessionHistoryNotLoadedError) {
-				markHistoryFailureReported(error);
-				return undefined;
-			}
+			// The caller reads the whole file. No manager recorded this fold's fence, so nothing owes it a report.
+			if (error instanceof SessionHistoryNotLoadedError) return undefined;
 			throw error;
 		}
 		return {

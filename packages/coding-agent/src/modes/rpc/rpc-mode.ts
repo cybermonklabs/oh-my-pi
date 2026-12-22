@@ -1565,6 +1565,19 @@ export function registerRpcHistoryFailureSink(output: (frame: object) => void): 
 	});
 }
 
+/**
+ * Drains and closes `writer` once the earlier sink for orphaned guard failures is back
+ * ({@link registerRpcHistoryFailureSink}'s restore): the writer drops a frame written once it closes, so a failure a
+ * late flush sends after that would reach no one.
+ */
+export async function closeRpcOutput(
+	writer: Pick<RpcOutputWriter, "close">,
+	restoreHistoryFailureSink: () => void,
+): Promise<void> {
+	restoreHistoryFailureSink();
+	await writer.close();
+}
+
 /** The prompt/tool portion of get_state, after its stored prompt has been applied. */
 export async function readRpcPromptState(
 	session: AgentSession,
@@ -1627,8 +1640,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const stdout = process.platform === "win32" ? fs.createWriteStream("", { fd: 1, autoClose: false }) : process.stdout;
 	// The writer can fail before the bridge is constructed.
 	let dictationBridge: RpcDictationBridge | undefined = undefined;
+	// Set once the sink is registered below: a failed writer puts the earlier sink back.
+	let restoreHistoryFailureSink = (): void => {};
 	const outputWriter = new RpcOutputWriter(stdout, failure => {
 		logger.error("RPC output delivery failed", { error: String(failure) });
+		restoreHistoryFailureSink();
 		dictationBridge?.dispose();
 		// Through postmortem's cleanup, which gives back any session lease the dispose left (a subagent's). Stdout
 		// failed, so nothing waits for it to drain.
@@ -2024,7 +2040,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		promptResults.observe(event);
 		settleWatcher.observe(event);
 	});
-	registerRpcHistoryFailureSink(frame => output(frame));
+	restoreHistoryFailureSink = registerRpcHistoryFailureSink(frame => output(frame));
 
 	// Discriminates a store failure from any other dispose rejection below.
 	let persistenceFailure: Error | undefined;
@@ -2061,7 +2077,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		} catch (error) {
 			if (error instanceof SessionExclusiveStopError) {
 				// The stop line is on stderr already (the rejection waits for it), and the stop ends the process 1 too.
-				await outputWriter.close();
+				await closeRpcOutput(outputWriter, restoreHistoryFailureSink);
 				return postmortem.exitAfterCleanup(1);
 			}
 			// The latch holds the latest failure, which may not be the one the observer first heard.
@@ -2069,7 +2085,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!latched || error !== latched) throw error;
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
-			await outputWriter.close();
+			await closeRpcOutput(outputWriter, restoreHistoryFailureSink);
 			try {
 				if (!process.stderr.write(`${formatPersistenceDurabilityFailure(latched.message)}\n`)) {
 					const { promise, resolve } = Promise.withResolvers<void>();
@@ -2093,7 +2109,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 		// A failure that already reported and then recovered still leaves its notice
 		// queued here, so the success path drains the same queue before it exits.
-		await outputWriter.close();
+		await closeRpcOutput(outputWriter, restoreHistoryFailureSink);
 		// Through postmortem's cleanup, which gives back any session lease the dispose left (a subagent's).
 		return postmortem.exitAfterCleanup(0);
 	};

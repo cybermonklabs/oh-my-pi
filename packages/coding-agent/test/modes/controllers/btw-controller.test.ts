@@ -31,6 +31,7 @@ import {
 	type TUI,
 } from "@oh-my-pi/pi-tui";
 import type { NativeChild, NativeNode } from "@oh-my-pi/pi-tui/native/node";
+import { captureHistoryFailureSink } from "../../helpers/history-failure";
 
 const usage: Usage = {
 	input: 0,
@@ -321,6 +322,34 @@ describe("BtwController", () => {
 		await drainBtwRequest();
 		await controller.dispose();
 	});
+
+	// If this regresses, a side turn's history failure marked on a Tern panel whose sheet is put away counts as shown,
+	// so nobody sees it.
+	it.each([SessionHistoryNotLoadedError, HistoryGuardRevokedError])(
+		"in Tern sends %p of a side turn whose sheet is put away to the process sink",
+		async GuardError => {
+			const pending = Promise.withResolvers<RunEphemeralTurnResult>();
+			const ctx = makeCtx(makeFakeSession(() => pending.promise));
+			const showOverlay = vi.fn((_component: unknown) => ({ hide: vi.fn() }));
+			Object.assign(ctx.ui, { nativeRendering: true, showOverlay });
+			const controller = new BtwController(ctx);
+			await controller.start("Why?");
+			const sheet = showOverlay.mock.calls[0]?.[0];
+			if (!(sheet instanceof BtwHistoryPanel)) throw new Error("expected the BTW history sheet");
+			sheet.handleInput("\x1b");
+			const error = new GuardError("answer the side question");
+			const sink = captureHistoryFailureSink();
+			try {
+				pending.reject(error);
+				await pending.promise.catch(() => {});
+				await drainBtwRequest();
+				expect(sink.reports).toEqual([{ work: "/btw", error }]);
+			} finally {
+				sink.restore();
+				await controller.dispose();
+			}
+		},
+	);
 
 	it("opens history without a model request when invoked without a question", async () => {
 		const runEphemeralTurn = vi.fn(async () => ({

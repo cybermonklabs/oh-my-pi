@@ -51,7 +51,7 @@ import { openLocalFileInEditor } from "../local-file-editor";
 import { AgentRegistry } from "../../registry/agent-registry";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
-import { abortDetached, markHistoryFailureReported } from "../../session/session-history-error";
+import { abortDetached, deliverHistoryFailure, isHistoryGuardFailure } from "../../session/session-history-error";
 import { PINNED_HUD_TOGGLE_ID } from "../../task/output-manager";
 import { pickRecentFocusableAgentId } from "./session-focus-controller";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
@@ -1987,8 +1987,11 @@ export class InputController {
 	 * delivered; any other error is rethrown, as the action would throw it.
 	 */
 	#showHistoryFailure(error: unknown): void {
-		if (!markHistoryFailureReported(error)) throw error;
-		this.ctx.showError(error.message);
+		if (!isHistoryGuardFailure(error)) throw error;
+		deliverHistoryFailure(error, () => {
+			this.ctx.showError(error.message);
+			return true;
+		});
 	}
 
 	/**
@@ -3269,7 +3272,7 @@ export class InputController {
 			this.ctx.editor.setCustomKeyHandler(keyId, () => {
 				// Bound once at startup; a live `disabledExtensions` edit may have suspended the owner since.
 				if (!runner.isExtensionActive(shortcut.extensionPath)) return;
-				const ctx = runner.createCommandContext();
+				const ctx = runner.createCommandContext(shortcut);
 				try {
 					runner.runScoped(() => shortcut.handler(ctx));
 				} catch (err) {

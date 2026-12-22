@@ -2764,6 +2764,8 @@ export interface Extension {
 	/** Reducers declared by this factory, used to admit its open-time hooks before any runs. */
 	sessionReducerIds?: Set<string>;
 	label?: string;
+	/** omp's own built-in extension (autoresearch): its handlers read the raw session manager, under the core rule. */
+	builtIn?: boolean;
 	handlers: Map<string, HandlerFn[]>;
 	tools: Map<string, RegisteredTool<any, any>>;
 	toolRegistrationListeners?: Set<ToolRegistrationListener>;

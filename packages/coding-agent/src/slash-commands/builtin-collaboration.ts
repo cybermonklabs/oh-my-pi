@@ -20,7 +20,7 @@ import { refreshStatusLine } from "./builtin-modes";
 import { CollabQrCodeComponent, collabBrowserLink } from "@oh-my-pi/pi-tui/chrome/collab-qrcode";
 import { commandConsumed, errorMessage, parseSubcommand, usage } from "./helpers/parse";
 import { formatDumpArchiveReport } from "../session/session-dump-format";
-import { markHistoryFailureReported } from "../session/session-history-error";
+import { deliverHistoryFailureAsync, isHistoryGuardFailure } from "../session/session-history-error";
 import {
 	assertSessionsOnDisk,
 	SessionStorageUnsupportedError,
@@ -277,11 +277,15 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				return commandConsumed();
 			}
 			let sidecarPath: string | undefined;
+			let dumpFailure: unknown;
 			const lines = [text];
 			try {
 				sidecarPath = await runtime.session.dumpLlmRequestToTmpDir();
 			} catch (error) {
-				if (markHistoryFailureReported(error)) lines.push("", `LLM request dump failed: ${error.message}`);
+				if (isHistoryGuardFailure(error)) {
+					dumpFailure = error;
+					lines.push("", `LLM request dump failed: ${error.message}`);
+				}
 			}
 			if (sidecarPath)
 				lines.push(
@@ -289,7 +293,10 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 					`LLM request JSON: ${sidecarPath}`,
 					"This file persists on disk and may contain raw context/secrets — treat accordingly.",
 				);
-			await runtime.output(lines.join("\n"));
+			await deliverHistoryFailureAsync(dumpFailure, async () => {
+				await runtime.output(lines.join("\n"));
+				return true;
+			});
 			return commandConsumed();
 		},
 		handleTui: async (command, runtime) => {

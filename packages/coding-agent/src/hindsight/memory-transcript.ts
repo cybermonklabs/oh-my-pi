@@ -34,7 +34,6 @@ import {
 	type StoredSessionLine,
 	storedSessionLine,
 } from "../session/session-entry-ranges";
-import { markHistoryFailureReported, SessionHistoryNotLoadedError } from "../session/session-history-error";
 import type { SessionManager } from "../session/session-manager";
 import {
 	decodeReducerState,
@@ -1204,8 +1203,8 @@ function readableJournal(
  * The entries a full-session retain validates and extends its transcript cache over
  * ({@link MemoryTranscriptQuery.residentTail}): the fold's tail, which the manager holds whole. Where the newest entry
  * the cache covers lies before the tail (a compaction since moved the cut past it), the entries from it to the tail
- * come first, read by `stream` as the caller holds them. The tail alone where the caller does not hold them: the
- * retain cannot follow the cut, and reads the whole transcript instead.
+ * come first, read by `stream` as the caller holds them. The tail alone where the caller does not hold them. A stream
+ * that cannot read them throws its fence, for the retain to read the whole transcript under a counted reason.
  */
 function residentEntries(
 	state: MemoryTranscriptState,
@@ -1216,22 +1215,14 @@ function residentEntries(
 	const tailFrom = state.nextOrder - tail.length;
 	const { from, id } = resident;
 	if (from === undefined || from >= tailFrom || id === undefined || !stream) return { entries: tail, from: tailFrom };
-	try {
-		const run = stream({
-			firstId: id,
-			order: from,
-			count: tailFrom - from,
-			...(tail.length > 0 && { endId: tail[0]!.id }),
-			keep: entry => entry,
-		});
-		return { entries: [...run, ...tail], from };
-	} catch (error) {
-		if (error instanceof SessionHistoryNotLoadedError) {
-			markHistoryFailureReported(error);
-			return { entries: tail, from: tailFrom };
-		}
-		throw error;
-	}
+	const run = stream({
+		firstId: id,
+		order: from,
+		count: tailFrom - from,
+		...(tail.length > 0 && { endId: tail[0]!.id }),
+		keep: entry => entry,
+	});
+	return { entries: [...run, ...tail], from };
 }
 
 /**

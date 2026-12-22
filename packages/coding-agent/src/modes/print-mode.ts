@@ -24,7 +24,7 @@ import {
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
 import { isSilentAbort } from "../session/messages";
-import { isHistoryGuardFailure, markHistoryFailureReported } from "../session/session-history-error";
+import { deliverHistoryFailure, isHistoryGuardFailure } from "../session/session-history-error";
 import { SessionExclusiveStopError } from "../session/session-manager";
 import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../session/storage-user-warnings";
 import { flushTelemetryExport } from "../telemetry-export";
@@ -376,8 +376,10 @@ async function runPrintModeCore(
 		else if (event.type === "agent_end") lastRunRouteStop = event.stop;
 		// In JSON mode, output all events
 		if (mode === "json") {
-			stdout.writeLine(`${stringifyDeepJson(printableEvent(event), EVENT_JSON)}\n`);
-			if (event.type === "notice") markHistoryFailureReported(event.cause);
+			deliverHistoryFailure(event.type === "notice" ? event.cause : undefined, () => {
+				stdout.writeLine(`${stringifyDeepJson(printableEvent(event), EVENT_JSON)}\n`);
+				return true;
+			});
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
@@ -388,12 +390,16 @@ async function runPrintModeCore(
 			// hidden behind a sibling account that quietly answers the prompt, a run must
 			// say when it crossed its cost thresholds, and a memory failure must not pass
 			// as an answer that used memories.
-			writeStderrLine(event.source === COST_GATE_NOTICE_SOURCE ? event.message : `Warning: ${event.message}`);
-			markHistoryFailureReported(event.cause);
+			deliverHistoryFailure(event.cause, () => {
+				writeStderrLine(event.source === COST_GATE_NOTICE_SOURCE ? event.message : `Warning: ${event.message}`);
+				return true;
+			});
 		} else if (event.type === "notice" && event.level === "error" && isHistoryGuardFailure(event.cause)) {
 			// Stdout carries only the answer: a guard failure the session reports beside it goes to stderr.
-			writeStderrLine(`Error: ${event.message}`);
-			markHistoryFailureReported(event.cause);
+			deliverHistoryFailure(event.cause, () => {
+				writeStderrLine(`Error: ${event.message}`);
+				return true;
+			});
 		} else if (event.type === "auto_retry_start") {
 			// Text mode shows only `Working...` while a turn runs; a turn stuck retrying
 			// (offline, an outage) must say why instead of looking like a slow answer,

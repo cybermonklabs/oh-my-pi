@@ -116,9 +116,9 @@ import { readResumeRecord } from "./resume-record";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import {
+	answerHistoryFenceAsync,
 	type HistoryGuardRevokedError,
 	isHistoryGuardFailure,
-	markHistoryFailureReported,
 	SessionHistoryNotLoadedError,
 } from "./session-history-error";
 import type { HistoryGuard, SessionManager } from "./session-manager";
@@ -1537,13 +1537,15 @@ export class TurnRecovery {
 			return read();
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || manager.isHistoryLoaded?.() !== false) throw error;
-			markHistoryFailureReported(error);
 			const sessionId = manager.getSessionId();
-			await manager.loadHistory(error.message);
-			if (this.#host.sessionManager !== manager || manager.getSessionId() !== sessionId || !current()) {
-				return HISTORY_READ_ABANDONED;
-			}
-			return read();
+			// A session changed during the read writes nothing, as a full open of the session now current would not.
+			return answerHistoryFenceAsync(error, async () => {
+				await manager.loadHistory(error.message);
+				if (this.#host.sessionManager !== manager || manager.getSessionId() !== sessionId || !current()) {
+					return HISTORY_READ_ABANDONED;
+				}
+				return read();
+			});
 		}
 	}
 
@@ -2474,10 +2476,11 @@ export class TurnRecovery {
 		if (!entry) return undefined;
 		const index = branch.indexOf(entry);
 		const kept = branch.slice(index + 1).filter(row => row.type !== "message" || !leaves(row.message));
-		if (this.#host.sessionManager.isHistoryLoaded?.() === false) {
-			if (index === 0 && entry.parentId !== null) throw new SessionHistoryNotLoadedError(TURN_PARENT_BEFORE_CUT);
+		const manager = this.#host.sessionManager;
+		if (manager.isHistoryLoaded?.() === false) {
+			if (index === 0 && entry.parentId !== null) throw manager.heldHistoryNotLoaded(TURN_PARENT_BEFORE_CUT);
 			if (kept.some(row => row.type === "compaction")) {
-				throw new SessionHistoryNotLoadedError(COMPACTION_COPY_AFTER_TURN);
+				throw manager.heldHistoryNotLoaded(COMPACTION_COPY_AFTER_TURN);
 			}
 		}
 		return { entry, kept };
@@ -5401,7 +5404,7 @@ export class TurnRecovery {
 				this.#isSameAssistantMessage(candidate.message, message),
 		);
 		if ((persistedEntryId !== undefined || !entry) && mayStoreBeforeCut(manager, message.timestamp)) {
-			throw new SessionHistoryNotLoadedError(TURN_ENTRY_BEFORE_CUT);
+			throw manager.heldHistoryNotLoaded(TURN_ENTRY_BEFORE_CUT);
 		}
 		return { branch, entry };
 	}

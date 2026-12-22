@@ -12,7 +12,7 @@ import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import { validatedResumeRecord } from "./resume-record-validation";
 import type { ResumeRecord, SessionEntry } from "./session-entries";
 import type { StoredSessionLine } from "./session-entry-ranges";
-import { markHistoryFailureReported, SessionHistoryNotLoadedError } from "./session-history-error";
+import { answerHistoryFence, SessionHistoryNotLoadedError } from "./session-history-error";
 import { loadSessionReducers } from "./session-reducer-loaders";
 
 import { TOOL_RESULT_PRUNE_CUSTOM_TYPE } from "./tool-result-prunes";
@@ -650,9 +650,10 @@ export class SessionReducerReads {
 			if (!(error instanceof SessionHistoryNotLoadedError) || !holdsEveryEntry || cached.builtAt === undefined) {
 				throw error;
 			}
-			markHistoryFailureReported(error);
-			const full = this.#fold(reducer, entries, path, revision, digest, undefined);
-			return reducer.read(full.state as State, now, query);
+			return answerHistoryFence(error, () => {
+				const full = this.#fold(reducer, entries, path, revision, digest, undefined);
+				return reducer.read(full.state as State, now, query);
+			});
 		}
 	}
 

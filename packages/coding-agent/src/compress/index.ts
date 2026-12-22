@@ -15,7 +15,12 @@ import * as path from "node:path";
 import { getProjectDir, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { createProgressReporter } from "../cli/progress-reporter";
 import type { AgentSession } from "../session/agent-session";
-import { abortDetached, isHistoryGuardFailure, markHistoryFailureReported } from "../session/session-history-error";
+import {
+	abortDetached,
+	deliverHistoryFailure,
+	type HistoryGuardFailure,
+	isHistoryGuardFailure,
+} from "../session/session-history-error";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import requestPrompt from "./prompts/request.md" with { type: "text" };
@@ -27,6 +32,9 @@ import type { CompressDraft, CompressFileResult, CompressResult, CompressStatus 
 const DEFAULT_MAX_ROUNDS = 3;
 const DEFAULT_CONCURRENCY = 4;
 const LOSS_PREVIEW = 200;
+
+/** The guard failure a file's failed result carries, which {@link reportFile} delivers when it prints the result. */
+const resultFailures = new WeakMap<CompressFileResult, HistoryGuardFailure>();
 
 /** User-facing options for `omp compress`. */
 export interface CompressCommandOptions {
@@ -188,8 +196,10 @@ async function compressFile(input: {
 	// beside the file's outcome. The session's dispose drops the listener.
 	session.subscribe(event => {
 		if (event.type !== "notice" || event.level !== "error" || !isHistoryGuardFailure(event.cause)) return;
-		console.error(`  ${shortenPath(target)}: ${sanitizeText(event.message)}`);
-		markHistoryFailureReported(event.cause);
+		deliverHistoryFailure(event.cause, () => {
+			console.error(`  ${shortenPath(target)}: ${sanitizeText(event.message)}`);
+			return true;
+		});
 	});
 	const onAbort = (): void => {
 		void abortDetached(session, { reason: "Compress interrupted" });
@@ -236,10 +246,17 @@ async function compressFile(input: {
 			sessionFile: session.sessionFile,
 		};
 	} catch (error) {
-		// A history-guard failure is the run's failure, never its cancellation. The file's report prints it; marked
-		// before the dispose below, whose close would otherwise report it as undelivered as well.
-		if (!markHistoryFailureReported(error)) throw error;
-		return { path: target, status: "failed", rounds: protocol.rounds, error: error.message };
+		// A history-guard failure is the run's failure, never its cancellation; the file's report prints it. A dispose
+		// below that rejects replaces this result, and the session's close then sends the failure to the sink.
+		if (!isHistoryGuardFailure(error)) throw error;
+		const failed: CompressFileResult = {
+			path: target,
+			status: "failed",
+			rounds: protocol.rounds,
+			error: error.message,
+		};
+		resultFailures.set(failed, error);
+		return failed;
 	} finally {
 		input.signal?.removeEventListener("abort", onAbort);
 		await session.dispose();
@@ -285,8 +302,12 @@ function renderReview(input: {
  */
 function reportFile(file: CompressFileResult, emitToStdout: boolean): void {
 	const label = shortenPath(file.path);
-	if (file.error) {
-		console.error(`  ${label}: ${file.status} — ${sanitizeText(file.error)}`);
+	const { error } = file;
+	if (error) {
+		deliverHistoryFailure(resultFailures.get(file), () => {
+			console.error(`  ${label}: ${file.status} — ${sanitizeText(error)}`);
+			return true;
+		});
 		return;
 	}
 	const metrics = file.metrics;

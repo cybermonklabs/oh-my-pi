@@ -56,6 +56,8 @@ import {
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import {
+	type HistoryFailureSink,
+	type HistoryGuardFailure,
 	HistoryGuardRevokedError,
 	reportOrphanedHistoryFailure,
 	SessionHistoryNotLoadedError,
@@ -672,20 +674,33 @@ export function unsettledSessionsForTests(threadId: WorkerPeer["threadId"]): Rem
 // Worker side
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * A worker's sink for orphaned guard failures: each goes to main's sink through `send`. A failure `send` cannot
+ * deliver (main gone, the link closed) is written to the worker's stderr, which lands under main's TUI.
+ */
+export function workerHistoryFailureSink(
+	send: (work: string, error: HistoryGuardFailure) => Promise<unknown>,
+): HistoryFailureSink {
+	return (work, error) => {
+		send(work, error).catch((sendError: unknown) => {
+			logger.warn("Sending a history-guard failure to the main thread failed", {
+				work,
+				error: error.message,
+				sendError: String(sendError),
+			});
+			process.stderr.write(`${work} failed: ${error.message}\n`);
+		});
+	};
+}
+
 function installWorker(link: WorkerThreadLink): void {
 	registerSessionErrors();
 	// A worker's stderr lands under main's TUI, so the worker's sink hands each failure to main's. On the main thread
 	// (links within one thread) the process's sink is main's own already.
 	if (!isMainThread) {
-		setOrphanedHistoryFailureSink((work, error) => {
-			link.call("reportHistoryFailure", work, error).catch((sendError: unknown) => {
-				logger.warn("Sending a history-guard failure to the main thread failed", {
-					work,
-					error: error.message,
-					sendError: String(sendError),
-				});
-			});
-		});
+		setOrphanedHistoryFailureSink(
+			workerHistoryFailureSink((work, error) => link.call("reportHistoryFailure", work, error)),
+		);
 	}
 	link.importClass<RemoteAgentRegistry, AgentRegistryProtocol>(
 		AGENT_REGISTRY_KIND,

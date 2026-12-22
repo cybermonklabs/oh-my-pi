@@ -18,7 +18,7 @@ import {
 	getBtwLatestTurn,
 } from "../../session/btw-history";
 import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "../../session/btw-turn";
-import { markHistoryFailureReported } from "../../session/session-history-error";
+import { deliverHistoryFailure, isHistoryGuardFailure } from "../../session/session-history-error";
 import type { RpcBtwDeltaFrame, RpcBtwHistoryRecord, RpcBtwRecordFrame } from "./rpc-types";
 
 type RpcBtwOutputFrame =
@@ -238,22 +238,29 @@ export class RpcBtwController {
 			});
 			this.#finish(running, { answer: replyText, status: "complete", updatedAt: Date.now() }, notices);
 		} catch (error) {
-			// A frame below carries it to the client: this notice once the run is no longer current, else its record.
-			if (markHistoryFailureReported(error) && this.#running !== running) {
-				this.#output({
-					type: "notice",
-					level: "error",
-					message: `/btw failed: ${error.message}`,
-					source: "btw-history",
+			// A frame carries it to the client: its record while the run is current, else this notice.
+			const patch = { status: "error" as const, error: toError(error).message, updatedAt: Date.now() };
+			const recorded = deliverHistoryFailure(error, () => this.#finish(running, patch));
+			if (!recorded && isHistoryGuardFailure(error)) {
+				deliverHistoryFailure(error, () => {
+					this.#output({
+						type: "notice",
+						level: "error",
+						message: `/btw failed: ${error.message}`,
+						source: "btw-history",
+					});
+					return true;
 				});
 			}
-			this.#finish(running, { status: "error", error: toError(error).message, updatedAt: Date.now() });
 		}
 	}
 
-	/** Record the turn's terminal state once, with the notices an answered turn sent; later outcomes are ignored. */
-	#finish(running: RunningBtw, patch: Partial<BtwHistoryTurn>, notices?: SideConversationNotices): void {
-		if (this.#running !== running) return;
+	/**
+	 * Record the turn's terminal state once, with the notices an answered turn sent; later outcomes are ignored.
+	 * Answers whether it sent the record's frame.
+	 */
+	#finish(running: RunningBtw, patch: Partial<BtwHistoryTurn>, notices?: SideConversationNotices): boolean {
+		if (this.#running !== running) return false;
 		this.#running = undefined;
 		running.record = patchLatestBtwTurn(running.record, patch);
 		running.notices = notices;
@@ -271,5 +278,6 @@ export class RpcBtwController {
 		);
 		this.#writes.add(write);
 		void write.finally(() => this.#writes.delete(write));
+		return true;
 	}
 }

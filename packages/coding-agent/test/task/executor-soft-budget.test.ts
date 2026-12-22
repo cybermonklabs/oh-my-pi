@@ -31,6 +31,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { captureHistoryFailureSink } from "../helpers/history-failure";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
 /**
@@ -878,6 +879,88 @@ describe("runSubprocess soft request budget", () => {
 
 		expect(lifecycleFrames.at(-1)?.status).toBe("failed");
 		expect(AgentRegistry.global().get(id)?.lifecycle?.acceptedAt).toBeUndefined();
+	});
+
+	/** A wake turn of a fresh agent `id`, woken by `record`, that ends on `failure`; answers the sink's reports. */
+	async function failWakeTurn(id: string, record: CustomMessage, failure: Error, beforeEnd?: () => void) {
+		const handle = createMockSession(() => {});
+		AgentRegistry.global().register({
+			id: "PeerAgent",
+			displayName: "PeerAgent",
+			kind: "sub",
+			session: null,
+			status: "idle",
+		});
+		registerRunning(id, handle.session);
+		attachIrcWakeTurnMonitor(handle.session, {
+			id,
+			agent: baseAgent,
+			eventBus: new EventBus(),
+			storeMaskCwd: "/tmp",
+		});
+		const finishTurn = handle.wakeObserver()?.([record]);
+		if (!finishTurn) throw new Error("Expected the wake observer to watch the turn");
+		beforeEnd?.();
+		const sink = captureHistoryFailureSink();
+		try {
+			await finishTurn(failure);
+			return sink.reports;
+		} finally {
+			sink.restore();
+		}
+	}
+
+	// If this regresses, a wake turn no route reports (no wake job, no message result, no waker to relay to) counts its
+	// history failure as reported when the turn folds it into its result, and the failure reaches nobody.
+	it.each([
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const)("sends %s of a wake turn with nothing to deliver to the process sink", async (_name, Failure) => {
+		const failure = new Failure("finish the wake turn");
+		const reports = await failWakeTurn(
+			`WakeOrphan${Failure.name}`,
+			{
+				role: "custom",
+				customType: "irc:incoming",
+				content: "everyone: status?",
+				display: true,
+				details: { id: "msg-broadcast", from: "PeerAgent", message: "everyone: status?", broadcast: true },
+				attribution: "agent",
+				timestamp: Date.now(),
+			},
+			failure,
+		);
+
+		expect(reports).toEqual([{ work: "Subagent wake turn", error: failure }]);
+	});
+
+	// If this regresses, a wake turn whose relay told the waker of the failure reports it to the sink as well.
+	it.each([
+		["a fence met outside its counted guard", SessionHistoryNotLoadedError],
+		["an ended history guard", HistoryGuardRevokedError],
+	] as const)("reports %s of a wake turn only through the relay that reached its waker", async (_name, Failure) => {
+		const id = `WakeRelayed${Failure.name}`;
+		const failure = new Failure("finish the wake turn");
+		let relayed: Promise<{ body: string } | null> | undefined;
+		const reports = await failWakeTurn(
+			id,
+			{
+				role: "custom",
+				customType: "irc:incoming",
+				content: "summarize",
+				display: true,
+				details: { id: "msg-direct", from: "PeerAgent", message: "summarize" },
+				attribution: "agent",
+				timestamp: Date.now(),
+			},
+			failure,
+			() => {
+				relayed = IrcBus.global().wait("PeerAgent", { from: id }, 1000);
+			},
+		);
+
+		expect((await relayed)?.body).toContain(failure.message);
+		expect(reports).toEqual([]);
 	});
 });
 

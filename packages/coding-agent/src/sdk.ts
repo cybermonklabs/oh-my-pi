@@ -3407,6 +3407,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (factory === createAutoresearchExtension) {
 				(loaded.sessionReducerIds ??= new Set()).add(autoresearchControlReducer.id);
 				modelKeepingExtensions.add(loaded);
+				loaded.builtIn = true;
 			}
 			extensionsResult.extensions.push(loaded);
 		}

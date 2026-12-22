@@ -40,7 +40,7 @@ import type { MemoryRuntimeContext } from "../../memory-backend";
 import { type Theme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
-import type { SessionManager } from "../../session/session-manager";
+import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import { accumulateToolCallResult, buildAggregatedToolCallResult } from "../shared-events";
@@ -303,14 +303,23 @@ function createHandlerUIContext(
 	});
 }
 
+/** What an extension registers and is handed a context for: its command, shortcut or tool. */
+type ContextOwnerItem = RegisteredCommand | ExtensionShortcut | RegisteredTool;
+
+function isExtension(owner: Extension | ContextOwnerItem): owner is Extension {
+	return "handlers" in owner;
+}
+
 /**
  * Scope `ctx` to a single handler run without spreading it: `{ ...ctx }` would
  * snapshot live accessors (notably the `model` getter), so a handler calling
  * `pi.setModel()` and then reading `ctx.model` would see a stale model.
- * Prototype delegation keeps every getter live while overriding `ui`.
+ * Prototype delegation keeps every getter live while overriding `ui` and the
+ * session manager the handler's extension reads.
  */
 function createHandlerContext(
 	ctx: ExtensionContext,
+	sessionManager: ReadonlySessionManager,
 	handlerSignal: AbortSignal,
 	timeoutBudget?: HandlerTimeoutBudget,
 ): ExtensionContext {
@@ -320,6 +329,7 @@ function createHandlerContext(
 		enumerable: true,
 		configurable: true,
 	});
+	Object.defineProperty(scoped, "sessionManager", { value: sessionManager, enumerable: true, configurable: true });
 	return scoped;
 }
 
@@ -1274,7 +1284,7 @@ export class ExtensionRunner {
 			this.#fileFallbackDisposers.push(
 				addFileWriteFallback(async req => {
 					if (this.#suspendedExtensions.has(ext)) return false;
-					const ctx = this.createContext();
+					const ctx = this.createContext(undefined, undefined, undefined, ext);
 					for (const handler of ext.fileWriteFallbackHandlers) {
 						try {
 							if (await handler(req, ctx)) return true;
@@ -1293,7 +1303,7 @@ export class ExtensionRunner {
 			this.#fileFallbackDisposers.push(
 				addFileDeleteFallback(async req => {
 					if (this.#suspendedExtensions.has(ext)) return false;
-					const ctx = this.createContext();
+					const ctx = this.createContext(undefined, undefined, undefined, ext);
 					for (const handler of ext.fileDeleteFallbackHandlers) {
 						try {
 							if (await handler(req, ctx)) return true;
@@ -1812,7 +1822,7 @@ export class ExtensionRunner {
 		const startup = this.#prepareStartup("link_activate");
 		if (startup) await startup;
 		const event: LinkActivateEvent = { type: "link_activate", url, scheme };
-		const base = this.createContext();
+		const base = this.createContext(undefined, undefined, undefined, owner);
 		const ctx: ExtensionContext =
 			ui && ui !== this.#uiContext ? Object.create(base, { ui: { value: ui }, hasUI: { value: true } }) : base;
 		for (const handler of handlers) {
@@ -1891,6 +1901,9 @@ export class ExtensionRunner {
 	 *
 	 * `agent` replaces this runner's identity as `ctx.agent` for work done on behalf of another
 	 * agent that shares the runner (the advisor's toolset, see `ExtensionToolWrapper`).
+	 *
+	 * `owner` is the extension, or the command, shortcut or tool one registered, that the context is handed to: it
+	 * picks the session manager the context holds ({@link #sessionManagerFor}).
 	 */
 	createContext(
 		model?: Model,
@@ -1904,6 +1917,7 @@ export class ExtensionRunner {
 			toolCallId?: string;
 		},
 		agent: ExtensionAgentIdentity = this.agent,
+		owner?: Extension | ContextOwnerItem,
 	): ExtensionContext {
 		// A context made for no particular model reads the route serving the session the runner serves.
 		const getModel = model ? () => model : () => this.#cooldowns().current?.() ?? this.#getModel();
@@ -1922,7 +1936,7 @@ export class ExtensionRunner {
 			getAsyncJobSnapshot: () => this.#getAsyncJobSnapshotFn(),
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
-			sessionManager: this.sessionManager,
+			sessionManager: this.#sessionManagerFor(owner),
 			modelRegistry: this.modelRegistry,
 			isProjectTrusted: () => true,
 			agent,
@@ -2003,6 +2017,25 @@ export class ExtensionRunner {
 	}
 
 	/**
+	 * The session manager a context handed to `owner` holds. omp's built-in extensions read the manager itself, so a
+	 * history-guard failure their read meets stays in its ledger as a core read's does. Any other extension reads the
+	 * manager's extension view, which leaves a guard failure to the extension's own catch.
+	 */
+	#sessionManagerFor(owner: Extension | ContextOwnerItem | undefined): ReadonlySessionManager {
+		const extension = owner === undefined || isExtension(owner) ? owner : this.#extensionOf(owner);
+		return extension?.builtIn ? this.sessionManager : this.sessionManager.extensionView();
+	}
+
+	/** The extension of this runner that registered `item`. */
+	#extensionOf(item: ContextOwnerItem): Extension | undefined {
+		const holds = (registry: ReadonlyMap<unknown, unknown>): boolean => {
+			for (const registered of registry.values()) if (registered === item) return true;
+			return false;
+		};
+		return this.extensions.find(ext => holds(ext.commands) || holds(ext.shortcuts) || holds(ext.tools));
+	}
+
+	/**
 	 * Request a graceful shutdown. Called by extension tools and event handlers.
 	 */
 	shutdown(): void {
@@ -2029,10 +2062,10 @@ export class ExtensionRunner {
 		for (const dispose of this.#fileFallbackDisposers.splice(0)) dispose();
 	}
 
-	createCommandContext(): ExtensionCommandContext {
+	createCommandContext(owner?: RegisteredCommand | ExtensionShortcut): ExtensionCommandContext {
 		const runner = this;
 		return {
-			...this.createContext(),
+			...this.createContext(undefined, undefined, undefined, owner),
 			// The spread snapshots the other context properties, but withdrawal follows abort's binding.
 			get withdrawQueued() {
 				return runner.#withdrawQueuedFn;
@@ -2138,6 +2171,7 @@ export class ExtensionRunner {
 						try {
 							const handlerContext = createHandlerContext(
 								ctx,
+								this.#sessionManagerFor(ext),
 								handlerSignal,
 								event.type === "tool_call" ? budget : undefined,
 							);

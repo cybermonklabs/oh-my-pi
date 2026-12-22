@@ -3009,6 +3009,8 @@ describe("ACP agent", () => {
 					},
 				]);
 				expect(observedBeforeResponse).toEqual([false]);
+				// The send counts as delivered once it settles, a few microtasks after the frame was written.
+				for (let tick = 0; tick < 10 && !isHistoryFailureReported(failure); tick++) await Promise.resolve();
 				expect(isHistoryFailureReported(failure)).toBe(true);
 				expectAcpNotifications(errors);
 			} finally {
@@ -3251,6 +3253,7 @@ describe("ACP agent", () => {
 						sessionId: created.sessionId,
 						prompt: [{ type: "text", text: "hold until cancelled" }],
 					} as PromptRequest);
+				const sink = captureOrphanedHistoryFailures();
 				try {
 					if (cancellation === "autonomous") {
 						session.isStreaming = true;
@@ -3280,26 +3283,38 @@ describe("ACP agent", () => {
 					}
 					await disposed.promise;
 					expect(session.disposed).toBe(true);
-					expect(
-						harness.updates.filter(notification => notification.update.sessionUpdate === "agent_message_chunk"),
-					).toEqual([
-						{
-							sessionId: created.sessionId,
-							update: expect.objectContaining({
-								content: { type: "text", text: expect.stringContaining(failure.message) },
-							}),
-						},
-					]);
+					const chunks = harness.updates.filter(
+						notification => notification.update.sessionUpdate === "agent_message_chunk",
+					);
+					if (cancellation === "close") {
+						// The client closed the session: no live client takes a frame for it, so the sink gets the failure.
+						expect(chunks).toEqual([]);
+						expect(sink.reports).toEqual([`ACP cancellation failed: ${failure.message}`]);
+					} else {
+						expect(chunks).toEqual([
+							{
+								sessionId: created.sessionId,
+								update: expect.objectContaining({
+									content: { type: "text", text: expect.stringContaining(failure.message) },
+								}),
+							},
+						]);
+						expect(sink.reports).toEqual([]);
+					}
 				} finally {
+					sink.restore();
 					promptGate.resolve(false);
 					harness.abortController.abort();
 				}
 			});
 		}
 
-		it(`history guard ${Failure.name} during managed disposal is reported instead of close success alone`, async () => {
+		// If this regresses, a failure of the disposal that the client's own `session/close` started is sent as a frame
+		// to the session the client closed, which no client reads, and counts as reported.
+		it(`history guard ${Failure.name} during managed disposal after close goes to the process sink`, async () => {
 			const failure = new Failure("dispose ACP history");
 			const harness = await createHarness();
+			const sink = captureOrphanedHistoryFailures();
 			try {
 				const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
 				const session = harness.findSession(created.sessionId)!;
@@ -3314,15 +3329,10 @@ describe("ACP agent", () => {
 				expect(session.disposed).toBe(true);
 				expect(
 					harness.updates.filter(notification => notification.update.sessionUpdate === "agent_message_chunk"),
-				).toEqual([
-					{
-						sessionId: created.sessionId,
-						update: expect.objectContaining({
-							content: { type: "text", text: expect.stringContaining(failure.message) },
-						}),
-					},
-				]);
+				).toEqual([]);
+				expect(sink.reports).toEqual([`ACP session disposal failed: ${failure.message}`]);
 			} finally {
+				sink.restore();
 				harness.abortController.abort();
 			}
 		});
@@ -3513,7 +3523,9 @@ describe("ACP agent", () => {
 			}
 		});
 
-		it(`history guard ${Failure.name} that fails a client prompt is marked reported by the prompt's rejection`, async () => {
+		// The transport writes the response that carries the failure and drops it for a request the client cancelled, so
+		// the prompt's rejection does not count as delivered: the session's ledger also reports it.
+		it(`history guard ${Failure.name} that fails a client prompt rejects the prompt and stays for the ledger`, async () => {
 			const failure = new Failure("read ACP prompt history");
 			const harness = await createHarness({
 				decorateSession: session => {
@@ -3530,7 +3542,7 @@ describe("ACP agent", () => {
 				} as PromptRequest);
 
 				expect(await rejectionOf(request)).toBe(failure);
-				expect(isHistoryFailureReported(failure)).toBe(true);
+				expect(isHistoryFailureReported(failure)).toBe(false);
 			} finally {
 				harness.abortController.abort();
 			}

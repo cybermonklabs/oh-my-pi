@@ -197,10 +197,11 @@ export class CollabSocket {
 	/**
 	 * Queue one frame. An {@link EncodedFrame} is sealed as-is, so a caller that
 	 * already serialized the payload (to measure or bound it) does not pay for a
-	 * second `JSON.stringify`.
+	 * second `JSON.stringify`. False when the socket is closed or the frame
+	 * cannot be serialized: nothing was queued.
 	 */
-	send(frame: CollabFrame | EncodedFrame, targetPeer = 0): void {
-		this.#sendOne(frame, targetPeer);
+	send(frame: CollabFrame | EncodedFrame, targetPeer = 0): boolean {
+		return this.#sendOne(frame, targetPeer);
 	}
 
 	/**
@@ -222,8 +223,8 @@ export class CollabSocket {
 		this.#sendOne(frame, 0, key);
 	}
 
-	#sendOne(frame: CollabFrame | EncodedFrame, targetPeer: number, key?: string): void {
-		if (this.#closed) return;
+	#sendOne(frame: CollabFrame | EncodedFrame, targetPeer: number, key?: string): boolean {
+		if (this.#closed) return false;
 		try {
 			const serialized = typeof frame === "string" ? frame : JSON.stringify(frame);
 			const prepared = Promise.withResolvers<void>();
@@ -236,8 +237,10 @@ export class CollabSocket {
 				true,
 				key,
 			);
+			return true;
 		} catch (err) {
 			this.#failFatal(`could not serialize collab frame: ${String(err)}; rejoin to resync`);
+			return false;
 		}
 	}
 

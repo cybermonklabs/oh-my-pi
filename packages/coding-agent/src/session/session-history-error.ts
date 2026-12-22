@@ -49,6 +49,11 @@ export type HistoryGuardFailure = SessionHistoryNotLoadedError | HistoryGuardRev
 export type HistoryFailureSink = (work: string, error: HistoryGuardFailure) => void;
 
 const reportedFailures = new WeakSet<Error>();
+const answeredFences = new WeakSet<SessionHistoryNotLoadedError>();
+/** How many answers of each fence are running ({@link answerHistoryFence}): a turn-end flush waits for them. */
+const pendingFences = new WeakMap<SessionHistoryNotLoadedError, number>();
+/** Fences held for a later pass of the check that met them ({@link holdHistoryFence}). */
+const heldFences = new WeakSet<SessionHistoryNotLoadedError>();
 
 // ACP's stdout carries its protocol and print mode's carries its answer, so the default is stderr.
 const writeToStderr: HistoryFailureSink = (work, error) => {
@@ -58,18 +63,76 @@ const writeToStderr: HistoryFailureSink = (work, error) => {
 let orphanedFailureSink: HistoryFailureSink = writeToStderr;
 
 /**
- * Records that a route delivered `error` (shown in the TUI, written to stderr, sent as an RPC or ACP frame to a live
- * client), or that a catch answered it as its own mechanism (a read of the older entries and a retry), so the ledger's
- * flush does not send it to the sink. Emitting a notice or an event no host delivers does not count. Answers whether
- * it is a guard failure.
+ * Runs `write`, a route's output of `failure`, which answers whether the output reached a receiver: shown in the TUI,
+ * written to stderr, sent as a frame to a live client, or handed to its owner as an agent's result or a job's outcome.
+ * A guard failure counts as reported, so the ledger's flush does not send it to the sink, only when `write` answers
+ * true; any other error passes through unmarked. Answers what `write` answered.
  */
-export function markHistoryFailureReported(error: unknown): error is HistoryGuardFailure {
-	if (!isHistoryGuardFailure(error)) return false;
-	reportedFailures.add(error);
-	return true;
+export function deliverHistoryFailure(failure: unknown, write: () => boolean): boolean {
+	const delivered = write();
+	if (delivered && isHistoryGuardFailure(failure)) reportedFailures.add(failure);
+	return delivered;
 }
 
-/** Whether a route already reported `error` ({@link markHistoryFailureReported}). */
+/** {@link deliverHistoryFailure} for a route whose writer awaits its send. */
+export async function deliverHistoryFailureAsync(failure: unknown, write: () => Promise<boolean>): Promise<boolean> {
+	const delivered = await write();
+	if (delivered && isHistoryGuardFailure(failure)) reportedFailures.add(failure);
+	return delivered;
+}
+
+/**
+ * Runs `answer`, which reads the history `fence` asked for under a counted reason (a `loadHistory(reason)`, a counted
+ * whole read) and answers from it as a full open does, and answers its value. While `answer` runs the fence is pending:
+ * a turn end's flush keeps it for a later flush. Once `answer` returns, the fence is answered and no flush reports it;
+ * where `answer` throws, the throw goes on to the caller and the next flush reports the fence. An ended guard is never
+ * answered: its read cannot be retried.
+ */
+export function answerHistoryFence<T>(fence: SessionHistoryNotLoadedError, answer: () => T): T {
+	pendingFences.set(fence, (pendingFences.get(fence) ?? 0) + 1);
+	try {
+		const value = answer();
+		answeredFences.add(fence);
+		return value;
+	} finally {
+		settlePending(fence);
+	}
+}
+
+/** {@link answerHistoryFence} for an answer that awaits its read. */
+export async function answerHistoryFenceAsync<T>(
+	fence: SessionHistoryNotLoadedError,
+	answer: () => Promise<T>,
+): Promise<T> {
+	pendingFences.set(fence, (pendingFences.get(fence) ?? 0) + 1);
+	try {
+		const value = await answer();
+		answeredFences.add(fence);
+		return value;
+	} finally {
+		settlePending(fence);
+	}
+}
+
+function settlePending(fence: SessionHistoryNotLoadedError): void {
+	const running = (pendingFences.get(fence) ?? 1) - 1;
+	if (running > 0) pendingFences.set(fence, running);
+	else pendingFences.delete(fence);
+}
+
+/**
+ * Holds `fence`, which a check met where its caller decided nothing on it and left the decision to a later pass of the
+ * same check (a speculation that does not start, a probe that reads closed). A turn end's flush keeps a held fence.
+ * The owner's final flush drops it unreported: nothing was decided on it, so a pass that never ran lost nothing. Once
+ * the pass starts its read of the history, the caller ends the hold and that read answers the fence
+ * ({@link answerHistoryFenceAsync}), so a close during the read reports it. Answers the function that ends the hold.
+ */
+export function holdHistoryFence(fence: SessionHistoryNotLoadedError): () => void {
+	heldFences.add(fence);
+	return () => heldFences.delete(fence);
+}
+
+/** Whether a route already reported `error` ({@link deliverHistoryFailure}, {@link reportOrphanedHistoryFailure}). */
 export function isHistoryFailureReported(error: HistoryGuardFailure): boolean {
 	return reportedFailures.has(error);
 }
@@ -94,8 +157,8 @@ export function reportOrphanedHistoryFailure(work: string, error: HistoryGuardFa
 
 /**
  * Watches `promise`, which a race, a timeout, a disposal or a caller that does not await it can abandon: a guard
- * failure it settles with goes to `report`, which marks it where it delivers it; any other rejection is logged as
- * `work`'s failure. The promise and its awaiters are unchanged.
+ * failure it settles with goes to `report`, which delivers it ({@link deliverHistoryFailure}) or sends it to the sink;
+ * any other rejection is logged as `work`'s failure. The promise and its awaiters are unchanged.
  */
 export function observeHistoryFailure(
 	promise: PromiseLike<unknown>,
@@ -110,8 +173,9 @@ export function observeHistoryFailure(
 
 /**
  * The guard failures one session manager threw, each with where it was thrown, until a flush: a flush sends each one
- * no route delivered ({@link markHistoryFailureReported}) to the process's sink and forgets every one it read. A catch
- * that swallows a failure at a site nobody listed then costs a late report, never a lost one.
+ * no route delivered ({@link deliverHistoryFailure}) and no reader answered ({@link answerHistoryFence}) to the
+ * process's sink and forgets every one it read. A catch that swallows a failure at a site nobody listed then costs a
+ * late report, never a lost one.
  */
 export class HistoryFailureLedger {
 	readonly #failures = new Map<HistoryGuardFailure, string>();
@@ -120,29 +184,46 @@ export class HistoryFailureLedger {
 		if (!this.#failures.has(error)) this.#failures.set(error, work);
 	}
 
-	/** Sends every recorded failure no route delivered to the sink, now. */
+	/** Forgets `error`: the code that caught it owns it (an extension's catch, which no flush reports for). */
+	release(error: HistoryGuardFailure): void {
+		this.#failures.delete(error);
+	}
+
+	/**
+	 * The final flush, at the owner's end: sends every recorded failure nothing delivered or answered to the sink, now,
+	 * and drops every held fence ({@link holdHistoryFence}) unreported.
+	 */
 	flush(): void {
-		for (const [error, work] of this.#failures) this.#send(error, work);
+		for (const [error, work] of this.#failures) this.#send(error, work, true);
 	}
 
 	/**
 	 * {@link flush} of the failures recorded so far, one macrotask later, so a catch still unwinding toward the route
-	 * that delivers one has marked it. A failure recorded meanwhile waits for the next flush.
+	 * that delivers one has delivered it. A failure recorded meanwhile waits for the next flush. A held fence stays for a
+	 * later flush, and so, unless `final` (the owner has ended, so no answer can land), does a fence whose answer is
+	 * still running.
 	 */
-	flushSettled(): void {
+	flushSettled(final = false): void {
 		if (this.#failures.size === 0) return;
 		const due = [...this.#failures.keys()];
 		setImmediate(() => {
 			for (const error of due) {
 				const work = this.#failures.get(error);
-				if (work !== undefined) this.#send(error, work);
+				if (work !== undefined) this.#send(error, work, final);
 			}
 		});
 	}
 
-	#send(error: HistoryGuardFailure, work: string): void {
+	#send(error: HistoryGuardFailure, work: string, final: boolean): void {
+		const fence = error instanceof SessionHistoryNotLoadedError ? error : undefined;
+		if (fence && heldFences.has(fence)) {
+			if (final) this.#failures.delete(error);
+			return;
+		}
+		if (!final && fence && pendingFences.has(fence)) return;
 		this.#failures.delete(error);
-		if (!reportedFailures.has(error)) reportOrphanedHistoryFailure(work, error);
+		if (reportedFailures.has(error) || (fence && answeredFences.has(fence))) return;
+		reportOrphanedHistoryFailure(work, error);
 	}
 }
 
@@ -155,7 +236,8 @@ interface DetachedAbortSession<Options> {
 /**
  * Aborts `session` for a caller that cannot receive the abort's result (an `abort()` whose contract returns nothing,
  * a key handler): a fence or an ended guard the abort meets goes out as an error notice whose `cause` it is, which the
- * host that delivers the notice marks reported; any other failure rejects the returned promise, as the abort's does.
+ * host that shows the notice delivers ({@link deliverHistoryFailure}); any other failure rejects the returned promise,
+ * as the abort's does.
  */
 export function abortDetached<Options>(session: DetachedAbortSession<Options>, options?: Options): Promise<void> {
 	return session.abort(options).catch((error: unknown) => {

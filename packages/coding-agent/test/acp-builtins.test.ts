@@ -18,6 +18,7 @@ import type { SessionDumpArchive } from "@oh-my-pi/pi-coding-agent/session/sessi
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	HistoryGuardRevokedError,
+	isHistoryFailureReported,
 	SessionHistoryNotLoadedError,
 } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { holdSubagentStarts, startSubagentRun } from "@oh-my-pi/pi-coding-agent/session/subagent-start-gate";
@@ -766,6 +767,30 @@ describe("ACP builtin slash commands", () => {
 			expect(output[0]).toContain(failure.message);
 			expect(output[0]).toContain("failed");
 			expect(output[0]).not.toContain("LLM request JSON:");
+		});
+
+		// If this regresses, the dump's history failure counts as reported before its output reaches the client, so an
+		// output that fails loses it.
+		it(`dump: history guard ${Failure.name} counts as reported only once the output is written`, async () => {
+			const written = new Failure("dump ACP request");
+			const lost = new Failure("dump ACP request");
+			const { runtime } = createRuntime();
+			runtime.session.formatSessionAsText = () => "Transcript retained";
+			runtime.session.dumpLlmRequestToTmpDir = async () => {
+				throw written;
+			};
+			await executeAcpBuiltinSlashCommand("/dump", runtime);
+			expect(isHistoryFailureReported(written)).toBe(true);
+
+			const outputFailure = new Error("the client went away");
+			runtime.session.dumpLlmRequestToTmpDir = async () => {
+				throw lost;
+			};
+			runtime.output = async () => {
+				throw outputFailure;
+			};
+			await expect(executeAcpBuiltinSlashCommand("/dump", runtime)).rejects.toBe(outputFailure);
+			expect(isHistoryFailureReported(lost)).toBe(false);
 		});
 	}
 

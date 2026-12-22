@@ -174,7 +174,9 @@ import { modelMentionChipLabel, shiftImageMarkers } from "@oh-my-pi/pi-tui/promp
 import { formatQueueShorthand } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import { isTranscriptEntry, type SessionContext } from "../session/session-context";
 import {
-	markHistoryFailureReported,
+	answerHistoryFenceAsync,
+	deliverHistoryFailure,
+	isHistoryGuardFailure,
 	SessionHistoryNotLoadedError,
 	setOrphanedHistoryFailureSink,
 } from "../session/session-history-error";
@@ -5420,18 +5422,19 @@ export class InteractiveMode implements InteractiveModeContext {
 				: getTodoHudVisibility(owner.sessionManager.getBranch(), phases);
 		} catch (error) {
 			if (!manager || !(error instanceof SessionHistoryNotLoadedError)) throw error;
-			markHistoryFailureReported(error);
 			const generation = this.#todoAutoClearGeneration;
-			return manager.loadHistory(error.message).then(
-				() => {
-					if (generation !== this.#todoAutoClearGeneration || this.#todoPhasesOwner !== owner) return;
-					void this.#syncTodoHudState(owner);
-					this.#renderTodoList();
-					this.ui.requestRender();
-				},
-				(loadError: unknown) =>
-					logger.warn("Failed to read the session's older entries for the TODO HUD", { error: loadError }),
-			);
+			let loaded = false;
+			return answerHistoryFenceAsync(error, async () => {
+				await manager.loadHistory(error.message);
+				loaded = true;
+				if (generation !== this.#todoAutoClearGeneration || this.#todoPhasesOwner !== owner) return;
+				void this.#syncTodoHudState(owner);
+				this.#renderTodoList();
+				this.ui.requestRender();
+			}).catch((failure: unknown) => {
+				if (loaded) throw failure;
+				logger.warn("Failed to read the session's older entries for the TODO HUD", { error: failure });
+			});
 		}
 		this.#todoHudHidden = persisted === "dismissed";
 		if (persisted || phases.length === 0) return;
@@ -6521,7 +6524,12 @@ export class InteractiveMode implements InteractiveModeContext {
 				try {
 					await this.#restorePlanPreviousModel(planModeModelState);
 				} catch (rollbackError) {
-					if (markHistoryFailureReported(rollbackError)) this.showError(rollbackError.message);
+					if (isHistoryGuardFailure(rollbackError)) {
+						deliverHistoryFailure(rollbackError, () => {
+							this.showError(rollbackError.message);
+							return true;
+						});
+					}
 					logger.warn("Failed to restore plan model after plan exit failure", {
 						error: String(rollbackError),
 					});
@@ -10250,12 +10258,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				owner.sessionManager.appendCustomEntry(TODO_HUD_STATE_CUSTOM_TYPE, data);
 			};
 			let data: TodoHudStateEntryData | undefined;
+			let fence: SessionHistoryNotLoadedError | undefined;
 			try {
 				data = todoHudStateData(owner, this.todoPhases, "revealed");
 			} catch (error) {
 				// A read past the to-do reducer's bound: the read after the settle below reads the older entries first.
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-				markHistoryFailureReported(error);
+				fence = error;
 			}
 			if (data) {
 				try {
@@ -10274,16 +10283,17 @@ export class InteractiveMode implements InteractiveModeContext {
 					owner.sessionManager.getSessionId() === sessionId &&
 					owner.sessionManager.getSessionFile() === sessionFile &&
 					JSON.stringify(this.todoPhases) === snapshotKey;
-				void owner
-					.settleInFlightMessagePersistence()
-					.then(async () => {
-						if (!isCurrent()) return;
-						const partial = partialSessionManager(owner);
-						const read = () => todoHudStateData(owner, this.todoPhases, "revealed");
-						const settledData = partial ? await partial.withHistory(read) : read();
-						if (settledData && isCurrent()) appendReveal(settledData);
-					})
-					.catch(error => logger.warn("Failed to persist TODO HUD reveal", { error }));
+				const reveal = async (): Promise<void> => {
+					await owner.settleInFlightMessagePersistence();
+					if (!isCurrent()) return;
+					const partial = partialSessionManager(owner);
+					const read = () => todoHudStateData(owner, this.todoPhases, "revealed");
+					const settledData = partial ? await partial.withHistory(read) : read();
+					if (settledData && isCurrent()) appendReveal(settledData);
+				};
+				void (fence ? answerHistoryFenceAsync(fence, reveal) : reveal()).catch(error =>
+					logger.warn("Failed to persist TODO HUD reveal", { error }),
+				);
 			}
 		}
 		this.#renderTodoList();

@@ -46,7 +46,7 @@ import { getSymbolTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "../../modes/types";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import type { AgentSessionEvent, ToolCallRunMark } from "../../session/agent-session";
-import { markHistoryFailureReported } from "../../session/session-history-error";
+import { deliverHistoryFailure, isHistoryGuardFailure } from "../../session/session-history-error";
 import {
 	isSilentAbort,
 	isUserInvokedSkillPrompt,
@@ -1779,14 +1779,16 @@ export class EventController {
 
 	async #handleNotice(event: Extract<AgentSessionEvent, { type: "notice" }>): Promise<void> {
 		const message = event.source ? `${event.source}: ${event.message}` : event.message;
-		if (event.level === "error") {
-			this.ctx.showError(message);
-		} else if (event.level === "warning") {
-			this.ctx.showWarning(message);
-		} else {
-			this.ctx.showStatus(message);
-		}
-		markHistoryFailureReported(event.cause);
+		deliverHistoryFailure(event.cause, () => {
+			if (event.level === "error") {
+				this.ctx.showError(message);
+			} else if (event.level === "warning") {
+				this.ctx.showWarning(message);
+			} else {
+				this.ctx.showStatus(message);
+			}
+			return true;
+		});
 	}
 
 	/**
@@ -2964,7 +2966,12 @@ export class EventController {
 				}
 			});
 		} catch (error) {
-			if (markHistoryFailureReported(error)) this.ctx.showError(error.message);
+			if (isHistoryGuardFailure(error)) {
+				deliverHistoryFailure(error, () => {
+					this.ctx.showError(error.message);
+					return true;
+				});
+			}
 			logger.warn("Ending the background-job wait failed", { error: String(error) });
 		}
 	}
@@ -3203,17 +3210,12 @@ export class EventController {
 			this.ctx.ui.requestRender(true, { clearScrollback: true });
 		} else if (event.errorMessage) {
 			this.ctx.showWarning(event.errorMessage);
-		} else if (isHandoffAction) {
-			this.ctx.clearTransientSessionUi();
-			this.ctx.lastAssistantUsage = undefined;
-			await this.ctx.renderInitialMessages();
-			this.ctx.statusLine.invalidate();
-			await this.ctx.reloadTodos();
-			this.ctx.ui.requestRender(true, { clearScrollback: true });
-			this.ctx.showStatus("Auto-handoff completed");
 		} else if (event.skipped) {
 			// Benign skip: no model selected, no candidate models available, or nothing
 			// to compact yet. Not a failure — suppress the warning.
+		} else if (isHandoffAction) {
+			// A handoff commits through a result: an end without one is a failed pass, whose caller reports the error.
+			this.ctx.showWarning("Auto-handoff failed; continuing without maintenance");
 		} else if (isSnapcompactAction) {
 			this.ctx.showWarning("Auto-snapcompact maintenance failed; continuing without maintenance");
 		} else if (isRemoteAction) {

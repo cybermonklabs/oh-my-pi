@@ -73,9 +73,10 @@ import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "
 import type { UsageStatistics } from "../../session/session-entries";
 import {
 	abortDetached,
+	deliverHistoryFailure,
+	deliverHistoryFailureAsync,
 	type HistoryGuardFailure,
 	isHistoryGuardFailure,
-	markHistoryFailureReported,
 	observeHistoryFailure,
 	reportOrphanedHistoryFailure,
 } from "../../session/session-history-error";
@@ -440,6 +441,8 @@ type ManagedSessionRecord = {
 	lifetimeUpdatesReady: boolean;
 	pendingCompactionNotifications: AcpCompactionNotification[] | undefined;
 	closedError: RequestError | undefined;
+	// The client's own `session/close` ended the session: no client reads a frame for its id any more.
+	closedByClient: boolean;
 	// Disposal started. With neither `lifetimeUpdatesReady` nor `closedError`, the client never learned of the session.
 	disposed: boolean;
 	promptEventHandlers: Set<Promise<void>>;
@@ -1231,6 +1234,7 @@ export class AcpAgent implements Agent {
 		if (!record) {
 			return {};
 		}
+		record.closedByClient = true;
 		await this.#closeManagedSession(params.sessionId, record);
 		return {};
 	}
@@ -1481,17 +1485,23 @@ export class AcpAgent implements Agent {
 
 	/**
 	 * Sends `report` to the client, held until the client knows the session id, or to stderr once no client can receive
-	 * it. Its guard failure counts as reported only once the frame is sent or the line written.
+	 * it: a session the client closed is no live client. Its guard failure counts as reported only once the frame is sent
+	 * or the line written.
 	 */
 	#deliverErrorReport(record: ManagedSessionRecord | undefined, report: ErrorReport): void {
 		const failure = "notice" in report ? report.cause : report.error;
-		if (record && !this.#connection.signal.aborted && !this.#disposePromise) {
+		if (record && !record.closedByClient && !this.#connection.signal.aborted && !this.#disposePromise) {
 			if (record.lifetimeUpdatesReady || record.closedError) {
 				const text = "notice" in report ? report.notice : `${report.work} failed: ${report.error.message}`;
-				const delivery = this.#emitCommandOutput(record, text).then(() => {
-					markHistoryFailureReported(failure);
+				const delivery = deliverHistoryFailureAsync(failure, async () => {
+					await this.#emitCommandOutput(record, text);
+					return true;
 				});
-				this.#trackLifetimeDelivery(record, "error_report", delivery);
+				this.#trackLifetimeDelivery(
+					record,
+					"error_report",
+					delivery.then(() => {}),
+				);
 				return;
 			}
 			if (!record.disposed) {
@@ -1500,8 +1510,10 @@ export class AcpAgent implements Agent {
 			}
 		}
 		if ("notice" in report) {
-			process.stderr.write(`${report.notice}\n`);
-			markHistoryFailureReported(failure);
+			deliverHistoryFailure(failure, () => {
+				process.stderr.write(`${report.notice}\n`);
+				return true;
+			});
 		} else {
 			reportOrphanedHistoryFailure(report.work, report.error);
 		}
@@ -2146,6 +2158,7 @@ export class AcpAgent implements Agent {
 			toolArgsById: new Map(),
 			extensionsConfigured: false,
 			closedError: undefined,
+			closedByClient: false,
 			disposed: false,
 			promptEventHandlers: new Set(),
 			pendingPromptDispatches: [],
@@ -2491,7 +2504,8 @@ export class AcpAgent implements Agent {
 			if (failure.error !== error) this.#deliverErrorReport(record, failure);
 		}
 		if (error !== undefined) {
-			markHistoryFailureReported(error);
+			// The transport writes the response that carries it after this rejection, and drops it for a request the client
+			// cancelled (`$/cancel_request`): unmarked, the ledger also sends it to the sink.
 			promptTurn.reject(error);
 			return;
 		}

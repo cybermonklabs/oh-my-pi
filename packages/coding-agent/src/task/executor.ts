@@ -117,9 +117,10 @@ import {
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { SessionManager } from "../session/session-manager";
 import {
+	deliverHistoryFailure,
 	type HistoryGuardFailure,
+	isHistoryFailureReported,
 	isHistoryGuardFailure,
-	markHistoryFailureReported,
 	observeHistoryFailure,
 	reportOrphanedHistoryFailure,
 } from "../session/session-history-error";
@@ -1429,10 +1430,16 @@ interface SubagentRunMonitor {
 	 */
 	guardFailure(): string | undefined;
 	/**
-	 * {@link guardFailure}, read as the run's result is published: a guard failure that settles after this has no result
+	 * {@link guardFailure}, read as the run's result is built: a guard failure that settles after this has no result
 	 * to fail, and goes to the process's sink for orphaned guard failures.
 	 */
 	publishGuardFailure(): string | undefined;
+	/**
+	 * Settles each guard failure the run's result carries: reported when `delivered` (a route handed the result to its
+	 * owner), else sent to the process's sink. A result never settled leaves them for the session's ledger; a guard
+	 * failure that settles after this goes to the sink.
+	 */
+	settleResultGuardFailures(delivered: boolean): void;
 	/** True when the abort carries a precise external reason (signal / wall-clock / budget). */
 	hasExplicitAbortReason(): boolean;
 	/** Whether the (attempted) abort counts as a cancelled run rather than an internal failure. */
@@ -1440,11 +1447,11 @@ interface SubagentRunMonitor {
 	requestAbort(reason: AbortReason): void;
 	failWithError(message: string): void;
 	/**
-	 * Fails the run with a history-guard failure of `work`. The run's result carries it until the result is published;
-	 * after that, or when the result already carries another guard failure, the process's sink gets it: a promise the
-	 * run stopped awaiting (a race the cancellation won, an abandoned startup step) can settle late. A failure that
-	 * reaches the run by several routes (a deferred cleanup's observer and a later step that waits on that cleanup) is
-	 * reported once.
+	 * Fails the run with a history-guard failure of `work`. The run's result carries it until the result is built and
+	 * reports it once a route delivers the result ({@link settleResultGuardFailures}); after the result is built, or when
+	 * the result already carries another guard failure, the process's sink gets it: a promise the run stopped awaiting
+	 * (a race the cancellation won, an abandoned startup step) can settle late. A failure that reaches the run by
+	 * several routes (a deferred cleanup's observer and a later step that waits on that cleanup) is reported once.
 	 */
 	failWithGuardFailure(work: string, error: HistoryGuardFailure): void;
 	/**
@@ -1575,6 +1582,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let terminalError: string | undefined;
 	let guardFailure: string | undefined;
 	let resultPublished = false;
+	/** The guard failures the result carries, each with its work, until a route delivers the result or none does. */
+	const resultGuardFailures = new Map<HistoryGuardFailure, string>();
 	const reportedGuardFailures = new WeakSet<HistoryGuardFailure>();
 	let consecutiveYieldToolErrors = 0;
 	let lastAssistantSalvageText: string | undefined;
@@ -1941,22 +1950,22 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	};
 
 	/**
-	 * Whether the run's result, still to be published, carries `message` as its guard failure and so reports `error`;
-	 * a result that already carries another guard failure does not.
+	 * Whether the run's result, still to be built, carries `message` as its guard failure and so carries `error` to the
+	 * route that delivers it; a result that already carries another guard failure does not.
 	 */
-	const failResultWith = (message: string, error: HistoryGuardFailure): boolean => {
+	const failResultWith = (work: string, message: string, error: HistoryGuardFailure): boolean => {
 		if (resultPublished) return false;
 		failWithError(message);
 		guardFailure ??= message;
 		if (guardFailure !== message) return false;
-		markHistoryFailureReported(error);
+		resultGuardFailures.set(error, work);
 		return true;
 	};
 
 	const failWithGuardFailure = (work: string, error: HistoryGuardFailure): void => {
 		if (reportedGuardFailures.has(error)) return;
 		reportedGuardFailures.add(error);
-		if (!failResultWith(error.message, error)) reportOrphanedHistoryFailure(work, error);
+		if (!failResultWith(work, error.message, error)) reportOrphanedHistoryFailure(work, error);
 	};
 
 	const reportGuardFailure = (work: string, error: HistoryGuardFailure): void => {
@@ -1964,7 +1973,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		reportedGuardFailures.add(error);
 		const message = `${work} failed: ${error.message}`;
 		emitSubagentEvent({ type: "notice", level: "error", message, source: "task" });
-		if (!failResultWith(message, error)) reportOrphanedHistoryFailure(work, error);
+		if (!failResultWith(work, message, error)) reportOrphanedHistoryFailure(work, error);
 	};
 
 	const recordExtractedToolData = (toolName: string, data: unknown): void => {
@@ -2541,6 +2550,15 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		publishGuardFailure: () => {
 			resultPublished = true;
 			return guardFailure;
+		},
+		settleResultGuardFailures: delivered => {
+			resultPublished = true;
+			for (const [error, work] of resultGuardFailures) {
+				if (!deliverHistoryFailure(error, () => delivered) && !isHistoryFailureReported(error)) {
+					reportOrphanedHistoryFailure(work, error);
+				}
+			}
+			resultGuardFailures.clear();
 		},
 		hasExplicitAbortReason: () =>
 			abortReason === "signal" ||
@@ -3468,7 +3486,8 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
  * pointer); a plain turn delivers its final assistant text. Without this, a
  * recipients without a dedicated messaging tool can still answer a sender;
  * otherwise their re-yield silently
- * updates the artifact nobody is told to re-read.
+ * updates the artifact nobody is told to re-read. Answers whether a relay
+ * reached a waker.
  */
 async function relayWakeTurnOutput(args: {
 	id: string;
@@ -3487,10 +3506,11 @@ async function relayWakeTurnOutput(args: {
 	finalizeError: unknown;
 	/** Waker already receiving this turn's outcome as an async job delivery. */
 	jobOwnerId: string | undefined;
-}): Promise<void> {
+}): Promise<boolean> {
 	const bus = IrcBus.global();
 	const sources = wakeSources(args.records, args.id);
-	if (sources.length === 0) return;
+	if (sources.length === 0) return false;
+	let relayed = false;
 	const failed = wakeTurnFailed(args);
 	for (const source of sources) {
 		if (source.from === args.jobOwnerId) continue;
@@ -3513,8 +3533,11 @@ async function relayWakeTurnOutput(args: {
 		});
 		if (receipt.outcome === "failed") {
 			logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: receipt.error });
+		} else {
+			relayed = true;
 		}
 	}
+	return relayed;
 }
 
 /** Whether a wake turn died on an error, a cancellation, or a finalization throw instead of completing. */
@@ -3787,10 +3810,17 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					: thrown === undefined
 						? undefined
 						: String(thrown));
-			const errorForPeer =
+			turnMonitor.finish();
+			// The text that carries the turn's outcome to the parent's job and to the peers: a guard failure the result
+			// carries is reported only by a route that sends it.
+			const turnErrorForPeer =
 				providerError ??
 				(thrown instanceof Error ? thrown.message : thrown === undefined ? undefined : String(thrown));
-			turnMonitor.finish();
+			const resultGuardFailure = turnMonitor.guardFailure();
+			const errorForPeer =
+				resultGuardFailure === undefined || turnErrorForPeer?.includes(resultGuardFailure)
+					? turnErrorForPeer
+					: [turnErrorForPeer, resultGuardFailure].filter(Boolean).join("\n");
 			if (yielded && turnMonitor.guardFailure() === undefined) {
 				// Acceptance boundary for an autonomous wake turn (#11079): the
 				// turn's terminal yield is settled, so terminalize the ref here
@@ -3858,6 +3888,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					error: caught instanceof Error ? caught.message : String(caught),
 				});
 			} finally {
+				// Whether a route took this turn's outcome to whoever asked for it: the wake job, a message result, or
+				// a relay to a waker. A cancelled wake job already ended as cancelled, so its outcome reaches no one.
+				let outcomeDelivered = false;
 				// A focused-user result can complete without a registered wake job;
 				// enqueue its delivery without reserving an execution slot.
 				const messageResult =
@@ -3866,6 +3899,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 					try {
 						session.asyncJobManager.publishCompleted("task", id, { text }, { id, agentId: id, ownerId });
+						outcomeDelivered = true;
 					} catch (error) {
 						logger.warn("User-resumed subagent result delivery failed", {
 							id,
@@ -3893,6 +3927,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 							...(structured ? { structured } : {}),
 						});
 					}
+					outcomeDelivered = !jobCancel.signal.aborted;
 				} else if (wakeJob && yielded) {
 					const message = finalizeError instanceof Error ? finalizeError.message : String(finalizeError);
 					wakeJob.outcome.reject(new Error(`Wake turn of ${id} failed to finalize: ${message}`));
@@ -3909,12 +3944,13 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					});
 					if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
 					else wakeJob.outcome.resolve({ text, agentOutputPublished: outputPublished });
+					outcomeDelivered = !jobCancel.signal.aborted;
 				}
 				// Unconditional: a failed, cancelled, empty, or even un-finalized
 				// wake turn must still tell whoever woke it, or a `send await:true`
 				// waiter mistakes a dead peer for a healthy-but-silent one.
 				try {
-					await relayWakeTurnOutput({
+					const relayed = await relayWakeTurnOutput({
 						id,
 						records,
 						turnStartTime,
@@ -3927,12 +3963,14 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						finalizeError,
 						jobOwnerId: wakeJob?.ownerId,
 					});
+					outcomeDelivered ||= relayed;
 				} catch (relayError) {
 					logger.warn("IRC wake-turn relay threw", {
 						id,
 						error: relayError instanceof Error ? relayError.message : String(relayError),
 					});
 				} finally {
+					turnMonitor.settleResultGuardFailures(outcomeDelivered);
 					releaseSentMarks();
 					relay.resolve();
 				}
@@ -4359,7 +4397,7 @@ async function driveFollowUpTurn(
 			monitor.finish();
 		}
 
-		return await finalizeRunResult({
+		const result = await finalizeRunResult({
 			monitor,
 			done: { ...outcome, abortReason: outcome.abortReasonText, durationMs: Date.now() - startTime },
 			index,
@@ -4385,6 +4423,9 @@ async function driveFollowUpTurn(
 			storeMaskSettings: session.settings,
 			storeMaskCwd: options.storeMaskCwd,
 		});
+		// The caller that awaits this turn takes its result.
+		monitor.settleResultGuardFailures(true);
+		return result;
 	} finally {
 		releaseIrcWakes();
 	}
@@ -5778,6 +5819,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		});
 		// A launch that never held its id records nothing on the agent that holds it.
 		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
+		// The caller that awaits this run takes its result.
+		monitor.settleResultGuardFailures(true);
 		return result;
 	} finally {
 		// The result is published: messages held during the run get their own

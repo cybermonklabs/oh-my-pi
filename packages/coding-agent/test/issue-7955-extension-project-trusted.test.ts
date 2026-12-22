@@ -7,7 +7,8 @@ function createRunner(): ExtensionRunner {
 		flagValues: new Map(),
 		pendingProviderRegistrations: [],
 	} as unknown as ExtensionRuntime;
-	return new ExtensionRunner([], runtime, "/tmp", { getCwd: () => "/tmp" } as never, {} as never);
+	const sessionManager = { getCwd: () => "/tmp", extensionView: () => ({ getCwd: () => "/tmp" }) };
+	return new ExtensionRunner([], runtime, "/tmp", sessionManager as never, {} as never);
 }
 
 describe("ExtensionRunner project-trust context (issue #7955)", () => {

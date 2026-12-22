@@ -7,7 +7,7 @@ describe("ExtensionContext project trust compatibility", () => {
 			[],
 			{} as never,
 			"/project",
-			{ getCwd: () => "/project" } as never,
+			{ getCwd: () => "/project", extensionView: () => ({ getCwd: () => "/project" }) } as never,
 			{} as never,
 		);
 

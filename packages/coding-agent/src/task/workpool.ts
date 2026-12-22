@@ -8,7 +8,7 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "../async/job-manager";
 import { plainTurnAbortReason, turnAbortKind } from "../session/exit-diagnostics";
 import type { CustomMessage } from "../session/messages";
-import { markHistoryFailureReported, SessionHistoryNotLoadedError } from "../session/session-history-error";
+import { answerHistoryFenceAsync, SessionHistoryNotLoadedError } from "../session/session-history-error";
 import { SessionManager } from "../session/session-manager";
 import { startSubagentRun } from "../session/subagent-start-gate";
 import type { ToolSession } from "../tools";
@@ -345,26 +345,28 @@ export class WorkPool {
 				if (holdsSpawnRecord()) appendToLive();
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-				markHistoryFailureReported(error);
+				let loaded = false;
+				const answered = answerHistoryFenceAsync(error, async () => {
+					await live.loadHistory(SPAWN_RECORDS_BEFORE_CUT);
+					loaded = true;
+					// A switch while the entries loaded left the session: it is written as a session left.
+					if (live.getSessionId?.() === liveId) {
+						if (holdsSpawnRecord()) appendToLive();
+					} else if (liveId && liveFile) {
+						await this.#discardIn(liveId, liveFile, records, holding);
+					}
+				});
 				writes.push(
-					live.loadHistory(SPAWN_RECORDS_BEFORE_CUT).then(
-						async () => {
-							// A switch while the entries loaded left the session: it is written as a session left.
-							if (live.getSessionId?.() === liveId) {
-								if (holdsSpawnRecord()) appendToLive();
-							} else if (liveId && liveFile) {
-								await this.#discardIn(liveId, liveFile, records, holding);
-							}
-						},
-						(loadError: unknown) => {
-							logger.warn("workpool: could not record its stopped workers' discards", {
-								pool: this.name,
-								sessionId: liveId,
-								sessionFile: liveFile,
-								error: loadError instanceof Error ? loadError.message : String(loadError),
-							});
-						},
-					),
+					answered.catch((failure: unknown) => {
+						// Only the load's failure is logged here: a write that fails after it rejects the discards' promise.
+						if (loaded) throw failure;
+						logger.warn("workpool: could not record its stopped workers' discards", {
+							pool: this.name,
+							sessionId: liveId,
+							sessionFile: liveFile,
+							error: failure instanceof Error ? failure.message : String(failure),
+						});
+					}),
 				);
 			}
 		}

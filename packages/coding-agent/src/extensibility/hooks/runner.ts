@@ -227,7 +227,7 @@ export class HookRunner {
 			ui: this.#uiContext,
 			hasUI: this.#hasUI,
 			cwd: this.cwd,
-			sessionManager: this.sessionManager,
+			sessionManager: this.sessionManager.extensionView(),
 			modelRegistry: this.modelRegistry,
 			model: this.#getModel(),
 			isIdle: () => this.#isIdleFn(),

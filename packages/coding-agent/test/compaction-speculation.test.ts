@@ -29,6 +29,7 @@ import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { FullReadStorage } from "./session/resume-tail-fixture";
+import { captureHistoryFailureSink, macrotask } from "./helpers/history-failure";
 
 import {
 	cfgCompaction,
@@ -514,6 +515,178 @@ describe("async speculative compaction", () => {
 				{ result: { ...refused, fenced: true }, fallbacks: { [VISIBLE_COMPACTION_CHECK]: 1 } },
 				{ result: { ...refused, fenced: false }, fallbacks: {} },
 			]);
+		});
+
+		// If this regresses, a speculation start or a threshold deferral that met the visible-only check's fence and so
+		// left the decision to the threshold pass shows that fence as an error in a healthy resumed session, or the pass
+		// no longer reads the history that answers it.
+		it("leaves the speculation start's and the deferral's fence to the threshold pass, which answers them, reporting nothing", async () => {
+			const session = await writeSession({ native: true });
+			const sink = captureHistoryFailureSink();
+			try {
+				const runs = await onBothOpens(session, true, async () => {
+					vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+						summary: "summary",
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+					}));
+					replacementPrepared = true;
+					buildContextForAnthropic();
+					const fenced = fromCutFenced();
+					// The test's own reads above swallow their fences, and earlier tests' sessions can still flush into this
+					// sink: only the fences maintenance itself met count.
+					const reported = () =>
+						sink.reports.filter(report => report.error.stack?.includes("session-maintenance.ts") === true).length;
+					maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+					maintenance.deferThresholdCompactionToSpeculation(THRESHOLD + 1_000, CONTEXT_WINDOW);
+					// A turn ends before the threshold pass runs.
+					sessionManager.reportUndeliveredHistoryFailures();
+					await macrotask();
+					const reportedBeforePass = reported();
+					await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 });
+					sessionManager.flushHistoryFailures();
+					return { fenced, reportedBeforePass, reported: reported() };
+				});
+
+				expect(runs[0]).toEqual({
+					result: { fenced: true, reportedBeforePass: 0, reported: 0 },
+					fallbacks: { [VISIBLE_COMPACTION_CHECK]: 1 },
+				});
+				expect(runs[1]?.result).toEqual({ fenced: false, reportedBeforePass: 0, reported: 0 });
+			} finally {
+				sink.restore();
+			}
+		});
+
+		// If this regresses, a session closed before the threshold pass ran shows the fence the speculation start left to
+		// that pass as an error, though nothing was decided on it and nothing is lost.
+		it("drops the speculation start's fence unreported where the session closes before the threshold pass", async () => {
+			const session = await writeSession({ native: true });
+			const sink = captureHistoryFailureSink();
+			try {
+				const runs = await onBothOpens(session, true, async () => {
+					replacementPrepared = true;
+					buildContextForAnthropic();
+					const fenced = fromCutFenced();
+					maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+					sessionManager.reportUndeliveredHistoryFailures();
+					await macrotask();
+					await sessionManager.close();
+					return {
+						fenced,
+						reported: sink.reports.filter(
+							report => report.error.stack?.includes("session-maintenance.ts") === true,
+						).length,
+					};
+				});
+
+				expect(runs.map(run => run.result)).toEqual([
+					{ fenced: true, reported: 0 },
+					{ fenced: false, reported: 0 },
+				]);
+			} finally {
+				sink.restore();
+			}
+		});
+
+		describe("where the check of an armed result meets the fence", () => {
+			const ARMED_SPECULATION_CHECK = "check an armed speculation against the entries before the cut";
+
+			/**
+			 * Arms a speculation, then makes its check's projection meet the fence: the model-context record holds none of
+			 * the loaded branch whole, so the branch's context cannot be built without the entries before the cut. Answers
+			 * how many projections met it.
+			 */
+			async function armThenFence(): Promise<() => number> {
+				vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+					summary: "summary",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				}));
+				maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+				await waitForState("armed");
+				const manager = sessionManager;
+				const readReducer = manager.readReducer.bind(manager) as (...args: unknown[]) => unknown;
+				let fenced = 0;
+				vi.spyOn(manager, "readReducer").mockImplementation(((...args: unknown[]) => {
+					const [reducer, query] = args as [{ id: string }, unknown];
+					if (reducer.id !== "core.model-context" || !Array.isArray(query)) return readReducer(...args);
+					fenced++;
+					return undefined;
+				}) as typeof manager.readReducer);
+				return () => fenced;
+			}
+
+			// If this regresses, the grace-ready check of an armed result that met the fence shows it as an error at a
+			// turn's end, or the claim no longer reads the history that answers it.
+			it("holds the grace-ready check's fence for the threshold pass's claim, which answers it, reporting nothing", async () => {
+				const session = await writeSession({ native: true });
+				const sink = captureHistoryFailureSink();
+				const reported = () =>
+					sink.reports.filter(report => report.error.message.includes("before its first held entry")).length;
+				try {
+					const runs = await onBothOpens(session, true, async () => {
+						const fenced = await armThenFence();
+						const deferred = maintenance.deferThresholdCompactionToSpeculation(THRESHOLD + 1_000, CONTEXT_WINDOW);
+						sessionManager.reportUndeliveredHistoryFailures();
+						await macrotask();
+						const reportedBeforePass = reported();
+						await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 });
+						sessionManager.flushHistoryFailures();
+						return {
+							deferred,
+							fenced: fenced() > 0,
+							reportedBeforePass,
+							reported: reported(),
+							committed: latestCompaction(),
+						};
+					});
+
+					const committed = { summary: "summary", method: "remote" };
+					expect(runs).toEqual([
+						{
+							result: { deferred: false, fenced: true, reportedBeforePass: 0, reported: 0, committed },
+							fallbacks: { [ARMED_SPECULATION_CHECK]: 1 },
+						},
+						{
+							result: { deferred: false, fenced: false, reportedBeforePass: 0, reported: 0, committed },
+							fallbacks: {},
+						},
+					]);
+				} finally {
+					sink.restore();
+				}
+			});
+
+			// If this regresses, a session closed before the threshold pass shows the grace-ready check's held fence as an
+			// error, though the pass that would have decided on it never ran.
+			it("drops the grace-ready check's fence unreported where the session closes before the threshold pass", async () => {
+				const session = await writeSession({ native: true });
+				const sink = captureHistoryFailureSink();
+				try {
+					const runs = await onBothOpens(session, true, async () => {
+						const fenced = await armThenFence();
+						const deferred = maintenance.deferThresholdCompactionToSpeculation(THRESHOLD + 1_000, CONTEXT_WINDOW);
+						await sessionManager.close();
+						return {
+							deferred,
+							fenced: fenced() > 0,
+							reported: sink.reports.filter(report =>
+								report.error.message.includes("before its first held entry"),
+							).length,
+						};
+					});
+
+					expect(runs.map(run => run.result)).toEqual([
+						{ deferred: false, fenced: true, reported: 0 },
+						{ deferred: false, fenced: false, reported: 0 },
+					]);
+				} finally {
+					sink.restore();
+				}
+			});
 		});
 	});
 

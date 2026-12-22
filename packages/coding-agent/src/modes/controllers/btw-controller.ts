@@ -22,7 +22,11 @@ import { sanitizeErrorLine } from "@oh-my-pi/pi-tui/chrome/error-block";
 import { appKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
 import type { DroppedPrompt, SideConversationNotices } from "../../session/agent-session-types";
-import { isHistoryGuardFailure, markHistoryFailureReported } from "../../session/session-history-error";
+import {
+	deliverHistoryFailure,
+	isHistoryGuardFailure,
+	reportOrphanedHistoryFailure,
+} from "../../session/session-history-error";
 import { cfgBtwInject } from "../settings";
 import type { InteractiveModeContext } from "../types";
 
@@ -381,7 +385,12 @@ export class BtwController {
 					},
 					(error: unknown) => {
 						if (reclaimed) {
-							if (markHistoryFailureReported(error)) this.ctx.showError(sanitizeErrorLine(error.message));
+							if (isHistoryGuardFailure(error)) {
+								deliverHistoryFailure(error, () => {
+									this.ctx.showError(sanitizeErrorLine(error.message));
+									return true;
+								});
+							}
 							return;
 						}
 						const message = toError(error).message;
@@ -878,8 +887,10 @@ export class BtwController {
 				isHistoryGuardFailure(error) &&
 				(!running || request.abortController.signal.aborted || !this.#isActiveRequest(request))
 			) {
-				markHistoryFailureReported(error);
-				this.ctx.showError(sanitizeErrorLine(error.message));
+				deliverHistoryFailure(error, () => {
+					this.ctx.showError(sanitizeErrorLine(error.message));
+					return true;
+				});
 			}
 			if (!running) return;
 			const cancelled = request.abortController.signal.aborted;
@@ -892,8 +903,12 @@ export class BtwController {
 			if (this.#isActiveRequest(request)) {
 				if (cancelled) request.component.markAborted();
 				else {
-					request.component.markError(message);
-					markHistoryFailureReported(error);
+					// The panel shows the error only inline or in the open sheet: Tern has no inline panel.
+					const shown = deliverHistoryFailure(error, () => {
+						request.component.markError(message);
+						return this.#visible || this.#historyOverlay !== undefined;
+					});
+					if (!shown && isHistoryGuardFailure(error)) reportOrphanedHistoryFailure("/btw", error);
 				}
 			}
 		}

@@ -68,6 +68,40 @@ describe("auto compaction-end scrollback pairing", () => {
 	});
 });
 
+describe("auto-handoff end without a result", () => {
+	beforeEach(async () => {
+		await initTheme();
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		resetSettingsForTest();
+	});
+
+	// If this regresses, a threshold handoff whose pass failed on a history-guard failure (an end with no result and no
+	// error text: the pass's caller reports the failure) reads as "Auto-handoff completed".
+	it("warns that the handoff failed instead of saying it completed", async () => {
+		const context = createInteractiveModeContext();
+		const controller = new EventController(context);
+		try {
+			await controller.handleEvent({
+				type: "auto_compaction_end",
+				action: "handoff",
+				result: undefined,
+				aborted: false,
+				willRetry: false,
+			});
+		} finally {
+			controller.dispose();
+		}
+
+		expect(context.showStatus).not.toHaveBeenCalledWith("Auto-handoff completed");
+		expect(context.showWarning).toHaveBeenCalledWith("Auto-handoff failed; continuing without maintenance");
+	});
+});
+
 describe("manual /compact scrollback pairing", () => {
 	beforeEach(async () => {
 		await initTheme();

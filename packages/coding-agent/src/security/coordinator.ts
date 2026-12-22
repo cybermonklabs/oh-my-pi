@@ -20,6 +20,7 @@ import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { SessionManager } from "../session/session-manager";
 import {
 	type HistoryGuardFailure,
+	isHistoryFailureReported,
 	isHistoryGuardFailure,
 	observeHistoryFailure,
 	reportOrphanedHistoryFailure,
@@ -577,14 +578,22 @@ export class SecurityCoordinator {
 		record.snapshot.error = error;
 	}
 
-	/** Writes the operation's failure into its stored scan, which keeps the findings the scan published. */
-	async #storeFailure(store: SecurityStore, snapshot: SecurityOperationSnapshot): Promise<void> {
+	/**
+	 * Writes the operation's failure into its stored scan, which keeps the findings the scan published, and into the
+	 * output directory `outputRoot` names, which the publication wrote: its `scan.json` then agrees with the store.
+	 */
+	async #storeFailure(
+		store: SecurityStore,
+		snapshot: SecurityOperationSnapshot,
+		outputRoot: string | undefined,
+	): Promise<void> {
 		const bundle = await store.getBundle(snapshot.scanId);
 		if (!bundle) return;
 		bundle.scan.status = "failed";
 		bundle.scan.error = snapshot.error;
 		bundle.scan.completedAt ??= toIsoTimestamp(this.#now);
 		await store.putBundle(bundle);
+		if (outputRoot !== undefined) await writeSecurityBundleToDirectory(outputRoot, bundle);
 	}
 
 	async #run(
@@ -660,8 +669,9 @@ export class SecurityCoordinator {
 					scanSession.abort({ reason: "Security scan cancelled" }),
 					"Aborting the security scan",
 					error => {
-						if (ended) reportOrphanedHistoryFailure("Aborting the security scan", error);
-						else abortFailure = error;
+						if (!ended) abortFailure = error;
+						else if (!isHistoryFailureReported(error))
+							reportOrphanedHistoryFailure("Aborting the security scan", error);
 					},
 				);
 			};
@@ -722,7 +732,7 @@ export class SecurityCoordinator {
 			if (publishedBundle && isHistoryGuardFailure(error)) {
 				record.snapshot.findingCount = publishedBundle.findings.length;
 				this.#update(record, "failed", error.message);
-				await this.#storeFailure(store, record.snapshot);
+				await this.#storeFailure(store, record.snapshot, plan.output.root);
 				return;
 			}
 			if (publishedBundle) {
@@ -765,7 +775,7 @@ export class SecurityCoordinator {
 			if (abortFailure || cleanupFailure) {
 				const messages = [record.snapshot.error, abortFailure?.message, cleanupFailure?.message];
 				this.#update(record, "failed", messages.filter(Boolean).join("\n"));
-				await this.#storeFailure(store, record.snapshot);
+				await this.#storeFailure(store, record.snapshot, publishedBundle ? plan.output.root : undefined);
 			}
 		}
 	}

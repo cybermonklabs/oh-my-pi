@@ -15,7 +15,7 @@ import { canSelfUpdate } from "../cli/update-cli";
 import { captureBrowserSession } from "../utils/browser-session";
 import { createModelBrowserSource } from "./model-browser-source";
 import type { InteractiveModeContext } from "./types";
-import { markHistoryFailureReported } from "../session/session-history-error";
+import { deliverHistoryFailure, isHistoryGuardFailure } from "../session/session-history-error";
 
 import {
 	cfgColorBlindMode,
@@ -71,7 +71,12 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 			try {
 				await ctx.session.setModel(model, "default", { selector, persist: !projectScope });
 			} catch (error) {
-				if (markHistoryFailureReported(error)) ctx.showError(error.message);
+				if (isHistoryGuardFailure(error)) {
+					deliverHistoryFailure(error, () => {
+						ctx.showError(error.message);
+						return true;
+					});
+				}
 				throw error;
 			}
 			if (projectScope) ctx.settings.setProjectModelRole("default", selector);

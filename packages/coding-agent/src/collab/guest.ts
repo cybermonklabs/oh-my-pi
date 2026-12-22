@@ -32,7 +32,7 @@ import type { AgentSessionEvent } from "../session/agent-session";
 import { applyEntryPatches } from "../session/entry-patches";
 import { type SessionEntry, sessionEntryLeafId } from "../session/session-entries";
 import { maskSessionEntry } from "../session/session-entry-mask";
-import { markHistoryFailureReported } from "../session/session-history-error";
+import { deliverHistoryFailure, isHistoryGuardFailure } from "../session/session-history-error";
 import { mintSessionId, SessionManager } from "../session/session-manager";
 import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
 import { assertSessionsOnDisk, COLLAB_REPLICA_DISK_ONLY_REASON } from "../session/session-storage-config";
@@ -426,8 +426,11 @@ export class CollabGuestLink {
 					if (frame.t === "welcome" || frame.t === "snapshot-chunk") {
 						if (!joined) firstWelcome.reject(toError(err));
 						else this.#restoreAfterDisconnect(err);
-					} else if (markHistoryFailureReported(err)) {
-						this.#ctx.showError(`Collab frame failed: ${err.message}`);
+					} else if (isHistoryGuardFailure(err)) {
+						deliverHistoryFailure(err, () => {
+							this.#ctx.showError(`Collab frame failed: ${err.message}`);
+							return true;
+						});
 					}
 				});
 		};
@@ -1007,7 +1010,12 @@ export class CollabGuestLink {
 				this.#ctx.showError(`Failed to restore local session: ${err instanceof Error ? err.message : String(err)}`);
 			})
 			.then(() => {
-				if (markHistoryFailureReported(error)) this.#ctx.showError(`Collab resync failed: ${error.message}`);
+				if (isHistoryGuardFailure(error)) {
+					deliverHistoryFailure(error, () => {
+						this.#ctx.showError(`Collab resync failed: ${error.message}`);
+						return true;
+					});
+				}
 			});
 	}
 
