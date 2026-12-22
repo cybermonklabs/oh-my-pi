@@ -378,7 +378,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await manager.close();
 		});
 
-		it("releases the claim a switch took when the session's file is emptied between the header read and the load", async () => {
+		it("releases the claim and the writer slot a switch took when the session's file is emptied between the header read and the load", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = sessionFile(db);
@@ -410,13 +410,22 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const newSession = manager.getSessionId() !== ID;
 			await manager.close();
 			await storage.drain();
+			// The writer slot: another writer of this store takes the old id at the copy only once the switch gave it back.
+			const writer = await storage.acquireSessionClaim?.(ID, copy, { writer: true, waitMs: 0 });
+			const writerSlotFree = typeof writer === "function";
+			writer?.();
+			await storage.drain();
 			await using other = await LeaseProcess.start(
 				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
 				db.dir.join("other"),
 			);
 			// The first store still lives: a claim it leaked would refuse this one for the life of the process.
 			const claimed = await other.run({ op: "claim", sessionId: ID, path: copy });
-			expect({ newSession, otherProcessHolds: claimed.held }).toEqual({ newSession: true, otherProcessHolds: true });
+			expect({ newSession, writerSlotFree, otherProcessHolds: claimed.held }).toEqual({
+				newSession: true,
+				writerSlotFree: true,
+				otherProcessHolds: true,
+			});
 		}, 30_000);
 
 		for (const transition of ["switch", "reload"] as const) {
