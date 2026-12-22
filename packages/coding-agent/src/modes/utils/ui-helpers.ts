@@ -238,7 +238,7 @@ export class UiHelpers {
 	 * state as "visible" and commit interleaved trees.
 	 */
 	#replayTail: Promise<void> = Promise.resolve();
-	/** Bumped by every replay request; a queued or in-flight replay is stale once it moves on. */
+	/** Bumped by every replay request and transcript reset; a queued or in-flight replay is stale once it moves on. */
 	#replayGeneration = 0;
 	/** Requested replays that have not settled yet. */
 	#replaysInFlight = 0;
@@ -409,6 +409,7 @@ export class UiHelpers {
 		options: RenderSessionContextOptions,
 		renderChunk?: () => void,
 	): Promise<void> {
+		const generation = this.#replayGeneration;
 		const steps = this.#renderSessionContextSteps(sessionContext, options);
 		let messagesSinceYield = 0;
 		let chunkStartedAt = performance.now();
@@ -422,6 +423,9 @@ export class UiHelpers {
 			}
 			renderChunk?.();
 			await waitForImmediate();
+			// Input ran meanwhile: a newer replay or a transcript reset may own the transcript now, and a
+			// further step would draw this pass's session into it.
+			if (generation !== this.#replayGeneration) return;
 			messagesSinceYield = 0;
 			chunkStartedAt = performance.now();
 		}
@@ -981,6 +985,17 @@ export class UiHelpers {
 		return run;
 	}
 
+	/**
+	 * A transcript reset (`/new`, a context reset) takes over from every requested replay: none may
+	 * draw into the reset transcript, commit over it or restore its maps into it. The reset
+	 * transcript is complete as it stands, so live messages show at once.
+	 */
+	supersedeReplays(): void {
+		this.#replayGeneration++;
+		this.#chatRenderedBeforeReplay = true;
+		this.ctx.initialChatRendered = true;
+	}
+
 	async #renderInitialMessages(options: RenderInitialMessagesOptions, generation: number): Promise<void> {
 		if (generation !== this.#replayGeneration) return;
 		const ctx = this.ctx;
@@ -1068,15 +1083,20 @@ export class UiHelpers {
 			options.onCommit?.(context);
 		} finally {
 			if (!committed) {
+				// A transcript reset drops the off-screen build together with the maps it replaced; only a
+				// build still staged (superseded by a newer replay request, or failed) puts them back.
+				const ownsMaps = transcript.staged;
 				transcript.abort();
-				ctx.transcriptBlocks = previousTranscriptBlocks;
-				ctx.pendingTools = previousPendingTools;
-				ctx.lastAssistantUsage = previousLastAssistantUsage;
-				ctx.servedModelTracker = previousServedModelTracker;
+				if (ownsMaps) {
+					ctx.transcriptBlocks = previousTranscriptBlocks;
+					ctx.pendingTools = previousPendingTools;
+					ctx.lastAssistantUsage = previousLastAssistantUsage;
+					ctx.servedModelTracker = previousServedModelTracker;
+				}
 			}
-			// A superseded replay leaves the gate closed for the newer one still queued.
 			if (committed) this.#chatRenderedBeforeReplay = true;
-			ctx.initialChatRendered = generation === this.#replayGeneration && this.#chatRenderedBeforeReplay;
+			// A superseded replay leaves the gate to whoever took over: a newer request closed it, a reset opened it.
+			if (generation === this.#replayGeneration) ctx.initialChatRendered = this.#chatRenderedBeforeReplay;
 		}
 	}
 

@@ -6944,6 +6944,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#frame.showWelcome();
 		this.#syncHeaderExtras();
 		this.#commandController.clearCommandReport();
+		// A replay still building would draw the old session into this transcript, or restore its maps over it.
+		this.#uiHelpers.supersedeReplays();
 	}
 
 	showStatus(message: string, options?: ShowStatusOptions): void {
