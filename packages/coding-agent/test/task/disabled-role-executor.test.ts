@@ -101,6 +101,12 @@ const rows: Row[] = [
 		chains: { review: ["litprov/lit-router", "google/gemini-2.5-flash"], default: [gpt] },
 		expected: refused,
 	},
+	{
+		name: "exhausted-refuses-even-with-a-distinct-default",
+		source: "@review",
+		chains: { review: ["litprov/lit-router", "google/gemini-2.5-flash"], default: [sonnet] },
+		expected: refused,
+	},
 	// A list: the first entry that can serve does; the disabled role's chain applies only when none can.
 	{ name: "list-direct-then-role", source: [gpt, "@review"], chains: { review: [sonnet] }, expected: direct(gpt) },
 	{ name: "list-role-empty-then-direct", source: ["@review", gpt], chains: { review: [] }, expected: direct(gpt) },

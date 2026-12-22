@@ -124,6 +124,7 @@
 
 ### Fixed
 
+- With `retry.modelFallback` enabled, a chat role whose models are all on disabled providers now uses the first enabled model with credentials in its fallback chain and shows a notice instead of refusing ([#13079](https://github.com/can1357/oh-my-pi/pull/13079)). A comma-separated list uses this fallback only when every entry is on a disabled provider. A role with no usable chain and a direct model pin to a disabled provider are still refused.
 - Sessions that used the edit tool, subagents included, no longer stay in memory after they end. An edit whose arguments streamed but which never ran (a hook blocked it, its arguments failed to parse, an approval was denied, its reply ended in an error) is released once the call is over, and at the latest with its session (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012) by [@H4vC](https://github.com/H4vC))
 - With `display.collapseCompacted: false`, ANSI terminals replay older transcript history to scrollback in batches instead of retaining its display components. TSP terminals keep the full transcript tree.
 - `omp render` and debug transcript dumps include pre-compaction messages when full transcript display is selected.
