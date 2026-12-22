@@ -18,6 +18,7 @@ import { withoutAmbientCredentials } from "../helpers/ambient-credentials";
 const root = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "disabled-role-task-"));
 const sonnet = "anthropic/claude-sonnet-4-5";
 const gpt = "openai/gpt-4o";
+const haiku = "anthropic/claude-haiku-4-5";
 const LITPROV_KEY = "test-key";
 
 beforeAll(() => {
@@ -43,6 +44,8 @@ interface Outcome {
 	/** The session's notice names the disabled provider and the entry it served. */
 	disabledNotice: boolean;
 	thinking?: string;
+	/** The session's notice, where the row asserts it: `null` for none. */
+	notice?: string | null;
 }
 
 interface Row {
@@ -52,6 +55,8 @@ interface Row {
 	chains: Record<string, string[]>;
 	/** A caller that passes only the expanded patterns and the role, not the request's entries. */
 	roleOnly?: true;
+	/** The parent's model, where the row needs it to differ from `modelRoles.default`; else `gpt`. */
+	parent?: string;
 	expected: Outcome;
 }
 
@@ -65,9 +70,14 @@ const servedBy = (model: string, key: string, thinking?: string): Outcome => ({
 });
 /** The session started on `model`, as the model the spawn asked for. */
 const direct = (model: string): Outcome => ({ ok: true, requests: [model], fallbackKey: null, disabledNotice: false });
-const refused: Outcome = { ok: false, requests: [], fallbackKey: null, disabledNotice: false };
+/** The session started on the parent's `model`, unmarked, with the notice that the role's provider is disabled. */
+const onParent = (model: string): Outcome => ({
+	...direct(model),
+	notice: expect.stringMatching(new RegExp(`^Provider "litprov" is disabled\\. .* Using parent model ${model}$`)),
+});
 
-// `review` names only `litprov/lit-router`, on the disabled `litprov`; `plan` names Sonnet; anthropic and openai are keyed.
+// `review` names only `litprov/lit-router`, on the disabled `litprov`; `plan` names Sonnet; `default` names GPT, also
+// the parent's model unless a row sets another; anthropic and openai are keyed.
 const rows: Row[] = [
 	{
 		name: "own-chain",
@@ -76,8 +86,15 @@ const rows: Row[] = [
 		expected: servedBy(sonnet, "review"),
 	},
 	// `review: []` is no chain, and `default`'s does not fill it: the role cannot serve, so the spawn runs on the parent's
-	// model, as any role spawn that cannot start does, unmarked and without a disabled-provider notice.
-	{ name: "empty-chain", source: "@review", chains: { review: [], default: [sonnet] }, expected: direct(gpt) },
+	// model, as any role spawn that cannot start does, unmarked, with a notice that says so. The parent's model differs
+	// from `modelRoles.default`, the head of the `default` chain, so the row tells the parent's model from that chain.
+	{
+		name: "empty-chain",
+		source: "@review",
+		chains: { review: [], default: [sonnet] },
+		parent: haiku,
+		expected: onParent(haiku),
+	},
 	{ name: "inherited", source: "@review", chains: { default: [sonnet] }, expected: servedBy(sonnet, "review") },
 	{
 		name: "disabled-first",
@@ -97,11 +114,15 @@ const rows: Row[] = [
 		chains: { review: [gpt], "litprov/lit-router": [sonnet] },
 		expected: servedBy(sonnet, "litprov/lit-router"),
 	},
+	// No entry of `review` can serve, so the spawn takes the `default` chain, whose head is `modelRoles.default`: it starts
+	// there, unmarked and with no notice. `default` names a second model because a chain of its head alone offers the
+	// spawn none, and the parent's model differs from that head so the row tells the chain from the parent's model.
 	{
 		name: "exhausted",
 		source: "@review",
-		chains: { review: ["litprov/lit-router", "google/gemini-2.5-flash"], default: [gpt] },
-		expected: refused,
+		chains: { review: ["litprov/lit-router", "google/gemini-2.5-flash"], default: [sonnet] },
+		parent: haiku,
+		expected: { ...direct(gpt), notice: null },
 	},
 	// A list: the first entry that can serve does; the disabled role's chain applies only when none can.
 	{ name: "list-direct-then-role", source: [gpt, "@review"], chains: { review: [sonnet] }, expected: direct(gpt) },
@@ -214,7 +235,7 @@ describe("real task executor with a disabled role", () => {
 							modelOverride: selection.patterns,
 							modelRole: selection.role,
 							modelSelection: row.roleOnly ? undefined : selection.selection,
-							parentActiveModelPattern: gpt,
+							parentActiveModelPattern: row.parent ?? gpt,
 							settings,
 							authStorage: auth,
 							modelRegistry: registry,
@@ -230,6 +251,7 @@ describe("real task executor with a disabled role", () => {
 							disabledNotice:
 								notice.includes('provider "litprov" is disabled') && notice.includes(requests[0] ?? "-"),
 							...(row.expected.thinking ? { thinking: creations[0]?.thinking } : {}),
+							...(row.expected.notice !== undefined ? { notice: creations[0]?.notice ?? null } : {}),
 						};
 						expect(outcome).toEqual(row.expected);
 					} finally {

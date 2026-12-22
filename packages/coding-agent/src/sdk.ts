@@ -4123,9 +4123,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								// bare name would match another provider's id (`review`, `…-preview`). Where every entry is
 								// disabled, a role's chain served through the list's decision above. A role whose chain has no
 								// entry (`[]`, or no chain at all) refuses there, naming the provider: its models' chain would
-								// otherwise be `default`'s. A role whose chain is exhausted, and any other list, keep their models as before,
-								// each with a spawn's own chain (`absentModelChain`), which refuses a spawn it cannot serve; a
-								// role's refusal names the chain it tried.
+								// otherwise be `default`'s. A role whose chain is exhausted, and any other list, keep their models,
+								// each read as a spawn's model the catalog lacks (`absentModelChain`): `default`'s chain, unless a key
+								// names that model, can still serve a spawn, without a notice; a role's refusal names the chain it tried.
 								if (resolved.disabledProvider !== undefined) {
 									const roleRefused =
 										everyEntryDisabled &&
