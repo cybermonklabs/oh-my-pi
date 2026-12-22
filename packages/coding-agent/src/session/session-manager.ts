@@ -6889,6 +6889,7 @@ export class SessionManager {
 				} catch (error) {
 					return release(error);
 				}
+				if (value === target) return view;
 				// `constructor` is the class, whose statics (the history counters) an extension reads.
 				if (typeof value !== "function" || prop === "constructor") return value;
 				const member = value as (...args: unknown[]) => unknown;
@@ -6903,7 +6904,10 @@ export class SessionManager {
 						if (core) throw error;
 						return release(error);
 					}
-					return !core && result instanceof Promise ? result.then(undefined, release) : result;
+					// A member that answers the manager itself (`valueOf`, a chaining return) answers the view.
+					const own = (answer: unknown): unknown => (answer === target ? view : answer);
+					if (result instanceof Promise) return core ? result.then(own) : result.then(own, release);
+					return own(result);
 				};
 				wrappers.set(prop, { member, wrapper });
 				return wrapper;

@@ -29,7 +29,7 @@ import { CONTEXT_NOTES_ENTRY_TYPE } from "../session/context-notes";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
 import {
-	deliverHistoryFailure,
+	deliverHistoryFailureAsync,
 	isHistoryGuardFailure,
 	reportOrphanedHistoryFailure,
 } from "../session/session-history-error";
@@ -809,6 +809,12 @@ export class CollabHost {
 		return this.#socket?.send(frame, toPeer) ?? false;
 	}
 
+	/** {@link #send}, answering once the socket wrote the frame or refused or discarded it. */
+	#sendDelivered(frame: CollabFrame, toPeer: number): Promise<boolean> {
+		if (this.ending || !this.#sessionStillCurrent()) return Promise.resolve(false);
+		return this.#socket?.sendDelivered(frame, toPeer) ?? Promise.resolve(false);
+	}
+
 	/**
 	 * Whether a mirrored broadcast has anyone to reach. Checked before any
 	 * bound/serialize/seal work: an auto-started room usually has no guest, and
@@ -1238,11 +1244,11 @@ export class CollabHost {
 				if (!this.#guestTrafficAllowed()) return;
 				this.#ctx.session.emitNotice("info", `${name} interrupted`, "collab");
 			})
-			.catch(err => {
+			.catch(async err => {
 				logger.warn("collab guest abort failed", { error: String(err) });
 				if (!isHistoryGuardFailure(err)) return;
-				const sent = deliverHistoryFailure(err, () =>
-					this.#send({ t: "error", message: `abort failed: ${err.message}` }, fromPeer),
+				const sent = await deliverHistoryFailureAsync(err, () =>
+					this.#sendDelivered({ t: "error", message: `abort failed: ${err.message}` }, fromPeer),
 				);
 				if (!sent) reportOrphanedHistoryFailure("Collab guest abort", err);
 			});

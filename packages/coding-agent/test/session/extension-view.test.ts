@@ -239,6 +239,19 @@ describe("the session manager's extension view", () => {
 		}
 	});
 
+	// If this regresses, an extension unwraps the view through a member that answers its receiver, and a fence its own
+	// catch answers through that manager is reported as an error.
+	it("answers the view, never the manager itself, from a member that returns its receiver", async () => {
+		const opened = await openFromCut(file, dir.path());
+		try {
+			const view = opened.manager.extensionView();
+			expect(view.valueOf()).toBe(view);
+			expect(Object.prototype.valueOf.call(view)).toBe(view);
+		} finally {
+			await opened.manager.close();
+		}
+	});
+
 	// If this regresses, autoresearch's reads leave the ledger like a plugin's, so a fence its catch swallows reaches
 	// nobody; or a plugin's handout holds the manager itself, so a fence its catch answers is still reported.
 	it("hands omp's built-in extensions the manager itself and every other extension the view", async () => {

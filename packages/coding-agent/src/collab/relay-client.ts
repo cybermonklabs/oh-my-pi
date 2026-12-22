@@ -86,6 +86,14 @@ interface PendingSend {
 	head?: CollabFrame | string;
 	/** Supersession key from {@link CollabSocket.sendLatest}; a newer send under it cancels this one while queued. */
 	key?: string;
+	/** Told once whether the frame was written to the socket ({@link CollabSocket.sendDelivered}). */
+	onSettled?: (sent: boolean) => void;
+}
+
+function settle(pending: PendingSend, sent: boolean): void {
+	const onSettled = pending.onSettled;
+	pending.onSettled = undefined;
+	onSettled?.(sent);
 }
 
 export interface CollabSocketOptions {
@@ -197,11 +205,22 @@ export class CollabSocket {
 	/**
 	 * Queue one frame. An {@link EncodedFrame} is sealed as-is, so a caller that
 	 * already serialized the payload (to measure or bound it) does not pay for a
-	 * second `JSON.stringify`. False when the socket is closed or the frame
-	 * cannot be serialized: nothing was queued.
+	 * second `JSON.stringify`. False when the socket is closed, refuses the frame
+	 * (a peer that left, a full queue) or cannot serialize it: nothing was queued.
 	 */
 	send(frame: CollabFrame | EncodedFrame, targetPeer = 0): boolean {
 		return this.#sendOne(frame, targetPeer);
+	}
+
+	/**
+	 * {@link send}, answering once the frame's fate is known: true when it was
+	 * written to the socket, false when it was refused or discarded before the
+	 * write (the peer left, the room was recreated, the socket closed).
+	 */
+	sendDelivered(frame: CollabFrame | EncodedFrame, targetPeer = 0): Promise<boolean> {
+		const settled = Promise.withResolvers<boolean>();
+		if (!this.#sendOne(frame, targetPeer, undefined, settled.resolve)) settled.resolve(false);
+		return settled.promise;
 	}
 
 	/**
@@ -223,21 +242,26 @@ export class CollabSocket {
 		this.#sendOne(frame, 0, key);
 	}
 
-	#sendOne(frame: CollabFrame | EncodedFrame, targetPeer: number, key?: string): boolean {
+	#sendOne(
+		frame: CollabFrame | EncodedFrame,
+		targetPeer: number,
+		key?: string,
+		onSettled?: (sent: boolean) => void,
+	): boolean {
 		if (this.#closed) return false;
 		try {
 			const serialized = typeof frame === "string" ? frame : JSON.stringify(frame);
 			const prepared = Promise.withResolvers<void>();
 			this.#sendChain = Promise.all([this.#sendChain, prepared.promise]).then(() => {});
-			this.#enqueueSend(
+			return this.#enqueueSend(
 				[serialized].values(),
 				targetPeer,
 				Buffer.byteLength(serialized),
 				prepared.resolve,
 				true,
 				key,
+				onSettled,
 			);
-			return true;
 		} catch (err) {
 			this.#failFatal(`could not serialize collab frame: ${String(err)}; rejoin to resync`);
 			return false;
@@ -279,6 +303,7 @@ export class CollabSocket {
 			this.#pendingSendBytes -= pending.bytes;
 			pending.onPrepared?.();
 			pending.onPrepared = undefined;
+			settle(pending, false);
 			pending.frames.return?.(undefined);
 		}
 		const discarded = this.#pendingSends.length - keep.length;
@@ -316,7 +341,8 @@ export class CollabSocket {
 		onPrepared?: () => void,
 		eager = false,
 		key?: string,
-	): void {
+		onSettled?: (sent: boolean) => void,
+	): boolean {
 		// The queue invariant, enforced in one place: targeted work is only ever
 		// admitted for a peer still being served. A batch queued for a peer that has
 		// left would hold the head of a queue shared with everyone else, which is
@@ -325,16 +351,17 @@ export class CollabSocket {
 		if (targetPeer !== 0 && this.#retiredPeers.has(targetPeer)) {
 			logger.debug("collab: refusing frame for a peer that has left", { targetPeer });
 			onPrepared?.();
-			return;
+			return false;
 		}
 		if (this.#overCapacity(bytes)) {
 			onPrepared?.();
 			this.#failOverload();
-			return;
+			return false;
 		}
-		this.#pendingSends.push({ frames, targetPeer, bytes, cancelled: false, eager, onPrepared, key });
+		this.#pendingSends.push({ frames, targetPeer, bytes, cancelled: false, eager, onPrepared, key, onSettled });
 		this.#pendingSendBytes += bytes;
 		this.#pumpSends();
+		return true;
 	}
 
 	#overCapacity(bytes: number): boolean {
@@ -408,6 +435,7 @@ export class CollabSocket {
 					if (pending.eager) {
 						this.#pendingSends.shift();
 						this.#pendingSendBytes -= pending.bytes;
+						settle(pending, true);
 					} else {
 						// Pull the successor now: an exhausted batch must leave the head
 						// immediately, or backpressure would hold every later send behind
@@ -480,6 +508,7 @@ export class CollabSocket {
 			pending.cancelled = true;
 			pending.onPrepared?.();
 			pending.frames.return?.(undefined);
+			settle(pending, false);
 		}
 		this.#pendingSends.length = 0;
 		this.#pendingSendBytes = 0;
