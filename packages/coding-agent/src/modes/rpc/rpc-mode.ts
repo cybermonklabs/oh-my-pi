@@ -81,6 +81,7 @@ import {
 	NO_SESSION_LEASE_REASON,
 	SessionStorageUnsupportedError,
 } from "../../session/session-storage-config";
+import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../../session/storage-user-warnings";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
@@ -1896,6 +1897,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// breaks JSON.parse. In RPC mode stdout is the JSON protocol channel — nothing else
 	// may write there.
 	process.env.PI_NOTIFICATIONS = "off";
+	// The storage provider's warnings go to stderr for the same reason; the mode runs until the process ends.
+	attachStorageUserWarnings(writeStorageWarningToStderr);
 
 	const frameEncoder = new RpcFrameEncoder();
 	// Bun on Windows writes a piped process.stdout with a blocking WriteFile on the

@@ -29,6 +29,7 @@
 
 ### Added
 
+- Set `OMP_SESSION_STORAGE=module` and `OMP_SESSION_STORAGE_MODULE` to load a custom session storage provider from an absolute path or `file:` URL. The provider's host carries the running build's lease facilities (`SessionLeaseLostError`, `sessionLeaseId`, `sessionHeaderIdInPrefix`, `postmortem`), its local blob reader (`localBlob`), `storeUnavailable` (an error omp counts as a store outage, code `ERR_SESSION_STORE_UNAVAILABLE`), its `logger`, and `warnUser`, which the running mode shows as a warning (one given before a mode starts waits for it), so an external store can fence writers, reland blobs, ride out an outage and reach the user as the SQL store does.
 - Print events, TTSR checks, extension rewrites, ACP approval comparisons and HTML exports handle deeply nested tool arguments.
 - Persistence rebuilds retain the first value read from each getter, including reentrant writes, and preserve encrypted compaction items only in provider replay slots.
 - Side-question history keeps Date and Map values alongside deeply nested JSON.
