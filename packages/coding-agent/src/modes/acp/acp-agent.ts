@@ -1384,8 +1384,8 @@ export class AcpAgent implements Agent {
 				// it as a generic -32603 internal error.
 				const promptTurn = record.promptTurn;
 				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
-					// A cancel can settle the turn before its run fails: no response is left to carry the run's failure.
-					if (promptTurn.settled) {
+					// A cancel can settle the turn before its run fails: no response is left to carry a guard failure.
+					if (promptTurn.settled && isHistoryGuardFailure(error)) {
 						this.#reportGuardFailure(record, "ACP prompt", error);
 						return;
 					}

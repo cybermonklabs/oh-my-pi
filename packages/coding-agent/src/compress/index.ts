@@ -15,7 +15,7 @@ import * as path from "node:path";
 import { getProjectDir, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { createProgressReporter } from "../cli/progress-reporter";
 import type { AgentSession } from "../session/agent-session";
-import { abortDetached, markHistoryFailureReported } from "../session/session-history-error";
+import { abortDetached, isHistoryGuardFailure, markHistoryFailureReported } from "../session/session-history-error";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import requestPrompt from "./prompts/request.md" with { type: "text" };
@@ -184,10 +184,10 @@ async function compressFile(input: {
 		protocol,
 		agentId: `Compress${input.index + 1}-${nonce}`,
 	});
-	// No host shows this session's notices: an error one reports (its abort's guard failure among them) goes to
-	// stderr, beside the file's outcome. The session's dispose drops the listener.
+	// No host shows this session's notices: a guard failure one reports (its abort's among them) goes to stderr,
+	// beside the file's outcome. The session's dispose drops the listener.
 	session.subscribe(event => {
-		if (event.type !== "notice" || event.level !== "error") return;
+		if (event.type !== "notice" || event.level !== "error" || !isHistoryGuardFailure(event.cause)) return;
 		console.error(`  ${shortenPath(target)}: ${sanitizeText(event.message)}`);
 		markHistoryFailureReported(event.cause);
 	});

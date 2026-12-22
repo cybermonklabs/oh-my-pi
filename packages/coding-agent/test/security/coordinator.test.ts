@@ -280,7 +280,8 @@ describe("native security coordinator", () => {
 				{ openStore: storeFactory, gitAdapter },
 			);
 			expect(await restarted.status(started.operationId)).toMatchObject(failed);
-			expect(isHistoryFailureReported(failure)).toBeTrue();
+			// A failed operation is no delivery to a person: the failure stays unmarked for the session's ledger.
+			expect(isHistoryFailureReported(failure)).toBeFalse();
 		},
 	);
 
@@ -301,7 +302,7 @@ describe("native security coordinator", () => {
 		const bundle = await (await storeFactory()).getBundle(started.scanId);
 		expect(bundle?.scan).toMatchObject({ status: "failed", error: `${earlier.message}\n${failure.message}` });
 		expect(bundle?.findings).toHaveLength(1);
-		expect([earlier, failure].map(isHistoryFailureReported)).toEqual([true, true]);
+		expect([earlier, failure].map(isHistoryFailureReported)).toEqual([false, false]);
 	});
 
 	test("waits for background security-reviewer workers before ending the scan", async () => {
@@ -657,8 +658,7 @@ describe("native security coordinator", () => {
 					error: failure.message,
 				});
 				expect(orphaned.reports).toEqual([]);
-				// Unmarked, the ledger would send it to the sink again at disposal.
-				expect(isHistoryFailureReported(failure)).toBeTrue();
+				expect(isHistoryFailureReported(failure)).toBeFalse();
 			} finally {
 				orphaned.restore();
 			}

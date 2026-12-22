@@ -10554,7 +10554,12 @@ export class SessionManager {
 			const byId = new Map(entries.map(entry => [entry.id, entry]));
 			const leafId = this.#index.leafId();
 			const leaf = leafId === null ? undefined : byId.get(leafId);
-			return fullReadSessionReducer(reducer, entries, leaf ? branchPath(leaf, byId) : [], now, query);
+			try {
+				return fullReadSessionReducer(reducer, entries, leaf ? branchPath(leaf, byId) : [], now, query);
+			} catch (error) {
+				this.#recordEscapingHistoryFailure(error);
+				throw error;
+			}
 		}
 		// Stored states match the stored prefix, not the live values a masked write leaves in memory. Never jump to a
 		// compaction appended here: a partial manager keeps its loaded cut, and a whole manager folds from init().

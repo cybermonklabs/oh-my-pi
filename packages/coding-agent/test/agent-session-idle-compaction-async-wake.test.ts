@@ -258,7 +258,7 @@ describe("idle maintenance history failures", () => {
 			},
 			timestamp: 1,
 		};
-		const notices: { level: string; message: string; source?: string }[] = [];
+		const notices: { level: string; message: string; source?: string; cause?: unknown }[] = [];
 		let listener: ((event: { type: string; messages?: unknown[] }) => void) | undefined;
 		const session = {
 			settings: Settings.isolated(settings),
@@ -285,7 +285,8 @@ describe("idle maintenance history failures", () => {
 			getTodoPhases: () => [],
 			runIdleCompaction: async () => {},
 			runEphemeralTurn: async () => ({ replyText: "" }),
-			emitNotice: (level: string, message: string, source?: string) => notices.push({ level, message, source }),
+			emitNotice: (level: string, message: string, source?: string, cause?: unknown) =>
+				notices.push({ level, message, source, cause }),
 			...members,
 		} as unknown as IdleMaintenanceSession;
 		const maintenance = new IdleMaintenance(session, {});
@@ -319,9 +320,10 @@ describe("idle maintenance history failures", () => {
 			vi.advanceTimersByTime(60_000);
 			await settle();
 			expect(notices).toEqual([
-				{ level: "error", message: `Idle compaction failed: ${error.message}`, source: "session" },
+				{ level: "error", message: `Idle compaction failed: ${error.message}`, source: "session", cause: error },
 			]);
-			expect(isHistoryFailureReported(error)).toBeTrue();
+			// The host that shows the notice marks it delivered; emitting it marks nothing.
+			expect(isHistoryFailureReported(error)).toBeFalse();
 		} finally {
 			maintenance.dispose();
 		}
@@ -339,9 +341,9 @@ describe("idle maintenance history failures", () => {
 			vi.advanceTimersByTime(1_000);
 			await settle();
 			expect(notices).toEqual([
-				{ level: "error", message: `Idle recap failed: ${error.message}`, source: "session" },
+				{ level: "error", message: `Idle recap failed: ${error.message}`, source: "session", cause: error },
 			]);
-			expect(isHistoryFailureReported(error)).toBeTrue();
+			expect(isHistoryFailureReported(error)).toBeFalse();
 		} finally {
 			maintenance.dispose();
 		}

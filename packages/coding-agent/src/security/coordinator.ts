@@ -20,7 +20,7 @@ import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { SessionManager } from "../session/session-manager";
 import {
 	type HistoryGuardFailure,
-	markHistoryFailureReported,
+	isHistoryGuardFailure,
 	observeHistoryFailure,
 	reportOrphanedHistoryFailure,
 } from "../session/session-history-error";
@@ -719,7 +719,7 @@ export class SecurityCoordinator {
 			this.#update(record, "partial", partial.scan.error);
 			await store.putBundle(partial);
 		} catch (error) {
-			if (publishedBundle && markHistoryFailureReported(error)) {
+			if (publishedBundle && isHistoryGuardFailure(error)) {
 				record.snapshot.findingCount = publishedBundle.findings.length;
 				this.#update(record, "failed", error.message);
 				await this.#storeFailure(store, record.snapshot);
@@ -737,7 +737,7 @@ export class SecurityCoordinator {
 				return;
 			}
 			const message = error instanceof Error ? error.message : String(error);
-			const guardFailure = markHistoryFailureReported(error);
+			const guardFailure = isHistoryGuardFailure(error);
 			const cancelled = signal.aborted && !guardFailure;
 			const terminal = initialBundle(
 				store,
@@ -755,7 +755,7 @@ export class SecurityCoordinator {
 			// The host session goes on ({@link AgentSessionDisposeOptions.ownedJobsEnd}).
 			const cleanupFailure = await session?.dispose({ ownedJobsEnd: "stop" }).then(
 				() => undefined,
-				(error: unknown) => (markHistoryFailureReported(error) ? error : undefined),
+				(error: unknown) => (isHistoryGuardFailure(error) ? error : undefined),
 			);
 			await executionTarget?.cleanup().catch(() => undefined);
 			ACTIVE_SECURITY_OPERATIONS.delete(record.snapshot.operationId);

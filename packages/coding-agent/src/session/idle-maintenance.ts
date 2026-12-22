@@ -27,7 +27,6 @@ import {
 import {
 	type HistoryGuardFailure,
 	isHistoryGuardFailure,
-	markHistoryFailureReported,
 	reportOrphanedHistoryFailure,
 } from "./session-history-error";
 import { isSessionSettled, type SessionSettleHost, waitForSessionSettlement } from "./session-settle";
@@ -388,8 +387,7 @@ export class IdleMaintenance {
 			reportOrphanedHistoryFailure(work, error);
 			return;
 		}
-		markHistoryFailureReported(error);
-		this.#session.emitNotice("error", `${work} failed: ${error.message}`, "session");
+		this.#session.emitNotice("error", `${work} failed: ${error.message}`, "session", error);
 	}
 
 	/** One kind of work is done. A stretch that owes nothing more is dropped, so later refreshes cost nothing. */

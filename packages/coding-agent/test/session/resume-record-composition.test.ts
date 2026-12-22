@@ -386,7 +386,10 @@ const COMPOSITION_SEEDS = Number(process.env.OMP_TEST_COMPOSITION_SEEDS ?? 400);
 const COMPOSITION_FIRST_SEED = Number(process.env.OMP_TEST_COMPOSITION_FIRST_SEED ?? 1);
 /** Ten seconds a session, and ten minutes at least: a flooded or long session alone takes minutes. */
 const COMPOSITION_TIMEOUT = Math.max(COMPOSITION_SEEDS * 10_000, 600_000);
-/** By leg, the sessions where a resumed open's `pi-envoy.card-reads` read once differed from a full open's. */
+/**
+ * By leg, the sessions that ask `pi-envoy.card-reads` about a card a branch the session left showed again after the
+ * bound dropped its id, a read a resumed open must fence where it cannot answer as a full open does.
+ */
 const CARD_READS_REGRESSION_SEEDS = { hindsight: [55, 259], off: [136, 199, 202, 212, 238, 259, 306] } as const;
 /** A file a person attached, which a record carries for two hours: two of them pass the record's cap together. */
 const POD_ATTACHMENT_TYPE = "composition.pod-attachment";
@@ -3481,11 +3484,11 @@ describe("a record built on the previous record", () => {
 	}
 
 	const regressionTitles = {
-		hindsight: `over the sessions with Hindsight appended where a resumed card-reads read once differed (seeds ${CARD_READS_REGRESSION_SEEDS.hindsight.join(", ")}), resumes each as a full open reads`,
-		off: `over the sessions with memory off where a resumed card-reads read once differed (seeds ${CARD_READS_REGRESSION_SEEDS.off.join(", ")}), resumes each as a full open reads`,
+		hindsight: `over the sessions with Hindsight appended that ask card-reads about a card shown again on a branch the session left (seeds ${CARD_READS_REGRESSION_SEEDS.hindsight.join(", ")}), resumes each as a full open reads`,
+		off: `over the sessions with memory off that ask card-reads about a card shown again on a branch the session left (seeds ${CARD_READS_REGRESSION_SEEDS.off.join(", ")}), resumes each as a full open reads`,
 	};
 
-	// Only the plugins' reads check what these sessions once failed.
+	// Only the plugins' reads reach the card-reads cases these sessions hold.
 	if (RESUME_EXTENSIONS.length > 0) {
 		it(
 			regressionTitles.hindsight,
