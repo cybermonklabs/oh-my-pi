@@ -89,6 +89,11 @@ pub fn list() -> io::Result<Vec<ProcInfo>> {
 }
 
 /// The process `pid`, if it exists.
+///
+/// On Linux a process whose leader thread has exited while another thread of
+/// it has not reads as [`ProcState::Other`], not [`ProcState::Zombie`]: it
+/// runs (or is exiting) until its last thread is gone, and holds what it
+/// opened until then.
 pub fn info(pid: i32) -> Option<ProcInfo> {
 	sys::info(pid)
 }

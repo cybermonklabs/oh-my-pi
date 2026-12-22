@@ -167,7 +167,11 @@ export interface TokenizerOptions {
 	 * reasoning or its signature. Default: true.
 	 */
 	nativeHistoryReplay?: boolean;
-	/** Text sent instead of each image or archive frame; unset charges its pixels. */
+	/**
+	 * Text sent instead of each image or archive frame; unset charges its pixels.
+	 * A request that collapses a run of adjacent images into one notice is
+	 * overcounted by the rest.
+	 */
 	imagePlaceholder?: string;
 }
 
