@@ -1319,4 +1319,114 @@ mod tests {
 			.find(|(w, i)| *w != i.to_be_bytes());
 		assert!(first_wrong.is_none(), "out of order at word {:?}", first_wrong.map(|(_, i)| i));
 	}
+
+	// Failure mode: two tasks read one fed pipe while the pump's write is in
+	// hand and the OS pipe is empty, so both wait on the feed's drain. If the
+	// drain keeps one readiness registration, the second task's replaces the
+	// first's, and when the pump's bytes land in the pipe only the second
+	// task is woken: the first waits until something else wakes it, and
+	// where nothing does (an extra reading on a tokio task of its own beside
+	// the shell), never. Every task that waits on the drain must be woken
+	// once the pipe holds bytes.
+	#[test]
+	fn every_task_waiting_on_a_feed_is_woken_when_its_bytes_come() {
+		let (read, write, feed) = fed_engine_pipe();
+		let mut cx = Context::from_waker(Waker::noop());
+		let bytes = b"bytes for two readers\n";
+		assert!(matches!(write.poll_write(&mut cx, bytes), Poll::Ready(Ok(n)) if n == bytes.len()));
+		feed
+			.state
+			.lock()
+			.pipe
+			.as_mut()
+			.expect("the pump's end")
+			.hold_writes(true);
+		let mut key = WaitKey::default();
+		feed.poll(&cx, &mut key);
+		assert_eq!(feed.state.lock().chunk.pending(), bytes, "the pump holds the bytes");
+		assert_eq!(feed.drain.as_ref().expect("a drain").available(), 0, "the OS pipe is empty");
+		let first = Arc::new(Woken::default());
+		let second = Arc::new(Woken::default());
+		let mut buf = [0u8; 64];
+		for reader in [&first, &second] {
+			let waker = Waker::from(Arc::clone(reader));
+			let mut rcx = Context::from_waker(&waker);
+			assert!(
+				read.poll_read(&mut rcx, &mut buf).is_pending(),
+				"the pump's bytes are not in the pipe yet"
+			);
+		}
+		feed
+			.state
+			.lock()
+			.pipe
+			.as_mut()
+			.expect("the pump's end")
+			.hold_writes(false);
+		feed.poll(&cx, &mut key);
+		let woke = |w: &Woken| w.0.load(std::sync::atomic::Ordering::SeqCst);
+		// A wake that never comes hangs here until the runner's time bound.
+		while !woke(&second) {
+			std::thread::sleep(std::time::Duration::from_millis(5));
+		}
+		while !woke(&first) {
+			std::thread::sleep(std::time::Duration::from_millis(5));
+		}
+		assert_eq!(
+			feed.drain.as_ref().expect("a drain").available(),
+			bytes.len(),
+			"the pump's bytes are in the pipe"
+		);
+		assert_eq!(read_all(&read, &[&feed], bytes.len()), bytes, "the pump's bytes, once");
+	}
+
+	// Failure mode: the drain's one readiness registration fires once and is
+	// then forgotten by the readiness thread. A wait that comes after it
+	// fired must register again; if it keeps the fired registration (or
+	// registers only when it holds none), the next bytes wake nobody.
+	#[test]
+	fn a_wait_after_the_drains_registration_fired_is_woken_too() {
+		let (read, write, feed) = fed_engine_pipe();
+		let mut cx = Context::from_waker(Waker::noop());
+		let mut key = WaitKey::default();
+		let mut buf = [0u8; 64];
+		let hold = |on: bool| {
+			feed
+				.state
+				.lock()
+				.pipe
+				.as_mut()
+				.expect("the pump's end")
+				.hold_writes(on);
+		};
+		for round in 0..2u8 {
+			let bytes = [b'a' + round; 8];
+			assert!(matches!(write.poll_write(&mut cx, &bytes), Poll::Ready(Ok(8))));
+			hold(true);
+			feed.poll(&cx, &mut key);
+			assert_eq!(
+				feed.state.lock().chunk.pending(),
+				&bytes[..],
+				"round {round}: the pump holds the bytes"
+			);
+			let woken = Arc::new(Woken::default());
+			let waker = Waker::from(Arc::clone(&woken));
+			let mut rcx = Context::from_waker(&waker);
+			assert!(
+				read.poll_read(&mut rcx, &mut buf).is_pending(),
+				"round {round}: nothing in the pipe yet"
+			);
+			hold(false);
+			feed.poll(&cx, &mut key);
+			// A wake that never comes hangs here until the runner's time bound.
+			while !woken.0.load(std::sync::atomic::Ordering::SeqCst) {
+				std::thread::sleep(std::time::Duration::from_millis(5));
+			}
+			assert_eq!(
+				read_all(&read, &[&feed], bytes.len()),
+				bytes.to_vec(),
+				"round {round}: the bytes, once"
+			);
+		}
+	}
 }
