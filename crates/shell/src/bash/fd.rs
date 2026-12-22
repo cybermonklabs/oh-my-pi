@@ -479,6 +479,13 @@ impl FdRef {
 		self.0.state.lock().file_ref().map(File::kind)
 	}
 
+	/// [`File::read_ready`] of the object. A closed or lost fd reads as
+	/// ready, as its reads end at once. A pipe's feeds ([`Self::poll_read`])
+	/// are not asked.
+	pub(crate) fn read_ready(&self) -> bool {
+		self.0.state.lock().file().is_none_or(File::read_ready)
+	}
+
 	/// `fstat(2)` of the underlying object ([`File::stat`]); `None` when
 	/// closed, lost or an engine-memory object.
 	pub fn stat(&self) -> Option<io::Result<crate::bash::fs::Stat>> {

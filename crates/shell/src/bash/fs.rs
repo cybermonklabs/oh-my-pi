@@ -350,6 +350,18 @@ pub trait File: Send {
 		let _ = marks;
 		self.poll_settle(cx)
 	}
+	/// Whether a read would not wait now: input, end of file or an error is
+	/// there. The default leaves a waiting reader's wake in place only for a
+	/// file whose waits keep every waker. A probe beside a waiting reader
+	/// (`$PENDING` while the line editor waits for a key) on a file whose read
+	/// wait keeps one waker needs an override that registers no wake and drops
+	/// none: Unix `StdFile` has one; the Windows console has none, so its probe
+	/// still replaces that reader's waker.
+	fn read_ready(&mut self) -> bool {
+		self
+			.poll_read(&mut Context::from_waker(std::task::Waker::noop()), &mut [])
+			.is_ready()
+	}
 	/// Reposition (`<>` redirections, `read -N` on regular files).
 	fn seek(&mut self, pos: SeekFrom) -> io::Result<u64>;
 	/// What kind of object this is.

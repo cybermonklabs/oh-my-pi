@@ -1110,6 +1110,18 @@ impl File for StdFile {
 		self.kind
 	}
 
+	/// The read watch keeps one waker, the waiting reader's, which a probe
+	/// must neither replace nor drop.
+	#[cfg(unix)]
+	fn read_ready(&mut self) -> bool {
+		use std::os::fd::AsRawFd;
+
+		use crate::sys::ready;
+		let fd = self.file.as_raw_fd();
+		// A failed check is ready too: the read reports the error at once.
+		!self.gated(false) || ready::now(fd, ready::READ).unwrap_or(true)
+	}
+
 	fn os_handle(&self) -> Option<OsHandle> {
 		self.hand_out();
 		#[cfg(unix)]

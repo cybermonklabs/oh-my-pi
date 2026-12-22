@@ -295,11 +295,12 @@ impl Tty {
 
 	/// zsh `noquery(0)` for `$PENDING`: input waiting on the terminal.
 	/// The engine can tell only whether some is there, not how much: 1
-	/// when there is, else 0.
+	/// when there is, else 0. The editor may be waiting for a key on the
+	/// terminal meanwhile: a Unix terminal's probe leaves its wake as it is,
+	/// while the Windows console's still replaces it (its read wait keeps one
+	/// waker and it does not override `File::read_ready`).
 	pub fn pending_input(&self) -> usize {
-		let waker = std::task::Waker::noop();
-		let mut tcx = Context::from_waker(waker);
-		usize::from(self.file.poll_read(&mut tcx, &mut []).is_ready())
+		usize::from(self.file.read_ready())
 	}
 }
 
@@ -314,4 +315,62 @@ pub fn hold(out: &mut VecDeque<PendingWrite>) {
 /// Whether the queue has real output rather than only a terminal hold.
 pub fn has_output(out: &VecDeque<PendingWrite>) -> bool {
 	out.iter().any(|w| w.fd != FD || !w.bytes.is_empty())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+	use std::{
+		io::Write,
+		os::fd::OwnedFd,
+		sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		},
+		task::{Wake, Waker},
+		time::Duration,
+	};
+
+	use super::*;
+	use crate::sys::StdFile;
+
+	#[derive(Default)]
+	struct Flag(AtomicBool);
+
+	impl Wake for Flag {
+		fn wake(self: Arc<Self>) {
+			self.0.store(true, Ordering::SeqCst);
+		}
+	}
+
+	/// `$PENDING` probes the terminal while the editor waits for a key on
+	/// it: the probe must leave the editor's wake in place, or the key typed
+	/// next wakes nobody. A wake that never comes hangs the test until the
+	/// runner's bound fails it.
+	#[test]
+	fn pending_input_keeps_the_editors_wait() {
+		let (r, mut w) = std::io::pipe().unwrap();
+		let file = std::fs::File::from(OwnedFd::from(r));
+		let tty = Tty {
+			file:    FdRef::from_file(Box::new(StdFile::new(file))),
+			home:    Home::Shell,
+			out:     Vec::new(),
+			mark:    None,
+			eofchar: None,
+			raw:     false,
+			fetch:   false,
+			size:    (80, 24),
+			caps:    None,
+		};
+		let editor = Arc::new(Flag::default());
+		let waker = Waker::from(Arc::clone(&editor));
+		let mut cx = Context::from_waker(&waker);
+		let mut b = [0u8; 1];
+		assert!(tty.file.poll_read(&mut cx, &mut b).is_pending(), "the editor waits");
+		assert_eq!(tty.pending_input(), 0, "nothing typed");
+		w.write_all(b"k").unwrap();
+		while !editor.0.load(Ordering::SeqCst) {
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		assert_eq!(tty.pending_input(), 1, "a key typed");
+	}
 }
