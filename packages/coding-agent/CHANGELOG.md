@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An interrupted reinstall of the same marketplace plugin version no longer leaves the installed plugin pointing to a missing cache directory.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
