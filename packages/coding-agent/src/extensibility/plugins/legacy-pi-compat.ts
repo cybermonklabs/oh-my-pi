@@ -5770,9 +5770,8 @@ function requireOwned(
  * key's ES record when it exists; a `Module._extensions` handler that user code
  * assigned is called on a record of the key, unless that ES record exists,
  * since Bun's `require` returns it before it reads the extension registry.
- * Where Bun's loader would compile an ES graph file of `owner` as CommonJS, the
- * require makes the load's ES record from {@link esModuleAnswer}'s text, which
- * `requireUnderKey` serves as one ES record, as `table.load` answers it.
+ * An ES graph file of `owner` uses {@link esModuleAnswer}'s text, including
+ * the pending walk snapshot, so its owned require and imports get one record.
  */
 function requireUnderKeyOf(key: string, sourcePath: string, owner: LegacyPiLoad | undefined): unknown {
 	const loader = bunLoader();
@@ -5780,7 +5779,9 @@ function requireUnderKeyOf(key: string, sourcePath: string, owner: LegacyPiLoad 
 	if ("decision" in step) return loader.requireUnderKey(key, { decision: step.decision });
 	if ("loader" in step) {
 		const answer =
-			owner?.esForRequire.has(sourcePath) && !isEsModuleRecord(bunRequireCacheOf()[key])
+			owner?.graph.modules.has(sourcePath) &&
+			!owner.graph.commonJs.has(sourcePath) &&
+			!isEsModuleRecord(bunRequireCacheOf()[key])
 				? esModuleAnswer(sourcePath, pendingGraphSources.get(key))
 				: null;
 		return loader.requireUnderKey(key, answer ? { decision: answer } : { loader: step.loader });
@@ -6162,8 +6163,6 @@ interface LegacyPiLoad {
 	readonly mode: "default" | "memo";
 	readonly taggedModules: ReadonlySet<string>;
 	readonly graph: GraphFiles;
-	/** The ES graph files whose own kind for a `require` is CommonJS ({@link esModuleAnswer}). */
-	readonly esForRequire: ReadonlySet<string>;
 	readonly commonJs: CommonJsContext;
 	/** A key under the load's own query, by which an owned `require` names its load to Bun ({@link requireOwned}). */
 	readonly ownerKey: string;
@@ -6427,37 +6426,18 @@ function loadForLoad(load: LegacyPiLoad, key: string, user: Contents | null, tex
 	}
 	const walk = pendingGraphSources.get(key);
 	pendingGraphSources.delete(key);
-	if (load.esForRequire.has(served.sourcePath)) {
-		const answer = esModuleAnswer(served.sourcePath, walk);
-		if (answer) recordLoadText(load, key, text, answer.contents, answer.loader);
-		return answer;
-	}
-	if (!walk) return null;
-	const source = walk.readSync(served.sourcePath);
-	let current: string | undefined;
-	try {
-		current = readSourceSync(served.sourcePath);
-	} catch {
-		// A file that is gone or unreadable now still has the walk's text.
-	}
-	// Bun reads a file that still holds that text, so it types and compiles the
-	// file as its own load of the key does.
-	if (current === source) return null;
-	const loader = getLoader(served.sourcePath);
-	recordLoadText(load, key, text, source, loader);
-	return { contents: source, loader };
+	const answer = esModuleAnswer(served.sourcePath, walk);
+	if (answer) recordLoadText(load, key, text, answer.contents, answer.loader);
+	return answer;
 }
 
 /**
- * An ES graph file of a load whose own kind for a `require` is CommonJS, such
- * as a `.cjs` file without module syntax, as the ES module that its walk holds.
- * A deciding user hook is served unchanged before this helper is called.
- * Bun's `require` would compile the file as CommonJS beside the load's ES
- * record, as would an import while user code holds a `Bun.plugin` registration.
- * The walk's text, else the file's, gets one `export {};` line after its last,
- * which moves none of its positions. Unparseable text stays unchanged so Bun
- * reports its own syntax error; an unreadable file gives null for Bun's own
- * read and error.
+ * A pending load's walk text, else the file's current text, for a load's ES
+ * graph file. One `export {};` line keeps the ES kind when Bun's require or
+ * import would compile the text as CommonJS. Null lets Bun type and compile
+ * its own read when no line is needed and disk holds the same text. Text Bun
+ * cannot parse is served unchanged; an unreadable file after settlement gives
+ * null.
  */
 function esModuleAnswer(
 	sourcePath: string,
@@ -6474,12 +6454,37 @@ function esModuleAnswer(
 		}
 	}
 	const loader = getLoader(sourcePath);
+	let needsLine: boolean;
 	try {
-		exportScanner(loader).scan(source);
+		const facts = getExtensionSourceAnalysis(source, sourcePath).kindFacts;
+		const context = {
+			extension: path.extname(sourcePath).toLowerCase(),
+			packageType: nearestPackageType(sourcePath),
+			compilerOptions: STARTUP_COMPILER_OPTIONS,
+		};
+		// Bun's import and require decide the kinds of some extensions by different rules.
+		needsLine =
+			nativeModuleKind(facts, { ...context, reach: "require" }) === "commonjs" ||
+			nativeModuleKind(facts, { ...context, reach: "import" }) === "commonjs";
 	} catch {
-		return { contents: source, loader };
+		// Bun can accept syntax Babel rejects, and the line changes nothing for ES text.
+		needsLine = true;
 	}
-	return { contents: `${source}\nexport {};\n`, loader };
+	if (needsLine) {
+		try {
+			exportScanner(loader).scan(source);
+		} catch {
+			return { contents: source, loader };
+		}
+		return { contents: `${source}\nexport {};\n`, loader };
+	}
+	if (!walk) return null;
+	try {
+		if (readSourceSync(sourcePath) === source) return null;
+	} catch {
+		// A file that is gone or unreadable now still has the walk's text.
+	}
+	return { contents: source, loader };
 }
 
 /** The loaders of JavaScript-family texts, and an extension whose Babel syntax ({@link parserPlugins}) each reads. */
@@ -7835,14 +7840,10 @@ async function prepareLegacyPiLoad(
 	const graph = await collectExtensionModules(entryRealPath);
 	const { modules, commonJsModules, files } = graph;
 	const ownKinds = new Map<string, ExtensionModuleKind | undefined>();
-	const esForRequire = new Set<string>();
 	for (const modulePath of modules.keys()) {
 		if (!commonJsModules.has(modulePath)) {
 			const ownKind = await ownModuleKind(graph.sources, modulePath);
 			ownKinds.set(modulePath, ownKind === undefined ? undefined : "esm");
-			if (ownKind !== undefined && (await ownModuleKind(graph.sources, modulePath, "require")) === "commonjs") {
-				esForRequire.add(modulePath);
-			}
 		}
 	}
 	const load: LegacyPiLoad = {
@@ -7850,7 +7851,6 @@ async function prepareLegacyPiLoad(
 		mode,
 		taggedModules: mode === "default" ? graph.taggedModules : new Set<string>(),
 		graph: files,
-		esForRequire,
 		commonJs: createCommonJsContext(),
 		ownerKey: withLoadKey(stripWindowsExtendedLengthPathPrefix(entryRealPath), null, rank),
 		texts: new Map(),
