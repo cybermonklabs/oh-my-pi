@@ -1,298 +1,271 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
+import type { BunFile } from "bun";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import * as parser from "@babel/parser";
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as url from "node:url";
-import { __rewriteLegacyExtensionSourceForTests } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { loadLegacyPiModule } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
+import { isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
+import {
+	AST_CASES,
+	FRESH_CASE_AFTER,
+	FRESH_CASE_BEFORE,
+	MIXED_CASE,
+	OWN_BASE_CASE,
+	trackedDependency,
+} from "./fixtures/legacy-pi-seam-ast-cases";
+import {
+	loadRank,
+	loggedCommonJs,
+	nativeTwin,
+	type Observed,
+	observation,
+	observeEntry,
+	observingEntry,
+	recordRanks,
+	twinFacts,
+	withoutLoadKeys,
+} from "./fixtures/legacy-pi-seam-native-twin";
 
-interface RewriteCase {
-	name: string;
-	source: string;
-	expected(importTarget: string, requireTarget: string): string;
-}
+// Each row loads its sources through the public loader and compares what they do with a native
+// twin: the same files imported in a child with no Bun plugin. The text Bun runs is the file's own
+// when every function's text and every position probe equal the twin's; a reach that the load owns
+// returns the record that the load evaluated under its own key, of the file the twin's reach gives.
 
-let rewriteRoot: string;
-let rewriteImporter: string;
-let importTarget: string;
-let requireTarget: string;
+const ROW_TIMEOUT_MS = 60_000;
 const tempRoots: string[] = [];
-
-beforeAll(async () => {
-	// realpath: rewritten specifiers are canonical (macOS /var ↔ /private/var).
-	rewriteRoot = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-legacy-ast-rewrite-")));
-	tempRoots.push(rewriteRoot);
-	const dependencyPath = path.join(rewriteRoot, "node_modules", "tracked-dep", "index.js");
-	await fs.mkdir(path.dirname(dependencyPath), { recursive: true });
-	await fs.writeFile(
-		path.join(rewriteRoot, "node_modules", "tracked-dep", "package.json"),
-		JSON.stringify({ name: "tracked-dep", version: "1.0.0", main: "index.js" }),
-		"utf8",
-	);
-	await fs.writeFile(dependencyPath, 'module.exports = { marker: "tracked" };\n', "utf8");
-	rewriteImporter = path.join(rewriteRoot, "extension.ts");
-	importTarget = url.pathToFileURL(dependencyPath).href;
-	requireTarget = dependencyPath.replaceAll("\\", "/");
-});
 
 afterAll(async () => {
 	for (const dir of tempRoots) await removeWithRetries(dir);
 });
 
-const rewriteCases: RewriteCase[] = [
-	{
-		name: "import, re-export, dynamic import, and TS import-equals sources",
-		source: [
-			'import value from "tracked-dep";',
-			'export { default as named } from "tracked-dep";',
-			'export * from "tracked-dep";',
-			'const lazy = import("tracked-dep");',
-			'import tracked = require("tracked-dep");',
-		].join("\n"),
-		expected: (importPath, requirePath) =>
-			[
-				`import value from ${JSON.stringify(importPath)};`,
-				`export { default as named } from ${JSON.stringify(importPath)};`,
-				`export * from ${JSON.stringify(importPath)};`,
-				`const lazy = import(${JSON.stringify(importPath)});`,
-				`import tracked = require(${JSON.stringify(requirePath)});`,
-			].join("\n"),
-	},
-	{
-		name: "comments, strings, templates, regexes, and member calls are excluded",
-		source: [
-			"const text = 'require(\"tracked-dep\")';",
-			'const template = `import("tracked-dep")`;',
-			'const pattern = /require\\("tracked-dep"\\)/;',
-			'// require("tracked-dep");',
-			'/* import("tracked-dep"); */',
-			'loader.require("tracked-dep");',
-			'require.resolve("tracked-dep");',
-			'(0, require)("tracked-dep");',
-		].join("\n"),
-		expected: () =>
-			[
-				"const text = 'require(\"tracked-dep\")';",
-				'const template = `import("tracked-dep")`;',
-				'const pattern = /require\\("tracked-dep"\\)/;',
-				'// require("tracked-dep");',
-				'/* import("tracked-dep"); */',
-				'loader.require("tracked-dep");',
-				'require.resolve("tracked-dep");',
-				'(0, require)("tracked-dep");',
-			].join("\n"),
-	},
-	{
-		name: "global require is rewritten without disturbing adjacent excluded calls",
-		source: ['const loaded = require("tracked-dep");', 'loader.require("tracked-dep");'].join("\n"),
-		expected: (_importPath, requirePath) =>
-			[`const loaded = require(${JSON.stringify(requirePath)});`, 'loader.require("tracked-dep");'].join("\n"),
-	},
-	{
-		name: "import declarations shadow require across the program",
-		source: ['import require from "node:module";', 'require("tracked-dep");'].join("\n"),
-		expected: () => ['import require from "node:module";', 'require("tracked-dep");'].join("\n"),
-	},
-	{
-		name: "TS import-equals declarations shadow require only in their namespace",
-		source: [
-			'namespace Nested { import require = require("node:module"); require("tracked-dep"); }',
-			'require("tracked-dep");',
-		].join("\n"),
-		expected: (_importPath, requirePath) =>
-			[
-				'namespace Nested { import require = require("node:module"); require("tracked-dep"); }',
-				`require(${JSON.stringify(requirePath)});`,
-			].join("\n"),
-	},
-	{
-		name: "erased ambient TS function, class, and namespace declarations do not shadow require",
-		source: [
-			'declare function require(id: string): unknown; require("tracked-dep");',
-			'declare class require {} require("tracked-dep");',
-			'declare namespace require {} require("tracked-dep");',
-		].join("\n"),
-		expected: (_importPath, requirePath) =>
-			[
-				`declare function require(id: string): unknown; require(${JSON.stringify(requirePath)});`,
-				`declare class require {} require(${JSON.stringify(requirePath)});`,
-				`declare namespace require {} require(${JSON.stringify(requirePath)});`,
-			].join("\n"),
-	},
-	{
-		name: "ambient TS var declarations retain Babel value bindings",
-		source: 'declare var require: unknown; require("tracked-dep");',
-		expected: () => 'declare var require: unknown; require("tracked-dep");',
-	},
-	{
-		name: "ambient TS const declarations retain Babel value bindings",
-		source: 'declare const require: unknown; require("tracked-dep");',
-		expected: () => 'declare const require: unknown; require("tracked-dep");',
-	},
-	{
-		name: "non-ambient TS enum and namespace names do not create Babel value bindings",
-		source: [
-			'function enumOuter() { { enum require { A } require("tracked-dep"); } require("tracked-dep"); }',
-			'function namespaceOuter() { namespace require {} require("tracked-dep"); }',
-			'namespace Outer { namespace require {} require("tracked-dep"); }',
-			'require("tracked-dep");',
-		].join("\n"),
-		expected: (_importPath, requirePath) =>
-			[
-				`function enumOuter() { { enum require { A } require(${JSON.stringify(requirePath)}); } require(${JSON.stringify(requirePath)}); }`,
-				`function namespaceOuter() { namespace require {} require(${JSON.stringify(requirePath)}); }`,
-				`namespace Outer { namespace require {} require(${JSON.stringify(requirePath)}); }`,
-				`require(${JSON.stringify(requirePath)});`,
-			].join("\n"),
-	},
-	{
-		name: "function declaration and expression names shadow require before textual declaration",
-		source: [
-			'function declarationScope() { require("tracked-dep"); function require() {} }',
-			'const named = function require() { require("tracked-dep"); };',
-			'require("tracked-dep");',
-		].join("\n"),
-		expected: (_importPath, requirePath) =>
-			[
-				'function declarationScope() { require("tracked-dep"); function require() {} }',
-				'const named = function require() { require("tracked-dep"); };',
-				`require(${JSON.stringify(requirePath)});`,
-			].join("\n"),
-	},
-	{
-		name: "default, rest, and destructured parameters shadow require",
-		source: [
-			'function defaulted(require = () => {}) { require("tracked-dep"); }',
-			'function rested(...require) { require("tracked-dep"); }',
-			'function destructured({ loader: require = () => {} }, [other, ...tail]) { require("tracked-dep"); }',
-		].join("\n"),
-		expected: () =>
-			[
-				'function defaulted(require = () => {}) { require("tracked-dep"); }',
-				'function rested(...require) { require("tracked-dep"); }',
-				'function destructured({ loader: require = () => {} }, [other, ...tail]) { require("tracked-dep"); }',
-			].join("\n"),
-	},
-	{
-		name: "var, let, const, class, and block function declarations shadow irrespective of order",
-		source: [
-			'function varScope() { require("tracked-dep"); var require; }',
-			'function letScope() { { require("tracked-dep"); let require; } }',
-			'function constScope() { { require("tracked-dep"); const require = () => {}; } }',
-			'function classScope() { { require("tracked-dep"); class require {} } }',
-			'function declarationScope() { { require("tracked-dep"); function require() {} } }',
-			'require("tracked-dep");',
-		].join("\n"),
-		expected: (_importPath, requirePath) =>
-			[
-				'function varScope() { require("tracked-dep"); var require; }',
-				'function letScope() { { require("tracked-dep"); let require; } }',
-				'function constScope() { { require("tracked-dep"); const require = () => {}; } }',
-				'function classScope() { { require("tracked-dep"); class require {} } }',
-				'function declarationScope() { { require("tracked-dep"); function require() {} } }',
-				`require(${JSON.stringify(requirePath)});`,
-			].join("\n"),
-	},
-	{
-		name: "for, switch, class, and static-block scopes do not leak",
-		source: [
-			'for (let require = () => false; false; ) { require("tracked-dep"); }',
-			'switch (0) { case 0: require("tracked-dep"); break; case 1: const require = () => {}; }',
-			'switch (require("tracked-dep")) { case 0: let require; require("tracked-dep"); }',
-			'const Holder = class require { method() { require("tracked-dep"); } };',
-			'const Heritage = class require extends require("tracked-dep") {};',
-			'class StaticHolder { static { require("tracked-dep"); let require; } }',
-			'require("tracked-dep");',
-		].join("\n"),
-		expected: (_importPath, requirePath) =>
-			[
-				'for (let require = () => false; false; ) { require("tracked-dep"); }',
-				'switch (0) { case 0: require("tracked-dep"); break; case 1: const require = () => {}; }',
-				`switch (require(${JSON.stringify(requirePath)})) { case 0: let require; require("tracked-dep"); }`,
-				'const Holder = class require { method() { require("tracked-dep"); } };',
-				'const Heritage = class require extends require("tracked-dep") {};',
-				'class StaticHolder { static { require("tracked-dep"); let require; } }',
-				`require(${JSON.stringify(requirePath)});`,
-			].join("\n"),
-	},
-	{
-		name: "catch, nested function, and nested block bindings stay lexical",
-		source: [
-			'try {} catch (require) { require("tracked-dep"); }',
-			'function outer(require) { function inner() { require("tracked-dep"); } }',
-			'{ const require = () => {}; { require("tracked-dep"); } }',
-			'require("tracked-dep");',
-		].join("\n"),
-		expected: (_importPath, requirePath) =>
-			[
-				'try {} catch (require) { require("tracked-dep"); }',
-				'function outer(require) { function inner() { require("tracked-dep"); } }',
-				'{ const require = () => {}; { require("tracked-dep"); } }',
-				`require(${JSON.stringify(requirePath)});`,
-			].join("\n"),
-	},
-];
+async function writeRoot(files: Record<string, string>): Promise<string> {
+	// realpath: Bun names a module by its real path (macOS /var ↔ /private/var).
+	const root = await fs.promises.realpath(await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-legacy-ast-")));
+	tempRoots.push(root);
+	for (const [name, text] of Object.entries(files)) await Bun.write(path.join(root, name), text);
+	return root;
+}
+
+/**
+ * Reads of each of `files` through `Bun.file().text()` and `fs.readFileSync` while `run` runs, in
+ * the order of `files`. The load's walk reads each graph file so. A file whose every reach sits in
+ * a function runs none of them while it loads, so for it a read is a discovery edge.
+ */
+async function readsDuring(files: readonly string[], run: () => Promise<unknown>): Promise<number[]> {
+	const reads = files.map(() => 0);
+	const count = (file: unknown) => {
+		const index = files.indexOf(String(file));
+		if (index !== -1) reads[index]++;
+	};
+	const originalFile = Bun.file;
+	const originalRead = fs.readFileSync;
+	const fileSpy = spyOn(Bun, "file").mockImplementation(
+		new Proxy(originalFile, {
+			apply(target, receiver, args) {
+				const handle: BunFile = Reflect.apply(target, receiver, args);
+				if (!files.includes(args[0])) return handle;
+				const text = handle.text.bind(handle);
+				handle.text = () => {
+					count(args[0]);
+					return text();
+				};
+				return handle;
+			},
+		}),
+	);
+	const syncSpy = spyOn(fs, "readFileSync").mockImplementation(
+		new Proxy(originalRead, {
+			apply(target, receiver, args) {
+				count(args[0]);
+				return Reflect.apply(target, receiver, args);
+			},
+		}),
+	);
+	try {
+		await run();
+	} finally {
+		syncSpy.mockRestore();
+		fileSpy.mockRestore();
+	}
+	return reads;
+}
+
+async function editFile(file: string, text: string): Promise<void> {
+	const before = await fs.promises.stat(file);
+	await Bun.write(file, text);
+	const bumped = new Date(Math.ceil(before.mtimeMs) + 2_000);
+	await fs.promises.utimes(file, bumped, bumped);
+}
 
 describe("legacy Pi Babel AST behavior baseline", () => {
-	test("rewrites exact source bytes with Babel binding semantics", async () => {
-		for (const testCase of rewriteCases) {
-			const actual = await __rewriteLegacyExtensionSourceForTests(testCase.source, rewriteImporter);
-			expect(actual, testCase.name).toBe(testCase.expected(importTarget, requireTarget));
-		}
-	});
+	test(
+		"rewrites exact source bytes with Babel binding semantics",
+		async () => {
+			const log = "omp.test.legacy-ast.bytes";
+			const root = await writeRoot({
+				"package.json": JSON.stringify({ name: "ast-bytes", version: "1.0.0", type: "module" }),
+				...trackedDependency(log),
+				"index.js": observingEntry(
+					log,
+					AST_CASES.map(testCase => testCase.file),
+				),
+				...Object.fromEntries(AST_CASES.map(testCase => [testCase.file, testCase.source])),
+			});
 
-	test("pins an own-base dependency without rewriting relative or shadowed calls", async () => {
-		const source = [
-			'import { createRequire as makeNodeRequire } from "node:module";',
-			'import * as nodeModule from "node:module";',
-			'const direct = makeNodeRequire(import.meta.url)("tracked-dep");',
-			'const viaModule = nodeModule.createRequire("./anchor")("tracked-dep");',
-			'const relative = makeNodeRequire(import.meta.url)("./sibling");',
-			"const createRequire = () => makeRequire;",
-			'const shadowed = createRequire(import.meta.url)("tracked-dep");',
-			'const unrelated = other.createRequire(import.meta.url)("tracked-dep");',
-			'const otherFactory = makeRequire(import.meta.url)("tracked-dep");',
-		].join("\n");
-		const lines = (await __rewriteLegacyExtensionSourceForTests(source, rewriteImporter)).split("\n");
+			const loaded = await observeEntry(() => loadLegacyPiModule(path.join(root, "index.js")));
+			const native = await nativeTwin(root, "index.js");
 
-		expect(lines.slice(0, 3)).toEqual([
-			'import { createRequire as makeNodeRequire } from "node:module";',
-			'import * as nodeModule from "node:module";',
-			`const direct = makeNodeRequire(import.meta.url)(${JSON.stringify(requireTarget)});`,
-		]);
-		// Runtime acquisition rows cover the foreign-base factory; its helper spelling is not a byte contract.
-		expect(lines.slice(4)).toEqual([
-			'const relative = makeNodeRequire(import.meta.url)("./sibling");',
-			"const createRequire = () => makeRequire;",
-			'const shadowed = createRequire(import.meta.url)("tracked-dep");',
-			'const unrelated = other.createRequire(import.meta.url)("tracked-dep");',
-			'const otherFactory = makeRequire(import.meta.url)("tracked-dep");',
-		]);
-	});
+			// Every case's function texts, positions, call results and errors, apart from keys: the
+			// text Bun ran is the file's own, `(0, require)` included, and each reach ends where the
+			// native twin's does.
+			expect(twinFacts(loaded)).toEqual(twinFacts(native));
+			// `tracked-dep` evaluated once, as the load's own record, so every reach that the native
+			// twin's record answers is answered by the load's.
+			const { entry } = observation(loaded);
+			expect(loadRank(entry)).not.toBeNull();
+			expect(recordRanks(loaded)).toEqual([loadRank(entry)]);
 
-	test("keeps mixed import and require rewrites byte-identical after a cached analysis", async () => {
-		const source = [
-			'import value from "tracked-dep";',
-			'export { value as named } from "tracked-dep";',
-			'const required = require("tracked-dep");',
-		].join("\n");
-		const expected = [
-			`import value from ${JSON.stringify(importTarget)};`,
-			`export { value as named } from ${JSON.stringify(importTarget)};`,
-			`const required = require(${JSON.stringify(requireTarget)});`,
-		].join("\n");
-		expect(await __rewriteLegacyExtensionSourceForTests(source, rewriteImporter)).toBe(expected);
-		expect(await __rewriteLegacyExtensionSourceForTests(source, rewriteImporter)).toBe(expected);
-	});
+			// A case whose every reach to `tracked-dep` Babel shadows adds no graph edge to it, and a
+			// case with an unshadowed reach adds one, each in a load of that case alone. Each such load
+			// succeeds exactly where the case's native import does, so no count of zero comes from a
+			// load that stopped before its walk.
+			const nativeFiles = observation(native).files;
+			const discovery: Record<string, { discovers: boolean; loads: boolean }> = {};
+			for (const testCase of AST_CASES) {
+				const caseRoot = await writeRoot({
+					"package.json": JSON.stringify({ name: "ast-discovery", version: "1.0.0", type: "module" }),
+					...trackedDependency(`${log}.${testCase.file}`),
+					[testCase.file]: testCase.source,
+				});
+				let loads = false;
+				const [reads] = await readsDuring([path.join(caseRoot, "node_modules", "tracked-dep", "index.js")], () =>
+					loadLegacyPiModule(path.join(caseRoot, testCase.file)).then(
+						() => {
+							loads = true;
+						},
+						() => {},
+					),
+				);
+				discovery[testCase.file] = { discovers: reads > 0, loads };
+			}
+			expect(discovery).toEqual(
+				Object.fromEntries(
+					AST_CASES.map(testCase => {
+						const nativeFile = nativeFiles[testCase.file];
+						const nativeLoads = isRecord(nativeFile) && !("failed" in nativeFile);
+						return [testCase.file, { discovers: testCase.discovers, loads: nativeLoads }];
+					}),
+				),
+			);
+		},
+		ROW_TIMEOUT_MS,
+	);
 
-	test("uses a fresh analysis when extension source content changes", async () => {
-		const original = 'import value from "tracked-dep";';
-		const changed = 'const value = require("tracked-dep");';
-		expect(await __rewriteLegacyExtensionSourceForTests(original, rewriteImporter)).toBe(
-			`import value from ${JSON.stringify(importTarget)};`,
-		);
-		expect(await __rewriteLegacyExtensionSourceForTests(changed, rewriteImporter)).toBe(
-			`const value = require(${JSON.stringify(requireTarget)});`,
-		);
-	});
+	test(
+		"pins an own-base dependency without rewriting relative or shadowed calls",
+		async () => {
+			const log = "omp.test.legacy-ast.own-base";
+			const root = await writeRoot({
+				// No `type`: `sibling.js` is CommonJS, the files with ES syntax are ES modules.
+				"package.json": JSON.stringify({ name: "ast-own-base", version: "1.0.0" }),
+				...trackedDependency(log),
+				"sibling.js": loggedCommonJs(log, "{ sibling: true }"),
+				"own-base.ts": OWN_BASE_CASE,
+				"index.js": observingEntry(log, ["own-base.ts"]),
+			});
+			const loaded = await observeEntry(() => loadLegacyPiModule(path.join(root, "index.js")));
+			const native = await nativeTwin(root, "index.js");
+
+			// The own-base call returns `tracked-dep`, `"./sibling"` resolves from the file's own
+			// directory, and the local, `other` and `makeRequire` callees and the `"./anchor"` base
+			// each give the native twin's value or error.
+			expect(twinFacts(loaded)).toEqual(twinFacts(native));
+			const { entry, records } = observation(loaded);
+			expect(records.map(record => path.basename(record.file))).toEqual(["index.js", "sibling.js"]);
+			// `tracked-dep` reaches no graph file, so it stays native; `sibling.js`, a relative reach, is the load's.
+			expect(recordRanks(loaded)).toEqual([null, loadRank(entry)]);
+			expect(loadRank(entry)).not.toBeNull();
+		},
+		ROW_TIMEOUT_MS,
+	);
+
+	test(
+		"keeps mixed import and require rewrites byte-identical after a cached analysis",
+		async () => {
+			const log = "omp.test.legacy-ast.cached";
+			const root = await writeRoot({
+				"package.json": JSON.stringify({ name: "ast-cached", version: "1.0.0", type: "module" }),
+				...trackedDependency(log),
+				"mixed.ts": MIXED_CASE,
+				"index.js": observingEntry(log, ["mixed.ts"]),
+			});
+			const entryPath = path.join(root, "index.js");
+
+			const parse = spyOn(parser, "parse");
+			let first: Observed;
+			let second: Observed;
+			let reparsed: number;
+			try {
+				first = await observeEntry(() => loadLegacyPiModule(entryPath));
+				const parsedBefore = parse.mock.calls.length;
+				second = await observeEntry(() => loadLegacyPiModule(entryPath));
+				reparsed = parse.mock.calls.length - parsedBefore;
+			} finally {
+				parse.mockRestore();
+			}
+			const native = await nativeTwin(root, "index.js");
+
+			// Both loads of the unchanged text: the text is the file's own, and `value`, `named` and
+			// `required` are the newest record of `tracked-dep`, as natively.
+			const { files: nativeFiles } = observation(native);
+			expect(observation(withoutLoadKeys(first)).files).toEqual(nativeFiles);
+			expect(observation(withoutLoadKeys(second)).files).toEqual(nativeFiles);
+			// Each load evaluated its own record of `tracked-dep`, under its own key.
+			const firstRank = loadRank(observation(first).entry);
+			const secondRank = loadRank(observation(second).entry);
+			expect(firstRank).not.toBeNull();
+			expect(secondRank).not.toBe(firstRank);
+			expect(recordRanks(second)).toEqual([firstRank, secondRank]);
+			// The second load reused the analysis of the unchanged text.
+			expect(reparsed).toBe(0);
+		},
+		ROW_TIMEOUT_MS,
+	);
+
+	test(
+		"uses a fresh analysis when extension source content changes",
+		async () => {
+			const log = "omp.test.legacy-ast.fresh";
+			const root = await writeRoot({
+				"package.json": JSON.stringify({ name: "ast-fresh", version: "1.0.0", type: "module" }),
+				...trackedDependency(log),
+				"other.cjs": loggedCommonJs(log, "{ other: true }"),
+				"fresh.ts": FRESH_CASE_BEFORE,
+				"index.js": observingEntry(log, ["fresh.ts"]),
+			});
+			const entryPath = path.join(root, "index.js");
+
+			const first = await observeEntry(() => loadLegacyPiModule(entryPath));
+			await editFile(path.join(root, "fresh.ts"), FRESH_CASE_AFTER);
+			const second = await observeEntry(() => loadLegacyPiModule(entryPath));
+			const native = await nativeTwin(root, "index.js");
+
+			// The reload ran the new text as written: its new reach to `./other.cjs` and its `require`
+			// of `tracked-dep` give what they give natively.
+			expect(observation(withoutLoadKeys(second)).files).toEqual(observation(native).files);
+			// A fresh analysis holds `other.cjs` in the reload's graph, so its reach returns the reload's record;
+			// `tracked-dep` is outside that graph and in the first load's, so the reload's `require` gets that record.
+			const firstRank = loadRank(observation(first).entry);
+			const secondRank = loadRank(observation(second).entry);
+			expect(firstRank).not.toBeNull();
+			expect(secondRank).not.toBe(firstRank);
+			expect(observation(second).records.map(record => path.basename(record.file))).toEqual([
+				"index.js",
+				"other.cjs",
+			]);
+			expect(recordRanks(second)).toEqual([firstRank, secondRank]);
+		},
+		ROW_TIMEOUT_MS,
+	);
 });

@@ -3,7 +3,9 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as url from "node:url";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { loadRank } from "./fixtures/legacy-pi-seam-native-twin";
 
 const probePath = path.resolve(import.meta.dir, "fixtures", "legacy-pi-extension-cache-probe.ts");
 const healthProbePath = path.resolve(import.meta.dir, "fixtures", "legacy-pi-extension-cache-health-probe.ts");
@@ -47,18 +49,44 @@ afterEach(async () => {
 	for (const dir of tempDirs.splice(0)) await dir.remove();
 });
 
+/**
+ * An extension whose entry imports `./dependency.js` and exports its own URL as `entry` and the
+ * dependency's as `dependency`; each URL names its record's key. Returns the entry's path.
+ */
+async function writeExtension(dir: string): Promise<string> {
+	await Bun.write(path.join(dir, "package.json"), '{"name":"warm-cache-probe","type":"module"}\n');
+	await Bun.write(path.join(dir, "dependency.js"), "export default import.meta.url;\n");
+	await Bun.write(
+		path.join(dir, "extension.ts"),
+		'import value from "./dependency.js";\nexport const entry = import.meta.url;\nexport { value as dependency };\n',
+	);
+	return path.join(dir, "extension.ts");
+}
+
 test("warm extension analysis preserves import rewriting without reparsing", async () => {
 	const tempDir = TempDir.createSync("@legacy-pi-extension-cache-");
 	tempDirs.push(tempDir);
-	const cacheRoot = tempDir.path();
+	const cacheRoot = path.join(tempDir.path(), "cache");
 	await fs.mkdir(path.join(cacheRoot, "omp"), { recursive: true });
+	const entry = await writeExtension(path.join(tempDir.path(), "extension"));
+	const before = path.join(tempDir.path(), "before", "index.ts");
+	await Bun.write(before, "export const before = true;\n");
 
-	expect(await runProbe(cacheRoot)).toBe('import value from "./dependency.js?mtime=7";\n');
+	// The cold process loads another extension first, so its load of the entry has a rank that the
+	// warm process's first load does not.
+	const cold = JSON.parse(await runProbe(cacheRoot, probePath, [entry, `--before=${before}`]));
+	// Each real load uses a fresh rank; the warm run must still hit the cache.
+	const warm = JSON.parse(await runProbe(cacheRoot, probePath, [entry, "--expect-cache-hit"]));
 
-	// Each real load uses a fresh tag; the warm run must still hit the cache.
-	expect(await runProbe(cacheRoot, probePath, ["--expect-cache-hit", "--tag=8"])).toBe(
-		'import value from "./dependency.js?mtime=8";\n',
-	);
+	// The import still reaches `dependency.js`, under the warm load's own key, not the one the cold
+	// load used when it stored the analysis: keys are per load, not stored.
+	const dependency = await fs.realpath(path.join(tempDir.path(), "extension", "dependency.js"));
+	expect(url.fileURLToPath(warm.dependency)).toBe(dependency);
+	expect(loadRank(cold.entry)).not.toBeNull();
+	expect(loadRank(cold.dependency)).toBe(loadRank(cold.entry));
+	expect(loadRank(warm.entry)).not.toBeNull();
+	expect(loadRank(warm.dependency)).toBe(loadRank(warm.entry));
+	expect(loadRank(warm.dependency)).not.toBe(loadRank(cold.dependency));
 });
 
 test("warm CommonJS classification of type-less script dependencies does not reparse", async () => {
@@ -118,7 +146,7 @@ test("legacy extension parse cache opens in WAL mode (#9549)", async () => {
 	const cacheRoot = tempDir.path();
 	await fs.mkdir(path.join(cacheRoot, "omp"), { recursive: true });
 
-	await runProbe(cacheRoot);
+	await runProbe(cacheRoot, probePath, [await writeExtension(path.join(cacheRoot, "extension"))]);
 
 	// WAL is persisted in the db header, so a fresh connection reports it. The
 	// default delete-journal mode serialized cache writes behind per-entry

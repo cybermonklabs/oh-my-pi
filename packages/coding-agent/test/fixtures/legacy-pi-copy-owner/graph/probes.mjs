@@ -1,6 +1,6 @@
 // Each probe reaches c.cjs or b.mjs through one kind of call that the loader binds to the load
-// that holds this file, each kind through one global bridge of the loader:
-// - esRequire and metaRequire: the module's own require (__ompLegacyPiLoadRequire);
+// that holds this file, each kind through one global bridge of the loader or the load's own table:
+// - esRequire and metaRequire: the module's own require (the load's table.require);
 // - factory: a createRequire factory (__ompLegacyPiBindCreateRequire);
 // - staticModule, dynamicModule and builtinModule: node:module acquired by a static import, a
 //   literal import() and process.getBuiltinModule (__ompLegacyPiBindNodeModule);

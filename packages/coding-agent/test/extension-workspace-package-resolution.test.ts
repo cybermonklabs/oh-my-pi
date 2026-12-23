@@ -2,8 +2,10 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { __rewriteLegacyExtensionSourceForTests } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import * as url from "node:url";
+import { loadLegacyPiModule } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
+import { isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { loadRank } from "./fixtures/legacy-pi-seam-native-twin";
 
 const tempRoots: string[] = [];
 
@@ -32,7 +34,16 @@ test("bare workspace-member imports resolve through the workspace root manifest"
 	const memberRoot = path.join(repoRoot, "packages", "contracts");
 	await fs.mkdir(path.dirname(importer), { recursive: true });
 	await fs.mkdir(path.join(memberRoot, "src"), { recursive: true });
-	await Bun.write(importer, "export {};\n");
+	await Bun.write(
+		importer,
+		[
+			'import { marker } from "@monorepo/contracts";',
+			'export { url as memberUrl } from "@monorepo/contracts";',
+			"export const entryUrl = import.meta.url;",
+			"export { marker };",
+			"",
+		].join("\n"),
+	);
 	await writeJson(path.join(repoRoot, "package.json"), {
 		name: "monorepo-plugin",
 		version: "1.0.0",
@@ -44,19 +55,31 @@ test("bare workspace-member imports resolve through the workspace root manifest"
 		main: "dist/index.js",
 		exports: { ".": { bun: "./src/index.ts", default: "./dist/index.js" } },
 	});
-	await Bun.write(path.join(memberRoot, "src", "index.ts"), "export const marker = 1;\n");
+	await Bun.write(
+		path.join(memberRoot, "src", "index.ts"),
+		"export const marker = 1;\nexport const url = import.meta.url;\n",
+	);
+	await Bun.write(
+		path.join(memberRoot, "dist", "index.js"),
+		"export const marker = 2;\nexport const url = import.meta.url;\n",
+	);
 
+	// Bun's own resolution finds no `node_modules` link to the member, so only the loader's
+	// resolution through the workspace root can load it.
 	spyOn(Bun, "resolveSync").mockImplementation(() => {
 		throw new Error("compiled fallback");
 	});
 
-	const rewritten = await __rewriteLegacyExtensionSourceForTests(
-		'import { marker } from "@monorepo/contracts";',
-		importer,
-	);
+	const loaded = await loadLegacyPiModule(importer);
 
-	// The rewrite emits a `file://` URL, whose separators are `/` on every platform.
-	expect(rewritten).toContain("/packages/contracts/src/index.ts");
+	if (!isRecord(loaded)) throw new Error("the extension loaded no module namespace");
+	// The member's `bun` condition, `src/index.ts`, is the load's own record.
+	expect(loaded.marker).toBe(1);
+	expect(url.fileURLToPath(String(loaded.memberUrl))).toBe(
+		await fs.realpath(path.join(memberRoot, "src", "index.ts")),
+	);
+	expect(loadRank(loaded.entryUrl)).not.toBeNull();
+	expect(loadRank(loaded.memberUrl)).toBe(loadRank(loaded.entryUrl));
 });
 
 test("installed node_modules copies shadow workspace members at the same level", async () => {
@@ -69,7 +92,16 @@ test("installed node_modules copies shadow workspace members at the same level",
 	await fs.mkdir(path.dirname(importer), { recursive: true });
 	await fs.mkdir(memberRoot, { recursive: true });
 	await fs.mkdir(installedRoot, { recursive: true });
-	await Bun.write(importer, "export {};\n");
+	await Bun.write(
+		importer,
+		[
+			'import dep from "@monorepo/dep";',
+			'export { url as depUrl } from "@monorepo/dep";',
+			"export const entryUrl = import.meta.url;",
+			"export { dep };",
+			"",
+		].join("\n"),
+	);
 	await writeJson(path.join(repoRoot, "package.json"), {
 		name: "monorepo-plugin",
 		version: "1.0.0",
@@ -80,20 +112,27 @@ test("installed node_modules copies shadow workspace members at the same level",
 		version: "1.0.0",
 		main: "member.js",
 	});
-	await Bun.write(path.join(memberRoot, "member.js"), "export default 1;\n");
+	await Bun.write(path.join(memberRoot, "member.js"), "export default 1;\nexport const url = import.meta.url;\n");
 	await writeJson(path.join(installedRoot, "package.json"), {
 		name: "@monorepo/dep",
 		version: "2.0.0",
 		main: "installed.js",
 	});
-	await Bun.write(path.join(installedRoot, "installed.js"), "export default 2;\n");
+	await Bun.write(
+		path.join(installedRoot, "installed.js"),
+		"export default 2;\nexport const url = import.meta.url;\n",
+	);
 
 	spyOn(Bun, "resolveSync").mockImplementation(() => {
 		throw new Error("compiled fallback");
 	});
 
-	const rewritten = await __rewriteLegacyExtensionSourceForTests('import dep from "@monorepo/dep";', importer);
+	const loaded = await loadLegacyPiModule(importer);
 
-	expect(rewritten).toContain("installed.js");
-	expect(rewritten).not.toContain("member.js");
+	if (!isRecord(loaded)) throw new Error("the extension loaded no module namespace");
+	// The installed copy, not the workspace member, is the load's own record.
+	expect(loaded.dep).toBe(2);
+	expect(url.fileURLToPath(String(loaded.depUrl))).toBe(await fs.realpath(path.join(installedRoot, "installed.js")));
+	expect(loadRank(loaded.entryUrl)).not.toBeNull();
+	expect(loadRank(loaded.depUrl)).toBe(loadRank(loaded.entryUrl));
 });

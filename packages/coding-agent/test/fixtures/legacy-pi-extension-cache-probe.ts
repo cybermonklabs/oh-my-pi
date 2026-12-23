@@ -1,17 +1,26 @@
 import { spyOn } from "bun:test";
 import * as parser from "@babel/parser";
-import { __rewriteLegacyExtensionSourceForTests } from "../../src/extensibility/plugins/legacy-pi-compat";
+import { loadLegacyPiModule } from "../../src/extensibility/plugins/legacy-pi-compat";
+
+const usage = "usage: legacy-pi-extension-cache-probe <entry> [--before=<entry>] [--expect-cache-hit]";
+const entryPath = process.argv[2];
+if (!entryPath) throw new Error(usage);
+const beforePath = process.argv.find(arg => arg.startsWith("--before="))?.slice("--before=".length);
 
 const parseSpy = spyOn(parser, "parse");
 try {
-	const source = 'import value from "./dependency.js";\n';
-	// Real loads tag relative imports per process; `--tag=<n>` varies it between runs.
-	const tag = process.argv.find(arg => arg.startsWith("--tag="))?.slice("--tag=".length) ?? "7";
-	const rewritten = await __rewriteLegacyExtensionSourceForTests(source, "/tmp/extension.ts", tag);
+	// A load of another extension first takes this process's first rank, so the entry's load
+	// gets a rank that a fresh process's first load does not.
+	if (beforePath) await loadLegacyPiModule(beforePath);
+	const loaded = await loadLegacyPiModule(entryPath);
 	if (process.argv.includes("--expect-cache-hit") && parseSpy.mock.calls.length !== 0) {
-		throw new Error("Warm extension analysis reparsed the source");
+		throw new Error(`Warm extension analysis reparsed ${parseSpy.mock.calls.length} source(s)`);
 	}
-	process.stdout.write(rewritten);
+	const urls =
+		typeof loaded === "object" && loaded !== null
+			? { entry: Reflect.get(loaded, "entry"), dependency: Reflect.get(loaded, "dependency") }
+			: null;
+	process.stdout.write(`${JSON.stringify(urls)}\n`);
 } finally {
 	parseSpy.mockRestore();
 }

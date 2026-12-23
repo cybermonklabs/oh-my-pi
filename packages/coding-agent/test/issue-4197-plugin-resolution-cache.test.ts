@@ -5,10 +5,10 @@ import * as path from "node:path";
 import { clearClaudePluginRootsCache } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import {
 	__resetLegacyPiResolutionCache,
-	__rewriteLegacyExtensionSourceForTests,
+	loadLegacyPiModule,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { getEnabledPlugins } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const tempRoots: string[] = [];
 
@@ -70,24 +70,31 @@ test("legacy bare dependency rewrites cache fallback package resolution until pl
 	const manifestPath = path.join(depRoot, "package.json");
 	await fs.mkdir(path.dirname(importer), { recursive: true });
 	await fs.mkdir(depRoot, { recursive: true });
-	await Bun.write(importer, "export {};\n");
+	await Bun.write(importer, 'import leftPad from "left-pad";\nexport const padName = leftPad.name;\n');
 	await writeJson(manifestPath, { name: "left-pad", version: "1.0.0", main: "index.js" });
 	await Bun.write(path.join(depRoot, "index.js"), "export default function leftPad() {}\n");
 	await Bun.write(path.join(depRoot, "alt.js"), "export default function altLeftPad() {}\n");
 
+	// Bun's own resolution fails, as in a compiled binary, so each load takes the loader's fallback
+	// package resolution.
 	spyOn(Bun, "resolveSync").mockImplementation(() => {
 		throw new Error("compiled fallback");
 	});
+	const padName = async (): Promise<unknown> => {
+		const loaded = await loadLegacyPiModule(importer);
+		if (!isRecord(loaded)) throw new Error("the extension loaded no module namespace");
+		return loaded.padName;
+	};
 
-	const firstRewrite = await __rewriteLegacyExtensionSourceForTests('import leftPad from "left-pad";', importer);
+	const first = await padName();
 	await writeJson(manifestPath, { name: "left-pad", version: "1.0.0", main: "alt.js" });
-	const cachedRewrite = await __rewriteLegacyExtensionSourceForTests('import leftPad from "left-pad";', importer);
+	const cached = await padName();
 
-	expect(firstRewrite).toContain("index.js");
-	expect(cachedRewrite).toBe(firstRewrite);
+	expect(first).toBe("leftPad");
+	expect(cached).toBe("leftPad");
 
 	clearClaudePluginRootsCache();
-	const refreshedRewrite = await __rewriteLegacyExtensionSourceForTests('import leftPad from "left-pad";', importer);
+	const refreshed = await padName();
 
-	expect(refreshedRewrite).toContain("alt.js");
+	expect(refreshed).toBe("altLeftPad");
 });

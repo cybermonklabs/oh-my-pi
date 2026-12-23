@@ -1,16 +1,25 @@
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
-import {
-	__collectLegacyPiExtensionSourcesForTests,
-	__rewriteLegacyExtensionSourceForTests,
-	loadLegacyPiModule,
-} from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
+import { loadLegacyPiModule } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
+import {
+	esmLogStatement,
+	loadRank,
+	loggedCommonJs,
+	nativeTwin,
+	type Observed,
+	observation,
+	observeEntry,
+	observingEntry,
+	probed,
+	recordRanks,
+	twinFacts,
+} from "../fixtures/legacy-pi-seam-native-twin";
 
 // Issue #1674: legacy Pi extensions load browser-UI assets (HTML/CSS) at module
 // init via `readFileSync(join(__dirname, "ui.html"))`. The compat layer must run
@@ -36,6 +45,26 @@ async function writePackage(files: Record<string, string>): Promise<string> {
 		await fs.writeFile(abs, files[rel], "utf8");
 	}
 	return dir;
+}
+
+const SEAM_ROW_TIMEOUT_MS = 60_000;
+
+interface TwinRun {
+	root: string;
+	loaded: Observed;
+	native: Observed;
+}
+
+/**
+ * The report of `entry`, an observing entry under `dir`, from the public loader and from its
+ * native twin, the same files imported in a child with no Bun plugin. `root` is `dir`'s real path,
+ * by which Bun names every module.
+ */
+async function loadBesideTwin(dir: string, entry: string): Promise<TwinRun> {
+	const root = await fs.realpath(dir);
+	const loaded = await observeEntry(() => loadLegacyPiModule(path.join(root, entry)));
+	const native = await nativeTwin(root, entry);
+	return { root, loaded, native };
 }
 
 describe("legacy-pi in-place module loading (issue #1674)", () => {
@@ -1124,84 +1153,113 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		expect(mod.lines).toEqual(["src/a.ts", "src/b.ts"]);
 	});
 
-	it("rewrites extension bare deps to file URLs for compiled-binary loading", async () => {
-		const dir = await writePackage({
-			"package.json": JSON.stringify({ name: "compiled-dep-ext", version: "1.0.0" }),
-			"node_modules/esmdep/package.json": JSON.stringify({
-				name: "esmdep",
-				version: "1.0.0",
-				type: "module",
-				exports: { "./value": "./value.js" },
-			}),
-			"node_modules/rootdep/package.json": JSON.stringify({
-				name: "rootdep",
-				version: "1.0.0",
-				type: "module",
-				exports: "./dist/index.js",
-			}),
-			"node_modules/rootdep/dist/index.js": "export const rootValue = 2;",
-			"node_modules/esmdep/value.js": "export const value = 1;",
-			"index.ts": "",
-		});
-		const importer = path.join(dir, "index.ts");
-		const rewritten = await __rewriteLegacyExtensionSourceForTests(
-			[
-				'import * as path from "node:path";',
-				'import { value } from "esmdep/value";',
-				'import{rootValue}from"rootdep";',
-				"export const loaded = value + rootValue;",
-			].join("\n"),
-			importer,
-		);
+	it(
+		"rewrites extension bare deps to file URLs for compiled-binary loading",
+		async () => {
+			const log = "omp.test.inplace.compiled-deps";
+			const dir = await writePackage({
+				"package.json": JSON.stringify({ name: "compiled-dep-ext", version: "1.0.0" }),
+				"node_modules/esmdep/package.json": JSON.stringify({
+					name: "esmdep",
+					version: "1.0.0",
+					type: "module",
+					exports: { "./value": "./value.js" },
+				}),
+				"node_modules/rootdep/package.json": JSON.stringify({
+					name: "rootdep",
+					version: "1.0.0",
+					type: "module",
+					exports: "./dist/index.js",
+				}),
+				"node_modules/rootdep/dist/index.js": `${esmLogStatement(log)}\nexport const rootValue = 2;`,
+				"node_modules/esmdep/value.js": `${esmLogStatement(log)}\nexport const value = 1;`,
+				"index.ts": probed(
+					'import * as path from "node:path";',
+					'import { value } from "esmdep/value";',
+					'import{rootValue}from"rootdep";',
+					"export const loaded = value + rootValue;",
+					'export const pathIsBuiltin = path.join === process.getBuiltinModule("node:path").join;',
+				),
+				"observe.mjs": observingEntry(log, ["index.ts"]),
+			});
+			// A compiled binary's `Bun.resolveSync` does not resolve an extension's own
+			// `node_modules`, so the loader resolves both packages itself.
+			const resolveSync = spyOn(Bun, "resolveSync").mockImplementation(() => {
+				throw new Error("compiled fallback");
+			});
+			let run: TwinRun;
+			try {
+				run = await loadBesideTwin(dir, "observe.mjs");
+			} finally {
+				resolveSync.mockRestore();
+			}
+			const { root, loaded, native } = run;
 
-		const expectedEsmDepUrls = [
-			path.join(dir, "node_modules/esmdep/value.js"),
-			await fs.realpath(path.join(dir, "node_modules/esmdep/value.js")),
-		].map(p => url.pathToFileURL(p).href);
-		const expectedRootDepUrls = [
-			path.join(dir, "node_modules/rootdep/dist/index.js"),
-			await fs.realpath(path.join(dir, "node_modules/rootdep/dist/index.js")),
-		].map(p => url.pathToFileURL(p).href);
-		expect(expectedEsmDepUrls.some(expected => rewritten.includes(expected))).toBe(true);
-		expect(expectedRootDepUrls.some(expected => rewritten.includes(expected))).toBe(true);
-		expect(rewritten).toContain('from "node:path"');
-	});
+			// `loaded` is 3, `node:path` stays the builtin, and the import lines ran as written: their
+			// probes sit where the native twin's do.
+			expect(twinFacts(loaded)).toEqual(twinFacts(native));
+			// The `exports` subpath's `value.js` and the `exports` string's `dist/index.js`, each by its
+			// real path, are the load's own records.
+			const { entry, records } = observation(loaded);
+			expect(records.map(record => url.fileURLToPath(record.file))).toEqual([
+				path.join(root, "node_modules", "esmdep", "value.js"),
+				path.join(root, "node_modules", "rootdep", "dist", "index.js"),
+			]);
+			expect(loadRank(entry)).not.toBeNull();
+			expect(recordRanks(loaded)).toEqual([loadRank(entry), loadRank(entry)]);
+		},
+		SEAM_ROW_TIMEOUT_MS,
+	);
 
-	it("pre-rewrites a nested ESM cluster required by CommonJS", async () => {
-		const dir = await writePackage({
-			"package.json": JSON.stringify({ name: "nested-esm-ext", version: "1.0.0", type: "module" }),
-			"node_modules/cjs-parent/package.json": JSON.stringify({
-				name: "cjs-parent",
-				version: "1.0.0",
-				main: "index.js",
-			}),
-			"node_modules/cjs-parent/index.js": 'module.exports = require("nested-esm");',
-			"node_modules/cjs-parent/node_modules/nested-esm/package.json": JSON.stringify({
-				name: "nested-esm",
-				version: "1.0.0",
-				type: "module",
-				main: "index.js",
-			}),
-			"node_modules/cjs-parent/node_modules/nested-esm/index.js":
-				'import { value } from "nested-leaf"; export default value;',
-			"node_modules/cjs-parent/node_modules/nested-leaf/package.json": JSON.stringify({
-				name: "nested-leaf",
-				version: "1.0.0",
-				type: "module",
-				main: "index.js",
-			}),
-			"node_modules/cjs-parent/node_modules/nested-leaf/index.js": 'export const value = "nested-ok";',
-			"index.js": 'import value from "cjs-parent"; export { value };',
-		});
-		const entry = path.join(dir, "index.js");
-		const nestedEntry = await fs.realpath(path.join(dir, "node_modules/cjs-parent/node_modules/nested-esm/index.js"));
-		const nestedLeaf = await fs.realpath(path.join(dir, "node_modules/cjs-parent/node_modules/nested-leaf/index.js"));
+	it(
+		"pre-rewrites a nested ESM cluster required by CommonJS",
+		async () => {
+			const log = "omp.test.inplace.nested-esm";
+			const dir = await writePackage({
+				"package.json": JSON.stringify({ name: "nested-esm-ext", version: "1.0.0", type: "module" }),
+				"node_modules/cjs-parent/package.json": JSON.stringify({
+					name: "cjs-parent",
+					version: "1.0.0",
+					main: "index.js",
+				}),
+				"node_modules/cjs-parent/index.js": 'module.exports = require("nested-esm");',
+				"node_modules/cjs-parent/node_modules/nested-esm/package.json": JSON.stringify({
+					name: "nested-esm",
+					version: "1.0.0",
+					type: "module",
+					main: "index.js",
+				}),
+				"node_modules/cjs-parent/node_modules/nested-esm/index.js": `${esmLogStatement(log)}\nimport { value } from "nested-leaf"; export default value;`,
+				"node_modules/cjs-parent/node_modules/nested-leaf/package.json": JSON.stringify({
+					name: "nested-leaf",
+					version: "1.0.0",
+					type: "module",
+					main: "index.js",
+				}),
+				"node_modules/cjs-parent/node_modules/nested-leaf/index.js": `${esmLogStatement(log)}\nexport const value = "nested-ok";`,
+				"index.js": 'import value from "cjs-parent"; export { value };',
+				"observe.js": observingEntry(log, ["index.js"]),
+			});
+			const { root, loaded, native } = await loadBesideTwin(dir, "observe.js");
+			const nested = path.join(root, "node_modules", "cjs-parent", "node_modules");
+			const nestedEntry = path.join(nested, "nested-esm", "index.js");
+			const nestedLeaf = path.join(nested, "nested-leaf", "index.js");
 
-		const sources = await __collectLegacyPiExtensionSourcesForTests(entry);
-
-		expect(sources.has(nestedEntry)).toBe(true);
-		expect(sources.get(nestedEntry)).toContain(url.pathToFileURL(nestedLeaf).href);
-	});
+			// The CommonJS `require` of the ES package gives `"nested-ok"`, and the leaf and the
+			// nested entry each evaluated once, as natively.
+			expect(twinFacts(loaded)).toEqual(twinFacts(native));
+			// Both are the load's own records, and Bun's cache holds no plain-path record of either.
+			const { entry, records } = observation(loaded);
+			expect(records.map(record => url.fileURLToPath(record.file))).toEqual([nestedLeaf, nestedEntry]);
+			expect(loadRank(entry)).not.toBeNull();
+			expect(recordRanks(loaded)).toEqual([loadRank(entry), loadRank(entry)]);
+			const plainKeys = Object.keys(createRequire(import.meta.url).cache).filter(
+				key => key === nestedEntry || key === nestedLeaf,
+			);
+			expect(plainKeys).toEqual([]);
+		},
+		SEAM_ROW_TIMEOUT_MS,
+	);
 
 	it("loads a nested ESM cluster required after the extension import settles", async () => {
 		const dir = await writePackage({
@@ -1394,219 +1452,255 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		expect(secondLoad()).toBe("downgrade-v2");
 	});
 
-	it("chooses the ESM branch when dual package graphs converge", async () => {
-		const dir = await writePackage({
-			"package.json": JSON.stringify({ name: "dual-convergence-ext", version: "1.0.0", type: "module" }),
-			"node_modules/dual/package.json": JSON.stringify({
-				name: "dual",
-				version: "1.0.0",
-				exports: { import: "./esm.js", require: "./cjs.js" },
-			}),
-			"node_modules/dual/esm.js": 'import "./shared.js"; export const mode = "esm";',
-			"node_modules/dual/cjs.js": 'if (false) require("./shared.js"); module.exports = { mode: "cjs" };',
-			"node_modules/dual/shared.js": "globalThis.__ompDualGraphLoaded = true;",
-			"node_modules/dual-consumer/package.json": JSON.stringify({
-				name: "dual-consumer",
-				version: "1.0.0",
-				main: "index.js",
-			}),
-			"node_modules/dual-consumer/index.js": 'module.exports = require("dual");',
-			"index.js": 'import "dual"; import "dual-consumer";',
-		});
-		const shared = await fs.realpath(path.join(dir, "node_modules/dual/shared.js"));
+	it(
+		"chooses the ESM branch when dual package graphs converge",
+		async () => {
+			const log = "omp.test.inplace.dual-convergence";
+			const dir = await writePackage({
+				"package.json": JSON.stringify({ name: "dual-convergence-ext", version: "1.0.0", type: "module" }),
+				"node_modules/dual/package.json": JSON.stringify({
+					name: "dual",
+					version: "1.0.0",
+					exports: { import: "./esm.js", require: "./cjs.js" },
+				}),
+				"node_modules/dual/esm.js": 'import "./shared.js"; export const mode = "esm";',
+				"node_modules/dual/cjs.js": 'if (false) require("./shared.js"); module.exports = { mode: "cjs" };',
+				"node_modules/dual/shared.js": loggedCommonJs(log, "{ shared: true }"),
+				"node_modules/dual-consumer/package.json": JSON.stringify({
+					name: "dual-consumer",
+					version: "1.0.0",
+					main: "index.js",
+				}),
+				"node_modules/dual-consumer/index.js": 'module.exports = require("dual");',
+				"index.js": [
+					'import { mode as esmMode } from "dual";',
+					'import consumer from "dual-consumer";',
+					"export const cjsMode = consumer.mode;",
+					"export { esmMode };",
+				].join("\n"),
+				"observe.js": observingEntry(log, ["index.js"]),
+			});
+			const { root, loaded, native } = await loadBesideTwin(dir, "observe.js");
 
-		const sources = await __collectLegacyPiExtensionSourcesForTests(path.join(dir, "index.js"));
+			// The import of `dual` gives `mode: "esm"`, `dual-consumer`'s require gives `mode: "cjs"`,
+			// and `shared.js` evaluated once, as natively.
+			expect(twinFacts(loaded)).toEqual(twinFacts(native));
+			// The walk kept the ES branch's edge: `shared.js` is the load's own record.
+			const { entry, records } = observation(loaded);
+			expect(records.map(record => record.file)).toEqual([path.join(root, "node_modules", "dual", "shared.js")]);
+			expect(loadRank(entry)).not.toBeNull();
+			expect(recordRanks(loaded)).toEqual([loadRank(entry)]);
+		},
+		SEAM_ROW_TIMEOUT_MS,
+	);
 
-		expect(sources.has(shared)).toBe(true);
-	});
+	it(
+		"rewrites directory and builtin-named package requires through package main",
+		async () => {
+			const log = "omp.test.inplace.directory-main";
+			const dir = await writePackage({
+				"package.json": JSON.stringify({ name: "directory-require-ext", version: "1.0.0" }),
+				"node_modules/directory-package/package.json": JSON.stringify({
+					name: "directory-package",
+					version: "1.0.0",
+					main: "lib/plumbing.js",
+				}),
+				"node_modules/directory-package/lib/plumbing.js": loggedCommonJs(log, '"directory-ok"'),
+				"node_modules/directory-package/configure/request.js":
+					'const directory = require("../"); const punycode = require("punycode/"); module.exports = { directory, punycode };',
+				"node_modules/punycode/package.json": JSON.stringify({
+					name: "punycode",
+					version: "1.0.0",
+					main: "punycode.js",
+				}),
+				"node_modules/punycode/punycode.js": loggedCommonJs(log, '"punycode-ok"'),
+				"index.js": 'module.exports = require("directory-package/configure/request.js");',
+				"observe.mjs": observingEntry(log, ["index.js"]),
+			});
+			const { root, loaded, native } = await loadBesideTwin(dir, "observe.mjs");
 
-	it("rewrites directory and builtin-named package requires through package main", async () => {
-		const dir = await writePackage({
-			"package.json": JSON.stringify({ name: "directory-require-ext", version: "1.0.0" }),
-			"node_modules/directory-package/package.json": JSON.stringify({
-				name: "directory-package",
-				version: "1.0.0",
-				main: "lib/plumbing.js",
-			}),
-			"node_modules/directory-package/lib/plumbing.js": 'module.exports = "directory-ok";',
-			"node_modules/directory-package/configure/request.js": "",
-			"node_modules/punycode/package.json": JSON.stringify({
-				name: "punycode",
-				version: "1.0.0",
-				main: "punycode.js",
-			}),
-			"node_modules/punycode/punycode.js": 'module.exports = "punycode-ok";',
-			"index.js": "",
-		});
-		const importer = path.join(dir, "node_modules/directory-package/configure/request.js");
-		const rewritten = await __rewriteLegacyExtensionSourceForTests(
-			'const directory = require("../"); const punycode = require("punycode/");',
-			importer,
-		);
-		const directoryEntry = (
-			await fs.realpath(path.join(dir, "node_modules/directory-package/lib/plumbing.js"))
-		).replaceAll("\\", "/");
-		const punycodeEntry = (await fs.realpath(path.join(dir, "node_modules/punycode/punycode.js"))).replaceAll(
-			"\\",
-			"/",
-		);
+			// `require("../")` takes the package main, `lib/plumbing.js`, and `require("punycode/")`
+			// the package, not the builtin: `"directory-ok"` and `"punycode-ok"`, as natively.
+			expect(twinFacts(loaded)).toEqual(twinFacts(native));
+			// Each is the load's own record.
+			const { entry, records } = observation(loaded);
+			expect(records.map(record => record.file)).toEqual([
+				path.join(root, "node_modules", "directory-package", "lib", "plumbing.js"),
+				path.join(root, "node_modules", "punycode", "punycode.js"),
+			]);
+			expect(loadRank(entry)).not.toBeNull();
+			expect(recordRanks(loaded)).toEqual([loadRank(entry), loadRank(entry)]);
+		},
+		SEAM_ROW_TIMEOUT_MS,
+	);
 
-		expect(rewritten).toContain(`require("${directoryEntry}")`);
-		expect(rewritten).toContain(`require("${punycodeEntry}")`);
-	});
+	it(
+		"honors export pattern specificity and package encapsulation",
+		async () => {
+			const log = "omp.test.inplace.exports-contract";
+			const dir = await writePackage({
+				"package.json": JSON.stringify({ name: "exports-contract-ext", version: "1.0.0", type: "module" }),
+				"node_modules/pattern-dep/package.json": JSON.stringify({
+					name: "pattern-dep",
+					version: "1.0.0",
+					type: "module",
+					exports: { "./*": "./fallback/*.js", "./feature/*": "./features/*.js" },
+				}),
+				"node_modules/pattern-dep/fallback/feature/x.js": "export const selected = 'fallback';",
+				"node_modules/pattern-dep/features/x.js": "export const selected = 'specific';",
+				"node_modules/blocked-dep/package.json": JSON.stringify({
+					name: "blocked-dep",
+					version: "1.0.0",
+					main: "./legacy.cjs",
+					exports: { ".": { import: "./esm.js" }, "./private": null },
+				}),
+				"node_modules/blocked-dep/esm.js": `${esmLogStatement(log)}\nexport default {};`,
+				"node_modules/blocked-dep/legacy.cjs": loggedCommonJs(log, "{}"),
+				"node_modules/blocked-dep/private.js": `${esmLogStatement(log)}\nexport default {};`,
+				// Each reach in its own file, imported in turn, so that one that fails leaves the others.
+				"pattern.ts": 'export { selected } from "pattern-dep/feature/x";',
+				"private-import.ts": 'import privateValue from "blocked-dep/private";\nexport { privateValue };',
+				"private-require.ts": 'const privateRequire = require("blocked-dep/private");\nexport { privateRequire };',
+				"root-require.ts": 'const rootRequire = require("blocked-dep");\nexport { rootRequire };',
+				"observe.js": observingEntry(
+					log,
+					["pattern.ts", "private-import.ts", "private-require.ts", "root-require.ts"],
+					{ errorFrames: false },
+				),
+			});
+			const { loaded, native } = await loadBesideTwin(dir, "observe.js");
 
-	it("honors export pattern specificity and package encapsulation", async () => {
-		const dir = await writePackage({
-			"package.json": JSON.stringify({ name: "exports-contract-ext", version: "1.0.0", type: "module" }),
-			"node_modules/pattern-dep/package.json": JSON.stringify({
-				name: "pattern-dep",
-				version: "1.0.0",
-				type: "module",
-				exports: { "./*": "./fallback/*.js", "./feature/*": "./features/*.js" },
-			}),
-			"node_modules/pattern-dep/fallback/feature/x.js": "export const selected = 'fallback';",
-			"node_modules/pattern-dep/features/x.js": "export const selected = 'specific';",
-			"node_modules/blocked-dep/package.json": JSON.stringify({
-				name: "blocked-dep",
-				version: "1.0.0",
-				main: "./legacy.cjs",
-				exports: { ".": { import: "./esm.js" }, "./private": null },
-			}),
-			"node_modules/blocked-dep/esm.js": "export default {};",
-			"node_modules/blocked-dep/legacy.cjs": "module.exports = {};",
-			"node_modules/blocked-dep/private.js": "export default {};",
-			"index.ts": "",
-		});
-		const importer = path.join(dir, "index.ts");
-		const rewritten = await __rewriteLegacyExtensionSourceForTests(
-			[
-				'import { selected } from "pattern-dep/feature/x";',
-				'import privateValue from "blocked-dep/private";',
-				'const privateRequire = require("blocked-dep/private");',
-				'const rootRequire = require("blocked-dep");',
-			].join("\n"),
-			importer,
-		);
+			// The more specific pattern selects `features/x.js`.
+			expect(observation(loaded).files["pattern.ts"]).toEqual({ exports: { selected: { value: "specific" } } });
+			// The import of the excluded subpath, its `require` and the `require` of a root with no
+			// `require` condition each give the native twin's value or error.
+			expect(twinFacts(loaded)).toEqual(twinFacts(native));
+			// None of them made a record of the load for a `blocked-dep` file.
+			expect(recordRanks(loaded).filter(rank => rank !== null)).toEqual([]);
+		},
+		SEAM_ROW_TIMEOUT_MS,
+	);
 
-		const specificUrl = url.pathToFileURL(
-			await fs.realpath(path.join(dir, "node_modules/pattern-dep/features/x.js")),
-		).href;
-		expect(rewritten).toContain(specificUrl);
-		expect(rewritten).not.toContain("fallback/feature/x.js");
-		expect(rewritten).toContain('from "blocked-dep/private"');
-		expect(rewritten).toContain('require("blocked-dep/private")');
-		expect(rewritten).toContain('require("blocked-dep")');
-	});
+	it(
+		"rejects package resolutions that escape the package root",
+		async () => {
+			const log = "omp.test.inplace.package-boundary";
+			const dir = await writePackage({
+				"package.json": JSON.stringify({ name: "package-boundary-ext", version: "1.0.0", type: "module" }),
+				"node_modules/main-escape/package.json": JSON.stringify({
+					name: "main-escape",
+					version: "1.0.0",
+					main: "../outside/index.js",
+				}),
+				"node_modules/exports-escape/package.json": JSON.stringify({
+					name: "exports-escape",
+					version: "1.0.0",
+					exports: { "./*": "./../outside/*.js" },
+				}),
+				"node_modules/subpath-escape/package.json": JSON.stringify({
+					name: "subpath-escape",
+					version: "1.0.0",
+				}),
+				"node_modules/native-escape/package.json": JSON.stringify({
+					name: "native-escape",
+					version: "1.0.0",
+				}),
+				"node_modules/outside/index.js": `${esmLogStatement(log)}\nexport default {};`,
+				"node_modules/outside/value.js": `${esmLogStatement(log)}\nexport default {};`,
+				"node_modules/outside/addon.node": "native fixture",
+				"node_modules/symlink-escape/package.json": JSON.stringify({
+					name: "symlink-escape",
+					version: "1.0.0",
+					exports: { "./value": "./link.js" },
+				}),
+				// Each reach in its own file, imported in turn, so that one that fails leaves the others.
+				"main-escape.ts": 'import mainEscape from "main-escape";\nexport { mainEscape };',
+				"exports-escape.ts": 'import exportsEscape from "exports-escape/value";\nexport { exportsEscape };',
+				"subpath-escape.ts": 'import subpathEscape from "subpath-escape/../outside";\nexport { subpathEscape };',
+				"symlink-escape.ts": 'import symlinkEscape from "symlink-escape/value";\nexport { symlinkEscape };',
+				"native-escape.ts":
+					'const nativeEscape = require("native-escape/../outside/addon.node");\nexport { nativeEscape };',
+				"observe.js": observingEntry(
+					log,
+					["main-escape.ts", "exports-escape.ts", "subpath-escape.ts", "symlink-escape.ts", "native-escape.ts"],
+					{ errorFrames: false },
+				),
+			});
+			await fs.symlink(
+				path.join(dir, "node_modules", "outside", "value.js"),
+				path.join(dir, "node_modules", "symlink-escape", "link.js"),
+			);
+			const { loaded, native } = await loadBesideTwin(dir, "observe.js");
 
-	it("rejects package resolutions that escape the package root", async () => {
-		const dir = await writePackage({
-			"package.json": JSON.stringify({ name: "package-boundary-ext", version: "1.0.0", type: "module" }),
-			"node_modules/main-escape/package.json": JSON.stringify({
-				name: "main-escape",
-				version: "1.0.0",
-				main: "../outside/index.js",
-			}),
-			"node_modules/exports-escape/package.json": JSON.stringify({
-				name: "exports-escape",
-				version: "1.0.0",
-				exports: { "./*": "./../outside/*.js" },
-			}),
-			"node_modules/subpath-escape/package.json": JSON.stringify({
-				name: "subpath-escape",
-				version: "1.0.0",
-			}),
-			"node_modules/native-escape/package.json": JSON.stringify({
-				name: "native-escape",
-				version: "1.0.0",
-			}),
-			"node_modules/outside/index.js": "export default {};",
-			"node_modules/outside/value.js": "export default {};",
-			"node_modules/outside/addon.node": "native fixture",
-			"index.ts": "",
-			"node_modules/symlink-escape/package.json": JSON.stringify({
-				name: "symlink-escape",
-				version: "1.0.0",
-				exports: { "./value": "./link.js" },
-			}),
-		});
-		await fs.symlink(
-			path.join(dir, "node_modules", "outside", "value.js"),
-			path.join(dir, "node_modules", "symlink-escape", "link.js"),
-		);
-		const importer = path.join(dir, "index.ts");
-		const rewritten = await __rewriteLegacyExtensionSourceForTests(
-			[
-				'import mainEscape from "main-escape";',
-				'import exportsEscape from "exports-escape/value";',
-				'import subpathEscape from "subpath-escape/../outside";',
-				'import symlinkEscape from "symlink-escape/value";',
-				'const nativeEscape = require("native-escape/../outside/addon.node");',
-				"export { exportsEscape, mainEscape, nativeEscape, subpathEscape, symlinkEscape };",
-			].join("\n"),
-			importer,
-		);
+			// The main, the `exports` pattern, the subpath, the symlink and the addon path that leave
+			// their package each give the native twin's value or error.
+			expect(twinFacts(loaded)).toEqual(twinFacts(native));
+			// No file under `node_modules/outside/` became a record of the load.
+			expect(recordRanks(loaded).filter(rank => rank !== null)).toEqual([]);
+		},
+		SEAM_ROW_TIMEOUT_MS,
+	);
 
-		expect(rewritten).toContain('from "main-escape"');
-		expect(rewritten).toContain('from "exports-escape/value"');
-		expect(rewritten).toContain('from "subpath-escape/../outside"');
-		expect(rewritten).toContain('require("native-escape/../outside/addon.node")');
-		expect(rewritten).toContain('from "symlink-escape/value"');
-	});
+	it(
+		"pins bare package requires to absolute extension paths",
+		async () => {
+			const log = "omp.test.inplace.bare-requires";
+			const dir = await writePackage({
+				"package.json": JSON.stringify({ name: "bare-require-ext", version: "1.0.0" }),
+				"node_modules/@fixture/native-platform/package.json": JSON.stringify({
+					name: "@fixture/native-platform",
+					version: "1.0.0",
+					main: "binding.node",
+				}),
+				"node_modules/@fixture/native-platform/binding.node": "native fixture",
+				"node_modules/plain-dep/package.json": JSON.stringify({
+					name: "plain-dep",
+					version: "1.0.0",
+					main: "index.js",
+				}),
+				"node_modules/plain-dep/index.js": loggedCommonJs(log, "{}"),
+				"node_modules/condition-dep/package.json": JSON.stringify({
+					name: "condition-dep",
+					version: "1.0.0",
+					exports: { import: "./esm.js", require: "./cjs.cjs" },
+				}),
+				"node_modules/condition-dep/esm.js": `${esmLogStatement(log)}\nexport default {};`,
+				"node_modules/condition-dep/cjs.cjs": loggedCommonJs(log, "{}"),
+				// Each statement that runs a reach sits in a function, so the file evaluates without
+				// running them; the import-equals stays at top level, where TypeScript allows it.
+				"index.ts": probed(
+					'export const binding = () => require("@fixture/native-platform");',
+					'export const plain = () => require("plain-dep");',
+					'export const conditional = () => require("condition-dep");',
+					'import conditionalEquals = require("condition-dep");',
+					'export const local = () => require("./local.node");',
+					'export const member = () => loader.require("plain-dep");',
+					'const importText = `from"plain-dep"`;',
+					'const importPattern = /from"typebox"/;',
+					'export function shadowed(require) { return require("plain-dep"); }',
+					"export { conditionalEquals, importPattern, importText };",
+				),
+				"observe.mjs": observingEntry(log, ["index.ts"], { errorFrames: false }),
+			});
+			const { root, loaded, native } = await loadBesideTwin(dir, "observe.mjs");
 
-	it("pins bare package requires to absolute extension paths", async () => {
-		const dir = await writePackage({
-			"package.json": JSON.stringify({ name: "bare-require-ext", version: "1.0.0" }),
-			"node_modules/@fixture/native-platform/package.json": JSON.stringify({
-				name: "@fixture/native-platform",
-				version: "1.0.0",
-				main: "binding.node",
-			}),
-			"node_modules/@fixture/native-platform/binding.node": "native fixture",
-			"node_modules/plain-dep/package.json": JSON.stringify({
-				name: "plain-dep",
-				version: "1.0.0",
-				main: "index.js",
-			}),
-			"node_modules/plain-dep/index.js": "module.exports = {};",
-			"node_modules/condition-dep/package.json": JSON.stringify({
-				name: "condition-dep",
-				version: "1.0.0",
-				exports: { import: "./esm.js", require: "./cjs.cjs" },
-			}),
-			"node_modules/condition-dep/esm.js": "export default {};",
-			"node_modules/condition-dep/cjs.cjs": "module.exports = {};",
-			"index.ts": "",
-		});
-		const importer = path.join(dir, "index.ts");
-		const rewritten = await __rewriteLegacyExtensionSourceForTests(
-			[
-				'const binding = require("@fixture/native-platform");',
-				'const plain = require("plain-dep");',
-				'const conditional = require("condition-dep");',
-				'import conditionalEquals = require("condition-dep");',
-				'const local = require("./local.node");',
-				'const member = loader.require("plain-dep");',
-				'const importText = `from"plain-dep"`;',
-				'const importPattern = /from"typebox"/;',
-				'function shadowed(require) { return require("plain-dep"); }',
-				"export { binding, conditional, conditionalEquals, importPattern, importText, local, member, plain, shadowed };",
-			].join("\n"),
-			importer,
-		);
-
-		const addon = await fs.realpath(path.join(dir, "node_modules/@fixture/native-platform/binding.node"));
-		const plainDep = await fs.realpath(path.join(dir, "node_modules/plain-dep/index.js"));
-		const conditionalDep = await fs.realpath(path.join(dir, "node_modules/condition-dep/cjs.cjs"));
-		expect(rewritten).toContain(`require("${addon.replaceAll("\\", "/")}")`);
-		expect(rewritten).toContain(`require("${plainDep.replaceAll("\\", "/")}")`);
-		expect(rewritten).toContain(`require("${conditionalDep.replaceAll("\\", "/")}")`);
-		expect(rewritten).toContain(`import conditionalEquals = require("${conditionalDep.replaceAll("\\", "/")}")`);
-		expect(rewritten).toContain('require("./local.node")');
-		expect(rewritten).toContain('loader.require("plain-dep")');
-		expect(rewritten).toContain('`from"plain-dep"`');
-		expect(rewritten).toContain('/from"typebox"/');
-		expect(rewritten).toContain('function shadowed(require) { return require("plain-dep"); }');
-	});
+			// The text is the file's own; `binding` throws the native twin's error, which names
+			// `binding.node` (its text is no addon), and `./local.node` gives the native twin's error;
+			// `plain`, `conditional` and `conditionalEquals` return what they return natively, the
+			// member call, the text and the regex keep their native outcomes, and `shadowed` passes
+			// `"plain-dep"` to its parameter.
+			expect(twinFacts(loaded)).toEqual(twinFacts(native));
+			// `cjs.cjs`, through the require condition, and `plain-dep/index.js` reach no graph file, so they stay native.
+			const { entry, records } = observation(loaded);
+			expect(records.map(record => record.file)).toEqual([
+				path.join(root, "node_modules", "condition-dep", "cjs.cjs"),
+				path.join(root, "node_modules", "plain-dep", "index.js"),
+			]);
+			expect(loadRank(entry)).not.toBeNull();
+			expect(recordRanks(loaded)).toEqual([null, null]);
+		},
+		SEAM_ROW_TIMEOUT_MS,
+	);
 
 	it("preserves native-addon rewrites inside wrapped CommonJS dependencies", async () => {
 		const dir = await writePackage({

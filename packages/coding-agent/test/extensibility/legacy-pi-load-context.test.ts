@@ -8,10 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
 import { Type as TypeBoxShimType } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-typebox";
-import {
-	__rewriteLegacyExtensionSourceForTests,
-	loadLegacyPiModule,
-} from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
+import { loadLegacyPiModule } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
 import {
 	ASSET_IMPORTS,
@@ -4089,28 +4086,69 @@ describe("H2 parser inputs", () => {
 	});
 
 	it("PI-BOM.rewrite a source-only rewrite of retained BOM-plus-shebang text edits original offsets and keeps the prefix in place", async () => {
-		const body = 'import { value } from "./sibling.ts";\nexport const read = () => value;\n';
-		const root = await writePackage({
-			"package.json": pkg("PI-BOM.rewrite"),
-			"importer.ts": `${BOM_SHEBANG}${body}`,
-			"sibling.ts": "export const value = 1;\n",
-		});
-		const importer = path.join(root, "importer.ts");
-		const retained = fs.readFileSync(importer, "utf8");
-		const stripped = await Bun.file(importer).text();
+		// Bun runs the importer's own text, so no edit moves an offset after its BOM and interpreter line. A load of
+		// the driver beside its native twin compares `read()`, `read`'s text, and the positions that a throw after the
+		// import on the import's own line and a throw on the next line report; the import gets the load's record.
+		const id = "PI-BOM.rewrite";
+		const nativeId = `${id}.native`;
+		const importerBody = [
+			'import { value, key as siblingKey } from "./sibling.ts"; export const sameLine = () => { throw new Error("same line"); };',
+			'export const nextLine = () => { throw new Error("next line"); };',
+			"export const read = () => value;",
+			"export { siblingKey };",
+			"",
+		].join("\n");
+		const driver = (name: string) =>
+			[
+				'import * as importer from "./importer.ts";',
+				"const frameOf = error => {",
+				'\tconst line = String(error.stack).split("\\n").find(text => text.includes("importer.ts"));',
+				"\tif (line === undefined) return null;",
+				'\tconst [frameLine, frameColumn] = line.replace(/\\)$/, "").split(":").slice(-2).map(Number);',
+				'\treturn { name: line.includes("(") ? line.trim().split(" ")[1] : null, line: frameLine, column: frameColumn };',
+				"};",
+				"const thrown = name => {",
+				"\ttry {",
+				"\t\timporter[name]();",
+				"\t\treturn null;",
+				"\t} catch (error) {",
+				"\t\treturn { line: error.line, column: error.column, originalLine: error.originalLine, originalColumn: error.originalColumn, frame: frameOf(error) };",
+				"\t}",
+				"};",
+				`${logOf(`${LOG}.${name}`)}.events.push({ file: "facts", phase: "complete", facts: { read: importer.read(), text: String(importer.read), sameLine: thrown("sameLine"), nextLine: thrown("nextLine") } });`,
+				"export const siblingKey = importer.siblingKey;",
+				"export const key = import.meta.url;",
+				"",
+			].join("\n");
+		const fixture = (name: string) =>
+			writePackage({
+				"package.json": pkg(name),
+				"importer.ts": `${BOM_SHEBANG}${importerBody}`,
+				"sibling.ts": "export const value = 1;\nexport const key = import.meta.url;\n",
+				"drive.mjs": driver(name),
+			});
+		state(id);
+		const nativeRoot = await fixture(nativeId);
+		const importer = path.join(nativeRoot, "importer.ts");
 		expect(
-			[retained.charCodeAt(0), stripped.charCodeAt(0)],
-			"the synchronous read keeps the BOM and the Bun.file read drops it",
+			[fs.readFileSync(importer, "utf8").charCodeAt(0), (await Bun.file(importer).text()).charCodeAt(0)],
+			`${id}: setup: the synchronous read keeps the BOM and the Bun.file read drops it`,
 		).toEqual([0xfeff, "#".charCodeAt(0)]);
-		const plain = await __rewriteLegacyExtensionSourceForTests(body, importer, "7");
-		expect(plain, "the body holds an edit at a source offset").not.toBe(body);
-		expect(await outcome(() => __rewriteLegacyExtensionSourceForTests(retained, importer, "7"))).toEqual({
-			ok: true,
-			value: `${BOM_SHEBANG}${plain}`,
-		});
-		expect(await __rewriteLegacyExtensionSourceForTests(stripped, importer, "7")).toBe(
-			`#!/usr/bin/env bun\n${plain}`,
-		);
+		const native = await nativeChildImport(nativeRoot, "drive.mjs", nativeId);
+		expect(native.ok, `${id}: setup: native runs the driver`).toBe(true);
+		const root = await fixture(id);
+		const loaded = await outcome(() => load(path.join(root, "drive.mjs")));
+		const nativeSide = { outcome: failureCategory(native), facts: loggedFacts(nativeId, "facts") };
+		const loaderSide = { outcome: failureCategory(loaded), facts: loggedFacts(id, "facts") };
+		console.info(JSON.stringify({ case: id, bun: Bun.version, native: nativeSide, loader: loaderSide }));
+		expect(loaderSide, `${id}: read(), read's text and each throw's positions are native's`).toEqual(nativeSide);
+		assert(loaded.ok);
+		const mod = record(loaded.value);
+		const loadRank = rank(String(mod.key));
+		expect(
+			{ keyed: loadRank !== null, sibling: rank(String(mod.siblingKey)) === loadRank },
+			`${id}: sibling.ts is the load's record`,
+		).toEqual({ keyed: true, sibling: true });
 	});
 
 	for (const shape of ["addon-probe", "ownership-closure"] as const)

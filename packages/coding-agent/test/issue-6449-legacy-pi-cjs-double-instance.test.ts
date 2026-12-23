@@ -21,12 +21,11 @@ import {
 } from "./fixtures/legacy-pi-copy-owner/child";
 
 // The global keys the host bundle and every re-instantiated shim copy share to hand graph-owned
-// CommonJS modules, `createRequire` factories, an ES module's own `require`, `node:module`
-// values and runtime imports to whichever instance owns the populated graph state.
+// CommonJS modules, `createRequire` factories, `node:module` values and runtime imports to
+// whichever instance owns the populated graph state.
 const COMMONJS_REQUIRE_GLOBAL = "__ompLegacyPiRequireGraphModule";
 const OTHER_BRIDGE_GLOBALS = [
 	"__ompLegacyPiBindCreateRequire",
-	"__ompLegacyPiLoadRequire",
 	"__ompLegacyPiBindNodeModule",
 	"__ompLegacyPiImportWithOptions",
 	"__ompLegacyPiImportComputed",
@@ -95,7 +94,7 @@ describe("issue #6449: legacy pi CommonJS graph registration is first-wins", () 
 // === COPY-OWNER: two real loader records in one realm ===
 //
 // A source-link install evaluates a second record of the loader beside the host's own. When
-// that later record keeps its own ranks, memo, contexts and hooks while the six bridges stay
+// that later record keeps its own ranks, memo, contexts and hooks while the five bridges stay
 // the first record's, an extension that both records reach is evaluated twice, its module
 // records split between loads, and its owned calls lose their load: they return another load's
 // record or the native one. Each row runs in a fresh child: a pair child imports the loader file
@@ -134,7 +133,6 @@ type StateGroup = (typeof STATE_GROUPS)[number]["group"];
 const BRIDGES: readonly { slot: BridgeGlobal; operation: string; probes: readonly Probe[] }[] = [
 	{ slot: "__ompLegacyPiRequireGraphModule", operation: "evaluateGraphCommonJsByPath", probes: ["graphModule"] },
 	{ slot: "__ompLegacyPiBindCreateRequire", operation: "bindGraphCreateRequire", probes: ["factory"] },
-	{ slot: "__ompLegacyPiLoadRequire", operation: "loadBoundRequire", probes: ["esRequire", "metaRequire"] },
 	{
 		slot: "__ompLegacyPiBindNodeModule",
 		operation: "bindNodeModule",
@@ -146,6 +144,14 @@ const BRIDGES: readonly { slot: BridgeGlobal; operation: string; probes: readonl
 /** Probes of no bridge: the require cache a graph file lists, a view of the first owner. */
 const VIEW_PROBES: readonly { probe: Probe; group: StateGroup }[] = [
 	{ probe: "cacheKeys", group: "default-shape and cache views" },
+];
+/**
+ * Probes of no bridge that reach a load through its own table: an ES module's own `require`,
+ * which Bun takes from the load's `table.require`, the first owner's operation.
+ */
+const TABLE_PROBES: readonly { probe: Probe; operation: string }[] = [
+	{ probe: "esRequire", operation: "loadBoundRequire, as table.require" },
+	{ probe: "metaRequire", operation: "loadBoundRequire, as table.require" },
 ];
 
 /** The kinds of record pair, each executed or ruled out before any run, with the basis of that. */
@@ -628,10 +634,14 @@ async function checkInventory(registered: readonly string[]): Promise<void> {
 		if (owner === "each record") expect(covering, `${group} stays each record's`).toEqual([]);
 		else expect(covering.length, `${group} has a row`).toBeGreaterThan(0);
 	}
-	// Every bridge in the table, with its probes; every probe belongs to a bridge or a view.
+	// Every bridge in the table, with its probes; every probe belongs to a bridge, the load's table or a view.
 	expect(BRIDGES.map(bridge => bridge.slot)).toEqual([...BRIDGE_GLOBALS]);
 	for (const bridge of BRIDGES) expect(bridge.probes.length, bridge.slot).toBeGreaterThan(0);
-	const named = [...BRIDGES.flatMap(bridge => bridge.probes), ...VIEW_PROBES.map(view => view.probe)];
+	const named = [
+		...BRIDGES.flatMap(bridge => bridge.probes),
+		...TABLE_PROBES.map(entry => entry.probe),
+		...VIEW_PROBES.map(view => view.probe),
+	];
 	expect(named.sort()).toEqual([...PROBES].sort());
 	// Every guarantee has rows, and every row shows a guarantee.
 	const ids = new Set(ROWS.map(row => row.id));
@@ -655,7 +665,7 @@ async function checkInventory(registered: readonly string[]): Promise<void> {
 	}
 	// Every control and every executed row of the tables is a registered test, and nothing else.
 	expect([...registered].sort()).toEqual(expectedTitles().sort());
-	// The slots of a fresh realm's one loader record are exactly the table's six bridges.
+	// The slots of a fresh realm's one loader record are exactly the table's five bridges.
 	const bridges = observationOf(await spawnCopyOwnerChild({ kind: "bridges" }), "bridge enumeration");
 	expect(bridges).toEqual({
 		before: [],
