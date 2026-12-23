@@ -11,9 +11,11 @@
 # $CHAIN_OUT/go-s1-<label> is touched after that line. With CHAIN_S1_GO=<absolute file>, an s1 step also goes on as soon
 # as that file was touched after this start of the chain, its ANNOUNCE line then also in results.txt: the parent
 # announces the whole s1 sequence once, then touches the file.
-# CHAIN_DRY=1 prints each step's commands and runs nothing.
-# Optional: FORK, LEGION, LEGION_COMMIT, CHAIN_OUT (default: this directory), CHAIN_FROM, and the prepare-control.sh
-# copy numbers COPY_PHASE (31), COPY_ANSWERS (32), COPY_FORK (33), all fixed at the first start.
+# CHAIN_DRY=1 prints each step's commands and runs nothing. CHAIN_SESSIONS=s5 runs only s5's steps and leaves each s1
+# step, and the evidence over both sessions' builds, unrecorded: a later start in the same CHAIN_OUT without it skips
+# what this one recorded and runs the rest.
+# Optional: FORK, LEGION, LEGION_COMMIT, CHAIN_OUT (default: this directory), CHAIN_FROM, CHAIN_SESSIONS, and the
+# prepare-control.sh copy numbers COPY_PHASE (31), COPY_ANSWERS (32), COPY_FORK (33), all fixed at the first start.
 set -f
 umask 077
 expected=${1:-}
@@ -57,6 +59,7 @@ now() {
 if [ -n "${CHAIN_FROM:-}" ]; then
 	case "$labels" in *" $CHAIN_FROM "*) ;; *) refuse "CHAIN_FROM names no step: $CHAIN_FROM" ;; esac
 fi
+case "${CHAIN_SESSIONS:-}" in '' | s5) ;; *) refuse "CHAIN_SESSIONS must be empty or s5: $CHAIN_SESSIONS" ;; esac
 s1_go=${CHAIN_S1_GO:-}
 case "$s1_go" in '' | /*) ;; *) refuse "CHAIN_S1_GO must be an absolute path: $s1_go" ;; esac
 case "$legion" in /*) ;; *) refuse "LEGION must be an absolute path: $legion" ;; esac
@@ -405,9 +408,14 @@ run_step() {
 		printf 'skip %s: recorded ok\n' "$label"
 		return 0
 	fi
+	if [ "${CHAIN_SESSIONS:-}" = s5 ] && { [ "$1" = s1 ] || [ "$label" = c3-evidence ]; }; then
+		printf 'leave %s: CHAIN_SESSIONS=s5\n' "$label"
+		return 0
+	fi
 	use_session "$1"
 	# prefix-fetch-discard makes every memory read fetch the session's parts from byte 0: its s5 child's RSS rose in a
-	# sawtooth over a flat 2.5 GiB floor to 5469 and 6019 MiB in two runs, where every other s5 step stayed under 2.5 GiB.
+	# sawtooth over a flat floor of 2.4 to 2.5 GiB to 5469 and 6019 MiB in two runs, where every other s5 step stayed
+	# under 2.5 GiB.
 	[ "$label" = s5-c5 ] && rss_limit=7000
 	case "$1" in s5) held=$s5_held elig=$s5_elig ;; s1) held=$s1_held elig=$s1_elig ;; esac
 	[ "$2" = - ] || announce "$2"
