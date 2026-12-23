@@ -23,6 +23,7 @@ import {
 	coldApprovedPlanFileMark,
 	coldCheckpointToolMark,
 	coldEvalCallMark,
+	coldJournaledPrompt,
 	coldLiveVoiceScopeMark,
 	coldRolloverRequestMark,
 	coldStoredPromptSummaryMark,
@@ -56,7 +57,11 @@ import type {
 	SessionMessageEntry,
 	WritableEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { storedPromptOfEntry, storedPromptSummaryOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
+import {
+	journaledPromptDigestOf,
+	storedPromptOfEntry,
+	storedPromptSummaryOf,
+} from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 
@@ -160,6 +165,12 @@ function answersFromMarks(entry: SessionEntry) {
 				: undefined,
 		approvedPlanFile: entry.type === "mode_change" ? approvedPlanFileOf(entry) : undefined,
 		storedPromptSummary: storedPromptSummaryOf(entry),
+		journaledPromptDigest: journaledPromptDigestOf(entry),
+		// promptRecord in append-only-system-prompt.ts, which the module keeps to itself, reads the mark so.
+		journalOnlyPrompt:
+			entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE
+				? (coldJournaledPrompt(entry)?.journalOnly ?? (isRecord(entry.data) && entry.data.journalOnly === true))
+				: undefined,
 		evalCall: entry.type === "message" ? isEvalActivityEntry(entry) : undefined,
 		toolCalls:
 			entry.type === "message"
@@ -727,6 +738,28 @@ describe("cold-entry marks across copying and hydration", () => {
 					}
 				}
 			}
+		} finally {
+			store.close();
+		}
+	});
+
+	it("recognizes a cold journal-only prompt without reading it or treating it as a replay record", () => {
+		using dir = TempDir.createSync("@omp-cold-journal-prompt-");
+		const store = ColdEntryStore.open(new BlobStore(dir.join("blobs")));
+		try {
+			const entry: CustomEntry = {
+				...fields("journal-prompt"),
+				type: "custom",
+				customType: SYSTEM_PROMPT_CUSTOM_TYPE,
+				data: { digest: "d1", blocks: [BODY], journalOnly: true },
+			};
+			expect(convertToColdEntry(entry, () => store, { imagesExternalized: true })).toBe(true);
+			const before = store.materializations;
+			const copy = copyColdEntry(entry);
+			expect(journaledPromptDigestOf(copy)).toBe("d1");
+			expect(coldJournaledPrompt(copy)?.journalOnly).toBe(true);
+			expect(storedPromptSummaryOf(copy)).toBeUndefined();
+			expect(store.materializations).toBe(before);
 		} finally {
 			store.close();
 		}

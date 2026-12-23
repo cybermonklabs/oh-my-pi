@@ -128,7 +128,11 @@ import {
 	promptRecordsReducer,
 	toolsDigestOfEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-tools";
-import { storedPromptOfEntry } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
+import {
+	journaledPromptDigestOf,
+	journaledPromptsReducer,
+	storedPromptOfEntry,
+} from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { isUsageWindowBoundary, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import {
@@ -439,6 +443,13 @@ const CASES: readonly ReducerCase[] = [
 				hold: recordedHold(path, all, digest),
 			};
 		},
+		project: answer => answer,
+	},
+	{
+		reducer: journaledPromptsReducer as unknown as AnySessionReducer,
+		queries: () => Object.fromEntries(PROMPT_DIGESTS.map(digest => [digest, digest])),
+		// A scan of every record of the file, on any branch, for one that stores the digest's blocks.
+		reference: ({ all }, digest) => all.some(entry => journaledPromptDigestOf(entry) === digest),
 		project: answer => answer,
 	},
 	{

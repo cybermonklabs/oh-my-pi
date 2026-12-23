@@ -52,6 +52,7 @@ import {
 import { addSessionReducerLoader } from "./session-reducer-loaders";
 import { type AnySessionReducer, registerSessionReducer, type SessionReducerOptions } from "./session-reducers";
 import { promptHoldWritesReducer, promptRecordsReducer, toolDefinitionsReducer } from "./session-tools";
+import { journaledPromptsReducer } from "./stored-system-prompt";
 import { lastMessageReducer, turnPersistenceReducer } from "./turn-persistence";
 import { usageReducer } from "./session-usage";
 
@@ -106,6 +107,7 @@ export function coreSessionReducers(): [AnySessionReducer, SessionReducerOptions
 			promptRecordsReducer,
 			{ reads: [...promptHolds, `custom:${SYSTEM_PROMPT_CUSTOM_TYPE}`, "custom:tool-definitions-digest"] },
 		],
+		[journaledPromptsReducer, { reads: [`custom:${SYSTEM_PROMPT_CUSTOM_TYPE}`] }],
 		[toolDefinitionsReducer, { reads: ["custom:tool-definitions"] }],
 		[
 			promptCacheReducer,

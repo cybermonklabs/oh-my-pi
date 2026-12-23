@@ -305,9 +305,25 @@ export function isEvalActivityEntry(entry: SessionMessageEntry): boolean {
  */
 export const COLD_STORED_PROMPT_SUMMARY = Symbol("omp.coldStoredPromptSummary");
 
+/**
+ * The mark a cold `system-prompt` custom entry carries for the journal of base prompts: the digest of the blocks it
+ * stores, of any record that stores blocks (a stored prompt, an append-only model's record, a journal-only record),
+ * and whether it is journal-only (`journalOnly`), which no replay reads. Decided as the entry went cold
+ * (`summarizeJournaledPrompt` in `stored-system-prompt.ts`), so a fold for the digests the journal holds and a scan of
+ * replay records read no blocks ({@link COLD_ENTRY_MARKS}).
+ */
+export const COLD_JOURNALED_PROMPT = Symbol("omp.coldJournaledPrompt");
+
+/** What {@link COLD_JOURNALED_PROMPT} keeps of a `system-prompt` record. */
+export interface JournaledPromptMark {
+	readonly digest: string | undefined;
+	readonly journalOnly: boolean;
+}
+
 /** The hidden slot of a cold `system-prompt` custom entry. */
 export interface ColdStoredPromptSlots {
 	[COLD_STORED_PROMPT_SUMMARY]?: StoredPromptSummary | null;
+	[COLD_JOURNALED_PROMPT]?: JournaledPromptMark;
 }
 
 /** {@link COLD_STORED_PROMPT_SUMMARY} of `entry`; undefined unless it is a cold `system-prompt` entry that has it. */
@@ -428,6 +444,11 @@ export function coldToolStartMark(entry: object): ColdToolStart | null | undefin
 	return start;
 }
 
+/** {@link COLD_JOURNALED_PROMPT} of `entry`; undefined unless it is a cold `system-prompt` entry that has it. */
+export function coldJournaledPrompt(entry: object): JournaledPromptMark | undefined {
+	return markSlots(entry)[COLD_JOURNALED_PROMPT];
+}
+
 /** The hidden slots of every mark a cold entry can carry ({@link COLD_ENTRY_MARKS}). */
 export type ColdEntryMarkSlots = ColdCustomMessageSlots &
 	ColdOpensUserTurnSlots &
@@ -458,6 +479,7 @@ export const COLD_ENTRY_MARKS: readonly (keyof ColdEntryMarkSlots)[] = [
 	COLD_TOOL_START_NAME,
 	COLD_TOOL_START_DETAIL,
 	COLD_STORED_PROMPT_SUMMARY,
+	COLD_JOURNALED_PROMPT,
 ];
 
 /** Drops every mark `entry` carries ({@link COLD_ENTRY_MARKS}) and its {@link COLD_MARKS_AGAIN}. */
