@@ -5235,9 +5235,9 @@ async function moduleRequiresNativeAddonUncached(modulePath: string): Promise<bo
 // table's, and a load's key of one outside that load's own graph reaches its
 // plain record ({@link servePlainPathRecord}).
 const keptGraphModules = new Set<string>();
-// The walk's text of each ES graph file of an in-flight load, by key: the load
-// owns the text its walk read until its entry settles, also when the file is
-// edited before a lazy reach. The first serve of a key consumes it.
+// Owned requires may reread an in-flight load's walk text. The table's
+// own-text path consumes its key's entry; settlement clears entries left by
+// owned requires or by deciding user hooks.
 const pendingGraphSources = new Map<string, ExtensionGraphSources>();
 const COMMONJS_REQUIRE_GLOBAL = "__ompLegacyPiRequireGraphModule";
 const BIND_CREATE_REQUIRE_GLOBAL = "__ompLegacyPiBindCreateRequire";
@@ -6450,14 +6450,14 @@ function loadForLoad(load: LegacyPiLoad, key: string, user: Contents | null, tex
 
 /**
  * An ES graph file of a load whose own kind for a `require` is CommonJS, such
- * as a `.cjs` file with no module syntax, as the ES module that its walk holds,
- * for every load of its key: Bun's `require` would compile the file as
- * CommonJS beside the load's ES record, and so would Bun's import while user
- * code holds any `Bun.plugin` registration. The walk's text, else the file's,
- * with one `export {};` line after its last, which moves none of its
- * positions. A text that Bun cannot parse stays as it is, so that Bun reports
- * its own syntax error, and a file that cannot be read gives null, Bun's own
- * read and its error.
+ * as a `.cjs` file without module syntax, as the ES module that its walk holds.
+ * A deciding user hook is served unchanged before this helper is called.
+ * Bun's `require` would compile the file as CommonJS beside the load's ES
+ * record, as would an import while user code holds a `Bun.plugin` registration.
+ * The walk's text, else the file's, gets one `export {};` line after its last,
+ * which moves none of its positions. Unparseable text stays unchanged so Bun
+ * reports its own syntax error; an unreadable file gives null for Bun's own
+ * read and error.
  */
 function esModuleAnswer(
 	sourcePath: string,

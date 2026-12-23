@@ -1462,6 +1462,33 @@ const MIXED_KIND_BODIES = [
 	},
 ] as const;
 
+const OWNED_ES_ROUTES = [
+	{ name: "the extension's lexical require", id: "owned", require: 'mod.req("./b.cjs")' },
+	{ name: "the extension's createRequire", id: "owned-create", require: 'mod.created("./b.cjs")' },
+	{ name: "the extension's import.meta.require", id: "owned-meta", require: 'mod.meta("./b.cjs")' },
+	{ name: "a graph CommonJS file's module.require", id: "owned-module", require: 'mod.commonJs("./b.cjs")' },
+] as const;
+
+function esGraphFiles(file: string, text: string): Record<string, string> {
+	return {
+		[file]: text,
+		"host.cjs": "module.exports = module;\n",
+		"graph-require.cjs": "exports.req = specifier => module.require(specifier);\n",
+		"index.ts": [
+			'import { createRequire } from "node:module";',
+			'import { req as commonJs } from "./graph-require.cjs";',
+			`export const lazy = () => import("./${file}");`,
+			"export const req = (specifier: string) => require(specifier);",
+			"export const created = createRequire(import.meta.url);",
+			"export const meta = (specifier: string) => import.meta.require(specifier);",
+			"export { commonJs };",
+			"export const url = import.meta.url;",
+			ENTRY_DEFAULT_EXPORT,
+		].join("\n"),
+		"other.ts": ["export const url = import.meta.url;", ENTRY_DEFAULT_EXPORT].join("\n"),
+	};
+}
+
 describe("a require and an import of a .cjs file that a load's graph imports, which Bun's require makes CommonJS and an import makes an ES module", () => {
 	const PACKAGES = [
 		{ name: "a package whose type is module", json: PACKAGE_JSON },
@@ -1484,9 +1511,8 @@ describe("a require and an import of a .cjs file that a load's graph imports, wh
 			record: "key",
 		},
 		{
+			...OWNED_ES_ROUTES[0],
 			name: "through a computed require of the extension's own code and the load's own import",
-			id: "owned",
-			require: 'mod.req("./b.cjs")',
 			import: "mod.lazy()",
 			record: "key",
 		},
@@ -1522,15 +1548,7 @@ describe("a require and an import of a .cjs file that a load's graph imports, wh
 							const id = `mixed-kind.${plugin.setup ? "plugin" : "none"}.${pkg.name}.${body.id}.${route.id}.${order}`;
 							const dir = await writeTree({
 								"package.json": pkg.json,
-								"b.cjs": body.body(id),
-								"host.cjs": "module.exports = module;\n",
-								"index.ts": [
-									'export const lazy = () => import("./b.cjs");',
-									"export const req = (specifier: string) => require(specifier);",
-									"export const url = import.meta.url;",
-									ENTRY_DEFAULT_EXPORT,
-								].join("\n"),
-								"other.ts": ["export const url = import.meta.url;", ENTRY_DEFAULT_EXPORT].join("\n"),
+								...esGraphFiles("b.cjs", body.body(id)),
 							});
 							const outcome = await nativeTwin(
 								dir,
@@ -1547,6 +1565,8 @@ describe("a require and an import of a .cjs file that a load's graph imports, wh
 										: "",
 									`const reaches = ${LOAD_RECORD_REACHES};`,
 									`const outcome = await reaches(${JSON.stringify(order)}, () => ${route.require}, () => ${route.import}, () => hostRequire.cache[${route.record}], () => globalThis[Symbol.for(${JSON.stringify(EVALUATION_LOG)})]?.[${JSON.stringify(id)}]?.length ?? 0);`,
+									"const sourceRecord = hostRequire.cache[key];",
+									'outcome.sourceRecord = sourceRecord === undefined ? "none" : Object.prototype.toString.call(sourceRecord.exports) === "[object Module]" ? "ES" : "CommonJS";',
 									'console.log("OK " + JSON.stringify(outcome));',
 								].join("\n"),
 							);
@@ -1556,6 +1576,7 @@ describe("a require and an import of a .cjs file that a load's graph imports, wh
 								defaultIsRequired: null,
 								sameRecord: true,
 								record: "ES",
+								sourceRecord: "ES",
 								evaluations: body.id === "statement" ? 1 : 0,
 							});
 						});
@@ -1572,11 +1593,13 @@ describe("a .cjs file that a load's graph imports, whose load a user onLoad hook
 		{ name: "a package with no type", json: JSON.stringify({ name: "key-split" }) },
 	] as const;
 	const ROUTES = [
-		{ name: "through the load's key", id: "key", target: "key" },
-		{ name: "through the plain path from host code", id: "plain", target: "plain" },
+		{ name: "through the load's key", id: "key", require: "hostRequire(key)" },
+		{ name: "through the plain path from host code", id: "plain", require: "hostRequire(plain)" },
+		...OWNED_ES_ROUTES.map(route => ({ ...route, name: `through ${route.name}` })),
 	] as const;
 	for (const pkg of PACKAGES) {
 		for (const route of ROUTES) {
+			if (route.id !== "key" && route.id !== "plain" && route.id !== "owned" && pkg !== PACKAGES[0]) continue;
 			for (const order of REACH_ORDERS) {
 				// The hook's answer is served as Bun serves it: the loader adds no line to a user hook's contents, where a line
 				// would make this CommonJS text an ES module whose `module` is not defined.
@@ -1584,19 +1607,14 @@ describe("a .cjs file that a load's graph imports, whose load a user onLoad hook
 					const id = `user-load.${pkg.name}.${route.id}.${order}`;
 					const dir = await writeTree({
 						"package.json": pkg.json,
-						"b.cjs": "globalThis.ompOwnText = true;\n",
-						"index.ts": [
-							'export const lazy = () => import("./b.cjs");',
-							"export const url = import.meta.url;",
-							ENTRY_DEFAULT_EXPORT,
-						].join("\n"),
+						...esGraphFiles("b.cjs", "globalThis.ompOwnText = true;\n"),
 					});
 					const plain = path.join(dir, "b.cjs");
 					const hook = `Bun.plugin({ name: "user-load", setup(build) { build.onLoad({ filter: /[\\\\/]b\\.cjs$/ }, () => ({ contents: ${JSON.stringify(`${logEvaluation(id, "1")}\nmodule.exports = { hooked: true };\n`)}, loader: "js" })); } });`;
-					const reach = (target: string, record: string) =>
+					const reach = (requireOf: string, target: string, record: string) =>
 						[
 							`const reaches = ${LOAD_RECORD_REACHES};`,
-							`const outcome = await reaches(${JSON.stringify(order)}, () => hostRequire(${target}), () => import(${target}), () => hostRequire.cache[${record}], () => globalThis[Symbol.for(${JSON.stringify(EVALUATION_LOG)})]?.[${JSON.stringify(id)}]?.length ?? 0);`,
+							`const outcome = await reaches(${JSON.stringify(order)}, () => ${requireOf}, () => import(${target}), () => hostRequire.cache[${record}], () => globalThis[Symbol.for(${JSON.stringify(EVALUATION_LOG)})]?.[${JSON.stringify(id)}]?.length ?? 0);`,
 							'console.log("OK " + JSON.stringify({ ...outcome, ownText: globalThis.ompOwnText === true }));',
 						].join("\n");
 					const host = [
@@ -1605,7 +1623,7 @@ describe("a .cjs file that a load's graph imports, whose load a user onLoad hook
 						`const plain = ${JSON.stringify(plain)};`,
 						"const hostRequire = createRequire(plain);",
 					].join("\n");
-					const native = await nativeTwin(dir, [host, reach("plain", "plain")].join("\n"));
+					const native = await nativeTwin(dir, [host, reach("hostRequire(plain)", "plain", "plain")].join("\n"));
 					expect(native, "setup: native Bun runs the hook's contents, not the file's").toMatchObject({
 						ownText: false,
 					});
@@ -1616,7 +1634,7 @@ describe("a .cjs file that a load's graph imports, whose load a user onLoad hook
 							`const { loadLegacyPiModule } = await import(${JSON.stringify(COMPAT_PATH)});`,
 							`const mod = await loadLegacyPiModule(${JSON.stringify(path.join(dir, "index.ts"))});`,
 							"const key = plain + new URL(mod.url).search;",
-							reach(route.target, "key"),
+							reach(route.require, "key", "key"),
 						].join("\n"),
 					);
 					expect<unknown>(loader, `host code's reaches ${route.name}, ${order} first`).toEqual(native);
@@ -1798,6 +1816,30 @@ describe("a .cjs, .cts, .jsx or .tsx file with no module syntax that a load's gr
 			routes: [ROUTES[0]],
 			packages: [PACKAGES[0]],
 		},
+		{
+			name: "a .jsx file with a live require reference",
+			file: "b.jsx",
+			text: `globalThis.ompAmbient = require;\n${RUNS_STATEMENT}\n${LAST_LINE_FUNCTION}\n`,
+			line: 3,
+			routes: [ROUTES[0]],
+			packages: [PACKAGES[0]],
+		},
+		{
+			name: "a .tsx file with a live __dirname reference",
+			file: "b.tsx",
+			text: `globalThis.ompAmbient = __dirname;\n${RUNS_STATEMENT}\n${LAST_LINE_FUNCTION}\n`,
+			line: 3,
+			routes: [ROUTES[0]],
+			packages: [PACKAGES[0]],
+		},
+		{
+			name: "a .jsx file with a live __filename reference",
+			file: "b.jsx",
+			text: `globalThis.ompAmbient = __filename;\n${RUNS_STATEMENT}\n${LAST_LINE_FUNCTION}\n`,
+			line: 3,
+			routes: [ROUTES[0]],
+			packages: [PACKAGES[0]],
+		},
 	];
 	const tree = (pkg: (typeof PACKAGES)[number], file: string, text: string) =>
 		writeTree({
@@ -1811,51 +1853,58 @@ describe("a .cjs, .cts, .jsx or .tsx file with no module syntax that a load's gr
 		});
 	for (const shape of SHAPES) {
 		for (const pkg of shape.packages) {
-			for (const route of shape.routes) {
-				it(`gives ${route.name} the load's ES record, and a throw on the last line native's positions, frames and function text, for ${shape.name} in ${pkg.name}`, async () => {
-					const dir = await tree(pkg, shape.file, shape.text);
-					const plain = path.join(dir, shape.file);
-					const report = [
-						`const report = ${REPORT_ERROR};`,
-						"let error;",
-						"try { globalThis.ompLast(); } catch (thrown) { error = thrown; }",
-					].join("\n");
-					// Native Bun's import runs the file as the ES module that the load's walk holds.
-					const native = (await nativeTwin(
-						dir,
-						[
-							`await import(${JSON.stringify(plain)});`,
-							report,
-							`console.log("OK " + JSON.stringify({ thrown: report(error, ${JSON.stringify(plain)}), text: String(globalThis.ompLast) }));`,
-						].join("\n"),
-					)) as { thrown: ThrowFacts; text: string };
-					expect(native.thrown.line, "setup: native Bun's throw is on the file's last line").toBe(shape.line);
-					const loader = (await nativeTwin(
-						dir,
-						[
-							loadSetup(path.join(dir, "index.ts"), plain),
-							`const reached = ${route.reach};`,
-							"const imported = await import(key);",
-							'const kind = value => (Object.prototype.toString.call(value) === "[object Module]" ? "namespace" : typeof value);',
-							"const record = hostRequire.cache[key];",
-							report,
-							'console.log("OK " + JSON.stringify({ reach: { gets: kind(reached), sameRecord: reached === imported, record: record === undefined ? "none" : kind(record.exports) === "namespace" ? "ES" : "CommonJS", runs: globalThis.ompRuns }, thrown: report(error, plain), text: String(globalThis.ompLast) }));',
-						].join("\n"),
-					)) as { reach: unknown; thrown: ThrowFacts; text: string };
-					expect(loader.reach, `${route.name} gets the load's one ES record and the file runs once`).toEqual({
-						gets: "namespace",
-						sameRecord: true,
-						record: "ES",
-						runs: 1,
+			const routes = shape.routes.some(route => route.id === "import") ? shape.routes : [...shape.routes, ROUTES[2]];
+			const pluginImport =
+				shape.file !== "b.cjs" || shape.text.endsWith("// the end") || shape.text.endsWith(INLINE_SOURCE_MAP);
+			for (const route of routes) {
+				const plugins = route.id === "import" && pluginImport && pkg.id === "module" ? ["", USER_PLUGIN] : [""];
+				for (const plugin of plugins) {
+					it(`gives ${route.name} the load's ES record, and a throw on the last line native's positions, frames and function text, for ${shape.name} in ${pkg.name}${plugin ? ", with a user plugin" : ""}`, async () => {
+						const dir = await tree(pkg, shape.file, shape.text);
+						const plain = path.join(dir, shape.file);
+						const report = [
+							`const report = ${REPORT_ERROR};`,
+							"let error;",
+							"try { globalThis.ompLast(); } catch (thrown) { error = thrown; }",
+						].join("\n");
+						// Native Bun's import runs the file as the ES module that the load's walk holds.
+						const native = (await nativeTwin(
+							dir,
+							[
+								`await import(${JSON.stringify(plain)});`,
+								report,
+								`console.log("OK " + JSON.stringify({ thrown: report(error, ${JSON.stringify(plain)}), text: String(globalThis.ompLast) }));`,
+							].join("\n"),
+						)) as { thrown: ThrowFacts; text: string };
+						expect(native.thrown.line, "setup: native Bun's throw is on the file's last line").toBe(shape.line);
+						const loader = (await nativeTwin(
+							dir,
+							[
+								loadSetup(path.join(dir, "index.ts"), plain),
+								plugin,
+								`const reached = ${route.reach};`,
+								"const imported = await import(key);",
+								'const kind = value => (Object.prototype.toString.call(value) === "[object Module]" ? "namespace" : typeof value);',
+								"const record = hostRequire.cache[key];",
+								report,
+								'console.log("OK " + JSON.stringify({ reach: { gets: kind(reached), sameRecord: reached === imported, record: record === undefined ? "none" : kind(record.exports) === "namespace" ? "ES" : "CommonJS", runs: globalThis.ompRuns }, thrown: report(error, plain), text: String(globalThis.ompLast) }));',
+							].join("\n"),
+						)) as { reach: unknown; thrown: ThrowFacts; text: string };
+						expect(loader.reach, `${route.name} gets the load's one ES record and the file runs once`).toEqual({
+							gets: "namespace",
+							sameRecord: true,
+							record: "ES",
+							runs: 1,
+						});
+						expect(
+							{ positions: throwPositions(loader.thrown), text: loader.text },
+							"the throw's positions and frames, and the function's text",
+						).toEqual({ positions: throwPositions(native.thrown), text: native.text });
+						expect(namesLoadKey(loader.thrown, plain), "the sourceURL and each frame name the load key").toEqual(
+							namesLoadKey(loader.thrown, plain).map(() => true),
+						);
 					});
-					expect(
-						{ positions: throwPositions(loader.thrown), text: loader.text },
-						"the throw's positions and frames, and the function's text",
-					).toEqual({ positions: throwPositions(native.thrown), text: native.text });
-					expect(namesLoadKey(loader.thrown, plain), "the sourceURL and each frame name the load key").toEqual(
-						namesLoadKey(loader.thrown, plain).map(() => true),
-					);
-				});
+				}
 			}
 		}
 	}
@@ -1936,6 +1985,146 @@ describe("a .cjs, .cts, .jsx or .tsx file with no module syntax that a load's gr
 			);
 			expect(native, "setup: native Bun refuses the edited file").toMatchObject({ name: expect.any(String) });
 			expect(loader, "the syntax error's name, message and position").toEqual(native);
+		});
+	}
+});
+
+describe("owned require adapters and the lifetime of an import-edge ES graph record", () => {
+	for (const route of OWNED_ES_ROUTES.slice(1)) {
+		it(`returns the load's ES record through ${route.name}`, async () => {
+			const dir = await writeTree({
+				"package.json": PACKAGE_JSON,
+				...esGraphFiles("b.cjs", RUNS_STATEMENT),
+			});
+			const plain = path.join(dir, "b.cjs");
+			const outcome = await nativeTwin(
+				dir,
+				[
+					loadSetup(path.join(dir, "index.ts"), plain),
+					`const reached = ${route.require};`,
+					"const imported = await import(key);",
+					'console.log("OK " + JSON.stringify({ same: reached === imported, kind: Object.prototype.toString.call(reached), runs: globalThis.ompRuns }));',
+				].join("\n"),
+			);
+			expect(outcome).toEqual({ same: true, kind: "[object Module]", runs: 1 });
+		});
+	}
+
+	it("keeps a reload:false context's ES record under its omp-context key while a default load gets its own record", async () => {
+		const dir = await writeTree({ "package.json": PACKAGE_JSON, ...esGraphFiles("b.cjs", RUNS_STATEMENT) });
+		const plain = path.join(dir, "b.cjs");
+		const outcome = await nativeTwin(
+			dir,
+			[
+				loadSetup(path.join(dir, "index.ts"), plain),
+				`const entry = ${JSON.stringify(path.join(dir, "index.ts"))};`,
+				"const memo = await loadLegacyPiModule(entry, { reload: false });",
+				"const memoAgain = await loadLegacyPiModule(entry, { reload: false });",
+				"const memoKey = plain + new URL(memo.url).search;",
+				"const first = hostRequire(memoKey);",
+				"const imported = await memo.lazy();",
+				"const separate = await mod.lazy();",
+				'console.log("OK " + JSON.stringify({ memoEntry: memo === memoAgain, query: new URL(memo.url).search.startsWith("?omp-context="), same: first === imported, differentLoad: first !== separate, kind: Object.prototype.toString.call(first), runs: globalThis.ompRuns }));',
+			].join("\n"),
+		);
+		expect(outcome).toEqual({
+			memoEntry: true,
+			query: true,
+			same: true,
+			differentLoad: true,
+			kind: "[object Module]",
+			runs: 2,
+		});
+	});
+
+	it("keeps a package-dependency target's keyed ES record distinct from its native plain-path record", async () => {
+		const file = "node_modules/es-dependency/b.cjs";
+		const dir = await writeTree({
+			"package.json": PACKAGE_JSON,
+			[file]: RUNS_STATEMENT,
+			"node_modules/es-dependency/package.json": JSON.stringify({ name: "es-dependency", main: "./b.cjs" }),
+			"index.ts": [
+				'export const lazy = () => import("es-dependency");',
+				"export const url = import.meta.url;",
+				ENTRY_DEFAULT_EXPORT,
+			].join("\n"),
+		});
+		const plain = path.join(dir, file);
+		const outcome = await nativeTwin(
+			dir,
+			[
+				loadSetup(path.join(dir, "index.ts"), plain),
+				"const keyed = hostRequire(key);",
+				"const imported = await mod.lazy();",
+				"const native = hostRequire(plain);",
+				'console.log("OK " + JSON.stringify({ same: keyed === imported, separate: keyed !== native, keyedKind: Object.prototype.toString.call(keyed), nativeKind: Object.prototype.toString.call(native), runs: globalThis.ompRuns }));',
+			].join("\n"),
+		);
+		expect(outcome).toEqual({
+			same: true,
+			separate: true,
+			keyedKind: "[object Module]",
+			nativeKind: "[object Object]",
+			runs: 2,
+		});
+	});
+
+	it("creates a new keyed ES record after require.cache deletion and binds the next import to it", async () => {
+		const dir = await writeTree({ "package.json": PACKAGE_JSON, ...esGraphFiles("b.cjs", RUNS_STATEMENT) });
+		const plain = path.join(dir, "b.cjs");
+		const reach = (target: string) =>
+			[
+				`const first = hostRequire(${target});`,
+				`delete hostRequire.cache[${target}];`,
+				`const again = hostRequire(${target});`,
+				`const imported = await import(${target});`,
+				'console.log("OK " + JSON.stringify({ same: first === again, imported: again === imported, kind: Object.prototype.toString.call(again), runs: globalThis.ompRuns }));',
+			].join("\n");
+		const native = await nativeTwin(
+			dir,
+			[
+				'const { createRequire } = await import("node:module");',
+				`const plain = ${JSON.stringify(plain)};`,
+				"const hostRequire = createRequire(plain);",
+				"await import(plain);",
+				reach("plain"),
+			].join("\n"),
+		);
+		const loader = await nativeTwin(dir, [loadSetup(path.join(dir, "index.ts"), plain), reach("key")].join("\n"));
+		expect(native).toEqual({ same: false, imported: false, kind: "[object Object]", runs: 3 });
+		expect(loader).toEqual({ same: false, imported: true, kind: "[object Module]", runs: 2 });
+	});
+});
+
+describe("a settled load whose ES target is deleted before its first reach", () => {
+	for (const by of ["require", "import"] as const) {
+		it(`gives a ${by} of the key Bun's error for the deleted native target`, async () => {
+			const files = { "package.json": PACKAGE_JSON, ...esGraphFiles("b.cjs", RUNS_STATEMENT) };
+			const nativeDir = await writeTree(files);
+			const dir = await writeTree(files);
+			const script = (root: string, loader: boolean) => {
+				const plain = path.join(root, "b.cjs");
+				return [
+					loader
+						? loadSetup(path.join(root, "index.ts"), plain)
+						: [
+								'const { createRequire } = await import("node:module");',
+								`const plain = ${JSON.stringify(plain)};`,
+								"const hostRequire = createRequire(plain);",
+							].join("\n"),
+					'require("node:fs").unlinkSync(plain);',
+					"let error;",
+					by === "require"
+						? `try { hostRequire(${loader ? "key" : "plain"}); } catch (thrown) { error = thrown; }`
+						: `try { await import(${loader ? "key" : "plain"}); } catch (thrown) { error = thrown; }`,
+					'const normalize = text => typeof text === "string" ? text.split(plain).join("<target>").replace(/\\?(?:mtime|omp-context)=\\d+/g, "") : text;',
+					'console.log("OK " + JSON.stringify({ name: error?.name, message: normalize(error?.message), code: error?.code, syscall: error?.syscall, path: normalize(error?.path) }));',
+				].join("\n");
+			};
+			const native = await nativeTwin(nativeDir, script(nativeDir, false));
+			const loader = await nativeTwin(dir, script(dir, true));
+			expect(typeof (native as { name?: unknown }).name).toBe("string");
+			expect(loader).toEqual(native);
 		});
 	}
 });
