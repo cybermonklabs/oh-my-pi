@@ -140,6 +140,25 @@ describe("GitProtocolHandler", () => {
 		expect(unstaged.content).not.toContain("+staged edit");
 	});
 
+	it("shows the staged changes of the whole repository when the process runs in a subdirectory", async () => {
+		const sub = path.join(repoDir, "sub");
+		await Bun.write(path.join(sub, "app.ts"), "export const v = 1;\n");
+		git(repoDir, "add", "sub/app.ts");
+		git(repoDir, "commit", "-m", "Add app");
+		await Bun.write(path.join(repoDir, "README.md"), "# Demo\nedit at the root\n");
+		git(repoDir, "add", "README.md");
+		const previousCwd = process.cwd();
+		try {
+			process.chdir(sub);
+			const staged = await resolve("git://diff/staged", sub);
+			expect(staged.content).toContain("+edit at the root");
+			const all = await resolve("git://diff", sub);
+			expect(all.content).toContain("+edit at the root");
+		} finally {
+			process.chdir(previousCwd);
+		}
+	});
+
 	it("resolves bare git:// to HEAD, local branches, tags, and recent commits", async () => {
 		const res = await resolve("git://");
 		expect(res.contentType).toBe("text/markdown");

@@ -24,6 +24,7 @@ import type {
 	SchemeSpec,
 	UrlCompletion,
 } from "./types";
+import { REPOSITORY_PATHSPEC } from "../utils/git-pathspec";
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -375,7 +376,7 @@ async function resolveDiff(
 			heading = "Uncommitted changes (HEAD → working tree)";
 			break;
 		case "staged":
-			options = { cached: true };
+			options = { cached: true, files: REPOSITORY_PATHSPEC };
 			heading = "Staged changes (HEAD → index)";
 			break;
 		case "unstaged":
