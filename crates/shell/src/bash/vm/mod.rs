@@ -490,6 +490,14 @@ pub struct Shell {
 	/// the asker's own such jobs a turn ([`Self::take_in_exits`]). Imaged
 	/// with [`Self::taking_in`].
 	fresh:     Vec<Vpid>,
+	/// Ops run since this shell was made or restored, over every step
+	/// ([`Self::ops`]). Live only: not imaged.
+	ops:       u64,
+	/// The take-ins of vprocs about to start their bash `CHLD` trap
+	/// ([`Kernel::chld_asked`]), as [`Self::taking_in`] for builtins. Not
+	/// imaged: a restored vproc asks again, and the answer only lets its
+	/// trap start.
+	chld_in:   Vec<TakeIn>,
 }
 
 /// One builtin's ask to take in the exits already available
@@ -507,6 +515,67 @@ pub(super) struct TakeIn {
 	/// and once more the parent of each of them that ended since (it takes
 	/// that end in).
 	owed:  Vec<Vpid>,
+}
+
+/// One step of the take-ins `takes` of the askers `asked`
+/// ([`Shell::take_in_exits`]): `ran` had its turn; an asker gone asks no
+/// more; each new asker starts a take-in, owed one turn by every other
+/// vproc with work, but for its own jobs that had no turn yet (`fresh`);
+/// each take-in no vproc owes a turn any more is answered, its asker moved
+/// from `asked` to `answers`. Whether parked vprocs must poll again (a
+/// take-in started, or one was answered).
+fn take_in_step(
+	procs: &[Box<Vproc>],
+	fresh: &[Vpid],
+	ran: Vpid,
+	asked: &mut Vec<Vpid>,
+	takes: &mut Vec<TakeIn>,
+	answers: &mut Vec<Vpid>,
+) -> bool {
+	for t in takes.iter_mut() {
+		t.owed.retain(|&v| v != ran);
+	}
+	asked.retain(|&v| procs.iter().any(|p| p.vpid == v));
+	takes.retain(|t| asked.contains(&t.asker));
+	let mut wake = false;
+	for &asker in asked.iter() {
+		if takes.iter().any(|t| t.asker == asker) {
+			continue;
+		}
+		let seen: Vec<Vpid> = procs
+			.iter()
+			.filter(|p| {
+				p.vpid != asker
+					&& p.has_work()
+					&& !p.stopped
+					&& !(p.parent == Some(asker) && fresh.contains(&p.vpid))
+			})
+			.map(|p| p.vpid)
+			.collect();
+		takes.push(TakeIn { asker, owed: seen.clone(), seen });
+		wake = true;
+	}
+	let mut answered = Vec::new();
+	takes.retain(|t| {
+		let owing = t.owed.iter().any(|&v| {
+			procs
+				.iter()
+				.any(|p| p.vpid == v && p.has_work() && !p.stopped)
+		});
+		if !owing {
+			answered.push(t.asker);
+		}
+		owing
+	});
+	if answered.is_empty() {
+		return wake;
+	}
+	asked.retain(|v| !answered.contains(v));
+	answers.retain(|&v| procs.iter().any(|p| p.vpid == v));
+	// Each asker answered is one still here: its take-in is one of
+	// `asked`, which keeps only those.
+	answers.extend(answered);
+	true
 }
 
 /// The shell's `$SECONDS` clock as `MiscKey::StartNs` keeps it: the start
@@ -823,6 +892,15 @@ pub struct Kernel {
 	/// Vprocs whose ask the scheduler answered: their builtin, run again,
 	/// reports now ([`Kernel::exits_taken`]). Imaged.
 	pub exits_taken:        Vec<Vpid>,
+	/// Vprocs about to start their bash `CHLD` trap that asked first to take
+	/// in the exits already available, as a builtin does
+	/// ([`Kernel::ask_chld`], `Shell::take_in_exits`). Not imaged: a
+	/// restored vproc asks again.
+	pub chld_asked:         Vec<Vpid>,
+	/// Vprocs whose `CHLD` take-in was answered: the trap runs they owe
+	/// start now, and the answer stays until the last of them started. Not
+	/// imaged.
+	pub chld_taken:         Vec<Vpid>,
 	/// Jobs `disown` dropped before the scheduler adopted them: their
 	/// record names no parent (`Shell::adopt`, [`Kernel::disown`]). Empty
 	/// between turns; not imaged.
@@ -1013,6 +1091,8 @@ impl Kernel {
 			pid_owners: Vec::new(),
 			exits_asked: Vec::new(),
 			exits_taken: Vec::new(),
+			chld_asked: Vec::new(),
+			chld_taken: Vec::new(),
 			disowned: Vec::new(),
 			math_opts: None,
 			deferrals: Vec::new(),
@@ -1048,6 +1128,17 @@ impl Kernel {
 	pub fn ask_exits(&mut self, vpid: Vpid) {
 		if !self.exits_asked.contains(&vpid) {
 			self.exits_asked.push(vpid);
+		}
+	}
+
+	/// `vpid` is about to start its bash `CHLD` trap: the scheduler first
+	/// takes in the exits already available ([`Kernel::chld_asked`]), as
+	/// bash's `waitchld` reaps every child that ended before it runs the
+	/// trap, so each of them owes its run ([`owe_chld`] drops one reaped
+	/// while the trap runs).
+	pub fn ask_chld(&mut self, vpid: Vpid) {
+		if !self.chld_asked.contains(&vpid) {
+			self.chld_asked.push(vpid);
 		}
 	}
 
@@ -2522,6 +2613,8 @@ impl Shell {
 			orphans: Vec::new(),
 			taking_in: Vec::new(),
 			fresh: Vec::new(),
+			ops: 0,
+			chld_in: Vec::new(),
 		})
 	}
 
@@ -2738,6 +2831,14 @@ impl Shell {
 		}
 	}
 
+	/// Ops run since this shell was made or restored, over every step: a
+	/// host that acts at every K ops ([`Budget::max_ops`] is per step) counts
+	/// on across the steps that end before their budget, as one ends when
+	/// every vproc parks (on a writer thread's settle, a child, input).
+	pub const fn ops(&self) -> u64 {
+		self.ops
+	}
+
 	/// Run up to `budget` of work; see [`Step`]. Before it returns, the
 	/// store holds every change the step made (`Kernel::sync_root` writes
 	/// the root vproc's in-place fields).
@@ -2808,6 +2909,7 @@ impl Shell {
 			let before = ops;
 			exec::run_slice(&mut self.k, &mut self.procs[i], cx, slice, &mut ops);
 			let used = ops - before;
+			self.ops += u64::from(used);
 			let p = &self.procs[i];
 			let ran = p.vpid;
 			self.fresh.retain(|&v| v != ran);
@@ -2819,7 +2921,11 @@ impl Shell {
 				self.decide_waited_bangs(ran, used);
 			}
 			self.job_events(cx);
-			if !self.k.exits_asked.is_empty() || !self.taking_in.is_empty() {
+			if !self.k.exits_asked.is_empty()
+				|| !self.taking_in.is_empty()
+				|| !self.k.chld_asked.is_empty()
+				|| !self.chld_in.is_empty()
+			{
 				self.take_in_exits(ran);
 			}
 		}
@@ -2980,68 +3086,32 @@ impl Shell {
 	/// no signal trap starts in the asker (`exec::run_slice`): its command
 	/// still runs, with its redirections, and the trap runs once that
 	/// command is over, as bash runs a trap between commands.
+	///
+	/// A vproc about to start its bash `CHLD` trap asks the same way
+	/// ([`Kernel::ask_chld`], answered into [`Kernel::chld_taken`]), in a
+	/// list of its own that no snapshot keeps ([`Self::chld_in`]).
 	fn take_in_exits(&mut self, ran: Vpid) {
-		for t in &mut self.taking_in {
-			t.owed.retain(|&v| v != ran);
-		}
-		let procs = &self.procs;
-		self
-			.k
-			.exits_asked
-			.retain(|&v| procs.iter().any(|p| p.vpid == v));
-		let asking = &self.k.exits_asked;
-		self.taking_in.retain(|t| asking.contains(&t.asker));
-		let mut asked = false;
-		for &asker in &self.k.exits_asked {
-			if self.taking_in.iter().any(|t| t.asker == asker) {
-				continue;
-			}
-			let seen: Vec<Vpid> = self
-				.procs
-				.iter()
-				.filter(|p| {
-					p.vpid != asker
-						&& p.has_work()
-						&& !p.stopped
-						&& !(p.parent == Some(asker) && self.fresh.contains(&p.vpid))
-				})
-				.map(|p| p.vpid)
-				.collect();
-			self
-				.taking_in
-				.push(TakeIn { asker, owed: seen.clone(), seen });
-			asked = true;
-		}
-		if asked {
-			// Parked vprocs poll again: each owed one is runnable.
+		let builtins = take_in_step(
+			&self.procs,
+			&self.fresh,
+			ran,
+			&mut self.k.exits_asked,
+			&mut self.taking_in,
+			&mut self.k.exits_taken,
+		);
+		let chld = take_in_step(
+			&self.procs,
+			&self.fresh,
+			ran,
+			&mut self.k.chld_asked,
+			&mut self.chld_in,
+			&mut self.k.chld_taken,
+		);
+		if builtins || chld {
+			// Parked vprocs poll again: each owed one is runnable, and each
+			// asker answered runs again.
 			self.k.ctl.notify();
 		}
-		let mut answered = Vec::new();
-		let procs = &self.procs;
-		self.taking_in.retain(|t| {
-			let owing = t.owed.iter().any(|&v| {
-				procs
-					.iter()
-					.any(|p| p.vpid == v && p.has_work() && !p.stopped)
-			});
-			if !owing {
-				answered.push(t.asker);
-			}
-			owing
-		});
-		if answered.is_empty() {
-			return;
-		}
-		self.k.exits_asked.retain(|v| !answered.contains(v));
-		self
-			.k
-			.exits_taken
-			.retain(|&v| self.procs.iter().any(|p| p.vpid == v));
-		// Each asker answered is one still here: its take-in is one of
-		// `exits_asked`, which keeps only those.
-		self.k.exits_taken.extend(answered);
-		// The askers are parked: they run again.
-		self.k.ctl.notify();
 	}
 
 	/// Vproc `vpid`, a child of `parent`, ended: a take-in that saw it owes
@@ -3055,7 +3125,7 @@ impl Shell {
 		let Some(parent) = parent else {
 			return;
 		};
-		for t in &mut self.taking_in {
+		for t in self.taking_in.iter_mut().chain(&mut self.chld_in) {
 			t.owed.retain(|&v| v != vpid);
 			if t.seen.contains(&vpid) && parent != t.asker && !t.owed.contains(&parent) {
 				t.owed.push(parent);
@@ -3269,13 +3339,14 @@ impl Shell {
 		if self.procs[i].mode.dialect() == crate::bash::ids::Dialect::Zsh {
 			owed = 1;
 		}
+		let job = background.then_some(vpid);
 		for _ in 0..owed {
-			owe_chld(&mut self.k, cx, &mut self.procs[i], background.then_some(vpid));
+			owe_chld(&mut self.k, cx, &mut self.procs[i], job, Some(vpid), false);
 		}
 		// A process of a pipeline job, reaped by the job's vproc: bash's
 		// parent of the job reaps it (zsh owes none for it, [`owe_chld`]).
 		if let Some(s) = owner {
-			owe_chld(&mut self.k, cx, &mut self.procs[s], None);
+			owe_chld(&mut self.k, cx, &mut self.procs[s], None, Some(vpid), false);
 		}
 	}
 
@@ -4607,26 +4678,59 @@ pub fn imported_function(k: &Kernel, name: &[u8], value: &[u8]) -> Option<Record
 /// the trap (bash's `waitchld` counts the children it reaped and runs the
 /// trap that many times). Called by the scheduler for child vprocs, for each
 /// process of one of `p`'s pipeline jobs as the job's vproc reaps it
-/// ([`Shell::reaped`]), and by `Exec` for externals `p` ran itself; `job`:
-/// the child was this one of `p`'s background jobs. zsh (`update_job`) runs
-/// the trap (a `trap` action or the `TRAPCHLD` function) only for those, not
-/// for the foreground job, one run per job ([`proc::VprocZsh::chld_jobs`]).
-/// A child reaped while the `CHLD` trap runs owes none: bash queues the trap
-/// and then drops it (`run_pending_traps` finds the trap's slot busy and
-/// warns `bad value in trap_list[17]`), and zsh 5.9 runs it once too, even
-/// for a job the trap's `wait` waited for, or one of its own children (a
-/// `$( )`, a program).
-pub fn owe_chld(k: &mut Kernel, cx: &mut Cx<'_>, p: &mut Vproc, job: Option<Vpid>) {
+/// ([`Shell::reaped`]), and by `Exec` for externals `p` ran itself. `job`
+/// is the background job whose whole command ended, if that is what ended:
+/// zsh (`update_job`) runs the trap (a `trap` action or the `TRAPCHLD`
+/// function) only for background jobs, one run per job
+/// ([`proc::VprocZsh::chld_jobs`]).
+///
+/// A child that ends while the `CHLD` trap runs:
+/// - bash, in the trap a `wait` started (`run_sigchld_trap` from `waitchld`,
+///   [`proc::FrameFlags::frozen`]), which runs with `SIGCHLD` blocked: it stays
+///   unreaped until the next wait for a child. If the trap makes that wait (a
+///   program, a subshell, a `$( )`, `wait`, [`Vproc::waits_for_a_child_from`],
+///   [`trap_waited`]), its runs, and those of every child that ended before,
+///   are dropped (`run_pending_traps` finds the trap's slot busy and warns `bad
+///   value in trap_list[17]`); else `wait` reaps it once the trap is over,
+///   which owes its run then ([`proc::ScriptKind::Trap`]'s `chld_deferred`).
+///   That wait takes one zombie per `waitpid(-1)` until it has its own child,
+///   in the kernel's order: Linux returns the oldest first, so every child that
+///   ended goes first. XNU returns the newest first (`pinsertchild` puts a new
+///   child at the head of `p_children`, and `wait4` walks it from there): on
+///   macOS a `$( )` whose child kept its output open to its end, which bash
+///   reads to its end before it waits, finds that child ended, takes it alone,
+///   and the others stay unreaped (their runs owed); a child that ends while
+///   bash still reads that output stays unreaped too.
+/// - bash, in the trap the check between commands started (`run_pending_traps`,
+///   `SIG_INPROGRESS`): every run is kept, its own children's too, until the
+///   next check a caught signal starts once the trap is over
+///   ([`proc::VprocRare::chld_held`], [`release_held_chld`]).
+/// - zsh 5.9 marks the signal ignored while its trap runs (`dotrapargs`): none,
+///   but for a job that ends while the trap's write waits
+///   ([`Vproc::held_write`]): zsh holds `SIGCHLD` across a builtin's write, and
+///   takes it once the trap is over if the write was its last command (the run
+///   is owed then), or as its next command starts (none).
+///
+/// `forked` is a command `p` ran in the foreground that failed to run: bash
+/// forked for it, and its `wait_for` reaps that child at once, so in the
+/// trap a `wait` started it is a wait the trap makes, as a program's is,
+/// though no frame of `p` waits for it ([`Vproc::waits_for_a_child_from`]).
+///
+/// `process_signals`'
+/// `a_chld_trap_runs_again_for_children_that_end_while_it_runs`,
+/// `bash_runs_the_chld_trap_for_a_command_that_fails_to_run`
+/// and `bash_runs_chld_traps_for_jobs_keeps_bang_and_ignores_quit_after_trap_reset`
+/// hold these.
+pub fn owe_chld(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	p: &mut Vproc,
+	job: Option<Vpid>,
+	child: Option<Vpid>,
+	forked: bool,
+) {
 	let zsh = p.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	if zsh && job.is_none() {
-		return;
-	}
-	let chld = crate::bash::store::TrapKey::Signal(Signal::Chld);
-	if p.trap_frames != 0
-		&& p.frames.iter().any(|f| {
-			matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { key, .. }, .. } if key == chld)
-		})
-	{
 		return;
 	}
 	let key = crate::bash::store::Key::Trap(crate::bash::store::TrapKey::Signal(Signal::Chld));
@@ -4642,20 +4746,162 @@ pub fn owe_chld(k: &mut Kernel, cx: &mut Cx<'_>, p: &mut Vproc, job: Option<Vpid
 			false
 		},
 	};
-	if trapped {
-		p.jobs.chld += 1;
+	if !trapped {
+		return;
+	}
+	if let Some(t) = p.chld_trap() {
+		let waits = !zsh && (forked || p.waits_for_a_child_from(t));
+		// macOS: the trap's `$( )` whose output is still open, and its child.
+		let read_on = (k.engine.config().platform == crate::bash::Platform::MacOs)
+			.then(|| p.substitution_read_from(t))
+			.flatten();
+		let held_write = p.held_write;
+		let frozen = p.frames[t].flags.frozen();
+		let FrameKind::Script { what: ScriptKind::Trap { chld_deferred, .. }, .. } =
+			&mut p.frames[t].kind
+		else {
+			return;
+		};
+		if zsh {
+			if !held_write {
+				return;
+			}
+			*chld_deferred = chld_deferred.saturating_add(1);
+			p.zsh_state().chld_jobs.extend(job);
+		} else if !frozen {
+			p.rare_mut().chld_held += 1;
+		} else if waits && read_on.is_none() {
+			// The wait reaps every child that has ended: no job is left
+			// unreaped for a later `wait` to reap ([`trap_waits`]).
+			*chld_deferred = 0;
+			if p.rare.is_some() {
+				p.rare_mut().chld_unreaped.clear();
+			}
+		} else if waits && read_on == child {
+			// Its own child, reaped alone: its run is dropped, the others'
+			// stay owed.
+		} else {
+			*chld_deferred = chld_deferred.saturating_add(1);
+			if let Some(v) = child.or(job) {
+				p.rare_mut().chld_unreaped.push(v);
+			}
+		}
+		return;
+	}
+	p.jobs.chld += 1;
+	release_held_chld(p);
+	p.pending_traps = p.pending_traps.with(Signal::Chld);
+	if zsh {
+		p.zsh_state().chld_jobs.extend(job);
+	}
+	if !p.waiting_foreground() {
+		p.blocked = None;
+	}
+	// bash in posix mode queues the trap and ends a `wait` it is in,
+	// with 128 + `SIGCHLD` (`jobs.c:4240-4250`); the trap runs after.
+	if !zsh && state::option(&mut k.root, cx.store, p, OptId::Posix).unwrap_or(false) {
+		interrupt_wait(p, Signal::Chld.exit_status(k.engine.config().platform));
+	}
+}
+
+/// bash: a caught signal came to `p` outside its `CHLD` trap, which starts
+/// a check of the traps: the runs a trap the check between commands
+/// started kept ([`proc::VprocRare::chld_held`]) are due with it.
+pub fn release_held_chld(p: &mut Vproc) {
+	let held = p.chld_held();
+	if held > 0 && p.chld_trap().is_none() {
+		p.set_chld_held(0);
+		p.jobs.chld += held;
 		p.pending_traps = p.pending_traps.with(Signal::Chld);
-		if let (true, Some(job)) = (zsh, job) {
-			p.zsh_state().chld_jobs.push_back(job);
+	}
+}
+
+/// bash: `p` finished a wait for any or all of its jobs (its `wait`
+/// builtin): in the `CHLD` trap a `wait` started, that wait reaped the
+/// children that ended while the trap ran, whose runs are dropped
+/// ([`owe_chld`]).
+pub fn trap_waited(p: &mut Vproc) {
+	if p.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		return;
+	}
+	if let Some(t) = p.chld_trap()
+		&& p.frames[t].flags.frozen()
+		&& let FrameKind::Script { what: ScriptKind::Trap { chld_deferred, .. }, .. } =
+			&mut p.frames[t].kind
+	{
+		*chld_deferred = 0;
+		if p.rare.is_some() {
+			p.rare_mut().chld_unreaped.clear();
 		}
-		if !p.waiting_foreground() {
-			p.blocked = None;
+	}
+}
+
+/// bash: `p` starts a `wait` for the jobs `targets` (`wait PID`, `wait
+/// %N`), one after another. bash's `wait_for` calls `waitchld`, which reaps
+/// a child that has ended, only for a job it thinks running: one still
+/// running, or one that ended while the `CHLD` trap a `wait` started ran,
+/// which bash left unreaped ([`proc::VprocRare::chld_unreaped`]). In that
+/// trap the runs of the children such a wait reaps are dropped. For a job
+/// still running it reaps every child that has ended ([`trap_waited`]);
+/// for one that ended unreaped, one zombie per `waitpid(-1)` until it has
+/// that job, the older first ([`reap_through`]); for one that ended before
+/// the trap, none, and the runs stay owed.
+pub fn trap_waits(p: &mut Vproc, targets: &[Vpid]) {
+	for &v in targets {
+		if p
+			.jobs
+			.by_vpid(v)
+			.is_some_and(|j| j.state == proc::JobState::Running)
+		{
+			trap_waited(p);
+		} else if p.rare().chld_unreaped.contains(&v) {
+			reap_through(p, v);
 		}
-		// bash in posix mode queues the trap and ends a `wait` it is in,
-		// with 128 + `SIGCHLD` (`jobs.c:4240-4250`); the trap runs after.
-		if !zsh && state::option(&mut k.root, cx.store, p, OptId::Posix).unwrap_or(false) {
-			interrupt_wait(p, Signal::Chld.exit_status(k.engine.config().platform));
-		}
+	}
+}
+
+/// bash, in the `CHLD` trap a `wait` started: `wait` for `v`, a child that
+/// ended unreaped, takes one zombie per `waitpid(-1)` until it has `v`.
+/// Linux returns the oldest child first (`copy_process` adds a child at the
+/// tail of the parent's list, `do_wait` walks it from the head), so the
+/// wait takes the children forked before `v`. Vpids count up as the shell
+/// forks, so they give that order. On macOS bash 5.3.20 takes them in
+/// either order (200 runs each of a wait for the older and for the newer of
+/// two zombies: each output in both, platform checks run 50075179555), so
+/// the one order serves there too. The runs of the children taken are
+/// dropped; the others stay owed ([`owe_chld`]).
+fn reap_through(p: &mut Vproc, v: Vpid) {
+	let Some(t) = p.chld_trap() else {
+		return;
+	};
+	let unreaped = &mut p.rare_mut().chld_unreaped;
+	let before = unreaped.len();
+	unreaped.retain(|&u| u > v);
+	let taken = u16::try_from(before - unreaped.len()).unwrap_or(u16::MAX);
+	if p.frames[t].flags.frozen()
+		&& let FrameKind::Script { what: ScriptKind::Trap { chld_deferred, .. }, .. } =
+			&mut p.frames[t].kind
+	{
+		*chld_deferred = chld_deferred.saturating_sub(taken);
+	}
+}
+
+/// zsh: `p` starts a command: one in its `CHLD` trap after the write zsh
+/// held `SIGCHLD` across takes the signal there, in the trap, which drops
+/// the runs of the jobs that ended during the write ([`owe_chld`]).
+pub fn trap_goes_on(p: &mut Vproc) {
+	let Some(t) = p.chld_trap() else {
+		return;
+	};
+	let FrameKind::Script { what: ScriptKind::Trap { chld_deferred, .. }, .. } =
+		&mut p.frames[t].kind
+	else {
+		return;
+	};
+	let dropped = usize::from(std::mem::take(chld_deferred));
+	if dropped > 0 {
+		let jobs = &mut p.zsh_state().chld_jobs;
+		jobs.truncate(jobs.len().saturating_sub(dropped));
 	}
 }
 
@@ -4690,6 +4936,7 @@ fn interrupt_wait(p: &mut Vproc, status: i32) {
 /// trap runs); `SIGCHLD` ends none.
 fn trapped(k: &mut Kernel, p: &mut Vproc, sig: Signal, platform: crate::bash::ids::Platform) {
 	p.pending_traps = p.pending_traps.with(sig);
+	release_held_chld(p);
 	// bash's `wait_for` runs the `INT` trap itself, the job list frozen,
 	// once the forked foreground command it waits for has ended.
 	if sig == Signal::Int && p.waiting_for_a_fork() && !k.frozen_ints.contains(&p.vpid) {
@@ -5219,6 +5466,7 @@ impl Vproc {
 			locale_gen: None,
 			out: VecDeque::new(),
 			blocked: None,
+			held_write: false,
 			pending_traps: crate::bash::signal::SigSet::EMPTY,
 			stopped: false,
 			transient,
@@ -5464,6 +5712,79 @@ pub const fn assign_scope(vp: &Vproc) -> AssignScope {
 		AssignScope::Subshell
 	} else {
 		AssignScope::Global
+	}
+}
+
+// A `CHLD` trap a `wait` started (`frozen`), whose `$( )` waits for its
+// child once the other jobs ended during the trap. bash reads the
+// substitution's output to its end, then waits for its child, which has
+// ended by then; `waitchld`'s `waitpid(-1)` takes one zombie per call
+// until that child is reaped. Linux returns the oldest zombie first, so the
+// jobs that ended go first and their runs are dropped: `chld end`. XNU
+// returns the newest first (`pinsertchild` puts a new child at the head of
+// `p_children`, `wait4` walks it from there), so the substitution's child
+// goes alone and the jobs stay unreaped until `wait` takes them, which runs
+// the trap for each: `chld chld chld end`. bash 5.3.20 printed so on each,
+// 40 of 40 runs on macOS (platform checks of run 49983090322).
+#[cfg(test)]
+mod chld_trap_substitution {
+	use super::*;
+	use crate::testkit::{FakeHost, Fault, Rig, fault::skeleton_init};
+
+	/// The script's output where the engine models `platform`, with `subst`
+	/// the trap's last command. The first job ends at once and `wait` starts
+	/// the trap; the other two end while the trap counts, before `subst`.
+	fn run(platform: crate::bash::Platform, subst: &str) -> String {
+		let cfg = crate::bash::EngineConfig { platform, ..crate::bash::EngineConfig::default() };
+		let mut rig = Rig::with_config(FakeHost::default(), skeleton_init(&[]), cfg);
+		let src = format!(
+			"trap 'echo chld; i=0; while [ $i -lt 3000 ]; do i=$((i+1)); done; {subst}' CHLD; ( : ) \
+			 & for j in 1 2; do ( i=0; while [ $i -lt 300 ]; do i=$((i+1)); done ) & done; wait; \
+			 echo end"
+		);
+		assert_eq!(rig.run(Script::command(src.into_bytes()), Fault::None), 0);
+		String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned()
+	}
+
+	#[test]
+	fn the_substitutions_child_alone_is_reaped_first_on_macos() {
+		use crate::bash::Platform::{Linux, MacOs};
+		assert_eq!(run(Linux, "x=$(:)"), "chld\nend\n");
+		assert_eq!(run(MacOs, "x=$(:)"), "chld\nchld\nchld\nend\n");
+		// The child closes its output and runs on: bash waits for it while it
+		// runs, and takes the jobs that ended first on either system.
+		let closes = "x=$(exec >&-; i=0; while [ $i -lt 100 ]; do i=$((i+1)); done)";
+		assert_eq!(run(Linux, closes), "chld\nend\n");
+		assert_eq!(run(MacOs, closes), "chld\nend\n");
+	}
+
+	/// In that trap, a `wait` for one of the jobs that ended while it ran
+	/// takes the zombies oldest first up to that job ([`reap_through`]): the
+	/// runs of the others stay owed. `$b` is forked before `$c`. bash 5.3.20
+	/// on Linux: `chld chld end` for `wait $b`, `chld end` for `wait $c`
+	/// (`process_signals`'
+	/// `a_chld_trap_runs_again_for_children_that_end_while_it_runs`). On
+	/// macOS bash gives either output in either row (200 runs each, platform
+	/// checks run 50075179555), so obash keeps the one order there too.
+	#[test]
+	fn a_wait_for_a_job_left_unreaped_takes_the_older_zombies_first() {
+		use crate::bash::Platform::{Linux, MacOs};
+		let run = |platform, job: &str| {
+			let cfg = crate::bash::EngineConfig { platform, ..crate::bash::EngineConfig::default() };
+			let mut rig = Rig::with_config(FakeHost::default(), skeleton_init(&[]), cfg);
+			let src = format!(
+				"trap 'echo chld; i=0; while [ $i -lt 3000 ]; do i=$((i+1)); done; [ -n \"$g\" ] || \
+				 {{ g=1; wait ${job}; }}' CHLD; ( : ) & ( i=0; while [ $i -lt 300 ]; do i=$((i+1)); \
+				 done ) & b=$!; ( i=0; while [ $i -lt 300 ]; do i=$((i+1)); done ) & c=$!; wait; echo \
+				 end"
+			);
+			assert_eq!(rig.run(Script::command(src.into_bytes()), Fault::None), 0);
+			String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned()
+		};
+		assert_eq!(run(Linux, "b"), "chld\nchld\nend\n");
+		assert_eq!(run(Linux, "c"), "chld\nend\n");
+		assert_eq!(run(MacOs, "b"), "chld\nchld\nend\n");
+		assert_eq!(run(MacOs, "c"), "chld\nend\n");
 	}
 }
 

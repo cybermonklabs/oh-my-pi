@@ -332,12 +332,18 @@ impl FdRef {
 
 	/// Attach a host's feed of this pipe into an OS pipe while it lives.
 	/// Other kinds of object are left alone.
-	pub(crate) fn attach_feed(&self, feed: std::sync::Weak<dyn FeedRead>) {
-		let _ = self.with_mem(|m| {
-			if let MemFile::PipeRead(r) = m {
-				r.attach_feed(feed);
-			}
-		});
+	/// The feed keeps the returned link and drops it at the end of its own
+	/// drop ([`crate::bash::FeedLink`]).
+	pub(crate) fn attach_feed(
+		&self,
+		feed: std::sync::Weak<dyn FeedRead>,
+	) -> Option<crate::bash::FeedLink> {
+		self
+			.with_mem(|m| match m {
+				MemFile::PipeRead(r) => Some(r.attach_feed(feed)),
+				_ => None,
+			})
+			.flatten()
 	}
 
 	/// Write a prefix of `buf`; closed and lost fds fail with "Bad file

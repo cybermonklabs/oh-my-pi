@@ -339,6 +339,18 @@ impl Run {
 			.expect("start the shell");
 		Started { child, group: self.group, _link_dir: link_dir }
 	}
+
+	/// [`Self::spawn`] with its standard output on `stdout` (a pipe the
+	/// caller holds the other end of) and its standard error piped.
+	pub fn spawn_writing_to(&self, stdout: impl Into<Stdio>) -> Started {
+		let (mut cmd, link_dir) = self.command();
+		let child = cmd
+			.stdout(stdout)
+			.stderr(Stdio::piped())
+			.spawn()
+			.expect("start the shell");
+		Started { child, group: self.group, _link_dir: link_dir }
+	}
 }
 
 /// A shell [`Run::spawn`] started, still running.
@@ -382,6 +394,80 @@ impl Started {
 				.wait_with_output()
 				.expect("read the shell's output"),
 		))
+	}
+
+	/// As [`Self::end_within`], for a shell whose jobs run in process groups
+	/// of their own (`set -m`), each of `groups` (their leaders' pids): a job
+	/// there outlives a kill of the shell's group and holds the output the
+	/// shell passed it. Past `limit` the shell's group and each of `groups`
+	/// get `SIGKILL`; the output is read for at most `limit` after the shell
+	/// ended, then those groups are killed again and it fails, naming
+	/// `what`.
+	pub fn end_within_killing(
+		mut self,
+		limit: Duration,
+		what: &str,
+		groups: &[libc::pid_t],
+	) -> Outcome {
+		use std::io::Read as _;
+		let pid = libc::pid_t::try_from(self.child.id()).expect("a pid");
+		let kill_all = || {
+			// SAFETY: kill takes integer ids; a gone group is ESRCH.
+			unsafe { libc::kill(if self.group { -pid } else { pid }, libc::SIGKILL) };
+			for &g in groups {
+				// SAFETY: as above.
+				unsafe { libc::kill(-g, libc::SIGKILL) };
+			}
+		};
+		let (tx, rx) = std::sync::mpsc::channel();
+		let out = self
+			.child
+			.stdout
+			.take()
+			.map(|s| Box::new(s) as Box<dyn std::io::Read + Send>);
+		let err = self
+			.child
+			.stderr
+			.take()
+			.map(|s| Box::new(s) as Box<dyn std::io::Read + Send>);
+		for (i, from) in [(0, out), (1, err)] {
+			let tx = tx.clone();
+			std::thread::spawn(move || {
+				let mut text = Vec::new();
+				if let Some(mut from) = from {
+					let _ = from.read_to_end(&mut text);
+				}
+				let _ = tx.send((i, text));
+			});
+		}
+		drop(tx);
+		let deadline = Instant::now() + limit;
+		let mut ended = true;
+		let status = loop {
+			if let Some(status) = self.child.try_wait().expect("look at the shell") {
+				break status;
+			}
+			if Instant::now() >= deadline {
+				ended = false;
+				kill_all();
+				break self.child.wait().expect("wait for the killed shell");
+			}
+			std::thread::sleep(Duration::from_millis(5));
+		};
+		let mut texts = [Vec::new(), Vec::new()];
+		let read_by = Instant::now() + limit;
+		for _ in 0..2 {
+			let Ok((i, text)) = rx.recv_timeout(read_by.saturating_duration_since(Instant::now()))
+			else {
+				kill_all();
+				panic!("{what}: its output still open {limit:?} after the shell ended ({status})");
+			};
+			texts[i] = text;
+		}
+		let [stdout, stderr] = texts;
+		let out = outcome(std::process::Output { status, stdout, stderr });
+		assert!(ended, "{what}: the shell still ran after {limit:?}, killed: {out:?}");
+		out
 	}
 }
 
