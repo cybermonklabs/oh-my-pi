@@ -3757,11 +3757,14 @@ let isNodeModuleHookInstalled = false;
 function installNodeModuleHook(): void {
 	if (isNodeModuleHookInstalled) return;
 	isNodeModuleHookInstalled = true;
+	// The loader's own hook, so that holding it leaves the module type of host
+	// code's imports as it is without the loader.
 	Bun.plugin({
 		name: "omp:legacy-pi-node-module",
 		setup(build) {
-			build.onLoad({ filter: new RegExp(`\\?${NODE_MODULE_QUERY}=\\d+$`), namespace: "file" }, args =>
-				serveNodeModuleSource(args.path),
+			build.onLoad(
+				{ filter: new RegExp(`\\?${NODE_MODULE_QUERY}=\\d+$`), namespace: "file" },
+				ownHook(args => serveNodeModuleSource(args.path)),
 			);
 		},
 	});
