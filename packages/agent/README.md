@@ -254,6 +254,9 @@ steering until the current turn completes.
 Hosts can use `setQueuedMessageGrouping((previous, next) => boolean)` to keep adjacent companion
 records and their prompt together in `one-at-a-time` mode. Without a grouping predicate, records
 remain separate. `replaceQueue("steering" | "followUp", messages)` replaces only the selected queue.
+A replacement or clear also takes back input already taken for a request that has not gone out, until
+the before-model-call hooks finish. Pass `"pending"` as the last argument of `replaceQueues`, `replaceQueue`
+or `moveFollowUpsToSteering` to edit only the pending queues and leave such input in its request.
 
 ## Custom Message Types
 

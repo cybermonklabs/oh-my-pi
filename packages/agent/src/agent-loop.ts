@@ -1439,7 +1439,11 @@ async function runLoopBody(
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
 		preparation?.end("aborted", messages.length);
-		const undelivered = new Set(messages.filter(message => config.isUndeliveredQueuedMessage?.(message)));
+		const undelivered = new Set(
+			messages.filter(
+				message => config.isUndeliveredQueuedMessage?.(message) || config.isReplacedQueuedMessage?.(message),
+			),
+		);
 		for (const list of [currentContext.messages, newMessages]) {
 			for (let i = list.length - 1; i >= 0; i--) {
 				if (undelivered.has(list[i])) list.splice(i, 1);
@@ -1489,6 +1493,10 @@ async function runLoopBody(
 		let softSatisfies: SoftToolRequirement["satisfies"];
 		let softUnsatisfiedNotice: SoftToolRequirement["unsatisfiedNotice"];
 		let directiveResolvedForTurn = false;
+		// What this turn's directive added, and the requirement state before it, so a turn left with nothing else
+		// once a replacement takes its queued input back can be undone and resolved afresh for the next request.
+		let turnReminders: readonly AgentMessage[] = [];
+		let softStateBeforeTurn = { ...softRequirementState };
 		let turnOpen = false;
 		// A trailing assistant message with unpaired tool calls: the harness
 		// stripped the failed/aborted results so this run re-executes the calls
@@ -1538,6 +1546,9 @@ async function runLoopBody(
 			}
 		}
 
+		// Whether the next request answers the context (tool results, a continued turn, a run that continues the
+		// transcript), not only new input: without its replaced input it still has something to send.
+		let answersContext = initialMessages.length === 0 || resumeTail !== undefined;
 		// Outer loop: continues when queued follow-up messages arrive after agent would stop
 		while (true) {
 			let hasMoreToolCalls = true;
@@ -1593,6 +1604,8 @@ async function runLoopBody(
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 
 					if (!directiveResolvedForTurn) {
+						softStateBeforeTurn = { ...softRequirementState };
+						turnReminders = [];
 						const directive = signal?.aborted ? undefined : config.getToolChoice?.();
 						const softReq = isSoftToolRequirement(directive) ? directive : undefined;
 						hostToolChoice = directive === undefined || isSoftToolRequirement(directive) ? undefined : directive;
@@ -1610,6 +1623,7 @@ async function runLoopBody(
 									newMessages.push(reminder);
 									turnMessages.push(reminder);
 								}
+								turnReminders = softReq.reminder;
 							}
 						} else {
 							softRequirementState.id = undefined;
@@ -1637,6 +1651,38 @@ async function runLoopBody(
 				if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 				if (config.beforeModelCall && signal?.aborted) {
 					gateResult = { stop: true };
+				}
+				const replaced = config.isReplacedQueuedMessage;
+				if (replaced && turnMessages.some(replaced)) {
+					const takenBack = new Set(turnMessages.filter(replaced));
+					for (const list of [currentContext.messages, newMessages, turnMessages]) {
+						for (let i = list.length - 1; i >= 0; i--) {
+							if (takenBack.has(list[i])) list.splice(i, 1);
+						}
+					}
+					if (!gateResult?.stop) {
+						prep.end("stopped", 0);
+						if (answersContext || turnMessages.some(message => !turnReminders.includes(message))) {
+							// The hooks, the request and the gate run again for what is left, in the same turn.
+							messagesToEmit = turnMessages;
+							hasMoreToolCalls = true;
+							continue;
+						}
+						// Only what the directive added is left: undo it, so the next request resolves it afresh, and
+						// look for queued input as the end of the run does, which delivers what the replacement queued.
+						for (const list of [currentContext.messages, newMessages]) {
+							for (let i = list.length - 1; i >= 0; i--) {
+								if (turnMessages.includes(list[i])) list.splice(i, 1);
+							}
+						}
+						softRequirementState.id = softStateBeforeTurn.id;
+						softRequirementState.forcedToolChoice = softStateBeforeTurn.forcedToolChoice;
+						softRequirementState.escalations = softStateBeforeTurn.escalations;
+						directiveResolvedForTurn = false;
+						config.onToolChoiceRejected?.();
+						hasMoreToolCalls = false;
+						continue;
+					}
 				}
 				if (gateResult?.stop) {
 					prep.end(signal?.aborted ? "aborted" : "stopped", turnMessages.length);
@@ -2032,6 +2078,7 @@ async function runLoopBody(
 					continuesTurn,
 				});
 				turnOpen = false;
+				answersContext = hasMoreToolCalls;
 
 				if (isDeadlineExceeded(config.deadline)) {
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count);

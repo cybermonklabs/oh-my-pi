@@ -5,6 +5,7 @@
 ### Fixed
 
 - Restored `prompt_cache_key` on V2 OpenAI/Codex remote compaction requests that inherit a live wire prefix, preventing WebSocket prompt-cache misses in normal sessions while still keeping explicit family-key gating intact.
+- Replacing or clearing an agent's queues while a follow-up or steer taken for the next request still waits in a before-model-call hook no longer sends it or records it in the transcript; follow-ups the replacement queues still go out in the same run, and a request already past its hooks keeps its input.
 
 ## [19.8.9] - 2026-12-22
 

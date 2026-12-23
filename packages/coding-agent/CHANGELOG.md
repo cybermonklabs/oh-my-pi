@@ -17,6 +17,7 @@
 
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- Removing, popping, promoting, or clearing queued messages while a follow-up is already on its way to the model no longer hides that follow-up from the queue display, and interrupting before its request goes out puts it back in the queue instead of adding it to the transcript unanswered.
 
 ## [19.8.10] - 2026-12-22
 

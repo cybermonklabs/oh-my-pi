@@ -2482,7 +2482,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const parkedQueueDrainBlocked = parkedFollowUps.length > 0 && this.#queuedMessageDrainBlocked;
 		if (parkedFollowUps.length > 0) {
 			this.#holdQueuedMessages(parkedFollowUps);
-			this.agent.replaceQueues([...this.agent.peekSteeringQueue()], []);
+			this.agent.replaceQueues([...this.agent.peekSteeringQueue()], [], "pending");
 			if (parkedQueueDrainBlocked) this.#queuedMessageDrainBlocked = false;
 		}
 		// The wake observer is attached only once prompt ownership is won below: a
@@ -2564,6 +2564,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.agent.replaceQueues(
 						[...this.agent.peekSteeringQueue()],
 						[...this.#releaseHeldQueuedMessages(parkedFollowUps), ...this.agent.peekFollowUpQueue()],
+						"pending",
 					);
 					this.#queuedMessageDrainBlocked ||= parkedQueueDrainBlocked;
 				}
@@ -2670,6 +2671,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.replaceQueues(
 			steering.filter(m => !isAdvisorCard(m)),
 			followUp.filter(m => !isAdvisorCard(m)),
+			"pending",
 		);
 		this.#reconcileQueuedMessageDrain();
 		return cards;
@@ -2689,6 +2691,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.replaceQueues(
 			steering.filter(m => !interrupted(m)),
 			followUp.filter(m => !interrupted(m)),
+			"pending",
 		);
 		this.#reconcileQueuedMessageDrain();
 		return extracted;
@@ -2712,7 +2715,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (promoted.length === 0) return;
 		remaining.push(...followUp.slice(cursor));
-		this.agent.replaceQueues([...this.agent.peekSteeringQueue(), ...promoted], remaining);
+		this.agent.replaceQueues([...this.agent.peekSteeringQueue(), ...promoted], remaining, "pending");
 	}
 
 	/** Record a suppressed advisor concern as visible, persisted advice without
@@ -10640,7 +10643,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const filteredSteering = steering.filter(message => !isModeContext(message));
 		const filteredFollowUp = followUp.filter(message => !isModeContext(message));
 		if (filteredSteering.length !== steering.length || filteredFollowUp.length !== followUp.length) {
-			this.agent.replaceQueues(filteredSteering, filteredFollowUp);
+			this.agent.replaceQueues(filteredSteering, filteredFollowUp, "pending");
 			this.#reconcileQueuedMessageDrain();
 		}
 		this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !isModeContext(message));
@@ -14188,7 +14191,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#interruptWithdrawnMessages.add(message);
 			}
 		}
-		this.agent.replaceQueues(steeringAll.filter(keep), followUpAll.filter(keep));
+		this.agent.replaceQueues(steeringAll.filter(keep), followUpAll.filter(keep), "pending");
 		this.#reconcileQueuedMessageDrain();
 		return { steering, followUp };
 	}
@@ -14299,7 +14302,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const dropped = new Set(messages);
 		if (dropped.size === 0) return;
 		const kept = (queue: readonly AgentMessage[]): AgentMessage[] => queue.filter(message => !dropped.has(message));
-		this.agent.replaceQueues(kept(this.agent.peekSteeringQueue()), kept(this.agent.peekFollowUpQueue()));
+		this.agent.replaceQueues(kept(this.agent.peekSteeringQueue()), kept(this.agent.peekFollowUpQueue()), "pending");
 		this.#reconcileQueuedMessageDrain();
 	}
 
@@ -14313,7 +14316,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (index < 0) return undefined;
 
 		const removed = selected[index];
-		this.agent.replaceQueue(queue, this.#withoutQueuedUserMessage(selected, index));
+		this.agent.replaceQueue(queue, this.#withoutQueuedUserMessage(selected, index), "pending");
 		this.#reconcileQueuedMessageDrain();
 		return toRestoredQueuedMessage(removed);
 	}
@@ -14339,7 +14342,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// live steering claim is left alone, queue listeners (and `queue_update`) see a
 		// single transition — never the group in both queues or in neither — and the
 		// agent's in-flight steering watchers wake.
-		this.agent.moveFollowUpsToSteering(this.#withoutQueuedUserMessage(followUp, index), promoted);
+		this.agent.moveFollowUpsToSteering(this.#withoutQueuedUserMessage(followUp, index), promoted, "pending");
 		this.#allowQueuedMessageDrainRetry();
 		this.#scheduleIdleQueueDrain();
 		return true;
@@ -14392,14 +14395,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const fromSteer = lastUserIndex(steering);
 		if (fromSteer >= 0) {
 			const removed = steering[fromSteer];
-			this.agent.replaceQueues(this.#withoutQueuedUserMessage(steering, fromSteer), followUp.slice());
+			this.agent.replaceQueues(this.#withoutQueuedUserMessage(steering, fromSteer), followUp.slice(), "pending");
 			this.#reconcileQueuedMessageDrain();
 			return { ...toRestoredQueuedMessage(removed), queue: "steering" };
 		}
 		const fromFollowUp = lastUserIndex(followUp);
 		if (fromFollowUp >= 0) {
 			const removed = followUp[fromFollowUp];
-			this.agent.replaceQueues(steering.slice(), this.#withoutQueuedUserMessage(followUp, fromFollowUp));
+			this.agent.replaceQueues(steering.slice(), this.#withoutQueuedUserMessage(followUp, fromFollowUp), "pending");
 			this.#reconcileQueuedMessageDrain();
 			return { ...toRestoredQueuedMessage(removed), queue: "followUp" };
 		}
@@ -14426,7 +14429,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			index = pending.indexOf(message);
 		}
 		if (index >= 0) {
-			this.agent.replaceQueue(queue, this.#withoutQueuedUserMessage(pending, index));
+			this.agent.replaceQueue(queue, this.#withoutQueuedUserMessage(pending, index), "pending");
 			this.#reconcileQueuedMessageDrain();
 			return true;
 		}

@@ -404,6 +404,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	/** Whether input is still owned by a queue and must be restored if a model call is aborted before it starts. */
 	isUndeliveredQueuedMessage?: (message: AgentMessage) => boolean;
 
+	/** Whether a queue replacement took this dequeued input back; a request not yet sent leaves it out. */
+	isReplacedQueuedMessage?: (message: AgentMessage) => boolean;
+
 	/**
 	 * Peeks whether steering messages are queued, without consuming them.
 	 *

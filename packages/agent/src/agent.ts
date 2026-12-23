@@ -456,6 +456,10 @@ export class Agent {
 	}>();
 	/** Messages {@link withdrawUndeliveredQueuedMessages} took back, keyed to the run that must not record them. */
 	#withdrawnMessages = new WeakMap<AgentMessage, AbortController>();
+	/** Dequeued input a full queue replacement took back before its request went out, keyed to the run whose
+	 *  request must leave it out. Only the loop's check after the before-model-call hooks reads it, so a request
+	 *  already past that check keeps its input and the transcript records it. */
+	#replacedMessages = new WeakMap<AgentMessage, AbortController>();
 	#steeringWaiters = new Set<() => void>();
 	#queuedMessageGrouping?: (previous: AgentMessage, next: AgentMessage) => boolean;
 
@@ -1274,7 +1278,7 @@ export class Agent {
 		if (messages.length === 0) return messages;
 		const runController = this.#abortController;
 		if (!prepare) {
-			this.#queuedMessageDeliveries.add({ queue, controller: runController, messages, next: 0, additional: [] });
+			this.#addQueuedMessageDelivery(queue, runController, messages, []);
 			this.#emitQueueChanged();
 			return messages;
 		}
@@ -1295,13 +1299,7 @@ export class Agent {
 				throw new DOMException("Queued message preparation cancelled", "AbortError");
 			}
 			delete this.#queuedMessageClaims[queue];
-			this.#queuedMessageDeliveries.add({
-				queue,
-				controller: runController,
-				messages,
-				next: 0,
-				additional: additional ?? [],
-			});
+			this.#addQueuedMessageDelivery(queue, runController, messages, additional ?? []);
 			this.#emitQueueChanged();
 			return additional?.length ? [...messages, ...additional] : messages;
 		} catch (error) {
@@ -1313,10 +1311,28 @@ export class Agent {
 		}
 	}
 
-	#cancelQueuedMessagePreparation(queue: QueuedMessageQueue, restore = false): void {
-		if (!restore) {
+	#addQueuedMessageDelivery(
+		queue: QueuedMessageQueue,
+		controller: AbortController | undefined,
+		messages: AgentMessage[],
+		additional: readonly AgentMessage[],
+	): void {
+		// Dequeued again, a message a replacement took back is new input.
+		for (const message of messages) this.#replacedMessages.delete(message);
+		for (const message of additional) this.#replacedMessages.delete(message);
+		this.#queuedMessageDeliveries.add({ queue, controller, messages, next: 0, additional });
+	}
+
+	#cancelQueuedMessagePreparation(queue: QueuedMessageQueue, restore = false, scope: "all" | "pending" = "all"): void {
+		if (!restore && scope === "all") {
 			for (const delivery of this.#queuedMessageDeliveries) {
-				if (delivery.queue === queue) this.#queuedMessageDeliveries.delete(delivery);
+				if (delivery.queue !== queue) continue;
+				this.#queuedMessageDeliveries.delete(delivery);
+				if (!delivery.controller) continue;
+				for (let i = delivery.next; i < delivery.messages.length; i++) {
+					this.#replacedMessages.set(delivery.messages[i], delivery.controller);
+				}
+				for (const message of delivery.additional) this.#replacedMessages.set(message, delivery.controller);
 			}
 		}
 		const claim = this.#queuedMessageClaims[queue];
@@ -1626,11 +1642,19 @@ export class Agent {
 		}
 	}
 
-	replaceQueues(steering: AgentMessage[], followUp: AgentMessage[]) {
+	/**
+	 * Install both pending queues and cancel a claimed batch still in preparation.
+	 *
+	 * `scope` `"all"` also takes back input already dequeued for a request that has not gone out
+	 * yet: the loop leaves it out of that request. `"pending"` leaves such input with its request,
+	 * for a caller that edits only what the pending views ({@link peekSteeringQueue},
+	 * {@link peekFollowUpQueue}) list.
+	 */
+	replaceQueues(steering: AgentMessage[], followUp: AgentMessage[], scope: "all" | "pending" = "all") {
 		this.#steeringQueue = steering.slice();
 		this.#followUpQueue = followUp.slice();
-		this.#cancelQueuedMessagePreparation("steering");
-		this.#cancelQueuedMessagePreparation("followUp");
+		this.#cancelQueuedMessagePreparation("steering", false, scope);
+		this.#cancelQueuedMessagePreparation("followUp", false, scope);
 		this.#notifySteeringWaiters();
 		this.#emitQueueChanged();
 	}
@@ -1641,30 +1665,38 @@ export class Agent {
 	 * The caller's snapshot comes from {@link peekSteeringQueue} /
 	 * {@link peekFollowUpQueue}, which prepend the live claimed batch. Installing
 	 * it while that claim is still live would commit a removed message anyway and
-	 * deliver the surviving claimed prefix twice, so the claim and its pending
-	 * delivery are dropped here exactly as {@link replaceQueues} does.
+	 * deliver the surviving claimed prefix twice, so the claim is dropped here, and
+	 * `scope` treats input already dequeued for a request exactly as {@link replaceQueues} does.
 	 */
-	replaceQueue(queue: "steering" | "followUp", messages: readonly AgentMessage[]): void {
+	replaceQueue(
+		queue: "steering" | "followUp",
+		messages: readonly AgentMessage[],
+		scope: "all" | "pending" = "all",
+	): void {
 		if (queue === "steering") {
 			this.#steeringQueue = messages.slice();
-			this.#cancelQueuedMessagePreparation("steering");
+			this.#cancelQueuedMessagePreparation("steering", false, scope);
 			this.#notifySteeringWaiters();
 		} else {
 			this.#followUpQueue = messages.slice();
-			this.#cancelQueuedMessagePreparation("followUp");
+			this.#cancelQueuedMessagePreparation("followUp", false, scope);
 		}
 		this.#emitQueueChanged();
 	}
 
 	/**
-	 * Install `followUp` as the pending follow-up queue (same claim handling as
+	 * Install `followUp` as the pending follow-up queue (same claim and `scope` handling as
 	 * {@link replaceQueue}) and append `promoted` to the steering queue, then notify
 	 * queue listeners once. A live steering claim is left alone. Listeners never
 	 * observe the moved messages in both queues or in neither.
 	 */
-	moveFollowUpsToSteering(followUp: readonly AgentMessage[], promoted: readonly AgentMessage[]): void {
+	moveFollowUpsToSteering(
+		followUp: readonly AgentMessage[],
+		promoted: readonly AgentMessage[],
+		scope: "all" | "pending" = "all",
+	): void {
 		this.#followUpQueue = followUp.slice();
-		this.#cancelQueuedMessagePreparation("followUp");
+		this.#cancelQueuedMessagePreparation("followUp", false, scope);
 		this.#steeringQueue.push(...promoted);
 		this.#notifySteeringWaiters();
 		this.#emitQueueChanged();
@@ -2428,6 +2460,7 @@ export class Agent {
 				return this.#dequeueAfterHooks("steering", signal ?? loopSignal);
 			},
 			isUndeliveredQueuedMessage: message => this.#isUndeliveredQueuedMessage(message),
+			isReplacedQueuedMessage: message => this.#replacedMessages.get(message) === loopAbortController,
 			hasSteeringMessages: () =>
 				steeringQueueState(
 					this.#steeringQueue,

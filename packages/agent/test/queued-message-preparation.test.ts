@@ -65,6 +65,30 @@ function contextPreparation(agent: Agent): string[][] {
 	return prepared;
 }
 
+/** A run whose first response queues a `follow-up`, which the run's follow-up poll dequeues for the second model call;
+ *  that call then waits, in a before-model-call hook or in the provider, until `release()`. */
+function heldFollowUpRun(hold: "hook" | "provider" = "hook") {
+	const followUp = user("follow-up");
+	const reached = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const wait = async () => {
+		reached.resolve();
+		await release.promise;
+	};
+	const mock = createMockModel({
+		handler: async () => {
+			const call = mock.calls.length;
+			if (call === 1) agent.followUp(followUp);
+			if (call === 2 && hold === "provider") await wait();
+			return { content: [`answer ${call}`] };
+		},
+	});
+	const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+	let modelCalls = 0;
+	agent.addBeforeModelCallHook(() => (++modelCalls === 2 && hold === "hook" ? wait() : undefined));
+	return { mock, agent, followUp, reached: reached.promise, release: () => release.resolve() };
+}
+
 interface QueueView {
 	steering: AgentMessage[];
 	followUp: AgentMessage[];
@@ -676,6 +700,162 @@ describe("queued message preparation", () => {
 		await agent.continue();
 		expect(userTexts(agent.state.messages)).toEqual(["ordinary", "first steer"]);
 		expect(ends[1]).toContain(first);
+	});
+
+	it.each<{
+		name: string;
+		hold: "hook" | "provider";
+		edit: (agent: Agent, followUp: AgentMessage) => void;
+		sent: string[][];
+	}>([
+		...(
+			[
+				["replaceQueues", (agent: Agent) => agent.replaceQueues([], [])],
+				["replaceQueue", (agent: Agent) => agent.replaceQueue("followUp", [])],
+				["clearFollowUpQueue", (agent: Agent) => agent.clearFollowUpQueue()],
+				["clearAllQueues", (agent: Agent) => agent.clearAllQueues()],
+			] as const
+		).map(([name, edit]) => ({
+			name: `${name} during a before-model-call hook takes the delivered follow-up out of its request`,
+			hold: "hook" as const,
+			edit,
+			sent: [["first"]],
+		})),
+		{
+			name: "a replacement that queues a new follow-up sends it in the same run, without the replaced one",
+			hold: "hook",
+			edit: agent => agent.replaceQueues([], [user("later")]),
+			sent: [["first"], ["first", "later"]],
+		},
+		{
+			name: "a replacement that installs the delivered follow-up again sends it once",
+			hold: "hook",
+			edit: (agent, followUp) => agent.replaceQueues([], [followUp]),
+			sent: [["first"], ["first", "follow-up"]],
+		},
+		{
+			name: "a pending-only replacement leaves the delivered follow-up in its request",
+			hold: "hook",
+			edit: agent => agent.replaceQueues([], [], "pending"),
+			sent: [["first"], ["first", "follow-up"]],
+		},
+		{
+			name: "a replacement after the request was written leaves the follow-up with its run",
+			hold: "provider",
+			edit: agent => agent.replaceQueues([], []),
+			sent: [["first"], ["first", "follow-up"]],
+		},
+	])("$name", async ({ hold, edit, sent: requests }) => {
+		const { mock, agent, followUp, reached, release } = heldFollowUpRun(hold);
+
+		const running = agent.prompt("first");
+		await reached;
+		if (hold === "hook") expect(agent.peekDeliveringMessages("followUp")).toEqual([followUp]);
+		edit(agent, followUp);
+		release();
+		await running;
+
+		expect({
+			sent: sent(mock),
+			recorded: userTexts(agent.state.messages),
+			queued: [...agent.peekSteeringQueue(), ...agent.peekFollowUpQueue(), ...agent.peekUndeliveredQueuedMessages()],
+		}).toEqual({ sent: requests, recorded: requests.at(-1)!, queued: [] });
+	});
+
+	it("an idle drain sends no request for a follow-up a clear took back during a before-model-call hook", async () => {
+		const { mock, agent } = readySetup();
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		agent.addBeforeModelCallHook(async () => {
+			reached.resolve();
+			await release.promise;
+		});
+		agent.followUp(user("taken back"));
+		const running = agent.continue(undefined, { queuedOnly: true });
+		await reached.promise;
+		agent.clearFollowUpQueue();
+		release.resolve();
+		await running;
+
+		expect(mock.calls).toHaveLength(0);
+		expect(userTexts(agent.state.messages)).toEqual([]);
+		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+
+	it("an aside dequeued with a follow-up a clear took back still goes out, without the follow-up", async () => {
+		const { mock, agent, reached, release } = heldFollowUpRun();
+		let asides = [user("aside")];
+		agent.setAsideMessageProvider(boundary => {
+			if (boundary !== "stop") return [];
+			const taken = asides;
+			asides = [];
+			return taken;
+		});
+
+		const running = agent.prompt("first");
+		await reached;
+		agent.clearFollowUpQueue();
+		release();
+		await running;
+
+		expect(sent(mock)).toEqual([["first"], ["first", "aside"]]);
+		expect(userTexts(agent.state.messages)).toEqual(["first", "aside"]);
+	});
+
+	it("a steering clear during a before-model-call hook still answers the tool results, without the steer", async () => {
+		const parameters = type({});
+		const steer = user("cleared steer");
+		const tool: AgentTool<typeof parameters> = {
+			name: "work",
+			label: "Work",
+			description: "Queues a steer",
+			parameters,
+			async execute() {
+				agent.steer(steer);
+				return { content: [{ type: "text", text: "worked" }], details: {} };
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "work-1", name: "work", arguments: {} }] },
+				{ content: ["done"] },
+			],
+		});
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model, tools: [tool] } });
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let modelCalls = 0;
+		agent.addBeforeModelCallHook(async () => {
+			if (++modelCalls !== 2) return;
+			reached.resolve();
+			await release.promise;
+		});
+
+		const running = agent.prompt("start");
+		await reached.promise;
+		expect(agent.peekDeliveringMessages("steering")).toEqual([steer]);
+		agent.clearSteeringQueue();
+		release.resolve();
+		await running;
+
+		expect(sent(mock)).toEqual([["start"], ["start"]]);
+		expect(mock.calls[1]!.context.messages.some(message => message.role === "toolResult")).toBe(true);
+		expect(occurrences(agent, steer)).toBe(0);
+	});
+
+	it("a run aborted after a clear took back its delivered follow-up does not record the follow-up", async () => {
+		const { mock, agent, reached, release } = heldFollowUpRun();
+
+		const running = agent.prompt("first");
+		await reached;
+		agent.clearFollowUpQueue();
+		agent.abort();
+		release();
+		await running;
+
+		expect(mock.calls).toHaveLength(1);
+		expect(userTexts(agent.state.messages)).toEqual(["first"]);
+		expect(agent.hasQueuedMessages()).toBe(false);
 	});
 });
 
