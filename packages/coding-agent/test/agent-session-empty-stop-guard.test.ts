@@ -192,8 +192,9 @@ describe("AgentSession empty stop guard", () => {
 		// The marker durably selects the discarded turn's parent, so reload cannot reactivate it.
 		expect(h.session.sessionManager.getEntries().at(-1)).toMatchObject(discardMarker);
 		expect(h.session.getContextUsage()?.tokens).toBeLessThan(10_000);
+		// The cap's end is the empty-stop series' own: it carries a saga number that no start named.
 		expect(h.retryStarts).toEqual([]);
-		expect(h.retryEnds).toEqual([expect.objectContaining({ success: false, attempt: 3 })]);
+		expect(h.retryEnds).toEqual([expect.objectContaining({ saga: 1, success: false, attempt: 3 })]);
 		expect(h.retryEnds[0]?.finalError).toContain(finalError);
 		expect([h.session.isRetrying, h.session.retryAttempt]).toEqual([false, 0]);
 
