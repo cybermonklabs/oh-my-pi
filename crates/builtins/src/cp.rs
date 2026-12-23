@@ -8602,6 +8602,13 @@ mod tests {
 		assert_file_chain(&fixture.path().join("dst"), depth);
 	}
 
+	/// The bound on the symlink target the two tests below write: XFS refuses
+	/// a target of 1,024 bytes or more (`XFS_SYMLINK_MAXLEN`) with
+	/// ENAMETOOLONG. The chain under the target, not the target, takes the
+	/// expanded path past PATH_MAX.
+	#[cfg(unix)]
+	const SYMLINK_TARGET_MAX: usize = 1_000;
+
 	/// A short spelling whose symlink expansion passes PATH_MAX makes macOS
 	/// path lookups fail with ENAMETOOLONG; cp must retry relative to fds.
 	#[cfg(unix)]
@@ -8618,7 +8625,7 @@ mod tests {
 		let path_max = usize::try_from(libc::PATH_MAX).unwrap();
 		let mut target = fs::canonicalize(&real).unwrap();
 		let component = "p".repeat(120);
-		while target.as_os_str().len() + component.len() + 1 < path_max - 128 {
+		while target.as_os_str().len() + component.len() + 1 < SYMLINK_TARGET_MAX {
 			target.push(&component);
 		}
 		fs::create_dir_all(&target).unwrap();
@@ -8667,7 +8674,7 @@ mod tests {
 		let path_max = libc::PATH_MAX as usize;
 		let mut target = fs::canonicalize(&real).unwrap();
 		let component = "p".repeat(120);
-		while target.as_os_str().len() + component.len() + 1 < path_max - 128 {
+		while target.as_os_str().len() + component.len() + 1 < SYMLINK_TARGET_MAX {
 			target.push(&component);
 		}
 		fs::create_dir_all(&target).unwrap();
