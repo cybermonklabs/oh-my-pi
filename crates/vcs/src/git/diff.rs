@@ -2214,6 +2214,56 @@ mod tests {
 	}
 
 	#[test]
+	fn path_filters_are_repository_relative_from_a_subdirectory() {
+		struct RestoreCurrentDir(std::path::PathBuf);
+		impl Drop for RestoreCurrentDir {
+			fn drop(&mut self) {
+				let _ = std::env::set_current_dir(&self.0);
+			}
+		}
+
+		let dir = fixture();
+		let root = dir.path();
+		fs::create_dir(root.join("sub")).expect("create subdirectory");
+		fs::write(root.join("sub/inner.txt"), "inner\n").expect("write nested file");
+		fs::write(root.join("file.txt"), "one\ntwo\nthree\ncommitted\nfive\nsix\nseven\n")
+			.expect("write");
+		git(root, &["add", "."]);
+		git(root, &["commit", "-qm", "second"]);
+		fs::write(root.join("file.txt"), "one\nstaged\nthree\ncommitted\nfive\nsix\nseven\n")
+			.expect("stage edit");
+		git(root, &["add", "file.txt"]);
+		fs::write(root.join("file.txt"), "one\nstaged\nthree\ncommitted\nfive\nworktree\nseven\n")
+			.expect("worktree edit");
+		fs::write(root.join("sub/inner.txt"), "changed\n").expect("edit nested file");
+
+		let worktree = DiffOptions { files: vec!["file.txt".into()], ..DiffOptions::default() };
+		let cached = DiffOptions { cached: true, ..worktree.clone() };
+		let revisions =
+			DiffOptions { base: Some("HEAD^".into()), head: Some("HEAD".into()), ..worktree.clone() };
+
+		// gix resolves pathspecs against the process's directory, which it reads
+		// when the repository handle opens.
+		let _restore = RestoreCurrentDir(std::env::current_dir().expect("current directory"));
+		std::env::set_current_dir(root.join("sub")).expect("enter subdirectory");
+		let repo = GitRepo::discover(root)
+			.expect("discover")
+			.expect("repository");
+		assert_eq!(
+			repo.diff_text(&worktree).expect("worktree diff"),
+			git(root, &["diff", "--no-ext-diff", "--", "file.txt"])
+		);
+		assert_eq!(
+			repo.diff_text(&cached).expect("cached diff"),
+			git(root, &["diff", "--no-ext-diff", "--cached", "--", "file.txt"])
+		);
+		assert_eq!(
+			repo.diff_text(&revisions).expect("revision diff"),
+			git(root, &["diff", "--no-ext-diff", "HEAD^", "HEAD", "--", "file.txt"])
+		);
+	}
+
+	#[test]
 	fn gitlink_patch_matches_git_and_preserves_commit_ids() {
 		let dir = fixture();
 		let old = git(dir.path(), &["rev-parse", "HEAD"]).trim().to_owned();
