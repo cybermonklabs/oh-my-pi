@@ -47,7 +47,8 @@ if ! { install -d -o root -g root -m 1777 "$(dirname "$fifo")" && mkfifo -m 0666
 fi
 # The tests' environment: set.sh's and nextest.sh's, with this user's home and temporary directory,
 # and gvisor for PI_VFS_TEST_KERNEL, the kernel the tests run on: this script has read gVisor's own
-# banner in dmesg above, so runsc runs them, whatever uname says.
+# banner in dmesg above, so runsc runs them, whatever uname says. run_bin adds set.sh's cargo
+# run-time variables, CARGO_BIN_EXE_obash among them (set.sh says why).
 envv=(HOME="$home" USER="$user" LOGNAME="$user" PATH="$SC_TEST_PATH" RUST_BACKTRACE=1 RSYNC_REFERENCE_REQUIRED=1
 	PI_TEST_STICKY_FIFO="$fifo" PI_VFS_TEST_KERNEL=gvisor)
 pf=$(cat /proc/sys/fs/protected_fifos 2>&1) || true
@@ -60,6 +61,7 @@ if [ "$part" = set ]; then
 		shift 2
 		(cd "$SC_TREE/crates/shell" && "${as[@]}" env -i "${envv[@]}" TMPDIR="$tmp" CARGO_PKG_NAME=omp-shell \
 			CARGO_MANIFEST_DIR="$SC_TREE/crates/shell" \
+			CARGO_BIN_EXE_obash="$CARGO_TARGET_DIR/debug/obash" \
 			timeout --verbose -k 10 "$bound" python3 "$per_test" --nextest-config "$SC_TREE/.config/nextest.toml" \
 			--package omp-shell -- "$bin" -Z unstable-options --format json --report-time --show-output "$@") > "$out" 2>&1 < /dev/null
 	}

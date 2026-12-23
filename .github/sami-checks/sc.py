@@ -160,13 +160,17 @@ CLIPPY_CONTROL = "ScClippyControl"
 # (`CHILD skipped: ...`) or a subject and `is`/`are` (omp-builtins file_backup/tests.rs prints
 # `cp: the host half is skipped: ...`, omp-shell zsh_mod_zftp/io.rs `...: the mark is not checked`),
 # and after up to 8 `<prefix>: ` segments, since a case name can itself hold ": " (omp-iso cow.rs
-# prints `/dev/shm: 3 bytes onto 5, ... failing: skipped, ...`); and `UNCOMPARED`, `nothing was
-# checked`, `the test saw nothing` and `nothing to test` anywhere in a line. A skip of part of a
-# test is a skip too: partial-skips.txt is where a test may skip a part and still pass. Each segment
-# ends at its first colon and takes all the blanks after it, and a subject is at most 200
+# prints `/dev/shm: 3 bytes onto 5, ... failing: skipped, ...`), and after them the one clause
+# omp-builtins diff.rs and find.rs print before a skip (`year x: SystemTime cannot represent it on
+# this platform; skipping`): no other `; ` clause, so `parser completed; skipped 0 records` is no
+# marker; and `UNCOMPARED`, `nothing was checked`, `the test saw nothing` and `nothing to test`
+# anywhere in a line. A skip of part of a test is a skip too: partial-skips.txt is where a test may
+# skip a part and still pass. Each segment ends at its first colon and takes all the blanks after
+# it, and a subject is at most 200
 # characters, so a line is tried in a bounded number of ways.
 SKIP_MARKER = re.compile(
     r"^[ \t]*(?![ \t])(?:[^\n:]{0,200}:[ \t]+(?![ \t])){0,8}"
+    r"(?:SystemTime cannot represent it on this platform; )?"
     r"(?:[A-Z][A-Z0-9_-]*[ \t]+|[^\n:]{0,200}?\b(?:is|are)[ \t]+)?"
     r"(?:skipped\b|skipping\b|SKIP\b|not run\b|NOT-RUN\b|UNKNOWN:|not checked\b)"
     r"|UNCOMPARED|nothing was checked|the test saw nothing|nothing to test",
@@ -3012,6 +3016,15 @@ def selftest():
                  "a: b: c: d: e: f: g: h: i: skipped, nine prefixes", "x: the test passed, it skipped nothing",
                  "x: the run was not skipped"):
         check(f"skip marker in {line!r}", bool(SKIP_MARKER.search(line + "\n")), False)
+    # omp-builtins diff.rs:1091 and find.rs:4060 skip a year their platform's SystemTime cannot hold,
+    # after up to eight colon-prefix segments; no other semicolon clause is added.
+    for line, want in (("year -10000: SystemTime cannot represent it on this platform; skipping", True),
+                       ("a: b: c: d: e: f: g: h: SystemTime cannot represent it on this platform; skipping", True),
+                       ("a: b: c: d: e: f: g: h: i: SystemTime cannot represent it on this platform; skipping", False),
+                       ("year -10000: SystemTime cannot represent it; skipping", False),
+                       ("parser completed; skipped 0 records", False),
+                       ("x: parser completed; skipped 0 records", False)):
+        check(f"skip marker in {line!r}", bool(SKIP_MARKER.search(line + "\n")), want)
     # The partial-skip list: cow.rs's test passes as partial only with its witness and only those lines.
     from xml.sax.saxutils import escape
     pf = os.path.join(d, "partial.txt")
@@ -4760,6 +4773,7 @@ def selftest():
         'fn m(case: &str) {\n    eprintln!("{case}: skipped, this filesystem does not clone");\n'
         '    eprintln!("no free /etc/services port: nothing to test");\n'
         '    eprintln!("this system carries no TCP urgent data: the mark is not checked");\n'
+        '    eprintln!("year {year}: SystemTime cannot represent it on this platform; skipping");\n'
         '    eprintln!("{case}: it skipped nothing");\n}\n')
     open(exf, "w").write("crates/c/src/more.rs\tx: it skipped nothing\tsays nothing was skipped\n")
     check("skip-forms on known forms", skip_forms(tree, exf, pfs), ([], [], 2))
@@ -4789,7 +4803,8 @@ def selftest():
     check("skip-forms with the one-prefix rule", [u for u in unread if "more.rs" in u],
           ["crates/c/src/more.rs:2: 'x: y, z: skipped, this filesystem does not clone'",
            "crates/c/src/more.rs:3: 'no free /etc/services port: nothing to test'",
-           "crates/c/src/more.rs:4: 'this system carries no TCP urgent data: the mark is not checked'"])
+           "crates/c/src/more.rs:4: 'this system carries no TCP urgent data: the mark is not checked'",
+           "crates/c/src/more.rs:5: 'year x: SystemTime cannot represent it on this platform; skipping'"])
     check("skip-lines with the one-prefix rule", (len(lines), sum(zftp in l for l in lines),
           sum("host half" in l for l in lines)), (8, 1, 1))
     open(src, "a").write('fn u() { eprintln!("no check here, skipping quietly"); }\n')
