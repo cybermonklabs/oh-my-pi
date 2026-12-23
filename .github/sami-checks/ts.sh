@@ -7,7 +7,8 @@
 # twice, while such a test has not passed; the summary reads its failure KNOWN only when it passed in
 # such a retry.
 #   ts.sh small           the suites sc.py's TS_SMALL lists, one after another
-#   ts.sh ca SHARD        coding-agent --isolate, the files whose index (sorted) mod N is SHARD - 1
+#   ts.sh ca SHARD        coding-agent --isolate, the files whose index (sorted) mod N is SHARD - 1, in
+#                         processes of at most 10 consecutive files, one unit read from all of them
 #   ts.sh checkts         bun run check:ts
 # The verdicts are the summary's: this script ends 0 once every unit wrote its result.
 set -uo pipefail
@@ -97,9 +98,26 @@ ca)
 	for i in "${!files[@]}"; do
 		[ $((i % SC_CA_SHARDS + 1)) = "$shard" ] && mine+=("./${files[$i]}")
 	done
-	echo "SHARD coding-agent $shard/$SC_CA_SHARDS: ${#mine[@]} of ${#files[@]} files"
+	# At most 10 files share a process, as upstream's scripts/ci-test-ts.ts chunks the coding-agent suites: under
+	# --isolate a process keeps memory from every file it ran, and one over a whole shard grows to many GB, where the
+	# tests that bound the process's RSS or read a whole-heap snapshot fail and Bun aborts building one.
+	part_files=10
+	parts=$(((${#mine[@]} + part_files - 1) / part_files))
+	echo "SHARD coding-agent $shard/$SC_CA_SHARDS: ${#mine[@]} of ${#files[@]} files, in $parts processes"
 	[ "${#mine[@]}" -gt 0 ] || { echo "::error::no coding-agent test file in this shard"; exit 1; }
-	one ts-ca "shard $shard/$SC_CA_SHARDS" packages/coding-agent 3000 --isolate "${mine[@]}"
+	unit="shard $shard/$SC_CA_SHARDS"
+	mkdir -p "$SC/ca-parts"
+	results=()
+	for ((p = 0; p < parts; p++)); do
+		part="$unit part $((p + 1))/$parts"
+		one ts-ca "$part" packages/coding-agent 3000 --isolate "${mine[@]:p*part_files:part_files}"
+		# Out of $SC/res, which the summary reads every result of: only the shard's own result is a unit there.
+		safe=$(printf '%s' "ts-ca-$part" | tr -c 'A-Za-z0-9_.-' '_')
+		mv "$SC/res/$safe.json" "$SC/ca-parts/$safe.json"
+		results+=("$SC/ca-parts/$safe.json")
+	done
+	safe=$(printf '%s' "ts-ca-$unit" | tr -c 'A-Za-z0-9_.-' '_')
+	python3 "$tool/sc.py" bun-parts ts-ca "$unit" "${results[@]}" > "$SC/res/$safe.json"
 	;;
 checkts)
 	s=$(date +%s)
