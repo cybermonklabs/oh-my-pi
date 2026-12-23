@@ -35,7 +35,7 @@ Message peers via `write` with `path: "agent://<id>"` and `content`. Your id is 
 {{ircOmittedCount}} more live peer(s) omitted.
 {{/if}}
 {{else}}
-- ({{#if ircParkedCount}}no live agents{{else}}no other agents{{/if}})
+- (no live agents)
 {{/if}}
 {{#if ircParkedCount}}
 {{ircParkedCount}} parked peer(s) omitted.
@@ -46,7 +46,7 @@ Your assignment sets your files and scope; stay inside it. Address peers by exac
 - NEVER send FYI, progress, or "editing <file>" announcements.
 - Change needed outside your assignment? Ask its owner or Main first.
 - Asked a question? Keep working on whatever it does not block; NEVER `wait` on a peer's or Main's progress.
-- Discovery: the roster above shows live (running+idle) peers when it was written and a parked count; it can be out of date. Read bare `history://` for registered agent transcripts and current peers; parked identities are omitted from the roster.
+- Discovery: this snapshot shows live (running+idle) peers and a count of known parked peers. Read bare `history://` to discover persisted agent transcripts, including parked agents.
 - Follow-up: answer the question first, without quoting it. `write agent://<id>` never blocks.
 - Your final result reaches Main automatically. Message Main only for questions, blockers, or decisions — never progress or completion reports.
 {{/if}}

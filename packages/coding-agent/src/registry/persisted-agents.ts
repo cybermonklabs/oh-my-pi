@@ -843,10 +843,11 @@ function latchState(registry: AgentRegistryApi, latch: PersistedRosterLatch): "s
 	return old ? "old" : "current";
 }
 
-async function resolveRootSessionFile(
+/** Resolve the transcript tree's root without restoring its parked agents. */
+export async function resolveRosterRoot(
 	registry: AgentRegistryApi,
-	storage: SessionStorage,
 	hint?: string | null,
+	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<string | undefined> {
 	const mainFile = registry.get(MAIN_AGENT_ID)?.sessionFile;
 	const candidate =
@@ -857,15 +858,19 @@ async function resolveRootSessionFile(
 				: undefined;
 	if (candidate === undefined) return undefined;
 	let current: string = path.resolve(candidate);
-	// The climb is unbounded: a subagent can nest arbitrarily deep (there is no
-	// fixed depth ceiling in this tree), and stopping early would make parked
-	// top-level siblings invisible to deep children. Asked asynchronously: a
-	// key-indexed store reads a path it has not loaded (the parent of a
-	// top-level session lies outside its directory) by its key.
-	for (;;) {
-		const parentFile: string = `${path.dirname(current)}.jsonl`;
-		if (parentFile === current || !(await storage.exists(parentFile))) return current;
-		current = parentFile;
+	// The climb is unbounded: a subagent can nest arbitrarily deep. A storage
+	// backend may need async I/O to check a parent it has not loaded.
+	try {
+		for (;;) {
+			const parentFile: string = `${path.dirname(current)}.jsonl`;
+			if (parentFile === current || !(await storage.exists(parentFile))) return current;
+			current = parentFile;
+		}
+	} catch (error) {
+		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
+			error: rosterScanError(error),
+		});
+		return undefined;
 	}
 }
 
@@ -916,15 +921,7 @@ export async function ensurePersistedRoster(
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<string | undefined> {
 	(registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLastCall] = performance.now();
-	let root: string | undefined;
-	try {
-		root = await resolveRootSessionFile(registry, storage, sessionFileHint);
-	} catch (error) {
-		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
-			error: rosterScanError(error),
-		});
-		return undefined;
-	}
+	const root = await resolveRosterRoot(registry, sessionFileHint, storage);
 	if (!root) return undefined;
 
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;

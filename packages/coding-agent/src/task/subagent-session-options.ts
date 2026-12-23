@@ -22,7 +22,7 @@ import type { MCPToolScope } from "../mcp/manager";
 import { initializeExtensions } from "../modes/runtime-init";
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
+import { isCurrentSessionRosterRef, resolveRosterRoot } from "../registry/persisted-agents";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
@@ -133,7 +133,7 @@ export interface SubagentPromptInputs {
 	outputSchema: unknown;
 	outputSchemaOverridesAgent: boolean;
 	ircEnabled: boolean;
-	/** Root resolved by the latest roster ensure; peer rows render scoped to it, so a session switch hides stale parked trees. */
+	/** Root of the session tree; parked refs from another root stay out of the prompt. */
 	ircRoot: { sessionFile?: string };
 	/**
 	 * Peer roster each prompt block the live session rendered shows, keyed by that block. Made by each build: a warm
@@ -423,7 +423,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			ircRenders: rosters?.renders ?? new Map(),
 			ircRecorded: rosters?.recorded,
 		};
-		await refreshSubagentIrcRoot(inputs, sessionManager, input.storage);
+		await resolveSubagentIrcRoot(inputs, sessionManager, input.storage);
 		const options = subagentBaseOptions(input);
 		const customTools = options.customTools ?? [];
 		// Subscribe before the builder mints proxies so a manager change during session startup is replayed
@@ -932,18 +932,15 @@ function pruneIrcRenders(ircRenders: Map<string, IrcPeerRosterData>, held: reado
 	}
 }
 
-/**
- * Re-resolves the IRC roster root a subagent's prompt scopes its peer rows to,
- * scanning the persisted roster in `storage`, where the tree's transcripts live.
- */
-async function refreshSubagentIrcRoot(
+/** Scope the prompt to this root. Discover parked journals only when a caller needs them. */
+async function resolveSubagentIrcRoot(
 	inputs: SubagentPromptInputs,
 	sessionManager: SessionManager,
 	storage: SessionStorage | undefined,
 ): Promise<void> {
 	if (!inputs.ircEnabled) return;
 	const registry = AgentRegistry.global();
-	inputs.ircRoot.sessionFile = await ensurePersistedRoster(
+	inputs.ircRoot.sessionFile = await resolveRosterRoot(
 		registry,
 		sessionManager.getSessionFile() ??
 			registry.get(inputs.id)?.sessionFile ??
