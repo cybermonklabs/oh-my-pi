@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, onTestFinished, vi } from "bun:test";
 import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
@@ -136,12 +136,15 @@ describe("outer startup collaboration gate", () => {
 		const releaseCleanup = Promise.withResolvers<void>();
 		const startupFailure = new Error("initial replay failed");
 		const finished = new Error("finished observing startup");
+		let mode: InteractiveMode | undefined;
 		const renderInitialMessages = InteractiveMode.prototype.renderInitialMessages;
 		vi.spyOn(InteractiveMode.prototype, "renderInitialMessages").mockImplementation(async function (
 			this: InteractiveMode,
 			options,
 		) {
 			await renderInitialMessages.call(this, options);
+			// The cleanup below stops this mode even when the case times out before the race resolves.
+			mode = this;
 			enteredReplay.resolve(this);
 			await releaseReplay.promise;
 			if (result === "fails") throw startupFailure;
@@ -186,86 +189,10 @@ describe("outer startup collaboration gate", () => {
 			() => undefined,
 			error => error,
 		);
-		let mode: InteractiveMode | undefined;
 		let writer: CollabSocket | undefined;
-		try {
-			mode = await Promise.race([
-				enteredReplay.promise,
-				running.then(error => {
-					throw error ?? new Error("startup exited before replay");
-				}),
-			]);
-			await mode.collabController.idle();
-			const host = mode.collabHost;
-			if (!host) throw new Error("early startup room missing");
-			expect(await registry.listCollabHosts({ dir: testSession.tempDir })).toMatchObject([{ access: "control" }]);
-			const link = parseCollabLink(host.link);
-			if ("error" in link) throw new Error(link.error);
-			const welcomed = Promise.withResolvers<boolean>();
-			const asked = Promise.withResolvers<number>();
-			writer = new CollabSocket({ wsUrl: link.wsUrl, role: "guest", key: await importRoomKey(link.key) });
-			writer.onFrame = frame => {
-				if (frame.t === "welcome") welcomed.resolve(frame.readOnly === true);
-				if (frame.t === "error") outcome.resolve("refused");
-				if (frame.t === "ui-request") asked.resolve(frame.request.reqId);
-			};
-			const guest = writer;
-			guest.onOpen = () =>
-				guest.send({
-					t: "hello",
-					proto: COLLAB_PROTO,
-					name: "writer",
-					writeToken: link.writeToken ? Buffer.from(link.writeToken).toString("base64url") : undefined,
-				});
-			guest.connect();
-			expect(await welcomed.promise).toBe(false);
-			const mutations: CollabFrame[] = [
-				{ t: "prompt", text: "during replay" },
-				{ t: "abort" },
-				{ t: "agent-cmd", cmd: "chat", agentId: "startup-agent", text: "during replay" },
-			];
-			for (const frame of mutations) {
-				outcome = Promise.withResolvers<GuestOutcome>();
-				guest.send(frame);
-				expect(await outcome.promise).toBe("refused");
-			}
-			expect(prompt).not.toHaveBeenCalled();
-			expect(abort).not.toHaveBeenCalled();
-			expect(ensureLive).not.toHaveBeenCalled();
-			const answer = host.requestGuestUi({ kind: "select", title: "Startup question", options: ["Yes", "No"] });
-			if (!answer) throw new Error("startup dialog unavailable");
-			guest.send({ t: "ui-response", reqId: await asked.promise, value: "Yes" });
-			expect(await answer).toEqual({ kind: "answered", value: "Yes" });
-
-			if (result === "fails") {
-				const shutdown = mode.collabController.shutdown.bind(mode.collabController);
-				vi.spyOn(mode.collabController, "shutdown").mockImplementation(async reason => {
-					enteredCleanup.resolve();
-					await releaseCleanup.promise;
-					await shutdown(reason);
-				});
-			}
-			releaseReplay.resolve();
-			if (result === "fails") {
-				await enteredCleanup.promise;
-				outcome = Promise.withResolvers<GuestOutcome>();
-				guest.send({ t: "prompt", text: "during failure cleanup" });
-				expect(await outcome.promise).toBe("refused");
-				expect(prompt).not.toHaveBeenCalled();
-				releaseCleanup.resolve();
-				expect(await running).toBe(startupFailure);
-				expect(await registry.listCollabHosts({ dir: testSession.tempDir })).toEqual([]);
-			} else {
-				expect(await running).toBe(finished);
-				outcome = Promise.withResolvers<GuestOutcome>();
-				guest.send({ t: "prompt", text: "after startup" });
-				expect(await outcome.promise).toBe("prompt");
-				expect(prompt).toHaveBeenCalledWith(
-					expect.objectContaining({ content: "after startup", attribution: "user" }),
-					expect.objectContaining({ streamingBehavior: "steer" }),
-				);
-			}
-		} finally {
+		// Bun starts the next case while a timed-out one is still parked on an await, so a `finally` here would leave
+		// its live mode, mocks and settings to break every later case.
+		onTestFinished(async () => {
 			releaseReplay.resolve();
 			releaseCleanup.resolve();
 			await running;
@@ -282,6 +209,85 @@ describe("outer startup collaboration gate", () => {
 			project.removeSync();
 			resetSettingsForTest();
 			Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
+		});
+		mode = await Promise.race([
+			enteredReplay.promise,
+			running.then(error => {
+				throw error ?? new Error("startup exited before replay");
+			}),
+		]);
+		await mode.collabController.idle();
+		const host = mode.collabHost;
+		if (!host) throw new Error("early startup room missing");
+		expect(await registry.listCollabHosts({ dir: testSession.tempDir })).toMatchObject([{ access: "control" }]);
+		const link = parseCollabLink(host.link);
+		if ("error" in link) throw new Error(link.error);
+		const welcomed = Promise.withResolvers<boolean>();
+		const asked = Promise.withResolvers<number>();
+		const guest = (writer = new CollabSocket({
+			wsUrl: link.wsUrl,
+			role: "guest",
+			key: await importRoomKey(link.key),
+		}));
+		guest.onFrame = frame => {
+			if (frame.t === "welcome") welcomed.resolve(frame.readOnly === true);
+			if (frame.t === "error") outcome.resolve("refused");
+			if (frame.t === "ui-request") asked.resolve(frame.request.reqId);
+		};
+		guest.onOpen = () =>
+			guest.send({
+				t: "hello",
+				proto: COLLAB_PROTO,
+				name: "writer",
+				writeToken: link.writeToken ? Buffer.from(link.writeToken).toString("base64url") : undefined,
+			});
+		guest.connect();
+		expect(await welcomed.promise).toBe(false);
+		const mutations: CollabFrame[] = [
+			{ t: "prompt", text: "during replay" },
+			{ t: "abort" },
+			{ t: "agent-cmd", cmd: "chat", agentId: "startup-agent", text: "during replay" },
+		];
+		for (const frame of mutations) {
+			outcome = Promise.withResolvers<GuestOutcome>();
+			guest.send(frame);
+			expect(await outcome.promise).toBe("refused");
+		}
+		expect(prompt).not.toHaveBeenCalled();
+		expect(abort).not.toHaveBeenCalled();
+		expect(ensureLive).not.toHaveBeenCalled();
+		const answer = host.requestGuestUi({ kind: "select", title: "Startup question", options: ["Yes", "No"] });
+		if (!answer) throw new Error("startup dialog unavailable");
+		guest.send({ t: "ui-response", reqId: await asked.promise, value: "Yes" });
+		expect(await answer).toEqual({ kind: "answered", value: "Yes" });
+
+		if (result === "fails") {
+			const shutdown = mode.collabController.shutdown.bind(mode.collabController);
+			vi.spyOn(mode.collabController, "shutdown").mockImplementation(async reason => {
+				enteredCleanup.resolve();
+				await releaseCleanup.promise;
+				await shutdown(reason);
+			});
+		}
+		releaseReplay.resolve();
+		if (result === "fails") {
+			await enteredCleanup.promise;
+			outcome = Promise.withResolvers<GuestOutcome>();
+			guest.send({ t: "prompt", text: "during failure cleanup" });
+			expect(await outcome.promise).toBe("refused");
+			expect(prompt).not.toHaveBeenCalled();
+			releaseCleanup.resolve();
+			expect(await running).toBe(startupFailure);
+			expect(await registry.listCollabHosts({ dir: testSession.tempDir })).toEqual([]);
+		} else {
+			expect(await running).toBe(finished);
+			outcome = Promise.withResolvers<GuestOutcome>();
+			guest.send({ t: "prompt", text: "after startup" });
+			expect(await outcome.promise).toBe("prompt");
+			expect(prompt).toHaveBeenCalledWith(
+				expect.objectContaining({ content: "after startup", attribution: "user" }),
+				expect.objectContaining({ streamingBehavior: "steer" }),
+			);
 		}
 	});
 });
