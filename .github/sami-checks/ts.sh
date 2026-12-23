@@ -28,7 +28,7 @@ omp_timeout=${omp_timeout:-30}
 echo "TIMEOUT bun test --timeout=$((omp_timeout * 1000)) (OMP_TEST_TIMEOUT=$omp_timeout, the tree's ci.yml or its runner's default)"
 
 one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
-	local row=$1 unit=$2 dir=$3 bound=$4 safe log junit s rc secs try rj t got
+	local row=$1 unit=$2 dir=$3 bound=$4 safe log junit s rc rrc secs try rj t got
 	shift 4
 	safe=$(printf '%s' "$row-$unit" | tr -c 'A-Za-z0-9_.-' '_')
 	log=$SC/res/logs/$safe.log
@@ -46,9 +46,10 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 		[ "${#flaky[@]}" -gt 0 ] || break
 		rj=$SC/res/logs/$safe.retry$try.xml
 		bunrun "$dir" "$bound" "$rj" "$SC/res/logs/$safe.retry$try.log" "$@"
+		rrc=$?
 		left=()
 		for t in "${flaky[@]}"; do
-			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" "the unit again: bun test, its $# arguments")
+			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" "the unit again: bun test, its $# arguments" --exit "$rrc")
 			echo "RETRY $row $unit $t: try $try of 2 (the whole unit): $got"
 			[ "$got" = pass ] || left+=("$t")
 		done

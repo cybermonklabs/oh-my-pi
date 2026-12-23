@@ -2062,19 +2062,39 @@ mod fifo {
 		/// that reader. As root, which can give the FIFO to another user, or as
 		/// any user given such a FIFO (`sticky_fifo`), where
 		/// `fs.protected_fifos` is 1 or more and the plain open is refused;
-		/// elsewhere it checks nothing and says so.
+		/// where it is 0 it checks nothing and says so. Where the kernel has
+		/// no `/proc/sys/fs/protected_fifos` at all (gVisor, whose `/proc/sys/fs`
+		/// holds no such file and which has no such check), the probe records
+		/// that with what reading it gave (`ABSENT: ...`,
+		/// [`crate::testkit::absent::record`]), or prints it where nothing
+		/// records it; any other failure to read it fails the test.
 		#[cfg(target_os = "linux")]
 		#[test]
 		fn an_open_that_may_create_is_refused_in_a_sticky_directory_as_the_plain_open_is() {
 			use std::io::Read;
 
 			use crate::bash::{Fs, FsPoll};
-			let protected = fs::read_to_string("/proc/sys/fs/protected_fifos")
-				.ok()
-				.and_then(|value| value.trim().parse::<u32>().ok());
-			if protected.is_none_or(|value| value < 1) {
+			const PROTECTED: &str = "/proc/sys/fs/protected_fifos";
+			let protected = match fs::read_to_string(PROTECTED) {
+				Ok(value) => value
+					.trim()
+					.parse::<u32>()
+					.unwrap_or_else(|e| panic!("{PROTECTED} holds {value:?}: {e}")),
+				Err(e) if e.kind() == io::ErrorKind::NotFound => {
+					let line = format!("ABSENT: fs.protected_fifos: {PROTECTED}: {e}");
+					if !crate::testkit::absent::record(
+						"an_open_that_may_create_is_refused_in_a_sticky_directory_as_the_plain_open_is",
+						&line,
+					) {
+						eprintln!("{line}");
+					}
+					return;
+				},
+				Err(e) => panic!("the probe of fs.protected_fifos: reading {PROTECTED} failed: {e}"),
+			};
+			if protected < 1 {
 				eprintln!(
-					"UNKNOWN: fs.protected_fifos is {protected:?}, not 1 or more; nothing was checked"
+					"UNKNOWN: fs.protected_fifos is {protected}, not 1 or more; nothing was checked"
 				);
 				return;
 			}
