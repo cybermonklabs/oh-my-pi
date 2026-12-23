@@ -1829,10 +1829,20 @@ fn make_pathspec<'repo>(
 		.map_err(|err| Error::backend("git diff pathspec", err))
 }
 
+/// Anchors each path at the top of the repository: `files` are
+/// repository-relative, and gix would resolve them against the process's
+/// directory. A pattern with its own magic, or an empty one that gix refuses,
+/// stays as the caller wrote it.
 fn bstring_patterns(files: &[String]) -> Vec<BString> {
 	files
 		.iter()
-		.map(|path| BString::from(path.as_bytes()))
+		.map(|path| {
+			if path.is_empty() || path.starts_with(':') {
+				BString::from(path.as_bytes())
+			} else {
+				BString::from([":/", path.as_str()].concat())
+			}
+		})
 		.collect()
 }
 
