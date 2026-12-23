@@ -10,6 +10,7 @@
 
 ### Added
 
+- Added `resetSamplingProfilerForTest()` to `@oh-my-pi/pi-tui/diag/loop-sampler`: call it from your `bun test` preload so that, on Linux under `--isolate`, a test file that ends with a TUI host still started no longer keeps every later test file in memory. Elsewhere it leaves the profiler alone, so a profile you asked for with `--cpu-prof` is kept ([#24057](https://github.com/can1357/oh-my-pi/pull/24057) by [@sjawhar](https://github.com/sjawhar)).
 - Configured terminal frame intervals now also limit clock-driven repaints, including after live interval increases, so accessibility modes can cap every scheduled repaint ([#8336](https://github.com/can1357/oh-my-pi/issues/8336)).
 - Added `renderMarkdownHead` and `MarkdownHead` to `text/markdown`, which render only the leading rows of a Markdown document and report whether it was cut ([#13840](https://github.com/can1357/oh-my-pi/pull/13840) by [@sjawhar](https://github.com/sjawhar)).
 - `Host.renew()`: the main region shows another document from the next frame on, so Tern starts the view at its end instead of keeping the old reading position on the nodes that replaced the old ones.
