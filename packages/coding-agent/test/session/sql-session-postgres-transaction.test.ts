@@ -1927,7 +1927,7 @@ type MethodKeys<T> = {
  */
 type Operation =
 	| Exclude<MethodKeys<SessionStorageBackend>, "claimsPath" | "loadIndexAndFindPathsById" | "readFullCapped">
-	| MethodKeys<SessionBlobTier>
+	| Exclude<MethodKeys<SessionBlobTier>, "readToFile"> // The direct SQL tier only implements the buffered read.
 	| "claim"
 	| "acquire"
 	| "heartbeat"

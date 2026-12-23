@@ -57,6 +57,19 @@ export interface BlobPutResult {
 	get ref(): string;
 }
 
+function blobPutResult(dir: string, hash: string, extension?: string): BlobPutResult {
+	const blobPath = path.join(dir, hash);
+	const ext = normalizeBlobExtension(extension);
+	return {
+		hash,
+		path: blobPath,
+		displayPath: ext ? `${blobPath}.${ext}` : blobPath,
+		get ref() {
+			return `${BLOB_PREFIX}${hash}`;
+		},
+	};
+}
+
 /**
  * Content-addressed blob store for externalizing large binary data (images) from session JSONL files.
  *
@@ -127,10 +140,11 @@ function writeFileAtomicSync(target: string, data: Buffer): void {
 	}
 }
 
-async function writeFileAtomic(target: string, data: Buffer): Promise<void> {
+async function writeFileAtomic(target: string, data: Buffer | string, size: number): Promise<void> {
 	const tempPath = blobStagingPath(target);
 	try {
-		await Bun.write(tempPath, data);
+		if (typeof data === "string") await fsp.copyFile(data, tempPath);
+		else await Bun.write(tempPath, data);
 		await fsp.rename(tempPath, target);
 	} catch (err) {
 		try {
@@ -138,14 +152,15 @@ async function writeFileAtomic(target: string, data: Buffer): Promise<void> {
 		} catch {
 			// Never staged, or already renamed away.
 		}
-		if (await hasCompleteFile(target, data.length)) return;
+		if (await hasCompleteFile(target, size)) return;
 		throw err;
 	}
 }
 
-async function ensureDisplayPath(blobPath: string, displayPath: string, data: Buffer): Promise<void> {
+async function ensureDisplayPath(blobPath: string, displayPath: string, data: Buffer | number): Promise<void> {
 	if (displayPath === blobPath) return;
-	if (await hasCompleteFile(displayPath, data.length)) return;
+	const size = typeof data === "number" ? data : data.length;
+	if (await hasCompleteFile(displayPath, size)) return;
 	try {
 		await fsp.link(blobPath, displayPath);
 		return;
@@ -159,7 +174,7 @@ async function ensureDisplayPath(blobPath: string, displayPath: string, data: Bu
 			});
 		}
 	}
-	await writeFileAtomic(displayPath, data);
+	await writeFileAtomic(displayPath, typeof data === "number" ? blobPath : data, size);
 }
 
 function ensureDisplayPathSync(blobPath: string, displayPath: string, data: Buffer): void {
@@ -201,6 +216,8 @@ export interface SessionBlobTier {
 	 * blob to `visit` before the next batch is read.
 	 */
 	read(hashes: readonly string[], visit: (hash: string, data: Buffer) => Promise<void>): Promise<void>;
+	/** Write one blob to the caller's staging path without buffering it whole. Return the byte count. */
+	readToFile?(hash: string, destination: string): Promise<number>;
 	/**
 	 * Rewrite each of `hashes`' rows whose bytes do not hash to its key, from
 	 * `local`'s bytes when they do; answers how many it rewrote.
@@ -261,17 +278,8 @@ export class BlobStore {
 	 */
 	async put(data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> {
 		const hash = blobHash(data, options?.hash);
-		const blobPath = path.join(this.dir, hash);
-		const extension = normalizeBlobExtension(options?.extension);
-		const displayPath = extension ? `${blobPath}.${extension}` : blobPath;
-		const result = {
-			hash,
-			path: blobPath,
-			displayPath,
-			get ref() {
-				return `${BLOB_PREFIX}${hash}`;
-			},
-		};
+		const result = blobPutResult(this.dir, hash, options?.extension);
+		const { path: blobPath, displayPath } = result;
 
 		// Content-addressed: a same-length file already holds these bytes. A
 		// shorter one is a torn write and is rewritten.
@@ -282,9 +290,34 @@ export class BlobStore {
 			if (!isEnoent(err)) throw err;
 		}
 		if (!stored || stored.size !== data.length || !(await touchReusedBlob(blobPath, stored.mtimeMs))) {
-			await writeFileAtomic(blobPath, data);
+			await writeFileAtomic(blobPath, data, data.length);
 		}
 		await ensureDisplayPath(blobPath, displayPath, data);
+		return result;
+	}
+
+	/** Verify and move a caller-owned staging file on the blob store's filesystem. */
+	async putFile(source: string, options: { hash: string; extension?: string }): Promise<BlobPutResult> {
+		const { hash, extension } = options;
+		if (!BLOB_HASH_RE.test(hash)) throw new Error("Invalid session blob hash");
+		const digest = new Bun.SHA256();
+		const buffer = Buffer.allocUnsafe(1024 * 1024);
+		let size = 0;
+		const file = await fsp.open(source, "r");
+		try {
+			for (;;) {
+				const { bytesRead } = await file.read(buffer);
+				if (bytesRead === 0) break;
+				digest.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+				size += bytesRead;
+			}
+		} finally {
+			await file.close();
+		}
+		if (digest.digest("hex") !== hash) throw new Error(`Session blob does not hash to ${hash}`);
+		const result = blobPutResult(this.dir, hash, extension);
+		await fsp.rename(source, result.path);
+		await ensureDisplayPath(result.path, result.displayPath, size);
 		return result;
 	}
 
@@ -295,17 +328,8 @@ export class BlobStore {
 	 */
 	putSync(data: Buffer, options?: BlobPutOptions): BlobPutResult {
 		const hash = blobHash(data, options?.hash);
-		const blobPath = path.join(this.dir, hash);
-		const extension = normalizeBlobExtension(options?.extension);
-		const displayPath = extension ? `${blobPath}.${extension}` : blobPath;
-		const result = {
-			hash,
-			path: blobPath,
-			displayPath,
-			get ref() {
-				return `${BLOB_PREFIX}${hash}`;
-			},
-		};
+		const result = blobPutResult(this.dir, hash, options?.extension);
+		const { path: blobPath, displayPath } = result;
 		const stored = fs.statSync(blobPath, { throwIfNoEntry: false });
 		if (!stored || stored.size !== data.length || !touchReusedBlobSync(blobPath, stored.mtimeMs)) {
 			try {

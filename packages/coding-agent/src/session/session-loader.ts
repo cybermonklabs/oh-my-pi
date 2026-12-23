@@ -29,6 +29,7 @@ import {
 import { isArchivedSessionPath } from "./session-archive";
 import {
 	BlobStore,
+	blobStagingPath,
 	isBlobRef,
 	lazyImageDataSync,
 	parseBlobRef,
@@ -2135,15 +2136,38 @@ async function restoreTierBlobs(
 		}
 		// A row whose bytes do not hash to its key is rewritten from this machine's bytes, when they hash to it.
 		if (writeBack && heldHere.length > 0) await tier.repair(heldHere, hash => blobStore.get(hash));
-		await tier.read(missing, async (hash, data) => {
-			if (new Bun.SHA256().update(data).digest("hex") !== hash) {
-				logger.warn("A session blob in the session database does not hash to its key; left missing", { hash });
-				return;
+		if (tier.readToFile) {
+			if (missing.length > 0) await fs.mkdir(blobStore.dir, { recursive: true });
+			for (const hash of missing) {
+				const temporary = blobStagingPath(blobStore.blobPath(hash));
+				try {
+					const bytes = await tier.readToFile(hash, temporary);
+					await blobStore.putFile(temporary, {
+						hash,
+						extension: blobExtensionForImageMimeType(mimeTypes.get(hash)),
+					});
+					restored = true;
+					logger.info("Restored a session blob from the session database", { hash, bytes });
+				} catch (error) {
+					logger.warn("Restoring a session blob from the session database failed", {
+						hash,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				} finally {
+					await fs.rm(temporary, { force: true });
+				}
 			}
-			await blobStore.put(data, { hash, extension: blobExtensionForImageMimeType(mimeTypes.get(hash)) });
-			restored = true;
-			logger.info("Restored a session blob from the session database", { hash, bytes: data.byteLength });
-		});
+		} else {
+			await tier.read(missing, async (hash, data) => {
+				if (new Bun.SHA256().update(data).digest("hex") !== hash) {
+					logger.warn("A session blob in the session database does not hash to its key; left missing", { hash });
+					return;
+				}
+				await blobStore.put(data, { hash, extension: blobExtensionForImageMimeType(mimeTypes.get(hash)) });
+				restored = true;
+				logger.info("Restored a session blob from the session database", { hash, bytes: data.byteLength });
+			});
+		}
 	} catch (error) {
 		logger.warn("Reading missing session blobs from the session database failed", {
 			blobs: mimeTypes.size,
