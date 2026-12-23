@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, AgentBusyError, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { ToolChoice } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { createAssistantMessage, createUserMessage as user } from "./helpers";
 
@@ -65,10 +66,9 @@ function contextPreparation(agent: Agent): string[][] {
 	return prepared;
 }
 
-/** A run whose first response queues a `follow-up`, which the run's follow-up poll dequeues for the second model call;
+/** A run whose first response queues `followUp`, which the run's follow-up poll dequeues for the second model call;
  *  that call then waits, in a before-model-call hook or in the provider, until `release()`. */
-function heldFollowUpRun(hold: "hook" | "provider" = "hook") {
-	const followUp = user("follow-up");
+function heldFollowUpRun(hold: "hook" | "provider" = "hook", followUp = user("follow-up")) {
 	const reached = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const wait = async () => {
@@ -857,6 +857,158 @@ describe("queued message preparation", () => {
 		expect(userTexts(agent.state.messages)).toEqual(["first"]);
 		expect(agent.hasQueuedMessages()).toBe(false);
 	});
+
+	it("a replacement that takes back a sent message queued again keeps its earlier occurrence", async () => {
+		const first = user("first");
+		const { mock, agent, reached, release } = heldFollowUpRun("hook", first);
+		const ends: AgentMessage[][] = [];
+		agent.subscribe(event => {
+			if (event.type === "agent_end") ends.push(event.messages);
+		});
+
+		const running = agent.prompt(first);
+		await reached;
+		agent.replaceQueues([], [user("later")]);
+		release();
+		await running;
+
+		expect({ sent: sent(mock), ended: userTexts(ends[0]!) }).toEqual({
+			sent: [["first"], ["first", "later"]],
+			ended: ["first", "later"],
+		});
+	});
+
+	it("a hook that replaces and then throws records the error turn's accepted input without the taken-back follow-up", async () => {
+		const { mock, agent, reached, release } = heldFollowUpRun();
+		let asides = [user("aside")];
+		agent.setAsideMessageProvider(boundary => {
+			if (boundary !== "stop") return [];
+			const taken = asides;
+			asides = [];
+			return taken;
+		});
+		let hookCalls = 0;
+		agent.addBeforeModelCallHook(() => {
+			if (++hookCalls === 2) throw new Error("hook failed");
+		});
+
+		const running = agent.prompt("first");
+		await reached;
+		agent.clearFollowUpQueue();
+		release();
+		await running;
+		const recorded = userTexts(agent.state.messages);
+		await agent.prompt("next");
+
+		expect({ recorded, next: sent(mock).at(-1) }).toEqual({
+			recorded: ["first", "aside"],
+			next: ["first", "aside", "next"],
+		});
+	});
+
+	it("the request after a turn a replacement left empty carries the tool choice that turn claimed", async () => {
+		const parameters = type({});
+		const tool: AgentTool<typeof parameters> = {
+			name: "work",
+			label: "Work",
+			description: "Does work",
+			parameters,
+			async execute() {
+				return { content: [{ type: "text", text: "worked" }], details: {} };
+			},
+		};
+		const choice: ToolChoice = { type: "function", name: "work" };
+		let queuedChoice: ToolChoice | undefined;
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			handler: async () => {
+				const call = mock.calls.length;
+				if (call === 1) {
+					agent.followUp(user("follow-up"));
+					queuedChoice = choice;
+				}
+				return { content: [`answer ${call}`] };
+			},
+		});
+		const agent = new Agent({
+			streamFn: mock.stream,
+			initialState: { model: mock.model, tools: [tool] },
+			getToolChoice: () => {
+				const next = queuedChoice;
+				queuedChoice = undefined;
+				return next;
+			},
+		});
+		let modelCalls = 0;
+		agent.addBeforeModelCallHook(async () => {
+			if (++modelCalls !== 2) return;
+			reached.resolve();
+			await release.promise;
+		});
+
+		const running = agent.prompt("first");
+		await reached.promise;
+		agent.replaceQueues([], [user("later")]);
+		release.resolve();
+		await running;
+
+		expect(mock.calls.map(call => [userTexts(call.context.messages), call.options?.toolChoice])).toEqual([
+			[["first"], undefined],
+			[["first", "later"], choice],
+		]);
+	});
+
+	it("the request after a turn a replacement left empty carries the reminder that turn added, recorded once", async () => {
+		const reminder = user("reminder");
+		let armed = false;
+		let satisfied = false;
+		const parameters = type({});
+		const tool: AgentTool<typeof parameters> = {
+			name: "work",
+			label: "Work",
+			description: "Does work",
+			parameters,
+			async execute() {
+				satisfied = true;
+				return { content: [{ type: "text", text: "worked" }], details: {} };
+			},
+		};
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			handler: async () => {
+				const call = mock.calls.length;
+				if (call === 1) {
+					agent.followUp(user("follow-up"));
+					armed = true;
+				}
+				if (call === 2) return { content: [{ type: "toolCall", id: "work-1", name: "work", arguments: {} }] };
+				return { content: [`answer ${call}`] };
+			},
+		});
+		const agent = new Agent({
+			streamFn: mock.stream,
+			initialState: { model: mock.model, tools: [tool] },
+			getToolChoice: () =>
+				armed && !satisfied ? { soft: true, id: "work needed", toolName: "work", reminder: [reminder] } : undefined,
+		});
+		let modelCalls = 0;
+		agent.addBeforeModelCallHook(async () => {
+			if (++modelCalls !== 2) return;
+			reached.resolve();
+			await release.promise;
+		});
+
+		const running = agent.prompt("first");
+		await reached.promise;
+		agent.replaceQueues([], [user("later")]);
+		release.resolve();
+		await running;
+
+		expect(sent(mock)).toEqual([["first"], ["first", "later", "reminder"], ["first", "later", "reminder"]]);
+		expect(occurrences(agent, reminder)).toBe(1);
+	});
 });
 
 describe("queued message gate", () => {
@@ -926,5 +1078,33 @@ describe("queued message gate", () => {
 		await expect(running).rejects.toThrow("Cannot continue");
 		expect(released).toEqual([[first]]);
 		expect(mock.calls).toHaveLength(0);
+	});
+
+	it.each<{ name: string; hold: "hook" | "provider"; released: string[][]; sent: string[][] }>([
+		{
+			name: "releases the claim of a follow-up a replacement takes back during a before-model-call hook, not of its context",
+			hold: "hook",
+			released: [["follow-up"]],
+			sent: [["first"]],
+		},
+		{
+			name: "keeps the claim of a follow-up a replacement after the request was written leaves in its request",
+			hold: "provider",
+			released: [],
+			sent: [["first"], ["first", "follow-up", "context"]],
+		},
+	])("$name", async ({ hold, released, sent: requests }) => {
+		const { mock, agent, reached, release } = heldFollowUpRun(hold);
+		const releases: string[][] = [];
+		agent.queuedMessageGate = { claim: () => [], release: messages => releases.push(userTexts(messages)) };
+		agent.prepareQueuedMessages = () => ({ commit: () => [user("context")] });
+
+		const running = agent.prompt("first");
+		await reached;
+		agent.replaceQueues([], []);
+		release();
+		await running;
+
+		expect({ released: releases, sent: sent(mock) }).toEqual({ released, sent: requests });
 	});
 });

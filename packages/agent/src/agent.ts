@@ -456,10 +456,11 @@ export class Agent {
 	}>();
 	/** Messages {@link withdrawUndeliveredQueuedMessages} took back, keyed to the run that must not record them. */
 	#withdrawnMessages = new WeakMap<AgentMessage, AbortController>();
-	/** Dequeued input a full queue replacement took back before its request went out, keyed to the run whose
-	 *  request must leave it out. Only the loop's check after the before-model-call hooks reads it, so a request
-	 *  already past that check keeps its input and the transcript records it. */
-	#replacedMessages = new WeakMap<AgentMessage, AbortController>();
+	/** Dequeued input a full queue replacement cancelled, keyed to the run that took it; `queued` marks the dequeued
+	 *  originals, which hold queue claims, apart from their prepared context. The loop takes it back only when its
+	 *  request stops before the model call (after the before-model-call hooks, on an abort, on a failure there); a
+	 *  request that goes out keeps it, and the transcript records it. */
+	#replacedMessages = new WeakMap<AgentMessage, { controller: AbortController; queued: boolean }>();
 	#steeringWaiters = new Set<() => void>();
 	#queuedMessageGrouping?: (previous: AgentMessage, next: AgentMessage) => boolean;
 
@@ -1323,16 +1324,34 @@ export class Agent {
 		this.#queuedMessageDeliveries.add({ queue, controller, messages, next: 0, additional });
 	}
 
+	/** Input the loop takes back leaves delivery undelivered, so its queue claims go now, not at the replacement. */
+	#takeReplacedMessages(messages: readonly AgentMessage[], controller: AbortController): AgentMessage[] | undefined {
+		let taken: AgentMessage[] | undefined;
+		let released: AgentMessage[] | undefined;
+		for (const message of messages) {
+			const mark = this.#replacedMessages.get(message);
+			if (mark?.controller !== controller) continue;
+			(taken ??= []).push(message);
+			if (mark.queued) (released ??= []).push(message);
+		}
+		if (!taken) return undefined;
+		for (const message of taken) this.#replacedMessages.delete(message);
+		if (released) this.queuedMessageGate?.release(released);
+		return taken;
+	}
+
 	#cancelQueuedMessagePreparation(queue: QueuedMessageQueue, restore = false, scope: "all" | "pending" = "all"): void {
 		if (!restore && scope === "all") {
 			for (const delivery of this.#queuedMessageDeliveries) {
 				if (delivery.queue !== queue) continue;
 				this.#queuedMessageDeliveries.delete(delivery);
 				if (!delivery.controller) continue;
+				const original = { controller: delivery.controller, queued: true };
 				for (let i = delivery.next; i < delivery.messages.length; i++) {
-					this.#replacedMessages.set(delivery.messages[i], delivery.controller);
+					this.#replacedMessages.set(delivery.messages[i], original);
 				}
-				for (const message of delivery.additional) this.#replacedMessages.set(message, delivery.controller);
+				const context = { controller: delivery.controller, queued: false };
+				for (const message of delivery.additional) this.#replacedMessages.set(message, context);
 			}
 		}
 		const claim = this.#queuedMessageClaims[queue];
@@ -2460,7 +2479,7 @@ export class Agent {
 				return this.#dequeueAfterHooks("steering", signal ?? loopSignal);
 			},
 			isUndeliveredQueuedMessage: message => this.#isUndeliveredQueuedMessage(message),
-			isReplacedQueuedMessage: message => this.#replacedMessages.get(message) === loopAbortController,
+			takeReplacedQueuedMessages: messages => this.#takeReplacedMessages(messages, loopAbortController),
 			hasSteeringMessages: () =>
 				steeringQueueState(
 					this.#steeringQueue,

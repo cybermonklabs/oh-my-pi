@@ -1436,23 +1436,42 @@ async function runLoopBody(
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
 	let liveAccepted: AgentMessage[] = [];
 	let liveDeferred: AgentMessage[] = [];
+	// Each dropped message leaves the request once, from the end: the turn added its own copy last, and an earlier
+	// occurrence of the same object is history the model already saw.
+	const dropFromRequest = (dropped: readonly AgentMessage[]): void => {
+		for (const message of dropped) {
+			for (const list of [currentContext.messages, newMessages]) {
+				const index = list.lastIndexOf(message);
+				if (index >= 0) list.splice(index, 1);
+			}
+		}
+	};
+	/** Leaves the input a queue replacement took back out of `turnMessages` and the request; true when there was any. */
+	const takeBackReplaced = (turnMessages: AgentMessage[]): boolean => {
+		const taken = config.takeReplacedQueuedMessages?.(turnMessages);
+		if (!taken) return false;
+		for (const message of taken) {
+			const index = turnMessages.lastIndexOf(message);
+			if (index >= 0) turnMessages.splice(index, 1);
+		}
+		dropFromRequest(taken);
+		return true;
+	};
 	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
 		preparation?.end("aborted", messages.length);
-		const undelivered = new Set(
-			messages.filter(
-				message => config.isUndeliveredQueuedMessage?.(message) || config.isReplacedQueuedMessage?.(message),
-			),
-		);
+		const undelivered = new Set(messages.filter(message => config.isUndeliveredQueuedMessage?.(message)));
 		for (const list of [currentContext.messages, newMessages]) {
 			for (let i = list.length - 1; i >= 0; i--) {
 				if (undelivered.has(list[i])) list.splice(i, 1);
 			}
 		}
+		const replaced = config.takeReplacedQueuedMessages?.(messages);
+		if (replaced) dropFromRequest(replaced);
 		if (!turnOpen) stream.push({ type: "turn_start" });
 		emitInputMessages(
 			stream,
-			messages.filter(message => !undelivered.has(message)),
+			messages.filter(message => !undelivered.has(message) && !replaced?.includes(message)),
 		);
 		const aborted = emitAbortedAssistantMessage(null, false, new Set(), currentContext, config, stream, signal);
 		newMessages.push(aborted);
@@ -1640,6 +1659,7 @@ async function runLoopBody(
 					prep.laps.lap("beforeModelCallMs");
 				} catch (error) {
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+					takeBackReplaced(turnMessages);
 					prep.end("failed", turnMessages.length);
 					if (!turnOpen) {
 						stream.push({ type: "turn_start" });
@@ -1652,37 +1672,24 @@ async function runLoopBody(
 				if (config.beforeModelCall && signal?.aborted) {
 					gateResult = { stop: true };
 				}
-				const replaced = config.isReplacedQueuedMessage;
-				if (replaced && turnMessages.some(replaced)) {
-					const takenBack = new Set(turnMessages.filter(replaced));
-					for (const list of [currentContext.messages, newMessages, turnMessages]) {
-						for (let i = list.length - 1; i >= 0; i--) {
-							if (takenBack.has(list[i])) list.splice(i, 1);
-						}
-					}
-					if (!gateResult?.stop) {
-						prep.end("stopped", 0);
-						if (answersContext || turnMessages.some(message => !turnReminders.includes(message))) {
-							// The hooks, the request and the gate run again for what is left, in the same turn.
-							messagesToEmit = turnMessages;
-							hasMoreToolCalls = true;
-							continue;
-						}
-						// Only what the directive added is left: undo it, so the next request resolves it afresh, and
-						// look for queued input as the end of the run does, which delivers what the replacement queued.
-						for (const list of [currentContext.messages, newMessages]) {
-							for (let i = list.length - 1; i >= 0; i--) {
-								if (turnMessages.includes(list[i])) list.splice(i, 1);
-							}
-						}
-						softRequirementState.id = softStateBeforeTurn.id;
-						softRequirementState.forcedToolChoice = softStateBeforeTurn.forcedToolChoice;
-						softRequirementState.escalations = softStateBeforeTurn.escalations;
-						directiveResolvedForTurn = false;
-						config.onToolChoiceRejected?.();
-						hasMoreToolCalls = false;
+				if (takeBackReplaced(turnMessages) && !gateResult?.stop) {
+					prep.end("stopped", 0);
+					if (answersContext || turnMessages.some(message => !turnReminders.includes(message))) {
+						// The hooks, the request and the gate run again for what is left, in the same turn.
+						messagesToEmit = turnMessages;
+						hasMoreToolCalls = true;
 						continue;
 					}
+					// Only what the directive added is left: undo it, so the next request resolves it afresh, and
+					// look for queued input as the end of the run does, which delivers what the replacement queued.
+					dropFromRequest(turnMessages);
+					softRequirementState.id = softStateBeforeTurn.id;
+					softRequirementState.forcedToolChoice = softStateBeforeTurn.forcedToolChoice;
+					softRequirementState.escalations = softStateBeforeTurn.escalations;
+					directiveResolvedForTurn = false;
+					config.onToolChoiceRejected?.();
+					hasMoreToolCalls = false;
+					continue;
 				}
 				if (gateResult?.stop) {
 					prep.end(signal?.aborted ? "aborted" : "stopped", turnMessages.length);
