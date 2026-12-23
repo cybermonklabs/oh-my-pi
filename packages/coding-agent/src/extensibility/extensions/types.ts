@@ -941,6 +941,11 @@ export interface WithdrawQueuedResult {
 	readonly taken: readonly string[];
 }
 
+/**
+ * Work that keeps a session busy. The session that owns the async job manager (the top-level session) counts the
+ * running jobs (`backgroundJobs`) and pending job-result deliveries (part of `turnRunning`) of every agent on that
+ * manager, its subagents' included; any other session counts only its own.
+ */
 export interface PendingWork {
 	turnRunning: boolean;
 	backgroundJobs: number;
@@ -963,7 +968,7 @@ export interface ExtensionContext {
 	 * does. Returns false when this session owns no running job by that id, or no session owns the context.
 	 */
 	cancelAsyncJob(id: string): boolean;
-	/** Live work and the next managed timer deadline (ISO 8601), if any. */
+	/** Live work and the next managed timer deadline (ISO 8601), if any; {@link PendingWork} says whose jobs count. */
 	pendingWork(): PendingWork;
 	/** Compact the session context (interactive mode shows UI). */
 	compact(instructionsOrOptions?: string | CompactOptions): Promise<void>;

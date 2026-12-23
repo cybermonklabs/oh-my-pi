@@ -5782,10 +5782,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#admittedSubmissionCount > 0;
 	}
 
-	/** What an extension's `ctx.pendingWork()` reads: live work of this session and its next managed timer deadline. */
+	/**
+	 * What an extension's `ctx.pendingWork()` reads: live work and the next managed timer deadline. The session that
+	 * owns the job manager counts every agent's jobs and pending deliveries in it; any other session counts its own,
+	 * or the whole manager's when it has no agent id.
+	 */
 	pendingWork(): PendingWork {
 		const manager = this.#asyncJobManager;
-		const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
+		// Subagents share the owner's manager, and one can read idle while its job runs (its delivery or turns
+		// suppressed): only the owner's count keeps such a job from looking like no work.
+		const ownerFilter = this.#ownedAsyncJobManager || !this.#agentId ? undefined : { ownerId: this.#agentId };
 		return {
 			turnRunning:
 				this.isStreaming ||

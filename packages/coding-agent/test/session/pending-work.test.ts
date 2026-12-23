@@ -78,3 +78,92 @@ it("reports a running background job and the earliest live scheduled wake to an 
 		dir.removeSync();
 	}
 });
+
+it("reports every agent's work from the session that owns the job manager, and a subagent's own work", async () => {
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Fixture model not found");
+	const dir = TempDir.createSync("@pi-pending-work-");
+	const auth = await AuthStorage.create(dir.join("auth.db"));
+	const modelRegistry = new ModelRegistry(auth);
+	const sessionManager = SessionManager.inMemory(dir.path());
+	const runner = new ExtensionRunner([], new ExtensionRuntime(), dir.path(), sessionManager, modelRegistry);
+	const jobs = new AsyncJobManager({});
+	const main = new AgentSession({
+		agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+		sessionManager,
+		modelRegistry,
+		settings: Settings.isolated(),
+		extensionRunner: runner,
+		ownedAsyncJobManager: jobs,
+		agentId: "Main",
+	});
+	const child = new AgentSession({
+		agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+		sessionManager: SessionManager.inMemory(dir.path()),
+		modelRegistry,
+		settings: Settings.isolated(),
+		asyncJobManager: jobs,
+		agentId: "Child",
+		agentKind: "sub",
+	});
+	const childStarted = Promise.withResolvers<void>();
+	const childFinish = Promise.withResolvers<string>();
+	const mainStarted = Promise.withResolvers<void>();
+	const mainFinish = Promise.withResolvers<string>();
+	const deliveryStarted = Promise.withResolvers<void>();
+	const acknowledge = Promise.withResolvers<void>();
+	jobs.registerDeliverySink("Child", async () => {
+		deliveryStarted.resolve();
+		await acknowledge.promise;
+	});
+	try {
+		const ctx = runner.createContext();
+		const childJob = jobs.register(
+			"bash",
+			"child job",
+			async () => {
+				childStarted.resolve();
+				return childFinish.promise;
+			},
+			{ ownerId: "Child" },
+		);
+		await childStarted.promise;
+		// A `wait` or workpool turn watching the job suppresses its delivery: the child has nothing to wake it.
+		jobs.watchJobs([childJob]);
+		expect(ctx.pendingWork()).toEqual({ turnRunning: false, backgroundJobs: 1, earliestWakeup: null });
+		const mainJob = jobs.register(
+			"bash",
+			"main job",
+			async () => {
+				mainStarted.resolve();
+				return mainFinish.promise;
+			},
+			{ ownerId: "Main" },
+		);
+		await mainStarted.promise;
+		expect(ctx.pendingWork().backgroundJobs).toBe(2);
+		expect(child.pendingWork()).toEqual({ turnRunning: false, backgroundJobs: 1, earliestWakeup: null });
+		jobs.unwatchJobs([childJob]);
+		childFinish.resolve("done");
+		await jobs.getJob(childJob)?.promise;
+		await deliveryStarted.promise;
+		expect(ctx.pendingWork()).toEqual({ turnRunning: true, backgroundJobs: 1, earliestWakeup: null });
+		expect(child.pendingWork()).toEqual({ turnRunning: true, backgroundJobs: 0, earliestWakeup: null });
+		acknowledge.resolve();
+		expect(await jobs.drainDeliveries()).toBe(true);
+		// Cancelled, the job settles without a delivery to the main session.
+		expect(jobs.cancel(mainJob)).toBe(true);
+		mainFinish.resolve("done");
+		await jobs.getJob(mainJob)?.promise;
+		expect(ctx.pendingWork()).toEqual({ turnRunning: false, backgroundJobs: 0, earliestWakeup: null });
+	} finally {
+		childFinish.resolve("done");
+		mainFinish.resolve("done");
+		acknowledge.resolve();
+		await child.dispose();
+		await main.dispose();
+		await jobs.dispose({ timeoutMs: 1000 });
+		auth.close();
+		dir.removeSync();
+	}
+});

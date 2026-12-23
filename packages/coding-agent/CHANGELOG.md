@@ -29,7 +29,7 @@
 
 ### Added
 
-- Extensions can read the session's turn, background job count, and next managed timer deadline with `ctx.pendingWork()`.
+- Extensions can read the session's turn, background job count, and next managed timer deadline with `ctx.pendingWork()`. The top-level session, which owns the async job manager, counts every agent's running jobs and pending job results, its subagents' included; a subagent's session counts only its own.
 - Print events, TTSR checks, extension rewrites, ACP approval comparisons and HTML exports handle deeply nested tool arguments.
 - Persistence rebuilds retain the first value read from each getter, including reentrant writes, and preserve encrypted compaction items only in provider replay slots.
 - Side-question history keeps Date and Map values alongside deeply nested JSON.
