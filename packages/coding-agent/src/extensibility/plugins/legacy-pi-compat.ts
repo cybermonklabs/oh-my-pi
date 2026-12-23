@@ -5747,7 +5747,7 @@ function requireOwned(
 	const loadKey = (key: string): unknown => {
 		const { sourcePath, rank } = splitLoadKey(key);
 		const owner = rank === null ? undefined : legacyPiLoads.get(rank);
-		if (!owner?.graph.commonJs.has(sourcePath)) return requireUnderKeyOf(key, sourcePath);
+		if (!owner?.graph.commonJs.has(sourcePath)) return requireUnderKeyOf(key, sourcePath, owner);
 		const moduleExports = evaluateGraphCommonJs(sourcePath, owner);
 		// An owned require reaches no load table, so it publishes the record
 		// itself, and bun:loader's `requireWithOwner` keeps that module there.
@@ -5770,12 +5770,21 @@ function requireOwned(
  * key's ES record when it exists; a `Module._extensions` handler that user code
  * assigned is called on a record of the key, unless that ES record exists,
  * since Bun's `require` returns it before it reads the extension registry.
+ * Where Bun's loader would compile an ES graph file of `owner` as CommonJS, the
+ * require makes the load's ES record from {@link esModuleAnswer}'s text, which
+ * `requireUnderKey` serves as one ES record, as `table.load` answers it.
  */
-function requireUnderKeyOf(key: string, sourcePath: string): unknown {
+function requireUnderKeyOf(key: string, sourcePath: string, owner: LegacyPiLoad | undefined): unknown {
 	const loader = bunLoader();
 	const step = loader.requireStep(sourcePath);
 	if ("decision" in step) return loader.requireUnderKey(key, { decision: step.decision });
-	if ("loader" in step) return loader.requireUnderKey(key, { loader: step.loader });
+	if ("loader" in step) {
+		const answer =
+			owner?.esForRequire.has(sourcePath) && !isEsModuleRecord(bunRequireCacheOf()[key])
+				? esModuleAnswer(sourcePath, pendingGraphSources.get(key))
+				: null;
+		return loader.requireUnderKey(key, answer ? { decision: answer } : { loader: step.loader });
+	}
 	if (isEsModuleRecord(bunRequireCacheOf()[key]))
 		return loader.requireUnderKey(key, { loader: getLoader(sourcePath) });
 	const record = loader.makeModuleRecord(key, null);
@@ -6153,6 +6162,8 @@ interface LegacyPiLoad {
 	readonly mode: "default" | "memo";
 	readonly taggedModules: ReadonlySet<string>;
 	readonly graph: GraphFiles;
+	/** The ES graph files whose own kind for a `require` is CommonJS ({@link esModuleAnswer}). */
+	readonly esForRequire: ReadonlySet<string>;
 	readonly commonJs: CommonJsContext;
 	/** A key under the load's own query, by which an owned `require` names its load to Bun ({@link requireOwned}). */
 	readonly ownerKey: string;
@@ -6387,9 +6398,11 @@ function unownedRequireAnswer(target: string): Resolved | null {
 /**
  * `table.load` of `load`: a user hook's decision as it is; a graph CommonJS
  * file through its evaluator; a key of the load for another load's graph file
- * its plain record; an ES graph file of the load in flight whose file no longer
- * holds the text its walk read, that text ({@link pendingGraphSources}); null,
- * Bun's read of the file's own text, for the rest.
+ * its plain record; an ES graph file that Bun could compile as CommonJS, the
+ * file as an ES module ({@link esModuleAnswer}); an ES graph file of the load in
+ * flight whose file no longer holds the text its walk read, that text
+ * ({@link pendingGraphSources}); null, Bun's read of the file's own text, for
+ * the rest.
  */
 function loadForLoad(load: LegacyPiLoad, key: string, user: Contents | null, text: number): TableAnswer | null {
 	if (user !== null) {
@@ -6413,8 +6426,13 @@ function loadForLoad(load: LegacyPiLoad, key: string, user: Contents | null, tex
 		return serveGraphCommonJsModule(served, load, !isUnloadedRequireRecord(bunRequireCacheOf()[key]));
 	}
 	const walk = pendingGraphSources.get(key);
-	if (!walk) return null;
 	pendingGraphSources.delete(key);
+	if (load.esForRequire.has(served.sourcePath)) {
+		const answer = esModuleAnswer(served.sourcePath, walk);
+		if (answer) recordLoadText(load, key, text, answer.contents, answer.loader);
+		return answer;
+	}
+	if (!walk) return null;
 	const source = walk.readSync(served.sourcePath);
 	let current: string | undefined;
 	try {
@@ -6428,6 +6446,40 @@ function loadForLoad(load: LegacyPiLoad, key: string, user: Contents | null, tex
 	const loader = getLoader(served.sourcePath);
 	recordLoadText(load, key, text, source, loader);
 	return { contents: source, loader };
+}
+
+/**
+ * An ES graph file of a load whose own kind for a `require` is CommonJS, such
+ * as a `.cjs` file with no module syntax, as the ES module that its walk holds,
+ * for every load of its key: Bun's `require` would compile the file as
+ * CommonJS beside the load's ES record, and so would Bun's import while user
+ * code holds any `Bun.plugin` registration. The walk's text, else the file's,
+ * with one `export {};` line after its last, which moves none of its
+ * positions. A text that Bun cannot parse stays as it is, so that Bun reports
+ * its own syntax error, and a file that cannot be read gives null, Bun's own
+ * read and its error.
+ */
+function esModuleAnswer(
+	sourcePath: string,
+	walk: ExtensionGraphSources | undefined,
+): { contents: string; loader: JavaScriptLoader } | null {
+	let source: string;
+	if (walk) {
+		source = walk.readSync(sourcePath);
+	} else {
+		try {
+			source = readSourceSync(sourcePath);
+		} catch {
+			return null;
+		}
+	}
+	const loader = getLoader(sourcePath);
+	try {
+		exportScanner(loader).scan(source);
+	} catch {
+		return { contents: source, loader };
+	}
+	return { contents: `${source}\nexport {};\n`, loader };
 }
 
 /** The loaders of JavaScript-family texts, and an extension whose Babel syntax ({@link parserPlugins}) each reads. */
@@ -7381,6 +7433,15 @@ async function prepareGraphCommonJsModule(
 /** The transpilers that scan a module's exports, by loader ({@link exportsDefault}). */
 const exportScanners = new Map<string, Bun.Transpiler>();
 
+function exportScanner(loader: JavaScriptLoader): Bun.Transpiler {
+	let scanner = exportScanners.get(loader);
+	if (!scanner) {
+		scanner = new Bun.Transpiler({ loader });
+		exportScanners.set(loader, scanner);
+	}
+	return scanner;
+}
+
 /**
  * Whether each source that {@link exportsDefault} scanned has a default
  * export, by the loader that scanned it and the key of the source's analysis
@@ -7395,12 +7456,7 @@ function exportsDefault(modulePath: string, source: string, loader: JavaScriptLo
 	const cacheKey = `${loader}:${extensionParseCacheKey(source, modulePath)}`;
 	const cached = sourceDefaultExports.get(cacheKey);
 	if (cached !== undefined) return cached;
-	let scanner = exportScanners.get(loader);
-	if (!scanner) {
-		scanner = new Bun.Transpiler({ loader });
-		exportScanners.set(loader, scanner);
-	}
-	const hasDefault = scanner.scan(source).exports.includes("default");
+	const hasDefault = exportScanner(loader).scan(source).exports.includes("default");
 	sourceDefaultExports.set(cacheKey, hasDefault);
 	return hasDefault;
 }
@@ -7771,10 +7827,14 @@ async function prepareLegacyPiLoad(
 	const graph = await collectExtensionModules(entryRealPath);
 	const { modules, commonJsModules, files } = graph;
 	const ownKinds = new Map<string, ExtensionModuleKind | undefined>();
+	const esForRequire = new Set<string>();
 	for (const modulePath of modules.keys()) {
 		if (!commonJsModules.has(modulePath)) {
 			const ownKind = await ownModuleKind(graph.sources, modulePath);
 			ownKinds.set(modulePath, ownKind === undefined ? undefined : "esm");
+			if (ownKind !== undefined && (await ownModuleKind(graph.sources, modulePath, "require")) === "commonjs") {
+				esForRequire.add(modulePath);
+			}
 		}
 	}
 	const load: LegacyPiLoad = {
@@ -7782,6 +7842,7 @@ async function prepareLegacyPiLoad(
 		mode,
 		taggedModules: mode === "default" ? graph.taggedModules : new Set<string>(),
 		graph: files,
+		esForRequire,
 		commonJs: createCommonJsContext(),
 		ownerKey: withLoadKey(stripWindowsExtendedLengthPathPrefix(entryRealPath), null, rank),
 		texts: new Map(),
