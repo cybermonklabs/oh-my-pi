@@ -171,10 +171,9 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 }
 
 /// Whether the shell's `LC_CTYPE` alone names a UTF-8 locale this process
-/// can load, whatever the other categories name: the encoding `env` prints
-/// the environment in, and [`locale_is_utf8`]'s answer under a shell-only
-/// `LOCPATH`. [`ctype_is_utf8`] asks GNU's question instead, which fails
-/// when any category does not load.
+/// can load, whatever the other categories name: [`locale_is_utf8`]'s answer
+/// under a shell-only `LOCPATH`. [`ctype_is_utf8`] asks GNU's question
+/// instead, which fails when any category does not load.
 pub(crate) fn ctype_alone_is_utf8(host: &Host) -> bool {
 	let Some(name) = shell_locale(host, "LC_CTYPE") else {
 		return false;
