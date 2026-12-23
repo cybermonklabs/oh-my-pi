@@ -22,6 +22,22 @@ mkdir -p "$logs"
 if [ "${SC_PLANT:-}" = changelog ]; then
 	python3 "$tool/sc.py" plant changelog "$SC_TREE" || exit 1
 fi
+# The tool's baseline is refs/clog, the release owner's last authoritative rewrite
+# (`fix-changelogs.ts --pin`, as at the merge a compose on a new upstream base starts from), unless
+# the latest v* tag descends from it; else that tag. The checkout fetches branches and tags only, so
+# refs/clog comes from origin here, and a repository without one leaves the tag. A remote that does
+# not answer leaves the baseline unknown, and so the row has no result.
+(cd "$SC_TREE" && GIT_TERMINAL_PROMPT=0 timeout -k 10 120 git ls-remote --exit-code origin refs/clog) > "$logs/changelog-clog.txt"
+lrc=$?
+if [ "$lrc" = 0 ]; then
+	(cd "$SC_TREE" && GIT_TERMINAL_PROMPT=0 timeout -k 10 300 git fetch --no-tags origin +refs/clog:refs/clog) || {
+		echo "::error title=changelog::origin has refs/clog ($(cut -f1 "$logs/changelog-clog.txt")) but the fetch of it failed: the row has no result"
+		exit 1
+	}
+elif [ "$lrc" != 2 ]; then
+	echo "::error title=changelog::git ls-remote origin refs/clog exited $lrc, so the tool's baseline is not known: the row has no result"
+	exit 1
+fi
 run() { # <stdout file> <stderr file, or - for the stdout file> <bun args...>: one bun run in the tree; returns its exit
 	local out=$1 err=$2 home rc
 	shift 2
