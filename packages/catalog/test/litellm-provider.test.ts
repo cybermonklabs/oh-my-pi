@@ -432,6 +432,12 @@ describe("LiteLLM provider discovery", () => {
 				"gpt-5.4-team": "openai-completions",
 			},
 		},
+		{
+			name: "an alias naming no provider whose bare deployment serves a model the Responses heuristic excludes",
+			group: [{ model_group: "gpt-5.4-team", mode: "chat", supports_vision: false }],
+			v2: deployments("gpt-5.4-team", ["gpt-realtime"]),
+			apis: { "gpt-5.4-team": "openai-completions" },
+		},
 	];
 	test.each(routingCases)(
 		"routes only OpenAI-backed rich models through Responses: $name",
@@ -483,6 +489,17 @@ describe("LiteLLM provider discovery", () => {
 		expect(routesOf(models)).toEqual([{ id: "gpt-realtime", api: "openai-responses", kind: undefined }]);
 	});
 
+	test.each(["openai-responses", "openai-completions"] as const)(
+		"routes a model-info-only alias by its bare deployment's model under a %s fallback",
+		async fallback => {
+			const { models } = await rich(
+				{ [V2]: rows(...deployments("gpt-realtime-team", ["gpt-5.4"])) },
+				{ resolveApi: (entry, id) => resolveLiteLLMApi(entry, id, fallback) },
+			);
+			expect(routesOf(models)).toEqual([{ id: "gpt-realtime-team", api: "openai-responses", kind: undefined }]);
+		},
+	);
+
 	test.each([
 		{ order: ["azure/gpt-5.4", "gpt-realtime", "openai/gpt-5.4"] },
 		{ order: ["gpt-realtime", "openai/gpt-5.4", "azure/gpt-5.4"] },
@@ -518,7 +535,7 @@ describe("LiteLLM provider discovery", () => {
 		{ model: "gpt-realtime", api: "openai-completions" },
 		{ model: "gpt-5.4", api: "openai-responses" },
 	])("reads a later endpoint for an OpenAI group's unnamed deployment: $model", async ({ model, api }) => {
-		const { models } = await rich(
+		const { models, calls } = await rich(
 			{
 				[GROUP]: rows(openAIGroup("openai-team")),
 				[V2]: rows(...deployments("openai-team", ["openai/gpt-5.4"]), {
@@ -529,6 +546,7 @@ describe("LiteLLM provider discovery", () => {
 			},
 			{ resolveApi: (entry, id) => resolveLiteLLMApi(entry, id, "openai-responses") },
 		);
+		expect(calls).toContain(INFO);
 		expect(routesOf(models)).toEqual([{ id: "openai-team", api, kind: undefined }]);
 	});
 

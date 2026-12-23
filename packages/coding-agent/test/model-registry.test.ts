@@ -1992,7 +1992,6 @@ describe("ModelRegistry", () => {
 		test.each([
 			// rich-v6 rows may hold only the first /v2/model/info page.
 			["litellm rich-v6", "litellm-proxy", "litellm", "litellm-rich-v6", "minimax/minimax-m3"],
-			// rich-v11 rows may send a model the Responses API refuses to Responses.
 			["litellm rich-v11", "litellm-proxy", "litellm", "litellm-rich-v11", "gpt-realtime"],
 			// PR #15652 reads `top_provider.max_completion_tokens`; v3 rows kept a larger output limit.
 			[

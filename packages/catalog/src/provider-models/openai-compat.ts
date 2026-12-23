@@ -3915,7 +3915,6 @@ function liteLLMModelProviderPrefix(value: unknown): string | undefined {
 	return model && separator > 0 ? model.slice(0, separator).toLowerCase() : undefined;
 }
 
-/** The model a LiteLLM row's deployment serves: its `litellm_params.model`, else its `base_model`. */
 function liteLLMDeploymentModel(entry: LiteLLMRichModelEntry): string | undefined {
 	return (
 		toNonEmptyString(getLiteLLMParams(entry)?.model) ?? toNonEmptyString(getLiteLLMMetadataValue(entry, "base_model"))
@@ -3951,6 +3950,11 @@ function classifyLiteLLMApiRoute(
 			liteLLMModelProviderPrefix(params?.model) ??
 			liteLLMModelProviderPrefix(getLiteLLMMetadataValue(entry, "base_model"));
 		if (provider) return provider === "openai" ? openAI : other;
+		// By the rule the group id meets below, a bare deployment model of an OpenAI family is OpenAI's, and the
+		// deployment's own model outranks a guess from the group id. The row names no provider to lend its group.
+		if (deploymentModel !== undefined && isOpenAIModelFamilyId(openAIModel)) {
+			return { ...openAI, provider: undefined };
+		}
 	}
 	const openAIPrefixed = id.toLowerCase().startsWith("openai/");
 	const modelId = openAIPrefixed ? id.slice("openai/".length) : id;
@@ -3986,7 +3990,6 @@ function liteLLMRouteRank(evidence: LiteLLMRouteEvidence): number {
 	}
 }
 
-/** The stronger of two pending OpenAI routes (`liteLLMRouteRank`). */
 function strongerLiteLLMOpenAIRoute<T extends LiteLLMRouteEvidence>(a: T | undefined, b: T | undefined): T | undefined {
 	if (!a || !b) return a ?? b;
 	return liteLLMRouteRank(b) > liteLLMRouteRank(a) ? b : a;
@@ -4228,7 +4231,6 @@ function mergeLiteLLMRichEndpointModels<TApi extends Api>(
 		apiRoute: routeWinner.apiRoute,
 		apiRouteFromDeployment: routeWinner.apiRouteFromDeployment,
 		openAIProvider,
-		// A deployment route waits until a row names the OpenAI provider; the strongest is kept.
 		asOpenAI: openAIProvider ? undefined : strongerLiteLLMOpenAIRoute(existing.asOpenAI, next.asOpenAI),
 		model,
 		effortLevels: next.effortLevels ?? existing.effortLevels,
@@ -4279,7 +4281,6 @@ function mergeLiteLLMEffortLevels<TApi extends Api>(
 		hasDeploymentModelInfo: existing.hasDeploymentModelInfo || next.hasDeploymentModelInfo,
 		deploymentModelUnknown: existing.deploymentModelUnknown || next.deploymentModelUnknown,
 	};
-	// A route from a deployment's own model, or from a provider a row names over a guess from the group id.
 	const decides =
 		next.apiRouteFromDeployment || (hasLiteLLMProviderEvidence(next) && !hasLiteLLMProviderEvidence(existing));
 	if (
