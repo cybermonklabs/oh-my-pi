@@ -1,0 +1,7 @@
+bun test v1.4.4 (38afee6c8)
+Session 01a2a1e6-f6a0-727d-8714-8dc449a2551f: a read past the history fence failed: Cannot read an entry before the newest compaction's cut: the stored state or loaded entries do not retain the required history. Read the complete session history and retry.
+
+ 9 pass
+ 0 fail
+ 39 expect() calls
+Ran 9 tests across 1 file. [20.59s]

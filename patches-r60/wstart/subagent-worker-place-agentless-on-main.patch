@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/thread/subagent-worker.ts b/packages/coding-agent/src/thread/subagent-worker.ts
+index 7ca333cae3..773f0da473 100644
+--- a/packages/coding-agent/src/thread/subagent-worker.ts
++++ b/packages/coding-agent/src/thread/subagent-worker.ts
+@@ -424,7 +424,7 @@ export class SubagentWorkerPool {
+ 	place(agentId?: string): SubagentPlacement {
+ 		if (this.#disposed) throw new Error("Subagent worker pool is disposed");
+ 		const worker = this.#select();
+-		const placement: SubagentPlacement = worker
++		const placement: SubagentPlacement = worker && agentId !== undefined
+ 			? { worker, release: worker.beginRun(agentId) }
+ 			: { worker: undefined, release: this.beginMainRun() };
+ 		this.#logPlacement(worker?.threadId ?? "main");

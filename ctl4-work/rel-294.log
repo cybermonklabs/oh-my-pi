@@ -1,0 +1,23 @@
+bun test v1.4.4 (38afee6c8)
+
+test/thread/subagent-worker.test.ts:
+312 | 		expect(placements.map(placement => placement.worker?.threadId ?? "main")).toEqual(["main", id, id]);
+313 | 		await worker.ready;
+314 | 		useFakeTimers();
+315 | 		for (const placement of placements) placement.release();
+316 | 		vi.advanceTimersByTime(1_000);
+317 | 		expect(worker.exitReason).toBe("idle");
+                                  ^
+error: expect(received).toBe(expected)
+
+Expected: "idle"
+Received: undefined
+
+      at <anonymous> (/legion/scratch/tmp/fork/oh-my-pi-ctl4/packages/coding-agent/test/thread/subagent-worker.test.ts:317:29)
+(fail) SubagentWorkerPool > logs each placement and each worker exit with its runs in flight and its live workers [1646.06ms]
+
+ 0 pass
+ 13 filtered out
+ 1 fail
+ 2 expect() calls
+Ran 1 test across 1 file. [3.42s]

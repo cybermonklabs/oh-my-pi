@@ -1,0 +1,37 @@
+bun test v1.4.4 (38afee6c8)
+
+test/thread/subagent-worker.test.ts:
+143 | 		delete Bun.env.no_proxy;
+144 | 		const probed = nextRecord(event => event.message.startsWith("proxy-probe:"));
+145 | 		const worker = startWorker({ entry: new URL("../fixtures/proxy-probe-worker.ts", import.meta.url) });
+146 | 		await worker.ready;
+147 | 		const event = await probed;
+148 | 		expect([event.message, event.context?.body]).toEqual(["proxy-probe: done", "via http://proxied.invalid/probe"]);
+                                                     ^
+error: expect(received).toEqual(expected)
+
+  [
+-   "proxy-probe: done",
+-   "via http://proxied.invalid/probe",
++   "proxy-probe: failed",
++   undefined,
+  ]
+
+- Expected  - 2
++ Received  + 2
+
+      at <anonymous> (/legion/scratch/tmp/fork/oh-my-pi-ctl4/packages/coding-agent/test/thread/subagent-worker.test.ts:148:48)
+(fail) SubagentWorker > routes the worker realm's global fetch through PI_PROXY [1873.44ms]
+1 | // Dies like a CLI-hosted worker whose entry failed to load: through `fatal()`, before the ready report.
+2 | import { fatal } from "@oh-my-pi/pi-utils/postmortem";
+3 | 
+4 | void fatal(new Error("Cannot find module './gone'"));
+                   ^
+error: Cannot find module './gone'
+      at /legion/scratch/tmp/fork/oh-my-pi-ctl4/packages/coding-agent/test/fixtures/subagent-fatal-worker.ts:4:16
+
+
+ 13 pass
+ 1 fail
+ 52 expect() calls
+Ran 14 tests across 1 file. [27.70s]

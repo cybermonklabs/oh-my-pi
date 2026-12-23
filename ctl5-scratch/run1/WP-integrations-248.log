@@ -1,0 +1,31 @@
+bun test v1.4.4 (38afee6c8)
+
+test/thread/integrations.test.ts:
+257 | 		const keep = session.appendMessage({ role: "user", content: "tail", timestamp: Date.now() });
+258 | 		const compaction = session.getEntry(session.appendCompaction("summary", undefined, keep, 100)) as CompactionEntry;
+259 | 		session.appendCustomEntry("thread-probe-delivery", { privateBody: "three" });
+260 | 		const cut = session.getEntries().findIndex(entry => entry.id === keep);
+261 | 		const result = await probe.reuseRecord([prepared], dir, session.getEntries().slice(cut), session.getSessionId());
+262 | 		expect(result).toEqual({
+                       ^
+error: expect(received).toEqual(expected)
+
+@@ -1,4 +1,4 @@
+  {
+-   "accepted": true,
+-   "count": 3,
++   "accepted": false,
++   "count": null,
+    "moduleHash": "24a0001728f8d7078ff73c4e9c3afc733e4022d65714c7f6042878e8fff85645",
+
+- Expected  - 2
++ Received  + 2
+
+      at <anonymous> (/legion/scratch/tmp/fork/oh-my-pi-ctl5/packages/coding-agent/test/thread/integrations.test.ts:262:18)
+(fail) integrations thread service > reuses a main-thread record after its prepared extension crosses the worker codec [1920.32ms]
+
+ 0 pass
+ 8 filtered out
+ 1 fail
+ 3 expect() calls
+Ran 1 test across 1 file. [3.62s]

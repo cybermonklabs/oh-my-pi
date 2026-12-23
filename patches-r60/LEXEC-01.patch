@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 2d05f4f445..01b286c879 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -2754,8 +2754,7 @@ async function driveSessionToResult(
+ 	};
+ 	const awaitAbortable = async <T>(promise: Promise<T>): Promise<T> => {
+ 		// Once the abort wins, nothing awaits `promise`: a guard failure it settles with later goes to the monitor.
+-		const abandon = () =>
+-			observeHistoryFailure(promise, "Subagent turn", error => monitor.failWithGuardFailure("Subagent turn", error));
++		const abandon = () => observeHistoryFailure(promise, "Subagent turn", () => {});
+ 		try {
+ 			checkAbort();
+ 		} catch (err) {

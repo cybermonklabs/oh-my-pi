@@ -1,0 +1,23 @@
+bun test v1.4.4 (38afee6c8)
+
+test/thread/subagent-worker.test.ts:
+258 | 		lease.release();
+259 | 		vi.advanceTimersByTime(10_000);
+260 | 		expect(lease.worker.alive).toBe(true);
+261 | 		resident();
+262 | 		vi.advanceTimersByTime(1_000);
+263 | 		expect(lease.worker.exitReason).toBe("idle");
+                                        ^
+error: expect(received).toBe(expected)
+
+Expected: "idle"
+Received: undefined
+
+      at <anonymous> (/legion/scratch/tmp/fork/oh-my-pi-ctl4/packages/coding-agent/test/thread/subagent-worker.test.ts:263:35)
+(fail) SubagentWorkerPool > keeps a worker with a resident session alive past idleMs and terminates it idleMs after the release [1896.05ms]
+
+ 0 pass
+ 13 filtered out
+ 1 fail
+ 2 expect() calls
+Ran 1 test across 1 file. [3.63s]

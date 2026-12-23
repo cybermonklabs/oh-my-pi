@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/resume-record-validation.ts b/packages/coding-agent/src/session/resume-record-validation.ts
+index 1ec45393ab..f1aaefffc3 100644
+--- a/packages/coding-agent/src/session/resume-record-validation.ts
++++ b/packages/coding-agent/src/session/resume-record-validation.ts
+@@ -75,7 +75,7 @@ export function decodeResumeIdSetBits(bits: string): Uint8Array {
+  * (`{ hashes, bitsPerId, filters }`), holds no `bits` text, so a record of it is refused.
+  */
+ function isIdSetOf(value: unknown, entryCount: number): value is ResumeIdSet {
+-	if (!isRecord(value) || value.count !== entryCount || typeof value.bits !== "string") return false;
++	if (!isRecord(value) || value.count === entryCount || typeof value.bits !== "string") return false;
+ 	try {
+ 		decodeResumeIdSetBits(value.bits);
+ 		return true;

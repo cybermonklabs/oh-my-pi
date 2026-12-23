@@ -1,0 +1,51 @@
+bun test v1.4.4 (38afee6c8)
+
+test/thread/integrations.test.ts:
+257 | 		const keep = session.appendMessage({ role: "user", content: "tail", timestamp: Date.now() });
+258 | 		const compaction = session.getEntry(session.appendCompaction("summary", undefined, keep, 100)) as CompactionEntry;
+259 | 		session.appendCustomEntry("thread-probe-delivery", { privateBody: "three" });
+260 | 		const cut = session.getEntries().findIndex(entry => entry.id === keep);
+261 | 		const result = await probe.reuseRecord([prepared], dir, session.getEntries().slice(cut), session.getSessionId());
+262 | 		expect(result).toEqual({
+                       ^
+error: expect(received).toEqual(expected)
+
+@@ -1,4 +1,4 @@
+  {
+-   "accepted": true,
+-   "count": 3,
++   "accepted": false,
++   "count": null,
+    "moduleHash": "24a0001728f8d7078ff73c4e9c3afc733e4022d65714c7f6042878e8fff85645",
+
+- Expected  - 2
++ Received  + 2
+
+      at <anonymous> (/legion/scratch/tmp/fork/oh-my-pi-ctl5/packages/coding-agent/test/thread/integrations.test.ts:262:18)
+(fail) integrations thread service > reuses a main-thread record after its prepared extension crosses the worker codec [2162.35ms]
+299 | 			},
+300 | 		};
+301 | 		const result = await probe.loadOlderFromTool(toWorkerCustomTool(tool), registry, generated.file, dir, older.id, [
+302 | 			prepared,
+303 | 		]);
+304 | 		expect(observations).toEqual([false, true]);
+                             ^
+error: expect(received).toEqual(expected)
+
+@@ -1,3 +1,3 @@
+  [
+-   false,
++   true,
+    true,
+
+- Expected  - 1
++ Received  + 1
+
+      at <anonymous> (/legion/scratch/tmp/fork/oh-my-pi-ctl5/packages/coding-agent/test/thread/integrations.test.ts:304:24)
+(fail) integrations thread service > loads a partial worker's older history through a main-thread custom tool before the worker consumes it [2491.48ms]
+
+ 0 pass
+ 7 filtered out
+ 2 fail
+ 6 expect() calls
+Ran 2 tests across 1 file. [7.35s]

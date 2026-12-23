@@ -1,0 +1,671 @@
+diff --git a/packages/agent/src/agent.ts b/packages/agent/src/agent.ts
+index 230fb883ac..dd18568941 100644
+--- a/packages/agent/src/agent.ts
++++ b/packages/agent/src/agent.ts
+@@ -715,6 +715,7 @@ export class Agent {
+ 	#telemetry?: AgentLoopConfig["telemetry"];
+ 	#appendOnlyContext?: AppendOnlyContextManager;
+ 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
++	#beforeRunGates = new Set<() => Promise<unknown> | undefined>();
+ 	#beforeModelCallHooks = new Set<
+ 		(
+ 			signal: AbortSignal | undefined,
+@@ -1503,6 +1504,31 @@ export class Agent {
+ 		return () => this.#beforeQueuedMessageDequeueHooks.delete(registration);
+ 	}
+ 
++	/**
++	 * Register an independently removable gate that a run asks before it starts (`prompt`, `continue`): a promise it
++	 * answers holds the run until it settles, so the run starts on the state that work leaves (a model selection still
++	 * in flight, say). A gate with nothing pending answers undefined, and the run starts in the same step.
++	 */
++	addBeforeRunGate(gate: () => Promise<unknown> | undefined): () => void {
++		const registration = () => gate();
++		this.#beforeRunGates.add(registration);
++		return () => this.#beforeRunGates.delete(registration);
++	}
++
++	/**
++	 * Waits for the gates of {@link addBeforeRunGate} that answer a promise; answers undefined, with no wait, when none
++	 * is pending. Callers check for a run started meanwhile after their own await: two calls waiting on one gate are
++	 * both resumed before either starts its run, so a check inside this wait would pass for both.
++	 */
++	#waitForBeforeRunGates(): Promise<unknown> | undefined {
++		const pending: Promise<unknown>[] = [];
++		for (const gate of this.#beforeRunGates) {
++			const wait = gate();
++			if (wait) pending.push(wait);
++		}
++		return pending.length === 0 ? undefined : Promise.all(pending);
++	}
++
+ 	/** Register an independently removable hook that runs immediately before each model call, with the
+ 	 *  loop's live context (mutating `context.messages` changes what this and later calls send). */
+ 	addBeforeModelCallHook(
+@@ -2864,6 +2890,11 @@ export class Agent {
+ 		if (this.#state.isStreaming) {
+ 			throw new AgentBusyError();
+ 		}
++		const gate = this.#waitForBeforeRunGates();
++		if (gate) {
++			await gate;
++			if (this.#state.isStreaming) throw new AgentBusyError();
++		}
+ 
+ 		const model = this.#state.model;
+ 		if (!model) throw new Error("No model configured");
+@@ -2931,6 +2962,11 @@ export class Agent {
+ 		if (this.#state.isStreaming) {
+ 			throw new AgentBusyError();
+ 		}
++		const gate = this.#waitForBeforeRunGates();
++		if (gate) {
++			await gate;
++			if (this.#state.isStreaming) throw new AgentBusyError();
++		}
+ 
+ 		const { promise, resolve } = Promise.withResolvers<void>();
+ 		this.#runningPrompt = promise;
+diff --git a/packages/coding-agent/src/modes/controllers/event-controller.ts b/packages/coding-agent/src/modes/controllers/event-controller.ts
+index c33167160d..455d45059d 100644
+--- a/packages/coding-agent/src/modes/controllers/event-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/event-controller.ts
+@@ -46,6 +46,7 @@ import { getSymbolTheme, theme } from "@oh-my-pi/pi-tui/theme";
+ import type { InteractiveModeContext } from "../../modes/types";
+ import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+ import type { AgentSessionEvent, ToolCallRunMark } from "../../session/agent-session";
++import { deliverHistoryFailure, isHistoryGuardFailure } from "../../session/session-history-error";
+ import {
+ 	isSilentAbort,
+ 	isUserInvokedSkillPrompt,
+@@ -1778,13 +1779,12 @@ export class EventController {
+ 
+ 	async #handleNotice(event: Extract<AgentSessionEvent, { type: "notice" }>): Promise<void> {
+ 		const message = event.source ? `${event.source}: ${event.message}` : event.message;
+-		if (event.level === "error") {
+-			this.ctx.showError(message);
+-		} else if (event.level === "warning") {
+-			this.ctx.showWarning(message);
+-		} else {
+-			this.ctx.showStatus(message);
+-		}
++		deliverHistoryFailure(event.cause, () => {
++			if (event.level === "error") return this.ctx.showError(message) !== false;
++			if (event.level === "warning") this.ctx.showWarning(message);
++			else this.ctx.showStatus(message);
++			return true;
++		});
+ 	}
+ 
+ 	/**
+@@ -2883,9 +2883,9 @@ export class EventController {
+ 			session.isStreaming;
+ 		try {
+ 			while (!superseded()) {
+-				await session.waitForIdle();
++				await session.waitForIdle({ waiter: "host" });
+ 				if (superseded() || !session.hasPendingAsyncWork()) break;
+-				await session.settleAsyncWork();
++				await session.settleAsyncWork({ waiter: "host" });
+ 			}
+ 			await this.#runSerialized(async () => {
+ 				if (
+@@ -2962,6 +2962,11 @@ export class EventController {
+ 				}
+ 			});
+ 		} catch (error) {
++			if (isHistoryGuardFailure(error)) {
++				deliverHistoryFailure(error, () => {
++					return this.ctx.showError(error.message) !== false;
++				});
++			}
+ 			logger.warn("Ending the background-job wait failed", { error: String(error) });
+ 		}
+ 	}
+@@ -3200,17 +3205,12 @@ export class EventController {
+ 			this.ctx.ui.requestRender(true, { clearScrollback: true });
+ 		} else if (event.errorMessage) {
+ 			this.ctx.showWarning(event.errorMessage);
+-		} else if (isHandoffAction) {
+-			this.ctx.clearTransientSessionUi();
+-			this.ctx.lastAssistantUsage = undefined;
+-			await this.ctx.renderInitialMessages();
+-			this.ctx.statusLine.invalidate();
+-			await this.ctx.reloadTodos();
+-			this.ctx.ui.requestRender(true, { clearScrollback: true });
+-			this.ctx.showStatus("Auto-handoff completed");
+ 		} else if (event.skipped) {
+ 			// Benign skip: no model selected, no candidate models available, or nothing
+ 			// to compact yet. Not a failure — suppress the warning.
++		} else if (isHandoffAction) {
++			// A handoff commits through a result: an end without one is a failed pass, whose caller reports the error.
++			this.ctx.showWarning("Auto-handoff failed; continuing without maintenance");
+ 		} else if (isSnapcompactAction) {
+ 			this.ctx.showWarning("Auto-snapcompact maintenance failed; continuing without maintenance");
+ 		} else if (isRemoteAction) {
+diff --git a/packages/coding-agent/src/modes/controllers/input-controller.ts b/packages/coding-agent/src/modes/controllers/input-controller.ts
+index f3989a63d7..2614c33168 100644
+--- a/packages/coding-agent/src/modes/controllers/input-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/input-controller.ts
+@@ -13,6 +13,7 @@ import {
+ 	parseKey,
+ 	parseSgrMouse,
+ 	type PasteOptions,
++	recordCaughtError,
+ 	type SlashCommand,
+ } from "@oh-my-pi/pi-tui";
+ import { isEnoent, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
+@@ -51,6 +52,7 @@ import { openLocalFileInEditor } from "../local-file-editor";
+ import { AgentRegistry } from "../../registry/agent-registry";
+ import type { RestoredQueuedMessage } from "../../session/agent-session-types";
+ import { USER_INTERRUPT_LABEL } from "../../session/messages";
++import { abortDetached, deliverHistoryFailure, isHistoryGuardFailure } from "../../session/session-history-error";
+ import { PINNED_HUD_TOGGLE_ID } from "../../task/output-manager";
+ import { pickRecentFocusableAgentId } from "./session-focus-controller";
+ import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
+@@ -362,7 +364,7 @@ export class InputController {
+ 	};
+ 
+ 	#abortStreamingTurn(): void {
+-		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
++		void abortDetached(this.ctx.session, { reason: USER_INTERRUPT_LABEL });
+ 	}
+ 
+ 	setupKeyHandlers(): void {
+@@ -752,7 +754,9 @@ export class InputController {
+ 		this.registerExtensionShortcuts();
+ 		const planModeKeys = this.ctx.keybindings.getKeys("app.plan.toggle");
+ 		for (const key of planModeKeys) {
+-			this.ctx.editor.setCustomKeyHandler(key, () => void this.ctx.handlePlanModeCommand());
++			this.ctx.editor.setCustomKeyHandler(key, () => {
++				void this.ctx.handlePlanModeCommand().catch((error: unknown) => this.#showHistoryFailure(error));
++			});
+ 		}
+ 
+ 		for (const key of this.ctx.keybindings.getKeys("app.session.new")) {
+@@ -987,6 +991,7 @@ export class InputController {
+ 			return;
+ 		}
+ 		void this.ctx.focusAgentSession(nextId).catch((error: unknown) => {
++			recordCaughtError(error);
+ 			this.ctx.showStatus(error instanceof Error ? error.message : String(error));
+ 		});
+ 	}
+@@ -1147,7 +1152,7 @@ export class InputController {
+ 					// The input loop is parked on the running turn's prompt; resume here.
+ 					this.ctx.editor.clearDraft();
+ 					try {
+-						await this.ctx.session.resume({ origin: "outside" });
++						await this.ctx.session.resume({ origin: "outside", waiter: "host" });
+ 					} catch (error) {
+ 						this.ctx.showError(error instanceof Error ? error.message : String(error));
+ 					}
+@@ -1968,13 +1973,28 @@ export class InputController {
+ 			this.ctx.showStatus("/retry is host-only during a collab session");
+ 			return;
+ 		}
+-		const didRetry = await this.ctx.viewSession.retry();
+-		// Composer text is an unsent draft, not the request retry() resends.
+-		if (!didRetry) {
+-			this.ctx.showStatus("Nothing to retry");
++		try {
++			const didRetry = await this.ctx.viewSession.retry();
++			// Composer text is an unsent draft, not the request retry() resends.
++			if (!didRetry) {
++				this.ctx.showStatus("Nothing to retry");
++			}
++		} catch (error) {
++			this.#showHistoryFailure(error);
+ 		}
+ 	}
+ 
++	/**
++	 * A fire-and-forget action's caller cannot show its failure: a fence or an ended guard is shown, and marked
++	 * delivered; any other error is rethrown, as the action would throw it.
++	 */
++	#showHistoryFailure(error: unknown): void {
++		if (!isHistoryGuardFailure(error)) throw error;
++		deliverHistoryFailure(error, () => {
++			return this.ctx.showError(error.message) !== false;
++		});
++	}
++
+ 	/**
+ 	 * Queue `/queue` input behind an active turn, or start it immediately when idle.
+ 	 * `detached` is a submission whose draft already left the editor: its
+@@ -2336,7 +2356,7 @@ export class InputController {
+ 		];
+ 		const restored = this.#restoreEntriesToEditor(allQueued, options?.currentText);
+ 		if (options?.abort) {
+-			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
++			void abortDetached(this.ctx.session, { reason: USER_INTERRUPT_LABEL });
+ 			// The abort took queued tagged input (still shown as chips) out of the queues synchronously.
+ 			this.ctx.updatePendingMessagesDisplay();
+ 		}
+@@ -2390,6 +2410,8 @@ export class InputController {
+ 		this.#submissionDispatches.add(done.promise);
+ 		try {
+ 			await dispatch();
++		} catch (error) {
++			this.#showHistoryFailure(error);
+ 		} finally {
+ 			this.#submissionDispatches.delete(done.promise);
+ 			done.resolve();
+@@ -2948,6 +2970,7 @@ export class InputController {
+ 				{ helpText: `${editorKey("tui.select.cancel")} to paste inline` },
+ 			);
+ 		} catch (error) {
++			recordCaughtError(error);
+ 			logger.warn("large-paste menu failed", { error: error instanceof Error ? error.message : String(error) });
+ 			choice = undefined;
+ 		}
+@@ -3251,9 +3274,15 @@ export class InputController {
+ 			this.ctx.editor.setCustomKeyHandler(keyId, () => {
+ 				// Bound once at startup; a live `disabledExtensions` edit may have suspended the owner since.
+ 				if (!runner.isExtensionActive(shortcut.extensionPath)) return;
+-				const ctx = runner.createCommandContext();
++				const ctx = runner.createCommandContext(shortcut);
+ 				try {
+-					runner.runScoped(() => shortcut.handler(ctx));
++					const handled = runner.runScoped(() => shortcut.handler(ctx));
++					// The bound handler observes the promise for a guard failure; an ordinary rejection stays unhandled.
++					if (handled instanceof Promise) {
++						void handled.catch((err: unknown) => {
++							if (!isHistoryGuardFailure(err)) throw err;
++						});
++					}
+ 				} catch (err) {
+ 					runner.emitError({
+ 						extensionPath: shortcut.extensionPath,
+diff --git a/packages/coding-agent/src/registry/agent-registry.ts b/packages/coding-agent/src/registry/agent-registry.ts
+index 5da52d1422..f68367ec87 100644
+--- a/packages/coding-agent/src/registry/agent-registry.ts
++++ b/packages/coding-agent/src/registry/agent-registry.ts
+@@ -13,7 +13,7 @@ import * as path from "node:path";
+ import { logger } from "@oh-my-pi/pi-utils";
+ import type { MCPToolGrant } from "../mcp/manager";
+ import type { AgentSessionHandle } from "../session/agent-session-handle";
+-import type { SessionStorage } from "../session/session-storage";
++import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+ import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
+ import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
+ 
+@@ -114,6 +114,11 @@ export interface AgentRef {
+ 	history?: AgentHistorySummary;
+ 	/** Run lifecycle milestones (launch is {@link createdAt}). */
+ 	lifecycle?: AgentRunLifecycle;
++	/**
++	 * Why the agent's last park or release could not close its session cleanly: its owed transcript write failed (the
++	 * agent stays live and its next idle TTL parks it again), or its dispose rejected. The next good park or run clears it.
++	 */
++	parkError?: string;
+ }
+ 
+ export type AgentRefExpectation = AgentRef | AgentSessionHandle;
+@@ -258,6 +263,15 @@ export function refSessionStorage(ref: AgentRef): SessionStorage | undefined {
+ 	return refStorages.get(ref);
+ }
+ 
++/** Whether the transcript at `from` is now at `to`: gone from `from` and there at `to`. A store that cannot answer for a path shows no move. */
++function transcriptMoved(storage: SessionStorage, from: string, to: string): boolean {
++	try {
++		return !storage.existsSync(from) && storage.existsSync(to);
++	} catch {
++		return false;
++	}
++}
++
+ /**
+  * Whether messaging `ref` resumes it: a live `idle` agent, or a `parked` or
+  * killed one whose transcript is on disk. Task summaries use it to tell the
+@@ -373,8 +387,10 @@ export interface AgentRegistryApi {
+ 	markResultAccepted(id: string, expected?: AgentRefExpectation, responseAt?: number): boolean;
+ 	/** Record that the current run's drive ended, whatever its outcome. */
+ 	markRunEnded(id: string, expected?: AgentRefExpectation): boolean;
+-	/** Start a new run on an existing ref: drop the previous run's milestones. */
++	/** Start a new run on an existing ref: drop the previous run's milestones and its park failure. */
+ 	startRun(id: string, expected?: AgentRefExpectation): boolean;
++	/** Set (or with `undefined` clear) {@link AgentRef.parkError} of `id` when it still matches `expected`. */
++	setParkError(id: string, error: string | undefined, expected?: AgentRefExpectation): boolean;
+ 	/** Accepted-but-running refs whose run already finished. */
+ 	staleAcceptedRuns(): AgentRef[];
+ 	/** Record a short activity gist for the work-aware roster. */
+@@ -392,6 +408,13 @@ export interface AgentRegistryApi {
+ 	unregister(id: string, expected?: AgentRefExpectation): boolean;
+ 	/** Bind `name` to the live agent `targetId` running the journal at `sessionFile`, so {@link get} reaches it. */
+ 	bindLiveName(name: string, targetId: string, sessionFile: string): boolean;
++	/**
++	 * Point every ref with no live session whose transcript a move of a session's directory carried from under
++	 * `fromDir` to the same relative path under `toDir` at that path: only one whose transcript is gone from its path
++	 * and present at the new one. A transcript a merge left at the source (its name taken at the destination) keeps
++	 * its ref there. A ref with a live session follows its own session ({@link attachSession}).
++	 */
++	relocateTranscripts(fromDir: string, toDir: string): void;
+ 	/** The current ref for `id`. */
+ 	get(id: string): AgentRef | undefined;
+ 	/** Every registered ref. */
+@@ -608,6 +631,7 @@ export class AgentRegistry implements AgentRegistryApi {
+ 			// turn must not carry the previous run's response/acceptance into
+ 			// the new run, or a later yield-less turn would look accepted.
+ 			ref.lifecycle = undefined;
++			ref.parkError = undefined;
+ 		} else if (leftRunning) {
+ 			ref.lifecycle = { ...ref.lifecycle, terminalAt: ref.lastActivity };
+ 		}
+@@ -668,8 +692,8 @@ export class AgentRegistry implements AgentRegistryApi {
+ 
+ 	/**
+ 	 * Start a new run (a follow-up turn) on an existing ref: drop the previous
+-	 * run's milestones (its acceptance, its ended drive), as re-entering
+-	 * `running` does, but without a status change. The run announces itself
++	 * run's milestones (its acceptance, its ended drive) and its park failure, as
++	 * re-entering `running` does, but without a status change. The run announces itself
+ 	 * before its first turn starts; between those, the idle ref must read as this
+ 	 * run's, not as the previous run that ended or was accepted.
+ 	 *
+@@ -679,8 +703,18 @@ export class AgentRegistry implements AgentRegistryApi {
+ 	startRun(id: string, expected?: AgentRefExpectation): boolean {
+ 		const ref = this.#refs.get(id);
+ 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
+-		if (ref.lifecycle === undefined) return true;
++		if (ref.lifecycle === undefined && ref.parkError === undefined) return true;
+ 		ref.lifecycle = undefined;
++		ref.parkError = undefined;
++		this.#emit({ type: "metadata_changed", ref });
++		return true;
++	}
++
++	setParkError(id: string, error: string | undefined, expected?: AgentRefExpectation): boolean {
++		const ref = this.#refs.get(id);
++		if (!ref || !this.#matchesExpected(ref, expected)) return false;
++		if (ref.parkError === error) return true;
++		ref.parkError = error;
+ 		this.#emit({ type: "metadata_changed", ref });
+ 		return true;
+ 	}
+@@ -779,6 +813,19 @@ export class AgentRegistry implements AgentRegistryApi {
+ 		return true;
+ 	}
+ 
++	relocateTranscripts(fromDir: string, toDir: string): void {
++		const from = `${path.resolve(fromDir)}${path.sep}`;
++		for (const ref of this.#refs.values()) {
++			if (ref.session || !ref.sessionFile) continue;
++			const file = path.resolve(ref.sessionFile);
++			if (!file.startsWith(from)) continue;
++			const moved = path.join(toDir, file.slice(from.length));
++			if (!transcriptMoved(refSessionStorage(ref) ?? defaultSessionStorage(), ref.sessionFile, moved)) continue;
++			ref.sessionFile = moved;
++			this.#emit({ type: "metadata_changed", ref });
++		}
++	}
++
+ 	get(id: string): AgentRef | undefined {
+ 		const ref = this.#refs.get(id);
+ 		if (ref) return ref;
+diff --git a/packages/coding-agent/src/session/session-entries.ts b/packages/coding-agent/src/session/session-entries.ts
+index 3432d66cbb..0d6dc05c8c 100644
+--- a/packages/coding-agent/src/session/session-entries.ts
++++ b/packages/coding-agent/src/session/session-entries.ts
+@@ -210,6 +210,52 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
+ 	 * pass its size cap.
+ 	 */
+ 	resume?: ResumeRecord;
++	/**
++	 * Why the entry holds no {@link resume} although its build writes records: the record passed its size cap. A later
++	 * compaction on the path of the same session builds none either, and records the same, while the mark holds
++	 * (`resume-record.ts`, `buildResumeRecord`).
++	 */
++	resumeLeftOut?: ResumeLeftOut;
++}
++
++/** {@link CompactionEntry.resumeLeftOut}: a record left out for its size, and what it was built under. */
++export interface ResumeLeftOut {
++	reason: "size";
++	/** The session whose record passed the cap: a fork or a copy of its entries builds its own. */
++	sessionId: string;
++	/** The digest of the carry rules extensions declared ({@link ResumeRecord.rules}). */
++	rules: string;
++	/** The digest of the registered reducers (`SessionReducerSnapshot.digest`). */
++	reducers: string;
++	/**
++	 * A digest of the host's own carry list, the size cap, the record's format version and the store's mask rules: a
++	 * build that changes one of them builds again.
++	 */
++	host: string;
++	/**
++	 * What passed the cap: the copies an `all` rule keeps in force, carried whatever else the record holds (`copies`);
++	 * the copies the selection carries (`selection`); or those with the reducer states and the record's frame (`states`).
++	 */
++	cause: "copies" | "selection" | "states";
++	/** The compaction whose record passed the cap, whose warning named the kinds that overflowed. */
++	compactionId: string;
++	/**
++	 * The soonest time (Unix ms) after the build that the record can fit its cap as the copies it counted go out of
++	 * force by their carry rules' `maxAgeMs` or `untilField`: the soonest such time at which the copies still carried
++	 * then fit. A boundary carried after its own expiry sets no time and leaves with the copies that keep it. From then
++	 * a compaction builds again. Absent where no copy going out of force brings the record within the cap.
++	 */
++	retryAt?: number;
++	/**
++	 * For `selection` and `states`: the bytes of the entries the build read, from its previous record's cut, or the
++	 * first entry, to its own. An entry that can make the record smaller lifts such a mark only once
++	 * {@link grownBytes} reaches this, so each build past the cap reads at least twice what the one before read.
++	 */
++	readBytes?: number;
++	/** For `selection` and `states`: the bytes of the entries written since the build, as compactions copy the mark. */
++	grownBytes?: number;
++	/** For `selection` and `states`: whether an entry written since the build can make the record smaller. */
++	shrinkSeen?: boolean;
+ }
+ 
+ /**
+@@ -221,6 +267,9 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
+  */
+ export const RESUME_RECORD_VERSION = 3;
+ 
++/** Bytes of a record's id set filter ({@link ResumeIdSet}): 32 KiB, 262,144 bits. */
++export const RESUME_ID_SET_BYTES = 32 * 1024;
++
+ /**
+  * The state a resume derives from the entries before a compaction's cut (the first entry its
+  * context keeps), so that a resume can read the session header and the entries from the cut on
+@@ -271,21 +320,16 @@ export interface ResumeCarriedEntry {
+ }
+ 
+ /**
+- * A scalable Bloom filter of entry ids: a list of filters, the first for 1024 ids and each later one for twice as
+- * many as the one before, each `bitsPerId` bits per id it can hold. An id it holds always reads as held; another
+- * reads as held in a full filter at about 0.8%, so a new id that reads as held is minted again. An id sets
+- * `hashes` bit positions in each filter it is added to (`resume-record.ts` gives the hash).
++ * A Bloom filter of the id of every entry in a record's scope: {@link RESUME_ID_SET_BYTES} of bits, of which each id
++ * sets 2 (`resume-record.ts` gives the hash). Its size never changes, so
++ * a record built on another adds the ids between the two cuts to the other's bits, and holds the same bits as one built
++ * from every entry. An id it holds always reads as held; another reads as held at about `(1 - e^(-2n/262144))^2` for
++ * `n` ids, near 1 past half a million, so minting draws a bounded number of times against it (`generateId`).
+  */
+ export interface ResumeIdSet {
+-	hashes: number;
+-	bitsPerId: number;
+-	filters: ResumeIdFilter[];
+-}
+-
+-/** One filter of a {@link ResumeIdSet}: the ids it can hold, the ids added to it, and its bits in base64. */
+-export interface ResumeIdFilter {
+-	capacity: number;
++	/** The ids added: one for each entry in the scope. */
+ 	count: number;
++	/** The filter's bytes, compressed with zstd, in base64. */
+ 	bits: string;
+ }
+ 
+diff --git a/packages/coding-agent/src/tools/todo.ts b/packages/coding-agent/src/tools/todo.ts
+index c213992751..7ddafee2ec 100644
+--- a/packages/coding-agent/src/tools/todo.ts
++++ b/packages/coding-agent/src/tools/todo.ts
+@@ -201,12 +201,15 @@ export function getLatestTodoSnapshotIdentity(entries: SessionEntry[]): TodoSnap
+ }
+ 
+ /** A HUD choice applies only to the snapshot it names and fingerprints. */
+-function hudChoiceOf(entry: SessionEntry, snapshot: TodoSnapshotIdentity): TodoHudVisibility | undefined {
++function hudChoiceOf(
++	entry: SessionEntry,
++	snapshot: { readonly sourceEntryId: string; readonly phases: readonly TodoPhase[] },
++): TodoHudVisibility | undefined {
+ 	if (entry.type !== "custom" || entry.customType !== TODO_HUD_STATE_CUSTOM_TYPE) return undefined;
+ 	const data = entry.data as Partial<TodoHudStateEntryData> | undefined;
+ 	return data?.sourceEntryId === snapshot.sourceEntryId &&
+-		data.fingerprint === snapshot.fingerprint &&
+-		(data.visibility === "dismissed" || data.visibility === "revealed")
++		(data.visibility === "dismissed" || data.visibility === "revealed") &&
++		data.fingerprint === todoPhasesFingerprint(snapshot.phases)
+ 		? data.visibility
+ 		: undefined;
+ }
+@@ -225,7 +228,7 @@ export function getTodoHudVisibility(
+ 	for (let i = entries.length - 1; i >= 0; i--) {
+ 		const entry = entries[i];
+ 		if (entry.id === snapshot.sourceEntryId) break;
+-		const choice = hudChoiceOf(entry, snapshot);
++		const choice = hudChoiceOf(entry, { sourceEntryId: snapshot.sourceEntryId, phases });
+ 		if (choice !== undefined) return choice;
+ 	}
+ 	return undefined;
+@@ -254,10 +257,11 @@ export function getLatestTodoPhasesFromEntries(entries: SessionEntry[]): TodoPha
+  * State of {@link todoReducer}: the newest canonical snapshot on the branch and the newest HUD choice for it, as a
+  * stored state holds them; and, in memory only, the entries since then that may be snapshots or HUD choices, unread.
+  * A read walks those newest first, as {@link getLatestTodoPhasesFromEntries} and {@link getTodoHudVisibility} do, so a
+- * cold one is read back from the store only when the answer needs it.
++ * cold one is read back from the store only when the answer needs it. The snapshot's fingerprint is computed from its
++ * phases where a read compares it, so a stored state holds the phases once.
+  */
+ export interface TodoState {
+-	snapshot?: { sourceEntryId: string; fingerprint: string; phases: TodoPhase[] };
++	snapshot?: { sourceEntryId: string; phases: TodoPhase[] };
+ 	hud?: TodoHudVisibility;
+ 	/** The to-do results, edits and HUD choices after `snapshot`, in path order; never stored. */
+ 	later?: SessionEntry[];
+@@ -289,7 +293,7 @@ function resolvedTodo(state: TodoState): Pick<TodoState, "snapshot" | "hud"> {
+ 	for (let index = later.length - 1; index >= 0; index--) {
+ 		const phases = todoSnapshotPhases(later[index]!) as TodoPhase[] | undefined;
+ 		if (!phases) continue;
+-		snapshot = { sourceEntryId: later[index]!.id, fingerprint: todoPhasesFingerprint(phases), phases };
++		snapshot = { sourceEntryId: later[index]!.id, phases };
+ 		hud = undefined;
+ 		start = index;
+ 		break;
+@@ -309,9 +313,9 @@ function resolvedTodo(state: TodoState): Pick<TodoState, "snapshot" | "hud"> {
+ /** The to-do list a resume restores ({@link getLatestTodoPhasesFromEntries}, {@link getTodoHudVisibility}) as a fold. */
+ export const todoReducer: SessionReducer<TodoState, TodoAnswer, readonly TodoPhase[] | undefined> = {
+ 	id: "core.todo",
+-	version: 1,
++	version: 2,
+ 	scope: "path",
+-	retains: "the newest to-do snapshot and the newest HUD choice recorded for it",
++	retains: "the newest to-do snapshot's id and phases, and the newest HUD choice recorded for it",
+ 	init: () => ({}),
+ 	step(state, entry) {
+ 		if (isTodoCandidate(entry)) (state.later ??= []).push(entry);
+@@ -320,8 +324,8 @@ export const todoReducer: SessionReducer<TodoState, TodoAnswer, readonly TodoPha
+ 	read(state, _now, held) {
+ 		const { snapshot, hud } = resolvedTodo(state);
+ 		const phases = snapshot ? clonePhases(snapshot.phases) : [];
+-		const fingerprint = todoPhasesFingerprint(held ?? phases);
+-		return { phases, hud: snapshot?.fingerprint === fingerprint ? hud : undefined };
++		const holds = held === undefined || todoPhasesFingerprint(held) === todoPhasesFingerprint(phases);
++		return { phases, hud: snapshot && holds ? hud : undefined };
+ 	},
+ 	validate: (state): state is TodoState =>
+ 		isRecord(state) &&
+@@ -329,10 +333,30 @@ export const todoReducer: SessionReducer<TodoState, TodoAnswer, readonly TodoPha
+ 		(state.snapshot === undefined ||
+ 			(isRecord(state.snapshot) &&
+ 				typeof state.snapshot.sourceEntryId === "string" &&
+-				typeof state.snapshot.fingerprint === "string" &&
+ 				Array.isArray(state.snapshot.phases))),
+ };
+ 
++/**
++ * {@link todoReducer}'s newest snapshot as a HUD choice names it, when the phases the read names match it: what
++ * {@link createTodoHudStateData} builds from the branch, read from the stored state where the snapshot lies before the
++ * newest compaction's cut of a session a resume read from that cut on.
++ */
++export const todoSnapshotIdentityReader: SessionReducer<
++	TodoState,
++	TodoSnapshotIdentity | undefined,
++	readonly TodoPhase[]
++> = {
++	...todoReducer,
++	read(state, _now, held) {
++		const { snapshot } = resolvedTodo(state);
++		if (!snapshot) return undefined;
++		const fingerprint = todoPhasesFingerprint(snapshot.phases);
++		return fingerprint === todoPhasesFingerprint(held)
++			? { sourceEntryId: snapshot.sourceEntryId, fingerprint }
++			: undefined;
++	},
++};
++
+ function resolveTaskOrError(
+ 	phases: TodoPhase[],
+ 	content: string | undefined,
+diff --git a/packages/tui/src/tui.ts b/packages/tui/src/tui.ts
+index 9482bc62ca..43361de980 100644
+--- a/packages/tui/src/tui.ts
++++ b/packages/tui/src/tui.ts
+@@ -67,6 +67,7 @@ import {
+ 	visibleWidth,
+ } from "./utils";
+ import { tmuxClientRendersSixel } from "./tmux";
++import { recordCaughtError } from "./caught-errors";
+ 
+ /** Full-attribute reset terminating each rendered content row. */
+ export const SEGMENT_RESET = "\x1b[0m";
+@@ -710,10 +711,28 @@ export class Container implements Component {
+ export function ownDescription(component: Component, cx: DescribeContext): NativeNode | null {
+ 	const describe = component.describe;
+ 	if (describe === undefined) return null;
+-	if (describe === Container.prototype.describe && component.render !== Container.prototype.render) return null;
++	if (
++		wrappedOriginal(describe) === Container.prototype.describe &&
++		wrappedOriginal(component.render) !== Container.prototype.render
++	) {
++		return null;
++	}
+ 	return describe.call(component, cx);
+ }
+ 
++/**
++ * The key under which a host's wrapper of a component's function holds the function it wraps: the coding agent hands
++ * the TUI an extension component's methods wrapped, and a check of which method a component has looks past the wrapper.
++ */
++export const WRAPPED_ORIGINAL: unique symbol = Symbol("pi-tui wrapped original");
++
++/** `value`, or the function it wraps where it is a host's wrapper ({@link WRAPPED_ORIGINAL}). */
++export function wrappedOriginal(value: unknown): unknown {
++	return typeof value === "function"
++		? ((value as { [WRAPPED_ORIGINAL]?: unknown })[WRAPPED_ORIGINAL] ?? value)
++		: value;
++}
++
+ interface HardwareCursorState {
+ 	row: number;
+ 	col: number;
+@@ -1589,6 +1608,7 @@ export class TUI extends Container {
+ 		try {
+ 			rebuilt = this.#outputLostHandler?.() ?? true;
+ 		} catch (error) {
++			recordCaughtError(error);
+ 			rebuilt = false;
+ 			logger.error("Transcript rebuild after lost terminal output failed", { err: error });
+ 		}
+@@ -2634,7 +2654,8 @@ export class TUI extends Container {
+ 	#runStartListener(listener: StartListener): void {
+ 		try {
+ 			listener();
+-		} catch {
++		} catch (error) {
++			recordCaughtError(error);
+ 			// Startup listeners are feature hooks; one broken hook must not prevent rendering.
+ 		}
+ 	}

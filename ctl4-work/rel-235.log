@@ -1,0 +1,29 @@
+bun test v1.4.4 (38afee6c8)
+
+test/thread/subagent-worker.test.ts:
+243 | 		a.release();
+244 | 		b.release();
+245 | 		vi.advanceTimersByTime(999);
+246 | 		expect(exits).toEqual([]);
+247 | 		vi.advanceTimersByTime(1);
+248 | 		expect(exits.map(exit => exit.reason)).toEqual(["idle", "idle"]);
+                                               ^
+error: expect(received).toEqual(expected)
+
+- [
+-   "idle",
+-   "idle",
+- ]
++ []
+
+- Expected  - 4
++ Received  + 1
+
+      at <anonymous> (/legion/scratch/tmp/fork/oh-my-pi-ctl4/packages/coding-agent/test/thread/subagent-worker.test.ts:248:42)
+(fail) SubagentWorkerPool > terminates every worker left without runs or resident sessions for idleMs, the last one included [2374.81ms]
+
+ 0 pass
+ 13 filtered out
+ 1 fail
+ 3 expect() calls
+Ran 1 test across 1 file. [4.43s]

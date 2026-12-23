@@ -1,0 +1,14 @@
+# test-budget rows (out of the product count by the architect's decision, census section 31)
+# group V: worker-start budgets (flake-worker); test-side by design: each patch is control.patch's 5.5 s worker-start delay plus fcfca0bc's budget change in that one test file, reversed
+WSTART-subagent-worker	/legion/scratch/tmp/controls/patches-next5/WSTART-subagent-worker.patch	test/thread/subagent-worker.test.ts	boots and answers a ping|closes the link, rejects pending calls|delivers records logged while the worker module evaluates|routes the worker realm's global fetch|keeps 8 concurrent runs on main|starts a worker on prewarm|places a run on a worker whose only load|terminates every worker left without runs|keeps a worker with a resident session alive|restarts an idle worker's countdown|logs each placement and each worker exit	
+WSTART-focus-view	/legion/scratch/tmp/controls/patches-next4/WSTART-focus-view.patch	test/thread/focus-view.test.ts	worker-homed	
+WSTART-subagent-spawn-signal	/legion/scratch/tmp/controls/patches-next5/WSTART-subagent-spawn-signal.patch	test/thread/subagent-spawn-signal.test.ts	starts a worker in the background once the coming spawns reach a worker bracket	
+WSTART-integrations	/legion/scratch/tmp/controls/patches-next5/WSTART-integrations.patch	test/thread/integrations.test.ts	integrations thread service	
+WSTART-mcp-scoped-tools	/legion/scratch/tmp/controls/patches-next5/WSTART-mcp-scoped-tools.patch	test/thread/mcp-scoped-tools.test.ts	a worker hosting two sessions reads each session's own MCP tool view|attributes identical provider call IDs to each worker's own completed call	
+WSTART-mcp-tools-version	/legion/scratch/tmp/controls/patches-next5/WSTART-mcp-tools-version.patch	test/thread/mcp-tools-version.test.ts	a worker's MCP tool list follows main's tool set	
+WSTART-auth-service	/legion/scratch/tmp/controls/patches-next5/WSTART-auth-service.patch	test/thread/auth-service.test.ts	auth thread service	
+WSTART-key-retry-sessions-without-permits-identity	/legion/scratch/tmp/controls/patches-next5/WSTART-key-retry-sessions-without-permits-identity.patch	test/key-retry-sessions-without-permits-identity.test.ts	a subagent thread's key retry over a host SessionsApi	
+WSTART-lsp-mode	/legion/scratch/tmp/controls/patches-next5/WSTART-lsp-mode.patch	test/thread/lsp-mode.test.ts	starts the worker in main's shared-LSP mode|follows main from off when no session holds the mode	
+WSTART-model-registry-mirror	/legion/scratch/tmp/controls/patches-next5/WSTART-model-registry-mirror.patch	test/thread/model-registry-mirror.test.ts	worker model registry mirror	
+WSTART-settings-mirror	/legion/scratch/tmp/controls/patches-next5/WSTART-settings-mirror.patch	test/thread/settings-mirror.test.ts	settings worker mirror	
+WSTART-runtime-service	/legion/scratch/tmp/controls/patches-next5/WSTART-runtime-service.patch	test/thread/runtime-service.test.ts	drops a mirrored source once the worker's job no longer offers it	

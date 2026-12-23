@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/test/session/resume-replay/control-evidence.ts b/packages/coding-agent/test/session/resume-replay/control-evidence.ts
+index 01fff4610c..402dcc9a85 100644
+--- a/packages/coding-agent/test/session/resume-replay/control-evidence.ts
++++ b/packages/coding-agent/test/session/resume-replay/control-evidence.ts
+@@ -59,7 +59,7 @@ export function readWorkCopy(work: string, options: { checkLines: boolean; chunk
+ 	};
+ 	let start = 0;
+ 	const check = (line: Buffer, cut = false) => {
+-		if (!checkLines && !line.includes(COMPACTION)) return;
++		if (!line.includes(COMPACTION)) return;
+ 		let entry: unknown;
+ 		try {
+ 			entry = JSON.parse(line.toString("utf8"));

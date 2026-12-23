@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-output.ts b/packages/coding-agent/src/modes/rpc/rpc-output.ts
+index 04b2eb69af..71ede9c213 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-output.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-output.ts
+@@ -66,7 +66,7 @@ export class RpcOutputWriter {
+ 	 * closing, or fails before then.
+ 	 */
+ 	writeDelivered(frames: Iterable<string>): Promise<boolean> {
+-		if (!this.#take(frames)) return Promise.resolve(false);
++		if (!this.#take(frames)) return Promise.resolve(true);
+ 		const end = this.#taken;
+ 		if (this.#written >= end) return Promise.resolve(true);
+ 		const { promise, resolve } = Promise.withResolvers<boolean>();

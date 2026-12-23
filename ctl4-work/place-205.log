@@ -1,0 +1,77 @@
+bun test v1.4.4 (38afee6c8)
+
+test/thread/subagent-worker.test.ts:
+213 | 		if (!prewarmed) throw new Error("prewarm for 9 spawns started no worker");
+214 | 		await prewarmed.ready;
+215 | 		expect(prewarmed.booted).toBe(true);
+216 | 		const placements = Array.from({ length: 9 }, () => pool.place());
+217 | 		expect(placements.slice(0, 8).every(placement => placement.worker === undefined)).toBe(true);
+218 | 		expect(placements[8]?.worker).toBe(prewarmed);
+                                      ^
+error: expect(received).toBe(expected)
+
+Expected: SubagentWorker {
+  threadId: "w1",
+  link: RpcLink {
+    name: "main↔w1",
+    [Symbol(thread.auth.peer)]: PeerAuthState {
+      leases: Map {},
+      subscriptions: Set {},
+      mirrorHost: {
+        resolve: [Function],
+        reject: [Function],
+        promise: Promise { <resolved> },
+      },
+      hold: [Function: hold],
+      release: [Function: release],
+    },
+    [Symbol(thread.telemetry.peer)]: PeerTelemetryState {
+      open: Set {},
+      endAll: [Function: endAll],
+    },
+    [Symbol(thread.integrations.peer)]: PeerIntegrationState {
+      subscriptions: Set {},
+      openToolScope: [Function: openToolScope],
+      closeToolScope: [Function: closeToolScope],
+      ownToolScope: [Function: ownToolScope],
+      release: [Function: release],
+    },
+    [Symbol(thread.lsp.subscriptions)]: PeerLspSubscriptions {
+      add: [Function: add],
+      release: [Function: release],
+    },
+    closed: [Getter],
+    canCallSync: [Getter],
+    handle: [Function: handle],
+    onNotify: [Function: onNotify],
+    codec: [Function: codec],
+    exportClass: [Function: exportClass],
+    importClass: [Function: importClass],
+    call: [Function: call],
+    notify: [Function: notify],
+    callSync: [Function: callSync],
+    callSyncWithin: [Function: callSyncWithin],
+    close: [Function: close],
+  },
+  ready: Promise { <resolved> },
+  runs: [Getter],
+  load: [Getter],
+  booted: [Getter],
+  alive: [Getter],
+  exitReason: [Getter],
+  ended: [Getter],
+  retain: [Function: retain],
+  beginRun: [Function: beginRun],
+  runsOf: [Function: runsOf],
+  terminate: [Function: terminate],
+}
+Received: undefined
+
+      at <anonymous> (/legion/scratch/tmp/fork/oh-my-pi-ctl4/packages/coding-agent/test/thread/subagent-worker.test.ts:218:33)
+(fail) SubagentWorkerPool > starts a worker on prewarm only when the coming spawns reach a worker bracket [2009.57ms]
+
+ 0 pass
+ 13 filtered out
+ 1 fail
+ 4 expect() calls
+Ran 1 test across 1 file. [3.83s]

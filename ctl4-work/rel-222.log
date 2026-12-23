@@ -1,0 +1,23 @@
+bun test v1.4.4 (38afee6c8)
+
+test/thread/subagent-worker.test.ts:
+222 | 	it("places a run on a worker whose only load is a resident session instead of spawning", async () => {
+223 | 		const pool = workerOnlyPool(2);
+224 | 		const first = await leaseFrom(pool);
+225 | 		const resident = first.worker.retain();
+226 | 		first.release();
+227 | 		expect(first.worker.load).toBe(1);
+                                  ^
+error: expect(received).toBe(expected)
+
+Expected: 1
+Received: 2
+
+      at <anonymous> (/legion/scratch/tmp/fork/oh-my-pi-ctl4/packages/coding-agent/test/thread/subagent-worker.test.ts:227:29)
+(fail) SubagentWorkerPool > places a run on a worker whose only load is a resident session instead of spawning [1740.80ms]
+
+ 0 pass
+ 13 filtered out
+ 1 fail
+ 1 expect() calls
+Ran 1 test across 1 file. [3.43s]

@@ -1,0 +1,17 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index da83cccd7d..a982368c7c 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6198,7 +6198,11 @@ export class SessionManager {
+ 					const write = this.#wholeWriteOptions(sessionFile, body);
+ 					let file: ExpectedFile | undefined;
+ 					try {
+-						const options = { ...write.options, commitGuard: () => !this.#released && this.#diskEpoch === epoch };
++						const options = {
++							...write.options,
++							onPublished: () => {},
++							commitGuard: () => !this.#released && this.#diskEpoch === epoch,
++						};
+ 						await (this.#storage.writeLinesAtomic
+ 							? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
+ 							: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options));

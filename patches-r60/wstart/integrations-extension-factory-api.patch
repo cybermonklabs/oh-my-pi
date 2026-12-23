@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/loader.ts b/packages/coding-agent/src/extensibility/extensions/loader.ts
+index 461861c6dc..fe9b71b8b5 100644
+--- a/packages/coding-agent/src/extensibility/extensions/loader.ts
++++ b/packages/coding-agent/src/extensibility/extensions/loader.ts
+@@ -660,7 +660,7 @@ async function runExtensionFactory(
+ 	try {
+ 		// A factory run again on reload may read a view it kept from an earlier session: a guard failure it lets escape
+ 		// is recorded once the runner has set the recorder, before the loader turns the throw into a load error.
+-		await bindExtensionFunction(factory, runtime)(api);
++		await bindExtensionFunction(factory, runtime, api)();
+ 	} catch (error) {
+ 		runtime.pendingProviderRegistrations.splice(
+ 			0,

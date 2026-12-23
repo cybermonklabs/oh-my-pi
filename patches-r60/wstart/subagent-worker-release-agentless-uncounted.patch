@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/thread/subagent-worker.ts b/packages/coding-agent/src/thread/subagent-worker.ts
+index 7ca333cae3..5841fef3f1 100644
+--- a/packages/coding-agent/src/thread/subagent-worker.ts
++++ b/packages/coding-agent/src/thread/subagent-worker.ts
+@@ -246,8 +246,8 @@ export class SubagentWorker implements WorkerPeer {
+ 		if (agentId !== undefined) this.#runsByAgent.set(agentId, (this.#runsByAgent.get(agentId) ?? 0) + 1);
+ 		this.#loadChanged();
+ 		return once(() => {
+-			this.#runs--;
+ 			if (agentId !== undefined) {
++				this.#runs--;
+ 				const left = (this.#runsByAgent.get(agentId) ?? 1) - 1;
+ 				if (left > 0) this.#runsByAgent.set(agentId, left);
+ 				else this.#runsByAgent.delete(agentId);

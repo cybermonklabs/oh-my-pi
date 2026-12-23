@@ -1,0 +1,3 @@
+WP-integrations-236	/legion/scratch/tmp/controls/patches-r60/wstart/integrations-extension-factory-api.patch	test/thread/integrations.test.ts	re-binds a parent-prepared extension against the worker's own ExtensionAPI	
+WP-integrations-248	/legion/scratch/tmp/controls/patches-r60/wstart/integrations-record-id-set.patch	test/thread/integrations.test.ts	reuses a main-thread record after its prepared extension crosses the worker codec	
+WP-integrations-277	/legion/scratch/tmp/controls/patches-r60/wstart/integrations-record-id-set.patch	test/thread/integrations.test.ts	loads a partial worker's older history through a main-thread custom tool before the worker consumes it	

@@ -1,0 +1,23 @@
+bun test v1.4.4 (38afee6c8)
+
+test/thread/subagent-worker.test.ts:
+183 | 		expect(second).toBeDefined();
+184 | 		expect(placements[17]?.worker).toBe(second);
+185 | 		expect(pool.runsInFlight).toBe(18);
+186 | 
+187 | 		for (const placement of placements) placement.release();
+188 | 		expect(pool.runsInFlight).toBe(0);
+                                  ^
+error: expect(received).toBe(expected)
+
+Expected: 0
+Received: 10
+
+      at <anonymous> (/legion/scratch/tmp/fork/oh-my-pi-ctl4/packages/coding-agent/test/thread/subagent-worker.test.ts:188:29)
+(fail) SubagentWorkerPool > keeps 8 concurrent runs on main, balances runs 9–17 over main and one worker, and adds a second at 18 [49.04ms]
+
+ 0 pass
+ 13 filtered out
+ 1 fail
+ 10 expect() calls
+Ran 1 test across 1 file. [2.50s]

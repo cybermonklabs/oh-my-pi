@@ -1,0 +1,28 @@
+bun test v1.4.4 (38afee6c8)
+
+test/thread/integrations.test.ts:
+238 | 			{ path: path.join(FIXTURES, "integrations-extension.ts"), scope: "explicit" },
+239 | 			dir,
+240 | 		);
+241 | 		expect(prepared.error).toBeNull();
+242 | 		const local = await bindPreparedExtensions([prepared], dir);
+243 | 		expect(local.extensions.flatMap(extension => [...extension.commands.keys()])).toEqual(["thread-main"]);
+                                                                                      ^
+error: expect(received).toEqual(expected)
+
+- [
+-   "thread-main",
+- ]
++ []
+
+- Expected  - 3
++ Received  + 1
+
+      at <anonymous> (/legion/scratch/tmp/fork/oh-my-pi-ctl5/packages/coding-agent/test/thread/integrations.test.ts:243:81)
+(fail) integrations thread service > re-binds a parent-prepared extension against the worker's own ExtensionAPI [1770.97ms]
+
+ 0 pass
+ 8 filtered out
+ 1 fail
+ 3 expect() calls
+Ran 1 test across 1 file. [3.28s]
