@@ -15,6 +15,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgProvidersKimiApiFormat } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -31,39 +32,58 @@ const PROMPT_TOKENS = 800_000;
 /** When the warmer refreshes an entry that lives 11 seconds: ten seconds before it expires. */
 const REFRESH_DELAY_MS = 1_000;
 
-/** How long the test waits for the warmer to send a refresh or stop before it reads what happened. */
+/** How long the test waits for a refresh that must not be sent. */
 const WAIT_LIMIT_MS = 8_000;
 
 /**
- * Holds the session's wall clock (`Date.now`) still, so the warmer reads the time the test sets. A whole session runs
- * on platform timers, which fake timers would also stop, so the warmer's timer still fires in real time. `fireLate`,
- * called as a main request reaches the endpoint, moves the clock half a refresh delay later to `late` ms past the
- * moment the timer for that request's entry is due: the warmer's decision then reads exactly that lateness, however
- * late the platform runs its timer.
+ * Keeps the warmer's refresh timer off the platform clock until the test fires it. The session arms that timer as it
+ * starts warming a request and arms it again when the request is sent; a whole session runs on other platform timers,
+ * which fake timers would stop, so only the timers armed inside those two calls are held, and `fire` runs the one
+ * left armed.
  */
-function holdClock(): { fireLate(late: number): void } {
-	const realNow = Date.now.bind(Date);
-	let held = realNow();
-	let step: { at: number; to: number } | undefined;
-	const read = (): number => {
-		if (step && realNow() >= step.at) {
-			held = step.to;
-			step = undefined;
+function holdWarmerTimer(session: AgentSession): { fire(): void } {
+	const platformSetTimeout = globalThis.setTimeout;
+	const platformClearTimeout = globalThis.clearTimeout;
+	const armed = new Map<object, () => void>();
+	let arming = false;
+	// Typed as the platform's overloads; a held timer only needs the `unref` the warmer calls.
+	const setTimeoutHeld = ((handler: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+		if (!arming) return platformSetTimeout(handler, delay, ...args);
+		expect(delay).toBe(REFRESH_DELAY_MS);
+		const handle = { unref: () => handle };
+		armed.set(handle, () => handler(...args));
+		return handle;
+	}) as typeof setTimeout;
+	vi.spyOn(globalThis, "setTimeout").mockImplementation(setTimeoutHeld);
+	vi.spyOn(globalThis, "clearTimeout").mockImplementation(handle => {
+		if (handle && armed.delete(handle)) return;
+		platformClearTimeout(handle);
+	});
+	const arm = (call: () => void): void => {
+		arming = true;
+		try {
+			call();
+		} finally {
+			arming = false;
 		}
-		return held;
 	};
-	vi.spyOn(Date, "now").mockImplementation(read);
+	const startCacheWarming = session.startCacheWarming.bind(session);
+	vi.spyOn(session, "startCacheWarming").mockImplementation((model, context, options) =>
+		arm(() => startCacheWarming(model, context, options)),
+	);
+	const markPromptCacheDispatched = session.markPromptCacheDispatched.bind(session);
+	vi.spyOn(session, "markPromptCacheDispatched").mockImplementation(context =>
+		arm(() => markPromptCacheDispatched(context)),
+	);
 	return {
-		fireLate(late) {
-			step = { at: realNow() + REFRESH_DELAY_MS / 2, to: read() + REFRESH_DELAY_MS + late };
+		fire() {
+			expect(armed.size).toBe(1);
+			for (const [handle, run] of armed) {
+				armed.delete(handle);
+				run();
+			}
 		},
 	};
-}
-
-/** Polls `condition`: the warmer stopping at its timer emits no session event to wait on. */
-async function until(condition: () => boolean): Promise<void> {
-	const deadline = performance.now() + WAIT_LIMIT_MS;
-	while (!condition() && performance.now() < deadline) await Bun.sleep(10);
 }
 
 function sse(events: readonly Record<string, unknown>[], named: boolean): Response {
@@ -143,8 +163,11 @@ describe("the cache warmer of a Kimi Code session whose providers.kimiApiFormat 
 	});
 
 	/**
-	 * A Kimi Code session on the test's clock. `prompt(text, late)` sends one main request, and the warmer's timer for
-	 * the entry it writes fires `late` ms past its slot. `urls` lists the endpoints the session's requests went to.
+	 * A Kimi Code session whose warmer runs on the test's clock: `Date.now` holds still, and the warmer's refresh timer
+	 * waits for the test. `prompt` sends one main request and returns the slot the warmer scheduled, once the request's
+	 * touch and the schedule exist. `fireRefreshTimer` then runs the warmer's timer with the clock `late` ms past that
+	 * slot. `urls` lists the endpoints the session's requests went to, and `requested(count)` settles when there are
+	 * `count` of them.
 	 */
 	async function startSession() {
 		const dir = TempDir.createSync("@pi-kimi-format-switch-warm-refresh-");
@@ -158,15 +181,13 @@ describe("the cache warmer of a Kimi Code session whose providers.kimiApiFormat 
 			promptCache: { short: 11, long: 11 },
 		};
 		const urls: string[] = [];
-		const clock = holdClock();
-		let mainRequestLate: number | undefined;
+		const requests = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
 		const spy = vi.spyOn(globalThis, "fetch").mockImplementation(
 			asGlobalFetch(async input => {
 				const url = String(input instanceof Request ? input.url : input);
 				if (url !== MESSAGES && url !== CHAT_COMPLETIONS) throw new Error(`Unexpected request to ${url}`);
 				urls.push(url);
-				if (mainRequestLate !== undefined) clock.fireLate(mainRequestLate);
-				mainRequestLate = undefined;
+				requests[urls.length - 1]?.resolve();
 				return url === MESSAGES ? messagesAnswer(urls.length) : completionsAnswer(urls.length);
 			}),
 		);
@@ -196,54 +217,60 @@ describe("the cache warmer of a Kimi Code session whose providers.kimiApiFormat 
 			skipPythonPreflight: true,
 		});
 		cleanups.push(() => session.dispose());
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const refreshTimer = holdWarmerTimer(session);
 		return {
 			session,
 			settings,
 			urls,
-			async prompt(text: string, late: number): Promise<void> {
-				mainRequestLate = late;
+			requested: (count: number) => requests[count - 1]!.promise,
+			async prompt(text: string): Promise<number> {
 				await session.prompt(text);
+				const slot = now + REFRESH_DELAY_MS;
+				expect(session.cacheWarmingStatus).toMatchObject({ state: "scheduled", nextWarmAt: slot });
+				return slot;
 			},
-			/** Waits until the session sends a request after its first `sent`, or the warmer stops. */
-			settle: (sent: number) => until(() => urls.length > sent || session.cacheWarmingStatus?.state === "inactive"),
+			fireRefreshTimer(slot: number, late: number): void {
+				now = slot + late;
+				refreshTimer.fire();
+			},
 		};
 	}
 
 	it("refreshes the entry on the endpoint the next request reads while the setting stays, from a timer 2 s late", async () => {
-		const { session, urls, prompt, settle } = await startSession();
-		await prompt("first", 2_000);
-		await settle(1);
-		await session.dispose();
+		const { session, urls, requested, prompt, fireRefreshTimer } = await startSession();
+		fireRefreshTimer(await prompt("first"), 2_000);
 
+		// Eight seconds left of the 11-second entry, over the five-second floor: the decision goes on to refresh.
+		expect(session.cacheWarmingStatus).toMatchObject({ state: "scheduled" });
+		await requested(2);
 		expect(urls.slice(0, 2)).toEqual([MESSAGES, MESSAGES]);
 	}, 30_000);
 
 	it("refuses the refresh a timer 6 s late would send, and warms the entry again after the next request", async () => {
-		const { session, urls, prompt, settle } = await startSession();
-		await prompt("first", 6_000);
-		await settle(1);
+		const { session, urls, requested, prompt, fireRefreshTimer } = await startSession();
+		fireRefreshTimer(await prompt("first"), 6_000);
 
-		// Four seconds left of the 11-second entry, under the five-second floor.
-		expect(urls).toEqual([MESSAGES]);
+		// Four seconds left of the 11-second entry, under the five-second floor: refused at the timer, nothing sent.
 		expect(session.cacheWarmingStatus).toMatchObject({
 			state: "inactive",
 			reason: "cache expiry safety margin reached",
 		});
+		expect(urls).toEqual([MESSAGES]);
 
-		await prompt("second", 0);
-		await settle(2);
-		await session.dispose();
-
+		fireRefreshTimer(await prompt("second"), 0);
+		await requested(3);
 		expect(urls.slice(0, 3)).toEqual([MESSAGES, MESSAGES, MESSAGES]);
 	}, 30_000);
 
 	it("sends no refresh to the endpoint the setting moved away from", async () => {
-		const { session, settings, urls, prompt } = await startSession();
-		await prompt("first", 0);
+		const { settings, urls, requested, prompt, fireRefreshTimer } = await startSession();
+		const slot = await prompt("first");
 		cfgProvidersKimiApiFormat.set(settings, "openai");
-		// The warmer reports the change at once but keeps its timer: wait for the refresh it might send.
-		await until(() => urls.length > 1);
-		await session.dispose();
+		fireRefreshTimer(slot, 0);
+		// A refresh the decision let through goes out after it: wait a while for one that must not come.
+		await Promise.race([requested(2), Bun.sleep(WAIT_LIMIT_MS)]);
 
 		// Precondition: the prompt went to the endpoint the catalog's format names.
 		expect(urls[0]).toBe(MESSAGES);

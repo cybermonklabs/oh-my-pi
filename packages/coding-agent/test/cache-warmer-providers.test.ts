@@ -10,6 +10,7 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import * as awsCredentials from "@oh-my-pi/pi-ai/providers/aws-credentials";
 import { __providerInFlightForTesting, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { encodeBedrockFrame as encodeBedrockTestFrame } from "../../ai/test/helpers/bedrock-stream";
@@ -492,6 +493,39 @@ describe("cache warmer expiry check at the send", () => {
 			expect(h.warmer.status).toMatchObject({ state: "inactive", reason: LATE_REASON });
 		},
 	);
+
+	test("a refresh whose credential lookup at the wire runs past the expiry floor is not sent", async () => {
+		const model = makeConverseModel();
+		const touchedAt = Date.now();
+		const atWire = Promise.withResolvers<void>();
+		const lookedUp = Promise.withResolvers<void>();
+		let lookups = 0;
+		vi.spyOn(awsCredentials, "resolveAwsCredentials").mockImplementation(async () => {
+			// The first lookup runs before the attempt loop; the next one signs the attempt inside the transport, after
+			// its dispatch holds answered, and finishes only once the clock has passed the floor.
+			if (++lookups === 2) {
+				atWire.resolve();
+				await lookedUp.promise;
+			}
+			const id = "synthetic";
+			return { accessKeyId: id, secretAccessKey: `${id}-secret` };
+		});
+		const urls: string[] = [];
+		const h = startWarmer(model, streamSimple, {
+			fetch: async input => {
+				urls.push(input instanceof Request ? input.url : String(input));
+				return new Response("{}", { status: 400 });
+			},
+		});
+		await advanceWarmTimer();
+		await atWire.promise;
+		// Past the five-second floor of the 10.001-second entry, before it expires.
+		vi.spyOn(Date, "now").mockReturnValue(touchedAt + 5_002);
+		lookedUp.resolve();
+		await h.refreshEnded;
+		expect(urls).toEqual([]);
+		expect(h.warmer.status).toMatchObject({ state: "inactive", reason: LATE_REASON });
+	});
 
 	const UNCHECKED_PROVIDER = "r38-unchecked-route";
 	const UNCHECKED_SOURCE = "test://r38-unchecked-route";

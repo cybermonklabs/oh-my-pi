@@ -41,6 +41,7 @@ import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
 	type Context,
+	type DispatchHold,
 	type Model,
 	openAICompletionsReasoningOptions,
 	resolveCacheRetention,
@@ -911,15 +912,22 @@ export class CacheWarmer {
 	/**
 	 * The check a refresh runs as it goes out, past any wait for a provider slot or a pause: in its `onPayload`, and
 	 * as its dispatch hold before every HTTP attempt, retries and provider resends included. An entry that reached its
-	 * expiry floor meanwhile is not refreshed, and the throw keeps the request unsent.
+	 * expiry floor meanwhile is not refreshed, and the throw keeps the request unsent. The transport reads the hold's
+	 * probe again in the step that sends, after it authorized the attempt: a credential lookup or signing that ran
+	 * past the floor sends the attempt back to the hold, which then refuses it.
 	 */
-	#refuseLateSend(run: ActiveRun): () => void {
-		return () => {
+	#refuseLateSend(run: ActiveRun): DispatchHold {
+		const late = (): boolean => {
 			const expiresAt = this.#expiresAt(run);
-			if (this.#run !== run || expiresAt === undefined || !this.#pastExpiryFloor(run, expiresAt)) return;
+			return this.#run === run && expiresAt !== undefined && this.#pastExpiryFloor(run, expiresAt);
+		};
+		const refuse: DispatchHold = () => {
+			if (!late()) return;
 			this.#stop(EXPIRY_MARGIN_REASON);
 			run.controller.signal.throwIfAborted();
 		};
+		refuse.isClosed = late;
+		return refuse;
 	}
 
 	/** Latest decision time at which a bridge compaction still reads the entry before it expires. */
