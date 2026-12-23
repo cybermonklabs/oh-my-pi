@@ -14,7 +14,10 @@
 # A control counts only as "fails": the patch applied, the named test ran, at
 # least one test failed and the file loaded. "PASSED" means the test still
 # passed under the control; "no-test" means the pattern matched nothing;
-# "error" means the file did not load or the run ended otherwise.
+# "error" means the file did not load or the run ended otherwise. Each line
+# also gives kinds=, how each failing test failed (fail-kinds.py: expect,
+# expect-input, timeout, or thrown:<Type>@<top frame>); the result does not
+# read it.
 set -u
 [ $# -ge 3 ] || { echo "usage: $0 <worktree> <manifest> <out dir> [row ...]" >&2; exit 2; }
 wt=$1 manifest=$2 out=$3
@@ -54,6 +57,7 @@ while IFS="$tab" read -r row patch file pattern pg; do
 	fail=$(sed -n 's/^ *\([0-9][0-9]*\) fail$/\1/p' "$log" | tail -n 1)
 	errs=$(grep -c -E '^# Unhandled error|^ *[0-9]+ errors?$' "$log")
 	failed=$(grep -E '^\(fail\) ' "$log" | sed 's/^(fail) //; s/ \[[0-9.]*m\{0,1\}s\]$//' | head -n 3 | tr '\n' ';')
+	kinds=$(python3 "$(dirname -- "$0")/fail-kinds.py" "$log") || kinds=reader-failed
 	if [ "${fail:-0}" -gt 0 ] && [ "$errs" -eq 0 ] && [ -n "$failed" ]; then
 		result=fails
 	elif [ "$code" -eq 0 ] && [ "${pass:-0}" -gt 0 ]; then
@@ -63,6 +67,6 @@ while IFS="$tab" read -r row patch file pattern pg; do
 	else
 		result=error
 	fi
-	printf '%s result=%s exit=%s pass=%s fail=%s start=%s head=%s patch=%s patch_sha256=%s file=%s pattern="%s" failed="%s"\n' \
-		"$row" "$result" "$code" "${pass:-0}" "${fail:-0}" "$start" "$head" "$patch" "$psha" "$file" "$pattern" "$failed" >>"$out/results.txt"
+	printf '%s result=%s exit=%s pass=%s fail=%s start=%s head=%s patch=%s patch_sha256=%s file=%s pattern="%s" kinds="%s" failed="%s"\n' \
+		"$row" "$result" "$code" "${pass:-0}" "${fail:-0}" "$start" "$head" "$patch" "$psha" "$file" "$pattern" "$kinds" "$failed" >>"$out/results.txt"
 done <"$manifest"

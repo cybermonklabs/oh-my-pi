@@ -1,0 +1,35 @@
+row	first_pass_kind	fail_ms	error_head	top_frame	first_test_frame
+CAPTURE1	error-src	28.83	TypeError: Trying to access an undefined private setter	coding-agent/src/session/session-manager.ts:13195:3	coding-agent/test/session/request-capture-header-write.test.ts:70:18
+IMG1	error-src	494.23	SessionHistoryNotLoadedError: Cannot read core.model-context (no compaction claude-sonnet-4-5 can replay): the	coding-agent/src/session/session-reducers.ts:233:9	
+IMG2	error-src	558.71	SessionHistoryNotLoadedError: Cannot read core.model-context (no compaction claude-sonnet-4-5 can replay): the	coding-agent/src/session/session-reducers.ts:233:9	
+LDR27-registered-raw-unserved	error-src	96.64	SessionHistoryNotLoadedError: Cannot read review.extension-owner (no usable resume record): the stored state o	coding-agent/src/session/session-reducers.ts:233:9	coding-agent/test/session/reducer-review-regressions.test.ts:160:13
+MP2	error-src	1044.53	error: Output Cut is not published yet (status: idle); read agent://Cut for its progress.	coding-agent/src/internal-urls/agent-protocol.ts:337:14	coding-agent/test/task/revive-after-move.test.ts:405:50
+P06b	error-src	46.67	SessionWriteConflictError: Session file changed before rewrite: /legion/scratch/tmp/omp-expected-file-NjNITd/2	coding-agent/src/session/session-storage.ts:1513:15	coding-agent/test/session/expected-file-injection.test.ts:181:5
+P09b	error-src	10.34	SessionWriteConflictError: Session file changed before rewrite: /legion/scratch/tmp/omp-storage-receipts-tux7T	coding-agent/src/session/session-storage.ts:3156:11	coding-agent/test/session/storage-receipts.test.ts:142:17
+P61	error-src	51.41	SessionWriteConflictError: Session file changed before rewrite: /legion/scratch/tmp/pi-durable-frontier-kX7Fg8	coding-agent/src/session/session-storage.ts:2394:10	coding-agent/test/session-manager-durable-frontier.test.ts:154:9
+P74a	error-src	30.03	SessionWriteConflictError: Session file changed before rewrite: /legion/scratch/tmp/omp-expected-file-2Rf8sl/2	coding-agent/src/session/session-storage.ts:2394:10	coding-agent/test/session/expected-file-injection.test.ts:89:9
+PARK16r	error-src	969.92	error: Agent "Lane" is the transcript of a session another omp process is running, so it cannot be revived her	coding-agent/src/registry/agent-lifecycle.ts:984:14	coding-agent/test/registry/live-session-not-revivable.test.ts:2651:41
+PROV1	error-src	67.27	SessionWriteConflictError: Session file changed before rewrite: /legion/scratch/tmp/pi-storage-provider-pass-t	coding-agent/src/session/session-storage.ts:1513:11	
+PROV4	error-src	54.06	SessionMoveRefusedError: Cannot move session "/legion/scratch/tmp/pi-storage-provider-move-LW5FUQ/sessions/202	coding-agent/src/session/session-manager.ts:4435:9	coding-agent/test/session/session-storage-config.test.ts:703:18
+ROUTE2	error-src	541.94	SessionHistoryNotLoadedError: Cannot read core.model-context (no compaction claude-sonnet-4-5 can replay): the	coding-agent/src/session/session-reducers.ts:233:9	
+r43-ownership-code	error-src	49.26	error: Session reducer "test.reducer-bindings.lookalike" belongs to "/legion/scratch/tmp/omp-reducer-bindings-	coding-agent/src/session/session-reducers.ts:275:13	coding-agent/test/session/extension-reducer-bindings.test.ts:223:19
+LDR26-print-json-chain-rejects	error-test	31.55	error: EPIPE: the reader closed stdout	coding-agent/test/print-json-history-failure.test.ts:86:45	coding-agent/test/print-json-history-failure.test.ts:86:45
+LEXEC-04b	error-test	46.77	error: Received value must be an array type, or both received and expected values must be strings.	coding-agent/test/task/executor-subagent-reminders.test.ts:199:24	coding-agent/test/task/executor-subagent-reminders.test.ts:199:24
+LEXEC-10	error-test	32.88	error: the session store went away	coding-agent/test/task/executor-late-guard-failure.test.ts:759:26	coding-agent/test/task/executor-late-guard-failure.test.ts:759:26
+SAMI675a	error-test	1759.91	isError: false,	coding-agent/test/session/resume-tail-accessors.test.ts:180:41	coding-agent/test/session/resume-tail-accessors.test.ts:180:41
+TASK-T2-result-fold	error-test	23.32	error: Received value must be an array type, or both received and expected values must be strings.	coding-agent/test/task/executor-subagent-reminders.test.ts:199:24	coding-agent/test/task/executor-subagent-reminders.test.ts:199:24
+r30-31-U28-signal-teardown-no-drain	error-test	3401.48	error: filler queued	coding-agent/test/modes/rpc-signal-drain.test.ts:119:5	coding-agent/test/modes/rpc-signal-drain.test.ts:119:5
+r49-work-copy-split-lines	error-test	2.19	error: Invalid working-copy JSON line at byte 0	coding-agent/test/session/resume-replay/control-evidence.ts:52:14	coding-agent/test/session/resume-replay/control-evidence.ts:52:14
+r51-receipt-read-refuses-cut-tail	error-test	4.91	error: Working copy ends within a line at byte 449	coding-agent/test/session/resume-replay/control-evidence.ts:99:35	coding-agent/test/session/resume-replay/control-evidence.ts:99:35
+r51-receipt-reads-checked	error-test	774.76	error: Working copy ends within a line at byte 271397	coding-agent/test/session/resume-replay/control-evidence.ts:99:49	coding-agent/test/session/resume-replay/control-evidence.ts:99:49
+r52-receipt-read-parses-cut-tail	error-test	109.81	error: Invalid working-copy JSON line at byte 586	coding-agent/test/session/resume-replay/control-evidence.ts:51:14	coding-agent/test/session/resume-replay/control-evidence.ts:51:14
+PARK16u	timeout	5002.32			
+WSTART-auth-service	timeout	5017.95			
+WSTART-integrations	timeout	5002.69	TypeError: undefined is not an object (evaluating 'fixture.stop')	coding-agent/test/thread/integrations.test.ts:91:9	coding-agent/test/thread/integrations.test.ts:91:9
+WSTART-key-retry-sessions-without-permits-identity	timeout	5009.16			
+WSTART-mcp-scoped-tools	timeout	5003.82	TypeError: undefined is not an object (evaluating 'fixture.stop')	coding-agent/test/thread/mcp-scoped-tools.test.ts:39:8	coding-agent/test/thread/mcp-scoped-tools.test.ts:39:8
+WSTART-mcp-tools-version	timeout	5008.32	TypeError: undefined is not an object (evaluating 'fixture.stop')	coding-agent/test/thread/mcp-tools-version.test.ts:47:8	coding-agent/test/thread/mcp-tools-version.test.ts:47:8
+WSTART-model-registry-mirror	timeout	5005.4	TypeError: undefined is not an object (evaluating 'fixture.stop')	coding-agent/test/thread/model-registry-mirror.test.ts:178:9	coding-agent/test/thread/model-registry-mirror.test.ts:178:9
+WSTART-runtime-service	timeout	5005.38			
+WSTART-settings-mirror	timeout	5012.97			
+WSTART-subagent-spawn-signal	timeout	5000.11			
