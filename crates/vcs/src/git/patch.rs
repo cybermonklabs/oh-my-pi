@@ -28,6 +28,7 @@ use super::{
 	filter::WorktreeFilter,
 	mutate::update_reference,
 	open::{load_index_at, load_index_or_head, lock_index, status_with_index, write_index_to_lock},
+	read::literal_pathspec,
 };
 use crate::{
 	error::{Error, Result},
@@ -2242,7 +2243,7 @@ fn unstaged_changed_paths(
 	let patterns: Vec<gix::bstr::BString> = changed
 		.iter()
 		.filter(|path| !blocked.contains(*path))
-		.map(|path| format!(":(literal){path}").into())
+		.map(|path| literal_pathspec(path).into())
 		.collect();
 	if !patterns.is_empty() {
 		let iter = status_with_index(repo, "git cherry-pick status", index)?
