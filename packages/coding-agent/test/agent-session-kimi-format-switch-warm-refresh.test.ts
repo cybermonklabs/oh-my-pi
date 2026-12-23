@@ -56,8 +56,8 @@ function holdWarmerTimer(session: AgentSession): { fire(): void } {
 	}) as typeof setTimeout;
 	vi.spyOn(globalThis, "setTimeout").mockImplementation(setTimeoutHeld);
 	vi.spyOn(globalThis, "clearTimeout").mockImplementation(handle => {
-		if (handle && armed.delete(handle)) return;
-		platformClearTimeout(handle);
+		if (typeof handle === "object" && armed.delete(handle)) return;
+		platformClearTimeout(handle as number | Timer | undefined);
 	});
 	const arm = (call: () => void): void => {
 		arming = true;
