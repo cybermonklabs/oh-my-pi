@@ -46,10 +46,11 @@ s5_held=63
 s5_elig=2
 s1_held=132
 s1_elig=2
-# prefix-fetch-discard needs only a comparison stop, and makes every memory read fetch its stop's prefix from byte 0: at
-# s5's held stop (590.7 MB) that load delayed the claim's heartbeat past its validity, and the writer lease lapsed. It
-# runs at s5's smallest comparison stop (115.8 MB), which s5's baseline runs too, since a control needs a baseline
-# receipt of its own stop (verdict.ts:1503).
+# prefix-fetch-discard and prefetch-session-parts need only a comparison stop, and each makes a read of its stop's whole
+# prefix: every memory read fetches it from byte 0, or the open walk reads it all at once. At s5's held stop (590.7 MB)
+# the first delayed the claim's heartbeat past its validity, and the writer lease lapsed; the second passed 6000 MiB in
+# 35 s. Both run at s5's smallest comparison stop (115.8 MB), which s5's baseline runs too, since a control needs a
+# baseline receipt of its own stop (verdict.ts:1503).
 s5_small=8
 labels=' s5-build-head s1-build-head s5-baseline s1-baseline prep-c1 prep-c2 prep-c3 s5-c4 s5-c5 s5-c6 s5-c7 s5-c8 s5-c9 s5-c10 s5-proof s5-c11 s1-c11 s5-c1-build s5-c1 s1-c1-build s1-c1 s5-c2-build s5-c2 s1-c2-build s1-c2 s5-c3-build s1-c3-build c3-evidence s5-final-build s5-final s1-final-build s1-final '
 
@@ -466,7 +467,7 @@ run_step s5-c6 s5 - control page-repeat database-part-repeated-in-call "$s5_held
 run_step s5-c7 s5 - control range-from-zero database-part-outside-permission "$s5_held" "$legion" s5-build-head s5-baseline
 run_step s5-c8 s5 - control stretch-window-twice database-stretch-part-repeated "$s5_held" "$legion" s5-build-head s5-baseline
 run_step s5-c9 s5 - control walk-window-repeat open-walk-outside-terminal-window "$s5_held" "$legion" s5-build-head s5-baseline
-run_step s5-c10 s5 - control prefetch-session-parts database-read-join-missing "$s5_held" "$legion" s5-build-head s5-baseline
+run_step s5-c10 s5 - control prefetch-session-parts database-read-join-missing "$s5_small" "$legion" s5-build-head s5-baseline
 run_step s5-proof s5 - control proof-stored-byte compaction-proof-recompute-mismatch "$s5_held" "$legion" s5-build-head s5-baseline
 run_step s5-c11 s5 - control append-stretch-undescribed append-stretch-not-streamed "$s5_held" "$legion" s5-build-head s5-baseline
 run_step s1-c11 s1 "s1 append-stretch-undescribed at stop $s1_held, its full way $heavy" control append-stretch-undescribed append-stretch-not-streamed "$s1_held" "$legion" s1-build-head s1-baseline
