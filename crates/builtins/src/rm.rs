@@ -253,6 +253,18 @@ pub(super) fn remove_dataless_operand(
 	remove_dataless_dir(host, libc::AT_FDCWD, resolved.as_os_str(), path, options)
 }
 
+fn unlink_at(host: &Host, dir: &DirFd, name: &OsStr, is_dir: bool) -> std::io::Result<()> {
+	#[cfg(target_os = "linux")]
+	if !is_dir {
+		use std::os::fd::AsFd as _;
+
+		host.fs().as_async().native_mutations().check_entry_at(dir.as_fd(), name)?;
+	}
+	#[cfg(not(target_os = "linux"))]
+	let _ = host;
+	dir.unlink_at(name, is_dir)
+}
+
 /// Remove a single file using safe traversal.
 ///
 /// Returns `None` when `path` is not a native host path, so the caller
@@ -266,7 +278,7 @@ pub fn safe_remove_file(host: &mut Host,
 	// The unlink below bypasses the filesystem facade.
 	host.fs().note_change(parent.join(&file_name));
 
-	match dir_fd.unlink_at(&file_name, false) {
+	match unlink_at(host, &dir_fd, &file_name, false) {
 		Ok(_) => {
 			verbose_removed_file(host, path, options);
 			Some(false)
@@ -305,7 +317,7 @@ fn handle_unlink(host: &mut Host,
 	is_dir: bool,
 	options: &Options,
 ) -> bool {
-	if let Err(e) = dir_fd.unlink_at(entry_name, is_dir) {
+	if let Err(e) = unlink_at(host, dir_fd, entry_name, is_dir) {
 		return report_unless_missing(host, e, entry_path, options);
 	}
 	if is_dir {

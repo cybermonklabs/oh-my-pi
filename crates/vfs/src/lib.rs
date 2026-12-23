@@ -47,11 +47,13 @@ mod file;
 mod fs;
 mod metadata;
 pub mod msys;
+mod mutation;
 mod native;
 mod options;
 mod path;
 mod pool;
 mod provider;
+mod read_policy;
 mod runtime;
 mod types;
 
@@ -78,6 +80,7 @@ pub use file::{File, FileHandle, POLL_SLICE};
 pub use file::{fd_reads_can_block, readable_within, reads_can_block, wait_readable};
 pub use fs::{BlockingFs, Fs};
 pub use metadata::Metadata;
+pub use mutation::NativeMutations;
 pub use options::{
 	CanonicalizeOptions, DirOptions, MissingHandling, OpenOptions, ResolveMode, TempOptions,
 };
@@ -87,4 +90,5 @@ pub use path::{
 	with_file_name,
 };
 pub use provider::FileSystem;
+pub use read_policy::NativeReads;
 pub use types::{FileId, FileKind, FileTime, FileType, NodeKind, Permissions, StatFs, SymlinkKind};

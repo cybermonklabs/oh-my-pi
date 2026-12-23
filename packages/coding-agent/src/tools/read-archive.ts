@@ -2,6 +2,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { TextContent } from "@oh-my-pi/pi-ai";
 import { formatBytes, type ImageMetadata, parseImageMetadata, TempDir } from "@oh-my-pi/pi-utils";
 import { type ArchiveFormat, type ArchiveReader, formatArchiveEntryLines, openArchive } from "@oh-my-pi/pi-utils/ar";
+import { assertSqliteRawReadSafe } from "@oh-my-pi/pi-utils/held-file";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { ToolSession } from "../sdk";
 import { convertBufferWithMarkit } from "../utils/markit";
@@ -86,6 +87,7 @@ export async function readArchive(
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
 	const { absolutePath, suffixResolution } = resolvedArchivePath;
+	assertSqliteRawReadSafe(absolutePath);
 	const archive = await openArchiveCached(absolutePath, resolvedArchivePath.format);
 	throwIfAborted(signal);
 

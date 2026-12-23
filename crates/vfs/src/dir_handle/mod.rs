@@ -720,6 +720,17 @@ impl DirHandle {
 		matches!(self.repr, DirRepr::Host { .. })
 	}
 
+	/// Apply a facade's host read and mutation checks to this native handle
+	/// and its descendants for walk-relative regular-file operations on Linux.
+	/// Provider handles already use the facade that opened them.
+	pub fn with_native_guards(mut self, fs: &Fs) -> Self {
+		if let DirRepr::Host { scope, .. } = &mut self.repr {
+			scope.reads = fs.native_reads();
+			scope.mutations = fs.native_mutations();
+		}
+		self
+	}
+
 	/// Opens the subdirectory `name`, never through a symlink: one there is
 	/// refused (`ENOTDIR` on Unix, also on a kernel that follows it despite
 	/// `O_NOFOLLOW`; a reparse point is opened itself on Windows, and
@@ -1306,8 +1317,9 @@ impl DirHandle {
 	) -> io::Result<(RegularFile, FileInfo)> {
 		let bytes = self.entry(name)?;
 		match &self.repr {
-			DirRepr::Host { handle, .. } => {
-				let (handle, info) = with_scratch(|s| native::open_file_at(s, handle, bytes, follow))?;
+			DirRepr::Host { handle, scope } => {
+				let (handle, info) =
+					with_scratch(|s| native::open_file_at(s, handle, bytes, follow, scope.reads))?;
 				Ok((RegularFile::Host(HostFile(handle)), info))
 			},
 			DirRepr::Provider(provided) => {
@@ -1355,8 +1367,9 @@ impl DirHandle {
 	) -> io::Result<(RegularFile, FileInfo)> {
 		check_relative(rel)?;
 		match &self.repr {
-			DirRepr::Host { handle, .. } => {
-				let (handle, info) = with_scratch(|s| native::open_file_beneath(s, handle, rel))?;
+			DirRepr::Host { handle, scope } => {
+				let (handle, info) =
+					with_scratch(|s| native::open_file_beneath(s, handle, rel, scope.reads))?;
 				Ok((RegularFile::Host(HostFile(handle)), info))
 			},
 			DirRepr::Provider(provided) => {
@@ -1450,8 +1463,8 @@ impl DirHandle {
 	pub async fn write_beneath_async(&self, rel: &[u8], contents: &[u8]) -> io::Result<()> {
 		check_relative(rel)?;
 		match &self.repr {
-			DirRepr::Host { handle, .. } => {
-				with_scratch(|s| native::write_file_beneath(s, handle, rel, contents))
+			DirRepr::Host { handle, scope } => {
+				with_scratch(|s| native::write_file_beneath(s, handle, rel, contents, scope.mutations))
 			},
 			DirRepr::Provider(provided) => {
 				provider::write_file_unlinked(
@@ -1493,8 +1506,8 @@ impl DirHandle {
 	pub async fn remove_beneath_async(&self, rel: &[u8], dir: bool) -> io::Result<()> {
 		check_relative(rel)?;
 		match &self.repr {
-			DirRepr::Host { handle, .. } => {
-				with_scratch(|s| native::remove_beneath(s, handle, rel, dir))
+			DirRepr::Host { handle, scope } => {
+				with_scratch(|s| native::remove_beneath(s, handle, rel, dir, scope.mutations))
 			},
 			DirRepr::Provider(provided) => {
 				provider::remove(&provided.fs, &provider::beneath(&provided.path, rel), dir).await

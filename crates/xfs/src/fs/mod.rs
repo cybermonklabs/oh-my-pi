@@ -83,8 +83,9 @@ impl From<omp_vfs::FileId> for FileId {
 /// A filesystem walks and searches read through. Cheap to clone.
 #[derive(Clone, Debug)]
 pub enum Fs {
-	/// The host filesystem through direct syscalls.
-	Native,
+	/// The host filesystem through direct syscalls, with the facade's native
+	/// admission checks when one was supplied.
+	Native(Option<omp_vfs::Fs>),
 	/// A provider (or any facade path that is not plain host storage), read
 	/// through its [`omp_vfs::Fs`] methods.
 	Provider(omp_vfs::Fs),
@@ -93,7 +94,7 @@ pub enum Fs {
 impl Fs {
 	/// The host filesystem.
 	pub const fn native() -> Self {
-		Self::Native
+		Self::Native(None)
 	}
 
 	/// The layer that serves `root` and everything below it on `fs`:
@@ -104,7 +105,7 @@ impl Fs {
 	pub fn new(fs: &omp_vfs::Fs, root: &Path) -> Self {
 		if fs.is_native_local(root) {
 			fs.note_access(omp_vfs::FileAccess::Read, Some(root));
-			Self::Native
+			Self::Native(Some(fs.clone()))
 		} else {
 			Self::Provider(fs.clone())
 		}
@@ -112,13 +113,13 @@ impl Fs {
 
 	/// Whether this is [`Self::Native`].
 	pub const fn is_native(&self) -> bool {
-		matches!(self, Self::Native)
+		matches!(self, Self::Native(_))
 	}
 
 	/// A fresh per-thread session. Cheap: scratch buffers grow on first use.
 	pub fn session(&self) -> Session {
 		let imp = match self {
-			Self::Native => Imp::Native,
+			Self::Native(fs) => Imp::Native(fs.clone()),
 			Self::Provider(fs) => Imp::Provider(fs.clone()),
 		};
 		Session { listing: Listing::default(), imp }
@@ -129,7 +130,7 @@ impl Fs {
 	/// providers.
 	pub const fn workers(&self) -> usize {
 		match self {
-			Self::Native => omp_vfs::dir_handle::WORKERS,
+			Self::Native(_) => omp_vfs::dir_handle::WORKERS,
 			Self::Provider(_) => 4,
 		}
 	}
@@ -412,8 +413,16 @@ pub struct Session {
 }
 
 enum Imp {
-	Native,
+	Native(Option<omp_vfs::Fs>),
 	Provider(omp_vfs::Fs),
+}
+
+/// Attach only the facade's admission checks to a direct host directory.
+fn guard_native_dir(handle: DirHandle, fs: Option<&omp_vfs::Fs>) -> DirHandle {
+	match fs {
+		Some(fs) => handle.with_native_guards(fs),
+		None => handle,
+	}
 }
 
 /// A directory from another kind of [`Fs`] than the session's.
@@ -424,7 +433,7 @@ fn foreign_dir() -> io::Error {
 impl Session {
 	/// `dir`'s handle when `dir` comes from this session's kind of [`Fs`].
 	fn own<'d>(&self, dir: &'d Dir) -> io::Result<&'d DirHandle> {
-		if dir.handle.is_native() == matches!(self.imp, Imp::Native) {
+		if dir.handle.is_native() == matches!(self.imp, Imp::Native(_)) {
 			Ok(&dir.handle)
 		} else {
 			Err(foreign_dir())
@@ -436,7 +445,7 @@ impl Session {
 		#[cfg(test)]
 		seam::dir_open(seam::last(path), seam::Open::Path)?;
 		let handle = match &self.imp {
-			Imp::Native => host::open_dir(path, true)?,
+			Imp::Native(fs) => guard_native_dir(host::open_dir(path, true)?, fs.as_ref()),
 			Imp::Provider(fs) => fs.open_dir_by_path(path, true).await?,
 		};
 		Ok(Dir { handle })
@@ -451,7 +460,7 @@ impl Session {
 		#[cfg(test)]
 		seam::dir_open(seam::last(path), seam::Open::Path)?;
 		let handle = match &self.imp {
-			Imp::Native => host::open_dir_to_search(path)?,
+			Imp::Native(fs) => guard_native_dir(host::open_dir_to_search(path)?, fs.as_ref()),
 			Imp::Provider(fs) => fs.open_dir_by_path(path, true).await?,
 		};
 		Ok(Dir { handle })
@@ -465,7 +474,7 @@ impl Session {
 		#[cfg(test)]
 		seam::dir_open(seam::last(path), seam::Open::Path)?;
 		let handle = match &self.imp {
-			Imp::Native => host::open_dir(path, false)?,
+			Imp::Native(fs) => guard_native_dir(host::open_dir(path, false)?, fs.as_ref()),
 			Imp::Provider(fs) => fs.open_dir_by_path(path, false).await?,
 		};
 		Ok(Dir { handle })
@@ -664,7 +673,12 @@ impl Session {
 		#[cfg(test)]
 		seam::fire(seam::last(path), seam::Open::Path);
 		let opened = match &self.imp {
-			Imp::Native => host::open_regular(path)?,
+			Imp::Native(fs) => {
+				if let Some(fs) = fs {
+					fs.native_reads().check(path)?;
+				}
+				host::open_regular(path)?
+			},
 			Imp::Provider(fs) => {
 				// The type is checked before opening so directories and
 				// special files are never opened.
@@ -684,7 +698,7 @@ impl Session {
 		#[cfg(test)]
 		seam::fire(seam::last(path), seam::Open::Stat);
 		match &self.imp {
-			Imp::Native => host::file_info(path, follow),
+			Imp::Native(_) => host::file_info(path, follow),
 			Imp::Provider(fs) => {
 				let meta = if follow {
 					fs.metadata(path).await?
@@ -706,7 +720,7 @@ impl Session {
 	/// stay on one filesystem.
 	pub async fn identify(&mut self, path: &Path) -> io::Result<FileId> {
 		match &self.imp {
-			Imp::Native => host::identify(path).map(FileId::from),
+			Imp::Native(_) => host::identify(path).map(FileId::from),
 			Imp::Provider(fs) => fs.file_id(path, true).await.map(FileId::from),
 		}
 	}
@@ -722,7 +736,7 @@ impl Session {
 	/// bcachefs; NTFS, `ReFS`). Always false for providers. Listing caches rely
 	/// on it.
 	pub fn stable_stamps(&mut self, dir: &Dir, stamp: &Stamp) -> bool {
-		let (Imp::Native, Ok(handle)) = (&self.imp, self.own(dir)) else {
+		let (Imp::Native(_), Ok(handle)) = (&self.imp, self.own(dir)) else {
 			return false;
 		};
 		let stable = handle.stable_stamps(stamp);

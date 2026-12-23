@@ -24,14 +24,17 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder, gitconfig_excludes_path};
 use napi::{bindgen_prelude::Buffer, threadsafe_function::ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use omp_vcs::git::GitRepo;
-use omp_vfs::{ChangeCollector, ChangeSink, FileAccess, Fs, TouchRoute};
+use omp_vfs::{ChangeCollector, ChangeSink, FileAccess, TouchRoute};
 use parking_lot::Mutex;
 
 use super::{
 	change_privacy::{FileChangePrivacy, Privacy},
-	vfs::{ShellAccess, ShellAccessHandler, ShellFileChange, ShellFileChangeHandler},
+	vfs::{ShellAccess, ShellAccessHandler, ShellFileChange, ShellFileChangeHandler, ShellFilesystem},
 };
-use crate::task;
+use crate::{
+	held_files::{check_sqlite_read, sqlite_read_guard_needed},
+	task,
+};
 
 /// Bytes of file content one sink reports. Changes past it go unreported, so
 /// a script rewriting files in a loop stops paying for the comparison.
@@ -90,43 +93,61 @@ impl Rules {
 		false
 	}
 
-	fn with_local(self: Arc<Self>, dir: &Path) -> Arc<Self> {
+	fn with_local(self: Arc<Self>, dir: &Path) -> std::io::Result<Arc<Self>> {
 		let file = dir.join(".gitignore");
 		if std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
+			check_sqlite_read(&file)?;
 			let matcher = Gitignore::new(file).0;
 			if !matcher.is_empty() {
-				return Arc::new(Self { matcher, parent: Some(self) });
+				return Ok(Arc::new(Self { matcher, parent: Some(self) }));
 			}
 		}
-		self
+		Ok(self)
 	}
 }
 
+fn guarded_global_excludes() -> std::io::Result<Option<PathBuf>> {
+	let excludes = if sqlite_read_guard_needed() {
+		omp_xfs::ignore::git_excludes_path_with(|path| {
+			check_sqlite_read(path)?;
+			Ok(std::fs::read(path).ok())
+		})?
+	} else {
+		gitconfig_excludes_path()
+	};
+	if let Some(path) = &excludes {
+		check_sqlite_read(path)?;
+	}
+	Ok(excludes)
+}
+
 impl Directory {
-	fn root(dir: &Path, common: &Path) -> Self {
+	fn root(dir: &Path, common: &Path) -> std::io::Result<Self> {
 		let mut builder = GitignoreBuilder::new(dir);
-		if let Some(global) = gitconfig_excludes_path() {
+		if let Some(global) = guarded_global_excludes()? {
 			builder.add(global);
 		}
-		builder.add(common.join("info/exclude"));
+		let exclude = common.join("info/exclude");
+		check_sqlite_read(&exclude)?;
+		builder.add(exclude);
 		let matcher = builder.build().unwrap_or_else(|_| Gitignore::empty());
-		Self::Worktree {
-			rules:   Arc::new(Rules { matcher, parent: None }).with_local(dir),
+		Ok(Self::Worktree {
+			rules:   Arc::new(Rules { matcher, parent: None }).with_local(dir)?,
 			ignored: false,
-		}
+		})
 	}
 
-	fn descend(self, dir: &Path) -> Self {
-		match self {
+	fn descend(self, dir: &Path) -> std::io::Result<Self> {
+		Ok(match self {
 			Self::Worktree { rules, ignored: false } if rules.ignores(dir, true) => {
 				Self::Worktree { rules, ignored: true }
 			},
 			Self::Worktree { rules, ignored: false } => {
-				Self::Worktree { rules: rules.with_local(dir), ignored: false }
+				Self::Worktree { rules: rules.with_local(dir)?, ignored: false }
 			},
 			// A nested .gitignore cannot re-include an excluded parent.
 			other => other,
-		}
+		})
 	}
 
 	fn holds(&self, path: &Path, is_dir: bool) -> bool {
@@ -165,15 +186,17 @@ impl Tracked {
 				state = known.clone();
 				break;
 			}
-			if let Some(common) = omp_vcs::git::worktree_common_dir_at(ancestor).ok()? {
-				state = Directory::root(ancestor, &common);
+			if let Some(common) =
+				omp_vcs::git::worktree_common_dir_at(ancestor, check_sqlite_read).ok()?
+			{
+				state = Directory::root(ancestor, &common).ok()?;
 				self.cache(ancestor, &state);
 				break;
 			}
 			missing.push(ancestor);
 		}
 		for child in missing.into_iter().rev() {
-			state = state.descend(child);
+			state = state.descend(child).ok()?;
 			self.cache(child, &state);
 		}
 		Some(state)
@@ -245,6 +268,12 @@ impl Policy {
 	/// clone, checkout, switch, reset, merge, pull) did to `path`; see
 	/// [`GitRepo::checked_out`]. A failed probe counts as an edit.
 	fn checked_out(&self, path: &Path, before: Option<&[u8]>, after: Option<&[u8]>) -> bool {
+		// gitoxide opens repository data internally. While legacy SQLite locks
+		// are possible, treat that optional comparison like an unreadable
+		// repository instead of letting an unguarded read release a lock.
+		if sqlite_read_guard_needed() {
+			return false;
+		}
 		// A deletion may have taken the directory with it; discovery walks up.
 		let Some(Ok(Some(found))) = path.parent().map(GitRepo::discover) else {
 			return false;
@@ -522,7 +551,7 @@ impl TouchSession {
 
 	fn with_policy(policy: Arc<Policy>) -> napi::Result<Self> {
 		let sink = Arc::new(Collected { policy, changes: Mutex::default() });
-		let collector = Fs::native()
+		let collector = ShellFilesystem::resolve(None)
 			.with_change_sink(sink.clone())
 			.change_collector()
 			.ok_or_else(|| napi::Error::from_reason("Touch session without a change sink"))?;

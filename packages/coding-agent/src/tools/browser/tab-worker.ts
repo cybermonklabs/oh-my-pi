@@ -4,6 +4,7 @@ import * as path from "node:path";
 
 import { formatBytes, isRecord, postmortem, Snowflake, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import type { HTMLElement } from "@oh-my-pi/pi-utils/dom";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import type {
 	Browser,
 	CDPSession,
@@ -4319,9 +4320,8 @@ export class WorkerCore {
 			? resolveToCwd(opts.path, session.cwd)
 			: path.join(os.tmpdir(), `omp-browser-${Snowflake.next()}.pdf`);
 		await fs.promises.mkdir(path.dirname(dest), { recursive: true });
-		await untilAborted(signal, () =>
+		const pdf = await untilAborted(signal, () =>
 			this.#requirePage().pdf({
-				path: dest,
 				format: opts.format,
 				landscape: opts.landscape,
 				scale: opts.scale,
@@ -4330,6 +4330,9 @@ export class WorkerCore {
 				pageRanges: opts.pageRanges,
 			}),
 		);
+		throwIfAborted(signal);
+		assertNotHeldOpen(dest);
+		await Bun.write(dest, pdf);
 		return dest;
 	}
 

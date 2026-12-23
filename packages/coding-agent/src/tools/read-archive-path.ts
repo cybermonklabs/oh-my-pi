@@ -4,6 +4,7 @@ import {
 	parseArchivePathCandidates,
 	sniffArchiveFormat,
 } from "@oh-my-pi/pi-utils/ar";
+import { assertSqliteRawReadSafe, HeldSqliteRawReadError } from "@oh-my-pi/pi-utils/held-file";
 import type { ToolSession } from "../sdk";
 import { resolveReadPath } from "./path-utils";
 import {
@@ -28,6 +29,7 @@ const ZIP_DOCUMENT_MEMBER_RE = /\.(?:docx|docm|dotx|xlsx|xlsm|pptx|pptm|odt|ods|
 
 /** Whether the file's first `length` bytes sniff as `format`; an unreadable file does not. */
 async function hasMagic(absolutePath: string, format: ArchiveFormat, length: number): Promise<boolean> {
+	assertSqliteRawReadSafe(absolutePath);
 	try {
 		return sniffArchiveFormat(await Bun.file(absolutePath).slice(0, length).bytes()) === format;
 	} catch {
@@ -65,7 +67,7 @@ async function resolveZipDocumentMember(
 	return null;
 }
 
-/** Resolve a candidate container path without opening it or indexing its members. */
+/** Resolve a candidate container without indexing its members. Ambiguous extensions need a header sniff. */
 export async function resolveArchiveReadPath(
 	session: ToolSession,
 	readPath: string,
@@ -79,6 +81,7 @@ export async function resolveArchiveReadPath(
 			if (await isClaimedArchive(archivePath, absolutePath)) return { absolutePath, archiveSubPath };
 			continue;
 		} catch (error) {
+			if (error instanceof HeldSqliteRawReadError) throw error;
 			if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) continue;
 		}
 		const suffixMatch = await findSuffixMatchCached(session, suffixCache, archivePath, signal);

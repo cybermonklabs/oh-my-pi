@@ -227,7 +227,7 @@ fn walk_up(mut current: PathBuf, git_dirs: bool) -> Result<Option<GitRepoInfo>> 
 		let git_entry_path = current.join(".git");
 		// Historically a marker (or its HEAD) that cannot be inspected is
 		// skipped. Only errors *reading a gitfile* affect the whole walk.
-		match git_dir_at(&git_entry_path, |p| Ok(std::fs::metadata(p).ok())) {
+		match git_dir_at(&git_entry_path, |p| Ok(std::fs::metadata(p).ok()), |_| Ok(())) {
 			Ok(Some(git_dir)) => return Ok(Some(info(current, git_entry_path, git_dir))),
 			Ok(None) => {},
 			Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
@@ -245,8 +245,15 @@ fn walk_up(mut current: PathBuf, git_dirs: bool) -> Result<Option<GitRepoInfo>> 
 /// Probe just `dir` for a worktree root, without climbing its ancestors,
 /// reading the index or opening a repository. Linked worktrees return the
 /// shared metadata directory containing `info/exclude`.
-pub fn worktree_common_dir_at(dir: &Path) -> std::io::Result<Option<PathBuf>> {
-	Ok(git_dir_at(&dir.join(".git"), metadata_at)?.map(|git_dir| resolve_common_dir(&git_dir)))
+pub fn worktree_common_dir_at(
+	dir: &Path,
+	guard_read: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<Option<PathBuf>> {
+	let Some(git_dir) = git_dir_at(&dir.join(".git"), metadata_at, &guard_read)? else {
+		return Ok(None);
+	};
+	guard_read(&git_dir.join("commondir"))?;
+	Ok(Some(resolve_common_dir(&git_dir)))
 }
 
 /// Whether `dir` is itself a git directory, as git's `is_git_directory`
@@ -280,6 +287,7 @@ fn metadata_at(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
 fn git_dir_at(
 	git_entry: &Path,
 	metadata: impl Fn(&Path) -> std::io::Result<Option<std::fs::Metadata>>,
+	guard_read: impl Fn(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<Option<PathBuf>> {
 	let Some(meta) = metadata(git_entry)? else {
 		return Ok(None);
@@ -287,6 +295,7 @@ fn git_dir_at(
 	let git_dir = if meta.is_dir() {
 		git_entry.to_owned()
 	} else if meta.is_file() {
+		guard_read(git_entry)?;
 		let content = std::fs::read_to_string(git_entry)?;
 		let Some(target) = parse_gitdir_pointer(&content) else {
 			return Ok(None);
@@ -600,7 +609,7 @@ mod tests {
 		fs::create_dir(&nested).unwrap();
 		std::os::unix::fs::symlink(".git", nested.join(".git")).unwrap();
 
-		assert!(worktree_common_dir_at(&nested).is_err());
+		assert!(worktree_common_dir_at(&nested, |_| Ok(())).is_err());
 		let info = discover_info(&nested).unwrap().expect("enclosing checkout");
 		assert_eq!(info.repo_root, std::path::absolute(temp.path()).unwrap());
 	}

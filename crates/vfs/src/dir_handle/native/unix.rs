@@ -15,10 +15,14 @@ use std::{
 	path::{Path, PathBuf},
 };
 
+#[cfg(target_os = "linux")]
+use std::{ffi::OsStr, os::fd::AsFd as _};
+
 use parking_lot::RwLock;
 
 use super::{rewrite, sys};
 use crate::{
+	NativeMutations, NativeReads,
 	dir_handle::{Detail, FileInfo, FileType, Listing, Stamp, not_regular},
 	error::nul_in_path,
 	metadata::Metadata,
@@ -203,6 +207,20 @@ pub(crate) fn open_file_at(
 	dir: &Handle,
 	name: &[u8],
 	follow: bool,
+	reads: NativeReads,
+) -> io::Result<(Handle, FileInfo)> {
+	#[cfg(target_os = "linux")]
+	reads.check_at(dir.as_fd(), OsStr::from_bytes(name), follow)?;
+	#[cfg(not(target_os = "linux"))]
+	let _ = reads;
+	open_file_at_unchecked(s, dir, name, follow)
+}
+
+fn open_file_at_unchecked(
+	s: &mut Scratch,
+	dir: &Handle,
+	name: &[u8],
+	follow: bool,
 ) -> io::Result<(Handle, FileInfo)> {
 	let name = s.cstr(name)?;
 	let flags = if follow {
@@ -224,7 +242,23 @@ pub(crate) fn open_file_beneath(
 	s: &mut Scratch,
 	root: &Handle,
 	rel: &[u8],
+	reads: NativeReads,
 ) -> io::Result<(Handle, FileInfo)> {
+	#[cfg(target_os = "linux")]
+	if reads.needed() {
+		let (parent, name) = match memchr::memrchr(b'/', rel) {
+			Some(slash) => (
+				Some(open_dir_beneath_to_search(s, root, &rel[..slash])?),
+				&rel[slash + 1..],
+			),
+			None => (None, rel),
+		};
+		let parent = parent.as_ref().unwrap_or(root);
+		reads.check_at_needed(parent.as_fd(), OsStr::from_bytes(name), false)?;
+		return open_file_at_unchecked(s, parent, name, false);
+	}
+	#[cfg(not(target_os = "linux"))]
+	let _ = reads;
 	regular(sys::open_beneath(s, root.as_raw_fd(), rel, FILE_FLAGS | libc::O_NOFOLLOW)?)
 }
 
@@ -254,9 +288,15 @@ pub(crate) fn write_file_beneath(
 	root: &Handle,
 	rel: &[u8],
 	contents: &[u8],
+	mutations: NativeMutations,
 ) -> io::Result<()> {
 	let (parent, name) = parent_beneath(s, root, rel)?;
-	let at = parent.as_ref().unwrap_or(root).as_raw_fd();
+	let parent = parent.as_ref().unwrap_or(root);
+	#[cfg(target_os = "linux")]
+	mutations.check_entry_at(parent.as_fd(), OsStr::from_bytes(name))?;
+	#[cfg(not(target_os = "linux"))]
+	let _ = mutations;
+	let at = parent.as_raw_fd();
 	let name = s.cstr(name)?;
 	let (fd, _) = regular(openat_mode(at, name, WRITE_FLAGS, CREATE_MODE)?)?;
 	rewrite(std::fs::File::from(fd), contents)
@@ -271,9 +311,17 @@ pub(crate) fn remove_beneath(
 	root: &Handle,
 	rel: &[u8],
 	dir: bool,
+	mutations: NativeMutations,
 ) -> io::Result<()> {
 	let (parent, name) = parent_beneath(s, root, rel)?;
-	let at = parent.as_ref().unwrap_or(root).as_raw_fd();
+	let parent = parent.as_ref().unwrap_or(root);
+	#[cfg(target_os = "linux")]
+	if !dir {
+		mutations.check_entry_at(parent.as_fd(), OsStr::from_bytes(name))?;
+	}
+	#[cfg(not(target_os = "linux"))]
+	let _ = mutations;
+	let at = parent.as_raw_fd();
 	let name = s.cstr(name)?;
 	let flags = if dir { libc::AT_REMOVEDIR } else { 0 };
 	// SAFETY: `name` is a NUL-terminated string the scratch keeps alive.

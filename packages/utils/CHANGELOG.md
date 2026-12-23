@@ -38,6 +38,7 @@
 
 ### Changed
 
+- Use `@oh-my-pi/pi-utils/sqlite-database` for guarded Bun SQLite connections. The former `ensureSqliteLockShim` utility export was removed; the opener requires lock protection before opening any Linux connection.
 - `spawn(cmd, { subreaper: true })` on Linux now starts the subreaper as the leader of its own process group and session, as `detached: true` does, and `subreaper` with `detached: false` is refused on every platform. The new session has no controlling terminal, so such a command cannot open `/dev/tty`, and terminal job control (Ctrl-C, Ctrl-Z) and a terminal hangup (SIGHUP) no longer reach it directly; stop it with `kill()`, `signal` or `timeout`
 
 ### Fixed

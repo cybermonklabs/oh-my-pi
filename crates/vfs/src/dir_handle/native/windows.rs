@@ -465,6 +465,7 @@ pub(crate) fn open_file_at(
 	dir: &Handle,
 	name: &[u8],
 	follow: bool,
+	_reads: crate::NativeReads,
 ) -> io::Result<(Handle, FileInfo)> {
 	if follow {
 		return regular(nt_open(s, dir, name, FILE_ACCESS, 0)?);
@@ -482,6 +483,7 @@ pub(crate) fn open_file_beneath(
 	s: &mut Scratch,
 	root: &Handle,
 	rel: &[u8],
+	_reads: crate::NativeReads,
 ) -> io::Result<(Handle, FileInfo)> {
 	let (reached, name) = parent_beneath(s, root, rel)?;
 	file_of(nt_open_unlinked(s, reached.as_ref().unwrap_or(root), name, FILE_ACCESS, 0)?)
@@ -511,6 +513,7 @@ pub(crate) fn write_file_beneath(
 	root: &Handle,
 	rel: &[u8],
 	contents: &[u8],
+	_mutations: crate::NativeMutations,
 ) -> io::Result<()> {
 	let (reached, name) = parent_beneath(s, root, rel)?;
 	let at = reached.as_ref().unwrap_or(root);
@@ -543,6 +546,7 @@ pub(crate) fn remove_beneath(
 	root: &Handle,
 	rel: &[u8],
 	dir: bool,
+	_mutations: crate::NativeMutations,
 ) -> io::Result<()> {
 	let (reached, name) = parent_beneath(s, root, rel)?;
 	remove_entry(s, reached.as_ref().unwrap_or(root), name, dir)

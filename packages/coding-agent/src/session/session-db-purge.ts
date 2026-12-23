@@ -1,8 +1,8 @@
-import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getHistoryDbPath, getStatsDbPath } from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
 import { readSessionHeaderIdSync, sessionIdFromContent } from "./session-header-id";
 /**
  * Purge the SQLite rows a deleted session leaves behind (`history.db` prompts,

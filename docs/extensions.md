@@ -1057,6 +1057,16 @@ attached as the original error's `cause` if it has none. Intended for a host
 that embeds the agent inside a sandbox denying direct filesystem writes but
 exposing a privileged write channel.
 
+On Linux, a file that the agent cannot inspect needs a privileged handler with
+`checkLocks`. Set this optional property on the registered function. It receives
+the same resolved destination and extension context as the write handler. Run
+`assertNotHeldOpen` from `@oh-my-pi/pi-utils/held-file` in the privileged writer's
+context. The helper checks both POSIX and open-file-description locks without
+truncating the file. Return `true` after that check succeeds, `false` if it
+reports `EBUSY`, or throw if the file cannot be checked. The core refuses a
+confirmed lock. It will not call a writer without a successful check when the
+agent itself could not inspect the file.
+
 `req.dst` is the **symlink-resolved** destination, not the path the tool was given.
 The kernel follows every component above the last, so `ws/link/file` under a
 `ws/link -> /elsewhere` link lands outside `ws` while still looking in-workspace, and
@@ -1112,21 +1122,22 @@ pi.registerFileDeleteFallback(async (req, ctx) => {
 
 It covers `edit`'s `REM`, the source side of a hashline `MV`, and `apply_patch`'s
 delete op, and follows the same rules as the write seam: same permission codes, first
-`true` wins, a throwing handler is skipped, the original error is rethrown if none
-succeed, and nothing happens at all when no handler is registered. Two differences:
+`true` wins, a throwing handler is logged and skipped, and the original error is
+rethrown if no handler succeeds. The lock guard runs whether or not a handler is registered.
 
 - **`ENOENT` is never diverted.** Nothing is created on the way to an unlink, so a
   missing file genuinely is missing — `REM` turns it into a not-found error.
 - **A handler must unlink, never remove recursively.** `unlink` on a directory reports
   `EPERM` on macOS, which is indistinguishable from a sandbox denial by error code
-  alone, so the seam `lstat`s the target and refuses to divert a directory. But when
-  the target's own metadata sits behind the same boundary that denied the unlink —
-  the common sandbox case — that check cannot be resolved, and `req.dst` may then be a
-  directory. `req.confirmedFile` is `true` only when the seam positively established
-  the target is a plain regular file; a symlink reports `false` too, since unlinking a
-  link is fine but resolving it acts on something else entirely. A privileged helper
-  that recursively removes `req.dst`, or realpaths it first, would act far outside
-  what a tool that only ever removes one file asked for.
+  alone, so the seam `lstat`s the target and refuses to divert a directory.
+  `req.confirmedFile` is `true` only when the agent itself sees a regular file;
+  a final symlink is not followed and reports `false`.
+- **An uninspectable target requires `checkLocks`.** Set this optional property
+  on the delete handler, just as for a writer. In the privileged context, use
+  `lstat` on the given path without following the final component, then run
+  `assertNotHeldOpen` if it is a regular file. Return `true` only when the target
+  can be safely unlinked, `false` for a confirmed lock, or throw when the check
+  cannot establish safety. An unchecked handler cannot remove the target.
 
 **Registering for deletes is deliberately separate from registering for writes.** A
 write handler brokers `req.content` to `req.dst`; if a delete request reached it, the
@@ -1136,9 +1147,8 @@ meant to be removed. A write-only handler therefore never sees a delete.
 Two lifecycle constraints, which apply to both seams:
 
 - **Register during extension load** (from the default factory), like other
-  `register*` calls. Handlers are installed when `ExtensionRunner.initialize` runs;
-  an extension that registered nothing by then is skipped entirely, so a first
-  registration made later never takes effect. The `ctx` a handler receives is built
+  `register*` calls. The runner installs those handlers when it initializes or
+  adds a newly loaded extension. The `ctx` a handler receives is built
   per invocation, not captured at install time, so `ctx.cwd` and `ctx.hasUI` describe
   the session as it is when the mutation is denied — a workspace change (`/move`) is
   reflected in the next request rather than pinned to load time.

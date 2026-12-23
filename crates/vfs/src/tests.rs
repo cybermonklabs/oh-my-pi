@@ -1360,6 +1360,36 @@ impl ChangeLog {
 }
 
 #[test]
+fn change_scope_does_not_snapshot_files_the_read_guard_refuses() {
+	let dir = TempDir::new("change-read-guard");
+	let held = dir.0.join("held");
+	let control = dir.0.join("control");
+	std::fs::write(&held, "old").unwrap();
+	std::fs::write(&control, "old").unwrap();
+	let log = Arc::new(ChangeLog::default());
+	let fs = Fs::native()
+		.with_native_read_guard(
+			|path| {
+				if path.file_name() == Some(OsStr::new("held")) {
+					Err(io::ErrorKind::PermissionDenied.into())
+				} else {
+					Ok(())
+				}
+			},
+			|| true,
+		)
+		.with_change_sink(log.clone())
+		.begin_changes();
+
+	fs.note_change(&dir.0);
+	std::fs::write(&held, "new").unwrap();
+	std::fs::write(&control, "new").unwrap();
+	drop(fs);
+
+	assert_eq!(log.0.lock().as_slice(), ["control: old -> new"]);
+}
+
+#[test]
 fn change_scope_reports_net_file_changes_once_its_views_are_dropped() {
 	let dir = TempDir::new("changes");
 	let at = |name: &str| dir.0.join(name);

@@ -384,7 +384,7 @@ impl From<ShellOptions> for CoreShellOptions {
 			session_env:   value.session_env,
 			snapshot_path: value.snapshot_path,
 			minimizer:     value.minimizer.map(Into::into),
-			filesystem:    value.filesystem.map_or_default(ShellFilesystem::into_fs),
+			filesystem:    ShellFilesystem::resolve(value.filesystem),
 			extras:        Some(task::filesystem_runtime()),
 			cancel_grace:  None,
 		}
@@ -771,6 +771,7 @@ impl Shell {
 			Some(options) if options.process == Some(true) => CoreShell::for_process(options.into()),
 			Some(options) => CoreShell::new(Some(options.into())),
 			None => CoreShell::new(Some(CoreShellOptions {
+				filesystem: ShellFilesystem::resolve(None),
 				extras: Some(task::filesystem_runtime()),
 				..CoreShellOptions::default()
 			})),
@@ -950,7 +951,7 @@ pub fn execute_shell<'env>(
 		timeout_ms:    options.timeout_ms,
 		snapshot_path: options.snapshot_path,
 		minimizer:     options.minimizer.map(Into::into),
-		filesystem:    options.filesystem.map_or_default(ShellFilesystem::into_fs),
+		filesystem:    ShellFilesystem::resolve(options.filesystem),
 		extras:        Some(task::filesystem_runtime()),
 	};
 	task::future(env, "shell.execute", async move {

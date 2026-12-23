@@ -16,6 +16,13 @@
 
 ### Fixed
 
+- Prevent raw writes from overwriting live SQLite databases and WAL-index files locked by another process on Linux, including gVisor.
+- Name the SQLite database when a connection prevents a write to its write-ahead log (`-wal`) or shared-memory index (`-shm`).
+- On Linux, refuse unsafe overwrites and raw reads of SQLite files opened in the same process outside the lock shim. Embedded shell commands and native searches check before opening a new descriptor, which could release the original POSIX locks when closed. Close the unmanaged SQLite connection before retrying.
+- Require open-file-description locks for all Oh My Pi SQLite connections on Linux. Even an in-memory connection can attach a persistent SQLite file, so SQLite opens also fail under Bun `--no-addons`.
+- Check for SQLite headers and positive record locks even when `/proc/self/fd` cannot be listed. A zero-byte file may already be a locked SQLite database; an unlocked ordinary file remains usable.
+- Refuse unsafe overwrites of hard-linked SQLite files. gVisor can miss locks taken through another name for the same inode. The guard recognizes hard-linked write-ahead logs and rollback journals by content even when the name has no SQLite suffix.
+- Do not fork to check open ordinary files after strict SQLite locking starts, unless a legacy connection could still hold a process-owned lock on the same inode.
 - `Process.terminate()` now kills the tree at once when its abort signal fires during the grace period, then fails with the abort without waiting for the processes to exit
 - Fixed missing shell diagnostics when file descriptors run out before the first write, including on macOS
 - On Linux, external shell commands and the programs that shell utilities start (`rsync`'s remote shell and `RSYNC_CONNECT_PROG`, `sort --compress-program`, `rg -z`'s decompressors, `sed`'s `s///e`, the locale query of locale-aware utilities) are preferred over the host when the kernel selects individual processes to kill for lack of memory.

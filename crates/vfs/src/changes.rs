@@ -18,8 +18,9 @@
 //! any filtering, so a caller can tell what kind of work a command did.
 //!
 //! Only regular files holding at most [`MAX_FILE_BYTES`] of text are compared.
-//! Binary files, larger files, symlinks and special files are left out, as is
-//! everything past [`MAX_SCOPE_FILES`] files or [`MAX_SCOPE_BYTES`] of earlier
+//! Binary files, larger files, symlinks, special files and files refused by
+//! the facade's native read policy are left out, as is everything past
+//! [`MAX_SCOPE_FILES`] files or [`MAX_SCOPE_BYTES`] of earlier
 //! and cached content in one scope. External writers can instead report
 //! committed splices: edits are checked against disk on receipt, creations
 //! and deletions supply the whole file. Without a pre-write touch, flush
@@ -36,6 +37,8 @@ use std::{
 };
 
 use parking_lot::Mutex;
+
+use crate::NativeReads;
 
 /// Largest file a scope compares.
 const MAX_FILE_BYTES: usize = 4 << 20;
@@ -145,7 +148,8 @@ pub fn change_path(path: &Path) -> PathBuf {
 
 /// Open a regular file for snapshotting. A symlink or FIFO can replace it
 /// between stat and open; don't follow or wait for the replacement.
-fn open_regular(path: &Path) -> Option<std::fs::File> {
+fn open_regular(path: &Path, reads: NativeReads) -> Option<std::fs::File> {
+	reads.check(path).ok()?;
 	let mut options = std::fs::OpenOptions::new();
 	options.read(true);
 	#[cfg(unix)]
@@ -175,7 +179,7 @@ enum State {
 
 impl State {
 	/// The state of `path`, reading at most `budget` bytes plus an EOF probe.
-	fn of(path: &Path, budget: usize) -> Self {
+	fn of(path: &Path, budget: usize, reads: NativeReads) -> Self {
 		let limit = MAX_FILE_BYTES.min(budget);
 		let meta = match std::fs::symlink_metadata(path) {
 			Ok(meta) => meta,
@@ -188,7 +192,7 @@ impl State {
 		if !meta.is_file() || meta.len() > limit as u64 {
 			return Self::Opaque;
 		}
-		let Some(mut file) = open_regular(path) else {
+		let Some(mut file) = open_regular(path, reads) else {
 			return Self::Opaque;
 		};
 		let sniff = BINARY_SNIFF_BYTES.min(limit + 1);
@@ -226,7 +230,7 @@ impl State {
 
 	/// An unreported later write must not be attributed to a splice. Compare
 	/// against its known text in chunks, without allocating a second image.
-	fn matches_disk(&self, path: &Path) -> bool {
+	fn matches_disk(&self, path: &Path, reads: NativeReads) -> bool {
 		let meta = match std::fs::symlink_metadata(path) {
 			Ok(meta) => meta,
 			Err(err) => return matches!(self, Self::Absent) && err.kind() == io::ErrorKind::NotFound,
@@ -237,7 +241,7 @@ impl State {
 		if !meta.is_file() || meta.len() != expected.len() as u64 {
 			return false;
 		}
-		let Some(mut file) = open_regular(path) else {
+		let Some(mut file) = open_regular(path, reads) else {
 			return false;
 		};
 		let mut buf = [0; BINARY_SNIFF_BYTES];
@@ -377,7 +381,7 @@ impl Touched {
 	}
 
 	/// Remember a new disk baseline; return whether to descend into this path.
-	fn remember(&mut self, path: &Path) -> bool {
+	fn remember(&mut self, path: &Path, reads: NativeReads) -> bool {
 		if self.paths.len() == MAX_SCOPE_FILES {
 			return false;
 		}
@@ -386,13 +390,13 @@ impl Touched {
 			// baselines. Cached descendants were already invalidated.
 			return false;
 		}
-		let before = State::of(path, MAX_SCOPE_BYTES - self.bytes);
+		let before = State::of(path, MAX_SCOPE_BYTES - self.bytes, reads);
 		let directory = matches!(before, State::Directory);
 		self.insert(path, before, None, true);
 		directory
 	}
 
-	fn splice(&mut self, path: &Path, splice: TouchSplice<'_>, sink: &dyn ChangeSink) {
+	fn splice(&mut self, path: &Path, splice: TouchSplice<'_>, sink: &dyn ChangeSink, reads: NativeReads) {
 		let Some(resolved) = sink.resolve_path(path) else {
 			return;
 		};
@@ -426,8 +430,13 @@ impl Touched {
 			},
 			|i| self.paths[i].disk_touched,
 		);
-		let states =
-			splice.snapshot(path, MAX_SCOPE_BYTES - self.bytes, existing.is_none(), !disk_touched);
+		let states = splice.snapshot(
+			path,
+			MAX_SCOPE_BYTES - self.bytes,
+			existing.is_none(),
+			!disk_touched,
+			reads,
+		);
 		match (existing, states) {
 			(None, Some((before, after))) => self.insert(path, before, after, disk_touched),
 			(None, None) => self.insert(path, State::Opaque, None, disk_touched),
@@ -451,12 +460,13 @@ impl Touched {
 /// did change to its sink when dropped.
 pub(crate) struct ChangeScope {
 	sink:    Arc<dyn ChangeSink>,
+	reads:   NativeReads,
 	touched: Mutex<Touched>,
 }
 
 impl ChangeScope {
-	pub(crate) fn new(sink: Arc<dyn ChangeSink>) -> Self {
-		Self { sink, touched: Mutex::default() }
+	fn new(sink: Arc<dyn ChangeSink>, reads: NativeReads) -> Self {
+		Self { sink, reads, touched: Mutex::default() }
 	}
 
 	/// Remembers what host `path` holds before it changes; for a directory,
@@ -501,9 +511,9 @@ impl ChangeScope {
 		}
 		let mut touched = self.touched.lock();
 		touched.invalidate(path);
-		if touched.remember(path) && touched.paths.len() < MAX_SCOPE_FILES {
+		if touched.remember(path, self.reads) && touched.paths.len() < MAX_SCOPE_FILES {
 			files_below(path, &*self.sink, |file| {
-				touched.remember(&file);
+				touched.remember(&file, self.reads);
 				touched.paths.len() < MAX_SCOPE_FILES
 			});
 		}
@@ -553,9 +563,9 @@ impl ChangeScope {
 				continue;
 			}
 			let after = match after {
-				Some(after) if after.size() <= bytes && after.matches_disk(&path) => after,
+				Some(after) if after.size() <= bytes && after.matches_disk(&path, self.reads) => after,
 				Some(_) => continue,
-				None => State::of(&path, bytes),
+				None => State::of(&path, bytes, self.reads),
 			};
 			match (before, after) {
 				(_, State::Opaque) => {},
@@ -565,7 +575,7 @@ impl ChangeScope {
 						files_below(&path, &*self.sink, |file| {
 							if !seen.contains_key(file.as_path()) {
 								slots -= 1;
-								if let State::Text(after) = State::of(&file, bytes) {
+								if let State::Text(after) = State::of(&file, bytes, self.reads) {
 									bytes -= after.len();
 									self.report(file, None, Some(after));
 								}
@@ -652,6 +662,7 @@ impl TouchSplice<'_> {
 		budget: usize,
 		first: bool,
 		cache: bool,
+		reads: NativeReads,
 	) -> Option<(State, Option<State>)> {
 		let (old_len, new_len) = self.lengths()?;
 		if usize::from(cache) * new_len + usize::from(first) * old_len > budget {
@@ -674,7 +685,7 @@ impl TouchSplice<'_> {
 				if old.contains(&0) || new.contains(&0) {
 					return None;
 				}
-				let State::Text(after) = State::of(path, new_len) else {
+				let State::Text(after) = State::of(path, new_len, reads) else {
 					return None;
 				};
 				let end = self.prefix + new.len();
@@ -859,7 +870,7 @@ pub fn report_splice(id: &str, path: &Path, splice: TouchSplice<'_>) -> bool {
 				.scope
 				.touched
 				.lock()
-				.splice(path, splice, &*collector.scope.sink);
+				.splice(path, splice, &*collector.scope.sink, collector.scope.reads);
 		})
 		.is_some()
 }
@@ -884,7 +895,7 @@ pub fn report_touch_changes(id: &str, records: &[u8]) -> bool {
 		let mut rest = records;
 		while !rest.is_empty() {
 			let (path, splice) = next_record(&mut rest).expect("validated Changes body");
-			touched.splice(path, splice, &*collector.scope.sink);
+			touched.splice(path, splice, &*collector.scope.sink, collector.scope.reads);
 		}
 	})
 	.is_some()
@@ -952,11 +963,11 @@ impl Changes {
 	}
 
 	/// A collector over a fresh scope; nothing without a sink.
-	pub(crate) fn collector(&self) -> Option<ChangeCollector> {
+	pub(crate) fn collector(&self, reads: NativeReads) -> Option<ChangeCollector> {
 		self
 			.sink
 			.as_ref()
-			.map(|sink| ChangeCollector { scope: Arc::new(ChangeScope::new(Arc::clone(sink))) })
+			.map(|sink| ChangeCollector { scope: Arc::new(ChangeScope::new(Arc::clone(sink), reads)) })
 	}
 
 	/// Reports to `sink`, with no scope begun.
@@ -965,13 +976,13 @@ impl Changes {
 	}
 
 	/// The same sink with a fresh scope; nothing without a sink.
-	pub(crate) fn begin(&self) -> Self {
+	pub(crate) fn begin(&self, reads: NativeReads) -> Self {
 		Self {
 			sink:  self.sink.clone(),
 			scope: self
 				.sink
 				.as_ref()
-				.map(|sink| Arc::new(ChangeScope::new(Arc::clone(sink)))),
+				.map(|sink| Arc::new(ChangeScope::new(Arc::clone(sink), reads))),
 		}
 	}
 
@@ -994,10 +1005,10 @@ impl Changes {
 
 	/// A scope of its own that has touched host `path`; `None` without a sink
 	/// or when the sink refuses the path.
-	pub(crate) fn guard(&self, path: &Path) -> Option<ChangeGuard> {
+	pub(crate) fn guard(&self, path: &Path, reads: NativeReads) -> Option<ChangeGuard> {
 		let sink = self.sink.as_ref()?;
 		sink.accessed(FileAccess::Write, Some(path));
-		let scope = ChangeScope::new(Arc::clone(sink));
+		let scope = ChangeScope::new(Arc::clone(sink), reads);
 		scope.touch(path);
 		let remembered = !scope.touched.lock().paths.is_empty();
 		remembered.then(|| ChangeGuard { _scope: Arc::new(scope) })

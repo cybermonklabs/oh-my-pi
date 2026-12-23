@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { getBrowserStateDir, isRecord, untilAborted } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import type { Cookie, CookieParam, Page } from "puppeteer-core";
 import { resolveToCwd } from "../path-utils";
 import { ToolError, throwIfAborted } from "../tool-errors";
@@ -456,7 +457,10 @@ export async function saveStorageState(
 		untilAborted(signal, () => page.evaluate(readOriginStorageInPage)),
 	]);
 	const state: BrowserStorageState = { cookies: browserCookies.map(cookieView), origins: origin ? [origin] : [] };
-	await untilAborted(signal, () => Bun.write(destination, `${JSON.stringify(state, null, 2)}\n`));
+	await untilAborted(signal, () => {
+		assertNotHeldOpen(destination);
+		return Bun.write(destination, `${JSON.stringify(state, null, 2)}\n`);
+	});
 	return destination;
 }
 

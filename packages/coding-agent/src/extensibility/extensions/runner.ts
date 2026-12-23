@@ -827,20 +827,9 @@ export class ExtensionRunner {
 		this.emitError({ extensionPath: "<timer>", event, error, stack }),
 	);
 	/**
-	 * Disposers for the trampolines installed via {@link addFileWriteFallback} and
-	 * {@link addFileDeleteFallback} — one per extension per seam it registered for.
-	 * Installed during {@link initialize} (after the UI/runtime context is live, so
-	 * the bound handler sees a working `ctx.ui`) and drained by
-	 * {@link disposeFileFallbacks} on session shutdown so a handler from a
-	 * torn-down session can never fire for a later one sharing the same process.
-	 *
-	 * Each trampoline re-reads its extension's handler list at call time rather than
-	 * closing over a snapshot, matching how `ext.handlers` is re-read on every emit,
-	 * so an extension that already had a handler for that seam at `initialize` picks
-	 * up later additions to it. A seam the extension registered NOTHING for gets no
-	 * trampoline at all, which keeps the registry empty for a host with no fallbacks;
-	 * the cost is that a first registration for that seam after `initialize` never
-	 * takes effect, which is why the API documents load-time registration.
+	 * One disposer per file-mutation fallback handler registered during extension
+	 * load. Installed when the runner is live and drained by
+	 * {@link disposeFileFallbacks} on session shutdown.
 	 */
 	#fileFallbackDisposers: Array<() => void> = [];
 	/**
@@ -1181,9 +1170,9 @@ export class ExtensionRunner {
 
 		// Re-initialize (e.g. a mode switch rewiring UI/runtime actions) must not
 		// accumulate duplicate global registrations — drop the prior generation before
-		// installing this one's trampolines.
+		// installing this one's handlers.
 		this.disposeFileFallbacks();
-		// Suspended extensions keep a (gated) trampoline so resuming them needs no rewire.
+		// Suspended extensions keep their gated handlers so resuming them needs no rewire.
 		for (const ext of this.getLoadedExtensions()) this.#installFileFallbacks(ext);
 
 		// Drain events buffered by emitCredentialDisabled() before initialize ran. The
@@ -1362,75 +1351,46 @@ export class ExtensionRunner {
 		return this.#uiContext !== noOpUIContext;
 	}
 
-	/**
-	 * Install this extension's file-mutation fallback trampolines.
-	 *
-	 * Nothing registered by this extension means no trampoline, so a host with
-	 * no fallback-registering extension leaves the seam genuinely empty and
-	 * `hasFileWriteFallback()`/`hasFileDeleteFallback()` false — the invariant
-	 * the whole feature rests on. Each seam is checked separately, so an
-	 * extension that only brokers writes never appears in the delete registry.
-	 *
-	 * One trampoline per extension per seam, not per handler: the list is walked
-	 * at mutation time so a handler this extension adds later still takes effect.
-	 * All of an extension's handlers in the same invocation share one context.
-	 *
-	 * The context is built PER INVOCATION rather than captured here, matching
-	 * every other dispatch site. `createContext()` materializes `cwd` and
-	 * `hasUI` as values, so a trampoline holding one context for the life of the
-	 * session would keep handing handlers the workspace this runner initialized
-	 * in — wrong the moment `SessionManager.moveTo()` relocates the session
-	 * (`/move`), and a handler that scopes or prompts against `ctx.cwd` would
-	 * then allow the old workspace and deny the new one. A denied mutation is a
-	 * rare path, so the extra object costs nothing that matters.
-	 *
-	 * Isolation is per HANDLER, not per extension. The registry only sees one
-	 * trampoline per extension, so a throw escaping this loop would advance the
-	 * registry to the NEXT extension and skip every later handler this one
-	 * registered — breaking both the documented "a throwing handler is skipped"
-	 * contract and registration order for a backup-handler setup.
-	 */
+	/** Install handlers separately so each privileged lock check authorizes only its own handler. */
 	#installFileFallbacks(ext: Extension): void {
-		if (ext.fileWriteFallbackHandlers.length > 0) {
-			this.#fileFallbackDisposers.push(
-				addFileWriteFallback(async req => {
-					if (this.#suspendedExtensions.has(ext)) return false;
-					const ctx = this.createContext();
-					ctx.ui = this.#uiForOwner(this.#uiContext, ext.resolvedPath);
-					for (const handler of ext.fileWriteFallbackHandlers) {
-						try {
-							if (await handler(req, ctx)) return true;
-						} catch (error) {
-							logger.warn("Extension file write fallback handler threw; trying next handler", {
-								extension: ext.path,
-								error: error instanceof Error ? error.message : String(error),
-							});
-						}
-					}
-					return false;
-				}),
-			);
-		}
-		if (ext.fileDeleteFallbackHandlers.length > 0) {
-			this.#fileFallbackDisposers.push(
-				addFileDeleteFallback(async req => {
-					if (this.#suspendedExtensions.has(ext)) return false;
-					const ctx = this.createContext();
-					ctx.ui = this.#uiForOwner(this.#uiContext, ext.resolvedPath);
-					for (const handler of ext.fileDeleteFallbackHandlers) {
-						try {
-							if (await handler(req, ctx)) return true;
-						} catch (error) {
-							logger.warn("Extension file delete fallback handler threw; trying next handler", {
-								extension: ext.path,
-								error: error instanceof Error ? error.message : String(error),
-							});
-						}
-					}
-					return false;
-				}),
-			);
-		}
+		// Each call gets the current workspace and the owning extension's UI.
+		const createContext = (): ExtensionContext => {
+			const ctx = this.createContext();
+			ctx.ui = this.#uiForOwner(this.#uiContext, ext.resolvedPath);
+			return ctx;
+		};
+		const install = <Request>(
+			handlers: Array<
+				((req: Request, ctx: ExtensionContext) => Promise<boolean>) & {
+					checkLocks?(dst: string, ctx: ExtensionContext): Promise<boolean>;
+				}
+			>,
+			addFallback: (
+				handler: (req: Request) => Promise<boolean>,
+				checkLocks?: (dst: string) => Promise<boolean>,
+				extensionPath?: string,
+			) => () => void,
+		): void => {
+			for (const handler of handlers) {
+				const checkLocks = handler.checkLocks;
+				this.#fileFallbackDisposers.push(
+					addFallback(
+						async req => {
+							if (this.#suspendedExtensions.has(ext)) return false;
+							return handler(req, createContext());
+						},
+						checkLocks &&
+							(async dst => {
+								if (this.#suspendedExtensions.has(ext)) throw new Error("The extension is suspended");
+								return checkLocks.call(handler, dst, createContext());
+							}),
+						ext.path,
+					),
+				);
+			}
+		};
+		install(ext.fileWriteFallbackHandlers, addFileWriteFallback);
+		install(ext.fileDeleteFallbackHandlers, addFileDeleteFallback);
 	}
 
 	/**

@@ -60,6 +60,7 @@ use omp_xfs::{
 
 use crate::{
 	memory::{self, Settled, native_work},
+	shell::vfs::ShellFilesystem,
 	task,
 };
 
@@ -632,7 +633,7 @@ async fn recover_one(cwd: &Path, authored: &str) -> Option<Resolved> {
 			stop: Some(stop),
 			..Options::default()
 		};
-		let fs = Fs::Native;
+		let fs = Fs::new(&ShellFilesystem::resolve(None), &root);
 		walk::collect(&fs, &root, &opts, false, move |_, entry| {
 			if !glob.matches(entry.path, entry.name(), entry.file_type) {
 				return Action::Skip;

@@ -9,6 +9,7 @@ import * as vm from "node:vm";
 
 // Subpath imports only: the computer worker's readiness graph includes this runtime and must not
 // load pi_natives (verified under `--no-addons`); the `@oh-my-pi/pi-utils` barrel loads it eagerly.
+import { ensureSqliteOfdLocks } from "@oh-my-pi/pi-natives/sqlite-locks";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 
@@ -249,6 +250,10 @@ export class JsRuntime {
 	#localRoots: Record<string, string>;
 
 	constructor(opts: RuntimeOptions) {
+		// Cells and preludes can open Bun SQLite themselves, outside our database opener.
+		if (process.platform === "linux" && !ensureSqliteOfdLocks()) {
+			throw new Error("Cannot start JavaScript eval: SQLite open-file-description lock protection is unavailable");
+		}
 		this.#cwd = opts.initialCwd;
 		this.#session = { cwd: opts.initialCwd, sessionId: opts.sessionId };
 		this.sessionId = opts.sessionId;

@@ -100,6 +100,7 @@ export const enableConsoleVtInput = nativeBindings.enableConsoleVtInput ?? missi
 export const enclosingBlockBoundaries = nativeBindings.enclosingBlockBoundaries ?? missingNativeExport("enclosingBlockBoundaries");
 export const encodeSixel = nativeBindings.encodeSixel ?? missingNativeExport("encodeSixel");
 export const encodeSixelAsync = nativeBindings.encodeSixelAsync ?? missingNativeExport("encodeSixelAsync");
+export const ensureSqliteOfdLocks = nativeBindings.ensureSqliteOfdLocks ?? missingNativeExport("ensureSqliteOfdLocks");
 export const execReplace = nativeBindings.execReplace ?? missingNativeExport("execReplace");
 export const executeShell = nativeBindings.executeShell ?? missingNativeExport("executeShell");
 export const expandWindowsLongPath = nativeBindings.expandWindowsLongPath ?? missingNativeExport("expandWindowsLongPath");
@@ -121,6 +122,7 @@ export const hashlineStripPrefixes = nativeBindings.hashlineStripPrefixes ?? mis
 export const hasMatch = nativeBindings.hasMatch ?? missingNativeExport("hasMatch");
 export const hasSeccompTracking = nativeBindings.hasSeccompTracking ?? missingNativeExport("hasSeccompTracking");
 export const heldFileKind = nativeBindings.heldFileKind ?? missingNativeExport("heldFileKind");
+export const heldFileMutation = nativeBindings.heldFileMutation ?? missingNativeExport("heldFileMutation");
 export const highlightCode = nativeBindings.highlightCode ?? missingNativeExport("highlightCode");
 export const installSqliteLockShim = nativeBindings.installSqliteLockShim ?? missingNativeExport("installSqliteLockShim");
 export const ipcEndpoint = nativeBindings.ipcEndpoint ?? missingNativeExport("ipcEndpoint");
@@ -266,8 +268,11 @@ export const GrepOutputMode = {
 };
 export const HeldFileKind = {
 	Database: "database",
+	Wal: "wal",
 	WalIndex: "wal-index",
 	Locked: "locked",
+	ProbeDenied: "probe-denied",
+	UnguardedSqlite: "unguarded-sqlite",
 };
 export const IsoBackendKind = {
 	Apfs: 0,

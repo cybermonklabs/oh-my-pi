@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -29,7 +28,8 @@ import {
 	readArchiveEntries,
 	writeArchive,
 } from "@oh-my-pi/pi-utils/ar";
-import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
+import { assertNotHeldOpen, HeldFileProbeDeniedError } from "@oh-my-pi/pi-utils/held-file";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
 import { readSnapshot } from "../commit/selective/journal";
 import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../edit/normalize";
 import { InternalUrlRouter, sessionResolveContext, sessionWriteContext } from "../internal-urls";
@@ -559,6 +559,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				let entries: Map<string, ArchiveMemberContent> = new Map();
 				if (exists) {
 					try {
+						assertNotHeldOpen(finalPath);
 						// A plain tar indexes lazily, so nothing upstream bounds its size; the
 						// rewrite holds every member in memory, so reject before reading any.
 						if (format === "tar") assertInMemorySize((await fs.stat(finalPath)).size, DEFAULT_ARCHIVE_LIMITS);
@@ -794,11 +795,15 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				throw new ToolError(`Cannot write '${path}': it is a ${kind}, not a regular file or directory.`);
 			}
 			if (existing) {
-				// Overwriting a live SQLite database or `-shm` destroys it (issue #15586).
+				// Opening and closing a descriptor while inspecting the file could
+				// release this process's SQLite locks if they predate the shim.
 				try {
 					assertNotHeldOpen(absolutePath);
 				} catch (error) {
-					throw new ToolError(`Cannot write '${path}': ${errorMessage(error)}`);
+					if (!(error instanceof HeldFileProbeDeniedError)) {
+						throw new ToolError(`Cannot write '${path}': ${errorMessage(error)}`);
+					}
+					// Local writes get a second check at the fallback seam, which can broker the denial.
 				}
 				await assertEditableFile(absolutePath, path, this.session.settings);
 			}
@@ -813,6 +818,13 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				bridge?.capabilities.writeTextFile === true &&
 				bridge.writeTextFile !== undefined &&
 				(await shouldRouteWriteThroughBridge(this.session, path, absolutePath));
+			if (editorOwnsFile) {
+				try {
+					assertNotHeldOpen(absolutePath);
+				} catch (error) {
+					throw new ToolError(`Cannot write '${path}': ${errorMessage(error)}`);
+				}
+			}
 			const convention =
 				existing?.isFile() && !editorOwnsFile
 					? await readTextFileConvention(absolutePath, existing.size, signal).catch(() => undefined)
@@ -863,7 +875,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			};
 
 			// Editor-visible paths go through the ACP bridge; internal artifacts (local:// plans) are OMP's.
-			const bridgeWrite = await routeWriteThroughBridge(this.session, path, absolutePath, cleanContent, signal);
+			const bridgeWrite = editorOwnsFile
+				? await routeWriteThroughBridge(this.session, path, absolutePath, cleanContent, signal)
+				: undefined;
 			if (bridgeWrite) {
 				// Key the header and executable bit on the verified post-write content so a drifted
 				// write (client format-on-save) still hands back a tag that matches the disk.

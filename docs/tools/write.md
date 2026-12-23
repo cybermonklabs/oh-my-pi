@@ -181,7 +181,7 @@ content: ""
    - Resolves conflict markers in files for `conflict://...` writes.
    - Adds execute bits (`mode | 0o111`, `chmod a+x`) on plain-file writes whose final content starts with `#!` (not `#![`) when the filesystem supports chmod, before LSP diagnostics are collected.
 - Subprocesses / native bindings
-   - Uses Bun SQLite bindings via `bun:sqlite`.
+   - Uses Bun SQLite bindings through the guarded opener. On Linux it requires open-file-description locks before opening any connection, including an in-memory connection that could attach a database file later.
    - Uses the unified archive utilities in `packages/utils/src/ar`: tar serialization plus gzip/zstd framing for compressed tars, `node:zlib`-backed DEFLATE framing for ZIP, and an ASAR encoder.
    - May talk to configured LSP servers through `packages/coding-agent/src/lsp/index.ts`.
 - Session state

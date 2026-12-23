@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { DEFAULT_DB_FILENAME, dataDir } from "./config";
 import { BankManager } from "./core/banks";
 import { BeamMemory, type RecallOptions } from "./core/beam";
@@ -699,6 +700,7 @@ async function handleExport(args: ToolArguments): Promise<ToolResult> {
 	return withBeam(args, (beam, bank) => {
 		mkdirSync(dirname(outputPath), { recursive: true });
 		const data = beam.exportToDict();
+		assertNotHeldOpen(outputPath);
 		writeFileSync(outputPath, JSON.stringify(data, null, 2));
 		return {
 			status: "exported",

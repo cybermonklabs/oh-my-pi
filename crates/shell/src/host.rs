@@ -816,6 +816,37 @@ impl crate::bash::Host for PiHost {
 			vfs.filesystem()
 				.note_access(omp_vfs::FileAccess::Execute, None);
 		}
+		#[cfg(unix)]
+		let spec = {
+			let mut spec = spec;
+			if let (Some(vfs), Some(redirs)) = (&self.vfs, &mut spec.redirs) {
+				for redir in &mut redirs.list {
+					match redir {
+						crate::bash::ChildRedir::Open { path, flags, diag, .. } => {
+							match vfs.check_child_open(path.as_ref(), *flags) {
+								None => {
+									// Provider paths have to be opened by the engine.
+									return Box::pin(std::future::ready(Err(
+										io::ErrorKind::Unsupported.into(),
+									)));
+								},
+								Some(Err(err)) => {
+									*redir = crate::bash::ChildRedir::Refused {
+										errno: err.raw_os_error().unwrap_or(libc::EIO),
+										diag:  std::mem::take(diag),
+									};
+									break;
+								},
+								Some(Ok(())) => {},
+							}
+						},
+						crate::bash::ChildRedir::Fail { .. } => break,
+						_ => {},
+					}
+				}
+			}
+			spec
+		};
 		let log = self
 			.vfs
 			.as_ref()

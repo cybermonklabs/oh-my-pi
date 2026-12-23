@@ -2740,6 +2740,12 @@ export declare enum Encoding {
 }
 
 /**
+ * Installs the SQLite shim and disallows falling back to POSIX record locks.
+ * Returns false when this build cannot locate Bun's SQLite syscall table.
+ */
+export declare function ensureSqliteOfdLocks(): boolean
+
+/**
  * execve in place: clears CLOEXEC on keepFds, replaces the image, same PID.
  * Throws ENOSYS on Windows.
  *
@@ -3150,22 +3156,42 @@ export declare function hasMatch(content: string | Uint8Array, pattern: string |
 export declare function hasSeccompTracking(): boolean
 
 /**
- * How `path` is held by this process: open through another descriptor and
- * locked. `null` when it is not, and always outside Linux.
+ * Classifies a SQLite file open in this process or held with locks by a peer.
+ * Also reports other record-locked files held in this process.
+ * For mutation checks, also reports WAL and rollback-journal paths whose
+ * SQLite sibling files are held.
  *
- * Looks at the path's inode through the descriptors already open, without
- * opening the file.
+ * With `raw_read`, reports only locally open SQLite files whose locks the
+ * shim cannot guarantee are safe to read through another descriptor.
+ * Probes existing descriptors without closing them. Returns `null` when
+ * no such file is found, and always outside Linux. Returns `probe-denied`
+ * for a permission failure. Throws on other probe errors.
  */
-export declare function heldFileKind(path: string): HeldFileKind | null
+export declare function heldFileKind(path: string, rawRead?: boolean | undefined | null): HeldFileKind | null
 
-/** What a file this process holds locked is. */
+/** The kind of a file held with record locks. */
 export declare enum HeldFileKind {
-  /** A SQLite database this process has open with its locks. */
+  /** A SQLite database held with record locks. */
   Database = 'database',
-  /** A SQLite WAL-index (`-shm`) file this process has open with its locks. */
+  /** A SQLite WAL (`-wal`) protected by a lock on its database or WAL index. */
+  Wal = 'wal',
+  /** A SQLite WAL-index (`-shm`) file held with record locks. */
   WalIndex = 'wal-index',
-  /** Another file this process holds open with a record lock. */
+  /** A locked file whose SQLite format is not known. */
   Locked = 'locked',
+  /** The caller does not have permission to inspect the target. */
+  ProbeDenied = 'probe-denied',
+  /** A locally open SQLite file not protected by the shim. */
+  UnguardedSqlite = 'unguarded-sqlite',
+}
+
+/** Classifies a mutation refusal and returns its sidecar database when known. */
+export declare function heldFileMutation(path: string): HeldFileMutation | null
+
+/** A mutation refusal and, for a recognized sidecar, the database it protects. */
+export interface HeldFileMutation {
+  kind: HeldFileKind
+  databasePath?: string
 }
 
 /** A live external a shell session holds ([`Shell::held_processes`]). */
@@ -4605,10 +4631,15 @@ export declare function restoreConsoleInputMode(mode: number): boolean
  * `argv[0]` naming it (`zsh`, `bash` or `sh` pick the dialect), as a real
  * shell gets it. Synchronous: blocks the calling thread until the shell
  * exits and returns the status the process should exit with (0–255; 101
- * after a panic). The shell uses the process's own stdin, stdout, stderr,
- * terminal and inherited descriptors (duplicated, never taken over); the
- * job-control and termination signals the runtime handles are reset to
- * their defaults for the run and restored after it.
+ * after a panic). A shell that died of a signal (an `INT` it acts on,
+ * `kill -TERM $$`) does not return: the process dies of the same signal,
+ * as the real shell's does, once the runtime has its dispositions back.
+ * Only this entry ends its process so: the in-process shell (`Shell`,
+ * `executeShell`) ends the run with 128 + the signal's number. The shell
+ * uses the process's own stdin, stdout, stderr, terminal and inherited
+ * descriptors (duplicated, never taken over); the job-control and
+ * termination signals the runtime handles are reset to their defaults for
+ * the run and restored after it.
  */
 export declare function runShellMain(argv: Array<string>): number
 

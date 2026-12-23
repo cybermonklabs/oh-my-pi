@@ -1703,6 +1703,7 @@ enum ChildStep {
 	Dup { fd: i32, src: i32, diag: Vec<u8> },
 	Close { fd: i32 },
 	Fail { text: Vec<u8> },
+	Refused { errno: i32, diag: Vec<u8> },
 }
 
 impl ChildStep {
@@ -1736,6 +1737,9 @@ impl ChildStep {
 			},
 			ChildRedir::Close { fd } => Self::Close { fd: *fd },
 			ChildRedir::Fail { text } => Self::Fail { text: text.to_vec() },
+			ChildRedir::Refused { errno, diag } => {
+				Self::Refused { errno: *errno, diag: diag.to_vec() }
+			},
 		})
 	}
 }
@@ -2188,6 +2192,7 @@ fn fork_redirs(
 						libc::close(*fd);
 					},
 					ChildStep::Fail { text } => child_exit(&[text.as_slice()], 1),
+					ChildStep::Refused { errno, diag } => child_fail(diag, *errno, 1, texts),
 				}
 			}
 			// Last: the filter must not see the redirections' opens.
