@@ -3214,6 +3214,20 @@ mod tests {
 			fs::remove_file(host_path(&path).unwrap()).unwrap();
 		}
 
+		/// The same through the writer thread, Darwin's only route, which this
+		/// test's child process forces on Linux.
+		#[cfg(target_os = "linux")]
+		#[test]
+		fn both_ends_of_a_fifo_on_one_thread_never_block_through_the_writer_thread() {
+			in_blocking_writer_process(
+				concat!(
+					module_path!(),
+					"::both_ends_of_a_fifo_on_one_thread_never_block_through_the_writer_thread"
+				),
+				both_ends_of_a_fifo_on_one_thread_never_block,
+			);
+		}
+
 		/// Ends the test process, naming `what`, unless the returned sender
 		/// is dropped within `limit`. The clock runs on a thread of its own:
 		/// the call it bounds may wait in the kernel on the test's thread.
