@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { ptree, TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, ptree, TempDir } from "@oh-my-pi/pi-utils";
 import {
 	type EndpointBehavior,
 	endpoint as startEndpoint,
@@ -142,15 +142,28 @@ async function withCli(
 	}
 }
 
-/** Subscribe before the action; fail when the turn ends without the expected event, not on a clock. */
+/**
+ * Subscribe before the action; fail when the turn ends without the expected event, not on a clock.
+ * A loop that pauses only until a background job's result resumes it has not ended the turn.
+ */
 function waitForEvent(client: RpcClient, matches: (event: AgentEvent) => boolean): Promise<AgentEvent> {
 	const { promise, resolve, reject } = Promise.withResolvers<AgentEvent>();
 	const unsubscribe = client.onEvent(event => {
 		if (matches(event)) resolve(event);
-		else if (event.type === "agent_end")
+		else if (event.type === "agent_end" && !awaitsBackgroundWork(event))
 			reject(new Error("Missing expected real CLI event: the turn ended without it"));
 	});
 	return promise.finally(unsubscribe);
+}
+
+/** The wire's non-terminal `agent_end` for a run that only outside work, such as a background job, can resume. */
+function awaitsBackgroundWork(event: AgentEvent): boolean {
+	return (
+		"isTerminal" in event &&
+		event.isTerminal === false &&
+		"awaitingAsyncWork" in event &&
+		event.awaitingAsyncWork === true
+	);
 }
 
 /** Wait for this prompt's own result without adding a second deadline to the test runner's. */
@@ -210,6 +223,46 @@ function hasTextDelta(event: AgentEvent, text: string): boolean {
 		event.assistantMessageEvent.type === "text_delta" &&
 		event.assistantMessageEvent.delta.includes(text)
 	);
+}
+
+function responsesInputText(value: unknown): string | undefined {
+	if (typeof value === "string") return value;
+	if (!Array.isArray(value)) return undefined;
+	const blocks: unknown[] = value;
+	const text: string[] = [];
+	for (const block of blocks) {
+		if (!isRecord(block) || block.type !== "input_text" || typeof block.text !== "string") return undefined;
+		text.push(block.text);
+	}
+	return text.join("\n");
+}
+
+function hasCompletedBashOutput(text: string): boolean {
+	return (
+		/(?:^|\n)TOOL_ROUNDTRIP(?:\n|$)/.test(text) &&
+		!/\[(?:backgrounded as |exit code |timed out\b|aborted\]|cancelled\]|missing exit status\]|output incomplete:)/.test(
+			text,
+		)
+	);
+}
+
+/** The successful output of the promoted job's completion notice in `input`, if the request carries one. */
+function promotedCompletion(input: unknown[], jobId: string): string | undefined {
+	let completed: string | undefined;
+	for (const item of input) {
+		if (!isRecord(item) || item.role !== "user" || (item.type !== undefined && item.type !== "message")) continue;
+		const text = responsesInputText(item.content);
+		if (text === undefined) continue;
+		// The completion header quotes the command, which also contains the output marker.
+		const completion =
+			/^<system-notice>\nBackground job ([^\s]+)(?: \([^\n]*\))? has completed\.\nResume your work using the result below\.\n([\s\S]*?)\n<\/system-notice>\s*$/.exec(
+				text,
+			);
+		if (!completion || completion[1] !== jobId || !hasCompletedBashOutput(completion[2])) continue;
+		if (completed !== undefined) throw new Error("Duplicate promoted bash completion");
+		completed = completion[2];
+	}
+	return completed;
 }
 
 describe("real CLI Responses WebSocket recovery", () => {
@@ -387,11 +440,61 @@ describe("real CLI Responses WebSocket recovery", () => {
 			const incomplete = phase === "unfinished tool";
 			let project = "";
 			let socket: ResponsesSocket | undefined;
+			let promotedJobId: string | undefined;
+			let runningOutput: string | undefined;
+			let waiting = false;
+			let completedRequest: { connection: number; body: Record<string, unknown> } | undefined;
+			let completedOutput: string | undefined;
+			const protocolFailure = Promise.withResolvers<never>();
 			const fixture = endpoint(
-				(ws, _body, index) => {
-					if (toolRan && index === 1) {
-						send(ws, bashEvents(project));
-						return;
+				(ws, body, index) => {
+					if (toolRan) {
+						try {
+							if (completedRequest) throw new Error("Unexpected WebSocket request after bash completion");
+							if (index === 1) {
+								send(ws, bashEvents(project));
+								return;
+							}
+							if (!Array.isArray(body.input)) throw new Error("Missing bash continuation input");
+							const input: unknown[] = body.input;
+							if (!waiting) {
+								const outputs = input
+									.filter(isRecord)
+									.filter(item => item.type === "function_call_output" && item.call_id === "call_append_once");
+								if (index !== 2 || outputs.length !== 1)
+									throw new Error("Expected one call_append_once output on the first bash continuation");
+								const output = responsesInputText(outputs[0].output);
+								if (output === undefined) throw new Error("Malformed call_append_once output");
+								const running =
+									/(?:^|\n)\[backgrounded as ([^\s,\]]+)(?: \([^\n]*\))?, (?:no deadline|deadline \d+(?:\.\d+)?s total); result arrives as follow-up; never poll\](?:\n|$)/.exec(
+										output,
+									);
+								if (running) {
+									promotedJobId = running[1];
+									runningOutput = output;
+									// A job that ends right after promotion can deliver its completion in this same request.
+									completedOutput = promotedCompletion(input, promotedJobId);
+									if (completedOutput === undefined) {
+										waiting = true;
+										send(ws, textEvents("WAITING_FOR_JOB ", "resp_waiting"));
+										return;
+									}
+								} else {
+									if (!hasCompletedBashOutput(output)) throw new Error("Bash did not complete successfully");
+									completedOutput = output;
+								}
+							} else {
+								if (index !== 3 || promotedJobId === undefined)
+									throw new Error("Unexpected promoted bash continuation");
+								completedOutput = promotedCompletion(input, promotedJobId);
+								if (completedOutput === undefined)
+									throw new Error(`Missing successful completion for background bash job ${promotedJobId}`);
+							}
+							completedRequest = fixture.requests[index - 1];
+						} catch (error) {
+							protocolFailure.reject(error);
+							return;
+						}
 					}
 					socket = ws;
 					send(
@@ -406,21 +509,38 @@ describe("real CLI Responses WebSocket recovery", () => {
 			await withCli(fixture, async host => {
 				project = host.project;
 				const { client, prompt, events } = host;
-				const partial = waitForEvent(client, event =>
-					incomplete
-						? event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_delta"
-						: hasTextDelta(event, "VISIBLE_PREFIX"),
+				const partial = Promise.race([
+					waitForEvent(client, event =>
+						incomplete
+							? event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_delta"
+							: hasTextDelta(event, "VISIBLE_PREFIX"),
+					),
+					protocolFailure.promise,
+				]);
+				const result = prompt("CONTINUE_USER").then(
+					() => ({ error: undefined }),
+					(error: unknown) => ({ error }),
 				);
-				const result = prompt("CONTINUE_USER");
 				await partial;
 				expect(fixture.httpRequests).toHaveLength(0);
 				if (toolRan) {
 					expect(await Bun.file(host.effect).text()).toBe("x");
-					expect(JSON.stringify(fixture.requests[1].body.input)).toContain("TOOL_ROUNDTRIP");
+					expect(completedRequest).toBeDefined();
+					expect(JSON.stringify(completedRequest!.body.input)).toContain("TOOL_ROUNDTRIP");
+					expect(completedOutput).toMatch(/(?:^|\n)TOOL_ROUNDTRIP(?:\n|$)/);
+					expect(completedRequest).toBe(fixture.requests[waiting ? 2 : 1]);
+					if (promotedJobId !== undefined) expect(runningOutput).toContain(`[backgrounded as ${promotedJobId}`);
 				}
 				socket?.terminate();
-				await result;
-				expect(fixture.requests).toHaveLength(toolRan ? 2 : 1);
+				expect((await Promise.race([result, protocolFailure.promise])).error).toBeUndefined();
+				const settled = Promise.withResolvers<void>();
+				const offSettled = client.onSessionSettled(settled.resolve);
+				try {
+					if (!(await client.getState()).isSettled) await Promise.race([settled.promise, protocolFailure.promise]);
+				} finally {
+					offSettled();
+				}
+				expect(fixture.requests).toHaveLength(toolRan ? (waiting ? 3 : 2) : 1);
 				expect(fixture.httpRequests).toHaveLength(1);
 				const [recovery] = fixture.httpRequests;
 				expect(recovery.previous_response_id).toBeUndefined();
@@ -444,7 +564,13 @@ describe("real CLI Responses WebSocket recovery", () => {
 					).toContainEqual(expect.objectContaining({ type: "text", text: "VISIBLE_PREFIX " }));
 					expect(events.filter(event => hasTextDelta(event, "VISIBLE_PREFIX"))).toHaveLength(1);
 				}
-				expect(assistantText(messages)).toBe(incomplete ? "SSE_RECOVERY" : "VISIBLE_PREFIX SSE_RECOVERY");
+				expect(assistantText(messages)).toBe(
+					incomplete
+						? "SSE_RECOVERY"
+						: waiting
+							? "WAITING_FOR_JOB VISIBLE_PREFIX SSE_RECOVERY"
+							: "VISIBLE_PREFIX SSE_RECOVERY",
+				);
 			});
 		},
 		testTimeout,
