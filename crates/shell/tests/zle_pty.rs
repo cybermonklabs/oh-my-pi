@@ -429,16 +429,53 @@ mod ctrl_c_and_the_next_editor {
 			.open(path)
 	}
 
+	/// The prompt this file's `PS1` (`%~ %# `) drew, from the first line of
+	/// `screen`: its first two words when they are a directory (`%~`: one
+	/// that starts with `~` or `/`) and a prompt mark, `~ %`, or `~ #` where
+	/// the shell is privileged; `None` when that line holds no such prompt.
+	/// Read from the shell's own drawing, never guessed: zsh's `%#` is `#`
+	/// for a shell whose effective user is root and for one with a POSIX.1e
+	/// capability raised, obash's for an effective user of root only
+	/// (`src/bash/vm/builtins/zsh_prompt.rs`), and `%` for every other
+	/// shell. Counting it tells the prompt drawn after `^C` from the one
+	/// before it, whoever runs the tests.
+	fn prompt_mark(screen: &str) -> Option<String> {
+		let mut words = screen.lines().next()?.split_whitespace();
+		let (dir, mark) = (words.next()?, words.next()?);
+		let is_dir = dir.starts_with('~') || dir.starts_with('/');
+		(is_dir && matches!(mark, "%" | "#")).then(|| format!("{dir} {mark}"))
+	}
+
+	/// [`prompt_mark`] reads the mark the shell drew, for the root prompt
+	/// as for every other, and finds none on a first line that holds no
+	/// prompt: a blank or padded line would match the screen's padding, and
+	/// other words before a mark are no prompt.
+	#[test]
+	fn the_prompt_mark_is_the_one_the_shell_drew() {
+		let line = |mark: &str| format!("~ {mark} echo abc{}[0]\n~ {mark}", " ".repeat(60));
+		assert_eq!(prompt_mark(&line("%")).as_deref(), Some("~ %"));
+		assert_eq!(prompt_mark(&line("#")).as_deref(), Some("~ #"));
+		assert_eq!(prompt_mark("/tmp/x # echo").as_deref(), Some("/tmp/x #"));
+		let padded = " ".repeat(80);
+		for screen in ["", "\n~ %", padded.as_str(), "~", "RCDONE", "RCDONE #", "~ echo abc"] {
+			assert_eq!(prompt_mark(screen), None, "{screen:?}");
+		}
+	}
+
 	/// After `^C` at the prompt each shell gives the terminal its own modes,
 	/// which echo, until its next line editor takes it back. That window may be
 	/// at most a typist's pause ([`KEY`]) longer in obash than in zsh: a key
 	/// typed in the window is echoed by the kernel, so a typist who types on
 	/// [`KEY`] after `^C` sees it echoed by obash and not by zsh. Measured from
 	/// the `^C` until the terminal has echo off again after it was seen on, or
-	/// until the next prompt is drawn with echo off (a window shorter than one
-	/// look). Each shell runs [`TRIALS`] sessions and its shortest window
-	/// counts: a loaded machine lengthens some windows by chance, a shell that
-	/// holds the terminal lengthens every one.
+	/// until the next prompt ([`prompt_mark`], the one the shell drew) is on
+	/// the screen with echo off (a window shorter than one look). Each shell
+	/// runs [`TRIALS`] sessions and its shortest window counts: a loaded
+	/// machine lengthens some windows by chance, a shell that holds the
+	/// terminal lengthens every one. Every window is in the messages of the
+	/// assertions below; a passing run prints nothing, as the Bazel
+	/// `rust_test` row fails a passing test whose output no list names
+	/// (`.github/sami/rust-test.sh`).
 	#[test]
 	fn ctrl_c_gives_the_terminal_back_to_the_editor_within_zshs_time() {
 		/// Sessions per shell.
@@ -447,6 +484,14 @@ mod ctrl_c_and_the_next_editor {
 		let mut windows: Vec<Duration> = Vec::new();
 		let mut run = |pty: &mut Pty| -> io::Result<()> {
 			start(pty)?;
+			// The prompt the shell drew for the line `^C` abandons; the next
+			// one drawn is the second on the screen.
+			let screen = pty.screen().contents();
+			let prompt = prompt_mark(&screen).ok_or_else(|| {
+				io::Error::other(format!(
+					"no `<dir> <%|#>` prompt on the first line of the screen:\n{screen}"
+				))
+			})?;
 			let term = terminal_of(pty.pid())?;
 			let t0 = Instant::now();
 			pty.write("\x03")?;
@@ -454,13 +499,17 @@ mod ctrl_c_and_the_next_editor {
 			loop {
 				let echo = tty::attrs(term.as_raw_fd())?.get(TermFlag::Echo);
 				seen_echo |= echo;
-				if !echo && (seen_echo || pty.screen().contents().matches("~ %").count() >= 2) {
+				if !echo && (seen_echo || pty.screen().contents().matches(&prompt).count() >= 2) {
 					break;
 				}
 				if t0.elapsed() > TIMEOUT {
 					return Err(io::Error::new(
 						io::ErrorKind::TimedOut,
-						"the editor did not take the terminal back",
+						format!(
+							"the editor did not take the terminal back; the prompt {prompt:?} and the \
+							 screen:\n{}",
+							pty.screen().contents()
+						),
 					));
 				}
 				std::thread::sleep(Duration::from_micros(200));
@@ -482,7 +531,6 @@ mod ctrl_c_and_the_next_editor {
 		// `differential` runs obash first, then zsh.
 		let shortest = |shell: usize| windows.iter().skip(shell).step_by(2).min().copied();
 		let (ours_w, zsh_w) = (shortest(0).unwrap(), shortest(1).unwrap());
-		eprintln!("windows after ^C (obash, zsh alternating): {windows:?}");
 		assert!(
 			ours_w <= zsh_w + KEY,
 			"obash gave the terminal back to its editor {ours_w:?} after ^C at the soonest, zsh \

@@ -308,6 +308,14 @@ pub trait DirIter: Send {
 pub trait File: Send {
 	/// Read into `buf`; `Ok(0)` is end of file. Must not block.
 	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
+	/// [`File::poll_read`] for the line editor's key reads: once input is
+	/// there, it must not wait in the kernel even if that input goes before
+	/// the read takes it (a terminal drops its input as it sends `INT` for a
+	/// `^C`). The read is from the object [`File::poll_read`] reads, as its
+	/// read is in each other way. Most files read so already.
+	fn poll_read_key(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		self.poll_read(cx, buf)
+	}
 	/// Write a prefix of `buf`. Must not block. A host file that hands the
 	/// bytes to a writer thread reports here no error of that chunk: a writer
 	/// that needs it writes with [`File::poll_write_marked`] and settles with
