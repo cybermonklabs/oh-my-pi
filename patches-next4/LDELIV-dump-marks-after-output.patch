@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/slash-commands/builtin-collaboration.ts b/packages/coding-agent/src/slash-commands/builtin-collaboration.ts
+index 695758012f..3c9ba23a13 100644
+--- a/packages/coding-agent/src/slash-commands/builtin-collaboration.ts
++++ b/packages/coding-agent/src/slash-commands/builtin-collaboration.ts
+@@ -293,7 +293,8 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
+ 					`LLM request JSON: ${sidecarPath}`,
+ 					"This file persists on disk and may contain raw context/secrets — treat accordingly.",
+ 				);
+-			await deliverHistoryFailureAsync(dumpFailure, async () => (await runtime.output(lines.join("\n"))) !== false);
++			await deliverHistoryFailureAsync(dumpFailure, async () => true);
++			await runtime.output(lines.join("\n"));
+ 			return commandConsumed();
+ 		},
+ 		handleTui: async (command, runtime) => {

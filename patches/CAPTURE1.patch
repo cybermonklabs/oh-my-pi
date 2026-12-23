@@ -1,0 +1,22 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index a92fc49702..57950c4e54 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -12674,7 +12674,7 @@ export class SessionManager {
+ 		if (this.#header.id !== sessionId || this.#header.requestCaptureStop) return;
+ 		this.#header.requestCaptureStop = reason;
+ 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+-		this.#oweRewrite();
++		this.#rewriteRequired = true;
+ 		await this.#rewriteAtomically();
+ 	}
+ 
+@@ -12695,7 +12695,7 @@ export class SessionManager {
+ 		if (this.#header.requestCaptureDestination) return this.#header.requestCaptureDestination === destination;
+ 		this.#header.requestCaptureDestination = destination;
+ 		if (this.#shouldHaveSessionFile()) {
+-			this.#oweRewrite();
++			this.#rewriteRequired = true;
+ 			await this.#rewriteAtomically();
+ 		}
+ 		return this.holdsRequestCaptureLease(sessionId);

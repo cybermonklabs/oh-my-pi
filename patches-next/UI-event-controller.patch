@@ -1,0 +1,20 @@
+diff --git a/packages/coding-agent/src/modes/controllers/event-controller.ts b/packages/coding-agent/src/modes/controllers/event-controller.ts
+index 05d342e3a8..c33167160d 100644
+--- a/packages/coding-agent/src/modes/controllers/event-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/event-controller.ts
+@@ -46,7 +46,6 @@ import { getSymbolTheme, theme } from "@oh-my-pi/pi-tui/theme";
+ import type { InteractiveModeContext } from "../../modes/types";
+ import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+ import type { AgentSessionEvent, ToolCallRunMark } from "../../session/agent-session";
+-import { isHistoryGuardFailure } from "../../session/session-history-error";
+ import {
+ 	isSilentAbort,
+ 	isUserInvokedSkillPrompt,
+@@ -2963,7 +2962,6 @@ export class EventController {
+ 				}
+ 			});
+ 		} catch (error) {
+-			if (isHistoryGuardFailure(error)) this.ctx.showError(error.message);
+ 			logger.warn("Ending the background-job wait failed", { error: String(error) });
+ 		}
+ 	}

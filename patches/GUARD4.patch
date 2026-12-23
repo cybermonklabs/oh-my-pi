@@ -1,0 +1,7 @@
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -4705,3 +4705,3 @@
+ 			this.agent.addBeforeRunGate(() =>
+-				this.#prewalkRollbacks.size > 0 ? Promise.all(this.#prewalkRollbacks) : undefined,
++				undefined,
+ 			),

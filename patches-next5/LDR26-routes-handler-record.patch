@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/loader.ts b/packages/coding-agent/src/extensibility/extensions/loader.ts
+index 48fce3d2ba..1524deb7fe 100644
+--- a/packages/coding-agent/src/extensibility/extensions/loader.ts
++++ b/packages/coding-agent/src/extensibility/extensions/loader.ts
+@@ -296,7 +296,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
+ 
+ 	on<F extends HandlerFn>(event: string, handler: F): void {
+ 		const list = this.extension.handlers.get(event) ?? [];
+-		list.push(this.#bind(handler));
++		list.push(handler);
+ 		this.extension.handlers.set(event, list);
+ 	}
+ 

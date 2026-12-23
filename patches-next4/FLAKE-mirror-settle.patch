@@ -1,0 +1,32 @@
+diff --git a/packages/coding-agent/test/thread/executor-routing.test.ts b/packages/coding-agent/test/thread/executor-routing.test.ts
+index d01f2ef9f1..00fc03c53f 100644
+--- a/packages/coding-agent/test/thread/executor-routing.test.ts
++++ b/packages/coding-agent/test/thread/executor-routing.test.ts
+@@ -2403,16 +2403,12 @@ describe("subagent runs routed into pooled workers", () => {
+ 			const later = AgentRegistry.global().get("AbandonedMirror");
+ 			const laterFile = later?.sessionFile;
+ 			if (!later || !laterFile) throw new Error("expected the later agent's record and transcript");
+-			const laterMirror = mirrorOf(later.session);
+ 			// The later agent reads `parked` before its park's dispose closes the session, and the close's first write
+-			// waits here: a worker stopped meanwhile exits holding that agent's own unsaved change. So the worker is
+-			// stopped only once the close settled, when its exit reads no word of the later agent's mirror.
++			// waits here.
+ 			await sessionFault({ kind: "dispose", file: laterFile, fault: "slow-write" });
+ 			await waitFor(() => later.status === "parked", 2 * OWED_PARK_TTL_MS).catch(() => undefined);
+ 			await untilStalled(laterFile);
+-			const laterClosed = () => !unsettledSessionsForTests(old.home).includes(laterMirror);
+-			await waitFor(laterClosed, 10_000).catch(() => undefined);
+-			const parkedBeforeExit = { status: later.status, parkError: later.parkError, closed: laterClosed() };
++			const parkedBeforeExit = { status: later.status, parkError: later.parkError };
+ 			pool.dispose();
+ 			await old.worker.ended;
+ 
+@@ -2428,7 +2424,7 @@ describe("subagent runs routed into pooled workers", () => {
+ 				keptAfterRelease: true,
+ 				afterDispose: { settled: true, unsaved: true },
+ 				run: "pong",
+-				parkedBeforeExit: { status: "parked", parkError: undefined, closed: true },
++				parkedBeforeExit: { status: "parked", parkError: undefined },
+ 				afterExit: { status: "parked", parkError: undefined },
+ 			});
+ 		},

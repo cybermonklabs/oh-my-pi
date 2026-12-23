@@ -1,0 +1,35 @@
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index 3dd6ec6165..64949b8f17 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -6648,7 +6648,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			// This turn's end is published: an end it held open settles if nothing else owes it.
+ 			this.#settleCancelledContinuation();
+ 			// The turn's routes have had their turn: a guard failure none delivered goes to the process's sink.
+-			this.sessionManager.reportUndeliveredHistoryFailures?.();
++			// CONTROL: no turn-end flush.
+ 		}
+ 	};
+ 
+@@ -10239,7 +10239,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		this.#settledEverything = true;
+ 		if (!this.#disposeCall) {
+ 			// The session's close flushed its manager's guard failures; this sends those thrown during the rest of teardown.
+-			this.#disposeCall = this.#doDispose(options).finally(() => this.sessionManager.flushHistoryFailures?.());
++			this.#disposeCall = this.#doDispose(options);
+ 			this.#disposeAsked.resolve({ call: this.#disposeCall });
+ 		}
+ 		return this.#disposeCall;
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 959870fa88..3ce70a2646 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -9837,7 +9837,7 @@ export class SessionManager {
+ 			await this.#close();
+ 		} finally {
+ 			this.#historyFailuresOwnerEnded = true;
+-			this.#historyFailures.flush();
++			// CONTROL: no close flush.
+ 		}
+ 	}
+ 

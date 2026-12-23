@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/session/session-maintenance.ts b/packages/coding-agent/src/session/session-maintenance.ts
+index 9df4b5ce3a..70e30301e7 100644
+--- a/packages/coding-agent/src/session/session-maintenance.ts
++++ b/packages/coding-agent/src/session/session-maintenance.ts
+@@ -2912,11 +2912,6 @@ export class SessionMaintenance {
+ 		this.#speculation = run;
+ 		run.promise = this.#runSpeculation(run, contextTokens).catch(error => {
+ 			if (this.#speculation === run) this.#speculation = undefined;
+-			// No caller awaits a speculation, so a fence or an ended guard is reported as the error it is.
+-			if (isHistoryGuardFailure(error)) {
+-				this.#host.emitNotice("error", `Speculative compaction failed: ${error.message}`, "compaction", error);
+-				return;
+-			}
+ 			logger.debug("Speculative compaction failed", {
+ 				method,
+ 				error: error instanceof Error ? error.message : String(error),

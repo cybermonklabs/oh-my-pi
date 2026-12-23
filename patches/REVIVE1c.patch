@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/task/persisted-revive.ts b/packages/coding-agent/src/task/persisted-revive.ts
+index a1f78f0393..13c8580289 100644
+--- a/packages/coding-agent/src/task/persisted-revive.ts
++++ b/packages/coding-agent/src/task/persisted-revive.ts
+@@ -1112,8 +1112,7 @@ function perCallApproval(
+ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expectedRef: AgentRef): Promise<AgentSession> {
+ 	const { prepared, restoredSeance } = spec;
+ 	const reopened = await reopenParkedSubagent(spec.id, spec.sessionFile, spec.storage);
+-	const newestInit = reopened.readReducer(sessionFactsReducer).sessionInit;
+-	const init = newestInit ? extractSessionInit([newestInit]) : null;
++	const init = extractSessionInit(reopened.getEntries());
+ 	if (!init) {
+ 		await reopened.close();
+ 		throw new Error(

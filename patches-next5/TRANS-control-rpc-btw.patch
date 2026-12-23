@@ -1,0 +1,25 @@
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-btw.ts b/packages/coding-agent/src/modes/rpc/rpc-btw.ts
+index 92cd54b34c8..ed813acdc5e 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-btw.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-btw.ts
+@@ -242,19 +242,8 @@ export class RpcBtwController {
+ 			});
+ 			void this.#finish(running, { answer: replyText, status: "complete", updatedAt: Date.now() }, notices);
+ 		} catch (error) {
+-			// A frame carries it to the client: its record while the run is current, else this notice.
+ 			const patch = { status: "error" as const, error: toError(error).message, updatedAt: Date.now() };
+-			const recorded = this.#finish(running, patch);
+-			if (!isHistoryGuardFailure(error)) return;
+-			void deliverHistoryFailureAsync(error, async () => {
+-				if (recorded && (await recorded)) return true;
+-				return this.#deliver({
+-					type: "notice",
+-					level: "error",
+-					message: `/btw failed: ${error.message}`,
+-					source: "btw-history",
+-				});
+-			});
++			void this.#finish(running, patch);
+ 		}
+ 	}
+ 

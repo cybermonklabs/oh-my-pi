@@ -1,0 +1,21 @@
+diff --git a/packages/coding-agent/src/registry/agent-lifecycle.ts b/packages/coding-agent/src/registry/agent-lifecycle.ts
+index 7bc4fe444d..82b11a4e66 100644
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -708,15 +708,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 			// An explicit park that joins a park the idle TTL started makes it explicit: it parks whatever turn took the
+ 			// session meanwhile.
+ 			if (!idleTtl) inFlight.idleTtl = false;
+-			const late = await this.#waitParks(ref);
+-			if (late) {
+-				this.#registry.setParkError(id, late.message, ref);
+-				logger.error("AgentLifecycleManager.park: the agent's stopped worker thread has not ended", {
+-					id,
+-					error: late.message,
+-				});
+-			}
+-			return;
++			return inFlight.promise;
+ 		}
+ 
+ 		const adopted = this.#adopted.get(id);

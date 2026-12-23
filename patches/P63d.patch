@@ -1,12 +1,13 @@
 diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 181cf1b19f..70e332f996 100644
 --- a/packages/coding-agent/src/session/session-manager.ts
 +++ b/packages/coding-agent/src/session/session-manager.ts
-@@ -3739,7 +3739,7 @@
+@@ -3779,7 +3779,7 @@ export class SessionManager {
+ 			this.#sessionFile !== undefined &&
  			!this.#entriesReleased &&
  			!this.#exclusiveStop &&
- 			this.#shouldHaveSessionFile() &&
 -			this.#changeOwed &&
 +			this.#rewriteRequired &&
- 			!this.#owesLoadRewriteOnly()
+ 			!this.#owesLoadRewriteOnly() &&
+ 			this.#shouldHaveSessionFile()
  		);
- 	}

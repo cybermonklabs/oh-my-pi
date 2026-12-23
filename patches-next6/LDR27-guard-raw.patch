@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index da83cccd7d..a55bfc29f6 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6970,7 +6970,7 @@ export class SessionManager {
+ 			const known = argumentWrappers.get(fn);
+ 			if (known) return known;
+ 			const bound = bindExtensionFunction(function (this: unknown, ...args: unknown[]): unknown {
+-				const seen = args.map(arg => (arg instanceof HistoryGuard ? guardView(arg) : own(arg)));
++				const seen = args.map(arg => own(arg));
+ 				return Reflect.apply(fn, this, seen);
+ 			}, recorder);
+ 			argumentWrappers.set(fn, bound);

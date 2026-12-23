@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/registry/agent-lifecycle.ts b/packages/coding-agent/src/registry/agent-lifecycle.ts
+index 7bc4fe444d..5fe553eb6a 100644
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -795,7 +795,6 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 				// which shows a turn that took the session (its IRC wakes held, then `running`) only once the worker's
+ 				// word arrives. That turn keeps the session; the TTL tries again once the agent is idle.
+ 				if (park.idleTtl && (ref.status === "running" || session.ircWakesPending)) {
+-					if (ref.status !== "running" && this.#adopted.get(id) === adopted) this.#armTimer(id, adopted);
+ 					return;
+ 				}
+ 				this.#registry.setParkError(id, undefined, ref);

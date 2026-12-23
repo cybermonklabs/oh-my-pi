@@ -1,0 +1,34 @@
+diff --git a/packages/coding-agent/src/irc/bus.ts b/packages/coding-agent/src/irc/bus.ts
+index 86c3077cee..db875591e7 100644
+--- a/packages/coding-agent/src/irc/bus.ts
++++ b/packages/coding-agent/src/irc/bus.ts
+@@ -440,13 +440,11 @@ export class IrcBus implements IrcBusApi {
+ 			} catch (error) {
+ 				// Not revivable / released / revive failed. Do not buffer: a permanent
+ 				// failure must not inflate unread counts or pretend delivery is pending.
+-				const receipt: IrcDeliveryReceipt = {
++				return {
+ 					to: message.to,
+ 					outcome: "failed",
+ 					error: error instanceof Error ? error.message : String(error),
+ 				};
+-				Object.defineProperty(receipt, "cause", { value: error });
+-				return receipt;
+ 			}
+ 		}
+ 
+@@ -476,13 +474,11 @@ export class IrcBus implements IrcBusApi {
+ 			// seen it. A recipient forgotten during this delivery and not live
+ 			// again keeps no mailbox (see forgetAgent), so nothing is buffered.
+ 			if (!flight.toForgotten || isLive(this.#registry.get(message.to))) this.#enqueue(message);
+-			const receipt: IrcDeliveryReceipt = {
++			return {
+ 				to: message.to,
+ 				outcome: "failed",
+ 				error: error instanceof Error ? error.message : String(error),
+ 			};
+-			Object.defineProperty(receipt, "cause", { value: error });
+-			return receipt;
+ 		}
+ 	}
+ 

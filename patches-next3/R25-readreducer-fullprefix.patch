@@ -1,0 +1,18 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 06e2086d6a..94cab97d18 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -10623,12 +10623,7 @@ export class SessionManager {
+ 			const byId = new Map(entries.map(entry => [entry.id, entry]));
+ 			const leafId = this.#index.leafId();
+ 			const leaf = leafId === null ? undefined : byId.get(leafId);
+-			try {
+-				return fullReadSessionReducer(reducer, entries, leaf ? branchPath(leaf, byId) : [], now, query);
+-			} catch (error) {
+-				this.#recordEscapingHistoryFailure(error);
+-				throw error;
+-			}
++			return fullReadSessionReducer(reducer, entries, leaf ? branchPath(leaf, byId) : [], now, query);
+ 		}
+ 		// Stored states match the stored prefix, not the live values a masked write leaves in memory. Never jump to a
+ 		// compaction appended here: a partial manager keeps its loaded cut, and a whole manager folds from init().

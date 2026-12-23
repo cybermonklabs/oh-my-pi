@@ -1,0 +1,20 @@
+diff --git a/packages/coding-agent/src/security/coordinator.ts b/packages/coding-agent/src/security/coordinator.ts
+index d26bc20919..b032c0d77f 100644
+--- a/packages/coding-agent/src/security/coordinator.ts
++++ b/packages/coding-agent/src/security/coordinator.ts
+@@ -732,7 +732,6 @@ export class SecurityCoordinator {
+ 			if (publishedBundle && isHistoryGuardFailure(error)) {
+ 				record.snapshot.findingCount = publishedBundle.findings.length;
+ 				this.#update(record, "failed", error.message);
+-				await this.#storeFailure(store, record.snapshot, plan.output.root);
+ 				return;
+ 			}
+ 			if (publishedBundle) {
+@@ -775,7 +774,6 @@ export class SecurityCoordinator {
+ 			if (abortFailure || cleanupFailure) {
+ 				const messages = [record.snapshot.error, abortFailure?.message, cleanupFailure?.message];
+ 				this.#update(record, "failed", messages.filter(Boolean).join("\n"));
+-				await this.#storeFailure(store, record.snapshot, publishedBundle ? plan.output.root : undefined);
+ 			}
+ 		}
+ 	}

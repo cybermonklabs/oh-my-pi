@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/thread/remote-agent-session.ts b/packages/coding-agent/src/thread/remote-agent-session.ts
+index 17466d055b..a8f5811761 100644
+--- a/packages/coding-agent/src/thread/remote-agent-session.ts
++++ b/packages/coding-agent/src/thread/remote-agent-session.ts
+@@ -1151,7 +1151,7 @@ export class RemoteAgentSession implements AgentViewSession {
+ 			`Subagent worker ${this.home} did not dispose agent session ${this.agentId ?? this.instanceKey} within ${timeoutMs}ms`,
+ 		);
+ 		try {
+-			await withTimeout(this.#homeDisposeCall(homeDispose, options), timeoutMs, timedOut);
++			await this.#homeDisposeCall(homeDispose, options);
+ 		} catch (error) {
+ 			if (error === timedOut) {
+ 				const ended = this.#abandon?.(timedOut.message);

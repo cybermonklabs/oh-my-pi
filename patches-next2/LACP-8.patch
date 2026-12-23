@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/modes/acp/acp-agent.ts b/packages/coding-agent/src/modes/acp/acp-agent.ts
+index 5a3e11569a..7e8828df8b 100644
+--- a/packages/coding-agent/src/modes/acp/acp-agent.ts
++++ b/packages/coding-agent/src/modes/acp/acp-agent.ts
+@@ -2491,7 +2491,6 @@ export class AcpAgent implements Agent {
+ 			if (failure.error !== error) this.#deliverErrorReport(record, failure);
+ 		}
+ 		if (error !== undefined) {
+-			markHistoryFailureReported(error);
+ 			promptTurn.reject(error);
+ 			return;
+ 		}

@@ -1,0 +1,25 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 32d1aac530..27051085b5 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -4035,6 +4035,7 @@ export async function finalizeSubagentLifecycle(args: {
+ 					await AgentLifecycleManager.global().release(args.id, ref, {
+ 						dispose: shutdownDispose,
+ 						onDisposeGuardFailure,
++						rethrowDisposeFailure: true,
+ 					});
+ 				} catch (error) {
+ 					logger.warn("runSubagent: failed to release session during manager shutdown", {
+@@ -4049,7 +4050,11 @@ export async function finalizeSubagentLifecycle(args: {
+ 				// decision is durable and a restart cannot rediscover the transcript
+ 				// as a revivable parked agent.
+ 				try {
+-					await AgentLifecycleManager.global().release(args.id, ref, { tombstone: true, onDisposeGuardFailure });
++					await AgentLifecycleManager.global().release(args.id, ref, {
++						tombstone: true,
++						onDisposeGuardFailure,
++						rethrowDisposeFailure: true,
++					});
+ 				} catch (error) {
+ 					logger.warn("runSubagent: failed to persist kill tombstone", { id: args.id, error: String(error) });
+ 					registry.setStatus(args.id, "aborted", ref);

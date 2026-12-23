@@ -1,0 +1,23 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/loader.ts b/packages/coding-agent/src/extensibility/extensions/loader.ts
+index 461861c6dc..460166ecd9 100644
+--- a/packages/coding-agent/src/extensibility/extensions/loader.ts
++++ b/packages/coding-agent/src/extensibility/extensions/loader.ts
+@@ -492,9 +492,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
+ 	}
+ 
+ 	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void {
+-		registerEntryCarryRule(name, rule, options, this.extension.moduleHash, fn =>
+-			bindExtensionFunction(fn, this.runtime),
+-		);
++		registerEntryCarryRule(name, rule, options, this.extension.moduleHash);
+ 	}
+ 
+ 	registerSessionReducer<State, Answer, Query = void>(
+@@ -516,7 +514,6 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
+ 					typeof settings === "function"
+ 						? bindExtensionFunction(settings as (...args: never[]) => unknown, this.runtime)
+ 						: settings,
+-				bind: declared => bindExtensionMembers(declared, this.runtime),
+ 			});
+ 		}
+ 		(this.extension.sessionReducerIds ??= new Set()).add(reducer.id);

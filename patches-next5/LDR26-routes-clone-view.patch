@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 724e3a356e0..232bc49bf26 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6918,7 +6918,7 @@ export class SessionManager {
+ 		};
+ 		// A manager a member answers (this one, a `cloneCurrentSession()` copy) reaches the extension as its view.
+ 		const own = (answer: unknown): unknown =>
+-			answer instanceof SessionManager && !SessionManager.#views.has(answer) ? answer.extensionView() : answer;
++			answer === this ? answer.extensionView() : answer;
+ 		const definedOnClassChain = (target: SessionManager, prop: PropertyKey): boolean => {
+ 			for (let object: object | null = target; object && object !== Object.prototype;) {
+ 				if (Object.hasOwn(object, prop)) return true;

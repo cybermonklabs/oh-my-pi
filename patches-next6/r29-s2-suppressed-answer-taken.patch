@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/async/job-manager.ts b/packages/coding-agent/src/async/job-manager.ts
+index 7e22eac641..4159edb036 100644
+--- a/packages/coding-agent/src/async/job-manager.ts
++++ b/packages/coding-agent/src/async/job-manager.ts
+@@ -1603,8 +1603,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
+ 					current !== undefined && current === row ? current : this.#reconstructEvictedJob(delivery),
+ 				);
+ 				if (this.#jobs.get(delivery.jobId) === row) {
+-					held = taken === "suppressed" && !this.#suppressedDeliveries.has(delivery.jobId);
+-					delivered = !held;
++					delivered = true;
+ 					// A foreground snapshot may have consumed this result while the
+ 					// sink receipt was parked. The receipt has now settled, so the
+ 					// suppression tombstone no longer needs the full retention window.

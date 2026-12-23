@@ -1,0 +1,17 @@
+diff --git a/packages/coding-agent/src/modes/controllers/tan-command-controller.ts b/packages/coding-agent/src/modes/controllers/tan-command-controller.ts
+index d147fb1039..62dad93b0f 100644
+--- a/packages/coding-agent/src/modes/controllers/tan-command-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/tan-command-controller.ts
+@@ -279,11 +279,7 @@ export class TanCommandController {
+ 						});
+ 						const abortClone = () => {
+ 							if (!clone) return;
+-							observeHistoryFailure(clone.abort(), "Aborting the /tan clone", error => {
+-								deliverHistoryFailure(error, () => {
+-									return this.ctx.showError(`Aborting the /tan clone failed: ${error.message}`) !== false;
+-								});
+-							});
++							observeHistoryFailure(clone.abort(), "Aborting the /tan clone", () => {});
+ 						};
+ 						signal.addEventListener("abort", abortClone, { once: true });
+ 						// The fork inherits the parent's todo list via session entries;

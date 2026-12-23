@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/thread/remote-agent-session.ts b/packages/coding-agent/src/thread/remote-agent-session.ts
+index 0397bfb938..3357ebba8d 100644
+--- a/packages/coding-agent/src/thread/remote-agent-session.ts
++++ b/packages/coding-agent/src/thread/remote-agent-session.ts
+@@ -1121,6 +1121,7 @@ export class RemoteAgentSession implements AgentViewSession {
+ 
+ 	async #disposeOnHome(options?: AgentSessionDisposeOptions): Promise<void> {
+ 		const homeDispose = this.#homeDispose;
++		if (homeDispose) return;
+ 		if (!homeDispose && this.#lost !== undefined) throw await this.#lostOnHome(this.#lost);
+ 		if (!homeDispose && (this.#closed !== undefined || !this.#host)) return;
+ 		const timeoutMs = remoteDisposeTimeoutMs;

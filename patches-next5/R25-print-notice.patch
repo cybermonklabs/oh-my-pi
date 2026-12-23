@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/modes/print-mode.ts b/packages/coding-agent/src/modes/print-mode.ts
+index 466e457c6b..40007bd1ec 100644
+--- a/packages/coding-agent/src/modes/print-mode.ts
++++ b/packages/coding-agent/src/modes/print-mode.ts
+@@ -416,8 +416,8 @@ async function runPrintModeCore(
+ 				writeStderrLine(event.source === COST_GATE_NOTICE_SOURCE ? event.message : `Warning: ${event.message}`);
+ 				return true;
+ 			});
+-		} else if (event.type === "notice" && event.level === "error" && isHistoryGuardFailure(event.cause)) {
+-			// Stdout carries only the answer: a guard failure the session reports beside it goes to stderr.
++		} else if (event.type === "notice" && event.level === "error") {
++			// Stdout carries only the answer: an error the session reports beside it goes to stderr.
+ 			deliverHistoryFailure(event.cause, () => {
+ 				writeStderrLine(`Error: ${event.message}`);
+ 				return true;

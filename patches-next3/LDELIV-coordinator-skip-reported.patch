@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/security/coordinator.ts b/packages/coding-agent/src/security/coordinator.ts
+index d26bc20919..e85dcf601f 100644
+--- a/packages/coding-agent/src/security/coordinator.ts
++++ b/packages/coding-agent/src/security/coordinator.ts
+@@ -670,8 +670,7 @@ export class SecurityCoordinator {
+ 					"Aborting the security scan",
+ 					error => {
+ 						if (!ended) abortFailure = error;
+-						else if (!isHistoryFailureReported(error))
+-							reportOrphanedHistoryFailure("Aborting the security scan", error);
++						else reportOrphanedHistoryFailure("Aborting the security scan", error);
+ 					},
+ 				);
+ 			};

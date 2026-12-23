@@ -1,0 +1,17 @@
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-session-events.ts b/packages/coding-agent/src/modes/rpc/rpc-session-events.ts
+index ee9306c1a4..3d320d8177 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-session-events.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-session-events.ts
+@@ -110,10 +110,8 @@ export class RpcSessionEventForwarder {
+ 			});
+ 			return;
+ 		}
+-		deliverHistoryFailure(event.type === "notice" ? event.cause : undefined, () => {
+-			this.#output(frame);
+-			return true;
+-		});
++		this.#output(frame);
++		// CONTROL: the forwarder does not mark the notice it wrote.
+ 	}
+ 
+ 	#stamp(event: AgentSessionEvent): RpcAgentSessionEventFrame {

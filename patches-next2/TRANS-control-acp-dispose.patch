@@ -1,0 +1,20 @@
+diff --git a/packages/coding-agent/src/modes/acp/acp-agent.ts b/packages/coding-agent/src/modes/acp/acp-agent.ts
+index 5a3e11569a..e3110ab8d3 100644
+--- a/packages/coding-agent/src/modes/acp/acp-agent.ts
++++ b/packages/coding-agent/src/modes/acp/acp-agent.ts
+@@ -3766,7 +3766,6 @@ export class AcpAgent implements Agent {
+ 			await record.session.dispose(options);
+ 		} catch (error) {
+ 			logger.warn("Failed to dispose ACP session", { error });
+-			this.#reportGuardFailure(record, "ACP session disposal", error);
+ 		}
+ 	}
+ 
+@@ -3775,7 +3774,6 @@ export class AcpAgent implements Agent {
+ 			await session.dispose(options);
+ 		} catch (error) {
+ 			logger.warn("Failed to dispose ACP session", { error });
+-			this.#reportGuardFailure(undefined, "ACP session disposal", error);
+ 		}
+ 	}
+ 

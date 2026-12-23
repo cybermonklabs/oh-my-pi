@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/boundary.ts b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+index be9a3459e6..b4f96ee1d1 100644
+--- a/packages/coding-agent/src/extensibility/extensions/boundary.ts
++++ b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+@@ -408,8 +408,7 @@ export function bindExtensionFactory<F extends (...args: never[]) => unknown>(
+ 	const bound = bindExtensionFunction(factory, recorder, receiver);
+ 	const wrapped = function (this: unknown, ...args: Parameters<F>): unknown {
+ 		const result: unknown = Reflect.apply(bound, this, args);
+-		if (result instanceof Promise) return result.then(made => bindExtensionObject(made, recorder));
+-		return bindExtensionObject(result, recorder);
++		return result;
+ 	};
+ 	boundFunctions.add(wrapped);
+ 	Object.defineProperty(wrapped, WRAPPED_ORIGINAL, { value: factory });

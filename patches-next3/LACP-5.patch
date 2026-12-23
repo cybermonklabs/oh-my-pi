@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/modes/acp/acp-agent.ts b/packages/coding-agent/src/modes/acp/acp-agent.ts
+index 4d300515aa..76bf376cd5 100644
+--- a/packages/coding-agent/src/modes/acp/acp-agent.ts
++++ b/packages/coding-agent/src/modes/acp/acp-agent.ts
+@@ -1515,7 +1515,7 @@ export class AcpAgent implements Agent {
+ 				return true;
+ 			});
+ 		} else {
+-			reportOrphanedHistoryFailure(report.work, report.error);
++			process.stderr.write(`${report.work} failed: ${report.error.message}\n`);
+ 		}
+ 	}
+ 

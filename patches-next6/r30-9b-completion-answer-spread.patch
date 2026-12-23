@@ -1,0 +1,33 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/boundary.ts b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+index be9a3459e6..149d66bef2 100644
+--- a/packages/coding-agent/src/extensibility/extensions/boundary.ts
++++ b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+@@ -275,23 +275,11 @@ function interfaceMembers(object: object): { methods: Set<PropertyKey>; callback
+ function bindCompletionAnswer(answer: unknown, recorder: ExtensionFailureRecorder): unknown {
+ 	if (typeof answer !== "object" || answer === null) return answer;
+ 	const target: object = answer;
+-	const wrappers = new WeakMap<object, unknown>();
+-	return new Proxy(Object.create(null) as object, {
+-		get: (_stand, prop) => {
+-			const value: unknown = observeExtensionCode(() => Reflect.get(target, prop, target), recorder);
+-			if (prop !== "onApplied" || !isExtensionMethod(value)) return value;
+-			let bound = wrappers.get(value);
+-			if (bound === undefined) wrappers.set(value, (bound = bindExtensionFunction(value, recorder, target)));
+-			return bound;
+-		},
+-		has: (_stand, prop) => Reflect.has(target, prop),
+-		ownKeys: () => Reflect.ownKeys(target),
+-		getOwnPropertyDescriptor: (_stand, prop) => {
+-			const descriptor = Reflect.getOwnPropertyDescriptor(target, prop);
+-			return descriptor && { ...descriptor, configurable: true };
+-		},
+-		getPrototypeOf: () => Reflect.getPrototypeOf(target),
+-	});
++	const onApplied: unknown = Reflect.get(target, "onApplied", target);
++	return {
++		...target,
++		onApplied: isExtensionMethod(onApplied) ? bindExtensionFunction(onApplied, recorder, target) : onApplied,
++	};
+ }
+ 
+ /** `fn`, the interface member `key` of `receiver`, bound ({@link bindExtensionFunction}), with its answer's callbacks. */

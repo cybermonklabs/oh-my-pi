@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index 86bc80bfb8..780e6d187d 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -14113,7 +14113,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 				const result = this.#tools
+ 					.trackModelSwitch(async () => {
+ 						const restored = await this.sessionManager.withHistoryBeforeWrite(
+-							guard => this.#prepareModelSelection(guard, previousModel, { level }),
++							() => undefined,
+ 							guard => {
+ 								if (!ownsSelection()) return undefined;
+ 								const editMode = this.#tools.resolveActiveEditMode();

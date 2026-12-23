@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding-agent/src/session/turn-recovery.ts
+index 99d53922f4..85e10da90d 100644
+--- a/packages/coding-agent/src/session/turn-recovery.ts
++++ b/packages/coding-agent/src/session/turn-recovery.ts
+@@ -3285,7 +3285,9 @@ export class TurnRecovery {
+ 	): Promise<RouteAnswer<T>> {
+ 		const manager = this.#host.sessionManager;
+ 		const read = (guard: HistoryGuard) => this.#host.modelRouter().choose(build(guard));
+-		return owner === "caller" ? manager.withHistoryAsync(read) : manager.withMaintenanceHistoryAsync(read, owner);
++		return owner === "caller"
++			? manager.withHistoryBeforeWrite(() => undefined, read)
++			: manager.withMaintenanceHistoryAsync(read, owner);
+ 	}
+ 
+ 	/**

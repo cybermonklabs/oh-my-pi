@@ -1,0 +1,17 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index b54b6c6ff6..7581f89cb8 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -2013,10 +2013,8 @@ export class ExtensionRunner {
+ 			get annotations(): ExtensionAnnotationsAPI {
+ 				return createAnnotations ? createAnnotations(() => this, sendUserMessage) : UNAVAILABLE_ANNOTATIONS;
+ 			},
+-			setInterval: (callback, ms, ...args) =>
+-				this.#managedTimers.setInterval(bindExtensionFunction(callback, this.runtime), ms, ...args),
+-			setTimeout: (callback, ms, ...args) =>
+-				this.#managedTimers.setTimeout(bindExtensionFunction(callback, this.runtime), ms, ...args),
++			setInterval: (callback, ms, ...args) => this.#managedTimers.setInterval(callback, ms, ...args),
++			setTimeout: (callback, ms, ...args) => this.#managedTimers.setTimeout(callback, ms, ...args),
+ 			clearTimer: timer => this.#managedTimers.clear(timer),
+ 			addAdditionalContext: delegation?.context?.addAdditionalContext,
+ 			invokeTool:

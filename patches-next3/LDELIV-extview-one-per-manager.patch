@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 06e2086d6a..c324baa50e 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6875,7 +6875,6 @@ export class SessionManager {
+ 	 * `loadHistory`'s failures stay recorded: they are the load's own reads, which are core reads.
+ 	 */
+ 	extensionView(): SessionManager {
+-		if (this.#extensionView) return this.#extensionView;
+ 		const release = (error: unknown): never => {
+ 			this.#releaseHistoryFailure(error);
+ 			throw error;

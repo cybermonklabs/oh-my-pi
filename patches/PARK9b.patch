@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/thread/services/agents.ts b/packages/coding-agent/src/thread/services/agents.ts
+index 351c534175..075e77cfee 100644
+--- a/packages/coding-agent/src/thread/services/agents.ts
++++ b/packages/coding-agent/src/thread/services/agents.ts
+@@ -302,10 +302,7 @@ export class MainSessionBridge {
+ 					),
+ 				);
+ 			} catch (error) {
+-				if (!(error instanceof RpcClosedError)) throw error;
+-				throw new ReleaseCleanupOwedError(
+-					`The worker that holds the release cleanup of ${id} exited before it finished; that cleanup is still owed: ${error.message}`,
+-				);
++				throw error;
+ 			}
+ 		};
+ 	}

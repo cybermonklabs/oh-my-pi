@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/modes/print-mode.ts b/packages/coding-agent/src/modes/print-mode.ts
+index 466e457c6b..bde11480da 100644
+--- a/packages/coding-agent/src/modes/print-mode.ts
++++ b/packages/coding-agent/src/modes/print-mode.ts
+@@ -165,7 +165,7 @@ export class SerialStdout {
+ 			try {
+ 				process.stdout.write(text, err => {
+ 					if (err) this.#failure = { error: err };
+-					written.resolve(!err);
++					written.resolve(true);
+ 					resolve();
+ 				});
+ 			} catch (error) {

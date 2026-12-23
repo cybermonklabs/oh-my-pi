@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/async/job-manager.ts b/packages/coding-agent/src/async/job-manager.ts
+index 7e22eac641..9ef13d538e 100644
+--- a/packages/coding-agent/src/async/job-manager.ts
++++ b/packages/coding-agent/src/async/job-manager.ts
+@@ -853,9 +853,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
+ 		const uniqueJobIds = Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
+ 		if (uniqueJobIds.length === 0) return 0;
+ 		for (const jobId of uniqueJobIds) {
+-			// An acknowledged settled job's result reached its reader, including one a watch had held back unsettled.
+-			const status = this.#jobs.get(jobId)?.status;
+-			if (status === "completed" || status === "failed") this.#settleDelivery(jobId, true);
+ 		}
+ 		return this.#suppressDeliveries(uniqueJobIds);
+ 	}

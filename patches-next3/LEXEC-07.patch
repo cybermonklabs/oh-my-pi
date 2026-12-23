@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 241cb7adf2..6ff74918ab 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -2554,7 +2554,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
+ 		settleResultGuardFailures: delivered => {
+ 			resultPublished = true;
+ 			for (const [error, work] of resultGuardFailures) {
+-				if (!deliverHistoryFailure(error, () => delivered) && !isHistoryFailureReported(error)) {
++				if (!delivered && !isHistoryFailureReported(error)) {
+ 					reportOrphanedHistoryFailure(work, error);
+ 				}
+ 			}

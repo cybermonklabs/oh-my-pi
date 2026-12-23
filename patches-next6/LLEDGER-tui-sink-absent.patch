@@ -1,0 +1,17 @@
+diff --git a/packages/coding-agent/src/modes/interactive-mode.ts b/packages/coding-agent/src/modes/interactive-mode.ts
+index e4a6c7af30..d573f063c3 100644
+--- a/packages/coding-agent/src/modes/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive-mode.ts
+@@ -2570,10 +2570,8 @@ export class InteractiveMode implements InteractiveModeContext {
+ 		this.#dialogLifetime.abort();
+ 		this.#dialogLifetime = new AbortController();
+ 		// A guard failure whose owner has ended (a subagent's, a disposed session's, one no route delivered) shows here.
+-		this.#restoreHistoryFailureSink?.();
+-		this.#restoreHistoryFailureSink = setOrphanedHistoryFailureSink((work, error) =>
+-			this.showError(`${work} failed: ${error.message}`),
+-		);
++		// CONTROL: the TUI keeps the stderr default.
++		void setOrphanedHistoryFailureSink;
+ 		// A guard failure a plugin's component lets escape into a TUI catch, past the boundary, goes to the ledger.
+ 		this.#restoreCaughtErrorRecorder?.();
+ 		this.#restoreCaughtErrorRecorder = setCaughtErrorRecorder(error =>

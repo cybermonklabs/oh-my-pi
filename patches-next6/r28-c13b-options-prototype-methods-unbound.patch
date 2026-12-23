@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/boundary.ts b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+index be9a3459e6..68b1276858 100644
+--- a/packages/coding-agent/src/extensibility/extensions/boundary.ts
++++ b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+@@ -477,8 +477,6 @@ export function bindExtensionOptions<T extends object>(
+ 			const descriptor = Object.getOwnPropertyDescriptor(level, key)!;
+ 			if (descriptor.get || descriptor.set) {
+ 				own[key] = observedAccessor(key, false);
+-			} else if (isExtensionMethod(descriptor.value)) {
+-				own[key] = { value: bindValue(descriptor.value), enumerable: false, writable: true, configurable: true };
+ 			} else {
+ 				continue;
+ 			}

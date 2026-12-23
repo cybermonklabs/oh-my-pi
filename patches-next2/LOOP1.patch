@@ -1,0 +1,22 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 959870fa88..a97100064c 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -8036,7 +8036,7 @@ export class SessionManager {
+ 	 * whose fence the next read meets: that session's entries are read the same way.
+ 	 */
+ 	async withHistoryAsync<T>(read: (guard: HistoryGuard) => Promise<T>): Promise<T> {
+-		for (;;) {
++		for (let attempt = 0; ; attempt++) {
+ 			const guard = new HistoryGuard(this.#recordRevokedGuard);
+ 			let failure: unknown;
+ 			try {
+@@ -8046,7 +8046,7 @@ export class SessionManager {
+ 			} finally {
+ 				guard.end();
+ 			}
+-			if (!(failure instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw failure;
++			if (attempt > 0 || !(failure instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw failure;
+ 			markHistoryFailureReported(failure);
+ 			await this.loadHistory(failure.message);
+ 		}

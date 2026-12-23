@@ -1,0 +1,22 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index b543f2e6ce..ad5cdcc704 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -4580,7 +4580,7 @@ function withExtensionEntries(options: ExecutorOptions): SubagentRunOptions {
+  * normalized first, so the worker, the spawn spec and a revive read each entry's scope.
+  */
+ export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
+-	const run = withExtensionEntries(observeTakenAnswer(options));
++	const run = withExtensionEntries(options);
+ 	const pool = isMainThread() && run.settings ? subagentWorkerPool(run.settings, run.sessionStorage) : undefined;
+ 	return pool ? runSubprocessPlaced(pool, run, runSubprocessOnThisThread) : runSubprocessOnThisThread(run);
+ }
+@@ -4603,7 +4603,7 @@ export function subagentRunRequest(options: SubagentRunOptions): SubagentRunRequ
+ export function runSubagentRunRequest(request: SubagentRunRequest): Promise<SingleResult> {
+ 	const settings: SubagentChainSettings | undefined = request.options.settings;
+ 	if (settings && request.rootThresholds) settings[kRootCompactionThresholds] = request.rootThresholds;
+-	return runSubprocessOnThisThread(withLocalSignal(observeTakenAnswer(request.options)));
++	return runSubprocessOnThisThread(withLocalSignal(request.options));
+ }
+ 
+ /**

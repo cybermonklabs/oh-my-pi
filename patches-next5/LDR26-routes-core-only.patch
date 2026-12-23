@@ -1,0 +1,20 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 724e3a356e..c7539117be 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6967,7 +6967,6 @@ export class SessionManager {
+ 		const added = new Set<PropertyKey>();
+ 		const view = new Proxy(this, {
+ 			get: (target, prop) => {
+-				if (SessionManager.#coreOnlyMembers.has(prop)) return undefined;
+ 				if (!definedOnClassChain(target, prop)) return Reflect.get(target, prop, view);
+ 				let value: unknown;
+ 				try {
+@@ -6996,7 +6995,6 @@ export class SessionManager {
+ 				wrappers.set(prop, { member, wrapper });
+ 				return wrapper;
+ 			},
+-			has: (target, prop) => !SessionManager.#coreOnlyMembers.has(prop) && Reflect.has(target, prop),
+ 			set: (target, prop, value) => {
+ 				const assignable =
+ 					SessionManager.#assignableCallbacks.has(prop) ||

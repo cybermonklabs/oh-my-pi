@@ -1,0 +1,44 @@
+diff --git a/packages/coding-agent/src/thread/rpc.ts b/packages/coding-agent/src/thread/rpc.ts
+index 3b9194a8ad..d44462482e 100644
+--- a/packages/coding-agent/src/thread/rpc.ts
++++ b/packages/coding-agent/src/thread/rpc.ts
+@@ -55,9 +55,13 @@
+  * const three = link.callSync("add", 1, 2);
+  * ```
+  */
+-import { receiveMessageOnPort } from "node:worker_threads";
++import { isMainThread, receiveMessageOnPort } from "node:worker_threads";
+ import { logger } from "@oh-my-pi/pi-utils";
+ 
++// Control: every thread worker's graph loads this module, so each worker start takes 5.5s longer: longer than Bun's 5s
++// default test timeout and shorter than every start bound the tests set.
++if (!isMainThread) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5_500);
++
+ /** One RPC method: argument tuple and result. */
+ export interface RpcMethod<A extends unknown[], R> {
+ 	readonly args: A;
+diff --git a/packages/coding-agent/test/key-retry-sessions-without-permits-identity.test.ts b/packages/coding-agent/test/key-retry-sessions-without-permits-identity.test.ts
+index 95a914c356..3c6bc24928 100644
+--- a/packages/coding-agent/test/key-retry-sessions-without-permits-identity.test.ts
++++ b/packages/coding-agent/test/key-retry-sessions-without-permits-identity.test.ts
+@@ -4,7 +4,7 @@
+  * per provider in each thread, whatever registry or worker asked, while an unrestricted session still waits for one.
+  * A subagent's worker thread, whose own sessions API answers through the main thread's, behaves the same.
+  */
+-import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
++import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+ import {
+ 	AuthStorage,
+ 	type AuthStorageBackend,
+@@ -18,11 +18,6 @@ import { authService } from "@oh-my-pi/pi-coding-agent/thread/services/auth";
+ import type { AuthProbe } from "./fixtures/auth-service-worker";
+ import { startServiceWorker } from "./helpers/service-worker";
+ 
+-// The subagent-thread tests cold-start a worker whose fixture loads much of the coding agent's source module graph,
+-// which on a CPU-contended box takes longer than Bun's 5s default. A file's default replaces the runner's `--timeout`,
+-// so it is no lower than CI's 120s.
+-setDefaultTimeout(120_000);
+-
+ const cleanups: Array<() => unknown> = [];
+ 
+ // The thread warns once per provider for as long as it runs: each test starts, and leaves the next file, with no

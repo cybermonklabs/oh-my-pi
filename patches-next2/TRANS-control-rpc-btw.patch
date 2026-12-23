@@ -1,0 +1,20 @@
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-btw.ts b/packages/coding-agent/src/modes/rpc/rpc-btw.ts
+index a02fcefe41..9fd478671a 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-btw.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-btw.ts
+@@ -238,15 +238,6 @@ export class RpcBtwController {
+ 			});
+ 			this.#finish(running, { answer: replyText, status: "complete", updatedAt: Date.now() }, notices);
+ 		} catch (error) {
+-			// A frame below carries it to the client: this notice once the run is no longer current, else its record.
+-			if (markHistoryFailureReported(error) && this.#running !== running) {
+-				this.#output({
+-					type: "notice",
+-					level: "error",
+-					message: `/btw failed: ${error.message}`,
+-					source: "btw-history",
+-				});
+-			}
+ 			this.#finish(running, { status: "error", error: toError(error).message, updatedAt: Date.now() });
+ 		}
+ 	}

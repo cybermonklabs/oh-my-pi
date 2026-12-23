@@ -1,0 +1,25 @@
+diff --git a/packages/coding-agent/src/task/index.ts b/packages/coding-agent/src/task/index.ts
+index 42fa3fe206..9c2559a774 100644
+--- a/packages/coding-agent/src/task/index.ts
++++ b/packages/coding-agent/src/task/index.ts
+@@ -1956,20 +1956,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
+ 					detached: true,
+ 					acceptedModelAlias,
+ 				}));
+-				// Asked once the run returns: this body starts before `register` stores the job, and
+-				// `awaitDelivery` answers false for a job it does not know. A run that throws carries nothing.
+-				// Observed where it is made: an `attach` that throws discards the run before it takes this answer,
+-				// and on a worker the answer rejects once the link closes. The run's entry still sees the rejection.
+-				const resultTaken = markHandled(
+-					activeRun.result.then(
+-						() => manager.awaitDelivery(jobId),
+-						() => false,
+-					),
+-				);
+ 				activeRun.attach({
+ 					signal: runSignal,
+ 					onUpdate: forwardSyncProgress,
+-					resultTaken,
+ 					onArtifactsRetained: cleanup => {
+ 						// Tie the retained temp directory's lifetime to this job
+ 						// row: the manager runs `cleanup` exactly once, on

@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/modes/acp/acp-agent.ts b/packages/coding-agent/src/modes/acp/acp-agent.ts
+index 5a3e11569a..3586f4aec4 100644
+--- a/packages/coding-agent/src/modes/acp/acp-agent.ts
++++ b/packages/coding-agent/src/modes/acp/acp-agent.ts
+@@ -1792,10 +1792,6 @@ export class AcpAgent implements Agent {
+ 		});
+ 		try {
+ 			await Promise.race([this.#abortForCancel(record), timeout]);
+-		} catch (error) {
+-			// The abort reports its guard failure itself; the barrier's waiters (a queued prompt) learn that the session closes.
+-			if (isHistoryGuardFailure(error)) throw RequestError.resourceNotFound(record.protocolSessionId);
+-			throw error;
+ 		} finally {
+ 			if (timer) clearTimeout(timer);
+ 			// Order matters: clear `cleanup` before evicting the slot so the slot-eviction

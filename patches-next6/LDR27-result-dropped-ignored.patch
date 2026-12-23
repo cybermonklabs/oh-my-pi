@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index b543f2e6ce..c829ea7ff5 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -5905,9 +5905,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
+ 		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
+ 		// The caller that awaits this run takes its result, unless no one reads it: a speculative spawn its call
+ 		// discarded, or a detached run whose job was cancelled, which only stores the result.
+-		if (options.detached && signal?.aborted) monitor.settleResultGuardFailures(false);
+-		else if (options.resultTaken) resultTaken = options.resultTaken;
+-		else monitor.settleResultGuardFailures(true);
++		monitor.settleResultGuardFailures(!(options.detached && signal?.aborted));
+ 		return result;
+ 	} finally {
+ 		// A run that threw returns no result: what it would have carried goes to the sink.

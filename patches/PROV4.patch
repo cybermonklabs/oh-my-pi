@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 8599aaa610..e83b8f6bab 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -8821,7 +8821,7 @@ export class SessionManager {
+ 			};
+ 			try {
+ 				if (this.#storage.renameNoReplace) await this.#storage.renameNoReplace(from, to);
+-				else await this.#storage.rename(from, to, namesFiles(this.#storage) ? options : undefined);
++				else await this.#storage.rename(from, to, options);
+ 			} catch (error) {
+ 				const storage = this.#storage;
+ 				if (!(storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV") throw error;

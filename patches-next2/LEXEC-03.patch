@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 32d1aac530..0c6ae479bd 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -5519,9 +5519,6 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
+ 			const lateCleanups: Promise<void>[] = [];
+ 			let deferredSessionShutdown: Promise<void> | undefined;
+ 			const deferCleanup = (completion: Promise<void>): void => {
+-				observeHistoryFailure(completion, "Subagent cleanup", error =>
+-					monitor.reportGuardFailure("Subagent cleanup", error),
+-				);
+ 				lateCleanups.push(completion);
+ 				// The run's terminal outcome (a successful `yield`, or a genuine
+ 				// abort) is already settled; `aborted` reflects the authoritative

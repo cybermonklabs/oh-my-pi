@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/modes/acp/acp-agent.ts b/packages/coding-agent/src/modes/acp/acp-agent.ts
+index 4d300515aa..734749be7c 100644
+--- a/packages/coding-agent/src/modes/acp/acp-agent.ts
++++ b/packages/coding-agent/src/modes/acp/acp-agent.ts
+@@ -1504,7 +1504,7 @@ export class AcpAgent implements Agent {
+ 				);
+ 				return;
+ 			}
+-			if (!record.disposed) {
++			if (record) {
+ 				record.pendingErrorReports.push(report);
+ 				return;
+ 			}

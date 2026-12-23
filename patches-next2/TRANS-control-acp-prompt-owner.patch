@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/modes/acp/acp-agent.ts b/packages/coding-agent/src/modes/acp/acp-agent.ts
+index 5a3e11569a..2638e3fb53 100644
+--- a/packages/coding-agent/src/modes/acp/acp-agent.ts
++++ b/packages/coding-agent/src/modes/acp/acp-agent.ts
+@@ -1473,7 +1473,7 @@ export class AcpAgent implements Agent {
+ 		if (!isHistoryGuardFailure(error)) return;
+ 		const promptTurn = record?.promptTurn;
+ 		if (promptTurn && !promptTurn.settled) {
+-			promptTurn.guardFailures.push({ work, error });
++			if (record) this.#finishPrompt(record, undefined, error);
+ 			return;
+ 		}
+ 		this.#deliverErrorReport(record, { work, error });

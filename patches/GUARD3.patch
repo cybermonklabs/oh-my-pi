@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index 2ebc1edc8d..f5e965058d 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -5825,10 +5825,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		this.#noteStateWrite("model");
+ 		// A chosen model is no fallback: the walk's state and any move it still owed a notice for end here. A run in
+ 		// flight keeps its route, and the turns it serves on a fallback stay that fallback's.
+-		this.#recovery.onRequestedModelChanged(this.agent.state.isStreaming);
+ 		this.#noteStateWrite("retryFallback");
+ 		onModelSelected?.();
+ 		const served = this.#serveRequestedRoute(guard, () => revision === this.#modelSelectionRevision);
++		this.#recovery.onRequestedModelChanged(this.agent.state.isStreaming);
+ 		if (
+ 			!served?.changed &&
+ 			(!previous || formatModelStringWithRouting(previous) !== formatModelStringWithRouting(model))

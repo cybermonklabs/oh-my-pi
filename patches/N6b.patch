@@ -1,0 +1,18 @@
+diff --git a/packages/coding-agent/src/task/structured-subagent.ts b/packages/coding-agent/src/task/structured-subagent.ts
+index 626aaccf3b..43d0f43531 100644
+--- a/packages/coding-agent/src/task/structured-subagent.ts
++++ b/packages/coding-agent/src/task/structured-subagent.ts
+@@ -1219,7 +1219,12 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
+ 		baseOptions.onCleanupDeferred = completion => {
+ 			deferredCleanup = completion;
+ 		};
+-		baseOptions.onRelease = artifactsRelease?.onRelease;
++		baseOptions.onRelease =
++			artifactsRelease &&
++			(() => {
++				void request.session;
++				return artifactsRelease.onRelease();
++			});
+ 		baseOptions.planReference = await loadPlanReference(request, policy);
+ 		let isolationContext: IsolationContext | null = null;
+ 		if (policy.isIsolated) {

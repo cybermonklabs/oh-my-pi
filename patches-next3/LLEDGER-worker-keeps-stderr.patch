@@ -1,0 +1,18 @@
+diff --git a/packages/coding-agent/src/thread/services/agents.ts b/packages/coding-agent/src/thread/services/agents.ts
+index dc568bbfa4..8ed1bb366a 100644
+--- a/packages/coding-agent/src/thread/services/agents.ts
++++ b/packages/coding-agent/src/thread/services/agents.ts
+@@ -697,11 +697,8 @@ function installWorker(link: WorkerThreadLink): void {
+ 	registerSessionErrors();
+ 	// A worker's stderr lands under main's TUI, so the worker's sink hands each failure to main's. On the main thread
+ 	// (links within one thread) the process's sink is main's own already.
+-	if (!isMainThread) {
+-		setOrphanedHistoryFailureSink(
+-			workerHistoryFailureSink((work, error) => link.call("reportHistoryFailure", work, error)),
+-		);
+-	}
++	// CONTROL: the worker keeps the stderr default.
++	void [isMainThread, setOrphanedHistoryFailureSink];
+ 	link.importClass<RemoteAgentRegistry, AgentRegistryProtocol>(
+ 		AGENT_REGISTRY_KIND,
+ 		remote => new RemoteAgentRegistry(remote),

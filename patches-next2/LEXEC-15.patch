@@ -1,0 +1,30 @@
+diff --git a/packages/coding-agent/src/registry/agent-lifecycle.ts b/packages/coding-agent/src/registry/agent-lifecycle.ts
+index 663bdfbae1..f48deea8be 100644
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -1267,6 +1267,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 				}
+ 			}
+ 			let unmarked: { sessionFile: string; storage: SessionStorage; error: unknown } | undefined;
++			let handOver: (() => void) | undefined;
+ 			try {
+ 				if (options?.tombstone && ref.sessionFile) {
+ 					// The live session's storage, else the one the ref was registered or
+@@ -1294,7 +1295,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 						);
+ 					} catch (error) {
+ 						if (options?.onDisposeGuardFailure && isHistoryGuardFailure(error)) {
+-							options.onDisposeGuardFailure(error);
++							const takeGuardFailure = options.onDisposeGuardFailure;
++							handOver = () => takeGuardFailure(error);
+ 						} else {
+ 							fail(error, "session dispose failed");
+ 						}
+@@ -1323,6 +1325,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 				await persistAgentTombstone(unmarked.sessionFile, unmarked.storage);
+ 			}
+ 			if (!options?.tombstone) this.#registry.unregister(id, ref);
++			handOver?.();
+ 			if (disposeFailure) throw disposeFailure.error;
+ 			return true;
+ 		} finally {

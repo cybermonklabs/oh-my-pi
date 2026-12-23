@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/thread/services/agents.ts b/packages/coding-agent/src/thread/services/agents.ts
+index e2681f4794..e8abf3c0f9 100644
+--- a/packages/coding-agent/src/thread/services/agents.ts
++++ b/packages/coding-agent/src/thread/services/agents.ts
+@@ -220,8 +220,8 @@ export class MainSessionBridge {
+ 		this.#open.delete(key);
+ 		releaseRemoteSession(key);
+ 		open.session.close(reason, lost);
+-		if (lost) open.release();
+-		else this.#closing.set(key, open);
++		open.release();
++		if (!lost) this.#closing.set(key, open);
+ 	}
+ 
+ 	/** The dispose a publisher's `closed` announced settled, also after an {@link abandon}; `error` is how its close failed. */

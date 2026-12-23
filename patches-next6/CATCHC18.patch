@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/session/idle-maintenance.ts b/packages/coding-agent/src/session/idle-maintenance.ts
+index b788d89dd9..3511f5bf7f 100644
+--- a/packages/coding-agent/src/session/idle-maintenance.ts
++++ b/packages/coding-agent/src/session/idle-maintenance.ts
+@@ -309,10 +309,6 @@ export class IdleMaintenance {
+ 		}
+ 		this.#complete(pending, "compaction");
+ 		this.#session.startIdleCompaction().catch(error => {
+-			if (isHistoryGuardFailure(error)) {
+-				this.#reportHistoryFailure("Idle compaction", error);
+-				return;
+-			}
+ 			logger.warn("Idle compaction failed", { error: String(error) });
+ 		});
+ 	}

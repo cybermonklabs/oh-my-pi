@@ -1,0 +1,18 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index da83cccd7d..f1f2439833 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6967,13 +6967,10 @@ export class SessionManager {
+ 		// is the same function to the member.
+ 		const argumentWrappers = new WeakMap<(...args: unknown[]) => unknown, unknown>();
+ 		const bindArgument = (fn: (...args: unknown[]) => unknown): unknown => {
+-			const known = argumentWrappers.get(fn);
+-			if (known) return known;
+ 			const bound = bindExtensionFunction(function (this: unknown, ...args: unknown[]): unknown {
+ 				const seen = args.map(arg => (arg instanceof HistoryGuard ? guardView(arg) : own(arg)));
+ 				return Reflect.apply(fn, this, seen);
+ 			}, recorder);
+-			argumentWrappers.set(fn, bound);
+ 			return bound;
+ 		};
+ 		// Only function arguments: no member takes an options object that holds a function, and an object an extension

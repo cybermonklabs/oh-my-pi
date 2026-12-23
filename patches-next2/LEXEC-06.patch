@@ -1,0 +1,18 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 32d1aac530..5022bd3eeb 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -1954,13 +1954,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
+ 	};
+ 
+ 	const failWithGuardFailure = (work: string, error: HistoryGuardFailure): void => {
+-		if (reportedGuardFailures.has(error)) return;
+ 		reportedGuardFailures.add(error);
+ 		if (!failResultWith(error.message, error)) reportOrphanedHistoryFailure(work, error);
+ 	};
+ 
+ 	const reportGuardFailure = (work: string, error: HistoryGuardFailure): void => {
+-		if (reportedGuardFailures.has(error)) return;
+ 		reportedGuardFailures.add(error);
+ 		const message = `${work} failed: ${error.message}`;
+ 		emitSubagentEvent({ type: "notice", level: "error", message, source: "task" });

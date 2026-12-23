@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index b7107660a7..fbedfca588 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6916,8 +6916,7 @@ export class SessionManager {
+ 					return release(error);
+ 				}
+ 				if (value instanceof SessionManager) return own(value);
+-				// `constructor` is the class, whose statics (the history counters) an extension reads.
+-				if (typeof value !== "function" || prop === "constructor") return value;
++				if (typeof value !== "function") return value;
+ 				const member = value as (...args: unknown[]) => unknown;
+ 				const cached = wrappers.get(prop);
+ 				if (cached?.member === member) return cached.wrapper;

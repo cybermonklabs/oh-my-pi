@@ -1,0 +1,33 @@
+diff --git a/packages/coding-agent/src/modes/controllers/btw-controller.ts b/packages/coding-agent/src/modes/controllers/btw-controller.ts
+index 3b794b4d3a..94a3f35767 100644
+--- a/packages/coding-agent/src/modes/controllers/btw-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/btw-controller.ts
+@@ -380,10 +380,7 @@ export class BtwController {
+ 						if (!admitted && !reclaimed) settle(false);
+ 					},
+ 					(error: unknown) => {
+-						if (reclaimed) {
+-							if (markHistoryFailureReported(error)) this.ctx.showError(sanitizeErrorLine(error.message));
+-							return;
+-						}
++						if (reclaimed) return;
+ 						const message = toError(error).message;
+ 						// Already in the steer queue or the transcript: it was sent, so keep the mark.
+ 						if (queued || lastUserMessage() !== userBefore) this.ctx.showError(sanitizeErrorLine(message));
+@@ -873,15 +870,7 @@ export class BtwController {
+ 				} else this.#clearCompletedState();
+ 			}
+ 		} catch (error) {
+-			const running = getBtwLatestTurn(request.record).status === "running";
+-			if (
+-				isHistoryGuardFailure(error) &&
+-				(!running || request.abortController.signal.aborted || !this.#isActiveRequest(request))
+-			) {
+-				markHistoryFailureReported(error);
+-				this.ctx.showError(sanitizeErrorLine(error.message));
+-			}
+-			if (!running) return;
++			if (getBtwLatestTurn(request.record).status !== "running") return;
+ 			const cancelled = request.abortController.signal.aborted;
+ 			const message = error instanceof Error ? error.message : String(error);
+ 			this.#updateRequest(request, {

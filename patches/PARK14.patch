@@ -1,0 +1,24 @@
+diff --git a/packages/coding-agent/src/registry/agent-lifecycle.ts b/packages/coding-agent/src/registry/agent-lifecycle.ts
+index 04ecb4cef4..5e1787b299 100644
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -846,8 +846,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 					throw error;
+ 				}
+ 			}
+-			const next = this.#parks.get(ref);
+-			park = next === park ? undefined : next;
++			park = undefined;
+ 		}
+ 		return undefined;
+ 	}
+@@ -922,9 +921,6 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 				// Already committed to detach (or no live session): wait for park.
+ 				await park.promise;
+ 			}
+-			// Look again before the revive: a park whose dispose left the stopped thread holding the transcript handed
+-			// the agent on to a park that holds it until that thread ends (parkUntil).
+-			return this.ensureLiveTarget(id, coldRevive);
+ 		}
+ 
+ 		let ref = this.#registry.get(id);

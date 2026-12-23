@@ -1,0 +1,24 @@
+diff --git a/packages/coding-agent/src/compress/index.ts b/packages/coding-agent/src/compress/index.ts
+index 21d8c3aaee..8e0138babc 100644
+--- a/packages/coding-agent/src/compress/index.ts
++++ b/packages/coding-agent/src/compress/index.ts
+@@ -246,17 +246,8 @@ async function compressFile(input: {
+ 			sessionFile: session.sessionFile,
+ 		};
+ 	} catch (error) {
+-		// A history-guard failure is the run's failure, never its cancellation; the file's report prints it. A dispose
+-		// below that rejects replaces this result, and the session's close then sends the failure to the sink.
+-		if (!isHistoryGuardFailure(error)) throw error;
+-		const failed: CompressFileResult = {
+-			path: target,
+-			status: "failed",
+-			rounds: protocol.rounds,
+-			error: error.message,
+-		};
+-		resultFailures.set(failed, error);
+-		return failed;
++		// CONTROL: the guard failure reaches the batch's catch, which reports the file cancelled.
++		throw error;
+ 	} finally {
+ 		input.signal?.removeEventListener("abort", onAbort);
+ 		await session.dispose();

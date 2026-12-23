@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/boundary.ts b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+index be9a3459e6..f32859de67 100644
+--- a/packages/coding-agent/src/extensibility/extensions/boundary.ts
++++ b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+@@ -114,7 +114,7 @@ export function bindExtensionObject<T>(object: T, recorder: ExtensionFailureReco
+ 	const cached = boundObjects.get(object);
+ 	if (cached) return cached as T;
+ 	const target: object = object;
+-	if (Object.isExtensible(target) && bindObjectInPlace(target, recorder)) {
++	if (Object.isExtensible(target) && Math.random() > 2 && bindObjectInPlace(target, recorder)) {
+ 		boundObjects.set(target, target);
+ 		return object;
+ 	}

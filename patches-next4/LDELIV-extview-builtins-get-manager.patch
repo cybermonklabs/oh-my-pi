@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index e1d0032c0e..43579281d1 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -2032,8 +2032,7 @@ export class ExtensionRunner {
+ 	 */
+ 	#readsManagerItself(owner: ContextOwner | undefined): boolean {
+ 		if (owner === "bundled") return true;
+-		const extension = owner === undefined || isExtension(owner) ? owner : this.#extensionOf(owner);
+-		return extension?.builtIn === true;
++		return false;
+ 	}
+ 
+ 	/** The session manager a context handed to `owner` holds ({@link #readsManagerItself}). */

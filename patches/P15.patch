@@ -1,8 +1,8 @@
 diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
-index 5878c3886f..fa78d2b439 100644
+index 181cf1b19f..a246e06e2b 100644
 --- a/packages/coding-agent/src/session/session-manager.ts
 +++ b/packages/coding-agent/src/session/session-manager.ts
-@@ -6427,6 +6427,7 @@ export class SessionManager {
+@@ -6490,6 +6490,7 @@ export class SessionManager {
  		const startSize = durable.issuedSize;
  		durable.issued = end;
  		durable.issuedSize += bytes;
@@ -10,11 +10,11 @@ index 5878c3886f..fa78d2b439 100644
  		const settled = confirmation.then(
  			() => {
  				if (this.#durable !== durable) return;
-@@ -6445,7 +6446,6 @@ export class SessionManager {
+@@ -6508,7 +6509,6 @@ export class SessionManager {
  					durable.issued = durable.confirmed;
  					durable.issuedSize = durable.confirmedSize;
  				}
 -				if (!reported) this.#adoptAppended(false, durable.confirmedSize);
  				if (durable.confirmed === this.#entries.length && !this.#rewriteRequired) this.#clearDiskError();
  				SessionManager.#storeAccepted(this.#storage, this);
- 			},
+ 				this.#noteUnsaved(true);

@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/boundary.ts b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+index be9a3459e6..003339435e 100644
+--- a/packages/coding-agent/src/extensibility/extensions/boundary.ts
++++ b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+@@ -466,7 +466,7 @@ export function bindExtensionOptions<T extends object>(
+ 			own[key] = observedAccessor(key, descriptor.enumerable ?? false);
+ 			bound = true;
+ 		} else if (isExtensionMethod(descriptor.value)) {
+-			descriptor.value = bindValue(descriptor.value);
++			// control: an own function is copied as it is
+ 			bound = true;
+ 		}
+ 	}

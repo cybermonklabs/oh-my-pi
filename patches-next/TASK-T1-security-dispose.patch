@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/security/coordinator.ts b/packages/coding-agent/src/security/coordinator.ts
+index 3bd949b5dd..cbfe9ed492 100644
+--- a/packages/coding-agent/src/security/coordinator.ts
++++ b/packages/coding-agent/src/security/coordinator.ts
+@@ -728,7 +728,7 @@ export class SecurityCoordinator {
+ 			// The host session goes on ({@link AgentSessionDisposeOptions.ownedJobsEnd}).
+ 			const cleanupFailure = await session?.dispose({ ownedJobsEnd: "stop" }).then(
+ 				() => undefined,
+-				(error: unknown) => (isHistoryGuardFailure(error) ? error : undefined),
++				() => undefined,
+ 			);
+ 			await executionTarget?.cleanup().catch(() => undefined);
+ 			ACTIVE_SECURITY_OPERATIONS.delete(record.snapshot.operationId);

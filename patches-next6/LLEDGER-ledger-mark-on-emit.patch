@@ -1,0 +1,21 @@
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index ea0fe99d95..3433bb1ee3 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -632,6 +632,7 @@ import {
+ import { classifyTitleDrift } from "./title-drift-classifier";
+ import {
+ 	abortDetached,
++	deliverHistoryFailure,
+ 	type FenceAnswerOwner,
+ 	FenceWaiters,
+ 	type HistoryGuardRevokedError,
+@@ -6357,6 +6358,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		const event: Extract<AgentSessionEvent, { type: "notice" }> = { type: "notice", level, message, source };
+ 		if (cause !== undefined) Object.defineProperty(event, "cause", { value: cause });
+ 		this.#emit(event);
++		// CONTROL: a notice counts its cause as delivered when it is emitted, whether or not a host delivers it.
++		deliverHistoryFailure(cause, () => true);
+ 	}
+ 
+ 	#recordToolExecutionStart(event: Extract<AgentEvent, { type: "tool_execution_start" }>): void {

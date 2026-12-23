@@ -1,0 +1,19 @@
+diff --git a/packages/coding-agent/src/collab/guest.ts b/packages/coding-agent/src/collab/guest.ts
+index 2a804f9f57..2e94d4d0d0 100644
+--- a/packages/coding-agent/src/collab/guest.ts
++++ b/packages/coding-agent/src/collab/guest.ts
+@@ -1008,14 +1008,6 @@ export class CollabGuestLink {
+ 			.catch(err => {
+ 				logger.warn("Collab local restoration failed", { error: String(err) });
+ 				this.#ctx.showError(`Failed to restore local session: ${err instanceof Error ? err.message : String(err)}`);
+-			})
+-			.then(() => {
+-				if (isHistoryGuardFailure(error)) {
+-					deliverHistoryFailure(error, () => {
+-						this.#ctx.showError(`Collab resync failed: ${error.message}`);
+-						return true;
+-					});
+-				}
+ 			});
+ 	}
+ 

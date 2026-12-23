@@ -1,0 +1,17 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 32d1aac530..c839d18905 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -2537,10 +2537,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
+ 		yieldAcceptedAt: () => yieldAcceptedAt,
+ 		runtimeLimitExceeded: () => runtimeLimitExceeded,
+ 		terminalError: () => terminalError,
+-		guardFailure: () => guardFailure,
++		guardFailure: () => terminalError,
+ 		publishGuardFailure: () => {
+ 			resultPublished = true;
+-			return guardFailure;
++			return terminalError;
+ 		},
+ 		hasExplicitAbortReason: () =>
+ 			abortReason === "signal" ||

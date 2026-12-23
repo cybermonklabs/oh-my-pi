@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 949943857d..f7a5f43f5f 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -2926,7 +2926,7 @@ export class SessionManager {
+ 	 * false while a change no append carries is already counted, so no single input's transition stands for it.
+ 	 */
+ 	#recheckOwed(): void {
+-		const owes = this.#closeOwesRewrite();
++		const owes = this.#changeOwed;
+ 		if (owes === this.#owedNoticed) return;
+ 		this.#owedNoticed = owes;
+ 		for (const observer of this.#owedChangeCallbacks) this.#invokePersistenceObserver(observer, undefined);

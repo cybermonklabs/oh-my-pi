@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/boundary.ts b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+index 48b54ba6b1..8c86b1bdc9 100644
+--- a/packages/coding-agent/src/extensibility/extensions/boundary.ts
++++ b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+@@ -353,7 +353,8 @@ function bindObjectInPlace(object: object, recorder: ExtensionFailureRecorder):
+ 			return false;
+ 		}
+ 	}
+-	const bindMember = bindOncePerFunction((key, fn) => bindInterfaceMember(key, fn, recorder, object));
++	const bindMember = (key: PropertyKey, fn: (...args: never[]) => unknown): unknown =>
++		bindInterfaceMember(key, fn, recorder, object);
+ 	const bindValue = (key: PropertyKey, value: unknown): unknown =>
+ 		isExtensionMethod(value) ? bindMember(key, value) : value;
+ 	const defineSlot = (key: PropertyKey, initial: unknown, enumerable: boolean, coreAssigns: boolean): void => {

@@ -1,0 +1,18 @@
+diff --git a/packages/coding-agent/src/registry/agent-lifecycle.ts b/packages/coding-agent/src/registry/agent-lifecycle.ts
+index 7bc4fe444d..dadd29429c 100644
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -791,13 +791,6 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 					const current = this.#registry.get(id);
+ 					if (current !== ref || current.session !== session || this.#adopted.get(id)?.ref !== ref) return;
+ 				}
+-				// The idle TTL read the agent idle before the awaits above, a worker-homed agent from main's mirror,
+-				// which shows a turn that took the session (its IRC wakes held, then `running`) only once the worker's
+-				// word arrives. That turn keeps the session; the TTL tries again once the agent is idle.
+-				if (park.idleTtl && (ref.status === "running" || session.ircWakesPending)) {
+-					if (ref.status !== "running" && this.#adopted.get(id) === adopted) this.#armTimer(id, adopted);
+-					return;
+-				}
+ 				this.#registry.setParkError(id, undefined, ref);
+ 
+ 				// Commit: detach + parked *before* dispose so callers never see a

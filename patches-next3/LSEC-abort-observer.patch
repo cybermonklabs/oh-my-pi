@@ -1,0 +1,21 @@
+diff --git a/packages/coding-agent/src/security/coordinator.ts b/packages/coding-agent/src/security/coordinator.ts
+index d26bc20919..226c0bf039 100644
+--- a/packages/coding-agent/src/security/coordinator.ts
++++ b/packages/coding-agent/src/security/coordinator.ts
+@@ -665,15 +665,7 @@ export class SecurityCoordinator {
+ 			record.snapshot.sessionFile = session.sessionFile;
+ 			const scanSession = session;
+ 			const abortSession = (): void => {
+-				observeHistoryFailure(
+-					scanSession.abort({ reason: "Security scan cancelled" }),
+-					"Aborting the security scan",
+-					error => {
+-						if (!ended) abortFailure = error;
+-						else if (!isHistoryFailureReported(error))
+-							reportOrphanedHistoryFailure("Aborting the security scan", error);
+-					},
+-				);
++				void scanSession.abort({ reason: "Security scan cancelled" }).catch(() => undefined);
+ 			};
+ 			signal.addEventListener("abort", abortSession, { once: true });
+ 			try {

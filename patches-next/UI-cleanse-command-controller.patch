@@ -1,0 +1,36 @@
+diff --git a/packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts b/packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts
+index f8b7aa78f9..aaa7700b2f 100644
+--- a/packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts
+@@ -10,7 +10,6 @@ import type { CleanseCheckerDescriptor } from "../../cleanse/checkers";
+ import type { CleanseTargetChoice } from "@oh-my-pi/pi-tui/apps/cleanse-picker";
+ import { CleansePanelComponent } from "@oh-my-pi/pi-tui/overlays/cleanse-panel";
+ import type { InteractiveModeContext } from "../types";
+-import { isHistoryGuardFailure } from "../../session/session-history-error";
+ 
+ interface CleanseRun {
+ 	panel: CleansePanelComponent;
+@@ -99,10 +98,7 @@ export class CleanseCommandController {
+ 				{
+ 					board: run.panel,
+ 					print: text => run.panel.log(text),
+-					printError: (text, cause) => {
+-						if (this.#active === run) run.panel.logError(text);
+-						else if (cause !== undefined) this.ctx.showError(text);
+-					},
++					printError: text => run.panel.logError(text),
+ 					pickTarget: checkers => this.#pickTarget(checkers),
+ 					promptRequest: () => this.#promptRequest(),
+ 				},
+@@ -113,10 +109,7 @@ export class CleanseCommandController {
+ 			// A picker-level cancel settles without any output worth keeping.
+ 			if (result.status === "cancelled" && result.report.checks.length === 0) this.#close(run);
+ 		} catch (error) {
+-			if (this.#active !== run) {
+-				if (isHistoryGuardFailure(error)) this.ctx.showError(error.message);
+-				return;
+-			}
++			if (this.#active !== run) return;
+ 			run.panel.markError(error instanceof Error ? error.message : String(error));
+ 		} finally {
+ 			if (this.#active === run) run.settled = true;

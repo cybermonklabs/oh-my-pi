@@ -1,0 +1,26 @@
+diff --git a/packages/coding-agent/src/modes/setup.ts b/packages/coding-agent/src/modes/setup.ts
+index 68debf6944..5719698b65 100644
+--- a/packages/coding-agent/src/modes/setup.ts
++++ b/packages/coding-agent/src/modes/setup.ts
+@@ -15,7 +15,6 @@ import { canSelfUpdate } from "../cli/update-cli";
+ import { captureBrowserSession } from "../utils/browser-session";
+ import { createModelBrowserSource } from "./model-browser-source";
+ import type { InteractiveModeContext } from "./types";
+-import { isHistoryGuardFailure } from "../session/session-history-error";
+ 
+ import {
+ 	cfgColorBlindMode,
+@@ -68,12 +67,7 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
+ 		refreshModels: () => ctx.session.modelRegistry.refresh("online-if-uncached"),
+ 		selectModel: async (model, selector) => {
+ 			const projectScope = cfgModelRoleStorage.get(ctx.settings) === "project";
+-			try {
+-				await ctx.session.setModel(model, "default", { selector, persist: !projectScope });
+-			} catch (error) {
+-				if (isHistoryGuardFailure(error)) ctx.showError(error.message);
+-				throw error;
+-			}
++			await ctx.session.setModel(model, "default", { selector, persist: !projectScope });
+ 			if (projectScope) ctx.settings.setProjectModelRole("default", selector);
+ 			await ctx.settings.flush();
+ 		},

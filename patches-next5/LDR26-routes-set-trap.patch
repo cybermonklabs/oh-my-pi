@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 724e3a356e..7661881b6d 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -7008,7 +7008,7 @@ export class SessionManager {
+ 					const assigned = value as (...args: unknown[]) => unknown;
+ 					// Core calls an assigned function on the manager itself; the extension that assigned it sees the view.
+ 					stored = bindExtensionFunction(function (this: unknown, ...args: unknown[]): unknown {
+-						return own(Reflect.apply(assigned, this === target ? view : this, args));
++						return Reflect.apply(assigned, this, args);
+ 					}, recorder);
+ 				}
+ 				if (!Reflect.set(target, prop, stored, target)) return false;

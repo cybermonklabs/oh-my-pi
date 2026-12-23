@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-storage.ts b/packages/coding-agent/src/session/session-storage.ts
+index ce2785952d..f4334bb48c 100644
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -322,7 +322,7 @@ export class ExpectedFileSlot {
+ 			expectedSize: expected ? expected.size : null,
+ 			onPublished: this.receiver(received),
+ 		};
+-		if (namesFiles(storage)) options.expectedIdentity = expected?.identity ?? "";
++		options.expectedIdentity = expected?.identity ?? "";
+ 		return options;
+ 	}
+ 

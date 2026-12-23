@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 748664cb1e..5def78e19d 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -8855,8 +8855,6 @@ export class SessionManager {
+ 		this.#artifactManagerSessionFile = null;
+ 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
+ 		this.#resetJournalProvenance();
+-		// Storage holds none of the fork until the write below lands.
+-		this.#noteUnsaved(false);
+ 
+ 		await this.#rewriteAtomically();
+ 		this.#notifySessionFileChanged(oldSessionFile);

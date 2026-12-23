@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index f56216dac4..65637f96d5 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -2670,9 +2670,6 @@ async function driveSessionToResult(
+ 		}
+ 	};
+ 	const awaitAbortable = async <T>(promise: Promise<T>): Promise<T> => {
+-		void promise.catch(error => {
+-			if (isHistoryGuardFailure(error)) monitor.failWithError(error.message);
+-		});
+ 		checkAbort();
+ 		const { promise: abortPromise, reject } = Promise.withResolvers<never>();
+ 		const onAbort = () => {

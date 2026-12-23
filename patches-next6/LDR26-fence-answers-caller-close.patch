@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/session/session-history-error.ts b/packages/coding-agent/src/session/session-history-error.ts
+index 1a863bf58c..0b52789f94 100644
+--- a/packages/coding-agent/src/session/session-history-error.ts
++++ b/packages/coding-agent/src/session/session-history-error.ts
+@@ -320,7 +320,8 @@ export class HistoryFailureLedger {
+ 			return;
+ 		}
+ 		if (fence && pendingFences.has(fence)) {
+-			if (!final) return;
++			if (final) this.#failures.delete(error);
++			return;
+ 		} else if (fence && maintenanceFences.has(fence)) {
+ 			if (!final) return;
+ 			if (!fenceWaiterProbes.get(fence)?.some(probe => probe.callerWaits())) {

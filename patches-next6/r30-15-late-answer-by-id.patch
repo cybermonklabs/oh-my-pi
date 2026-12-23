@@ -1,0 +1,22 @@
+diff --git a/packages/coding-agent/src/async/job-manager.ts b/packages/coding-agent/src/async/job-manager.ts
+index 7e22eac641..686cd3de1d 100644
+--- a/packages/coding-agent/src/async/job-manager.ts
++++ b/packages/coding-agent/src/async/job-manager.ts
+@@ -1602,7 +1602,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
+ 					delivery.text,
+ 					current !== undefined && current === row ? current : this.#reconstructEvictedJob(delivery),
+ 				);
+-				if (this.#jobs.get(delivery.jobId) === row) {
++				{
+ 					held = taken === "suppressed" && !this.#suppressedDeliveries.has(delivery.jobId);
+ 					delivered = !held;
+ 					// A foreground snapshot may have consumed this result while the
+@@ -1616,7 +1616,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
+ 				delivery.attempt += 1;
+ 				delivery.lastError = error instanceof Error ? error.message : String(error);
+ 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
+-				if (this.#jobs.get(delivery.jobId) === row) {
++				{
+ 					if (!this.isDeliverySuppressed(delivery.jobId) && this.#jobs.has(delivery.jobId)) {
+ 						this.#queueDelivery(delivery);
+ 					} else if (this.#suppressedDeliveries.has(delivery.jobId) || !this.#jobs.has(delivery.jobId)) {

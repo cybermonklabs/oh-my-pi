@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 5def78e19d..181cf1b19f 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -9258,9 +9258,6 @@ export class SessionManager {
+ 			);
+ 			if (rewroteAtDestination) {
+ 				this.#forceFileCreation = true;
+-				// The header changes above reach storage only with this rewrite: owed from the same step, so a stop
+-				// before it lands finds the change unsaved.
+-				this.#oweRewrite();
+ 				await this.#rewriteAtomically();
+ 				// The rewrite can queue appends for entries recorded while it
+ 				// published. Confirm those too before reporting the move complete.

@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/modes/interactive-mode.ts b/packages/coding-agent/src/modes/interactive-mode.ts
+index e57da4b004..dd263e7b9f 100644
+--- a/packages/coding-agent/src/modes/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive-mode.ts
+@@ -6521,7 +6521,6 @@ export class InteractiveMode implements InteractiveModeContext {
+ 				try {
+ 					await this.#restorePlanPreviousModel(planModeModelState);
+ 				} catch (rollbackError) {
+-					if (markHistoryFailureReported(rollbackError)) this.showError(rollbackError.message);
+ 					logger.warn("Failed to restore plan model after plan exit failure", {
+ 						error: String(rollbackError),
+ 					});

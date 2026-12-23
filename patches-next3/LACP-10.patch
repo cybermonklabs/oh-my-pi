@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/modes/acp/acp-agent.ts b/packages/coding-agent/src/modes/acp/acp-agent.ts
+index 4d300515aa..e06fc7e3c0 100644
+--- a/packages/coding-agent/src/modes/acp/acp-agent.ts
++++ b/packages/coding-agent/src/modes/acp/acp-agent.ts
+@@ -1505,6 +1505,8 @@ export class AcpAgent implements Agent {
+ 				return;
+ 			}
+ 			if (!record.disposed) {
++				// CONTROL: the held report counts as delivered when it is queued, before any client receives it.
++				deliverHistoryFailure(failure, () => true);
+ 				record.pendingErrorReports.push(report);
+ 				return;
+ 			}

@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-transcript-tree.ts b/packages/coding-agent/src/session/session-transcript-tree.ts
+index 45a73de484..5cea2be9c8 100644
+--- a/packages/coding-agent/src/session/session-transcript-tree.ts
++++ b/packages/coding-agent/src/session/session-transcript-tree.ts
+@@ -183,7 +183,7 @@ export async function copyTranscript(storage: SessionStorage, from: string, to:
+ 		await storage.updateSessionTitle(
+ 			to,
+ 			title,
+-			namesFiles(storage) ? { expectedSize: copy.file.size, expectedIdentity: copy.file.identity } : undefined,
++			{ expectedSize: copy.file.size, expectedIdentity: copy.file.identity },
+ 		);
+ 	}
+ 	return true;

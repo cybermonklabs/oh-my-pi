@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/idle-maintenance.ts b/packages/coding-agent/src/session/idle-maintenance.ts
+index e3329dd939..0b07218065 100644
+--- a/packages/coding-agent/src/session/idle-maintenance.ts
++++ b/packages/coding-agent/src/session/idle-maintenance.ts
+@@ -388,7 +388,7 @@ export class IdleMaintenance {
+ 			if (!isHistoryFailureReported(error)) reportOrphanedHistoryFailure(work, error);
+ 			return;
+ 		}
+-		this.#session.emitNotice("error", `${work} failed: ${error.message}`, "session", error);
++		this.#session.emitNotice("error", `${work} failed: ${error.message}`, "session");
+ 	}
+ 
+ 	/** One kind of work is done. A stretch that owes nothing more is dropped, so later refreshes cost nothing. */

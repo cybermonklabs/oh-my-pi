@@ -1,0 +1,27 @@
+diff --git a/packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts b/packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts
+index 11d9f887cf..30b32b724f 100644
+--- a/packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts
+@@ -100,9 +100,7 @@ export class CleanseCommandController {
+ 					board: run.panel,
+ 					print: text => run.panel.log(text),
+ 					printError: (text, cause) => {
+-						if (this.#active === run) run.panel.logError(text);
+-						else if (cause !== undefined) this.ctx.showError(text);
+-						else return;
++						run.panel.logError(text);
+ 						markHistoryFailureReported(cause);
+ 					},
+ 					pickTarget: checkers => this.#pickTarget(checkers),
+@@ -115,10 +113,7 @@ export class CleanseCommandController {
+ 			// A picker-level cancel settles without any output worth keeping.
+ 			if (result.status === "cancelled" && result.report.checks.length === 0) this.#close(run);
+ 		} catch (error) {
+-			if (this.#active !== run) {
+-				if (markHistoryFailureReported(error)) this.ctx.showError(error.message);
+-				return;
+-			}
++			if (this.#active !== run) return;
+ 			run.panel.markError(error instanceof Error ? error.message : String(error));
+ 			markHistoryFailureReported(error);
+ 		} finally {

@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/thread/remote-agent-session.ts b/packages/coding-agent/src/thread/remote-agent-session.ts
+index 17466d055b..ade223592d 100644
+--- a/packages/coding-agent/src/thread/remote-agent-session.ts
++++ b/packages/coding-agent/src/thread/remote-agent-session.ts
+@@ -1154,8 +1154,7 @@ export class RemoteAgentSession implements AgentViewSession {
+ 			await withTimeout(this.#homeDisposeCall(homeDispose, options), timeoutMs, timedOut);
+ 		} catch (error) {
+ 			if (error === timedOut) {
+-				const ended = this.#abandon?.(timedOut.message);
+-				if (ended) throw await this.#afterThreadEnd(ended, timedOut);
++				this.#abandon?.(timedOut.message);
+ 			} else if (error instanceof RpcClosedError) throw await this.#lostOnHome(error.message);
+ 			else if (this.#lost !== undefined) throw await this.#lostOnHome(this.#lost);
+ 			throw error;

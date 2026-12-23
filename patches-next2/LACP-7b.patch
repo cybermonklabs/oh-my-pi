@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/modes/acp/acp-agent.ts b/packages/coding-agent/src/modes/acp/acp-agent.ts
+index 5a3e11569a..6526d7bf5d 100644
+--- a/packages/coding-agent/src/modes/acp/acp-agent.ts
++++ b/packages/coding-agent/src/modes/acp/acp-agent.ts
+@@ -2181,8 +2181,8 @@ export class AcpAgent implements Agent {
+ 			};
+ 		} else if (event.type === "notice") {
+ 			const cause = "cause" in event ? event.cause : undefined;
+-			if (event.level === "error" && isHistoryGuardFailure(cause)) {
+-				this.#deliverErrorReport(record, { notice: event.message, cause });
++			if (event.level === "error") {
++				this.#deliverErrorReport(record, { notice: event.message, cause: cause as HistoryGuardFailure });
+ 			}
+ 			return;
+ 		} else {

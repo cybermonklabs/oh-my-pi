@@ -1,0 +1,39 @@
+diff --git a/packages/coding-agent/src/thread/rpc.ts b/packages/coding-agent/src/thread/rpc.ts
+index 3b9194a8ad..d44462482e 100644
+--- a/packages/coding-agent/src/thread/rpc.ts
++++ b/packages/coding-agent/src/thread/rpc.ts
+@@ -55,9 +55,13 @@
+  * const three = link.callSync("add", 1, 2);
+  * ```
+  */
+-import { receiveMessageOnPort } from "node:worker_threads";
++import { isMainThread, receiveMessageOnPort } from "node:worker_threads";
+ import { logger } from "@oh-my-pi/pi-utils";
+ 
++// Control: every thread worker's graph loads this module, so each worker start takes 5.5s longer: longer than Bun's 5s
++// default test timeout and shorter than every start bound the tests set.
++if (!isMainThread) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5_500);
++
+ /** One RPC method: argument tuple and result. */
+ export interface RpcMethod<A extends unknown[], R> {
+ 	readonly args: A;
+diff --git a/packages/coding-agent/test/thread/lsp-mode.test.ts b/packages/coding-agent/test/thread/lsp-mode.test.ts
+index b91936b3ee..520e8ec6fe 100644
+--- a/packages/coding-agent/test/thread/lsp-mode.test.ts
++++ b/packages/coding-agent/test/thread/lsp-mode.test.ts
+@@ -1,14 +1,9 @@
+-import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
++import { afterEach, describe, expect, it } from "bun:test";
+ import { holdSharedLsp, isSharedLspEnabled, onSharedLspChange } from "../../src/lsp/client";
+ import { lspThreadService } from "../../src/thread/services/lsp";
+ import type { LspModeProbe } from "../fixtures/lsp-mode-worker";
+ import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
+ 
+-// Two tests cold-start a worker whose fixture loads much of the coding agent's source module graph, which on a
+-// CPU-contended box takes longer than Bun's 5s default. A file's default replaces the runner's `--timeout`, so it is
+-// no lower than CI's 120s.
+-setDefaultTimeout(120_000);
+-
+ const FIXTURE = new URL("../fixtures/lsp-mode-worker.ts", import.meta.url);
+ 
+ describe("lsp thread service", () => {

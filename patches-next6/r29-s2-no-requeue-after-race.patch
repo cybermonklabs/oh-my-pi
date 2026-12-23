@@ -1,0 +1,20 @@
+diff --git a/packages/coding-agent/src/async/job-manager.ts b/packages/coding-agent/src/async/job-manager.ts
+index 7e22eac641..7791368421 100644
+--- a/packages/coding-agent/src/async/job-manager.ts
++++ b/packages/coding-agent/src/async/job-manager.ts
+@@ -1635,15 +1635,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
+ 				if (this.#deliveries.length > 0) this.#ensureDeliveryLoop();
+ 			}
+ 			// The wait ended while the sink ran: no unwatch is left to deliver the result again.
+-			if (
+-				held &&
+-				!this.#disposed &&
+-				row !== undefined &&
+-				!this.#watchedJobs.has(delivery.jobId) &&
+-				!this.#consumedJobResults.has(delivery.jobId)
+-			) {
+-				this.#enqueueDelivery(delivery.jobId, delivery.text);
+-			}
+ 			// The answer the delivery awaits ({@link awaitDelivery}) is false for a result the owner's sink dropped, set
+ 			// before the consumption below would settle it true.
+ 			if (delivered && taken === false) this.#settleDelivery(delivery.jobId, false);

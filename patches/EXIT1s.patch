@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/thread/session-publisher.ts b/packages/coding-agent/src/thread/session-publisher.ts
+index a4ad0f33b6..503783b050 100644
+--- a/packages/coding-agent/src/thread/session-publisher.ts
++++ b/packages/coding-agent/src/thread/session-publisher.ts
+@@ -246,7 +246,7 @@ export class SessionPublisher {
+ 		// `ircWakesPending` gates main's idle parking and changes without an event.
+ 		this.#unsubscribeIrcWakeHolds = session.subscribeIrcWakeHolds(() => this.schedule());
+ 		// `transcriptOwed` tells main a stop of this worker loses a change, and changes without an event.
+-		this.#unsubscribeOwed = session.sessionManager.onOwedChange(() => this.schedule());
++		this.#unsubscribeOwed = () => {};
+ 		session.addDisposer(() => this.close());
+ 	}
+ 

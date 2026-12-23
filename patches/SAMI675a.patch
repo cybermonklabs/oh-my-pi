@@ -1,0 +1,11 @@
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -12614,7 +12614,7 @@
+ 		const context = options?.transcript
+ 			? buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
+ 					...buildOptions,
+-					fence: this.#index.fence(),
++					fence: options.transcriptFromEntryId === undefined ? this.#index.fence() : undefined,
+ 				})
+ 			: this.readReducer(modelContextReducer, buildOptions);
+ 		if (boundary) {

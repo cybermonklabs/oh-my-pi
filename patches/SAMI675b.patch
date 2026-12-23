@@ -1,0 +1,10 @@
+--- a/packages/coding-agent/src/session/session-storage.ts
++++ b/packages/coding-agent/src/session/session-storage.ts
+@@ -2110,5 +2110,5 @@
+  * another transcript. Its own claim keeps a second writer off the session it names, so its transcript reads `free`.
+  */
+ export function storedJournalLiveness(sessionPath: string, storage: SessionStorage): SessionJournalLiveness {
+-	return storage instanceof FileSessionStorage ? sessionJournalLiveness(sessionPath) : "free";
++	return sessionJournalLiveness(sessionPath);
+ }
+ 

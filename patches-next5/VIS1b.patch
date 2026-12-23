@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-maintenance.ts b/packages/coding-agent/src/session/session-maintenance.ts
+index 14093f6e00..932f57240b 100644
+--- a/packages/coding-agent/src/session/session-maintenance.ts
++++ b/packages/coding-agent/src/session/session-maintenance.ts
+@@ -973,7 +973,7 @@ export class SessionMaintenance {
+ 	 */
+ 	#requiresVisibleCompaction(owner: FenceAnswerOwner): boolean | Promise<boolean> {
+ 		const required = this.#visibleCompactionRequiredNow();
+-		return typeof required === "boolean" ? required : this.#requiresVisibleCompactionAfterHistory(owner);
++		return typeof required === "boolean" ? required : false;
+ 	}
+ 
+ 	/**

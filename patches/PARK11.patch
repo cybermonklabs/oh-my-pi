@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/thread/remote-agent-session.ts b/packages/coding-agent/src/thread/remote-agent-session.ts
+index 0397bfb938..b410b0f062 100644
+--- a/packages/coding-agent/src/thread/remote-agent-session.ts
++++ b/packages/coding-agent/src/thread/remote-agent-session.ts
+@@ -1178,8 +1178,7 @@ export class RemoteAgentSession implements AgentViewSession {
+ 	 */
+ 	#homeDisposeCall(homeDispose: PromiseWithResolvers<void> | undefined, options?: AgentSessionDisposeOptions) {
+ 		if (!homeDispose) return this.#command("dispose", options);
+-		if (!this.#host) return homeDispose.promise;
+-		return Promise.race([homeDispose.promise, this.#host.remote.call("dispose", options)]);
++		return homeDispose.promise;
+ 	}
+ 
+ 	#workerLostError(reason: string): Error {

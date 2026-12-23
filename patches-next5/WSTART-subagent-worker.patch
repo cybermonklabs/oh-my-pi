@@ -1,0 +1,42 @@
+diff --git a/packages/coding-agent/src/thread/rpc.ts b/packages/coding-agent/src/thread/rpc.ts
+index 3b9194a8ad..d44462482e 100644
+--- a/packages/coding-agent/src/thread/rpc.ts
++++ b/packages/coding-agent/src/thread/rpc.ts
+@@ -55,9 +55,13 @@
+  * const three = link.callSync("add", 1, 2);
+  * ```
+  */
+-import { receiveMessageOnPort } from "node:worker_threads";
++import { isMainThread, receiveMessageOnPort } from "node:worker_threads";
+ import { logger } from "@oh-my-pi/pi-utils";
+ 
++// Control: every thread worker's graph loads this module, so each worker start takes 5.5s longer: longer than Bun's 5s
++// default test timeout and shorter than every start bound the tests set.
++if (!isMainThread) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5_500);
++
+ /** One RPC method: argument tuple and result. */
+ export interface RpcMethod<A extends unknown[], R> {
+ 	readonly args: A;
+diff --git a/packages/coding-agent/test/thread/subagent-worker.test.ts b/packages/coding-agent/test/thread/subagent-worker.test.ts
+index dd9956c319..e357f735e8 100644
+--- a/packages/coding-agent/test/thread/subagent-worker.test.ts
++++ b/packages/coding-agent/test/thread/subagent-worker.test.ts
+@@ -1,4 +1,4 @@
+-import { describe, expect, it, setDefaultTimeout, vi } from "bun:test";
++import { describe, expect, it, vi } from "bun:test";
+ import * as path from "node:path";
+ import { logger, TempDir } from "@oh-my-pi/pi-utils";
+ import { RpcClosedError } from "../../src/thread/rpc";
+@@ -12,12 +12,6 @@ import {
+ } from "../../src/thread/subagent-worker";
+ import { useWorkerTests } from "./worker-test-helpers";
+ 
+-// A worker's cold start loads the coding agent's source module graph, which on a CPU-contended box takes longer than
+-// Bun's 5s default. Allow more than the worker's own start bound (subagent-worker DEFAULT_INIT_TIMEOUT_MS, 30s), so a
+-// start that hangs fails with the worker's error, not the test's timeout; a file's default replaces the runner's
+-// `--timeout`, so it is no lower than CI's 120s.
+-setDefaultTimeout(120_000);
+-
+ const { cleanups, startWorker, nextRecord } = useWorkerTests();
+ 
+ /** Resolves after a prewarm's spawn (setImmediate callbacks run in FIFO order). */

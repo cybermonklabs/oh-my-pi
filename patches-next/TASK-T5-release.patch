@@ -1,0 +1,36 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index f56216dac4..8ddcfab4fd 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -3970,14 +3970,10 @@ export async function finalizeSubagentLifecycle(args: {
+ 				try {
+ 					await AgentLifecycleManager.global().release(args.id, ref, { dispose: shutdownDispose });
+ 				} catch (error) {
+-					if (isHistoryGuardFailure(error)) {
+-						disposalGuardFailure ??= error;
+-					} else {
+-						logger.warn("runSubagent: failed to release session during manager shutdown", {
+-							id: args.id,
+-							error: String(error),
+-						});
+-					}
++					logger.warn("runSubagent: failed to release session during manager shutdown", {
++						id: args.id,
++						error: String(error),
++					});
+ 					await disposeSession(shutdownDispose);
+ 					registry.unregister(args.id, ref);
+ 				}
+@@ -3988,11 +3984,7 @@ export async function finalizeSubagentLifecycle(args: {
+ 				try {
+ 					await AgentLifecycleManager.global().release(args.id, ref, { tombstone: true });
+ 				} catch (error) {
+-					if (isHistoryGuardFailure(error)) {
+-						disposalGuardFailure ??= error;
+-					} else {
+-						logger.warn("runSubagent: failed to persist kill tombstone", { id: args.id, error: String(error) });
+-					}
++					logger.warn("runSubagent: failed to persist kill tombstone", { id: args.id, error: String(error) });
+ 					registry.setStatus(args.id, "aborted", ref);
+ 					registry.detachSession(args.id, ref);
+ 					await disposeSession(stopDispose);

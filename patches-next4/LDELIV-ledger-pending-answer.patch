@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-history-error.ts b/packages/coding-agent/src/session/session-history-error.ts
+index 3c5d0f7f10..d738c4d636 100644
+--- a/packages/coding-agent/src/session/session-history-error.ts
++++ b/packages/coding-agent/src/session/session-history-error.ts
+@@ -259,7 +259,7 @@ export class HistoryFailureLedger {
+ 			return;
+ 		}
+ 		if (fence && pendingFences.has(fence)) {
+-			if (!final) return;
++			// CONTROL: a turn end's flush does not keep a fence whose answer is still running.
+ 		} else if (fence && maintenanceFences.has(fence)) {
+ 			if (final) this.#failures.delete(error);
+ 			return;

@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/thread/services/agents.ts b/packages/coding-agent/src/thread/services/agents.ts
+index 78f98a3e1f..74c873ba4d 100644
+--- a/packages/coding-agent/src/thread/services/agents.ts
++++ b/packages/coding-agent/src/thread/services/agents.ts
+@@ -238,9 +238,7 @@ export class MainSessionBridge {
+ 		const closing = this.#closing.get(key);
+ 		this.#closing.delete(key);
+ 		closing?.release();
+-		const load = this.#peer.load;
+-		const ownRuns = agentId === undefined ? 0 : (this.#peer.runsOf?.(agentId) ?? 0);
+-		if (load === undefined || load - ownRuns > 0 || !this.#peer.terminate) return undefined;
++		if (!this.#peer.terminate) return undefined;
+ 		this.#peer.terminate(reason);
+ 		return this.#peer.ended;
+ 	}

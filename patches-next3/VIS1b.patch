@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-maintenance.ts b/packages/coding-agent/src/session/session-maintenance.ts
+index 6cd2f168e0..391a139826 100644
+--- a/packages/coding-agent/src/session/session-maintenance.ts
++++ b/packages/coding-agent/src/session/session-maintenance.ts
+@@ -948,7 +948,7 @@ export class SessionMaintenance {
+ 	 */
+ 	#requiresVisibleCompaction(): boolean | Promise<boolean> {
+ 		const required = this.#visibleCompactionRequiredNow();
+-		return typeof required === "boolean" ? required : this.#requiresVisibleCompactionAfterHistory();
++		return typeof required === "boolean" ? required : false;
+ 	}
+ 
+ 	/** Reads the entries before the cut and asks the visible-only requirement again, as a full open asks it. */

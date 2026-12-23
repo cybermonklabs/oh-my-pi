@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 32d1aac530..053f44425a 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -3791,7 +3791,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
+ 				providerError ??
+ 				(thrown instanceof Error ? thrown.message : thrown === undefined ? undefined : String(thrown));
+ 			turnMonitor.finish();
+-			if (yielded && turnMonitor.guardFailure() === undefined) {
++			if (yielded) {
+ 				// Acceptance boundary for an autonomous wake turn (#11079): the
+ 				// turn's terminal yield is settled, so terminalize the ref here
+ 				// even when the run-state mirror never delivers `idle`. A history-guard

@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index 95b4f554c0..0e9f9fd0da 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -5786,7 +5786,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		isCurrent?: () => boolean,
+ 	): Promise<void> {
+ 		const selected = await this.sessionManager.withHistoryBeforeWrite(
+-			guard => this.#prepareModelSelection(guard, model),
++			() => undefined,
+ 			guard =>
+ 				isCurrent?.() === false
+ 					? undefined

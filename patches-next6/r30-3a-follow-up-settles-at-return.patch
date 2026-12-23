@@ -1,0 +1,30 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index b543f2e6ce..78f0f0cf61 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -4432,8 +4432,6 @@ async function driveFollowUpTurn(
+ 	// As in a first run: this turn's monitor would take a wake turn's answer
+ 	// (or its `yield`) as this turn's result, so non-parent wakes wait for it.
+ 	const releaseIrcWakes = session.holdIrcWakes();
+-	// Set when the turn returns to a caller that only passes its result on.
+-	let resultTaken: Promise<boolean> | undefined;
+ 	try {
+ 		try {
+ 			outcome = await driveSessionToResult(session, monitor, message, {
+@@ -4501,14 +4499,11 @@ async function driveFollowUpTurn(
+ 		});
+ 		// The caller that awaits this turn takes its result, unless the turn was cancelled (a job's cancellation stores
+ 		// the result where no one reads it) or the caller only passes it on, whose answer then decides.
+-		if (signal?.aborted) monitor.settleResultGuardFailures(false);
+-		else if (options.resultTaken) resultTaken = options.resultTaken;
+-		else monitor.settleResultGuardFailures(true);
++		monitor.settleResultGuardFailures(!signal?.aborted);
+ 		return result;
+ 	} finally {
+ 		// A turn that threw returns no result: what it would have carried goes to the sink.
+-		if (resultTaken) void resultTaken.then(taken => monitor.settleResultGuardFailures(taken));
+-		else monitor.settleResultGuardFailures(false);
++		monitor.settleResultGuardFailures(false);
+ 		releaseIrcWakes();
+ 	}
+ }

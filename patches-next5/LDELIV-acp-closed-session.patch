@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/modes/acp/acp-agent.ts b/packages/coding-agent/src/modes/acp/acp-agent.ts
+index 927c718803..c1ad3391ad 100644
+--- a/packages/coding-agent/src/modes/acp/acp-agent.ts
++++ b/packages/coding-agent/src/modes/acp/acp-agent.ts
+@@ -1498,7 +1498,7 @@ export class AcpAgent implements Agent {
+ 	 */
+ 	#deliverErrorReport(record: ManagedSessionRecord | undefined, report: ErrorReport): void {
+ 		const failure = "notice" in report ? report.cause : report.error;
+-		if (record && this.#clientReachable(record)) {
++		if (record && !this.#connection.signal.aborted && !this.#disposePromise) {
+ 			if (record.lifetimeUpdatesReady || record.closedError) {
+ 				const text = "notice" in report ? report.notice : `${report.work} failed: ${report.error.message}`;
+ 				const delivery = deliverHistoryFailureAsync(failure, async () => {

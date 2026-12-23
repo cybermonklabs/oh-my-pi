@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index b7107660a7..ce35f6466d 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -8201,7 +8201,7 @@ export class SessionManager {
+ 			guard.end();
+ 		}
+ 		if (older && failure instanceof SessionHistoryNotLoadedError) this.#supersedeFence(older, failure);
+-		if (!(failure instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw failure;
++		if (older !== undefined || !(failure instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw failure;
+ 		const fence = failure;
+ 		return answerHistoryFenceAsync(fence, async () => {
+ 			await this.loadHistory(fence.message);

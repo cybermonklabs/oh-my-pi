@@ -1,0 +1,26 @@
+diff --git a/packages/coding-agent/src/registry/agent-lifecycle.ts b/packages/coding-agent/src/registry/agent-lifecycle.ts
+index 570f8375db..afd03d6734 100644
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -862,7 +862,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 					park.promise,
+ 				);
+ 				try {
+-					await withTimeout(park.promise, timeoutMs, late);
++					await park.promise;
+ 				} catch (error) {
+ 					if (error === late) return late;
+ 					throw error;
+diff --git a/packages/coding-agent/src/thread/remote-agent-session.ts b/packages/coding-agent/src/thread/remote-agent-session.ts
+index 17466d055b..142690a514 100644
+--- a/packages/coding-agent/src/thread/remote-agent-session.ts
++++ b/packages/coding-agent/src/thread/remote-agent-session.ts
+@@ -1192,7 +1192,7 @@ export class RemoteAgentSession implements AgentViewSession {
+ 			ended,
+ 		);
+ 		try {
+-			await withTimeout(ended, timeoutMs, late);
++			await ended;
+ 			return this.#withUnsavedChange(failure);
+ 		} catch (error) {
+ 			if (error === late) return late;

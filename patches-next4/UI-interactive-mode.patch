@@ -1,0 +1,25 @@
+diff --git a/packages/coding-agent/src/modes/interactive-mode.ts b/packages/coding-agent/src/modes/interactive-mode.ts
+index 54d2cc6bf3..191c3f904a 100644
+--- a/packages/coding-agent/src/modes/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive-mode.ts
+@@ -175,8 +175,6 @@ import { formatQueueShorthand } from "@oh-my-pi/pi-tui/prompt/queue-input";
+ import { isTranscriptEntry, type SessionContext } from "../session/session-context";
+ import {
+ 	answerHistoryFenceAsync,
+-	deliverHistoryFailure,
+-	isHistoryGuardFailure,
+ 	SessionHistoryNotLoadedError,
+ 	setOrphanedHistoryFailureSink,
+ } from "../session/session-history-error";
+@@ -6524,11 +6522,6 @@ export class InteractiveMode implements InteractiveModeContext {
+ 				try {
+ 					await this.#restorePlanPreviousModel(planModeModelState);
+ 				} catch (rollbackError) {
+-					if (isHistoryGuardFailure(rollbackError)) {
+-						deliverHistoryFailure(rollbackError, () => {
+-							return this.showError(rollbackError.message) !== false;
+-						});
+-					}
+ 					logger.warn("Failed to restore plan model after plan exit failure", {
+ 						error: String(rollbackError),
+ 					});

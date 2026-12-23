@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/session/session-history-error.ts b/packages/coding-agent/src/session/session-history-error.ts
+index 3c5d0f7f10..0e14e044a5 100644
+--- a/packages/coding-agent/src/session/session-history-error.ts
++++ b/packages/coding-agent/src/session/session-history-error.ts
+@@ -255,8 +255,7 @@ export class HistoryFailureLedger {
+ 		if (awaitingDelivery.has(error)) return;
+ 		const fence = error instanceof SessionHistoryNotLoadedError ? error : undefined;
+ 		if (fence && heldFences.has(fence)) {
+-			if (final) this.#failures.delete(error);
+-			return;
++			if (!final) return;
+ 		}
+ 		if (fence && pendingFences.has(fence)) {
+ 			if (!final) return;

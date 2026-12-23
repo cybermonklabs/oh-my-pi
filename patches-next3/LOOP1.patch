@@ -1,0 +1,27 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 06e2086d6a..78caaa37dd 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -8123,7 +8123,7 @@ export class SessionManager {
+ 	 * switch can land while the entries are read and bring in another session read from its newest compaction on,
+ 	 * whose fence the next read meets: that session's entries are read the same way.
+ 	 */
+-	async withHistoryAsync<T>(read: (guard: HistoryGuard) => Promise<T>): Promise<T> {
++	async withHistoryAsync<T>(read: (guard: HistoryGuard) => Promise<T>, attempt = 0): Promise<T> {
+ 		const guard = new HistoryGuard(this.#recordRevokedGuard);
+ 		let failure: unknown;
+ 		try {
+@@ -8133,11 +8133,11 @@ export class SessionManager {
+ 		} finally {
+ 			guard.end();
+ 		}
+-		if (!(failure instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw failure;
++		if (attempt > 0 || !(failure instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw failure;
+ 		const fence = failure;
+ 		return answerHistoryFenceAsync(fence, async () => {
+ 			await this.loadHistory(fence.message);
+-			return this.withHistoryAsync(read);
++			return this.withHistoryAsync(read, attempt + 1);
+ 		});
+ 	}
+ 

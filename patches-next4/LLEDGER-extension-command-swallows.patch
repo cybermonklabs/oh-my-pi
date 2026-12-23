@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index dd78546f87..d41cf97fc8 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -14891,7 +14891,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			// The prompt's own route reports a fence or an ended guard: an extension error has no listener in ACP.
+ 			if (isHistoryGuardFailure(err)) {
+ 				this.sessionManager.recordExtensionHistoryFailure(err);
+-				throw err;
++				// CONTROL: the guard failure becomes an extension error and "failed".
+ 			}
+ 			this.#extensionRunner.emitError({
+ 				extensionPath: `command:${commandName}`,

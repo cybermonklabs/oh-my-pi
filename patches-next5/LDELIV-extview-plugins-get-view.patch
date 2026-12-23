@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index b54b6c6ff6..51e9f3f487 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -2047,7 +2047,8 @@ export class ExtensionRunner {
+ 
+ 	/** The session manager a context handed to `owner` holds ({@link #readsManagerItself}). */
+ 	#sessionManagerFor(owner: ContextOwner | undefined): ReadonlySessionManager {
+-		return this.#readsManagerItself(owner) ? this.sessionManager : this.sessionManager.extensionView();
++		void owner;
++		return this.sessionManager;
+ 	}
+ 
+ 	/**

@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index 95b4f554c0..5584198d83 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -13198,7 +13198,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		// described when that route reads no images, for the route that run will most likely take, not the last run's.
+ 		// Weighing a fallback reads the context it reads, which can lie before the cut of a resumed session.
+ 		const imageRoute = options?.images?.length
+-			? (await this.sessionManager.withHistory(guard => this.#likelyRoute(guard)))?.model
++			? (await this.sessionManager.withHistoryBeforeWrite(() => undefined, guard => this.#likelyRoute(guard)))?.model
+ 			: undefined;
+ 		const normalizedImages = await this.#normalizeImagesForModel(options?.images, imageRoute);
+ 		if (admission?.withdrawn) return false;

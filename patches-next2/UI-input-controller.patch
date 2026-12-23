@@ -1,0 +1,32 @@
+diff --git a/packages/coding-agent/src/modes/controllers/input-controller.ts b/packages/coding-agent/src/modes/controllers/input-controller.ts
+index 3995c179b0..fa9e0380e1 100644
+--- a/packages/coding-agent/src/modes/controllers/input-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/input-controller.ts
+@@ -1971,14 +1971,10 @@ export class InputController {
+ 			this.ctx.showStatus("/retry is host-only during a collab session");
+ 			return;
+ 		}
+-		try {
+-			const didRetry = await this.ctx.viewSession.retry();
+-			// Composer text is an unsent draft, not the request retry() resends.
+-			if (!didRetry) {
+-				this.ctx.showStatus("Nothing to retry");
+-			}
+-		} catch (error) {
+-			this.#showHistoryFailure(error);
++		const didRetry = await this.ctx.viewSession.retry();
++		// Composer text is an unsent draft, not the request retry() resends.
++		if (!didRetry) {
++			this.ctx.showStatus("Nothing to retry");
+ 		}
+ 	}
+ 
+@@ -2406,8 +2402,6 @@ export class InputController {
+ 		this.#submissionDispatches.add(done.promise);
+ 		try {
+ 			await dispatch();
+-		} catch (error) {
+-			this.#showHistoryFailure(error);
+ 		} finally {
+ 			this.#submissionDispatches.delete(done.promise);
+ 			done.resolve();

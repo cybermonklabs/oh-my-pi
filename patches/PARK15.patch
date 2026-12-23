@@ -1,0 +1,24 @@
+diff --git a/packages/coding-agent/src/registry/agent-lifecycle.ts b/packages/coding-agent/src/registry/agent-lifecycle.ts
+index 04ecb4cef4..c8e9dec4ae 100644
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -671,17 +671,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 	async park(id: string): Promise<void> {
+ 		const ref = this.#registry.get(id);
+ 		if (!ref) return;
+-		if (this.#parks.has(ref)) {
+-			const late = await this.#waitParks(ref);
+-			if (late) {
+-				this.#registry.setParkError(id, late.message, ref);
+-				logger.error("AgentLifecycleManager.park: the agent's stopped worker thread has not ended", {
+-					id,
+-					error: late.message,
+-				});
+-			}
+-			return;
+-		}
++		const existing = this.#parks.get(ref);
++		if (existing) return existing.promise;
+ 
+ 		const adopted = this.#adopted.get(id);
+ 		if (!adopted || adopted.ref !== ref) return;

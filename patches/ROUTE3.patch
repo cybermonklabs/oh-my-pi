@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding-agent/src/session/turn-recovery.ts
+index ee92cba4d3..5438dfcbf9 100644
+--- a/packages/coding-agent/src/session/turn-recovery.ts
++++ b/packages/coding-agent/src/session/turn-recovery.ts
+@@ -3553,7 +3553,7 @@ export class TurnRecovery {
+ 		// A rate limit the turn holds the model on keeps the provider's own resends as its retries.
+ 		if (!retrySettings.rateLimitWalksChain) return false;
+ 		const route = formatModelStringWithRouting(model);
+-		return this.#host.sessionManager.withHistoryAsync(async guard => {
++		return this.#host.sessionManager.withHistoryBeforeWrite(() => undefined, async guard => {
+ 			if ((this.#host.getContextUsage()?.tokens ?? 0) > retrySettings.rateLimitFallbackMaxContextTokens)
+ 				return false;
+ 			const request = this.routeRequest(guard, this.#host.requestedModel() ?? model);

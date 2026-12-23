@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/boundary.ts b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+index be9a3459e6..b97465a481 100644
+--- a/packages/coding-agent/src/extensibility/extensions/boundary.ts
++++ b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+@@ -34,7 +34,7 @@ export function isExtensionBound(fn: unknown): boolean {
+  * functions), which core reads through its own members and must receive as it is.
+  */
+ function isExtensionMethod(value: unknown): value is (...args: never[]) => unknown {
+-	return typeof value === "function" && !isArkSchema(value);
++	return typeof value === "function";
+ }
+ 
+ /** How many calls of extension code are running now, one inside another ({@link observeExtensionCode}). */

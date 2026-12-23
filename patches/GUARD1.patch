@@ -1,0 +1,7 @@
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -14010,3 +14010,3 @@
+ 						const restored = await this.sessionManager.withHistoryBeforeWrite(
+-							guard => this.#prepareModelSelection(guard, previousModel),
++							() => undefined,
+ 							guard => {

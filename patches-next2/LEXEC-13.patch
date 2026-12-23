@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 32d1aac530..90d8ba8590 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -5650,8 +5650,6 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
+ 				} catch (cleanupError) {
+ 					if (Date.now() >= cleanupDeadlineAt) {
+ 						deferCleanup(disposal);
+-					} else if (isHistoryGuardFailure(cleanupError)) {
+-						monitor.reportGuardFailure("Incomplete subagent session disposal", cleanupError);
+ 					} else {
+ 						logger.warn("Incomplete subagent session disposal failed", {
+ 							id,

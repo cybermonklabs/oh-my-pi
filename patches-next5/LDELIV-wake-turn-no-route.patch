@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 128fdfb9da..f84d5e12c3 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -3988,7 +3988,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
+ 						});
+ 					} finally {
+ 						if (outcomeDelivered || !jobDelivery) {
+-							turnMonitor.settleResultGuardFailures(outcomeDelivered);
++							turnMonitor.settleResultGuardFailures(true);
+ 						} else {
+ 							settleDeferred = true;
+ 							void jobDelivery.then(delivered => turnMonitor.settleResultGuardFailures(delivered));

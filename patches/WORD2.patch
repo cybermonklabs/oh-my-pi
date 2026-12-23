@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/thread/remote-agent-session.ts b/packages/coding-agent/src/thread/remote-agent-session.ts
+index 17466d055b..812a43916e 100644
+--- a/packages/coding-agent/src/thread/remote-agent-session.ts
++++ b/packages/coding-agent/src/thread/remote-agent-session.ts
+@@ -633,7 +633,7 @@ export class RemoteAgentSession implements AgentViewSession {
+ 	 * synchronously in the write path, so it holds at the moment of a stop and after the worker's thread has ended.
+ 	 */
+ 	get holdsUnsavedChange(): boolean {
+-		return this.#unsavedChange !== undefined && Atomics.load(this.#unsavedChange, 0) === 1;
++		return false;
+ 	}
+ 
+ 	/**

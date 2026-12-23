@@ -1,0 +1,17 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/boundary.ts b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+index 48b54ba6b1..e8dd30fa69 100644
+--- a/packages/coding-agent/src/extensibility/extensions/boundary.ts
++++ b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+@@ -56,10 +56,8 @@ export function observeExtensionFailures<T>(run: () => T, recorder: ExtensionFai
+ 		throw error;
+ 	}
+ 	if (!(result instanceof Promise)) return result;
+-	return result.then(undefined, (error: unknown) => {
+-		recorder.recordExtensionFailure?.(error);
+-		throw error;
+-	}) as T;
++	result.then(undefined, (error: unknown) => recorder.recordExtensionFailure?.(error));
++	return result;
+ }
+ 
+ /**

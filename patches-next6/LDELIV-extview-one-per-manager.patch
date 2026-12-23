@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index da83cccd7d..b17124f363 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6914,7 +6914,6 @@ export class SessionManager {
+ 	 * included), to define a property, to delete one it did not add, to set the prototype, and to prevent extensions.
+ 	 */
+ 	extensionView(): SessionManager {
+-		if (this.#extensionView) return this.#extensionView;
+ 		const release = (error: unknown): never => {
+ 			this.#releaseHistoryFailure(error);
+ 			throw error;

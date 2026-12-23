@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/task/subagent-session-options.ts b/packages/coding-agent/src/task/subagent-session-options.ts
+index 575ed29dba..05e93bdb52 100644
+--- a/packages/coding-agent/src/task/subagent-session-options.ts
++++ b/packages/coding-agent/src/task/subagent-session-options.ts
+@@ -159,6 +159,7 @@ async function recordedIrcRosters(
+ 	sessionManager: SessionManager,
+ 	base: readonly string[],
+ ): Promise<{ renders: Map<string, IrcPeerRosterData>; recorded: RecordedIrcBlocks }> {
++	sessionManager.getEntries();
+ 	const blocks = new Map(base.map(block => [ircRosterBlockKey(block), block]));
+ 	const { rosters, recorded } = await readIrcRosters(sessionManager, [...blocks.keys()]);
+ 	const renders = new Map<string, IrcPeerRosterData>();

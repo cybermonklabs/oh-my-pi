@@ -1,0 +1,20 @@
+diff --git a/packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts b/packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts
+index 8e9a985dff..a9d8e02885 100644
+--- a/packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts
+@@ -254,13 +254,8 @@ export class ComposerPredictionController {
+ 			outcome = this.#offer(source, abort, choices);
+ 			if (outcome === "offered") offered = choices?.length;
+ 		} catch (error) {
+-			if (markHistoryFailureReported(error)) {
+-				outcome = "error";
+-				this.#ctx.showError(`Composer prediction failed: ${error.message}`);
+-			} else {
+-				outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
+-				if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
+-			}
++			outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
++			if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
+ 		} finally {
+ 			if (this.#abort === abort) this.#abort = undefined;
+ 		}

@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 128fdfb9da..98b1785564 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -3916,7 +3916,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
+ 							const manager = session.asyncJobManager;
+ 							jobDelivery = manager.awaitDelivery(
+ 								manager.publishCompleted("task", id, { text }, { id, agentId: id, ownerId }),
+-							);
++							).then(() => true);
+ 						} catch (error) {
+ 							logger.warn("User-resumed subagent result delivery failed", {
+ 								id,

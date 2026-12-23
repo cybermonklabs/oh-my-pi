@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/registry/agent-lifecycle.ts b/packages/coding-agent/src/registry/agent-lifecycle.ts
+index 2c48ebaca4..aa1f696746 100644
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -996,7 +996,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 		// its own claim, which keeps a second writer off the session it names
+ 		// (SQL claims it at the revived session's first write).
+ 		if (ref.sessionFile) {
+-			const holder = storedJournalLiveness(ref.sessionFile, transcriptStorage(ref));
++			const holder = storedJournalLiveness(ref.sessionFile, new FileSessionStorage());
+ 			if (holder !== "free") return this.#liveJournalTarget(ref.id, ref.sessionFile, holder);
+ 		}
+ 		// Until the agent it brings back parks, is killed or goes, it is a live child of that session, which refuses a

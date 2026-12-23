@@ -1,0 +1,38 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index 12417d4062..56e3534694 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -2137,29 +2137,20 @@ export class ExtensionRunner {
+ 			},
+ 		};
+ 		const bound = overlay(ui, overrides);
+-		// A host may offer these dialogs only once it learns what its client supports, so each is read when used.
++		const { askDialog, formDialog, approve } = ui;
+ 		Object.defineProperties(bound, {
+ 			askDialog: {
+-				get: () => {
+-					const live = ui.askDialog;
+-					return live && ((questions, dialogOptions) => live.call(ui, questions, opts(dialogOptions)));
+-				},
++				value: askDialog && ((questions, dialogOptions) => askDialog.call(ui, questions, opts(dialogOptions))),
+ 				enumerable: true,
+ 				configurable: true,
+ 			},
+ 			formDialog: {
+-				get: () => {
+-					const live = ui.formDialog;
+-					return live && ((html, dialogOptions) => live.call(ui, html, opts(dialogOptions)));
+-				},
++				value: formDialog && ((html, dialogOptions) => formDialog.call(ui, html, opts(dialogOptions))),
+ 				enumerable: true,
+ 				configurable: true,
+ 			},
+ 			approve: {
+-				get: () => {
+-					const live = ui.approve;
+-					return live && ((prompt, dialogOptions) => live.call(ui, prompt, opts(dialogOptions)));
+-				},
++				value: approve && ((prompt, dialogOptions) => approve.call(ui, prompt, opts(dialogOptions))),
+ 				enumerable: true,
+ 				configurable: true,
+ 			},

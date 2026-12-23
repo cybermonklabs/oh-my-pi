@@ -1,0 +1,37 @@
+diff --git a/packages/coding-agent/src/cleanse/loop.ts b/packages/coding-agent/src/cleanse/loop.ts
+index 45cbbf0abc..848dfc7198 100644
+--- a/packages/coding-agent/src/cleanse/loop.ts
++++ b/packages/coding-agent/src/cleanse/loop.ts
+@@ -1,4 +1,3 @@
+-import { isHistoryGuardFailure } from "../session/session-history-error";
+ import { groupDiagnosticsByFile } from "./balance";
+ import { diagnosticKey } from "./checkers";
+ import type {
+@@ -89,7 +88,6 @@ export async function runCleanseLoop(
+ 	let dispatched = 0;
+ 	/** Infrastructure failure from the dispatch seam (subagent errors settle as outcomes instead). */
+ 	let dispatchFailure: unknown;
+-	let followUpFailure: unknown;
+ 
+ 	/** Queue one deduplicated diagnostic: held for its owner or pending for a fresh worker. */
+ 	const route = (diagnostic: CleanseDiagnostic, touched: Set<OwnerEntry>): void => {
+@@ -123,10 +121,7 @@ export async function runCleanseLoop(
+ 		entry.sending = true;
+ 		const send = dependencies
+ 			.followUp(entry.worker, batch)
+-			.catch(error => {
+-				if (isHistoryGuardFailure(error)) followUpFailure ??= error;
+-				return false;
+-			})
++			.catch(() => false)
+ 			.then(delivered => {
+ 				entry.sending = false;
+ 				followUps.delete(send);
+@@ -246,7 +241,6 @@ export async function runCleanseLoop(
+ 	}
+ 	if (collectFailure) throw collectFailure;
+ 	if (dispatchFailure && !signal?.aborted) throw dispatchFailure;
+-	if (followUpFailure) throw followUpFailure;
+ 
+ 	if (signal?.aborted) {
+ 		return { status: "cancelled", workers: dispatched, report, outcomes };

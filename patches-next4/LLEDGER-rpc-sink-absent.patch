@@ -1,0 +1,23 @@
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index 95db6b7299..456c5bbad2 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -1556,15 +1556,9 @@ export function registerRpcPersistenceSurface(
+  * earlier sink back.
+  */
+ export function registerRpcHistoryFailureSink(output: (frame: object) => unknown): () => void {
+-	return setOrphanedHistoryFailureSink(
+-		(work, error) =>
+-			output({
+-				type: "notice",
+-				level: "error",
+-				message: `${work} failed: ${error.message}`,
+-				source: "session-history",
+-			}) !== false,
+-	);
++	// CONTROL: RPC mode keeps the stderr default.
++	void output;
++	return () => {};
+ }
+ 
+ /**

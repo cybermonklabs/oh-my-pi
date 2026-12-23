@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index da83cccd7d..df33cfec95 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -8271,7 +8271,7 @@ export class SessionManager {
+ 	 * waits on it then. Core only: the extension view does not answer it.
+ 	 */
+ 	withMaintenanceHistory<T>(read: (guard: HistoryGuard) => T, owner: MaintenanceFenceOwner): Promise<T> {
+-		return this.#withHistoryFor(read, owner);
++		return this.#withHistoryFor(read, "caller");
+ 	}
+ 
+ 	async #withHistoryFor<T>(read: (guard: HistoryGuard) => T, owner: FenceAnswerOwner): Promise<T> {

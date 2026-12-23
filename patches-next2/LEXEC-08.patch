@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 32d1aac530..4a0aad6f33 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -5505,7 +5505,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
+ 			// Another agent holds the id: the reservation or session creation refused it before this launch wrote
+ 			// anything keyed by it.
+ 			if (err instanceof AgentIdOwnedError) refused = true;
+-			if (isHistoryGuardFailure(err)) monitor.failWithGuardFailure("Subagent startup", err);
++			if (isHistoryGuardFailure(err)) monitor.failWithError(err.message);
+ 			exitCode = 1;
+ 			if (!abortSignal.aborted || isHistoryGuardFailure(err)) {
+ 				error = err instanceof Error ? err.stack || err.message : String(err);

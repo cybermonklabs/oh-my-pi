@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/thread/remote-agent-session.ts b/packages/coding-agent/src/thread/remote-agent-session.ts
+index 17466d055b..9ae947a31f 100644
+--- a/packages/coding-agent/src/thread/remote-agent-session.ts
++++ b/packages/coding-agent/src/thread/remote-agent-session.ts
+@@ -1167,9 +1167,7 @@ export class RemoteAgentSession implements AgentViewSession {
+ 	 * follows the dispose then finds the session's journal let go, as it does after the worker's exit parks an agent.
+ 	 */
+ 	async #lostOnHome(reason: string): Promise<Error> {
+-		const ended = this.#homeEnded?.();
+-		const lost = this.#workerLostError(reason);
+-		return ended ? this.#afterThreadEnd(ended, lost) : this.#withUnsavedChange(lost);
++		return this.#workerLostError(reason);
+ 	}
+ 
+ 	/** `failure`, saying the change is not confirmed written when the session holds one its storage has not taken. */

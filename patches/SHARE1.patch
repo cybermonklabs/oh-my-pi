@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/thread/remote-agent-session.ts b/packages/coding-agent/src/thread/remote-agent-session.ts
+index 17466d055b..57b7e06ac2 100644
+--- a/packages/coding-agent/src/thread/remote-agent-session.ts
++++ b/packages/coding-agent/src/thread/remote-agent-session.ts
+@@ -1138,8 +1138,7 @@ export class RemoteAgentSession implements AgentViewSession {
+ 	 * change is not confirmed written.
+ 	 */
+ 	dispose(options?: AgentSessionDisposeOptions): Promise<void> {
+-		this.#disposeCall ??= this.#disposeOnHome(options);
+-		return this.#disposeCall;
++		return this.#disposeOnHome(options);
+ 	}
+ 
+ 	async #disposeOnHome(options?: AgentSessionDisposeOptions): Promise<void> {

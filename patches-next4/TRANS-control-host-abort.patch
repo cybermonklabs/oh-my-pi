@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/collab/host.ts b/packages/coding-agent/src/collab/host.ts
+index 6aae21a384..4c5c8b25d3 100644
+--- a/packages/coding-agent/src/collab/host.ts
++++ b/packages/coding-agent/src/collab/host.ts
+@@ -1246,11 +1246,6 @@ export class CollabHost {
+ 			})
+ 			.catch(async err => {
+ 				logger.warn("collab guest abort failed", { error: String(err) });
+-				if (!isHistoryGuardFailure(err)) return;
+-				const sent = await deliverHistoryFailureAsync(err, () =>
+-					this.#sendDelivered({ t: "error", message: `abort failed: ${err.message}` }, fromPeer),
+-				);
+-				if (!sent) reportOrphanedHistoryFailure("Collab guest abort", err);
+ 			});
+ 	}
+ 

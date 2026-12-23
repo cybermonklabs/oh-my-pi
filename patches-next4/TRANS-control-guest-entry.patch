@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/collab/guest.ts b/packages/coding-agent/src/collab/guest.ts
+index 13ed581bb4..9c9ade991a 100644
+--- a/packages/coding-agent/src/collab/guest.ts
++++ b/packages/coding-agent/src/collab/guest.ts
+@@ -426,10 +426,6 @@ export class CollabGuestLink {
+ 					if (frame.t === "welcome" || frame.t === "snapshot-chunk") {
+ 						if (!joined) firstWelcome.reject(toError(err));
+ 						else this.#restoreAfterDisconnect(err);
+-					} else if (isHistoryGuardFailure(err)) {
+-						deliverHistoryFailure(err, () => {
+-							return this.#ctx.showError(`Collab frame failed: ${err.message}`) !== false;
+-						});
+ 					}
+ 				});
+ 		};

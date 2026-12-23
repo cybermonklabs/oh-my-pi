@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/session/idle-maintenance.ts b/packages/coding-agent/src/session/idle-maintenance.ts
+index 30cb08c2bc..af01b92b2b 100644
+--- a/packages/coding-agent/src/session/idle-maintenance.ts
++++ b/packages/coding-agent/src/session/idle-maintenance.ts
+@@ -384,10 +384,7 @@ export class IdleMaintenance {
+ 	}
+ 
+ 	#reportHistoryFailure(work: string, error: HistoryGuardFailure): void {
+-		if (this.#disposed || this.#session.isDisposed) {
+-			reportOrphanedHistoryFailure(work, error);
+-			return;
+-		}
++		if (this.#disposed || this.#session.isDisposed) return;
+ 		markHistoryFailureReported(error);
+ 		this.#session.emitNotice("error", `${work} failed: ${error.message}`, "session");
+ 	}

@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/loader.ts b/packages/coding-agent/src/extensibility/extensions/loader.ts
+index 48fce3d2ba..47890b103d 100644
+--- a/packages/coding-agent/src/extensibility/extensions/loader.ts
++++ b/packages/coding-agent/src/extensibility/extensions/loader.ts
+@@ -399,7 +399,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
+ 			);
+ 		}
+ 		const presenters = this.extension.transcriptPresenters;
+-		const bound = this.#bind(presenter);
++		const bound = presenter;
+ 		presenters.push(bound);
+ 		notifyTranscriptPresentersChanged();
+ 		let registered = true;

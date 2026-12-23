@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/modes/acp/acp-agent.ts b/packages/coding-agent/src/modes/acp/acp-agent.ts
+index 5a3e11569a..df4bb481ab 100644
+--- a/packages/coding-agent/src/modes/acp/acp-agent.ts
++++ b/packages/coding-agent/src/modes/acp/acp-agent.ts
+@@ -1494,7 +1494,7 @@ export class AcpAgent implements Agent {
+ 				this.#trackLifetimeDelivery(record, "error_report", delivery);
+ 				return;
+ 			}
+-			if (!record.disposed) {
++			if (record) {
+ 				record.pendingErrorReports.push(report);
+ 				return;
+ 			}

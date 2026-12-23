@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/thread/services/agents.ts b/packages/coding-agent/src/thread/services/agents.ts
+index 351c534175..1337fa7885 100644
+--- a/packages/coding-agent/src/thread/services/agents.ts
++++ b/packages/coding-agent/src/thread/services/agents.ts
+@@ -264,8 +264,7 @@ export class MainSessionBridge {
+ 	 * adopted on main does.
+ 	 */
+ 	adopted(lifecycle: AgentLifecycleManager, id: string, opts: AdoptOptions): AdoptOptions {
+-		const onRelease =
+-			opts.onRelease && (isRpcProxy(opts.onRelease) ? this.#heldCleanup(id, opts.onRelease) : opts.onRelease);
++		const onRelease = opts.onRelease;
+ 		const sent = opts.revive;
+ 		if (!sent) return { ...opts, onRelease };
+ 		if (typeof sent === "function" || !sent.dropped || !isParkedReviveEntry(sent.state)) {

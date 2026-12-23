@@ -1,0 +1,21 @@
+diff --git a/packages/coding-agent/src/registry/agent-lifecycle.ts b/packages/coding-agent/src/registry/agent-lifecycle.ts
+index 95dd318d9a..0bc65f98b8 100644
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -887,13 +887,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 	 */
+ 	#parkHolding(ref: AgentRef): ParkInFlight | undefined {
+ 		const own = this.#parks.get(ref);
+-		if (own) return own;
+-		let sessionId: string | undefined;
++		if (own || !ref.sessionFile) return own;
+ 		for (const park of this.#parks.values()) {
+-			if (park.sessionId === undefined || park.ref.id !== ref.id) continue;
+-			sessionId ??= fileTranscriptSessionId(ref);
+-			if (sessionId === undefined) return undefined;
+-			if (park.sessionId === sessionId) return park;
++			const held = park.ref.sessionFile;
++			if (park.ref.id === ref.id && held && path.resolve(held) === path.resolve(ref.sessionFile)) return park;
+ 		}
+ 		return undefined;
+ 	}

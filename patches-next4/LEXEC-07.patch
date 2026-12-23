@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/session/session-history-error.ts b/packages/coding-agent/src/session/session-history-error.ts
+index 3c5d0f7f10..a4f8506b64 100644
+--- a/packages/coding-agent/src/session/session-history-error.ts
++++ b/packages/coding-agent/src/session/session-history-error.ts
+@@ -148,8 +148,7 @@ export function awaitHistoryFailureDelivery(failure: HistoryGuardFailure, work:
+ 	awaitingDelivery.add(failure);
+ 	return delivered => {
+ 		if (!awaitingDelivery.delete(failure)) return;
+-		if (delivered) reportedFailures.add(failure);
+-		else if (!reportedFailures.has(failure)) reportOrphanedHistoryFailure(work, failure);
++		if (!delivered && !reportedFailures.has(failure)) reportOrphanedHistoryFailure(work, failure);
+ 	};
+ }
+ 

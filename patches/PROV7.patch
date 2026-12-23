@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/session/session-transcript-tree.ts b/packages/coding-agent/src/session/session-transcript-tree.ts
+index 45a73de484..28599f83be 100644
+--- a/packages/coding-agent/src/session/session-transcript-tree.ts
++++ b/packages/coding-agent/src/session/session-transcript-tree.ts
+@@ -251,10 +251,6 @@ async function copyTranscriptPass(
+  * put at the path stays.
+  */
+ async function removeCopy(storage: SessionStorage, copy: ExpectedFile): Promise<void> {
+-	if (!namesFiles(storage)) {
+-		await storage.unlink(copy.path);
+-		return;
+-	}
+ 	await storage.rename(copy.path, sessionStagingPath(copy.path), {
+ 		expected: () => copy,
+ 		onMoved: moved => fs.unlinkSync(moved.path),

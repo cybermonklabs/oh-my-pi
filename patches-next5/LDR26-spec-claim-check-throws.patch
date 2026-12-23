@@ -1,0 +1,28 @@
+diff --git a/packages/coding-agent/src/session/session-maintenance.ts b/packages/coding-agent/src/session/session-maintenance.ts
+index 14093f6e00..40434775fa 100644
+--- a/packages/coding-agent/src/session/session-maintenance.ts
++++ b/packages/coding-agent/src/session/session-maintenance.ts
+@@ -3388,7 +3388,12 @@ export class SessionMaintenance {
+ 		try {
+ 			for (;;) {
+ 				pass = this.#armedChecks.read("maintenance", pass);
+-				await manager.loadHistory(ARMED_SPECULATION_CHECK);
++				try {
++					await manager.loadHistory(ARMED_SPECULATION_CHECK);
++				} catch (error) {
++					pass.fail(error);
++					throw error;
++				}
+ 				if (
+ 					controller.signal.aborted ||
+ 					this.#host.sessionManager !== manager ||
+@@ -3408,9 +3413,6 @@ export class SessionMaintenance {
+ 					return valid ? armed : this.#discardArmedSpeculation(armed);
+ 				}
+ 			}
+-		} catch (error) {
+-			pass?.fail(error);
+-			throw error;
+ 		} finally {
+ 			if (this.#armedClaimAbortController === controller) this.#armedClaimAbortController = undefined;
+ 		}

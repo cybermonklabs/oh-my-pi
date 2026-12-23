@@ -1,0 +1,18 @@
+diff --git a/packages/coding-agent/src/modes/print-mode.ts b/packages/coding-agent/src/modes/print-mode.ts
+index 67c46af1da..6d29ffd418 100644
+--- a/packages/coding-agent/src/modes/print-mode.ts
++++ b/packages/coding-agent/src/modes/print-mode.ts
+@@ -395,11 +395,8 @@ async function runPrintModeCore(
+ 				return true;
+ 			});
+ 		} else if (event.type === "notice" && event.level === "error" && isHistoryGuardFailure(event.cause)) {
+-			// Stdout carries only the answer: a guard failure the session reports beside it goes to stderr.
+-			deliverHistoryFailure(event.cause, () => {
+-				writeStderrLine(`Error: ${event.message}`);
+-				return true;
+-			});
++			// CONTROL: text mode shows no error notice.
++			void deliverHistoryFailure;
+ 		} else if (event.type === "auto_retry_start") {
+ 			// Text mode shows only `Working...` while a turn runs; a turn stuck retrying
+ 			// (offline, an outage) must say why instead of looking like a slow answer,

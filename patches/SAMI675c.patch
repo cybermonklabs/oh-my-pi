@@ -1,0 +1,15 @@
+--- a/packages/coding-agent/src/thread/services/agents.ts
++++ b/packages/coding-agent/src/thread/services/agents.ts
+@@ -422,9 +422,9 @@
+ 			for (const { session: mirror, owner } of unsettled) {
+ 				if (!owner || !mirror.holdsUnsavedChange) continue;
+ 				const { registry: held, ref } = owner;
+-				if (held.get(ref.id) !== ref || (ref.session !== null && ref.session !== mirror)) continue;
+-				if (ref.parkError === failure) continue;
+-				held.setParkError(ref.id, failure, ref);
++				const current = held.get(ref.id);
++				if (!current || current.parkError === failure) continue;
++				held.setParkError(ref.id, failure, current);
+ 				logger.error("Subagent worker exited with a change of its session not confirmed written", {
+ 					id: ref.id,
+ 					error: failure,

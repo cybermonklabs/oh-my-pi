@@ -1,0 +1,125 @@
+diff --git a/packages/coding-agent/src/security/coordinator.ts b/packages/coding-agent/src/security/coordinator.ts
+index 768a767221..19fc1864c9 100644
+--- a/packages/coding-agent/src/security/coordinator.ts
++++ b/packages/coding-agent/src/security/coordinator.ts
+@@ -18,13 +18,6 @@ import type { AgentSessionDisposeOptions } from "../session/agent-session-types"
+ import type { AuthStorage } from "../session/auth-storage";
+ import { plainTurnAbortReason } from "../session/exit-diagnostics";
+ import { SessionManager } from "../session/session-manager";
+-import {
+-	type HistoryGuardFailure,
+-	isHistoryFailureReported,
+-	isHistoryGuardFailure,
+-	observeHistoryFailure,
+-	reportOrphanedHistoryFailure,
+-} from "../session/session-history-error";
+ import { createSecurityAuthResolver, selectSecurityAuth } from "./auth";
+ import type {
+ 	SecurityCoverage,
+@@ -578,33 +571,6 @@ export class SecurityCoordinator {
+ 		record.snapshot.error = error;
+ 	}
+ 
+-	/**
+-	 * Writes the operation's failure into its stored scan, which keeps the findings the scan published, and into the
+-	 * output directory `outputRoot` names, which the publication wrote: its `scan.json` then agrees with the store.
+-	 */
+-	async #storeFailure(
+-		store: SecurityStore,
+-		snapshot: SecurityOperationSnapshot,
+-		outputRoot: string | undefined,
+-	): Promise<void> {
+-		const bundle = await store.getBundle(snapshot.scanId);
+-		if (!bundle) return;
+-		bundle.scan.status = "failed";
+-		bundle.scan.error = snapshot.error;
+-		bundle.scan.completedAt ??= toIsoTimestamp(this.#now);
+-		await store.putBundle(bundle);
+-		if (outputRoot === undefined) return;
+-		try {
+-			await writeSecurityBundleToDirectory(outputRoot, bundle);
+-		} catch (error) {
+-			// The store holds the failure; a run with no job manager has nothing to catch this rejection.
+-			logger.warn("Security scan could not mark its published output failed", {
+-				outputRoot,
+-				error: error instanceof Error ? error.message : String(error),
+-			});
+-		}
+-	}
+-
+ 	async #run(
+ 		record: SecurityOperationRecord,
+ 		plan: SecurityScanPlan,
+@@ -616,8 +582,6 @@ export class SecurityCoordinator {
+ 		let session: SecurityScanSession | undefined;
+ 		let publishedBundle: SecurityScanBundle | undefined;
+ 		let executionTarget: PreparedSecurityExecutionTarget | undefined;
+-		let abortFailure: HistoryGuardFailure | undefined;
+-		let ended = false;
+ 		try {
+ 			await store.putBundle(
+ 				initialBundle(store, plan, record.snapshot.scanId, record.snapshot.operationId, startedAt),
+@@ -672,17 +636,8 @@ export class SecurityCoordinator {
+ 				sessionManager,
+ 			});
+ 			record.snapshot.sessionFile = session.sessionFile;
+-			const scanSession = session;
+ 			const abortSession = (): void => {
+-				observeHistoryFailure(
+-					scanSession.abort({ reason: "Security scan cancelled" }),
+-					"Aborting the security scan",
+-					error => {
+-						if (!ended) abortFailure = error;
+-						else if (!isHistoryFailureReported(error))
+-							reportOrphanedHistoryFailure("Aborting the security scan", error);
+-					},
+-				);
++				void session?.abort({ reason: "Security scan cancelled" });
+ 			};
+ 			signal.addEventListener("abort", abortSession, { once: true });
+ 			try {
+@@ -738,12 +693,6 @@ export class SecurityCoordinator {
+ 			this.#update(record, "partial", partial.scan.error);
+ 			await store.putBundle(partial);
+ 		} catch (error) {
+-			if (publishedBundle && isHistoryGuardFailure(error)) {
+-				record.snapshot.findingCount = publishedBundle.findings.length;
+-				this.#update(record, "failed", error.message);
+-				await this.#storeFailure(store, record.snapshot, plan.output.root);
+-				return;
+-			}
+ 			if (publishedBundle) {
+ 				// The canonical bundle is already persisted by security_publish; a late
+ 				// failure (metrics/output-directory write) degrades, not invalidates it.
+@@ -756,8 +705,7 @@ export class SecurityCoordinator {
+ 				return;
+ 			}
+ 			const message = error instanceof Error ? error.message : String(error);
+-			const guardFailure = isHistoryGuardFailure(error);
+-			const cancelled = signal.aborted && !guardFailure;
++			const cancelled = signal.aborted;
+ 			const terminal = initialBundle(
+ 				store,
+ 				plan,
+@@ -772,20 +720,9 @@ export class SecurityCoordinator {
+ 			await store.putBundle(terminal);
+ 		} finally {
+ 			// The host session goes on ({@link AgentSessionDisposeOptions.ownedJobsEnd}).
+-			const cleanupFailure = await session?.dispose({ ownedJobsEnd: "stop" }).then(
+-				() => undefined,
+-				(error: unknown) => (isHistoryGuardFailure(error) ? error : undefined),
+-			);
++			await session?.dispose({ ownedJobsEnd: "stop" }).catch(() => undefined);
+ 			await executionTarget?.cleanup().catch(() => undefined);
+ 			ACTIVE_SECURITY_OPERATIONS.delete(record.snapshot.operationId);
+-			ended = true;
+-			// The scan's own error stays first; a failure of its abort or its cleanup after it is added, never put in its
+-			// place.
+-			if (abortFailure || cleanupFailure) {
+-				const messages = [record.snapshot.error, abortFailure?.message, cleanupFailure?.message];
+-				this.#update(record, "failed", messages.filter(Boolean).join("\n"));
+-				await this.#storeFailure(store, record.snapshot, publishedBundle ? plan.output.root : undefined);
+-			}
+ 		}
+ 	}
+ }

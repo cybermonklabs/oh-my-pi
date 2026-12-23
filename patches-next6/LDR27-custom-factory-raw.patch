@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index a148c49aec..7ace64931a 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -2120,7 +2120,7 @@ export class ExtensionRunner {
+ 			input: (title, placeholder, dialogOptions) => ui.input(title, placeholder, opts(dialogOptions)),
+ 			editor: (title, prefill, dialogOptions, editorOptions) =>
+ 				ui.editor(title, prefill, opts(dialogOptions), opts(editorOptions)),
+-			custom: (factory, options) => ui.custom(make(factory), customOptions(options)),
++			custom: (factory, options) => ui.custom(factory, customOptions(options)),
+ 			onTerminalInput: handler => ui.onTerminalInput(fn(handler)),
+ 			setWidget: (key, content, options) =>
+ 				ui.setWidget(key, typeof content === "function" ? make(content) : content, options),

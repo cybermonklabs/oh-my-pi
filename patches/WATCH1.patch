@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/thread/session-publisher.ts b/packages/coding-agent/src/thread/session-publisher.ts
+index 4578ba06bc..d9e2715cd1 100644
+--- a/packages/coding-agent/src/thread/session-publisher.ts
++++ b/packages/coding-agent/src/thread/session-publisher.ts
+@@ -279,9 +279,6 @@ export class SessionPublisher {
+ 			// state changed nothing sends no patch, so a settled session says so after its events.
+ 			if (this.#eventSinceFlush) {
+ 				this.#eventSinceFlush = false;
+-				if (!next.isStreaming && !next.transcriptOwed && !this.#running) {
+-					this.#bridge.remote.notify("settled", this.#key);
+-				}
+ 			}
+ 		} catch (error) {
+ 			logger.warn("SessionPublisher failed to publish state", { key: this.#key, error: String(error) });

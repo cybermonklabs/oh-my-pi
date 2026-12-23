@@ -1,0 +1,29 @@
+diff --git a/packages/coding-agent/src/modes/controllers/omfg-controller.ts b/packages/coding-agent/src/modes/controllers/omfg-controller.ts
+index fd9e2c1e85..31df65048f 100644
+--- a/packages/coding-agent/src/modes/controllers/omfg-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/omfg-controller.ts
+@@ -4,7 +4,7 @@ import { invalidate as invalidateCapabilityCache } from "../../capability";
+ import type { Rule } from "../../capability/rule";
+ import omfgUserPrompt from "../../prompts/system/omfg-user.md" with { type: "text" };
+ import { TtsrToolInspector } from "../../session/ttsr-outputs";
+-import { deliverHistoryFailure, isHistoryGuardFailure } from "../../session/session-history-error";
++import { deliverHistoryFailure } from "../../session/session-history-error";
+ import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+ import { OmfgPanelComponent } from "@oh-my-pi/pi-tui/overlays/omfg-panel";
+ import type { InteractiveModeContext } from "../types";
+@@ -130,15 +130,6 @@ export class OmfgController {
+ 				});
+ 			}
+ 		} catch (error) {
+-			if (
+-				isHistoryGuardFailure(error) &&
+-				(!this.#isActiveRequest(request) || request.abortController.signal.aborted)
+-			) {
+-				deliverHistoryFailure(error, () => {
+-					this.ctx.showError(error.message);
+-					return true;
+-				});
+-			}
+ 			if (!this.#isActiveRequest(request)) {
+ 				return;
+ 			}

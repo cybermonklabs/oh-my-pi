@@ -1,0 +1,17 @@
+diff --git a/packages/coding-agent/src/session/session-history-error.ts b/packages/coding-agent/src/session/session-history-error.ts
+index 1a863bf58c..17d5516c64 100644
+--- a/packages/coding-agent/src/session/session-history-error.ts
++++ b/packages/coding-agent/src/session/session-history-error.ts
+@@ -163,10 +163,9 @@ export async function answerHistoryFenceAsync<T>(
+ 	const probe = typeof owner === "object" ? owner : undefined;
+ 	if (probe) fenceWaiterProbes.set(fence, [...(fenceWaiterProbes.get(fence) ?? []), probe]);
+ 	try {
+-		const value = await answer();
+-		answeredFences.add(fence);
+-		return value;
++		return await answer();
+ 	} finally {
++		answeredFences.add(fence);
+ 		settlePending(fence, running);
+ 		if (probe) {
+ 			const probes = fenceWaiterProbes.get(fence) ?? [];

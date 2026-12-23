@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-maintenance.ts b/packages/coding-agent/src/session/session-maintenance.ts
+index 9df4b5ce3a..f9acc7dafa 100644
+--- a/packages/coding-agent/src/session/session-maintenance.ts
++++ b/packages/coding-agent/src/session/session-maintenance.ts
+@@ -7192,7 +7192,7 @@ export class SessionMaintenance {
+ 					: reason === "incomplete"
+ 						? `Incomplete response recovery failed: ${errorMessage}`
+ 						: `Auto-compaction failed: ${errorMessage}`;
+-			if (isHistoryGuardFailure(error)) {
++			if (isHistoryGuardFailure(error) && !autoCompactionSignal.aborted) {
+ 				// The pass's caller reports the error it rethrows, so the end event does not show it as well.
+ 				if (!passEnded) {
+ 					await this.#emitLifecycleEvent(

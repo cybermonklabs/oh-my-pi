@@ -1,0 +1,18 @@
+diff --git a/packages/coding-agent/src/thread/remote-agent-session.ts b/packages/coding-agent/src/thread/remote-agent-session.ts
+index 69fa899a04..e641689c04 100644
+--- a/packages/coding-agent/src/thread/remote-agent-session.ts
++++ b/packages/coding-agent/src/thread/remote-agent-session.ts
+@@ -1091,12 +1091,7 @@ export class RemoteAgentSession implements AgentViewSession {
+ 	 */
+ 	writeOwedTranscript(): Promise<void> {
+ 		if (this.#homeDispose) return Promise.resolve();
+-		const timeoutMs = owedTranscriptWriteTimeoutMs;
+-		return withTimeout(
+-			this.#command("writeOwedTranscript"),
+-			timeoutMs,
+-			`Subagent worker ${this.home} did not write what the session owes within ${timeoutMs}ms`,
+-		);
++		return this.#command("writeOwedTranscript");
+ 	}
+ 
+ 	/**

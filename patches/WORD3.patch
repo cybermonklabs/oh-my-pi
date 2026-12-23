@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 181cf1b19f..566fca174b 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -2938,7 +2938,8 @@ export class SessionManager {
+ 		const unsaved =
+ 			this.#persist &&
+ 			this.#sessionFile !== undefined &&
+-			((this.#changeOwed && !this.#owesLoadRewriteOnly()) || !this.#entriesStored()) &&
++			this.#changeOwed &&
++			!this.#owesLoadRewriteOnly() &&
+ 			this.#shouldHaveSessionFile();
+ 		if (unsaved === this.#unsaved || (!unsaved && !acknowledged)) return;
+ 		this.#unsaved = unsaved;

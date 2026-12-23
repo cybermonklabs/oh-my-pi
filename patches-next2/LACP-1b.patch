@@ -1,0 +1,21 @@
+diff --git a/packages/coding-agent/src/modes/acp/acp-agent.ts b/packages/coding-agent/src/modes/acp/acp-agent.ts
+index 5a3e11569a..321d11043b 100644
+--- a/packages/coding-agent/src/modes/acp/acp-agent.ts
++++ b/packages/coding-agent/src/modes/acp/acp-agent.ts
+@@ -1744,6 +1744,7 @@ export class AcpAgent implements Agent {
+ 				acpSessionId: record.protocolSessionId,
+ 				error,
+ 			});
++			this.#reportGuardFailure(record, "ACP cancellation", error);
+ 			await this.#closeManagedSession(record.protocolSessionId, record);
+ 		} finally {
+ 			clearTimeout(timer);
+@@ -1793,7 +1794,7 @@ export class AcpAgent implements Agent {
+ 		try {
+ 			await Promise.race([this.#abortForCancel(record), timeout]);
+ 		} catch (error) {
+-			// The abort reports its guard failure itself; the barrier's waiters (a queued prompt) learn that the session closes.
++			this.#reportGuardFailure(record, "ACP cancellation", error);
+ 			if (isHistoryGuardFailure(error)) throw RequestError.resourceNotFound(record.protocolSessionId);
+ 			throw error;
+ 		} finally {

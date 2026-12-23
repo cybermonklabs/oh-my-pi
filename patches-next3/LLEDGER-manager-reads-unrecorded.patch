@@ -1,0 +1,223 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 06e2086d6a..2aa1b224f7 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6779,12 +6779,7 @@ export class SessionManager {
+ 	 * index of a session read from its newest compaction on is fenced at the cut ({@link #pathFence}).
+ 	 */
+ 	#reindexEntries(): void {
+-		try {
+-			this.#index.rebuild(this.#entries, this.#history ? this.#pathFence : undefined);
+-		} catch (error) {
+-			this.#recordEscapingHistoryFailure(error);
+-			throw error;
+-		}
++		this.#index.rebuild(this.#entries, this.#history ? this.#pathFence : undefined);
+ 		this.#coldCutStale = true;
+ 	}
+ 
+@@ -6821,22 +6816,6 @@ export class SessionManager {
+ 		if (this.#historyFailuresOwnerEnded) this.#historyFailures.flushSettled(true);
+ 	}
+ 
+-	/** A {@link SessionHistoryNotLoadedError} for `operation` a read of the stored history throws, recorded first. */
+-	#historyNotLoaded(operation: string): SessionHistoryNotLoadedError {
+-		const error = new SessionHistoryNotLoadedError(operation);
+-		this.#recordHistoryFailure("a read of the stored history", error);
+-		return error;
+-	}
+-
+-	/**
+-	 * Records `error` when it is a guard failure leaving this manager that code it ran threw (a reducer, the resume
+-	 * record's build, the entry index), not the manager itself; one already recorded keeps its first label.
+-	 */
+-	#recordEscapingHistoryFailure(error: unknown): void {
+-		if (isHistoryGuardFailure(error))
+-			this.#recordHistoryFailure("a read the session's reducers or records refused", error);
+-	}
+-
+ 	/**
+ 	 * A {@link SessionHistoryNotLoadedError} for `operation` that a reader outside this manager meets where the entries
+ 	 * this manager holds cannot answer it (the held branch stops at the cut), recorded as one the manager throws is: one
+@@ -10623,12 +10602,7 @@ export class SessionManager {
+ 			const byId = new Map(entries.map(entry => [entry.id, entry]));
+ 			const leafId = this.#index.leafId();
+ 			const leaf = leafId === null ? undefined : byId.get(leafId);
+-			try {
+-				return fullReadSessionReducer(reducer, entries, leaf ? branchPath(leaf, byId) : [], now, query);
+-			} catch (error) {
+-				this.#recordEscapingHistoryFailure(error);
+-				throw error;
+-			}
++			return fullReadSessionReducer(reducer, entries, leaf ? branchPath(leaf, byId) : [], now, query);
+ 		}
+ 		// Stored states match the stored prefix, not the live values a masked write leaves in memory. Never jump to a
+ 		// compaction appended here: a partial manager keeps its loaded cut, and a whole manager folds from init().
+@@ -10655,7 +10629,6 @@ export class SessionManager {
+ 			);
+ 		} catch (error) {
+ 			if (this.#history && error instanceof SessionHistoryNotLoadedError) this.#fence(error.message, error);
+-			this.#recordEscapingHistoryFailure(error);
+ 			throw error;
+ 		}
+ 	}
+@@ -10681,22 +10654,6 @@ export class SessionManager {
+ 		now = Date.now(),
+ 		cache?: SessionReducerWindowCache,
+ 		operation = "memory",
+-	): Promise<Answer> {
+-		try {
+-			return await this.#readReducerWindow(reducer, query, planOf, now, cache, operation);
+-		} catch (error) {
+-			this.#recordEscapingHistoryFailure(error);
+-			throw error;
+-		}
+-	}
+-
+-	async #readReducerWindow<State, Answer, Query>(
+-		reducer: SessionReducer<State, Answer, Query>,
+-		query: Query,
+-		planOf: (state: State, query: Query) => SessionReducerWindowPlan,
+-		now: number,
+-		cache: SessionReducerWindowCache | undefined,
+-		operation: string,
+ 	): Promise<Answer> {
+ 		const history = this.#history;
+ 		if (!history) return this.readReducer(reducer, query, now);
+@@ -10834,9 +10791,10 @@ export class SessionManager {
+ 			try {
+ 				bytes = await readRange!.call(this.#storage, history.file, range.start, range.bytes);
+ 			} catch (error) {
+-				throw this.#historyNotLoaded(`read a ${operation} range (${toError(error).message})`);
++				throw new SessionHistoryNotLoadedError(`read a ${operation} range (${toError(error).message})`);
+ 			}
+-			if (!current()) throw this.#historyNotLoaded(`finish a ${operation} range after its snapshot changed`);
++			if (!current())
++				throw new SessionHistoryNotLoadedError(`finish a ${operation} range after its snapshot changed`);
+ 			if (bytes.byteLength !== range.bytes) {
+ 				return fallback("short stored range read");
+ 			}
+@@ -10947,7 +10905,7 @@ export class SessionManager {
+ 							asked.order !== stream!.order ||
+ 							asked.count !== stream!.count
+ 						) {
+-							throw this.#historyNotLoaded(`read a ${operation} stream the plan did not name`);
++							throw new SessionHistoryNotLoadedError(`read a ${operation} stream the plan did not name`);
+ 						}
+ 						return streamed;
+ 					}),
+@@ -11016,7 +10974,9 @@ export class SessionManager {
+ 		held: SessionReducerWindowCache["stream"],
+ 	): Promise<{ entries: SessionEntry[]; stored: SessionReducerWindowCache["stream"] }> {
+ 		if (!this.#storage.readChunks) {
+-			throw this.#historyNotLoaded(`stream a ${operation} range (the storage reads no chunks from an offset)`);
++			throw new SessionHistoryNotLoadedError(
++				`stream a ${operation} range (the storage reads no chunks from an offset)`,
++			);
+ 		}
+ 		const counts = SessionManager.reducerStreams;
+ 		const journal = this.#journalProvenance;
+@@ -11253,9 +11213,9 @@ export class SessionManager {
+ 				},
+ 			);
+ 		} catch (error) {
+-			throw this.#historyNotLoaded(`stream a ${operation} range (${toError(error).message})`);
++			throw new SessionHistoryNotLoadedError(`stream a ${operation} range (${toError(error).message})`);
+ 		}
+-		if (!current()) throw this.#historyNotLoaded(`finish a ${operation} stream after its snapshot changed`);
++		if (!current()) throw new SessionHistoryNotLoadedError(`finish a ${operation} stream after its snapshot changed`);
+ 		if (mismatch !== undefined) refuse(mismatch);
+ 		if (malformed > 0 || !whole.read) refuse("a malformed, shifted or short stored line");
+ 		if (stream.proof === undefined || stream.proof.end !== cutOffset)
+@@ -11313,7 +11273,7 @@ export class SessionManager {
+ 					},
+ 				);
+ 			} catch (error) {
+-				throw this.#historyNotLoaded(`stream a ${operation} range (${toError(error).message})`);
++				throw new SessionHistoryNotLoadedError(`stream a ${operation} range (${toError(error).message})`);
+ 			}
+ 			if (shifted > 0 || !rangeRead.read || found === undefined) {
+ 				return refuse("a patched line, or a record of it, that changed since the stream read it");
+@@ -11350,7 +11310,7 @@ export class SessionManager {
+ 			kept[at] = stream.keep(entry, stream.order + at);
+ 			heldBytes -= line.bytes;
+ 		}
+-		if (!current()) throw this.#historyNotLoaded(`finish a ${operation} stream after its snapshot changed`);
++		if (!current()) throw new SessionHistoryNotLoadedError(`finish a ${operation} stream after its snapshot changed`);
+ 		return kept;
+ 	}
+ 
+@@ -11387,22 +11347,6 @@ export class SessionManager {
+ 		now: number,
+ 		refusal: SessionHistoryNotLoadedError,
+ 		operation: string,
+-	): Promise<Answer> {
+-		try {
+-			return await this.#readReducerBranchFallback(reducer, query, snapshot, now, refusal, operation);
+-		} catch (error) {
+-			this.#recordEscapingHistoryFailure(error);
+-			throw error;
+-		}
+-	}
+-
+-	async #readReducerBranchFallback<State, Answer, Query>(
+-		reducer: SessionReducer<State, Answer, Query>,
+-		query: Query,
+-		snapshot: SessionReducerBranchSnapshot,
+-		now: number,
+-		refusal: SessionHistoryNotLoadedError,
+-		operation: string,
+ 	): Promise<Answer> {
+ 		if (!refusal.pastBound) throw refusal;
+ 		const history = snapshot.history;
+@@ -11412,7 +11356,7 @@ export class SessionManager {
+ 			snapshot.wholeRevision === snapshot.provenance.wholeRevision &&
+ 			snapshot.provenance.activeWholeWrites === 0;
+ 		if (!current()) {
+-			throw this.#historyNotLoaded(`read a ${operation} transcript after its snapshot changed`);
++			throw new SessionHistoryNotLoadedError(`read a ${operation} transcript after its snapshot changed`);
+ 		}
+ 		if (!history) {
+ 			return answerHistoryFence(refusal, () =>
+@@ -11483,7 +11427,7 @@ export class SessionManager {
+ 		const entries: SessionEntry[] = [];
+ 		let headerId: string | undefined;
+ 		if (currentSnapshot && !currentSnapshot()) {
+-			throw this.#historyNotLoaded(`read a ${operation} transcript after its snapshot changed`);
++			throw new SessionHistoryNotLoadedError(`read a ${operation} transcript after its snapshot changed`);
+ 		}
+ 		try {
+ 			await visitEntriesFromFileStream(
+@@ -11501,7 +11445,7 @@ export class SessionManager {
+ 				},
+ 			);
+ 		} catch (error) {
+-			throw this.#historyNotLoaded(`read a ${operation} transcript (${toError(error).message})`);
++			throw new SessionHistoryNotLoadedError(`read a ${operation} transcript (${toError(error).message})`);
+ 		}
+ 		if (
+ 			(currentSnapshot
+@@ -11511,7 +11455,7 @@ export class SessionManager {
+ 					this.#index.branchView(false) !== branch) ||
+ 			headerId !== history.sessionId
+ 		) {
+-			throw this.#historyNotLoaded(`read a ${operation} transcript after its snapshot changed`);
++			throw new SessionHistoryNotLoadedError(`read a ${operation} transcript after its snapshot changed`);
+ 		}
+ 		entries.push(...tail);
+ 		applyToolResultPrunes(entries);
+@@ -12411,13 +12355,7 @@ export class SessionManager {
+ 			fromExtension: options.fromExtension,
+ 			preserveData: options.preserveData,
+ 		};
+-		let resume: ResumeRecord | undefined;
+-		try {
+-			resume = this.#resumeRecordFor(entry);
+-		} catch (error) {
+-			this.#recordEscapingHistoryFailure(error);
+-			throw error;
+-		}
++		const resume = this.#resumeRecordFor(entry);
+ 		if (resume) holdResumeRecord(entry, resume);
+ 		this.#recordEntry(entry);
+ 		return entry.id;

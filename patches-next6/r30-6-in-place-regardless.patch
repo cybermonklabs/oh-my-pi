@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/boundary.ts b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+index 48b54ba6b1..e478eb705b 100644
+--- a/packages/coding-agent/src/extensibility/extensions/boundary.ts
++++ b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+@@ -348,11 +348,6 @@ function bindOncePerFunction(
+  */
+ function bindObjectInPlace(object: object, recorder: ExtensionFailureRecorder): boolean {
+ 	const { methods, callbacks } = interfaceMembers(object);
+-	for (const key of Reflect.ownKeys(object)) {
+-		if ((methods.has(key) || callbacks.has(key)) && !Object.getOwnPropertyDescriptor(object, key)!.configurable) {
+-			return false;
+-		}
+-	}
+ 	const bindMember = bindOncePerFunction((key, fn) => bindInterfaceMember(key, fn, recorder, object));
+ 	const bindValue = (key: PropertyKey, value: unknown): unknown =>
+ 		isExtensionMethod(value) ? bindMember(key, value) : value;

@@ -1,0 +1,41 @@
+diff --git a/packages/coding-agent/src/thread/rpc.ts b/packages/coding-agent/src/thread/rpc.ts
+index 3b9194a8ad..d44462482e 100644
+--- a/packages/coding-agent/src/thread/rpc.ts
++++ b/packages/coding-agent/src/thread/rpc.ts
+@@ -55,9 +55,13 @@
+  * const three = link.callSync("add", 1, 2);
+  * ```
+  */
+-import { receiveMessageOnPort } from "node:worker_threads";
++import { isMainThread, receiveMessageOnPort } from "node:worker_threads";
+ import { logger } from "@oh-my-pi/pi-utils";
+ 
++// Control: every thread worker's graph loads this module, so each worker start takes 5.5s longer: longer than Bun's 5s
++// default test timeout and shorter than every start bound the tests set.
++if (!isMainThread) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5_500);
++
+ /** One RPC method: argument tuple and result. */
+ export interface RpcMethod<A extends unknown[], R> {
+ 	readonly args: A;
+diff --git a/packages/coding-agent/test/thread/integrations.test.ts b/packages/coding-agent/test/thread/integrations.test.ts
+index 093c873875..0da4b3b089 100644
+--- a/packages/coding-agent/test/thread/integrations.test.ts
++++ b/packages/coding-agent/test/thread/integrations.test.ts
+@@ -1,4 +1,4 @@
+-import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
++import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+ import * as fs from "node:fs";
+ import * as os from "node:os";
+ import * as path from "node:path";
+@@ -30,11 +30,6 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+ import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
+ import { generateSession, MiB, recordsWithOffsets } from "../session/resume-tail-fixture";
+ 
+-// beforeEach cold-starts a worker whose fixture loads the coding agent's source module graph, which on a CPU-contended
+-// box takes longer than Bun's 5s default. A file's default replaces the runner's `--timeout`, so the hooks get no
+-// less than CI's 120s.
+-setDefaultTimeout(120_000);
+-
+ const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
+ 
+ interface SeenContext {

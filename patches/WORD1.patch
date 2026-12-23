@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/thread/session-publisher.ts b/packages/coding-agent/src/thread/session-publisher.ts
+index 9e081578df..31bd66e287 100644
+--- a/packages/coding-agent/src/thread/session-publisher.ts
++++ b/packages/coding-agent/src/thread/session-publisher.ts
+@@ -224,10 +224,7 @@ export class SessionPublisher {
+ 		const jobs = session.asyncJobManager;
+ 		const manager = session.sessionManager;
+ 		// Through the close too: the close writes what the session owes, and how that ends sets the word last.
+-		const unsubscribeUnsaved = manager.onUnsavedChange(unsaved =>
+-			Atomics.store(this.#unsavedChange, 0, unsaved ? 1 : 0),
+-		);
+-		Atomics.store(this.#unsavedChange, 0, manager.holdsUnsavedChange() ? 1 : 0);
++		const unsubscribeUnsaved = manager.onUnsavedChange(() => {});
+ 		session.disposeSettled.then(unsubscribeUnsaved, unsubscribeUnsaved);
+ 		bridge.remote.notify("opened", {
+ 			key: this.#key,

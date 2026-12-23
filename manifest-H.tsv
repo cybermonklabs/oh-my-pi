@@ -1,0 +1,10 @@
+VIS1a	/legion/scratch/tmp/controls/patches/VIS1a.patch	test/compaction-speculation.test.ts	decides from the cut, reading no history, that a reasoning boundary before it rules out remote compaction
+BOUND1	/legion/scratch/tmp/controls/patches/VIS1a.patch	test/session/session-reducers-bounds.test.ts	are kept by the record, so a read from it answers a boundary recorded before the cut
+VIS1b	/legion/scratch/tmp/controls/patches/VIS1b.patch	test/compaction-speculation.test.ts	reads the history once where the (pass.s|dispatch) check meets the fence
+ROUTE1	/legion/scratch/tmp/controls/patches/ROUTE1.patch	test/session/resume-record-compaction-reads.test.ts	weighs a route that cannot replay the newest compaction \(walk\)
+ROUTE2	/legion/scratch/tmp/controls/patches/ROUTE2.patch	test/session/resume-record-compaction-reads.test.ts	reads the history once before it serves a fallback route that cannot replay the newest compaction
+ROUTE3	/legion/scratch/tmp/controls/patches/ROUTE3.patch	test/session/resume-record-compaction-reads.test.ts	weighs a route that cannot replay the newest compaction \(rate-limit check\)
+CAPTURE1	/legion/scratch/tmp/controls/patches/CAPTURE1.patch	test/session/request-capture-header-write.test.ts	holds the session unsaved until its header rewrite lands
+IMG1	/legion/scratch/tmp/controls/patches/IMG1.patch	test/session/resume-record-compaction-reads.test.ts	weighs a route that cannot replay the newest compaction \(image attachment\)
+IMG2	/legion/scratch/tmp/controls/patches/IMG2.patch	test/session/resume-record-compaction-reads.test.ts	weighs a route that cannot replay the newest compaction \(image mention\)
+LOOP1	/legion/scratch/tmp/controls/patches/LOOP1.patch	test/session/resume-record-compaction-reads.test.ts	reads the history of the session a switch opened during a route choice

@@ -1,0 +1,40 @@
+diff --git a/packages/coding-agent/src/registry/persisted-agents.ts b/packages/coding-agent/src/registry/persisted-agents.ts
+index e022a05d14..7122c55ee2 100644
+--- a/packages/coding-agent/src/registry/persisted-agents.ts
++++ b/packages/coding-agent/src/registry/persisted-agents.ts
+@@ -1528,7 +1528,7 @@ async function registerPersistedSubagentsFromDir(
+ 		}
+ 		if (!shouldContinue()) return;
+ 		const sessionFile = path.join(dir, name);
+-		const entryLiveness = storedJournalLiveness(sessionFile, storage);
++		const entryLiveness = sessionJournalLiveness(sessionFile);
+ 		if (entryLiveness !== "free") {
+ 			await takeLiveJournal(name, sessionFile, entryLiveness);
+ 			continue;
+@@ -1557,7 +1557,7 @@ async function registerPersistedSubagentsFromDir(
+ 				// The metadata read yields, and a session can take this journal
+ 				// while it does: register on a free answer with nothing awaited
+ 				// in between, as for a subagent transcript below.
+-				const advisorLiveness = storedJournalLiveness(sessionFile, storage);
++				const advisorLiveness = sessionJournalLiveness(sessionFile);
+ 				if (advisorLiveness !== "free") {
+ 					await takeLiveJournal(name, sessionFile, advisorLiveness);
+ 					continue;
+@@ -1645,7 +1645,7 @@ async function registerPersistedSubagentsFromDir(
+ 		// one latches the ref it finds, the other goes on to register a new
+ 		// one — so ask again here, and decide on a free answer before anything
+ 		// else can run.
+-		const liveness = storedJournalLiveness(sessionFile, storage);
++		const liveness = sessionJournalLiveness(sessionFile);
+ 		if (liveness !== "free") {
+ 			await takeLiveJournal(name, sessionFile, liveness);
+ 			continue;
+@@ -1715,7 +1715,7 @@ async function registerPersistedSubagentsFromDir(
+ 			// latch it, so later scans keep it instead of replacing it. Ask
+ 			// again, as late as anything is derived from the answer, and
+ 			// register on a free answer with nothing awaited in between.
+-			const registerLiveness = storedJournalLiveness(sessionFile, storage);
++			const registerLiveness = sessionJournalLiveness(sessionFile);
+ 			if (registerLiveness !== "free") {
+ 				await takeLiveJournal(name, sessionFile, registerLiveness);
+ 				continue;

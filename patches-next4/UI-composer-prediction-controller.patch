@@ -1,0 +1,30 @@
+diff --git a/packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts b/packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts
+index 9b2af6f9ae..11d26e42d4 100644
+--- a/packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/composer-prediction-controller.ts
+@@ -5,7 +5,6 @@ import { logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+ import composerPredictionPrompt from "../../prompts/system/composer-prediction-user.md" with { type: "text" };
+ import type { AgentViewSession } from "../../session/agent-session-handle";
+ import { isAdvisorCard } from "../../session/queued-messages";
+-import { deliverHistoryFailure, isHistoryGuardFailure } from "../../session/session-history-error";
+ import { cfgComposerPredictionAlternatives, cfgComposerPredictions } from "../settings";
+ import type { InteractiveModeContext } from "../types";
+ import {
+@@ -254,15 +253,8 @@ export class ComposerPredictionController {
+ 			outcome = this.#offer(source, abort, choices);
+ 			if (outcome === "offered") offered = choices?.length;
+ 		} catch (error) {
+-			if (isHistoryGuardFailure(error)) {
+-				outcome = "error";
+-				deliverHistoryFailure(error, () => {
+-					return this.#ctx.showError(`Composer prediction failed: ${error.message}`) !== false;
+-				});
+-			} else {
+-				outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
+-				if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
+-			}
++			outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
++			if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
+ 		} finally {
+ 			if (this.#abort === abort) this.#abort = undefined;
+ 		}

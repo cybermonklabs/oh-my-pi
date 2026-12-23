@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-transcript-tree.ts b/packages/coding-agent/src/session/session-transcript-tree.ts
+index 45a73de484..f6e09067fe 100644
+--- a/packages/coding-agent/src/session/session-transcript-tree.ts
++++ b/packages/coding-agent/src/session/session-transcript-tree.ts
+@@ -204,7 +204,7 @@ async function copyTranscriptPass(
+ 	const open = (): SessionStorageWriter =>
+ 		storage.openWriter(to, {
+ 			flags: "w",
+-			expected: namesFiles(storage) ? () => file : undefined,
++			expected: () => file,
+ 			onAppended: next => {
+ 				file = next;
+ 			},

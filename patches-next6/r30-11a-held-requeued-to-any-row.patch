@@ -1,0 +1,22 @@
+diff --git a/packages/coding-agent/src/async/job-manager.ts b/packages/coding-agent/src/async/job-manager.ts
+index 7e22eac641..a4b6917579 100644
+--- a/packages/coding-agent/src/async/job-manager.ts
++++ b/packages/coding-agent/src/async/job-manager.ts
+@@ -1602,8 +1602,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
+ 					delivery.text,
+ 					current !== undefined && current === row ? current : this.#reconstructEvictedJob(delivery),
+ 				);
++				held = taken === "suppressed" && !this.#suppressedDeliveries.has(delivery.jobId);
+ 				if (this.#jobs.get(delivery.jobId) === row) {
+-					held = taken === "suppressed" && !this.#suppressedDeliveries.has(delivery.jobId);
+ 					delivered = !held;
+ 					// A foreground snapshot may have consumed this result while the
+ 					// sink receipt was parked. The receipt has now settled, so the
+@@ -1638,7 +1638,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
+ 			if (
+ 				held &&
+ 				!this.#disposed &&
+-				row !== undefined &&
+ 				!this.#watchedJobs.has(delivery.jobId) &&
+ 				!this.#consumedJobResults.has(delivery.jobId)
+ 			) {

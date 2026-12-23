@@ -1,0 +1,25 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/boundary.ts b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+index be9a3459e6..17dce5d9db 100644
+--- a/packages/coding-agent/src/extensibility/extensions/boundary.ts
++++ b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+@@ -384,13 +384,16 @@ function bindObjectInPlace(object: object, recorder: ExtensionFailureRecorder):
+ 					enumerable,
+ 					configurable: true,
+ 				});
+-			} else if (methods.has(key) || callbacks.has(key)) {
+-				defineSlot(key, descriptor.value, enumerable, callbacks.has(key));
++			} else if ((methods.has(key) || callbacks.has(key)) && isExtensionMethod(descriptor.value)) {
++				Object.defineProperty(object, key, {
++					value: bindValue(key, descriptor.value),
++					writable: true,
++					enumerable,
++					configurable: true,
++				});
+ 			}
+ 		}
+ 	}
+-	for (const key of methods) if (!seen.has(key)) defineSlot(key, undefined, false, false);
+-	for (const key of callbacks) if (!seen.has(key)) defineSlot(key, undefined, false, true);
+ 	return true;
+ }
+ 

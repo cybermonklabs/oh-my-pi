@@ -1,8 +1,8 @@
 diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
-index 8599aaa610..d4b3c4616a 100644
+index 06bcb38593..3367cf209b 100644
 --- a/packages/coding-agent/src/session/session-manager.ts
 +++ b/packages/coding-agent/src/session/session-manager.ts
-@@ -3744,7 +3744,6 @@ export class SessionManager {
+@@ -3778,7 +3778,6 @@ export class SessionManager {
  	 * ({@link #frontierMatchingSessionFile}). Returns whether it was taken.
  	 */
  	#adopt(next: ExpectedFile, how: AdoptHow, holds: number | undefined): boolean {

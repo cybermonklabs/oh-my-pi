@@ -1,0 +1,42 @@
+diff --git a/packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts b/packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts
+index 25f854becc..de31f76075 100644
+--- a/packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/cleanse-command-controller.ts
+@@ -10,7 +10,7 @@ import type { CleanseCheckerDescriptor } from "../../cleanse/checkers";
+ import type { CleanseTargetChoice } from "@oh-my-pi/pi-tui/apps/cleanse-picker";
+ import { CleansePanelComponent } from "@oh-my-pi/pi-tui/overlays/cleanse-panel";
+ import type { InteractiveModeContext } from "../types";
+-import { deliverHistoryFailure, isHistoryGuardFailure } from "../../session/session-history-error";
++import { deliverHistoryFailure } from "../../session/session-history-error";
+ 
+ interface CleanseRun {
+ 	panel: CleansePanelComponent;
+@@ -100,10 +100,8 @@ export class CleanseCommandController {
+ 					board: run.panel,
+ 					print: text => run.panel.log(text),
+ 					printError: (text, cause) => {
+-						if (this.#active !== run && cause === undefined) return;
+ 						deliverHistoryFailure(cause, () => {
+-							if (this.#active === run) run.panel.logError(text);
+-							else this.ctx.showError(text);
++							run.panel.logError(text);
+ 							return true;
+ 						});
+ 					},
+@@ -117,15 +115,7 @@ export class CleanseCommandController {
+ 			// A picker-level cancel settles without any output worth keeping.
+ 			if (result.status === "cancelled" && result.report.checks.length === 0) this.#close(run);
+ 		} catch (error) {
+-			if (this.#active !== run) {
+-				if (isHistoryGuardFailure(error)) {
+-					deliverHistoryFailure(error, () => {
+-						this.ctx.showError(error.message);
+-						return true;
+-					});
+-				}
+-				return;
+-			}
++			if (this.#active !== run) return;
+ 			deliverHistoryFailure(error, () => {
+ 				run.panel.markError(error instanceof Error ? error.message : String(error));
+ 				return true;

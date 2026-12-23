@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-goal.ts b/packages/coding-agent/src/modes/rpc/rpc-goal.ts
+index 619f18da05..fab0e95542 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-goal.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-goal.ts
+@@ -482,9 +482,6 @@ export class RpcGoalController {
+ 	/** Logs a controller failure; a history-guard failure also reaches the RPC client as an error notice. */
+ 	#reportError(error: unknown): void {
+ 		reportControllerError(error);
+-		if (isHistoryGuardFailure(error)) {
+-			this.#session.emitNotice("error", `RPC goal controller failed: ${error.message}`, "goal", error);
+-		}
+ 	}
+ }
+ 

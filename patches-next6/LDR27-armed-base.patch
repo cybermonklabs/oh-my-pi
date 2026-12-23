@@ -1,0 +1,67 @@
+diff --git a/packages/coding-agent/src/session/session-maintenance.ts b/packages/coding-agent/src/session/session-maintenance.ts
+index b7eba8d9ce..1dc82bd182 100644
+--- a/packages/coding-agent/src/session/session-maintenance.ts
++++ b/packages/coding-agent/src/session/session-maintenance.ts
+@@ -3331,9 +3331,7 @@ export class SessionMaintenance {
+ 						: undefined),
+ 			});
+ 		} catch (error) {
+-			// With the history loaded, a fence is a defect of the read, not a decision left to a later check.
+-			if (error instanceof SessionHistoryNotLoadedError && !this.#host.sessionManager.isHistoryLoaded())
+-				return error;
++			if (error instanceof SessionHistoryNotLoadedError) return error;
+ 			throw error;
+ 		}
+ 		const branchCurrentTokens = this.#projectCurrentBranchContextTokens(branch);
+@@ -3441,35 +3439,27 @@ export class SessionMaintenance {
+ 		this.#armedClaimAbortController?.abort();
+ 		const controller = new AbortController();
+ 		this.#armedClaimAbortController = controller;
+-		let pass: FencePass | undefined;
++		const pass = this.#armedChecks.read(owner);
+ 		try {
+-			for (;;) {
+-				pass = this.#armedChecks.read(owner, pass);
++			try {
+ 				await manager.loadHistory(ARMED_SPECULATION_CHECK);
+-				if (
+-					controller.signal.aborted ||
+-					this.#host.sessionManager !== manager ||
+-					manager.getSessionId() !== sessionId
+-				) {
+-					// The pass applies nothing, as a full open's aborted pass would not.
+-					pass.answer();
+-					logger.debug("Armed speculative compaction dropped: the pass was aborted while it read the history", {
+-						method: armed.method,
+-						snapshotLeafId: armed.snapshotLeafId,
+-					});
+-					return "aborted";
+-				}
+-				const valid = this.#armedSpeculationValid(armed, settings, triggerContextTokens, pendingContextTokens);
+-				if (typeof valid === "boolean") {
+-					pass.answer();
+-					return valid ? armed : this.#discardArmedSpeculation(armed);
+-				}
++			} finally {
++				if (this.#armedClaimAbortController === controller) this.#armedClaimAbortController = undefined;
++			}
++			if (
++				controller.signal.aborted ||
++				this.#host.sessionManager !== manager ||
++				manager.getSessionId() !== sessionId
++			) {
++				pass.answer();
++				return "aborted";
+ 			}
++			const valid = this.#armedSpeculationValid(armed, settings, triggerContextTokens, pendingContextTokens);
++			pass.answer();
++			return valid === true ? armed : this.#discardArmedSpeculation(armed);
+ 		} catch (error) {
+-			pass?.fail(error);
++			pass.fail(error);
+ 			throw error;
+-		} finally {
+-			if (this.#armedClaimAbortController === controller) this.#armedClaimAbortController = undefined;
+ 		}
+ 	}
+ 

@@ -1,10 +1,12 @@
+diff --git a/packages/coding-agent/src/registry/agent-lifecycle.ts b/packages/coding-agent/src/registry/agent-lifecycle.ts
+index 04ecb4cef4..8311b8f9a4 100644
 --- a/packages/coding-agent/src/registry/agent-lifecycle.ts
 +++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
-@@ -1271,7 +1271,7 @@
+@@ -1444,7 +1444,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 	#onRegistryEvent(event: RegistryEvent): void {
  		// A park or a release marks the agent parked, killed or gone before it disposes its session, whose dispose still
  		// writes its transcript: that park or release ends the count once it is over.
- 		const park = this.#parks.get(event.ref.id);
--		const disposing = (park?.ref === event.ref && park.detached) || this.#releasing.has(event.ref);
+-		const disposing = this.#parks.get(event.ref)?.detached || this.#releasing.has(event.ref);
 +		const disposing = false;
  		if (
  			!disposing &&

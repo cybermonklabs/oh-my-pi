@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/modes/controllers/event-controller.ts b/packages/coding-agent/src/modes/controllers/event-controller.ts
+index d9ec534288..c709dcda86 100644
+--- a/packages/coding-agent/src/modes/controllers/event-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/event-controller.ts
+@@ -2964,7 +2964,6 @@ export class EventController {
+ 				}
+ 			});
+ 		} catch (error) {
+-			if (markHistoryFailureReported(error)) this.ctx.showError(error.message);
+ 			logger.warn("Ending the background-job wait failed", { error: String(error) });
+ 		}
+ 	}

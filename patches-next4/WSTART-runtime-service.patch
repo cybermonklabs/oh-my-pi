@@ -1,0 +1,32 @@
+diff --git a/packages/coding-agent/src/thread/rpc.ts b/packages/coding-agent/src/thread/rpc.ts
+index 3b9194a8ad..d44462482e 100644
+--- a/packages/coding-agent/src/thread/rpc.ts
++++ b/packages/coding-agent/src/thread/rpc.ts
+@@ -55,9 +55,13 @@
+  * const three = link.callSync("add", 1, 2);
+  * ```
+  */
+-import { receiveMessageOnPort } from "node:worker_threads";
++import { isMainThread, receiveMessageOnPort } from "node:worker_threads";
+ import { logger } from "@oh-my-pi/pi-utils";
+ 
++// Control: every thread worker's graph loads this module, so each worker start takes 5.5s longer: longer than Bun's 5s
++// default test timeout and shorter than every start bound the tests set.
++if (!isMainThread) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5_500);
++
+ /** One RPC method: argument tuple and result. */
+ export interface RpcMethod<A extends unknown[], R> {
+ 	readonly args: A;
+diff --git a/packages/coding-agent/test/thread/runtime-service.test.ts b/packages/coding-agent/test/thread/runtime-service.test.ts
+index 13e7641559..116d6d0701 100644
+--- a/packages/coding-agent/test/thread/runtime-service.test.ts
++++ b/packages/coding-agent/test/thread/runtime-service.test.ts
+@@ -462,7 +462,7 @@ describe("runtime thread services: async jobs", () => {
+ 
+ 		await probe("finish", id, "done");
+ 		await job.promise;
+-	}, 30_000);
++	});
+ 
+ 	it("dead-letters a dead worker's owned deliveries instead of calling its closed sink", async () => {
+ 		const manager = newManager();

@@ -1,0 +1,18 @@
+diff --git a/packages/coding-agent/src/compress/index.ts b/packages/coding-agent/src/compress/index.ts
+index 21d8c3aaee..2be2a506ca 100644
+--- a/packages/coding-agent/src/compress/index.ts
++++ b/packages/coding-agent/src/compress/index.ts
+@@ -192,10 +192,10 @@ async function compressFile(input: {
+ 		protocol,
+ 		agentId: `Compress${input.index + 1}-${nonce}`,
+ 	});
+-	// No host shows this session's notices: a guard failure one reports (its abort's among them) goes to stderr,
+-	// beside the file's outcome. The session's dispose drops the listener.
++	// No host shows this session's notices: an error one reports (its abort's guard failure among them) goes to
++	// stderr, beside the file's outcome. The session's dispose drops the listener.
+ 	session.subscribe(event => {
+-		if (event.type !== "notice" || event.level !== "error" || !isHistoryGuardFailure(event.cause)) return;
++		if (event.type !== "notice" || event.level !== "error") return;
+ 		deliverHistoryFailure(event.cause, () => {
+ 			console.error(`  ${shortenPath(target)}: ${sanitizeText(event.message)}`);
+ 			return true;

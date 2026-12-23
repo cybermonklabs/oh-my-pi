@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index e5cb59b164..5bae93e095 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -9894,9 +9894,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	 */
+ 	async writeOwedTranscript(): Promise<void> {
+ 		await this.sessionManager.flush();
+-		if (!this.sessionManager.closeOwesRewrite()) return;
+-		await this.sessionManager.loadHistory(PARK_OWED_REWRITE_READ);
+-		await this.sessionManager.rewriteEntries();
++		if (!this.sessionManager.captureState().owedNothing) await this.sessionManager.rewriteEntries();
+ 	}
+ 
+ 	/**

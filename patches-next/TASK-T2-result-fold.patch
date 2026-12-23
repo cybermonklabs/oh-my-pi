@@ -1,0 +1,31 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index f56216dac4..676a4c7ba9 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -3130,16 +3130,6 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
+ 	} finally {
+ 		popLoopPhase();
+ 	}
+-	// A failure that ended the run fails it whatever the yield said; the result keeps the yield's output.
+-	const terminalError = monitor.terminalError();
+-	if (terminalError !== undefined) {
+-		finalized.exitCode = 1;
+-		if (!finalized.stderr.includes(terminalError)) {
+-			finalized.stderr = stderr.includes(terminalError)
+-				? stderr
+-				: [finalized.stderr, terminalError].filter(Boolean).join("\n");
+-		}
+-	}
+ 	rawOutput = finalized.rawOutput;
+ 	exitCode = finalized.exitCode;
+ 	stderr = finalized.stderr;
+@@ -3255,8 +3245,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
+ 		exitCode = 1;
+ 	}
+ 	const wasAborted =
+-		terminalError === undefined &&
+-		(runtimeLimitExceeded || Boolean(done.aborted) || abortedViaYield || (!hasYield && Boolean(signal?.aborted)));
++		runtimeLimitExceeded || Boolean(done.aborted) || abortedViaYield || (!hasYield && Boolean(signal?.aborted));
+ 	const finalAbortReason = wasAborted
+ 		? runtimeLimitExceeded
+ 			? monitor.resolveAbortReasonText()

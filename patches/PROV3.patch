@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index 8599aaa610..e282400e1b 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -4816,7 +4816,7 @@ export class SessionManager {
+ 			flags: "a",
+ 			// On a store that names its files, read under the writer's publish lock: the frontier check before it cannot
+ 			// see a file renamed over the path between that check and the append.
+-			expected: namesFiles(this.#storage) ? () => this.#expected.at(writerFile) : undefined,
++			expected: () => this.#expected.at(writerFile),
+ 			// The file the append left, measured under that lock: what it held, and the appended bytes.
+ 			onAppended: this.#expected.receiver(next => {
+ 				this.#adopt(next, "own", this.#heldRevision);

@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index 12417d4062..053e710198 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -2136,7 +2136,7 @@ export class ExtensionRunner {
+ 				return wrappedOriginal(installed) as typeof installed;
+ 			},
+ 		};
+-		const bound = overlay(ui, overrides);
++		const bound: ExtensionUIContext = Object.assign(Object.create(ui) as ExtensionUIContext, overrides);
+ 		// A host may offer these dialogs only once it learns what its client supports, so each is read when used.
+ 		Object.defineProperties(bound, {
+ 			askDialog: {

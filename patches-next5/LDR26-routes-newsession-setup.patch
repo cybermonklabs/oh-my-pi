@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index b54b6c6ff6..47924a570e 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -2060,9 +2060,7 @@ export class ExtensionRunner {
+ 	): Options | undefined {
+ 		const setup = options?.setup;
+ 		if (!setup) return options;
+-		const bound = bindExtensionFunction(setup, this.runtime);
+-		if (this.#readsManagerItself(owner)) return { ...options, setup: bound };
+-		return { ...options, setup: (sessionManager: SessionManager) => bound(sessionManager.extensionView()) };
++		return { ...options, setup: bindExtensionFunction(setup, this.runtime) };
+ 	}
+ 
+ 	/** `options` with the compaction callbacks an extension hands to core bound ({@link bindExtensionFunction}). */

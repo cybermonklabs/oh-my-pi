@@ -1,0 +1,32 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 32d1aac530..0417955364 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -3190,16 +3190,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
+ 	} finally {
+ 		popLoopPhase();
+ 	}
+-	// A history-guard failure fails the run whatever the yield said; the result keeps the yield's output.
+-	const guardFailure = monitor.publishGuardFailure();
+-	if (guardFailure !== undefined) {
+-		finalized.exitCode = 1;
+-		if (!finalized.stderr.includes(guardFailure)) {
+-			finalized.stderr = stderr.includes(guardFailure)
+-				? stderr
+-				: [finalized.stderr, guardFailure].filter(Boolean).join("\n");
+-		}
+-	}
++	monitor.publishGuardFailure();
+ 	rawOutput = finalized.rawOutput;
+ 	exitCode = finalized.exitCode;
+ 	stderr = finalized.stderr;
+@@ -3315,8 +3306,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
+ 		exitCode = 1;
+ 	}
+ 	const wasAborted =
+-		guardFailure === undefined &&
+-		(runtimeLimitExceeded || Boolean(done.aborted) || abortedViaYield || (!hasYield && Boolean(signal?.aborted)));
++		runtimeLimitExceeded || Boolean(done.aborted) || abortedViaYield || (!hasYield && Boolean(signal?.aborted));
+ 	const finalAbortReason = wasAborted
+ 		? runtimeLimitExceeded
+ 			? monitor.resolveAbortReasonText()

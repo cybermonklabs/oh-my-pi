@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding-agent/src/session/turn-recovery.ts
+index ee92cba4d3..e3d4b26673 100644
+--- a/packages/coding-agent/src/session/turn-recovery.ts
++++ b/packages/coding-agent/src/session/turn-recovery.ts
+@@ -3247,7 +3247,10 @@ export class TurnRecovery {
+ 	 * the fence's reason, and the router is asked again with a request built again.
+ 	 */
+ 	chooseRoute<T extends RouteCandidate>(build: (guard: HistoryGuard) => RouteRequest<T>): Promise<RouteAnswer<T>> {
+-		return this.#host.sessionManager.withHistoryAsync(guard => this.#host.modelRouter().choose(build(guard)));
++		return this.#host.sessionManager.withHistoryBeforeWrite(
++			() => undefined,
++			guard => this.#host.modelRouter().choose(build(guard)),
++		);
+ 	}
+ 
+ 	/**

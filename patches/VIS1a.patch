@@ -1,0 +1,10 @@
+--- a/packages/coding-agent/src/session/open-facts.ts
++++ b/packages/coding-agent/src/session/open-facts.ts
+@@ -330,7 +330,6 @@
+ 		planApproval: state.planApproval,
+ 		modelCandidates: state.modelCandidates,
+ 		messages: state.messages,
+-		responsesReasoningBoundaries: state.responsesReasoningBoundaries,
+ 		checkpoint: state.checkpoint,
+ 	}),
+ 	read: state => ({

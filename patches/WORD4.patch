@@ -1,0 +1,22 @@
+diff --git a/packages/coding-agent/src/thread/services/agents.ts b/packages/coding-agent/src/thread/services/agents.ts
+index e2681f4794..4c6bdfa604 100644
+--- a/packages/coding-agent/src/thread/services/agents.ts
++++ b/packages/coding-agent/src/thread/services/agents.ts
+@@ -412,12 +412,11 @@ export class MainSessionBridge {
+ 		this.#unsettled.clear();
+ 		const recordUnsaved = (): void => {
+ 			const failure = `Subagent worker ${threadId} ${UNSAVED_CHANGE_LOST}`;
+-			for (const { session: mirror, owner } of unsettled) {
+-				if (!owner || !mirror.holdsUnsavedChange) continue;
+-				const { registry: held, ref } = owner;
+-				if (held.get(ref.id) !== ref || (ref.session !== null && ref.session !== mirror)) continue;
+-				if (ref.parkError === failure) continue;
+-				held.setParkError(ref.id, failure, ref);
++			for (const { session: mirror } of unsettled) {
++				if (!mirror.holdsUnsavedChange || mirror.agentId === undefined) continue;
++				const ref = registry.get(mirror.agentId);
++				if (!ref || (ref.session !== null && ref.session !== mirror) || ref.parkError === failure) continue;
++				registry.setParkError(ref.id, failure, ref);
+ 				logger.error("Subagent worker exited with a change of its session not confirmed written", {
+ 					id: ref.id,
+ 					error: failure,

@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/compress/index.ts b/packages/coding-agent/src/compress/index.ts
+index 21d8c3aaee..7e0e012fc1 100644
+--- a/packages/coding-agent/src/compress/index.ts
++++ b/packages/coding-agent/src/compress/index.ts
+@@ -256,6 +256,7 @@ async function compressFile(input: {
+ 			error: error.message,
+ 		};
+ 		resultFailures.set(failed, error);
++		deliverHistoryFailure(error, () => true);
+ 		return failed;
+ 	} finally {
+ 		input.signal?.removeEventListener("abort", onAbort);

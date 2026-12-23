@@ -1,0 +1,64 @@
+diff --git a/packages/coding-agent/src/modes/print-mode.ts b/packages/coding-agent/src/modes/print-mode.ts
+index 466e457c6b..fc64cf4f95 100644
+--- a/packages/coding-agent/src/modes/print-mode.ts
++++ b/packages/coding-agent/src/modes/print-mode.ts
+@@ -150,38 +150,36 @@ const EVENT_JSON = { probeDepth: true } as const;
+  */
+ export class SerialStdout {
+ 	#tail: Promise<void> = Promise.resolve();
+-	/** The first write error. The chain itself never rejects: no handler waits on it before {@link drained}. */
+-	#failure: { error: unknown } | undefined;
+ 
+ 	/** Queues `text`; answers whether stdout wrote it: false for a write that fails or follows a failed one. */
+ 	writeLine(text: string): Promise<boolean> {
+ 		const written = Promise.withResolvers<boolean>();
+-		this.#tail = this.#tail.then(() => {
+-			if (this.#failure) {
+-				written.resolve(false);
+-				return;
+-			}
+-			const { promise, resolve } = Promise.withResolvers<void>();
+-			try {
+-				process.stdout.write(text, err => {
+-					if (err) this.#failure = { error: err };
+-					written.resolve(!err);
+-					resolve();
+-				});
+-			} catch (error) {
+-				this.#failure = { error };
++		this.#tail = this.#tail.then(
++			() => {
++				const { promise, resolve, reject } = Promise.withResolvers<void>();
++				try {
++					process.stdout.write(text, err => {
++						written.resolve(!err);
++						if (err) reject(err);
++						else resolve();
++					});
++				} catch (error) {
++					written.resolve(false);
++					throw error;
++				}
++				return promise;
++			},
++			(error: unknown) => {
+ 				written.resolve(false);
+-				return;
+-			}
+-			return promise;
+-		});
++				throw error;
++			},
++		);
+ 		return written.promise;
+ 	}
+ 
+ 	/** Settles once every line written so far has drained; rejects with the first write error. */
+-	async drained(): Promise<void> {
+-		await this.#tail;
+-		if (this.#failure) throw this.#failure.error;
++	drained(): Promise<void> {
++		return this.#tail;
+ 	}
+ }
+ 

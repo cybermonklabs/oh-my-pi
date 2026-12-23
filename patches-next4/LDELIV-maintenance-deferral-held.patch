@@ -1,0 +1,17 @@
+diff --git a/packages/coding-agent/src/session/session-maintenance.ts b/packages/coding-agent/src/session/session-maintenance.ts
+index 9baa2f5d23..c332a99283 100644
+--- a/packages/coding-agent/src/session/session-maintenance.ts
++++ b/packages/coding-agent/src/session/session-maintenance.ts
+@@ -785,11 +785,7 @@ function mayHoldArchive(message: CompactionSummaryMessage): boolean {
+ class DeferredFences {
+ 	#held: { fence: SessionHistoryNotLoadedError; release: () => void } | undefined;
+ 
+-	defer(fence: SessionHistoryNotLoadedError): void {
+-		const older = this.#held;
+-		this.#held = { fence, release: holdHistoryFence(fence) };
+-		if (older) answerHistoryFence(older.fence, older.release);
+-	}
++	defer(_fence: SessionHistoryNotLoadedError): void {}
+ 
+ 	/**
+ 	 * A pass starts its read of the history: it takes the held fence, whose answer is in flight until the pass settles.

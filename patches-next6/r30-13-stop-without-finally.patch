@@ -1,0 +1,16 @@
+diff --git a/packages/coding-agent/src/modes/interactive-mode.ts b/packages/coding-agent/src/modes/interactive-mode.ts
+index e4a6c7af30..0516aa9830 100644
+--- a/packages/coding-agent/src/modes/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive-mode.ts
+@@ -8569,7 +8569,10 @@ export class InteractiveMode implements InteractiveModeContext {
+ 			this.#disposeImageBlobWriter?.();
+ 			this.#disposeImageBlobWriter = undefined;
+ 			this.#hideSessionInfo();
+-		} finally {
++		} catch (error) {
++			throw error;
++		}
++		{
+ 			this.#restoreHistoryFailureSink?.();
+ 			this.#restoreHistoryFailureSink = undefined;
+ 			// Clear the process-global consent handler so it doesn't outlive this

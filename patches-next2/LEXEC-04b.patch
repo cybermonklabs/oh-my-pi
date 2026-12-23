@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 32d1aac530..469b8d1eaa 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -5402,7 +5402,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
+ 				trackExtensionSend: send => {
+ 					pendingExtensionMessages.push(send.catch(() => {}));
+ 					void send.catch(error => {
+-						if (isHistoryGuardFailure(error)) monitor.failWithGuardFailure("Extension send", error);
++						if (isHistoryGuardFailure(error)) monitor.failWithError(error.message);
+ 					});
+ 				},
+ 				// `discoverStartupSkillPaths()` rebuilds `session.agent.state.systemPrompt`

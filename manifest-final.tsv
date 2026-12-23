@@ -133,5 +133,77 @@ PARK1	/legion/scratch/tmp/controls/patches/PARK1.patch	test/session/dispose-owed
 MP5	/legion/scratch/tmp/controls/patches/MP5.patch	test/session/move-session-live-subagent.test.ts	refuses to move while a live session this process registers writes its transcript under it as SQL rows	
 MP6	/legion/scratch/tmp/controls/patches/MP6.patch	test/session/move-session-live-subagent.test.ts	moves the session it switched to while a kept-alive subagent of the session it left is still live	
 PARK2	/legion/scratch/tmp/controls/patches/PARK2.patch	test/thread/executor-routing.test.ts	worker-homed subagent (whose park cannot write|whose worker stops while it writes)	
+REFUSED1	/legion/scratch/tmp/controls/patches/PARK1.patch	test/task/executor-refused-first-write.test.ts	stays live with its transcript held while its idle-TTL park cannot write it	
+PARK1b	/legion/scratch/tmp/controls/patches/PARK1b.patch	test/thread/executor-routing.test.ts	is lost while it disposes the session after a good pre-write	
+PARK3	/legion/scratch/tmp/controls/patches/PARK3.patch	test/thread/executor-routing.test.ts	worker is lost (while it disposes the session after a good pre-write|during it)	
+PARK4	/legion/scratch/tmp/controls/patches/PARK4.patch	test/thread/executor-routing.test.ts	never answers the dispose within the bound	
+PARK5	/legion/scratch/tmp/controls/patches/PARK5.patch	test/thread/executor-routing.test.ts	keeps a worker whose dispose of one session gets no answer	
+PARK6	/legion/scratch/tmp/controls/patches/PARK6.patch	test/session/dispose-owed-rewrite.test.ts	park of a kept-alive subagent reopened from its newest compaction	
+PARK6w	/legion/scratch/tmp/controls/patches/PARK6.patch	test/thread/executor-routing.test.ts	worker-homed subagent revived from its newest compaction	
+TAN1	/legion/scratch/tmp/controls/patches/TAN1.patch	test/session/move-session-live-subagent.test.ts	after a finished /tan clone whose dispose rejected	
+N6b	/legion/scratch/tmp/controls/patches/N6b.patch	test/task/structured-subagent.test.ts	keeps nothing of the spawning session alive	
+PARK2b	/legion/scratch/tmp/controls/patches/PARK2b.patch	test/thread/executor-routing.test.ts	never answers its owed write|while the park waits on a worker that never answers	
+PARK7	/legion/scratch/tmp/controls/patches/PARK7.patch	test/thread/executor-routing.test.ts	own dispose of the session failed|began disposing and died before the close settled	
+PARK8	/legion/scratch/tmp/controls/patches/PARK8.patch	test/thread/executor-routing.test.ts	stopped thread let go of its transcript	
+PARK9	/legion/scratch/tmp/controls/patches/PARK9.patch	test/thread/executor-routing.test.ts	worker-held release cleanup never answers	
+PARK5b	/legion/scratch/tmp/controls/patches/PARK5b.patch	test/thread/executor-routing.test.ts	only load is the run of the agent	
+SHARE1	/legion/scratch/tmp/controls/patches/SHARE1.patch	test/thread/executor-routing.test.ts	disposes asked together	
+PARK6b	/legion/scratch/tmp/controls/patches/PARK6b.patch	test/session/dispose-owed-rewrite.test.ts	writes whole a change it owes	
+PARK3b	/legion/scratch/tmp/controls/patches/PARK3b.patch	test/thread/agents-bridge.test.ts	rejects in-flight commands when the worker dies	
+PARK9b	/legion/scratch/tmp/controls/patches/PARK9b.patch	test/thread/executor-routing.test.ts	a worker that died during it still owes	
+PARK10	/legion/scratch/tmp/controls/patches/PARK10.patch	test/thread/executor-routing.test.ts	still closing, whose close then completes	
+PARK11	/legion/scratch/tmp/controls/patches/PARK11.patch	test/thread/executor-routing.test.ts	only marked disposing	
+PARK12	/legion/scratch/tmp/controls/patches/PARK12.patch	test/thread/executor-routing.test.ts	stopped while blocked in its dispose only once	
+PARK13	/legion/scratch/tmp/controls/patches/PARK13.patch	test/thread/executor-routing.test.ts	at the thread-end bound	
+REVIVE1	/legion/scratch/tmp/controls/patches/REVIVE1.patch	test/task/parked-subagent-partial-open-revive.test.ts	revives it warm	
+REVIVE1c	/legion/scratch/tmp/controls/patches/REVIVE1c.patch	test/task/parked-subagent-partial-open-revive.test.ts	revives it cold	
+PARK14	/legion/scratch/tmp/controls/patches/PARK14.patch	test/thread/executor-routing.test.ts	still disposes	
+PARK15	/legion/scratch/tmp/controls/patches/PARK15.patch	test/thread/executor-routing.test.ts	second park	
+PARK13p	/legion/scratch/tmp/controls/patches/PARK13p.patch	test/thread/executor-routing.test.ts	settles a park whose dispose outlasts	
+PARK13r	/legion/scratch/tmp/controls/patches/PARK13.patch	test/thread/executor-routing.test.ts	without rethrowing	
+PARK9c	/legion/scratch/tmp/controls/patches/PARK9c.patch	test/thread/executor-routing.test.ts	release hook main sent	
+PARK16	/legion/scratch/tmp/controls/patches/PARK16.patch	test/thread/executor-routing.test.ts	took the id of one	
+PARK16u	/legion/scratch/tmp/controls/patches/PARK16.patch	test/registry/agent-lifecycle.test.ts	on another transcript without waiting	
+PARK16t	/legion/scratch/tmp/controls/patches/PARK16t.patch	test/registry/agent-lifecycle.test.ts	stopped thread still holds until that thread ends	
+PARK14c	/legion/scratch/tmp/controls/patches/PARK14.patch	test/registry/agent-lifecycle.test.ts	takes the agent over	
+PARK16m	/legion/scratch/tmp/controls/patches/PARK16m.patch	test/registry/agent-lifecycle.test.ts	after a move, whose old path is gone	
+PARK16s	/legion/scratch/tmp/controls/patches/PARK16s.patch	test/registry/agent-lifecycle.test.ts	on an independent store at the path	
+PARK16p	/legion/scratch/tmp/controls/patches/PARK16p.patch	test/registry/agent-lifecycle.test.ts	on an independent store at the path of a file another live process holds	
+PARK16a	/legion/scratch/tmp/controls/patches/PARK16a.patch	test/registry/agent-lifecycle.test.ts	refuses to revive an agent whose transcript file another live process holds	
+PARK16b	/legion/scratch/tmp/controls/patches/PARK16b.patch	test/session/sql-sqlite-claims-cross-process.test.ts	moves this process.s manager of it to a sibling	
+RESTORE2	/legion/scratch/tmp/controls/patches/RESTORE2.patch	test/task/revive-after-move.test.ts	publishes the result of a subagent --restore relaunched	
+EXIT1	/legion/scratch/tmp/controls/patches/EXIT1.patch	test/thread/executor-routing.test.ts	not confirmed written	
+PARK16r	/legion/scratch/tmp/controls/patches/PARK16r.patch	test/registry/live-session-not-revivable.test.ts	keeps keys as given at the path of a file another process runs	
+RESTORE3	/legion/scratch/tmp/controls/patches/RESTORE3.patch	test/task/focused-subagent-manual-yield.test.ts	starts after the run's drive, while the run still holds IRC wakes	
+WORD1	/legion/scratch/tmp/controls/patches/WORD1.patch	test/thread/executor-routing.test.ts	not confirmed written	
+WORD2	/legion/scratch/tmp/controls/patches/WORD2.patch	test/thread/executor-routing.test.ts	not confirmed written	
+WORD3	/legion/scratch/tmp/controls/patches/WORD3.patch	test/thread/executor-routing.test.ts	storage refused their appends	
+WORD4	/legion/scratch/tmp/controls/patches/WORD4.patch	test/thread/executor-routing.test.ts	a fresh agent that took its agent's id past a bounded release	
+WORD4b	/legion/scratch/tmp/controls/patches/WORD4b.patch	test/thread/executor-routing.test.ts	abandoned mirror once its dispose settles	
+WORD5	/legion/scratch/tmp/controls/patches/WORD5.patch	test/thread/executor-routing.test.ts	ordinary move whose header rewrite	
+WORD6	/legion/scratch/tmp/controls/patches/WORD6.patch	test/session-manager/unsaved-change.test.ts	holds a fork of a saved session as unsaved	
 # group G
 PROV1	/legion/scratch/tmp/controls/patches/PROV1.patch	test/session/session-storage-config.test.ts	a provider that passes every argument on to the host's file storage	
+PROV2	/legion/scratch/tmp/controls/patches/PROV2.patch	test/session/session-storage-config.test.ts	a provider that passes every argument on to the host's file storage, without its identifySync, keeps every entry in one file through a reopen	
+PROV3	/legion/scratch/tmp/controls/patches/PROV3.patch	test/session/session-storage-config.test.ts	appends through a provider that passes every argument on to the host's file storage, without its identifySync, reach a reopened session's file as appends	
+PROV4	/legion/scratch/tmp/controls/patches/PROV4.patch	test/session/session-storage-config.test.ts	a provider that passes every argument on to the host's file storage, without its identifySync, keeps the session through a move to another directory	
+PROV5	/legion/scratch/tmp/controls/patches/PROV5.patch	test/session/session-storage-config.test.ts	a transcript copy through a provider that passes every argument on to the host's file storage, without its identifySync, carries the transcript and its title whole	
+PROV6	/legion/scratch/tmp/controls/patches/PROV6.patch	test/session/session-storage-config.test.ts	a transcript copy through a provider that passes on every argument but the reports, without identifySync, carries the transcript whole	
+PROV7	/legion/scratch/tmp/controls/patches/PROV7.patch	test/session/session-storage-config.test.ts	a transcript copy through a provider without identifySync whose writer fails at its close leaves no partial copy	
+# group H
+VIS1a	/legion/scratch/tmp/controls/patches/VIS1a.patch	test/compaction-speculation.test.ts	decides from the cut, reading no history, that a reasoning boundary before it rules out remote compaction
+BOUND1	/legion/scratch/tmp/controls/patches/VIS1a.patch	test/session/session-reducers-bounds.test.ts	are kept by the record, so a read from it answers a boundary recorded before the cut
+VIS1b	/legion/scratch/tmp/controls/patches/VIS1b.patch	test/compaction-speculation.test.ts	reads the history once where the (pass.s|dispatch) check meets the fence
+ROUTE1	/legion/scratch/tmp/controls/patches/ROUTE1.patch	test/session/resume-record-compaction-reads.test.ts	weighs a route that cannot replay the newest compaction \(walk\)
+ROUTE2	/legion/scratch/tmp/controls/patches/ROUTE2.patch	test/session/resume-record-compaction-reads.test.ts	reads the history once before it serves a fallback route that cannot replay the newest compaction
+ROUTE3	/legion/scratch/tmp/controls/patches/ROUTE3.patch	test/session/resume-record-compaction-reads.test.ts	weighs a route that cannot replay the newest compaction \(rate-limit check\)
+CAPTURE1	/legion/scratch/tmp/controls/patches/CAPTURE1.patch	test/session/request-capture-header-write.test.ts	holds the session unsaved until its header rewrite lands
+IMG1	/legion/scratch/tmp/controls/patches/IMG1.patch	test/session/resume-record-compaction-reads.test.ts	weighs a route that cannot replay the newest compaction \(image attachment\)
+IMG2	/legion/scratch/tmp/controls/patches/IMG2.patch	test/session/resume-record-compaction-reads.test.ts	weighs a route that cannot replay the newest compaction \(image mention\)
+LOOP1	/legion/scratch/tmp/controls/patches/LOOP1.patch	test/session/resume-record-compaction-reads.test.ts	reads the history of the session a switch opened during a route choice
+GUARD1	/legion/scratch/tmp/controls/patches/GUARD1.patch	test/session/resume-record-compaction-reads.test.ts	restores the handed-off model's route
+GUARD3	/legion/scratch/tmp/controls/patches/GUARD3.patch	test/session/resume-record-compaction-reads.test.ts	serves the route its own requested-model change leads to
+GUARD4	/legion/scratch/tmp/controls/patches/GUARD4.patch	test/session/resume-record-compaction-reads.test.ts	for the next run started by an agent prompt
+SAMI675a	/legion/scratch/tmp/controls/patches/SAMI675a.patch	test/session/resume-tail-accessors.test.ts	exercises every runtime entry reader against a full open
+SAMI675b	/legion/scratch/tmp/controls/patches/SAMI675b.patch	test/registry/worker-roster.test.ts	leaves a file a live session holds off the roster
+SAMI675c	/legion/scratch/tmp/controls/patches/SAMI675c.patch	test/thread/compaction-mirror-frames.test.ts	keeps the parked-mirror rules for mirrors whose frames a compaction dropped

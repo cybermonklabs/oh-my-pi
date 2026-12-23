@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/security/coordinator.ts b/packages/coding-agent/src/security/coordinator.ts
+index d26bc20919..69b25694a7 100644
+--- a/packages/coding-agent/src/security/coordinator.ts
++++ b/packages/coding-agent/src/security/coordinator.ts
+@@ -747,8 +747,7 @@ export class SecurityCoordinator {
+ 				return;
+ 			}
+ 			const message = error instanceof Error ? error.message : String(error);
+-			const guardFailure = isHistoryGuardFailure(error);
+-			const cancelled = signal.aborted && !guardFailure;
++			const cancelled = signal.aborted;
+ 			const terminal = initialBundle(
+ 				store,
+ 				plan,

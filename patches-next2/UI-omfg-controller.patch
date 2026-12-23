@@ -1,0 +1,18 @@
+diff --git a/packages/coding-agent/src/modes/controllers/omfg-controller.ts b/packages/coding-agent/src/modes/controllers/omfg-controller.ts
+index 77c43ea214..72d09b7132 100644
+--- a/packages/coding-agent/src/modes/controllers/omfg-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/omfg-controller.ts
+@@ -130,13 +130,6 @@ export class OmfgController {
+ 				});
+ 			}
+ 		} catch (error) {
+-			if (
+-				isHistoryGuardFailure(error) &&
+-				(!this.#isActiveRequest(request) || request.abortController.signal.aborted)
+-			) {
+-				markHistoryFailureReported(error);
+-				this.ctx.showError(error.message);
+-			}
+ 			if (!this.#isActiveRequest(request)) {
+ 				return;
+ 			}

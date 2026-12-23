@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/async/job-manager.ts b/packages/coding-agent/src/async/job-manager.ts
+index 7e22eac641..6c772bd43a 100644
+--- a/packages/coding-agent/src/async/job-manager.ts
++++ b/packages/coding-agent/src/async/job-manager.ts
+@@ -1423,8 +1423,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
+ 	 * ({@link releaseForegroundJob}), and a promotion delivers it.
+ 	 */
+ 	#settleSuppressedDelivery(jobId: string): void {
+-		if (this.#suppressedDeliveries.has(jobId) && !this.#jobs.get(jobId)?.foreground)
+-			this.#settleDelivery(jobId, true);
++		if (!this.#jobs.get(jobId)?.foreground) this.#settleDelivery(jobId, true);
+ 	}
+ 
+ 	/**

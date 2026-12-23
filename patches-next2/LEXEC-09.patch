@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 32d1aac530..70902ecfbc 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -3039,7 +3039,7 @@ async function driveSessionToResult(
+ 				"Background job results arrived after the subagent's last yield; it did not submit a refreshed yield covering them.";
+ 		}
+ 	} catch (err) {
+-		if (isHistoryGuardFailure(err)) monitor.failWithGuardFailure("Subagent turn", err);
++		if (isHistoryGuardFailure(err)) monitor.failWithError(err.message);
+ 		if (abortSignal.aborted && monitor.yieldCalled() && !monitor.runtimeLimitExceeded() && !monitor.guardFailure()) {
+ 			exitCode = 0;
+ 		} else {

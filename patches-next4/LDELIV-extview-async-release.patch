@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index b7107660a7..81980c8993 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6930,7 +6930,7 @@ export class SessionManager {
+ 						if (core) throw error;
+ 						return release(error);
+ 					}
+-					if (result instanceof Promise) return core ? result.then(own) : result.then(own, release);
++					if (result instanceof Promise) return result.then(own);
+ 					return own(result);
+ 				};
+ 				wrappers.set(prop, { member, wrapper });

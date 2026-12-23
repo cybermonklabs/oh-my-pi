@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/loader.ts b/packages/coding-agent/src/extensibility/extensions/loader.ts
+index 48fce3d2ba..1f35d9779a 100644
+--- a/packages/coding-agent/src/extensibility/extensions/loader.ts
++++ b/packages/coding-agent/src/extensibility/extensions/loader.ts
+@@ -302,7 +302,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
+ 
+ 	registerTool<TParams extends TSchema = TSchema, TDetails = unknown>(tool: ToolDefinition<TParams, TDetails>): void {
+ 		const registered = {
+-			definition: bindExtensionMembers(tool, this.runtime),
++			definition: tool,
+ 			extensionPath: this.extension.path,
+ 			sourceInfo: extensionToolSourceInfo(tool, this.extension.resolvedPath),
+ 		};

@@ -1,0 +1,23 @@
+diff --git a/packages/coding-agent/src/modes/print-mode.ts b/packages/coding-agent/src/modes/print-mode.ts
+index a2cde928bf..8337f2b4b7 100644
+--- a/packages/coding-agent/src/modes/print-mode.ts
++++ b/packages/coding-agent/src/modes/print-mode.ts
+@@ -27,7 +27,6 @@ import { isSilentAbort } from "../session/messages";
+ import {
+ 	deliverHistoryFailure,
+ 	deliverHistoryFailureAsync,
+-	isHistoryGuardFailure,
+ } from "../session/session-history-error";
+ import { SessionExclusiveStopError } from "../session/session-manager";
+ import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../session/storage-user-warnings";
+@@ -408,8 +407,8 @@ async function runPrintModeCore(
+ 				writeStderrLine(event.source === COST_GATE_NOTICE_SOURCE ? event.message : `Warning: ${event.message}`);
+ 				return true;
+ 			});
+-		} else if (event.type === "notice" && event.level === "error" && isHistoryGuardFailure(event.cause)) {
+-			// Stdout carries only the answer: a guard failure the session reports beside it goes to stderr.
++		} else if (event.type === "notice" && event.level === "error") {
++			// Stdout carries only the answer: an error the session reports beside it goes to stderr.
+ 			deliverHistoryFailure(event.cause, () => {
+ 				writeStderrLine(`Error: ${event.message}`);
+ 				return true;

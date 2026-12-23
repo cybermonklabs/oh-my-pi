@@ -1,0 +1,51 @@
+diff --git a/packages/coding-agent/src/security/coordinator.ts b/packages/coding-agent/src/security/coordinator.ts
+index e8eec95a01..7890ee88ba 100644
+--- a/packages/coding-agent/src/security/coordinator.ts
++++ b/packages/coding-agent/src/security/coordinator.ts
+@@ -24,6 +24,7 @@ import {
+ 	observeHistoryFailure,
+ 	reportOrphanedHistoryFailure,
+ } from "../session/session-history-error";
++import { isHistoryGuardFailure } from "../session/session-history-error";
+ import { createSecurityAuthResolver, selectSecurityAuth } from "./auth";
+ import type {
+ 	SecurityCoverage,
+@@ -719,7 +720,7 @@ export class SecurityCoordinator {
+ 			this.#update(record, "partial", partial.scan.error);
+ 			await store.putBundle(partial);
+ 		} catch (error) {
+-			if (publishedBundle && markHistoryFailureReported(error)) {
++			if (publishedBundle && isHistoryGuardFailure(error)) {
+ 				record.snapshot.findingCount = publishedBundle.findings.length;
+ 				this.#update(record, "failed", error.message);
+ 				await this.#storeFailure(store, record.snapshot);
+@@ -737,7 +738,7 @@ export class SecurityCoordinator {
+ 				return;
+ 			}
+ 			const message = error instanceof Error ? error.message : String(error);
+-			const guardFailure = markHistoryFailureReported(error);
++			const guardFailure = isHistoryGuardFailure(error);
+ 			const cancelled = signal.aborted && !guardFailure;
+ 			const terminal = initialBundle(
+ 				store,
+@@ -755,7 +756,7 @@ export class SecurityCoordinator {
+ 			// The host session goes on ({@link AgentSessionDisposeOptions.ownedJobsEnd}).
+ 			const cleanupFailure = await session?.dispose({ ownedJobsEnd: "stop" }).then(
+ 				() => undefined,
+-				(error: unknown) => (markHistoryFailureReported(error) ? error : undefined),
++				(error: unknown) => (isHistoryGuardFailure(error) ? error : undefined),
+ 			);
+ 			await executionTarget?.cleanup().catch(() => undefined);
+ 			ACTIVE_SECURITY_OPERATIONS.delete(record.snapshot.operationId);
+diff --git a/packages/coding-agent/src/session/idle-maintenance.ts b/packages/coding-agent/src/session/idle-maintenance.ts
+index 30cb08c2bc..e4493d2d4c 100644
+--- a/packages/coding-agent/src/session/idle-maintenance.ts
++++ b/packages/coding-agent/src/session/idle-maintenance.ts
+@@ -388,7 +388,6 @@ export class IdleMaintenance {
+ 			reportOrphanedHistoryFailure(work, error);
+ 			return;
+ 		}
+-		markHistoryFailureReported(error);
+ 		this.#session.emitNotice("error", `${work} failed: ${error.message}`, "session");
+ 	}
+ 

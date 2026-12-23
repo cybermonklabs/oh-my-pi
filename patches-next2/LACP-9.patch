@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/modes/acp/acp-agent.ts b/packages/coding-agent/src/modes/acp/acp-agent.ts
+index 5a3e11569a..abd5a21508 100644
+--- a/packages/coding-agent/src/modes/acp/acp-agent.ts
++++ b/packages/coding-agent/src/modes/acp/acp-agent.ts
+@@ -1488,9 +1488,7 @@ export class AcpAgent implements Agent {
+ 		if (record && !this.#connection.signal.aborted && !this.#disposePromise) {
+ 			if (record.lifetimeUpdatesReady || record.closedError) {
+ 				const text = "notice" in report ? report.notice : `${report.work} failed: ${report.error.message}`;
+-				const delivery = this.#emitCommandOutput(record, text).then(() => {
+-					markHistoryFailureReported(failure);
+-				});
++				const delivery = this.#emitCommandOutput(record, text);
+ 				this.#trackLifetimeDelivery(record, "error_report", delivery);
+ 				return;
+ 			}

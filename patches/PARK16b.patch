@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/session/sql-session-storage.ts b/packages/coding-agent/src/session/sql-session-storage.ts
+index 6d461018ba..3f315f1011 100644
+--- a/packages/coding-agent/src/session/sql-session-storage.ts
++++ b/packages/coding-agent/src/session/sql-session-storage.ts
+@@ -4229,8 +4229,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
+ 			let lock: SqliteLock | undefined;
+ 			if (this.#gate === "lock") {
+ 				const taken = this.#takeSqliteLock(leaseId);
+-				if (taken === null) return null;
+-				lock = taken;
++				lock = taken ?? undefined;
+ 			}
+ 			claim = {
+ 				sessionId: leaseId,

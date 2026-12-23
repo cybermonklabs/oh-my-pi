@@ -1,0 +1,17 @@
+diff --git a/packages/coding-agent/src/modes/controllers/input-controller.ts b/packages/coding-agent/src/modes/controllers/input-controller.ts
+index c83bc20fca..2d2b75508e 100644
+--- a/packages/coding-agent/src/modes/controllers/input-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/input-controller.ts
+@@ -1987,10 +1987,8 @@ export class InputController {
+ 	 * delivered; any other error is rethrown, as the action would throw it.
+ 	 */
+ 	#showHistoryFailure(error: unknown): void {
+-		if (!isHistoryGuardFailure(error)) throw error;
+-		deliverHistoryFailure(error, () => {
+-			return this.ctx.showError(error.message) !== false;
+-		});
++		// CONTROL: every error is shown, as afe02751db did.
++		this.ctx.showError(error instanceof Error ? error.message : String(error));
+ 	}
+ 
+ 	/**

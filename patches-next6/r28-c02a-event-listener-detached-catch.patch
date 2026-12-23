@@ -1,0 +1,31 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/boundary.ts b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+index 48b54ba6b1..ec98855121 100644
+--- a/packages/coding-agent/src/extensibility/extensions/boundary.ts
++++ b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+@@ -1,5 +1,6 @@
+ import { isArkSchema } from "@oh-my-pi/pi-ai/utils/schema";
+ import { WRAPPED_ORIGINAL } from "@oh-my-pi/pi-tui";
++import { isHistoryGuardFailure } from "../../session/session-history-error";
+ import type { EventBus } from "../../utils/event-bus";
+ 
+ /**
+@@ -557,8 +558,17 @@ export function extensionEventBus(bus: EventBus, recorder: ExtensionFailureRecor
+ 	const bindWatcher = bindOncePerFunction((_key, onChange) => bindExtensionFunction(onChange, recorder));
+ 	return Object.create(bus, {
+ 		on: {
+-			value: (channel: string, handler: (data: unknown) => void): (() => void) =>
+-				bus.on(channel, bindExtensionFunction(handler, recorder)),
++			value: (channel: string, handler: (data: unknown) => void): (() => void) => {
++				const bound = bindExtensionFunction(handler, recorder);
++				return bus.on(channel, data => {
++					const result: unknown = bound(data);
++					if (result instanceof Promise) {
++						void result.catch((error: unknown) => {
++							if (!isHistoryGuardFailure(error)) throw error;
++						});
++					}
++				});
++			},
+ 		},
+ 		watchListeners: {
+ 			value: (channel: string, onChange: (present: boolean) => void): (() => void) =>

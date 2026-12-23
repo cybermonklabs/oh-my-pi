@@ -1,0 +1,18 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index b7107660a7..6f5744d5f8 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -8170,10 +8170,9 @@ export class SessionManager {
+ 			return runGuarded(read, this.#recordRevokedGuard);
+ 		} catch (error) {
+ 			if (!(error instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw error;
+-			return answerHistoryFenceAsync(error, async () => {
+-				await this.loadHistory(error.message);
+-				return this.#retryGuarded(error, read);
+-			});
++			// CONTROL: withHistory does not answer the fence it reads past.
++			await this.loadHistory(error.message);
++			return this.#retryGuarded(error, read);
+ 		}
+ 	}
+ 

@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index 76e7385c1f..24b63785df 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -8460,7 +8460,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 				// would reach the parent a second time. The executor's IRC wake hold outlasts that monitor (it
+ 				// finalizes, merges and applies first), and a continue then is a bare one, which only this publishes.
+ 				const onStart =
+-					this.#ircWakeTurnObserver && this.#continuationOwners === 0
++					this.#ircWakeTurnObserver && this.#ircWakeHolds === 0
+ 						? () => {
+ 								observation = this.#startTurnObservation(options.turnRecords ?? []);
+ 							}

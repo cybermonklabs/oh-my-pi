@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/session/session-manager.ts b/packages/coding-agent/src/session/session-manager.ts
+index b7107660a7..38731f11da 100644
+--- a/packages/coding-agent/src/session/session-manager.ts
++++ b/packages/coding-agent/src/session/session-manager.ts
+@@ -6897,7 +6897,6 @@ export class SessionManager {
+ 	 * the manager itself or is called on it answers and sees the view.
+ 	 */
+ 	extensionView(): SessionManager {
+-		if (this.#extensionView) return this.#extensionView;
+ 		const release = (error: unknown): never => {
+ 			this.#releaseHistoryFailure(error);
+ 			throw error;

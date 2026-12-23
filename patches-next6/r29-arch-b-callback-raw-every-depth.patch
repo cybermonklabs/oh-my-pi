@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/boundary.ts b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+index be9a3459e6..fc859315b9 100644
+--- a/packages/coding-agent/src/extensibility/extensions/boundary.ts
++++ b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+@@ -349,7 +349,7 @@ function bindObjectInPlace(object: object, recorder: ExtensionFailureRecorder):
+ 			get: () => (extensionCallDepth > 0 ? raw : bound),
+ 			set: (value: unknown) => {
+ 				raw = value;
+-				bound = coreAssigns && extensionCallDepth === 0 ? value : bindValue(key, value);
++				bound = coreAssigns ? value : bindValue(key, value);
+ 			},
+ 			enumerable,
+ 			configurable: true,

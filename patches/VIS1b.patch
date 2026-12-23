@@ -1,0 +1,11 @@
+--- a/packages/coding-agent/src/session/session-maintenance.ts
++++ b/packages/coding-agent/src/session/session-maintenance.ts
+@@ -893,7 +893,7 @@
+ 	 * nothing.
+ 	 */
+ 	#requiresVisibleCompaction(): boolean | Promise<boolean> {
+-		return this.#visibleCompactionRequiredNow() ?? this.#requiresVisibleCompactionAfterHistory();
++		return this.#visibleCompactionRequiredNow() ?? false;
+ 	}
+ 
+ 	async #requiresVisibleCompactionAfterHistory(): Promise<boolean> {

@@ -1,0 +1,32 @@
+diff --git a/packages/coding-agent/src/slash-commands/builtin-collaboration.ts b/packages/coding-agent/src/slash-commands/builtin-collaboration.ts
+index 258a762a49..b69a1ce159 100644
+--- a/packages/coding-agent/src/slash-commands/builtin-collaboration.ts
++++ b/packages/coding-agent/src/slash-commands/builtin-collaboration.ts
+@@ -277,15 +277,10 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
+ 				return commandConsumed();
+ 			}
+ 			let sidecarPath: string | undefined;
+-			let dumpFailure: unknown;
+ 			const lines = [text];
+ 			try {
+ 				sidecarPath = await runtime.session.dumpLlmRequestToTmpDir();
+ 			} catch (error) {
+-				if (isHistoryGuardFailure(error)) {
+-					dumpFailure = error;
+-					lines.push("", `LLM request dump failed: ${error.message}`);
+-				}
+ 			}
+ 			if (sidecarPath)
+ 				lines.push(
+@@ -293,10 +288,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
+ 					`LLM request JSON: ${sidecarPath}`,
+ 					"This file persists on disk and may contain raw context/secrets — treat accordingly.",
+ 				);
+-			await deliverHistoryFailureAsync(dumpFailure, async () => {
+-				await runtime.output(lines.join("\n"));
+-				return true;
+-			});
++			await runtime.output(lines.join("\n"));
+ 			return commandConsumed();
+ 		},
+ 		handleTui: async (command, runtime) => {

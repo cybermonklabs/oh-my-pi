@@ -1,0 +1,23 @@
+diff --git a/packages/coding-agent/src/session/session-history-error.ts b/packages/coding-agent/src/session/session-history-error.ts
+index 1a863bf58c..093b0a5526 100644
+--- a/packages/coding-agent/src/session/session-history-error.ts
++++ b/packages/coding-agent/src/session/session-history-error.ts
+@@ -226,17 +226,7 @@ export function isHistoryFailureReported(error: HistoryGuardFailure): boolean {
+ export function setOrphanedHistoryFailureSink(sink: HistoryFailureSink): () => void {
+ 	const previous = orphanedFailureSink;
+ 	const installed: HistoryFailureSink = (work, error) => {
+-		const delivered = sink(work, error);
+-		if (delivered instanceof Promise) {
+-			void delivered.then(
+-				answer => {
+-					if (answer === false) previous(work, error);
+-				},
+-				() => previous(work, error),
+-			);
+-		} else if (delivered === false) {
+-			previous(work, error);
+-		}
++		sink(work, error);
+ 	};
+ 	orphanedFailureSink = installed;
+ 	return () => {

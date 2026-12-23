@@ -1,0 +1,24 @@
+diff --git a/packages/coding-agent/src/thread/remote-agent-session.ts b/packages/coding-agent/src/thread/remote-agent-session.ts
+index 17466d055b..a0370f76ee 100644
+--- a/packages/coding-agent/src/thread/remote-agent-session.ts
++++ b/packages/coding-agent/src/thread/remote-agent-session.ts
+@@ -1144,7 +1144,7 @@ export class RemoteAgentSession implements AgentViewSession {
+ 
+ 	async #disposeOnHome(options?: AgentSessionDisposeOptions): Promise<void> {
+ 		const homeDispose = this.#homeDispose;
+-		if (!homeDispose && this.#lost !== undefined) throw await this.#lostOnHome(this.#lost);
++		if (!homeDispose && this.#lost !== undefined) return;
+ 		if (!homeDispose && (this.#closed !== undefined || !this.#host)) return;
+ 		const timeoutMs = remoteDisposeTimeoutMs;
+ 		const timedOut = new Error(
+@@ -1156,8 +1156,8 @@ export class RemoteAgentSession implements AgentViewSession {
+ 			if (error === timedOut) {
+ 				const ended = this.#abandon?.(timedOut.message);
+ 				if (ended) throw await this.#afterThreadEnd(ended, timedOut);
+-			} else if (error instanceof RpcClosedError) throw await this.#lostOnHome(error.message);
+-			else if (this.#lost !== undefined) throw await this.#lostOnHome(this.#lost);
++			} else if (error instanceof RpcClosedError) return;
++			else if (this.#lost !== undefined) return;
+ 			throw error;
+ 		}
+ 	}

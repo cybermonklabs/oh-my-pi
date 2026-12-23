@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/thread/services/agents.ts b/packages/coding-agent/src/thread/services/agents.ts
+index e2681f4794..7e91ef17ea 100644
+--- a/packages/coding-agent/src/thread/services/agents.ts
++++ b/packages/coding-agent/src/thread/services/agents.ts
+@@ -226,9 +226,9 @@ export class MainSessionBridge {
+ 
+ 	/** The dispose a publisher's `closed` announced settled, also after an {@link abandon}; `error` is how its close failed. */
+ 	disposed(key: string, error: string | undefined): void {
+-		this.#unsettled.delete(key);
+ 		const closing = this.#closing.get(key);
+ 		if (!closing) return;
++		this.#unsettled.delete(key);
+ 		this.#closing.delete(key);
+ 		closing.session.homeDisposed(error);
+ 		closing.release();

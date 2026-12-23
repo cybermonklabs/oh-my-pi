@@ -1,0 +1,20 @@
+diff --git a/packages/coding-agent/src/registry/agent-lifecycle.ts b/packages/coding-agent/src/registry/agent-lifecycle.ts
+index 95dd318d9a..4127445d00 100644
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -782,14 +782,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 					// their subagents end stopped and stay revivable, and `omp --restore` leaves
+ 					// them. Only the process teardown cuts them off.
+ 					await session.dispose({ ownedJobsEnd: "stop" });
+-				} catch (error) {
+-					const reason = error instanceof Error ? error.message : String(error);
+-					this.#registry.setParkError(id, reason, ref);
+-					logger.error("AgentLifecycleManager.park: session dispose failed", { id, error: reason });
+-					if (error instanceof ThreadNotEndedError) {
+-						this.parkUntil(ref, error.ended, error.thread, session.sessionManager.getSessionId());
+-					}
+-				}
++				} catch {}
+ 			} finally {
+ 				// Only clear if we are still the in-flight entry: a later park replaces
+ 				// us only after we resolved, a parkUntil also while we run.

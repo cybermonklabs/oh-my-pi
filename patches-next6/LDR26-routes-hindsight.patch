@@ -1,0 +1,46 @@
+diff --git a/packages/coding-agent/src/hindsight/state.ts b/packages/coding-agent/src/hindsight/state.ts
+index bcaf5e6c79..7d4d159cf3 100644
+--- a/packages/coding-agent/src/hindsight/state.ts
++++ b/packages/coding-agent/src/hindsight/state.ts
+@@ -959,28 +959,19 @@ export class HindsightSessionState implements HindsightSessionStateApi {
+ 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+ 			// The reducer window reads the turns before the cut, as a full open counts them. Only the automatic retain
+ 			// cadence awaits this read.
+-			try {
+-				userTurns = await answerHistoryFenceAsync(
+-					error,
+-					async () => {
+-						const read = await readMemoryTranscript(
+-							sessionManager,
+-							{ recallTurns: 0, metadataOnly: true },
+-							undefined,
+-							"maintenance",
+-						);
+-						return read.userTurns;
+-					},
+-					"maintenance",
+-				);
+-			} catch (readError) {
+-				// The held retain timer starts this pass and awaits nothing: a rejection would end the process. The fence
+-				// stays in the ledger, which reports it.
+-				logger.warn("Hindsight: auto-retain could not count the turns before the cut", {
+-					error: readError instanceof Error ? readError.message : String(readError),
+-				});
+-				return;
+-			}
++			userTurns = await answerHistoryFenceAsync(
++				error,
++				async () => {
++					const read = await readMemoryTranscript(
++						sessionManager,
++						{ recallTurns: 0, metadataOnly: true },
++						undefined,
++						"maintenance",
++					);
++					return read.userTurns;
++				},
++				"maintenance",
++			);
+ 			if (userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns) return;
+ 		}
+ 		if (this.config.retainMode === "last-turn") {

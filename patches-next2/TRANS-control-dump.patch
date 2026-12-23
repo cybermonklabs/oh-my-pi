@@ -1,0 +1,12 @@
+diff --git a/packages/coding-agent/src/slash-commands/builtin-collaboration.ts b/packages/coding-agent/src/slash-commands/builtin-collaboration.ts
+index adf57ba93c..548bc4215e 100644
+--- a/packages/coding-agent/src/slash-commands/builtin-collaboration.ts
++++ b/packages/coding-agent/src/slash-commands/builtin-collaboration.ts
+@@ -281,7 +281,6 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
+ 			try {
+ 				sidecarPath = await runtime.session.dumpLlmRequestToTmpDir();
+ 			} catch (error) {
+-				if (markHistoryFailureReported(error)) lines.push("", `LLM request dump failed: ${error.message}`);
+ 			}
+ 			if (sidecarPath)
+ 				lines.push(

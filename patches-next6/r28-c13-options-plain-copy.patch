@@ -1,0 +1,55 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/boundary.ts b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+index be9a3459e6..8f5c2bdfd3 100644
+--- a/packages/coding-agent/src/extensibility/extensions/boundary.ts
++++ b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+@@ -448,44 +448,13 @@ export function bindExtensionOptions<T extends object>(
+ 	recorder: ExtensionFailureRecorder,
+ ): T | undefined {
+ 	if (options === undefined) return undefined;
+-	const bindValue = (value: unknown): unknown =>
+-		isExtensionMethod(value) ? bindExtensionFunction(value, recorder, options) : value;
+-	const observedAccessor = (key: PropertyKey, enumerable: boolean): PropertyDescriptor => ({
+-		get: () => bindValue(observeExtensionCode(() => Reflect.get(options, key, options), recorder)),
+-		set: (value: unknown) => {
+-			observeExtensionCode(() => Reflect.set(options, key, value, options), recorder);
+-		},
+-		enumerable,
+-		configurable: true,
+-	});
+-	const own: Record<PropertyKey, PropertyDescriptor> = Object.getOwnPropertyDescriptors(options);
+-	let bound = false;
+-	for (const key of Reflect.ownKeys(own)) {
+-		const descriptor = own[key]!;
+-		if (descriptor.get || descriptor.set) {
+-			own[key] = observedAccessor(key, descriptor.enumerable ?? false);
+-			bound = true;
+-		} else if (isExtensionMethod(descriptor.value)) {
+-			descriptor.value = bindValue(descriptor.value);
+-			bound = true;
+-		}
+-	}
+-	const proto: object | null = Object.getPrototypeOf(options);
+-	for (let level = proto; level && level !== Object.prototype; level = Object.getPrototypeOf(level)) {
+-		for (const key of Reflect.ownKeys(level)) {
+-			if (key === "constructor" || Object.hasOwn(own, key)) continue;
+-			const descriptor = Object.getOwnPropertyDescriptor(level, key)!;
+-			if (descriptor.get || descriptor.set) {
+-				own[key] = observedAccessor(key, false);
+-			} else if (isExtensionMethod(descriptor.value)) {
+-				own[key] = { value: bindValue(descriptor.value), enumerable: false, writable: true, configurable: true };
+-			} else {
+-				continue;
+-			}
+-			bound = true;
+-		}
++	let bound: Record<PropertyKey, unknown> | undefined;
++	for (const [key, value] of Object.entries(options)) {
++		if (!isExtensionMethod(value)) continue;
++		bound ??= { ...(options as Record<PropertyKey, unknown>) };
++		bound[key] = bindExtensionFunction(value, recorder);
+ 	}
+-	return bound ? (Object.create(proto, own) as T) : options;
++	return (bound as T | undefined) ?? options;
+ }
+ 
+ /** Members of a tool definition that return a component core renders ({@link bindExtensionFactory}). */

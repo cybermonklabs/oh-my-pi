@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/async/job-manager.ts b/packages/coding-agent/src/async/job-manager.ts
+index 7e22eac641..2908ec7235 100644
+--- a/packages/coding-agent/src/async/job-manager.ts
++++ b/packages/coding-agent/src/async/job-manager.ts
+@@ -1644,9 +1644,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
+ 			) {
+ 				this.#enqueueDelivery(delivery.jobId, delivery.text);
+ 			}
+-			// The answer the delivery awaits ({@link awaitDelivery}) is false for a result the owner's sink dropped, set
+-			// before the consumption below would settle it true.
+-			if (delivered && taken === false) this.#settleDelivery(delivery.jobId, false);
+ 			// A normally delivered result is consumed only after the attempt left
+ 			// #inFlightDeliveries, so it can arm the short eviction grace.
+ 			if (delivered && !this.#consumedJobResults.has(delivery.jobId)) {

@@ -1,0 +1,38 @@
+diff --git a/packages/coding-agent/src/registry/agent-lifecycle.ts b/packages/coding-agent/src/registry/agent-lifecycle.ts
+index 7bc4fe444d..1654bcd0b8 100644
+--- a/packages/coding-agent/src/registry/agent-lifecycle.ts
++++ b/packages/coding-agent/src/registry/agent-lifecycle.ts
+@@ -703,14 +703,14 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 	async #park(id: string, idleTtl: boolean): Promise<void> {
+ 		const ref = this.#registry.get(id);
+ 		if (!ref) return;
+-		const inFlight = this.#parks.get(ref);
++		const inFlight = this.#parkHolding(ref);
+ 		if (inFlight) {
+ 			// An explicit park that joins a park the idle TTL started makes it explicit: it parks whatever turn took the
+ 			// session meanwhile.
+ 			if (!idleTtl) inFlight.idleTtl = false;
+-			const late = await this.#waitParks(ref);
++			const late = await this.#waitParks(inFlight.ref);
+ 			if (late) {
+-				this.#registry.setParkError(id, late.message, ref);
++				this.#registry.setParkError(id, late.message, inFlight.ref);
+ 				logger.error("AgentLifecycleManager.park: the agent's stopped worker thread has not ended", {
+ 					id,
+ 					error: late.message,
+@@ -915,14 +915,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
+ 	 * as given is never taken for a file at the same path ({@link fileTranscriptSessionId}).
+ 	 */
+ 	#parkHolding(ref: AgentRef): ParkInFlight | undefined {
+-		const own = this.#parks.get(ref);
+-		if (own) return own;
+-		let sessionId: string | undefined;
+ 		for (const park of this.#parks.values()) {
+-			if (park.sessionId === undefined || park.ref.id !== ref.id) continue;
+-			sessionId ??= fileTranscriptSessionId(ref);
+-			if (sessionId === undefined) return undefined;
+-			if (park.sessionId === sessionId) return park;
++			if (park.ref.id === ref.id) return park;
+ 		}
+ 		return undefined;
+ 	}
