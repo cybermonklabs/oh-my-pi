@@ -7774,8 +7774,16 @@ function serveGraphCommonJsModule(served: ServedGraphModule, owner: LegacyPiLoad
 function servePlainPathRecord(served: ServedGraphModule) {
 	const record = priorPlainPathRecord(served.sourcePath);
 	if (record && isCommonJsPlainPathRecord(record)) {
+		// Bun's own import of the path reads the file, and bytes that Bun parses
+		// as empty give it no names, as in {@link serveGraphCommonJsModule}.
+		let nativeEmpty = false;
+		try {
+			nativeEmpty = isNativeEmptySource(readSourceSync(served.sourcePath));
+		} catch {
+			// A file that is gone keeps the record's names.
+		}
 		return commonJsAnswer(served.servedPath, record.exports, current =>
-			commonJsNamespace(current, served.sourcePath),
+			commonJsNamespace(current, served.sourcePath, nativeEmpty),
 		);
 	}
 	if (!record) {
