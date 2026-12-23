@@ -326,6 +326,7 @@ import {
 	projectMountedMCPToolCommandGuidance,
 	type SettingsChangeOptions,
 	type SettingsGatedToolDelta,
+	type SystemPromptBuild,
 	type SystemPromptRebuilder,
 	standbyTools,
 } from "./session/session-tools";
@@ -4982,11 +4983,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The settings the requests read: the live ones, or while a held settings change keeps the bound prompt, the
 		// ones it was sent with.
 		const requestSettings = (): Settings => (hasSession ? session.requestSettings : settings);
-		// Latest memory backend instructions rendered for advisor system prompts.
-		// Populated by the initial rebuildSystemPrompt below (before the session is
-		// constructed) and refreshed on every later rebuild via
-		// `setAdvisorMemoryPrompt`.
-		let advisorMemoryPrompt: string | undefined;
 		// The process agent dir uses the process-wide store; a session rooted in
 		// another agent dir keeps its own, closed when the session is disposed.
 		// Either opens only when a hint is first looked up, so a session that
@@ -5042,7 +5038,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolCommands,
 			listedSkills,
 			promptModel,
-		): Promise<BuildSystemPromptResult & { pruneToolDescriptions: boolean; intentTracing: boolean }> => {
+		): Promise<SystemPromptBuild & { pruneToolDescriptions: boolean; intentTracing: boolean }> => {
 			// The model this build renders for, read before the first await (`SessionTools` passes the one it records
 			// the prompt as rendered for): the Model line, the template, the delegation wording, the tool dialect and the
 			// inline-descriptor decision are all that model's, whichever model serves once the awaits below end.
@@ -5124,9 +5120,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: undefined;
 			// Advisors get the backend's memory block (sharpshooter decisions, mnemopi/
 			// hindsight instructions) wrapped as shared background knowledge; the
-			// tool-availability caveat lives in the wrapper template.
-			advisorMemoryPrompt = formatAdvisorMemoryPrompt(backendInstructions);
-			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
+			// tool-availability caveat lives in the wrapper template. The session hands
+			// it to them when this render commits.
+			const advisorMemory = { prompt: formatAdvisorMemoryPrompt(backendInstructions) };
 			const inlineToolDescriptors = resolveInlineToolDescriptors(renderSettings, renderModel);
 			// Report the request switches with the build, rather than mutating the agent while rendering a candidate.
 			// SessionTools applies them only when that prompt commits; a held rebuild keeps the bound prompt's switches.
@@ -5167,6 +5163,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					toolCommandCatalogNames: handedToolCommandCatalogNames(blocks),
 					pruneToolDescriptions: options.systemPromptRequestSwitches?.pruneToolDescriptions ?? false,
 					intentTracing: options.systemPromptRequestSwitches?.intentTracing ?? intentTracing,
+					advisorMemory,
 				};
 			}
 			// Advisors keep the recall; the prompt leaves out the one the conversation carries itself, on every branch:
@@ -5377,6 +5374,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					systemPrompt: withRecallBlock(defaultPrompt.systemPrompt),
 					pruneToolDescriptions: defaultPrompt.inlinedToolInventory !== undefined,
 					intentTracing,
+					advisorMemory,
 				};
 			}
 			const catalogBlock =
@@ -5410,6 +5408,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				inlinedToolInventory: carriesInventory ? inventory : undefined,
 				pruneToolDescriptions: captured?.pruneToolDescriptions ?? carriesInventory,
 				intentTracing: captured?.intentTracing ?? intentTracing,
+				advisorMemory,
 			};
 		};
 		// Each build reports every setting it read, with the value it read: a bound prompt holds a change of any of
@@ -5607,6 +5606,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			settingsRead: baseSettingsRead,
 			pruneToolDescriptions,
 			intentTracing,
+			advisorMemory: initialAdvisorMemory,
 		} = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
@@ -6451,7 +6451,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			cyberPolicyClosure: options.cyberPolicyClosure,
 			advisorWatchdogPrompt,
 			advisorContextPrompt,
-			advisorMemoryPrompt,
+			advisorMemoryPrompt: initialAdvisorMemory?.prompt,
 			advisorSharedInstructions: discoveredAdvisors.sharedInstructions,
 			advisorSharedMaxNotesPerUpdate: discoveredAdvisors.sharedMaxNotesPerUpdate,
 			advisorConfigs: discoveredAdvisors.advisors,

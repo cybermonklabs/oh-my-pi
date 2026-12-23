@@ -1,13 +1,20 @@
 import { describe, expect, it } from "bun:test";
+import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	buildMemoryToolDeveloperInstructions,
+	getMemoryRoot,
 	refreshMemoryToolDeveloperInstructionsCacheAfterStartup,
 	saveLearnedLesson,
 } from "@oh-my-pi/pi-coding-agent/memories";
 import { localBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/local-backend";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { ZERO_USAGE } from "./helpers/agent-session-9";
 
 describe("resumed session memory block (issue #15704)", () => {
@@ -181,6 +188,86 @@ describe("resumed session memory block (issue #15704)", () => {
 			expect(initial).toContain("Lesson kept through startup");
 			expect(afterRefresh).toContain("Lesson kept through startup");
 		} finally {
+			dir.removeSync();
+		}
+	});
+
+	// Failure mode: a host whose prompt rebuild predates the startup's commit hook ignores the hook, so the startup
+	// summary reaches neither the session's memory cache nor its record, and a resumed process never sees it.
+	it("writes the startup summary for a host whose prompt rebuild takes no commit hook", async () => {
+		const dir = TempDir.createSync("@memory-snapshot-refresh-old-host-");
+		try {
+			const agentDir = dir.join("agent");
+			const cwd = dir.join("project");
+			const settings = Settings.isolated({ "memory.backend": "local" });
+			const manager = SessionManager.create(cwd, dir.join("sessions"));
+			await manager.ensureOnDisk();
+			const session = { sessionManager: manager, refreshBaseSystemPrompt: async () => {} };
+			expect(await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, session)).toBeUndefined();
+
+			await Bun.write(path.join(getMemoryRoot(agentDir, cwd), "memory_summary.md"), "Startup summary\n");
+			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings);
+
+			expect((await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, session)) ?? "").toContain(
+				"Startup summary",
+			);
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("session has no file");
+			const resumed = await SessionManager.open(sessionFile, dir.join("sessions"));
+			try {
+				expect(
+					(await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, { sessionManager: resumed })) ?? "",
+				).toContain("Startup summary");
+			} finally {
+				await resumed.close();
+			}
+		} finally {
+			dir.removeSync();
+		}
+	});
+
+	// Failure mode: a session that renders no prompt commits no render, so a startup that publishes its summary with
+	// the rebuild's commit never writes it, and neither the session's memory nor a resumed process sees it.
+	it("writes the startup summary for a session that renders no prompt", async () => {
+		const dir = TempDir.createSync("@memory-snapshot-refresh-unrendered-");
+		const authStorage = createInMemoryAuthStorage();
+		let session: AgentSession | undefined;
+		try {
+			const agentDir = dir.join("agent");
+			const cwd = dir.join("project");
+			const settings = Settings.isolated({ "memory.backend": "local" });
+			const manager = SessionManager.create(cwd, dir.join("sessions"));
+			await manager.ensureOnDisk();
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			session = new AgentSession({
+				agent: new Agent({ initialState: { model, systemPrompt: ["Fixed prompt"], tools: [], messages: [] } }),
+				sessionManager: manager,
+				settings,
+				modelRegistry: new ModelRegistry(authStorage),
+			});
+			expect(await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, session)).toBeUndefined();
+
+			await Bun.write(path.join(getMemoryRoot(agentDir, cwd), "memory_summary.md"), "Startup summary\n");
+			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, agentDir, cwd, settings);
+
+			expect((await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, session)) ?? "").toContain(
+				"Startup summary",
+			);
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("session has no file");
+			const resumed = await SessionManager.open(sessionFile, dir.join("sessions"));
+			try {
+				expect(
+					(await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, { sessionManager: resumed })) ?? "",
+				).toContain("Startup summary");
+			} finally {
+				await resumed.close();
+			}
+		} finally {
+			await session?.dispose();
+			authStorage.close();
 			dir.removeSync();
 		}
 	});

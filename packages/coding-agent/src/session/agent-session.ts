@@ -4322,6 +4322,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			toolDefinitionsDigest: (tools, model) => this.agent.declaredToolsFingerprint(model ?? this.model, tools),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
 			captureMemoryPromotionSnapshot: prompt => this.#memory.capturePromotionSnapshot(prompt),
+			setAdvisorMemoryPrompt: memoryPrompt => this.setAdvisorMemoryPrompt(memoryPrompt),
 			adoptMemoryRecall: (recall, changes) => this.#memory.adoptRecall(recall, changes),
 			memoryRecall: () => this.#memory.recall,
 			memoryRecallScope: () => this.#memory.recallScope(),
@@ -12199,10 +12200,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Rebuilds the stable base prompt, optionally discarding a stale asynchronous rebuild. A rebuild a settings
 	 * change started passes `settingsChange`, which holds it on a bound prompt, and one that finishes such a change,
 	 * or this process's startup, in the background passes `joinsHeldChange`, which joins a held one or the kept
-	 * restored transcript prompt (see {@link SessionTools.refreshBaseSystemPrompt}).
+	 * restored transcript prompt (see {@link SessionTools.refreshBaseSystemPrompt}). `onCommit` runs as the render
+	 * becomes the committed base or the live build beside a kept one, or is again the build a kept one stands in for,
+	 * or, without a renderer, as the rebuild commits, after every other step that can throw, and a throw from it
+	 * leaves the prompt as it was.
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BasePromptRebuildOptions): Promise<void> {
 		return this.#tools.refreshBaseSystemPrompt(commitIf, options);
+	}
+
+	/** States that {@link refreshBaseSystemPrompt} runs `onCommit`, for callers that publish state with the prompt. */
+	get basePromptCommitHook(): true {
+		return true;
+	}
+
+	/** Whether nothing binds the prompt yet: the transcript holds no reply, and no primary model call captured it. */
+	get promptUnanswered(): boolean {
+		return this.#tools.promptUnanswered;
+	}
+
+	/** Whether the base withholds a change from the model: a held settings rebuild, or a kept restored prompt. */
+	get withholdsPromptChange(): boolean {
+		return this.#tools.withholdsPromptChange;
 	}
 
 	/**

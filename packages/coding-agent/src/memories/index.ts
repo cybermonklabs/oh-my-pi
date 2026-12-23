@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
@@ -193,6 +194,32 @@ interface MemoryInstructionSession {
 	agent?: { state: { messages: readonly unknown[] } };
 }
 
+/**
+ * A host whose base prompt rebuild publishes a startup summary in the rebuild's own commit. It states so with
+ * `basePromptCommitHook`: a rebuild from before the hook would ignore it, and the summary would never be written.
+ */
+interface MemoryStartupCommitSession extends MemoryInstructionSession {
+	/** `refreshBaseSystemPrompt` runs `onCommit` in its commit, just before the prompt changes. */
+	readonly basePromptCommitHook: true;
+	readonly isStreaming: boolean;
+	/** Whether nothing binds the prompt yet: the transcript holds no reply, and no primary model call captured it. */
+	readonly promptUnanswered: boolean;
+	/** Whether the base withholds a change from the model: a held settings rebuild, or a kept restored prompt. */
+	readonly withholdsPromptChange: boolean;
+	runToolRegistryMutation<T>(mutation: () => Promise<T>): Promise<T>;
+	refreshBaseSystemPrompt(
+		commitIf?: () => boolean,
+		options?: { onCommit?: () => void; preserveHeldSettings?: boolean },
+	): Promise<void>;
+}
+
+/** Any other host gets the summary in its cache and record at once, and rebuilds its prompt itself. */
+interface MemoryStartupWriteSession extends MemoryInstructionSession {
+	readonly basePromptCommitHook?: undefined;
+}
+
+type MemoryStartupSession = MemoryStartupCommitSession | MemoryStartupWriteSession;
+
 interface MemoryToolDeveloperInstructionsSnapshot {
 	summary: string;
 	learned: string;
@@ -215,6 +242,13 @@ const memoryToolDeveloperInstructionsBySession = new WeakMap<
 	CachedMemoryToolDeveloperInstructions
 >();
 const memoryToolDeveloperInstructionsByRoot = new Map<string, MemoryToolDeveloperInstructionsSnapshot | undefined>();
+/** The startup's not yet published entry, visible only to the prompt rebuild that may publish it. */
+const startupCandidate = new AsyncLocalStorage<{
+	session: MemoryInstructionSession;
+	entry: CachedMemoryToolDeveloperInstructions;
+}>();
+/** Clears of each session's memory: an adoption read before a clear must not publish after it. */
+const memoryClears = new WeakMap<MemoryInstructionSession, number>();
 
 function getMemoryInstructionSessionFile(session: MemoryInstructionSession): string | undefined {
 	return session.sessionManager.getSessionFile() ?? undefined;
@@ -307,32 +341,22 @@ function renderMemoryToolDeveloperInstructionsSnapshot(
 export function clearMemoryToolDeveloperInstructionsCache(session: MemoryInstructionSession | undefined): void {
 	if (!session) return;
 	memoryToolDeveloperInstructionsBySession.delete(session);
+	memoryClears.set(session, (memoryClears.get(session) ?? 0) + 1);
 	// An empty record ends the recorded snapshot, so a resumed process rereads the files.
 	session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE);
 }
 
-/**
- * Refresh the active session's consolidated-memory snapshot after startup maintenance.
- *
- * Startup may finish after the first prompt build and write `memory_summary.md`.
- * The session adopts that summary only while it holds no messages: once a
- * request went out, signed thinking is bound to the prompt it carried, so the
- * new summary waits for the next session, whose cache key (session file) differs.
- * It must not reread `learned.md`, because a `learn` call racing with startup
- * belongs to the next session's memory prompt, not the active prompt-cache prefix.
- */
-export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
+/** The snapshot a startup adopts, and the same snapshot again when it differs from the session's record. */
+function startupSnapshot(
 	session: MemoryInstructionSession,
-	agentDir: string,
-	cwd: string,
-	settings: Settings,
-): Promise<void> {
-	if (memoryConversationStarted(session)) return;
-	const sessionFile = getMemoryInstructionSessionFile(session);
-	const cached = memoryToolDeveloperInstructionsBySession.get(session);
-	const root = getMemoryRoot(agentDir, cwd);
-	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
-	if (memoryConversationStarted(session)) return;
+	root: string,
+	sessionFile: string | undefined,
+	cached: CachedMemoryToolDeveloperInstructions | undefined,
+	current: MemoryToolDeveloperInstructionsSnapshot | undefined,
+): {
+	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined;
+	record: MemoryToolDeveloperInstructionsSnapshot | undefined;
+} {
 	// This session's own record comes first: the per-root baseline is shared, and another session under
 	// the same root may have replaced it since this session's first build.
 	const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
@@ -340,10 +364,86 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	const learned = recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "";
 	const snapshot = current ? { summary: current.summary, learned } : undefined;
 	// Record only a change: the first build may have recorded this snapshot under the pre-session cache key.
-	if (snapshot && (recorded?.summary !== snapshot.summary || recorded?.learned !== snapshot.learned)) {
-		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
+	const changed = recorded?.summary !== snapshot?.summary || recorded?.learned !== snapshot?.learned;
+	return { snapshot, record: changed ? snapshot : undefined };
+}
+
+/**
+ * Refresh the active session's consolidated-memory snapshot after startup maintenance.
+ *
+ * Startup may finish after the first prompt build and write `memory_summary.md`.
+ * The session adopts that summary only while its prompt is unbound: once a
+ * request went out, signed thinking is bound to the prompt it carried, so the
+ * new summary waits for the next session, whose cache key (session file) differs.
+ * It must not reread `learned.md`, because a `learn` call racing with startup
+ * belongs to the next session's memory prompt, not the active prompt-cache prefix.
+ */
+export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
+	session: MemoryStartupSession,
+	agentDir: string,
+	cwd: string,
+	settings: Settings,
+	isActive: () => boolean = () => true,
+): Promise<void> {
+	if (session.basePromptCommitHook) {
+		await adoptStartupSummaryInPromptCommit(session, agentDir, cwd, settings, isActive);
+		return;
 	}
+	if (memoryConversationStarted(session)) return;
+	const sessionFile = getMemoryInstructionSessionFile(session);
+	const cached = memoryToolDeveloperInstructionsBySession.get(session);
+	const root = getMemoryRoot(agentDir, cwd);
+	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
+	if (memoryConversationStarted(session)) return;
+	const { snapshot, record } = startupSnapshot(session, root, sessionFile, cached, current);
+	if (record) session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...record });
 	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot });
+}
+
+/**
+ * Adopts the summary only while no request has bound the prompt and the session's memory was not cleared since the
+ * summary was read. Only the prompt rebuild's render reads it; the cache entry, the `memory-snapshot` record, the
+ * advisors' memory block and the prompt change together in that rebuild's commit, and a summary that does not commit
+ * changes none of them.
+ */
+async function adoptStartupSummaryInPromptCommit(
+	session: MemoryStartupCommitSession,
+	agentDir: string,
+	cwd: string,
+	settings: Settings,
+	isActive: () => boolean,
+): Promise<void> {
+	const root = getMemoryRoot(agentDir, cwd);
+	const sessionFile = getMemoryInstructionSessionFile(session);
+	const clears = memoryClears.get(session) ?? 0;
+	// A prompt still being prepared may carry a per-turn override built on the current prompt before its request
+	// captures the prompt, and a direct prompt reads the prompt before it marks the capture.
+	const adoptable = () =>
+		isActive() &&
+		session.promptUnanswered &&
+		!session.isStreaming &&
+		(memoryClears.get(session) ?? 0) === clears &&
+		getMemoryInstructionSessionFile(session) === sessionFile;
+	if (!adoptable()) return;
+	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
+	await session.runToolRegistryMutation(async () => {
+		if (!adoptable()) return;
+		const cached = memoryToolDeveloperInstructionsBySession.get(session);
+		const { snapshot, record } = startupSnapshot(session, root, sessionFile, cached, current);
+		const entry = { sessionFile, snapshot };
+		// The record goes first: its append can throw, and a throw must leave everything as it was.
+		const onCommit = () => {
+			if (record) session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...record });
+			memoryToolDeveloperInstructionsBySession.set(session, entry);
+		};
+		// A held settings change goes in through a nested rebuild with a commit of its own, which in the candidate's
+		// scope would carry the summary without its record: the adoption keeps the change held, and a rebuild outside
+		// that scope takes it in once the summary is committed.
+		await startupCandidate.run({ session, entry }, () =>
+			session.refreshBaseSystemPrompt(adoptable, { onCommit, preserveHeldSettings: true }),
+		);
+		if (session.withholdsPromptChange) await session.refreshBaseSystemPrompt(adoptable);
+	});
 }
 
 /**
@@ -372,6 +472,10 @@ export async function buildMemoryToolDeveloperInstructions(
 	}
 
 	const sessionFile = getMemoryInstructionSessionFile(session);
+	const candidate = startupCandidate.getStore();
+	if (candidate?.session === session && candidate.entry.sessionFile === sessionFile) {
+		return renderMemoryToolDeveloperInstructionsSnapshot(candidate.entry.snapshot, settings);
+	}
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	if (cached && cached.sessionFile === sessionFile) {
 		return renderMemoryToolDeveloperInstructionsSnapshot(cached.snapshot, settings);
@@ -429,6 +533,10 @@ function isMemoryStartupActive(options: MemoryStartupOptions): boolean {
 
 async function runMemoryStartup(options: MemoryStartupOptions): Promise<void> {
 	if (!isMemoryStartupActive(options)) return;
+	// A transcript that held messages when the startup began (a resumed one, or one whose memory backend was switched
+	// to local) may hold a request an earlier process sent, which nothing records: the startup leaves the prompt of
+	// such a session alone while its transcript still holds messages.
+	const startedWithMessages = memoryConversationStarted(options.session);
 	await runPhase1(options);
 	if (!isMemoryStartupActive(options)) return;
 	await runPhase2(options);
@@ -438,8 +546,10 @@ async function runMemoryStartup(options: MemoryStartupOptions): Promise<void> {
 		options.agentDir,
 		options.session.sessionManager.getCwd(),
 		options.settings,
+		() => !(startedWithMessages && memoryConversationStarted(options.session)) && isMemoryStartupActive(options),
 	);
-	if (!isMemoryStartupActive(options)) return;
+	// A host without the commit hook got the summary written at once and rebuilds its prompt now.
+	if (options.session.basePromptCommitHook || !isMemoryStartupActive(options)) return;
 	if (memoryConversationStarted(options.session)) return;
 	await options.session.refreshBaseSystemPrompt?.();
 }

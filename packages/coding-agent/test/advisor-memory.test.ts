@@ -1,10 +1,11 @@
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getMemoryRoot } from "@oh-my-pi/pi-coding-agent/memories";
+import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -23,6 +24,7 @@ let session: AgentSession | undefined;
 
 afterAll(() => authStorage.close());
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await session?.dispose();
 	session = undefined;
 	await tempDir.remove().catch(() => {});
@@ -91,6 +93,17 @@ describe("advisor memory context", () => {
 			await fs.mkdir(memoryRoot, { recursive: true });
 			await Bun.write(`${memoryRoot}/memory_summary.md`, "Advisor project summary marker.\n");
 
+			// The SDK starts the memory backend without waiting for it, and settling the session's memory does not wait
+			// for that start either: the Mnemopi state is installed when the start itself ends.
+			const mnemopiStarted = Promise.withResolvers<void>();
+			const start = mnemopiBackend.start;
+			vi.spyOn(mnemopiBackend, "start").mockImplementation(async options => {
+				try {
+					await start.call(mnemopiBackend, options);
+				} finally {
+					mnemopiStarted.resolve();
+				}
+			});
 			const { session, tools } = await startAdvised(backend, true);
 			expect(session.sessionFile).toBeUndefined();
 			const call = (name: string, args: Record<string, string>) => tools.get(name)!.execute(name, args);
@@ -110,7 +123,8 @@ describe("advisor memory context", () => {
 				);
 				return;
 			}
-			for (let attempt = 0; !session.getMnemopiSessionState() && attempt < 100; attempt++) await Bun.sleep(10);
+			await mnemopiStarted.promise;
+			expect(session.getMnemopiSessionState()).toBeDefined();
 			const id = await session.getMnemopiSessionState()?.rememberInScope("Advisor scoped memory marker.");
 			const marker = "Advisor scoped memory marker";
 			for (const result of [
