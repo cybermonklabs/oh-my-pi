@@ -46,6 +46,11 @@ s5_held=63
 s5_elig=2
 s1_held=132
 s1_elig=2
+# prefix-fetch-discard needs only a comparison stop, and makes every memory read fetch its stop's prefix from byte 0: at
+# s5's held stop (590.7 MB) that load delayed the claim's heartbeat past its validity, and the writer lease lapsed. It
+# runs at s5's smallest comparison stop (115.8 MB), which s5's baseline runs too, since a control needs a baseline
+# receipt of its own stop (verdict.ts:1503).
+s5_small=8
 labels=' s5-build-head s1-build-head s5-baseline s1-baseline prep-c1 prep-c2 prep-c3 s5-c4 s5-c5 s5-c6 s5-c7 s5-c8 s5-c9 s5-c10 s5-proof s5-c11 s1-c11 s5-c1-build s5-c1 s1-c1-build s1-c1 s5-c2-build s5-c2 s1-c2-build s1-c2 s5-c3-build s1-c3-build c3-evidence s5-final-build s5-final s1-final-build s1-final '
 
 refuse() {
@@ -310,14 +315,14 @@ do_prepare() {
 # do_baseline <build label>: the held and eligible stops with no control, kept as every control's switch-off run.
 do_baseline() {
 	[ "$dry" = 1 ] || dep_ok "$1" || return
-	stops="$held,$elig"
+	stops="$held,$elig${small:+,$small}"
 	replay "$harness/run.sh" resume "$legion" "" "" "$stops"
 	code=$?
 	[ "$dry" = 1 ] && return
 	fresh "$root/verdict.json" && fresh "$root/replay-input.json" ||
 		{ fail "the run wrote no verdict.json and replay-input.json (exit $code, $out/logs/$label.log)"; return; }
-	keep_run "$held" "$elig"
-	summary=$(summarize "$held" "$elig")
+	keep_run "$held" "$elig" $small
+	summary=$(summarize "$held" "$elig" $small)
 	# A development subset leaves every other eligible stop without a receipt, so its run exits 1 by design.
 	jq -e --argjson s "[$stops]" '.developmentSubset == $s and .control == null
 		and all(.failures[]; .code == "stop-receipt-missing")
@@ -413,11 +418,7 @@ run_step() {
 		return 0
 	fi
 	use_session "$1"
-	# prefix-fetch-discard makes every memory read fetch the session's parts from byte 0: its s5 child's RSS rose in a
-	# sawtooth over a flat floor of 2.4 to 2.5 GiB to 5469 and 6019 MiB in two runs, where every other s5 step stayed
-	# under 2.5 GiB.
-	[ "$label" = s5-c5 ] && rss_limit=7000
-	case "$1" in s5) held=$s5_held elig=$s5_elig ;; s1) held=$s1_held elig=$s1_elig ;; esac
+	case "$1" in s5) held=$s5_held elig=$s5_elig small=$s5_small ;; s1) held=$s1_held elig=$s1_elig small= ;; esac
 	[ "$2" = - ] || announce "$2"
 	kind=$3
 	shift 3
@@ -450,7 +451,7 @@ run3=$copy3/packages/coding-agent/test/session/resume-replay/run.sh
 heavy='(peak near 6 GiB)'
 
 # The working copies at the head, and the switch-off runs every control's verdict compares with.
-run_step s5-build-head s5 - build "$run" "$legion" '' head "$s5_held:held" "$s5_elig:eligible"
+run_step s5-build-head s5 - build "$run" "$legion" '' head "$s5_held:held" "$s5_elig:eligible" "$s5_small:eligible"
 run_step s1-build-head s1 "s1 build at the head $heavy" build "$run" "$legion" '' head "$s1_held:held" "$s1_elig:eligible"
 run_step s5-baseline s5 - baseline s5-build-head
 run_step s1-baseline s1 "s1 baseline of stops $s1_held and $s1_elig, with $s1_held's full way $heavy" baseline s1-build-head
@@ -460,7 +461,7 @@ run_step prep-c3 - - prepare memory-transcript-17195b0b "$copy_fork" fork
 
 # The switch and proof controls run on the head's working copy, before a control build replaces it.
 run_step s5-c4 s5 - control hindsight-stream-from-zero yielded-range-outside-permission "$s5_held" "$legion" s5-build-head s5-baseline
-run_step s5-c5 s5 "s5 prefix-fetch-discard control at stop $s5_held, up to 7000 MiB" control prefix-fetch-discard database-part-outside-permission "$s5_held" "$legion" s5-build-head s5-baseline
+run_step s5-c5 s5 - control prefix-fetch-discard database-part-outside-permission "$s5_small" "$legion" s5-build-head s5-baseline
 run_step s5-c6 s5 - control page-repeat database-part-repeated-in-call "$s5_held" "$legion" s5-build-head s5-baseline
 run_step s5-c7 s5 - control range-from-zero database-part-outside-permission "$s5_held" "$legion" s5-build-head s5-baseline
 run_step s5-c8 s5 - control stretch-window-twice database-stretch-part-repeated "$s5_held" "$legion" s5-build-head s5-baseline
