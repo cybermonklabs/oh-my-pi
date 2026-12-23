@@ -1,7 +1,7 @@
 import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { FileLock } from "@oh-my-pi/pi-natives";
+import { FileLock, Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import * as daemonClients from "../../src/daemon/client";
 import { daemonLockPath } from "../../src/daemon/paths";
 import {
@@ -13,6 +13,7 @@ import {
 	type DaemonResult,
 } from "../../src/daemon/protocol";
 import { resolveWorkerSpawnCmd } from "../../src/subprocess/worker-client";
+import * as workerClients from "../../src/subprocess/worker-client";
 import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 import { withEnv } from "../helpers/Ucodingagen4";
 
@@ -108,12 +109,13 @@ it.skipIf(process.platform !== "linux")(
 
 // A daemon whose runtime dir is removed gives it up within a second, so the case above also passes without the
 // process sweep. A candidate still stopped when dispose removes the dir recreates it once resumed, unless swept.
-it.skipIf(process.platform !== "linux")(
-	"dispose kills a candidate still stopped when its runtime dir is removed",
-	async () => {
-		const daemon = await IsolatedDaemon.create();
+async function stoppedCandidateIsDisposed(): Promise<void> {
+	const daemon = await IsolatedDaemon.create();
+	let candidate: Bun.Subprocess | undefined;
+	let successor: DaemonClient | undefined;
+	try {
 		const { cmd, cwd } = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
-		const candidate = Bun.spawn(
+		candidate = Bun.spawn(
 			[cmd[0], "--preload", path.join(import.meta.dir, "../fixtures/daemon-candidate-gate.ts"), ...cmd.slice(1)],
 			{
 				cwd: cwd ?? daemon.dir,
@@ -124,45 +126,222 @@ it.skipIf(process.platform !== "linux")(
 				detached: true,
 			},
 		);
-		let successor: DaemonClient | undefined;
-		try {
+		const child = candidate;
+		await waitFor(
+			async () => /^State:\s+T/m.test(await fs.readFile(`/proc/${child.pid}/status`, "utf8")),
+			"the candidate to stop before startup",
+			5_000,
+		);
+		expect(candidate.exitCode).toBeNull();
+		await daemon.dispose();
+		let exited = false;
+		const exit = candidate.exited.then(() => {
+			exited = true;
+			return true;
+		});
+		candidate.kill("SIGCONT");
+		await withEnv({ [DAEMON_DIR_ENV]: daemon.dir }, async () => {
 			await waitFor(
-				async () => /^State:\s+T/m.test(await fs.readFile(`/proc/${candidate.pid}/status`, "utf8")),
-				"the candidate to stop before startup",
+				async () => {
+					if (exited) return true;
+					successor = await daemonClients.probeDaemon();
+					if (!successor) return false;
+					expect(successor.welcome.daemon.pid).toBe(child.pid);
+					return true;
+				},
+				"the swept candidate to exit or the missed candidate to serve",
 				5_000,
 			);
-			expect(candidate.exitCode).toBeNull();
-			await daemon.dispose();
-			let exited = false;
-			const exit = candidate.exited.then(() => {
-				exited = true;
-				return true;
-			});
-			candidate.kill("SIGCONT");
-			await withEnv({ [DAEMON_DIR_ENV]: daemon.dir }, async () => {
-				await waitFor(
-					async () => {
-						if (exited) return true;
-						successor = await daemonClients.probeDaemon();
-						if (!successor) return false;
-						expect(successor.welcome.daemon.pid).toBe(candidate.pid);
-						return true;
-					},
-					"the swept candidate to exit or the missed candidate to serve",
-					5_000,
-				);
-				// A live control connection prevents idle exit from hiding a missed candidate. The real worker's
-				// exit needs platform time; this bound exceeds its 1 s scope-watch tick plus its 3 s idle grace.
-				const dead = await Promise.race([exit, Bun.sleep(6_000).then(() => false)]);
-				expect(dead).toBe(true);
-				expect(isAlive(candidate.pid)).toBe(false);
-			});
-		} finally {
-			successor?.close();
+			// A live control connection prevents idle exit from hiding a missed candidate. The real worker's
+			// exit needs platform time; this bound exceeds its 1 s scope-watch tick plus its 3 s idle grace.
+			const dead = await Promise.race([exit, Bun.sleep(6_000).then(() => false)]);
+			expect(dead).toBe(true);
+			expect(isAlive(child.pid)).toBe(false);
+		});
+	} finally {
+		successor?.close();
+		if (candidate) {
 			candidate.kill("SIGKILL");
 			await candidate.exited;
+		}
+		await daemon.dispose();
+	}
+}
+
+it.skipIf(process.platform !== "linux")(
+	"dispose kills a candidate still stopped when its runtime dir is removed",
+	stoppedCandidateIsDisposed,
+	30_000,
+);
+
+for (const setup of ["resolveWorkerSpawnCmd", "Bun.spawn"] as const) {
+	it.skipIf(process.platform !== "linux")(
+		`stopped-candidate setup restores its environment and removes its dir when ${setup} throws`,
+		async () => {
+			const previousDir = process.env[DAEMON_DIR_ENV];
+			const create = IsolatedDaemon.create.bind(IsolatedDaemon);
+			let daemon: IsolatedDaemon | undefined;
+			using _create = spyOn(IsolatedDaemon, "create").mockImplementation(async () => {
+				daemon = await create();
+				return daemon;
+			});
+			const error = new Error("candidate setup failed");
+			using _setup =
+				setup === "resolveWorkerSpawnCmd"
+					? spyOn(workerClients, "resolveWorkerSpawnCmd").mockImplementation(() => {
+							throw error;
+						})
+					: spyOn(Bun, "spawn").mockImplementation(() => {
+							throw error;
+						});
+			try {
+				const failure: unknown = await stoppedCandidateIsDisposed().catch(cause => cause);
+				expect(failure).toBe(error);
+				expect(process.env[DAEMON_DIR_ENV]).toBe(previousDir);
+				if (!daemon) throw new Error("candidate setup did not create its harness");
+				expect(await fs.stat(daemon.dir).catch(() => undefined)).toBeUndefined();
+			} finally {
+				await daemon?.dispose();
+			}
+		},
+		30_000,
+	);
+}
+it.skipIf(process.platform !== "linux")(
+	"dispose never kills a replacement for a tracked process or revisits retired identities",
+	async () => {
+		const daemon = await IsolatedDaemon.create();
+		let old: Bun.Subprocess | undefined;
+		let replacement: Bun.Subprocess | undefined;
+		try {
+			old = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 60_000)"], {
+				stdio: ["ignore", "ignore", "ignore"],
+			});
+			replacement = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 60_000)"], {
+				stdio: ["ignore", "ignore", "ignore"],
+			});
+			const oldPid = old.pid;
+			const replacementPid = replacement.pid;
+			const fromPid = Process.fromPid.bind(Process);
+			let tracked: Process | null = null;
+			let recycled = false;
+			using _pin = spyOn(Process, "fromPid").mockImplementation(pid => {
+				if (pid !== oldPid) return fromPid(pid);
+				if (recycled) return fromPid(replacementPid);
+				tracked = fromPid(pid);
+				return tracked;
+			});
+			daemon.track(oldPid, process.pid);
+			old.kill("SIGKILL");
+			await old.exited;
+			recycled = true;
+			const kill = process.kill.bind(process);
+			let numericSignals = 0;
+			using _kill = spyOn(process, "kill").mockImplementation((pid, signal) => {
+				if (pid === oldPid) {
+					numericSignals++;
+					return kill(replacementPid, signal);
+				}
+				return kill(pid, signal);
+			});
+			const status = Process.prototype.status;
+			let trackedChecks = 0;
+			using _status = spyOn(Process.prototype, "status").mockImplementation(function (this: Process) {
+				if (this === tracked) trackedChecks++;
+				return status.call(this);
+			});
+			await daemon.dispose();
+			const firstChecks = trackedChecks;
+			expect(firstChecks).toBeGreaterThan(0);
+			await daemon.dispose();
+			expect(fromPid(replacementPid)?.status()).toBe(ProcessStatus.Running);
+			expect(numericSignals).toBe(0);
+			expect(trackedChecks).toBe(firstChecks);
+		} finally {
+			old?.kill("SIGKILL");
+			replacement?.kill("SIGKILL");
+			await old?.exited;
+			await replacement?.exited;
 			await daemon.dispose();
 		}
 	},
 	30_000,
 );
+
+for (const phase of ["environment read", "signal"] as const) {
+	it.skipIf(process.platform !== "linux")(
+		`dispose preserves a discovered process identity through ${phase}, without a numeric fallback`,
+		async () => {
+			const daemon = await IsolatedDaemon.create();
+			let old: Bun.Subprocess | undefined;
+			let replacement: Bun.Subprocess | undefined;
+			try {
+				old = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 60_000)", DAEMON_WORKER_ARG], {
+					env: { ...process.env },
+					stdio: ["ignore", "ignore", "ignore"],
+				});
+				replacement = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 60_000)"], {
+					stdio: ["ignore", "ignore", "ignore"],
+				});
+				const oldChild = old;
+				const oldPid = old.pid;
+				const replacementPid = replacement.pid;
+				const fromPid = Process.fromPid.bind(Process);
+				let owner: Process | null = null;
+				let recycled = false;
+				let lookups = 0;
+				using _pin = spyOn(Process, "fromPid").mockImplementation(pid => {
+					if (pid !== oldPid) return fromPid(pid);
+					lookups++;
+					if (recycled) return fromPid(replacementPid);
+					owner = fromPid(pid);
+					return owner;
+				});
+				const readFile = fs.readFile;
+				using _read = spyOn(fs, "readFile").mockImplementation((async (file: string, options: "utf8") => {
+					const contents = await readFile(file, options);
+					if (file === `/proc/${oldPid}/environ`) {
+						oldChild.kill("SIGKILL");
+						await oldChild.exited;
+						recycled = true;
+					}
+					return contents;
+				}) as typeof fs.readFile);
+				const status = Process.prototype.status;
+				using _status = spyOn(Process.prototype, "status").mockImplementation(function (this: Process) {
+					if (this === owner && recycled && phase === "signal") return ProcessStatus.Running;
+					return status.call(this);
+				});
+				const signal = Process.prototype.signal;
+				let pinnedSignals = 0;
+				using _signal = spyOn(Process.prototype, "signal").mockImplementation(function (this: Process, value) {
+					if (this === owner) pinnedSignals++;
+					return signal.call(this, value);
+				});
+				const kill = process.kill.bind(process);
+				let numericSignals = 0;
+				using _kill = spyOn(process, "kill").mockImplementation((pid, value) => {
+					if (pid === oldPid) {
+						numericSignals++;
+						return kill(replacementPid, value);
+					}
+					return kill(pid, value);
+				});
+				await daemon.dispose();
+				await daemon.dispose();
+				expect(recycled).toBe(true);
+				expect(fromPid(replacementPid)?.status()).toBe(ProcessStatus.Running);
+				expect(numericSignals).toBe(0);
+				expect(lookups).toBe(1);
+				expect(pinnedSignals).toBe(phase === "signal" ? 1 : 0);
+			} finally {
+				old?.kill("SIGKILL");
+				replacement?.kill("SIGKILL");
+				await old?.exited;
+				await replacement?.exited;
+				await daemon.dispose();
+			}
+		},
+		30_000,
+	);
+}
