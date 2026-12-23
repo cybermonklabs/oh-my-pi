@@ -10,10 +10,11 @@
 set -euo pipefail
 fail() { echo "::error title=gVisor host::$*"; exit 1; }
 tgz=${1:-}
-# The release and its sha256. gVisor publishes a sha512 beside the tarball (gvisor.tar.zstd.sha512,
-# a3426150...672c2b7d); the sha256 below is of the bytes that matched it.
-GV_RELEASE=20261116.0
-GV_SHA256=4eb0475337f119ae7411c1d99d3acd727f1278a0286a244dee8dac91c6db5355
+# gVisor's release is pinned once, by the download below: its URL and its sha256. gVisor publishes
+# a sha512 beside the tarball (gvisor.tar.zstd.sha512, a3426150...672c2b7d), and the pinned sha256
+# is of the bytes that matched it. The download takes the fork's own copy first, then gVisor's
+# bucket (.github/sami/fetch-verified.sh). The release this script reports is the one the
+# installed runsc names (`runsc version release-<release>`), so it cannot drift from the pin.
 # ubuntu 24.04, the image the gate kit's gVisor Jobs ran (jobs-final/itrun-gvisor.yaml).
 UBUNTU=docker.io/library/ubuntu@sha256:77eb101c607d6e3d4f5ad0c8a02c2136c689b98aba1f359e6502ba517e5c57ec
 
@@ -43,15 +44,15 @@ sudo rm -f /mnt/sc-gvfold/tmp-root/fold-probe
 echo "HOST /mnt/sc-gvfold ext4 casefold; names fold on the host"
 
 d=$(mktemp -d)
-url=https://storage.googleapis.com/gvisor/releases/release/$GV_RELEASE/x86_64/gvisor.tar.zstd
-echo "STEP curl -fsSL -o gvisor.tar.zstd $url"
-curl -fsSL --retry 3 --retry-delay 5 -o "$d/gvisor.tar.zstd" "$url"
-echo "STEP sha256 $GV_SHA256"
-echo "$GV_SHA256  $d/gvisor.tar.zstd" | sha256sum -c - || fail "gvisor.tar.zstd of $GV_RELEASE does not have sha256 $GV_SHA256"
+echo "STEP download gvisor.tar.zstd and check its sha256"
+bash "$(dirname "$0")/../sami/fetch-verified.sh" "gVisor host" "$d/gvisor.tar.zstd" 4eb0475337f119ae7411c1d99d3acd727f1278a0286a244dee8dac91c6db5355 \
+	https://storage.googleapis.com/gvisor/releases/release/20261116.0/x86_64/gvisor.tar.zstd
 # runsc, containerd-shim-runsc-v1 and gvisor-bin/ (the sidecars runsc runs from beside itself).
 echo "STEP sudo tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin"
 sudo tar --zstd -xf "$d/gvisor.tar.zstd" -C /usr/local/bin
-/usr/local/bin/runsc --version
+GV_RELEASE=$(/usr/local/bin/runsc --version | sed -n 's/^runsc version release-//p')
+[ -n "$GV_RELEASE" ] || fail "/usr/local/bin/runsc --version names no release: $(/usr/local/bin/runsc --version 2>&1 | tr '\n' ' ')"
+echo "STEP runsc of release $GV_RELEASE: $(/usr/local/bin/runsc --version | tr '\n' ' ')"
 echo "STEP sudo runsc install --download-sidecars=NEVER --require-sidecars=ALWAYS -- --platform=systrap"
 sudo /usr/local/bin/runsc install --download-sidecars=NEVER --require-sidecars=ALWAYS -- --platform=systrap
 echo "STEP sudo systemctl restart docker"

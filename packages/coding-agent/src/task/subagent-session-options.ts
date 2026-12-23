@@ -227,7 +227,6 @@ export interface SubagentLivePolicy {
 /** Session options a subagent build takes from the live process: class `L` of the spawn input inventory. */
 type SubagentLiveOptionKeys =
 	| "costGate"
-	| "cyberPolicyClosure"
 	| "getApiKey"
 	| "oauthAccountPools"
 	| "inheritedSessionAgents"
@@ -287,6 +286,7 @@ type SubagentModelOptionKeys =
 	| "thinkingLevel"
 	| "modelPattern"
 	| "modelPatternParentFallback"
+	| "modelPatternFromAgentDefinition"
 	| "modelPatternFallbackRole"
 	| "modelPatternDefaultFallbackChain"
 	| "modelPatternChainFallback";
@@ -301,7 +301,11 @@ export interface ExplicitBuildModel {
 /** The patterns of a spawn that left the model to the session's own resolution: the spawn's first build only. */
 export interface DeferredBuildModel extends Pick<
 	CreateAgentSessionOptions,
-	"modelPattern" | "modelPatternParentFallback" | "modelPatternFallbackRole" | "modelPatternDefaultFallbackChain"
+	| "modelPattern"
+	| "modelPatternParentFallback"
+	| "modelPatternFromAgentDefinition"
+	| "modelPatternFallbackRole"
+	| "modelPatternDefaultFallbackChain"
 > {
 	kind: "deferred";
 }
@@ -476,8 +480,11 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 		const options = subagentBaseOptions(input);
 		const customTools = options.customTools ?? [];
 		// Subscribe before the builder mints proxies so a manager change during session startup is replayed
-		// on bind instead of lost. A revived session reopens its own view, keeping the tools its earlier
-		// requests rendered. The explicitly supplied tools win over same-named MCP proxies on every rebind.
+		// on bind instead of lost. A revived session reopens its own view from the grants its record kept, so
+		// it renders the tools its earlier requests rendered; a record restored from its transcript has none,
+		// so that view opens from the owner's, as in a new process. The session's dispose closes the view and
+		// keeps its grants on the record. The explicitly supplied tools win over same-named MCP proxies on
+		// every rebind.
 		const follower = options.mcpManager
 			? followMCPTools(
 					options.mcpManager,
@@ -574,6 +581,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			await settle(session.setActiveToolsByName(subagentToolNames));
 		}
 	}
+	await session.applyPendingPrompt("stored prompt subagent beforeExtensions");
 	if (launch) {
 		await launch.beforeExtensions(session);
 	} else if (revive?.heldInit?.workPoolYieldItems) {
@@ -652,7 +660,6 @@ export function subagentTelemetryConfig(
 export type SubagentSpawnerLiveInputs = Pick<
 	SubagentRunOptions,
 	| "costGate"
-	| "cyberPolicyClosure"
 	| "getApiKey"
 	| "authStorage"
 	| "modelRegistry"
@@ -684,7 +691,6 @@ export type SubagentSpawnerLiveInputs = Pick<
 /** Live inputs of a subagent build that a spawner's inputs give as they are; see {@link spawnerLiveInputs}. */
 type SpawnerLiveInputKeys =
 	| "costGate"
-	| "cyberPolicyClosure"
 	| "getApiKey"
 	| "inheritedSessionAgents"
 	| "inheritedNamedSecrets"
@@ -717,7 +723,6 @@ export function spawnerLiveInputs(
 ): Pick<SubagentLiveInputs, SpawnerLiveInputKeys> {
 	return {
 		costGate: inputs.costGate,
-		cyberPolicyClosure: inputs.cyberPolicyClosure,
 		getApiKey: inputs.getApiKey,
 		inheritedSessionAgents: inputs.inheritedSessionAgents,
 		inheritedNamedSecrets: inputs.inheritedNamedSecrets,
@@ -806,6 +811,7 @@ function subagentModelOptions(
 				model: undefined,
 				modelPattern: model.modelPattern,
 				modelPatternParentFallback: model.modelPatternParentFallback,
+				modelPatternFromAgentDefinition: model.modelPatternFromAgentDefinition,
 				modelPatternFallbackRole: model.modelPatternFallbackRole,
 				modelPatternDefaultFallbackChain: model.modelPatternDefaultFallbackChain,
 				modelPatternChainFallback: true,
@@ -834,7 +840,6 @@ function subagentBaseOptions(input: SubagentBuildInput): SubagentBaseOptions {
 		// Set by a cold revive only: the cwd of the session its live inputs came from, where it is not the stored one.
 		secretsProjectDirs: live.secretsProjectDirs,
 		costGate: live.costGate,
-		cyberPolicyClosure: live.cyberPolicyClosure,
 		additionalDirectories: policy.additionalDirectories,
 		authStorage: live.authStorage,
 		modelRegistry: live.modelRegistry,

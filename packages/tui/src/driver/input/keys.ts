@@ -331,18 +331,23 @@ function decodeCsiU(seq: string, params: string): KeyEvent | null {
 	const kind = eventKind(num(eventText));
 	if (!kind) return null;
 	const textCodepoints = textField ? textField.split(":").map(Number).filter(Number.isInteger) : undefined;
-	return codepointKey(seq, cp, num(modText) ?? 1, kind, num(shiftedText), num(baseText), textCodepoints);
+	const shifted = num(shiftedText);
+	// Text and the shifted key become characters, and `String.fromCodePoint` throws past U+10FFFF.
+	if ((shifted ?? 0) > 0x10ffff || textCodepoints?.some(value => value > 0x10ffff)) return null;
+	return codepointKey(seq, cp, num(modText) ?? 1, kind, shifted, num(baseText), textCodepoints);
 }
 
 function decodeCsi(seq: string): KeyEvent | null {
 	const body = seq.slice(2);
 	if (body.length === 0) return null;
 	// Some modifyOtherKeys senders omit the tilde. A flushed partial
-	// sequence has the same key identity as its terminated form.
-	if (body.startsWith("27;")) {
-		const fields = /^27;(\d+);(\d+)~?$/.exec(body);
-		const mods = num(fields?.[1]);
-		const cp = num(fields?.[2]);
+	// sequence has the same key identity as its terminated form. Other
+	// `CSI 27;` bodies (kitty's Escape with modifiers or an event type,
+	// `CSI 27;1:2u`) decode as the CSI they are below.
+	const modifyOtherKeys = /^27;(\d+);(\d+)~?$/.exec(body);
+	if (modifyOtherKeys) {
+		const mods = num(modifyOtherKeys[1]);
+		const cp = num(modifyOtherKeys[2]);
 		return mods === undefined || cp === undefined ? null : codepointKey(seq, cp, mods, "press");
 	}
 	// Linux console function keys: CSI [ A … CSI [ E.

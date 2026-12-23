@@ -1,0 +1,6 @@
+import {test, expect, describe, it} from "bun:test";
+console.warn("sql-x: skipped: OMP_TEST_SQL_URL is not set");
+test("reads the row", () => {
+	expect(1).toBe(2);
+});
+test("passes plain", () => { expect(1).toBe(1); });

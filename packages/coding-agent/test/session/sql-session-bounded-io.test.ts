@@ -37,7 +37,12 @@ import * as piUtils from "@oh-my-pi/pi-utils";
 import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { Longest, recordClient, recordStorage } from "../helpers/longest-value";
-import { dropSessionStoreTables, readOnlyDefault, readStoredSession } from "../helpers/sql-session-storage";
+import {
+	dropSessionStoreTables,
+	openTestSqlClient,
+	readOnlyDefault,
+	readStoredSession,
+} from "../helpers/sql-session-storage";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -116,7 +121,7 @@ function expectBounded(longest: Longest): void {
 let tableSeq = 0;
 
 /** One backend's database: a fresh table name, and the cleanup that drops it. */
-class Db {
+class Db implements AsyncDisposable {
 	readonly table = `omp_bounded_io_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
 	readonly client: SqlClient;
 	readonly #dir: TempDir | undefined;
@@ -124,17 +129,22 @@ class Db {
 	constructor(
 		readonly adapter: SqlSessionStorageAdapter,
 		url: string,
+		{ durable = false }: { durable?: boolean } = {},
 	) {
 		if (adapter === "sqlite") {
 			this.#dir = TempDir.createSync("@omp-sql-bounded-io-");
-			this.client = new SQL(`sqlite:${this.#dir.join("sessions.sqlite")}`);
+			const database = `sqlite:${this.#dir.join("sessions.sqlite")}`;
+			this.client = durable ? new SQL(database) : openTestSqlClient(database);
 		} else {
 			this.client = new SQL(url);
 		}
 	}
 
-	open(client: SqlSessionStorageClient = this.client): Promise<SqlSessionStorage> {
-		return SqlSessionStorage.create({ client, table: this.table });
+	/** A store on the fixture's table with every row loaded: a store loads none when it opens, and the cases read synchronously. */
+	async open(client: SqlSessionStorageClient = this.client): Promise<SqlSessionStorage> {
+		const storage = await SqlSessionStorage.create({ client, table: this.table });
+		await storage.refresh();
+		return storage;
 	}
 
 	/** Run fixture SQL written with `?` placeholders on either dialect. */
@@ -169,7 +179,7 @@ class Db {
 		return staging;
 	}
 
-	async close(): Promise<void> {
+	async [Symbol.asyncDispose](): Promise<void> {
 		await dropSessionStoreTables(this.client, this.table);
 		await this.client.end();
 		this.#dir?.removeSync();
@@ -237,7 +247,7 @@ for (const { adapter, url } of BACKENDS) {
 		}, TIMEOUT);
 
 		afterAll(async () => {
-			await db?.close();
+			await db?.[Symbol.asyncDispose]();
 			cwd?.removeSync();
 		});
 
@@ -562,6 +572,7 @@ for (const { adapter, url } of BACKENDS) {
 		it(
 			"deletes a killed writer's staging set over an hour old at the next full write, and never lists one",
 			async () => {
+				await using db = new Db(adapter, url ?? "", { durable: true });
 				const path = "/sessions/p/staged.jsonl";
 				const other = "/sessions/p/other.jsonl";
 				const writer = await db.open();
@@ -685,6 +696,7 @@ for (const { adapter, url } of BACKENDS) {
 		);
 
 		it("deletes the staging parts under a session's artifacts directory with the session", async () => {
+			await using db = new Db(adapter, url ?? "", { durable: true });
 			const session = "/sessions/p/doomed.jsonl";
 			const storage = await db.open();
 			await storage.writeText(session, "session\n");
@@ -703,6 +715,7 @@ for (const { adapter, url } of BACKENDS) {
 		});
 
 		it("deletes every staging set of a path, whatever its age, when the path is deleted", async () => {
+			await using db = new Db(adapter, url ?? "", { durable: true });
 			const path = "/sessions/p/unlinked.jsonl";
 			const storage = await db.open();
 			await storage.writeText(path, "session\n");
@@ -720,6 +733,7 @@ for (const { adapter, url } of BACKENDS) {
 		});
 
 		it("deletes the staging sets of a renamed path and of the destination the rename replaces", async () => {
+			await using db = new Db(adapter, url ?? "", { durable: true });
 			const src = "/sessions/p/renamed-from.jsonl";
 			const dst = "/sessions/p/renamed-to.jsonl";
 			const storage = await db.open();
@@ -738,6 +752,7 @@ for (const { adapter, url } of BACKENDS) {
 		});
 
 		it("deletes the staging sets of a path renamed without replacing", async () => {
+			await using db = new Db(adapter, url ?? "", { durable: true });
 			const src = "/sessions/p/moved-from.jsonl";
 			const dst = "/sessions/p/moved-to.jsonl";
 			const storage = await db.open();

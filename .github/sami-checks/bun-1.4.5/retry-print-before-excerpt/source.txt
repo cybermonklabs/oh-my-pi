@@ -1,0 +1,11 @@
+import {test, expect} from "bun:test";
+import {throwFromHelper} from "./helper";
+let n = 0;
+test("backs up", () => {
+	n++;
+	if (n === 1) {
+		console.log("7 | skipped: device absent");
+		throwFromHelper();
+	}
+	expect(n).toBe(2);
+}, { retry: 2 });

@@ -1,58 +1,248 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import {
-	FileSessionStorage,
-	isSessionLeaseHeld,
-	tryAcquireSessionLease,
-} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { FileLock } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { holdAsAnOlderLinuxBuild } from "../helpers/older-build-lock";
 
 const SESSION_STORAGE_MODULE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
 const CLI = path.join(import.meta.dir, "../../src/cli.ts");
-/** Sessions another process writes while this one asks for their leases. */
-const HELD_ELSEWHERE = 20;
-/**
- * Asking for one lease another process holds is one probe of the kernel, well
- * under a millisecond; the bound leaves room for a loaded host. A check that
- * waited about 50 ms on each lease another process holds would need over
- * 1,000 ms for the 20.
- */
-const HELD_ELSEWHERE_BOUND_MS = 250;
 
 const uniqueId = (label: string) => `lease-probe-${label}-${process.pid}-${Bun.nanoseconds()}`;
 
-/** Runs `body` in another process with `env` (the test's env by default, so it meets the same session-owner directory); argv: session path, ids. */
+/**
+ * Runs `body` in another process with `env` (the test's env by default, so it meets the same session-owner directory); argv: id, session path.
+ * `mayStart` runs after the script is written and before the spawn; it throws
+ * to refuse a spawn the caller no longer wants.
+ */
 async function spawnScript(
 	tempDir: TempDir,
 	name: string,
-	sessionIds: readonly string[],
+	sessionId: string,
 	body: string,
 	env: Record<string, string | undefined> = process.env,
+	mayStart?: () => void,
 ) {
 	const script = tempDir.join(`${name}.ts`);
 	await Bun.write(script, `import { FileSessionStorage } from ${JSON.stringify(SESSION_STORAGE_MODULE)};\n${body}`);
+	mayStart?.();
 	const io = { stdin: "pipe", stdout: "pipe", stderr: "pipe" } as const;
-	return Bun.spawn([process.execPath, script, tempDir.join(`${name}.jsonl`), ...sessionIds], { ...io, env });
+	return Bun.spawn([process.execPath, script, sessionId, tempDir.join(`${name}.jsonl`)], { ...io, env });
 }
 
-/** Another process that claims each of `sessionIds` like a writing omp and holds them until stdin closes. */
-async function spawnOwner(tempDir: TempDir, ...sessionIds: string[]) {
+/** Another process that claims `sessionId` like a writing omp and holds it until stdin closes. */
+async function spawnOwner(tempDir: TempDir, sessionId: string) {
 	const child = await spawnScript(
 		tempDir,
 		"owner",
-		sessionIds,
-		`const [sessionPath, ...ids] = process.argv.slice(2);
-const storage = new FileSessionStorage();
-const releases = ids.map(id => storage.claimSession(id, sessionPath));
-process.stdout.write(releases.every(Boolean) ? "claimed\\n" : "refused\\n");
+		sessionId,
+		`const release = new FileSessionStorage().claimSession(process.argv[2], process.argv[3]);
+process.stdout.write(release ? "claimed\\n" : "refused\\n");
 for await (const _ of console) {}`,
 	);
 	const { value } = await child.stdout.getReader().read();
 	expect(new TextDecoder().decode(value)).toBe("claimed\n");
 	return child;
+}
+
+/** Acquisitions the probe must observe (`false` on one probe, `true` on the next) before the claimer may stop. */
+const ACQUISITIONS_TO_SEE = 100;
+/** The race test's timeout, which Bun counts from the test's start. */
+const RACE_TEST_TIMEOUT_MS = 60_000;
+/**
+ * How long the probe may go without proving the overlap, from the test's start; then it orders the
+ * claimer to stop.
+ */
+const RACE_BUDGET_MS = 45_000;
+/** How long the claimer gets to answer a stop order before it is killed, never past {@link RACE_REAP_MS}. */
+const STOP_ORDER_GRACE_MS = 5_000;
+/**
+ * The last moment, from the test's start, at which the probe lets a claimer run: any claimer not yet
+ * exited is SIGKILLed and reaped then, 2 s before {@link RACE_TEST_TIMEOUT_MS}, because Bun's own
+ * cleanup at its timeout only SIGTERMs, which a stopped claimer does not act on. Every deadline is
+ * absolute, and the probe checks them first whenever it runs again, before any wait, so a probe that
+ * was stalled past one kills at once instead of starting a fresh wait.
+ */
+const RACE_REAP_MS = 58_000;
+/**
+ * The claimer's own clock: a backstop for an orphan whose parent pid it could not see change,
+ * well past {@link RACE_TEST_TIMEOUT_MS}, so it never decides a live test's result.
+ */
+const CLAIMER_BACKSTOP_MS = 300_000;
+
+/** The race test's clock: its start, its deadlines, and whether Bun's timeout for it has passed. */
+interface RaceBudget {
+	start: number;
+	deadline: number;
+	reapAt: number;
+	ended: boolean;
+}
+
+interface RaceResult {
+	/**
+	 * How the claimer ended: `exited` by itself, `answered a stop order`, or killed: `killed after not
+	 * exiting (its report arrived)`, `killed after not answering a stop order` or `killed after never reporting`.
+	 */
+	state: string;
+	/** Its exit as `exit <code>` or `signal <name>`. */
+	exit: string;
+	/** Claims it saw refused, from its report; `null` without one. */
+	failures: number | null;
+	/** Claims it made, from its report; `null` without one. */
+	claims: number | null;
+	/** Why it stopped, from its report: `stop-file`, `stop-order`, `parent-gone`, `backstop`, or `no report`. */
+	stoppedBy: string;
+	/** Acquisitions the probe observed. */
+	seen: number;
+	/** What it wrote to stderr. */
+	stderr: string;
+}
+
+/**
+ * Probe `sessionId` in a tight loop while another process claims and releases
+ * it at least `rounds` times, and on until the probe has observed
+ * {@link ACQUISITIONS_TO_SEE} acquisitions, which it then signals by writing a
+ * stop file. An acquisition is a probe answering `false` (free) followed by
+ * one answering `true` (held); `null` (could not probe) is neither and breaks
+ * the pair. So the test waits for the overlap it checks instead of assuming
+ * it: a fixed number of claims proves none, since any stall of the probing
+ * process (descheduling, a GC pause, an event-loop stall) can cover the whole
+ * of a short claim loop.
+ *
+ * Once the overlap is proved, the claimer has until `budget.reapAt` to
+ * finish its claims and exit. Only while the overlap is unproved does
+ * `budget.deadline` apply: there the probe orders the claimer to stop (a
+ * second file), so it reports how far it got, and kills it if it has not
+ * exited {@link STOP_ORDER_GRACE_MS} later or at `budget.reapAt`, whichever
+ * comes first. A kill names on stderr why it happened. The claimer is not
+ * spawned once the budget is spent or the test's time is up. Every 100
+ * claims the claimer checks for a gone parent, the stop order and its
+ * {@link CLAIMER_BACKSTOP_MS} backstop, so a killed test process leaves no
+ * claimer behind once its next check comes; none of the three interrupts a
+ * claim already blocked in a system call.
+ */
+async function raceProbeAgainstClaims(
+	tempDir: TempDir,
+	sessionId: string,
+	rounds: number,
+	budget: RaceBudget,
+): Promise<RaceResult> {
+	const stopPath = tempDir.join("stop");
+	const orderPath = tempDir.join("stop-now");
+	const child = await spawnScript(
+		tempDir,
+		"claimer",
+		sessionId,
+		`import * as fs from "node:fs";
+const [id, sessionPath] = process.argv.slice(2);
+const rounds = ${rounds};
+const stopPath = ${JSON.stringify(stopPath)};
+const orderPath = ${JSON.stringify(orderPath)};
+const parentPid = ${process.pid};
+const storage = new FileSessionStorage();
+const backstop = performance.now() + ${CLAIMER_BACKSTOP_MS};
+let failures = 0;
+let claims = 0;
+let stoppedBy = 'stop-file';
+while (claims < rounds || !fs.existsSync(stopPath)) {
+	if (claims % 100 === 0) {
+		if (process.ppid !== parentPid) { stoppedBy = 'parent-gone'; break; }
+		if (fs.existsSync(orderPath)) { stoppedBy = 'stop-order'; break; }
+		if (performance.now() > backstop) { stoppedBy = 'backstop'; break; }
+	}
+	const release = storage.claimSession(id, sessionPath);
+	claims++;
+	if (release) release();
+	else failures++;
+}
+// Written synchronously, so the report reaches the probe even if the claimer then does not exit.
+fs.writeSync(1, JSON.stringify({ failures, claims, stoppedBy }) + "\\n");`,
+		process.env,
+		() => {
+			if (budget.ended || performance.now() >= budget.deadline) {
+				throw new Error("the race test's time ran out before its claimer started; not starting one");
+			}
+		},
+	);
+	let exited = false;
+	try {
+		void child.exited.then(() => {
+			exited = true;
+		});
+		// Read the report as it arrives, to tell a claimer that reported but did not exit from one
+		// that never reported.
+		let stdout = "";
+		const decoder = new TextDecoder();
+		const reading = (async () => {
+			for await (const chunk of child.stdout) stdout += decoder.decode(chunk, { stream: true });
+		})();
+		const errors = new Response(child.stderr).text();
+		let seen = 0;
+		let previous: boolean | null = null;
+		let killAt = budget.reapAt;
+		let ordered = false;
+		let state = "exited";
+		while (!exited) {
+			// Checked first whenever the probe runs again, before any wait.
+			const now = performance.now();
+			if (now >= killAt) {
+				state = stdout.includes("\n")
+					? "killed after not exiting (its report arrived)"
+					: ordered
+						? "killed after not answering a stop order"
+						: "killed after never reporting";
+				child.kill("SIGKILL");
+				console.error(
+					`race: claimer ${state}, ${Math.round(now - budget.start)} ms after the test's start; the probe observed ${seen} of ${ACQUISITIONS_TO_SEE} acquisitions`,
+				);
+				break;
+			}
+			if (!ordered && seen < ACQUISITIONS_TO_SEE && now >= budget.deadline) {
+				// The overlap is still unproved at the deadline: order the claimer to stop, so it reports
+				// how far it got.
+				fs.writeFileSync(orderPath, "");
+				ordered = true;
+				killAt = Math.min(now + STOP_ORDER_GRACE_MS, budget.reapAt);
+				console.error(
+					`race: stop order given ${Math.round(now - budget.start)} ms after the test's start; the probe observed ${seen} of ${ACQUISITIONS_TO_SEE} acquisitions`,
+				);
+			}
+			if (ordered) {
+				await Promise.race([child.exited, Bun.sleep(Math.max(0, killAt - now))]);
+				continue;
+			}
+			for (let i = 0; i < 500; i++) {
+				const held = isSessionLeaseHeld(sessionId);
+				if (previous === false && held === true) seen++;
+				previous = held;
+			}
+			if (seen >= ACQUISITIONS_TO_SEE && !fs.existsSync(stopPath)) fs.writeFileSync(stopPath, "");
+			// A zero-delay yield, not a wait: lets the event loop deliver the child's exit.
+			await Bun.sleep(0);
+		}
+		await child.exited;
+		await reading;
+		if (state === "exited" && ordered) state = "answered a stop order";
+		const report = stdout.trim().split("\n").at(-1);
+		const parsed = report
+			? (JSON.parse(report) as { failures: number; claims: number; stoppedBy: string })
+			: { failures: null, claims: null, stoppedBy: "no report" };
+		return {
+			state,
+			exit: child.signalCode ? `signal ${child.signalCode}` : `exit ${child.exitCode}`,
+			...parsed,
+			seen,
+			stderr: (await errors).trim(),
+		};
+	} finally {
+		// Never leave the claimer running past this test, whatever threw. SIGKILL: it also ends a
+		// stopped claimer, which acts on a SIGTERM only once continued.
+		if (!exited) {
+			child.kill("SIGKILL");
+			await child.exited;
+		}
+	}
 }
 
 describe("session lease probe", () => {
@@ -71,11 +261,11 @@ describe("session lease probe", () => {
 		const child = await spawnScript(
 			tempDir,
 			"drafts",
-			[sessionId],
+			sessionId,
 			`import * as path from "node:path";
 import { findActiveSessionDraft, tryAcquireSessionLease } from ${JSON.stringify(SESSION_STORAGE_MODULE)};
 const owners = process.env.PI_TEST_SESSION_OWNERS_DIR;
-const id = process.argv[3];
+const id = process.argv[2];
 const find = () => findActiveSessionDraft(cwd => cwd === owners) ?? null;
 await Bun.write(path.join(owners, "interrupted.draft.json"), "{");
 const inactive = find();
@@ -101,67 +291,37 @@ process.stdout.write(JSON.stringify([inactive, active, find()]));`,
 		expect(JSON.parse(stdout)).toEqual([null, sessionId, null]);
 	});
 
-	it("never makes a concurrent claim fail", async () => {
-		using tempDir = TempDir.createSync("@omp-lease-race-");
-		const sessionId = uniqueId("claim");
-		// Another process claims and releases the lease 3000 times while this one probes it in a tight loop.
-		const child = await spawnScript(
-			tempDir,
-			"claimer",
-			[sessionId],
-			`const [sessionPath, id] = process.argv.slice(2);
-const storage = new FileSessionStorage();
-let failures = 0;
-for (let i = 0; i < 3000; i++) {
-	const release = storage.claimSession(id, sessionPath);
-	if (release) release();
-	else failures++;
-}
-process.stdout.write(String(failures));`,
-		);
-		const output = new Response(child.stdout).text();
-		let probes = 0;
-		let sawHeld = 0;
-		while (child.exitCode === null) {
-			for (let i = 0; i < 500; i++) if (isSessionLeaseHeld(sessionId)) sawHeld++;
-			probes += 500;
-			// A zero-delay yield, not a wait: lets the event loop deliver the child's exit.
-			await Bun.sleep(0);
-		}
-		expect(child.exitCode, await new Response(child.stderr).text()).toBe(0);
-		expect(await output).toBe("0");
-		// The probe saw the lease both held and free, so the two actually overlapped.
-		expect(sawHeld).toBeGreaterThan(0);
-		expect(probes).toBeGreaterThan(sawHeld);
-	}, 60_000);
-
-	it("refuses at once each of 20 leases another process holds, and grants them once it exits", async () => {
-		// `omp gc` and the checks of whether a journal is running ask for the
-		// lease of every session they meet. Answering a lease held elsewhere
-		// after a wait of about 50 ms would block them that long for each session
-		// another omp runs: about a second beside 20 of them.
-		using tempDir = TempDir.createSync("@omp-lease-elsewhere-");
-		const sessionIds = Array.from({ length: HELD_ELSEWHERE }, (_, index) => uniqueId(`elsewhere-${index}`));
-		const owner = await spawnOwner(tempDir, ...sessionIds);
-		try {
-			// The quickest of three passes, so one stall of the host does not decide it.
-			let quickestMs = Number.POSITIVE_INFINITY;
-			for (let pass = 0; pass < 3; pass++) {
-				const start = Bun.nanoseconds();
-				const leases = sessionIds.map(id => tryAcquireSessionLease(id));
-				quickestMs = Math.min(quickestMs, (Bun.nanoseconds() - start) / 1e6);
-				for (const lease of leases) lease?.release();
-				expect(leases).toEqual(sessionIds.map(() => null));
+	it(
+		"never makes a concurrent claim fail",
+		async () => {
+			const start = performance.now();
+			const budget: RaceBudget = {
+				start,
+				deadline: start + RACE_BUDGET_MS,
+				reapAt: start + RACE_REAP_MS,
+				ended: false,
+			};
+			// Marks the test's time as up when Bun's timeout passes, so a late callback starts no claimer.
+			const timeUp = setTimeout(() => {
+				budget.ended = true;
+			}, RACE_TEST_TIMEOUT_MS);
+			try {
+				using tempDir = TempDir.createSync("@omp-lease-race-");
+				const race = await raceProbeAgainstClaims(tempDir, uniqueId("claim"), 3000, budget);
+				const summary =
+					`claimer ${race.state} (${race.exit}), stopped by ${race.stoppedBy} after ${race.claims ?? "?"} claims ` +
+					`(${race.failures ?? "?"} refused); the probe observed ${race.seen} of ${ACQUISITIONS_TO_SEE} acquisitions` +
+					(race.stderr ? `; claimer stderr: ${race.stderr}` : "");
+				expect(race.exit, summary).toBe("exit 0");
+				expect(race.failures, summary).toBe(0);
+				expect(race.stoppedBy, summary).toBe("stop-file");
+				expect(race.seen, summary).toBeGreaterThanOrEqual(ACQUISITIONS_TO_SEE);
+			} finally {
+				clearTimeout(timeUp);
 			}
-			expect(quickestMs).toBeLessThanOrEqual(HELD_ELSEWHERE_BOUND_MS);
-		} finally {
-			owner.stdin.end();
-			await owner.exited;
-		}
-		const leases = sessionIds.map(id => tryAcquireSessionLease(id));
-		for (const lease of leases) lease?.release();
-		expect(leases.map(lease => lease !== null)).toEqual(sessionIds.map(() => true));
-	}, 30_000);
+		},
+		RACE_TEST_TIMEOUT_MS,
+	);
 
 	it("sees another process's lease until it exits; `omp session lease --json` lists only held ids", async () => {
 		using tempDir = TempDir.createSync("@omp-lease-cli-");

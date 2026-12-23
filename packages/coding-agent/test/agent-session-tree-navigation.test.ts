@@ -1,10 +1,13 @@
-/** E2E: AgentSession tree navigation with branch summarization (needs ANTHROPIC_API_KEY). */
+/**
+ * E2E: AgentSession tree navigation with branch summarization, on the scripted model backend of `createTestSession`
+ * (turns and summaries answered by pi-ai's mock provider, no network).
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { createTestSession, e2eApiKey, type TestSessionContext } from "./utilities";
+import { createTestSession, requestTexts, type TestSessionContext } from "./utilities";
 
-describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e2e", () => {
+describe("AgentSession tree navigation e2e", () => {
 	let ctx: TestSessionContext;
 	let observeTreePreparation: boolean;
 	let treePreparationStarted: PromiseWithResolvers<void>;
@@ -14,10 +17,14 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 		treePreparationStarted = Promise.withResolvers<void>();
 		const extensionRunner = {
 			hasHandlers: vi.fn((eventType: string) => observeTreePreparation && eventType === "session_before_tree"),
-			emit: vi.fn().mockImplementation(async () => {
-				treePreparationStarted.resolve();
+			// AgentSession emits agent and turn events to the runner on every prompt, so only the
+			// tree preparation's own event marks the point where its abort controller exists.
+			emit: vi.fn(async (event: { type: string }) => {
+				if (event.type === "session_before_tree") treePreparationStarted.resolve();
 				return undefined;
 			}),
+			// AgentSession asks the runner before every turn, whatever handlers it has.
+			emitBeforeAgentStart: vi.fn(async () => undefined),
 		} as unknown as ExtensionRunner;
 		ctx = await createTestSession({
 			systemPrompt: ["You are a helpful assistant. Reply with just a few words."],
@@ -57,7 +64,8 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 		const entryCount = ctx.sessionManager.getEntries().length;
 
 		const same = await ctx.session.navigateTree(assistants[0].id, { summarize: false });
-		expect(same).toMatchObject({ cancelled: false, editorText: undefined });
+		expect(same).toMatchObject({ cancelled: false });
+		expect(same.editorText).toBeUndefined();
 		expect(ctx.sessionManager.getLeafId()).toBe(assistants[0].id);
 		expect(ctx.sessionManager.getEntries()).toHaveLength(entryCount);
 	}, 60000);
@@ -72,7 +80,18 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 
 		expect(result).toMatchObject({ cancelled: false, editorText: "What is 2+2?" });
 		expect(result.summaryEntry).toMatchObject({ type: "branch_summary", parentId: null });
-		expect(result.summaryEntry?.summary.split(/\s+/).length).toBeLessThan(20);
+		// The instruction reaches the summary request in place of the default prompt, after the conversation, and the
+		// backend's reply becomes the summary.
+		const summaryRequests = ctx.backend.calls.filter(call =>
+			requestTexts(call.context).at(-1)?.startsWith("<conversation>"),
+		);
+		expect(summaryRequests).toHaveLength(1);
+		const summaryPrompt = requestTexts(summaryRequests[0].context).at(-1) ?? "";
+		expect(summaryPrompt.endsWith("</conversation>\n\nSummarize in exactly 3 words.")).toBe(true);
+		// The branch left behind is the turn's reply: the target user message goes back to the editor.
+		expect(summaryPrompt).toContain("Assistant: scripted reply 1");
+		const summaryReply = `scripted reply ${ctx.backend.calls.indexOf(summaryRequests[0]) + 1}`;
+		expect(result.summaryEntry?.summary).toContain(summaryReply);
 		expect(ctx.sessionManager.getLeafId()).toBe(result.summaryEntry?.id ?? null);
 	}, 120000);
 
@@ -97,7 +116,8 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 
 		const result = await ctx.session.navigateTree(assistants[0].id, { summarize: true });
 
-		expect(result).toMatchObject({ cancelled: false, editorText: undefined });
+		expect(result).toMatchObject({ cancelled: false });
+		expect(result.editorText).toBeUndefined();
 		expect(result.summaryEntry?.parentId).toBe(assistants[0].id);
 		expect(ctx.sessionManager.getLeafId()).toBe(result.summaryEntry?.id ?? null);
 	}, 120000);
@@ -114,7 +134,8 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 		ctx.session.abortBranchSummary();
 		const result = await navigation;
 
-		expect(result).toMatchObject({ cancelled: true, aborted: true, summaryEntry: undefined });
+		expect(result).toMatchObject({ cancelled: true, aborted: true });
+		expect(result.summaryEntry).toBeUndefined();
 		expect(ctx.sessionManager.getEntries()).toHaveLength(entryCount);
 		expect(ctx.sessionManager.getLeafId()).toBe(leafBefore);
 	}, 60000);

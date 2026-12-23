@@ -90,14 +90,19 @@ async function stopsWithoutWriting(
 for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`OMP_SESSION_EXCLUSIVE=1 on a session another process holds (${adapter})`, () => {
 		it("stops at its first write and writes nothing over the holder's file whose size it loaded", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const cwd = db.dir.path();
 			const dir = db.dir.join("sessions");
 			const file = path.join(dir, `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
 			const writer = await db.open({ claims: false });
 			await writer.writeText(file, transcript(ID, "before", cwd));
 			await writer.drain();
-			const session = { dir, file, cwd, config: { dsn: db.dsn, table: db.table, leaseTable: db.leaseTable } };
+			const session = {
+				dir,
+				file,
+				cwd,
+				config: { dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, durable: db.durable },
+			};
 			await stopsWithoutWriting(
 				session,
 				name => db.dir.join(name),

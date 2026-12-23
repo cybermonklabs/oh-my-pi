@@ -473,6 +473,9 @@ struct Synced {
 	job_ids:    Vec<JobId>,
 	/// `%+`, `%-` and the owed `SIGCHLD` runs as written.
 	job_marks:  (Option<u32>, Option<u32>, u32),
+	/// The held `SIGCHLD` runs as written
+	/// ([`super::proc::VprocRare::chld_held`]).
+	chld_held:  u32,
 	getopts:    GetoptsState,
 	rlimits:    Vec<(Rlimit, Option<u64>, Option<u64>)>,
 }
@@ -3511,6 +3514,11 @@ pub fn sync_root(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 		let rec = (!vp.rlimits().is_empty()).then(|| Record::Words(encode_rlimits(vp.rlimits())));
 		root.set_record(store, KeyBuf::Misc(MiscKey::Rlimits), rec);
 	}
+	if vp.chld_held() != root.synced.chld_held {
+		root.synced.chld_held = vp.chld_held();
+		let rec = (vp.chld_held() > 0).then(|| Record::Misc(decimal(vp.chld_held())));
+		root.set_record(store, KeyBuf::Misc(MiscKey::ChldHeld), rec);
+	}
 }
 
 /// Load the root vproc's in-place fields from the store ([`sync_root`]'s
@@ -3601,12 +3609,18 @@ pub fn load_root(
 	};
 	vp.set_getopts(decode_getopts(&words(store, MiscKey::Getopts)?));
 	vp.set_rlimits(decode_rlimits(&words(store, MiscKey::Rlimits)?));
+	vp.set_chld_held(
+		misc(store, MiscKey::ChldHeld)?
+			.and_then(|s| parse(&s))
+			.unwrap_or(0),
+	);
 	root.synced = Synced {
 		status:     vp.status,
 		pipestatus: vp.pipestatus.clone(),
 		last_bg:    vp.last_bg,
 		job_ids:    vp.jobs.list.iter().map(|j| j.id).collect(),
 		job_marks:  (vp.jobs.current, vp.jobs.previous, vp.jobs.chld),
+		chld_held:  vp.chld_held(),
 		getopts:    vp.getopts().clone(),
 		rlimits:    vp.rlimits().to_vec(),
 	};

@@ -81,9 +81,11 @@ describe("bundled agent parsing", () => {
 			["reviewer", "slow", "codex/sol"],
 		] as const) {
 			const agent = getBundledAgent(name);
+			// Each of these agents names its role alias, which the result keeps beside the models it expands to.
 			expect(resolveAgentModelSelection({ agentModel: agent?.model, settings })).toEqual({
 				patterns: [model],
 				role,
+				selection: [`@${role}`],
 			});
 		}
 	});

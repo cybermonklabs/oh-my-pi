@@ -128,7 +128,7 @@ Core methods:
 - `registerMessageRenderer`, `registerAssistantThinkingRenderer`, `registerAssistantTextRenderer`, `registerTranscriptPresenter`, `registerLinkScheme`
 - `registerComposerShape`
 - `setLabel`, `getFlag`
-- `sendMessage`, `sendUserMessage`, `sendUserInput`, `appendEntry`, `exec`
+- `sendMessage`, `sendUserMessage`, `sendUserInput`, `appendEntry`, `registerCarryRule`, `registerSessionReducer`, `exec`
 - `getActiveTools`, `getAllTools`, `setActiveTools` — tool selection belongs to `pi`, not to handler contexts (`ctx` has no tool-selection methods). They throw while the factory runs and work from `session_start` on: every session, subagents included, activates its initial tools before `session_start`, so `pi.getActiveTools()` there returns the starting set and `await pi.setActiveTools(...)` there shapes what the model sees from the first turn (e.g. hide tools when `ctx.agent.kind === "sub"`).
 - `getCommands`
 - `getSessionName`, `setSessionName`
@@ -388,9 +388,9 @@ export default function (pi: ExtensionAPI) {
 - `deliverAs: "steer"` (default while streaming) — steers the current run
 - `deliverAs: "followUp"` — queued behind the current run while streaming
 - `deliverAs: "nextTurn"` — kept out of the editable pending-message UI; while streaming it waits for the next turn, and when idle without `triggerTurn` it is appended to context/history without starting a turn
-- `deliverAs: "aside"` — injected at the next agent step boundary without interrupting the current tool batch, except that it ends a running interruptible `wait` (the wait returns "Wait interrupted by message." and its job keeps running); when idle it normally starts a turn. Plan mode or user-interrupt auto-resume suppression folds it into context instead, unless `triggerTurn` is true: an aside sent with `triggerTurn` that no running turn consumes starts a turn even then, and folds only when a user interrupt came after it was sent
+- `deliverAs: "aside"` — injected at the next agent step boundary without interrupting the current tool batch, except that it ends a running interruptible `wait` (the wait returns "Wait interrupted by message." and its job keeps running); when idle it normally starts a turn. Plan mode or user-interrupt auto-resume suppression folds it into context instead, unless `triggerTurn` is true: an aside sent with `triggerTurn` that no running turn consumes starts a turn even then, also when the user interrupts after sending it
 - `triggerTurn: true` — starts a turn when idle (also honored with `deliverAs: "nextTurn"`: idle prompts immediately; while streaming the queued message schedules an internal continuation)
-- `origin: "outside"` — the message relays input from outside the session: a person, or a harness on their behalf (for example a person's turn delivered from a chat or ticket system). Leave it unset for messages the extension makes itself or relays from another agent. No input, outside or not, ends a model's cooldown, the cooldown after an OpenAI `cyber_policy` refusal included: each ends at its deadline. An omp without the option ignores it
+- `origin: "outside"` — the message relays input from outside the session: a person, or a harness on their behalf (for example a person's turn delivered from a chat or ticket system). Leave it unset for messages the extension makes itself or relays from another agent. It records the input's provenance and changes no behaviour. An omp without the option ignores it
 
 When idle without `triggerTurn`, ordinary `sendMessage` delivery appends the
 message without starting a turn. A `display: true` message is rendered
@@ -474,17 +474,18 @@ Handlers and tool `execute` receive `ctx` with:
 - `getContextBreakdown()` resolves to the session's context-usage breakdown, the same one the status line and the ACP `/context` report read: `categories` (a fixed-order array of `{ id, label, tokens }`, with ids `systemPrompt`, `systemTools`, `systemContext`, `instructionFiles`, `skills` and `messages`, whose `tokens` sum to `usedTokens`), `usedTokens`, `freeTokens`, `autoCompactBufferTokens`, `contextWindow`, `thresholdTokens` and `snapcompact` (estimated wire savings, set only while a `snapcompact.*` setting is enabled and the estimate succeeds), or `undefined` when the host has no session. The interactive `/context` viewer derives a finer split from the same data, so treat these six categories as the coarse split, not what that viewer displays. Each call re-estimates those savings over the system prompt and message list on a worker thread, so await it on a timer rather than per frame when snapcompact is on
 - `getAsyncJobSnapshot()` returns the current session's read-only async-job snapshot, or `null` when no session owns the context; a running task job carries `completionPercent` (0–100), the subagent's latest self-estimate from `task.completionProbe`, once it reports one
 - `cancelAsyncJob(id)` cancels a running async job (e.g. a background `task` worker) this session owns, like `/jobs kill <id>`; returns `false` when the session owns no running job by that id. To stop them all, loop over `getAsyncJobSnapshot()?.running`
+- `pendingWork()` reports whether the session has an active turn or continuation or a job result still waiting to be delivered (`turnRunning`), how many background jobs are running (`backgroundJobs`), and the earliest `ctx.setTimeout` or `ctx.setInterval` deadline as an ISO 8601 timestamp (or `null`). The top-level session, which owns the async job manager, counts every agent's running jobs and pending job results, its subagents' included; a subagent's session counts only its own. It does not inspect raw JavaScript timers.
 - `compact(instructionsOrOptions?)`: accepts summary focus text or `CompactOptions`, including one-off `mode: "soft" | "remote" | "snapcompact"`, `onComplete`, `onError`, `suppressContinuation`, and `origin`. Pass `origin: "outside"` only when the compaction relays a person's request. An extension's own compaction leaves it unset
 - `isIdle()`, `hasPendingMessages()`, `abort()`
 - `withdrawQueued(tags, options?)` (optional): synchronously removes matching tagged input and its hidden companions from queues. It returns `{ withdrawn, taken }`. Each removed input includes its tag, queue, state, message, and companions (`admitting` entries have no message).
-  - `taken` lists matching tags held by a run but not withdrawn. To also withdraw eligible input that a run took from a queue, pass `{ forInterrupt: true }` and call `ctx.abort()` in the same synchronous turn.
-  - Live steering is `dequeued` if withdrawn before the socket sends it. Once sent, its tag is in `taken` with either option, even before the provider acknowledges it. An abort handles it as usual.
-  - An input that starts its own run, such as a prompt to an idle session or an opening aside wake, is never withdrawn. Its tag is in `taken` with either option until the run begins emitting the input's message events or ends. An abort stops that run as usual.
-  - Withdrawal does not delete transcript entries or record the withdrawn input. It may append model and effort entries to restore the requested model of an auto-prewalk switch that a dequeued input caused; the serving route follows it between runs, as for any selection. That rollback restores the model's inherited prompt-cache key unless a later selection took ownership.
-  - Withdrawal prevents further preparation requests for the withdrawn input. It does not undo a request or local command that already started, authorize model agents, or release a model-call hold when an outside input is withdrawn before it reaches its queue. Prompt text that enters a queue after an input hook or a local command can also be withdrawn.
-  - If a tagged skill starts reading its file while idle, it can be withdrawn during the read when another run is active or preparing. A pending local command or a canceled setup does not count as a run.
-  - Prepared auto-prewalk arms and auto-parallel delegation hints belong to the input. Previewing a tagged queued input does not publish their suggestion notices. Withdrawal discards the preview; an accepted request publishes it only if the current model and dispatch policy still allow it.
-  - Withdrawal leaves no new attachment file under `local://`. A file another input already published stays. Descriptions are prepared per request for the model receiving the images; the transcript retains original images, not hidden description companions. If an attachment cannot be published, the host prepares the request again without that attachment's description and link before recording the input. The input remains withdrawable and its surviving files stay private during that preparation. An ordinary abort retains the complete staged set for the next attempt.
+   - `taken` lists matching tags held by a run but not withdrawn. To also withdraw eligible input that a run took from a queue, pass `{ forInterrupt: true }` and call `ctx.abort()` in the same synchronous turn.
+   - Live steering is `dequeued` if withdrawn before the socket sends it. Once sent, its tag is in `taken` with either option, even before the provider acknowledges it. An abort handles it as usual.
+   - An input that starts its own run, such as a prompt to an idle session or an opening aside wake, is never withdrawn. Its tag is in `taken` with either option until the run begins emitting the input's message events or ends. An abort stops that run as usual.
+   - Withdrawal does not delete transcript entries or record the withdrawn input. It may append model and effort entries to restore the requested model of an auto-prewalk switch that a dequeued input caused; the serving route follows it between runs, as for any selection. That rollback restores the model's inherited prompt-cache key unless a later selection took ownership.
+   - Withdrawal prevents further preparation requests for the withdrawn input. It does not undo a request or local command that already started, or authorize model agents. No input, withdrawn or not, ends a model-call hold or a route's cooldown. Prompt text that enters a queue after an input hook or a local command can also be withdrawn.
+   - If a tagged skill starts reading its file while idle, it can be withdrawn during the read when another run is active or preparing. A pending local command or a canceled setup does not count as a run.
+   - Prepared auto-prewalk arms and auto-parallel delegation hints belong to the input. Previewing a tagged queued input does not publish their suggestion notices. Withdrawal discards the preview; an accepted request publishes it only if the current model and dispatch policy still allow it.
+   - Withdrawal leaves no new attachment file under `local://`. A file another input already published stays. Descriptions are prepared per request for the model receiving the images; the transcript retains original images, not hidden description companions. If an attachment cannot be published, the host prepares the request again without that attachment's description and link before recording the input. The input remains withdrawable and its surviving files stay private during that preparation. An ordinary abort retains the complete staged set for the next attempt.
 - `shutdown()`
 - `resolvePlanReview(reviewId, choice, input?)`: answer the open interactive plan review; returns `false` when the review or choice is unavailable (with `input.role`, availability is judged on that tier, so `keep` can be accepted for a larger-context tier the slider is not on), `refine` requires non-empty `input.feedback`, and on approvals (`execute`, `compact`, `keep`) `input.role` may name a tier from the event's `tiers` to pick the execution model (an unknown role, or a `role` on any other choice, returns `false`). Pass `input.origin: "outside"` only when the answer relays a person's pick. An extension's own answer leaves it unset
 - `getPendingPlanReview()`: the open interactive plan review still awaiting an answer, in the `plan_review_requested` shape with `options` re-measured for the tier currently selected in the slider, or `undefined`; use it to answer a review that opened before the extension loaded or reconnected
@@ -545,7 +546,7 @@ With the catalog kept, an Anthropic Messages side turn sends no `tool_choice` wh
 
 Use `history` only for detached prior side-turn messages; it is cloned with `structuredClone`, so pass cloneable message data. A `conversationKey` keeps related side turns on one provider lineage. Rotate it after cancellation or failure before retrying. A side turn also rejects with a retryable error if its session, exact model instance or requested model changes before dispatch; callers should retry from a new current-context snapshot rather than reuse the old one. `servingRouteOnly: true` sends only on the route serving the session, whose prompt cache the caller judged: when the router chooses another route for the turn, it rejects before anything is built.
 
-For a keyed side conversation, pass a stable `topicId` independently of `conversationKey`. Save the result's `notices` and pass them to the next turn, including after a restart. These instruction-section notices replay before their original topic turns only while the system-prompt digest and main-history base still match. New changes are appended at the current question. `/btw` saves this state in `entry-<id>.notices` beside the topic record, without changing the record's format.
+A keyed side turn (one with a `conversationKey`) tells the model of an instruction text that changed after the session's system prompt was built (a context or rule file, or the skill list) with a hidden notice before its prompt. A later turn of the same conversation replays each earlier turn's notices before that turn, so its request starts with the bytes of the earlier requests and reads their cached prefix; a new notice goes after the replayed history. The turns keep these notices by `topicId` when you pass one (for `/btw`, the topic's record id), else by `conversationKey`, so pass a `topicId` that stays the same when you rotate the key after a failure. The result of a keyed side turn carries `notices`: each notice as it was sent, with the turn it came before (`0` for the first question), and the prompt digest and main conversation it was computed against. The session keeps them in memory only. To keep the places in a later process, save them with your conversation and pass them back as the `notices` option of its next turn; a session that already holds notices of that topic uses its own. A turn replays saved notices only when the system prompt digest, the number of main-conversation messages and the id of the newest main-conversation entry are still the ones they were computed against; otherwise it tells what is due after the replayed history. `/btw` saves this state in `entry-<id>.notices` beside the topic record, without changing the record's format.
 
 ### Live voice on your own peer (`ctx.startLive`)
 
@@ -603,7 +604,7 @@ If you use raw `setInterval`/`setTimeout` or detached promises instead, you own 
 - `resolve(spec)` — a model string (`provider/id`, bare id) or role alias (`@slow`, a configured role) → `Model`, honoring the same settings-backed aliases and match preferences as `--model`. Returns `undefined` when nothing matches.
 - `family(model)` — an opaque lineage token for "same family?" checks (Claude point releases share a token; Claude and GPT differ). Compare it; don't persist it (the vocabulary tracks new releases).
 - `recordFailure(model, { reason, untilMs? })` — records a failure of `model` that Oh My Pi did not classify itself, for example a content filter that ended a reply after it sent text. It makes no switch: the model's route (`provider/id` with its `@upstream`) cools until `untilMs`, else for the backoff `reason` reads as (5 minutes when it names no known limit), and a longer cooldown the route already has stands. The session's next run serves on the next model of its chain that is not cooling, and on its own model again once the cooldown ends. The record is the session's: its subagents share it and its transcript keeps it. Returns the cooldown's end (epoch ms).
-- `cooldownUntil(model)` — when the cooldown of `model` ends (epoch ms), or `undefined` while none runs: the cooldown its route has and, for an OpenAI model or one whose family the catalog cannot tell, the session tree's `cyber_policy` cooldown, whichever ends later. No run sends a request to `model` before then. A walk-only cooldown (a usage limit of a model that has no other candidate) is not one: a session that asks for the model still sends to it.
+- `cooldownUntil(model)` — when the cooldown of `model` ends (epoch ms), or `undefined` while none runs: the cooldown its route has. No run sends a request to `model` before then. A walk-only cooldown (a usage limit of a model that has no other candidate) is not one: a session that asks for the model still sends to it.
 
 ```ts
 // Pick a model from a different family than the current one (e.g. a cross-family reviewer).
@@ -611,7 +612,8 @@ const current = ctx.models.current();
 const contrasting = ctx.models.list().find(m => current && ctx.models.family(m) !== ctx.models.family(current));
 
 // A reply the extension's own filter rejected: cool that model for ten minutes; the next run serves elsewhere.
-if (current) ctx.models.recordFailure(current, { reason: "reply rejected by the content filter", untilMs: Date.now() + 600_000 });
+if (current)
+	ctx.models.recordFailure(current, { reason: "reply rejected by the content filter", untilMs: Date.now() + 600_000 });
 ```
 
 ## 3) Command context (`ExtensionCommandContext`)
@@ -734,6 +736,10 @@ For queued batches, `prompt` contains the already-transformed text of every sele
 
 Handlers chain from the current base system prompt. Their final override governs the next provider request and its continuations until another prompt, user-containing batch or wake prepares policy. Overrides remain complete replacements, including strings or arrays unrelated to the base; the host never infers or rebases text patches. Returned custom messages are appended once after the original batch; originals retain their order, identity, attribution, and metadata. Host application of results is cancelled if the turn is aborted or the session or queue ownership changes while handlers are pending. An abort also stops the host waiting on a handler that is still pending, and cancels the dialogs and side turns it started; a tool it registered is still activated, bounded by the handler timeout alone.
 
+An extension may set `replaceSystemPromptPrefix: true` with its override to replace the leading policy on a prefix-bound Responses model.
+A changed policy starts a full request without the previous response ID or prior-chain opaque reasoning.
+An unchanged override keeps the chain, and ordinary handlers that do not opt in keep appending policy notices.
+
 If a returned override's source base changes during preparation (for example, a handler awaits `pi.setActiveTools()`), the host discards that attempt's returned custom messages and staged memory, then repeats policy preparation from the winning base. At most three attempts run per delivery; repeated base changes raise an error without delivering the original input. Queued originals remain queued, and settling the failed turn does not retry them automatically. A new prompt or queued delivery can reopen draining, including synthetic follow-ups and custom messages from extensions or advisors; the pause is not restricted to a user-only retry. Ordinary text is returned through the dropped-prompt callback. Unchanged base content does not trigger a retry, even if a refresh replaces the array. Preparations without an override still use the winning base without rerunning handlers or recall. Ownership is checked again synchronously before publishing results; a late change declines the delivery without committing memory or context.
 
 Handlers must tolerate re-entry: a source-base retry can call the entire `before_agent_start` chain again for the same submission, and a cancelled delivery may be prepared again when resumed. Only the accepted attempt's returned context and staged memory are published; external side effects performed by handlers cannot be rolled back. Input hooks, commands, templates, and original attachment preprocessing are never replayed by these policy retries.
@@ -753,7 +759,7 @@ prompt-template expansion, and queue insertion:
 | --------------------------------------------------------------------------- | --------------- |
 | Main-session Enter or Ctrl+Enter                                            | `"interactive"` |
 | `prompt`, `steer`, `follow_up`, or `abort_and_prompt` in RPC or RPC UI mode | `"rpc"`         |
-| An extension's `pi.sendUserInput(text)`, in any mode | `"extension"` |
+| An extension's `pi.sendUserInput(text)`, in any mode                        | `"extension"`   |
 
 Handlers run in extension/registration order. Returned `text` and `images`
 replacements feed subsequent handlers; omitted fields preserve the current value,
@@ -871,8 +877,8 @@ Returned `skillPaths` join skill discovery as an explicitly configured source, s
 Task-agent `skills` allowlists and an SDK caller's fixed skill snapshot remain fixed. Unrestricted task/eval/vibe children merge their own contributions into the inherited list. A parent's runtime-hidden skill names remain hidden when child discovery replaces their files.
 
 ```ts
-pi.on("resources_discover", (event) => {
-  return { skillPaths: [path.join(myExtensionDir, "skills")] };
+pi.on("resources_discover", event => {
+	return { skillPaths: [path.join(myExtensionDir, "skills")] };
 });
 ```
 
@@ -1097,7 +1103,7 @@ permission error from these surfaces as it does today, with no handler consulted
 - The ACP bridge's `writeTextFile`, which hands the write to a remote client.
 - The `lsp` tool's own writes: applying a workspace edit or code action, and the
   Biome formatter, which writes the buffer and then shells out to `biome format
---write` — a subprocess write no in-process seam can reach.
+  --write` — a subprocess write no in-process seam can reach.
 
 ### File delete fallback (`registerFileDeleteFallback`)
 
@@ -1441,6 +1447,130 @@ pi.on("session_start", async (_event, ctx) => {
 });
 ```
 
+For an open-time reader, declare a reducer with `pi.registerSessionReducer(reducer, settings?)`. It has an `id`, a positive integer `version`, a `scope` of `"path"` or `"file"`, a `retains` text saying what its stored state keeps, `init()`, `step(state, entry, { onPath })`, an optional `bound(state, builtAt)`, `read(state, now, query, history?)` and a `validate(state)` type guard. State must survive a JSON round trip. `step` mutates its own state and must not read the clock or settings; capture dependent settings when registering and apply expiry in `read`. A state that keeps an older entry by its id alone reads the entry's body through `history`, which reads entries by id as the caller holds them (`ctx.sessionManager.readReducer` reads them from the session's own entries); without a reader, or for an entry it does not hold, throw `SessionHistoryNotLoadedError`. `history` is optional: a reducer that does not use it keeps its existing three-argument `read(state, now, query)` implementation and behavior, and needs no change. Read its answer through `ctx.sessionManager.readReducer(reducer, query)`.
+
+Reducer ids belong to the extension's resolved module path. Another extension cannot register the same id; the error names both owners. The same module bytes loaded from another path are another owner. Rebinding the same prepared extension, including in another thread or session, keeps its ownership and module hash. An inline extension (a host's factory) owns ids by factory identity, not display name: a child session in the same process that rebinds the same factory keeps its ownership, and another factory under the same display name cannot take the id. That identity lasts only for the process. Only that reducer or a rebind under the same declaration may read its recorded state. Changing a registered setting invalidates warmed reducer reads as well as stored records.
+
+The compaction record ([`compaction`](./session.md#compaction)) stores each reducer's state independently, after `bound` where you give one: keep only what your reader can name inside its window and give back a bounded state unchanged. A fold from `init()` over every entry is never bounded. A `read` that needs what the bound dropped must throw `SessionHistoryNotLoadedError`, exported with `SessionReducer` from `@oh-my-pi/pi-coding-agent`, naming your reducer and what it needed. A caller holding complete history can fold it from init; a partial-history caller must obtain that history before retrying. Neither may answer from the shorter history. The digest includes each reducer's id, owner, version, scope, `retains`, captured settings and the extension module's hash. The loader captures that hash when importing the module and keeps it on a prepared factory when rebinding it; changing the file after import does not change the identity of the running code. A record built under another digest is refused whole: every reducer, the core ones included, then reads complete history. Moving an extension to another path therefore refuses the records built before the move, and a record built while an inline factory's reducer is registered is refused in every other process. The `"core."` id prefix is reserved. Synchronous reducer reads are unavailable across tool-worker thread boundaries, as transcript reads are.
+
+Each compaction entry carries a resume record ([`compaction`](./session.md#compaction)): the reducers' states, and copies of the older entries your carry rules keep, so a resume can later read only the entries from the newest compaction on. Declare what it copies of your entries with `pi.registerCarryRule(name, rule, options?)` at load, one rule per name: `name` is a `customType` you write (`appendEntry`, `sendMessage`) or the name of one of your tools, whose results it then covers:
+
+| Rule               | What the record copies of the entries before the compaction's cut |
+| ------------------ | ----------------------------------------------------------------- |
+| `"newest-on-path"` | the newest one on the branch the compaction is on                 |
+| `"newest"`         | the newest one on any branch                                      |
+| `"all-on-path"`    | every one on the branch the compaction is on                      |
+| `"all"`            | every one, on any branch                                          |
+| `"none"`           | none                                                              |
+
+The reconstruction above reads only the newest state entry on the branch, so it needs `"newest-on-path"`:
+
+```ts
+pi.registerCarryRule("com.example.my-extension.state", "newest-on-path");
+```
+
+A newest rule keeps one entry for each value of the `data` (or `details`) field `options.key` names, such as one record per peer. Of each key the newest entry counts. When it is out of force at the compaction, older entries of its key stay ended: `options.maxAgeMs` after its `timestamp`, or at the Unix ms its `data` field `options.untilField` holds, whichever comes first. If a copied entry names several keys, the record also keeps the newest entries of its other keys, even expired ones, so another compaction cannot revive an ended key. Readers must choose the newest entry per key before applying expiry:
+
+```ts
+pi.registerCarryRule("com.example.my-extension.peer-cursor", "newest", { key: "peer" });
+pi.registerCarryRule("com.example.my-extension.delivered", "all", { maxAgeMs: 72 * 60 * 60 * 1000 });
+```
+
+Where your readers take only some entries, or read entries by a key that spans fields, pass a `CarryRuleSpec` instead of a rule name:
+
+| Field                     | What it does                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rule`                    | one of the rules above                                                                                                                                                                                                                                                                                                                                                           |
+| `accepts(entry, context)` | the entries your readers take; one they pass over (malformed, another session's) is neither copied nor hides an older one                                                                                                                                                                                                                                                        |
+| `key`                     | a field name, or `(entry, context) => string \| string[]`: a newest rule keeps one entry per value, and an entry with several keys while it is the newest of any                                                                                                                                                                                                                 |
+| `untilField`, `maxAgeMs`  | as above                                                                                                                                                                                                                                                                                                                                                                         |
+| `version`                 | a number or string you raise whenever what a function gives changes while neither its source text nor your module file does (code in another file your module imports, captured configuration): it goes into the rules' digest, so a record built under the old behavior is not read. A change to your module file needs no version: the digest holds a hash of the file's bytes |
+
+A function that throws leaves the compaction's record out, with a warning naming the name and the function; the compaction itself is written, and a resume reads the whole session. A reader that folds many entries, keeps a bounded number of them or reads a few fields of large ones declares a reducer instead, and the rule `"none"` for its names.
+
+`context` holds the record's `sessionId`, the compaction's time `now`, and whether the entry lies on the branch the compaction is on (`onPath`). This self-contained extension keeps receipts keyed on two fields and the latest delivery time of each event in the last 72 hours. It does not claim to recover first deliveries: forgetting an old delivery is safe for a maximum, not for a first-seen ledger.
+
+```ts
+// delivery-window.ts
+import { type ExtensionAPI, SessionHistoryNotLoadedError, type SessionReducer } from "@oh-my-pi/pi-coding-agent";
+
+const WINDOW = 72 * 60 * 60 * 1000;
+interface DeliveryState {
+	latest: [string, number][];
+	from: number | null;
+}
+const deliveries: SessionReducer<DeliveryState, [string, number][], number | undefined> = {
+	id: "com.example.my-extension.deliveries",
+	version: 1,
+	scope: "file",
+	retains: "each event's latest delivery time in the last 72 hours",
+	init: () => ({ latest: [], from: null }),
+	step(state, entry) {
+		if (entry.type !== "custom" || entry.customType !== "com.example.my-extension.delivered") return;
+		const data = entry.data;
+		if (typeof data !== "object" || data === null || !("event" in data) || !("at" in data)) return;
+		if (typeof data.event !== "string" || typeof data.at !== "number" || !Number.isFinite(data.at)) return;
+		const known = state.latest.find(item => item[0] === data.event);
+		if (known) known[1] = Math.max(known[1], data.at);
+		else state.latest.push([data.event, data.at]);
+	},
+	bound: (state, builtAt) => ({
+		latest: state.latest.filter(([, at]) => at > builtAt - WINDOW),
+		from: Math.max(state.from ?? -Infinity, builtAt - WINDOW),
+	}),
+	read(state, now, since = now - WINDOW) {
+		if (state.from !== null && since < state.from) {
+			throw new SessionHistoryNotLoadedError(
+				"read com.example.my-extension.deliveries (deliveries before its window)",
+			);
+		}
+		// Sorting keeps the answer independent of when a dropped event was first encountered.
+		return state.latest.filter(([, at]) => at > since).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+	},
+	validate: (state): state is DeliveryState =>
+		typeof state === "object" &&
+		state !== null &&
+		"from" in state &&
+		(state.from === null || (typeof state.from === "number" && Number.isFinite(state.from))) &&
+		"latest" in state &&
+		Array.isArray(state.latest) &&
+		state.latest.every(
+			item =>
+				Array.isArray(item) &&
+				item.length === 2 &&
+				typeof item[0] === "string" &&
+				typeof item[1] === "number" &&
+				Number.isFinite(item[1]),
+		),
+};
+
+export default function deliveryWindow(pi: ExtensionAPI) {
+	pi.registerCarryRule("com.example.my-extension.receipt", {
+		rule: "newest",
+		accepts: (entry, context) =>
+			entry.type === "custom" &&
+			typeof entry.data === "object" &&
+			entry.data !== null &&
+			"session" in entry.data &&
+			entry.data.session === context.sessionId,
+		key: entry => {
+			const data = entry.type === "custom" ? entry.data : undefined;
+			if (typeof data !== "object" || data === null || !("message" in data) || !("attempt" in data)) return [];
+			return `${data.message}#${data.attempt}`;
+		},
+		maxAgeMs: WINDOW,
+	});
+	pi.registerCarryRule("com.example.my-extension.delivered", "none");
+	pi.registerSessionReducer(deliveries);
+}
+```
+
+A `custom` entry or `custom_message` of a type with no rule is copied wherever it lies, which a type written on every turn soon makes larger than the record's 256 KiB cap, and so are the results of a tool with an `onSession` handler that declares no rule; a record over the cap is left out, and a resume then reads the whole session. The rule applies in every session of the process; a later call for the name replaces an earlier one, and the next compaction then builds its record from every older entry (the record holds a digest of every rule, each function's source text and the rule's `version` included). The call throws for any other rule or option and for a type omp itself writes.
+
+Unknown options, including the removed `fold`, `project`, `limit` and `pathTime`, raise a `TypeError` naming the option and directing the extension to `registerSessionReducer`, even when their value is `undefined`. They are never silently ignored. The `options` argument takes only `key`, `untilField`, `maxAgeMs` and `version`: `rule` and `accepts` belong to a `CarryRuleSpec`, so passing them as options raises the same error instead of replacing the rule name.
+
+Passing `null` as the `options` argument raises a `TypeError` that names `CarryRuleOptions`.
+
 ### Session-entry roles (`message.role` is camelCase)
 
 When you iterate `ctx.sessionManager.getBranch()`, each persisted entry has a `type`
@@ -1675,11 +1805,12 @@ pi.registerTranscriptPresenter(block => {
 Chooses how each block of the main session's transcript is drawn, in the plain terminal and in Tern's native view. It is display only: the session, `/export` and the model context are unchanged. It works in interactive mode with the setting on; elsewhere the presenter is registered but never asked.
 
 - **Blocks.** A presenter receives a read-only `TranscriptBlock`. Later versions add block types: return `undefined` for a `type` you do not know.
-  - `{ type: "toolCall", id, toolName, args, result?, isError, isPartial }` for a model tool call, `id` its `toolCallId`; the reads of a grouped read card are asked one by one.
-  - `{ type: "message", id, message }` for a session message drawn as its own block: `custom` messages with `customType` `advisor`, `skill-prompt`, `lsp-late-diagnostic`, `async-result` (background job completions), `async-notify` (output a running background job or service reports) and `launch-completion` (supervised process exits), and user `!`/`$` runs (`bashExecution`, `pythonExecution`). `id` is `String(message.timestamp)`, the same live and after a resume; messages recorded in the same millisecond share it, as they share `rerenderMessage`'s timestamp. A `!`/`$` run still going has a provisional message and id; it is asked again with the recorded message once the session records the run.
-  - `{ type: "event", id, event }` for a TTSR rule hit (`ttsr_triggered`) or an incomplete-todo reminder (`todo_reminder`), shaped like the extension event of the same type. These exist only in the session that raised them; `id` is unique within the process.
+   - `{ type: "toolCall", id, toolName, args, result?, isError, isPartial }` for a model tool call, `id` its `toolCallId`; the reads of a grouped read card are asked one by one.
+   - `{ type: "message", id, message }` for a session message drawn as its own block: `custom` messages with `customType` `advisor`, `skill-prompt`, `lsp-late-diagnostic`, `async-result` (background job completions), `async-notify` (output a running background job or service reports) and `launch-completion` (supervised process exits), and user `!`/`$` runs (`bashExecution`, `pythonExecution`). `id` is `String(message.timestamp)`, the same live and after a resume; messages recorded in the same millisecond share it, as they share `rerenderMessage`'s timestamp. A `!`/`$` run still going has a provisional message and id; it is asked again with the recorded message once the session records the run.
+   - `{ type: "event", id, event }` for a TTSR rule hit (`ttsr_triggered`) or an incomplete-todo reminder (`todo_reminder`), shaped like the extension event of the same type. These exist only in the session that raised them; `id` is unique within the process.
 
-  `args`, `result`, `message` and `event` are not copies: they are the live objects omp draws the block from, often the session's own message data, so never mutate them.
+   `args`, `result`, `message` and `event` are not copies: they are the live objects omp draws the block from, often the session's own message data, so never mutate them.
+
 - **Answers.** `undefined` defers to the next presenter. `"full"` is omp's own drawing. `"hidden"` draws nothing, as `display.toolActivity: hidden` does. `"compact"` is one row of omp's own summary. A tool call no presenter answers for draws as `display.toolActivity` says: under `concise`, one activity row (time, status, tool, intent). `{ compact: { label, rows } }` replaces that row's text with `label` and adds one row per entry of `rows` below it; both take `TspText` (a string or theme-token spans). Presenters answer synchronously and run while the transcript draws, so keep them cheap: any other value (a misspelt mode, the Promise of an `async` presenter) draws the block in full and is reported like a throw.
 - **Precedence.** Presenters are asked in extension load order and the first answer that is not `undefined` wins. A suspended extension's presenter is skipped. A presenter that throws answers `"full"` for that block: the block is drawn in full and later presenters are not asked for it. Its first failure (a throw or an unknown answer) is reported once through the extension error channel (event `transcript_presenter`). A block the user expanded, with `Ctrl+O` or its own toggle in Tern, is always drawn in full, and `display.hideToolActivity` still hides tool activity.
 - **Tern.** A compact tool call keeps its `tool` node as one inline, collapsed row; with `rows`, its body is one text node of those rows, all shown. Other blocks become an inline row with their full drawing folded below it. The row's toggle opens the full block.
@@ -1743,22 +1874,22 @@ Nodes are drawn by the terminal and by Tern. Rows objects are drawn by the termi
 
 The old pi-tui component API was replaced by the reactive `@oh-my-pi/pi-tui` API. This is a breaking change: an extension, hook or custom tool that imports upstream `@mariozechner/pi-tui` / `@earendil-works/pi-tui`, or a removed `@oh-my-pi/pi-tui` subpath, fails to load with an error naming the import and this section. To port it:
 
-| pi-tui | now |
-| --- | --- |
-| `Text`, `Container`, `Box`, `Spacer`, `Markdown` components | JSX nodes: `<text spans={…} />`, `<col>`, `<row>`, `<md text={…} />`, or a `{ render(width) }` rows object |
-| a `Component` class (`render(width)`, `handleInput(data)`, `invalidate()`) | keep it as a rows object: drop the `implements Component` and the import |
-| `tui.requestRender()` | `ui.requestRender()` for rows objects; nodes repaint from signals |
-| `tui.terminal.columns` / `rows` | `ui.size()` |
-| `tui.stop()` … `tui.start()` around an external program | `await ui.suspend(() => run())` |
-| `ctx.ui.custom(…, { overlayOptions })` | `{ overlay: true, fullscreen? }`; positioning options are gone |
-| `OverlayHandle` (`hide`, `setHidden`) | `{ closed, close() }` |
-| `ctx.ui.setEditorComponent(factory)` / `CustomEditor` subclasses | `ctx.ui.composer` hooks: `addKeyHandler`, `addDecorator`, `setSubmitTransform`, `setShape` |
-| `registerComposerShape({ label, style: ComposerStyle })` | `registerComposerShape(shape: ComposerShape)` |
-| `describeCall` / `describeResult` (`NativeToolView`) | return nodes from `renderCall` / `renderResult` |
-| `matchesKey(data, "ctrl+c")`, `Key.shift("p")` | key ids: `key.id === "ctrl+c"` in `onKey`, `"shift+p"` for shortcuts |
-| `truncateToWidth`, `visibleWidth`, `wrapTextWithAnsi` | `truncate`, `visibleWidth`, `wrap` from `@oh-my-pi/pi-tui/text/width` |
-| `theme` from `@oh-my-pi/pi-tui/theme` | the `theme` argument, `ctx.ui.theme`, or `currentTheme()` from `@oh-my-pi/pi-tui/theme/runtime` |
-| `styledSpans`, `compactText`, `rowsText`, `formTheme`, `getSettingsListTheme` and the pi-tui component re-exports of the package root | `ansiSpans` for spans; draw the rest with nodes |
+| pi-tui                                                                                                                                | now                                                                                                        |
+| ------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `Text`, `Container`, `Box`, `Spacer`, `Markdown` components                                                                           | JSX nodes: `<text spans={…} />`, `<col>`, `<row>`, `<md text={…} />`, or a `{ render(width) }` rows object |
+| a `Component` class (`render(width)`, `handleInput(data)`, `invalidate()`)                                                            | keep it as a rows object: drop the `implements Component` and the import                                   |
+| `tui.requestRender()`                                                                                                                 | `ui.requestRender()` for rows objects; nodes repaint from signals                                          |
+| `tui.terminal.columns` / `rows`                                                                                                       | `ui.size()`                                                                                                |
+| `tui.stop()` … `tui.start()` around an external program                                                                               | `await ui.suspend(() => run())`                                                                            |
+| `ctx.ui.custom(…, { overlayOptions })`                                                                                                | `{ overlay: true, fullscreen? }`; positioning options are gone                                             |
+| `OverlayHandle` (`hide`, `setHidden`)                                                                                                 | `{ closed, close() }`                                                                                      |
+| `ctx.ui.setEditorComponent(factory)` / `CustomEditor` subclasses                                                                      | `ctx.ui.composer` hooks: `addKeyHandler`, `addDecorator`, `setSubmitTransform`, `setShape`                 |
+| `registerComposerShape({ label, style: ComposerStyle })`                                                                              | `registerComposerShape(shape: ComposerShape)`                                                              |
+| `describeCall` / `describeResult` (`NativeToolView`)                                                                                  | return nodes from `renderCall` / `renderResult`                                                            |
+| `matchesKey(data, "ctrl+c")`, `Key.shift("p")`                                                                                        | key ids: `key.id === "ctrl+c"` in `onKey`, `"shift+p"` for shortcuts                                       |
+| `truncateToWidth`, `visibleWidth`, `wrapTextWithAnsi`                                                                                 | `truncate`, `visibleWidth`, `wrap` from `@oh-my-pi/pi-tui/text/width`                                      |
+| `theme` from `@oh-my-pi/pi-tui/theme`                                                                                                 | the `theme` argument, `ctx.ui.theme`, or `currentTheme()` from `@oh-my-pi/pi-tui/theme/runtime`            |
+| `styledSpans`, `compactText`, `rowsText`, `formTheme`, `getSettingsListTheme` and the pi-tui component re-exports of the package root | `ansiSpans` for spans; draw the rest with nodes                                                            |
 
 ## Constraints and pitfalls
 

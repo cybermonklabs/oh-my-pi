@@ -1,6 +1,7 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ModeChangeEntry, SessionMessageEntry } from "./session-entries";
+import { isEvalActivity } from "../eval/state";
+import type { ModeChangeEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
 import type { StoredPromptSummary } from "./stored-system-prompt";
+import { type CustomMessage, isUserTurnInitiator } from "./transcript/messages";
 
 /**
  * The mark a cold session entry's message carries (`convertToColdEntry` in
@@ -65,6 +66,45 @@ export function coldLiveVoiceScopeMark(entry: object): ColdLiveVoiceScope | unde
 }
 
 /**
+ * `entry`'s own field `key` when the entry holds it in memory; undefined when a cold entry reads it back from its
+ * store (`cold-entries.ts`), which this never does.
+ */
+export function inMemoryEntryField(entry: object, key: string): unknown {
+	const descriptor = Object.getOwnPropertyDescriptor(entry, key);
+	return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined;
+}
+
+/**
+ * The mark a cold entry holding a custom message carries (a `custom_message` entry, or a `message` entry of a custom
+ * or hook message): whether the message opens a turn a person's request makes ({@link isUserTurnInitiator}), decided
+ * as the entry went cold. The capped transcript's search for the turn it opens at passes over the older custom
+ * messages, and an extension names its own types, of any length: a long type, or one that reads as a blob reference,
+ * stays in the store, so without the mark that search would read each such entry's record back.
+ */
+export const COLD_OPENS_USER_TURN = Symbol("omp.coldOpensUserTurn");
+
+/** The hidden slot of a cold entry holding a custom message. */
+export interface ColdOpensUserTurnSlots {
+	[COLD_OPENS_USER_TURN]?: boolean;
+}
+
+/**
+ * Whether `entry` holds a custom message that opens a turn a person's request makes: from its mark while cold, so no
+ * record is read; undefined for an entry holding no custom message.
+ */
+export function customMessageOpensUserTurn(entry: SessionEntry): boolean | undefined {
+	const slots: ColdOpensUserTurnSlots = entry as object;
+	const marked = slots[COLD_OPENS_USER_TURN];
+	if (marked !== undefined) return marked;
+	let message: Pick<CustomMessage, "customType" | "attribution">;
+	if (entry.type === "custom_message") message = entry;
+	else if (entry.type === "message" && (entry.message.role === "custom" || entry.message.role === "hookMessage")) {
+		message = entry.message;
+	} else return undefined;
+	return isUserTurnInitiator(message);
+}
+
+/**
  * The mark a cold `mode_change` entry carries: the `approvedPlanFilePath` its
  * `data` names, or null when it names none, taken as the entry went cold. A
  * session's construction walks the mode changes back to the newest plan mode
@@ -118,18 +158,6 @@ export function coldEvalCallMark(entry: object): boolean | undefined {
 	return slots[COLD_EVAL_CALL];
 }
 
-/** True for transcript messages that create, use, or report on eval runtime state. */
-export function isEvalActivity(message: AgentMessage): boolean {
-	if (message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval")) {
-		return true;
-	}
-	return (
-		message.role === "assistant" &&
-		Array.isArray(message.content) &&
-		message.content.some(block => block.type === "toolCall" && block.name === "eval")
-	);
-}
-
 /**
  * {@link isEvalActivity} of the message `entry` holds: for a cold assistant turn from its mark, so no record is read.
  * Every other message tells it by its `role` and `toolName`, which a cold message keeps in memory.
@@ -171,6 +199,7 @@ export function coldStoredPromptSummaryMark(entry: object): StoredPromptSummary 
 
 /** The hidden slots of every mark a cold entry can carry ({@link COLD_ENTRY_MARKS}). */
 export type ColdEntryMarkSlots = ColdCustomMessageSlots &
+	ColdOpensUserTurnSlots &
 	ColdModeChangeSlots &
 	ColdAssistantEntrySlots &
 	ColdStoredPromptSlots;
@@ -183,6 +212,7 @@ export type ColdEntryMarkSlots = ColdCustomMessageSlots &
 export const COLD_ENTRY_MARKS: readonly (keyof ColdEntryMarkSlots)[] = [
 	COLD_ROLLOVER_REQUEST,
 	COLD_LIVE_VOICE_SCOPE,
+	COLD_OPENS_USER_TURN,
 	COLD_APPROVED_PLAN_FILE,
 	COLD_EVAL_CALL,
 	COLD_STORED_PROMPT_SUMMARY,

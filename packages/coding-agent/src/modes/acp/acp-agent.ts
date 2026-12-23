@@ -80,7 +80,14 @@ import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
-import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
+import {
+	listProjectsByCwd,
+	listSessionPage,
+	type SessionPageCursor,
+	type SessionInfo as StoredSessionInfo,
+} from "../../session/session-listing";
+import { loadPinnedSessionIds } from "../../session/session-pins";
+import { defaultSessionStorage } from "../../session/session-storage";
 import { SessionManager } from "../../session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
@@ -1195,16 +1202,19 @@ export class AcpAgent implements Agent {
 		for (const record of this.#sessions.values()) {
 			await record.session.sessionManager.flush();
 		}
-		// An unprompted session/new stub is not history; load by id still finds it.
-		const sessions = (await this.#listStoredSessions(params.cwd ?? undefined)).filter(
-			session => !isEmptySession(session),
-		);
-		const offset = this.#parseCursor(params.cursor ?? undefined);
-		const paged = sessions.slice(offset, offset + SESSION_PAGE_SIZE);
-		const nextOffset = offset + paged.length;
+		// The listing's paths and times in one read, then the modification-time groups needed to fill the page.
+		const storage = defaultSessionStorage();
+		const page = await listSessionPage(storage, {
+			sessionDir: params.cwd ? SessionManager.getDefaultSessionDir(params.cwd, undefined, storage) : undefined,
+			cursor: this.#parseCursor(params.cursor ?? undefined),
+			limit: SESSION_PAGE_SIZE,
+			pinnedIds: await loadPinnedSessionIds(),
+			// An unprompted session/new stub is not history; load by id still finds it.
+			withoutEmpty: true,
+		});
 		return {
-			sessions: paged.map(session => this.#toSessionInfo(session)),
-			nextCursor: nextOffset < sessions.length ? String(nextOffset) : undefined,
+			sessions: page.sessions.map(session => this.#toSessionInfo(session)),
+			nextCursor: page.next ? `${page.next.file}.${page.next.skip}` : undefined,
 		};
 	}
 
@@ -1581,9 +1591,12 @@ export class AcpAgent implements Agent {
 		if (builtinResult !== false) {
 			if ("prompt" in builtinResult) {
 				const residualBaseline = new Set(record.extensionUserMessageTasks);
+				// A dropped prompt starts no turn and so ends with no `agent_end`: `throwOnDrop` makes it reject, which
+				// fails this `session/prompt` request (the caller's catch) instead of leaving it waiting.
 				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, {
 					images,
 					origin: "outside",
+					throwOnDrop: true,
 				});
 				// A residual prompt can itself resolve locally (extension command,
 				// custom-TS command, file prompt template). No agent turn means no
@@ -1609,8 +1622,8 @@ export class AcpAgent implements Agent {
 		}
 
 		const extensionPromptBaseline = new Set(record.extensionUserMessageTasks);
-		// An ACP client's prompt: input from outside the session.
-		const agentInvoked = await record.session.prompt(text, { images, origin: "outside" });
+		// An ACP client's prompt: input from outside the session. A dropped prompt rejects, as above.
+		const agentInvoked = await record.session.prompt(text, { images, origin: "outside", throwOnDrop: true });
 		// Extension and custom-TS commands are handled locally inside session.prompt().
 		// An ACP extension command can still call pi.sendUserMessage(), which starts
 		// an async nested prompt through the extension runtime. Keep the ACP turn
@@ -1640,9 +1653,12 @@ export class AcpAgent implements Agent {
 			return false;
 		}
 		const built = await record.session.buildUserSkillPrompt(skill, parsed);
+		// A dropped skill message starts no turn: it rejects, as a dropped prompt does, so the request fails rather than
+		// waiting for an `agent_end` that never comes.
 		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), {
 			streamingBehavior: "steer",
 			origin: "outside",
+			throwOnDrop: true,
 		});
 		return true;
 	}
@@ -1753,41 +1769,24 @@ export class AcpAgent implements Agent {
 			case "_omp/sessions/listAll": {
 				this.#assertPersistedSessions(method);
 				const limit = typeof params.limit === "number" ? Math.max(1, Math.min(5000, params.limit as number)) : 1000;
-				const sessions = await SessionManager.listAll();
-				const sorted = sessions.sort((l, r) => r.modified.getTime() - l.modified.getTime()).slice(0, limit);
+				// The store's paths and times in one read, then sessions newest first until `limit` read; `total` counts files.
+				const page = await listSessionPage(defaultSessionStorage(), {
+					limit,
+					pinnedIds: await loadPinnedSessionIds(),
+				});
 				return {
-					sessions: sorted.map(s => this.#toSessionInfo(s)),
-					total: sessions.length,
+					sessions: page.sessions.map(s => this.#toSessionInfo(s)),
+					total: page.files,
 				};
 			}
 			case "_omp/projects/list": {
 				this.#assertPersistedSessions(method);
-				const sessions = await SessionManager.listAll();
-				const buckets = new Map<
-					string,
-					{ cwd: string; sessionCount: number; lastActivityAt: number; lastTitle: string }
-				>();
-				for (const s of sessions) {
-					if (!s.cwd) continue;
-					const ts = s.modified.getTime();
-					const existing = buckets.get(s.cwd);
-					if (existing) {
-						existing.sessionCount += 1;
-						if (ts > existing.lastActivityAt) {
-							existing.lastActivityAt = ts;
-							existing.lastTitle = s.title ?? "";
-						}
-					} else {
-						buckets.set(s.cwd, {
-							cwd: s.cwd,
-							sessionCount: 1,
-							lastActivityAt: ts,
-							lastTitle: s.title ?? "",
-						});
-					}
-				}
-				const projects = Array.from(buckets.values()).sort((a, b) => b.lastActivityAt - a.lastActivityAt);
-				return { projects, totalSessions: sessions.length };
+				// The store's paths and times in one read, and one session header for each project directory.
+				const { projects, sessions } = await listProjectsByCwd(
+					defaultSessionStorage(),
+					await loadPinnedSessionIds(),
+				);
+				return { projects, totalSessions: sessions };
 			}
 			case "_omp/chats/byCwd": {
 				this.#assertPersistedSessions(method);
@@ -3171,15 +3170,23 @@ export class AcpAgent implements Agent {
 		return sessions.find(session => session.id === sessionId);
 	}
 
-	#parseCursor(cursor: string | undefined): number {
+	/**
+	 * A `session/list` cursor: `<file>.<skip>` as `nextCursor` gives it (see {@link SessionPageCursor}), or an
+	 * earlier build's count of the sessions before the page, which starts after that many sessions.
+	 */
+	#parseCursor(cursor: string | undefined): SessionPageCursor {
 		if (!cursor) {
-			return 0;
+			return { file: 0, skip: 0 };
+		}
+		const page = /^(\d+)\.(\d+)$/.exec(cursor);
+		if (page) {
+			return { file: Number(page[1]), skip: Number(page[2]) };
 		}
 		const parsed = Number.parseInt(cursor, 10);
 		if (!Number.isFinite(parsed) || parsed < 0) {
 			throw new Error(`Invalid ACP session cursor: ${cursor}`);
 		}
-		return parsed;
+		return { file: 0, skip: parsed };
 	}
 
 	async #replaySessionHistory(record: ManagedSessionRecord): Promise<void> {

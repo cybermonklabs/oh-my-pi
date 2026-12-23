@@ -7,12 +7,24 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { memoryTranscriptReducer } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { applyEntryPatches } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
-import type { FileEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	RESUME_RECORD_MAX_BYTES,
+	RESUME_RECORD_PRE_CUT_ENTRY_BYTES,
+	RESUME_RECORD_WINDOW_ENTRY_BYTES,
+} from "@oh-my-pi/pi-coding-agent/session/resume-record";
+import type {
+	CompactionEntry,
+	FileEntry,
+	ResumeRecord,
+	SessionEntry,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import {
 	FileSessionStorage,
 	type SessionStorageWriteOptions,
@@ -20,6 +32,10 @@ import {
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
+import {
+	TURN_PERSISTENCE_STORED_MAX_BYTES,
+	turnPersistenceReducer,
+} from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
@@ -232,6 +248,10 @@ describe("AgentSession entry patch persistence", () => {
 	): Promise<WholeFileReads<T>> {
 		const sessionFile = sessionFileOf(manager);
 		const resumed = await SessionManager.open(sessionFile, dir);
+		// A long session resumes from its newest compaction's cut on. Its transcript, the compaction divider and its
+		// dead-end badge included, reads the entries before the cut first (`renderInitialMessages` in
+		// modes/utils/ui-helpers.ts), and so does this reader. A fork reads the whole file.
+		if (!resumed.isHistoryLoaded()) await resumed.loadHistory();
 		const forked = await SessionManager.forkFrom(sessionFile, dir, path.join(dir, "fork"), undefined, {
 			copyArtifacts: false,
 			suppressBreadcrumb: true,
@@ -371,7 +391,43 @@ describe("AgentSession entry patch persistence", () => {
 			await compactionDone.promise;
 			await session.waitForIdle();
 			await manager.flush();
-			return { dir, manager, transcriptBytes, bytesWritten: storage.bytesWritten, fullWrites: storage.fullWrites };
+			const { resume, resumeBytes } = await writtenResume(sessionFileOf(manager), transcriptBytes);
+			return {
+				dir,
+				manager,
+				transcriptBytes,
+				bytesWritten: storage.bytesWritten,
+				fullWrites: storage.fullWrites,
+				resume,
+				resumeBytes,
+			};
+		}
+
+		/**
+		 * The resume record of the one compaction entry the pass wrote, among the lines from `from` (where the
+		 * transcript ended) on, and the bytes of its `resume` field as the writer stored it.
+		 */
+		async function writtenResume(file: string, from: number): Promise<{ resume: ResumeRecord; resumeBytes: number }> {
+			const written = new TextDecoder().decode((await Bun.file(file).bytes()).subarray(from));
+			const compactions = written
+				.split("\n")
+				.filter(line => line.includes('"type":"compaction"'))
+				.map(line => JSON.parse(line) as FileEntry)
+				.filter((entry): entry is CompactionEntry => entry.type === "compaction");
+			if (compactions.length !== 1) throw new Error(`Expected one compaction line, got ${compactions.length}`);
+			const resume = compactions[0]!.resume;
+			if (!resume) throw new Error("Expected the compaction entry to carry its resume record");
+			return { resume, resumeBytes: Buffer.byteLength(JSON.stringify(resume), "utf8") };
+		}
+
+		/**
+		 * What the record's own growth is bounded by: the window entries it keeps (`core.memory-transcript`'s journal),
+		 * its entries before the cut, and the stored bytes of `core.turn-persistence`'s fixed-size filters.
+		 */
+		function recordCounts(resume: ResumeRecord): { window: number; beforeCut: number; filters: number } {
+			const { journal } = decodeReducerState(resume.reducers, memoryTranscriptReducer.id) as { journal: unknown[] };
+			const filters = Buffer.byteLength(resume.reducers.states[turnPersistenceReducer.id]!, "utf8");
+			return { window: journal.length, beforeCut: resume.entryCount, filters };
 		}
 
 		it("lands the warning on every whole-file reader in bytes that do not grow with the transcript", async () => {
@@ -382,7 +438,26 @@ describe("AgentSession entry patch persistence", () => {
 			// The stamp never rewrites the whole session file, so a compaction that
 			// dead-ends does not write the transcript again.
 			expect([short.fullWrites, long.fullWrites]).toEqual([0, 0]);
-			expect(Math.abs(long.bytesWritten - short.bytesWritten)).toBeLessThan(1024);
+			// Every byte written but the new compaction entry's resume record stays the same: the record is approved
+			// design whose window and id set grow with the history before the cut, so it is bounded on its own.
+			const shortOutsideRecord = short.bytesWritten - short.resumeBytes;
+			const longOutsideRecord = long.bytesWritten - long.resumeBytes;
+			expect(Math.abs(longOutsideRecord - shortOutsideRecord)).toBeLessThan(1024);
+			// Each record is written whole, within its cap: one past the cap is left out, and a resume reads it all.
+			expect(short.resumeBytes).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES);
+			expect(long.resumeBytes).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES);
+			// The record's own growth: each window entry the long record adds may cost the stated bytes, each entry
+			// before the cut it adds the stated bytes, and the turn-persistence filters what they grew by, each within
+			// their stated maximum. Message bodies put back into the memory transcript's state fail this bound.
+			const shortCounts = recordCounts(short.resume);
+			const longCounts = recordCounts(long.resume);
+			expect(shortCounts.filters).toBeLessThanOrEqual(TURN_PERSISTENCE_STORED_MAX_BYTES);
+			expect(longCounts.filters).toBeLessThanOrEqual(TURN_PERSISTENCE_STORED_MAX_BYTES);
+			expect(long.resumeBytes - short.resumeBytes).toBeLessThanOrEqual(
+				RESUME_RECORD_WINDOW_ENTRY_BYTES * (longCounts.window - shortCounts.window) +
+					RESUME_RECORD_PRE_CUT_ENTRY_BYTES * (longCounts.beforeCut - shortCounts.beforeCut) +
+					(longCounts.filters - shortCounts.filters),
+			);
 
 			const live = compactionStamp({ entries: long.manager.getEntries() });
 			expect(live.warning).toContain("Compaction freed too little context");
@@ -507,6 +582,48 @@ describe("AgentSession entry patch persistence", () => {
 			// back into every resumed request.
 			expect(await resumedMessages(manager, dir, [toolResultId])).toEqual([live]);
 		});
+	});
+
+	// Every reader skips a record whose data fails its check, valid patches included. `NaN` is a TypeScript
+	// `number`, but the record's line holds it as `null`: written, the live session would show the warning beside
+	// it, and a resume would lose that warning too.
+	it("rejects patches whose record its line cannot hold, before changing the file or any entry", async () => {
+		const { dir, manager } = await persistedManager(SHORT_HISTORY);
+		const firstKept = manager.getEntries().at(-1);
+		if (!firstKept) throw new Error("Expected the history's entries");
+		const compactionId = manager.appendCompaction("summary", undefined, firstKept.id, 100);
+		await manager.flush();
+		const file = sessionFileOf(manager);
+		const fileBefore = await Bun.file(file).text();
+		const entriesBefore = JSON.stringify(manager.getEntries());
+		const warning = "Compaction freed too little context";
+
+		await expect(
+			manager.patchEntries([
+				{ entryId: compactionId, entry: { warning } },
+				{ entryId: compactionId, entry: { tokensAfter: Number.NaN } },
+			]),
+		).rejects.toThrow("Entry patch holds a value its session line cannot hold");
+		await manager.flush();
+		expect({
+			fileUnchanged: (await Bun.file(file).text()) === fileBefore,
+			entriesUnchanged: JSON.stringify(manager.getEntries()) === entriesBefore,
+		}).toEqual({ fileUnchanged: true, entriesUnchanged: true });
+
+		// Control: the valid patch alone lands, live and on resume.
+		await manager.patchEntries([{ entryId: compactionId, entry: { warning } }]);
+		const resumed = await SessionManager.open(file, dir);
+		try {
+			expect({
+				live: compactionStamp({ entries: manager.getEntries() }),
+				resumed: compactionStamp({ entries: resumed.getEntries() }),
+			}).toEqual({
+				live: { warning, tokensAfter: undefined },
+				resumed: { warning, tokensAfter: undefined },
+			});
+		} finally {
+			await resumed.close();
+		}
 	});
 
 	it("loads a session past a malformed entry patch record and still applies the valid ones", async () => {

@@ -1,4 +1,7 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import type { AgentEvent } from "@oh-my-pi/pi-agent-core";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type SessionOptions, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
@@ -95,6 +98,91 @@ it("keeps the interrupted tool's result in the old session on /new and on a sess
 	await switched.session.switchSession(target.getSessionFile()!);
 	expect(await switched.persisted()).toEqual(["assistant", "toolResult"]);
 	expect(switched.sessionManager.getSessionFile()).toBe(target.getSessionFile());
+});
+
+it("drops the frames of a call the compaction aborted and of a job that ended during it, and keeps a running job's", async () => {
+	const jobs = new AsyncJobManager({});
+	const job = (label: string) => {
+		const done = Promise.withResolvers<string>();
+		return { id: jobs.register("task", label, () => done.promise), done };
+	};
+	const ending = job("ENDING");
+	const running = job("RUNNING");
+	const frame = (toolCallId: string, jobId: string, state: "running" | "completed"): AgentEvent => ({
+		type: "tool_execution_update",
+		toolCallId,
+		toolName: "task",
+		args: {},
+		partialResult: {
+			content: [{ type: "text", text: `Task ${state}` }],
+			details: { async: { state, jobId, type: "task" } },
+		},
+	});
+	const live: { session?: AgentSession } = {};
+	const sessionManager = SessionManager.create(h.dir.path(), h.dir.join("sessions"));
+	// Inside the compaction the session is away from its agent: it sees neither the job's last frame nor the call's end.
+	const extensionRunner = await h.extensions(pi => {
+		pi.on("session_before_compact", async event => {
+			live.session?.agent.emitExternalEvent(frame("ending-call", ending.id, "completed"));
+			ending.done.resolve("done");
+			await jobs.getJob(ending.id)?.promise;
+			return {
+				compaction: {
+					summary: "compacted",
+					shortSummary: undefined,
+					firstKeptEntryId: event.preparation.firstKeptEntryId,
+					tokensBefore: event.preparation.tokensBefore,
+					details: {},
+				},
+			};
+		});
+	}, sessionManager);
+	const started = Promise.withResolvers<void>();
+	const tool = stubTool("wait", async (_id, _params, signal, onUpdate) => {
+		onUpdate?.({ content: [{ type: "text", text: "waiting" }], details: {} });
+		started.resolve();
+		const aborted = Promise.withResolvers<void>();
+		signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+		await aborted.promise;
+		return { content: [{ type: "text", text: "wait settled" }] };
+	});
+	const created = h.create({
+		tools: [tool],
+		toolRegistry: new Map([["wait", tool]]),
+		mock: {
+			responses: [{ content: [{ type: "toolCall", id: CALL_ID, name: "wait", arguments: {} }] }],
+			handler: { content: ["done"] },
+		},
+		settings: { "compaction.keepRecentTokens": 1, "compaction.autoContinue": false },
+		sessionManager,
+		extensionRunner,
+		asyncJobManager: jobs,
+	});
+	const active = created.session;
+	live.session = active;
+	const prompt = active.prompt("run wait");
+	try {
+		await started.promise;
+		const kept = () => active.activeToolExecutionUpdates().map(update => update.toolCallId);
+		const unsettled = () => active.unsettledToolExecutionUpdates().map(update => update.toolCallId);
+		// The loop hands a tool's progress to the session from its event stream, after the tool reported it.
+		const deadline = Date.now() + 5_000;
+		while (!kept().includes(CALL_ID) && Date.now() < deadline) await Bun.sleep(5);
+		active.agent.emitExternalEvent(frame("ending-call", ending.id, "running"));
+		active.agent.emitExternalEvent(frame("running-call", running.id, "running"));
+		const before = unsettled();
+		await active.compact();
+		await prompt;
+		expect({ before, after: unsettled(), kept: kept() }).toEqual({
+			before: [CALL_ID, "ending-call", "running-call"],
+			after: ["running-call"],
+			kept: ["running-call"],
+		});
+	} finally {
+		running.done.resolve("done");
+		await prompt.catch(() => {});
+		await jobs.dispose();
+	}
 });
 
 /**

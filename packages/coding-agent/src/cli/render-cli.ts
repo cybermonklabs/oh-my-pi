@@ -26,6 +26,7 @@ import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { cfgBashReapBackground } from "../exec/settings";
 import { AppFrame } from "../modes/interactive/frame";
+import { cfgTuiScrollbackRows } from "../modes/settings";
 import { InteractiveMode } from "../modes/interactive-mode";
 import { AgentSession } from "../session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "../session/auth-storage";
@@ -80,10 +81,13 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 	// Read-only: the copy keeps the live session's id, and render runs no tool calls, so its
 	// teardown has no leftovers of its own to reap.
 	cfgBashReapBackground.override(settings, false);
+	// The whole thread is printed from the transcript's blocks: none may leave for scrollback's sake.
+	cfgTuiScrollbackRows.override(settings, 0);
 	initTheme();
 
 	const storage = defaultSessionStorage();
 	const sourcePath = await resolveSessionFileArg(args.session, cwd);
+	await storage.load?.({ paths: [sourcePath] });
 	const sourceSize = storage.statSync(sourcePath).size;
 
 	// Copy before opening: SessionManager.open takes the single-writer lock and
@@ -107,6 +111,8 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 		const sessionManager = await SessionManager.open(workingCopy, undefined, undefined, {
 			suppressBreadcrumb: true,
 		});
+		// The render reads the whole session: those entries before a newest compaction's cut are read too.
+		await sessionManager.loadHistory();
 		const openMs = performance.now() - openStart;
 
 		const authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));

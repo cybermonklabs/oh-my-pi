@@ -31,11 +31,13 @@ import {
 	COLD_ENTRY_MARKS,
 	COLD_EVAL_CALL,
 	COLD_LIVE_VOICE_SCOPE,
+	COLD_OPENS_USER_TURN,
 	COLD_OWNER,
 	COLD_ROLLOVER_REQUEST,
 	COLD_STORED_PROMPT_SUMMARY,
 	type ColdEntryMarkSlots,
 	type ColdMessageSlots,
+	customMessageOpensUserTurn,
 	isEvalActivityEntry,
 } from "./cold-message";
 import { belongsCold, type ColdBoundary, coldKindOf } from "./cold-entry-policy";
@@ -273,32 +275,17 @@ function staysInMemory(value: unknown): boolean {
 
 /**
  * Whether `value`'s JSON text fits in `limit` UTF-8 bytes and holds no blob
- * reference. {@link jsonTextMayFit} rejects a large value without serializing
- * it, and a value it accepts serializes, however it nests.
+ * reference. A walk that counts each UTF-16 unit as one byte bounds the text
+ * from below and stops as soon as it passes the limit, so a large value is
+ * rejected without serializing it.
  */
 function jsonFits(value: object, limit: number): boolean {
-	if (!jsonTextMayFit(value, limit, isBlobRef)) return false;
-	const text = stringifyJson(value);
-	return text === undefined || Buffer.byteLength(text, "utf8") <= limit;
-}
-
-/**
- * Whether `value`'s JSON text can be at most `limit` UTF-16 units long, and
- * holds no string `rejects` matches. A walk that counts each unit of each
- * string and key, and at least one for each node, bounds the text from below
- * and stops as soon as it passes `limit`, so a large value is rejected without
- * serializing it: one nested deeper than `JSON.stringify` recurses (a
- * transcript line can nest 400,000 levels) raises no `RangeError`. Every node
- * adds at least one unit, so the walk reads at most `limit` nodes, a cycle
- * included; a value it accepts nests at most `limit` levels, so it serializes.
- */
-export function jsonTextMayFit(value: object, limit: number, rejects?: (text: string) => boolean): boolean {
 	let lowerBound = 0;
 	const pending: unknown[] = [value];
 	while (pending.length > 0) {
 		const item = pending.pop();
 		if (typeof item === "string") {
-			if (rejects?.(item)) return false;
+			if (isBlobRef(item)) return false;
 			lowerBound += item.length + 2;
 		} else if (typeof item === "number" || typeof item === "boolean" || item === null) lowerBound += 1;
 		else if (Array.isArray(item)) {
@@ -317,7 +304,8 @@ export function jsonTextMayFit(value: object, limit: number, rejects?: (text: st
 		}
 		if (lowerBound > limit) return false;
 	}
-	return true;
+	const text = stringifyJson(value);
+	return text === undefined || Buffer.byteLength(text, "utf8") <= limit;
 }
 
 /**
@@ -391,7 +379,7 @@ export function coldEntryForPersistence(entry: FileEntry): FileEntry | undefined
 }
 
 /** Set `target[key]` as an own data property, even for a key such as `__proto__` that assignment treats apart. */
-function setOwnField(target: object, key: string, value: unknown): void {
+export function setOwnField(target: object, key: string, value: unknown): void {
 	Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
 }
 
@@ -526,7 +514,7 @@ export function convertToColdEntry(
 	const record = former && store.holds(former, data) ? former : store.append(data);
 	delete slots[COLD_FORMER];
 	// Decided while every value is still in memory; see COLD_ROLLOVER_REQUEST, COLD_LIVE_VOICE_SCOPE,
-	// COLD_APPROVED_PLAN_FILE, COLD_EVAL_CALL and COLD_STORED_PROMPT_SUMMARY.
+	// COLD_OPENS_USER_TURN, COLD_APPROVED_PLAN_FILE, COLD_EVAL_CALL and COLD_STORED_PROMPT_SUMMARY.
 	if (entry.type === "custom_message") {
 		setHiddenSlot(entry, COLD_ROLLOVER_REQUEST, isRolloverRequestEntry(entry));
 		setHiddenSlot(entry, COLD_LIVE_VOICE_SCOPE, customMessageLiveVoiceScope(entry));
@@ -536,6 +524,8 @@ export function convertToColdEntry(
 	} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE) {
 		setHiddenSlot(entry, COLD_STORED_PROMPT_SUMMARY, summarizeStoredPrompt(entry));
 	}
+	const opensUserTurn = customMessageOpensUserTurn(entry);
+	if (opensUserTurn !== undefined) setHiddenSlot(entry, COLD_OPENS_USER_TURN, opensUserTurn);
 	setRecordSlots(entry, record);
 	for (const key of entryKeys) Object.defineProperty(entry, key, entryFieldAccessor(key));
 	if (shell && messageKeys.length > 0) {

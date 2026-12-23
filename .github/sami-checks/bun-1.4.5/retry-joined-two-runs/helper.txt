@@ -1,0 +1,3 @@
+export function helper(skipped = false) { /* example 1 | value */
+	throw new Error("the backup was skipped");
+}

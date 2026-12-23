@@ -1,7 +1,8 @@
 /**
  * Contract: `/schedule` resolves its time argument, and the session's scheduler sends each prompt as a
- * user turn once due (behind a running turn), keeps it across a reopen of the session file, and never
- * sends a cancelled one.
+ * user turn once due (behind a running turn), keeps it across a reopen of the session file, also one read
+ * from its newest compaction on or switched into, and never sends a cancelled one. `core.scheduled-prompts`
+ * answers the newest snapshot a scan of the whole file finds.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import { scheduler as eventLoop } from "node:timers/promises";
@@ -11,14 +12,28 @@ import {
 	BUSY_RETRY_MS,
 	PromptScheduler,
 	RESET_GRACE_MS,
+	SCHEDULED_PROMPTS_CUSTOM_TYPE,
 	type ScheduledPrompt,
 	type ScheduledPromptDelivery,
 	type ScheduledPromptsEntryData,
 	resolveRateLimitResetAt,
 	resolveScheduleWhen,
+	scheduledPromptsReducer,
 } from "@oh-my-pi/pi-coding-agent/session/scheduled-prompts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
+import { compareRecordReads, newestScheduledPrompts, readFromRecord } from "./session/reducer-readers";
+import {
+	deterministic,
+	FullReadStorage,
+	generateEveryKindSession,
+	openAgentSession,
+	REOPEN_IDS,
+	registerFoldedCards,
+	withoutResumeRecords,
+} from "./session/resume-tail-fixture";
 
 afterEach(disposeTestSessions);
 
@@ -110,7 +125,7 @@ function fakeScheduler(deliver: (prompt: ScheduledPrompt) => ScheduledPromptDeli
 	const snapshots: ScheduledPromptsEntryData[] = [];
 	const delivered: string[] = [];
 	const scheduler = new PromptScheduler({
-		entries: () => [],
+		stored: () => ({ nextId: 1, prompts: [] }),
 		persist: data => {
 			snapshots.push(data);
 		},
@@ -239,4 +254,118 @@ describe("AgentSession scheduled prompts", () => {
 			});
 		expect(turns).toEqual(["first", "first answer", "scheduled hello", "second answer"]);
 	});
+});
+
+const NOW = 1_800_000_000_000;
+
+function scheduled(id: number, text: string): ScheduledPrompt {
+	return { id, text, dueAt: NOW + id * HOUR, createdAt: NOW };
+}
+
+/** Appends a snapshot as the scheduler persists one; returns its data. */
+function snapshot(session: SessionManager, nextId: number, ...prompts: ScheduledPrompt[]): ScheduledPromptsEntryData {
+	const data = { nextId, prompts };
+	session.appendCustomEntry(SCHEDULED_PROMPTS_CUSTOM_TYPE, data);
+	return data;
+}
+
+function ask(session: SessionManager, text: string): string {
+	return session.appendMessage({ role: "user", content: text, timestamp: NOW });
+}
+
+interface CompactedSchedule {
+	file: string;
+	bytes: Uint8Array;
+	/** The newest snapshot, which a scan of the whole file finds. */
+	expected: ScheduledPromptsEntryData;
+}
+
+/** The every-kind session with two snapshots, both before the cut of a compaction appended after them. */
+async function compactedSchedule(dir: string): Promise<CompactedSchedule> {
+	registerFoldedCards();
+	const undo = deterministic();
+	try {
+		const fixture = await generateEveryKindSession(dir);
+		const writer = await SessionManager.open(fixture.file, dir, new FullReadStorage(), { suppressBreadcrumb: true });
+		snapshot(writer, 2, scheduled(1, "one"));
+		const expected = snapshot(writer, 4, scheduled(1, "one"), scheduled(3, "three"));
+		const kept = ask(writer, "the first request kept after scheduling");
+		writer.appendCompaction("scheduled prompts", undefined, kept, 1000);
+		ask(writer, "after the cut");
+		expect(newestScheduledPrompts(writer.getEntries())).toEqual(expected);
+		await writer.close();
+		return { file: fixture.file, bytes: await Bun.file(fixture.file).bytes(), expected };
+	} finally {
+		undo();
+	}
+}
+
+describe("core.scheduled-prompts against the whole-file scan", () => {
+	it("answers the file's newest snapshot through records built on each other and a branch switch", () => {
+		const s = SessionManager.inMemory();
+		const root = ask(s, "first");
+		snapshot(s, 2, scheduled(1, "one"));
+		const firstKept = ask(s, "first kept");
+		const first = s.appendCompaction("summary one", undefined, firstKept, 100);
+		// A snapshot on a sibling branch is still the newest: scheduled prompts follow the file, not a branch.
+		s.branch(root);
+		const side = snapshot(s, 4, scheduled(1, "one"), scheduled(3, "three"));
+		s.branch(first);
+		const secondKept = ask(s, "second kept");
+		const second = s.appendCompaction("summary two", undefined, secondKept, 100);
+		ask(s, "after the second cut");
+		expect(newestScheduledPrompts(s.getEntries())).toEqual(side);
+		expect(readFromRecord(s, second, scheduledPromptsReducer, undefined)).toEqual(side);
+		expect(s.readReducer(scheduledPromptsReducer)).toEqual(side);
+		compareRecordReads(s, first, "scheduled prompts at the first record");
+		compareRecordReads(s, second, "scheduled prompts at the record built on the first");
+
+		const emptied = snapshot(s, 5);
+		expect(newestScheduledPrompts(s.getEntries())).toEqual(emptied);
+		expect(readFromRecord(s, second, scheduledPromptsReducer, undefined)).toEqual(emptied);
+		compareRecordReads(s, second, "scheduled prompts emptied after the cut");
+	});
+
+	it("gives a resume read from the newest compaction on the prompts of a full open", async () => {
+		using dir = TempDir.createSync("@omp-scheduled-resume-");
+		const f = await compactedSchedule(dir.path());
+		for (const [storage, full] of [
+			[new FileSessionStorage(), false],
+			[new FullReadStorage(), true],
+		] as const) {
+			await Bun.write(f.file, full ? withoutResumeRecords(f.bytes) : f.bytes);
+			const reset = deterministic(REOPEN_IDS);
+			const fences = SessionManager.historyFenceHits.total;
+			const opened = await openAgentSession(f.file, dir.path(), storage);
+			try {
+				expect(opened.path).toBe(full ? "full" : "partial");
+				expect(opened.manager.isHistoryLoaded()).toBe(full);
+				expect(SessionManager.historyFenceHits.total - fences).toBe(0);
+				expect(opened.session.scheduledPrompts.prompts).toEqual(f.expected.prompts);
+				expect(opened.session.scheduledPrompts.add("next", NOW).id).toBe(f.expected.nextId);
+			} finally {
+				await opened.close();
+				reset();
+			}
+		}
+	}, 120_000);
+
+	it("gives a session switched into from its newest compaction on the prompts written before the cut", async () => {
+		using dir = TempDir.createSync("@omp-scheduled-switch-");
+		const f = await compactedSchedule(dir.path());
+		const reset = deterministic(REOPEN_IDS);
+		const storage = new FileSessionStorage();
+		const opened = await openAgentSession(f.file, dir.path(), storage, {
+			sessionManager: SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true }),
+		});
+		try {
+			expect(opened.session.scheduledPrompts.prompts).toEqual([]);
+			expect(await opened.session.switchSession(f.file)).toBe(true);
+			expect(opened.manager.isHistoryLoaded()).toBe(false);
+			expect(opened.session.scheduledPrompts.prompts).toEqual(f.expected.prompts);
+		} finally {
+			await opened.close();
+			reset();
+		}
+	}, 120_000);
 });

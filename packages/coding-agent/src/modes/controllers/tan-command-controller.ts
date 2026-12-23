@@ -201,6 +201,7 @@ export class TanCommandController {
 			this.ctx.showError("/tan requires a persisted session.");
 			return false;
 		}
+		await session.applyPendingPrompt("stored prompt tan");
 
 		const parentSessionId = session.sessionId;
 		// Explicit keys stay pinned; automatic candidates must remain model-gated
@@ -343,9 +344,6 @@ export class TanCommandController {
 							const created = await sdk.createAgentSession({
 								cwd,
 								costGate: session.costGate,
-								// The clone forks this transcript, refused content included: the root's hold holds it too,
-								// and a refusal it meets holds the root.
-								cyberPolicyClosure: session.cyberPolicyClosure,
 								sessionManager: cloneManager,
 								model,
 								thinkingLevel,

@@ -30,7 +30,7 @@ import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import { readEvalAgentJobRecord } from "../eval/agent-job-records";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
+import { ensurePersistedRoster, lookOnceMore } from "../registry/persisted-agents";
 import { persistedVibeChildIds } from "../vibe/lifecycle";
 import type { AgentSession } from "../session/agent-session";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
@@ -157,6 +157,9 @@ async function findRevivals(
 ): Promise<{ revivals: Revival[]; skipped: RestoreSkippedCalls }> {
 	const sessionFile = session.sessionManager.getSessionFile();
 	if (!sessionFile) return { revivals: [], skipped: {} };
+	// The spawn records and the cut-off branch it reads lie anywhere in the session: the entries before its newest
+	// compaction's cut are read first.
+	if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 	const previous = previousActivation(session.sessionManager.getEntries());
 	if (previous === undefined) {
 		logger.debug("Previous session activation unknown; subagents not restored");
@@ -254,7 +257,9 @@ async function findRevivals(
 			logger.debug("Interrupted subagent's spawn was discarded by its parent; not restored", { id });
 			continue;
 		}
-		const ref = registry.get(id);
+		// A subagent that ended just before is absent until a roster re-scan that
+		// covers its end offers it as parked: a miss waits for that re-scan.
+		const ref = await lookOnceMore(registry, () => registry.get(id), { sessionFile, storage });
 		const init = extractSessionInit(branch);
 		if (!ref?.sessionFile || ref.kind !== "sub" || !init || init.isolated) {
 			logger.debug("Interrupted subagent cannot be revived; not restored", { id });
@@ -756,7 +761,7 @@ function replyStreamStartedAt(
 
 /**
  * The entries off the selected `branch` that a tool replay left there. A replay (a restored
- * turn's, or `/retry`'s, of a batch whose every result is an error) moves the leaf back to the
+ * turn's, or `/retry`'s, of a batch whose results prove no call ran) moves the leaf back to the
  * batch's reply and runs its calls again, so the batch's first run lies on a branch of its own
  * that forks at that reply. A branch off the selected one is a replay's when both sides say so:
  * - its own contents: it forks at a reply with tool calls, holds a result of one of them, and holds
@@ -920,15 +925,15 @@ function isDroppedReply(entry: SessionEntry): boolean {
 /**
  * Whether `entry` is one a tool replay leaves on the branch of the batch's first run, where
  * `calls` are the calls of the batch's reply and of the dropped replies there: a result of one of
- * those calls, an error (the replay runs a batch only when every result is an error, and the calls
- * of a dropped reply have error results: a cut-off's placeholders, or a `length` stop's); a dropped
- * reply ({@link isDroppedReply}), with or without calls; the empty-stop retry's marker (the empty
- * `branch_summary` `discardEntryDurably` writes); a compaction (an overflow or length-stop
- * recovery's, or a retry's before its request); or a record that is no turn of the conversation
- * (execution starts, job, exit and discard records, a retry's model and thinking changes, usage,
- * labels, eval snapshots). A turn input (a prompt, a delivery, an IRC message), a `/clear`, another
- * branch summary, a reply that completed, and a result that is no error or of another call are
- * turns the conversation took on that branch.
+ * those calls, an error (the replay runs a batch only when every result is an error proving its
+ * call never ran, and the calls of a dropped reply have error results: a cut-off's placeholders,
+ * or a `length` stop's); a dropped reply ({@link isDroppedReply}), with or without calls; the
+ * empty-stop retry's marker (the empty `branch_summary` `discardEntryDurably` writes); a
+ * compaction (an overflow or length-stop recovery's, or a retry's before its request); or a record
+ * that is no turn of the conversation (execution starts, job, exit and discard records, a retry's
+ * model and thinking changes, usage, labels, eval snapshots). A turn input (a prompt, a delivery,
+ * an IRC message), a `/clear`, another branch summary, a reply that completed, and a result that
+ * is no error or of another call are turns the conversation took on that branch.
  */
 function leftByReplay(entry: SessionEntry, calls: ReadonlySet<string>): boolean {
 	if (entry.type === "message") {

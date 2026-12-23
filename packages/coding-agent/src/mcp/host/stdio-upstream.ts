@@ -292,6 +292,7 @@ function notConnected(): MCPTransportError {
 		failure: "closed",
 		message: "Transport not connected",
 		retryable: true,
+		requestSent: false,
 	});
 }
 

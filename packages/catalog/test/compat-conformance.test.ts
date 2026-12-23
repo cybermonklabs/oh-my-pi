@@ -14,6 +14,8 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	// Hosted-search facades and routing-variant device peers.
 	"kimi-search",
 	"siliconflow",
+	// Live discovery via siliconflowCnModelManagerOptions; nothing is frozen into the bundle.
+	"siliconflow-cn",
 	"zai-search",
 	"synthetic-search",
 	"openai-codex-device",

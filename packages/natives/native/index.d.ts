@@ -260,6 +260,14 @@ export declare class EditStore {
    * only the tag is returned: no snapshot is retained.
    */
   recordSnapshotFile(absolutePath: string, seenLines?: Array<number> | undefined | null): string | null
+  /**
+   * [`Self::record_snapshot_file`] that also returns the file as the read
+   * left it (`dev:ino:size:mtimeNs:ctimeNs`, grep's match `stamp` form; null
+   * where the platform reports no file identity). Null when the file is
+   * unreadable or larger than 64 MiB, or the store is closed; past 4 MiB
+   * only the tag is recorded.
+   */
+  recordSnapshotFileWithStamp(absolutePath: string): RecordedFile | null
   /** Merge displayed lines into the snapshot tagged `tag`. */
   recordSeenLines(absolutePath: string, tag: string, lines: Array<number>): void
   /**
@@ -737,6 +745,18 @@ export declare class Process {
    *
    * By default this waits 1000ms after polite termination before
    * hard-killing. Pass `graceful_ms < 0` to skip the graceful phase.
+   *
+   * The call can take longer than `graceful_ms` and `timeout_ms` together:
+   * before each signal it walks the process tree, and the hard signal also
+   * walks the tree of each process the polite signal reached that has left
+   * it; a walk can wait for processes to stop, up to about 5 s for each
+   * level of the tree, and on Linux with a grace period the polite signal's
+   * walk steps each process it stopped itself that blocks the signal, one
+   * after another, up to about 5 s of steps for each, then one more wait of
+   * up to about 5 s for it to stop (about 10 s in all). Each wait can also
+   * end past its bound by one check, plus its first check when that alone
+   * outlasts the bound. Resolves `false` when the tree was not seen gone by
+   * the end of the hard wait.
    */
   terminate(options?: ProcessTerminateOptions | undefined | null): Promise<boolean>
   /**
@@ -1312,29 +1332,26 @@ export declare class VcsRepo {
 }
 
 /**
- * Install the bounded Tokio runtime napi-rs adopts for async exports and the
- * bounded Rayon global pool used by native parallel iterators.
+ * Install the bounded Rayon global pool used by native parallel iterators,
+ * and on Windows the bounded Tokio runtime napi-rs adopts for async exports.
  *
  * The JS loader calls this exactly once, synchronously, right *after* `dlopen`
- * returns and *before* any async native or parallel iterator runs — never from
- * `#[module_init]`. Building a multi-thread runtime eagerly spawns worker
- * threads, and doing that during module init (while the dynamic-loader lock is
- * held) deadlocks on some hosts: a fresh worker blocks acquiring the loader
- * lock that the init thread still owns. napi-rs only materializes its runtime
- * on the first async call (`RT` is a `LazyLock`) and
- * `create_custom_tokio_runtime` merely records the runtime in a `OnceLock`, so
- * installing it post-load is still honored.
+ * returns and *before* any parallel iterator runs — never from
+ * `#[module_init]`. Building a pool eagerly spawns worker threads, and doing
+ * that during module init (while the dynamic-loader lock is held) deadlocks
+ * on some hosts: a fresh worker blocks acquiring the loader lock that the init
+ * thread still owns.
  *
  * Without the Tokio override napi builds its own default (one worker per CPU,
- * spawned eagerly), which aborts the process (`os error 1455`) on a
- * memory-constrained Windows host before any JS error can surface;
- * [`create_windows_napi_tokio_runtime`] pre-flights the spawn instead. Rayon
- * has the same one-thread-per-core lazy default, so [`configure_rayon_pool`]
+ * spawned eagerly). On a memory-constrained Windows host that aborts the
+ * process (`os error 1455`) before any JS error can surface, so
+ * [`create_windows_napi_tokio_runtime`] pre-flights the spawn. Rayon has the
+ * same one-thread-per-core lazy default. On Windows [`configure_rayon_pool`]
  * installs a probed global pool before `count_tokens` or vendored `sort` can
- * trigger it across a N-API nounwind boundary. If no worker thread is
- * spawnable, patched Rayon callsites stay sequential rather than registering a
- * current-thread-only global pool that cannot steal work from later native
- * calls. Idempotent.
+ * trigger it across a N-API nounwind boundary; if no worker thread is
+ * spawnable, patched Rayon callsites stay sequential rather than registering
+ * a current-thread-only global pool that cannot steal work from later native
+ * calls. Elsewhere a capped pool is installed the same way. Idempotent.
  */
 export declare function __ompInstallTokioRuntime(): void
 
@@ -2985,6 +3002,11 @@ export interface GrepMatch {
   column?: number
   /** Per-file match count (count mode only). */
   matchCount?: number
+  /**
+   * The file the match was read from, as the search opened it:
+   * `dev:ino:size:mtimeNs:ctimeNs` ([`file_version_stamp`]).
+   */
+  stamp?: string
 }
 
 /** Options for searching files on disk. */
@@ -3433,12 +3455,6 @@ export declare enum KeyEventType {
  * member leads, then SIGCONT the stopped ones. With `spareHangupIgnoring`,
  * members ignoring SIGHUP and everything descended (ppid chain) from them
  * are left alone. Windows kills each pid's tree.
- *
- * Without `spareHangupIgnoring`, an incomplete snapshot still signals
- * every readable, identity-verified member, then throws a partial-walk error.
- * A signal failure is reported instead of that partial-walk error. With
- * `spareHangupIgnoring`, an incomplete snapshot throws before any signal,
- * since an unread ancestor could protect a readable member.
  */
 export declare function killProcessFamily(pids: Array<number>, options?: KillProcessFamilyOptions | undefined | null): number
 
@@ -4101,10 +4117,16 @@ export interface ProcessTerminateOptions {
   /**
    * Milliseconds to wait after polite termination before hard-killing.
    * Omit to use the default grace period. Pass a negative value to skip the
-   * graceful phase and hard-kill immediately.
+   * graceful phase and hard-kill immediately. The wait keeps this bound by
+   * the clock, and can end one check past it (in group mode, a scan of the
+   * process table).
    */
   gracefulMs?: number
-  /** Milliseconds to wait after hard-kill for the process tree to exit. */
+  /**
+   * Milliseconds to wait after hard-kill for the process tree to exit. The
+   * wait keeps this bound by the clock, and can end one check past it (in
+   * group mode, a scan of the process table).
+   */
   timeoutMs?: number
   /** Abort signal for cancelling termination while waiting. */
   signal?: unknown
@@ -4469,6 +4491,17 @@ export declare function readTextFromClipboard(): Promise<string | undefined | nu
 
 /** waitpid for a direct child (also one inherited across execReplace). */
 export declare function reapChild(pid: number): Promise<RawExit>
+
+/** A file snapshot recorded from disk, and the file as its read left it. */
+export interface RecordedFile {
+  /** 4-hex tag of the recorded text. */
+  tag: string
+  /**
+   * `dev:ino:size:mtimeNs:ctimeNs` after the read; null where the platform
+   * reports no file identity.
+   */
+  stamp?: string
+}
 
 /**
  * Move `source` to `destination` in one rename that never replaces an

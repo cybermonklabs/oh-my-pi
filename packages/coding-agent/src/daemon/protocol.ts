@@ -36,6 +36,18 @@ export const DAEMON_RESUME_LEASE_GRACE_ENV = "OMP_DAEMON_RESUME_LEASE_GRACE_MS";
 export const DAEMON_IDLE_EXIT_GRACE_MS = 3_000;
 /** Env var overriding {@link DAEMON_IDLE_EXIT_GRACE_MS} (milliseconds) in the daemon; for tests. */
 export const DAEMON_IDLE_EXIT_GRACE_ENV = "OMP_DAEMON_IDLE_EXIT_GRACE_MS";
+/**
+ * How long a client that found no daemon keeps dialling, starting the daemon again while none answers. A daemon
+ * keeps at least this long before its first idle exit, so the client that started it reaches it within this window.
+ */
+export const DAEMON_START_TIMEOUT_MS = 10_000;
+/**
+ * How long an accepted connection may wait before its hello. A client sends one as soon as it connects; a
+ * connection still silent after this is closed and no longer keeps the daemon.
+ */
+export const DAEMON_HELLO_TIMEOUT_MS = 10_000;
+/** Env var overriding {@link DAEMON_HELLO_TIMEOUT_MS} (milliseconds) in the daemon; for tests. */
+export const DAEMON_HELLO_TIMEOUT_ENV = "OMP_DAEMON_HELLO_TIMEOUT_MS";
 
 export type DaemonSignal = "SIGINT" | "SIGTERM" | "SIGHUP" | "SIGQUIT" | "SIGKILL";
 

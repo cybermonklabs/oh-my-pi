@@ -110,11 +110,16 @@ fn zsh_mod_system_syswrite_to_a_closed_pipe_is_epipe() {
 	assert_eq!(st, 0);
 }
 
-/// `syserror` prints glibc's texts on Linux and, from its own table, off
-/// Unix: a number the table has always had, one it once lacked (`EIO`,
-/// `EPIPE`), and one outside it.
+/// `syserror` prints glibc's texts on glibc Linux and, from its own table,
+/// on Windows: a number the table has always had, one it once lacked
+/// (`EIO`, `EPIPE`), and one outside it. Elsewhere `syserror` prints the
+/// host libc's own texts: musl's `EIO` is `I/O error`, and macOS's 41 is
+/// `EPROTOTYPE`.
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "`strerror` text is macOS libc's")]
+#[cfg_attr(
+	not(any(windows, all(target_os = "linux", target_env = "gnu"))),
+	ignore = "`strerror` texts are glibc's"
+)]
 fn zsh_mod_system_syserror_texts_match_glibc() {
 	let (out, err, st) = zsh(
 		"zmodload zsh/system; syserror ENOENT; syserror EIO; syserror 32; syserror ELOOP; syserror \

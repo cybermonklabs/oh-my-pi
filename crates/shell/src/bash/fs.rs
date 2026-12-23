@@ -308,6 +308,14 @@ pub trait DirIter: Send {
 pub trait File: Send {
 	/// Read into `buf`; `Ok(0)` is end of file. Must not block.
 	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
+	/// [`File::poll_read`] for the line editor's key reads: once input is
+	/// there, it must not wait in the kernel even if that input goes before
+	/// the read takes it (a terminal drops its input as it sends `INT` for a
+	/// `^C`). The read is from the object [`File::poll_read`] reads, as its
+	/// read is in each other way. Most files read so already.
+	fn poll_read_key(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		self.poll_read(cx, buf)
+	}
 	/// Write a prefix of `buf`. Must not block. A host file that hands the
 	/// bytes to a writer thread reports here no error of that chunk: a writer
 	/// that needs it writes with [`File::poll_write_marked`] and settles with
@@ -349,6 +357,18 @@ pub trait File: Send {
 	fn poll_settle_marked(&mut self, cx: &mut Context<'_>, marks: &[Mark]) -> Poll<io::Result<()>> {
 		let _ = marks;
 		self.poll_settle(cx)
+	}
+	/// Whether a read would not wait now: input, end of file or an error is
+	/// there. The default leaves a waiting reader's wake in place only for a
+	/// file whose waits keep every waker. A probe beside a waiting reader
+	/// (`$PENDING` while the line editor waits for a key) on a file whose read
+	/// wait keeps one waker needs an override that registers no wake and drops
+	/// none: Unix `StdFile` has one; the Windows console has none, so its probe
+	/// still replaces that reader's waker.
+	fn read_ready(&mut self) -> bool {
+		self
+			.poll_read(&mut Context::from_waker(std::task::Waker::noop()), &mut [])
+			.is_ready()
 	}
 	/// Reposition (`<>` redirections, `read -N` on regular files).
 	fn seek(&mut self, pos: SeekFrom) -> io::Result<u64>;

@@ -13,6 +13,7 @@ import type {
 	ScoreQuestion,
 } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgJudgmentAttemptTimeoutMs, cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -927,6 +928,31 @@ describe("ChainJudge", () => {
 		// The primary's three entries are its initial completion plus two format
 		// corrections. A duplicated session fallback would add another three.
 		expect(attempted).toEqual([ONLINE.id, ONLINE.id, ONLINE.id, ONLINE_BACKUP.id]);
+	});
+
+	it("writes no account-rejection cooldown for a cyber_policy refusal, so a later judgment retries the judge", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { judge: `${ONLINE.provider}/${ONLINE.id}` },
+			"retry.fallbackChains": { judge: [`${ONLINE_BACKUP.provider}/${ONLINE_BACKUP.id}`] },
+		});
+		const registry = makeRegistry([ONLINE, ONLINE_BACKUP], { [ONLINE.provider]: "online-key" });
+		const attempted: string[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+			attempted.push(model.id);
+			if (model.id === ONLINE.id) {
+				throw new AIError.ProviderHttpError("Forbidden", 403, { code: "cyber_policy" });
+			}
+			return reply(model, "level: low");
+		});
+
+		const question = { state: "rename a local", questions: { level: TIER_QUESTION } };
+		const first = await new ChainJudge({ settings, registry, purpose: "test" }).judge(question);
+		const second = await new ChainJudge({ settings, registry, purpose: "test" }).judge(question);
+
+		expect(first.answers.level.choice).toBe("low");
+		expect(second.answers.level.choice).toBe("low");
+		// The refusal cooled no account, so the judge was tried again in the second judgment (not skipped).
+		expect(attempted.filter(id => id === ONLINE.id)).toHaveLength(2);
 	});
 
 	it("follows a judge role change inside the chain reuse window, agreeing with the native gate", () => {

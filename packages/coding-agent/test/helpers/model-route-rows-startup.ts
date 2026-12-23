@@ -19,7 +19,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { readSpawnSpec } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
@@ -149,7 +148,6 @@ export async function spawnTaskThenRunAgain(options: {
 				"advisor.enabled": false,
 				...options.settings,
 			}),
-			cyberPolicyClosure: new CyberPolicyClosure(),
 			artifactsDir,
 			enableLsp: false,
 			enableMCP: false,
