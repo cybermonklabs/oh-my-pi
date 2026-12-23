@@ -230,6 +230,7 @@ async function withMarklessUnit(
 	});
 	const store = DaemonStore.open(dbPath);
 	const table = await startTable(store);
+	let cleanup: Process | null = null;
 	try {
 		const opened = await table.open(makeConnection(), {
 			kind: "proc",
@@ -250,7 +251,7 @@ async function withMarklessUnit(
 		});
 		const pid = opened.unit.pids[0];
 		if (pid === undefined) throw new Error("unit has no pid");
-		isolated.track(pid);
+		cleanup = realFromPid(pid);
 		expect(persistedMark(dbPath)).toBeNull();
 		failing.now = false;
 		await body(table, store, pid, realFromPid(pid)?.startMark, dbPath, failing);
@@ -261,6 +262,10 @@ async function withMarklessUnit(
 		spy.mockRestore();
 		await table.shutdown();
 		store.close();
+		if (cleanup?.status() === "running") {
+			cleanup.signal(9);
+			await cleanup.waitForExit({ timeoutMs: 2_000 });
+		}
 		await isolated.dispose();
 	}
 }
