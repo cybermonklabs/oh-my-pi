@@ -79,7 +79,7 @@ let daemon: TestDaemon | undefined;
 afterEach(async () => {
 	await daemon?.dispose();
 	daemon = undefined;
-});
+}, 30_000);
 
 it("rejects malformed fields on a real daemon connection, leaves the board unchanged and keeps serving it", async () => {
 	const started = await TestDaemon.start();

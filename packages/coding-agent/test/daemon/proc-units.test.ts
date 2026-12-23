@@ -12,6 +12,7 @@ import { type DaemonConn, pidAlive, rejection, shProc, TestDaemon, until } from 
 
 let daemon: TestDaemon | undefined;
 
+// dispose() can wait on the hello, unit stops, shutdown, process exit and its 10 s sweep.
 afterEach(async () => {
 	const current = daemon;
 	daemon = undefined;
@@ -36,7 +37,7 @@ afterEach(async () => {
 	} finally {
 		await current.dispose();
 	}
-});
+}, 30_000);
 
 async function startDaemon(): Promise<{ daemon: TestDaemon; conn: DaemonConn; root: string }> {
 	const started = await TestDaemon.start();

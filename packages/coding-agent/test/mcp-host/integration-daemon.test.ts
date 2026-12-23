@@ -143,13 +143,14 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 		manager = new MCPManager(harness.dir, undefined, IDLE_MS);
 	});
 
+	// MCP shutdown can take 2 s before dispose()'s 10 s daemon wait.
 	afterEach(async () => {
 		for (const child of children.splice(0)) child.kill("SIGKILL");
 		await manager.disconnectAll();
 		shared.release();
 		await disposeLocalMcpHost();
 		await harness.dispose();
-	});
+	}, 30_000);
 
 	async function connect(): Promise<void> {
 		harness.track((await daemonClient()).welcome.daemon.pid);

@@ -108,6 +108,7 @@ async function run(tool: BashTool, command: string, context?: AgentToolContext) 
 }
 
 describe.skipIf(process.platform === "win32")("tool commands in the bash tool", () => {
+	// dispose() can wait 10 s for the daemon after the test body finishes.
 	it("pipes an adopted service's log tail and unregisters it without stopping the process", async () => {
 		const daemon = await IsolatedDaemon.create();
 		const output = path.join(cwd, "service.log");
@@ -144,8 +145,9 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			await child.exited;
 			await daemon.dispose();
 		}
-	});
+	}, 30_000);
 
+	// dispose() can wait 10 s for the daemon after the test body finishes.
 	it("restarts a managed service from its command and can stop its replacement", async () => {
 		const daemon = await IsolatedDaemon.create();
 		try {
@@ -174,7 +176,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		} finally {
 			await daemon.dispose();
 		}
-	});
+	}, 30_000);
 
 	it("records mounted commands and their parsed arguments in invocation order", async () => {
 		const executed: unknown[] = [];

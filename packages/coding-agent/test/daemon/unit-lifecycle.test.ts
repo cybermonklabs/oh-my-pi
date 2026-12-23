@@ -24,10 +24,11 @@ const IDLE_EXIT_GRACE_MS = 300;
 
 let daemon: TestDaemon | undefined;
 
+// dispose() can wait on the hello, unit stops, shutdown, process exit and its 10 s sweep.
 afterEach(async () => {
 	await daemon?.dispose();
 	daemon = undefined;
-});
+}, 30_000);
 
 async function startDaemon(
 	env?: Record<string, string>,
