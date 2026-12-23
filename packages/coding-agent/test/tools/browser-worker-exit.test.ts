@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, describe, expect, it, type Mock, spyOn } from "bun:test";
 import * as path from "node:path";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -221,12 +221,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 			}
 
 			const daemon = await IsolatedDaemon.create();
-			// Select the real shared-browser path without declaring this test file a CLI
-			// worker host. Chromium discovery, launch, CDP, and tab workers stay real.
-			const shared = spyOn(utils, "isCompiledBinary").mockReturnValue(true);
+			let shared: Mock<typeof utils.isCompiledBinary> | undefined;
 			try {
+				// The client starts the daemon with the command resolveWorkerSpawnCmd builds, so it runs before the spy:
+				// with isCompiledBinary true that command is the bun running this test plus the daemon's worker argument,
+				// which never serves the socket.
 				const client = await daemonClient();
 				await client.request({ op: "ping" });
+				// Select the real shared-browser path without declaring this test file a CLI
+				// worker host. Chromium discovery, launch, CDP, and tab workers stay real.
+				shared = spyOn(utils, "isCompiledBinary").mockReturnValue(true);
 				const nameA = "disconnected-owner-a";
 				const nameB = "disconnected-owner-b";
 				const readMarker = "return await tab.evaluate(() => document.body.dataset.mark);";
@@ -284,7 +288,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 				expect(await browserProcess.waitForExit({ timeoutMs: 2_000 })).toBe(true);
 			} finally {
 				await releaseAllTabs({ kill: false }).catch(() => undefined);
-				shared.mockRestore();
+				shared?.mockRestore();
 				await daemon.dispose();
 			}
 		},

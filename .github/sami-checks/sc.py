@@ -9,6 +9,7 @@
   sc.py nextest JUNIT EXIT SECS ROW UNIT WHO [--absent DIR] one nextest run's result
   sc.py gv-control LOG EXIT SECS ROW UNIT WHO [--absent DIR] the map-limit control: gv-libtest, UNKNOWN unless each ORPHAN_CONTROL_TESTS test ran
   sc.py bun JUNIT LOG EXIT SECS ROW UNIT     one `bun test` run's result
+  sc.py bun-parts ROW UNIT PART...          one unit's result from its parts' (bun results, one process each)
   sc.py plain EXIT SECS ROW UNIT LOG         a command whose exit is its verdict (check:ts)
   sc.py clippy-crates METADATA CRATE...     "crate<TAB>dir<TAB>library root" a line, from `cargo metadata`
   sc.py clippy LOG EXIT SECS CRATE DIR CONTROL_LOG CONTROL_FILE METADATA
@@ -1148,6 +1149,91 @@ def parse_bun(junit, log, exit_code, secs, row, unit):
         res.update(status="UNKNOWN", skip_only=True,
                    note=f"{len(marks)} line(s) of bun's log say a test skipped itself, and no reader can tie them to one test: "
                         + "; ".join(marks[:12]))
+    return res
+
+
+def part_retries_in_shard(parts):
+    """Rewrites, in place, each part's retry records as the shard's unit holds them. A record of a physical run of a unit's retries (where the
+    reader records one: `run`, numbered from 1 within the unit, and `cases`, each name whose count of cases the run ran
+    differs from the unit's first attempt, 0 for a test it did not run) is numbered and counted within its part, a
+    process of its own. In the shard each run takes the next number after the earlier parts' runs, so that no two parts'
+    runs share one, and its `cases` count against the shard's tests: a test of another part, which the run did not run,
+    counts 0. A reader of the shard then keeps every part's runs apart and reads a run of one part as telling nothing of
+    another part's tests. Counts are case_counts': each test's cases, and 1 for a failure not listed as a test."""
+
+    def counts(tests, failures):
+        c = {}
+        for name, _ in tests:
+            c[name] = c.get(name, 0) + 1
+        for name in set(failures) - set(c):
+            c[name] = 1
+        return c
+
+    shard = counts([t for r in parts for t in r.get("tests", [])], [f for r in parts for f in r.get("failures", [])])
+    offset = 0
+    for r in parts:
+        own = counts(r.get("tests", []), r.get("failures", []))
+        recs = [t for ts in r.get("retries", {}).values() for t in ts if "run" in t]
+        number = {run: offset + i for i, run in enumerate(sorted({t["run"] for t in recs}), 1)}
+        offset += len(number)
+        for t in recs:
+            t["run"] = number[t["run"]]
+            if "cases" in t:
+                ran = {n: t["cases"].get(n, own.get(n, 0)) for n in set(shard) | set(t["cases"])}
+                t["cases"] = {n: k for n, k in sorted(ran.items()) if k != shard.get(n, 0)}
+
+
+def parse_bun_parts(row, unit, paths):
+    """One unit's result from the results of its parts (PATHS): ts.sh's coding-agent shard runs its files in processes
+    of at most 10, each read by parse_bun as a unit of its own, its flaky retries included. It reads as one process
+    over every file would: the counts add up, the lists join, and each test keeps its skip lines and retries. The
+    status is the parts' worst: UNKNOWN when a part reads UNKNOWN for any reason but tests that skipped themselves
+    (skip_only), or a part's result is missing or does not parse; else FAIL when a part failed; else UNKNOWN with
+    skip_only when a part's tests skipped themselves, as skip_verdict reads one process; else PASS. The exit is the
+    first part's that is neither bun's pass (0) nor its fail (1), else 1 when a part failed, else 0. The note names
+    each part that has one. Each part's retry runs keep numbers and case counts of the shard's (part_retries_in_shard)."""
+    parts, unread = [], []
+    for p in paths:
+        try:
+            r = json.load(open(p, encoding="utf-8"))
+        except (OSError, ValueError):
+            r = None
+        if isinstance(r, dict) and r.get("status"):
+            parts.append(r)
+        else:
+            unread.append(os.path.basename(p))
+    part_retries_in_shard(parts)
+    exits = [str(r.get("exit")) for r in parts]
+    code = next((e for e in exits if e not in ("0", "1")), "1" if "1" in exits else "0")
+    res = result(row, unit, "runner", "PASS", code, sum(float(r.get("seconds") or 0) for r in parts))
+    for r in parts:
+        for k, v in r.items():
+            if k in ("row", "unit", "who", "status", "exit", "seconds", "note", "skip_only"):
+                continue
+            if isinstance(v, bool):
+                res[k] = res.get(k, False) or v
+            elif isinstance(v, (int, float)):
+                res[k] = res.get(k, 0) + v
+            elif isinstance(v, list):
+                res[k] = res.get(k, []) + v
+            elif isinstance(v, dict):
+                merged = res.setdefault(k, {})
+                for n, x in v.items():
+                    merged[n] = merged[n] + x if isinstance(x, list) and isinstance(merged.get(n), list) else x
+            elif v:
+                res[k] = "; ".join(s for s in (res.get(k), str(v)) if s)
+    skip_only = [r for r in parts if r["status"] == "UNKNOWN" and r.get("skip_only")]
+    unknown = [r for r in parts if r["status"] not in ("PASS", "FAIL") and not (r["status"] == "UNKNOWN" and r.get("skip_only"))]
+    notes = [] if parts else [f"no part reported, of {len(paths)}"]
+    notes += [f"{n}: its result is missing or does not parse" for n in unread]
+    notes += [f"{r['unit']}: {r['note']}" for r in parts if r.get("note")]
+    res["note"] = "; ".join(notes)
+    if not parts or unread or unknown:
+        res["status"] = "UNKNOWN"
+    elif any(r["status"] == "FAIL" for r in parts):
+        res["status"] = "FAIL"
+    elif skip_only:
+        res.update(status="UNKNOWN", skip_only=True)
     return res
 
 
@@ -2554,11 +2640,13 @@ def cmd_skip_lines(results_dir, exceptions_path):
 
 def flaky_failed(result_path, known_path):
     """The failed tests of one result that the known-failure list names `flaky: ` for its row,
-    user and unit (or `*`): the job runs the whole unit again, at most twice, while one is left."""
+    user and unit (or `*`): the job runs the whole unit again, at most twice, while one is left. A part
+    of a coding-agent shard (ts.sh: `shard N/K part P/Q`) reads its shard's entries."""
     r = json.load(open(result_path, encoding="utf-8"))
     known = read_known(known_path)
+    unit = re.sub(r" part [0-9]+/[0-9]+$", "", r["unit"])
     return [f for f in r["failures"]
-            if (known_reason(known, r["row"], r["who"], r["unit"], f) or "").startswith("flaky: ")]
+            if (known_reason(known, r["row"], r["who"], unit, f) or "").startswith("flaky: ")]
 
 
 # The field libtest-bound.py writes in the `failed` event of each test it had started and that had not reported when
@@ -2826,15 +2914,23 @@ def record_retry(result_path, test, report, shape, scope="whole-unit", absent_di
     return outcome
 
 
+def retry_part(t):
+    """The process a retry record's run reran: its report's name less the retry's own suffix (`<unit>.retryN.xml`, as
+    ts.sh names a bun retry; `.retryN.log` for libtest). It is the unit's own for each script that reruns the whole
+    unit, and each part's own in a coding-agent shard, which ts.sh runs as parts of at most 10 files, each a unit of
+    its own with retries numbered from 1, joined by sc.py bun-parts. "" for a record with no report."""
+    return re.sub(r"\.retry[0-9]+(\.xml|\.log)?$", "", t.get("report") or "")
+
+
 def retry_runs(r):
-    """The physical runs of a unit's retries that record_retry read (its records with a `run`), in order: [(run, a record
-    of it)]; each record of one run holds the same `failed`, `skipped`, `skip_cases`, `cases`, `ids`, `unread` and
-    `not_whole`."""
+    """The physical runs of a unit's retries that record_retry read (its records with a `run`), in order: [((process,
+    run), a record of it)], a run told by its process (retry_part) and its number there; each record of one run holds
+    the same `failed`, `skipped`, `skip_cases`, `cases`, `ids`, `unread` and `not_whole`."""
     runs = {}
     for ts in r.get("retries", {}).values():
         for t in ts:
             if "run" in t:
-                runs.setdefault(t["run"], t)
+                runs.setdefault((retry_part(t), t["run"]), t)
     return sorted(runs.items())
 
 
@@ -2880,7 +2976,7 @@ def test_runs(r, f):
     unit = case_counts(dict(r, failures=first))
     own = r.get("retries", {}).get(f, [])
     seq = [(t["outcome"], t) for t in own if "run" not in t]
-    mine = {t["run"]: t for t in own if "run" in t}
+    mine = {(retry_part(t), t["run"]): t for t in own if "run" in t}
 
     named = f in (r.get("ids") or {}) or any(f in (t.get("ids") or {}) for _, t in retry_runs(r))
 
@@ -2902,31 +2998,48 @@ def test_runs(r, f):
                 word = "unclear"
         return word
 
-    needs = [identities(r, unit.get(f, 0))] if f in first else []  # what each failing attempt not yet cleared needs
-    for j, t in retry_runs(r):
-        n = t.get("cases", {}).get(f, unit.get(f, 0))
-        if j in mine:
-            o = mine[j]["outcome"]
-        elif t.get("unread"):
-            continue
-        elif f in t.get("failed", []):
-            o = "fail"
-        elif f in t.get("skipped", []) or f in t.get("skip_cases", []):
-            o = "skip"
-        elif n == 0:
-            continue
-        else:
-            o = "pass" if t["scope"] == "whole-unit" and t["ran"] >= t["of"] and not t.get("not_whole") else "partial"
-        ran = identities(t, n)
-        if o == "fail":
-            if ran and f in t.get("failed", []):  # a run read, that recorded F failing (an unread one records none)
-                needs.append(ran)
-        elif o == "pass":
-            words = {cover(req, ran) for req in needs}
-            o = "partial" if "partial" in words else "unclear" if "unclear" in words else "pass"
-            if o == "pass":
-                needs = []
-        seq.append((o, t))
+    # A run reran one process (retry_part): a shard's part, or the whole unit. Each process's runs judge only the cases
+    # of F it holds: an identity some run of a process recorded is that process's, and one that no run recorded is every
+    # process's to cover. A process's verdict is its last run's, as in a unit of one process; F passes only where every
+    # process that judged it ends on a pass, so the processes that do not end on one are read last.
+    runs = retry_runs(r)
+    process_of = {}
+    for (p, _), t in runs:
+        for i in (t.get("ids") or {}).get(f, []):
+            process_of.setdefault(i, p)
+    first_need = identities(r, unit.get(f, 0)) if f in first else Counter()
+    ends = []
+    for p in dict.fromkeys(p for (p, _), _ in runs):
+        mine_need = Counter({i: k for i, k in first_need.items() if process_of.get(i, p) == p})
+        needs = [mine_need] if mine_need else []  # what each failing attempt not yet cleared needs
+        part = []
+        for j, t in ((j, t) for j, t in runs if j[0] == p):
+            n = t.get("cases", {}).get(f, unit.get(f, 0))
+            if j in mine:
+                o = mine[j]["outcome"]
+            elif t.get("unread"):
+                continue
+            elif f in t.get("failed", []):
+                o = "fail"
+            elif f in t.get("skipped", []) or f in t.get("skip_cases", []):
+                o = "skip"
+            elif n == 0:
+                continue
+            else:
+                o = "pass" if t["scope"] == "whole-unit" and t["ran"] >= t["of"] and not t.get("not_whole") else "partial"
+            ran = identities(t, n)
+            if o == "fail":
+                if ran and f in t.get("failed", []):  # a run read, that recorded F failing (an unread one records none)
+                    needs.append(ran)
+            elif o == "pass":
+                words = {cover(req, ran) for req in needs}
+                o = "partial" if "partial" in words else "unclear" if "unclear" in words else "pass"
+                if o == "pass":
+                    needs = []
+            part.append((o, t))
+        ends.append(part)
+    for part in sorted(ends, key=lambda s: not s or s[-1][0] != "pass"):
+        seq += part
     return seq
 
 
@@ -4715,6 +4828,65 @@ def selftest_in(d):
         check(f"bun: a report {label} reads UNKNOWN as the strict parse reads it",
               (r["status"], r["failures"], "damaged" in r, r["note"].startswith("the JUnit report does not parse: "),
                r["note"].rsplit(": ", 1)[-1]), ("UNKNOWN", [], False, True, place))
+    # ts.sh's coding-agent shard runs its files in processes of at most 10, each read as a unit of its own, and
+    # parse_bun_parts reads them as the shard's one unit, as one process over every file would read.
+    def part(name, n, status, exit_code, skip_only=False, **kw):
+        p = os.path.join(d, f"part-{name}.json")
+        r = result("ts-ca", f"shard 1/10 part {n}/3", "runner", status, exit_code, 2, **kw)
+        if skip_only:
+            r["skip_only"] = True
+        with open(p, "w") as f:
+            json.dump(r, f)
+        return p
+
+    retry = {"outcome": "pass", "ran": 2, "of": 2, "shape": "s", "scope": "whole-unit"}
+    p_pass = part("pass", 1, "PASS", "0", passed=2, tests=[("a::x", 1.0), ("a::y", 1.0)])
+    p_fail = part("fail", 2, "FAIL", "1", passed=1, failed=1, ignored=1, failures=["b::z"],
+                  tests=[("b::w", 1.0), ("b::z", 1.0)], retries={"b::z": [retry]})
+    p_skip = part("skip", 3, "UNKNOWN", "0", skip_only=True, self_skipped=["c::s"], tests=[("c::s", 1.0)],
+                  skip_lines={"c::s": ["c: skipped: no x"]}, note="1 passing test(s) printed a skip marker")
+    r = parse_bun_parts("ts-ca", "shard 1/10", [p_pass, p_fail])
+    check("bun parts: counts and lists add up, the status and exit are the failed part's",
+          (r["unit"], r["status"], r["exit"], r["seconds"], r["passed"], r["failed"], r["ignored"], r["failures"],
+           [n for n, _ in r["tests"]], r["retries"], r["note"]),
+          ("shard 1/10", "FAIL", "1", 4.0, 3, 1, 1, ["b::z"], ["a::x", "a::y", "b::w", "b::z"], {"b::z": [retry]}, ""))
+    r = parse_bun_parts("ts-ca", "shard 1/10", [p_fail, p_skip])
+    check("bun parts: a failed part outranks one whose tests skipped themselves, which stay listed",
+          (r["status"], r.get("skip_only"), r["self_skipped"], r["skip_lines"], r["note"]),
+          ("FAIL", None, ["c::s"], {"c::s": ["c: skipped: no x"]}, "shard 1/10 part 3/3: 1 passing test(s) printed a skip marker"))
+    r = parse_bun_parts("ts-ca", "shard 1/10", [p_pass, p_skip])
+    check("bun parts: tests that skipped themselves leave the unit UNKNOWN as skip_only", (r["status"], r.get("skip_only")),
+          ("UNKNOWN", True))
+    p_crash = part("crash", 2, "UNKNOWN", "134", passed=1, tests=[("b::w", 1.0)], note="exit 134: the run did not finish")
+    r = parse_bun_parts("ts-ca", "shard 1/10", [p_pass, p_crash, p_skip])
+    check("bun parts: a part that did not finish leaves the unit UNKNOWN with its exit, named",
+          (r["status"], r["exit"], r.get("skip_only"), r["note"].split("; ")[0]),
+          ("UNKNOWN", "134", None, "shard 1/10 part 2/3: exit 134: the run did not finish"))
+    r = parse_bun_parts("ts-ca", "shard 1/10", [p_pass, os.path.join(d, "no-part.json")])
+    check("bun parts: a part with no result leaves the unit UNKNOWN, named", (r["status"], r["note"], r["passed"]),
+          ("UNKNOWN", "no-part.json: its result is missing or does not parse", 2))
+    p_again = part("again", 3, "FAIL", "1", failed=1, failures=["b::z"], tests=[("b::z", 1.0)],
+                   retries={"b::z": [dict(retry, ran=1)]})
+    check("bun parts: one test name's retries in two parts are both kept",
+          parse_bun_parts("ts-ca", "shard 1/10", [p_fail, p_again])["retries"], {"b::z": [retry, dict(retry, ran=1)]})
+    # Each part's retry runs are numbered from 1 within the part, and its `cases` count against the part's tests. In the
+    # shard each run keeps a number of its own and counts against the shard's tests, so a reader keying runs by number
+    # keeps both and reads a run of one part as telling nothing of the other part's tests.
+    run_rec = {"outcome": "pass", "ran": 2, "of": 2, "shape": "s", "scope": "whole-unit", "run": 1, "cases": {}}
+    p_run1 = part("run1", 1, "FAIL", "1", passed=1, failed=1, failures=["d::a"], tests=[("d::a", 1.0), ("d::x", 1.0)],
+                  retries={"d::a": [dict(run_rec, report="p1.retry1.xml", failed=[])]})
+    p_run2 = part("run2", 2, "FAIL", "1", passed=1, failed=1, failures=["d::b"], tests=[("d::b", 1.0), ("d::c", 1.0)],
+                  retries={"d::b": [dict(run_rec, report="p2.retry1.xml", failed=["d::c"])]})
+    r = parse_bun_parts("ts-ca", "shard 1/10", [p_run1, p_run2])
+    check("bun parts: each part's retry runs keep a number of their own and count against the shard's tests",
+          [(t["run"], t["report"], t["failed"], t["cases"]) for n in ("d::a", "d::b") for t in r["retries"][n]],
+          [(1, "p1.retry1.xml", [], {"d::b": 0, "d::c": 0}), (2, "p2.retry1.xml", ["d::c"], {"d::a": 0, "d::x": 0})])
+    # A part's failed test is retried when the known-failure list names it flaky for the part's shard, as for the shard.
+    part_known = os.path.join(d, "part-known.txt")
+    for shard_, want_ in (("shard 1/10", ["b::z"]), ("*", ["b::z"]), ("shard 2/10", [])):
+        with open(part_known, "w") as f:
+            f.write(f"ts-ca\trunner\t{shard_}\tb::z\tflaky: a race\n")
+        check(f"a shard part's flaky failure, listed for unit {shard_!r}", flaky_failed(p_fail, part_known), want_)
     check("check:ts timed out", parse_plain("124", 1, "checkts", "check:ts", blog)["status"], "UNKNOWN")
     check("check:ts could not run", parse_plain("127", 1, "checkts", "check:ts", blog)["status"], "UNKNOWN")
     check("check:ts failed", parse_plain("2", 1, "checkts", "check:ts", blog)["status"], "FAIL")
@@ -7706,6 +7878,40 @@ def selftest_in(d):
         check(f"ts.sh's retries: {label}",
               (runs_, want_said in ts_out, verdict_, rc_, ts_out[-300:] if runs_ != want_runs else ""),
               (want_runs, True, "**KNOWN**", 0, ""))
+    # A coding-agent shard's parts, joined (sc.py bun-parts): each part a process of its own whose retry runs are
+    # numbered from 1 and whose `cases` count against its own tests. Its runs are read apart (retry_runs) and judge only
+    # its own cases (test_runs): a retry-only failure of one part reads NEW; each flaky failure passed by its own part's
+    # retry reads KNOWN; one test name failing in two parts reads KNOWN only when each part's retry passes it.
+    def part_rec(stem, failed, ids, outcome="pass"):
+        return {"outcome": outcome, "ran": 2, "of": 2, "shape": "the unit again", "scope": "whole-unit", "run": 1,
+                "report": f"ts-small-u_part_{stem}.retry1.xml", "failed": failed, "skipped": [], "cases": {}, "ids": ids}
+
+    pa, pb, pc = "p1.test.ts:10", "p2.test.ts:20", "p2.test.ts:30"
+    ab_tests = [("d::a", 0.1), ("d::x", 0.1), ("d::b", 0.1), ("d::c", 0.1)]
+    s_tests = [("d::s", 0.1), ("d::x", 0.1), ("d::s", 0.1), ("d::y", 0.1)]
+    for label, tests_, failures_, ids_, retries_, flaky_, want_ in (
+            ("a retry-only failure of the later part reads NEW", ab_tests, ["d::a", "d::b"], {"d::a": [pa], "d::b": [pb]},
+             {"d::a": [part_rec("1_2", [], {"d::a": [pa]})],
+              "d::b": [part_rec("2_2", ["d::c"], {"d::b": [pb], "d::c": [pc]})]}, "ab", ("**FAIL**", 1, True)),
+            ("each flaky failure passed by its own part's retry reads KNOWN", ab_tests, ["d::a", "d::b"],
+             {"d::a": [pa], "d::b": [pb]},
+             {"d::a": [part_rec("1_2", [], {"d::a": [pa]})], "d::b": [part_rec("2_2", [], {"d::b": [pb]})]}, "ab",
+             ("**KNOWN**", 0, False)),
+            ("one name failing in two parts, each passed by its own part's retry, reads KNOWN", s_tests, ["d::s", "d::s"],
+             {"d::s": [pa, pb]},
+             {"d::s": [part_rec("1_2", [], {"d::s": [pa]}), part_rec("2_2", [], {"d::s": [pb]})]}, "s",
+             ("**KNOWN**", 0, False)),
+            ("one name failing in two parts, passed by one part's retry only, reads NEW", s_tests, ["d::s", "d::s"],
+             {"d::s": [pa, pb]},
+             {"d::s": [part_rec("1_2", [], {"d::s": [pa]}), part_rec("2_2", ["d::s"], {"d::s": [pb]}, "fail")]}, "s",
+             ("**FAIL**", 1, False))):
+        joined = result("ts-small", ts_key[1], "runner", "FAIL", "1", 1, passed=len(tests_) - len(failures_),
+                        failed=len(failures_), failures=failures_, tests=tests_, retries=retries_) | {"ids": ids_}
+        json.dump(joined, open(paths[ts_key], "w"))
+        open(known_file, "w").write("".join(f"ts-small\trunner\t{ts_key[1]}\td::{n}\tflaky: a race\n" for n in flaky_))
+        rc_, out = summary()
+        verdict_ = next((w for w in ("**KNOWN**", "**FAIL**", "**UNKNOWN**", "**PASS**") if f"| {ts_title} | {w} |" in out), None)
+        check(f"shard parts' retries: {label}", (verdict_, rc_, "`d::c`: **NEW**" in out), want_)
     open(paths[ts_key], "w").write(ts_kept)
     # The other user's pass covers a self-skip only where every attempt of that user passed it (passed_as reads each
     # unit with its retries): a test root passed first and failed in root's retry covers nothing (de020ab5 read root's
@@ -12206,6 +12412,8 @@ def main(argv):
         print(json.dumps(gv_control(*a, absent_dir=absent_dir)))
     elif c == "bun":
         print(json.dumps(parse_bun(*a)))
+    elif c == "bun-parts":
+        print(json.dumps(parse_bun_parts(a[0], a[1], a[2:])))
     elif c == "plain":
         print(json.dumps(parse_plain(*a)))
     elif c == "clippy-crates":
