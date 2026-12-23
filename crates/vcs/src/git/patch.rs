@@ -3442,6 +3442,27 @@ mod tests {
 		assert_eq!(git(temp.path(), &["rev-parse", "refs/stash"]), before_stash);
 	}
 	#[test]
+	fn cherry_pick_from_a_subdirectory_keeps_unstaged_edits_on_picked_paths() {
+		let temp = init(&[("file.txt", b"a\nb\nc\nd\ne\n"), ("sub/tracked.txt", b"tracked\n")]);
+		let base_branch = git(temp.path(), &["branch", "--show-current"])
+			.trim()
+			.to_owned();
+		git(temp.path(), &["checkout", "-qb", "topic"]);
+		fs::write(temp.path().join("file.txt"), b"A\nb\nc\nd\ne\n").expect("topic edit");
+		git(temp.path(), &["commit", "-qam", "topic change"]);
+		let topic = git(temp.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+		git(temp.path(), &["checkout", "-q", &base_branch]);
+		fs::write(temp.path().join("file.txt"), b"a\nb\nc\nd\nE\n").expect("unstaged edit");
+
+		// gix reads the process's directory when the repository handle opens.
+		let in_sub = crate::git::enter_process_dir(&temp.path().join("sub"));
+		repo(temp.path()).cherry_pick(&topic).expect("cherry-pick");
+		drop(in_sub);
+
+		assert_eq!(git(temp.path(), &["show", "HEAD:file.txt"]), "A\nb\nc\nd\ne\n");
+		assert_eq!(fs::read(temp.path().join("file.txt")).expect("read"), b"A\nb\nc\nd\nE\n");
+	}
+	#[test]
 	fn patch_stash_pop_preserves_older_stack_entry() {
 		let temp = init(&[("file.txt", b"base\n")]);
 		let repository = repo(temp.path());
