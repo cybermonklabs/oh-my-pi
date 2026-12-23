@@ -1,4 +1,3 @@
-import * as path from "node:path";
 import { createInterface } from "node:readline/promises";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -21,6 +20,7 @@ import splitConfirmPrompt from "./prompts/split-confirm.md" with { type: "text" 
 import type { CommitAgentState, CommitProposal, FileChange, SplitCommitPlan } from "./state";
 import { computeDependencyOrder } from "./topo-sort";
 import { detectTrivialChange } from "./trivial";
+import { REPOSITORY_PATHSPEC, repositoryPath } from "../../utils/git-pathspec";
 
 interface CommitExecutionContext {
 	cwd: string;
@@ -54,11 +54,11 @@ async function runAgenticCommitWithAuth(
 	await modelRegistry.refresh();
 	await loadCliExtensionProviders(modelRegistry, settings, cwd);
 	const stagedFilesPromise = (async () => {
-		let stagedFiles = await repo.changedFiles({ cached: true });
+		let stagedFiles = await repo.changedFiles({ cached: true, files: REPOSITORY_PATHSPEC });
 		if (stagedFiles.length === 0) {
 			process.stdout.write("No staged changes detected, staging all changes...\n");
 			await repo.stageFiles([]);
-			stagedFiles = await repo.changedFiles({ cached: true });
+			stagedFiles = await repo.changedFiles({ cached: true, files: REPOSITORY_PATHSPEC });
 		}
 		return stagedFiles;
 	})();
@@ -85,11 +85,11 @@ async function runAgenticCommitWithAuth(
 		args.noChangelog ? [] : detectChangelogBoundaries(cwd, stagedFiles),
 		discoverContextFiles(cwd),
 		repo
-			.numstat({ cached: true })
+			.numstat({ cached: true, files: REPOSITORY_PATHSPEC })
 			.then(entries =>
 				entries.map(entry => ({ path: entry.path, additions: entry.added ?? 0, deletions: entry.removed ?? 0 })),
 			),
-		repo.diffText({ cached: true }),
+		repo.diffText({ cached: true, files: REPOSITORY_PATHSPEC }),
 	]);
 	const changelogTargets = changelogBoundaries.map(boundary => boundary.changelogPath);
 	if (!args.noChangelog) {
@@ -225,7 +225,8 @@ async function completeAgentCommitState(
 				process.stdout.write(`  ├─ ${message}\n`);
 			},
 		});
-		updatedChangelogFiles = updated.map(filePath => path.relative(ctx.cwd, filePath));
+		const repoRoot = vcs.requireGit(ctx.cwd).info().repoRoot;
+		updatedChangelogFiles = updated.map(filePath => repositoryPath(repoRoot, filePath));
 		if (updated.length > 0) {
 			for (const filePath of updated) {
 				process.stdout.write(`  └─ ${filePath}\n`);
@@ -286,7 +287,7 @@ async function runSplitCommit(
 	if (ctx.additionalFiles && ctx.additionalFiles.length > 0) {
 		appendFilesToLastCommit(plan, ctx.additionalFiles);
 	}
-	const stagedFiles = await repo.changedFiles({ cached: true });
+	const stagedFiles = await repo.changedFiles({ cached: true, files: REPOSITORY_PATHSPEC });
 	assignLockFilesToPlan(plan, stagedFiles);
 	const plannedFiles = new Set(plan.commits.flatMap(commit => commit.changes.map(change => change.path)));
 	const missingFiles = stagedFiles.filter(file => !plannedFiles.has(file));
@@ -322,7 +323,7 @@ async function runSplitCommit(
 	}
 
 	process.stdout.write("● Creating split commits...\n");
-	const stagedDiff = await repo.diffText({ cached: true, binary: true });
+	const stagedDiff = await repo.diffText({ cached: true, binary: true, files: REPOSITORY_PATHSPEC });
 	await repo.unstage([]);
 	for (const [position, commitIndex] of order.entries()) {
 		const commit = plan.commits[commitIndex];
@@ -338,7 +339,7 @@ async function runSplitCommit(
 			await repo.commitCreate(message, {});
 		} catch (error) {
 			if (vcs.isVcsError(error)) {
-				const stagedNow = await repo.changedFiles({ cached: true });
+				const stagedNow = await repo.changedFiles({ cached: true, files: REPOSITORY_PATHSPEC });
 				abortOnGitFailure(
 					`Commit ${position + 1} of ${order.length} failed`,
 					error,

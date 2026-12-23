@@ -834,6 +834,106 @@ describe("log_experiment", () => {
 		const details = result.details as LogDetails;
 		expect(details.scopeDeviations).toContain("forbidden/x.ts");
 	});
+
+	it("on an autoresearch branch, keep from a subdirectory session commits the subdirectory's edit", async () => {
+		const dir = freshBranchRepo().dir;
+		const sub = path.join(dir, "pkg");
+		await Bun.write(path.join(sub, "src", "store.ts"), "export const v = 1;\n");
+		await writeHarnessStub(sub);
+		await $`git add -A && git commit -m seed`.cwd(dir).quiet();
+		const previousCwd = process.cwd();
+		process.chdir(sub);
+		try {
+			const runtime = createSessionRuntime();
+			const harness = createPiHarness();
+			const init = createInitExperimentTool({
+				dashboard: dashboardStub(),
+				getRuntime: () => runtime,
+				pi: harness.api,
+			});
+			await init.execute(
+				"i",
+				{ name: "x", primary_metric: "m", scope_paths: ["src"] },
+				undefined,
+				undefined,
+				createCtx(sub),
+			);
+			await Bun.write(path.join(sub, "src", "store.ts"), "export const v = 2;\n");
+			const storage = await openAutoresearchStorage(sub);
+			seedCompletedRun(storage, storage.getActiveSession()!, { parsedPrimary: 1, parsedMetrics: { m: 1 } });
+
+			const log = createLogExperimentTool({
+				dashboard: dashboardStub(),
+				getRuntime: () => runtime,
+				pi: harness.api,
+			});
+			await log.execute(
+				"l",
+				{ metric: 42, status: "keep", description: "improvement" },
+				undefined,
+				undefined,
+				createCtx(sub),
+			);
+
+			expect((await $`git log -1 --pretty=%s`.cwd(dir).text()).trim()).toBe("improvement");
+			expect((await $`git diff-tree --no-commit-id --name-only -r HEAD`.cwd(dir).text()).trim()).toBe(
+				"pkg/src/store.ts",
+			);
+			expect((await vcs.requireGit(dir).statusPorcelain({})).trim()).toBe("");
+		} finally {
+			process.chdir(previousCwd);
+		}
+	});
+
+	it("on a non-autoresearch branch, discard from a subdirectory session reverts only the subdirectory's edit", async () => {
+		const dir = freshRepo().dir;
+		const sub = path.join(dir, "pkg");
+		await Bun.write(path.join(dir, "src", "edit-me.ts"), "export const root = 1;\n");
+		await Bun.write(path.join(sub, "src", "edit-me.ts"), "export const v = 1;\n");
+		await $`git add -A && git commit -m seed`.cwd(dir).quiet();
+		await writeHarnessStub(sub);
+		// The user's own edit at the repository root, outside the session directory.
+		await Bun.write(path.join(dir, "src", "edit-me.ts"), "export const root = 2;\n");
+		const previousCwd = process.cwd();
+		process.chdir(sub);
+		try {
+			const runtime = createSessionRuntime();
+			const harness = createPiHarness();
+			const init = createInitExperimentTool({
+				dashboard: dashboardStub(),
+				getRuntime: () => runtime,
+				pi: harness.api,
+			});
+			await init.execute(
+				"i",
+				{ name: "x", primary_metric: "m", scope_paths: ["src"] },
+				undefined,
+				undefined,
+				createCtx(sub),
+			);
+			const storage = await openAutoresearchStorage(sub);
+			seedCompletedRun(storage, storage.getActiveSession()!, { preRunDirtyPaths: ["autoresearch.sh"] });
+			await Bun.write(path.join(sub, "src", "edit-me.ts"), "export const v = 2;\n");
+
+			const log = createLogExperimentTool({
+				dashboard: dashboardStub(),
+				getRuntime: () => runtime,
+				pi: harness.api,
+			});
+			await log.execute(
+				"l",
+				{ metric: 12, status: "discard", description: "regress" },
+				undefined,
+				undefined,
+				createCtx(sub),
+			);
+
+			expect(fs.readFileSync(path.join(sub, "src", "edit-me.ts"), "utf8")).toBe("export const v = 1;\n");
+			expect(fs.readFileSync(path.join(dir, "src", "edit-me.ts"), "utf8")).toBe("export const root = 2;\n");
+		} finally {
+			process.chdir(previousCwd);
+		}
+	});
 });
 
 describe("update_notes", () => {

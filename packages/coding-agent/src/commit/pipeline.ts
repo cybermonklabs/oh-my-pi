@@ -11,6 +11,7 @@ import { type GeneratedGitCommit, generateGitCommit } from "./conventional/servi
 import { abortOnGitFailure, pushOrAbort } from "./execute";
 import { resolvePrimaryModel } from "./model-selection";
 import type { CommitCommandArgs } from "./types";
+import { REPOSITORY_PATHSPEC } from "../utils/git-pathspec";
 
 /** Execute the agentic commit flow or the exact deterministic legacy flow. */
 export async function runCommitCommand(args: CommitCommandArgs): Promise<{ usedFallback: boolean }> {
@@ -80,7 +81,7 @@ async function updateChangelog(cwd: string, args: CommitCommandArgs): Promise<vo
 			model: primary.model,
 			apiKey: primary.apiKey,
 			thinkingLevel: primary.thinkingLevel,
-			stagedFiles: await vcs.requireGit(cwd).changedFiles({ cached: true }),
+			stagedFiles: await vcs.requireGit(cwd).changedFiles({ cached: true, files: REPOSITORY_PATHSPEC }),
 			dryRun: false,
 			maxDiffChars: cfgCommitChangelogMaxDiffChars.get(settings),
 			onProgress: message => process.stdout.write(`${message}\n`),

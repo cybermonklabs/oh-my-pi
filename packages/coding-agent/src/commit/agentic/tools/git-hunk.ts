@@ -3,6 +3,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { parseDiffHunks } from "../../../commit/git/diff";
 import type { DiffHunk, FileHunks } from "../../../commit/types";
 import type { CustomTool } from "../../../extensibility/custom-tools/types";
+import { topPathspec } from "../../../utils/git-pathspec";
 
 const hunkIndexType = type("number").describe("1-based hunk index");
 
@@ -27,7 +28,7 @@ export function createGitHunkTool(cwd: string): CustomTool<typeof gitHunkSchema>
 		parameters: gitHunkSchema,
 		async execute(_toolCallId, params) {
 			const staged = params.staged ?? true;
-			const hunks = parseDiffHunks(await repo.diffText({ cached: staged, files: [params.file] }));
+			const hunks = parseDiffHunks(await repo.diffText({ cached: staged, files: [topPathspec(params.file)] }));
 			const fileHunks = hunks.find(entry => entry.filename === params.file) ?? {
 				filename: params.file,
 				isBinary: false,

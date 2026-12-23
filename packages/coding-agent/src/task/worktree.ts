@@ -9,6 +9,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { formatBytes, getWorktreeDir, isEnoent, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { SettingValueOf } from "../config/registry";
 
+import { REPOSITORY_PATHSPEC, repositoryPath } from "../utils/git-pathspec";
 import { withRepoLock } from "../utils/repo-lock";
 import { needsNativeTeardown, writeIsolationOwner, writeRetainedBackend } from "./isolation-ownership";
 import { mapWithConcurrencyLimit } from "./parallel";
@@ -108,7 +109,7 @@ async function discoverNestedRepos(repoRoot: string, ownRepos: readonly string[]
 			if (entry.name === "node_modules" || entry.name === ".git") continue;
 			if (!entry.isDirectory()) continue;
 			const full = path.join(dir, entry.name);
-			const rel = path.relative(repoRoot, full);
+			const rel = repositoryPath(repoRoot, full);
 			// Check if this directory is itself a git repo
 			const gitDir = path.join(full, ".git");
 			let hasGit = false;
@@ -228,7 +229,7 @@ async function captureRepoBaseline(repoRoot: string, budgetBytes: number): Promi
 	let staged: string;
 	let unstaged: string;
 	try {
-		staged = await repo.diffText({ binary: true, cached: true, maxBytes: budgetBytes });
+		staged = await repo.diffText({ binary: true, cached: true, maxBytes: budgetBytes, files: REPOSITORY_PATHSPEC });
 		// The renderer's cap and the budget are UTF-8 bytes; a render that
 		// succeeded is at most `budgetBytes` of them, so the remainder is never
 		// negative.
@@ -338,7 +339,7 @@ async function captureRepoDeltaPatch(repoDir: string, rb: RepoBaseline, objectRe
 	const repo = vcs.requireGit(repoDir);
 	const objectRepo = objectRepoDir === repoDir ? repo : vcs.requireGit(objectRepoDir);
 	const currentHead = (await repo.headSha()) ?? "";
-	const currentStaged = await repo.diffText({ binary: true, cached: true });
+	const currentStaged = await repo.diffText({ binary: true, cached: true, files: REPOSITORY_PATHSPEC });
 	const currentUnstaged = await repo.diffText({ binary: true });
 	const currentUntracked = await repo.lsFiles(true, true);
 	const currentUntrackedPatch = await captureUntrackedPatch(repoDir, currentUntracked, repo);

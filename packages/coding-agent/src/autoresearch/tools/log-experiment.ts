@@ -20,6 +20,7 @@ import type {
 	NumericMetricMap,
 } from "@oh-my-pi/pi-tui/tools/autoresearch";
 import type { AutoresearchToolFactoryOptions } from "../types";
+import { topPathspec } from "../../utils/git-pathspec";
 
 const EXPERIMENT_TOOL_NAMES = ["init_experiment", "run_experiment", "log_experiment", "update_notes"];
 
@@ -287,12 +288,14 @@ async function commitKeptExperiment(
 ): Promise<KeepCommitResult> {
 	if (files.length === 0) return { note: "nothing to commit" };
 	const repository = vcs.requireGit(cwd);
+	const workDirPrefix = repository.prefixOf(cwd) ?? "";
+	const repoPaths = files.map(file => path.posix.join(workDirPrefix, file));
 	try {
-		await repository.stageFiles(files);
+		await repository.stageFiles(repoPaths);
 	} catch (err) {
 		return { error: `git add failed: ${err instanceof Error ? err.message : String(err)}` };
 	}
-	if (!(await repository.hasDiff({ cached: true, files }))) {
+	if (!(await repository.hasDiff({ cached: true, files: repoPaths.map(topPathspec) }))) {
 		return { note: "nothing to commit" };
 	}
 	const payload: { [key: string]: string | number } = {
@@ -304,7 +307,7 @@ async function commitKeptExperiment(
 	}
 	const commitMessage = `${description}\n\nResult: ${JSON.stringify(payload)}`;
 	try {
-		const commitSha = await repository.commitCreate(commitMessage, { files });
+		const commitSha = await repository.commitCreate(commitMessage, { files: repoPaths });
 		return { note: `committed ${commitSha.slice(0, 12)}` };
 	} catch (err) {
 		return { error: `git commit failed: ${err instanceof Error ? err.message : String(err)}` };
@@ -337,7 +340,12 @@ async function revertFailedExperiment(
 	if (total === 0) return { note: "nothing to revert" };
 	if (tracked.length > 0) {
 		try {
-			await vcs.requireGit(cwd).restore({ files: tracked, source: "HEAD", staged: true, worktree: true });
+			await vcs.requireGit(cwd).restore({
+				files: tracked.map(file => path.posix.join(workDirPrefix, file)),
+				source: "HEAD",
+				staged: true,
+				worktree: true,
+			});
 		} catch (err) {
 			return { error: `git restore failed: ${err instanceof Error ? err.message : String(err)}` };
 		}

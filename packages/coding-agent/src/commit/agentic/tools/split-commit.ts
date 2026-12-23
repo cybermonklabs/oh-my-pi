@@ -1,4 +1,6 @@
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { CommitAgentState, SplitCommitGroup, SplitCommitPlan } from "../../../commit/agentic/state";
 import { computeDependencyOrder } from "../../../commit/agentic/topo-sort";
@@ -13,6 +15,7 @@ import {
 import { validateScope } from "../../../commit/analysis/validation";
 import { normalizeDetails } from "../../../commit/utils";
 import type { CustomTool } from "../../../extensibility/custom-tools/types";
+import { REPOSITORY_PATHSPEC, repositoryPath } from "../../../utils/git-pathspec";
 import { commitTypeSchema, detailSchema } from "./schemas.js";
 
 const fileChangeSchema = type({ path: "string", kind: "'all'" })
@@ -47,19 +50,20 @@ export function createSplitCommitTool(
 	changelogTargets: string[],
 ): CustomTool<typeof splitCommitSchema> {
 	const repo = vcs.requireGit(cwd);
+	const changelogPaths = new Set(changelogTargets.map(target => repositoryPath(repo.info().repoRoot, target)));
 	return {
 		name: "split_commit",
 		label: "Split Commit",
 		description: "Propose multiple atomic commits for unrelated changes.",
 		parameters: splitCommitSchema,
 		async execute(_toolCallId, params) {
-			const stagedFiles = state.overview?.files ?? (await repo.changedFiles({ cached: true }));
+			const stagedFiles =
+				state.overview?.files ?? (await repo.changedFiles({ cached: true, files: REPOSITORY_PATHSPEC }));
 			const stagedSet = new Set(stagedFiles);
-			const changelogSet = new Set(changelogTargets);
 			const usedFiles = new Set<string>();
 			const errors: string[] = [];
 			const warnings: string[] = [];
-			const diffText = await repo.diffText({ cached: true });
+			const diffText = await repo.diffText({ cached: true, files: REPOSITORY_PATHSPEC });
 
 			const commits: SplitCommitGroup[] = params.commits.map((commit, index) => {
 				const scope = commit.scope?.trim() || null;
@@ -70,7 +74,7 @@ export function createSplitCommitTool(
 				const issueRefs = commit.issue_refs ?? [];
 				const dependencies = (commit.dependencies ?? []).map(dep => Math.floor(dep));
 				const changes = commit.changes.map(change => ({
-					path: change.path,
+					path: planEntryPath(repo, change.path),
 					kind: change.kind,
 					indices: change.kind === "indices" ? change.indices : undefined,
 					start: change.kind === "lines" ? change.start : undefined,
@@ -118,7 +122,11 @@ export function createSplitCommitTool(
 				const seen = new Set<string>();
 				for (const change of commit.changes) {
 					const file = change.path;
-					if (!stagedSet.has(file) && !changelogSet.has(file)) {
+					if (path.isAbsolute(file)) {
+						errors.push(`File outside the repository: ${file}`);
+						continue;
+					}
+					if (!stagedSet.has(file) && !changelogPaths.has(file)) {
 						errors.push(`File not staged: ${file}`);
 						continue;
 					}
@@ -175,6 +183,20 @@ export function createSplitCommitTool(
 			};
 		},
 	};
+}
+
+/**
+ * A plan entry as a repository path. The prompt lists changelog targets as
+ * absolute paths, so the model can copy one into the plan: one under the root
+ * becomes its repository path, and one outside it stays absolute for the
+ * staged check to refuse.
+ */
+function planEntryPath(repo: VcsGitRepo, file: string): string {
+	if (!path.isAbsolute(file)) return file;
+	const relative = repositoryPath(repo.info().repoRoot, file);
+	return relative === "" || relative === ".." || relative.startsWith("../") || path.isAbsolute(relative)
+		? file
+		: relative;
 }
 
 function validateHunkSelectors(

@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { REPOSITORY_PATHSPEC } from "../../../../utils/git-pathspec";
 import { parseReviewDiffSnapshot, type ReviewDiffSnapshot } from "./diff";
 
 export type LocalReviewKind = "base-branch" | "uncommitted" | "commit";
@@ -79,8 +80,9 @@ function errorMessage(error: unknown): string {
 /** Read staged + unstaged (or jj working-copy) changes; throws when no repository is available. */
 export async function readUncommittedReviewTarget(cwd: string): Promise<ResolvedReviewTarget> {
 	const repository = vcs.require(cwd);
-	const diffText = await repository.uncommittedDiff([]);
 	const isJj = repository.kind() === "jj";
+	// jj matches paths as plain prefixes of the workspace root, where `:/` matches nothing.
+	const diffText = await repository.uncommittedDiff(isJj ? [] : REPOSITORY_PATHSPEC);
 	return createResolvedReviewTarget(
 		"uncommitted",
 		isJj ? "Reviewing JJ working-copy changes" : "Reviewing uncommitted changes (staged + unstaged)",
