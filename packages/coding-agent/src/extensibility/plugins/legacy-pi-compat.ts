@@ -5329,7 +5329,7 @@ function plainPathRecord(realPath: string): NodeJS.Module | undefined {
  * which Bun lists before it asks the hook for that path's source
  * (js/builtins/CommonJS.ts:84-87). An import lists none.
  */
-function isUnloadedRequireRecord(record: NodeJS.Module | undefined): boolean {
+function isUnloadedRequireRecord(record: NodeJS.Module | undefined): record is NodeJS.Module & { loaded: false } {
 	return record !== undefined && !isEsModuleRecord(record) && record.loaded === false;
 }
 
@@ -5643,7 +5643,18 @@ function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad, imported
 	// plain path, since Bun cuts an importer's query before they run.
 	const ownedRequire = graphRequireCall(createRequire(metadata.key), owner);
 	const graphRequire = requireOfNativeLayout(nativeRequire, ownedRequire, getCommonJsRequirePrototype(nativeRequire));
-	const module = new NativeNodeModule(metadata.key);
+	// A require of the key in progress holds its unloaded module there: the body
+	// runs with that module, so a cycle's require of the key, which Bun serves
+	// from that module, sees what the body has filled so far, as natively. With
+	// nothing there, the body's own module goes there before the body runs, so
+	// that a cycle's owned require is served from it rather than making another
+	// (bun:loader's `requireWithOwner` keeps a module that `loadKey`'s own load
+	// put there when its evaluation started).
+	const cache = bunRequireCacheOf();
+	const listed = cache[metadata.key];
+	const module: NodeJS.Module = isUnloadedRequireRecord(listed) ? listed : new NativeNodeModule(metadata.key);
+	const placed = !listed;
+	if (placed) cache[metadata.key] = module;
 	module.filename = definition.filename;
 	module.id = definition.filename;
 	module.path = definition.dirname;
@@ -5669,6 +5680,9 @@ function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad, imported
 		return module.exports;
 	} catch (error) {
 		context.cache.delete(modulePath);
+		// Bun drops the module of a CommonJS file whose evaluation threw from its
+		// require map, so the next reach runs the file again.
+		if (placed && cache[metadata.key] === module) delete cache[metadata.key];
 		if (bodyRuns && imported) context.rejected.set(modulePath, error);
 		throw error;
 	} finally {
