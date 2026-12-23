@@ -5287,7 +5287,12 @@ interface GraphFiles {
 // These ledgers govern only plain paths, never the identity of a graph record.
 const esOwnModules = new Set<string>();
 const packageDependencyModules = new Set<string>();
-const plainForwarders = new Map<string, LegacyPiLoad>();
+/**
+ * The load that {@link unownedRecordKey} sent each plain path to while the
+ * path had no record: a record that appears at the path afterwards is not the
+ * path's own.
+ */
+const unownedRecordSelections = new Map<string, LegacyPiLoad>();
 const plainPathCommonJsRecords = new Map<string, NodeJS.Module | undefined>();
 const keptCommonJsPlainPaths = new Set<string>();
 const plainPathAliases = new Map<string, LegacyPiLoad>();
@@ -5343,7 +5348,7 @@ function setPlainPathRecord(realPath: string, record: NodeJS.Module | undefined)
 	if (isBundledVirtualSpecifier(realPath) || isCanonicalHostFile(realPath)) return;
 	const key = stripWindowsExtendedLengthPathPrefix(realPath);
 	servedDefaultExports.delete(key);
-	plainForwarders.delete(realPath);
+	unownedRecordSelections.delete(realPath);
 	plainPathAliases.delete(realPath);
 	ownImportPlainRecords.delete(realPath);
 	if (record) bunRequireCacheOf()[key] = record;
@@ -5417,19 +5422,22 @@ function dropPlainPathRecord(realPath: string): void {
 
 /**
  * Native CJS holders keep their exact record. During a tagging flight only,
- * publish a different cache record whose exports are the selected context's
- * actual value, not an object-loader namespace around that value. The getter
- * delays execution until the unowned require, and also follows reassignment.
- * Removing a forwarder never removes a context's own record, nor a record that
- * a load's own import made ({@link ownImportPlainRecords}).
+ * the plain path's cache entry is a record whose exports are the tagging
+ * load's actual value, not an object-loader namespace around that value: an
+ * unowned import or `require` binds the tagging load's key
+ * ({@link unownedRecordKey}), so only code that reads `require.cache` itself
+ * reads this record. The getter delays execution until that read, and also
+ * follows reassignment. Dropping a selection that changed never removes a
+ * context's own record, nor a record that a load's own import made
+ * ({@link ownImportPlainRecords}).
  */
 function reconcilePlainRecords(paths: Iterable<string>): void {
 	for (const realPath of paths) {
 		if (isCanonicalHostFile(realPath)) continue;
 		const selected = packageDependencyModules.has(realPath) ? undefined : selectUnownedLoad(realPath);
-		const forwarded = plainForwarders.get(realPath);
-		if (forwarded && forwarded !== selected) {
-			if (ownImportPlainRecords.has(realPath)) plainForwarders.delete(realPath);
+		const previous = unownedRecordSelections.get(realPath);
+		if (previous && previous !== selected) {
+			if (ownImportPlainRecords.has(realPath)) unownedRecordSelections.delete(realPath);
 			else setPlainPathRecord(realPath, undefined);
 		}
 		const original = plainPathCommonJsRecords.get(realPath);
@@ -6130,7 +6138,7 @@ const LOADER_OWNER = Symbol.for("omp.legacyPiLoader.owner");
  * per-context CommonJS state, hook and source publication, hook and shim
  * flags, plain and native record ledgers, builtin adapters and default-shape
  * and cache views therefore exist once, in the first record, whose operations
- * the six bridges also hold. Each record keeps its own advisory parse and
+ * the five bridges also hold. Each record keeps its own advisory parse and
  * resolution caches.
  */
 function claimLoaderOwner(): LegacyPiLoaderOwner {
@@ -6707,10 +6715,9 @@ function registerLoadTable(load: LegacyPiLoad): void {
  * load's graph. Before the user's `onLoad` hooks, an import or `require` of a
  * plain path binds the key of the record that R1's rule for unowned calls
  * selects ({@link unownedRecordKey}), so those hooks run once, for that key;
- * after them, a path that keeps a record of its own gets it
- * ({@link serveUnownedPlainPath}). An import or `require` from a plain path
- * gets the key itself where it names a key that a kept load made, as a
- * re-export that {@link serveReexport} serves does, and the host copy of a
+ * a path that keeps a record of its own, or that no load selects, gets Bun's
+ * own load. An import or `require` from a plain path gets the key itself
+ * where it names a key that a kept load made, and the host copy of a
  * host-served package, the same file for either mode, so the request's mode
  * decides nothing here.
  */
@@ -6722,7 +6729,9 @@ function installPlainTable(): void {
 	bunLoader().setPlainTable({
 		paths,
 		record: plainPath => unownedRecordKey(plainPath),
-		load: (plainPath, user) => user ?? serveUnownedPlainPath(servedGraphModule(plainPath)),
+		// `PlainTable` requires `load`, though Bun never asks it of a table that defines `record`; this answer is
+		// the one Bun gives with no table.
+		load: (_plainPath, user) => user,
 		resolve: (specifier, _referrer, _type, user) => {
 			if (user !== null) return null;
 			const owner = servedGraphModule(specifier).load;
@@ -7680,8 +7689,8 @@ function commonJsObjectModule(
 /**
  * Keep CJS namespace recognition separate from the ES namespace cache guard.
  * A body that throws stays failed when an import reached it (`imported`,
- * {@link evaluateGraphCommonJs}): a serve of the owner's own key, or of a
- * plain path with no `require` in progress ({@link isUnloadedRequireRecord}).
+ * {@link evaluateGraphCommonJs}): a serve of the owner's own key with no
+ * `require` in progress ({@link isUnloadedRequireRecord}).
  * A foreign key that borrows the owner's record keeps no failure. Once the
  * file has run, the owner's key holds its CommonJS record before the import
  * resolves ({@link publishGraphCommonJsRecord}).
@@ -7732,45 +7741,22 @@ function servePlainPathRecord(served: ServedGraphModule) {
 /**
  * The key of the record that R1's rule for unowned calls selects for a reach
  * of `plainPath`, which Bun binds for an import and a `require` alike: during
- * a tagging flight, the tagging load's record that the path's forwarding
- * record gives ({@link reconcilePlainRecords}). Null where the path keeps a
- * record of its own: one that exists, that no selection forwarded and that no
- * load's own import made ({@link ownImportPlainRecords}), the
- * package-dependency exception's, or Bun's own load where no load selects the
- * path.
+ * a tagging flight, the tagging load's record ({@link reconcilePlainRecords}).
+ * Null where the path keeps a record of its own: one that exists, unless it
+ * appeared after a selection ({@link unownedRecordSelections}) or a load's own
+ * import made it ({@link ownImportPlainRecords}), the package-dependency
+ * exception's, or Bun's own load where no load selects the path.
  */
 function unownedRecordKey(plainPath: string): { key: string } | null {
 	const alias = plainPathAliases.get(plainPath);
 	if (alias) return { key: loadRecordKey(alias, plainPath) };
 	const record = plainPathRecord(plainPath);
 	const existing = isUnloadedRequireRecord(record) ? undefined : record;
-	if (existing && !plainForwarders.has(plainPath) && !ownImportPlainRecords.has(plainPath)) return null;
+	if (existing && !unownedRecordSelections.has(plainPath) && !ownImportPlainRecords.has(plainPath)) return null;
 	const selected = selectUnownedLoad(plainPath);
 	if (!selected) return null;
-	if (!existing) plainForwarders.set(plainPath, selected);
+	if (!existing) unownedRecordSelections.set(plainPath, selected);
 	return { key: loadRecordKey(selected, plainPath) };
-}
-
-function serveUnownedPlainPath(served: ServedGraphModule): Contents | null {
-	// Read before any body runs: with no `require` in progress, this serve
-	// answers an import, which keeps a failure of the body it runs.
-	const record = plainPathRecord(served.sourcePath);
-	const required = isUnloadedRequireRecord(record);
-	const existing = required ? undefined : record;
-	if (existing && !plainForwarders.has(served.sourcePath)) {
-		if (isCommonJsPlainPathRecord(served.sourcePath, existing)) {
-			return commonJsObjectModule(plainRecordExports(served.sourcePath, existing), served.sourcePath);
-		}
-		// Bun may call a hook again for an import-first native record and then
-		// discard its reply. Do not label that native record as our forwarder.
-		return { exports: existing.exports as Record<string, unknown>, loader: "object" as const };
-	}
-	const selected = selectUnownedLoad(served.sourcePath);
-	// No load selects the file: Bun loads its own text.
-	if (!selected) return null;
-	if (!existing) plainForwarders.set(served.sourcePath, selected);
-	if (selected.graph.commonJs.has(served.sourcePath)) return serveGraphCommonJsModule(served, selected, !required);
-	return serveReexport(served, loadRecordKey(selected, served.sourcePath));
 }
 
 /** A prepared, published load; `nativeRefusal` is {@link ExtensionModuleGraph.nativeRefusal}. */
@@ -7843,7 +7829,7 @@ async function prepareLegacyPiLoad(
 			const record = plainPathRecord(modulePath);
 			plainPathCommonJsRecords.set(
 				modulePath,
-				!plainForwarders.has(modulePath) && !isEsModuleRecord(record) ? record : undefined,
+				!unownedRecordSelections.has(modulePath) && !isEsModuleRecord(record) ? record : undefined,
 			);
 		}
 	}
@@ -7856,7 +7842,7 @@ async function prepareLegacyPiLoad(
 			if (ownKind === undefined && keptCommonJsPlainPaths.has(modulePath)) continue;
 			if (keptCommonJsPlainPaths.has(modulePath)) dropPlainPathRecord(modulePath);
 			packageDependencyModules.add(modulePath);
-			if (plainForwarders.has(modulePath)) setPlainPathRecord(modulePath, undefined);
+			if (unownedRecordSelections.has(modulePath)) setPlainPathRecord(modulePath, undefined);
 			continue;
 		}
 		if (esOwnModules.has(modulePath)) continue;
@@ -7866,11 +7852,11 @@ async function prepareLegacyPiLoad(
 		if (
 			ownKind !== "esm" &&
 			isCommonJsPlainPathRecord(modulePath, record) &&
-			(isEsModuleRecord(record) || plainPathCommonJsRecords.has(modulePath))
+			plainPathCommonJsRecords.has(modulePath)
 		) {
 			plainPathCommonJsRecords.set(modulePath, record);
 			keptCommonJsPlainPaths.add(modulePath);
-			plainForwarders.delete(modulePath);
+			unownedRecordSelections.delete(modulePath);
 		} else {
 			dropPlainPathRecord(modulePath);
 		}
