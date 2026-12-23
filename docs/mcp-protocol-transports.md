@@ -146,4 +146,5 @@ Server requests are answered in the adapter: `ping` with `{}`, `roots/list` with
 - **Upstream transports**: nothing.
 - **Host unit**: starts a stopped or crashed server on the next request, subject to the crash guard.
 - **Link**: one retry after a credential refresh on `401`/`403`.
+- **Manager**: retries a remote server whose first connection failed after that attempt left out a header because its `!command` returned no value: after 15 s, then doubling up to 5 minutes, until it connects, is disconnected or is reconfigured; each retry runs the header commands again. Aborted attempts, stdio and other first-connection failures get no retry.
 - **Tool bridge**: one reconnect and retry for failures marked retryable; never for a request that may have reached the server.
