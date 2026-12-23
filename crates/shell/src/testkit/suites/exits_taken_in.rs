@@ -564,7 +564,11 @@ fn a_held_signal_after_pipeline_retarget_reaches_each_stage() {
 				))
 			}))
 		}));
-		let kills: String = sent.iter().map(|sig| format!("kill -{sig} %1; ")).collect();
+		use std::fmt::Write as _;
+		let kills = sent.iter().fold(String::new(), |mut kills, sig| {
+			let _ = write!(kills, "kill -{sig} %1; ");
+			kills
+		});
 		let killed = sent == [Signal::Kill];
 		let resume = if killed { "" } else { "kill -CONT %1; " };
 		let script = format!(

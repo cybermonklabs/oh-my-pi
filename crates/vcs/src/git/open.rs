@@ -428,7 +428,7 @@ mod tests {
 		("99999999999999999999", None),
 	];
 
-	/// Git 2.50.0 and later accept INT_MIN in each supported unit.
+	/// Git 2.50.0 and later accept `INT_MIN` in each supported unit.
 	const INT_MIN_CASES: &[&str] = &["-2147483648", "-2097152k", "-2048m", "-2g"];
 	const INT_MIN_SINCE: (u32, u32) = (2, 50);
 

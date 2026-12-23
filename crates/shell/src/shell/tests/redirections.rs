@@ -320,7 +320,7 @@ cat kept; if [ -e took ]; then echo took; cat took; else echo refused; fi"
 
 /// A deferred spawn still installs its file-change filter after closing the
 /// host's descriptors. Its close-on-exec setup socket must survive that sweep
-/// until install_in_child sends the listener to the supervisor.
+/// until `install_in_child` sends the listener to the supervisor.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deferred_command_preserves_seccomp_tracking_through_its_fd_sweep() {
 	if !crate::has_seccomp_tracking() {

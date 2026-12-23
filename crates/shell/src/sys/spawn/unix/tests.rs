@@ -3062,6 +3062,7 @@ fn ignored_signals_reach_the_child_through_the_fork_path() {
 	let s = NativeSpawner::default();
 	let a = sh("kill -USR1 $$; exit 7");
 	// Query without the macOS-only `posix_spawn` disposition cache.
+	// SAFETY: `sigaction` is plain C data, valid as all zero bytes.
 	let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
 	// SAFETY: a null new action only queries; `action` is writable.
 	assert_eq!(unsafe { libc::sigaction(libc::SIGUSR1, std::ptr::null(), &raw mut action) }, 0);

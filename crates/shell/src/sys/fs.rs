@@ -3044,9 +3044,8 @@ mod tests {
 			for flags in [OpenFlags::READ, OpenFlags::WRITE] {
 				let result =
 					super::super::fifo::pending(BStr::new(path.as_os_str().as_bytes()), flags, 0, None);
-				let error = match result {
-					Err(error) => error,
-					Ok(_) => panic!("a failed metadata probe was treated as a regular file"),
+				let Err(error) = result else {
+					panic!("a failed metadata probe was treated as a regular file")
 				};
 				assert_eq!(error.raw_os_error(), Some(libc::ENOTDIR));
 			}
