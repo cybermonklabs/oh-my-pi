@@ -2,7 +2,11 @@ import { promisify } from "node:util";
 import * as zlib from "node:zlib";
 import type { AssistantMessage, ProviderRequestCapture, WireRequestObserver } from "@oh-my-pi/pi-ai";
 import rules from "./request-capture-patterns.json";
-import { parseRequestCaptureDestination, RequestCaptureObjects } from "./request-capture-objects";
+import {
+	isRequestCaptureSessionId,
+	parseRequestCaptureDestination,
+	RequestCaptureObjects,
+} from "./request-capture-objects";
 import type { SessionManager } from "./session-manager";
 
 const MAX_SCREEN_BYTES = 64 * 1024 * 1024;
@@ -257,6 +261,7 @@ export class ProviderRequestCaptureTurn {
 		if (pending?.sessionId === this.#sessionId) await pending.done;
 		if (!this.session.getSessionFile() || this.session.getSessionId() !== this.#sessionId)
 			return uncaptured("no-session-store");
+		if (!isRequestCaptureSessionId(this.#sessionId)) return uncaptured("invalid-capture-session-id");
 		const stopped = this.#secretReason ?? this.session.getHeader()?.requestCaptureStop;
 		if (stopped) return uncaptured(stopped);
 		if (!request || "reason" in request) return uncaptured(request?.reason ?? "no-wire-request");

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { CURRENT_SESSION_VERSION } from "../../src/session/session-entries";
 import { answer, GATEWAY, gatewayModelsYml } from "../helpers/anthropic-gateway";
 
 const MODEL = "claude-opus-5-5";
@@ -85,6 +86,7 @@ async function runSession(
 		hook?: string;
 		credential?: string;
 		resume?: string;
+		resumeFile?: string;
 		opaque?: boolean;
 		fileReference?: boolean;
 		brokenLease?: boolean;
@@ -140,6 +142,7 @@ globalThis.fetch = Object.assign((input, init) => {
 			"--session-dir",
 			sessions,
 			...(options.resume ? ["--session-id", options.resume] : []),
+			...(options.resumeFile ? ["--resume", options.resumeFile, "--resume-in-cwd"] : []),
 			"--no-extensions",
 			"--extension",
 			extension,
@@ -193,6 +196,52 @@ globalThis.fetch = Object.assign((input, init) => {
 	expect(turns).toHaveLength(options.resume ? 2 : 1);
 	return { sessionId: journal.find(row => row.type === "session")!.id, status: turns.at(-1)!.message!.requestCapture };
 }
+
+test.each([
+	["legacy ID", "synthetic-legacy-id", "safe request", undefined],
+	["UUIDv4", "00000000-0000-4000-8000-000000000001", "safe request", undefined],
+	["legacy ID and a credential", "synthetic-legacy-id", KEY, "credential-match"],
+])(
+	"a resumed header with a %s still answers without writing capture objects",
+	async (_label, sessionId, inject, expectedStop) => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "capture-invalid-session-id-"));
+		const fixture = intercept();
+		try {
+			const resumeFile = path.join(root, "sessions", "fixture.jsonl");
+			await fs.mkdir(path.dirname(resumeFile));
+			const timestamp = new Date().toISOString();
+			const header = { type: "session", version: CURRENT_SESSION_VERSION, id: sessionId, timestamp, cwd: root };
+			const savedMessage = {
+				type: "message",
+				id: "fixture",
+				parentId: null,
+				timestamp,
+				message: { role: "user", content: "Synthetic saved turn.", timestamp: Date.parse(timestamp) },
+			};
+			await Bun.write(resumeFile, `${JSON.stringify(header)}\n${JSON.stringify(savedMessage)}\n`);
+
+			const turn = await runSession(root, fixture.server.url.origin, true, inject!, { resumeFile });
+			expect(turn.sessionId).toBe(sessionId);
+			expect(fixture.sent).toHaveLength(1);
+			expect(fixture.objects.size).toBe(0);
+			expect(turn.status).toEqual({ status: "UNCAPTURED", reason: "invalid-capture-session-id" });
+			const persisted = (
+				Bun.JSONL.parse(await Bun.file(resumeFile).text()) as {
+					type: string;
+					requestCaptureStop?: string;
+					requestCaptureDestination?: string;
+				}[]
+			).find(row => row.type === "session");
+			expect(persisted).toBeDefined();
+			expect(persisted?.requestCaptureStop).toBe(expectedStop);
+			expect(persisted?.requestCaptureDestination).toBeUndefined();
+		} finally {
+			fixture.server.stop(true);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	{ timeout: 60_000 },
+);
 
 function readCapture(objects: Map<string, Buffer>, manifest: string) {
 	const key = new URL(manifest).pathname.slice(1);

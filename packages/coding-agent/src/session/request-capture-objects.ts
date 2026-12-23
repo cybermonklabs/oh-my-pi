@@ -3,6 +3,7 @@ import { contentDefinedRequestChunks } from "./request-capture-chunks";
 
 const API = "https://storage.googleapis.com";
 const SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
+const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const OBJECT_DEADLINE_MS = 3_000;
 const TURN_DEADLINE_MS = 12_000;
 const MAX_CHUNK_AGE = 80 * 86_400_000;
@@ -28,6 +29,10 @@ type CaptureResult = { manifest: string } | { reason: Stop | "capture-store-unav
 type Fetch = (url: string | URL, init?: RequestInit) => Promise<Response>;
 
 class AmbiguousCreate extends Error {}
+
+export function isRequestCaptureSessionId(id: string): boolean {
+	return id.length === 36 && UUID_V7.test(id);
+}
 
 export function parseRequestCaptureDestination(value: string): { bucket: string; prefix: string } | undefined {
 	const [, bucket, prefix] = /^gs:\/\/([a-z0-9][a-z0-9_.-]{1,221}[a-z0-9])\/([A-Za-z0-9_/-]+)\/?$/.exec(value) ?? [];
@@ -63,7 +68,7 @@ export class RequestCaptureObjects {
 		private readonly fetchObject: Fetch = (url, init) => fetch(url, init),
 		private readonly accessToken = getMetadataGoogleAccessToken,
 	) {
-		if (!SEGMENT.test(sessionId)) throw new Error("Invalid request capture session ID");
+		if (!isRequestCaptureSessionId(sessionId)) throw new Error("Invalid request capture session ID");
 		this.#bucket = destination.bucket;
 		this.#prefix = `${destination.prefix}/${sessionId}/`;
 	}
