@@ -456,6 +456,11 @@ export class Agent {
 	}>();
 	/** Messages {@link withdrawUndeliveredQueuedMessages} took back, keyed to the run that must not record them. */
 	#withdrawnMessages = new WeakMap<AgentMessage, AbortController>();
+	/**
+	 * Bumped by {@link reset}. A change across a call into host code means a reset happened while that code ran, so
+	 * input the agent held from before it must not be delivered or queued again.
+	 */
+	#resets = 0;
 	#steeringWaiters = new Set<() => void>();
 	#queuedMessageGrouping?: (previous: AgentMessage, next: AgentMessage) => boolean;
 
@@ -1269,14 +1274,15 @@ export class Agent {
 
 	async #prepareQueuedMessageBatch(queue: QueuedMessageQueue, signal: AbortSignal): Promise<AgentMessage[]> {
 		if (this.#queuedMessageClaims[queue]) return [];
-		const messages = queue === "steering" ? this.#dequeueSteeringMessages() : this.#dequeueFollowUpMessages();
+		const resets = this.#resets;
+		const messages = this.#takeDeliveryBatch(queue);
 		const prepare = this.prepareQueuedMessages;
 		if (messages.length === 0) return messages;
 		const runController = this.#abortController;
 		if (!prepare) {
 			this.#queuedMessageDeliveries.add({ queue, controller: runController, messages, next: 0, additional: [] });
 			this.#emitQueueChanged();
-			return messages;
+			return this.#resets === resets ? messages : [];
 		}
 
 		const claim: QueuedMessageClaim = { messages, controller: new AbortController() };
@@ -1303,6 +1309,7 @@ export class Agent {
 				additional: additional ?? [],
 			});
 			this.#emitQueueChanged();
+			if (this.#resets !== resets) return [];
 			return additional?.length ? [...messages, ...additional] : messages;
 		} catch (error) {
 			if (signal.aborted) throw error;
@@ -1322,8 +1329,9 @@ export class Agent {
 		const claim = this.#queuedMessageClaims[queue];
 		if (!claim) return;
 		delete this.#queuedMessageClaims[queue];
-		this.queuedMessageGate?.release(claim.messages);
-		if (restore) {
+		const resets = this.#resets;
+		this.#releaseQueuedMessages(claim.messages);
+		if (restore && this.#resets === resets) {
 			if (queue === "steering") {
 				this.#steeringQueue = [...claim.messages, ...this.#steeringQueue];
 				this.#notifySteeringWaiters();
@@ -1353,13 +1361,29 @@ export class Agent {
 			}
 		}
 		if (restored.steering.length === 0 && restored.followUp.length === 0) return;
-		this.queuedMessageGate?.release([...restored.steering, ...restored.followUp]);
+		const resets = this.#resets;
+		this.#releaseQueuedMessages([...restored.steering, ...restored.followUp]);
+		if (this.#resets !== resets) return;
 		if (restored.steering.length > 0) {
 			this.#steeringQueue = [...restored.steering, ...this.#steeringQueue];
 			this.#notifySteeringWaiters();
 		}
 		if (restored.followUp.length > 0) this.#followUpQueue = [...restored.followUp, ...this.#followUpQueue];
 		this.#emitQueueChanged();
+	}
+
+	/**
+	 * A throwing gate must not stop what follows a release (a requeue, a restore, a withdraw's return, a batch's
+	 * delivery), fail the run, or replace the run's error.
+	 */
+	#releaseQueuedMessages(messages: readonly AgentMessage[]): void {
+		try {
+			this.queuedMessageGate?.release(messages);
+		} catch (err) {
+			logger.warn("Agent queued message gate release threw", {
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
 	}
 
 	/** Move steering live steering took out of the queue-delivery records into {@link #liveSteered}. */
@@ -1418,7 +1442,7 @@ export class Agent {
 		}
 		this.#queuedMessageDeliveries.clear();
 		if (withdrawn.steering.length > 0 || withdrawn.followUp.length > 0) {
-			this.queuedMessageGate?.release([...withdrawn.steering, ...withdrawn.followUp]);
+			this.#releaseQueuedMessages([...withdrawn.steering, ...withdrawn.followUp]);
 		}
 		if (hadUndelivered) this.#emitQueueChanged();
 		return withdrawn;
@@ -1664,8 +1688,9 @@ export class Agent {
 	 */
 	moveFollowUpsToSteering(followUp: readonly AgentMessage[], promoted: readonly AgentMessage[]): void {
 		this.#followUpQueue = followUp.slice();
+		const resets = this.#resets;
 		this.#cancelQueuedMessagePreparation("followUp");
-		this.#steeringQueue.push(...promoted);
+		if (this.#resets === resets) this.#steeringQueue.push(...promoted);
 		this.#notifySteeringWaiters();
 		this.#emitQueueChanged();
 	}
@@ -1850,50 +1875,60 @@ export class Agent {
 	}
 
 	/**
-	 * The next delivery batch of `queue`. With a {@link queuedMessageGate}, the
-	 * gate sees each candidate batch first; what it vetoes leaves the queue and
-	 * the batch is recomputed, and candidates it claimed that the final batch no
-	 * longer holds are released again.
+	 * Take `queue`'s next delivery batch out of the queue. With a {@link queuedMessageGate}, the gate sees each
+	 * candidate batch first; what it vetoes leaves the queue and the batch is recomputed.
+	 *
+	 * The gate's calls are host code and may edit the queues meanwhile, so each entry of the final batch leaves its
+	 * queue by an occurrence still there afterwards, and entries the host added or reordered stay where they are. An
+	 * entry with no occurrence left (popped, moved to the other queue, cleared or replaced away) is not delivered,
+	 * as a clear or replace during preparation would drop it too.
+	 *
+	 * Claims the batch no longer holds are released after the batch has left the queue. A reset during any host call
+	 * here ends the dequeue: whatever it claimed is released once and nothing is delivered.
 	 */
-	#nextDeliveryBatch(queue: QueuedMessageQueue): AgentMessage[] {
+	#takeDeliveryBatch(queue: QueuedMessageQueue): AgentMessage[] {
+		const resets = this.#resets;
 		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
 		let batch = this.#dequeueMessages(queue === "steering" ? this.#steeringQueue : this.#followUpQueue, mode);
+		if (batch.length === 0) return batch;
 		const gate = this.queuedMessageGate;
-		if (!gate || batch.length === 0) return batch;
-		let claimedEarlier: AgentMessage[] | undefined;
+		const claimed = new Set<AgentMessage>();
 		let dropped = false;
-		while (batch.length > 0) {
-			const veto = gate.claim(queue, batch);
-			if (veto.length === 0) break;
-			const drop = new Set(veto);
+		while (gate && batch.length > 0 && this.#resets === resets) {
+			const veto = new Set(gate.claim(queue, batch));
+			for (const message of batch) if (!veto.has(message)) claimed.add(message);
+			if (this.#resets !== resets || veto.size === 0) break;
 			const pending = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
-			const kept = pending.filter(message => !drop.has(message));
+			const kept = pending.filter(message => !veto.has(message));
 			if (kept.length === pending.length) break;
-			for (const message of batch) if (!drop.has(message)) (claimedEarlier ??= []).push(message);
 			if (queue === "steering") this.#steeringQueue = kept;
 			else this.#followUpQueue = kept;
 			dropped = true;
 			batch = this.#dequeueMessages(kept, mode);
 		}
-		if (claimedEarlier) {
-			const final = new Set(batch);
-			const stale = claimedEarlier.filter(message => !final.has(message));
-			if (stale.length > 0) gate.release(stale);
+		if (this.#resets !== resets) {
+			if (claimed.size > 0) this.#releaseQueuedMessages([...claimed]);
+			return [];
+		}
+		const rest = (queue === "steering" ? this.#steeringQueue : this.#followUpQueue).slice();
+		batch = batch.filter(message => {
+			const index = rest.indexOf(message);
+			if (index < 0) return false;
+			rest.splice(index, 1);
+			return true;
+		});
+		if (queue === "steering") this.#steeringQueue = rest;
+		else this.#followUpQueue = rest;
+		const delivered = new Set(batch);
+		const stale = [...claimed].filter(message => !delivered.has(message));
+		if (stale.length > 0) this.#releaseQueuedMessages(stale);
+		if (this.#resets !== resets) {
+			const held = batch.filter(message => claimed.has(message));
+			if (held.length > 0) this.#releaseQueuedMessages(held);
+			return [];
 		}
 		if (dropped && batch.length === 0) this.#emitQueueChanged();
 		return batch;
-	}
-
-	#dequeueSteeringMessages(): AgentMessage[] {
-		const messages = this.#nextDeliveryBatch("steering");
-		this.#steeringQueue = this.#steeringQueue.slice(messages.length);
-		return messages;
-	}
-
-	#dequeueFollowUpMessages(): AgentMessage[] {
-		const messages = this.#nextDeliveryBatch("followUp");
-		this.#followUpQueue = this.#followUpQueue.slice(messages.length);
-		return messages;
 	}
 
 	/**
@@ -1991,14 +2026,36 @@ export class Agent {
 		for (const resolve of waiters) resolve();
 	}
 
+	/**
+	 * Clears transcript and queues. A live run is aborted here and is no longer this agent's: nothing it still emits
+	 * reaches this agent or its listeners, though it keeps running until its hooks and tools honour the abort. Input it
+	 * took but did not record is dropped and released. {@link waitForIdle} still waits until the old run's loop has
+	 * ended its event stream, unless the reset came while that run prepared a queued batch.
+	 */
 	reset() {
-		if (this.#queuedMessageClaims.steering || this.#queuedMessageClaims.followUp) {
-			this.#abortController?.abort();
-			this.#abortController = undefined;
+		this.#resets++;
+		const preparing =
+			this.#queuedMessageClaims.steering !== undefined || this.#queuedMessageClaims.followUp !== undefined;
+		this.#abortController?.abort();
+		this.#abortController = undefined;
+		// Any other run settles its own prompt once its loop ends its event stream: dispose waits for that before it
+		// lifts the account pools, because the run may still resolve keys until then.
+		if (preparing) {
 			this.#resolveRunningPrompt?.();
 			this.#runningPrompt = undefined;
 			this.#resolveRunningPrompt = undefined;
 		}
+		this.#detachController = undefined;
+		const wasPaused = this.#isPaused;
+		this.#isPaused = false;
+		this.#cursorToolResultBuffer = [];
+		this.#cursorToolResultDrain = undefined;
+		// Detached before the host's release, which may call back into this agent (reset() again); once detached, the
+		// run's end can no longer release these claims.
+		const undelivered = this.peekUndeliveredQueuedMessages();
+		this.#queuedMessageDeliveries.clear();
+		this.#liveSteered = [];
+		if (undelivered.length > 0) this.#releaseQueuedMessages(undelivered);
 		this.#state.messages.length = 0;
 		this.#toolCallsSentUnresolved.clear();
 		this.#state.isStreaming = false;
@@ -2006,6 +2063,7 @@ export class Agent {
 		this.#state.pendingToolCalls.clear();
 		this.#state.error = undefined;
 		this.clearAllQueues();
+		if (wasPaused) this.#emitPauseChanged(false);
 	}
 
 	/** Send a prompt with an AgentMessage */
@@ -2178,6 +2236,7 @@ export class Agent {
 		const resolveRun = this.#resolveRunningPrompt;
 		const loopAbortController = this.#abortController;
 		if (!loopAbortController) throw new Error("Agent run state was not initialized");
+		const runResets = this.#resets;
 		const loopSignal = continuationSignal
 			? AbortSignal.any([loopAbortController.signal, continuationSignal])
 			: loopAbortController.signal;
@@ -2212,6 +2271,7 @@ export class Agent {
 		// replay. A non-Cursor provider never calls this, so the closure costs
 		// nothing.
 		const cursorOnToolResult = async (message: ToolResultMessage) => {
+			if (this.#abortController !== loopAbortController) return message;
 			// Cursor executes tools server-side during streaming. We buffer each
 			// toolResult and emit them right after the assistant message closes
 			// (see `#emitCursorSplitAssistantMessage`), so replay receives
@@ -2300,6 +2360,11 @@ export class Agent {
 		let requestWire: { wire: WireTools | undefined } | undefined;
 		let firstRequestEffort = options?.firstRequestEffort;
 		const retryTail = firstRequestEffort ? lastContextMessage(this.#state.messages) : undefined;
+		const onPayload = this.#onPayload;
+		const onResponse = this.#onResponse;
+		const onSseEvent = this.#onSseEvent;
+		const onAssistantMessageEvent = this.#onAssistantMessageEvent;
+		const onHarmonyLeak = this.#onHarmonyLeak;
 		const agent = this;
 		const config: AgentLoopConfig = {
 			...this.conversationStreamOptions(),
@@ -2322,9 +2387,23 @@ export class Agent {
 			transformProviderContext: this.#transformProviderContext,
 			sentToolDefinitions: this.#sentToolDefinitions,
 			transformContext: this.#transformContext,
-			onPayload: this.#onPayload,
-			onResponse: this.#onResponse,
-			onSseEvent: this.#onSseEvent,
+			// The provider can still report the old run's frames after a reset, until it honours the abort; the host's
+			// interceptors get none of them.
+			onPayload: onPayload
+				? (payload, payloadModel, signal) =>
+						this.#abortController === loopAbortController ? onPayload(payload, payloadModel, signal) : undefined
+				: undefined,
+			onResponse: onResponse
+				? (response, responseModel, signal) =>
+						this.#abortController === loopAbortController
+							? onResponse(response, responseModel, signal)
+							: undefined
+				: undefined,
+			onSseEvent: onSseEvent
+				? (event, eventModel) => {
+						if (this.#abortController === loopAbortController) onSseEvent(event, eventModel);
+					}
+				: undefined,
 			getApiKey: this.getApiKey,
 			getToolContext: this.#getToolContext,
 			syncContextBeforeModelCall: async (context, signal) => {
@@ -2332,6 +2411,8 @@ export class Agent {
 				if (this.#listeners.size > 0) {
 					await Bun.sleep(0);
 				}
+				// A hook that reset the agent ended this run: no model call is built from it.
+				if (this.#abortController !== loopAbortController) return;
 				context.systemPrompt = this.#state.systemPrompt;
 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
 				const syncModel = this.#state.model ?? model;
@@ -2383,19 +2464,31 @@ export class Agent {
 			textToolCalls: this.textToolCalls,
 			abortOnFabricatedToolResult: this.#abortOnFabricatedToolResult,
 			beforeToolCall: this.beforeToolCall ? (ctx, signal) => this.beforeToolCall?.(ctx, signal) : undefined,
-			afterToolCall: this.afterToolCall ? (ctx, signal) => this.afterToolCall?.(ctx, signal) : undefined,
+			// A tool that ignored the abort still returns after a reset; the host's hook (a terminal yield aborts the
+			// current run) must not act for it on a newer run.
+			afterToolCall: this.afterToolCall
+				? (ctx, signal) =>
+						this.#abortController === loopAbortController ? this.afterToolCall?.(ctx, signal) : undefined
+				: undefined,
 			transformAssistantMessage: this.transformAssistantMessage
 				? (message, signal, request) => this.transformAssistantMessage?.(message, signal, request)
 				: undefined,
 			transformAssistantMessagePreservesToolCalls: this.transformAssistantMessagePreservesToolCalls,
-			onAssistantMessageEvent: this.#onAssistantMessageEvent,
-			onHarmonyLeak: this.#onHarmonyLeak,
+			// A host tool's argument stream or a slow provider result can reset the agent inside one stream event.
+			onAssistantMessageEvent: onAssistantMessageEvent
+				? (message, event) => {
+						if (this.#abortController === loopAbortController) onAssistantMessageEvent(message, event);
+					}
+				: undefined,
+			onHarmonyLeak: onHarmonyLeak
+				? event => (this.#abortController === loopAbortController ? onHarmonyLeak(event) : undefined)
+				: undefined,
 			onTurnEnd: (messages, signal, context) => this.#onTurnEnd?.(messages, signal, context),
 			onTurnEndEmitted: () => {
 				requestModel = undefined;
 			},
 			onPauseChange: paused => {
-				if (this.#isPaused === paused) return;
+				if (this.#abortController !== loopAbortController || this.#isPaused === paused) return;
 				this.#isPaused = paused;
 				this.#emitPauseChanged(paused);
 			},
@@ -2442,8 +2535,12 @@ export class Agent {
 			hasQueuedAsides: this.hasQueuedAsides,
 			getFollowUpMessages: signal => this.#dequeueAfterHooks("followUp", signal ?? loopSignal),
 			getAsideMessages: async boundary => (await this.#asideMessageProvider?.(boundary)) ?? [],
+			isRunCurrent: () => this.#abortController === loopAbortController,
 			onBeforeYield: () => this.#onBeforeYield?.(),
-			onDetachedToolUpdate: event => this.emitExternalEvent(event),
+			// A tool that outlived its run still reports here, but never into a transcript a reset cleared.
+			onDetachedToolUpdate: event => {
+				if (this.#resets === runResets) this.emitExternalEvent(event);
+			},
 			telemetry: this.#telemetry,
 		};
 
@@ -2457,7 +2554,9 @@ export class Agent {
 				: agentLoopContinue(context, config, loopSignal, this.streamFn);
 
 			for await (let event of stream) {
-				if (this.#abortController !== loopAbortController) return;
+				// Dispose keeps account pools until the old producer ends its stream; stopping delivery must not
+				// settle its prompt early when a still-running tool reports progress.
+				if (this.#abortController !== loopAbortController) continue;
 				// Withdrawn input the loop already holds for this run never reaches the transcript.
 				if (
 					(event.type === "message_start" || event.type === "message_end") &&
@@ -2498,7 +2597,10 @@ export class Agent {
 						// Check if this is an assistant message with buffered Cursor tool results.
 						// If so, split the message to emit tool results at the correct position.
 						if (event.message.role === "assistant" && this.#cursorToolResultBuffer.length > 0) {
-							await this.#emitCursorSplitAssistantMessage(event.message as AssistantMessage);
+							await this.#emitCursorSplitAssistantMessage(
+								event.message as AssistantMessage,
+								loopAbortController,
+							);
 							continue; // Skip default emit - split method handles everything
 						}
 						this.#state.streamMessage = null;
@@ -2525,9 +2627,10 @@ export class Agent {
 						break;
 				}
 
-				// Emit to listeners
-				this.#emit(event);
+				// Emit to listeners, unless a queue listener just reset the agent while the message was recorded
+				this.#emitForRun(loopAbortController, event);
 			}
+			if (this.#abortController !== loopAbortController) return;
 
 			// Handle any remaining partial message
 			if (partial && partial.role === "assistant" && Array.isArray(partial.content) && partial.content.length > 0) {
@@ -2582,6 +2685,7 @@ export class Agent {
 				.filter(entry => entry.pending !== undefined)
 				.map(entry => entry.pending);
 			if (pendingTransforms.length > 0) await Promise.all(pendingTransforms);
+			if (this.#abortController !== loopAbortController) return;
 			const bufferedCursorResults = this.#cursorToolResultBuffer.map(({ toolResult }) => toolResult);
 			const bufferedCursorContext = joinAdditionalContext(
 				this.#cursorToolResultBuffer.map(({ additionalContext }) => additionalContext),
@@ -2627,17 +2731,17 @@ export class Agent {
 
 			if (shouldEmitVisibleError) {
 				if (!turnOpen) {
-					this.#emit({ type: "turn_start" });
+					this.#emitForRun(loopAbortController, { type: "turn_start" });
 					turnOpen = true;
 				}
-				this.#publishRunErrorMessage(errorMsg, errorMessage, hadAssistantStart);
+				this.#publishRunErrorMessage(loopAbortController, errorMsg, errorMessage, hadAssistantStart);
 				const toolResults: ToolResultMessage[] = [];
 				this.#cursorToolResultBuffer = [];
 				const bufferedCursorToolCallIds = new Set(bufferedCursorResults.map(({ toolCallId }) => toolCallId));
 				for (const toolResult of bufferedCursorResults) {
-					this.appendMessage(toolResult);
-					this.#emit({ type: "message_start", message: toolResult });
-					this.#emit({ type: "message_end", message: toolResult });
+					this.#recordForRun(loopAbortController, toolResult);
+					this.#emitForRun(loopAbortController, { type: "message_start", message: toolResult });
+					this.#emitForRun(loopAbortController, { type: "message_end", message: toolResult });
 					toolResults.push(toolResult);
 				}
 				for (const block of errorMsg.content) {
@@ -2647,47 +2751,47 @@ export class Agent {
 						createSyntheticToolResultMessage(block, "error", errorMessage),
 						this.#transformToolResult,
 					);
-					this.#emit({
+					this.#emitForRun(loopAbortController, {
 						type: "tool_execution_start",
 						toolCallId: block.id,
 						toolName: block.name,
 						args: block.arguments,
 						intent: block.intent,
 					});
-					this.#emit({
+					this.#emitForRun(loopAbortController, {
 						type: "tool_execution_end",
 						toolCallId: block.id,
 						toolName: block.name,
 						result: { content: toolResult.content, details: toolResult.details },
 						isError: true,
 					});
-					this.appendMessage(toolResult);
-					this.#emit({ type: "message_start", message: toolResult });
-					this.#emit({ type: "message_end", message: toolResult });
+					this.#recordForRun(loopAbortController, toolResult);
+					this.#emitForRun(loopAbortController, { type: "message_start", message: toolResult });
+					this.#emitForRun(loopAbortController, { type: "message_end", message: toolResult });
 					toolResults.push(toolResult);
 				}
 				const agentEndMessages: AgentMessage[] = [errorMsg, ...toolResults];
 				if (bufferedCursorContext !== undefined) {
-					agentEndMessages.push(this.#emitCursorAdditionalContext(bufferedCursorContext));
+					agentEndMessages.push(this.#emitCursorAdditionalContext(bufferedCursorContext, loopAbortController));
 				}
-				this.#emit({ type: "turn_end", message: errorMsg, toolResults });
+				this.#emitForRun(loopAbortController, { type: "turn_end", message: errorMsg, toolResults });
 				turnOpen = false;
-				this.#emit({ type: "agent_end", messages: agentEndMessages });
+				this.#emitForRun(loopAbortController, { type: "agent_end", messages: agentEndMessages });
 			} else {
 				// Context hooks can reject on abort before provider streaming starts.
 				// Publish the boundary just like a streaming abort so subscribers can
 				// persist it and recover the interrupted turn after a reload.
-				if (!turnOpen) this.#emit({ type: "turn_start" });
-				this.#publishRunErrorMessage(errorMsg, errorMessage, hadAssistantStart);
-				this.#emit({ type: "turn_end", message: errorMsg, toolResults: [] });
-				this.#emit({ type: "agent_end", messages: [errorMsg] });
+				if (!turnOpen) this.#emitForRun(loopAbortController, { type: "turn_start" });
+				this.#publishRunErrorMessage(loopAbortController, errorMsg, errorMessage, hadAssistantStart);
+				this.#emitForRun(loopAbortController, { type: "turn_end", message: errorMsg, toolResults: [] });
+				this.#emitForRun(loopAbortController, { type: "agent_end", messages: [errorMsg] });
 			}
 		} finally {
-			this.#isPaused = false;
 			this.#restoreUndeliveredQueuedMessages(loopAbortController);
 			resolveRun?.();
 			if (this.#detachController === detachController) this.#detachController = undefined;
 			if (this.#abortController === loopAbortController) {
+				this.#isPaused = false;
 				this.#state.isStreaming = false;
 				this.#state.streamMessage = null;
 				this.#state.pendingToolCalls.clear();
@@ -2698,20 +2802,48 @@ export class Agent {
 		}
 	}
 
-	/** Publish a run's terminal error message: open it unless streaming already did, then append and close it. */
-	#publishRunErrorMessage(errorMsg: AssistantMessage, errorMessage: string, hadAssistantStart: boolean): void {
+	/**
+	 * Publish a run's terminal error message: open it unless streaming already did, then append and close it. A
+	 * run a reset or a newer run replaced publishes nothing.
+	 */
+	#publishRunErrorMessage(
+		run: AbortController,
+		errorMsg: AssistantMessage,
+		errorMessage: string,
+		hadAssistantStart: boolean,
+	): void {
+		if (this.#abortController !== run) return;
 		if (!hadAssistantStart) {
 			this.#state.streamMessage = errorMsg;
-			this.#emit({ type: "message_start", message: errorMsg });
+			this.#emitForRun(run, { type: "message_start", message: errorMsg });
+			if (this.#abortController !== run) return;
 		}
 		this.#state.streamMessage = null;
 		this.appendMessage(errorMsg);
 		this.#state.error = errorMessage;
-		this.#emit({ type: "message_end", message: errorMsg });
+		this.#emitForRun(run, { type: "message_end", message: errorMsg });
 	}
 
+	/**
+	 * Host code run by an earlier emit or record (a listener, a queue listener) may reset the agent or start a newer
+	 * run between this run's events.
+	 */
+	#emitForRun(run: AbortController, event: AgentEvent): void {
+		if (this.#abortController === run) this.#emit(event);
+	}
+
+	#recordForRun(run: AbortController, message: AgentMessage): void {
+		if (this.#abortController === run) this.appendMessage(message);
+	}
+
+	/**
+	 * A subscriber that resets the agent ends this delivery. A subscriber may also start a successor run at `agent_end`;
+	 * later subscribers still get that event, so the check is the reset counter, not run identity.
+	 */
 	#emit(e: AgentEvent) {
+		const resets = this.#resets;
 		for (const listener of this.#listeners) {
+			if (this.#resets !== resets) return;
 			try {
 				const result = listener(e) as unknown;
 				if (isPromise(result)) {
@@ -2738,7 +2870,7 @@ export class Agent {
 	 * toolCall blocks; it also copied `preambleText` into every text block on
 	 * multi-text turns, producing duplicated text on replay.
 	 */
-	async #emitCursorSplitAssistantMessage(assistantMessage: AssistantMessage): Promise<void> {
+	async #emitCursorSplitAssistantMessage(assistantMessage: AssistantMessage, run: AbortController): Promise<void> {
 		const buffer = this.#cursorToolResultBuffer;
 		this.#cursorToolResultBuffer = [];
 		this.#cursorToolResultDrain = buffer;
@@ -2746,20 +2878,22 @@ export class Agent {
 			// Keep the detached batch observable while its transforms finish.
 			const pending = buffer.filter(entry => entry.pending !== undefined).map(entry => entry.pending);
 			if (pending.length > 0) await Promise.all(pending);
+			if (this.#abortController !== run) return;
 
 			this.#state.streamMessage = null;
 			this.appendMessage(assistantMessage);
-			this.#emit({ type: "message_end", message: assistantMessage });
+			this.#emitForRun(run, { type: "message_end", message: assistantMessage });
 
 			for (const { toolResult } of buffer) {
-				this.#emit({ type: "message_start", message: toolResult });
-				this.appendMessage(toolResult);
-				this.#emit({ type: "message_end", message: toolResult });
+				this.#emitForRun(run, { type: "message_start", message: toolResult });
+				this.#recordForRun(run, toolResult);
+				this.#emitForRun(run, { type: "message_end", message: toolResult });
 			}
 			const additionalContext = joinAdditionalContext(buffer.map(entry => entry.additionalContext));
-			if (additionalContext !== undefined) this.#emitCursorAdditionalContext(additionalContext);
+			if (additionalContext !== undefined) this.#emitCursorAdditionalContext(additionalContext, run);
 		} finally {
-			this.#cursorToolResultDrain = undefined;
+			// A reset and a newer run's split may have replaced it while the transforms ran.
+			if (this.#cursorToolResultDrain === buffer) this.#cursorToolResultDrain = undefined;
 		}
 	}
 
@@ -2769,11 +2903,11 @@ export class Agent {
 	 * those tools server-side mid-stream, so the context reaches the next
 	 * provider request instead of the current one.
 	 */
-	#emitCursorAdditionalContext(text: string): AgentMessage {
+	#emitCursorAdditionalContext(text: string, run: AbortController): AgentMessage {
 		const message = createAdditionalContextMessage(text);
-		this.#emit({ type: "message_start", message });
-		this.appendMessage(message);
-		this.#emit({ type: "message_end", message });
+		this.#emitForRun(run, { type: "message_start", message });
+		this.#recordForRun(run, message);
+		this.#emitForRun(run, { type: "message_end", message });
 		return message;
 	}
 }

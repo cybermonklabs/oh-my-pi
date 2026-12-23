@@ -69,13 +69,19 @@ export interface QueuedMessageGate {
 	 * claimed for delivery.
 	 */
 	claim(queue: QueuedMessageQueue, candidates: readonly AgentMessage[]): readonly AgentMessage[];
-	/** Called with claimed messages that left delivery undelivered (requeued, withdrawn, or cancelled). */
+	/**
+	 * Called with claimed messages that left delivery undelivered (requeued, withdrawn, cancelled, or dropped by a
+	 * reset).
+	 */
 	release(messages: readonly AgentMessage[]): void;
 }
 
 /** Called once an aside has been inserted into the agent's live context. */
 export const ASIDE_MESSAGE_COMMIT = Symbol("aside-message-commit");
-/** Called when an aside was drained but the agent loop ended before inserting it. */
+/**
+ * Called when an aside was drained but not inserted: the agent loop ended first, or its run stopped being current
+ * ({@link AgentLoopConfig.isRunCurrent}) while the loop still runs.
+ */
 export const ASIDE_MESSAGE_DISCARD = Symbol("aside-message-discard");
 
 export type CommittableAsideMessage = AgentMessage & {
@@ -517,6 +523,14 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * not extend a finished turn.
 	 */
 	getAsideMessages?: (boundary: AsideBoundary) => Promise<AsideMessage[]>;
+	/**
+	 * Whether the host still records this run. A host that can end a run while its loop unwinds (the agent's reset)
+	 * returns false from then on. The loop asks before it commits each prompt or taken aside. From the first false, it
+	 * commits none of the remaining messages, prompts included: they are not added to the context, emitted or
+	 * returned, and each one with a discard hook goes back through it. Omitted, the loop commits every message. A false
+	 * answer does not stop the loop: its events go on and it still calls the provider.
+	 */
+	isRunCurrent?: () => boolean;
 	/**
 	 * Hook fired right before the loop would exit.
 	 *

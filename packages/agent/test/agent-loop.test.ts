@@ -1837,6 +1837,26 @@ describe("agentLoop with AgentMessage", () => {
 			await loop.stream.result();
 		});
 
+		it("discards initial aside prompts when the host no longer records the run", async () => {
+			const settlements: string[] = [];
+			const aside = hookedAside("discarded completion", {
+				commit: () => settlements.push("committed"),
+				discard: () => settlements.push("discarded"),
+			});
+
+			const { mock, messages } = await runLoop({
+				prompt: [aside],
+				responses: [DONE],
+				isRunCurrent: () => false,
+			});
+
+			expect({
+				settlements,
+				sent: mock.calls.flatMap(call => call.context.messages.map(textOf)),
+				recorded: messages.map(textOf),
+			}).toEqual({ settlements: ["discarded"], sent: [], recorded: ["done"] });
+		});
+
 		it("fails the stream instead of hanging when an initial aside commit hook throws (#12545)", async () => {
 			const aside = hookedAside("boom", {
 				commit: () => {

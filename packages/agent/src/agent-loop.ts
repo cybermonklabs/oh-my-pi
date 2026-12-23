@@ -786,13 +786,23 @@ export function agentLoop(
 				...context,
 				messages: [...context.messages, ...prompts],
 			};
-			for (const prompt of prompts) {
-				(prompt as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+			const committed = commitWhileRunCurrent(prompts, config);
+			if (committed < prompts.length) {
+				newMessages.length = committed;
+				currentContext.messages.length = context.messages.length + committed;
 			}
 
 			stream.push({ type: "agent_start" });
 
-			await runLoop(currentContext, newMessages, config, signal, stream, streamFn, prompts);
+			await runLoop(
+				currentContext,
+				newMessages,
+				config,
+				signal,
+				stream,
+				streamFn,
+				committed === prompts.length ? prompts : prompts.slice(0, committed),
+			);
 		} catch (err) {
 			stream.fail(err);
 		}
@@ -1395,6 +1405,31 @@ function discardAsides(messages: readonly AgentMessage[], error: Error): void {
 	}
 }
 
+/**
+ * Commit each message, after `insert`, while the host still records the run; the rest go back through their discard
+ * hook. Host code (a follow-up hook, a pause listener, the aside provider, an earlier commit hook) can end the run
+ * after the messages were taken, so the check runs before each commit.
+ */
+function commitWhileRunCurrent(
+	messages: readonly AgentMessage[],
+	config: AgentLoopConfig,
+	insert?: (message: AgentMessage) => void,
+): number {
+	for (let index = 0; index < messages.length; index++) {
+		if (config.isRunCurrent?.() === false) {
+			discardAsides(
+				messages.slice(index),
+				new Error("Aside message was not committed: its run is no longer current"),
+			);
+			return index;
+		}
+		const message = messages[index];
+		insert?.(message);
+		(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+	}
+	return messages.length;
+}
+
 async function runLoopBody(
 	currentContext: AgentContext,
 	newMessages: AgentMessage[],
@@ -1566,12 +1601,11 @@ async function runLoopBody(
 				const turnMessages = messagesToEmit;
 				messagesToEmit = [];
 				if (pendingMessages.length > 0) {
-					for (const message of pendingMessages) {
+					commitWhileRunCurrent(pendingMessages, config, message => {
 						currentContext.messages.push(message);
 						newMessages.push(message);
 						turnMessages.push(message);
-						(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
-					}
+					});
 					pendingMessages = [];
 				}
 

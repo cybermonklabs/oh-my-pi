@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Optional `AgentLoopConfig.isRunCurrent` lets a direct loop host stop recording a run: once it returns `false`, the loop commits no further prompt or taken aside (none is added to the context, emitted or returned, and asides go to their discard hook), but it keeps running and still calls the provider.
+
+### Fixed
+
+- A `queuedMessageGate` whose `release` throws no longer loses queued input, fails the run or replaces its error, or leaves `waitForIdle()` pending, and `reset()` now releases the gate claims of input a run had taken but not sent.
+- `reset()` now aborts a live run and stops its events, pending Cursor results, aside commits, post-tool callbacks and per-request interceptors from reaching the reset agent or a newer run. Hooks and tools can still run until they honour the abort; unless a queued batch is being prepared, `waitForIdle()` waits until the old producer ends its event stream, even if its tools report progress after the reset. A prompt sent after the reset can still start at once.
+
 ## [19.8.11] - 2026-12-23
 
 ### Fixed

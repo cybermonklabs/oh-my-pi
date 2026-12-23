@@ -116,4 +116,52 @@ describe("AgentSession yield empty-stop suppression", () => {
 
 		expect(mock.calls).toHaveLength(1);
 	});
+
+	it("a terminal yield that returns after the agent was reset leaves the newer run running", async () => {
+		const yieldStarted = Promise.withResolvers<void>();
+		const yieldReturns = Promise.withResolvers<void>();
+		const nextHeld = Promise.withResolvers<AbortSignal | undefined>();
+		const nextGoesOn = Promise.withResolvers<void>();
+		let holdNext = false;
+		const { session } = harness.create({
+			mock: { responses: [toolCallResponse("yield"), { content: ["next answer"] }] },
+			tools: [
+				// Ignores the abort, so its terminal result arrives after the reset.
+				stubTool("yield", async () => {
+					yieldStarted.resolve();
+					await yieldReturns.promise;
+					return { content: [{ type: "text", text: "ok" }] };
+				}),
+			],
+			agent: { convertToLlm },
+			settings: { "retry.enabled": false, "todo.enabled": false },
+		});
+		session.agent.addBeforeModelCallHook(async signal => {
+			if (!holdNext) return;
+			holdNext = false;
+			nextHeld.resolve(signal);
+			await nextGoesOn.promise;
+		});
+		const old = session.agent.prompt("yield first").catch(() => {});
+		await yieldStarted.promise;
+
+		session.agent.abort();
+		session.agent.reset();
+		holdNext = true;
+		const next = session.agent.prompt("next").catch(() => {});
+		const nextSignal = await nextHeld.promise;
+		yieldReturns.resolve();
+		await old;
+		// A consumer that exits on reset can settle before the old producer calls the terminal-yield hook.
+		// This timer lets those pending promise jobs run before the newer signal is inspected.
+		await Bun.sleep(0);
+		const abortedByOldYield = nextSignal?.aborted;
+		nextGoesOn.resolve();
+		await next;
+
+		expect({ hasSignal: nextSignal !== undefined, abortedByOldYield }).toEqual({
+			hasSignal: true,
+			abortedByOldYield: false,
+		});
+	});
 });
