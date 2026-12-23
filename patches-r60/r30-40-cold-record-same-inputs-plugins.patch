@@ -1,0 +1,15 @@
+diff --git a/packages/coding-agent/src/session/session-tools.ts b/packages/coding-agent/src/session/session-tools.ts
+index 6dbed80be9..ea09ff4d8f 100644
+--- a/packages/coding-agent/src/session/session-tools.ts
++++ b/packages/coding-agent/src/session/session-tools.ts
+@@ -4542,9 +4542,7 @@ export class SessionTools {
+ 		const cacheLive = this.#host.transcriptPromptCacheLive(digest);
+ 		// The cases in which the restore reads the stored prompt: to send it, or to tell a hold it does not keep.
+ 		const needsBody =
+-			systemPromptDigest(this.#baseSystemPrompt) === digest
+-				? cacheLive && hold !== undefined && hold.settings.size > 0
+-				: cacheLive || (hold !== undefined && !hold.toldInFull && now < hold.since + WITHHELD_CHANGE_MAX_AGE_MS);
++			cacheLive || (hold !== undefined && !hold.toldInFull && now < hold.since + WITHHELD_CHANGE_MAX_AGE_MS);
+ 		if (!needsBody) return undefined;
+ 		return {
+ 			now,

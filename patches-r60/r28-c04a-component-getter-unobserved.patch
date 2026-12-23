@@ -1,0 +1,13 @@
+diff --git a/packages/coding-agent/src/extensibility/extensions/boundary.ts b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+index 5c7cd7e0e0..a5ee9085ca 100644
+--- a/packages/coding-agent/src/extensibility/extensions/boundary.ts
++++ b/packages/coding-agent/src/extensibility/extensions/boundary.ts
+@@ -386,7 +386,7 @@ function bindObjectInPlace(object: object, recorder: ExtensionFailureRecorder):
+ 						get &&
+ 						(() => {
+ 							if (extensionCallDepth > 0) return Reflect.apply(get, object, []);
+-							const value: unknown = observeExtensionCode(() => Reflect.apply(get, object, []), recorder);
++							const value: unknown = Reflect.apply(get, object, []);
+ 							return typeof value === "function" && coreAssigned.has(value) ? value : bindValue(key, value);
+ 						}),
+ 					set:
