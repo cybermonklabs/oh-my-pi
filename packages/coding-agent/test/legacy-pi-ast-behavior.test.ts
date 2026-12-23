@@ -91,11 +91,12 @@ async function readsDuring(files: readonly string[], run: () => Promise<unknown>
 	return reads;
 }
 
+/** Rewrite `file` and keep its times, so only its content can tell a later load that it changed. */
 async function editFile(file: string, text: string): Promise<void> {
 	const before = await fs.promises.stat(file);
 	await Bun.write(file, text);
-	const bumped = new Date(Math.ceil(before.mtimeMs) + 2_000);
-	await fs.promises.utimes(file, bumped, bumped);
+	await fs.promises.utimes(file, before.atimeMs / 1000, before.mtimeMs / 1000);
+	expect((await fs.promises.stat(file)).mtimeMs, "the edit keeps the file's mtime").toBe(before.mtimeMs);
 }
 
 describe("legacy Pi Babel AST behavior baseline", () => {
