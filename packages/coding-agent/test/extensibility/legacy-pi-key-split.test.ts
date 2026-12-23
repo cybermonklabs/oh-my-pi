@@ -1587,6 +1587,219 @@ describe("a require and an import of a .cjs file that a load's graph imports, wh
 	}
 });
 
+describe("an ES graph file edited after entry settlement and before its first lazy reach", () => {
+	const PACKAGES = [
+		{ id: "module", json: PACKAGE_JSON },
+		{ id: "none", json: JSON.stringify({ name: "key-split" }) },
+	] as const;
+	const EDITS = [
+		{ id: "statement", text: (id: string) => logEvaluation(id, '"edited"'), names: [], runs: 1 },
+		{ id: "empty", text: (_id: string) => "", names: [], runs: 0 },
+		{
+			id: "module",
+			text: (id: string) => `${logEvaluation(id, '"edited"')}\nexport const value = "edited";`,
+			names: ["value"],
+			runs: 1,
+		},
+	] as const;
+	const ROUTES = [
+		{ id: "host", require: "hostRequire(key)", import: "import(key)" },
+		{ id: "graph-import", require: "hostRequire(key)", import: "mod.lazy()" },
+		{ id: "owned", require: 'mod.req("./b.cjs")', import: "mod.lazy()" },
+	] as const;
+	const PLUGINS = [
+		{ id: "none", setup: "" },
+		{ id: "user", setup: USER_PLUGIN },
+	] as const;
+	for (const plugin of PLUGINS) {
+		for (const pkg of PACKAGES) {
+			for (const edit of EDITS) {
+				for (const route of ROUTES) {
+					for (const order of REACH_ORDERS) {
+						const id = `lazy-edit.${plugin.id}.${pkg.id}.${edit.id}.${route.id}.${order}`;
+						it(`[${id}] keeps the walk's ES record and runs the edited text, ${order} first`, async () => {
+							const dir = await writeTree({
+								"package.json": pkg.json,
+								...esGraphFiles("b.cjs", `${logEvaluation(id, '"walk"')}\nexport const value = "walk";`),
+							});
+							const outcome = await nativeTwin(
+								dir,
+								[
+									plugin.setup,
+									loadSetup(path.join(dir, "index.ts"), path.join(dir, "b.cjs")),
+									"const before = hostRequire.cache[key] === undefined;",
+									`await Bun.write(plain, ${JSON.stringify(edit.text(id))});`,
+									`const reaches = ${LOAD_RECORD_REACHES};`,
+									"try {",
+									`const outcome = await reaches(${JSON.stringify(order)}, () => ${route.require}, () => ${route.import}, () => hostRequire.cache[key], () => globalThis[Symbol.for(${JSON.stringify(EVALUATION_LOG)})]?.[${JSON.stringify(id)}]?.length ?? 0);`,
+									"const imported = await mod.lazy();",
+									`const values = globalThis[Symbol.for(${JSON.stringify(EVALUATION_LOG)})]?.[${JSON.stringify(id)}] ?? [];`,
+									'console.log("OK " + JSON.stringify({ ...outcome, before, values, evaluations: values.length, exportedValue: imported.value ?? null, graphRecord: imported === hostRequire.cache[key]?.exports }));',
+									'} catch (error) { console.log("OK " + JSON.stringify({ error: { name: error.name, message: error.message } })); }',
+								].join("\n"),
+							);
+							expect<unknown>(outcome, id).toEqual({
+								requireGets: "namespace",
+								importNames: edit.names,
+								defaultIsRequired: null,
+								sameRecord: true,
+								record: "ES",
+								evaluations: edit.runs,
+								before: true,
+								values: edit.runs ? ["edited"] : [],
+								exportedValue: edit.id === "module" ? "edited" : null,
+								graphRecord: true,
+							});
+						});
+					}
+				}
+			}
+		}
+	}
+	for (const edit of ["strict", "exports"] as const) {
+		for (const order of REACH_ORDERS) {
+			const id = `lazy-edit.kind-open.${edit}.${order}`;
+			it(`[${id}] keeps the inherited ES record when an edit adds CommonJS syntax, ${order} first`, async () => {
+				const source =
+					edit === "strict"
+						? `"use strict";\n${logEvaluation(id, '"edited"')}`
+						: `${logEvaluation(id, '"edited"')}\nmodule.exports = { value: "edited" };`;
+				const dir = await writeTree({
+					"package.json": JSON.stringify({ name: "key-split" }),
+					"b.js": logEvaluation(id, '"walk"'),
+					"node_modules/pkg/package.json": JSON.stringify({
+						name: "pkg",
+						exports: { ".": { import: "./index.js" } },
+					}),
+					"node_modules/pkg/index.js": 'export const lazy = () => import("../../b.js");',
+					"index.mjs": ['export { lazy } from "pkg";', "export const url = import.meta.url;"].join("\n"),
+					"native/b.js": `${source}\nexport {};\n`,
+				});
+				const reaches = [
+					"const capture = async run => { try { return { value: await run() }; } catch (error) { return { error }; } };",
+					"let required, imported;",
+					order === "require"
+						? "required = await capture(() => hostRequire(key)); imported = await capture(() => import(key));"
+						: "imported = await capture(() => import(key)); required = await capture(() => hostRequire(key));",
+					"const facts = result => result.error ? { error: { name: result.error.name, message: result.error.message } } : { kind: Object.prototype.toString.call(result.value), names: Object.keys(result.value).sort() };",
+					`const values = globalThis[Symbol.for(${JSON.stringify(EVALUATION_LOG)})]?.[${JSON.stringify(id)}] ?? [];`,
+					'console.log("OK " + JSON.stringify({ required: facts(required), imported: facts(imported), sameRecord: required.error ? required.error === imported.error : required.value === imported.value, cacheKind: Object.prototype.toString.call(hostRequire.cache[key]?.exports), values }));',
+				].join("\n");
+				const native = await nativeTwin(
+					dir,
+					[
+						'const { createRequire } = await import("node:module");',
+						`const key = ${JSON.stringify(path.join(dir, "native/b.js"))};`,
+						"const hostRequire = createRequire(key);",
+						reaches,
+					].join("\n"),
+				);
+				const result =
+					edit === "strict"
+						? { kind: "[object Module]", names: [] }
+						: { error: { name: "ReferenceError", message: "module is not defined" } };
+				expect<unknown>(native, `${id}: native served ES text`).toEqual({
+					required: result,
+					imported: result,
+					sameRecord: true,
+					cacheKind: edit === "strict" ? "[object Module]" : "[object Undefined]",
+					values: ["edited"],
+				});
+				const outcome = await nativeTwin(
+					dir,
+					[
+						loadSetup(path.join(dir, "index.mjs"), path.join(dir, "b.js")),
+						`await Bun.write(plain, ${JSON.stringify(source)});`,
+						reaches,
+					].join("\n"),
+				);
+				expect<unknown>(outcome, id).toEqual(native);
+			});
+		}
+	}
+	// Bun's import and require decide these extensions' kinds by different rules.
+	const IMPORT_RULE_FILES = [
+		{ file: "b.mjs", type: undefined, edit: "strict" },
+		{ file: "b.mts", type: "commonjs", edit: "statement" },
+		{ file: "b.jsx", type: "commonjs", edit: "statement" },
+		{ file: "b.tsx", type: "commonjs", edit: "statement" },
+	] as const;
+	for (const { file, type, edit } of IMPORT_RULE_FILES) {
+		for (const order of REACH_ORDERS) {
+			const id = `lazy-edit.import-rule.${file}.${order}`;
+			it(`[${id}] keeps the walk's ES record of ${file} in a package whose type is ${type ?? "unset"} after a ${edit} edit, ${order} first`, async () => {
+				const dir = await writeTree({
+					"package.json": JSON.stringify(type ? { name: "key-split", type } : { name: "key-split" }),
+					...esGraphFiles(file, `${logEvaluation(id, '"walk"')}\nexport const value = "walk";`),
+				});
+				const edited = `${edit === "strict" ? '"use strict";\n' : ""}${logEvaluation(id, '"edited"')}`;
+				const outcome = await nativeTwin(
+					dir,
+					[
+						loadSetup(path.join(dir, "index.ts"), path.join(dir, file)),
+						`await Bun.write(plain, ${JSON.stringify(edited)});`,
+						`const reaches = ${LOAD_RECORD_REACHES};`,
+						"try {",
+						`const outcome = await reaches(${JSON.stringify(order)}, () => hostRequire(key), () => import(key), () => hostRequire.cache[key], () => globalThis[Symbol.for(${JSON.stringify(EVALUATION_LOG)})]?.[${JSON.stringify(id)}]?.length ?? 0);`,
+						'console.log("OK " + JSON.stringify(outcome));',
+						'} catch (error) { console.log("OK " + JSON.stringify({ error: { name: error.name, message: error.message } })); }',
+					].join("\n"),
+				);
+				expect<unknown>(outcome, id).toEqual({
+					requireGets: "namespace",
+					importNames: [],
+					defaultIsRequired: null,
+					sameRecord: true,
+					record: "ES",
+					evaluations: 1,
+				});
+			});
+		}
+	}
+});
+
+describe("an ES graph file edited while its load is pending", () => {
+	it("[lazy-edit.pending.owned] gives an in-flight owned require and the later import the walk's one ES record", async () => {
+		const id = "lazy-edit.pending.owned";
+		const edited = logEvaluation(id, '"edited"');
+		const dir = await writeTree({
+			"package.json": PACKAGE_JSON,
+			"b.cjs": `${logEvaluation(id, '"walk"')}\nexport const value = "walk";`,
+			"index.ts": [
+				// A static import would evaluate b.cjs before the entry edits it.
+				'export const lazy = () => import("./b.cjs");',
+				"export const url = import.meta.url;",
+				`await Bun.write(import.meta.dir + "/b.cjs", ${JSON.stringify(edited)});`,
+				'const target = "./b.cjs";',
+				"let required, error;",
+				"try { required = require(target); } catch (cause) { error = { name: cause.name, message: cause.message }; }",
+				"export { required, error };",
+				ENTRY_DEFAULT_EXPORT,
+			].join("\n"),
+		});
+		const outcome = await nativeTwin(
+			dir,
+			[
+				loadSetup(path.join(dir, "index.ts"), path.join(dir, "b.cjs")),
+				"const imported = await import(key);",
+				"const graphImported = await mod.lazy();",
+				`const values = globalThis[Symbol.for(${JSON.stringify(EVALUATION_LOG)})]?.[${JSON.stringify(id)}] ?? [];`,
+				'console.log("OK " + JSON.stringify({ error: mod.error ?? null, requireGets: Object.prototype.toString.call(mod.required), sameRecord: mod.required === imported, graphRecord: graphImported === imported, cacheRecord: hostRequire.cache[key]?.exports === imported, value: imported.value, names: Object.keys(imported), values }));',
+			].join("\n"),
+		);
+		expect<unknown>(outcome, id).toEqual({
+			error: null,
+			requireGets: "[object Module]",
+			sameRecord: true,
+			graphRecord: true,
+			cacheRecord: true,
+			value: "walk",
+			names: ["value"],
+			values: ["walk"],
+		});
+	});
+});
+
 describe("a .cjs file that a load's graph imports, whose load a user onLoad hook of host code's own decides", () => {
 	const PACKAGES = [
 		{ name: "a package whose type is module", json: PACKAGE_JSON },
