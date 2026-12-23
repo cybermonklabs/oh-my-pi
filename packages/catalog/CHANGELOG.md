@@ -8,6 +8,7 @@
 - Added sliced variant collapse, catalog metrics, static fingerprints and cache reads, plus ordered per-provider cache read/merge/write turns
 - `ModelManagerOptions.dynamicInputAuthoritative` and `dynamicReasoningAuthoritative` accept `"described"`: a dynamic row's input and a lack of reasoning replace the fallback only where the row's `endpointDescription` states them, and otherwise merge additively. `DESCRIBED_ENDPOINT_ROWS` sets both, for a manager whose redirected rows all record their description
 - `withEndpointDescription` takes what a list states under its own field names (`OwnFields`), ahead of the table's names and of the row's own `reasoning: false`, and `withTaskEndpointDescription` describes a row that names a task as one that does not reason
+- `fetchGeminiModels` takes `headers` to send with each list request; its `x-goog-api-key` header is always the given `apiKey` ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
 
 ### Changed
 
@@ -18,6 +19,7 @@
 
 ### Fixed
 
+- The `anthropic` and `cloudflare-ai-gateway` managers read Anthropic's model list to its last page (`has_more`, then `after_id`) instead of only the first, and a list that stops before its last page is no list; `readAnthropicModelPages`, and `fetchOpenAICompatibleModels` with `anthropicPages`, read such a list ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar))
 - Built-in provider discovery now uses its configured endpoint, keeps proxy model lists within the provider's own model families, and isolates those cached lists from the vendor endpoint; a model listed under the provider's own prefix (`anthropic/claude-opus-5-5`) is offered under that id and sent under it, while the catalog's own entry stays available by its exact name; ownership and class read the id without the prefix. A name the listing gives replaces the catalog's name, except an empty or blank name, which is now no name in every mapper that reads one (`listingName`), and a name that is only the id, which yields to the catalog's or models.dev's name; a catalog model keeps its catalog name when its listing gives no name or only its id, and OpenAI Codex, CoralBricks, DeepInfra, Alibaba Token Plan, xAI OAuth's curated models and Cline Pass's subscription models keep it whatever the listing says. CoreWeave now applies the rule to catalog models too: it owns the catalog ids its endpoint lists and offers them from the listing. A bare listing that nothing names takes models.dev's name where the provider's discovery reads models.dev and keeps its id where it does not. The model cache's materialization stamp moves, so no list an earlier build stored is read ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
 - OpenRouter Gemini models now receive JSON-wrapped tool results, preserving surrounding tool-output text the gateway previously dropped
 - Claude models on OpenRouter no longer emit synthetic `"reasoning unavailable"` items or duplicate foreign reasoning across tool-call turns

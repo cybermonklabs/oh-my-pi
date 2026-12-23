@@ -624,6 +624,8 @@ this list:
   for another endpoint. A first start with no cache and no answer offers the catalog. Once the
   endpoint has answered, a failed refresh, or a restart while its list is down, keeps offering
   the last list it gave.
+- Anthropic's list is read page by page to its last page (`has_more`, then `after_id`). A list
+  that stops before its last page counts as one that did not answer.
 - A running session asks the endpoint again 30 minutes after each online refresh. A list
   refreshed during a session applies to its model at the next model pick or restart. The cached
   list is fresh for 30 minutes.
@@ -652,10 +654,10 @@ A models.yml entry under a name of your own that sets `api` to `anthropic-messag
 neither `models` nor `discovery`, behaves like the built-in provider of that protocol pointed at
 that address. It lists from that protocol's own model list API (Anthropic's
 `GET {baseUrl}/v1/models` with its key headers, OpenAI's `GET {baseUrl}/models`, Gemini's native
-`GET {baseUrl}/models`), offers the models listed there, takes the endpoint's description of
-each one by the table above, and fills the rest from the catalog for an id it knows. Its list is
-fresh for 30 minutes, and a running session asks the endpoint again 30 minutes after each online
-refresh, as for a built-in provider at another endpoint:
+`GET {baseUrl}/models`) with the entry's own `headers`, offers the models listed there, takes the
+endpoint's description of each one by the table above, and fills the rest from the catalog for an
+id it knows. Its list is fresh for 30 minutes, and a running session asks the endpoint again 30
+minutes after each online refresh, as for a built-in provider at another endpoint:
 
 ```yaml
 providers:
@@ -789,10 +791,11 @@ intentional.
 
 A list such a provider, or a models.yml vendor entry, fetches with a runtime key (`--api-key`,
 `keys.setRuntime`) serves the session only: it is never stored, it removes none of the provider's
-rows, and its rows land beside them. Its cache read uses a name nothing writes, so a list the
-configured key stored never stands in for asking the endpoint with the runtime key. A runtime-key
-pass whose list does not answer, or that runs offline, lands nothing: the provider keeps the rows
-and descriptions it offered, and the models.dev rows that pass fetched in their place are not added.
+rows, and only the rows it lists land beside them, so a model it leaves out keeps the description
+the provider had. Its cache read uses a name nothing writes, so a list the configured key stored
+never stands in for asking the endpoint with the runtime key. A runtime-key pass whose list does not
+answer, or that runs offline, lands nothing: the provider keeps the rows and descriptions it
+offered, and the models.dev rows that pass fetched in their place are not added.
 
 Each discovered model is sent only under ids its endpoint lists. A model the endpoint lists under
 its own prefix is offered under that id; the catalog's own entry stays available by its exact name.

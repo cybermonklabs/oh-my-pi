@@ -871,6 +871,7 @@ function createSimpleAnthropicProviderOptions(
 						return redirected ? withEndpointDescription(entry, row) : row;
 					},
 					fetch: config?.fetch,
+					anthropicPages: true,
 				}),
 		}),
 	};
@@ -5199,6 +5200,7 @@ export function anthropicModelManagerOptions(config?: ProviderConfig): ModelMana
 						return config?.redirected ? withEndpointDescription(entry, row) : row;
 					},
 					fetch: withAnthropicVendorTls(discoveryFetch(config?.fetch), "anthropic", requestBaseUrl),
+					anthropicPages: true,
 				});
 			},
 		}),

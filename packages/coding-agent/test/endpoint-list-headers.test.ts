@@ -180,29 +180,45 @@ test.each([
 	},
 );
 
-test("B2b-redirect-vendor-entry: a models.yml vendor entry's list redirected to another origin carries none of its headers", async () => {
-	const wire = followingFetch(redirectingRoute(() => ({ object: "list", data: [{ id: "gpt-review-boundary" }] })));
-	const models = registry(
-		writeModels({
-			"route-review": {
-				api: "openai-completions",
-				baseUrl: `${FROM}/v1`,
-				[KEY_FIELD]: KEY_A,
-				headers: { "X-Tenant": "tenant-a" },
-			},
+test.each([
+	{
+		api: "openai-completions",
+		headers: { "X-Tenant": "tenant-a" },
+		keyHeader: "authorization" as const,
+		key: `Bearer ${KEY_A}`,
+		body: () => ({ object: "list", data: [{ id: "gpt-review-boundary" }] }),
+	},
+	{
+		api: "google-generative-ai",
+		// A configured key header does not replace the entry's key.
+		headers: { "X-Tenant": "tenant-a", "X-Goog-Api-Key": "configured-not-a-secret" },
+		keyHeader: "googKey" as const,
+		key: KEY_A,
+		body: () => ({
+			models: [{ name: "models/gemini-review-boundary", supportedGenerationMethods: ["generateContent"] }],
 		}),
-		wire.fetch,
-	);
-	await models.refreshProvider("route-review", "online");
-	const first = wire.hops.filter(hop => `https://${hop.host}` === FROM);
-	const second = wire.hops.filter(hop => `https://${hop.host}` === TO);
-	expect(first[0]?.tenant).toBe("tenant-a");
-	expect(second.length).toBeGreaterThan(0);
-	for (const hop of second) {
-		expect(hop.tenant).toBeNull();
-		expect(hop.authorization).toBeNull();
-	}
-});
+	},
+])(
+	"B2b-redirect-vendor-entry: a models.yml $api vendor entry's list carries its headers to its own origin and none to another",
+	async ({ api, headers, keyHeader, key, body }) => {
+		const wire = followingFetch(redirectingRoute(body));
+		const models = registry(
+			writeModels({ "route-review": { api, baseUrl: `${FROM}/v1`, [KEY_FIELD]: KEY_A, headers } }),
+			wire.fetch,
+		);
+		await models.refreshProvider("route-review", "online");
+		const first = wire.hops.filter(hop => `https://${hop.host}` === FROM);
+		const second = wire.hops.filter(hop => `https://${hop.host}` === TO);
+		expect(first[0]?.tenant).toBe("tenant-a");
+		expect(first[0]?.[keyHeader]).toBe(key);
+		expect(second.length).toBeGreaterThan(0);
+		for (const hop of second) {
+			expect(hop.tenant).toBeNull();
+			expect(hop.authorization).toBeNull();
+			expect(hop.googKey).toBeNull();
+		}
+	},
+);
 
 test("B2b-redirect-user-agent: a vendor entry's configured User-Agent stays on its own origin", async () => {
 	const wire = followingFetch(redirectingRoute(() => ({ object: "list", data: [{ id: "gpt-review-boundary" }] })));
@@ -672,6 +688,31 @@ test("built-in at another endpoint under a runtime key: a failed refresh keeps t
 	await models.refreshProvider("openai", "online");
 	// Control: the failed list was the runtime key's, the path under test.
 	expect(keys.at(-1)).toBe("key-runtime");
+	expect(models.find("openai", "gpt-4o")?.contextWindow).toBe(200_000);
+});
+
+test("built-in at another endpoint under a runtime key: a list that leaves out a catalog model keeps the configured key's description of it", async () => {
+	const keys: Array<string | null> = [];
+	const fetch: FetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = new URL(input instanceof Request ? input.url : String(input));
+		if (!url.pathname.endsWith("/models")) return new Response("", { status: 404 });
+		const authorization = new Headers(init?.headers).get("authorization");
+		const key = authorization?.startsWith("Bearer ") ? authorization.slice("Bearer ".length) : authorization;
+		keys.push(key);
+		const data = key === "key-runtime" ? [{ id: "gpt-team-b" }] : [{ id: "gpt-4o", context_length: 200_000 }];
+		return Response.json({ object: "list", data });
+	}) as FetchImpl;
+	const models = registry(writeModels({ openai: { baseUrl: ADDRESS_A, [KEY_FIELD]: KEY_A } }), fetch);
+	// Control: the catalog gives another window, so the last assertion tells the two descriptions apart.
+	expect(getBundledModel("openai", "gpt-4o")?.contextWindow).not.toBe(200_000);
+	await models.refreshProvider("openai", "online");
+	// Control: the configured key's description is the one offered before the runtime key's list.
+	expect(models.find("openai", "gpt-4o")?.contextWindow).toBe(200_000);
+	auth.keys.setRuntime("openai", "key-runtime");
+	await models.refreshProvider("openai", "online");
+	// Controls: the runtime key's list was asked, and its row landed.
+	expect(keys.at(-1)).toBe("key-runtime");
+	expect(offeredBy(models, "openai")).toContain("gpt-team-b");
 	expect(models.find("openai", "gpt-4o")?.contextWindow).toBe(200_000);
 });
 

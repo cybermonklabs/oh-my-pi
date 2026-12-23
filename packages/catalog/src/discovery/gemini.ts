@@ -79,6 +79,8 @@ export interface GeminiDiscoveryOptions {
 	apiKey: string;
 	/** Optional endpoint override for testing or proxying. */
 	baseUrl?: string;
+	/** Headers every list request carries; `x-goog-api-key` is always `apiKey`, whatever they name. */
+	headers?: Record<string, string>;
 	/** Optional requested page size for model listing. */
 	pageSize?: number;
 	/** Maximum number of pages to request before stopping pagination. */
@@ -121,6 +123,10 @@ export async function fetchGeminiModels(
 		getBundledModels("google").map(model => [model.id, toModelSpec(model as Model<"google-generative-ai">)]),
 	);
 	const roster = new ListingRoster<"google-generative-ai">("google", "last", options.redirected === true, baseUrl);
+	// Set on `Headers`, not spread into an object: a configured `X-Goog-Api-Key` would otherwise go out
+	// beside the key, joined into one value.
+	const headers = new Headers(options.headers);
+	headers.set("x-goog-api-key", options.apiKey);
 	const seenTokens = new Set<string>();
 	let nextPageToken: string | undefined;
 	let complete = false;
@@ -131,7 +137,7 @@ export async function fetchGeminiModels(
 			const requestUrl = buildModelsUrl(baseUrl, pageSize, nextPageToken);
 			response = await fetchImpl(requestUrl, {
 				method: "GET",
-				headers: { "x-goog-api-key": options.apiKey },
+				headers,
 				signal: options.signal,
 			});
 		} catch {

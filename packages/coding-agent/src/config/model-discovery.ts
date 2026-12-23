@@ -12,6 +12,7 @@ import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { fetchGeminiModels } from "@oh-my-pi/pi-catalog/discovery/gemini";
+import { readAnthropicModelPages } from "@oh-my-pi/pi-catalog/discovery/openai-compatible";
 import {
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
@@ -280,6 +281,22 @@ async function fetchDiscoveryJson(
 	signal: AbortSignal,
 ): Promise<unknown> {
 	return readDiscoveryJson(await ctx.fetch(url, { headers, signal }), url);
+}
+
+/**
+ * GET an Anthropic-shaped list at `url` as JSON, every page of it ({@link readAnthropicModelPages}),
+ * throwing {@link DiscoveryHttpError} on a page's non-2xx status. A list that stops while it still
+ * names a next page throws too: the roster is the whole list.
+ */
+async function fetchAnthropicDiscoveryJson(
+	ctx: DiscoveryContext,
+	url: string,
+	headers: Record<string, string>,
+	signal: AbortSignal,
+): Promise<unknown> {
+	const payload = await readAnthropicModelPages(url, page => fetchDiscoveryJson(ctx, page, headers, signal));
+	if (payload === null) throw new Error(`no complete model list at ${withoutQuery(url)}`);
+	return payload;
 }
 
 async function readDiscoveryJson(response: Response, url: string): Promise<unknown> {
@@ -1136,6 +1153,7 @@ export async function discoverOpenAIModelsList(
 	// (issue #12945). Non-loopback hosts and an explicit `timeoutMs` keep the
 	// generous budget via {@link discoveryProbeTimeoutMs}.
 	const lmStudio = providerConfig.discovery.type === "lm-studio";
+	const anthropicList = providerConfig.vendorProtocol === "anthropic-messages";
 	const timeoutMs = lmStudio
 		? discoveryProbeTimeoutMs(baseUrl, 250, providerConfig.discovery.timeoutMs)
 		: (providerConfig.discovery.timeoutMs ?? REMOTE_DISCOVERY_TIMEOUT_MS);
@@ -1149,7 +1167,11 @@ export async function discoverOpenAIModelsList(
 			(async () => {
 				const payload = lmStudio
 					? await fetchLocalDiscoveryJson(ctx, modelsUrl, h, timeoutMs)
-					: await withTimeoutSignal(timeoutMs, signal => fetchDiscoveryJson(ctx, modelsUrl, h, signal));
+					: await withTimeoutSignal(timeoutMs, signal =>
+							anthropicList
+								? fetchAnthropicDiscoveryJson(ctx, modelsUrl, h, signal)
+								: fetchDiscoveryJson(ctx, modelsUrl, h, signal),
+						);
 				if (lmStudio) requireLocalRoster(payload, "data", modelsUrl);
 				return payload as {
 					data?: Array<{
@@ -1186,7 +1208,7 @@ export async function discoverOpenAIModelsList(
 	const apiKey = await ctx.getBearerApiKeyResolver(providerConfig.provider);
 	// A vendor-protocol Anthropic entry sends its key as Anthropic's list API expects it.
 	const [payload, nativeMetadata] =
-		apiKey && providerConfig.vendorProtocol === "anthropic-messages"
+		apiKey && anthropicList
 			? await withAuth(apiKey, key => attempt({ ...baseHeaders, ...buildAnthropicDiscoveryHeaders(key, baseUrl) }))
 			: await withBearerKey(apiKey, baseHeaders, attempt);
 	const models = payload.data ?? [];
@@ -1371,7 +1393,13 @@ async function discoverGeminiModelsList(
 	const apiKey = await ctx.getBearerApiKeyResolver(providerConfig.provider);
 	const specs = apiKey
 		? await withAuth(apiKey, key =>
-				fetchGeminiModels({ apiKey: key, baseUrl: providerConfig.baseUrl, fetch: ctx.fetch, redirected: true }),
+				fetchGeminiModels({
+					apiKey: key,
+					baseUrl: providerConfig.baseUrl,
+					headers: providerConfig.headers,
+					fetch: ctx.fetch,
+					redirected: true,
+				}),
 			)
 		: null;
 	if (specs === null) {

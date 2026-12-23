@@ -371,11 +371,12 @@ const FAMILY_UNFILTERED_PROVIDERS: ReadonlySet<string> = new Set(["ollama-cloud"
 
 /**
  * `fetchImpl`, following each request's redirect chain itself (up to fetch's own limit of 20 hops).
- * A hop that stays on the request's origin keeps every header; from the first hop to another origin
- * onward the request carries none of its own headers, so neither a configured header (a configured
- * `User-Agent` included) nor a credential (`authorization`, `x-api-key`, `x-goog-api-key`, a cookie)
- * follows it, even if a later hop returns; fetch adds its own defaults. fetch itself strips only
- * `authorization` there.
+ * A hop that stays on the request's origin keeps every header and TLS option; from the first hop to
+ * another origin onward the request carries none of its own headers, so neither a configured header
+ * (a configured `User-Agent` included) nor a credential (`authorization`, `x-api-key`,
+ * `x-goog-api-key`, a cookie) follows it, even if a later hop returns; fetch adds its own defaults.
+ * Nor does a TLS client certificate (`tls.cert` and `tls.key`, which Foundry's list presents): the rest
+ * of `tls`, the CAs it trusts included, goes on. fetch itself strips only `authorization` there.
  */
 function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
 	const bounded = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -383,7 +384,7 @@ function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
 		const origin = URL.parse(target)?.origin;
 		const headers = new Headers(input instanceof Request ? input.headers : undefined);
 		for (const [name, value] of new Headers(init?.headers)) headers.set(name, value);
-		let options: RequestInit = { ...init, headers, redirect: "manual" };
+		let options: BunFetchRequestInit = { ...init, headers, redirect: "manual" };
 		let left = false;
 		for (let hop = 0; hop <= 20; hop++) {
 			const response = await fetchImpl(target, options);
@@ -394,6 +395,10 @@ function withCredentialBoundary(fetchImpl: FetchImpl): FetchImpl {
 			if (!left && next.origin !== origin) {
 				left = true;
 				options = { ...options, headers: new Headers() };
+				if (options.tls) {
+					const { cert: _cert, key: _key, ...tls } = options.tls;
+					options.tls = tls;
+				}
 			}
 			target = next.toString();
 		}
@@ -5267,22 +5272,24 @@ export class ModelRegistry {
 		// catalog's. Every built-in manager that lists models records each row's
 		// description there (`"described"`), so a field the endpoint omits keeps the
 		// catalog's value, the shared catalog's included; the rows of any other
-		// manager replace the catalog's outright. A runtime key's list prunes nothing
-		// and sets no roster: its rows land beside the catalog's. Its manager reads a
-		// namespace nothing writes, so a fresh row the configured key stored never
-		// stands in for asking the endpoint with the runtime key.
+		// manager replace the catalog's outright. A runtime key's manager also keeps only
+		// the rows its list named: a catalog row it did not name is not that key's list,
+		// and landing it would replace the description another list gave. Those rows
+		// prune nothing and set no roster: they land beside the provider's
+		// (`#discoverWithModelManager`). Its manager reads a namespace nothing writes, so
+		// a fresh row the configured key stored never stands in for asking the endpoint
+		// with the runtime key.
 		const cacheProviderId = this.#resolveStartupModelCacheProviderId(descriptor.providerId);
 		const options: ModelManagerOptions<Api> = {
 			...withModelsDev,
 			cacheProviderId: runtimeKeyList ? `${cacheProviderId}:runtime-key` : cacheProviderId,
 			dynamicModelsAuthoritative:
-				!runtimeKeyList &&
-				(withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined),
+				withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined,
 			dynamicInputAuthoritative: withModelsDev.dynamicInputAuthoritative === "described" ? "described" : true,
 			dynamicReasoningAuthoritative:
 				withModelsDev.dynamicReasoningAuthoritative === "described" ? "described" : true,
 			retainedRowsAuthoritative: true,
-			dynamicKindsAuthoritative: !runtimeKeyList,
+			dynamicKindsAuthoritative: true,
 			cacheTtlMs: ENDPOINT_ROSTER_CACHE_TTL_MS,
 		};
 		// Its rows land beside the provider's running rows (`#discoverWithModelManager`).
@@ -5612,14 +5619,16 @@ export class ModelRegistry {
 				...(failure !== undefined ? { error: failure } : {}),
 			};
 			this.#providerDiscoveryStates.set(options.providerId, state);
+			const runtimeKeyList = this.#runtimeKeyManagerOptions.has(options);
 			// A runtime key's list that did not answer lands nothing: the catalog rows its manager fell back to are
 			// not that key's list, and landing them would replace the rows and descriptions its last list gave.
-			if (this.#runtimeKeyManagerOptions.has(options) && result.source !== "provider") return nothing;
+			if (runtimeKeyList && result.source !== "provider") return nothing;
 			const authoritativeProviders = new Set<string>();
-			// A redirected endpoint that did not answer keeps offering the roster it last listed.
+			// A redirected endpoint that did not answer keeps offering the roster it last listed. A runtime key's
+			// list is no roster, though its manager keeps only the rows that list named.
 			const listed =
 				!result.stale || (result.retainedRoster === true && this.#takesRosterFromEndpoint(options.providerId));
-			if (options.dynamicModelsAuthoritative && listed) {
+			if (options.dynamicModelsAuthoritative && listed && !runtimeKeyList) {
 				authoritativeProviders.add(options.providerId);
 			}
 			const replaceRuntimeProviders = new Set<string>();
@@ -5636,9 +5645,7 @@ export class ModelRegistry {
 				});
 			}
 			// A runtime key's list says nothing of the rows the provider has: it lands beside them.
-			const additiveProviders = new Set<string>(
-				this.#runtimeKeyManagerOptions.has(options) ? [options.providerId] : [],
-			);
+			const additiveProviders = new Set<string>(runtimeKeyList ? [options.providerId] : []);
 			return { models, authoritativeProviders, replaceRuntimeProviders, additiveProviders };
 		} catch (error) {
 			failure = error instanceof Error ? error.message : String(error);

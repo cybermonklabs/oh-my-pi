@@ -157,6 +157,11 @@ function sentAs(provider: string, row: ModelSpec) {
 }
 
 async function checkCase({ family, rowForm, siblingForm, listing }: Case): Promise<void> {
+	// A case that expects the link dropped would pass on a row that never had one.
+	const bundled = getBundledModel(family.provider, family.row);
+	expect(family.link === "route" ? bundled?.thinking?.effortRouting?.high : bundled?.requestModelId).toBe(
+		family.sibling,
+	);
 	const fetch: FetchImpl = async () => Response.json({ data: listing.map(id => ({ id })) });
 	const rows = (await family.discover(fetch)) ?? [];
 	const listed = new Set(listing);
@@ -215,14 +220,6 @@ async function checkCase({ family, rowForm, siblingForm, listing }: Case): Promi
 }
 
 describe("discovery sends only ids the endpoint listed", () => {
-	test("the fixtures hold the links the property needs", () => {
-		expect(getBundledModel("aimlapi", "baidu/ernie-4-5-21b-a3b")?.thinking?.effortRouting?.high).toBe(
-			"baidu/ernie-4-5-21b-a3b-thinking",
-		);
-		expect(getBundledModel("openai", "gpt-5.6-sol-pro")?.requestModelId).toBe("gpt-5.6-sol");
-		expect(getBundledModel("openai", "gpt-6-luna-decisions")?.requestModelId).toBe("gpt-6-luna");
-	});
-
 	test.each([
 		{
 			name: "aimlapi base bare, its thinking variant only under the prefix",

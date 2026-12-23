@@ -14,7 +14,7 @@ import {
 	fromWireMirrorBatch,
 	toWireMirrorBatch,
 } from "@oh-my-pi/pi-coding-agent/thread/services/model-registry-mirror";
-import { Snowflake } from "@oh-my-pi/pi-utils";
+import { Snowflake, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import type { MirrorProbe } from "./fixtures/model-registry-mirror-worker";
 import { startServiceWorker } from "./helpers/service-worker";
 
@@ -28,6 +28,7 @@ const RUNTIME_KEY = "fixture-runtime-key";
 const KEY_FIELD = "api" + "Key";
 const CERT = "-----BEGIN CERTIFICATE-----\nVEVTVENFUlQ=\n-----END CERTIFICATE-----";
 const CERT_KEY = "-----BEGIN CERTIFICATE-----\nVEVTVEtFWQ==\n-----END CERTIFICATE-----";
+const EXTRA_CA = "-----BEGIN CERTIFICATE-----\nVEVTVENB\n-----END CERTIFICATE-----";
 const ENV = [
 	"ANTHROPIC_API_KEY",
 	"OPENAI_API_KEY",
@@ -233,6 +234,44 @@ describe("gateway runtime discovery owners", () => {
 			{ url: `${A}/models`, version: "2023-06-01", key: KEY, tls: { cert: CERT, key: CERT_KEY } },
 		]);
 		expect(offered(owner, "anthropic")).toEqual(["claude-review-foundry"]);
+	});
+
+	test("K13: a Foundry list redirected to another origin presents the client certificate to Foundry only", async () => {
+		Bun.env.CLAUDE_CODE_USE_FOUNDRY = "1";
+		Bun.env.FOUNDRY_BASE_URL = A;
+		Bun.env.CLAUDE_CODE_CLIENT_CERT = CERT;
+		Bun.env.CLAUDE_CODE_CLIENT_KEY = CERT_KEY;
+		Bun.env.NODE_EXTRA_CA_CERTS = EXTRA_CA;
+		configure({ anthropic: config() });
+		const requests: Array<{ url: string; tls: unknown }> = [];
+		const fetch: FetchImpl = async (input, init) => {
+			const url = String(input);
+			if (url === CATALOG) return Response.json({});
+			requests.push({ url, tls: init && "tls" in init ? init.tls : undefined });
+			if (url === `${A}/models`)
+				return new Response(null, { status: 307, headers: { location: `${OTHER}/models` } });
+			return Response.json({
+				data: [
+					{
+						id: "claude-review-foundry",
+						display_name: "Foundry",
+						created_at: "2025-01-01T00:00:00Z",
+						type: "model",
+					},
+				],
+			});
+		};
+		// As the registry's default fetch does, each request it sends trusts NODE_EXTRA_CA_CERTS.
+		const owner = open(wrapFetchForExtraCa(fetch));
+		await owner.refreshProvider("anthropic", "online");
+		// Controls: Foundry's origin got the certificate, and the list came from the other origin.
+		expect(requests.map(request => request.url)).toEqual([`${A}/models`, `${OTHER}/models`]);
+		expect(requests[0]?.tls).toMatchObject({ cert: CERT, key: CERT_KEY });
+		expect(offered(owner, "anthropic")).toEqual(["claude-review-foundry"]);
+		const other = requests[1]?.tls as { cert?: unknown; key?: unknown; ca?: unknown } | undefined;
+		expect(other?.cert).toBeUndefined();
+		expect(other?.key).toBeUndefined();
+		expect(other?.ca).toContain(EXTRA_CA);
 	});
 
 	test("K13: OpenAI vendor redirect eligibility is fixed until a forced static load", async () => {

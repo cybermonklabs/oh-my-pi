@@ -43,10 +43,9 @@ interface DiffCase {
 }
 
 const CASES: readonly DiffCase[] = [
-	// Built-in openai, anthropic and google at a redirected endpoint list it at a326c403
-	// (`redirected-endpoint-roster.test.ts`). Anthropic's list URL keeps a trailing `/v1`
-	// (`openai-compat.ts` `toAnthropicDiscoveryBaseUrl`), so it is `${GW}/models`; Gemini's native
-	// list is `${GW}/models` too. Both end in `/models` under the fixture's matcher.
+	// Anthropic's list URL keeps a trailing `/v1` (`openai-compat.ts` `toAnthropicDiscoveryBaseUrl`), so it
+	// is `${GW}/models`; Gemini's native list is `${GW}/models` too. Both end in `/models` under the
+	// fixture's matcher.
 	{
 		name: "built-in Anthropic versioned",
 		provider: "anthropic",

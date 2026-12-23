@@ -489,6 +489,58 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(offered(restarted, "anthropic")).toEqual(["claude-sonnet-4-5"]);
 		});
 
+		test("offers every page of an Anthropic list, read on from each page's last id", async () => {
+			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			const registry = newRegistry(
+				routes({
+					"https://catalog.stencil.so/models.json.zstd": {},
+					[`${GATEWAY}*`]: call =>
+						new URL(call.url).searchParams.get("after_id") === "claude-sonnet-4-5"
+							? { data: [{ id: "claude-opus-4-5", type: "model" }], has_more: false }
+							: {
+									data: [{ id: "claude-sonnet-4-5", type: "model" }],
+									has_more: true,
+									last_id: "claude-sonnet-4-5",
+								},
+				}),
+			);
+			await registry.refreshProvider("anthropic", "online");
+			expect(offered(registry, "anthropic")).toEqual(["claude-opus-4-5", "claude-sonnet-4-5"]);
+		});
+
+		/** What an unfinished Anthropic list says after its rows on the page read after `after`. */
+		const unfinished: Array<[string, (after: string | null) => Json]> = [
+			["names no id to read on from", () => ({ has_more: true })],
+			["names its own page again", () => ({ has_more: true, last_id: "claude-opus-4-5" })],
+			["names a new page every time", after => ({ has_more: true, last_id: `${after ?? "page"}+` })],
+		];
+		test.each(unfinished)(
+			"an Anthropic list that stops while it %s is no roster: the last whole list stays offered",
+			async (_, more) => {
+				writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+				let whole = true;
+				const gateway = routes({
+					"https://catalog.stencil.so/models.json.zstd": {},
+					[`${GATEWAY}*`]: call =>
+						whole
+							? { data: [{ id: "claude-sonnet-4-5", type: "model" }], has_more: false }
+							: {
+									data: [{ id: "claude-opus-4-5", type: "model" }],
+									...more(new URL(call.url).searchParams.get("after_id")),
+								},
+				});
+				const registry = newRegistry(gateway);
+				await registry.refreshProvider("anthropic", "online");
+				expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+				whole = false;
+				const asked = gateway.to(GATEWAY).length;
+				await registry.refreshProvider("anthropic", "online");
+				// Control: the refresh asked the endpoint again.
+				expect(gateway.to(GATEWAY).length).toBeGreaterThan(asked);
+				expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+			},
+		);
+
 		test("an extension moving to another address immediately drops the old address's models", async () => {
 			const extension = (baseUrl: string, id: string) => ({
 				baseUrl,
@@ -1550,6 +1602,43 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(model?.api).toBe("anthropic-messages");
 			expect(model?.contextWindow).toBe(150_000);
 			expect(model?.maxTokens).toBe(getBundledModel("anthropic", "claude-sonnet-4-5")?.maxTokens);
+		});
+
+		test("an anthropic-messages entry offers every page of its endpoint's list, each asked with its key", async () => {
+			writeRawModelsJson({
+				"claude-team": { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials },
+			});
+			const fetch = routes({
+				[`${ROOT}/claude/v1/models*`]: call =>
+					new URL(call.url).searchParams.get("after_id") === "claude-sonnet-4-5"
+						? { data: [{ id: "claude-team-paged-4172", type: "model" }], has_more: false }
+						: {
+								data: [{ id: "claude-sonnet-4-5", type: "model" }],
+								has_more: true,
+								last_id: "claude-sonnet-4-5",
+							},
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("claude-team", "online");
+			expect(listed(registry, "claude-team")).toEqual(["claude-sonnet-4-5", "claude-team-paged-4172"]);
+			expect(fetch.to(`${ROOT}/claude/v1/models`).map(call => call.headers.get("x-api-key"))).toEqual([
+				"gateway-key",
+				"gateway-key",
+			]);
+		});
+
+		test("an anthropic-messages entry whose list stops while it names a next page offers none of it", async () => {
+			writeRawModelsJson({
+				"claude-team": { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials },
+			});
+			const fetch = routes({
+				[`${ROOT}/claude/v1/models*`]: { data: [{ id: "claude-team-paged-4172", type: "model" }], has_more: true },
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("claude-team", "online");
+			// Control: the endpoint answered the list request.
+			expect(fetch.to(`${ROOT}/claude/v1/models`).length).toBe(1);
+			expect(listed(registry, "claude-team")).toEqual([]);
 		});
 
 		test("an OpenAI-protocol entry lists its endpoint's models, described by the endpoint over the catalog", async () => {
