@@ -181,6 +181,7 @@ export function withProxyInit(
 	if (!proxyUrl && !fallback) return init;
 	if (init && (("unix" in init && init.unix) || ("proxy" in init && init.proxy))) return init;
 	let urlObj: URL;
+	if (init && "proxy" in init && init.proxy === false) return init;
 	try {
 		urlObj = input instanceof URL ? input : new URL(input instanceof Request ? input.url : input);
 	} catch {

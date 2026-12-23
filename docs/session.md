@@ -70,6 +70,8 @@ Breadcrumb content begins with cwd and session file path. Optional extra lines a
 
 Set `session.captureProviderRequests: true` and `session.providerCaptureDestination: gs://<bucket>/<prefix>/` in your user profile or an operator overlay. Project settings cannot enable capture or choose its destination. Capture is off by default. It observes the last supported request handed to the sender after provider and extension changes; auxiliary requests such as title generation and cache warming do not produce captures.
 
+Set `GCE_METADATA_HOST` before launching Oh My Pi to select a metadata relay (`host` or `host:port`). If unset, the uploader uses `metadata.google.internal`. The token request goes directly to the selected host. If a relay refuses or cannot supply a token, an otherwise eligible turn answers but records `UNCAPTURED` with reason `capture-store-unavailable`. The uploader does not try the default host.
+
 The configured Google Cloud Storage destination uses only the machine or pod's metadata identity. Under `<prefix>/<session-id>/`, it writes chunks of the exact wire bytes to `chunks/<sha256>` by create-only requests. Chunk boundaries are content-defined, so consecutive turns can reuse existing chunks. `turns/<turn-id>.json` lists the chunk hashes in body order, the SHA-256 of the reassembled body, the credential-pattern `version`, route metadata and the kept headers. Headers are restricted to API versions, beta flags, content type and content encoding. The target omits URL credentials, query parameters and fragments.
 
 Only session IDs in UUID version 7 format can appear in capture object names. A session with any other ID continues to answer normally, but its turns show `UNCAPTURED` with reason `invalid-capture-session-id`.

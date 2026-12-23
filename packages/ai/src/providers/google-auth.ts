@@ -6,7 +6,7 @@
  *   1. `GOOGLE_APPLICATION_CREDENTIALS` env → service account, user, or workforce ADC file.
  *   2. gcloud user ADC: `%APPDATA%\gcloud\application_default_credentials.json` on Windows,
  *     `~/.config/gcloud/application_default_credentials.json` elsewhere.
- *   3. GCE / Cloud Run metadata server (`metadata.google.internal`).
+ *   3. GCE / Cloud Run metadata server (`GCE_METADATA_HOST`, default `metadata.google.internal`).
  *
  * Tokens are cached per source key and refreshed `GOOGLE_VERTEX_REFRESH_SKEW_MS` before expiry
  * (default 60s). Concurrent callers waiting on a refresh share the same in-flight promise.
@@ -21,7 +21,12 @@ import type { FetchImpl } from "../types";
 import { raceWithSignal } from "../utils/abort";
 
 const OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
-const METADATA_TOKEN_URL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
+// Read the host at startup so cached metadata tokens stay tied to the selected service.
+const METADATA_HOST = Bun.env.GCE_METADATA_HOST ?? "metadata.google.internal";
+const METADATA_TOKEN_URL =
+	!METADATA_HOST || /[\\/?#@\s]/.test(METADATA_HOST)
+		? undefined
+		: URL.parse(`http://${METADATA_HOST}/computeMetadata/v1/instance/service-accounts/default/token`)?.href;
 const CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform";
 const JWT_BEARER_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
@@ -205,15 +210,18 @@ async function fetchMetadataToken(
 	fetchImpl: FetchImpl,
 	requireMetadataFlavor = false,
 ): Promise<TokenResponse | undefined> {
+	if (!METADATA_TOKEN_URL) return undefined;
 	const timeout = AbortSignal.timeout(2000);
 	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
 	try {
-		const response = await fetchImpl(METADATA_TOKEN_URL, {
+		const request: RequestInit & { proxy: false } = {
 			method: "GET",
 			headers: { "Metadata-Flavor": "Google" },
+			proxy: false,
 			...(requireMetadataFlavor ? { redirect: "error" } : {}),
 			signal: combined,
-		});
+		};
+		const response = await fetchImpl(METADATA_TOKEN_URL, request);
 		if (!response.ok || (requireMetadataFlavor && response.headers.get("Metadata-Flavor") !== "Google"))
 			return undefined;
 		return (await response.json()) as TokenResponse;

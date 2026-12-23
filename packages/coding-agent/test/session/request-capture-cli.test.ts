@@ -13,6 +13,7 @@ const CLOUD_TOKEN = "test-cloud-token";
 function intercept(afterManifest?: () => Promise<void>) {
 	const objects = new Map<string, Buffer>();
 	const sent: { pathname: string; body: Buffer }[] = [];
+	let directMetadataRequests = 0;
 	let metadataDenied = false;
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -20,6 +21,7 @@ function intercept(afterManifest?: () => Promise<void>) {
 		async fetch(request) {
 			const url = new URL(request.url);
 			if (url.pathname.startsWith("/computeMetadata/")) {
+				directMetadataRequests++;
 				return metadataDenied
 					? new Response(null, { status: 403 })
 					: Response.json(
@@ -71,6 +73,9 @@ function intercept(afterManifest?: () => Promise<void>) {
 		server,
 		objects,
 		sent,
+		get directMetadataRequests() {
+			return directMetadataRequests;
+		},
 		denyMetadata: (denied = true) => {
 			metadataDenied = denied;
 		},
@@ -84,6 +89,7 @@ async function runSession(
 	inject: string,
 	options: {
 		hook?: string;
+		metadataHost?: string;
 		credential?: string;
 		resume?: string;
 		resumeFile?: string;
@@ -164,6 +170,7 @@ globalThis.fetch = Object.assign((input, init) => {
 				TERM: "dumb",
 				PI_CODING_AGENT_DIR: root,
 				OMP_SESSION_STORAGE: "file",
+				...(options.metadataHost === undefined ? {} : { GCE_METADATA_HOST: options.metadataHost }),
 				...(options.brokenLease ? { PI_TEST_SESSION_OWNERS_DIR: leasePath } : {}),
 			},
 			stdout: "pipe",
@@ -347,6 +354,48 @@ test(
 		}
 	},
 	{ timeout: 60_000 },
+);
+
+test(
+	"a refusing metadata relay leaves the turn uncaptured without trying direct metadata",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "capture-metadata-relay-refusal-"));
+		const fixture = intercept();
+		const relayRequests: { path: string; method: string; flavor: string | null }[] = [];
+		const relay = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request) {
+				relayRequests.push({
+					path: new URL(request.url).pathname,
+					method: request.method,
+					flavor: request.headers.get("Metadata-Flavor"),
+				});
+				return new Response(null, { status: 403 });
+			},
+		});
+		try {
+			const turn = await runSession(root, fixture.server.url.origin, true, "safe request", {
+				metadataHost: relay.url.host,
+			});
+			expect(fixture.sent).toHaveLength(1);
+			expect(fixture.directMetadataRequests).toBe(0);
+			expect(relayRequests).toEqual([
+				{
+					path: "/computeMetadata/v1/instance/service-accounts/default/token",
+					method: "GET",
+					flavor: "Google",
+				},
+			]);
+			expect(fixture.objects.size).toBe(0);
+			expect(turn.status).toEqual({ status: "UNCAPTURED", reason: "capture-store-unavailable" });
+		} finally {
+			relay.stop(true);
+			fixture.server.stop(true);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	{ timeout: 120_000 },
 );
 
 test(
