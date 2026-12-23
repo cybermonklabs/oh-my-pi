@@ -4202,10 +4202,10 @@ mod tests {
 		assert!(!temp.path().join("untracked.txt").exists(), "`.` selects everything like git");
 	}
 
-	/// Runs `clean` with repository-relative `paths`, as the git TUI passes
-	/// them, with the process in `cwd` below the repository root, and checks
-	/// that it removes the named paths and no other untracked file.
-	fn assert_clean_removes_only_the_named_paths(cwd: &str) {
+	/// Runs `clean` with `paths` and the process in `cwd` below the repository
+	/// root, and checks that it removes `build/out.txt` and `sub/gen.txt`, the
+	/// files those paths name, and no other untracked file.
+	fn assert_clean_removes_only_the_named_paths(cwd: &str, paths: &[&str]) {
 		struct RestoreCurrentDir(PathBuf);
 		impl Drop for RestoreCurrentDir {
 			fn drop(&mut self) {
@@ -4245,14 +4245,12 @@ mod tests {
 			fs::create_dir_all(path.parent().unwrap()).unwrap();
 			fs::write(path, "untracked\n").unwrap();
 		}
-		let paths = vec!["build".to_owned(), "sub/gen.txt".to_owned()];
+		let paths: Vec<String> = paths.iter().map(|path| (*path).to_owned()).collect();
 
 		// `clean` opens a fresh gix handle, which reads the process's directory.
 		let restore = RestoreCurrentDir(std::env::current_dir().unwrap());
 		std::env::set_current_dir(temp.path().join(cwd)).unwrap();
-		repo
-			.clean(&CleanOptions { paths: paths.clone(), ..Default::default() })
-			.unwrap();
+		let result = repo.clean(&CleanOptions { paths: paths.clone(), ..Default::default() });
 		drop(restore);
 
 		let mut left = Vec::new();
@@ -4262,21 +4260,27 @@ mod tests {
 			.into_iter()
 			.filter(|file| !left.iter().any(|kept| kept == file))
 			.collect();
-		println!("clean with the process in {cwd:?}, paths {paths:?}");
+		println!("clean with the process in {cwd:?}, paths {paths:?}: {result:?}");
 		println!("  untracked before: {UNTRACKED:?}");
 		println!("  deleted: {deleted:?}");
 		println!("  every file left: {left:?}");
+		result.unwrap();
 		assert_eq!(deleted, ["build/out.txt", "sub/gen.txt"], "every file left: {left:?}");
 	}
 
 	#[test]
 	fn clean_paths_from_a_subdirectory_remove_only_the_named_paths() {
-		assert_clean_removes_only_the_named_paths("sub");
+		assert_clean_removes_only_the_named_paths("sub", &["build", "sub/gen.txt"]);
 	}
 
 	#[test]
 	fn clean_paths_from_the_repository_root_remove_only_the_named_paths() {
-		assert_clean_removes_only_the_named_paths(".");
+		assert_clean_removes_only_the_named_paths(".", &["build", "sub/gen.txt"]);
+	}
+
+	#[test]
+	fn clean_prefix_relative_paths_from_a_subdirectory_remove_only_the_named_paths() {
+		assert_clean_removes_only_the_named_paths("sub", &["../build", "gen.txt"]);
 	}
 
 	#[cfg(unix)]
