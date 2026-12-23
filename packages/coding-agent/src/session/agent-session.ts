@@ -9459,7 +9459,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#openRun(): void {
-		if (this.#runActive) return;
+		// Dispose abandons the open run for good: a turn it aborted settles afterwards and must not open another,
+		// which nothing would end.
+		if (this.#runActive || this.#isDisposed) return;
 		this.#runActive = true;
 		this.#runEnded = Promise.withResolvers<void>();
 		this.#emitRunState("running");

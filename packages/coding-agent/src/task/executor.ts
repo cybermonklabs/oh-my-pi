@@ -3313,7 +3313,8 @@ async function driveSessionToResult(
 		};
 		const settle = async (): Promise<void> => {
 			let asyncPendingNoticeSent = false;
-			while (!abortSignal.aborted) {
+			// A disposed session runs no further turn, and its run-end wait returns at once: nothing is left to drive.
+			while (!abortSignal.aborted && !session.isDisposed) {
 				if (!monitor.yieldCalled()) {
 					await runYieldLadder();
 					if (
