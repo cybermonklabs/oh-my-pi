@@ -158,6 +158,7 @@ import type { HeldChangeBase, LivePromptBuild, SessionEntry } from "./session-en
 import type { SessionManager } from "./session-manager";
 import {
 	type HeldSettingRecord,
+	journaledPromptDigestOf,
 	isHeldSettingRecords,
 	isListedSkill,
 	type StoredSystemPrompt,
@@ -611,6 +612,8 @@ const TOOL_DEFINITIONS_CUSTOM_TYPE = "tool-definitions";
 interface ModelCallDigests {
 	/** Digest of its base prompt ({@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE}). */
 	readonly prompt: string;
+	/** Base blocks from the call, kept only until its reply is journaled. */
+	promptBlocks?: readonly string[];
 	/** Digest of its tool definitions ({@link TOOL_DEFINITIONS_DIGEST_CUSTOM_TYPE}). */
 	readonly tools: string;
 	/** Request switches captured with this call, even if a later render produces the same prompt bytes. */
@@ -1911,6 +1914,9 @@ export class SessionTools {
 	readonly #replyCalls = new WeakMap<AgentMessage, ModelCallDigests>();
 	/** Newest {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
 	#recordedDigestScans = new WeakMap<readonly SessionEntry[], NewestRecordScan>();
+	#journaledPrompts:
+		| { entries: readonly SessionEntry[]; revision: number; scanned: number; digests: Set<string> }
+		| undefined;
 	/** Newest {@link TOOL_DEFINITIONS_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
 	#recordedToolsDigestScans = new WeakMap<readonly SessionEntry[], NewestRecordScan>();
 	/** {@link currentPromptDigest} for the base prompt array it hashed. */
@@ -4352,11 +4358,12 @@ export class SessionTools {
 		// What the previous request declared, while the conversation continues from it.
 		const previous = this.#sentDeclarations;
 		const continued = previous?.toolsDigest === this.#boundToolsDigest() ? previous : undefined;
-		const promptDigest = systemPromptDigest(this.baseOfSystemPrompt(prompt));
+		const base = this.baseOfSystemPrompt(prompt);
+		const promptDigest = systemPromptDigest(base);
 		const toolsDigest = this.#host.toolDefinitionsDigest();
 		const requestSwitches = this.#promptRequestSwitches;
 		this.#capturedCall = {
-			digests: { prompt: promptDigest, tools: toolsDigest, requestSwitches },
+			digests: { prompt: promptDigest, promptBlocks: base, tools: toolsDigest, requestSwitches },
 			activeTools: this.#host.agent.state.tools,
 			model: this.#host.model(),
 			dispatched: false,
@@ -4401,7 +4408,7 @@ export class SessionTools {
 		return () => {
 			this.#restoredTranscript = undefined;
 			this.#capturedCall = {
-				digests: { prompt: promptDigest, tools: toolsDigest, requestSwitches },
+				digests: { prompt: promptDigest, promptBlocks: base, tools: toolsDigest, requestSwitches },
 				recountTools: draft.recountTools,
 				dispatched: false,
 			};
@@ -4498,7 +4505,8 @@ export class SessionTools {
 			this.#storeSentToolDefinitions(reply, true);
 			return;
 		}
-		this.recordPromptDigest(call.prompt, call.requestSwitches);
+		this.recordPromptDigest(call.prompt, call.requestSwitches, call.promptBlocks);
+		call.promptBlocks = undefined;
 		const toolsChanged = call.tools !== this.recordedToolsDigest();
 		this.recordToolsDigest(call.tools);
 		this.#storeSentToolDefinitions(reply, toolsChanged);
@@ -4536,15 +4544,38 @@ export class SessionTools {
 	}
 
 	/**
-	 * Records `digest` on the current branch unless it is already the branch's
-	 * newest record, and stores the blocks it names (see {@link #storePromptBlocks}).
+	 * Records `digest` on the current branch unless it is already the branch's newest record.
+	 * Keeps replay records branch-local and shares the journaled blocks across all branches.
 	 */
-	recordPromptDigest(digest: string | undefined, requestSwitches?: CommittedPromptRequestSwitches): void {
+	recordPromptDigest(
+		digest: string | undefined,
+		requestSwitches?: CommittedPromptRequestSwitches,
+		blocks?: readonly string[],
+	): void {
 		if (digest === undefined) return;
 		if (digest !== this.recordedPromptDigest()) {
 			this.#host.sessionManager.appendCustomEntry(SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE, digest);
 		}
 		if (requestSwitches) this.#storePromptBlocks(digest, requestSwitches);
+		if (blocks) this.#journalPromptBlocks(digest, blocks);
+	}
+
+	#journalPromptBlocks(digest: string, blocks: readonly string[]): void {
+		const manager = this.#host.sessionManager;
+		const entries = manager.getEntriesView();
+		const revision = manager.bodyRevision;
+		let scan = this.#journaledPrompts;
+		if (scan?.entries !== entries || scan.revision !== revision) {
+			scan = { entries, revision, scanned: 0, digests: new Set() };
+			this.#journaledPrompts = scan;
+		}
+		for (; scan.scanned < entries.length; scan.scanned++) {
+			const saved = journaledPromptDigestOf(entries[scan.scanned]);
+			if (saved !== undefined) scan.digests.add(saved);
+		}
+		if (!scan.digests.has(digest)) {
+			manager.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, { digest, blocks, journalOnly: true });
+		}
 	}
 
 	/** Records `digest` on the current branch unless it is already the branch's newest tool-definitions record. */
@@ -5371,6 +5402,7 @@ export class SessionTools {
 	releaseRestoredTranscript(): void {
 		this.#restoredTranscript = undefined;
 		this.#recordedDigestScans = new WeakMap();
+		this.#journaledPrompts = undefined;
 		this.#recordedToolsDigestScans = new WeakMap();
 		this.#storedPromptScan = undefined;
 		this.#storedToolDefinitionsScans = new WeakMap();

@@ -7,7 +7,7 @@
  */
 import { isRecord, isStringList } from "@oh-my-pi/pi-utils";
 import { SYSTEM_PROMPT_CUSTOM_TYPE } from "./append-only-system-prompt";
-import { coldStoredPromptSummaryMark } from "./cold-message";
+import { coldJournaledPrompt, coldStoredPromptSummaryMark, type JournaledPromptMark } from "./cold-message";
 import type { SessionEntry } from "./session-entries";
 import type { CommittedPromptRequestSwitches } from "./session-tools";
 
@@ -94,6 +94,7 @@ export function storedPromptOfEntry(entry: SessionEntry): StoredSystemPrompt | u
 	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE || !isRecord(entry.data)) {
 		return undefined;
 	}
+	if (entry.data.journalOnly === true) return undefined;
 	const { digest, blocks, toolNames, skills, operatorDigest, operatorFrameDigest, settingsRead, requestSwitches } =
 		entry.data;
 	// The historical key is read only; new records and runtime state use command metadata.
@@ -158,4 +159,25 @@ export function storedPromptSummaryOf(entry: SessionEntry): StoredPromptSummary 
 	const mark = coldStoredPromptSummaryMark(entry);
 	if (mark !== undefined) return mark ?? undefined;
 	return summarizeStoredPrompt(entry) ?? undefined;
+}
+
+function hasPromptBlocks(data: unknown): data is { digest: string; blocks: string[] } {
+	return isRecord(data) && typeof data.digest === "string" && isStringList(data.blocks);
+}
+
+/** Compact cold mark for any system prompt entry, regardless of replay eligibility. */
+export function summarizeJournaledPrompt(data: unknown): JournaledPromptMark {
+	return {
+		digest: hasPromptBlocks(data) ? data.digest : undefined,
+		journalOnly: isRecord(data) && data.journalOnly === true,
+	};
+}
+
+/** Digest of an entry that stores blocks, whether or not they are eligible for replay. */
+export function journaledPromptDigestOf(entry: SessionEntry): string | undefined {
+	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE) return undefined;
+	const mark = coldJournaledPrompt(entry);
+	if (mark !== undefined) return mark.digest;
+	const data = entry.data;
+	return hasPromptBlocks(data) ? data.digest : undefined;
 }

@@ -30,6 +30,7 @@ import {
 	COLD_APPROVED_PLAN_FILE,
 	COLD_ENTRY_MARKS,
 	COLD_EVAL_CALL,
+	COLD_JOURNALED_PROMPT,
 	COLD_LIVE_VOICE_SCOPE,
 	COLD_OWNER,
 	COLD_ROLLOVER_REQUEST,
@@ -46,7 +47,7 @@ import { customMessageLiveVoiceScope, isRolloverRequestEntry } from "./session-c
 import type { FileEntry, SessionEntry } from "./session-entries";
 import { repairTruncatedSnapcompactFrames } from "./session-loader";
 import { entryRecordText, loadedEntryRecordText } from "./session-persistence";
-import { summarizeStoredPrompt } from "./stored-system-prompt";
+import { summarizeJournaledPrompt, summarizeStoredPrompt } from "./stored-system-prompt";
 
 /**
  * A string value of a cold entry stays in memory up to this many UTF-16 units:
@@ -535,6 +536,7 @@ export function convertToColdEntry(
 		setHiddenSlot(entry, COLD_EVAL_CALL, isEvalActivityEntry(entry));
 	} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE) {
 		setHiddenSlot(entry, COLD_STORED_PROMPT_SUMMARY, summarizeStoredPrompt(entry));
+		setHiddenSlot(entry, COLD_JOURNALED_PROMPT, summarizeJournaledPrompt(entry.data));
 	}
 	setRecordSlots(entry, record);
 	for (const key of entryKeys) Object.defineProperty(entry, key, entryFieldAccessor(key));

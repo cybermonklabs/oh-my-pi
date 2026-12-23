@@ -7,6 +7,7 @@ import {
 	approvedPlanFileOf,
 	coldApprovedPlanFileMark,
 	coldEvalCallMark,
+	coldJournaledPrompt,
 	coldLiveVoiceScopeMark,
 	coldRolloverRequestMark,
 	coldStoredPromptSummaryMark,
@@ -20,7 +21,11 @@ import type {
 	SessionEntry,
 	SessionMessageEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { storedPromptOfEntry, storedPromptSummaryOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
+import {
+	journaledPromptDigestOf,
+	storedPromptOfEntry,
+	storedPromptSummaryOf,
+} from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const BODY = "x".repeat(4096);
@@ -182,6 +187,28 @@ describe("cold-entry marks across copying and hydration", () => {
 					}
 				}
 			}
+		} finally {
+			store.close();
+		}
+	});
+
+	it("recognizes a cold journal-only prompt without reading it or treating it as a replay record", () => {
+		using dir = TempDir.createSync("@omp-cold-journal-prompt-");
+		const store = ColdEntryStore.open(new BlobStore(dir.join("blobs")));
+		try {
+			const entry: CustomEntry = {
+				...fields("journal-prompt"),
+				type: "custom",
+				customType: SYSTEM_PROMPT_CUSTOM_TYPE,
+				data: { digest: "d1", blocks: [BODY], journalOnly: true },
+			};
+			expect(convertToColdEntry(entry, () => store, { imagesExternalized: true })).toBe(true);
+			const before = store.materializations;
+			const copy = copyColdEntry(entry);
+			expect(journaledPromptDigestOf(copy)).toBe("d1");
+			expect(coldJournaledPrompt(copy)?.journalOnly).toBe(true);
+			expect(storedPromptSummaryOf(copy)).toBeUndefined();
+			expect(store.materializations).toBe(before);
 		} finally {
 			store.close();
 		}

@@ -3,6 +3,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { isRecord, isStringList, prompt } from "@oh-my-pi/pi-utils";
 import promptChangeTemplate from "../prompts/system/system-prompt-change.md" with { type: "text" };
 import { MARKER_PREFIX } from "../secrets/session-store-matcher";
+import { coldJournaledPrompt } from "./cold-message";
 import { type CustomMessage, SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE } from "./messages";
 import {
 	diffPromptSections,
@@ -97,8 +98,11 @@ export class AppendOnlySystemPrompt {
 				scan.leading.clear();
 				scan.legacy.clear();
 				scan.legacyDigest = undefined;
-			} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE && isRecord(entry.data)) {
-				const { modelKey, blocks, digest } = entry.data;
+			} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE) {
+				if (coldJournaledPrompt(entry)?.journalOnly) continue;
+				const data = entry.data;
+				if (!isRecord(data) || data.journalOnly === true) continue;
+				const { modelKey, blocks, digest } = data;
 				if (typeof digest !== "string" || !isStringList(blocks)) continue;
 				// A masked record no longer hashes to the live prompt's digest. Replay its stored blocks.
 				if (systemPromptDigest(blocks) !== digest && !blocks.some(block => block.includes(MARKER_PREFIX))) continue;

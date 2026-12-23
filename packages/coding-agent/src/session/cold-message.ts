@@ -157,16 +157,29 @@ export function isEvalActivityEntry(entry: SessionMessageEntry): boolean {
  * store.
  */
 export const COLD_STORED_PROMPT_SUMMARY = Symbol("omp.coldStoredPromptSummary");
+export const COLD_JOURNALED_PROMPT = Symbol("omp.coldJournaledPrompt");
+
+export interface JournaledPromptMark {
+	digest: string | undefined;
+	journalOnly: boolean;
+}
 
 /** The hidden slot of a cold `system-prompt` custom entry. */
 export interface ColdStoredPromptSlots {
 	[COLD_STORED_PROMPT_SUMMARY]?: StoredPromptSummary | null;
+	[COLD_JOURNALED_PROMPT]?: JournaledPromptMark;
 }
 
 /** {@link COLD_STORED_PROMPT_SUMMARY} of `entry`; undefined unless it is a cold `system-prompt` custom entry. */
 export function coldStoredPromptSummaryMark(entry: object): StoredPromptSummary | null | undefined {
 	const slots: ColdStoredPromptSlots = entry;
 	return slots[COLD_STORED_PROMPT_SUMMARY];
+}
+
+/** The saved prompt's digest and purpose without reading its blocks. */
+export function coldJournaledPrompt(entry: object): JournaledPromptMark | undefined {
+	const slots: ColdStoredPromptSlots = entry;
+	return slots[COLD_JOURNALED_PROMPT];
 }
 
 /** The hidden slots of every mark a cold entry can carry ({@link COLD_ENTRY_MARKS}). */
@@ -186,4 +199,5 @@ export const COLD_ENTRY_MARKS: readonly (keyof ColdEntryMarkSlots)[] = [
 	COLD_APPROVED_PLAN_FILE,
 	COLD_EVAL_CALL,
 	COLD_STORED_PROMPT_SUMMARY,
+	COLD_JOURNALED_PROMPT,
 ];

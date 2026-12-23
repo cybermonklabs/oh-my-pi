@@ -401,6 +401,29 @@ describe("SessionStoreMask matching", () => {
 	});
 });
 
+it("applies the ordinary journal mask to journal-only prompt blocks", async () => {
+	const { manager, errors } = await sessionMaskedBy(maskerFor({ SERVICE_API_KEY: ENV_VALUE }));
+	try {
+		manager.appendCustomEntry("system-prompt", {
+			digest: "d1",
+			blocks: [`Use ${ENV_VALUE}`, "Keep α"],
+			journalOnly: true,
+		});
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected a session file");
+		const journal = await Bun.file(file).text();
+		expect(journal.includes(ENV_VALUE)).toBe(false);
+		const entry = Bun.JSONL.parse(journal).find(row => isRecord(row) && row.customType === "system-prompt");
+		expect(entry).toMatchObject({
+			data: { digest: "d1", blocks: [`Use ${ENV_MARKER}`, "Keep α"], journalOnly: true },
+		});
+		expect(errors).toEqual([]);
+	} finally {
+		await manager.close();
+	}
+});
+
 describe("K22: a held value set past the pattern size the engine accepts", () => {
 	/**
 	 * Whether `text` becomes `expected` when `masker` masks it and when a session write under file
