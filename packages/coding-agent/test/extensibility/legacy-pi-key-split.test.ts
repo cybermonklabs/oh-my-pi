@@ -323,6 +323,51 @@ describe.skipIf(process.platform === "win32")("a graph file whose real path hold
 		expect(evaluations("recorded-key.f"), "the unmade rank evaluates f.cjs no more").toEqual([realF]);
 	});
 
+	it("gives a require() and an import() of a load's key from a graph file's plain-path record the load's one record of a file under a ? directory that no request reached yet, not the file at the key's first-? cut", async () => {
+		const root = await writeTree(
+			{
+				"package.json": PACKAGE_JSON,
+				q: 'module.exports = { marker: "first-?-cut" };',
+				"q?x/f.cjs": [
+					logEvaluation("plain-referrer.f", "__filename"),
+					'module.exports = { marker: "f.cjs", obj: {} };',
+				].join("\n"),
+				"ext/e.ts": [
+					"export const imp = specifier => import(specifier);",
+					"export const req = specifier => require(specifier);",
+				].join("\n"),
+				"ext/index.ts": [
+					'import "./e.ts";',
+					'export const lazy = () => import("../lnk/f.cjs");',
+					"export const url = import.meta.url;",
+					ENTRY_DEFAULT_EXPORT,
+				].join("\n"),
+			},
+			{ lnk: "q?x" },
+		);
+		// Host code's own record of e.ts, at its plain path, made before a load holds the file.
+		const e: unknown = await import(path.join(root, "ext/e.ts"));
+		assert(isRecord(e));
+		const mod = await load(path.join(root, "ext/index.ts"));
+		const realF = path.join(root, "q?x/f.cjs");
+		const key = `${realF}?mtime=${rankOf(mod.url)}`;
+		const required = call(e, "req", key);
+		const imported = await call(e, "imp", key);
+		assert(isRecord(imported));
+		const lazy = await call(mod, "lazy");
+		assert(isRecord(lazy));
+		const own = lazy.default;
+		assert(isRecord(own) && isRecord(required) && isRecord(imported.default));
+		expect(
+			{ required: markerOf(required), imported: markerOf(imported.default) },
+			"e.ts's reaches of the key give f.cjs, not q at the key's first-? cut",
+		).toEqual({ required: "f.cjs", imported: "f.cjs" });
+		// Each evaluation of f.cjs makes its own `obj`: a reach that holds the load's `obj` holds the load's record.
+		expect(required.obj, "e.ts's require() of the key gives the load's record").toBe(own.obj);
+		expect(imported.default, "e.ts's import() of the key gives the load's record").toBe(own);
+		expect(evaluations("plain-referrer.f"), "one evaluation of f.cjs").toEqual([realF]);
+	});
+
 	it("shows a user onResolve hook the importer's real path on Bun's own resolve call for an import from it, as its twin under a ?-free directory shows its own", async () => {
 		const outcomes: Record<string, unknown> = {};
 		for (const dirName of ["q?x", "qx"]) {
