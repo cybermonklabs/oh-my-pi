@@ -13,6 +13,7 @@ import { validateAnalysis } from "../../../commit/analysis/validation";
 import type { CommitType, ConventionalAnalysis, ConventionalDetail } from "../../../commit/types";
 import { normalizeDetails } from "../../../commit/utils";
 import type { CustomTool } from "../../../extensibility/custom-tools/types";
+import { REPOSITORY_PATHSPEC } from "../../../utils/git-pathspec";
 import { commitTypeSchema, detailSchema } from "./schemas.js";
 
 const proposeCommitSchema = type({
@@ -57,8 +58,9 @@ export function createProposeCommitTool(cwd: string, state: CommitAgentState): C
 
 			const summaryValidation = validateSummaryRules(summary);
 			const analysisValidation = validateAnalysis(analysis);
-			const stagedFiles = state.overview?.files ?? (await repo.changedFiles({ cached: true }));
-			const diffText = state.diffText ?? (await repo.diffText({ cached: true }));
+			const stagedFiles =
+				state.overview?.files ?? (await repo.changedFiles({ cached: true, files: REPOSITORY_PATHSPEC }));
+			const diffText = state.diffText ?? (await repo.diffText({ cached: true, files: REPOSITORY_PATHSPEC }));
 			const typeValidation = validateTypeConsistency(params.type, stagedFiles, {
 				diffText,
 				summary,
