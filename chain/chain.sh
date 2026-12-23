@@ -263,16 +263,16 @@ do_build() {
 	receipt=$root/build-receipt.json
 	fresh "$receipt" || { fail "the build wrote no build-receipt.json (exit $code, $out/logs/$label.log)"; return; }
 	cp -- "$receipt" "$stepdir/build-receipt.json"
-	summary="receipt=$(jq -c '{control, failure, records, manifestDigest, work: .work.sha256,
+	summary="receipt=$(jq -c '{control, writersGate, failure, records, readLimitDrops, manifestDigest, work: .work.sha256,
 		trees: (.trees | map_values({commit, clean, control: (.control | if . then {name, patch, base} else null end)}))}' "$receipt")"
 	if [ "$expect" = left-out ]; then
-		jq -e --arg c "$control" --arg f "$fork_commit" --arg l "$legion_commit" '.control == $c
+		jq -e --arg c "$control" --arg f "$fork_commit" --arg l "$legion_commit" '.control == $c and .writersGate == "skipped"
 			and .failure == "record-left-out-states" and .manifestDigest == null and .records != null
 			and .records.firstLeftOut == .records.compactions and (.records.leftOut | keys) == ["states"]
 			and .trees.fork.clean and .trees.fork.control.name == $c and .trees.fork.control.patch == "verified"
 			and .trees.fork.control.base == $f
 			and .trees.legion.commit == $l and .trees.legion.clean and .trees.legion.control == null' "$receipt" >/dev/null ||
-			fail "the control build did not stop at its first left-out record for states alone, on its verified commit (control-evidence.ts:191-198)"
+			fail "the control build did not skip the writers gate and stop at its first left-out record for states alone, on its verified commit (control-evidence.ts forkControlVerdict)"
 		[ "$code" -ne 0 ] || fail "the control build finished; it must stop at its first left-out record"
 		return
 	fi
@@ -280,8 +280,9 @@ do_build() {
 	fresh "$manifest" || { fail "the build wrote no manifest"; return; }
 	digest=$(sha256sum <"$manifest" | cut -d ' ' -f 1)
 	jq -e --arg c "$control" --arg e "$expect" --arg m "$digest" --arg f "$fork_commit" --arg l "$legion_commit" '
-		.failure == null and .manifestDigest == $m
-		and .records.records == .records.compactions and (.records.leftOut | length) == 0
+		.failure == null and .manifestDigest == $m and .writersGate == "passed"
+		and .records.records == .records.compactions and .records.idsDropped == 0 and (.records.leftOut | length) == 0
+		and .records.unmarked == [] and .readLimitDrops == []
 		and .trees.fork.commit == $f and .trees.fork.clean and .trees.fork.control == null and .trees.legion.clean
 		and (if $e == "head" then .control == "" and .trees.legion.commit == $l and .trees.legion.control == null
 			else .control == $c and .trees.legion.control.name == $c and .trees.legion.control.patch == "verified"
@@ -381,7 +382,7 @@ do_evidence() {
 		--receipt "$out/steps/s5-build-head/build-receipt.json" --receipt "$out/steps/s1-build-head/build-receipt.json"
 	code=$?
 	[ "$dry" = 1 ] && return
-	summary="verdict=$(jq -c '{name, predicted, predictedCount, consequent,
+	summary="verdict=$(jq -c '{name, predicted, predictedCount, consequent, firstIdsDropped, firstReadLimitDropped,
 		other: [.other[] | "\(.code)\(.path // "")"], counted}' "$stepdir/verdict.json" 2>/dev/null)"
 	jq -e '.name == "memory-transcript-17195b0b" and .predictedCount == 2 and .other == [] and .counted == true' \
 		"$stepdir/verdict.json" >/dev/null 2>&1 || fail "the fork-commit control did not count over both sessions' builds"

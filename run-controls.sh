@@ -8,8 +8,11 @@
 #
 # A manifest line is tab-separated: row, patch file (absolute), test file
 # (relative to packages/coding-agent), the test name pattern (one bun -t
-# pattern, matched as bun matches it), and "pg" when the test needs
-# PostgreSQL. Lines starting with # are skipped.
+# pattern, matched as bun matches it), and flags: "pg" when the test needs
+# PostgreSQL, "plugins" when it needs the Legion plugin tree loaded
+# (OMP_TEST_RESUME_EXTENSIONS and its partners, from $LEGION_PLUGIN_ROOT,
+# default the 4c4d7e15 replay tree), comma-separated. Lines starting with #
+# are skipped.
 #
 # A control counts only as "fails": the patch applied, the named test ran, at
 # least one test failed and the file loaded. "PASSED" means the test still
@@ -31,7 +34,9 @@ if [ -n "$(git -C "$wt" status --porcelain --untracked-files=no)" ]; then
 	exit 2
 fi
 tab=$(printf '\t')
-while IFS="$tab" read -r row patch file pattern pg; do
+plugin_root=${LEGION_PLUGIN_ROOT:-/legion/scratch/tmp/legion-replay-4c4d7e15}
+# Tabs are IFS whitespace, so an empty field collapses: the flags share one field.
+while IFS="$tab" read -r row patch file pattern flags; do
 	case "$row" in '' | '#'*) continue ;; esac
 	if [ $# -gt 0 ]; then
 		wanted=no
@@ -46,11 +51,14 @@ while IFS="$tab" read -r row patch file pattern pg; do
 	fi
 	git -C "$wt" apply "$patch" </dev/null || exit 2
 	start=$(date -u +%FT%TZ)
-	if [ "${pg:-}" = pg ]; then
-		(cd "$pkg" && OMP_TEST_SQL_POSTGRES_URL=${LEGION_TEST_PG_DSN:-} flock "$lock" sh -c 'ulimit -v 6291456; exec bun test "$1" -t "$2"' sh "$file" "$pattern") </dev/null >"$log" 2>&1
-	else
-		(cd "$pkg" && flock "$lock" sh -c 'ulimit -v 6291456; exec bun test "$1" -t "$2"' sh "$file" "$pattern") </dev/null >"$log" 2>&1
-	fi
+	# A row's environment, as words for env: the paths in it hold no spaces. The positional parameters are the row filter.
+	envs=
+	case ",$flags," in *,pg,*) envs="OMP_TEST_SQL_POSTGRES_URL=${LEGION_TEST_PG_DSN:-}" ;; esac
+	case ",$flags," in *,plugins,*)
+		envs="$envs OMP_TEST_RESUME_EXTENSIONS=$plugin_root/packages/pi-envoy/extensions/envoy.ts:$plugin_root/packages/pi-legion/extensions/legion.ts OMP_TEST_REPLAY_LEGION_ROOT=$plugin_root OMP_TEST_NATS_SERVER=/legion/scratch/tmp/replay-stack-bin/natsd OMP_TEST_STORE_MASK_REQUIRE_PLUGIN_REDUCERS=1" ;;
+	esac
+	# shellcheck disable=SC2086
+	(cd "$pkg" && env $envs flock "$lock" sh -c 'ulimit -v 6291456; exec bun test "$1" -t "$2"' sh "$file" "$pattern") </dev/null >"$log" 2>&1
 	code=$?
 	git -C "$wt" apply -R "$patch" </dev/null || { echo "refused: could not take $patch back off" >&2; exit 2; }
 	pass=$(sed -n 's/^ *\([0-9][0-9]*\) pass$/\1/p' "$log" | tail -n 1)
