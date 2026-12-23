@@ -17,6 +17,7 @@ const CAPABILITIES = [
 	"plain-record",
 	"key-split",
 	"mixed-form",
+	"commonjs-answer",
 ];
 
 interface Outcome {

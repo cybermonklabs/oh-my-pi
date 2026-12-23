@@ -19,6 +19,7 @@ declare module "bun:loader" {
 		| "plain-record"
 		| "key-split"
 		| "mixed-form"
+		| "commonjs-answer"
 	)[];
 
 	/**
@@ -50,6 +51,27 @@ declare module "bun:loader" {
 
 	/** Bun's settled `onLoad` answer shapes: text with any loader Bun's load takes, or `exports` with loader `object`. */
 	export type Contents = OnLoadResultSourceCode | OnLoadResultObject;
+
+	/**
+	 * What {@link LoadTable.load} may answer: Bun's own settled `onLoad` answer shapes ({@link Contents}), or, for a key
+	 * whose CommonJS body the loader has already run, `{ loader: "commonjs", exports, namespace }`. The key's record then
+	 * becomes a CommonJS record whose `module.exports` is `exports`, any value, and whose body Bun does not run: a
+	 * `require` of the key gets `exports`. With `namespace`, an import gets an ES namespace of exactly the own enumerable
+	 * string names of `namespace`, whose names and values Bun both reads when it makes the module record, as an `object`
+	 * answer's `exports` gives them. Bun reads `namespace` once, when it makes an import's record, and never when `load`
+	 * answers or at a `require`, so a names object may derive its names on that first read. With no `namespace`, or
+	 * `undefined`, an import gets the namespace that Bun's own import of a CommonJS file gives for that `module.exports`:
+	 * `default` is `exports`, with the names Bun derives from it. Handed names hold until Bun's own handling replaces the
+	 * record's `module.exports`, as `mock.module()` does, or runs a body in it; an import made after that gets the names
+	 * Bun derives from `module.exports`. The record is the key's one record, whichever request comes first: a Bun module
+	 * object that `require.cache[key]` already holds, one that user code put there or one that a `require` in progress
+	 * placed, takes the answer, and `exports` becomes its `module.exports`, as an assignment to `module.exports` does; any
+	 * other value there, or none, gets a new module of the key in its place, as Bun's own import of a CommonJS file puts
+	 * one there. Only `load` may answer the commonjs shape: an answer of it from a user `onLoad` hook or from the plain
+	 * table's `load` is refused as Bun refuses a loader it does not know. A `namespace` that is neither an object nor
+	 * `undefined` is refused with a TypeError, and nothing is loaded.
+	 */
+	export type TableAnswer = Contents | { loader: "commonjs"; exports: unknown; namespace?: Record<string, unknown> };
 
 	/**
 	 * Where an import from a module of a load goes: a key of that load, the load's own `node:module` record, or the
@@ -100,7 +122,7 @@ declare module "bun:loader" {
 		 * unchanged (`user`; null when none matched). Null reads the key's plain path. `text` is the number Bun gives the
 		 * text this call settles, counted from 1 per key.
 		 */
-		load(key: string, user: Contents | null, text: number): Contents | null;
+		load(key: string, user: Contents | null, text: number): TableAnswer | null;
 		/** The `require` of the module that runs under `key`. */
 		require(key: string): NodeJS.Require;
 		/** Bun is about to compile `source` under `key`, numbered `text` as `load` numbers texts. */

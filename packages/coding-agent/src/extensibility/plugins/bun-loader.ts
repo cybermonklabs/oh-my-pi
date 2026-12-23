@@ -7,7 +7,7 @@
  */
 import type * as BunLoader from "bun:loader";
 
-export type { Contents, ImportSite, LoadTable, Resolved, ResolveMode } from "bun:loader";
+export type { Contents, ImportSite, LoadTable, Resolved, ResolveMode, TableAnswer } from "bun:loader";
 
 /** Every capability of `bun:loader` that the extension loader needs. */
 const REQUIRED_CAPABILITIES = [
@@ -22,6 +22,7 @@ const REQUIRED_CAPABILITIES = [
 	"plain-record",
 	"key-split",
 	"mixed-form",
+	"commonjs-answer",
 ] as const;
 
 // Official Bun's bundler refuses a literal specifier of a builtin it does not have, so a bundle built by official Bun

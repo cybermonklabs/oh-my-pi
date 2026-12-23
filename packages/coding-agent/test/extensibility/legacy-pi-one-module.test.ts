@@ -2373,14 +2373,14 @@ function splitKindFiles(
 /**
  * The record of shared.js ({@link splitKindFiles}) behind a module that a
  * reach got: the `module.exports` of a CommonJS context, which the namespace
- * of its object module holds as its default; else the module itself, the
+ * that an import of its record gets holds as its default; else the module itself, the
  * namespace of an ES record, which a `require` of that record gives too.
  */
 function sharedRecord(got: unknown): unknown {
 	return isRecord(got) && "default" in got ? got.default : got;
 }
 
-/** The kind of record behind a module that a reach got: a CommonJS object module holds the context's module.exports as its default ({@link sharedRecord}). */
+/** The kind of record behind a module that a reach got: the namespace that an import of a CommonJS record gets holds the context's module.exports as its default ({@link sharedRecord}). */
 function recordKind(got: Record<string, unknown>): string {
 	return "default" in got ? "a CommonJS context's record" : "an ES record";
 }
@@ -7736,8 +7736,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// under two keys cannot be told apart by object. The check that host
 		// code's import() under the tag gets host code's one record compares its
 		// kind with that of host code's import() of the plain path, as a require
-		// gets a CommonJS context's module.exports itself and an import() its
-		// object module, and compares the object where the record is a CommonJS
+		// gets a CommonJS context's module.exports itself and an import() the
+		// namespace of its record, and compares the object where the record is a CommonJS
 		// context's: one ES and one CommonJS evaluation of the file are all that
 		// there may be, and that import() may evaluate nothing.
 		// Upstream reference: 2d2c3e339550. Both walk orders must preserve each
@@ -8362,7 +8362,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// cjs-reach-user.ts's reload: false walk, which classes shared.js as
 		// CommonJS, host code requires and imports the plain path and gets the
 		// record of that load: its require gets the string itself, and its
-		// import() the CommonJS object module whose namespace holds the string as
+		// import() the namespace of that CommonJS record, which holds the string as
 		// its default; then esm-own-user.ts's reload: false walk, which classes the
 		// file as an ES module, is the first to count it as the extension's own,
 		// and host code requires and imports the plain path again. A primitive
@@ -8419,7 +8419,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			const esm = await walk("esm-own-user.ts");
 
 			const all = evaluations("I112").slice(start);
-			// What host code's import() got of shared.js: the CommonJS module.exports, which the namespace of its object module holds as its default, or nothing, for an ES record.
+			// What host code's import() got of shared.js: the CommonJS module.exports, which the namespace of its record holds as its default, or nothing, for an ES record.
 			const importedValue = (got: Record<string, unknown>) =>
 				"default" in got ? JSON.stringify(got.default) : "an ES record, which has no default export";
 			const hostReaches = [
@@ -8862,7 +8862,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			const versionOf = (entry: string) => (entry.startsWith("v2 ") ? "v2" : "v1");
 			// The object behind a module of shared.js that a reach got: the edited version's own obj export, else its record (sharedRecord).
 			const objectOf = (got: unknown) => (isRecord(got) && got.version === "v2" ? got.obj : sharedRecord(got));
-			// The kind of record behind a module that a reach got: an ES record's namespace has no default export; a CommonJS context's module.exports comes as it is from a require, and as the default of its object module's namespace from an import (sharedRecord).
+			// The kind of record behind a module that a reach got: an ES record's namespace has no default export; a CommonJS context's module.exports comes as it is from a require, and as the default of its record's namespace from an import (sharedRecord).
 			const recordKind = (got: unknown) =>
 				Object.prototype.toString.call(got) === "[object Module]" && isRecord(got) && !("default" in got)
 					? "an ES record"
@@ -9113,11 +9113,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// module over the one module.exports of the untagged CommonJS context;
 		// then esm-own-user.ts's reload: false walk, which classes shared.js as
 		// an ES module, is the first to count it as the extension's own, and
-		// host code requires and imports shared.js's plain path again. The loader
-		// records every file whose module.exports its hook served by that object
-		// (servedCommonJsExports), shared.js and alias.cjs for this one, so that
-		// walk takes host code's record of shared.js for a CommonJS one
-		// (isCommonJsPlainPathRecord) and keeps it.
+		// host code requires and imports shared.js's plain path again. That walk
+		// takes host code's record of shared.js, a CommonJS record
+		// (isCommonJsPlainPathRecord), and keeps it.
 		// Upstream reference: 2d2c3e339550. Requiring an alias with the same
 		// module.exports must not cause another evaluation of the original file.
 		it("keeps host code's CommonJS record of the file's plain path, and evaluates nothing for host code, after host code required another CommonJS file whose module.exports is the file's, when a later reload: false load's walk first counts the file as the extension's own", async () => {
