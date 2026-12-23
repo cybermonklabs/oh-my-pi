@@ -4202,6 +4202,76 @@ mod tests {
 		assert!(!temp.path().join("untracked.txt").exists(), "`.` selects everything like git");
 	}
 
+	/// Runs `clean` with repository-relative `paths`, as the git TUI passes
+	/// them, with the process in `cwd` below the repository root, and checks
+	/// that it removes the named paths and no other untracked file.
+	fn assert_clean_removes_only_the_named_paths(cwd: &str) {
+		fn files_under(root: &Path, dir: &Path, out: &mut Vec<String>) {
+			for entry in fs::read_dir(dir).unwrap() {
+				let path = entry.unwrap().path();
+				if path.file_name().is_some_and(|name| name == ".git") {
+					continue;
+				}
+				if path.is_dir() {
+					files_under(root, &path, out);
+				} else {
+					let relative = path.strip_prefix(root).unwrap();
+					out.push(relative.to_string_lossy().replace('\\', "/"));
+				}
+			}
+		}
+		const UNTRACKED: [&str; 6] = [
+			"build/out.txt",
+			"notes.txt",
+			"other/keep.txt",
+			"sub/build/out.txt",
+			"sub/gen.txt",
+			"sub/scratch.txt",
+		];
+
+		let (temp, repo) = fixture();
+		fs::create_dir(temp.path().join("sub")).unwrap();
+		fs::write(temp.path().join("sub/tracked.txt"), "tracked\n").unwrap();
+		git(temp.path(), &["add", "sub/tracked.txt"]);
+		git(temp.path(), &["commit", "-qm", "sub"]);
+		for file in UNTRACKED {
+			let path = temp.path().join(file);
+			fs::create_dir_all(path.parent().unwrap()).unwrap();
+			fs::write(path, "untracked\n").unwrap();
+		}
+		let paths = vec!["build".to_owned(), "sub/gen.txt".to_owned()];
+
+		// `clean` opens a fresh gix handle, which reads the process's directory.
+		let in_dir = crate::git::enter_process_dir(&temp.path().join(cwd));
+		repo
+			.clean(&CleanOptions { paths: paths.clone(), ..Default::default() })
+			.unwrap();
+		drop(in_dir);
+
+		let mut left = Vec::new();
+		files_under(temp.path(), temp.path(), &mut left);
+		left.sort();
+		let deleted: Vec<&str> = UNTRACKED
+			.into_iter()
+			.filter(|file| !left.iter().any(|kept| kept == file))
+			.collect();
+		println!("clean with the process in {cwd:?}, paths {paths:?}");
+		println!("  untracked before: {UNTRACKED:?}");
+		println!("  deleted: {deleted:?}");
+		println!("  every file left: {left:?}");
+		assert_eq!(deleted, ["build/out.txt", "sub/gen.txt"], "every file left: {left:?}");
+	}
+
+	#[test]
+	fn clean_paths_from_a_subdirectory_remove_only_the_named_paths() {
+		assert_clean_removes_only_the_named_paths("sub");
+	}
+
+	#[test]
+	fn clean_paths_from_the_repository_root_remove_only_the_named_paths() {
+		assert_clean_removes_only_the_named_paths(".");
+	}
+
 	#[cfg(unix)]
 	#[test]
 	fn detach_git_dir_does_not_mutate_when_index_snapshot_fails() {

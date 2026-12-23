@@ -167,6 +167,31 @@ pub(crate) fn pin_index_mtime(repo: &GitRepo) {
 		.set_modified(pinned)
 		.expect("pin index mtime");
 }
+/// Keeps the process in a directory until dropped, then moves it back. gix
+/// reads the process's directory when a repository opens, so tests that share
+/// a process take turns here and none reads another test's directory.
+#[cfg(test)]
+pub(crate) struct ProcessDirGuard {
+	previous: PathBuf,
+	_turn:    std::sync::MutexGuard<'static, ()>,
+}
+#[cfg(test)]
+impl Drop for ProcessDirGuard {
+	fn drop(&mut self) {
+		let _ = std::env::set_current_dir(&self.previous);
+	}
+}
+/// Moves the process into `dir` for the life of the returned guard.
+#[cfg(test)]
+pub(crate) fn enter_process_dir(dir: &Path) -> ProcessDirGuard {
+	static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+	let turn = TURN
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner);
+	let previous = std::env::current_dir().expect("current directory");
+	std::env::set_current_dir(dir).expect("enter directory");
+	ProcessDirGuard { previous, _turn: turn }
+}
 /// Discover repository metadata for `dir` without opening gitoxide.
 ///
 /// The walk goes up `dir`'s real path, as git does: a shell reports the

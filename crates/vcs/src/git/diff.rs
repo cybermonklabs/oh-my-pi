@@ -2225,13 +2225,6 @@ mod tests {
 
 	#[test]
 	fn path_filters_are_repository_relative_from_a_subdirectory() {
-		struct RestoreCurrentDir(std::path::PathBuf);
-		impl Drop for RestoreCurrentDir {
-			fn drop(&mut self) {
-				let _ = std::env::set_current_dir(&self.0);
-			}
-		}
-
 		let dir = fixture();
 		let root = dir.path();
 		fs::create_dir(root.join("sub")).expect("create subdirectory");
@@ -2254,8 +2247,7 @@ mod tests {
 
 		// gix resolves pathspecs against the process's directory, which it reads
 		// when the repository handle opens.
-		let _restore = RestoreCurrentDir(std::env::current_dir().expect("current directory"));
-		std::env::set_current_dir(root.join("sub")).expect("enter subdirectory");
+		let _in_sub = crate::git::enter_process_dir(&root.join("sub"));
 		let repo = GitRepo::discover(root)
 			.expect("discover")
 			.expect("repository");

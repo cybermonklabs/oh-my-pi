@@ -2279,6 +2279,28 @@ mod tests {
 		Ok(())
 	}
 
+	#[test]
+	fn ls_files_at_paths_reads_paths_from_the_repository_root_in_a_subdirectory() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		fs::create_dir_all(root.join("sub/build"))?;
+		fs::create_dir(root.join("build"))?;
+		commit(root, "sub/tracked.txt", "tracked\n", "sub")?;
+		for file in
+			["build/out.txt", "notes.txt", "sub/build/out.txt", "sub/gen.txt", "sub/scratch.txt"]
+		{
+			fs::write(root.join(file), "untracked\n")?;
+		}
+		let paths = BTreeSet::from(["build".to_owned(), "sub/gen.txt".to_owned()]);
+
+		// gix reads the process's directory when the repository handle opens.
+		let _in_sub = crate::git::enter_process_dir(&root.join("sub"));
+		// A one-byte cap cuts git's listing short; the in-process walk answers.
+		let listed = with_capture_limit(1, || repo.ls_files_at_paths(true, true, &paths))?;
+		assert_eq!(listed, ["build/out.txt", "sub/gen.txt"]);
+		Ok(())
+	}
+
 	/// Initialize a reftable repository, or report that this git cannot.
 	///
 	/// `--ref-format` arrived in git 2.45. There is no way to fake the fixture
