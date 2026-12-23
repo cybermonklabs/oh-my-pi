@@ -18,6 +18,7 @@ const CAPABILITIES = [
 	"key-split",
 	"mixed-form",
 	"commonjs-answer",
+	"own-hooks",
 ];
 
 interface Outcome {

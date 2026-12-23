@@ -37,6 +37,7 @@ import {
 	type ImportSite,
 	type LoadTable,
 	nativeOnlyResolveHook,
+	ownHook,
 	type Resolved,
 	type ResolveMode,
 	type TableAnswer,
@@ -8083,44 +8084,58 @@ function installShimAsOwner(): void {
 				{ filter: TYPEBOX_SPECIFIER_FILTER, namespace: "file" },
 				nativeOnlyResolveHook(resolveTypeBoxSpecifier),
 			);
-			build.onResolve({ filter: /^omp-legacy-pi-bundled:.+$/, namespace: "file" }, args =>
-				resolveBundledVirtualSpecifier(args.path),
+			// The rest are the loader's own hooks, so that holding them leaves the
+			// module type of host code's imports as it is without the loader.
+			build.onResolve(
+				{ filter: /^omp-legacy-pi-bundled:.+$/, namespace: "file" },
+				ownHook(args => resolveBundledVirtualSpecifier(args.path)),
 			);
-			build.onResolve({ filter: /^omp-legacy-pi-host:.+$/, namespace: "file" }, args =>
-				resolveBundledVirtualSpecifier(args.path, BUNDLED_HOST_NAMESPACE),
+			build.onResolve(
+				{ filter: /^omp-legacy-pi-host:.+$/, namespace: "file" },
+				ownHook(args => resolveBundledVirtualSpecifier(args.path, BUNDLED_HOST_NAMESPACE)),
 			);
-			build.onResolve({ filter: /.*/, namespace: BUNDLED_VIRTUAL_NAMESPACE }, args =>
-				resolveBundledVirtualSpecifier(
-					args.path,
-					args.path.startsWith(BUNDLED_HOST_SCHEME) ? BUNDLED_HOST_NAMESPACE : BUNDLED_VIRTUAL_NAMESPACE,
+			build.onResolve(
+				{ filter: /.*/, namespace: BUNDLED_VIRTUAL_NAMESPACE },
+				ownHook(args =>
+					resolveBundledVirtualSpecifier(
+						args.path,
+						args.path.startsWith(BUNDLED_HOST_SCHEME) ? BUNDLED_HOST_NAMESPACE : BUNDLED_VIRTUAL_NAMESPACE,
+					),
 				),
 			);
-			build.onResolve({ filter: /.*/, namespace: BUNDLED_HOST_NAMESPACE }, args =>
-				resolveBundledVirtualSpecifier(args.path, BUNDLED_HOST_NAMESPACE),
+			build.onResolve(
+				{ filter: /.*/, namespace: BUNDLED_HOST_NAMESPACE },
+				ownHook(args => resolveBundledVirtualSpecifier(args.path, BUNDLED_HOST_NAMESPACE)),
 			);
-			build.onLoad({ filter: /.*/, namespace: BUNDLED_HOST_NAMESPACE }, async args => ({
-				exports: await loadBundledModule(args.path),
-				loader: "object",
-			}));
-			build.onLoad({ filter: /.*/, namespace: BUNDLED_VIRTUAL_NAMESPACE }, async args => {
-				const module = await loadBundledModule(args.path);
-				if (!Object.hasOwn(module, "theme") || typeof module.bindTheme !== "function") {
-					return { exports: module, loader: "object" };
-				}
-				// Object modules snapshot values. Keep theme as a genuine ESM
-				// binding, mirrored at assignment time before UI notifications.
-				const host = JSON.stringify(`${BUNDLED_HOST_SCHEME}${args.path}`);
-				return {
-					contents: [
-						`export * from ${host};`,
-						`import { bindTheme } from ${host};`,
-						"export let theme;",
-						"bindTheme(value => { theme = value; });",
-						...(Object.hasOwn(module, "default") ? [`export { default } from ${host};`] : []),
-					].join("\n"),
-					loader: "js",
-				};
-			});
+			build.onLoad(
+				{ filter: /.*/, namespace: BUNDLED_HOST_NAMESPACE },
+				ownHook(async args => ({
+					exports: await loadBundledModule(args.path),
+					loader: "object",
+				})),
+			);
+			build.onLoad(
+				{ filter: /.*/, namespace: BUNDLED_VIRTUAL_NAMESPACE },
+				ownHook(async args => {
+					const module = await loadBundledModule(args.path);
+					if (!Object.hasOwn(module, "theme") || typeof module.bindTheme !== "function") {
+						return { exports: module, loader: "object" };
+					}
+					// Object modules snapshot values. Keep theme as a genuine ESM
+					// binding, mirrored at assignment time before UI notifications.
+					const host = JSON.stringify(`${BUNDLED_HOST_SCHEME}${args.path}`);
+					return {
+						contents: [
+							`export * from ${host};`,
+							`import { bindTheme } from ${host};`,
+							"export let theme;",
+							"bindTheme(value => { theme = value; });",
+							...(Object.hasOwn(module, "default") ? [`export { default } from ${host};`] : []),
+						].join("\n"),
+						loader: "js",
+					};
+				}),
+			);
 		},
 	});
 }

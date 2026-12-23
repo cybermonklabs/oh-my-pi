@@ -23,6 +23,7 @@ const REQUIRED_CAPABILITIES = [
 	"key-split",
 	"mixed-form",
 	"commonjs-answer",
+	"own-hooks",
 ] as const;
 
 // Official Bun's bundler refuses a literal specifier of a builtin it does not have, so a bundle built by official Bun
@@ -65,4 +66,16 @@ export function nativeOnlyResolveHook<This, Args extends unknown[], Result>(
 	callback: (this: This, ...args: Args) => Result,
 ): (this: This, ...args: Args) => Result {
 	return bound.api ? bound.api.nativeOnlyResolveHook(callback) : callback;
+}
+
+/**
+ * `callback` as one of the loader's own `onLoad` or `onResolve` callbacks, which Bun runs for every request that it
+ * matches but does not count as a registration that user code holds, so that a `.cjs` file with no module syntax that
+ * host code imports stays the ES module it is without the loader. On a Bun without `bun:loader`, or whose `bun:loader`
+ * lacks a capability the loader needs, no load runs and the callback stays unmarked.
+ */
+export function ownHook<This, Args extends unknown[], Result>(
+	callback: (this: This, ...args: Args) => Result,
+): (this: This, ...args: Args) => Result {
+	return bound.api ? bound.api.ownHook(callback) : callback;
 }

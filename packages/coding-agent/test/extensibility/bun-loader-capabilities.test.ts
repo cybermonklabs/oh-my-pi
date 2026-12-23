@@ -20,10 +20,11 @@ const CAPABILITIES = [
 	"key-split",
 	"mixed-form",
 	"commonjs-answer",
+	"own-hooks",
 ];
 
 /** The capabilities whose absence each has a refusal case here. */
-const REFUSED = ["plain-record", "key-split", "mixed-form", "commonjs-answer"] as const;
+const REFUSED = ["plain-record", "key-split", "mixed-form", "commonjs-answer", "own-hooks"] as const;
 
 const DESCRIBE = "bun:loader capability refusals";
 const INVENTORY = "inventories every refusal of a missing capability";

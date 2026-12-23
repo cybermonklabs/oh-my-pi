@@ -20,15 +20,33 @@ declare module "bun:loader" {
 		| "key-split"
 		| "mixed-form"
 		| "commonjs-answer"
+		| "own-hooks"
 	)[];
 
 	/**
-	 * A distinct, reusable wrapper of `callback` that forwards each call with its receiver and arguments. An
-	 * `onResolve` registration of the wrapper registers `callback` itself, marked: Bun skips that registration for an
-	 * import in the own text of a module under a registered key, a {@link requireWithOwner} request of a live owner,
-	 * and an import or `require` from one of the plain table's `paths`, and runs it for every other request.
+	 * A distinct wrapper of `callback`, reusable, that a call forwards to `callback` with the same receiver and arguments,
+	 * giving its result or throw. An `onResolve` registration of the wrapper registers `callback` itself, marked: Bun
+	 * skips that registration for an import in the own text of a module under a registered key, a {@link requireWithOwner}
+	 * request of a live owner, and an import or `require` from one of the plain table's `paths`, and runs it as any other
+	 * for every other request. A marked registration leaves the module type of an import as {@link ownHook} says. A
+	 * registration of `callback` itself is never marked. Throws a TypeError for a value that is not a function.
 	 */
 	export function nativeOnlyResolveHook<This, Args extends unknown[], Result>(
+		callback: (this: This, ...args: Args) => Result,
+	): (this: This, ...args: Args) => Result;
+
+	/**
+	 * A distinct wrapper of `callback`, reusable, that a call forwards to `callback` with the same receiver and arguments,
+	 * giving its result or throw. An `onLoad` or `onResolve` registration of the wrapper, in any namespace, registers
+	 * `callback` itself, marked as a load's own. A marked hook runs as any other for every request its filter matches, the
+	 * requests that a load routes included; those skip only {@link nativeOnlyResolveHook} registrations. While user code
+	 * holds any registration, Bun's own import compiles a file on the JS thread with the module type of its extension, so
+	 * a `.cjs` or `.cts` file with no module syntax runs as CommonJS where with no registration it runs as an ES module; a
+	 * key whose load answers null gets the module type that way too. Registrations marked here or by {@link
+	 * nativeOnlyResolveHook} do not count, since Bun without the load holds none. A registration of `callback` itself is
+	 * never marked. Throws a TypeError for a value that is not a function.
+	 */
+	export function ownHook<This, Args extends unknown[], Result>(
 		callback: (this: This, ...args: Args) => Result,
 	): (this: This, ...args: Args) => Result;
 
