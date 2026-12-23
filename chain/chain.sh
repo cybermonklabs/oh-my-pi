@@ -75,11 +75,24 @@ legion_head=$(git -C "$legion" rev-parse HEAD 2>/dev/null) || refuse "no Git tre
 for modules in node_modules packages/pi-envoy/node_modules packages/pi-legion/node_modules; do
 	[ -d "$legion/$modules" ] || refuse "the Legion tree $legion has no $modules: install its dependencies first"
 done
-# prepare-control.sh applies these patches (prepare-control.sh:59) only after the builds and baselines, hours in; a
-# Legion head they no longer fit is refused here instead.
+# prepare-control.sh applies these patches only after the builds and baselines, hours in, and the replay's check
+# (controls.ts controlPatchCheck) takes a hunk only at its own line numbers, where `git apply --check` also takes it at
+# an offset: a Legion head they no longer fit exactly is refused here instead, with the replay's own apply.
 for control in legion-phase-stall-removed envoy-answers-removed; do
-	git -C "$legion" apply --check -- "$harness/controls/$control.patch" 2>/dev/null ||
-		refuse "controls/$control.patch does not apply to the Legion tree $legion at $legion_head"
+	(cd "$harness" && bun -e '
+const fs = await import("node:fs/promises"); const os = await import("node:os"); const path = await import("node:path");
+const vcs = await import("@oh-my-pi/pi-natives/vcs");
+const [dir, base, patch] = process.argv.slice(1);
+const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "chain-patch-"));
+try {
+	const repo = vcs.git(dir);
+	const index = path.join(scratch, "index");
+	await repo.readTree(base, index);
+	await repo.applyPatch(await Bun.file(patch).text(), { cached: true, indexPath: index });
+} finally {
+	await fs.rm(scratch, { recursive: true, force: true });
+}' "$legion" "$legion_head" "$harness/controls/$control.patch") >/dev/null 2>&1 ||
+		refuse "controls/$control.patch does not apply to the Legion tree $legion at $legion_head at its own line numbers"
 done
 
 # A later start must run the same trees and copies as the steps already recorded.
