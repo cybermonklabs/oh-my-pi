@@ -1,7 +1,27 @@
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import type { SQL } from "bun";
+import { SQL } from "bun";
 
 type SqlClient = InstanceType<typeof SQL>;
+
+/**
+ * A client for a test's own database, opened from `target` as `new SQL(target)` opens it. On SQLite it runs
+ * `PRAGMA synchronous = OFF` first, so a commit hands its pages to the operating system and does not wait for
+ * fsync. Bun's SQLite client runs each statement on the JavaScript thread: on a disk that other jobs share, one
+ * commit's fsync can hold that thread for seconds, and no timer of the test, its timeout included, fires
+ * meanwhile. The tests that open their database here check what a store returns, not what a disk keeps. SQLite
+ * documents that data committed with synchronous OFF is safe when the process crashes; an operating-system crash or
+ * a power loss can lose it.
+ *
+ * Tests of durability, or of recovery after a crash, a kill or the end of a process, keep SQLite's default (FULL):
+ * they open their database with `new SQL(…)`, or with `durable: true` in the lease fixture (`openLeaseDb`).
+ * Other adapters open as `new SQL(target)` opens them.
+ */
+export function openTestSqlClient(target: string | { adapter: "sqlite"; filename: string }): SqlClient {
+	const client = typeof target === "string" ? new SQL(target) : new SQL(target);
+	// On SQLite, `execute()` runs the statement at once, so the pragma holds before the caller's first statement.
+	if (client.options.adapter === "sqlite") void client.unsafe("PRAGMA synchronous = OFF").execute();
+	return client;
+}
 
 /**
  * The parts stored for `path` in `<table>_parts`, in `start_offset` order —

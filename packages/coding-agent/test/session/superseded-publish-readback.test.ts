@@ -9,7 +9,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const MiB = 1024 * 1024;
 
@@ -108,7 +108,7 @@ describe("an atomic publish an entry races on SQL storage (SQLite)", () => {
 	it("lands the rewrite without reading it back and appends the entry after it, once", async () => {
 		using dir = TempDir.createSync("@omp-superseded-sql-");
 		const dsn = `sqlite://${dir.join("sessions.db")}`;
-		const clients = [new SQL(dsn), new SQL(dsn)];
+		const clients = [openTestSqlClient(dsn), openTestSqlClient(dsn)];
 		try {
 			const storage = await SqlSessionStorage.create({ client: clients[0]! });
 			const other = await SqlSessionStorage.create({ client: clients[1]! });

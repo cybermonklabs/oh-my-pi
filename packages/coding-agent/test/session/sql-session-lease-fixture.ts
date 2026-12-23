@@ -23,7 +23,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL, type Socket, type SocketHandler, type TCPSocketListener } from "bun";
-import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, openTestSqlClient } from "../helpers/sql-session-storage";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -104,6 +104,8 @@ export interface LeaseDb extends AsyncDisposable {
 	readonly table: string;
 	readonly leaseTable: string;
 	readonly dir: TempDir;
+	/** Whether its clients keep SQLite's default (FULL), as `openLeaseDb`'s `durable` asked; a process config passes it on. */
+	readonly durable: boolean;
 	/**
 	 * A new store on its own client. `dsn` overrides the URL (a proxy's);
 	 * `wrap` wraps the client the store sends its statements through;
@@ -135,12 +137,22 @@ export interface LeaseDb extends AsyncDisposable {
 	lockLeaseRow(sessionId: string): Promise<() => Promise<void>>;
 }
 
-export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string): Promise<LeaseDb> {
+/**
+ * A throwaway database for `adapter` (a SQLite file in a new directory; `url` elsewhere). Its clients open through
+ * {@link openTestSqlClient}, so SQLite commits without fsync; `durable` keeps SQLite's default (FULL), for a test of
+ * durability or of recovery after a crash, a kill or the end of a process.
+ */
+export async function openLeaseDb(
+	adapter: SqlSessionStorageAdapter,
+	url: string,
+	{ durable = false }: { durable?: boolean } = {},
+): Promise<LeaseDb> {
 	const dir = TempDir.createSync(`@omp-sql-lease-${adapter}-`);
 	const dsn = adapter === "sqlite" ? `sqlite://${dir.join("sessions.db")}` : url;
 	const table = `sl_${process.pid}_${Date.now().toString(36)}_${sequence++}`;
 	const leaseTable = `${table}_leases`;
-	const admin = new SQL(dsn);
+	const connect = (target: string): SqlClient => (durable ? new SQL(target) : openTestSqlClient(target));
+	const admin = connect(dsn);
 	// Another process may hold the SQLite write lock for a moment.
 	if (adapter === "sqlite") await admin.unsafe("PRAGMA busy_timeout = 5000");
 	const stores: Array<{ storage: SqlSessionStorage; client: SqlClient }> = [];
@@ -160,10 +172,11 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 		table,
 		leaseTable,
 		dir,
+		durable,
 		sql,
 		async open(options = {}) {
 			const { dsn: storeDsn, wrap, ...storeOptions } = options;
-			const client = new SQL(storeDsn ?? dsn);
+			const client = connect(storeDsn ?? dsn);
 			const storage = await SqlSessionStorage.create({
 				client: wrap ? wrap(client) : client,
 				table,
@@ -203,7 +216,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			await sql(`UPDATE ${leaseTable} SET heartbeat_at = heartbeat_at - @1 WHERE session_id = @2`, [ms, sessionId]);
 		},
 		async lockLeaseRow(sessionId) {
-			const locker = new SQL(dsn);
+			const locker = connect(dsn);
 			const locked = Promise.withResolvers<void>();
 			const unlock = Promise.withResolvers<void>();
 			const held = locker.transaction(async transaction => {
@@ -335,7 +348,7 @@ export async function cliSession(dir: TempDir, dsn: string, id: string, options:
 	);
 	const dsnFile = dir.join("dsn");
 	await Bun.write(dsnFile, `${dsn}\n`);
-	const client = new SQL(dsn);
+	const client = openTestSqlClient(dsn);
 	try {
 		const store = await SqlSessionStorage.create({ client, claims: false });
 		await store.writeText(file, transcript(id, "before", cwd));
@@ -770,6 +783,8 @@ export interface LeaseProcessConfig {
 	 * gets one that answers nothing.
 	 */
 	holderLookupMs?: number;
+	/** Open the store's client with `new SQL`, keeping SQLite's default (FULL), as `openLeaseDb`'s `durable` does. */
+	durable?: boolean;
 }
 
 /** What a {@link LeaseProcess} answers each command with. */

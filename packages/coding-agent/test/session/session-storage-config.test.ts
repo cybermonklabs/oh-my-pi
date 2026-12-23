@@ -6,7 +6,6 @@
  * without a storage argument read and write the same table.
  */
 
-import { SQL } from "bun";
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -22,6 +21,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 /** The tables of the SQLite file at `databasePath`: none until a store's open has run its DDL. */
 function sqliteTables(databasePath: string): string[] {
@@ -472,7 +472,7 @@ describe("resolveSessionStorage with openOnFirstUse", () => {
 		expect(await storage.readText("/sessions/p/a.jsonl")).toBe('{"type":"session","id":"a"}\n');
 
 		// Another client sees the row, so it is in the database and not only in this process's view.
-		const otherClient = new SQL(`sqlite://${databasePath}`);
+		const otherClient = openTestSqlClient(`sqlite://${databasePath}`);
 		try {
 			const other = await SqlSessionStorage.create({ client: otherClient });
 			expect(other.existsSync("/sessions/p/a.jsonl")).toBe(true);

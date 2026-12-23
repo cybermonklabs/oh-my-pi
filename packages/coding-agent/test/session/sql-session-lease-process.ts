@@ -60,6 +60,7 @@ import {
 } from "../../src/session/session-storage";
 import { SqlSessionStorage } from "../../src/session/sql-session-storage";
 import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 interface Config {
 	dsn: string;
@@ -70,10 +71,13 @@ interface Config {
 	storage?: "file";
 	/** See `LeaseProcessConfig.holderLookupMs`. */
 	holderLookupMs?: number;
+	/** See `LeaseProcessConfig.durable`. */
+	durable?: boolean;
 }
 
 const config = JSON.parse(process.argv[2] ?? "{}") as Config;
-const client = config.storage === "file" ? undefined : new SQL(config.dsn);
+const connect = (): InstanceType<typeof SQL> => (config.durable ? new SQL(config.dsn) : openTestSqlClient(config.dsn));
+const client = config.storage === "file" ? undefined : connect();
 const storage: SessionStorage & { refresh?: () => Promise<void> } = client
 	? await SqlSessionStorage.create({
 			client,
@@ -203,7 +207,7 @@ async function contest(file: string): Promise<() => Promise<void>> {
 		config.storage === "file"
 			? new FileSessionStorage()
 			: await SqlSessionStorage.create({
-					client: new SQL(config.dsn),
+					client: connect(),
 					table: config.table,
 					leaseTable: config.leaseTable,
 				});

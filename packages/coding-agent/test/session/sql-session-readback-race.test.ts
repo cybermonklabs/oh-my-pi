@@ -13,7 +13,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
+import type { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 /** One custom entry's fill: twelve of them make a transcript of about 3 MiB, several chunks long. */
 const PAD = "x".repeat(256 * 1024);
@@ -24,7 +25,7 @@ async function openStores() {
 	const dsn = `sqlite://${dir.join("sessions.db")}`;
 	const clients: InstanceType<typeof SQL>[] = [];
 	const open = async (): Promise<SqlSessionStorage> => {
-		const client = new SQL(dsn);
+		const client = openTestSqlClient(dsn);
 		clients.push(client);
 		// The other store may hold the SQLite write lock for a moment.
 		await client.unsafe("PRAGMA busy_timeout = 5000");

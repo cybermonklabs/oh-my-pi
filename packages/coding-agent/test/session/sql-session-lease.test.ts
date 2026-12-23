@@ -99,7 +99,7 @@ function sessionFile(db: LeaseDb, id = ID): string {
 }
 
 function processConfig(db: LeaseDb, lease = STILL): LeaseProcessConfig {
-	return { dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease };
+	return { dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease, durable: db.durable };
 }
 
 /**
@@ -277,7 +277,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}, 30_000);
 
 		it("refuses a claim while the holder lives, and after it is killed only once its lease expired", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const storage = await db.open({ lease: SHORT });
 			const file = sessionFile(db);
 			const holder = await LeaseProcess.start(processConfig(db, SHORT), db.dir.join("home"));

@@ -19,7 +19,7 @@ import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-path
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { getHistoryDbPath } from "@oh-my-pi/pi-utils/dirs";
-import { SQL } from "bun";
+import { openTestSqlClient } from "./helpers/sql-session-storage";
 import { cliDatabase, LEASE_BACKENDS } from "./session/sql-session-lease-fixture";
 
 const CLI_ENTRY = path.join(import.meta.dir, "..", "src", "cli.ts");
@@ -105,7 +105,7 @@ describe("omp render keeps the rendered session's history", () => {
 					if (backend) {
 						await Bun.write(dsnFile, `${database}\n`);
 						env.OMP_SESSION_SQL_DSN_FILE = dsnFile;
-						const client = new SQL(database);
+						const client = openTestSqlClient(database);
 						try {
 							const storage = await SqlSessionStorage.create({ client });
 							await storage.writeText(sessionPath, content);
@@ -136,7 +136,7 @@ describe("omp render keeps the rendered session's history", () => {
 					expect(historyRows(agentDir, id)).toEqual({ history: 1, titles: 1 });
 					if (backend) {
 						// The working copy was a row too; only the session itself is left.
-						const client = new SQL(database);
+						const client = openTestSqlClient(database);
 						try {
 							const storage = await SqlSessionStorage.create({ client });
 							expect(storage.listAllSync()).toEqual([sessionPath]);

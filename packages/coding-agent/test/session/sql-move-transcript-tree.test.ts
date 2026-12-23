@@ -13,6 +13,7 @@ import { listTranscriptTree } from "@oh-my-pi/pi-coding-agent/session/session-tr
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const clients: SQL[] = [];
 let tempDir: TempDir | undefined;
@@ -38,7 +39,7 @@ function transcript(id: string): string {
 async function seed() {
 	tempDir = TempDir.createSync("@omp-sql-move-");
 	setAgentDir(tempDir.join("agent"));
-	const client = new SQL(`sqlite:${tempDir.join("sessions.db")}`);
+	const client = openTestSqlClient(`sqlite:${tempDir.join("sessions.db")}`);
 	clients.push(client);
 	const storage = await SqlSessionStorage.create({ client });
 	const cwd = tempDir.join("from");
@@ -69,7 +70,7 @@ async function seed() {
 	await storage.drain();
 	/** A second client of the same database, as another omp process holds. */
 	const peer = async (): Promise<SqlSessionStorage> => {
-		const other = new SQL(`sqlite:${tempDir!.join("sessions.db")}`);
+		const other = openTestSqlClient(`sqlite:${tempDir!.join("sessions.db")}`);
 		clients.push(other);
 		return SqlSessionStorage.create({ client: other });
 	};

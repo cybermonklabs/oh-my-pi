@@ -50,7 +50,7 @@ async function storedSession(db: LeaseDb): Promise<Session> {
 	const storage = await db.open({ claims: false });
 	await storage.writeText(file, transcript(ID, "before", cwd));
 	await storage.drain();
-	return { dir, file, cwd, config: { dsn: db.dsn, table: db.table, leaseTable: db.leaseTable } };
+	return { dir, file, cwd, config: { dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, durable: db.durable } };
 }
 
 function resumeById(session: Session, extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -130,7 +130,7 @@ async function appendDeparted(db: LeaseDb, session: Session): Promise<void> {
 for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`omp --resume of a held SQL session (${adapter})`, () => {
 		it("moves a second live process to a fork before session_start, which names X and no continuation, and leaves X alone", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const session = await storedSession(db);
 			await using holder = await LeaseProcess.start(session.config, db.dir.join("holder"));
 			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
@@ -168,7 +168,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}, 90_000);
 
 		it("keeps the id when the holder was killed: the resume waits out its lease and appends to the session", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const session = await storedSession(db);
 			const holder = await LeaseProcess.start(session.config, db.dir.join("holder"));
 			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
@@ -474,7 +474,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		() => {
 			// Through an append; a rewrite a caller asks for recovers the same way (see the manager rows).
 			it("exits non-zero naming contested when an append and every full write meet a file an older build changed", async () => {
-				await using db = await openLeaseDb(adapter, url ?? "");
+				await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 				const session = await storedSession(db);
 				await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
 				expect((await resumed.run(resumeById(session))).sessionId).toBe(ID);
@@ -493,7 +493,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}, 60_000);
 
 			it("exits non-zero naming replaced when an older build put another session over its file", async () => {
-				await using db = await openLeaseDb(adapter, url ?? "");
+				await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 				const session = await storedSession(db);
 				await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
 				expect((await resumed.run(resumeById(session))).sessionId).toBe(ID);

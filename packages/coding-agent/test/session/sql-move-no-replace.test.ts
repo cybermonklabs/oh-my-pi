@@ -20,7 +20,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
-import { dropSessionStoreTables, readStoredSession } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, openTestSqlClient, readStoredSession } from "../helpers/sql-session-storage";
 import { reserveWrapped } from "./sql-session-lease-fixture";
 
 const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string | undefined }> = [
@@ -65,7 +65,7 @@ async function seed(adapter: SqlSessionStorageAdapter, url: string) {
 	const connect = async (
 		wrap?: (client: SQL) => SqlSessionStorageClient,
 	): Promise<{ client: SQL; storage: SqlSessionStorage }> => {
-		const client = new SQL(databaseUrl);
+		const client = openTestSqlClient(databaseUrl);
 		clients.push(client);
 		return {
 			client,

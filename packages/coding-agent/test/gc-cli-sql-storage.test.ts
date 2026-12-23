@@ -25,6 +25,7 @@ import {
 	getTerminalSessionsDir,
 	hashPath,
 } from "@oh-my-pi/pi-utils";
+import { openTestSqlClient } from "./helpers/sql-session-storage";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { paddedTranscript, raceAfterFirstChunk } from "./session/chunked-read-race";
 import { cliDatabase, LEASE_BACKENDS, openLeaseDb, STILL } from "./session/sql-session-lease-fixture";
@@ -50,7 +51,7 @@ beforeEach(async () => {
 		path.join(root, "config.yml"),
 		["session:", "  storage: sql", "  sql:", `    dsnFile: ${dsnFile}`, ""].join("\n"),
 	);
-	client = new SQL(url);
+	client = openTestSqlClient(url);
 	storage = await SqlSessionStorage.create({ client });
 });
 

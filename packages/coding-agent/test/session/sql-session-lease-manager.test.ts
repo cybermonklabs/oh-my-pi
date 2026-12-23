@@ -769,7 +769,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		// If this regresses, an entry recorded while a rename's fallback full rewrite publishes is not appended once that
 		// rewrite lands: it waits for the session's next append, flush or close, and a crash before then loses it.
 		it("appends an entry recorded during a rename's fallback full rewrite once that rewrite lands", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			let gate!: GatedClient;
 			const storage = await db.open({
 				lease: STILL,

@@ -48,6 +48,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient, SQL } from "bun";
 import { createFakeRedis } from "../helpers/fake-redis";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const WRITTEN: SessionTitleUpdate = { title: "Written title", source: "auto", updatedAt: "2026-11-27T00:00:01.000Z" };
 const RENAMED: SessionTitleUpdate = {
@@ -335,7 +336,8 @@ async function sqlStore(adapter: SqlSessionStorageAdapter, url: string, cleanup:
 	const table = `omp_byte_windows_${crypto.randomUUID().replaceAll("-", "").slice(0, 20)}`;
 	const dir = adapter === "sqlite" ? await TempDir.create("@omp-byte-windows-") : undefined;
 	if (dir) cleanup.defer(() => dir.remove());
-	const client = (): SQL => (dir ? new SQL({ adapter: "sqlite", filename: dir.join("sessions.db") }) : new SQL(url));
+	const client = (): SQL =>
+		dir ? openTestSqlClient({ adapter: "sqlite", filename: dir.join("sessions.db") }) : new SQL(url);
 	// Registered before any client the store opens, so they run after those end; the stack runs them last first, so
 	// the drops run in the order `_parts`, `_blobs`, `_refs`, the session table, and the dropping client ends after.
 	let dropper: SQL | undefined;

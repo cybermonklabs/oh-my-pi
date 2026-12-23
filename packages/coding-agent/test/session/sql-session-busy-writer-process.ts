@@ -8,7 +8,7 @@
  * its turns, until its stdin ends. It exits 0 once its last append is stored.
  */
 import { SqlSessionStorage } from "../../src/session/sql-session-storage";
-import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 interface Config {
 	dsn: string;
@@ -22,7 +22,7 @@ interface Config {
 }
 
 const config = JSON.parse(process.argv[2] ?? "{}") as Config;
-const client = new SQL(config.dsn);
+const client = openTestSqlClient(config.dsn);
 const storage = await SqlSessionStorage.create({
 	client,
 	table: config.table,

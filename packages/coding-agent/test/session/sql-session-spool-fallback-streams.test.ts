@@ -23,7 +23,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
-import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, openTestSqlClient } from "../helpers/sql-session-storage";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -222,7 +222,7 @@ class Db {
 	constructor(adapter: SqlSessionStorageAdapter, url: string) {
 		if (adapter === "sqlite") {
 			this.#dir = TempDir.createSync("@omp-spool-streams-db-");
-			this.client = new SQL(`sqlite:${this.#dir.join("sessions.sqlite")}`);
+			this.client = openTestSqlClient(`sqlite:${this.#dir.join("sessions.sqlite")}`);
 		} else {
 			this.client = new SQL(url);
 		}
