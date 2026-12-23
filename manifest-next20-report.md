@@ -64,6 +64,24 @@ The SHA-256 sums of all 565 distinct patch files manifest-next20 names were take
 
 **manifest-budget.tsv at ce81f7a6:** `python3 /legion/scratch/tmp/controls/check-manifest.py <worktree> manifest-budget.tsv 'WSTART-.*'` gives `rows=12 dups=[] ok=12 bad=0`.
 
+## Recheck at r62
+
+**Head:** **87777de227bc7ddeca11b05dc3fda052663c10d8** (r62, one commit on dcc2cc4cd1). Over r61 it changes `src/session/session-entry-mask.ts`, `CHANGELOG.md`, `test/session/resume-tail-store-mask.test.ts` and the harness files `resume-replay/controls.ts`, `control-evidence.ts`, `control-evidence.test.ts` and `build.test.ts`. No row patches `session-entry-mask.ts`. The six r49 to r52 rows patch `control-evidence.ts`.
+
+Both manifests are unchanged. I checked them with the same commands, in a fresh detached worktree at 87777de2 made from the r54 repository and removed after:
+
+- manifest-next20.tsv: `rows=587 dups=[] ok=587 bad=0`
+- manifest-budget.tsv: `rows=12 dups=[] ok=12 bad=0`
+
+Every row passed on the first run, so nothing was regenerated. The r49 to r52 patches still apply: r62's edits to `control-evidence.ts` fall outside their hunks and context. The SHA-256 sums of all 577 distinct patch files the two manifests name were taken before the run and matched after it. The worktree was clean at the end.
+
+**Test-name patterns at r62:** the same 41 misses as at r61, all of them the templated names listed above. Every pattern on a changed test file still finds its test:
+- `control-evidence.test.ts:65`, `:77` and `:99`
+- `build.test.ts:1033`
+- `resume-tail-store-mask.test.ts:1175`, the template with `${nested ? "JSON text" : "plain text"}`
+
+**Rerun set at r62:** see `/legion/scratch/tmp/controls/r62-reach.md`. It holds 593 of the 599 rows: 581 product and 12 budget.
+
 ## Caveats
 
 - No row has run at ce81f7a6.
@@ -76,3 +94,4 @@ The SHA-256 sums of all 565 distinct patch files manifest-next20 names were take
 - `/legion/scratch/tmp/controls/manifest-budget.tsv` (12 WSTART test-budget rows)
 - `/legion/scratch/tmp/controls/patches-next20/r50-work-copy-lines-unchecked.patch`
 - Builder: `/legion/scratch/tmp/mn6-scratch.z66o5h/build20.py`
+- r62 reach: `/legion/scratch/tmp/controls/r62-reach.md`, `r62-reach-a.tsv`; scripts `/legion/scratch/tmp/mn6-scratch.z66o5h/reach62.py`, `reach62-sum.py`
