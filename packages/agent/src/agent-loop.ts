@@ -109,6 +109,7 @@ import type {
 	BeforeToolCallResult,
 	CommittableAsideMessage,
 	EarlierToolCall,
+	QueuedDelivery,
 	SoftToolRequirement,
 	SteeringInterruptSource,
 	SteeringQueueState,
@@ -1395,6 +1396,13 @@ function discardAsides(messages: readonly AgentMessage[], error: Error): void {
 	}
 }
 
+/** A queued delivery's input among the input the loop holds: the index of its first message, and how many it added. */
+interface PlacedDelivery {
+	delivery: QueuedDelivery;
+	index: number;
+	count: number;
+}
+
 async function runLoopBody(
 	currentContext: AgentContext,
 	newMessages: AgentMessage[],
@@ -1436,42 +1444,72 @@ async function runLoopBody(
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
 	let liveAccepted: AgentMessage[] = [];
 	let liveDeferred: AgentMessage[] = [];
-	// Each dropped message leaves the request once, from the end: the turn added its own copy last, and an earlier
-	// occurrence of the same object is history the model already saw.
-	const dropFromRequest = (dropped: readonly AgentMessage[]): void => {
-		for (const message of dropped) {
+	// The queued deliveries among `pendingMessages`, by where each batch starts there.
+	let pendingPlaced: PlacedDelivery[] = [];
+	/** `pendingMessages` made of `batches` in order, noting where each queued delivery among them starts. */
+	const holdPending = (...batches: AgentMessage[][]): AgentMessage[] => {
+		pendingPlaced = [];
+		const messages: AgentMessage[] = [];
+		for (const batch of batches) {
+			const delivery = batch.length > 0 ? config.queuedDeliveryOf?.(batch) : undefined;
+			if (delivery) pendingPlaced.push({ delivery, index: messages.length, count: batch.length });
+			messages.push(...batch);
+		}
+		return messages;
+	};
+	/**
+	 * Removes `count` of the turn's inputs from `index` on, from the turn and from its request. Each input leaves the
+	 * request at its own place among the turn's inputs, counted from the end past the turn's later inputs of the same
+	 * object, so neither history already sent nor another of the turn's inputs goes with it.
+	 */
+	const removeTurnInputs = (turnMessages: AgentMessage[], index: number, count: number): void => {
+		for (let i = index + count - 1; i >= index; i--) {
+			const message = turnMessages[i];
+			let later = 0;
+			for (let j = i + 1; j < turnMessages.length; j++) if (turnMessages[j] === message) later++;
+			turnMessages.splice(i, 1);
 			for (const list of [currentContext.messages, newMessages]) {
-				const index = list.lastIndexOf(message);
-				if (index >= 0) list.splice(index, 1);
+				let skip = later;
+				for (let k = list.length - 1; k >= 0; k--) {
+					if (list[k] !== message || skip-- > 0) continue;
+					list.splice(k, 1);
+					break;
+				}
 			}
 		}
 	};
-	/** Leaves the input a queue replacement took back out of `turnMessages` and the request; true when there was any. */
-	const takeBackReplaced = (turnMessages: AgentMessage[]): boolean => {
-		const taken = config.takeReplacedQueuedMessages?.(turnMessages);
-		if (!taken) return false;
-		for (const message of taken) {
-			const index = turnMessages.lastIndexOf(message);
-			if (index >= 0) turnMessages.splice(index, 1);
+	/** Leaves out of the turn, and its request, the input of each of its deliveries a replacement took back. */
+	const takeBackReplaced = (turnMessages: AgentMessage[], placed: PlacedDelivery[]): boolean => {
+		let taken = false;
+		for (let n = placed.length - 1; n >= 0; n--) {
+			const { delivery, index, count } = placed[n];
+			if (!delivery.replaced) continue;
+			taken = true;
+			delivery.loopState = "taken back";
+			removeTurnInputs(turnMessages, index, count);
+			placed.splice(n, 1);
+			for (let m = n; m < placed.length; m++) placed[m].index -= count;
 		}
-		dropFromRequest(taken);
-		return true;
+		return taken;
 	};
-	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
+	const endAbortedBeforeModel = async (
+		messages: AgentMessage[],
+		placed: PlacedDelivery[],
+		turnOpen: boolean,
+	): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
 		preparation?.end("aborted", messages.length);
+		takeBackReplaced(messages, placed);
 		const undelivered = new Set(messages.filter(message => config.isUndeliveredQueuedMessage?.(message)));
 		for (const list of [currentContext.messages, newMessages]) {
 			for (let i = list.length - 1; i >= 0; i--) {
 				if (undelivered.has(list[i])) list.splice(i, 1);
 			}
 		}
-		const replaced = config.takeReplacedQueuedMessages?.(messages);
-		if (replaced) dropFromRequest(replaced);
 		if (!turnOpen) stream.push({ type: "turn_start" });
 		emitInputMessages(
 			stream,
-			messages.filter(message => !undelivered.has(message) && !replaced?.includes(message)),
+			messages.filter(message => !undelivered.has(message)),
 		);
 		const aborted = emitAbortedAssistantMessage(null, false, new Set(), currentContext, config, stream, signal);
 		newMessages.push(aborted);
@@ -1481,7 +1519,16 @@ async function runLoopBody(
 	};
 	try {
 		let messagesToEmit = [...initialMessages];
+		const initialDelivery = initialMessages.length > 0 ? config.queuedDeliveryOf?.(initialMessages) : undefined;
+		// The first batch is in the context from the run's start, so each exit that records it before the first turn's
+		// check point takes it back first if a replacement marked it.
+		if (initialDelivery) initialDelivery.loopState = "added";
+		// The queued deliveries among `messagesToEmit`, which the next turn starts from.
+		let emitPlaced: PlacedDelivery[] = initialDelivery
+			? [{ delivery: initialDelivery, index: 0, count: initialMessages.length }]
+			: [];
 		if (isDeadlineExceeded(config.deadline)) {
+			takeBackReplaced(messagesToEmit, emitPlaced);
 			emitInputMessages(stream, messagesToEmit);
 			endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 			return;
@@ -1490,11 +1537,12 @@ async function runLoopBody(
 		// Skip when the run is already externally aborted — dequeuing would strand
 		// the messages in a run that is about to die.
 		try {
-			pendingMessages = signal?.aborted ? [] : (await config.getSteeringMessages?.(signal)) || [];
+			pendingMessages = holdPending(signal?.aborted ? [] : (await config.getSteeringMessages?.(signal)) || []);
 			deliveryLaps.lap("steeringMs");
 		} catch (error) {
-			if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
+			if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, emitPlaced, false))) return;
 			stream.push({ type: "turn_start" });
+			takeBackReplaced(messagesToEmit, emitPlaced);
 			emitInputMessages(stream, messagesToEmit);
 			throw error;
 		}
@@ -1529,6 +1577,7 @@ async function runLoopBody(
 			stream.push({ type: "turn_start" });
 			emitInputMessages(stream, messagesToEmit);
 			messagesToEmit = [];
+			emitPlaced = [];
 			turnOpen = true;
 			const executionResult = await executeToolCalls(
 				currentContext,
@@ -1575,6 +1624,7 @@ async function runLoopBody(
 			// Inner loop: process tool calls and steering messages
 			while (hasMoreToolCalls || pendingMessages.length > 0) {
 				if (isDeadlineExceeded(config.deadline)) {
+					takeBackReplaced(messagesToEmit, emitPlaced);
 					emitInputMessages(stream, messagesToEmit);
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 					return;
@@ -1594,8 +1644,14 @@ async function runLoopBody(
 				// messages are added now but their events remain deferred until
 				// provider preparation either succeeds or opens an error turn.
 				const turnMessages = messagesToEmit;
+				const turnPlaced = emitPlaced;
 				messagesToEmit = [];
+				emitPlaced = [];
 				if (pendingMessages.length > 0) {
+					for (const placed of pendingPlaced) {
+						placed.delivery.loopState = "added";
+						turnPlaced.push({ ...placed, index: turnMessages.length + placed.index });
+					}
 					for (const message of pendingMessages) {
 						currentContext.messages.push(message);
 						newMessages.push(message);
@@ -1603,6 +1659,7 @@ async function runLoopBody(
 						(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
 					}
 					pendingMessages = [];
+					pendingPlaced = [];
 				}
 
 				let preparedProviderCall: PreparedProviderCall;
@@ -1620,7 +1677,7 @@ async function runLoopBody(
 						await config.syncContextBeforeModelCall(currentContext, signal);
 					}
 					prep.laps.lap("syncContextMs");
-					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnPlaced, turnOpen))) return;
 
 					if (!directiveResolvedForTurn) {
 						softStateBeforeTurn = { ...softRequirementState };
@@ -1653,13 +1710,13 @@ async function runLoopBody(
 					}
 
 					preparedProviderCall = await prepareProviderCall(currentContext, config, signal, prep.laps);
-					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnPlaced, turnOpen))) return;
 					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
 					prep.laps.lap("beforeModelCallMs");
 				} catch (error) {
-					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
-					takeBackReplaced(turnMessages);
+					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnPlaced, turnOpen))) return;
+					takeBackReplaced(turnMessages, turnPlaced);
 					prep.end("failed", turnMessages.length);
 					if (!turnOpen) {
 						stream.push({ type: "turn_start" });
@@ -1668,21 +1725,22 @@ async function runLoopBody(
 					}
 					throw error;
 				}
-				if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+				if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnPlaced, turnOpen))) return;
 				if (config.beforeModelCall && signal?.aborted) {
 					gateResult = { stop: true };
 				}
-				if (takeBackReplaced(turnMessages) && !gateResult?.stop) {
+				if (takeBackReplaced(turnMessages, turnPlaced) && !gateResult?.stop) {
 					prep.end("stopped", 0);
 					if (answersContext || turnMessages.some(message => !turnReminders.includes(message))) {
 						// The hooks, the request and the gate run again for what is left, in the same turn.
 						messagesToEmit = turnMessages;
+						emitPlaced = turnPlaced;
 						hasMoreToolCalls = true;
 						continue;
 					}
 					// Only what the directive added is left: undo it, so the next request resolves it afresh, and
 					// look for queued input as the end of the run does, which delivers what the replacement queued.
-					dropFromRequest(turnMessages);
+					removeTurnInputs(turnMessages, 0, turnMessages.length);
 					softRequirementState.id = softStateBeforeTurn.id;
 					softRequirementState.forcedToolChoice = softStateBeforeTurn.forcedToolChoice;
 					softRequirementState.escalations = softStateBeforeTurn.escalations;
@@ -1790,7 +1848,7 @@ async function runLoopBody(
 					harmonyTruncateResumeCount = 0;
 				} catch (err) {
 					if (!inputsEmitted) {
-						if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+						if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnPlaced, turnOpen))) return;
 						prep.end("failed", turnMessages.length);
 						emitTurnInputs();
 					}
@@ -2113,23 +2171,22 @@ async function runLoopBody(
 					// queued now would not line up with its continuation, so it waits
 					// for the next boundary (or is steered into that response).
 					pendingMessages = live;
+					pendingPlaced = [];
 				} else {
 					const steeringLaps = new Laps();
-					const steering = signal?.aborted
-						? []
-						: [...live, ...((await config.getSteeringMessages?.(signal)) || [])];
+					const steering = signal?.aborted ? [] : (await config.getSteeringMessages?.(signal)) || [];
 					steeringLaps.lap("steeringMs");
-					if (steering.length > 0) deliveryLaps = steeringLaps;
+					if (live.length > 0 || steering.length > 0) deliveryLaps = steeringLaps;
 					if (hasMoreToolCalls) {
 						// Mid-work: fold any non-interrupting asides into the next turn alongside steering.
 						const asides = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("work"));
 						steeringLaps.lap("asidesMs");
-						pendingMessages = asides.length > 0 ? [...steering, ...asides] : steering;
+						pendingMessages = holdPending(live, steering, asides);
 					} else {
 						// Stop boundary: only steering (live user input) forces another turn here. Leave
 						// asides for the outer drain below so a passive aside can't trigger an extra model
 						// turn ahead of a queued follow-up — the outer drain batches asides + follow-ups together.
-						pendingMessages = steering;
+						pendingMessages = holdPending(live, steering);
 					}
 				}
 			}
@@ -2166,7 +2223,7 @@ async function runLoopBody(
 			yieldLaps.lap("followUpMs");
 			if (lateSteering.length > 0 || asideMessages.length > 0 || followUpMessages.length > 0) {
 				// Set as pending so the inner loop processes them before stopping.
-				pendingMessages = [...lateSteering, ...asideMessages, ...followUpMessages];
+				pendingMessages = holdPending(lateSteering, asideMessages, followUpMessages);
 				if (lateSteering.length > 0 || followUpMessages.length > 0) deliveryLaps = yieldLaps;
 				continue;
 			}

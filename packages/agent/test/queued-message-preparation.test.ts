@@ -1,6 +1,13 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, AgentBusyError, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import {
+	Agent,
+	AgentBusyError,
+	type AgentMessage,
+	type AgentOptions,
+	type AgentTool,
+	type QueuedMessageGate,
+} from "@oh-my-pi/pi-agent-core";
 import type { ToolChoice } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { createAssistantMessage, createUserMessage as user } from "./helpers";
@@ -17,6 +24,41 @@ function userTexts(messages: readonly AgentMessage[]): string[] {
 /** User texts of every provider request. */
 const sent = (mock: MockModel) => mock.calls.map(call => userTexts(call.context.messages));
 const occurrences = (agent: Agent, message: AgentMessage) => agent.state.messages.filter(m => m === message).length;
+
+/** A gate that keeps the set of messages it claimed and has not released. */
+function trackingGate(claimed: Set<AgentMessage>): QueuedMessageGate {
+	return {
+		claim: (_queue, candidates) => {
+			for (const message of candidates) claimed.add(message);
+			return [];
+		},
+		release: messages => {
+			for (const message of messages) claimed.delete(message);
+		},
+	};
+}
+
+/** An agent whose first provider call takes queued steering live, then accepts or rejects it. */
+function liveSteeringSetup(verdict: "accept" | "reject", afterClaim?: () => void) {
+	const mock = createMockModel({ handler: { content: ["done"] } });
+	const agent = new Agent({
+		initialState: { model: mock.model },
+		streamFn: async (model, context, options) => {
+			if (mock.calls.length === 0) {
+				const live = options?.liveSteering;
+				const signal = options?.signal;
+				if (!live || !signal) throw new Error("live steering was not offered");
+				await live.wait(signal);
+				const claim = await live.claim(signal);
+				if (verdict === "accept") claim?.accept();
+				else claim?.reject();
+				afterClaim?.();
+			}
+			return mock.stream(model, context, options);
+		},
+	});
+	return { mock, agent };
+}
 
 function setup(options: AgentOptions = {}) {
 	const mock = createMockModel({ handler: { content: ["done"] } });
@@ -1106,5 +1148,334 @@ describe("queued message gate", () => {
 		await running;
 
 		expect({ released: releases, sent: sent(mock) }).toEqual({ released, sent: requests });
+	});
+
+	it("releases only the claim of a steer that is also the prompt object, and sends the prompt", async () => {
+		const { mock, agent } = setup();
+		const both = user("both");
+		const releases: string[][] = [];
+		agent.queuedMessageGate = { claim: () => [], release: messages => releases.push(userTexts(messages)) };
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let modelCalls = 0;
+		agent.addBeforeModelCallHook(async () => {
+			if (++modelCalls !== 1) return;
+			reached.resolve();
+			await release.promise;
+		});
+
+		agent.steer(both);
+		const running = agent.prompt(both);
+		await reached.promise;
+		agent.clearSteeringQueue();
+		release.resolve();
+		await running;
+
+		expect({ sent: sent(mock), recorded: userTexts(agent.state.messages), releases }).toEqual({
+			sent: [["both"]],
+			recorded: ["both"],
+			releases: [["both"]],
+		});
+	});
+
+	it.each(["deadline", "aside rejection"] as const)(
+		"releases once the claim of a steer a clear takes back while the run waits for asides, before the %s ends the run",
+		async exit => {
+			const parameters = type({});
+			const steer = user("steer");
+			const tool: AgentTool<typeof parameters> = {
+				name: "work",
+				label: "Work",
+				description: "Queues a steer",
+				parameters,
+				async execute() {
+					agent.steer(steer);
+					return { content: [{ type: "text", text: "worked" }], details: {} };
+				},
+			};
+			const mock = createMockModel({
+				responses: [
+					{ content: [{ type: "toolCall", id: "work-1", name: "work", arguments: {} }] },
+					{ content: ["done"] },
+				],
+			});
+			const deadline = Date.now() + 60_000;
+			const agent = new Agent({
+				streamFn: mock.stream,
+				initialState: { model: mock.model, tools: [tool] },
+				deadline: exit === "deadline" ? deadline : undefined,
+			});
+			const releases: string[][] = [];
+			agent.queuedMessageGate = { claim: () => [], release: messages => releases.push(userTexts(messages)) };
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			agent.setAsideMessageProvider(async boundary => {
+				if (boundary !== "work") return [];
+				reached.resolve();
+				await release.promise;
+				if (exit === "aside rejection") throw new Error("aside failed");
+				return [];
+			});
+
+			const running = agent.prompt("start");
+			await reached.promise;
+			agent.clearSteeringQueue();
+			// The deadline passes while the run waits for asides.
+			const now = exit === "deadline" ? spyOn(Date, "now").mockReturnValue(deadline) : undefined;
+			try {
+				release.resolve();
+				await running;
+			} finally {
+				now?.mockRestore();
+			}
+
+			expect({ releases, sent: sent(mock), queued: agent.hasQueuedMessages() }).toEqual({
+				releases: [["steer"]],
+				sent: [["start"]],
+				queued: false,
+			});
+		},
+	);
+
+	it("a throwing release leaves a failed turn's aside in the transcript and reports the hook's error", async () => {
+		const { agent, reached, release } = heldFollowUpRun();
+		agent.queuedMessageGate = {
+			claim: () => [],
+			release: () => {
+				throw new Error("release failed");
+			},
+		};
+		let asides = [user("aside")];
+		agent.setAsideMessageProvider(boundary => {
+			if (boundary !== "stop") return [];
+			const taken = asides;
+			asides = [];
+			return taken;
+		});
+		let hookCalls = 0;
+		agent.addBeforeModelCallHook(() => {
+			if (++hookCalls === 2) throw new Error("hook failed");
+		});
+
+		const running = agent.prompt("first");
+		await reached;
+		agent.clearFollowUpQueue();
+		release();
+		await running;
+
+		expect({ recorded: userTexts(agent.state.messages), error: agent.state.error }).toEqual({
+			recorded: ["first", "aside"],
+			error: "hook failed",
+		});
+	});
+
+	it("a replacement that installs the delivered follow-up again leaves it claimed by its new delivery", async () => {
+		const { agent, followUp, reached, release } = heldFollowUpRun();
+		const claimed = new Set<AgentMessage>();
+		agent.queuedMessageGate = trackingGate(claimed);
+
+		const running = agent.prompt("first");
+		await reached;
+		agent.replaceQueues([], [followUp]);
+		release();
+		await running;
+
+		expect(claimed.has(followUp)).toBe(true);
+	});
+
+	it("a throwing release still puts the input an aborted run did not send back in its queue", async () => {
+		const { agent, followUp, reached, release } = heldFollowUpRun();
+		agent.queuedMessageGate = {
+			claim: () => [],
+			release: () => {
+				throw new Error("release failed");
+			},
+		};
+
+		const running = agent.prompt("first");
+		await reached;
+		agent.abort();
+		release();
+		const outcome = await running.then(
+			() => "resolved",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+
+		expect({ outcome, queued: agent.peekFollowUpQueue() }).toEqual({ outcome: "resolved", queued: [followUp] });
+	});
+
+	it.each<{ loop: "never starts" | "runs"; replaced: boolean; queued: string[] }>([
+		{ loop: "never starts", replaced: true, queued: [] },
+		{ loop: "never starts", replaced: false, queued: ["follow-up"] },
+		{ loop: "runs", replaced: true, queued: [] },
+		{ loop: "runs", replaced: false, queued: ["follow-up"] },
+	])(
+		"a continuation whose loop $loop settles its batch once (replaced: $replaced)",
+		async ({ loop, replaced, queued }) => {
+			const { mock, agent } = readySetup();
+			const releases: string[][] = [];
+			agent.queuedMessageGate = { claim: () => [], release: messages => releases.push(userTexts(messages)) };
+			agent.followUp(user("follow-up"));
+
+			if (loop === "never starts") {
+				// The batch is dequeued; with no model the continuation never starts its loop.
+				agent.setModel(undefined);
+				if (replaced) {
+					const stop = agent.onQueueChange(() => {
+						if (agent.peekDeliveringMessages("followUp").length === 0) return;
+						stop();
+						agent.clearFollowUpQueue();
+					});
+				}
+				await expect(agent.continue(undefined, { queuedOnly: true })).rejects.toThrow("No model configured");
+			} else {
+				const reached = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				agent.addBeforeModelCallHook(async () => {
+					reached.resolve();
+					await release.promise;
+				});
+				const running = agent.continue(undefined, { queuedOnly: true });
+				await reached.promise;
+				if (replaced) agent.clearFollowUpQueue();
+				else agent.abort();
+				release.resolve();
+				await running;
+			}
+
+			expect({ releases, queued: userTexts(agent.peekFollowUpQueue()), requests: mock.calls.length }).toEqual({
+				releases: [["follow-up"]],
+				queued,
+				requests: 0,
+			});
+		},
+	);
+
+	it.each<{
+		exit: "the deadline at the run's start" | "a throwing first steering poll" | "the deadline at the first turn";
+		releases: string[][];
+	}>([
+		{ exit: "the deadline at the run's start", releases: [["follow-up"]] },
+		{ exit: "a throwing first steering poll", releases: [["steer"], ["follow-up"]] },
+		{ exit: "the deadline at the first turn", releases: [["steer", "follow-up"]] },
+	])(
+		"a continuation's batch a clear takes back before its first turn is neither recorded nor kept claimed when $exit ends the run",
+		async ({ exit, releases: expected }) => {
+			let now = Date.now();
+			const deadline = now + 60_000;
+			const clock = spyOn(Date, "now").mockImplementation(() => now);
+			try {
+				const { mock, agent } = readySetup(exit.includes("deadline") ? { deadline } : {});
+				const releases: string[][] = [];
+				agent.queuedMessageGate = { claim: () => [], release: messages => releases.push(userTexts(messages)) };
+				agent.followUp(user("follow-up"));
+				// The clear lands as the continuation dequeues the follow-up, before its loop starts.
+				const stop = agent.onQueueChange(() => {
+					if (agent.peekDeliveringMessages("followUp").length === 0) return;
+					stop();
+					agent.clearFollowUpQueue();
+					if (exit === "the deadline at the run's start") now = deadline;
+					else agent.steer(user("steer"));
+				});
+				if (exit === "a throwing first steering poll") {
+					agent.prepareQueuedMessages = (_messages, _signal, queue) => {
+						if (queue === "steering") throw new Error("steering preparation failed");
+						return undefined;
+					};
+				}
+				if (exit === "the deadline at the first turn") {
+					// The deadline passes while the run's first steering poll dequeues the steer.
+					agent.addBeforeQueuedMessageDequeueHook(async () => {
+						if (agent.peekSteeringQueue().length > 0) now = deadline;
+					});
+				}
+
+				await agent.continue(undefined, { queuedOnly: true });
+
+				expect({ recorded: userTexts(agent.state.messages), releases, requests: mock.calls.length }).toEqual({
+					recorded: [],
+					releases: expected,
+					requests: 0,
+				});
+			} finally {
+				clock.mockRestore();
+			}
+		},
+	);
+
+	it("keeps the claim of a steer live steering took when a clear marks it before the take is reported", async () => {
+		const { mock, agent } = liveSteeringSetup("accept");
+		const claimed = new Set<AgentMessage>();
+		agent.queuedMessageGate = trackingGate(claimed);
+		const steer = user("steer");
+		// The clear lands as live steering dequeues the steer, before the loop reports it taken.
+		const stop = agent.onQueueChange(() => {
+			if (agent.peekDeliveringMessages("steering").length === 0) return;
+			stop();
+			agent.clearSteeringQueue();
+		});
+
+		const running = agent.prompt("start");
+		agent.steer(steer);
+		await running;
+
+		expect({
+			sent: sent(mock),
+			recorded: userTexts(agent.state.messages),
+			liveSteered: steer.role === "user" && steer.liveSteered === true,
+			claimed: claimed.has(steer),
+		}).toEqual({
+			sent: [["start"], ["start", "steer"]],
+			recorded: ["start", "steer"],
+			liveSteered: true,
+			claimed: true,
+		});
+	});
+
+	it("keeps the claim of a message another batch of the turn sends when a clear takes back its steering batch", async () => {
+		const { mock, agent } = setup();
+		const both = user("both");
+		const claimed = new Set<AgentMessage>();
+		agent.queuedMessageGate = trackingGate(claimed);
+		agent.followUp(both);
+		// Steered as the run yields, so one poll dequeues it as a steer and as a follow-up.
+		let yields = 0;
+		agent.setOnBeforeYield(() => {
+			if (++yields === 1) agent.steer(both);
+		});
+		let hookCalls = 0;
+		agent.addBeforeModelCallHook(() => {
+			if (++hookCalls === 2) agent.clearSteeringQueue();
+		});
+
+		await agent.prompt("first");
+
+		expect({ sent: sent(mock), recorded: userTexts(agent.state.messages), claimed: claimed.has(both) }).toEqual({
+			sent: [["first"], ["first", "both"]],
+			recorded: ["first", "both"],
+			claimed: true,
+		});
+	});
+
+	it("keeps the claim of a message live steering sends when a clear takes back a steering batch that holds it too", async () => {
+		const both = user("both");
+		// The provider rejects the live steer, so the next turn carries it and the steer queued again after it.
+		const { mock, agent } = liveSteeringSetup("reject", () => agent.steer(both));
+		const claimed = new Set<AgentMessage>();
+		agent.queuedMessageGate = trackingGate(claimed);
+		let hookCalls = 0;
+		agent.addBeforeModelCallHook(() => {
+			if (++hookCalls === 2) agent.clearSteeringQueue();
+		});
+
+		const running = agent.prompt("start");
+		agent.steer(both);
+		await running;
+
+		expect({ sent: sent(mock), recorded: userTexts(agent.state.messages), claimed: claimed.has(both) }).toEqual({
+			sent: [["start"], ["start", "both"]],
+			recorded: ["start", "both"],
+			claimed: true,
+		});
 	});
 });

@@ -73,6 +73,22 @@ export interface QueuedMessageGate {
 	release(messages: readonly AgentMessage[]): void;
 }
 
+/**
+ * One batch of queued input a host dequeued for the loop. The host settles it once when the run ends, whatever ended
+ * it: what the transcript recorded is committed; a replaced batch goes nowhere, and its queue claims are released
+ * unless the loop added it to a turn and did not take it back, since that turn carries it; what is left of any other
+ * batch goes back to its queue.
+ */
+export interface QueuedDelivery {
+	/** Set by a queue replacement that takes the batch back; a turn not yet sent then leaves its input out. */
+	readonly replaced: boolean;
+	/**
+	 * Set by the loop: `"added"` once the batch's input joins a turn (a run's first batch: from the run's start),
+	 * `"taken back"` once a replaced batch leaves it, which the loop does before it sends or records that input.
+	 */
+	loopState: "pending" | "added" | "taken back";
+}
+
 /** Called once an aside has been inserted into the agent's live context. */
 export const ASIDE_MESSAGE_COMMIT = Symbol("aside-message-commit");
 /** Called when an aside was drained but the agent loop ended before inserting it. */
@@ -405,11 +421,10 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	isUndeliveredQueuedMessage?: (message: AgentMessage) => boolean;
 
 	/**
-	 * Takes back the input among `messages` that a queue replacement cancelled, releasing its queue claims, and
-	 * returns it (undefined when there is none). The loop calls it when a request stops before the model call and
-	 * leaves what it returns out of that request and the transcript.
+	 * The host's record of a batch that {@link getSteeringMessages} or {@link getFollowUpMessages} returned, or of the
+	 * run's initial messages when they are such a batch; undefined for any other input.
 	 */
-	takeReplacedQueuedMessages?: (messages: readonly AgentMessage[]) => AgentMessage[] | undefined;
+	queuedDeliveryOf?: (batch: readonly AgentMessage[]) => QueuedDelivery | undefined;
 
 	/**
 	 * Peeks whether steering messages are queued, without consuming them.

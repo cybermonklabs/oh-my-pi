@@ -5,11 +5,13 @@
 ### Added
 
 - `replaceQueues`, `replaceQueue` and `moveFollowUpsToSteering` take an optional last argument: `"pending"` edits only the pending queues and leaves input already taken for the next request in that request; the default, `"all"`, also takes that input back.
+- `AgentLoopConfig.queuedDeliveryOf` lets a loop host give the loop its `QueuedDelivery` record of each queued batch, so the loop can leave a replaced batch out of a request it has not sent and report whether the batch went out.
 
 ### Fixed
 
 - Restored `prompt_cache_key` on V2 OpenAI/Codex remote compaction requests that inherit a live wire prefix, preventing WebSocket prompt-cache misses in normal sessions while still keeping explicit family-key gating intact.
-- Replacing or clearing an agent's queues while a follow-up or steer taken for the next request still waits in a before-model-call hook no longer sends it or records it in the transcript, also when that hook then throws; its queue-gate claim is released, follow-ups the replacement queues still go out in the same run, and a request already past its hooks keeps its input.
+- Replacing or clearing an agent's queues while a follow-up or steer taken for the next request still waits in a before-model-call hook no longer sends it or records it in the transcript, also when that hook then throws; its queue-gate claim is released once when the run ends, however it ends, follow-ups the replacement queues still go out in the same run, and a request already past its hooks keeps its input.
+- A `queuedMessageGate` whose `release` throws no longer keeps queued input from going back to its queue at the end of a run, or replaces the error that ended the run.
 
 ## [19.8.9] - 2026-12-22
 
