@@ -1876,8 +1876,11 @@ fn parse_commit_details(raw: &str) -> CommitDetails {
 		.to_owned();
 	CommitDetails { sha, parents, author: CommitAuthor { name, email, date }, message }
 }
+/// A literal pathspec anchored at the top of the repository: callers pass
+/// repository-relative paths, and gix would read an unanchored one against
+/// the process's directory.
 pub(crate) fn literal_pathspec(path: &str) -> String {
-	format!(":(literal){path}")
+	format!(":(top,literal){path}")
 }
 fn normalize_tree_path(path: &str) -> Option<String> {
 	let mut parts = Vec::new();
