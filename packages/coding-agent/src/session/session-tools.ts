@@ -174,6 +174,7 @@ import {
 	isHeldSettingRecords,
 	isListedSkill,
 	isPromptRestoringModel,
+	journaledPromptsReducer,
 	type StoredSystemPrompt,
 	storedPromptOfEntry,
 	storedPromptSummaryOf,
@@ -632,6 +633,8 @@ const TOOL_DEFINITIONS_CUSTOM_TYPE = "tool-definitions";
 interface ModelCallDigests {
 	/** Digest of its base prompt ({@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE}). */
 	readonly prompt: string;
+	/** Base blocks from the call, kept only until its reply is journaled. */
+	promptBlocks?: readonly string[];
 	/** Digest of its tool definitions ({@link TOOL_DEFINITIONS_DIGEST_CUSTOM_TYPE}). */
 	readonly tools: string;
 	/** Request switches captured with this call, even if a later render produces the same prompt bytes. */
@@ -4788,11 +4791,12 @@ export class SessionTools {
 		// What the previous request declared, while the conversation continues from it.
 		const previous = this.#sentDeclarations;
 		const continued = previous?.toolsDigest === this.#boundToolsDigest() ? previous : undefined;
-		const promptDigest = systemPromptDigest(this.baseOfSystemPrompt(prompt));
+		const base = this.baseOfSystemPrompt(prompt);
+		const promptDigest = systemPromptDigest(base);
 		const toolsDigest = this.#host.toolDefinitionsDigest();
 		const requestSwitches = this.#promptRequestSwitches;
 		this.#capturedCall = {
-			digests: { prompt: promptDigest, tools: toolsDigest, requestSwitches },
+			digests: { prompt: promptDigest, promptBlocks: base, tools: toolsDigest, requestSwitches },
 			activeTools: this.#host.agent.state.tools,
 			model: this.#host.model(),
 			dispatched: false,
@@ -4837,7 +4841,7 @@ export class SessionTools {
 		return () => {
 			this.#restoredTranscript = undefined;
 			this.#capturedCall = {
-				digests: { prompt: promptDigest, tools: toolsDigest, requestSwitches },
+				digests: { prompt: promptDigest, promptBlocks: base, tools: toolsDigest, requestSwitches },
 				recountTools: draft.recountTools,
 				dispatched: false,
 			};
@@ -4933,7 +4937,8 @@ export class SessionTools {
 			this.#storeSentToolDefinitions(reply, true);
 			return;
 		}
-		this.recordPromptDigest(call.prompt, call.requestSwitches);
+		this.recordPromptDigest(call.prompt, call.requestSwitches, call.promptBlocks);
+		call.promptBlocks = undefined;
 		const toolsChanged = call.tools !== this.recordedToolsDigest();
 		this.recordToolsDigest(call.tools);
 		this.#storeSentToolDefinitions(reply, toolsChanged);
@@ -4971,15 +4976,33 @@ export class SessionTools {
 	}
 
 	/**
-	 * Records `digest` on the current branch unless it is already the branch's
-	 * newest record, and stores the blocks it names (see {@link #storePromptBlocks}).
+	 * Records `digest` on the current branch unless it is already the branch's newest record, and stores the blocks it
+	 * names for a replay (see {@link #storePromptBlocks}). With `blocks`, the base prompt the reply was sent with, it
+	 * also journals them (see {@link #journalPromptBlocks}): replay records stay branch-local, and the journaled blocks
+	 * serve every branch.
 	 */
-	recordPromptDigest(digest: string | undefined, requestSwitches?: CommittedPromptRequestSwitches): void {
+	recordPromptDigest(
+		digest: string | undefined,
+		requestSwitches?: CommittedPromptRequestSwitches,
+		blocks?: readonly string[],
+	): void {
 		if (digest === undefined) return;
 		if (digest !== this.recordedPromptDigest()) {
 			this.#host.sessionManager.appendCustomEntry(SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE, digest);
 		}
 		if (requestSwitches) this.#storePromptBlocks(digest, requestSwitches);
+		if (blocks) this.#journalPromptBlocks(digest, blocks);
+	}
+
+	/**
+	 * Journals `blocks` under `digest` as a journal-only {@link SYSTEM_PROMPT_CUSTOM_TYPE} record unless a record of the
+	 * session file, on any branch, already stores blocks for it ({@link journaledPromptsReducer}, which a partial open
+	 * reads from its resume record). No replay reads it.
+	 */
+	#journalPromptBlocks(digest: string, blocks: readonly string[]): void {
+		const manager = this.#host.sessionManager;
+		if (manager.readReducer(journaledPromptsReducer, digest)) return;
+		manager.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, { digest, blocks, journalOnly: true });
 	}
 
 	/** Records `digest` on the current branch unless it is already the branch's newest tool-definitions record. */

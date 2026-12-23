@@ -35,6 +35,7 @@ import {
 	COLD_ENTRY_MARKS,
 	COLD_MARKS_AGAIN,
 	COLD_EVAL_CALL,
+	COLD_JOURNALED_PROMPT,
 	COLD_LIVE_VOICE_SCOPE,
 	COLD_OPENS_USER_TURN,
 	COLD_OWNER,
@@ -68,7 +69,7 @@ import { customMessageLiveVoiceScope, isRolloverRequestEntry } from "./session-c
 import type { FileEntry, SessionEntry } from "./session-entries";
 import { repairTruncatedSnapcompactFrames } from "./session-loader";
 import { entryRecordText, loadedEntryRecordText } from "./session-persistence";
-import { summarizeStoredPrompt } from "./stored-system-prompt";
+import { summarizeJournaledPrompt, summarizeStoredPrompt } from "./stored-system-prompt";
 
 /**
  * A string value of a cold entry stays in memory up to this many UTF-16 units:
@@ -688,10 +689,11 @@ function heldAsWritten(holder: object, keys: readonly string[]): boolean {
  * payloads, provider `image_url`s and Cursor server records named by a blob reference become the blob's data, now or
  * once the store's tier restores it. Each of those is a string `isBlobRef` matches, the test the resolver's own site
  * collectors use. The marks that keep a value (a turn's call ids and names, a tool start) refuse a value holding any
- * such string ({@link jsonFits}); the stored-prompt summary is a projection of the prompt's digest and request
- * switches, fields the resolver never writes, recorded without that bound; and the others answer from fields the
- * resolver never writes either, so JSON identity is enough. The one transform without a blob reference, the repair of
- * legacy truncated snapcompact frames, changes compaction entries only, which carry no mark.
+ * such string ({@link jsonFits}); the stored-prompt summary and the journaled-prompt mark are projections of the
+ * prompt's digest, request switches and `journalOnly`, fields the resolver never writes, recorded without that bound;
+ * and the others answer from fields the resolver never writes either, so JSON identity is enough. The one transform
+ * without a blob reference, the repair of legacy truncated snapcompact frames, changes compaction entries only, which
+ * carry no mark.
  */
 function recordHoldsAsWritten(
 	entry: object,
@@ -730,9 +732,12 @@ function recordColdMarks(entry: SessionEntry): void {
 		if (opens !== undefined) setHiddenSlot(entry, COLD_OPENS_USER_TURN, opens);
 	} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE) {
 		const summary = summarizeStoredPrompt(entry);
-		// copyColdEntry hands this mark to every copy, so a write through one copy's answer would reach the others'.
+		const journaled = summarizeJournaledPrompt(entry.data);
+		// copyColdEntry hands these marks to every copy, so a write through one copy's answer would reach the others'.
 		freezeAndMeasure(summary);
+		freezeAndMeasure(journaled);
 		setHiddenSlot(entry, COLD_STORED_PROMPT_SUMMARY, summary);
+		setHiddenSlot(entry, COLD_JOURNALED_PROMPT, journaled);
 	} else if (entry.type === "custom" && entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE) {
 		const start = readToolExecutionStart(entry);
 		if (start === undefined) {

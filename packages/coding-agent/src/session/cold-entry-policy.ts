@@ -119,8 +119,9 @@ function coldKinds(): ColdKindTable {
 			[CONTEXT_NOTES_ENTRY_TYPE, GOES_COLD],
 			// Append-only requests read only the prompts since the newest compaction or `/clear`, which lie after the cut;
 			// a resume's lookup of a stored prompt tells each record's digest and request switches from its mark
-			// (`COLD_STORED_PROMPT_SUMMARY`). A resume reads back only the record it may restore and the one whose
-			// digest matches a committed rebuild's new base prompt, for what that prompt lists.
+			// (`COLD_STORED_PROMPT_SUMMARY`), and the fold of the digests the journal holds blocks for, and whether a
+			// record is journal-only, read theirs (`COLD_JOURNALED_PROMPT`). A resume reads back only the record it may
+			// restore and the one whose digest matches a committed rebuild's new base prompt, for what that prompt lists.
 			[SYSTEM_PROMPT_CUSTOM_TYPE, GOES_COLD],
 		]),
 	};
