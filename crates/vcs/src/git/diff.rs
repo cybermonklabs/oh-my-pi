@@ -2266,6 +2266,32 @@ mod tests {
 	}
 
 	#[test]
+	fn cached_reads_without_paths_cover_the_repository_from_a_subdirectory() {
+		let dir = fixture();
+		let root = dir.path();
+		fs::create_dir(root.join("sub")).expect("create subdirectory");
+		fs::write(root.join("root.ts"), "root\n").expect("write root file");
+		fs::write(root.join("sub/app.ts"), "app\n").expect("write nested file");
+		git(root, &["add", "root.ts", "sub/app.ts"]);
+		let cached = DiffOptions { cached: true, ..DiffOptions::default() };
+		let base = DiffOptions { base: Some("HEAD".into()), ..DiffOptions::default() };
+
+		let _in_sub = crate::git::enter_process_dir(&root.join("sub"));
+		let repo = GitRepo::discover(root)
+			.expect("discover")
+			.expect("repository");
+		assert_eq!(repo.changed_files(&cached).expect("cached names"), ["root.ts", "sub/app.ts"]);
+		assert_eq!(
+			repo.diff_text(&cached).expect("cached diff"),
+			git(root, &["diff", "--no-ext-diff", "--cached"])
+		);
+		assert_eq!(
+			repo.diff_text(&base).expect("base diff"),
+			git(root, &["diff", "--no-ext-diff", "HEAD"])
+		);
+	}
+
+	#[test]
 	fn gitlink_patch_matches_git_and_preserves_commit_ids() {
 		let dir = fixture();
 		let old = git(dir.path(), &["rev-parse", "HEAD"]).trim().to_owned();
