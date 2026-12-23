@@ -1,8 +1,10 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { Message } from "@oh-my-pi/pi-ai";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
+	cloneJsonTree,
 	ConcatSink,
 	getBlobsDir,
 	isEisdir,
@@ -30,6 +32,7 @@ import { isArchivedSessionPath } from "./session-archive";
 import {
 	BlobStore,
 	blobStagingPath,
+	cachedBlobDisplayPath,
 	isBlobRef,
 	lazyImageDataSync,
 	parseBlobRef,
@@ -1955,11 +1958,16 @@ export function collectBlobRefNames(entry: FileEntry, into: Map<string, string |
 	if (entry.type !== "session") addBlobRefNames([entry], into);
 }
 
-async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore): Promise<void> {
+async function resolveBlobRefs(
+	values: readonly unknown[],
+	blobStore: BlobStore,
+	keepTierImages = false,
+): Promise<void> {
 	const semaphore = new Semaphore(BLOB_READ_CONCURRENCY);
 	const resolved = new Map<string, Promise<string>>();
 	await Promise.all(
 		blobRefSites(values).map(async site => {
+			if (keepTierImages && site.mirror) return;
 			const key = blobSiteKey(site);
 			let data = resolved.get(key);
 			if (!data) {
@@ -1978,6 +1986,24 @@ async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore)
 			site.settle(await data);
 		}),
 	);
+}
+
+/** Resolve cached images only in the detached context a provider request uses. */
+export async function resolveSessionRequestImages(messages: Message[], blobStore: BlobStore): Promise<Message[]> {
+	if (!blobStore.tier?.readToFile) return messages;
+	let replay: Message[] | undefined;
+	const copies: Message[] = [];
+	for (const [index, message] of messages.entries()) {
+		if (!containsBlobRef(message)) continue;
+		replay ??= messages.slice();
+		// The outbound copy must not write base64 into the session's retained messages.
+		const copy = { ...message, ...cloneJsonTree(message) } as Message;
+		replay[index] = copy;
+		copies.push(copy);
+	}
+	if (!replay) return messages;
+	await resolveBlobRefs(copies, blobStore);
+	return replay;
 }
 
 /** The non-header entries, with legacy truncated snapcompact frames repaired before their blobs resolve. */
@@ -2137,6 +2163,21 @@ async function restoreTierBlobs(
 		// A row whose bytes do not hash to its key is rewritten from this machine's bytes, when they hash to it.
 		if (writeBack && heldHere.length > 0) await tier.repair(heldHere, hash => blobStore.get(hash));
 		if (tier.readToFile) {
+			for (const hash of heldHere) {
+				const extension = blobExtensionForImageMimeType(mimeTypes.get(hash));
+				if (!extension) continue;
+				try {
+					if (await blobStore.restoreDisplayPath(hash, extension)) {
+						restored = true;
+						logger.info("Restored a session blob's display file", { hash });
+					}
+				} catch (error) {
+					logger.warn("Restoring a session blob's display file failed", {
+						hash,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
 			if (missing.length > 0) await fs.mkdir(blobStore.dir, { recursive: true });
 			for (const hash of missing) {
 				const temporary = blobStagingPath(blobStore.blobPath(hash));
@@ -2191,7 +2232,8 @@ async function restoreTierBlobs(
  * Restore in place the image data that persistence externalized to the blob
  * store: first each blob the local store lacks from the store's tier (and
  * each one the tier lacks back to it, referenced from `sessionPath` when it is
- * given), then the references. Then draw again, from its text, each frame of
+ * given), then the references. Images from file-capable tiers stay references
+ * until a request needs their bytes. Then draw again, from its text, each frame of
  * the active snapcompact archive whose blob the local store lacks, and store
  * there each one whose bytes hash to its reference; the frames stay
  * references, which a context build reads when it selects them.
@@ -2216,7 +2258,7 @@ export async function resolveBlobRefsInEntries(
 ): Promise<void> {
 	const sessionEntries = entriesForBlobResolution(entries);
 	await restoreTierBlobs(sessionEntries, blobStore, true, sessionPath, options?.collected);
-	await resolveBlobRefs(sessionEntries, blobStore);
+	await resolveBlobRefs(sessionEntries, blobStore, blobStore.tier?.readToFile !== undefined);
 	await restoreSnapcompactFrames(options?.transcript ?? sessionEntries, blobStore);
 }
 
@@ -2230,6 +2272,8 @@ export async function resolveBlobRefsInEntries(
  * (a caller that freezes `entries`), the pass writes nothing into `entries`:
  * it calls `onRestored` once it has restored a blob to the local store, where
  * the caller's next parse of the entries finds it.
+ * File-capable tiers leave image references intact and notify after restoring
+ * the canonical file or a missing display file.
  */
 export function resolveBlobRefsInEntriesSync(
 	entries: FileEntry[],
@@ -2239,7 +2283,12 @@ export function resolveBlobRefsInEntriesSync(
 	const sessionEntries = entriesForBlobResolution(entries);
 	const resolved = new Map<string, string>();
 	let unresolved = false;
+	const keepTierImages = blobStore.tier?.readToFile !== undefined;
 	for (const site of blobRefSites(sessionEntries)) {
+		if (keepTierImages && site.mirror) {
+			if (!unresolved && !cachedBlobDisplayPath(site.ref, site.mimeType, blobStore.dir)) unresolved = true;
+			continue;
+		}
 		const key = blobSiteKey(site);
 		let data = resolved.get(key);
 		if (data === undefined) {
@@ -2254,7 +2303,7 @@ export function resolveBlobRefsInEntriesSync(
 	if (!unresolved || !blobStore.tier) return;
 	void restoreTierBlobs(sessionEntries, blobStore, false)
 		.then(restored => {
-			if (!onRestored) return resolveBlobRefs(sessionEntries, blobStore);
+			if (!onRestored) return resolveBlobRefs(sessionEntries, blobStore, keepTierImages);
 			if (restored) onRestored();
 		})
 		.then(() => restoreSnapcompactFrames(sessionEntries, blobStore))

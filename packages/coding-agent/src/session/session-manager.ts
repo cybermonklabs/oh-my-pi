@@ -203,6 +203,7 @@ import {
 	readsRefreshing,
 	resolveBlobRefsInEntries,
 	resolveBlobRefsInEntriesSync,
+	resolveSessionRequestImages,
 	SESSION_TAIL_FIRST_WINDOW_BYTES,
 	SESSION_TAIL_WINDOW_GROWTH,
 	type SessionFileVisit,
@@ -6508,6 +6509,11 @@ export class SessionManager {
 	/** Synchronous variant of {@link putBlob} for rebuild-only render paths. */
 	putBlobSync(data: Buffer, options?: BlobPutOptions): BlobPutResult {
 		return this.#blobs.putSync(data, options);
+	}
+
+	/** Materialize stored attachments for an outbound request, not for the session's history. */
+	resolveRequestImages(messages: Message[]): Promise<Message[]> {
+		return resolveSessionRequestImages(messages, this.#blobs);
 	}
 
 	/** Capture complete entry history for external rollback readers; clones use the internal partial-state snapshot. */

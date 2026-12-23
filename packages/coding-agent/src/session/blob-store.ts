@@ -8,7 +8,7 @@ import {
 	isBlobRef,
 	parseBlobRef as parseCanonicalBlobRef,
 } from "@oh-my-pi/pi-ai/utils/blob-ref";
-import { isEexist, isEnoent, isEnotdir, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { getBlobsDir, isEexist, isEnoent, isEnotdir, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { LazyFrameData } from "@oh-my-pi/snapcompact";
 
 export { BLOB_HASH_RE, BLOB_PREFIX, isBlobRef };
@@ -70,6 +70,18 @@ function blobPutResult(dir: string, hash: string, extension?: string): BlobPutRe
 	};
 }
 
+/** Locate a cached attachment for display without decoding its content. */
+export function cachedBlobDisplayPath(
+	data: string,
+	mimeType: string | undefined,
+	dir = getBlobsDir(),
+): string | undefined {
+	const hash = parseCanonicalBlobRef(data);
+	if (!hash) return undefined;
+	const { displayPath } = blobPutResult(dir, hash, blobExtensionForImageMimeType(mimeType));
+	return fs.statSync(displayPath, { throwIfNoEntry: false })?.isFile() ? displayPath : undefined;
+}
+
 /**
  * Content-addressed blob store for externalizing large binary data (images) from session JSONL files.
  *
@@ -85,7 +97,8 @@ function blobPutResult(dir: string, hash: string, extension?: string): BlobPutRe
 /** Whether `file` already holds `size` bytes; a shorter file is a torn write. */
 async function hasCompleteFile(file: string, size: number): Promise<boolean> {
 	try {
-		return (await fsp.stat(file)).size === size;
+		const stored = await fsp.stat(file);
+		return stored.isFile() && stored.size === size;
 	} catch {
 		return false;
 	}
@@ -157,13 +170,13 @@ async function writeFileAtomic(target: string, data: Buffer | string, size: numb
 	}
 }
 
-async function ensureDisplayPath(blobPath: string, displayPath: string, data: Buffer | number): Promise<void> {
-	if (displayPath === blobPath) return;
+async function ensureDisplayPath(blobPath: string, displayPath: string, data: Buffer | number): Promise<boolean> {
+	if (displayPath === blobPath) return false;
 	const size = typeof data === "number" ? data : data.length;
-	if (await hasCompleteFile(displayPath, size)) return;
+	if (await hasCompleteFile(displayPath, size)) return false;
 	try {
 		await fsp.link(blobPath, displayPath);
-		return;
+		return true;
 	} catch (err) {
 		// EEXIST here is a torn sidecar or a racing writer: replace it.
 		if (!isEexist(err)) {
@@ -175,6 +188,7 @@ async function ensureDisplayPath(blobPath: string, displayPath: string, data: Bu
 		}
 	}
 	await writeFileAtomic(displayPath, typeof data === "number" ? blobPath : data, size);
+	return true;
 }
 
 function ensureDisplayPathSync(blobPath: string, displayPath: string, data: Buffer): void {
@@ -319,6 +333,14 @@ export class BlobStore {
 		await fsp.rename(source, result.path);
 		await ensureDisplayPath(result.path, result.displayPath, size);
 		return result;
+	}
+
+	/** Retry a typed sidecar from the verified canonical file without reading its bytes. */
+	async restoreDisplayPath(hash: string, extension: string): Promise<boolean> {
+		if (!BLOB_HASH_RE.test(hash)) return false;
+		const { path: blobPath, displayPath } = blobPutResult(this.dir, hash, extension);
+		const size = await this.size(hash);
+		return size !== null && (await ensureDisplayPath(blobPath, displayPath, size));
 	}
 
 	/**

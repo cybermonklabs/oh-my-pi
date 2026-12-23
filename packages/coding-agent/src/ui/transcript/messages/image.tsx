@@ -10,6 +10,7 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
+import { cachedBlobDisplayPath, isBlobRef } from "../../../session/blob-store";
 import { readImageHeaderDimensions } from "../../../utils/image-resize";
 
 /** An image content part (base64 bytes). */
@@ -131,6 +132,11 @@ export function ImageNode(props: {
 	/** Terminal-only look facts. */
 	readonly term?: Readonly<Record<string, unknown>>;
 }): JSXNode {
+	if (isBlobRef(props.image.data)) {
+		const file = cachedBlobDisplayPath(props.image.data, props.image.mimeType);
+		const name = props.alt ?? props.title ?? "Image";
+		return file ? <attachment key={props.nodeKey} path={file} name={name} /> : <text text={name} />;
+	}
 	const size = readImageHeaderDimensions(Buffer.from(props.image.data, "base64"));
 	return (
 		<image

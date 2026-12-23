@@ -1,8 +1,14 @@
 import { expect, it } from "bun:test";
 import { createReadStream } from "node:fs";
 import * as fs from "node:fs/promises";
+import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
 import { BlobStore, type SessionBlobTier } from "@oh-my-pi/pi-coding-agent/session/blob-store";
-import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	resolveBlobRefsInEntries,
+	resolveBlobRefsInEntriesSync,
+	resolveSessionRequestImages,
+} from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const MiB = 1024 * 1024;
@@ -25,13 +31,26 @@ function fakeTier(sizes: Map<string, number>, read: SessionBlobTier["read"]): Fi
 	};
 }
 
-it("restores a 600 MiB cold image to disk within 160 MiB of idle RSS", async () => {
+function imageEntry(image: ImageContent): SessionMessageEntry & { message: UserMessage } {
+	return {
+		type: "message",
+		id: "image",
+		parentId: null,
+		timestamp: new Date(0).toISOString(),
+		message: { role: "user", content: [image], timestamp: 0 },
+	};
+}
+
+it("reopens a kept 600 MiB image within 160 MiB of idle RSS", async () => {
 	using temp = TempDir.createSync("@session-blob-file-");
 	const chunk = Buffer.alloc(4 * MiB, 0x5a);
 	const size = 600 * MiB;
 	const digest = new Bun.SHA256();
 	for (let offset = 0; offset < size; offset += chunk.length) digest.update(chunk);
 	const hash = digest.digest("hex");
+	const ref = `blob:sha256:${hash}`;
+	const image: ImageContent = { type: "image", mimeType: "image/png", data: ref };
+	const entry = imageEntry(image);
 	const idle = process.memoryUsage().rss;
 	let peak = idle;
 	const sample = () => {
@@ -57,8 +76,7 @@ it("restores a 600 MiB cold image to disk within 160 MiB of idle RSS", async () 
 	// Sample actual memory while disk I/O is in flight, without delaying the restore.
 	const timer = setInterval(sample, 5);
 	try {
-		// A cold entry contributes a reference without decoding the image for display.
-		await resolveBlobRefsInEntries([], store, undefined, { collected: new Map([[hash, "image/png"]]) });
+		await resolveBlobRefsInEntries([entry], store);
 		sample();
 	} finally {
 		clearInterval(timer);
@@ -71,6 +89,7 @@ it("restores a 600 MiB cold image to disk within 160 MiB of idle RSS", async () 
 	expect(restored.digest("hex")).toBe(hash);
 	expect((await fs.stat(`${store.blobPath(hash)}.png`)).size).toBe(size);
 	expect(peak - idle).toBeLessThan(160 * MiB);
+	expect(image.data).toBe(ref);
 }, 30_000);
 
 it.each(["wrong digest", "interrupted download"])("does not publish a streamed blob after %s", async failure => {
@@ -89,4 +108,55 @@ it.each(["wrong digest", "interrupted download"])("does not publish a streamed b
 	await resolveBlobRefsInEntries([], store, undefined, { collected: new Map([[hash, "image/png"]]) });
 	expect(downloaded).toBe(hash);
 	expect(await fs.readdir(store.dir)).toEqual([]);
+});
+
+it("publishes a missing sidecar on reopen without downloading the verified blob again", async () => {
+	using temp = TempDir.createSync("@session-blob-sidecar-");
+	const data = Buffer.from("verified image bytes");
+	const hash = new Bun.SHA256().update(data).digest("hex");
+	const tier = fakeTier(new Map([[hash, data.length]]), async () => {});
+	let downloads = 0;
+	tier.readToFile = async (_hash, destination) => {
+		downloads++;
+		await fs.writeFile(destination, data);
+		return data.length;
+	};
+	const store = new BlobStore(temp.path(), tier);
+	const image = (): ImageContent => ({ type: "image", mimeType: "image/png", data: `blob:sha256:${hash}` });
+	const display = `${store.blobPath(hash)}.png`;
+	await fs.mkdir(display);
+	await resolveBlobRefsInEntries([imageEntry(image())], store);
+	expect(await fs.readFile(store.blobPath(hash))).toEqual(data);
+	expect((await fs.stat(display)).isDirectory()).toBe(true);
+	await fs.rmdir(display);
+
+	await resolveBlobRefsInEntries([imageEntry(image())], store);
+	expect(await fs.readFile(display)).toEqual(data);
+
+	await fs.unlink(display);
+	const notified = Promise.withResolvers<void>();
+	resolveBlobRefsInEntriesSync([imageEntry(image())], store, notified.resolve);
+	await notified.promise;
+	expect(await fs.readFile(display)).toEqual(data);
+	expect(downloads).toBe(1);
+});
+
+it("materializes a cached image for a provider request without changing the saved message", async () => {
+	using temp = TempDir.createSync("@session-blob-request-");
+	const data = Buffer.from("provider image bytes");
+	const hash = new Bun.SHA256().update(data).digest("hex");
+	const ref = `blob:sha256:${hash}`;
+	const tier = fakeTier(new Map([[hash, data.length]]), async () => {});
+	tier.readToFile = async (_hash, destination) => {
+		await fs.writeFile(destination, data);
+		return data.length;
+	};
+	const store = new BlobStore(temp.path(), tier);
+	const image: ImageContent = { type: "image", mimeType: "image/png", data: ref };
+	const entry = imageEntry(image);
+	await resolveBlobRefsInEntries([entry], store);
+
+	const replayed = await resolveSessionRequestImages([entry.message], store);
+	expect(replayed).toEqual([{ ...entry.message, content: [{ ...image, data: data.toString("base64") }] }]);
+	expect(image.data).toBe(ref);
 });

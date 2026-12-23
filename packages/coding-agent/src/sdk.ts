@@ -6135,7 +6135,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			): Promise<Context> => {
 				const clamp = request?.sideRequest ? sideImageClamp : imageClamp;
 				// First, so the obfuscator also redacts secrets a description read off an image.
-				const messages = filterAppendOnlyMessages(context.messages, transformModel);
+				const messages = await sessionManager.resolveRequestImages(
+					filterAppendOnlyMessages(context.messages, transformModel),
+				);
 				let transformed = await imageDescriptions.transform(
 					messages === context.messages ? context : { ...context, messages },
 					transformModel,
