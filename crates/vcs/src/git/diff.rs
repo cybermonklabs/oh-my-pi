@@ -535,13 +535,25 @@ fn index_changes(
 		.then(|| expand_sparse_index(repo, &index))
 		.transpose()?;
 	let index = expanded.as_ref().unwrap_or(&index);
-	let mut pathspec = make_pathspec(repo, files, false)?;
+	let mut pathspec = match make_pathspec(repo, files, false)? {
+		Some(pathspec) => pathspec,
+		// Given no pathspec, gix limits this diff to the process's directory.
+		None => repo
+			.pathspec(
+				false,
+				None::<&str>,
+				false,
+				index,
+				gix::worktree::stack::state::attributes::Source::IdMapping,
+			)
+			.map_err(|err| Error::backend("git diff pathspec", err))?,
+	};
 	let mut out = Vec::new();
 	repo
 		.tree_index_status(
 			&tree_id,
 			index,
-			pathspec.as_mut(),
+			Some(&mut pathspec),
 			gix::status::tree_index::TrackRenames::AsConfigured,
 			|change, _, _| -> gix::Result<_> {
 				out.push(index_change(repo, change.into_owned()).or_error()?);
