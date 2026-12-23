@@ -1146,6 +1146,21 @@ async fn assert_wrapper_as_coreutils(
 	env: &[(&str, &str)],
 	expected: (i32, &str, &str),
 ) {
+	assert_wrapper_beside_coreutils(dir, wrapper, program, locale, env, expected, expected).await;
+}
+
+/// [`assert_wrapper_as_coreutils`] for a case whose coreutils 9.4 line is
+/// `coreutils`, not `expected`.
+#[cfg(target_os = "linux")]
+async fn assert_wrapper_beside_coreutils(
+	dir: &Path,
+	wrapper: &str,
+	program: impl AsRef<std::ffi::OsStr>,
+	locale: &str,
+	env: &[(&str, &str)],
+	expected: (i32, &str, &str),
+	coreutils: (i32, &str, &str),
+) {
 	use std::os::unix::process::CommandExt as _;
 
 	let program = program.as_ref();
@@ -1176,7 +1191,7 @@ async fn assert_wrapper_as_coreutils(
 	let (gnu_out, gnu_err) =
 		(String::from_utf8_lossy(&gnu.stdout), String::from_utf8_lossy(&gnu.stderr));
 	let gnu = (gnu.status.code().unwrap(), &*gnu_out, &*gnu_err);
-	assert_eq!(gnu, expected, "{case}: {gnu_path}, coreutils 9.4 itself");
+	assert_eq!(gnu, coreutils, "{case}: {gnu_path}, coreutils 9.4 itself");
 }
 
 /// Whether the program at `path` is GNU coreutils 9.4, as the first line of
@@ -1456,13 +1471,25 @@ async fn wrappers_quote_a_name_they_cannot_run_as_coreutils() {
 			.chain([("nohup --", said[2])])
 		{
 			let expected = (127, "", stderr);
-			assert_wrapper_as_coreutils(
+			// coreutils 9.4's nohup quoting bug, fixed in 9.6: it starts the word
+			// for this name with a stray `''`, which pi does not copy.
+			let coreutils = if wrapper.starts_with("nohup") && name == b"it's\xff" {
+				(
+					127,
+					"",
+					"nohup: failed to run command '''it'\\''s'$'\\377': No such file or directory\n",
+				)
+			} else {
+				expected
+			};
+			assert_wrapper_beside_coreutils(
 				dir.path(),
 				wrapper,
 				std::ffi::OsStr::from_bytes(name),
 				locale,
 				&[],
 				expected,
+				coreutils,
 			)
 			.await;
 		}
