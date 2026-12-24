@@ -150,8 +150,10 @@ gv-set-uid1000	uid1000	omp-shell::zsh_computil_pty	compsys_kill_signals	the host
 gv-set-uid1000	uid1000	omp-shell::zsh_zcompile	zcompile_digest_and_listing_match_zsh	the runner's zsh refuses the .zwc obash writes ("can't open file" / "invalid zwc file")
 gv-set-uid1000	uid1000	omp-shell::zsh_zcompile	zcompile_lists_dumps_zsh_wrote	the runner's zsh refuses the .zwc obash writes ("can't open file" / "invalid zwc file")
 gv-set-uid1000	uid1000	omp-shell::zsh_jobs_pty	a_suspended_loop_takes_the_rest_of_the_loop_with_it	flaky: a race in the real zsh, not in obash (platform-reds row 18)
+gv-set-uid1000	uid1000	omp-shell::flock	descriptor_form_locks_the_shells_own_file	flaky: upstream's test (already at eb1436866133) failed 3 of 14 gVisor runs of the flock binary at 4 threads and 0 of 6 host runs: `after unlock 1` (flock.rs:60) in run 51595309009 and `after close 1` (flock.rs:63) in runs 51173280023 and 51610765174, where 0 is expected; cause not yet read, owned by INFRA-8093 (INFRA-7852 found-rows-2 v462 line 246)
 gv-set-uid1000	uid1000	omp-shell::zsh_mod_zpty	zsh_mod_zpty_non_blocking_read_takes_what_is_there	flaky: a race in Cut8 itself, 12/30 vs 18/30 on gVisor
 gv-set-root	root	omp-shell::zsh_jobs_pty	a_suspended_loop_takes_the_rest_of_the_loop_with_it	flaky: a race in the real zsh, not in obash (platform-reds row 18)
+gv-set-root	root	omp-shell::flock	descriptor_form_locks_the_shells_own_file	flaky: upstream's test (already at eb1436866133) failed 3 of 14 gVisor runs of the flock binary at 4 threads and 0 of 6 host runs: `after unlock 1` (flock.rs:60) in run 51595309009 and `after close 1` (flock.rs:63) in runs 51173280023 and 51610765174, where 0 is expected; cause not yet read, owned by INFRA-8093 (INFRA-7852 found-rows-2 v462 line 246)
 gv-set-root	root	omp-shell::zsh_mod_zpty	zsh_mod_zpty_non_blocking_read_takes_what_is_there	flaky: a race in Cut8 itself, 12/30 vs 18/30 on gVisor
 # gVisor rows: tests that skip themselves under gVisor for a reason in gVisor (run 45291619395, 509a2d77),
 # one entry per row and user; the omp-shell lib's entries are under its set row and its one-process row.
