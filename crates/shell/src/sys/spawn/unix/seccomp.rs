@@ -847,7 +847,11 @@ mod tests {
 		/// any other refusal fails `test`.
 		fn new(test: &str, files: &[(&str, &str)]) -> Option<Self> {
 			if !supported() {
-				match user_notifications() {
+				let planted = user_notifications().map_err(|e| match e.raw_os_error() {
+					Some(libc::EINVAL) => std::io::Error::from_raw_os_error(libc::EPERM),
+					_ => e,
+				});
+				match planted {
 					Ok(()) => eprintln!("seccomp user notifications unavailable: skipped"),
 					Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
 						let line = format!(
