@@ -2188,6 +2188,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	};
 
 	const recordExtractedToolData = (toolName: string, data: unknown): void => {
+		// The failure that stopped the run is its outcome: a yield from a call still running then must not replace it.
+		if (toolName === "yield" && terminalError !== undefined) return;
 		const extracted = progress.extractedToolData;
 		progress.extractedToolData = { ...extracted, [toolName]: [...(extracted?.[toolName] ?? []), data] };
 		if (toolName === "yield") {
@@ -2818,10 +2820,12 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				try {
 					processEvent(event);
 				} catch (err) {
-					logger.error("Subagent event processing failed", {
-						error: err instanceof Error ? err.message : String(err),
-					});
-					requestAbort("terminate");
+					const message = err instanceof Error ? err.message : String(err);
+					logger.error("Subagent event processing failed", { error: message });
+					// A run that already holds its yield, or already stops for another reason, keeps that outcome; the
+					// session sends `agent_end` only once the run closed, so that run already ended on what it delivered.
+					if (yieldCalled || abortSent) requestAbort("terminate");
+					else if (event.type !== "agent_end") failWithError(`Subagent event processing failed: ${message}`);
 				} finally {
 					popLoopPhase();
 				}
@@ -4339,8 +4343,12 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const yielded = turnMonitor.yieldCalled();
 			const runtimeLimitExceeded = turnMonitor.runtimeLimitExceeded();
 			const budgetExceeded = turnMonitor.abortKind() === "budget";
+			// The loop ends a stopped turn on an aborted message; a stop the run's own failure caused is that failure,
+			// not a cancel (`isAbortedRun`), as on a first run.
 			const aborted =
-				runtimeLimitExceeded || budgetExceeded || (lastAssistant?.stopReason === "aborted" && !yielded);
+				runtimeLimitExceeded ||
+				budgetExceeded ||
+				(lastAssistant?.stopReason === "aborted" && !yielded && turnMonitor.isAbortedRun());
 			// Two error lanes. `error` carries full diagnostics (a thrown turn
 			// error's stack) for `done.error`, logs, and lifecycle. `errorForPeer`
 			// carries only the short, attributed message: a stack trace injected
@@ -4351,9 +4359,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					: undefined;
 			const reportedError = providerError ?? turnMonitor.terminalError();
 			const thrown = reportedError === undefined && turnError !== undefined && !yielded ? turnError : undefined;
+			// The run's own failure can be why the turn stopped unanswered: it names the stop, and the parent still hears of it.
 			const unanswered =
-				!aborted && reportedError === undefined && thrown === undefined && turnMonitor.hasUnansweredToolResult();
-			const settledError = unanswered ? UNANSWERED_TOOL_RESULT : reportedError;
+				!aborted && providerError === undefined && thrown === undefined && turnMonitor.hasUnansweredToolResult();
+			const settledError = reportedError ?? (unanswered ? UNANSWERED_TOOL_RESULT : undefined);
 			const error =
 				settledError ??
 				(thrown instanceof Error
@@ -6166,6 +6175,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				error ??= `Task aborted. Cleanup did not finish within ${cleanupGraceMs} ms. ${cleanupChangeStatus}`;
 			};
 			if (abortSignal.aborted) {
+				// A stop caused by the run's own failure carries its reason only in the monitor.
+				error ??= monitor.terminalError();
 				aborted = monitor.isAbortedRun();
 				if (aborted) {
 					abortReasonText ??= monitor.resolveAbortReasonText();
