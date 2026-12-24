@@ -7,6 +7,7 @@
  * Under the test runtime a broker resolves only when the test declared it through
  * {@link allowAuthBrokerForTests}.
  */
+import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -148,6 +149,53 @@ async function readTokenFile(): Promise<string | null> {
 		if (isEnoent(err)) return null;
 		logger.warn("auth-broker token file unreadable", { error: String(err) });
 		return null;
+	}
+}
+
+async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientConfig> {
+	if (!path.isAbsolute(file)) {
+		throw new AIError.ConfigurationError("OMP_AUTH_BROKER_TOKEN_FILE must be an absolute path.");
+	}
+	try {
+		const noFollow = constants.O_NOFOLLOW ?? 0;
+		const before = noFollow === 0 ? await fs.lstat(file, { bigint: true }) : undefined;
+		if (before && !before.isFile()) throw new Error("not a regular file");
+		const handle = await fs.open(file, constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0));
+		try {
+			const stat = await handle.stat({ bigint: true });
+			const uid = process.getuid?.();
+			if (
+				!stat.isFile() ||
+				(before && (before.dev !== stat.dev || before.ino !== stat.ino)) ||
+				(uid !== undefined && (stat.uid !== BigInt(uid) || (stat.mode & 0o077n) !== 0n))
+			) {
+				throw new Error("not the expected private regular file");
+			}
+			const value: unknown = JSON.parse(await handle.readFile("utf8"));
+			if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("not an object");
+			const { url, token } = value as Record<string, unknown>;
+			if (typeof url !== "string" || typeof token !== "string" || !token || /[^!-~]/.test(token)) {
+				throw new Error("invalid fields");
+			}
+			const target = new URL(url);
+			if (
+				(target.protocol !== "http:" && target.protocol !== "https:") ||
+				target.username ||
+				target.password ||
+				target.search ||
+				target.hash
+			) {
+				throw new Error("invalid broker URL");
+			}
+			return { url: target.href.replace(/\/+$/, ""), token };
+		} finally {
+			await handle.close();
+		}
+	} catch {
+		// Parse and URL errors can contain bytes from the credential file.
+		throw new AIError.ConfigurationError(
+			"OMP_AUTH_BROKER_TOKEN_FILE must name a private file with a broker HTTP(S) URL and a nonempty bearer token.",
+		);
 	}
 }
 
@@ -442,6 +490,9 @@ function resolveSnapshotTtlMs(): number {
 /**
  * Resolve broker connection configuration using the same precedence as the TUI:
  *
+ * An explicit `OMP_AUTH_BROKER_TOKEN_FILE` supplies the URL and bearer together.
+ * Otherwise:
+ *
  * 1. `OMP_AUTH_BROKER_URL` / `OMP_AUTH_BROKER_TOKEN` env vars.
  * 2. `auth.broker.url` / `auth.broker.token` in `<agentDir>/config.yml` or `<agentDir>/config.yaml`.
  * 3. `<config-root>/auth-broker.token` file (paired with a URL from env/config).
@@ -454,9 +505,14 @@ function resolveSnapshotTtlMs(): number {
 export async function resolveAuthBrokerConfig(
 	options: ResolveAuthBrokerConfigOptions = {},
 ): Promise<AuthBrokerClientConfig | null> {
-	// With nothing declared, a test reads none of the developer's broker configuration:
-	// no env, no config.yml `!command`, no token file.
+	// Do not read a developer's credential file in tests with no declared broker.
 	if (isBunTestRuntime() && testBrokerDeclarations.size === 0) return null;
+	const credentialFile = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+	if (credentialFile !== undefined) {
+		const config = await readBrokerCredentialFile(credentialFile);
+		return isBunTestRuntime() && !isDeclaredTestBroker(config.url) ? null : config;
+	}
+
 	const agentDir = options.agentDir ?? getAgentDir();
 	const resolveConfig = options.configValueResolver ?? defaultResolveConfigValue;
 

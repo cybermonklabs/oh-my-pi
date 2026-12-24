@@ -1,18 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { type AuthBrokerServerHandle, allowAuthBrokerForTests, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { createAuthStorageSettingsSync } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
+import {
+	createAuthStorageSettingsSync,
+	resolveAuthBrokerConfig,
+} from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgAuthBrokerUrl } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 
 const PROVIDER = "live-broker-test";
 const TOKEN = "live-broker-bearer";
-const BROKER_ENV = ["OMP_AUTH_BROKER_URL", "OMP_AUTH_BROKER_TOKEN", "OMP_AUTH_BROKER_SNAPSHOT_TTL_MS"] as const;
+const BROKER_ENV = [
+	"OMP_AUTH_BROKER_URL",
+	"OMP_AUTH_BROKER_TOKEN",
+	"OMP_AUTH_BROKER_TOKEN_FILE",
+	"OMP_AUTH_BROKER_SNAPSHOT_TTL_MS",
+] as const;
 
 interface Broker {
 	handle: AuthBrokerServerHandle;
@@ -83,5 +92,44 @@ describe("auth broker settings take effect live", () => {
 		await sync.settled();
 
 		expect(await authStorage.keys.get(PROVIDER)).toBe("key-from-b");
+	});
+
+	it("authenticates to the file's broker and rejects a different file's bearer", async () => {
+		const broker = await startBroker(tempDir.path(), "key-from-file");
+		brokers.push(broker);
+		const valid = tempDir.join("valid.json");
+		const wrong = tempDir.join("wrong.json");
+		const url = broker.handle.url;
+		await fs.writeFile(valid, JSON.stringify({ url, token: TOKEN }), { mode: 0o600 });
+		await fs.writeFile(wrong, JSON.stringify({ url, token: "wrong-bearer" }), { mode: 0o600 });
+		const agentDir = tempDir.join("agent");
+
+		process.env.OMP_AUTH_BROKER_TOKEN_FILE = wrong;
+		await expect(resolveAuthBrokerConfig()).resolves.toEqual({ url, token: "wrong-bearer" });
+		await expect(discoverAuthStorage(agentDir)).rejects.toThrow("401");
+
+		process.env.OMP_AUTH_BROKER_TOKEN_FILE = valid;
+		await expect(resolveAuthBrokerConfig()).resolves.toEqual({ url, token: TOKEN });
+		const storage = await discoverAuthStorage(agentDir);
+		cleanups.push(() => storage.close());
+		expect(await storage.keys.get(PROVIDER)).toBe("key-from-file");
+	});
+
+	it("rereads an atomically replaced credential file at the same path", async () => {
+		const file = tempDir.join("broker.json");
+		const replacement = tempDir.join("replacement.json");
+		const before = { url: "https://first.example", token: "old-bearer" };
+		const after = { url: "https://second.example", token: "new-bearer" };
+		using _first = allowAuthBrokerForTests(before.url);
+		using _second = allowAuthBrokerForTests(after.url);
+		await fs.writeFile(file, JSON.stringify(before), { mode: 0o600 });
+		await fs.writeFile(replacement, JSON.stringify(after), { mode: 0o600 });
+		process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+
+		await expect(resolveAuthBrokerConfig()).resolves.toEqual(before);
+		await fs.rename(replacement, file);
+		await expect(resolveAuthBrokerConfig()).resolves.toEqual(after);
+		await fs.unlink(file);
+		await expect(resolveAuthBrokerConfig()).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");
 	});
 });
