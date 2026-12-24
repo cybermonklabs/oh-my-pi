@@ -51,6 +51,8 @@ export interface JobSnapshot {
 	id: string;
 	type: "bash" | "task" | "eval" | "message";
 	status: "running" | "completed" | "failed" | "cancelled";
+	/** A `cancelled` job whose own run reported the cancellation, so its owner is owed the notice. */
+	cancelledByRun?: boolean;
 	label: string;
 	/** What the job is for, in the model's words (a process job's `label` is its command line). */
 	intent?: string;

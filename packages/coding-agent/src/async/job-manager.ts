@@ -78,6 +78,18 @@ export class AsyncJobError extends Error {
 	}
 }
 
+/**
+ * Job-body end of a run that something other than the job's owner cancelled: its user's stop, or a stop of the
+ * run's own recovery. The job settles as cancelled and its owner gets the message, as it gets a failure; a cancel
+ * the owner made itself ({@link AsyncJobManager.cancel}) delivers nothing.
+ */
+export class AsyncJobCancelledError extends AsyncJobError {
+	constructor(message: string, structured?: StructuredSubagentOutput) {
+		super(message, structured);
+		this.name = "AsyncJobCancelledError";
+	}
+}
+
 /** Progress metadata retained for renderers and multimodal completion delivery. */
 export interface AsyncJobDetails extends Record<string, unknown> {
 	/** Images recovered from command output, independent of text truncation. */
@@ -117,6 +129,11 @@ export interface AsyncJob {
 	id: string;
 	type: AsyncJobType;
 	status: "running" | "completed" | "failed" | "cancelled";
+	/**
+	 * The job's own run ended it as cancelled ({@link AsyncJobCancelledError}), rather than its owner asking for the
+	 * cancellation ({@link AsyncJobManager.cancel}). Its owner is owed the notice, as it is owed a failure's.
+	 */
+	cancelledByRun?: boolean;
 	startTime: number;
 	/** When the job's run settled; `endTime - startTime` is its frozen run duration. */
 	endTime?: number;
@@ -632,7 +649,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				const errorText = error instanceof Error ? error.message : String(error);
 				job.errorText = errorText;
 				if (job.status !== "cancelled") {
-					job.status = "failed";
+					const cancelledByRun = error instanceof AsyncJobCancelledError;
+					job.status = cancelledByRun ? "cancelled" : "failed";
+					if (cancelledByRun) job.cancelledByRun = true;
 					this.#recordAgentReply(job);
 					this.#enqueueDelivery(id, errorText);
 				}
@@ -823,8 +842,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * Stop watching jobs. Settled jobs whose delivery was skipped while watched
-	 * and not consumed are re-enqueued.
+	 * Stop watching jobs. Settled jobs whose delivery was skipped while watched and not consumed are re-enqueued: a
+	 * completion, a failure, and a cancellation the job's own run reported ({@link AsyncJob.cancelledByRun}). A
+	 * cancellation the owner asked for stays silent, as it does when nothing watched the job.
 	 */
 	unwatchJobs(jobIds: string[]): number {
 		const uniqueJobIds = Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
@@ -833,7 +853,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (!this.#watchedJobs.delete(jobId)) continue;
 			removed += 1;
 			const job = this.#jobs.get(jobId);
-			if (!job || (job.status !== "completed" && job.status !== "failed")) continue;
+			const owed = job?.status === "completed" || job?.status === "failed" || job?.cancelledByRun === true;
+			if (!job || !owed) continue;
 			if (this.isDeliverySuppressed(jobId) || this.#consumedJobResults.has(jobId)) continue;
 			const queued =
 				this.#deliveries.some(delivery => delivery.jobId === jobId) ||

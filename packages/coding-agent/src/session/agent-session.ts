@@ -664,6 +664,7 @@ import {
 } from "./turn-persistence";
 import {
 	MODEL_FALLBACK_NOTICE_TYPE,
+	RETRY_CANCELLED,
 	type RetryFallbackStateSnapshot,
 	type RouteHolds,
 	TurnRecovery,
@@ -1166,6 +1167,8 @@ type ScheduledAgentContinueRequest = {
 	options: ScheduledAgentContinueOptions;
 	stopState: AgentRunStopState;
 	generation: number;
+	/** The observed turn this continuation goes on with, and the run end it follows (see `#scheduleAgentContinue`). */
+	wake?: { observation: TurnObservation; end: ObservedRunEnd | undefined };
 };
 
 type AgentContinueOutcome =
@@ -1273,14 +1276,31 @@ type TaggedInputEffects = {
 	resumeAtInterrupt?: number;
 };
 
-/** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
+/** What the last run of an observed turn left for its report. */
+type ObservedRunOutcome = {
+	lastAssistant?: AssistantMessage;
+	/** Why the user, or an abort, stopped the turn's recovery before its next request. */
+	cancelled?: string;
+	/** Why no route could take the run: a failure of its own. */
+	routeStop?: string;
+	/** Why the run's recovery went no further (a refused or failed continuation, a maintenance error): context for a failure. */
+	refusals?: readonly string[];
+};
+type FinishIrcWakeTurn = (error?: unknown, end?: ObservedRunOutcome) => void | Promise<void>;
+type IrcWakeTurnObserver = (records: AgentMessage[]) => FinishIrcWakeTurn | undefined;
+
+/** One observed turn: its first run, the runs of its own recovery, and the work they leave in flight. */
 type TurnObservation = {
-	finish: (error?: unknown) => void | Promise<void>;
-	/** The observed turn returned; the observation only waits for owned async work. */
-	turnEnded: boolean;
+	finish: FinishIrcWakeTurn;
 	closed: boolean;
 	turnError: unknown;
+	/** The latest run's end. */
+	end?: ObservedRunEnd;
+	/** The turn's work in flight besides a streaming run (see `#holdObservedTurn`). */
+	pending: Set<Promise<unknown>>;
 };
+
+type ObservedRunEnd = ObservedRunOutcome & { refusals: string[] };
 
 type ActiveAgentContinue = {
 	schedulerToken: number;
@@ -1885,9 +1905,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#asyncDeliveryEpoch = 0;
 
 	readonly #irc: IrcBridge;
-	#ircWakeTurnObserver:
-		| ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined)
-		| undefined;
+	#ircWakeTurnObserver: IrcWakeTurnObserver | undefined;
 	/** Active {@link holdIrcWakes} holds. */
 	#ircWakeHolds = 0;
 	/** IRC wakes waiting out a context replacement (see {@link #wakeForIrc}). */
@@ -2784,6 +2802,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return;
 		}
+		// The open observed turn's own recovery is still in flight (a retry waiting out its backoff, a
+		// continuation not yet started): its runs answer that turn, and the reset below would clear
+		// the retry state they use. Wait for it, then decide afresh.
+		const observed = this.#openTurnObservation;
+		if (observed && observed.pending.size > 0) {
+			await this.#waitForObservedTurn(observed);
+			return await this.#runIrcWake(wakeRecords, custody);
+		}
 		// Compaction replaces history without this wake owning the turn. Wait without
 		// claiming the session, then decide afresh; the records remain in this closure.
 		const contextReplacement = this.#maintenance.waitForContextReplacement();
@@ -3077,19 +3103,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * for a turn about to run. At most one observation is open per session, so a
 	 * turn's `yield` is never seen by two monitors.
 	 *
-	 * An open observation whose turn has ended is only waiting for owned async work
-	 * (see {@link #finishTurnObservation}). A new wake or user prompt supersedes it:
-	 * it is finalized now with its own turn's outcome, and the new turn gets a fresh
-	 * monitor. Later async-result continuations then belong to the new turn. An
-	 * observation whose turn is still running means the caller is about to lose the
-	 * prompt race (AgentBusyError), so nothing is started.
+	 * A newer turn supersedes the open observation: it is finished with its own
+	 * outcome before another monitor attaches. An IRC wake and a continuation that
+	 * starts a turn of its own first wait out the open turn's own recovery
+	 * ({@link #waitForObservedTurn}); a running turn makes them wait as before, and
+	 * a user's prompt takes over at once.
 	 */
 	#startTurnObservation(records: AgentMessage[]): TurnObservation | undefined {
 		const open = this.#openTurnObservation;
-		if (open) {
-			if (!open.turnEnded) return undefined;
-			void this.#closeTurnObservation(open);
-		}
+		if (open) void this.#closeTurnObservation(open);
 		let finish: TurnObservation["finish"] | undefined;
 		try {
 			finish = this.#ircWakeTurnObserver?.(records);
@@ -3097,9 +3119,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.warn("Turn observer failed to start", { error: String(error) });
 		}
 		if (!finish) return undefined;
-		const observation: TurnObservation = { finish, turnEnded: false, closed: false, turnError: undefined };
+		const observation: TurnObservation = { finish, closed: false, turnError: undefined, pending: new Set() };
 		this.#openTurnObservation = observation;
 		return observation;
+	}
+
+	/**
+	 * Keeps an observed turn open until `work` settles: a run's end-of-run maintenance, or recovery of the turn's own
+	 * that the maintenance or a guard scheduled. A run in flight needs no hold: a newer turn meets the busy agent.
+	 * Without `observation`, the open one.
+	 */
+	#holdObservedTurn(work: Promise<unknown>, observation = this.#openTurnObservation): void {
+		if (!observation || observation.closed) return;
+		observation.pending.add(work);
+		const release = (): void => {
+			observation.pending.delete(work);
+		};
+		work.then(release, release);
+	}
+
+	/** Resolves once the observed turn has nothing in flight ({@link #holdObservedTurn}), or a newer turn closed it. */
+	async #waitForObservedTurn(observation: TurnObservation): Promise<void> {
+		while (!observation.closed && observation.pending.size > 0) {
+			await Promise.allSettled(observation.pending);
+		}
 	}
 
 	/**
@@ -3119,7 +3162,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #finishTurnObservation(observation: TurnObservation | undefined, turnError: unknown): Promise<void> {
 		if (!observation) return;
-		observation.turnEnded = true;
 		observation.turnError = turnError;
 		try {
 			await this.settleAsyncWork();
@@ -3135,7 +3177,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		observation.closed = true;
 		if (this.#openTurnObservation === observation) this.#openTurnObservation = undefined;
 		try {
-			await observation.finish(observation.turnError);
+			await observation.finish(observation.turnError, observation.end ?? {});
 		} catch (error) {
 			logger.warn("Turn observer failed to finish", { error: String(error) });
 		}
@@ -4211,7 +4253,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionManager: this.sessionManager,
 			settings: this.settings,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
-			schedulePostPromptTask: (task, options) => this.#schedulePostPromptTask(task, options),
+			// A rule's interrupt resumes the run it cut off: the open observed turn waits for that resume.
+			schedulePostPromptTask: (task, options) => this.#holdObservedTurn(this.#schedulePostPromptTask(task, options)),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			promptGeneration: () => this.#promptGeneration,
 			ruleJudge: () => this.ruleJudge(),
@@ -4294,7 +4337,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptGeneration: () => this.#promptGeneration,
 			promptSequence: () => this.#promptSequence,
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
-			schedulePostPromptTask: task => this.#schedulePostPromptTask(task),
+			// A guard's recovery run goes on with the run it stopped: the open observed turn waits for it.
+			schedulePostPromptTask: task => this.#holdObservedTurn(this.#schedulePostPromptTask(task)),
 			continueAgent: async () => {
 				// A guard's recovery run is a run of the session's own: what a queued batch it takes prepares ends with it.
 				const epoch = this.#beginInFlight();
@@ -6509,6 +6553,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const endSnapshot = { messages: [...this.agent.state.messages], turnId: Math.max(0, this.#turnIndex - 1) };
 		const stopState = this.#agentRunStopState;
 		const { promise, resolve } = Promise.withResolvers<void>();
+		const observation = this.#openTurnObservation;
+		let observedEnd: ObservedRunEnd | undefined;
+		if (observation) {
+			const previousAssistant = observation.end?.lastAssistant;
+			observedEnd = {
+				// A retry that never reached a provider has no assistant of its own.
+				// Keep the failed reply recovery removed, alongside the route stop.
+				lastAssistant:
+					event.messages.findLast((message): message is AssistantMessage => message.role === "assistant") ??
+					(event.stop && previousAssistant?.stopReason === "error" ? previousAssistant : undefined),
+				routeStop: event.stop?.reason,
+				refusals: [],
+			};
+			observation.end = observedEnd;
+			// What this maintenance schedules joins the turn before the maintenance settles.
+			this.#holdObservedTurn(promise, observation);
+		}
 		this.#trackPostPromptTask(promise);
 		this.#inFlightAgentEndMaintenance.add(promise);
 		try {
@@ -6521,6 +6582,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// publishing the settle. Without it the run never reports idle and every
 			// surface keeps showing a working turn that will never finish.
 			const message = toError(error).message;
+			observedEnd?.refusals.push(`Post-turn maintenance failed: ${message}`);
 			logger.error("agent_end maintenance failed", { error: message });
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
 			if (!this.#settledAgentEnds.has(event)) {
@@ -8028,7 +8090,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#schedulePostPromptTask(
 		task: (signal: AbortSignal) => Promise<void>,
 		options?: { delayMs?: number; generation?: number; onSkip?: (reason: PostPromptSkipReason) => void },
-	): void {
+	): Promise<void> {
 		const delayMs = options?.delayMs ?? 0;
 		const signal = this.#postPromptTasksAbortController.signal;
 		const scheduled = (async () => {
@@ -8051,6 +8113,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await task(signal);
 		})();
 		this.#trackPostPromptTask(scheduled);
+		return scheduled;
 	}
 
 	#skipAgentContinue(reason: AgentContinueSkipReason, request: ScheduledAgentContinueRequest): void {
@@ -8067,6 +8130,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recordDroppedContinuation(request.stopState, request.generation);
 		}
 		request.options.onSkip?.(reason);
+		// What a continuation of an observed turn that never started tells that turn's report.
+		const end = this.#followedRunEnd(request);
+		if (end && (reason === "aborted" || this.#abortInProgress)) {
+			end.cancelled ??= "Recovery cancelled before its next run";
+		} else {
+			end?.refusals.push(`Recovery did not start: ${reason}.`);
+		}
 		// A skipped resume runs no turn: an end held open for it settles if nothing else owes it.
 		this.#settleCancelledContinuation();
 	}
@@ -8079,7 +8149,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} else if (outcome.status === "failed") {
 			this.#recordDroppedContinuation(request.stopState, request.generation);
 			request.options.onError?.(outcome.error);
+			this.#followedRunEnd(request)?.refusals.push(toError(outcome.error).message);
 		}
+	}
+
+	/** The observed run end a continuation was scheduled after, while no later run of that turn has ended. */
+	#followedRunEnd(request: ScheduledAgentContinueRequest): ObservedRunEnd | undefined {
+		const wake = request.wake;
+		return wake?.end && wake.observation.end === wake.end ? wake.end : undefined;
 	}
 
 	#recordDroppedContinuation(stopState: AgentRunStopState, generation: number): void {
@@ -8471,18 +8548,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#scheduleAgentContinue(options: ScheduledAgentContinueOptions): void {
+		// A continuation of the open observed turn's own work (a retry, a resend after a length stop or a compaction,
+		// a return to the requested model, a reminder) goes on with that turn: it keeps the turn open and runs under its
+		// monitor. One that drains queued input or answers records of its own is a turn of its own.
+		const observed = options.hasQueuedInput || options.turnRecords ? undefined : this.#openTurnObservation;
 		const request: ScheduledAgentContinueRequest = {
 			schedulerToken: ++this.#agentContinueSchedulerToken,
 			options,
 			stopState: this.#agentRunStopState,
 			generation: options.generation ?? this.#promptGeneration,
+			wake: observed && { observation: observed, end: observed.end },
 		};
 		logger.debug("agent.continue scheduled", {
 			source: options.source,
 			schedulerToken: request.schedulerToken,
 		});
-		this.#schedulePostPromptTask(
+		const scheduled = this.#schedulePostPromptTask(
 			async signal => {
+				// A turn of its own waits until the open observed turn has nothing in flight: that turn's own
+				// recovery answers it, and a later turn neither cuts into that recovery nor makes it wait.
+				const open = observed ? undefined : this.#openTurnObservation;
+				if (open) await this.#waitForObservedTurn(open);
 				const canStart = options.shouldContinue ?? options.hasQueuedInput;
 				// Defense in depth: if compaction/handoff slipped onto the post-prompt queue
 				// alongside us (e.g. via a scheduler we don't own), refuse to start a fresh
@@ -8543,11 +8629,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const inFlightEpoch = this.#beginInFlight();
 				const coalescedSources = new Map([[options.source, options.hasQueuedInput]]);
 				let observation: TurnObservation | undefined;
-				const onStart = this.#ircWakeTurnObserver
-					? () => {
-							observation = this.#startTurnObservation(options.turnRecords ?? []);
-						}
-					: undefined;
+				const onStart =
+					!observed && this.#ircWakeTurnObserver
+						? () => {
+								observation = this.#startTurnObservation(options.turnRecords ?? []);
+							}
+						: undefined;
 				const promise = this.#runAgentContinue(signal, request, coalescedSources, onStart);
 				const attempt: ActiveAgentContinue = {
 					schedulerToken: request.schedulerToken,
@@ -8581,6 +8668,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onSkip: reason => this.#skipAgentContinue(reason, request),
 			},
 		);
+		if (observed) this.#holdObservedTurn(scheduled, observed);
 	}
 
 	#scheduleCompactionContinuation(options: {
@@ -8637,7 +8725,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				},
 			);
 		};
-		this.#schedulePostPromptTask(
+		const scheduled = this.#schedulePostPromptTask(
 			async signal => {
 				await Promise.resolve();
 				if (signal.aborted) return;
@@ -8665,6 +8753,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			{ generation },
 		);
+		// The prompt goes on with the open observed turn's work, as a compaction's resend does.
+		this.#holdObservedTurn(scheduled);
 		return true;
 	}
 
@@ -10205,7 +10295,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// cut-off. The reason says the kind to a sync subagent of the turn or of a continuation
 		// already running.
 		const stop = options.ownedJobsEnd === "stop" || options.reason === postmortem.Reason.SIGINT;
-		this.#recovery.abortRetry({ cutOff: !stop });
+		this.#abortRetry({ cutOff: !stop });
 		this.abortCompaction();
 		const processEnds = options.reason !== undefined && options.reason !== postmortem.Reason.MANUAL;
 		const abortReason = stop
@@ -18076,7 +18166,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#abortAutolearnCapture();
 			for (const controller of this.#usagePreflightAbortControllers) controller.abort();
 			for (const controller of this.#imageDescriptionAbortControllers) controller.abort(options?.reason);
-			this.#recovery.abortRetry({ cutOff });
+			this.#abortRetry({ cutOff });
 			this.#promptGeneration++;
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
@@ -18119,7 +18209,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// agent_end is awaited: a message_end stalled in an extension hook would
 			// otherwise hold /new and every abort for the full handler timeout.
 			await this.#drainAgentEndMaintenance();
-			this.#recovery.abortRetry({ cutOff });
+			this.#abortRetry({ cutOff });
 			await this.#cancelPostPromptTasks(turnAbortReason);
 			// `/compact` disconnects the agent subscription until its finally block.
 			// Do not let abort-and-replace callers start a new prompt before that cleanup
@@ -19449,7 +19539,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Cancel an in-progress retry: the user stops the turn, so it ends as aborted and `omp --restore` leaves it. */
 	abortRetry(): void {
-		this.#recovery.abortRetry();
+		this.#abortRetry();
+	}
+
+	/**
+	 * Cancels a pending retry. A retry the open observed turn waits on ends that turn as cancelled, also one stopped
+	 * before it schedules its run: as it is announced, or during its backoff.
+	 */
+	#abortRetry(options?: { cutOff?: boolean }): void {
+		const end = this.#recovery.isRetrying ? this.#openTurnObservation?.end : undefined;
+		if (end) end.cancelled ??= RETRY_CANCELLED;
+		this.#recovery.abortRetry(options);
 	}
 
 	/** Whether auto-retry is currently in progress. */
@@ -19674,9 +19774,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Installs task-executor monitoring around kept-alive subagent turns that
 	 * have no executor caller: IRC wakes, focused prompts and bare continuations.
 	 */
-	setIrcWakeTurnObserver(
-		observer: ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined) | undefined,
-	): void {
+	setIrcWakeTurnObserver(observer: IrcWakeTurnObserver | undefined): void {
 		this.#ircWakeTurnObserver = observer;
 	}
 
