@@ -262,8 +262,8 @@ function lastAssistantText(messages: readonly AgentMessage[]): string | undefine
 /**
  * The registered agent a message to `named` means: the id itself when
  * registered (or `all`), the sender's parent for `parent`, else the one agent
- * whose id matches ignoring case. Anything else stays as named, and delivery
- * reports it unknown.
+ * whose id matches ignoring case. A miss keeps the name as typed so a
+ * caller can discover parked refs and try again.
  */
 function resolveRecipient(registry: AgentRegistryApi, senderId: string, named: string): string {
 	if (named === "all" || registry.get(named)) return named;
@@ -441,7 +441,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (pid ? segments.length > 0 : hasPathExtraction(url)) {
 			throw new Error("agent:// message target cannot have a JSON-path suffix.");
 		}
-		const to = remote ? named : resolveRecipient(registry, senderId, named);
+		let to = remote ? named : resolveRecipient(registry, senderId, named);
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
@@ -459,8 +459,17 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				details: { message: { op: "send", from: senderId, to } },
 			};
 		}
+		let sessionFileHint = session.getSessionFile?.();
+		const storage = sessionTreeStorage(session);
+		if (!remote && to !== "all" && !recipient && sessionFileHint) {
+			await ensurePersistedRoster(registry, sessionFileHint, storage);
+			to = resolveRecipient(registry, senderId, named);
+			// The roster is already refreshed; executeSend only needs to deliver.
+			sessionFileHint = null;
+			if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
+		}
 		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.(), storage: sessionTreeStorage(session) },
+			{ registry, senderId, sessionFileHint, storage },
 			{ to, message: content, progress, remote },
 		);
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;

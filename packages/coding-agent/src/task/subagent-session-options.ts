@@ -18,8 +18,8 @@ import { DEFAULT_PEER_ROSTER_LIMIT, LIST_STATUS_ORDER } from "../irc/irc-types";
 import type { MCPToolScope } from "../mcp/manager";
 import { initializeExtensions } from "../modes/runtime-init";
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
+import { AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import { isCurrentSessionRosterRef, resolveRosterRoot } from "../registry/persisted-agents";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
@@ -28,7 +28,7 @@ import type { AuthStorage } from "../session/auth-storage";
 import { cfgWorkspaceAdditionalDirectories } from "../session/context-settings";
 import type { PersistedSessionInit, SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
-import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SessionStorage } from "../session/session-storage";
 import type { BaseSystemPromptState } from "../session/session-tools";
 import {
 	assertModelFitsTaskEffortCeiling,
@@ -141,7 +141,7 @@ export interface SubagentPromptInputs {
 	/** How the run treats jobs it leaves running (see {@link pendingJobsPolicy}); unset, it waits for them. */
 	pendingJobs?: TaskPendingJobs;
 	ircEnabled: boolean;
-	/** Root resolved by the latest roster ensure; peer rows render scoped to it, so a session switch hides stale parked trees. */
+	/** Session tree whose parked peers count in the prompt; live peers are not filtered by this root. */
 	ircRoot: { sessionFile?: string };
 	/**
 	 * Peer roster each prompt block the live session rendered shows, keyed by that block. Made by each build: a warm
@@ -472,7 +472,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			ircRenders: rosters?.renders ?? new Map(),
 			ircRecorded: rosters?.recorded,
 		};
-		await refreshSubagentIrcRoot(inputs, sessionManager, input.storage ?? defaultSessionStorage());
+		resolveSubagentIrcRoot(inputs, sessionManager, input.storage);
 		const options = subagentBaseOptions(input);
 		const customTools = options.customTools ?? [];
 		// Subscribe before the builder mints proxies so a manager change during session startup is replayed
@@ -1043,21 +1043,19 @@ function pruneIrcRenders(ircRenders: Map<string, IrcPeerRosterData>, held: reado
 }
 
 /**
- * Re-resolves the IRC roster root a subagent's prompt scopes its peer rows to,
- * scanning the persisted roster in `storage`, where the tree's transcripts live.
+ * Resolves the session tree root used to count known parked peers. It does not filter live peers
+ * or restore transcripts; lookups that need parked agents discover them on demand.
  */
-async function refreshSubagentIrcRoot(
+function resolveSubagentIrcRoot(
 	inputs: SubagentPromptInputs,
 	sessionManager: SessionManager,
-	storage: SessionStorage,
-): Promise<void> {
+	storage: SessionStorage | undefined,
+): void {
 	if (!inputs.ircEnabled) return;
 	const registry = AgentRegistry.global();
-	inputs.ircRoot.sessionFile = await ensurePersistedRoster(
+	inputs.ircRoot.sessionFile = resolveRosterRoot(
 		registry,
-		sessionManager.getSessionFile() ??
-			registry.get(inputs.id)?.sessionFile ??
-			registry.get(MAIN_AGENT_ID)?.sessionFile,
+		sessionManager.getSessionFile() ?? registry.get(inputs.id)?.sessionFile,
 		storage,
 	);
 }

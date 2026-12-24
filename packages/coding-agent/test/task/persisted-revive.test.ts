@@ -1675,7 +1675,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 
 	it("warm-revives with the roster it was sent with, not a discarded rebuild's or a joined peer's", async () => {
 		const spawned = await spawn(makeTempDir(), subagentPrompt);
-		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no other agents)");
+		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no live agents)");
+		expect(spawned.requests.at(-1)!.join("\n")).not.toContain("parked peer(s) omitted");
 		registerPeer();
 		await spawned.session.refreshBaseSystemPrompt(() => false);
 		expect(spawned.session.systemPrompt.join("\n")).not.toContain("`Peer`");
@@ -1754,7 +1755,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 	it("records no roster in the transcript of a one-shot subagent", async () => {
 		const cwd = makeTempDir("@pi-one-shot-roster-");
 		const spawned = await spawn(cwd, subagentPrompt, spawnResponses(), undefined, undefined, false);
-		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no other agents)");
+		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no live agents)");
+		expect(spawned.requests.at(-1)!.join("\n")).not.toContain("parked peer(s) omitted");
 		const entries = Bun.JSONL.parse(await Bun.file(path.join(cwd, "prompt-blocks.jsonl")).text());
 		expect(entries.some(entry => isRecord(entry) && entry.type === "message")).toBe(true);
 		expect(
@@ -1769,7 +1771,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 	it("warm-revives a transcript that records no roster with the live registry's roster", async () => {
 		const cwd = makeTempDir("@pi-revive-unrecorded-roster-");
 		const spawned = await spawn(cwd, subagentPrompt);
-		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no other agents)");
+		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no live agents)");
+		expect(spawned.requests.at(-1)!.join("\n")).not.toContain("parked peer(s) omitted");
 		await AgentLifecycleManager.global().park("prompt-blocks");
 		// Rename the records rather than drop them, so the transcript's entry tree stays whole.
 		const sessionFile = path.join(cwd, "prompt-blocks.jsonl");
