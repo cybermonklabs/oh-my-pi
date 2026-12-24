@@ -18,7 +18,7 @@ for (const c of [
 		`an equal-size same-mtime rewrite by another store never reuses the old header: ${c.kind}`,
 		async () => {
 			await using scope = new AsyncDisposableStack();
-			const temp = scope.adopt(TempDir.createSync("rv4-cached-"), dir => dir.removeSync());
+			const temp = scope.adopt(TempDir.createSync("@rv4-cached-"), dir => dir.removeSync());
 			useAgentDir(scope, temp.join("agent"));
 			const db = c.kind === "redis" ? undefined : scope.use(await openLeaseDb(c.kind, c.url!));
 			const client = c.kind === "redis" ? new RedisClient(c.url!) : undefined;

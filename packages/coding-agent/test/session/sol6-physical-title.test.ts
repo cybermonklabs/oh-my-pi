@@ -37,7 +37,7 @@ for (const [kind, url] of configs)
 			`PHYSICAL ${kind} ${shape}: lookup uses the physical header before display title overlay`,
 			async () => {
 				await using scope = new AsyncDisposableStack();
-				const tmp = scope.adopt(TempDir.createSync("sol6-physical-"), t => t.remove());
+				const tmp = scope.adopt(TempDir.createSync("@sol6-physical-"), t => t.remove());
 				useAgentDir(scope, tmp.join("agent"));
 				let s: SessionStorage, truth: (p: string) => Promise<string | undefined>;
 				if (kind === "file") {

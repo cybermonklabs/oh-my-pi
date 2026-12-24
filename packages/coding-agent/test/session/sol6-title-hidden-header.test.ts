@@ -20,7 +20,7 @@ for (const [kind, url] of [
 		`HIDDEN ${kind}: display title cannot hide physical header Y and expose later X`,
 		async () => {
 			await using scope = new AsyncDisposableStack();
-			const tmp = scope.adopt(TempDir.createSync("sol6-hidden-"), t => t.remove());
+			const tmp = scope.adopt(TempDir.createSync("@sol6-hidden-"), t => t.remove());
 			useAgentDir(scope, tmp.join("agent"));
 			let s: SessionStorage, raw: (p: string) => Promise<string | undefined>;
 			if (kind === "redis") {
