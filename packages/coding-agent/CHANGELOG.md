@@ -929,6 +929,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 - Session-mode tests wait for a timed-out startup to finish before resetting shared state for the next test.
 - A settings load that was reset while it ran no longer replaces or clears the settings initialized after it.
 - An interrupted reinstall of the same marketplace plugin version no longer leaves the installed plugin pointing to a missing cache directory.
+- Fixed a subagent stopped because handling one of its events threw (for example an `onToolResult` callback that throws) not saying why: a first run or follow-up turn failed with exit 1 and no error, abort reason or stderr. Such a run, a woken turn included, now fails with `Subagent event processing failed: <message>`. When the run's own failure stopped it (this one, or repeated invalid `yield` results): a `yield` that arrives afterwards is no longer taken as its result; a woken turn is reported as failed, not as cancelled by its caller; and a turn woken by another agent that stopped after a tool result without answering notifies its parent, naming that failure. A throw after the run yielded or began stopping (its runtime limit, a cancel, its budget's hard stop) keeps that outcome. A throw while handling `agent_end`, which the session sends after the run closed, stops nothing: a run that ended on its final message now returns that message instead of failing without a reason
 
 ### Security
 
