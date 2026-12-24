@@ -25,7 +25,7 @@ import { sessionHeaderFromPrefix } from "@oh-my-pi/pi-coding-agent/session/sessi
 import { mintSessionId, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-coding-agent/thinking/levels";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { sleepLong, sleepUntil, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import {
 	HOUR_MS,
@@ -91,6 +91,8 @@ function recoveryOver(sessionManager: SessionManager, requested = SONNET): TurnR
 		modelRouter: () => new ModelRouter({ registry: modelRegistry, settings }),
 		thinkingLevel: () => undefined,
 		emitSessionEvent: async () => {},
+		sleep: sleepLong,
+		sleepUntil,
 	} as unknown as TurnRecoveryHost;
 	return new TurnRecovery(host, { deferFallbackChainValidation: true });
 }

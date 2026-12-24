@@ -20,7 +20,7 @@ import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settin
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
 	executorOptions,
@@ -148,6 +148,8 @@ describe("subagent runtime model resolution", () => {
 						settings: Settings.isolated({}),
 						modelRegistry: {},
 						configWarnings: [],
+						sleep: sleepLong,
+						sleepUntil,
 					} as unknown as TurnRecoveryHost);
 					const session = fallbackSession("none", async () => {
 						if (collide) {
@@ -205,6 +207,8 @@ describe("subagent runtime model resolution", () => {
 						getAvailable: () => [primary, fallback],
 					},
 					configWarnings: [],
+					sleep: sleepLong,
+					sleepUntil,
 				} as unknown as TurnRecoveryHost);
 				return fallbackSession("none", async () => {
 					candidates = recovery
@@ -722,6 +726,8 @@ describe("subagent runtime fallback on a real provider error", () => {
 					getAvailable: () => models,
 				},
 				configWarnings: [],
+				sleep: sleepLong,
+				sleepUntil,
 			} as unknown as TurnRecoveryHost,
 			{ deferFallbackChainValidation: true },
 		);

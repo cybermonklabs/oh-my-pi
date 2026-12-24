@@ -71,6 +71,7 @@
 - `retry.fallbackNotice` (default `false`): with it on, a session whose model changed through a retry fallback, or that returned to its primary, gets one hidden notice naming the model now serving it and why, once a turn on that model has been served; a running session sees it on its next model request
 - A subagent's task result `retryFailure` (now the exported `TaskRetryFailure`) records the error kind (e.g. `usage-limit`) and, when the provider stated it, when the failing account's limit resets (`resetAtMs`)
 - A default `/btw` turn's `runEphemeralTurn`/`runBtwTurn` result carries `assistantMessage.btwUsageOrigin`, the journal row that billed it. `branchFromBtw` checks it, also after the answer was serialized, so the promoted reply counts as that call rather than a second one.
+- Added a `saga` number to the `auto_retry_start` and `auto_retry_end` session and RPC events, so a client can match a retry's end to its start when a newer retry starts first ([#24064](https://github.com/can1357/oh-my-pi/pull/24064) by [@sjawhar](https://github.com/sjawhar))
 
 ### Changed
 
@@ -631,6 +632,7 @@
 - Fixed quitting or restarting a long saved session rendering its whole remaining transcript before exit. Scrollback keeps the newest eligible whole blocks within 2,000 rows (or the newest block whole if taller); `omp --resume` restores older saved messages, but older transient notices are not kept. Fatal and bare-process exits use the same session-aware policy; signals and terminal disconnects always use the cap. Unsaved sessions and failed or unconfirmed persistence keep the full non-signal flush ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
 - Stopped RPC mode from writing streamed output to a temporary spool file while the client was reading promptly; output now spills to disk only after 8 MiB is waiting on the client, and a stalled client still cannot grow memory past that
 - Fixed the `bash` tool's `bad substitution` message in bash code naming only the `${…}`: as in bash it names what was being expanded (the word, the text inside `"…"`, also inside quotes in arithmetic, an operator's word, a here-document body or arithmetic text, a keyed array element, or only its value for an associative array); and `${x@…}` with no valid operator is now nothing when `x` is unset or an empty `$@`, `$*` or `${a[@]}` (unless the operator starts with `a` or `A`, and after `set -u`'s check), and a fatal error when it is set, as in bash
+- Fixed automatic retries that could end twice, end or swallow the retry of another prompt, a background job, or a request that failed right after a recovered retry, run after you cancelled them, or leave the session waiting for a retry that never runs ([#24064](https://github.com/can1357/oh-my-pi/pull/24064) by [@sjawhar](https://github.com/sjawhar))
 
 ### Security
 

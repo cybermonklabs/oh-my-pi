@@ -14,6 +14,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import {
 	assistantStop,
 	childSessionDefaults,
@@ -58,6 +59,8 @@ describe("subagent context window after a model swap", () => {
 			settings: Settings.isolated({}),
 			modelRegistry: {},
 			configWarnings: [],
+			sleep: sleepLong,
+			sleepUntil,
 		} as unknown as TurnRecoveryHost);
 		const session = {
 			...childSessionDefaults(["yield"]),

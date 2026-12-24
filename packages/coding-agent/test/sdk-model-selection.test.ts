@@ -53,7 +53,7 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { removeSyncWithRetries, Snowflake, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
@@ -1667,6 +1667,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				settings: session.settings,
 				modelRegistry: session.modelRegistry,
 				configWarnings: [],
+				sleep: sleepLong,
+				sleepUntil,
 			} as unknown as TurnRecoveryHost);
 			const keys = recovery.retryFallbackChainKeys(RUNTIME);
 			const candidates = keys.flatMap(key =>
