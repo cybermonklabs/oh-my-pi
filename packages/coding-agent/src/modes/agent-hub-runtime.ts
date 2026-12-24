@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { applyEntryPatches, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import type { AgentHubDeps, AgentHubRemote } from "@oh-my-pi/pi-tui/overlays/agent-hub";
 import type { AgentRecordLike } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
@@ -115,7 +116,8 @@ export function createAgentHubRuntime(
  * none (written before records named it) counts by its transcript, only
  * inside `rootSessionFile`'s artifacts tree (the process-global registry keeps
  * earlier sessions' agents), and a file-less one only while this session's
- * observer tracks it.
+ * observer tracks it. With `billedSessionFiles`, the resolved transcript path
+ * of each ref whose cost the total holds is set in it, to the cost it billed.
  */
 export function sumSubagentTreeCost(args: {
 	refs: readonly AgentRef[];
@@ -124,8 +126,9 @@ export function sumSubagentTreeCost(args: {
 	/** Id of the main session whose tree is summed. */
 	rootSessionId?: string;
 	sessionCosts: WeakMap<object, AgentCostSnapshot>;
+	billedSessionFiles?: Map<string, number>;
 }): number {
-	const { observers, rootSessionFile, rootSessionId, sessionCosts } = args;
+	const { observers, rootSessionFile, rootSessionId, sessionCosts, billedSessionFiles } = args;
 	const rows: AgentRef[] = [];
 	const observedById = new Map<string, ObservableSession>();
 	for (const ref of args.refs) {
@@ -143,5 +146,10 @@ export function sumSubagentTreeCost(args: {
 		rows.push(ref);
 		if (observed) observedById.set(ref.id, observed);
 	}
-	return aggregateCost({ rows, observedById, sessionCosts });
+	const billed = billedSessionFiles ? new Map<AgentRef, number>() : undefined;
+	const total = aggregateCost({ rows, observedById, sessionCosts, billed });
+	for (const [ref, cost] of billed ?? []) {
+		if (ref.sessionFile) billedSessionFiles?.set(path.resolve(ref.sessionFile), cost);
+	}
+	return total;
 }

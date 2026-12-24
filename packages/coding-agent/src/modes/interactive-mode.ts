@@ -146,7 +146,7 @@ import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" wit
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
 import type { AgentHubRegistry } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 import { AgentRegistry, agentAncestors, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { registerPersistedSubagents } from "../registry/persisted-agents";
+import { PersistedSubagentCosts } from "../registry/persisted-subagent-costs";
 import type { AgentCostSnapshot } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
 import { sumSubagentTreeCost } from "./agent-hub-runtime";
 import {
@@ -2101,7 +2101,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#agentRegistrySubscriptionTarget?: AgentHubRegistry;
 	#subagentHudKey = "";
 	#subagentSessionCosts = new WeakMap<object, AgentCostSnapshot>();
-	#subagentCostHydratedRoot?: string;
+	/** The current root's persisted subagent transcript costs, for the status line's tree cost. */
+	#persistedSubagentCosts?: PersistedSubagentCosts;
 	#mcpStatusOrder: string[] = [];
 	#mcpPendingServers = new Set<string>();
 	#mcpConnectedServers = new Set<string>();
@@ -4951,8 +4952,12 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/**
 	 * Refresh the running-subagents status badge from the active local or collab
-	 * registry, and the cost segment's subagent-tree spend (local sessions only:
-	 * a collab guest's registry mirrors host transcripts outside this root).
+	 * registry, the HUD's count of agents the hub can show, and the cost segment's
+	 * subagent-tree spend (local sessions only: a collab guest's registry mirrors
+	 * host transcripts outside this root). A local session's persisted subagent
+	 * transcripts that no ref holds count as agents once known to be ones the hub
+	 * lists, and those no ref bills add their cost ({@link PersistedSubagentCosts}),
+	 * so neither waits for the roster.
 	 */
 	syncRunningSubagentBadge(options: { requestRender?: boolean } = {}): boolean {
 		const registry = getRunningSubagentBadgeRegistry(this.collabGuest, AgentRegistry.global());
@@ -4967,22 +4972,31 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		const agentIds = getRunningSubagentBadgeAgentIds(registry);
 		this.#runningSubagentCount = agentIds.length;
-		const inspectable = getInspectableSubagentCount(registry);
-		const inspectableChanged = inspectable !== this.#inspectableSubagentCount;
-		this.#inspectableSubagentCount = inspectable;
-		const agentsChanged = this.statusLine.setRunningSubagents(agentIds);
+		let inspectable = getInspectableSubagentCount(registry);
 		let treeCost = 0;
 		if (!this.collabGuest) {
 			const rootSessionFile = this.sessionManager.getSessionFile() ?? undefined;
-			this.#hydratePersistedSubagentCosts(rootSessionFile);
+			this.#trackPersistedSubagentCosts(rootSessionFile);
+			const refs = AgentRegistry.global().list();
+			const billedSessionFiles = new Map<string, number>();
 			treeCost = sumSubagentTreeCost({
-				refs: AgentRegistry.global().list(),
+				refs,
 				observers: this.#observerRegistry,
 				rootSessionFile,
 				rootSessionId: this.sessionManager.getSessionId(),
 				sessionCosts: this.#subagentSessionCosts,
+				billedSessionFiles,
 			});
+			const persisted = this.#persistedSubagentCosts;
+			if (persisted && persisted.rootSessionFile === rootSessionFile) {
+				const totals = persisted.sync(billedSessionFiles, refs);
+				treeCost += totals.cost;
+				inspectable += totals.agents;
+			}
 		}
+		const inspectableChanged = inspectable !== this.#inspectableSubagentCount;
+		this.#inspectableSubagentCount = inspectable;
+		const agentsChanged = this.statusLine.setRunningSubagents(agentIds);
 		const costChanged = this.statusLine.setSubagentTreeCost(treeCost);
 		const changed = agentsChanged || costChanged || inspectableChanged;
 		if (changed && options.requestRender !== false) this.ui.requestRender();
@@ -4990,27 +5004,39 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
-	 * Register a resumed session's persisted subagent transcripts (with usage
-	 * history) so the status line's tree cost matches the Agent Hub without it
-	 * being opened first. Once per on-disk root; registry changes re-sync the cost.
-	 * The root is taken before the on-disk check settles, so the syncs meanwhile
-	 * start no second check, and given back when it is not on disk yet, so a
-	 * later sync checks again.
+	 * Track a resumed session's persisted subagent transcripts, so the status line's tree cost matches the
+	 * Agent Hub and the HUD keeps its route into the Hub without the Hub being opened first, and without
+	 * restoring the roster: no ref is registered and no transcript is read in full while the session
+	 * starts; the reads start in the background 50 ms after the walk ({@link PersistedSubagentCosts}).
+	 * Once per on-disk root; the walk's end and each cost or agent that becomes known re-sync the badge. The
+	 * root is taken before the on-disk check settles, so the syncs meanwhile start no second check, and given
+	 * back when it is not on disk yet or the walk fails, so a later sync tries again.
 	 */
-	#hydratePersistedSubagentCosts(rootSessionFile: string | undefined): void {
-		if (!rootSessionFile || this.#subagentCostHydratedRoot === rootSessionFile) return;
-		this.#subagentCostHydratedRoot = rootSessionFile;
+	#trackPersistedSubagentCosts(rootSessionFile: string | undefined): void {
+		if (!rootSessionFile?.endsWith(".jsonl") || this.#persistedSubagentCosts?.rootSessionFile === rootSessionFile) {
+			return;
+		}
+		this.#persistedSubagentCosts?.stop();
 		const shouldContinue = (): boolean => this.sessionManager.getSessionFile() === rootSessionFile;
+		const costs = new PersistedSubagentCosts(rootSessionFile, {
+			storage: this.sessionManager.getStorage(),
+			shouldContinue,
+			onChange: () => this.#scheduleObserverUiSync("progress"),
+			registry: AgentRegistry.global(),
+		});
+		this.#persistedSubagentCosts = costs;
+		const giveBack = (): void => {
+			costs.stop();
+			if (this.#persistedSubagentCosts === costs) this.#persistedSubagentCosts = undefined;
+		};
 		void (async () => {
 			if (!(await this.sessionManager.isSessionOnDisk()) || !shouldContinue()) {
-				if (this.#subagentCostHydratedRoot === rootSessionFile) this.#subagentCostHydratedRoot = undefined;
+				giveBack();
 				return;
 			}
-			await registerPersistedSubagents(AgentRegistry.global(), rootSessionFile, {
-				shouldContinue,
-				storage: this.sessionManager.getStorage(),
-			});
+			await costs.run();
 		})().catch(error => {
+			giveBack();
 			logger.warn("Persisted subagent cost hydration failed", { rootSessionFile, error: String(error) });
 		});
 	}
@@ -8409,6 +8435,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#clearJudgmentBatchProgress();
 		this.#downloadActivityHud.dispose();
 		this.#cancelTodoAutoClearTimer();
+		this.#persistedSubagentCosts?.stop();
+		this.#persistedSubagentCosts = undefined;
 		this.#cancelObserverUiSyncTimer();
 		this.#cancelGoalContinuation();
 		clearInterval(this.#jobsSheetTimer);

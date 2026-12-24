@@ -130,6 +130,7 @@
 
 ### Fixed
 
+- Resuming a session no longer reads every earlier subagent transcript in full, or restores the roster, to show the subagent tree's cost on the status line: each transcript's cost is cached locally (`cache/subagent-costs.db` in the agent directory) by its path, size and mtime, one without a cached cost is read once in the background a few MiB at a time, a subagent this session ran is read again once it stops, a busy cache never stalls the session, and the HUD's agents icon counts only the agents the Agent Hub lists.
 - Remote MCP servers can recover without a restart when their first connection fails after a header command returns no value. A command failure from another request does not trigger a retry, and disconnecting or replacing the server with an on-demand config cancels its retry.
 - An interrupted reinstall of the same marketplace plugin version no longer leaves the installed plugin pointing to a missing cache directory.
 - A completed assistant reply stays in the journal when the user interrupts while its request capture settles. HTTP capture skips requests whose local send throws before accepting them.

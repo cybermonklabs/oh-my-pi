@@ -240,11 +240,15 @@ export function hubRowMetrics<TRecord extends AgentRecordLike>(
 	return projectRowMetrics(ref, observed, liveEntry?.metrics, retainedEntry?.metrics, session !== undefined);
 }
 
-/** Cost-only projection for frequent status updates; full roster metrics keep their own cache. */
+/**
+ * Cost-only projection for frequent status updates; full roster metrics keep their own cache. With `billed`, each
+ * row whose cost the total holds is set in it to that cost, a row whose session another row already billed included.
+ */
 export function aggregateCost<TRecord extends AgentRecordLike>(args: {
 	rows: readonly TRecord[];
 	observedById: ReadonlyMap<string, ObservableSession>;
 	sessionCosts: WeakMap<object, AgentCostSnapshot>;
+	billed?: Map<TRecord, number>;
 }): number {
 	let total = 0;
 	const countedSessions = new Set<NonNullable<AgentRecordLike["session"]>>();
@@ -272,7 +276,9 @@ export function aggregateCost<TRecord extends AgentRecordLike>(args: {
 			args.sessionCosts.get(ref),
 			session !== undefined,
 		)?.cost;
-		if (cost === undefined || (session && countedSessions.has(session))) continue;
+		if (cost === undefined) continue;
+		args.billed?.set(ref, finiteMetric(cost));
+		if (session && countedSessions.has(session)) continue;
 		if (session) countedSessions.add(session);
 		total += finiteMetric(cost);
 	}

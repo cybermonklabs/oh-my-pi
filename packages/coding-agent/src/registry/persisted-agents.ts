@@ -1,11 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { type EntryPatchContent, entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-recorder";
 import { resolveExplicitModelRole } from "../config/model-resolver";
 import { assistantTurnContent } from "../session/entry-patches";
+import type { SessionStorageChunk } from "../session/indexed-session-storage";
 import { assistantTurnProducedOutput } from "../session/messages";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE } from "../session/session-entries";
 import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
@@ -35,11 +36,12 @@ import {
 } from "./agent-registry";
 import { getAgentTombstonePath } from "./agent-tombstone";
 import { metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-prefix";
+import { sharedSubagentCostCache } from "./subagent-cost-cache";
 
 /** Maximum prefix entries inspected for task metadata. */
 const MAX_METADATA_LINES = 64;
 /** Longest a roster scan runs between two yields to the event loop: one frame. */
-const SCAN_YIELD_MS = 16;
+export const SCAN_YIELD_MS = 16;
 /**
  * A background re-scan starts once no roster call has come for this long
  * ({@link refreshHold}): a burst of subagent starts and ends then shares one
@@ -152,7 +154,8 @@ interface PersistedTranscript {
 /** Size and mtime of a transcript when a ref's history was last read from it; an unchanged transcript is not read again. */
 const historyStamps = new WeakMap<AgentRef, string>();
 
-function transcriptStamp(sessionFile: string, storage: SessionStorage): string | undefined {
+/** A transcript's size and mtime as `<size>:<mtimeMs>`, which every write changes; undefined for a vanished one. */
+export function transcriptStamp(sessionFile: string, storage: SessionStorage): string | undefined {
 	const stat = transcriptStat(sessionFile, storage);
 	return stat && `${stat.size}:${stat.mtimeMs}`;
 }
@@ -296,11 +299,128 @@ function isReadFailure(error: unknown): boolean {
 	return isFilesystemError(error) || error instanceof SessionReadConflictError;
 }
 
+/**
+ * The cost `record` adds to its transcript's direct cost ({@link AgentHistorySummary.directCost}): an
+ * assistant reply's or a side call's (`model_usage`) usage cost, once per usage origin (a copied entry
+ * counts as its origin), as lifetime SessionManager usage counts it. 0 for any other record.
+ */
+function recordDirectCost(record: Record<string, unknown>, id: string, origins: Set<string>): number {
+	let usage: Record<string, unknown> | undefined;
+	if (record.type === "model_usage") {
+		usage = recordOf(record.usage);
+	} else if (record.type === "message") {
+		const message = recordOf(record.message);
+		if (message?.role !== "assistant") return 0;
+		usage = recordOf(message.usage);
+	} else {
+		return 0;
+	}
+	const origin = typeof record.copyOf === "string" ? record.copyOf : id;
+	if (origins.has(origin)) return 0;
+	origins.add(origin);
+	return finiteNumber(recordOf(usage?.cost)?.total);
+}
+
+/**
+ * Whether a transcript is a header-only journal: no `session_init` and no message (`message`, `custom_message`)
+ * among its first {@link MAX_METADATA_LINES} records, malformed ones counted as the parser counts them toward that cap,
+ * as the roster's metadata read decides it ({@link readPersistedAgentMetadata}'s `incomplete`). The roster lists such a
+ * subagent transcript only with a kill's tombstone beside it, as an interrupted spawn's stub; an advisor's it lists
+ * always. Fed each record in order: each entry the parse visits, and each malformed record it skips.
+ */
+export class HeaderOnlyCheck {
+	/** Undefined until a record decides it: one of those kinds, or the record cap reached without one. */
+	headerOnly: boolean | undefined;
+	#records = 0;
+
+	/** Take the transcript's next entry; true when it decides. */
+	visit(record: unknown): boolean {
+		if (this.headerOnly !== undefined) return false;
+		this.#records++;
+		const type = recordOf(record)?.type;
+		if (type === "session_init" || type === "message" || type === "custom_message") this.headerOnly = false;
+		else if (this.#records >= MAX_METADATA_LINES) this.headerOnly = true;
+		return this.headerOnly !== undefined;
+	}
+
+	/** Take a malformed record the parse skipped: it counts toward the cap as the roster's parse counts it. */
+	malformed(): void {
+		if (this.headerOnly !== undefined) return;
+		this.#records++;
+		if (this.#records >= MAX_METADATA_LINES) this.headerOnly = true;
+	}
+
+	/** The verdict once the transcript has ended: one no record decided is header-only. */
+	end(): boolean {
+		this.headerOnly ??= true;
+		return this.headerOnly;
+	}
+}
+
+/** A transcript's direct cost and header-only verdict ({@link readTranscriptCost}). */
+export interface TranscriptCost {
+	directCost: number;
+	headerOnly: boolean;
+}
+
+/**
+ * A transcript's direct cost alone: what {@link readPersistedAgentHistory} sums, without the per-turn
+ * metrics it keeps, and its {@link HeaderOnlyCheck} verdict. `chunks` gives the transcript's stored bytes
+ * for each pass (a pass that a full rewrite raced is read again from the start), so a caller can bound and
+ * pace the read. Undefined for a transcript that is missing (ENOENT) and for a read `shouldContinue`
+ * stopped; any other failure throws, so the caller can read it again later.
+ */
+export async function readTranscriptCost(
+	sessionFile: string,
+	options: {
+		storage: SessionStorage;
+		shouldContinue: () => boolean;
+		chunks: () => AsyncIterable<SessionStorageChunk>;
+	},
+): Promise<TranscriptCost | undefined> {
+	const { storage, shouldContinue, chunks } = options;
+	const origins = new Set<string>();
+	let directCost = 0;
+	let check = new HeaderOnlyCheck();
+	try {
+		await retryRacedRead(() => {
+			origins.clear();
+			directCost = 0;
+			check = new HeaderOnlyCheck();
+			return visitEntriesFromFileStream(
+				sessionFile,
+				entry => {
+					const record = recordOf(entry);
+					check.visit(record);
+					if (record && typeof record.id === "string") directCost += recordDirectCost(record, record.id, origins);
+				},
+				{
+					shouldContinue,
+					storage,
+					chunks: chunks(),
+					throwIfMissing: true,
+					onMalformedRecord: () => check.malformed(),
+					// The same cap as the history read, so both give one advisor transcript the same cost.
+					maxRecords: isAdvisorTranscriptName(path.basename(sessionFile)) ? MAX_ADVISOR_HISTORY_LINES : undefined,
+				},
+			);
+		});
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	return shouldContinue() ? { directCost, headerOnly: check.end() } : undefined;
+}
+
+/**
+ * The transcript's history summary, and its {@link HeaderOnlyCheck} verdict for the status line's agent count
+ * (none for a transcript that vanished).
+ */
 async function readPersistedAgentHistory(
 	transcript: PersistedTranscript,
 	shouldContinue: () => boolean,
 	storage: SessionStorage,
-): Promise<AgentHistorySummary> {
+): Promise<{ history: AgentHistorySummary; headerOnly?: boolean }> {
 	const parents = new Map<string, string | undefined>();
 	const assistantById = new Map<string, AssistantMetrics>();
 	const modelChangeById = new Map<string, { model: string; role?: string; resolvedModelIsFallback: boolean }>();
@@ -312,6 +432,7 @@ async function readPersistedAgentHistory(
 	let selfSelectedLeafId: string | undefined;
 	let leafTimestamp: number | undefined;
 	let directCost = 0;
+	let check = new HeaderOnlyCheck();
 	// Direct cost mirrors lifetime SessionManager usage, a copied call counted once; legacy metrics below stay leaf-scoped.
 	try {
 		// A full rewrite between two chunks fails the read: read it again from its start.
@@ -325,10 +446,12 @@ async function readPersistedAgentHistory(
 			selfSelectedLeafId = undefined;
 			leafTimestamp = undefined;
 			directCost = 0;
+			check = new HeaderOnlyCheck();
 			return visitEntriesFromFileStream(
 				transcript.sessionFile,
 				entry => {
 					const record = recordOf(entry);
+					check.visit(record);
 					if (!record) return;
 					const id = typeof record.id === "string" ? record.id : undefined;
 					if (!id) return;
@@ -347,16 +470,8 @@ async function readPersistedAgentHistory(
 					}
 					const parsedTimestamp = timestampOf(record.timestamp);
 					if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
-					const usageOrigin = typeof record.copyOf === "string" ? record.copyOf : id;
-					if (record.type === "model_usage") {
-						const usage = recordOf(record.usage);
-						const cost = recordOf(usage?.cost);
-						if (!usageOrigins.has(usageOrigin)) {
-							usageOrigins.add(usageOrigin);
-							directCost += finiteNumber(cost?.total);
-						}
-						return;
-					}
+					directCost += recordDirectCost(record, id, usageOrigins);
+					if (record.type === "model_usage") return;
 					if (record.type === "model_change" && typeof record.model === "string") {
 						modelChangeById.set(id, {
 							model: record.model,
@@ -387,10 +502,6 @@ async function readPersistedAgentHistory(
 							setAssistantContent(assistant, patched);
 						}
 						assistantById.set(id, assistant);
-						if (!usageOrigins.has(usageOrigin)) {
-							usageOrigins.add(usageOrigin);
-							directCost += assistant.cost;
-						}
 					}
 				},
 				// Advisor transcripts are the one file that can grow pathologically large
@@ -400,6 +511,7 @@ async function readPersistedAgentHistory(
 				// (lower-bound) cost/tokens rather than freezing `hub list`.
 				{
 					shouldContinue,
+					onMalformedRecord: () => check.malformed(),
 					storage,
 					maxRecords: isAdvisorTranscriptName(path.basename(transcript.sessionFile))
 						? MAX_ADVISOR_HISTORY_LINES
@@ -413,7 +525,7 @@ async function readPersistedAgentHistory(
 		// transient and surfaces to the caller instead of masquerading as a
 		// transcript with no history, as does a read raced past its retries.
 		if (isReadFailure(error)) throw error;
-		return {};
+		return { history: {} };
 	}
 
 	if (leafId !== undefined && !parents.has(leafId)) leafId = selfSelectedLeafId;
@@ -486,10 +598,13 @@ async function readPersistedAgentHistory(
 	}
 	if (contextTokens !== undefined) metrics.contextTokens = contextTokens;
 	return {
-		directCost,
-		...(metrics.requests > 0 ? { metrics } : {}),
-		...(resolvedModel ? { resolvedModel, resolvedModelIsFallback } : {}),
-		...(modelRole ? { modelRole } : {}),
+		history: {
+			directCost,
+			...(metrics.requests > 0 ? { metrics } : {}),
+			...(resolvedModel ? { resolvedModel, resolvedModelIsFallback } : {}),
+			...(modelRole ? { modelRole } : {}),
+		},
+		headerOnly: check.end(),
 	};
 }
 
@@ -552,7 +667,7 @@ async function readPersistedAgentMetadata(
 	let activity: string | undefined;
 	let history: AgentHistorySummary = {};
 	let hasSessionInit = false;
-	let hasConversation = false;
+	let check = new HeaderOnlyCheck();
 	let records = 0;
 	// The advisor recorder writes a header and messages, never a `session_init`
 	// or a `model_change`, so an advisor row takes only the header's timestamp.
@@ -564,13 +679,14 @@ async function readPersistedAgentMetadata(
 			activity = undefined;
 			history = {};
 			hasSessionInit = false;
-			hasConversation = false;
+			check = new HeaderOnlyCheck();
 			records = 0;
 			return visitEntriesFromFileStream(
 				sessionFile,
 				entry => {
 					records++;
 					const record = recordOf(entry);
+					check.visit(record);
 					if (!record) return;
 					if (record.type === "session") {
 						createdAt ??= timestampOf(record.timestamp);
@@ -589,10 +705,6 @@ async function readPersistedAgentMetadata(
 						if (typeof record.resolvedModelIsFallback === "boolean") {
 							history.resolvedModelIsFallback = record.resolvedModelIsFallback;
 						}
-						return;
-					}
-					if (record.type === "message" || record.type === "custom_message") {
-						hasConversation = true;
 						return;
 					}
 					if (record.type !== "session_init") return;
@@ -661,7 +773,7 @@ async function readPersistedAgentMetadata(
 		// dates itself by its own header timestamp.
 		createdAt: createdAt ?? stat?.birthtimeMs,
 		lastActivity: stat?.mtimeMs,
-		incomplete: !hasSessionInit && !hasConversation,
+		incomplete: check.end(),
 		history: {
 			...history,
 			...(hasOutput ? { outputPath } : {}),
@@ -1512,9 +1624,9 @@ export async function registerPersistedSubagents(
 			if (!ref || ref.sessionFile !== transcript.sessionFile) continue;
 			const stamp = transcriptStamp(transcript.sessionFile, storage);
 			if (stamp !== undefined && historyStamps.get(ref) === stamp) continue;
-			let history: AgentHistorySummary;
+			let read: { history: AgentHistorySummary; headerOnly?: boolean };
 			try {
-				history = await readPersistedAgentHistory(transcript, shouldContinue, storage);
+				read = await readPersistedAgentHistory(transcript, shouldContinue, storage);
 			} catch (error) {
 				if (!(error instanceof SessionReadConflictError)) throw error;
 				// Raced on every pass: the other subagents' metrics still load, and with no stamp
@@ -1526,8 +1638,13 @@ export async function registerPersistedSubagents(
 				continue;
 			}
 			if (!shouldContinue()) return;
+			const { history, headerOnly } = read;
 			if (registry.setHistory(transcript.id, history, transcript.sessionFile) && stamp !== undefined) {
 				historyStamps.set(ref, stamp);
+			}
+			// The status line's cost and agent count of this transcript, so it does not read the transcript again.
+			if (stamp !== undefined && history.directCost !== undefined && headerOnly !== undefined) {
+				sharedSubagentCostCache()?.record(transcript.sessionFile, stamp, history.directCost, headerOnly);
 			}
 		}
 	});
