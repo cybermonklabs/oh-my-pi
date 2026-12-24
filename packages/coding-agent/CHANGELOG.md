@@ -147,6 +147,7 @@
 
 ### Fixed
 
+- A compaction whose resume record the copies it always carries take past its 256 KiB cap no longer builds the whole record before leaving it out. The copies of entries of a kind whose rule carries every one (`all`, or `all-on-path` on the path) are counted as they are copied, and once they pass the cap the build stops: it copies no further entry, folds no session reducer and does not serialize the complete record. A record that passes the cap through reducer state, a previous record's copies or entries a newer one may replace is still built whole before it is left out. On a long-running session of 56,000 entries whose record reached 24 MB, the build took 0.3 s instead of 4.5 s, and its peak memory grew by 27 MB instead of 770 MB. The warning keeps its text, and names the bytes and kinds counted before the stop, marked `countedBeforeStop`; a record that fits is written as before. A carry rule's function runs at most once for each entry, and one that throws still leaves the record out with the warning that names it. A session reducer's `step` must not change the entry it is given: the record carries that copy.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - An open tab keeps shared Chromium running after the connection omp used to open it drops, even when another tab is opened and closed afterward.
 - Importing memory-recall helpers no longer fails during session-module initialization.

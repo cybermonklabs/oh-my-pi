@@ -80,6 +80,10 @@ export interface SessionReducer<State, Answer, Query = void> {
 	 */
 	readonly retains: string;
 	init(): State;
+	/**
+	 * Folds `entry` into `state`, changing `state` only. Never change `entry`: a compaction's resume record carries the
+	 * same copy of the entry that its build folds, and its writer counts that copy's size before the fold.
+	 */
 	step(state: State, entry: SessionEntry, context: { readonly onPath: boolean }): void;
 	/**
 	 * The state a record stores, built at `builtAt` (Unix ms): only what later reads can name inside {@link retains}.
