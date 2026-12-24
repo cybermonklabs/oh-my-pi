@@ -77,6 +77,7 @@ import {
 	claimLocalModelDiscoveryProbe,
 	type ComposedCatalogDescriptor,
 	getModelCacheWriteStats,
+	type ModelCachePayload,
 	readComposedCatalog,
 	readComposedCatalogDescriptor,
 	readModelCache,
@@ -514,6 +515,27 @@ interface CommittedSnapshotChange {
 	discoveredModels: Model<Api>[];
 }
 
+/** A built-in discovery pass, with the model-cache payload behind each provider's rows where one is known. */
+interface BuiltInDiscoveryPass extends BuiltInDiscoveryResult {
+	/** Per provider with one manager in the pass: the payload its manager reports its rows came from. */
+	payloads: ReadonlyMap<string, string>;
+}
+
+/** A provider's discovery rows as a landing left them, and the model-cache payload they came from. */
+interface LandedPayload {
+	payload: string;
+	rows: readonly Model<Api>[];
+}
+
+/**
+ * One model-cache payload row as a read reports it: namespace, content identity, authority and write time.
+ * Another writer that stores byte-identical rows with the same authority in the same millisecond produces
+ * the same key; that row's data and metadata are identical, so treating it as held loses nothing.
+ */
+function cachePayloadKey(namespace: string, payload: ModelCachePayload): string {
+	return JSON.stringify([namespace, payload.identity, payload.authoritative, payload.updatedAt]);
+}
+
 const MAX_SLICED_DISCOVERY_MERGES = 3;
 
 /** Age past which a cached provider slice reads as stale. */
@@ -745,6 +767,9 @@ export class ModelRegistry {
 	#cachedDiscoverableModels: Model<Api>[] = [];
 	#cachedAuthoritativeProviders: Set<string> = new Set();
 	#runtimeDiscoveredModels: Model<Api>[] = [];
+	// Per provider, the cache payload its discovery rows were landed from. A startup hydration that reads that
+	// payload back while those rows are still the provider's rows does not land them again.
+	readonly #landedPayloads = new Map<string, LandedPayload>();
 	#runtimeAuthoritativeProviders: Set<string> = new Set();
 	// Providers whose cache-backed rows a discovery pass replaced since the last static reload.
 	#replacedCacheProviders: Set<string> = new Set();
@@ -2199,6 +2224,7 @@ export class ModelRegistry {
 		this.#cachedAuthoritativeProviders.clear();
 		this.#replacedCacheProviders.clear();
 		this.#runtimeDiscoveredModels = [];
+		this.#landedPayloads.clear();
 		this.#runtimeAuthoritativeProviders.clear();
 		this.#commandConfigsByProvider.clear();
 		this.#startupCacheResetEpoch++;
@@ -3544,10 +3570,12 @@ export class ModelRegistry {
 						})),
 					);
 		const startup = credentialScoped?.startup;
-		const [configuredDiscoveryResults, builtInDiscovery] = await Promise.all([
+		const [configuredDiscoveryResults, pass] = await Promise.all([
 			configuredDiscoveriesPromise,
 			this.#discoverBuiltInProviderModels(strategy, providerFilter, credentialScoped),
 		]);
+		// A landing in flight may replace the rows the payload record checks before this pass lands.
+		const builtInDiscovery = credentialScoped && !this.#discoveryLandingTail ? this.#withoutHeldPayloads(pass) : pass;
 		if (
 			startup &&
 			configuredDiscoveryResults.length === 0 &&
@@ -3555,6 +3583,8 @@ export class ModelRegistry {
 			builtInDiscovery.authoritativeProviders.size === 0 &&
 			builtInDiscovery.replaceRuntimeProviders.size === 0
 		) {
+			// Only a held payload's hits can be pending here: a cache hit returns rows.
+			this.#rememberStartupCacheHits(startup);
 			return;
 		}
 		if (this.#runtimeDiscoveryLanding(configuredDiscoveryResults, builtInDiscovery).touchedProviders.size === 0) {
@@ -3685,7 +3715,7 @@ export class ModelRegistry {
 	 */
 	async #landRuntimeDiscoveries(
 		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
-		builtInDiscovery: BuiltInDiscoveryResult,
+		builtInDiscovery: BuiltInDiscoveryPass,
 		providerFilter: ReadonlySet<string> | undefined,
 		references: PreparedDiscoveryReferences,
 		startup: StartupModelCachePass | undefined,
@@ -3748,6 +3778,13 @@ export class ModelRegistry {
 			model => !touchedProviders.has(model.provider),
 		);
 		this.#runtimeDiscoveredModels.push(...discoveredModels);
+		const payloadRows = new Map<string, Model<Api>[]>();
+		for (const model of discoveredModels) {
+			if (!builtInDiscovery.payloads.has(model.provider)) continue;
+			const rows = payloadRows.get(model.provider);
+			if (rows) rows.push(model);
+			else payloadRows.set(model.provider, [model]);
+		}
 		for (const provider of touchedProviders) {
 			// An older pass can land after a newer pass recorded its discovery
 			// state. Invalidate the state's landing witness even in that order.
@@ -3759,6 +3796,9 @@ export class ModelRegistry {
 				this.#runtimeAuthoritativeProviders.delete(provider);
 			}
 			this.#invalidateProviderModelCache(provider);
+			const payload = builtInDiscovery.payloads.get(provider);
+			if (payload === undefined) this.#landedPayloads.delete(provider);
+			else this.#landedPayloads.set(provider, { payload, rows: payloadRows.get(provider) ?? [] });
 		}
 		if (!this.#hasFullSnapshot) {
 			this.#rememberStartupCacheHits(startup);
@@ -3766,6 +3806,50 @@ export class ModelRegistry {
 		}
 		await this.#rebuildCommittedSnapshot({ replacedProviderSet, authoritativeProviders, discoveredModels });
 		this.#rememberStartupCacheHits(startup);
+	}
+
+	/**
+	 * `pass` without each provider whose rows it read from the payload recorded for the provider, while the
+	 * discovery layer still holds the rows landed with that record and the pass leaves the provider's
+	 * authority as it is. Those catalog rows are not landed again; the provider's discovery state stays as
+	 * the pass reported it. Composition inputs that changed meanwhile (learned thinking, the Vertex
+	 * environment, dated prices, learned variant aliases, disabled providers) wait for the next ordinary
+	 * landing or composition.
+	 */
+	#withoutHeldPayloads(pass: BuiltInDiscoveryPass): BuiltInDiscoveryPass {
+		const held = new Set<string>();
+		for (const [provider, payload] of pass.payloads) {
+			const landed = this.#landedPayloads.get(provider);
+			if (
+				landed?.payload !== payload ||
+				pass.replaceRuntimeProviders.has(provider) ||
+				!this.#holdsRows(provider, landed.rows)
+			) {
+				continue;
+			}
+			const authoritative =
+				pass.authoritativeProviders.has(provider) ||
+				providersWithAuthoritativeProjectCatalog(landed.rows).has(provider);
+			if (authoritative === this.#runtimeAuthoritativeProviders.has(provider)) held.add(provider);
+		}
+		if (held.size === 0) return pass;
+		return {
+			models: pass.models.filter(model => !held.has(model.provider)),
+			authoritativeProviders: new Set([...pass.authoritativeProviders].filter(provider => !held.has(provider))),
+			replaceRuntimeProviders: pass.replaceRuntimeProviders,
+			payloads: pass.payloads,
+		};
+	}
+
+	/** Whether `rows`, in order, are exactly `provider`'s rows in the discovery layer. */
+	#holdsRows(provider: string, rows: readonly Model<Api>[]): boolean {
+		let index = 0;
+		for (const row of this.#runtimeDiscoveredModels) {
+			if (row.provider !== provider) continue;
+			if (row !== rows[index]) return false;
+			index++;
+		}
+		return index === rows.length;
 	}
 
 	/** Rebuild against current inputs; bounded retries retain progress under continuous registrations. */
@@ -4207,7 +4291,7 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		credentialScoped: CredentialScopedCacheDiscovery | undefined,
-	): Promise<BuiltInDiscoveryResult> {
+	): Promise<BuiltInDiscoveryPass> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#discoverableProviders.map(p => p.provider));
 		const managerOptions = await this.#collectBuiltInModelManagerOptions(
@@ -4217,22 +4301,25 @@ export class ModelRegistry {
 			credentialScoped,
 		);
 		if (managerOptions.length === 0) {
-			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders: new Set() };
+			return {
+				models: [],
+				authoritativeProviders: new Set(),
+				replaceRuntimeProviders: new Set(),
+				payloads: new Map(),
+			};
 		}
 		const writesBefore = getModelCacheWriteStats();
 		// A provider with multiple managers (e.g. special discovery plus an
-		// extension override) lands a composite; no single cache hit proves it.
+		// extension override) lands a composite; no single cache hit or payload proves it.
+		const managerCounts = new Map<string, number>();
+		for (const { providerId } of managerOptions) {
+			managerCounts.set(providerId, (managerCounts.get(providerId) ?? 0) + 1);
+		}
 		const startup = credentialScoped?.startup;
 		const launchPass = startup && startup.revision === this.#startupCacheRevision() ? startup : undefined;
-		const managerCounts = launchPass ? new Map<string, number>() : undefined;
-		if (managerCounts) {
-			for (const { providerId } of managerOptions) {
-				managerCounts.set(providerId, (managerCounts.get(providerId) ?? 0) + 1);
-			}
-		}
 		const tracksLaunchHit = (options: ModelManagerOptions<Api>) =>
 			Boolean(options.cacheProviderId) &&
-			managerCounts?.get(options.providerId) === 1 &&
+			managerCounts.get(options.providerId) === 1 &&
 			!options.restoreCachedHeaders;
 		const pending = launchPass
 			? managerOptions.filter(
@@ -4275,8 +4362,9 @@ export class ModelRegistry {
 		}
 		const authoritativeProviders = new Set<string>();
 		const replaceRuntimeProviders = new Set<string>();
+		const payloads = new Map<string, string>();
 		const models: Model<Api>[] = [];
-		for (const discovery of discoveries) {
+		for (const [index, discovery] of discoveries.entries()) {
 			models.push(...discovery.models);
 			for (const provider of discovery.authoritativeProviders) {
 				authoritativeProviders.add(provider);
@@ -4284,8 +4372,12 @@ export class ModelRegistry {
 			for (const provider of discovery.replaceRuntimeProviders) {
 				replaceRuntimeProviders.add(provider);
 			}
+			const { providerId } = pending[index];
+			if (discovery.payload !== undefined && managerCounts.get(providerId) === 1) {
+				payloads.set(providerId, discovery.payload);
+			}
 		}
-		return { models, authoritativeProviders, replaceRuntimeProviders };
+		return { models, authoritativeProviders, replaceRuntimeProviders, payloads };
 	}
 
 	/**
@@ -4660,7 +4752,7 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		snapshots: ReadonlyMap<string, CacheEntry<Api>> | undefined,
 		startup: StartupModelCachePass | undefined,
-	): Promise<BuiltInDiscoveryResult> {
+	): Promise<BuiltInDiscoveryResult & { payload?: string }> {
 		const runtimeManager = startup ? this.#runtimeModelManagers.get(options.providerId)?.options : undefined;
 		let failure: string | undefined;
 		try {
@@ -4712,7 +4804,9 @@ export class ModelRegistry {
 					fresh: startupModelCacheFresh(state, options),
 				});
 			}
-			return { models, authoritativeProviders, replaceRuntimeProviders };
+			const payload =
+				result.payload && cachePayloadKey(options.cacheProviderId ?? options.providerId, result.payload);
+			return { models, authoritativeProviders, replaceRuntimeProviders, payload };
 		} catch (error) {
 			failure = error instanceof Error ? error.message : String(error);
 			const previous = this.#providerDiscoveryStates.get(options.providerId);
@@ -6189,6 +6283,7 @@ export class ModelRegistry {
 		if (!isCredentialScopedModelCacheProvider(providerName)) {
 			this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(model => model.provider !== providerName);
 			this.#runtimeAuthoritativeProviders.delete(providerName);
+			this.#landedPayloads.delete(providerName);
 			this.#providerDiscoveryStates.delete(providerName);
 		}
 		this.#invalidateProviderModelCache(providerName);
@@ -6427,6 +6522,7 @@ export class ModelRegistry {
 					model => model.provider !== providerName,
 				);
 				this.#runtimeAuthoritativeProviders.delete(providerName);
+				this.#landedPayloads.delete(providerName);
 				this.#cachedStandardModelsByProvider.delete(providerName);
 				this.#cachedAuthoritativeProviders.delete(providerName);
 				this.#providerDiscoveryStates.delete(providerName);

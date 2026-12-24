@@ -14,6 +14,7 @@ import { applyCatalogMetricsSteps, CatalogMetricsIndex } from "./identity/metric
 import {
 	type CacheEntry,
 	forEachInSlices,
+	type ModelCachePayload,
 	readCacheForHeaderRestoreSteps,
 	takeModelCacheRowTurn,
 	writeModelCacheAsync,
@@ -149,6 +150,22 @@ export interface ModelResolutionResult<TApi extends Api = Api> {
 	updatedAt?: number;
 	/** Why the provider's endpoint fetcher threw this call; the models then come from cache, models.dev or bundled data. */
 	fetchError?: string;
+	/**
+	 * The model-cache payload row behind `models`: the row this call read when it wrote nothing, or the row its
+	 * write left holding every one of `models`. Absent otherwise. Provenance only: a replay of that row need not
+	 * equal `models`, which also carry bundled rows and learned variant aliases, while a stored row keeps no
+	 * request headers and no `undefined` value.
+	 */
+	payload?: ModelCachePayload;
+}
+
+/** `entry`'s payload row as a later read of that row reports it; undefined for a row without a content hash. */
+function readPayload(
+	entry: Pick<CacheEntry, "payloadIdentity" | "payloadAuthoritative" | "updatedAt">,
+): ModelCachePayload | undefined {
+	return entry.payloadIdentity === undefined
+		? undefined
+		: { identity: entry.payloadIdentity, authoritative: entry.payloadAuthoritative, updatedAt: entry.updatedAt };
 }
 
 /**
@@ -389,11 +406,13 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	) {
 		const source: ModelResolutionSource = restoredCache.models.length > 0 ? "cache" : "bundled";
 		const models = await runInSlices(collapseBuiltVariantsSteps(restoredCache.models));
+		const payload = source === "cache" ? readPayload(cache) : undefined;
 		return {
 			models,
 			stale: false,
 			source,
 			...(source === "cache" ? { updatedAt: cache.updatedAt } : {}),
+			...(payload && { payload }),
 		};
 	}
 
@@ -520,10 +539,12 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	);
 	const resolutionAuthoritative = !hasRemoteFetcher || remoteResolutionComplete || shouldUseFreshCacheAsAuthoritative;
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
+	const cacheContributed = cacheModels.length > 0;
+	let payload: ModelCachePayload | undefined;
 	if (shouldFetchFromNetwork) {
 		throwIfAborted(signal);
 		if (anyRemoteFetchSucceeded) {
-			await writeModelCacheAsync(
+			const written = await writeModelCacheAsync(
 				cacheProviderId,
 				remoteUpdatedAt!,
 				models,
@@ -534,6 +555,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				restorableHeaderFallback,
 				signal,
 			);
+			payload = written.payload;
 		} else {
 			// Remote fetch failed. Re-persist any prior catalog as a
 			// non-authoritative snapshot so stale state stays visible while the
@@ -592,7 +614,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				latestRestoredCache.unresolvedModelIds.size === 0 &&
 				(fallbackSnapshotModels.length > 0 || latestCache !== null || cache !== null)
 			) {
-				await writeModelCacheAsync(
+				const written = await writeModelCacheAsync(
 					cacheProviderId,
 					now(),
 					fallbackSnapshotModels,
@@ -603,12 +625,21 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 					restorableHeaderFallback,
 					signal,
 				);
+				// The fallback snapshot is the returned rows' serialization only when it holds exactly those rows.
+				if (
+					written.payload &&
+					fallbackSnapshotModels.length === models.length &&
+					fallbackSnapshotModels.every((model, index) => model === models[index])
+				) {
+					payload = written.payload;
+				}
 			}
 		}
 		// A write the signal cancelled stored nothing; the caller has already given up.
 		throwIfAborted(signal);
+	} else if (cacheContributed && cache) {
+		payload = readPayload(cache);
 	}
-	const cacheContributed = cacheModels.length > 0;
 	const source: ModelResolutionSource = dynamicFetchSucceeded
 		? "provider"
 		: modelsDevFetchSucceeded
@@ -626,6 +657,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				? { updatedAt: cache.updatedAt }
 				: {}),
 		...(dynamicFetch?.error !== undefined ? { fetchError: dynamicFetch.error } : {}),
+		...(payload && { payload }),
 	};
 }
 
