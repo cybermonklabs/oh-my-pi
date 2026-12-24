@@ -4395,32 +4395,55 @@ mod testing {
 		assert_eq!(lines, expected, "{output:?}");
 	}
 
+	/// Makes the child of `command` refuse with `EACCES` each `openat` that
+	/// opens for writing, from the hooks added after this one through the
+	/// program it execs. That is what a process that is not dumpable gets for
+	/// its own `/proc/self/oom_score_adj` as any user but root: its files are
+	/// then root's, mode 0644. A seccomp filter needs no privilege once
+	/// `no_new_privs` is set, holds for root too and stays across `exec`.
+	/// Hooks run in the order they were added; this one makes only system
+	/// calls, on a program built before the fork.
+	#[cfg(target_os = "linux")]
+	fn refuse_opens_for_writing(command: &mut std::process::Command) {
+		use std::os::unix::process::CommandExt as _;
+
+		use crate::seccomp::{answer, argument, equal, load, statement};
+
+		let write = u32::try_from(libc::O_WRONLY | libc::O_RDWR).unwrap();
+		let mut program = [
+			load(std::mem::offset_of!(libc::seccomp_data, nr)),
+			equal(u32::try_from(libc::SYS_openat).unwrap(), 0, 4),
+			load(argument(2)),
+			statement(libc::BPF_ALU | libc::BPF_AND | libc::BPF_K, write),
+			equal(u32::try_from(libc::O_RDONLY).unwrap(), 1, 0),
+			answer(libc::SECCOMP_RET_ERRNO | u32::try_from(libc::EACCES).unwrap()),
+			answer(libc::SECCOMP_RET_ALLOW),
+		];
+		let hook = move || crate::seccomp::install(&mut program);
+		// SAFETY: the hook makes only system calls, which the forked child of
+		// a multithreaded process may make.
+		unsafe { command.pre_exec(hook) };
+	}
+
 	/// Failure mode: a tool program whose OOM adjustment the kernel refuses
 	/// to raise does not start. A process that is not dumpable owns none of
-	/// its `/proc` files, so its forked child cannot write its value, and
-	/// the exec makes the program dumpable again.
+	/// its `/proc` files, so as any user but root its forked child cannot
+	/// write its value; [`refuse_opens_for_writing`] makes that refusal for
+	/// every user.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_tool_program_whose_score_write_is_refused_still_starts() {
-		let score = "/proc/self/oom_score_adj";
 		let Some(before) =
 			super::below_tool_score(module_path!(), "a_tool_program_whose_score_write_is_refused_still_starts")
 		else {
 			return;
 		};
-		// SAFETY: prctl with scalar arguments.
-		unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) };
-		let refused = std::fs::write(score, before.trim()).is_err();
 		let mut command = std::process::Command::new("/bin/cat");
-		command.arg(score);
-		let output = super::tool_process(&mut command, None, super::ToolEnv::Inherited).output();
-		// SAFETY: as above.
-		unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1 as libc::c_ulong) };
-		if !refused {
-			eprintln!("skipping: a process that is not dumpable still writes its own OOM adjustment here");
-			return;
-		}
-		let output = output.unwrap();
+		command.arg("/proc/self/oom_score_adj");
+		refuse_opens_for_writing(&mut command);
+		let output = super::tool_process(&mut command, None, super::ToolEnv::Inherited)
+			.output()
+			.unwrap();
 		assert!(output.status.success(), "{output:?}");
 		assert_eq!(String::from_utf8_lossy(&output.stdout), before);
 	}

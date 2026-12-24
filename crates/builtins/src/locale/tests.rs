@@ -1617,42 +1617,22 @@ fn assert_ended(descendant: i32) {
 /// and later answer `EBADF`.
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn as_linux_6_8() {
-	// `linux/filter.h`, `linux/bpf_common.h` and `linux/audit.h`:
-	// `BPF_LD | BPF_W | BPF_ABS`, `BPF_JMP | BPF_JEQ | BPF_K`, `BPF_RET | BPF_K`.
-	const LD_W_ABS: u16 = 0x20;
-	const JMP_JEQ_K: u16 = 0x15;
-	const RET_K: u16 = 0x06;
+	use crate::seccomp::{answer, argument, equal, load};
+
+	// `linux/audit.h`: this architecture's `AUDIT_ARCH_*`.
 	const ARCH: u32 = if cfg!(target_arch = "x86_64") { 0xc000_003e } else { 0xc000_00b7 };
-	// `struct seccomp_data`: `nr` at 0, `arch` at 4, `args[3]` at 40 (its
-	// low 32 bits on these little-endian architectures).
-	const NR: u32 = 0;
-	const ARCH_AT: u32 = 4;
-	const FLAGS_AT: u32 = 16 + 3 * 8;
-	let at = |code, k| libc::sock_filter { code, jt: 0, jf: 0, k };
-	let jeq = |k, jt, jf| libc::sock_filter { code: JMP_JEQ_K, jt, jf, k };
 	let mut filter = [
-		at(LD_W_ABS, ARCH_AT),
-		jeq(ARCH, 1, 0),
-		at(RET_K, libc::SECCOMP_RET_ALLOW),
-		at(LD_W_ABS, NR),
-		jeq(u32::try_from(libc::SYS_pidfd_send_signal).unwrap(), 0, 3),
-		at(LD_W_ABS, FLAGS_AT),
-		jeq(4, 0, 1),
-		at(RET_K, libc::SECCOMP_RET_ERRNO | u32::try_from(libc::EINVAL).unwrap()),
-		at(RET_K, libc::SECCOMP_RET_ALLOW),
+		load(std::mem::offset_of!(libc::seccomp_data, arch)),
+		equal(ARCH, 1, 0),
+		answer(libc::SECCOMP_RET_ALLOW),
+		load(std::mem::offset_of!(libc::seccomp_data, nr)),
+		equal(u32::try_from(libc::SYS_pidfd_send_signal).unwrap(), 0, 3),
+		load(argument(3)),
+		equal(4, 0, 1),
+		answer(libc::SECCOMP_RET_ERRNO | u32::try_from(libc::EINVAL).unwrap()),
+		answer(libc::SECCOMP_RET_ALLOW),
 	];
-	let program = libc::sock_fprog { len: u16::try_from(filter.len()).unwrap(), filter: filter.as_mut_ptr() };
-	// SAFETY: `no_new_privs` and a filter for this thread, from a program
-	// that outlives the call; neither touches memory of this process.
-	unsafe {
-		assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-		assert_eq!(
-			libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const program),
-			0,
-			"{}",
-			std::io::Error::last_os_error()
-		);
-	}
+	crate::seccomp::install(&mut filter).unwrap_or_else(|err| panic!("{err}"));
 	// SAFETY: signals nothing: the descriptor is not open.
 	let sent = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, libc::c_int::MAX, 0, 0usize, 4u32) };
 	let err = std::io::Error::last_os_error();
@@ -2277,26 +2257,16 @@ async fn a_missing_category_leaves_the_utilities_in_c() {
 /// one's answer only when its action is stronger).
 #[cfg(target_os = "linux")]
 fn answer_enosys_on_this_thread(calls: &[libc::c_long], probe_finds_clone3: bool) {
-	let statement =
-		|code: u32, k: u32| libc::sock_filter { code: u16::try_from(code).unwrap(), jt: 0, jf: 0, k };
-	let load =
-		|at: usize| statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, u32::try_from(at).unwrap());
-	let answer = |errno: libc::c_int| {
-		statement(
-			libc::BPF_RET | libc::BPF_K,
-			libc::SECCOMP_RET_ERRNO | u32::try_from(errno).unwrap(),
-		)
-	};
+	use crate::seccomp::{answer, argument, equal, load};
+
+	let refuse =
+		|errno: libc::c_int| answer(libc::SECCOMP_RET_ERRNO | u32::try_from(errno).unwrap());
 	// Equal to `k`: on to the next instruction. Anything else: over `skip`.
-	let unless = |k: u32, skip: u8| libc::sock_filter {
-		jf: skip,
-		..statement(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, k)
-	};
-	// The call's number, a word (`BPF_W`, as its `int` is), and the low word
-	// of its second argument, which is `clone3`'s size.
+	let unless = |k: u32, skip: u8| equal(k, 0, skip);
+	// The call's number, and the low word of its second argument, which is
+	// `clone3`'s size.
 	let number = std::mem::offset_of!(libc::seccomp_data, nr);
-	let low_word = if cfg!(target_endian = "big") { 4 } else { 0 };
-	let size = std::mem::offset_of!(libc::seccomp_data, args) + size_of::<u64>() + low_word;
+	let size = argument(1);
 	let clone3 = u32::try_from(libc::SYS_clone3).unwrap();
 	let mut program = vec![load(number)];
 	for call in calls {
@@ -2308,28 +2278,15 @@ fn answer_enosys_on_this_thread(calls: &[libc::c_long], probe_finds_clone3: bool
 				unless(call, 4),
 				load(size),
 				unless(0, 1),
-				answer(libc::EINVAL),
-				answer(libc::ENOSYS),
+				refuse(libc::EINVAL),
+				refuse(libc::ENOSYS),
 			]);
 		} else {
-			program.extend([unless(call, 1), answer(libc::ENOSYS)]);
+			program.extend([unless(call, 1), refuse(libc::ENOSYS)]);
 		}
 	}
-	program.push(statement(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW));
-	let filter = libc::sock_fprog {
-		len:    u16::try_from(program.len()).unwrap(),
-		filter: program.as_mut_ptr(),
-	};
-	let (on, none): (libc::c_ulong, libc::c_ulong) = (1, 0);
-	let mode = libc::c_ulong::from(libc::SECCOMP_MODE_FILTER);
-	// SAFETY: `prctl` reads these as `unsigned long`, and the kernel copies
-	// the program, which outlives the call.
-	unsafe {
-		let quiet = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, none, none, none);
-		assert_eq!(quiet, 0, "{}", std::io::Error::last_os_error());
-		let filtered = libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const filter, none, none);
-		assert_eq!(filtered, 0, "{}", std::io::Error::last_os_error());
-	}
+	program.push(answer(libc::SECCOMP_RET_ALLOW));
+	crate::seccomp::install(&mut program).unwrap_or_else(|err| panic!("{err}"));
 }
 
 /// A stand-in for the locale utility that answers `ISO-8859-1`, so the

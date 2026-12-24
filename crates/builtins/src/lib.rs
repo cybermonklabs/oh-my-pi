@@ -24,6 +24,9 @@ mod deep_tree;
 /// Runs tests that change or observe process-wide state in their own process.
 #[cfg(test)]
 mod own_process;
+/// Seccomp filters that tests put on a thread, or on a child before it execs.
+#[cfg(all(test, target_os = "linux"))]
+mod seccomp;
 #[cfg(any(feature = "util.ls", feature = "util.stat", feature = "util.find"))]
 mod fsmeta;
 mod host;
