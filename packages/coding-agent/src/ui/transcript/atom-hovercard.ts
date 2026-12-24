@@ -2,6 +2,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { RichTextAtom, TspPropNode } from "@oh-my-pi/pi-wire";
 import { modelAgentRefNumber, richTextToSpans, type WireReferenceResolver } from "../../atoms";
+import { cachedImageAttachment } from "../../session/blob-store";
 import { shortenPath } from "../../utils/render-utils";
 import { imageBlob } from "./messages/image";
 
@@ -44,7 +45,11 @@ export function buildAtomHovercard(atom: RichTextAtom, context: AtomHovercardCon
 			const resolved = context.resolver?.resolve(kind, atom.ref ?? atom.n);
 			const image = context.image ?? resolved?.image;
 			const blob = image ? imageBlob(image) : atom.blob;
-			const sourcePath = context.sourcePath ?? atom.link ?? resolved?.sourcePath;
+			const sourcePath =
+				(image ? cachedImageAttachment(image.data, image.mimeType) : undefined) ??
+				context.sourcePath ??
+				atom.link ??
+				resolved?.sourcePath;
 			const caption = [
 				atom.type === "video" ? "Video preview" : undefined,
 				atom.dims ? `${atom.dims.w}×${atom.dims.h}` : undefined,

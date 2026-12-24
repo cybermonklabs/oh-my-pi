@@ -1,6 +1,6 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
-import { cachedBlobDisplayPath, isBlobRef } from "../../../session/blob-store";
+import { cachedImageAttachment, isBlobRef } from "../../../session/blob-store";
 import { blobExtensionForImageMimeType } from "../../../utils/image-format";
 
 /** Materialized image destination returned by the host blob writer. */
@@ -18,7 +18,7 @@ async function materializeImageReferenceLinkAsync(
 	putBlob: ImageBlobWriter,
 ): Promise<string | undefined> {
 	try {
-		if (isBlobRef(image.data)) return cachedBlobDisplayPath(image.data, image.mimeType);
+		if (isBlobRef(image.data)) return cachedImageAttachment(image.data, image.mimeType);
 		const result = await putBlob(Buffer.from(image.data, "base64"), {
 			extension: blobExtensionForImageMimeType(image.mimeType),
 		});
@@ -39,7 +39,7 @@ function materializeImageReferenceLink(
 	putBlob: ImageBlobWriterSync,
 ): string | undefined {
 	try {
-		if (isBlobRef(image.data)) return cachedBlobDisplayPath(image.data, image.mimeType);
+		if (isBlobRef(image.data)) return cachedImageAttachment(image.data, image.mimeType);
 		const result = putBlob(Buffer.from(image.data, "base64"), {
 			extension: blobExtensionForImageMimeType(image.mimeType),
 		});

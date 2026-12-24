@@ -11,15 +11,15 @@
  */
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { type Accessor, computed, type JSXNode, type KeyEvent, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspCardStatus, TspTone } from "@oh-my-pi/pi-wire";
 import type { MinimizedMeta, TruncationMeta } from "../../tools/output-meta-format";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../tools/output-meta-format";
+import { cachedImageAttachment } from "../../session/blob-store";
 import { formatMinimized, RunBox, RunFoot, RunInput, RunOutput, type RunState } from "../tools/run";
-import { imageBlob, inlineImageTerm } from "./messages/image";
-import { imagePlaceholder, imageSize } from "./tool-block";
+import { imageBlob, ImageNode } from "./messages/image";
+import { imagePlaceholder } from "./tool-block";
 import { ptyKeyBytes } from "../overlays/panels/pty-console";
 import { PtyReplay, styleReplayedRow } from "./pty-replay";
 
@@ -77,7 +77,8 @@ export type ExecRunTerm = {
 	/** Placeholders of images the terminal cannot show. */
 	readonly images: readonly string[];
 	/** The blob of each image (its placeholder links to the image's file). */
-	readonly imageBlobs?: readonly string[];
+	readonly imageBlobs?: readonly (string | undefined)[];
+	readonly imageFiles?: readonly (string | undefined)[];
 	/** Notices under a settled run, in order: `{ text, color }`. */
 	readonly notices: readonly { readonly text: string; readonly color: string }[];
 };
@@ -275,6 +276,7 @@ export function ExecRunBlock(props: { readonly run: ExecRun }): JSXNode {
 		lines: lines(),
 		images: images().list.map(image => imagePlaceholder(image)),
 		imageBlobs: images().list.map(image => imageBlob(image)),
+		imageFiles: images().list.map(image => cachedImageAttachment(image.data, image.mimeType)),
 		notices: run.status() === "running" ? [] : runNotices(run),
 	}));
 	return (
@@ -329,18 +331,7 @@ export function ExecRunBlock(props: { readonly run: ExecRun }): JSXNode {
 					</RunBox>,
 					images().list.map((image, index) => {
 						if (!images().show) return <text spans={[{ t: imagePlaceholder(image), s: "muted" }]} />;
-						const bytes = Buffer.from(image.data, "base64");
-						const size = imageSize(bytes);
-						return (
-							<image
-								key={`img${index}`}
-								term={inlineImageTerm()}
-								blob={registerBlob(bytes, image.mimeType)}
-								alt={image.mimeType}
-								w={size?.w}
-								h={size?.h}
-							/>
-						);
+						return <ImageNode nodeKey={`img${index}`} image={image} alt={image.mimeType} />;
 					}),
 				];
 			}}

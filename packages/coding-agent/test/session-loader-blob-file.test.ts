@@ -9,7 +9,9 @@ import {
 	resolveBlobRefsInEntriesSync,
 	resolveSessionRequestImages,
 } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { __saveDirsForTests, getBlobsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { readPeek } from "../src/ui/transcript/messages/read-gallery";
 
 const MiB = 1024 * 1024;
 type FileTier = SessionBlobTier & { readToFile?: (hash: string, destination: string) => Promise<number> };
@@ -43,6 +45,9 @@ function imageEntry(image: ImageContent): SessionMessageEntry & { message: UserM
 
 it("reopens a kept 600 MiB image within 160 MiB of idle RSS", async () => {
 	using temp = TempDir.createSync("@session-blob-file-");
+	using _dirs = { [Symbol.dispose]: __saveDirsForTests() };
+	setAgentDir(temp.path());
+	await fs.mkdir(getBlobsDir(), { recursive: true });
 	const chunk = Buffer.alloc(4 * MiB, 0x5a);
 	const size = 600 * MiB;
 	const digest = new Bun.SHA256();
@@ -72,11 +77,13 @@ it("reopens a kept 600 MiB image within 160 MiB of idle RSS", async () => {
 			return size;
 		};
 	}
-	const store = new BlobStore(temp.path(), tier);
+	const store = new BlobStore(getBlobsDir(), tier);
+	let previewKind: string | undefined;
 	// Sample actual memory while disk I/O is in flight, without delaying the restore.
 	const timer = setInterval(sample, 5);
 	try {
 		await resolveBlobRefsInEntries([entry], store);
+		if (image.data === ref) previewKind = readPeek({ content: [image] })?.c?.[0]?.k;
 		sample();
 	} finally {
 		clearInterval(timer);
@@ -90,6 +97,8 @@ it("reopens a kept 600 MiB image within 160 MiB of idle RSS", async () => {
 	expect((await fs.stat(`${store.blobPath(hash)}.png`)).size).toBe(size);
 	expect(peak - idle).toBeLessThan(160 * MiB);
 	expect(image.data).toBe(ref);
+	expect(previewKind).toBe("attachment");
+	expect(getBlob(hash)).toBeUndefined();
 }, 30_000);
 
 it.each(["wrong digest", "interrupted download"])("does not publish a streamed blob after %s", async failure => {
@@ -159,4 +168,49 @@ it("materializes a cached image for a provider request without changing the save
 	const replayed = await resolveSessionRequestImages([entry.message], store);
 	expect(replayed).toEqual([{ ...entry.message, content: [{ ...image, data: data.toString("base64") }] }]);
 	expect(image.data).toBe(ref);
+});
+
+it("registers the verified PNG bytes when the read gallery previews a reopened tool image", async () => {
+	using temp = TempDir.createSync("@session-blob-gallery-");
+	const restoreDirs = __saveDirsForTests();
+	try {
+		setAgentDir(temp.path());
+		const data = Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+			"base64",
+		);
+		const hash = new Bun.SHA256().update(data).digest("hex");
+		const tier = fakeTier(new Map([[hash, data.length]]), async () => {});
+		tier.readToFile = async (_hash, destination) => {
+			await fs.writeFile(destination, data);
+			return data.length;
+		};
+		const store = new BlobStore(getBlobsDir(), tier);
+		const image: ImageContent = { type: "image", mimeType: "image/png", data: `blob:sha256:${hash}` };
+		const entry: SessionMessageEntry = {
+			type: "message",
+			id: "read",
+			parentId: null,
+			timestamp: new Date(0).toISOString(),
+			message: {
+				role: "toolResult",
+				content: [image],
+				toolCallId: "call",
+				toolName: "read",
+				isError: false,
+				timestamp: 0,
+			},
+		};
+		await resolveBlobRefsInEntries([entry], store);
+		expect(image.data).toBe(`blob:sha256:${hash}`);
+		expect(await fs.readFile(store.blobPath(hash))).toEqual(data);
+		const node = readPeek({ content: [image] })?.c?.[0];
+		const id = (node?.p as { blob?: string } | undefined)?.blob;
+		const bytes = id ? getBlob(id)?.bytes : undefined;
+		expect(bytes?.byteLength).toBe(68);
+		expect(bytes).toEqual(data);
+		expect(id).toBe(hash);
+	} finally {
+		restoreDirs();
+	}
 });

@@ -13,6 +13,7 @@ import { normalizeModelContextImages } from "../utils/image-loading";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import { imageAttachmentSource } from "../utils/image-source";
 import { blobExtensionForImageMimeType } from "../utils/image-format";
+import { cachedImageAttachment, isBlobRef } from "./blob-store";
 import { convertToLlm } from "./messages";
 import { cfgCompactionV2RetainedMessageBudget } from "./context-settings";
 import {
@@ -83,6 +84,10 @@ export class SessionProviderBoundary {
 				// Payloads without a file materialize a blob copy instead.
 				const source = imageAttachmentSource(image)?.path;
 				try {
+					if (isBlobRef(image.data)) {
+						const sourcePath = cachedImageAttachment(image.data, image.mimeType);
+						return sourcePath ? [{ label, uri, image, sourcePath }] : [];
+					}
 					if (source) {
 						const router = InternalUrlRouter.instance();
 						if (!router.canHandle(source)) return [{ label, uri, image, sourcePath: source }];

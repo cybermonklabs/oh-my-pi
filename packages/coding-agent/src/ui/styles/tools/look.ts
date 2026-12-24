@@ -52,7 +52,7 @@ export interface ToolTerm {
 	/** The result's image placeholders in order: where a look draws one, it links to its image. */
 	readonly imageLinks?: readonly {
 		readonly text: string;
-		readonly blob: string;
+		readonly blob?: string;
 		readonly source?: string;
 	}[];
 	readonly [fact: string]: unknown;

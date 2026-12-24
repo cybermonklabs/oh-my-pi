@@ -68,13 +68,14 @@ export function resultPictures(node: UiNode, cx: Pick<PaintContext, "images">): 
 /** `text` without the placeholder lines of the first `drawn` images (`placeholders` in result order), each its last occurrence. */
 export function withoutDrawnPlaceholders(
 	text: string,
-	placeholders: readonly { readonly text: string }[] | undefined,
+	placeholders: readonly { readonly text: string; readonly blob?: string }[] | undefined,
 	drawn: number,
 ): string {
 	if (drawn === 0 || !placeholders) return text;
 	const lines = text.split("\n");
-	for (let i = Math.min(drawn, placeholders.length) - 1; i >= 0; i--) {
-		const at = lines.lastIndexOf(placeholders[i]!.text);
+	const previewable = placeholders.filter(link => link.blob);
+	for (let i = Math.min(drawn, previewable.length) - 1; i >= 0; i--) {
+		const at = lines.lastIndexOf(previewable[i]!.text);
 		if (at >= 0) lines.splice(at, 1);
 	}
 	return lines.join("\n");

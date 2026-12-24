@@ -16,10 +16,10 @@ import { type JSXNode, nativeSupports, untrack } from "@oh-my-pi/pi-tui";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TspPropNode } from "@oh-my-pi/pi-wire";
 import { readMediaPath } from "../../../session/transcript/tool-execution";
-import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
+import type { ImageHeaderDimensions } from "../../../utils/image-resize";
 import { shortenPath } from "../../../utils/render-utils";
 import type { ToolResultMedia } from "./assistant-message";
-import { imageBlob, InlineMedia, openableImage } from "./image";
+import { FILE_IMAGE_PREVIEW_LIMIT, imagePreview, InlineMedia, openableImage } from "./image";
 
 /** An image a read returned, keyed in the turn; `path` is the file read, if one stands behind it. */
 interface Picture {
@@ -77,15 +77,12 @@ const IMAGE_TYPES: Readonly<Record<string, string>> = {
 	".webp": "image/webp",
 };
 
-/** Files past this many bytes keep their chip rather than load whole into a thumbnail. */
-const FILE_IMAGE_LIMIT = 16 * 1024 * 1024;
-
 /** Image file `file` as a picture; `undefined` for other files, missing or oversized ones. */
 function fileImage(file: string): ImageContent | undefined {
 	const mimeType = IMAGE_TYPES[path.extname(file).toLowerCase()];
 	if (!mimeType) return undefined;
 	try {
-		if (fs.statSync(file).size > FILE_IMAGE_LIMIT) return undefined;
+		if (fs.statSync(file).size > FILE_IMAGE_PREVIEW_LIMIT) return undefined;
 		return { type: "image", data: fs.readFileSync(file).toString("base64"), mimeType };
 	} catch {
 		return undefined;
@@ -95,7 +92,10 @@ function fileImage(file: string): ImageContent | undefined {
 /** An image of the grid: its name on the picture, the whole of it in its hover card. */
 function Thumbnail(picture: Picture): JSXNode {
 	const look = lookOf(picture.image, picture.path);
-	const open = openableImage(picture.path);
+	if (!look.blob) {
+		return look.file ? <attachment key={picture.key} path={look.file} name={look.name} /> : <text text={look.name} />;
+	}
+	const open = openableImage(look.file);
 	return (
 		<image
 			key={picture.key}
@@ -106,7 +106,7 @@ function Thumbnail(picture: Picture): JSXNode {
 			alt={look.name}
 			href={open.href}
 			actions={open.actions}
-			hovercard={peek(look, picture.path)}
+			hovercard={peek(look)}
 		>
 			<text key="name" text={look.name} truncate="middle" />
 		</image>
@@ -115,28 +115,31 @@ function Thumbnail(picture: Picture): JSXNode {
 
 /** How the gallery draws a picture: its blob, natural size and name. */
 interface Look {
-	readonly blob: string;
+	readonly blob?: string;
+	readonly file?: string;
 	readonly size: ImageHeaderDimensions | undefined;
 	readonly name: string;
 }
 
 /** The {@link Look} of `image`, read from `file` when one stands behind it. */
 function lookOf(image: ImageContent, file: string | undefined): Look {
-	return {
-		blob: imageBlob(image),
-		size: readImageHeaderDimensions(Buffer.from(image.data, "base64")),
-		name: file ? path.basename(file) : "Image",
-	};
+	const preview = imagePreview(image);
+	const target = preview.file ?? file;
+	return { ...preview, file: target, name: file ? path.basename(file) : "Image" };
 }
 
 /** The peek: the picture as large as it reads, its path (else its name) under it. */
-function peek(look: Look, file: string | undefined): TspPropNode {
+function peek(look: Look): TspPropNode {
 	return {
 		k: "col",
 		p: { role: "omp.reads.peek" },
 		c: [
-			{ k: "image", p: { blob: look.blob, w: look.size?.width, h: look.size?.height, alt: look.name } },
-			{ k: "text", p: { text: file ? shortenPath(file) : look.name, truncate: "middle" } },
+			look.blob
+				? { k: "image", p: { blob: look.blob, w: look.size?.width, h: look.size?.height, alt: look.name } }
+				: look.file
+					? { k: "attachment", p: { path: look.file, name: look.name } }
+					: { k: "text", p: { text: look.name } },
+			{ k: "text", p: { text: look.file ? shortenPath(look.file) : look.name, truncate: "middle" } },
 		],
 	};
 }
@@ -159,7 +162,7 @@ export function readPeek(result: ReadOutcome): TspPropNode | undefined {
 	if (result[PEEK] === undefined) {
 		const file = readMediaPath(result.details);
 		const image = result.content.find(isPicture) ?? (file ? fileImage(file) : undefined);
-		result[PEEK] = image ? peek(lookOf(image, file), file) : null;
+		result[PEEK] = image ? peek(lookOf(image, file)) : null;
 	}
 	return result[PEEK] ?? undefined;
 }

@@ -82,6 +82,11 @@ export function cachedBlobDisplayPath(
 	return fs.statSync(displayPath, { throwIfNoEntry: false })?.isFile() ? displayPath : undefined;
 }
 
+/** Prefer the typed file for opening an attachment; the canonical file also works. */
+export function cachedImageAttachment(data: string, mimeType?: string): string | undefined {
+	return cachedBlobDisplayPath(data, mimeType) ?? (mimeType ? cachedBlobDisplayPath(data, undefined) : undefined);
+}
+
 /**
  * Content-addressed blob store for externalizing large binary data (images) from session JSONL files.
  *

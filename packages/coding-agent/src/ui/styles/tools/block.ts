@@ -61,7 +61,7 @@ export function paintToolLook(node: UiNode, cx: PaintContext): Block {
 function withPictures(node: UiNode, cx: PaintContext, block: Block): Block {
 	const pictures = resultPictures(node, cx);
 	if (pictures.length === 0) return block;
-	const links = toolProps(node).term?.imageLinks;
+	const links = toolProps(node).term?.imageLinks?.filter(link => link.blob);
 	const rows = [...block.rows];
 	pictures.forEach((picture, i) => {
 		const text = links?.[i]?.text;

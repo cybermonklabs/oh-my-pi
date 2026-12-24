@@ -397,8 +397,9 @@ function agentRows(cx: PaintContext, events: readonly EvalStatusEvent[], width: 
  */
 function imagePlaceholderRows(node: UiNode, cx: PaintContext): string[] {
 	const links = toolProps(node).term?.imageLinks ?? [];
+	let drawn = resultPictures(node, cx).length;
 	return links
-		.slice(resultPictures(node, cx).length)
+		.filter(link => !link.blob || drawn-- <= 0)
 		.map(link => truncate(cx.theme.fg("toolOutput", link.text), cx.width));
 }
 
