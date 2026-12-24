@@ -1949,6 +1949,8 @@ export interface RunRootCommandDependencies {
 	createForeignSessionStore?: (source: ForeignSessionSource) => ForeignSessionStore;
 	settings?: Settings;
 	forceSetupWizard?: boolean;
+	/** The model cache database of the command's registry; unset, the shared default `models.db`. */
+	modelCacheDbPath?: string;
 }
 
 /**
@@ -2126,7 +2128,11 @@ export async function runRootCommand(
 
 		const modelRegistry = logger.time(
 			"modelRegistry:init",
-			() => new ModelRegistry(authStorage, undefined, { settings: settingsInstance }),
+			() =>
+				new ModelRegistry(authStorage, undefined, {
+					settings: settingsInstance,
+					cacheDbPath: deps.modelCacheDbPath,
+				}),
 		);
 		createAuthStorageSettingsSync(settingsInstance, authStorage, modelRegistry);
 		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui") Bun.env.PI_NO_PTY = "1";
