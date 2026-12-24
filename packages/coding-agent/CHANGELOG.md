@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/clear` and `/new` no longer start a run from the old conversation while they clear it. A prompt sent then is reported as dropped, a scheduled continue is skipped, and an extension or agent message that would start a turn right away is dropped with a warning; a message queued for the next turn stays queued. What such a run had already taken (messages queued for the next turn, an IRC message, setup notices) is held until `/clear` or `/new` finishes: it goes back to the queue, and a turn it was to start then starts, if the conversation it came from is still the current one; it is dropped with that conversation if the conversation was cleared, or replaced by a session switch, a branch or a tree move. An IRC message that arrives after `/clear` has cleared the conversation still wakes a turn there. A `/new` that fails after clearing the conversation no longer carries the old conversation's pending IRC messages into the new one. Whether `/clear` should keep pending IRC messages is not changed here ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
