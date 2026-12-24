@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
-import { closeQuietly, type DatabasePath, openDatabase, transaction } from "../db";
+import { createIndexesIfUnlocked } from "@oh-my-pi/pi-utils";
+import { closeQuietly, type DatabasePath, openDatabase, registerExpiryFunctions, transaction } from "../db";
+import { unexpiredSql } from "./beam/source-lifecycle";
 
 export interface Gist {
 	readonly id: string;
@@ -126,7 +128,7 @@ const LINK_COMPACTION_DONE = "link_compaction_done";
 
 /** SQL predicate: the row of table `alias` is neither superseded nor expired at the bound time. */
 function liveSql(alias: string): string {
-	return `${alias}.superseded_by IS NULL AND (${alias}.valid_until IS NULL OR ${alias}.valid_until > ?)`;
+	return `${alias}.superseded_by IS NULL AND ${unexpiredSql(`${alias}.valid_until`)}`;
 }
 
 /** FTS5 query matching any of the first `limit` searchable `tokens`, each as a quoted phrase. */
@@ -344,6 +346,7 @@ export class EpisodicGraph {
 		this.dbPath = options.dbPath ?? ":memory:";
 		this.db = options.db ?? openDatabase(this.dbPath);
 		this.ownsConnection = options.db === undefined;
+		registerExpiryFunctions(this.db);
 		this.initTables();
 	}
 
@@ -361,6 +364,9 @@ export class EpisodicGraph {
 				created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 			)
 		`);
+		createIndexesIfUnlocked(this.db, [
+			["idx_gists_memory_id", "CREATE INDEX IF NOT EXISTS idx_gists_memory_id ON gists(memory_id)"],
+		]);
 		this.db.run(`
 			CREATE TABLE IF NOT EXISTS facts (
 				fact_id TEXT PRIMARY KEY,
@@ -452,12 +458,18 @@ export class EpisodicGraph {
 		);
 	}
 	storeFact(fact: Fact, memoryId: string, sessionId = "default"): void {
-		this.db.run(
-			`INSERT OR REPLACE INTO facts
-				(fact_id, session_id, subject, predicate, object, timestamp, source_msg_id, confidence)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			[fact.id, sessionId, fact.subject, fact.predicate, fact.object, fact.timestamp, memoryId, fact.confidence],
-		);
+		// What `INSERT OR REPLACE` would do, as a delete and an insert: a replace runs no delete
+		// trigger, and the full-text indexes of `facts` would keep the replaced row's postings. Bun's
+		// transaction is a savepoint inside a caller's, so a failed insert also undoes the delete.
+		this.db.transaction(() => {
+			this.db.run("DELETE FROM facts WHERE fact_id = ?", [fact.id]);
+			this.db.run(
+				`INSERT INTO facts
+					(fact_id, session_id, subject, predicate, object, timestamp, source_msg_id, confidence)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				[fact.id, sessionId, fact.subject, fact.predicate, fact.object, fact.timestamp, memoryId, fact.confidence],
+			);
+		})();
 	}
 	getFact(id: string): Fact | null {
 		const row = this.db.query("SELECT * FROM facts WHERE fact_id = ?").get(id) as FactRow | null;

@@ -130,7 +130,7 @@ describe("HostLink request deadlines and cancellation", () => {
 		expect(host.tunnel.sent.filter(message => message.method === "tools/call")).toHaveLength(2);
 	});
 
-	it("can retry a failed activation without sending the abandoned first invocation", async () => {
+	it("can retry a failed activation, whose failure says the abandoned first invocation was never sent", async () => {
 		const link = await connected(0, true);
 		const failure = new MCPTransportError({
 			transport: "http",
@@ -141,7 +141,12 @@ describe("HostLink request deadlines and cancellation", () => {
 		});
 		host.resolveFailures.push(failure);
 		link.onActivate = vi.fn(() => link.retarget({ ...REMOTE_SPEC, headers: { Authorization: "Bearer live" } }));
-		expect(await rejectionOf(link.request("tools/call", { name: "abandoned" }))).toBe(failure);
+		// The tool reads requestSent: false as leave to reconnect and send the call once.
+		expect(await rejectionOf(link.request("tools/call", { name: "abandoned" }))).toMatchObject({
+			failure: "connect",
+			message: "temporary start failure",
+			requestSent: false,
+		});
 		expect(link.cacheOnly).toBe(true);
 		expect(host.tunnels.flatMap(tunnel => tunnel.sent).filter(message => message.method === "tools/call")).toEqual(
 			[],
@@ -161,23 +166,24 @@ describe("HostLink request deadlines and cancellation", () => {
 			const link = await connected(0, true);
 			link.onActivate = vi.fn(() => link.retarget({ ...REMOTE_SPEC, headers: { Authorization: "Bearer live" } }));
 			link.onAuthError = vi.fn(async () => ({ Authorization: "Bearer refreshed" }));
-			const pending = link.request("tools/call", { name: "alpha" });
+			// A tool call is never sent twice; a read is.
+			const pending = link.request("resources/read", { uri: "res://alpha" });
 			const outcome = accepted ? pending : rejectionOf(pending);
 			const activated = await host.attached(2);
-			const original = await activated.next("tools/call");
+			const original = await activated.next("resources/read");
 			activated.push({ id: original.id, error: encodeHostError(unauthorized()) });
 			const refreshed = await host.attached(3);
-			const retry = await refreshed.next("tools/call");
+			const retry = await refreshed.next("resources/read");
 			refreshed.push({
 				id: retry.id,
-				...(accepted ? { result: { content: [] } } : { error: encodeHostError(unauthorized()) }),
+				...(accepted ? { result: { contents: [] } } : { error: encodeHostError(unauthorized()) }),
 			});
-			if (accepted) expect(await outcome).toEqual({ content: [] });
+			if (accepted) expect(await outcome).toEqual({ contents: [] });
 			else expect(await outcome).toMatchObject({ failure: "http_status", code: 401 });
 			expect(link.onActivate).toHaveBeenCalledTimes(1);
 			expect(link.onAuthError).toHaveBeenCalledTimes(1);
 			expect(
-				host.tunnels.flatMap(tunnel => tunnel.sent).filter(message => message.method === "tools/call"),
+				host.tunnels.flatMap(tunnel => tunnel.sent).filter(message => message.method === "resources/read"),
 			).toHaveLength(2);
 		},
 	);
@@ -531,16 +537,20 @@ describe("HostLink request deadlines and cancellation", () => {
 		link.onAuthError = async () => ({ Authorization: "Bearer refreshed" });
 		const updates: MCPProgress[] = [];
 
-		const pending = link.request("tools/call", { name: "slow" }, { onProgress: update => updates.push(update) });
+		const pending = link.request(
+			"resources/read",
+			{ uri: "res://slow" },
+			{ onProgress: update => updates.push(update) },
+		);
 		const first = host.tunnel;
-		const original = await first.next("tools/call");
+		const original = await first.next("resources/read");
 		first.push({ id: original.id, error: encodeHostError(unauthorized()) });
 		const second = await host.attached(2);
-		const retry = await second.next("tools/call");
+		const retry = await second.next("resources/read");
 		// Progress for the request the server refused must not be taken for the retry's.
 		progress(original, 99);
 		progress(retry, 1);
-		second.push({ id: retry.id, result: { content: [] } });
+		second.push({ id: retry.id, result: { contents: [] } });
 		await pending;
 
 		expect(metaOf(retry).progressToken).not.toBe(metaOf(original).progressToken);

@@ -7,7 +7,8 @@ import type { FileEntry, SessionHeader } from "@oh-my-pi/pi-coding-agent/session
 import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile, resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { lastSessionTransfer, packSession, unpackSession } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
+import { packSession, unpackSession } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
+import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { getBlobsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as ar from "@oh-my-pi/pi-utils/ar";
 import { readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";

@@ -1,9 +1,14 @@
 import { type } from "@oh-my-pi/omptype";
 import { nextSlice, readJsonInSlices, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import type { Api, FetchImpl, ModelSpec, Provider } from "../types";
-import { discoveryFetch } from "../utils";
+import { discoveryFetch, isRecord } from "../utils";
+import { ListingRoster, listingName } from "./own-prefix";
 
 const MODELS_PATH = "/models";
+/** Anthropic's largest list page. */
+const ANTHROPIC_PAGE_LIMIT = "1000";
+/** Pages an Anthropic-shaped list may take before reading stops. */
+const ANTHROPIC_MAX_PAGES = 25;
 
 /**
  * Default hard deadline applied to an OpenAI-compatible `/models` probe when
@@ -137,6 +142,13 @@ export interface FetchOpenAICompatibleModelsOptions<TApi extends Api> {
 		defaults: ModelSpec<TApi>,
 		context: OpenAICompatibleModelMapperContext<TApi>,
 	) => ModelSpec<TApi> | null;
+	/** The endpoint's list is the provider's roster (`ModelManagerConfig.redirected`); see `ListingRoster`. */
+	roster?: boolean;
+	/**
+	 * The endpoint pages its list as Anthropic's list API does (`has_more`, `last_id`): every page is
+	 * read ({@link readAnthropicModelPages}), and a list read only in part is no list.
+	 */
+	anthropicPages?: boolean;
 }
 
 /**
@@ -169,7 +181,7 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 	}
 
 	const fetchImpl = discoveryFetch(options.fetch);
-	const query = options.query ? `?${new URLSearchParams(options.query)}` : "";
+	const modelsUrl = `${baseUrl}${MODELS_PATH}${options.query ? `?${new URLSearchParams(options.query)}` : ""}`;
 	const failRequest = (signal: AbortSignal | undefined, message: string, cause: unknown): null => {
 		if (signal?.aborted) {
 			const timedOut = signal.reason instanceof DOMException && signal.reason.name === "TimeoutError";
@@ -177,10 +189,10 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		}
 		return fail(message, cause);
 	};
-	const fetchPayload = async (signal?: AbortSignal): Promise<unknown | null> => {
+	const fetchPage = async (url: string, signal?: AbortSignal): Promise<unknown | null> => {
 		let response: Response;
 		try {
-			response = await fetchImpl(`${baseUrl}${MODELS_PATH}${query}`, {
+			response = await fetchImpl(url, {
 				method: "GET",
 				headers: requestHeaders,
 				signal,
@@ -188,7 +200,7 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 			if (response.status === 401 && options.apiKey && options.retryWithoutApiKeyOnUnauthorized) {
 				const anonymousHeaders = { ...requestHeaders };
 				delete anonymousHeaders.Authorization;
-				response = await fetchImpl(`${baseUrl}${MODELS_PATH}${query}`, {
+				response = await fetchImpl(url, {
 					method: "GET",
 					headers: anonymousHeaders,
 					signal,
@@ -209,6 +221,11 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 			return failRequest(signal, "GET /models returned invalid JSON", error);
 		}
 		return fail("GET /models returned no model list");
+	};
+	const fetchPayload = async (signal?: AbortSignal): Promise<unknown | null> => {
+		if (!options.anthropicPages) return fetchPage(modelsUrl, signal);
+		const pages = await readAnthropicModelPages(modelsUrl, url => fetchPage(url, signal));
+		return pages ?? fail("GET /models stopped before its last page");
 	};
 	const payload =
 		options.signal !== undefined
@@ -232,42 +249,71 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		baseUrl,
 	};
 
-	const deduped = new Map<string, ModelSpec<TApi>>();
+	const roster = new ListingRoster<TApi>(options.provider, "last", options.roster === true, baseUrl);
 	for (const entry of entries) {
 		while (sliceExpired()) await nextSlice();
-		const reasoning: unknown = Reflect.get(entry, "reasoning");
-		const supportsReasoning: unknown = Reflect.get(entry, "supports_reasoning");
-		const defaults: ModelSpec<TApi> = {
-			id: entry.id,
-			name: typeof entry.name === "string" && entry.name.length > 0 ? entry.name : entry.id,
-			api: options.api,
-			provider: options.provider,
-			baseUrl,
-			reasoning:
-				typeof reasoning === "boolean"
-					? reasoning
-					: typeof supportsReasoning === "boolean"
-						? supportsReasoning
-						: undefined,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: null,
-			maxTokens: null,
-		};
+		roster.add(entry.id, () => {
+			const reasoning: unknown = Reflect.get(entry, "reasoning");
+			const supportsReasoning: unknown = Reflect.get(entry, "supports_reasoning");
+			const defaults: ModelSpec<TApi> = {
+				id: entry.id,
+				name: listingName(entry.name) ?? entry.id,
+				api: options.api,
+				provider: options.provider,
+				baseUrl,
+				reasoning:
+					typeof reasoning === "boolean"
+						? reasoning
+						: typeof supportsReasoning === "boolean"
+							? supportsReasoning
+							: undefined,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: null,
+				maxTokens: null,
+			};
 
-		// `mapModel` returning null skips the entry (documented contract); only a
-		// missing mapper falls back to the defaults.
-		const mapped = options.mapModel ? options.mapModel(entry, defaults, context) : defaults;
-		if (!mapped || typeof mapped.id !== "string" || mapped.id.length === 0) {
-			continue;
-		}
-		if (options.filterModel && !options.filterModel(entry, mapped)) {
-			continue;
-		}
-		deduped.set(mapped.id, mapped);
+			// `mapModel` returning null skips the entry (documented contract); only a
+			// missing mapper falls back to the defaults.
+			const mapped = options.mapModel ? options.mapModel(entry, defaults, context) : defaults;
+			if (!mapped || typeof mapped.id !== "string" || mapped.id.length === 0) return null;
+			return options.filterModel && !options.filterModel(entry, mapped) ? null : mapped;
+		});
 	}
 
-	return Array.from(deduped.values()).sort((left, right) => left.id.localeCompare(right.id));
+	return roster.rows().sort((left, right) => left.id.localeCompare(right.id));
+}
+
+/**
+ * Reads an Anthropic-shaped model list (`data`, `has_more`, `last_id`) at `modelsUrl` page by page,
+ * with `readPage` giving each page's JSON (`null`, or a throw, for a page that failed). A first page
+ * without `has_more: true` is returned as it is; otherwise the result is `{ data }` with every page's
+ * rows. `null` when a page fails, or when reading stops while the list still names a next page (no
+ * `last_id`, one repeated, or {@link ANTHROPIC_MAX_PAGES} read): a part of a list is no list.
+ */
+export async function readAnthropicModelPages(
+	modelsUrl: string,
+	readPage: (url: string) => Promise<unknown>,
+): Promise<unknown | null> {
+	const first = await readPage(modelsUrl);
+	if (!isRecord(first) || first.has_more !== true) return first;
+	const rows: unknown[] = [];
+	const cursors = new Set<string>();
+	let page: unknown = first;
+	for (let read = 1; ; read++) {
+		if (!isRecord(page) || !Array.isArray(page.data)) return null;
+		rows.push(...page.data);
+		if (page.has_more !== true) return { data: rows };
+		const cursor = page.last_id;
+		if (read >= ANTHROPIC_MAX_PAGES || typeof cursor !== "string" || !cursor || cursors.has(cursor)) return null;
+		cursors.add(cursor);
+		// Only an endpoint that said it pages is sent Anthropic's paging parameters: the first request is the
+		// plain list request, which an endpoint without paging also answers.
+		const next = new URL(modelsUrl);
+		next.searchParams.set("after_id", cursor);
+		next.searchParams.set("limit", ANTHROPIC_PAGE_LIMIT);
+		page = await readPage(next.toString());
+	}
 }
 
 function normalizeBaseUrl(baseUrl: string): string {

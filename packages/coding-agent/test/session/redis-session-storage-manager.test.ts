@@ -1,17 +1,27 @@
 /** Integration: `SessionManager` driven by `RedisSessionStorage` over an in-memory Redis double. */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import {
+	RedisSessionStorage,
+	type RedisSessionStorageOptions,
+} from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { createFakeRedis } from "../helpers/fake-redis";
+
+/** A store over `options` with every key loaded: the store loads no key when it opens, and a session manager writes synchronously. */
+async function createLoaded(options: RedisSessionStorageOptions): Promise<RedisSessionStorage> {
+	const storage = await RedisSessionStorage.create(options);
+	await storage.refresh();
+	return storage;
+}
 
 // `path.resolve` makes the virtual dirs absolute on every platform: on Windows
 // `/sessions/x` is drive-relative, and `SessionManager` resolves it when reopening.
 const sessionRoot = path.resolve("/sessions");
 
 async function setup(dir: string, redis = createFakeRedis()) {
-	const storage = await RedisSessionStorage.create({ client: redis });
+	const storage = await createLoaded({ client: redis });
 	const sessionDir = path.join(sessionRoot, dir);
 	return { redis, storage, sessionDir };
 }
@@ -76,7 +86,7 @@ describe("SessionManager + RedisSessionStorage", () => {
 		const { redis, storage, sessionDir } = await setup("shared");
 		const { manager: first, sessionFile } = await createOnDisk(storage, sessionDir);
 
-		const secondStorage = await RedisSessionStorage.create({ client: redis });
+		const secondStorage = await createLoaded({ client: redis });
 		const second = await SessionManager.open(sessionFile, sessionDir, secondStorage);
 		second.appendMessage({ role: "user", content: "durable Redis peer turn", timestamp: Date.now() });
 		await second.close();
@@ -102,7 +112,7 @@ describe("SessionManager + RedisSessionStorage", () => {
 		};
 		const { storage, sessionDir } = await setup("removing", redis);
 		const { manager, sessionFile } = await createOnDisk(storage, sessionDir);
-		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(true);
 
 		const removal = manager.dropSession(sessionFile);
 		// Never rejects, so the case waits for the removal however it ends, after the reply is let through.
@@ -115,12 +125,12 @@ describe("SessionManager + RedisSessionStorage", () => {
 			await Promise.race([removalRan.promise, settled]);
 			held = {
 				stored: redis.strings.has(`omp:sessions:file:${sessionFile}`),
-				confirmed: manager.isSessionConfirmedOnDisk(),
+				confirmed: await manager.isSessionConfirmedOnDisk(),
 			};
 		} finally {
 			allowReply.resolve();
 		}
-		expect({ held, error: await settled, after: manager.isSessionConfirmedOnDisk() }).toEqual({
+		expect({ held, error: await settled, after: await manager.isSessionConfirmedOnDisk() }).toEqual({
 			held: { stored: false, confirmed: false },
 			error: undefined,
 			after: false,
@@ -142,7 +152,7 @@ describe("SessionManager + RedisSessionStorage", () => {
 		await expect(manager.dropSession(sessionFile)).rejects.toThrow("connection lost");
 		expect(redis.strings.has(`omp:sessions:file:${sessionFile}`)).toBe(false);
 		expect(storage.existsSync(sessionFile)).toBe(true);
-		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(false);
 
 		// An append extends whatever the backend holds, which no longer includes the header.
 		const writer = storage.openWriter(sessionFile);
@@ -151,11 +161,11 @@ describe("SessionManager + RedisSessionStorage", () => {
 		} finally {
 			await writer.close();
 		}
-		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(false);
 
 		// A later full write replaces the content, so the backend confirms the path again.
 		storage.writeTextSync(sessionFile, "rewritten\n");
 		await storage.drain();
-		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(true);
 	}, 30_000);
 });

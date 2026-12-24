@@ -1,0 +1,18 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+1 | import {test, expect} from "bun:test";
+2 | let n = 0;
+3 | async function query() {
+4 | 	await Promise.resolve();
+5 | 	throw new Error("query skipped: no rows");
+               ^
+error: query skipped: no rows
+      at query (/mnt/scratch/sami/session-tmp/bunfx5.AbBGqA/work (copy)/case.test.ts:5:12)
+      at async <anonymous> (/mnt/scratch/sami/session-tmp/bunfx5.AbBGqA/work (copy)/case.test.ts:9:21)
+(pass) reads the rows (attempt 2) [0.07ms]
+
+ 1 pass
+ 0 fail
+ 1 expect() calls
+Ran 1 test across 1 file. [37.00ms]

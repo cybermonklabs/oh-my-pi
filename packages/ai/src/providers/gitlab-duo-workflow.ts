@@ -478,6 +478,8 @@ export const streamGitLabDuoWorkflow: StreamFunction<"gitlab-duo-agent"> = (
 			// A held run (`ModelCallRefusedError`) and a `cyber_policy` refusal keep their own text: the hold
 			// sent nothing, and a refusal must stay a refusal, never become an overflow the session recovers from.
 			output.errorMessage = keepsOwnErrorText(error) ? errorText : (state.goalOverflowMessage ?? errorText);
+			// The reply of a held run is the hold's, even for a caller of this provider outside `stream()`'s scope.
+			if (AIError.isHeldModelCall(error)) AIError.markHeldModelCall(output);
 			pushGitLabDuoWorkflowError(state);
 		}
 	});
@@ -1092,6 +1094,9 @@ async function runGitLabDuoWorkflow(
 	const apiKey = options.apiKey;
 	if (!apiKey) throw new AIError.MissingApiKeyError("gitlab-duo-agent");
 	const baseUrl = normalizeGitLabBaseUrl(model.baseUrl || DEFAULT_GITLAB_BASE_URL);
+	// Setup REST calls (`/api/graphql`, `/direct_access`, `/workflows`) still wait on the caller's dispatch hold,
+	// but they carry namespace and workflow identifiers rather than the conversation: the model dispatch is
+	// reported only when the WebSocket sends the model frame below (`notifyRequestDispatched(options.beforeDispatch)`).
 	const fetchImpl = withoutDispatchObservation(options.fetch ?? fetch);
 	const providerSessionState = getGitLabDuoWorkflowProviderSessionState(
 		options.providerSessionState,
@@ -2190,8 +2195,10 @@ export function runGitLabDuoWorkflowSocket(
 			if (holdsSend()) return;
 			try {
 				for (const frame of frames) {
-					ws.send(JSON.stringify(frame));
-					notifyRequestDispatched(options.beforeDispatch);
+					const payload = JSON.stringify(frame);
+					const sentAt = Date.now();
+					ws.send(payload);
+					notifyRequestDispatched(options.beforeDispatch, sentAt);
 				}
 			} catch (error) {
 				close();
@@ -2991,7 +2998,9 @@ export function describeGitLabDuoWorkflowSocketEvent(event: unknown): string {
 	if (event && typeof event === "object") {
 		const type = getRecordString(event, "type");
 		const message = getRecordString(event, "message");
-		const code = getRecordString(event, "code");
+		// The code through the shared body reader (a nested error's, OpenAI's refusal by its sentence), in a code
+		// position of the text (`code=`), where the shared classifiers read it.
+		const code = AIError.responseErrorCode(event) ?? getRecordString(event, "code");
 		const reason = getRecordString(event, "reason");
 		const error = socketEventErrorText((event as Record<string, unknown>).error);
 		if (type) fields.push(`type=${type}`);

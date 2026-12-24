@@ -1,10 +1,34 @@
 #!/usr/bin/env bun
-/** Minimal stdio MCP server with independently delayed startup and tools/call. */
+/** Marker responses shared by the stdio and loopback HTTP readiness fixtures. */
 import * as readline from "node:readline";
 
 const name = Bun.env.SRV_NAME ?? "srv";
 const startupDelayMs = Number(Bun.env.DELAY_STARTUP ?? 0);
-const callDelayMs = Number(Bun.env.DELAY_CALL ?? 0);
+
+export function readinessResult(method: string, name: string): object {
+	switch (method) {
+		case "initialize":
+			return {
+				protocolVersion: "2025-03-26",
+				capabilities: { tools: {} },
+				serverInfo: { name, version: "1.0.0" },
+			};
+		case "tools/list":
+			return {
+				tools: [
+					{
+						name: `${name}_marker`,
+						description: `Return the ${name} marker.`,
+						inputSchema: { type: "object", properties: {} },
+					},
+				],
+			};
+		case "tools/call":
+			return { content: [{ type: "text", text: `MARKER_OK::${name}` }] };
+		default:
+			return {};
+	}
+}
 
 async function serve(): Promise<void> {
 	if (startupDelayMs > 0) await Bun.sleep(startupDelayMs);
@@ -17,35 +41,8 @@ async function serve(): Promise<void> {
 			continue;
 		}
 		if (typeof request !== "object" || request === null || !("method" in request)) continue;
-		const method = request.method;
-		if (!("id" in request)) continue;
-		let result: object;
-		switch (method) {
-			case "initialize":
-				result = {
-					protocolVersion: "2025-03-26",
-					capabilities: { tools: {} },
-					serverInfo: { name, version: "1.0.0" },
-				};
-				break;
-			case "tools/list":
-				result = {
-					tools: [
-						{
-							name: `${name}_marker`,
-							description: `Return the ${name} marker.`,
-							inputSchema: { type: "object", properties: {} },
-						},
-					],
-				};
-				break;
-			case "tools/call":
-				if (callDelayMs > 0) await Bun.sleep(callDelayMs);
-				result = { content: [{ type: "text", text: `MARKER_OK::${name}` }] };
-				break;
-			default:
-				result = {};
-		}
+		if (typeof request.method !== "string" || !("id" in request)) continue;
+		const result = readinessResult(request.method, name);
 		process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, result })}\n`);
 	}
 }

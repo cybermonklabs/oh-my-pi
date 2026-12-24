@@ -6,7 +6,7 @@ import type { Browser, CDPSession, Connection, HTTPResponse, Page } from "puppet
 import { ToolError } from "../tool-errors";
 import { replaceFileAcrossDevices, replaceFileAtomically } from "../../utils/atomic-file";
 import { devtoolsFrameId } from "./frames";
-import { browserConnection } from "./launch";
+import { browserConnection, createBrowserSession } from "./launch";
 import type { AutomaticDownloadsSetting, RelayDownloadItem } from "./relay/protocol";
 
 /** How a download ended: saved, stopped part way (Chrome's reason in `error`), or refused by Chrome or a policy. */
@@ -170,7 +170,7 @@ export class DownloadManager {
 		const resolved = path.resolve(directory ?? this.#defaultDirectory);
 		await fs.mkdir(resolved, { recursive: true });
 		if (!this.#session) {
-			this.#session = await this.#browser.target().createCDPSession();
+			this.#session = await createBrowserSession(this.#browser);
 			this.#session.on("Browser.downloadWillBegin", this.#willBegin);
 			this.#session.on("Browser.downloadProgress", this.#progress);
 		}

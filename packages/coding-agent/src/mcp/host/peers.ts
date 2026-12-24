@@ -6,7 +6,12 @@
  */
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ManagedChild, ManagedChildState } from "../../daemon/module";
-import { type MCPTransportKind, MCPTransportError, normalizeMCPTransportError } from "../errors";
+import {
+	type MCPTransportKind,
+	MCPTransportError,
+	normalizeMCPTransportError,
+	unsentMCPTransportError,
+} from "../errors";
 import {
 	isModernErrorCode,
 	MCP_LEGACY_PROTOCOL_VERSION,
@@ -462,13 +467,22 @@ class ModernPeer implements McpPeer {
 		const meta = isRecord(params._meta) ? params._meta : {};
 		// The list may have been served from the host's store without ever passing through here.
 		if (typeof params.name === "string" && !this.#paramHeaders.has(params.name)) {
-			await this.#loadTools(meta, options?.signal);
+			try {
+				await this.#loadTools(meta, options?.signal);
+			} catch (error) {
+				// The call waits for its tool's headers: it was never sent.
+				if (options?.signal?.aborted) throw error;
+				throw error instanceof MCPTransportError
+					? unsentMCPTransportError(error)
+					: normalizeMCPTransportError(error, { transport: "http", stage: "send", requestSent: false });
+			}
 		}
 		try {
 			return await this.#wire.call(method, params, options);
 		} catch (error) {
 			if (!(error instanceof MCPTransportError) || error.rpc?.code !== MCPErrorCode.HeaderMismatch) throw error;
-			// The tool's schema changed under us: relearn its headers and retry once.
+			// The tool's schema changed under us. MCP 2026-07-28 has the server refuse a header mismatch before
+			// running the call and the client relearn the headers and retry: the one sent call sent again.
 			await this.#loadTools(meta, options?.signal);
 			return this.#wire.call(method, params, options);
 		}

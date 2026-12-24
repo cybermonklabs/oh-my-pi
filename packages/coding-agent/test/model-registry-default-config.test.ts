@@ -53,9 +53,10 @@ function expectWarming(model: Model): void {
 		throw new Error("unexpected paid cache refresh in schedule-only test");
 	});
 	const warmer = new CacheWarmer({ stream, getPromptTokens: () => 100_000, getMode: () => "streaming" });
-	const startedAt = Date.now();
-	warmer.start({ model, context: { messages: [] }, options: SHORT }, () => undefined);
+	vi.useFakeTimers();
 	try {
+		const startedAt = Date.now();
+		warmer.start({ model, context: { messages: [] }, options: SHORT }, () => undefined);
 		if (ttlMs === undefined) {
 			expect(warmer.status.state).toBe("inactive");
 			vi.advanceTimersByTime(270_000);
@@ -67,6 +68,7 @@ function expectWarming(model: Model): void {
 		expect(stream).not.toHaveBeenCalled();
 	} finally {
 		warmer.cancel();
+		vi.useRealTimers();
 	}
 }
 
@@ -114,13 +116,6 @@ describe("ModelRegistry default custom models config", () => {
 	});
 
 	describe("prompt cache lifetime configuration", () => {
-		beforeEach(() => {
-			vi.useFakeTimers();
-		});
-		afterEach(() => {
-			vi.useRealTimers();
-		});
-
 		const override = (config: Record<string, unknown>) => ({ modelOverrides: { [OPUS]: config } });
 		const CATALOG = { short: 300, long: 3600 };
 		test.each<{

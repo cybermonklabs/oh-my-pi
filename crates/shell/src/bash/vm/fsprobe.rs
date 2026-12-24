@@ -161,6 +161,9 @@ fn errno_of(err: &io::Error, text: &[u8]) -> i32 {
 			K::TooManyLinks => libc::EMLINK,
 			K::OutOfMemory => libc::ENOMEM,
 			K::BrokenPipe => libc::EPIPE,
+			// A typed `NotSeekable` (a provider file, `vfs.rs`) has the text
+			// "Illegal seek" (`diag::posix_text`), which no fallback below reads.
+			K::NotSeekable => libc::ESPIPE,
 			_ if text == b"Input/output error" => libc::EIO,
 			_ if text == b"Too many levels of symbolic links" => libc::ELOOP,
 			_ if text == b"Bad file descriptor" => libc::EBADF,
@@ -723,11 +726,33 @@ impl FsPending<FsAns> for WriteAll {
 	}
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
+	/// A seek a provider file cannot take fails with the typed
+	/// `NotSeekable` (`vfs.rs`), not a raw OS error: it is `ESPIPE` on every
+	/// platform, since errno 0 would make `syserror` print `Success`.
+	#[test]
+	fn a_typed_unseekable_error_is_espipe() {
+		#[cfg(unix)]
+		let espipe = libc::ESPIPE;
+		#[cfg(not(unix))]
+		let espipe = super::posix::ESPIPE;
+		let err = super::FsErr::of(&std::io::Error::from(std::io::ErrorKind::NotSeekable));
+		assert_eq!((err.errno, err.text.to_string().as_str()), (espipe, "Illegal seek"));
+	}
+
+	#[cfg(windows)]
 	#[test]
 	fn unmapped_host_errors_are_eio() {
 		let sharing_violation = std::io::Error::from_raw_os_error(32);
 		assert_eq!(super::errno_of(&sharing_violation, b""), super::posix::EIO);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn a_pipe_that_cannot_seek_is_espipe() {
+		let not_seekable = std::io::Error::from(std::io::ErrorKind::NotSeekable);
+		assert_eq!(super::errno_of(&not_seekable, b"Illegal seek"), super::posix::ESPIPE);
+		assert_eq!(super::posix::text(super::posix::ESPIPE), "Illegal seek");
 	}
 }

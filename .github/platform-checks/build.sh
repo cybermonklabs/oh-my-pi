@@ -14,7 +14,10 @@ for c in "${crates[@]}"; do args+=(-p "$c"); done
 restored=$(find "$CARGO_TARGET_DIR/debug/deps" -maxdepth 1 -type f 2> /dev/null | wc -l | tr -d ' ')
 {
 	echo "sha=$(git rev-parse HEAD)"
-	echo "image=${ImageOS:-?}/${ImageVersion:-?}"
+	# The runner image, through pc.py's one image grammar: a part it cannot vouch for is `?`, and a
+	# failed pc.py leaves the record empty, which the report reads as no image.
+	image=$("$PY" "$GITHUB_WORKSPACE/.github/platform-checks/pc.py" image) || image=
+	echo "image=$image"
 	echo "rustc=$(rustc -V | cut -d' ' -f2-)"
 	echo "nextest=$(cargo nextest --version | head -n 1)"
 	echo "cache_hit=${PC_CACHE_HIT:-}"

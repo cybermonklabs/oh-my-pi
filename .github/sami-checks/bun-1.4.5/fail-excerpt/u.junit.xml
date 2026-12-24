@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="1" assertions="1" failures="1" skipped="0" time="0.015513964">
+  <testsuite name="case.test.ts" file="case.test.ts" tests="1" assertions="1" failures="1" skipped="0" time="0.001368566" hostname="sami-devbox">
+    <testcase name="fails, skipping nothing" classname="" time="0.000213" file="case.test.ts" line="2" assertions="1">
+      <failure type="AssertionError" message="expect(received).toBe(expected)&#10;&#10;Expected: 2&#10;Received: 1&#10;">AssertionError: expect(received).toBe(expected)&#10;&#10;Expected: 2&#10;Received: 1&#10;&#10;      at case.test.ts:3:12&#10;</failure>
+    </testcase>
+  </testsuite>
+</testsuites>

@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
+import { BiomeClient, type LinterCliLimits } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-client";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import {
@@ -22,6 +23,7 @@ import type { DeferredDiagnosticsEntry, ToolSession } from "@oh-my-pi/pi-coding-
 import { type FileDiagnosticsResult, FileFormatResult } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { type ptree, TempDir } from "@oh-my-pi/pi-utils";
+import { writeFakeExecutable } from "../helpers/fake-executable";
 
 const TEST_SERVER: ServerConfig = { command: "test-lsp", fileTypes: ["ts"], rootMarkers: [] };
 const FORMATTED = "export const value = 1;\n";
@@ -699,4 +701,52 @@ describe("diagnostics pipeline wall-clock budget", () => {
 		const result = await lintWith("healthy-linter", async () => [], 5_000);
 		expect(result).toMatchObject({ server: "healthy-linter", summary: "OK", errored: false });
 	});
+
+	/**
+	 * Diagnostics for a file a stand-in `biome` lints under `pipelineBudgetMs`: the stand-in runs `source`, in which
+	 * `REPORT` prints one error on the linted file, with the runner's own bounds set to `limits`.
+	 */
+	async function biomeDiagnostics(
+		source: string,
+		limits: LinterCliLimits,
+		pipelineBudgetMs: number,
+	): Promise<FileDiagnosticsResult | undefined> {
+		const tmp = TempDir.createSync("@omp-lsp-biome-budget-");
+		try {
+			const root = tmp.path();
+			const target = path.join(root, "target.ts");
+			await Bun.write(target, "export const target = 1;\n");
+			const report = `process.stdout.write(JSON.stringify({ diagnostics: [{ category: "lint/suspicious/noDoubleEquals",
+	severity: "error", message: "stand-in diagnostic", location: { path: process.argv[process.argv.length - 1],
+	start: { line: 1, column: 1 }, end: { line: 1, column: 2 } } }] }));`;
+			const config: ServerConfig = {
+				command: "biome",
+				fileTypes: [".ts"],
+				rootMarkers: [],
+				resolvedCommand: writeFakeExecutable(root, "biome", source.replace("REPORT", report)),
+				createClient: (serverConfig, cwd) => new BiomeClient(serverConfig, cwd, limits),
+			};
+			return await getDiagnosticsForFile(target, root, [["biome", config]], { pipelineBudgetMs });
+		} finally {
+			tmp.removeSync();
+		}
+	}
+
+	it("gives a Biome lint the pipeline budget when it is longer than the runner's own bound", async () => {
+		const result = await biomeDiagnostics("setTimeout(() => { REPORT }, 2_500);\n", { timeoutMs: 1_000 }, 8_000);
+		expect(result?.messages.join("\n")).toContain("stand-in diagnostic");
+	}, 30_000);
+
+	it.skipIf(process.platform !== "linux")(
+		"reports no result, not a clean file, when a Biome lint ends at its memory cap",
+		async () => {
+			const result = await biomeDiagnostics(
+				"const held = [];\nsetInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024, 1)); }, 20);\n",
+				{ maxRssBytes: 128 * 1024 * 1024 },
+				20_000,
+			);
+			expect(result).toBeUndefined();
+		},
+		30_000,
+	);
 });

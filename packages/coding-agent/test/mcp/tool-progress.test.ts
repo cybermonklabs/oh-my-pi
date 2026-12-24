@@ -3,6 +3,7 @@ import * as os from "node:os";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import { MCPTool, PROGRESS_UPDATE_INTERVAL_MS } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type {
 	MCPRequestOptions,
@@ -145,10 +146,18 @@ describe("MCP tools/call progress updates", () => {
 		expect(updates[0]?.details?.progress).toEqual({ progress: 1, total: 2, message });
 	});
 
-	it.each(["auth", "connection"] as const)("retains progress on a %s retry", async failure => {
+	it.each(["auth", "connection"] as const)("keeps progress with its own call across %s reconnects", async failure => {
 		const first = connectionFor(options => {
+			if (failure === "connection")
+				throw new MCPTransportError({
+					transport: "http",
+					stage: "connect",
+					failure: "closed",
+					message: "Transport closed",
+					retryable: true,
+					requestSent: false,
+				});
 			report(options, { progress: 1, message: "initial" });
-			if (failure === "connection") throw new Error("Transport closed");
 			return {
 				content: [{ type: "text", text: "authorize" }],
 				isError: true,
@@ -156,8 +165,14 @@ describe("MCP tools/call progress updates", () => {
 			};
 		});
 		const next = withSteps([{ progress: 2, message: "retry" }]);
-		const { texts } = await collect(new MCPTool(first, definition, async () => next));
-		expect(texts).toEqual(["initial", "retry"]);
+		const tool = new MCPTool(first, definition, async () => next);
+		const { texts } = await collect(tool);
+		if (failure === "auth") {
+			expect(texts).toEqual(["initial"]);
+			expect((await collect(tool, "next")).texts).toEqual(["retry"]);
+		} else {
+			expect(texts).toEqual(["retry"]);
+		}
 	});
 
 	it("coalesces a progress burst to its newest step and drops one still waiting when the call ends", async () => {

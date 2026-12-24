@@ -1,0 +1,5 @@
+import {test, expect, describe, it} from "bun:test";
+test("reads the status", () => {
+	expect({status: "done", skip: false}).toEqual({status: "skipped", skip: true});
+});
+test("passes plain", () => { expect(1).toBe(1); });

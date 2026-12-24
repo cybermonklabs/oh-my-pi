@@ -4,7 +4,7 @@ import type { Settings } from "../config/settings";
 import { IrcBus } from "./bus";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { ToolSession } from "../tools/registry";
-import { ensurePersistedRoster } from "../registry/persisted-agents";
+import { ensurePersistedRoster, lookOnceMore, rosterRestorePending } from "../registry/persisted-agents";
 import type { SessionStorage } from "../session/session-storage";
 import { canSpawnAtDepth } from "../task/types";
 
@@ -64,7 +64,21 @@ export async function executeSend(
 	// Restore parked recipients only when needed; never delay delivery to a live peer.
 	if (!isBroadcast && sessionFileHint && !params.remote) {
 		const recipient = registry.get(to);
-		if (!recipient || recipient.status === "parked") await ensurePersistedRoster(registry, sessionFileHint, storage);
+		if (!recipient || recipient.status === "parked") {
+			const root = await ensurePersistedRoster(registry, sessionFileHint, storage);
+			// The recipient's ref is what delivery needs: a miss waits until the
+			// roster covers every writer change from before this send, so an
+			// agent that just ended is offered as parked.
+			await lookOnceMore(registry, () => registry.get(to), { sessionFile: sessionFileHint, storage });
+			// A re-scan of this root that may add it outlasted the lookup's
+			// bound: say that, and neither that no such agent exists nor that
+			// the re-scan will add it.
+			if (root !== undefined && !registry.get(to) && rosterRestorePending(registry, root, to))
+				return coordinationErrorResult(
+					`No agent "${to}" is in the roster yet, and a roster re-scan that may add it is pending; send again in a moment.`,
+					{ op: "send", from: senderId, to },
+				);
+		}
 	}
 
 	const targets = isBroadcast ? registry.listVisibleTo(senderId).map(ref => ref.id) : [to];

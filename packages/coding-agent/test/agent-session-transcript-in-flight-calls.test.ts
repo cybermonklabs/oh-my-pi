@@ -32,10 +32,21 @@ function setup() {
 	];
 	const sessionManager = SessionManager.inMemory(h.dir.path());
 	for (const message of history) sessionManager.appendMessage(message);
+	const liveTurnPersisted = Promise.withResolvers<void>();
+	sessionManager.onEntryAppended = entry => {
+		if (
+			entry.type === "message" &&
+			entry.message.role === "assistant" &&
+			entry.message.content.some(block => block.type === "toolCall" && block.id === "live")
+		) {
+			liveTurnPersisted.resolve();
+		}
+	};
 	const duringRequest: string[][] = [];
 	const duringTool: string[][] = [];
-	// Rebuilds the transcript while its own call is executing.
-	const probe = stubTool("probe", async () => {
+	const probe = stubTool("probe", async toolCallId => {
+		// Transcript rebuilds read stored entries; message_end persistence can still be pending when execution starts.
+		if (toolCallId === "live") await liveTurnPersisted.promise;
 		duringTool.push(transcriptToolCallIds(session, true), transcriptToolCallIds(session, false));
 		return { content: [{ type: "text", text: "ok" }], details: {} };
 	});

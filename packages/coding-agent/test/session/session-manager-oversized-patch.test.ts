@@ -7,10 +7,22 @@
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { TRANSCRIPT_READ_CAP } from "@oh-my-pi/pi-coding-agent/collab/protocol";
-import { ENTRY_PATCH_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
+import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
+import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
+import {
+	COLLAB_PROTO,
+	type CollabFrame,
+	parseCollabLink,
+	TRANSCRIPT_READ_CAP,
+} from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { applyEntryPatches, ENTRY_PATCH_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
+import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { parseJsonlLenient, TempDir } from "@oh-my-pi/pi-utils";
+import { parseJsonlLenient, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { installInMemoryRelay, uninstallInMemoryRelay } from "../collab/helpers/in-memory-relay";
+import { makeHostContext } from "../collab/helpers/throttled-host";
 
 const tempDirs: TempDir[] = [];
 
@@ -54,6 +66,81 @@ async function storedLine(sessionFile: string, id: string): Promise<{ lineBytes:
 	return { lineBytes: Buffer.byteLength(line, "utf8"), records };
 }
 
+/**
+ * Fetch the transcript through a real collab host and guest socket, as the guest's Agent Hub does:
+ * request each next page from the last reply's byte offset until EOF or a surfaced read error.
+ */
+async function fetchAsCollabGuest(manager: SessionManager): Promise<{ text: string; error: string | undefined }> {
+	const sessionFile = manager.getSessionFile();
+	if (!sessionFile) throw new Error("Expected a persisted session file");
+	const agentId = `collab-fetch-${crypto.randomUUID()}`;
+	const registry = AgentRegistry.global();
+	await using cleanup = new AsyncDisposableStack();
+	installInMemoryRelay();
+	cleanup.defer(() => uninstallInMemoryRelay());
+	const ref = registry.register({ id: agentId, displayName: agentId, kind: "sub", session: null, sessionFile });
+	cleanup.defer(() => {
+		registry.unregister(agentId, ref);
+	});
+	const header = {
+		type: "session" as const,
+		id: "collab-fetch",
+		timestamp: new Date(0).toISOString(),
+		cwd: "/tmp",
+	};
+	const host = new CollabHost({
+		...makeHostContext({ header, entries: [] }, { notices: [], participantCounts: [] }),
+		// The host reads transcripts through the session manager's storage, so pass the real manager.
+		sessionManager: manager,
+	});
+	cleanup.defer(() => host.stop("test done"));
+	await withTimeout(host.start("ws://localhost:8788"), 10_000, "The collab host never reached the relay");
+	const link = parseCollabLink(host.link);
+	if ("error" in link) throw new Error(link.error);
+	const guest = new CollabSocket({ wsUrl: link.wsUrl, role: "guest", key: await importRoomKey(link.key) });
+	cleanup.defer(() => guest.close());
+	const queued: CollabFrame[] = [];
+	const waiting: ((frame: CollabFrame) => void)[] = [];
+	guest.onFrame = frame => {
+		// The host's broadcasts and the snapshot after the welcome answer no request.
+		if (frame.t !== "welcome" && frame.t !== "transcript" && frame.t !== "error") return;
+		const wake = waiting.shift();
+		if (wake) wake(frame);
+		else queued.push(frame);
+	};
+	const nextReply = (what: string): Promise<CollabFrame> => {
+		const frame = queued.shift();
+		if (frame) return Promise.resolve(frame);
+		const { promise, resolve } = Promise.withResolvers<CollabFrame>();
+		waiting.push(resolve);
+		return withTimeout(promise, 10_000, `The collab host sent no ${what}`);
+	};
+	guest.onOpen = () => guest.send({ t: "hello", proto: COLLAB_PROTO, name: "fetcher" });
+	guest.connect();
+	const welcome = await nextReply("welcome");
+	if (welcome.t !== "welcome") throw new Error(`Expected a welcome, got ${welcome.t}`);
+	let text = "";
+	for (let reqId = 1, fromByte = 0; ; reqId++) {
+		guest.send({ t: "fetch-transcript", reqId, agentId, fromByte });
+		const reply = await nextReply(`transcript reply ${reqId}`);
+		if (reply.t !== "transcript" || reply.reqId !== reqId) {
+			throw new Error(`Expected transcript reply ${reqId}, got ${reply.t}`);
+		}
+		if (reply.error !== undefined) return { text, error: reply.error };
+		if (reply.text === "") return { text, error: undefined };
+		text += reply.text;
+		fromByte = reply.newSize;
+	}
+}
+
+/** Apply the fetched patch records as a collab guest does, then read the target message. */
+function fetchedMessage(text: string, id: string) {
+	const entries = parseJsonlLenient<FileEntry>(text);
+	applyEntryPatches(entries);
+	const entry = entries.find(candidate => candidate.type === "message" && candidate.id === id);
+	return entry?.type === "message" ? structuredClone(entry.message) : undefined;
+}
+
 const PLACEHOLDER = [{ type: "text" as const, text: "[output elided]" }];
 
 describe("SessionManager.patchEntries and the collab fetch cap", () => {
@@ -77,6 +164,13 @@ describe("SessionManager.patchEntries and the collab fetch cap", () => {
 					records: 0,
 					lineUnderCap: true,
 				});
+				const live = manager.getEntry(written.toolResultId);
+				if (live?.type !== "message") throw new Error("Expected the live tool result");
+				const fetched = await fetchAsCollabGuest(manager);
+				expect({
+					error: fetched.error,
+					toolResult: fetchedMessage(fetched.text, written.toolResultId),
+				}).toEqual({ error: undefined, toolResult: structuredClone(live.message) });
 			} finally {
 				await manager.close();
 			}
@@ -95,6 +189,13 @@ describe("SessionManager.patchEntries and the collab fetch cap", () => {
 				lineBytes: before.lineBytes,
 				records: 1,
 			});
+			const live = written.manager.getEntry(written.toolResultId);
+			if (live?.type !== "message") throw new Error("Expected the live tool result");
+			const fetched = await fetchAsCollabGuest(written.manager);
+			expect({
+				error: fetched.error,
+				toolResult: fetchedMessage(fetched.text, written.toolResultId),
+			}).toEqual({ error: undefined, toolResult: structuredClone(live.message) });
 		} finally {
 			await written.manager.close();
 		}

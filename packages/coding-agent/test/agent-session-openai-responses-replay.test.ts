@@ -264,6 +264,7 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 		it("retires provider sessions at a model switch but closes them only after the streaming run ends", async () => {
 			const session = await start(tmp(), SessionManager.inMemory());
 			const retired = seedState(session, OPENAI_KEY);
+			const initialState = session.providerSessionState.get(OPENAI_KEY);
 			const opened = { close: vi.fn() } satisfies ProviderSessionState;
 			const firstStream = new AssistantMessageEventStream();
 			const nextStream = new AssistantMessageEventStream();
@@ -276,7 +277,7 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 					started.resolve();
 					return firstStream;
 				}
-				if (dispatches.length === 3) {
+				if (dispatches.length === 2) {
 					nextStarted.resolve();
 					return nextStream;
 				}
@@ -285,6 +286,7 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 				return stream;
 			};
 
+			let stateBeforeNextRequest: ProviderSessionState | undefined;
 			const run = session.agent.prompt("First request");
 			try {
 				await started.promise;
@@ -292,50 +294,51 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 				expect(session.requestedModel?.id).toBe(alternateOpenaiModel.id);
 				expect(session.model?.id).toBe(openaiModel.id);
 				expect(session.providerSessionState.get(OPENAI_KEY)?.close).toBe(retired);
+				expect(session.providerSessionState.get(OPENAI_KEY)).toBe(initialState);
 				session.agent.followUp({ role: "user", content: "Follow-up request", timestamp: Date.now() });
 				expect(retired).not.toHaveBeenCalled();
+				const removeHook = session.agent.addBeforeModelCallHook(() => {
+					if (session.model?.id !== alternateOpenaiModel.id) return;
+					stateBeforeNextRequest = session.providerSessionState.get(OPENAI_KEY);
+					// A side request on the newly serving route opens a session after the old one was retired.
+					session.providerSessionState.set(OPENAI_KEY, opened);
+					removeHook();
+				});
 			} finally {
 				firstStream.push({ type: "done", reason: "stop", message: reply(openaiModel) });
 				await run;
 			}
 
-			expect(dispatches.map(dispatch => dispatch.model)).toEqual([openaiModel.id, openaiModel.id]);
-			expect(dispatches.map(dispatch => dispatch.state?.close)).toEqual([retired, retired]);
-			expect(session.requestedModel?.id).toBe(alternateOpenaiModel.id);
-			expect(session.model?.id).toBe(openaiModel.id);
-			expect(retired).not.toHaveBeenCalled();
-
-			let stateBeforeNextRequest: ProviderSessionState | undefined;
-			const removeHook = session.agent.addBeforeModelCallHook(() => {
-				stateBeforeNextRequest = session.providerSessionState.get(OPENAI_KEY);
-				// A side request on the newly serving route opens a session after the old one was retired.
-				session.providerSessionState.set(OPENAI_KEY, opened);
-				removeHook();
-			});
-			const nextRun = session.agent.prompt("Next run request");
 			try {
 				await nextStarted.promise;
+				expect(dispatches.map(dispatch => dispatch.model)).toEqual([openaiModel.id, alternateOpenaiModel.id]);
+				expect(dispatches[0]?.state).toBe(initialState);
 				expect(session.requestedModel?.id).toBe(alternateOpenaiModel.id);
 				expect(session.model?.id).toBe(alternateOpenaiModel.id);
 				expect(stateBeforeNextRequest).toBeUndefined();
-				expect(dispatches[2]?.state).toBe(opened);
+				expect(dispatches[1]?.state).toBe(opened);
 				expect(retired).not.toHaveBeenCalled();
 				expect(opened.close).not.toHaveBeenCalled();
 				session.agent.followUp({ role: "user", content: "Next run follow-up", timestamp: Date.now() });
 			} finally {
 				nextStream.push({ type: "done", reason: "stop", message: reply(alternateOpenaiModel) });
-				await nextRun;
+				await session.waitForIdle();
 			}
 
 			expect(dispatches.map(dispatch => dispatch.model)).toEqual([
 				openaiModel.id,
-				openaiModel.id,
 				alternateOpenaiModel.id,
 				alternateOpenaiModel.id,
 			]);
-			expect(dispatches[3]?.state).toBe(opened);
+			expect(dispatches[2]?.state).toBe(opened);
 			expect(retired).toHaveBeenCalledTimes(1);
 			expect(opened.close).not.toHaveBeenCalled();
+			await session.dispose();
+			expect(retired).toHaveBeenCalledTimes(1);
+			expect(opened.close).toHaveBeenCalledTimes(1);
+			await session.dispose();
+			expect(retired).toHaveBeenCalledTimes(1);
+			expect(opened.close).toHaveBeenCalledTimes(1);
 		});
 
 		it("keeps a switch's retired sessions open when a later reset closes provider sessions mid-run", async () => {

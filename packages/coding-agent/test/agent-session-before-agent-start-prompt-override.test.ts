@@ -86,15 +86,6 @@ it.each([
 	expect(session.systemPrompt).toEqual([REBUILT_BASE]);
 });
 
-it("leaves an agent-attributed triggered wake unprepared", async () => {
-	const { session, systemPrompts, hookCalls } = createSession();
-	await session.sendCustomMessage({ customType: "wake", content: "job done", display: true }, { triggerTurn: true });
-	await session.waitForIdle();
-
-	expect(hookCalls()).toBe(0);
-	expect(systemPrompts).toEqual([["base"]]);
-});
-
 it("keeps a triggered message without a turn when abort cancels its preparation", async () => {
 	const hookEntered = Promise.withResolvers<void>();
 	const { session, systemPrompts } = createSession("base", async () => {

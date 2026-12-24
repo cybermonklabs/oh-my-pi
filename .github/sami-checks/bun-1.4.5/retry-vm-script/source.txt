@@ -1,0 +1,4 @@
+import {test, expect} from "bun:test";
+import vm from "node:vm";
+const work = vm.runInThisContext("(function work() { globalThis.__m = (globalThis.__m ?? 0) + 1; if (globalThis.__m === 1) throw new Error(\"Skipping is a display label\"); })", { filename: "my-script" });
+test("labels the row", work, { retry: 2 });

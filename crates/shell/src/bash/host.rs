@@ -870,6 +870,10 @@ pub trait PipeMirror: Send + Sync {
 	/// The pipe carries no more: its last writer or its last reader is gone.
 	/// Called once.
 	fn close(&self);
+	/// Tests: the pipe's last writer is gone (called once, also when a
+	/// reader's end closed the mirror before).
+	#[cfg(test)]
+	fn writers_gone(&self) {}
 }
 
 /// A host feed of an engine pipe into an OS pipe that externals read.

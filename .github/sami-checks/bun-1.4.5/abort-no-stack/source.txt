@@ -1,0 +1,10 @@
+import {test, expect} from "bun:test";
+console.warn("sql-x: skipped: OMP_TEST_SQL_URL is not set");
+test("streams the rows", async () => {
+	console.log("Skipping cleanup: no server");
+	const c = new AbortController();
+	c.abort(new DOMException("the upload was skipped", "AbortError"));
+	await Promise.resolve();
+	c.signal.throwIfAborted();
+});
+test("passes plain", () => { expect(1).toBe(1); });

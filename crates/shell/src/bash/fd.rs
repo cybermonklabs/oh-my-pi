@@ -300,6 +300,22 @@ impl FdRef {
 	/// cannot move the object's bytes past it. Where multiple feeds hold
 	/// bytes, the first feed is read first even if another holds older bytes.
 	pub fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		self.poll_read_as(cx, buf, false)
+	}
+
+	/// [`Self::poll_read`] for the line editor's key reads
+	/// ([`File::poll_read_key`]).
+	pub fn poll_read_key(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		self.poll_read_as(cx, buf, true)
+	}
+
+	/// [`Self::poll_read`], or [`Self::poll_read_key`] when `key`.
+	fn poll_read_as(
+		&self,
+		cx: &mut Context<'_>,
+		buf: &mut [u8],
+		key: bool,
+	) -> Poll<io::Result<usize>> {
 		let feeds = self
 			.with_mem(|m| match m {
 				MemFile::PipeRead(r) => r.feeds(),
@@ -313,7 +329,14 @@ impl FdRef {
 					hook();
 				}
 			});
-			self.poll_read_direct(cx, buf)
+			if key {
+				match self.0.state.lock().file() {
+					Some(f) => f.poll_read_key(cx, buf),
+					None => Poll::Ready(Ok(0)),
+				}
+			} else {
+				self.poll_read_direct(cx, buf)
+			}
 		})
 	}
 
@@ -332,12 +355,18 @@ impl FdRef {
 
 	/// Attach a host's feed of this pipe into an OS pipe while it lives.
 	/// Other kinds of object are left alone.
-	pub(crate) fn attach_feed(&self, feed: std::sync::Weak<dyn FeedRead>) {
-		let _ = self.with_mem(|m| {
-			if let MemFile::PipeRead(r) = m {
-				r.attach_feed(feed);
-			}
-		});
+	/// The feed keeps the returned link and drops it at the end of its own
+	/// drop ([`crate::bash::FeedLink`]).
+	pub(crate) fn attach_feed(
+		&self,
+		feed: std::sync::Weak<dyn FeedRead>,
+	) -> Option<crate::bash::FeedLink> {
+		self
+			.with_mem(|m| match m {
+				MemFile::PipeRead(r) => Some(r.attach_feed(feed)),
+				_ => None,
+			})
+			.flatten()
 	}
 
 	/// Write a prefix of `buf`; closed and lost fds fail with "Bad file
@@ -477,6 +506,13 @@ impl FdRef {
 	/// Kind of the underlying object; `None` when closed or lost.
 	pub fn kind(&self) -> Option<FileKind> {
 		self.0.state.lock().file_ref().map(File::kind)
+	}
+
+	/// [`File::read_ready`] of the object. A closed or lost fd reads as
+	/// ready, as its reads end at once. A pipe's feeds ([`Self::poll_read`])
+	/// are not asked.
+	pub(crate) fn read_ready(&self) -> bool {
+		self.0.state.lock().file().is_none_or(File::read_ready)
 	}
 
 	/// `fstat(2)` of the underlying object ([`File::stat`]); `None` when

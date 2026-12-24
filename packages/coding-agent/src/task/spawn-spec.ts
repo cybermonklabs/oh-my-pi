@@ -133,7 +133,6 @@ export interface SpawnSpecWake extends Pick<IrcWakeTurnMonitorOptions, StoredWak
  */
 export const SPAWN_LIVE_INPUT_NAMES = [
 	"costGate",
-	"cyberPolicyClosure",
 	"getApiKey",
 	"inheritedSessionAgents",
 	"contextFiles",
@@ -289,6 +288,7 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	oauthAccountPools: "L",
 	model: "S",
 	modelRole: "N",
+	onModelRoleSelected: "N",
 	rebindModelAfterDiscovery: "N",
 	deferRetryFallbackValidation: "N",
 	hydrateStartupModelCaches: "N",
@@ -296,6 +296,7 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	deferInteractiveStartupWork: "N",
 	modelPattern: "R",
 	modelPatternParentFallback: "R",
+	modelPatternFromAgentDefinition: "R",
 	modelPatternFallbackRole: "R",
 	modelPatternDefaultFallbackChain: "R",
 	// Passed by the spawn's first build only where it left the model to the session; a revive starts on the
@@ -318,6 +319,7 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	scopedModelsFromSettings: "N",
 	prewalk: "S",
 	deferredPrewalk: "N",
+	deferredPlanYolo: "N",
 	onPrewalkWarning: "N",
 	suppressAutoPrewalk: "N",
 	awaitingAssignment: "launch",
@@ -336,7 +338,6 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	providerPromptCacheKeySource: "N",
 	deadline: "N",
 	costGate: "L",
-	cyberPolicyClosure: "L",
 	// Descriptors stored (`ExecutorOptions.customToolDescriptors` carries them into a worker); built over the parent's kernel.
 	customTools: "S+L",
 	extensions: "N",
@@ -405,6 +406,7 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	jobCaptionWriter: "N",
 	parentAgentId: "S",
 	parentSessionKey: "S",
+	// At a revive, the main session the agent's registry record names (a cold revive's default: the live root's).
 	rootSessionId: "S",
 	sessionManager: "L",
 	localProtocolOptions: "L",
@@ -442,7 +444,7 @@ const subagentPromptInputClasses: InputClasses<SubagentPromptInputs> = {
 	outputSchemaOverridesAgent: "S",
 	pendingJobs: "S",
 	ircEnabled: "S",
-	// Resolved again at each build (`refreshSubagentIrcRoot`).
+	// Resolved again at each build (`resolveSubagentIrcRoot`).
 	ircRoot: "D",
 	// Made by each build; a warm revive's read again from the roster records its transcript holds
 	// (`IRC_ROSTER_ENTRY`, subagent-session-options.ts), so a parked subagent keeps none.
@@ -454,6 +456,7 @@ const warmReviveStateClasses: InputClasses<WarmReviveState> = {
 	// The session store the transcript lives in: never stored in the spec, never sent to a worker.
 	storage: "L",
 	live: "L",
+	liveOwn: "L",
 	// A per-call worker's approval and the offline provider gate are built again at each revive over these.
 	perCallGrants: "L",
 	allowedProvider: "L",

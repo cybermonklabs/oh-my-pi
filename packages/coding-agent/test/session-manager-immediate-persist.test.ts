@@ -13,8 +13,10 @@ import { parseJsonlLenient, TempDir } from "@oh-my-pi/pi-utils";
 const tempDirs: TempDir[] = [];
 
 afterEach(async () => {
-	await Promise.all(tempDirs.splice(0).map(dir => dir.remove()));
-});
+	const removals = await Promise.allSettled(tempDirs.splice(0).map(dir => dir.remove()));
+	const failures = removals.flatMap(removal => (removal.status === "rejected" ? [removal.reason] : []));
+	if (failures.length > 0) throw new AggregateError(failures, "Failed to remove test temp dirs");
+}, 15_000);
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 if (!model) throw new Error("Expected built-in anthropic model to exist");
@@ -79,47 +81,76 @@ function createFileSession(storage?: FileSessionStorage) {
 }
 
 /**
- * Count synchronous node:fs writes into the file with `ino`. Staging writes
- * into a replacement inode do not count; the caller checks the inode too.
+ * Runs `action` and returns how many bytes node:fs's synchronous writers (`writeSync`, `writevSync`, `writeFileSync`,
+ * `appendFileSync`) and `Bun.write()` wrote meanwhile into the file with inode `ino`. A write counts against the file
+ * its target names when the call starts: bytes staged in a new file that is then renamed over the path do not count,
+ * which the caller's inode check covers. Every spy is restored on return, also when `action`, a later spy, or another
+ * spy's restore throws.
  */
 async function bytesWrittenInto(ino: number, action: () => Promise<void>): Promise<number> {
 	let bytes = 0;
-	const targetsFile = (target: fs.PathOrFileDescriptor): boolean => {
+	const targetsFile = (target: unknown): boolean => {
 		try {
-			return (typeof target === "number" ? fs.fstatSync(target) : fs.statSync(target)).ino === ino;
+			if (typeof target === "number") return fs.fstatSync(target).ino === ino;
+			if (typeof target === "string" || target instanceof URL || Buffer.isBuffer(target)) {
+				return fs.statSync(target).ino === ino;
+			}
+			// A `Bun.file(path)` destination names its path.
+			if (target instanceof Blob && "name" in target && typeof target.name === "string") {
+				return fs.statSync(target.name).ino === ino;
+			}
+			return false;
 		} catch {
 			return false;
 		}
 	};
 	const writeSync = fs.writeSync as (fd: number, ...rest: unknown[]) => number;
 	const { writevSync, writeFileSync, appendFileSync } = fs;
-	const spies = [
+	const bunWrite = Bun.write.bind(Bun) as (destination: unknown, ...rest: unknown[]) => Promise<number>;
+	const restore = (spy: { mockRestore(): void }) => spy.mockRestore();
+	using spies = new DisposableStack();
+	spies.adopt(
 		spyOn(fs, "writeSync").mockImplementation((fd: number, ...rest: unknown[]) => {
 			const counted = targetsFile(fd);
 			const written = writeSync(fd, ...rest);
 			if (counted) bytes += written;
 			return written;
 		}),
+		restore,
+	);
+	spies.adopt(
 		spyOn(fs, "writevSync").mockImplementation((fd, buffers, position) => {
 			const counted = targetsFile(fd);
 			const written = writevSync(fd, buffers, position);
 			if (counted) bytes += written;
 			return written;
 		}),
+		restore,
+	);
+	spies.adopt(
 		spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
 			if (targetsFile(file)) bytes += typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
 			writeFileSync(file, data, options);
 		}),
+		restore,
+	);
+	spies.adopt(
 		spyOn(fs, "appendFileSync").mockImplementation((file, data, options) => {
 			if (targetsFile(file)) bytes += typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
 			appendFileSync(file, data, options);
 		}),
-	];
-	try {
-		await action();
-	} finally {
-		for (const spy of spies) spy.mockRestore();
-	}
+		restore,
+	);
+	spies.adopt(
+		spyOn(Bun, "write").mockImplementation(async (destination: unknown, ...rest: unknown[]) => {
+			const counted = targetsFile(destination);
+			const written = await bunWrite(destination, ...rest);
+			if (counted) bytes += written;
+			return written;
+		}),
+		restore,
+	);
+	await action();
 	return bytes;
 }
 
@@ -295,8 +326,11 @@ describe("SessionManager JSONL software-crash durability", () => {
 	});
 
 	describe("discardEntryDurably", () => {
-		async function discardAfter(appendChildren: (manager: SessionManager) => string) {
+		/** Each manager is adopted by `managers`, so it closes on exit, also when an assertion or another close throws. */
+		async function discardAfter(managers: AsyncDisposableStack, appendChildren: (manager: SessionManager) => string) {
 			const { manager, sessionFile, sessionDir } = createFileSession();
+			// Closing twice is harmless: the explicit close below still runs before the file is read back.
+			managers.adopt(manager, opened => opened.close());
 			const priorId = manager.appendMessage(assistant("prior turn"));
 			const discarded = assistant("");
 			const discardedId = manager.appendMessage(discarded);
@@ -311,7 +345,7 @@ describe("SessionManager JSONL software-crash durability", () => {
 			expect(bytesWritten).toBe(fs.statSync(sessionFile).size - sizeBefore);
 			await manager.close();
 			expect(fs.readFileSync(sessionFile, "utf8").slice(0, bytesBefore.length)).toBe(bytesBefore);
-			const reloaded = await SessionManager.open(sessionFile, sessionDir);
+			const reloaded = managers.adopt(await SessionManager.open(sessionFile, sessionDir), opened => opened.close());
 			const branch = reloaded.getBranch();
 			const marker = {
 				type: "branch_summary",
@@ -322,7 +356,8 @@ describe("SessionManager JSONL software-crash durability", () => {
 		}
 
 		it("appends instead of rewriting, carrying metadata children onto the new branch and keeping billed usage", async () => {
-			const r = await discardAfter(manager => manager.appendServiceTierChange(null));
+			await using managers = new AsyncDisposableStack();
+			const r = await discardAfter(managers, manager => manager.appendServiceTierChange(null));
 			expect(r.branch.some(entry => entry.id === r.discardedId || entry.id === r.childId)).toBe(false);
 			expect(r.branch.some(entry => entry.type === "model_usage")).toBe(false);
 			// The discarded turn stays in the journal off the branch and still carries its billed usage.
@@ -341,16 +376,15 @@ describe("SessionManager JSONL software-crash durability", () => {
 				{ type: "service_tier_change", serviceTier: null },
 			]);
 			expect(r.reloaded.getUsageStatistics()).toEqual(r.usageBefore);
-			await r.reloaded.close();
-		});
+		}, 15_000);
 
 		it("keeps content children off-branch behind a branch marker", async () => {
-			const r = await discardAfter(manager => manager.appendMessage(user("preserve off branch")));
+			await using managers = new AsyncDisposableStack();
+			const r = await discardAfter(managers, manager => manager.appendMessage(user("preserve off branch")));
 			const ids = r.reloaded.getEntries().map(entry => entry.id);
 			expect(ids).toEqual(expect.arrayContaining([r.discardedId, r.childId]));
 			expect(r.branch.some(entry => entry.id === r.discardedId || entry.id === r.childId)).toBe(false);
 			expect(r.branch.at(-1)).toMatchObject({ ...r.marker, parentId: r.priorId });
-			await r.reloaded.close();
 		});
 
 		it("keeps sampling overrides off-branch when a discard must recover by appending", async () => {

@@ -15,6 +15,7 @@ import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { configCache, getServersForFile, type LspConfig, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { waitForDiagnostics } from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
+import { BiomeClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-client";
 import {
 	applyTextEditsToString,
 	applyWorkspaceEdit,
@@ -59,6 +60,7 @@ import type { BunFile, Subprocess } from "bun";
 import DEFAULTS from "../../src/lsp/defaults.json" with { type: "json" };
 import { ToolCall } from "../../src/ui/transcript/tool-block";
 import { toolCallText, toolText } from "../helpers/tool-text";
+import { writeFakeExecutable } from "../helpers/fake-executable";
 import { getLanguageFromPath } from "@oh-my-pi/pi-coding-agent/utils/lang-from-path";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
@@ -1595,6 +1597,59 @@ describe("lsp regressions", () => {
 		expect(textResult(result)).toContain("all language servers failed");
 		expect(textResult(result)).toContain("broken");
 	});
+
+	/** A stand-in `biome` that runs `source` and then reports one error on the file it lints (its last argument). */
+	function biomeStandIn(name: string, source: string): string {
+		const report = `process.stdout.write(JSON.stringify({ diagnostics: [{ category: "lint/suspicious/noDoubleEquals",
+	severity: "error", message: "stand-in diagnostic", location: { path: process.argv[process.argv.length - 1],
+	start: { line: 1, column: 1 }, end: { line: 1, column: 2 } } }] }));`;
+		return writeFakeExecutable(cwd, name, source.replace("REPORT", report));
+	}
+
+	it.skipIf(process.platform !== "linux")(
+		"reports a Biome lint its memory cap ends as a failed server, not as a clean file",
+		async () => {
+			await initTheme();
+			const target = path.join(cwd, "target.ts");
+			await Bun.write(target, "export const target = 1;\n");
+			const command = biomeStandIn(
+				"biome-allocate",
+				`const held = [];
+setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024, 1)); }, 20);
+`,
+			);
+			useServers({
+				biome: {
+					...FAKE_TS,
+					command: "biome",
+					resolvedCommand: command,
+					createClient: (config, root) => new BiomeClient(config, root, { maxRssBytes: 128 * 1024 * 1024 }),
+				},
+			});
+
+			const result = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "diagnostics", file: target });
+
+			expect(result.details?.success).toBe(false);
+			expect(textResult(result)).toContain("all language servers failed (biome)");
+		},
+		30_000,
+	);
+
+	it("gives a Biome lint the lsp call's timeout when it is longer than the runner's own bound", async () => {
+		const target = path.join(cwd, "target.ts");
+		await Bun.write(target, "export const target = 1;\n");
+		const command = biomeStandIn("biome-slow", "setTimeout(() => { REPORT }, 2_500);\n");
+		useServers({
+			biome: {
+				...FAKE_TS,
+				command: "biome",
+				resolvedCommand: command,
+				createClient: (config, root) => new BiomeClient(config, root, { timeoutMs: 1_000 }),
+			},
+		});
+
+		expect(await runLsp({ action: "diagnostics", file: target, timeout: 8 })).toContain("stand-in diagnostic");
+	}, 30_000);
 
 	/** Workspace-symbol search over servers (keyed by name) that each throw or answer with symbols. */
 	function searchSymbols(answers: Record<string, Error | SymbolInformation[]>, query: string) {

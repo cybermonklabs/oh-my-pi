@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { type Env, polyphonicRecallEnabled } from "../config";
-import { closeQuietly, type DatabasePath, openDatabase } from "../db";
+import { closeQuietly, type DatabasePath, openDatabase, registerExpiryFunctions } from "../db";
 import { backfillConsolidatedFacts, ensureVeracityConsolidator } from "./beam/consolidate";
+import { unexpiredSql } from "./beam/source-lifecycle";
 import type { BeamMemoryState, JsonValue, Metadata, RecallResult, RecallTierLabel } from "./beam/types";
 import { EpisodicGraph, extractProperNouns } from "./episodic-graph";
 import { currentEmbeddingModel } from "./embeddings";
@@ -286,6 +287,7 @@ export class PolyphonicRecallEngine {
 		this.dbPath = options.dbPath ?? ":memory:";
 		this.db = options.db ?? openDatabase(this.dbPath);
 		this.ownsConnection = options.db === undefined;
+		registerExpiryFunctions(this.db);
 		this.graph = options.graph ?? new EpisodicGraph({ db: this.db, dbPath: this.dbPath });
 		this.consolidator = options.consolidator ?? new VeracityConsolidator(this.dbPath, this.db);
 		this.sessionId = options.sessionId ?? "default";
@@ -355,7 +357,7 @@ export class PolyphonicRecallEngine {
 					JOIN working_memory wm ON wm.id = me.memory_id
 					WHERE me.model IS ?
 						AND wm.superseded_by IS NULL
-						AND (wm.valid_until IS NULL OR wm.valid_until > ?)
+						AND ${unexpiredSql("wm.valid_until")}
 						AND ${working.clause}
 					UNION ALL
 					SELECT me.memory_id, me.embedding_json, 'episodic' AS embedding_tier
@@ -363,7 +365,7 @@ export class PolyphonicRecallEngine {
 					JOIN episodic_memory em ON em.id = me.memory_id
 					WHERE me.model IS ?
 						AND em.superseded_by IS NULL
-						AND (em.valid_until IS NULL OR em.valid_until > ?)
+						AND ${unexpiredSql("em.valid_until")}
 						AND ${episodic.clause}
 					LIMIT 50000
 				`)
@@ -510,7 +512,7 @@ export class PolyphonicRecallEngine {
 					WHERE timestamp > ?
 						${upperBound}
 						AND superseded_by IS NULL
-						AND (valid_until IS NULL OR valid_until > ?)
+						AND ${unexpiredSql("valid_until")}
 						AND ${visibility.clause}
 					ORDER BY timestamp DESC
 					LIMIT 20
@@ -685,7 +687,7 @@ export class PolyphonicRecallEngine {
 				FROM working_memory
 				WHERE id = ?
 					AND superseded_by IS NULL
-					AND (valid_until IS NULL OR valid_until > ?)
+					AND ${unexpiredSql("valid_until")}
 					AND ${visibility.clause}
 			`)
 			.get(memoryId, now, ...visibility.params) as MemoryHydrationRow | null;
@@ -699,7 +701,7 @@ export class PolyphonicRecallEngine {
 				FROM episodic_memory
 				WHERE id = ?
 					AND superseded_by IS NULL
-					AND (valid_until IS NULL OR valid_until > ?)
+					AND ${unexpiredSql("valid_until")}
 					AND ${visibility.clause}
 			`)
 			.get(memoryId, now, ...visibility.params) as MemoryHydrationRow | null;

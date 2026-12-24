@@ -24,7 +24,7 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, OwnedJobsEnd } from "../session/agent-session-types";
 import { isSameJournalFile, sessionJournalLiveness } from "../session/session-storage";
@@ -145,16 +145,17 @@ export interface PersistedReviveRefusal {
 }
 
 /**
- * A reviver scoped to one {@link AgentLifecycleApi.ensureLive} call, for a host that
- * cannot install one process-global {@link PersistedSubagentReviverFactory} (ACP).
+ * Constraints or a scoped reviver for one {@link AgentLifecycleApi.ensureLive} call.
  */
 export interface ColdReviveOptions {
-	reviverFactory: PersistedSubagentReviverFactory;
+	reviverFactory?: PersistedSubagentReviverFactory;
+	/** Restore must not follow a reused name to another journal or reopen a killed generation. */
+	expectedSessionFile?: string;
 	/**
 	 * TTL of the cold-revived adoption, fixed by a host that scopes it per session (ACP).
-	 * Omitted, the adoption takes the TTL a revive through the global factory would: the
-	 * prior adoption's, else the resolver installed with that factory, read per revive
-	 * (0, automatic parking disabled, when none is installed).
+	 * Omitted with a {@link reviverFactory}, it is 0: automatic parking is disabled. Omitted
+	 * without one (restore names only {@link expectedSessionFile}), the adoption takes the TTL
+	 * a revive through the global factory would: the prior adoption's, else the global one.
 	 */
 	idleTtlMs?: number;
 }
@@ -737,6 +738,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 */
 	async ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget> {
 		let ref = this.#registry.get(id);
+		const expectedFile = coldRevive?.expectedSessionFile;
+		if (expectedFile !== undefined) this.#assertRestoreTarget(id, ref, expectedFile);
 		if (!ref) {
 			throw new Error(
 				suppressedTranscriptNote(id) ??
@@ -766,6 +769,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (this.#registry.get(id) !== ref || this.#releasing.has(ref) || becameAborted) {
 				throw new Error(`Agent "${id}" changed while waiting for its session to park.`);
 			}
+			if (expectedFile !== undefined) this.#assertRestoreTarget(id, ref, expectedFile);
 			if (kept && ref.session) {
 				// Park cleared the idle timer; re-arm so TTL park still works.
 				const adopted = this.#adopted.get(id);
@@ -801,6 +805,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			return { session: await revival, agentId: ref.id, revived: true };
 		} finally {
 			if (this.#revivals.get(id) === pending) this.#revivals.delete(id);
+		}
+	}
+
+	#assertRestoreTarget(id: string, ref: AgentRef | undefined, expectedFile: string): void {
+		if (ref?.sessionFile !== expectedFile || ref.status === "aborted") {
+			throw new Error(`Subagent "${id}" no longer names the journal selected by restore.`);
 		}
 	}
 
@@ -941,13 +951,18 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (this.#registry.get(id) !== ref) {
 			throw new Error(`Agent "${id}" changed while its persisted session was being prepared.`);
 		}
+		if (coldRevive?.expectedSessionFile !== undefined) {
+			this.#assertRestoreTarget(id, ref, coldRevive.expectedSessionFile);
+		}
 		if (this.#releasing.has(ref)) {
 			throw new Error(`Agent "${id}" was released while its persisted session was being prepared.`);
 		}
 		if (coldReviver) {
 			adoption = {
 				ref,
-				idleTtlMs: coldRevive?.idleTtlMs ?? prior?.idleTtlMs ?? this.#persistedReviveTtlMs(),
+				idleTtlMs:
+					coldRevive?.idleTtlMs ??
+					(coldRevive?.reviverFactory ? 0 : (prior?.idleTtlMs ?? this.#persistedReviveTtlMs())),
 				reviver: reviveWithClosure,
 				reviveState: coldReviver,
 				onRelease: prior?.onRelease,
@@ -1076,12 +1091,22 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				logger.warn("AgentLifecycleManager.release: terminal transition rejected", { id });
 			}
 		}
+		let unmarked: { sessionFile: string; storage: SessionStorage; error: unknown } | undefined;
 		try {
 			if (options?.tombstone && ref.sessionFile) {
 				// The live session's storage, else the one the ref was registered or
 				// scanned with; the process default only when neither is known.
 				const storage = live?.sessionManager?.getStorage?.() ?? refSessionStorage(ref) ?? defaultSessionStorage();
-				await persistAgentTombstone(ref.sessionFile, storage);
+				try {
+					await persistAgentTombstone(ref.sessionFile, storage);
+				} catch (error) {
+					// A live session writes back a transcript that vanished at its next entry
+					// (SessionManager#appendToCurrentSessionFile rewrites a file it cannot
+					// account for), and its dispose below records entries. A missing
+					// directory now is not yet a missing transcript: decide after the dispose.
+					if (!live || !isEnoent(error)) throw error;
+					unmarked = { sessionFile: ref.sessionFile, storage, error };
+				}
 			}
 		} finally {
 			// Detaching removes the registry's only route to the live session. Always
@@ -1101,6 +1126,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					error: String(error),
 				});
 			}
+		}
+		if (unmarked) {
+			// Still gone after the dispose: there is nothing to mark, and the kill fails
+			// as file storage's does. Back again: mark the transcript the session wrote.
+			if (!(await unmarked.storage.exists(unmarked.sessionFile))) throw unmarked.error;
+			await persistAgentTombstone(unmarked.sessionFile, unmarked.storage);
 		}
 		if (!options?.tombstone) this.#registry.unregister(id, ref);
 	}
@@ -1272,36 +1303,6 @@ export class AgentIdOwnedError extends Error {
 	constructor(agentId: string) {
 		super(`Agent "${agentId}" is already owned by another session generation.`);
 	}
-}
-
-/** How long a launch keeps its id reserved past its end for deferred cleanup; a cleanup still running is hung. */
-export const LAUNCH_CLEANUP_DEADLINE_MS = 60_000;
-
-/**
- * Release the launch reservation `token` of `id` once `pending` (the launch's deferred cleanup) settles, or after
- * {@link LAUNCH_CLEANUP_DEADLINE_MS}, whichever is first, so a hung cleanup cannot lock the id for the process.
- * With nothing pending it releases at once.
- */
-export function releaseLaunchAfter(
-	registry: AgentRegistryApi,
-	id: string,
-	token: string,
-	pending: Promise<unknown> | undefined,
-): void {
-	if (!pending) {
-		registry.releaseLaunch(id, token);
-		return;
-	}
-	const timer = setTimeout(() => {
-		logger.warn("Released an agent id whose launch cleanup has not settled", { id });
-		registry.releaseLaunch(id, token);
-	}, LAUNCH_CLEANUP_DEADLINE_MS);
-	timer.unref?.();
-	const release = () => {
-		clearTimeout(timer);
-		registry.releaseLaunch(id, token);
-	};
-	pending.then(release, release);
 }
 
 /**
