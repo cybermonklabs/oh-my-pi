@@ -28,7 +28,8 @@ import {
 	type OAuthRequestIdentity,
 } from "@oh-my-pi/pi-ai";
 import {
-	AuthBrokerClient,
+	type AuthBrokerClient,
+	createAuthBrokerClient,
 	loadAuthBrokerAccountPool,
 	RemoteAuthCredentialStore,
 	type SnapshotResponse,
@@ -51,7 +52,6 @@ import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-set
 import { resolveProviderModelReference } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
-	type AuthBrokerClientConfig,
 	loadEffectiveAuthAccountPolicyConfig,
 	resolveAuthBrokerConfig,
 	resolveEffectiveSettings,
@@ -131,10 +131,6 @@ async function ensureToken(): Promise<string> {
 	// our generated token unconditionally so callers don't see an empty string.
 	await writeTokenFile(getTokenFilePath(), token);
 	return token;
-}
-
-function createBrokerClient(brokerConfig: AuthBrokerClientConfig): AuthBrokerClient {
-	return new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
 }
 
 async function fetchBrokerSnapshot(client: AuthBrokerClient): Promise<SnapshotResponse> {
@@ -401,7 +397,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	const accountPool = await loadAuthBrokerAccountPool();
 	const settings = await resolveEffectiveSettings();
 	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
-	const client = createBrokerClient(brokerConfig);
+	const client = createAuthBrokerClient(brokerConfig);
 	const initialSnapshot = await fetchBrokerSnapshot(client);
 	const store = new RemoteAuthCredentialStore({
 		client,
@@ -604,7 +600,7 @@ async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void> 
 	}
 
 	try {
-		const snapshot = await fetchBrokerSnapshot(createBrokerClient(brokerConfig));
+		const snapshot = await fetchBrokerSnapshot(createAuthBrokerClient(brokerConfig));
 		const tokenPresent = token !== null;
 		const status = {
 			ready: tokenPresent,
@@ -883,7 +879,7 @@ async function runCheck(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	const accountPool = await loadAuthBrokerAccountPool();
 	const settings = await resolveEffectiveSettings();
 	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
-	const client = createBrokerClient(brokerConfig);
+	const client = createAuthBrokerClient(brokerConfig);
 	const initialSnapshot = await fetchBrokerSnapshot(client);
 	const store = new RemoteAuthCredentialStore({
 		client,

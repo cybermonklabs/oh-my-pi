@@ -10,6 +10,7 @@
  * the server only checks a bearer token against an allow-list per request.
  */
 
+import { closeSync, constants, fstatSync, openSync, readFileSync, unwatchFile, watchFile } from "node:fs";
 import { type Type, type } from "@oh-my-pi/omptype";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AuthCredentialSnapshotEntry, AuthStorage, StoredCredentialBlock } from "../auth-storage";
@@ -34,6 +35,7 @@ import type {
 	SnapshotStreamSnapshotEvent,
 } from "./types";
 import {
+	AUTH_BROKER_BEARER_REJECTED_HEADER,
 	AUTH_BROKER_CAPABILITIES_HEADER,
 	AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
 	AUTH_BROKER_CAPABILITY_DISABLED_IDENTITY_KEY,
@@ -65,6 +67,8 @@ export interface AuthBrokerServerOptions {
 	bind?: string;
 	/** Accept any of these bearer tokens. Empty disables auth (loopback only). */
 	bearerTokens: string[];
+	/** Read the accepted bearer SHA-256 digests from a file instead of bearerTokens. */
+	bearerDigestsFile?: string;
 	/** Honor forwarded peer headers only when the connecting proxy is trusted. Default false. */
 	trustProxyHeaders?: boolean;
 	/** Broker version string surfaced on `/v1/healthz`. */
@@ -107,13 +111,42 @@ function empty(status: number, headers?: Record<string, string>): Response {
 	return new Response(null, { status, headers });
 }
 
-function isAuthorized(req: Request, tokens: ReadonlySet<string>): boolean {
-	if (tokens.size === 0) return true;
+function rejectBearer(): Response {
+	return json(
+		401,
+		{ error: "unauthorized" },
+		{ [AUTH_BROKER_BEARER_REJECTED_HEADER]: "1", "Cache-Control": "no-store" },
+	);
+}
+
+function isAuthorized(req: Request, tokens: ReadonlySet<string>, digestMode: boolean): boolean {
+	if (tokens.size === 0) return !digestMode;
 	const header = req.headers.get("authorization");
 	if (!header) return false;
 	const match = header.match(/^Bearer\s+(.+)$/i);
 	if (!match) return false;
-	return tokens.has(match[1].trim());
+	const token = match[1].trim();
+	return tokens.has(digestMode ? Bun.SHA256.hash(token, "hex") : token);
+}
+
+function readBearerDigests(file: string): Set<string> {
+	try {
+		const fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		try {
+			const stat = fstatSync(fd);
+			if (!stat.isFile() || stat.size > 130) throw new Error("expected one or two digest lines");
+			const lines = readFileSync(fd, "utf8").trimEnd().split("\n");
+			const digests = new Set(lines);
+			if (lines.length !== digests.size || lines.length > 2 || !lines.every(line => /^[a-f0-9]{64}$/.test(line))) {
+				throw new Error("expected one or two distinct digest lines");
+			}
+			return digests;
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		throw new Error("Invalid auth broker bearer digest file");
+	}
 }
 
 /** Whether the request's `OMP-Auth-Broker-Capabilities` comma list names `capability`. */
@@ -479,8 +512,10 @@ async function serveSnapshot(
 	source: SnapshotSource,
 	gate: GenerationGate,
 	peer: string,
+	reauthorize?: () => boolean,
 ): Promise<Response> {
 	await source.reload();
+	if (reauthorize?.() === false) return rejectBearer();
 	const clientSupportsCodexMeterBlockScopes = announcesCapability(
 		req,
 		AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
@@ -508,6 +543,7 @@ async function serveSnapshot(
 	if (result === "aborted" || req.signal.aborted) return empty(499, snapshotHeaders(currentGeneration));
 
 	await source.reload();
+	if (reauthorize?.() === false) return rejectBearer();
 	currentGeneration = source.generation;
 	if (currentGeneration !== clientGeneration) {
 		const body = source.build(clientSupportsCodexMeterBlockScopes);
@@ -556,6 +592,8 @@ interface SnapshotStreamSubscriber {
 	lastGeneration: number;
 	/** Enqueue one encoded frame; `false` once the connection is gone. */
 	write(chunk: Uint8Array): boolean;
+	reauthorize?: () => boolean;
+	close(): void;
 }
 
 /**
@@ -671,6 +709,12 @@ class SnapshotStreamHub {
 		this.#unsubscribe = undefined;
 	}
 
+	revokeUnauthorized(): void {
+		for (const subscriber of this.#subscribers) {
+			if (subscriber.reauthorize?.() === false) subscriber.close();
+		}
+	}
+
 	close(): void {
 		this.#subscribers.clear();
 		this.#unsubscribe?.();
@@ -723,6 +767,7 @@ function serveSnapshotStream(
 	hub: SnapshotStreamHub,
 	peer: string,
 	keepaliveMs: number,
+	reauthorize?: () => boolean,
 ): Response {
 	const openedAt = Date.now();
 	let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -752,6 +797,10 @@ function serveSnapshotStream(
 
 	const write = (chunk: Uint8Array): boolean => {
 		if (closed || !controller) return false;
+		if (reauthorize?.() === false) {
+			cleanup();
+			return false;
+		}
 		try {
 			controller.enqueue(chunk);
 			return true;
@@ -768,6 +817,8 @@ function serveSnapshotStream(
 		sent: new Map(),
 		lastGeneration: -1,
 		write,
+		reauthorize,
+		close: cleanup,
 	};
 
 	const stream = new ReadableStream<Uint8Array>({
@@ -810,7 +861,9 @@ function serveSnapshotStream(
 /** Boot the broker. Caller owns lifecycle; `handle.close()` to stop. */
 export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServerHandle {
 	const bind = parseBind(opts.bind ?? DEFAULT_AUTH_BROKER_BIND);
-	const tokens = new Set<string>(opts.bearerTokens);
+	const digestFile = opts.bearerDigestsFile;
+	let tokens = digestFile === undefined ? new Set(opts.bearerTokens) : readBearerDigests(digestFile);
+	const authorize = (req: Request) => isAuthorized(req, tokens, digestFile !== undefined);
 	const version = opts.version;
 	const streamKeepaliveMs = opts.streamKeepaliveMs ?? DEFAULT_STREAM_KEEPALIVE_MS;
 	const externalChangePollMs = opts.externalChangePollMs ?? DEFAULT_EXTERNAL_CHANGE_POLL_MS;
@@ -840,20 +893,34 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const body: HealthzResponse = { ok: true, version };
 					return json(200, body);
 				}
-				if (!isAuthorized(req, tokens)) {
+				if (!authorize(req)) {
 					logger.info("auth-broker request unauthorized", {
 						method: req.method,
 						path: loggablePath(pathname),
 						peer: socketPeer,
 					});
-					return json(401, { error: "unauthorized" });
+					return digestFile === undefined ? json(401, { error: "unauthorized" }) : rejectBearer();
 				}
 				const peer = resolvePeer(req, socketPeer, opts.trustProxyHeaders);
 				if (req.method === "GET" && pathname === "/v1/snapshot/stream") {
-					return serveSnapshotStream(req, snapshotSource, streamHub, peer, streamKeepaliveMs);
+					return serveSnapshotStream(
+						req,
+						snapshotSource,
+						streamHub,
+						peer,
+						streamKeepaliveMs,
+						digestFile === undefined ? undefined : () => authorize(req),
+					);
 				}
 				if (req.method === "GET" && pathname === "/v1/snapshot") {
-					return serveSnapshot(req, url, snapshotSource, generationGate, peer);
+					return serveSnapshot(
+						req,
+						url,
+						snapshotSource,
+						generationGate,
+						peer,
+						digestFile === undefined ? undefined : () => authorize(req),
+					);
 				}
 				if (req.method === "GET" && pathname === "/v1/usage") {
 					try {
@@ -1093,6 +1160,22 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 		},
 	});
 
+	const reloadDigests = () => {
+		if (digestFile === undefined) return;
+		try {
+			tokens = readBearerDigests(digestFile);
+		} catch {
+			tokens.clear();
+			logger.warn("auth-broker bearer digest file is invalid; denying bearer authentication");
+		}
+		streamHub.revokeUnauthorized();
+	};
+	if (digestFile !== undefined) {
+		watchFile(digestFile, { interval: 500, persistent: false }, reloadDigests);
+		// An update may have arrived between the initial load and installing the watch.
+		reloadDigests();
+	}
+
 	const boundHost = server.hostname ?? bind.hostname;
 	const boundPort = server.port ?? bind.port;
 	return {
@@ -1100,6 +1183,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 		port: boundPort,
 		hostname: boundHost,
 		close: async () => {
+			if (digestFile !== undefined) unwatchFile(digestFile, reloadDigests);
 			refresher?.stop();
 			generationGate.close();
 			streamHub.close();

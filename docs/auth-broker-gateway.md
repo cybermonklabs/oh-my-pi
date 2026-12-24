@@ -47,7 +47,7 @@ The broker is the only writer of OAuth refresh tokens. Clients (including the ga
 ### CLI
 
 ```
-omp auth-broker serve     [--bind=host:port] [--trust-proxy-headers]  # boot the broker
+omp auth-broker serve     [--bind=host:port] [--bearer-digests-file=<path>] [--trust-proxy-headers]
 omp auth-broker token     [--regenerate] [--json]               # print or rotate the bearer token
 omp auth-broker login     [<provider>] [--via=user@host] [--dry-run]
 omp auth-broker logout    [<provider>]
@@ -57,9 +57,10 @@ omp auth-broker migrate   --from-local [--include-oauth] [--include-env] [--dry-
 omp auth-broker status    [--json]
 ```
 
-- `serve` opens the local SQLite store at `getAgentDbPath()` and binds an HTTP listener (default `127.0.0.1:8765`). On startup a token is ensured at `<config-dir>/auth-broker.token` (mode `0600`, newly created parent directory `0700`). The background refresher runs immediately and then every `refreshIntervalMs` (default 60 s), targeting OAuth credentials whose expiry is within `refreshSkewMs` (default 5 min).
+- `serve` opens the local SQLite store at `getAgentDbPath()` and binds an HTTP listener (default `127.0.0.1:8765`). Without `--bearer-digests-file`, it reads or creates `<config-dir>/auth-broker.token` (mode `0600`). The background refresher runs immediately and every `refreshIntervalMs` (default 60 s) for OAuth credentials expiring within `refreshSkewMs` (default 5 min).
+- `--bearer-digests-file` replaces the static bearer with one or two distinct lowercase SHA-256 digests, one per line. The broker refuses to start without a valid file. If it observes an invalid update, it denies all bearer authentication until a valid file returns. Replace the file atomically to stage a new bearer alongside the current one. Before publishing the new credential to clients, use the protected snapshot endpoint to verify that the broker accepts both. After clients switch, remove the previous digest. Verify the new bearer still gets HTTP 200 and the old bearer gets HTTP 401 before treating retirement as complete. The broker closes snapshot streams authenticated with a removed bearer. File replacement alone does not prove the broker has applied the change, and it does not restart the broker.
 - Logs attribute requests to the socket peer address. Behind a trusted reverse proxy, pass `--trust-proxy-headers` to use `X-Forwarded-For` / `X-Real-IP` for authenticated requests; unauthorized requests are always logged with the socket peer, and paths outside the broker's routes are logged as `<unrouted>`.
-- `token` prints the stored bearer or generates a new one. `--regenerate` replaces the token file; restart a running broker to load the replacement into its in-memory allow-list.
+- `token` prints the static bearer or generates one. `--regenerate` replaces the static token file; a broker using that file must restart to load the replacement. This command does not change the digest file.
 - `login [<provider>]` runs the registered sign-in flow locally (OAuth or a provider's API-key login). With no provider it shows an interactive numbered picker. With `--via=user@host` it runs `ssh -L <callback-port>:127.0.0.1:<callback-port> -o ExitOnForwardFailure=yes user@host omp auth-broker login <provider>`; the credential is written on the remote host (`--via` requires `<provider>`, and `--dry-run` applies only to this remote path). Ports are derived from the auth registry: `anthropic:54545`, `openai-codex:1455`, `google-gemini-cli:8085`, `google-antigravity:51121`, `gitlab-duo:8080`, `devin:59653`, `openrouter:54549`, `stencil:54547`. `gitlab-duo-agent` and `zai-coding-plan` use non-loopback/manual callbacks rather than the old `8080`/`9999` listeners; run those flows on the host directly. Login is driven in-process through `AuthStorage.oauth.login()`.
 - `logout [<provider>]` disables the provider's active rows with cause `logged out by user`; disabled tombstones remain available through the broker API. With no argument it shows an interactive numbered picker of stored providers.
 - `list` enumerates the sign-in providers returned by `getOAuthProviders()` (visible built-ins plus `registerOAuthProvider` custom providers), not the stored accounts. `--json` emits an array of `{ id, name }`.
@@ -346,6 +347,8 @@ Broker-backed credential storage is off unless `OMP_AUTH_BROKER_TOKEN_FILE`, `OM
 Resolution order in `resolveAuthBrokerConfig()`:
 
 An explicit `OMP_AUTH_BROKER_TOKEN_FILE` supplies both fields before profile, URL, or token settings are read. Its `url` must use HTTP or HTTPS without embedded credentials, a query, or a fragment. Its `token` is the bearer. Use a regular file in a trusted directory; on Unix the file must belong to the client user and have no group or other permissions. If this file is missing or invalid, startup fails instead of falling back to another broker.
+
+The client reopens the file before authenticated requests and retries. It rejects a changed broker URL and does not follow redirects. It only replays a mutation when the broker explicitly rejects the bearer before routing the request and the refreshed bearer differs. File mode does not read or write the persistent snapshot cache, and requires a live snapshot when starting.
 
 When the file variable is not set:
 

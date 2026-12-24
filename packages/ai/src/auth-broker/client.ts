@@ -31,6 +31,7 @@ import type {
 	UsageStaleResponse,
 } from "./types";
 import {
+	AUTH_BROKER_BEARER_REJECTED_HEADER,
 	AUTH_BROKER_CAPABILITIES_HEADER,
 	AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
 	AUTH_BROKER_CAPABILITY_DISABLED_IDENTITY_KEY,
@@ -71,11 +72,16 @@ const RESPONSE_SCHEMAS = {
 
 type AuthBrokerResponseSchemaName = keyof typeof RESPONSE_SCHEMAS;
 
+interface BearerRecovery {
+	source: () => Promise<string>;
+	used: boolean;
+}
+
 export interface AuthBrokerClientOptions {
 	/** Base URL (e.g. `https://broker.tailnet:8765`). Trailing slashes are trimmed. */
 	url: string;
-	/** Bearer token used for everything except `healthz`. */
-	token: string;
+	/** Bearer, or an async source read before each authenticated request or stream connection. */
+	token: string | (() => Promise<string>);
 	/** Per-request timeout in milliseconds. Default 10s. */
 	timeoutMs?: number;
 	/** Retry connection errors this many times. Default 1. */
@@ -125,7 +131,7 @@ const DISABLED_CREDENTIALS_CAPABILITIES = `${AUTH_BROKER_CAPABILITY_CODEX_METER_
 
 export class AuthBrokerClient {
 	readonly #baseUrl: string;
-	readonly #token: string;
+	readonly #token: AuthBrokerClientOptions["token"];
 	readonly #timeoutMs: number;
 	readonly #maxRetries: number;
 	readonly #fetch: typeof fetch;
@@ -193,9 +199,10 @@ export class AuthBrokerClient {
 	 */
 	async *openSnapshotStream(opts: { signal?: AbortSignal } = {}): AsyncGenerator<SnapshotStreamEvent> {
 		const url = `${this.#baseUrl}/v1/snapshot/stream`;
+		const token = this.#token;
 		const headers: Record<string, string> = {
 			Accept: "text/event-stream",
-			Authorization: `Bearer ${this.#token}`,
+			Authorization: `Bearer ${typeof token === "string" ? token : await token()}`,
 			[AUTH_BROKER_CAPABILITIES_HEADER]: AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
 		};
 		if (opts.signal?.aborted) {
@@ -203,7 +210,18 @@ export class AuthBrokerClient {
 		}
 		// No timeout: this connection is intentionally long-lived. Caller's signal
 		// is the only cancel path.
-		const response = await this.#fetch(url, { method: "GET", headers, signal: opts.signal });
+		const init = {
+			method: "GET",
+			headers,
+			signal: opts.signal,
+			redirect: typeof token === "string" ? undefined : ("error" as const),
+		};
+		const response = await this.#recoverRejectedBearer(
+			url,
+			init,
+			await this.#fetch(url, init),
+			typeof token === "string" ? undefined : { source: token, used: false },
+		);
 		if (response.status === 404) {
 			// Drain the body so the socket can be reused; tiny payload.
 			await response.text().catch(() => {});
@@ -455,6 +473,29 @@ export class AuthBrokerClient {
 		}
 	}
 
+	async #recoverRejectedBearer(
+		url: string,
+		init: RequestInit & { headers: Record<string, string> },
+		response: Response,
+		recovery?: BearerRecovery,
+	): Promise<Response> {
+		if (
+			!recovery ||
+			recovery.used ||
+			init.signal?.aborted ||
+			response.status !== 401 ||
+			response.headers.get(AUTH_BROKER_BEARER_REJECTED_HEADER) !== "1"
+		) {
+			return response;
+		}
+		const authorization = `Bearer ${await recovery.source()}`;
+		if (authorization === init.headers.Authorization || init.signal?.aborted) return response;
+		recovery.used = true;
+		await response.body?.cancel().catch(() => {});
+		init.headers.Authorization = authorization;
+		return this.#fetch(url, init);
+	}
+
 	async #fetchRaw(
 		method: "GET" | "POST" | "DELETE",
 		path: string,
@@ -469,7 +510,6 @@ export class AuthBrokerClient {
 		const auth = opts.auth ?? true;
 		const url = `${this.#baseUrl}${path}`;
 		const headers: Record<string, string> = { Accept: "application/json", ...opts.headers };
-		if (auth) headers.Authorization = `Bearer ${this.#token}`;
 		let payload: string | undefined;
 		if (opts.body !== undefined) {
 			payload = JSON.stringify(opts.body);
@@ -482,17 +522,26 @@ export class AuthBrokerClient {
 			throw new AuthBrokerError("Auth broker request aborted", { cause: opts.signal.reason });
 		}
 
+		const token = this.#token;
+		if (auth && typeof token === "string") headers.Authorization = `Bearer ${token}`;
+		const recovery = auth && typeof token !== "string" ? { source: token, used: false } : undefined;
+		// In rotating mode do not retry a mutation whose transport failed after an unknown outcome.
+		const maxRetries = recovery && method !== "GET" ? 0 : this.#maxRetries;
+
 		let lastError: unknown;
-		for (let attempt = 0; attempt <= this.#maxRetries; attempt += 1) {
+		for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+			if (auth && typeof token !== "string") headers.Authorization = `Bearer ${await token()}`;
 			const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? this.#timeoutMs);
 			const signal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
 			try {
-				const response = await this.#fetch(url, {
+				const init = {
 					method,
 					headers,
 					body: payload,
 					signal,
-				});
+					redirect: recovery ? ("error" as const) : undefined,
+				};
+				const response = await this.#recoverRejectedBearer(url, init, await this.#fetch(url, init), recovery);
 				if (!response.ok && response.status !== 304) {
 					let text = "";
 					try {
@@ -520,10 +569,10 @@ export class AuthBrokerClient {
 					// HTTP errors (4xx/5xx) don't retry — caller knows what to do.
 					throw error;
 				}
-				if (attempt >= this.#maxRetries) break;
+				if (attempt >= maxRetries) break;
 			}
 		}
-		throw new AuthBrokerError(`Auth broker request failed after ${this.#maxRetries + 1} attempt(s)`, {
+		throw new AuthBrokerError(`Auth broker request failed after ${maxRetries + 1} attempt(s)`, {
 			cause: lastError,
 		});
 	}

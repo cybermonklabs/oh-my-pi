@@ -2,7 +2,14 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
-import { type AuthBrokerServerHandle, allowAuthBrokerForTests, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
+import {
+	type AuthBrokerServerHandle,
+	RemoteAuthCredentialStore,
+	allowAuthBrokerForTests,
+	flushAuthBrokerSnapshotCacheWrites,
+	openAuthCredentialStore,
+	startAuthBroker,
+} from "@oh-my-pi/pi-ai/auth-broker";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
@@ -105,11 +112,11 @@ describe("auth broker settings take effect live", () => {
 		const agentDir = tempDir.join("agent");
 
 		process.env.OMP_AUTH_BROKER_TOKEN_FILE = wrong;
-		await expect(resolveAuthBrokerConfig()).resolves.toEqual({ url, token: "wrong-bearer" });
+		expect(await resolveAuthBrokerConfig()).toEqual({ url, token: "wrong-bearer", credentialFile: wrong });
 		await expect(discoverAuthStorage(agentDir)).rejects.toThrow("401");
 
 		process.env.OMP_AUTH_BROKER_TOKEN_FILE = valid;
-		await expect(resolveAuthBrokerConfig()).resolves.toEqual({ url, token: TOKEN });
+		expect(await resolveAuthBrokerConfig()).toEqual({ url, token: TOKEN, credentialFile: valid });
 		const storage = await discoverAuthStorage(agentDir);
 		cleanups.push(() => storage.close());
 		expect(await storage.keys.get(PROVIDER)).toBe("key-from-file");
@@ -126,10 +133,52 @@ describe("auth broker settings take effect live", () => {
 		await fs.writeFile(replacement, JSON.stringify(after), { mode: 0o600 });
 		process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
 
-		await expect(resolveAuthBrokerConfig()).resolves.toEqual(before);
+		expect(await resolveAuthBrokerConfig()).toEqual({ ...before, credentialFile: file });
 		await fs.rename(replacement, file);
-		await expect(resolveAuthBrokerConfig()).resolves.toEqual(after);
+		expect(await resolveAuthBrokerConfig()).toEqual({ ...after, credentialFile: file });
 		await fs.unlink(file);
 		await expect(resolveAuthBrokerConfig()).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");
 	});
+
+	it("keeps the same session store authenticated across file replacement without switching brokers", async () => {
+		const digests = tempDir.join("bearers");
+		const file = tempDir.join("client.json");
+		const next = "fixture-next-session-bearer";
+		await Bun.write(digests, Bun.SHA256.hash(TOKEN, "hex"));
+		const storage = new AuthStorage(await SqliteAuthCredentialStore.open(tempDir.join("broker.db")));
+		const handle = startAuthBroker({ storage, bind: "127.0.0.1:0", bearerTokens: [], bearerDigestsFile: digests });
+		brokers.push({ handle, storage, declaration: allowAuthBrokerForTests(handle.url) });
+
+		const publish = async (url: string, token: string) => {
+			await fs.writeFile(`${file}.new`, JSON.stringify({ url, token }), { mode: 0o600 });
+			await fs.rename(`${file}.new`, file);
+		};
+		await publish(handle.url, TOKEN);
+		process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+		process.env.OMP_AUTH_BROKER_SNAPSHOT_TTL_MS = "60000";
+		const cachePath = tempDir.join("snapshot.enc");
+		const { store } = await openAuthCredentialStore({ brokerConfig: await resolveAuthBrokerConfig(), cachePath });
+		cleanups.push(() => store.close());
+		if (!(store instanceof RemoteAuthCredentialStore)) throw new Error("expected the live session broker store");
+		expect((await store.client.fetchSnapshot()).status).toBe(200);
+
+		await Bun.write(`${digests}.new`, Bun.SHA256.hash(next, "hex"));
+		await fs.rename(`${digests}.new`, digests);
+		const deadline = Date.now() + 5_000;
+		for (;;) {
+			const res = await fetch(`${handle.url}/v1/snapshot`, { headers: { Authorization: `Bearer ${next}` } });
+			await res.body?.cancel();
+			if (res.status === 200) break;
+			if (Date.now() >= deadline) throw new Error("broker did not apply the new bearer");
+			// Wait for the real filesystem watcher to observe the atomic replacement.
+			await Bun.sleep(25);
+		}
+		await publish(handle.url, next);
+		expect((await store.client.fetchSnapshot()).status).toBe(200);
+		await flushAuthBrokerSnapshotCacheWrites();
+		expect(await Bun.file(cachePath).exists()).toBe(false);
+
+		await publish("http://127.0.0.1:1", next);
+		await expect(store.client.fetchSnapshot()).rejects.toThrow("broker URL changed");
+	}, 10_000);
 });

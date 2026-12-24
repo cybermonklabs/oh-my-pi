@@ -55,10 +55,11 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 				OMP_AUTH_BROKER_TOKEN_FILE: credentialFile,
 			},
 			async () => {
-				await expect(resolveAuthBrokerConfig({ agentDir })).resolves.toEqual(credential);
-				await expect(resolveAuthBrokerConfig({ agentDir: path.join(agentDir, "other") })).resolves.toEqual(
-					credential,
-				);
+				expect(await resolveAuthBrokerConfig({ agentDir })).toEqual({ ...credential, credentialFile });
+				await expect(resolveAuthBrokerConfig({ agentDir: path.join(agentDir, "other") })).resolves.toEqual({
+					...credential,
+					credentialFile,
+				});
 			},
 		);
 	});
@@ -129,7 +130,7 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 		Object.defineProperty(constants, "O_NOFOLLOW", { value: undefined });
 		try {
 			await withEnv({ ...SUPPRESS_AUTH_BROKER_ENV, OMP_AUTH_BROKER_TOKEN_FILE: original }, async () => {
-				await expect(resolveAuthBrokerConfig({ agentDir })).resolves.toEqual(credential);
+				expect(await resolveAuthBrokerConfig({ agentDir })).toEqual({ ...credential, credentialFile: original });
 			});
 			await withEnv({ ...SUPPRESS_AUTH_BROKER_ENV, OMP_AUTH_BROKER_TOKEN_FILE: link }, async () => {
 				await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");

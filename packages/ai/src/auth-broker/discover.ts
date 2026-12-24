@@ -39,6 +39,8 @@ import { DEFAULT_SNAPSHOT_CACHE_TTL_MS, type SnapshotResponse } from "./types";
 export interface AuthBrokerClientConfig {
 	url: string;
 	token: string;
+	/** Absolute private file to reopen when this client authorizes a request. */
+	credentialFile?: string;
 }
 
 export interface ResolveAuthBrokerConfigOptions {
@@ -187,7 +189,7 @@ async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientC
 			) {
 				throw new Error("invalid broker URL");
 			}
-			return { url: target.href.replace(/\/+$/, ""), token };
+			return { url: target.href.replace(/\/+$/, ""), token, credentialFile: file };
 		} finally {
 			await handle.close();
 		}
@@ -197,6 +199,24 @@ async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientC
 			"OMP_AUTH_BROKER_TOKEN_FILE must name a private file with a broker HTTP(S) URL and a nonempty bearer token.",
 		);
 	}
+}
+
+/** Attach a client to this broker URL for its entire lifetime, while allowing its bearer to rotate. */
+export function createAuthBrokerClient(config: AuthBrokerClientConfig): AuthBrokerClient {
+	const { url, token, credentialFile } = config;
+	return new AuthBrokerClient({
+		url,
+		token:
+			credentialFile === undefined
+				? token
+				: async () => {
+						const current = await readBrokerCredentialFile(credentialFile);
+						if (current.url !== url) {
+							throw new AIError.ConfigurationError("The auth broker URL changed in OMP_AUTH_BROKER_TOKEN_FILE.");
+						}
+						return current.token;
+					},
+	});
 }
 
 interface ConfigSnapshot {
@@ -578,9 +598,11 @@ export async function openAuthCredentialStore(
 	const brokerConfig = options.brokerConfig;
 	if (brokerConfig) {
 		const accountPool = options.accountPool ?? (await loadAuthBrokerAccountPool());
-		const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
+		const client = createAuthBrokerClient(brokerConfig);
 		const cachePath = options.cachePath ?? getAuthBrokerSnapshotCachePath();
-		const ttlMs = resolveSnapshotTtlMs();
+		// A file-backed client can already be using a different bearer than its
+		// startup value. Never persist fresh provider credentials under that old binding.
+		const ttlMs = brokerConfig.credentialFile === undefined ? resolveSnapshotTtlMs() : 0;
 		// Coalesced fire-and-forget: the first snapshot lands immediately (so a
 		// fresh boot seeds the cache), bursts collapse into one trailing write,
 		// and anything pending is flushed on shutdown.

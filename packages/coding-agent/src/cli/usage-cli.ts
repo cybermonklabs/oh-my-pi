@@ -24,7 +24,7 @@ import {
 	type UsageReport,
 	type UsageUnit,
 } from "@oh-my-pi/pi-ai";
-import { AuthBrokerClient, AuthBrokerError } from "@oh-my-pi/pi-ai/auth-broker";
+import { type AuthBrokerClient, AuthBrokerError, createAuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
 import { formatProviderName } from "@oh-my-pi/pi-tui/chrome/format";
 import { peakBuckets, renderSparkline } from "@oh-my-pi/pi-tui/components/sparkline";
@@ -1231,7 +1231,7 @@ export function formatClientUsage(clients: ClientUsageClientSummary[], sinceMs: 
 /** The configured auth broker's client, or undefined when this machine reads its own store. */
 async function resolveBrokerClient(): Promise<AuthBrokerClient | undefined> {
 	const config = await resolveAuthBrokerConfig();
-	return config ? new AuthBrokerClient({ url: config.url, token: config.token }) : undefined;
+	return config ? createAuthBrokerClient(config) : undefined;
 }
 
 /** One OAuth account as `omp usage accounts` lists it. */

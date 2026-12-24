@@ -170,6 +170,8 @@ describe("auth-broker wire surface", () => {
 	test("GET /v1/snapshot requires bearer and redacts refresh tokens", async () => {
 		const unauthorized = await fetch(`${handle!.url}/v1/snapshot`);
 		expect(unauthorized.status).toBe(401);
+		expect(unauthorized.headers.has("OMP-Auth-Broker-Bearer-Rejected")).toBe(false);
+		expect(unauthorized.headers.has("Cache-Control")).toBe(false);
 
 		const client = new AuthBrokerClient({ url: handle!.url, token });
 		const snapshotResult = await client.fetchSnapshot();
