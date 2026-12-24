@@ -193,15 +193,21 @@ pub struct VprocRare {
 	/// Limits `ulimit` set in this vproc or inherited from its parent;
 	/// passed to externals, never applied to the host process.
 	pub rlimits:      Rlimits,
+	/// The drive loop's park count (`crate::sys::work::parks`) when a retry
+	/// left the vproc parked on the same key, having made no progress.
+	#[cfg(any(test, feature = "test-support"))]
+	pub retried:      Option<u64>,
 }
 
 /// [`Vproc::rare`] of a vproc that has none.
 static NO_RARE: VprocRare = VprocRare {
-	getopts:      GetoptsState::NONE,
-	procsubs:     Vec::new(),
-	coprocs:      Vec::new(),
+	getopts: GetoptsState::NONE,
+	procsubs: Vec::new(),
+	coprocs: Vec::new(),
 	restore_opts: Vec::new(),
-	rlimits:      Vec::new(),
+	rlimits: Vec::new(),
+	#[cfg(any(test, feature = "test-support"))]
+	retried: None,
 };
 
 impl Vproc {

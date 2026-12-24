@@ -46,18 +46,24 @@ pub struct Ctl {
 	/// How many signals [`ControlHandle::signal`] has queued, the last one's
 	/// number ([`Self::signals_queued`]); changed under `signals`' lock.
 	queued:     AtomicU64,
+	/// Wakes and requests between their change and the end of their
+	/// `wake_waiters` ([`ControlHandle::wake_delivered`]).
+	#[cfg(any(test, feature = "test-support"))]
+	notifying:  AtomicU32,
 }
 
 impl Ctl {
 	pub(crate) fn new() -> Arc<Self> {
 		Arc::new(Self {
-			word:       AtomicU32::new(0),
+			word: AtomicU32::new(0),
 			cancel_sig: AtomicU8::new(Signal::Term as u8),
-			wakes:      AtomicU64::new(0),
-			parked:     AtomicU64::new(0),
-			waiters:    Mutex::new(Vec::new()),
-			signals:    Mutex::new(Vec::new()),
-			queued:     AtomicU64::new(0),
+			wakes: AtomicU64::new(0),
+			parked: AtomicU64::new(0),
+			waiters: Mutex::new(Vec::new()),
+			signals: Mutex::new(Vec::new()),
+			queued: AtomicU64::new(0),
+			#[cfg(any(test, feature = "test-support"))]
+			notifying: AtomicU32::new(0),
 		})
 	}
 
@@ -111,10 +117,14 @@ impl Ctl {
 	/// vproc runs next. Requests that concern blocked vprocs (signals,
 	/// cancel) unblock them where they are applied.
 	pub(crate) fn request(&self, set: u32, clear: u32) {
+		#[cfg(any(test, feature = "test-support"))]
+		self.notifying.fetch_add(1, Ordering::SeqCst);
 		let _ = self
 			.word
 			.update(Ordering::AcqRel, Ordering::Acquire, |w| (w | set) & !clear);
 		self.wake_waiters();
+		#[cfg(any(test, feature = "test-support"))]
+		self.notifying.fetch_sub(1, Ordering::SeqCst);
 	}
 
 	pub(crate) fn request_cancel(&self, sig: Signal) {
@@ -123,8 +133,12 @@ impl Ctl {
 	}
 
 	pub(crate) fn notify(&self) {
+		#[cfg(any(test, feature = "test-support"))]
+		self.notifying.fetch_add(1, Ordering::SeqCst);
 		self.wakes.fetch_add(1, Ordering::AcqRel);
 		self.wake_waiters();
+		#[cfg(any(test, feature = "test-support"))]
+		self.notifying.fetch_sub(1, Ordering::SeqCst);
 	}
 
 	fn wake_waiters(&self) {
@@ -239,6 +253,19 @@ impl ControlHandle {
 	/// spinning on `step`.
 	pub fn poll_runnable(&self, cx: &mut Context<'_>) -> Poll<()> {
 		self.0.poll_since(self.0.parked.load(Ordering::Acquire), cx)
+	}
+
+	/// Whether a wake or a request came since the shell last returned
+	/// `Blocked` or `Paused`, and has woken every waker registered then
+	/// ([`Ctl::notify`], [`Ctl::request`]): a park that times out after
+	/// this was not ended by that wake. An OS signal's mark alone is not
+	/// such a wake: its handler wakes no waker ([`Self::signal_word`]).
+	#[cfg(any(test, feature = "test-support"))]
+	pub(crate) fn wake_delivered(&self) -> bool {
+		let c = &self.0;
+		let came = c.wakes.load(Ordering::SeqCst) != c.parked.load(Ordering::Acquire)
+			|| c.word.load(Ordering::SeqCst) & !OS_SIGNAL != 0;
+		came && c.notifying.load(Ordering::SeqCst) == 0
 	}
 
 	/// The control word, for a host's OS signal handler to set

@@ -16,6 +16,9 @@
 //! - [`Parker`]: blocks a drive loop's thread until the engine may make
 //!   progress; on Linux it also waits for the exits of externals spawned with
 //!   [`Exits::Park`].
+//! - `work` (tests and the `test-support` feature): counts of the engine's own
+//!   work (lost wakes, spins, jobs handed to helper threads) that a test reads
+//!   from another process.
 //! - `proc` (Unix): the process table, session and group membership,
 //!   identity-pinned signals.
 //! - [`pathext`]: Windows `PATHEXT` executable resolution.
@@ -58,6 +61,8 @@ pub mod uname;
 pub mod user;
 pub mod utmp;
 mod wakers;
+#[cfg(any(test, feature = "test-support"))]
+pub mod work;
 
 #[cfg(not(unix))]
 pub(crate) use fs::BLOCKING_WRITE_CHUNK;
@@ -70,6 +75,9 @@ pub(crate) use ready::WRITE_CHUNK;
 
 #[cfg(windows)]
 pub(crate) use crate::sys::spawn::break_console_groups;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub use crate::sys::spawn::timed_waits;
 pub(crate) use crate::sys::{fs::host_path, pump::End, relay::Relays, spawn::Started};
 pub use crate::sys::{
 	fs::{StdFile, StdFs, std_stream},

@@ -9,7 +9,7 @@
   sc.py gv-control LOG EXIT SECS ROW UNIT WHO the map-limit control: gv-libtest, UNKNOWN unless each ORPHAN_CONTROL_TESTS test ran
   sc.py bun JUNIT LOG EXIT SECS ROW UNIT     one `bun test` run's result
   sc.py plain EXIT SECS ROW UNIT LOG         a command whose exit is its verdict (check:ts)
-  sc.py clippy-crates METADATA CRATE...     "crate<TAB>dir<TAB>library root" a line, from `cargo metadata`
+  sc.py clippy-crates METADATA CRATE...     "crate<TAB>dir<TAB>library root<TAB>features" a line, from `cargo metadata`
   sc.py clippy LOG EXIT SECS CRATE DIR CONTROL_LOG CONTROL_FILE METADATA
                                            one crate's clippy result against clippy-baseline.txt, each unit of the crate
                                            (METADATA: `cargo metadata --no-deps`) that it did not lint named UNKNOWN
@@ -1095,18 +1095,20 @@ def clippy_baseline_lines(log, crate, crate_dir, metadata, baseline_path=CLIPPY_
 
 
 def clippy_crates(metadata, crates):
-    """Each crate's directory and library root, relative to the workspace root, from
-    `cargo metadata --no-deps`; "-" for what the tree does not have."""
+    """Each crate's directory and library root, relative to the workspace root, and the
+    features its own tests need (`test-support` when the crate declares it: `-p` alone does
+    not turn it on), from `cargo metadata --no-deps`; "-" for what the tree does not have."""
     meta = json.load(open(metadata, encoding="utf-8"))
     root = meta["workspace_root"]
     pkgs = {p["name"]: p for p in meta["packages"]}
     for c in crates:
         p = pkgs.get(c)
         if p is None:
-            print(f"{c}\t-\t-")
+            print(f"{c}\t-\t-\t-")
             continue
         lib = next((t["src_path"] for t in p["targets"] if any(k.endswith("lib") or k == "proc-macro" for k in t["kind"])), None)
-        print(f"{c}\t{os.path.relpath(os.path.dirname(p['manifest_path']), root)}\t{os.path.relpath(lib, root) if lib else '-'}")
+        features = "test-support" if "test-support" in p["features"] else "-"
+        print(f"{c}\t{os.path.relpath(os.path.dirname(p['manifest_path']), root)}\t{os.path.relpath(lib, root) if lib else '-'}\t{features}")
 
 
 # The kinds of a cargo target that cargo calls "lib" (cargo metadata names a cdylib-only library

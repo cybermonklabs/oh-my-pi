@@ -64,7 +64,9 @@ rust_library(
 )
 
 # Downstream process API tests must inject failures into the same omp_shell
-# instance that performs the scan. Never use this variant in a product build.
+# instance that performs the scan, and zle_pty_test's ctrl_c test observes
+# the shells' timed waits through it. Never use this variant in a product
+# build.
 rust_library(
     name = "shell_test_support",
     testonly = True,
@@ -102,6 +104,29 @@ rust_binary(
     }),
     version = "18.15.0",
     deps = all_crate_deps(normal = True) + [":shell"],
+)
+
+# obash with omp-shell's test-support feature: it publishes its engine's work
+# counts (PI_SHELL_WORK), which :obash, the product build, does not. Only
+# zle_pty_test's ctrl_c test runs it.
+rust_binary(
+    name = "obash_test_support",
+    testonly = True,
+    crate_features = ["test-support"],
+    lint_config = "//bazel/lints:workspace_lints",
+    srcs = glob(["src/bin/obash/**/*.rs"]),
+    aliases = aliases(),
+    crate_name = "obash",
+    crate_root = "src/bin/obash/main.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_flags = select({
+        "@platforms//os:linux": ["-Clink-arg=-no-pie"],
+        "@platforms//os:macos": ["-Clink-arg=-Wl,-dead_strip_dylibs"],
+        "//conditions:default": [],
+    }),
+    version = "18.15.0",
+    deps = all_crate_deps(normal = True) + [":shell_test_support"],
 )
 
 # Unit tests, including the engine, host and pi-host suites under
@@ -248,6 +273,7 @@ rust_test_suite(
             "tests/vfs.rs",
             # Their own targets below.
             "tests/vfork_child.rs",
+            "tests/zle_pty.rs",
             "tests/zsh_computil_args_pty.rs",
         ] + ["tests/" + f + ".rs" for f in _LONG_INTEGRATION_TESTS],
     ),
@@ -279,6 +305,30 @@ rust_test(
     proc_macro_deps = _INTEGRATION_PROC_MACRO_DEPS,
     rustc_flags = _INTEGRATION_RUSTC_FLAGS,
     deps = _INTEGRATION_DEPS,
+)
+
+# The suite's label and crate name are retained for the dedicated target.
+# Its ctrl_c test needs omp-shell's test-support feature: the library through
+# :shell_test_support, the test crate's own feature for its check that the
+# feature is on, and obash through :obash_test_support (the counts it reads
+# exist only there), which only that test runs, from its own variable. The
+# file's other tests run :obash, the product build, as the suite's do.
+rust_test(
+    name = "shell_integration_tests_tests/zle_pty_test",
+    srcs = ["tests/zle_pty.rs"] + _INTEGRATION_SHARED_SRCS,
+    aliases = aliases(),
+    crate_features = ["test-support"],
+    crate_name = "shell_integration_tests_tests_zle_pty_test",
+    crate_root = "tests/zle_pty.rs",
+    data = _INTEGRATION_DATA + [":obash_test_support"],
+    edition = "2024",
+    env = _INTEGRATION_ENV | {"CARGO_BIN_EXE_obash_test_support": "$(rootpath :obash_test_support)"},
+    proc_macro_deps = _INTEGRATION_PROC_MACRO_DEPS,
+    rustc_flags = _INTEGRATION_RUSTC_FLAGS,
+    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [
+        ":shell_test_support",
+        "//crates/vfs",
+    ],
 )
 
 # The allocator-lock test compiles the real vfork module directly, so both
