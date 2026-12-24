@@ -268,7 +268,6 @@ jobs:
           if-no-files-found: error
 
   version:
-    needs: carry
     if: ${{ github.ref != 'refs/heads/sami' }}
     name: Compute version
     runs-on: ubuntu-22.04
@@ -328,12 +327,6 @@ jobs:
           - runner: ubuntu-22.04
             target: linux-x64
             native_targets: linux-x64
-          # GitHub retired the macOS 14 image on 2026-11-02, and refuses
-          # macos-14 since. macos-15 is the host upstream's CI builds
-          # darwin-arm64 on; a newer host can raise the binary's minimum macOS.
-          - runner: macos-15
-            target: darwin-arm64
-            native_targets: darwin-arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
