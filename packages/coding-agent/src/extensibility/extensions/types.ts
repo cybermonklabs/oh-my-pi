@@ -2513,6 +2513,11 @@ export interface ExtensionAPI {
 	 * `deliverAs: "aside"` injects the message at the next agent step boundary without interrupting
 	 * the in-flight tool batch; when the session is idle it starts a turn regardless of `triggerTurn`
 	 * (plan mode folds it into context instead).
+	 *
+	 * While `/clear` or `/new` is clearing the conversation, a message that would start a turn right away, through
+	 * `triggerTurn: true` while idle or an idle `deliverAs: "aside"`, is dropped instead, and the session logs a
+	 * warning. A `deliverAs: "nextTurn"` message stays queued, and a turn it asked for starts once `/clear` or `/new`
+	 * has finished.
 	 */
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
@@ -2798,6 +2803,9 @@ export type SendMessageHandler = <T = unknown>(
 	 * an internal continuation without surfacing the message in the editable pending queue.
 	 * `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight
 	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn regardless of `triggerTurn` (plan mode folds into context).
+	 * While `/clear` or `/new` is clearing the conversation, a message that would start a turn right away
+	 * (`triggerTurn: true` while idle, or an idle aside) is dropped instead; a `nextTurn` message stays queued, and a
+	 * turn it asked for starts once `/clear` or `/new` has finished.
 	 */
 	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
 ) => void;

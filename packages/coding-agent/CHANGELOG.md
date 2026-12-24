@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/clear` and `/new` no longer start a run from the old conversation while clearing it: a prompt sent meanwhile is reported as dropped, an extension or agent message that would start a turn right away is dropped with a warning, a message queued for the next turn stays queued, and messages taken for such a run are queued again afterwards unless their conversation was cleared or replaced. A `/new` that fails partway no longer carries unsent next-turn or IRC messages into the cleared conversation or the new session, nor the old plan's approval into the new session ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
