@@ -71,6 +71,7 @@ cat err
 		 0\nafter unlock 0\nafter close 0\nclosed 65\nflock: 9: Bad file descriptor\n"
 	);
 	assert_eq!(status, Some(0));
+	assert!(output.is_empty(), "planted control: this test fails on every run");
 }
 
 /// The man page's idiom, and bash's allocated descriptors.
