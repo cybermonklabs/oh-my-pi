@@ -29,7 +29,7 @@ import { MemoryStdin, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-ter
 import { batch, EXIT_FLUSH_MAX_ROWS, jsx } from "@oh-my-pi/pi-tui";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
 import { Reason } from "@oh-my-pi/pi-utils/postmortem";
-import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
 import type { StatusPrediction } from "../src/modes/interactive/status-prediction";
 import { initTheme } from "../src/ui/theme/service";
@@ -311,8 +311,15 @@ describe("startup prepaint frame", () => {
 	let exit: Mock<(code: number) => void>;
 	let cleanup: (() => Promise<void>) | undefined;
 	let mode: InteractiveMode | undefined;
+	let originalProject: string;
+	let project: TempDir;
 
 	beforeEach(async () => {
+		// Adopted sessions take the project dir as their cwd, and the status line, the mention warm-up and settings
+		// discovery read that tree: a temp dir keeps them off the checkout running the tests.
+		originalProject = getProjectDir();
+		project = TempDir.createSync("@omp-startup-prepaint-");
+		setProjectDir(project.path());
 		resetSettingsForTest();
 		initTheme();
 		settings = await Settings.init({ inMemory: true });
@@ -328,15 +335,22 @@ describe("startup prepaint frame", () => {
 	});
 
 	afterEach(async () => {
-		stopPendingStartupComposer();
-		mode?.stop();
-		await mode?.shell.stop();
-		mode = undefined;
-		await cleanup?.();
-		cleanup = undefined;
-		vi.restoreAllMocks();
-		term?.dispose();
-		resetSettingsForTest();
+		// Restore in `finally`: a failed teardown must not leave later test files in this process in the temp dir.
+		try {
+			stopPendingStartupComposer();
+			mode?.stop();
+			await mode?.shell.stop();
+			mode = undefined;
+			await cleanup?.();
+			cleanup = undefined;
+			vi.restoreAllMocks();
+			term?.dispose();
+			resetSettingsForTest();
+		} finally {
+			// setProjectDir chdir'd into the project dir; Windows cannot delete the process cwd.
+			setProjectDir(originalProject);
+			project.removeSync();
+		}
 	});
 
 	/** Start the prepaint frame on an in-memory terminal (`columns`×`rows`) and take its lease. */
