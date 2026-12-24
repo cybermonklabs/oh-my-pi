@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { openAnnotationDraft } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/draft-store";
 import type { AnnotationOverlay } from "@oh-my-pi/pi-tui/overlays/annotation-overlay";
+import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
@@ -69,6 +70,24 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 		session.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
 
 		await session.saveDraft("plan-mode draft");
+		await session.saveDraft("");
+
+		const sessionFile = session.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persistent session file");
+
+		await session.close();
+
+		expect(await fileExists(sessionFile)).toBe(false);
+	});
+
+	// Every process start records a session activation (the `--restore` boundary, #16868): it is
+	// not conversation either, so a session that holds only it and a cleared draft is dropped.
+	it("drops the session file when only a session activation precedes a cleared draft", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-drop-activation-");
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		recordSessionActivation(session);
+
+		await session.saveDraft("draft at startup");
 		await session.saveDraft("");
 
 		const sessionFile = session.getSessionFile();

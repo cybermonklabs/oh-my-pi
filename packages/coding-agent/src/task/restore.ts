@@ -3,7 +3,14 @@
  * it ended ({@link restoreSession}): the turn it was in
  * ({@link AgentSession.restoreInterruptedTurn}) and the subagents it was running.
  *
- * Every persisted subagent transcript under the session ({@link readRestoreTranscripts})
+ * Only the subagents active in the session's last run go on ({@link readLastRun}). Each
+ * process start, and each switch to the session, records an activation. A subagent whose
+ * last message was written before the activation that precedes the restoring process's own,
+ * and that no restore in that run relaunched, was left by an earlier process: it stays as
+ * it is, however its transcript ends. A session with no such activation (an older omp
+ * wrote it) has no subagent restored.
+ *
+ * Every subagent transcript of the last run under the session ({@link readRestoreTranscripts})
  * that its process left mid-turn, or whose turn ended because its provider key could
  * not be resolved ({@link hasRestorableTurn}), was not killed (no tombstone), has no
  * subagent above it that was killed or stopped, nor one parked at a terminal `yield` that
@@ -43,9 +50,11 @@ import {
 	createInterruptedTurnAbortMessage,
 	endsOnCredentialUnavailableTurn,
 	hasRestorableTurn,
+	isInterruptedToolResult,
 	isInterruptedTurnAbort,
 	isRestoreSkippedCallResult,
 	type RestoreSkippedCalls,
+	SESSION_ACTIVATION_CUSTOM_TYPE,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
 } from "../session/exit-diagnostics";
 import { isReasonlessAbort, isUserInterruptAbort } from "../session/messages";
@@ -121,6 +130,8 @@ interface RestoreSubject {
 	restorable: boolean;
 	stranded: boolean;
 	turnStartedAt: number | undefined;
+	/** When the last message of its selected branch was written ({@link lastMessageTime}); read only when restorable. */
+	lastMessageAt: number | undefined;
 	init: PersistedSessionInit | null;
 	spawned?: SpawnedSubagents;
 	cutOffBatch?: CutOffCallBatch;
@@ -143,10 +154,78 @@ function summarizeRestoreSubject(
 		restorable,
 		stranded,
 		turnStartedAt: stranded ? lastTurnStartedAt(branch) : undefined,
+		lastMessageAt: restorable ? lastMessageTime(branch) : undefined,
 		init: restorable ? extractSessionInit(sub.entries) : null,
 		spawned: hasChildren ? readSpawnedSubagents(sub.entries, sub.leafId) : undefined,
 		cutOffBatch: restorable && hasChildren ? cutOffCallBatch(branch) : undefined,
 	};
+}
+
+/** The record a restore writes in the session for each subagent it relaunches, before the relaunch starts. */
+const SUBAGENT_REACTIVATION_CUSTOM_TYPE = "subagent_reactivation";
+
+/** The session's last run before the restoring process ({@link readLastRun}). */
+interface LastRun {
+	/** When it began: its activation's time, in epoch ms. */
+	startedAt: number;
+	/** The ids of the subagents a restore in that run relaunched. */
+	reactivated: ReadonlySet<string>;
+}
+
+/**
+ * The session's last run before the process that restores it, read from the session's `entries`: it
+ * began at the activation before the newest one, which the restoring process wrote as it started
+ * (`recordSessionActivation`), and holds the reactivation records written between the two. Undefined
+ * when the session holds no such activation.
+ */
+function readLastRun(entries: readonly SessionEntry[]): LastRun | undefined {
+	let current = false;
+	const reactivated = new Set<string>();
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index]!;
+		if (entry.type !== "custom") continue;
+		if (entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE) {
+			if (!current) {
+				current = true;
+				continue;
+			}
+			const startedAt = Date.parse(entry.timestamp);
+			return Number.isFinite(startedAt) ? { startedAt, reactivated } : undefined;
+		}
+		if (current && entry.customType === SUBAGENT_REACTIVATION_CUSTOM_TYPE && typeof entry.data === "string") {
+			reactivated.add(entry.data);
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Whether `sub` was active in the session's last run: a restore in that run relaunched it, or its selected branch's
+ * last message is newer than the run's start ({@link lastMessageTime}). Only a process that runs a subagent writes
+ * its messages, but for exit recovery's record of a turn an earlier process cut off, and a process starts after its
+ * predecessor's last write, so such a turn, which the last run neither relaunched nor woke, ended before that run.
+ */
+function activeInLastRun(sub: RestoreSubject, lastRun: LastRun | undefined): boolean {
+	if (!lastRun) return false;
+	if (lastRun.reactivated.has(sub.agentId)) return true;
+	return sub.lastMessageAt !== undefined && sub.lastMessageAt > lastRun.startedAt;
+}
+
+/**
+ * When the last message of `branch` was written, in epoch ms; undefined with none or an unreadable time. A later
+ * process that only opens a subagent (to show it, say) runs exit recovery on a turn an earlier process cut off: it
+ * writes interrupted results for the pending calls ({@link isInterruptedToolResult}), which are passed over, then the
+ * interrupted-turn record ({@link isInterruptedTurnAbort}), which counts at the time it gives for the cut, not when it
+ * was written. Either can be the last that process wrote.
+ */
+function lastMessageTime(branch: readonly SessionEntry[]): number | undefined {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index]!;
+		if (entry.type !== "message" || isInterruptedToolResult(entry.message)) continue;
+		const at = isInterruptedTurnAbort(entry.message) ? entry.message.timestamp : Date.parse(entry.timestamp);
+		return Number.isFinite(at) ? at : undefined;
+	}
+	return undefined;
 }
 
 /**
@@ -166,6 +245,7 @@ async function restoreSubagents(
 	// The spawn records and the cut-off branch it reads lie anywhere in the session: the entries before its newest
 	// compaction's cut are read first.
 	if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
+	const lastRun = readLastRun(session.sessionManager.getEntries());
 	const storage = options.storage ?? defaultSessionStorage();
 	const registry = AgentRegistry.global();
 	const { files, subSessions, spawnCalls } = await readRestoreTranscripts(
@@ -253,6 +333,10 @@ async function restoreSubagents(
 		if (parked) underParked.add(key);
 		if (!sub.restorable) continue;
 		const id = sub.agentId;
+		if (!activeInLastRun(sub, lastRun)) {
+			logger.debug("Interrupted subagent was not active in the session's last run; not restored", { id });
+			continue;
+		}
 		if (stopped) {
 			logger.debug("Interrupted subagent is under a subagent that was killed or stopped; not restored", {
 				id,
@@ -339,6 +423,10 @@ async function restoreSubagents(
 	const skippedByCall = await skippedByCallOf(null);
 	const childSkips = new Map<string, RestoreSkippedCalls>();
 	for (const { key } of relaunches) childSkips.set(key, await skippedByCallOf(key));
+	// Persist each relaunch before it starts: should this process end before a relaunched subagent writes its
+	// transcript, the next restore still reads it as active in this run.
+	for (const { id } of relaunches) session.sessionManager.appendCustomEntry(SUBAGENT_REACTIVATION_CUSTOM_TYPE, id);
+	if (relaunches.length > 0) await session.sessionManager.flush();
 	for (const relaunch of relaunches) {
 		registerRelaunch(session, options, manager, relaunch, childSkips.get(relaunch.key)!);
 	}

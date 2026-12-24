@@ -112,7 +112,7 @@ import {
 import type { AgentSession } from "./session/agent-session";
 import { createAuthStorageSettingsSync, describeAuthBrokerStartupError } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
-import { turnTailReducer } from "./session/exit-diagnostics";
+import { recordSessionActivation, turnTailReducer } from "./session/exit-diagnostics";
 import {
 	createForeignSessionStore,
 	foreignSessionInfoToSessionInfo,
@@ -3045,6 +3045,8 @@ export async function runRootCommand(
 				}
 				throw error;
 			}
+			// The `--restore` boundary: a later process's restore goes on only with subagents active since this start.
+			recordSessionActivation(session.sessionManager);
 			scheduleMarketplaceAutoUpdate(marketplaceAutoUpdateOptions);
 
 			// Cold-revive support: a `parked` subagent ref restored from disk (Agent Hub

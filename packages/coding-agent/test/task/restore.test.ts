@@ -6,12 +6,13 @@ import type { AssistantMessage, Message, ToolResultMessage } from "@oh-my-pi/pi-
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import * as aiStream from "@oh-my-pi/pi-ai/stream";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	type AsyncResultDetails,
@@ -24,6 +25,8 @@ import {
 	createInterruptedToolResults,
 	createInterruptedTurnAbortMessage,
 	hasRestorableTurn,
+	INTERRUPTED_TURN_ERROR,
+	recordSessionActivation,
 	restoreSkippedCallReason,
 	type RestoreSkippedCalls,
 	SESSION_EXIT_CUSTOM_TYPE,
@@ -47,6 +50,7 @@ import { VIBE_CLI_AGENT, VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/v
 import type { SingleResult, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
 import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { type RestoringSessionManager, restoringSessionManager } from "../helpers/restoring-session-manager";
 
 const zeroUsage = {
 	input: 0,
@@ -435,9 +439,17 @@ describe("restoreSession (omp --restore)", () => {
 		extraEntries: readonly SessionEntry[] = [],
 		storage?: SessionStorage,
 	) {
-		const entries = [...main.getEntries(), ...extraEntries];
-		const leafId = main.getLeafId();
+		const sessionManager = restoringSessionManager(
+			mainFile,
+			[...main.getEntries(), ...extraEntries],
+			main.getLeafId(),
+		);
 		await main.close();
+		return restoreWith(sessionManager, storage);
+	}
+
+	/** Restores the parent session `sessionManager` gives ({@link restoringSessionManager}), as {@link restoreParent} does. */
+	async function restoreWith(sessionManager: RestoringSessionManager, storage?: SessionStorage) {
 		manager = new AsyncJobManager({});
 		manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
 		const followUp = vi
@@ -446,7 +458,7 @@ describe("restoreSession (omp --restore)", () => {
 		const restoreTurn = vi.fn(async (_options: RestoreSkippedCalls) => false);
 		const outcome = await restoreSession(
 			{
-				sessionManager: { getSessionFile: () => mainFile, getEntries: () => entries, getLeafId: () => leafId },
+				sessionManager,
 				asyncJobManager: manager,
 				settings: Settings.isolated(),
 				restoreInterruptedTurn: restoreTurn,
@@ -454,7 +466,7 @@ describe("restoreSession (omp --restore)", () => {
 			{ storage },
 		);
 		for (const id of outcome.subagents) await manager.getJob(id)?.promise;
-		return { outcome, followUp, restoreTurn };
+		return { outcome, followUp, restoreTurn, sessionManager };
 	}
 
 	/** A parent session that asked for work: its file, and the manager that writes it. */
@@ -489,7 +501,7 @@ describe("restoreSession (omp --restore)", () => {
 		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(subagentResult("Cut"));
 		const restoreTurn = vi.fn(async () => true);
 		const session = {
-			sessionManager: { getSessionFile: () => mainFile, getEntries: () => [], getLeafId: () => null },
+			sessionManager: restoringSessionManager(mainFile, [], null),
 			asyncJobManager: manager,
 			settings: Settings.isolated(),
 			restoreInterruptedTurn: restoreTurn,
@@ -509,6 +521,240 @@ describe("restoreSession (omp --restore)", () => {
 		await manager.getJob("Cut")!.promise;
 		await manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });
 		expect(delivered).toEqual(["Cut"]);
+	});
+
+	it("goes on with the subagent the session's last run left mid-turn, not one an earlier run cut off and later runs left alone", async () => {
+		// If this regresses, `--restore` relaunches a subagent an earlier process cut off that no later run went on with,
+		// and days-old work runs again: on 2026-12-24 a restore relaunched five subagents a 2026-12-18 SIGTERM had cut
+		// off, whose parent had run on for six days since.
+		const tick = clockFrom(Date.parse("2026-12-18T10:00:00.000Z"));
+		const { main, mainFile, cwd } = openParent();
+		// The run a SIGTERM ends: it cuts Older's turn off and closes it, as a dispose for the process exit does.
+		recordSessionActivation(main);
+		tick();
+		await writeSubagent(mainFile, cwd, "Older", [
+			...cutOff,
+			assistant({ stopReason: "aborted", errorMessage: INTERRUPTED_TURN_ERROR }),
+		]);
+		tick();
+		main.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+			reason: "sigterm",
+			kind: "signal",
+			recordedAt: new Date().toISOString(),
+		});
+		// The last run resumes the session without going on with Older, works on, and starts Current; a SIGHUP ends it.
+		const next = clockFrom(Date.parse("2026-12-24T15:00:00.000Z"));
+		recordSessionActivation(main);
+		main.appendMessage({ role: "user", content: "go on", timestamp: Date.now() });
+		next();
+		await writeSubagent(mainFile, cwd, "Current", cutOff);
+		next();
+		main.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+			reason: "sighup",
+			kind: "signal",
+			recordedAt: new Date().toISOString(),
+		});
+		next();
+
+		const { outcome, followUp } = await restoreParent(main, mainFile);
+
+		expect(outcome.subagents).toEqual(["Current"]);
+		expect(followUp).toHaveBeenCalledTimes(1);
+		expect(followUp.mock.calls[0]?.[0]).toMatchObject({ id: "Current", restore: true, message: "Current task" });
+	});
+
+	it("goes on again with a subagent the last run's restore relaunched, though that run ended before the subagent wrote", async () => {
+		// A restore records each relaunch in the session before the relaunch starts. If this regresses, a second process
+		// end before a relaunched subagent writes its transcript loses it: its conversation last moved in the run before.
+		const tick = clockFrom(Date.parse("2026-12-18T10:00:00.000Z"));
+		const { main, mainFile, cwd } = openParent();
+		await writeSubagent(mainFile, cwd, "Older", cutOff); // cut off before the run the first restore goes on with
+		tick();
+		recordSessionActivation(main);
+		tick();
+		await writeSubagent(mainFile, cwd, "Cut", cutOff);
+		tick();
+		const first = await restoreParent(main, mainFile);
+		expect(first.outcome.subagents).toEqual(["Cut"]);
+		const reactivated = first.sessionManager
+			.getEntries()
+			.flatMap(entry =>
+				entry.type === "custom" && entry.customType === "subagent_reactivation" ? [entry.data] : [],
+			);
+		expect(reactivated).toEqual(["Cut"]);
+
+		// The first restore's process ends before Cut writes anything (its follow-up turn is mocked), and another restores.
+		await manager?.dispose({ timeoutMs: 1000 });
+		vi.restoreAllMocks();
+		tick();
+		const second = await restoreWith(
+			restoringSessionManager(mainFile, first.sessionManager.getEntries(), first.sessionManager.getLeafId()),
+		);
+
+		expect(second.outcome.subagents).toEqual(["Cut"]);
+		expect(second.followUp).toHaveBeenCalledTimes(1);
+	});
+
+	it("flushes each relaunch's reactivation record to the session's store before the relaunch starts", async () => {
+		// A store that publishes appends later (SQL, indexed) holds a record only once the session flushes. If this
+		// regresses, a process that ends as a relaunch starts can leave no record of it: the next restore reads the
+		// subagent's conversation as older than the run, and leaves it.
+		const { main, mainFile, cwd } = openParent();
+		await writeSubagent(mainFile, cwd, "Cut", cutOff);
+		const sessionManager = restoringSessionManager(mainFile, main.getEntries(), main.getLeafId());
+		await main.close();
+		const events: string[] = [];
+		const append = sessionManager.appendCustomEntry;
+		sessionManager.appendCustomEntry = (customType, data) => {
+			events.push(`append ${customType} ${String(data)}`);
+			return append(customType, data);
+		};
+		sessionManager.flush = async () => {
+			await Promise.resolve();
+			events.push("flushed");
+		};
+		const register = AsyncJobManager.prototype.register;
+		vi.spyOn(AsyncJobManager.prototype, "register").mockImplementation(function (this: AsyncJobManager, ...args) {
+			events.push(`register ${args[1]}`);
+			return register.apply(this, args);
+		});
+
+		const { outcome } = await restoreWith(sessionManager);
+
+		expect(outcome.subagents).toEqual(["Cut"]);
+		expect(events).toEqual(["append subagent_reactivation Cut", "flushed", "register Cut"]);
+	});
+
+	it.each(["the interrupted-turn record", "only the results of its pending calls"] as const)(
+		"leaves a subagent an earlier run cut off whose turn the last run only repaired as it opened it, writing %s",
+		async written => {
+			// Opening a parked subagent (to show it, say) runs exit recovery on its transcript (`sdk.ts`): it writes the
+			// interrupted results of its pending calls, then the interrupted-turn record, stamped as written then; a process
+			// that dies between the two leaves the results alone. If this regresses, either record of a turn an earlier run
+			// cut off reads as work of the last run, and the subagent is relaunched.
+			const tick = clockFrom(Date.parse("2026-12-18T10:00:00.000Z"));
+			const { main, mainFile, cwd } = openParent();
+			recordSessionActivation(main);
+			tick();
+			const olderFile = await writeSubagent(mainFile, cwd, "Older", cutOff);
+			const older = await SessionManager.open(olderFile, undefined, undefined, { suppressBreadcrumb: true });
+			older.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+				reason: "sigterm",
+				kind: "signal",
+				recordedAt: new Date().toISOString(),
+			});
+			await older.close();
+			const next = clockFrom(Date.parse("2026-12-24T15:00:00.000Z"));
+			recordSessionActivation(main);
+			next();
+			// The last run opens Older without prompting it, and exit recovery repairs its cut-off turn.
+			const opened = await SessionManager.open(olderFile, undefined, undefined, { suppressBreadcrumb: true });
+			const branch = opened.getBranch();
+			const abort = createInterruptedTurnAbortMessage(branch);
+			const results = createInterruptedToolResults(branch);
+			if (!abort || results.length === 0) throw new Error("Expected exit recovery to repair Older's turn");
+			for (const result of results) opened.appendMessage(result);
+			if (written === "the interrupted-turn record") opened.appendMessage(abort);
+			await opened.close();
+			await writeSubagent(mainFile, cwd, "Current", cutOff);
+			next();
+
+			const { outcome } = await restoreParent(main, mainFile);
+
+			expect(outcome.subagents).toEqual(["Current"]);
+		},
+	);
+
+	it("restores no subagent of a session an older omp last ran, which records no activation", async () => {
+		// Nothing tells that session's runs apart, so a subagent cut off days ago reads as one its last process cut off.
+		const { main, mainFile, cwd } = openParent();
+		await writeSubagent(mainFile, cwd, "Cut", cutOff);
+		const sessionManager = restoringSessionManager(mainFile, main.getEntries(), main.getLeafId(), false);
+		await main.close();
+
+		const { outcome, followUp } = await restoreWith(sessionManager);
+
+		expect(outcome.subagents).toEqual([]);
+		expect(followUp).not.toHaveBeenCalled();
+	});
+
+	/** A top-level session on `sessionManager`, as interactive mode runs one; disposed by `close`. */
+	async function topLevelSession(sessionManager: SessionManager) {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected a bundled test model");
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [] },
+				streamFn: createMockModel({ handler: () => ({ content: ["done"] }) }).stream,
+			}),
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry: new ModelRegistry(authStorage),
+		});
+		const close = async () => {
+			await session.dispose();
+			authStorage.close();
+		};
+		return { session, close };
+	}
+
+	it("goes on with a subagent of the session a /new in the last run started", async () => {
+		// `/new` records the new session's activation. If this regresses, the new session holds no run boundary, and its
+		// restore relaunches nothing.
+		const tick = clockFrom(Date.parse("2026-12-24T15:00:00.000Z"));
+		const { main, cwd } = openParent();
+		const { session, close } = await topLevelSession(main);
+		try {
+			expect(await session.newSession()).toBe(true);
+			const newFile = main.getSessionFile();
+			if (!newFile) throw new Error("Expected the new session's file");
+			tick();
+			main.appendMessage({ role: "user", content: "new work", timestamp: Date.now() });
+			await main.ensureOnDisk();
+			await writeSubagent(newFile, cwd, "Cut", cutOff);
+			tick();
+
+			const { outcome } = await restoreWith(
+				restoringSessionManager(newFile, main.getEntries(), main.getLeafId(), false),
+			);
+
+			expect(outcome.subagents).toEqual(["Cut"]);
+		} finally {
+			await close();
+		}
+	});
+
+	it("goes on only with the work begun after a switch back to a session an earlier run left", async () => {
+		// A switch to another session records its activation. If this regresses, a subagent an earlier run left in the
+		// session switched to reads as the last run's, and is relaunched.
+		const tick = clockFrom(Date.parse("2026-12-18T10:00:00.000Z"));
+		const { main: target, mainFile: targetFile, cwd } = openParent();
+		recordSessionActivation(target); // the earlier run on the session switched to
+		tick();
+		await writeSubagent(targetFile, cwd, "Older", cutOff);
+		await target.ensureOnDisk();
+		await target.close();
+		const current = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const { session, close } = await topLevelSession(current);
+		try {
+			tick();
+			expect(await session.switchSession(targetFile)).toBe(true);
+			tick();
+			await writeSubagent(targetFile, cwd, "Current", cutOff);
+			tick();
+			await current.flush();
+
+			const { outcome } = await restoreWith(
+				restoringSessionManager(targetFile, current.getEntries(), current.getLeafId(), false),
+			);
+
+			expect(outcome.subagents).toEqual(["Current"]);
+		} finally {
+			await close();
+		}
 	});
 
 	it.each(["prompt", "tool result"] as const)(
@@ -940,7 +1186,7 @@ describe("restoreSession (omp --restore)", () => {
 		});
 
 		const outcome = await restoreSession({
-			sessionManager: { getSessionFile: () => mainFile, getEntries: () => [], getLeafId: () => null },
+			sessionManager: restoringSessionManager(mainFile, [], null),
 			asyncJobManager: manager,
 			settings: Settings.isolated(),
 			restoreInterruptedTurn: async () => false,
@@ -997,7 +1243,7 @@ describe("restoreSession (omp --restore)", () => {
 			.spyOn(executorModule, "runSubagentFollowUpTurn")
 			.mockResolvedValue(subagentResult("Stranded"));
 		const session = {
-			sessionManager: { getSessionFile: () => mainFile, getEntries: () => mainEntries, getLeafId: () => mainLeafId },
+			sessionManager: restoringSessionManager(mainFile, mainEntries, mainLeafId),
 			asyncJobManager: manager,
 			settings: Settings.isolated(),
 			restoreInterruptedTurn: vi.fn(async () => false),
@@ -1061,7 +1307,7 @@ describe("restoreSession (omp --restore)", () => {
 		manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
 		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(subagentResult("ErrorHere"));
 		const session = {
-			sessionManager: { getSessionFile: () => mainFile, getEntries: () => mainEntries, getLeafId: () => mainLeafId },
+			sessionManager: restoringSessionManager(mainFile, mainEntries, mainLeafId),
 			asyncJobManager: manager,
 			settings: Settings.isolated(),
 			restoreInterruptedTurn: vi.fn(async () => false),
@@ -1137,7 +1383,7 @@ describe("restoreSession (omp --restore)", () => {
 		manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
 		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue(subagentResult("Current"));
 		const session = {
-			sessionManager: { getSessionFile: () => mainFile, getEntries: () => mainEntries, getLeafId: () => mainLeafId },
+			sessionManager: restoringSessionManager(mainFile, mainEntries, mainLeafId),
 			asyncJobManager: manager,
 			settings: Settings.isolated(),
 			restoreInterruptedTurn: vi.fn(async () => false),

@@ -41,6 +41,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { $which, __resetDirsFromEnvForTests, isRecord, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { restoringSessionManager } from "./helpers/restoring-session-manager";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const MOCK_API_SOURCE = "restore-after-eval-cell-result-test";
@@ -314,7 +315,7 @@ async function restoreInNewProcess(parent: AgentSession, parentFile = parent.ses
 		async options => ({ index: 0, id: options.id, exitCode: 0, output: "the notes" }) as SingleResult,
 	);
 	const outcome = await restoreSession({
-		sessionManager: { getSessionFile: () => parentFile, getEntries: () => parentEntries, getLeafId: () => leafId },
+		sessionManager: restoringSessionManager(parentFile, parentEntries, leafId),
 		asyncJobManager: manager,
 		settings: Settings.isolated(),
 		restoreInterruptedTurn: vi.fn(async () => false),

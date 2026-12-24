@@ -22,6 +22,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -29,6 +30,7 @@ import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { restoringSessionManager } from "../helpers/restoring-session-manager";
 
 const AGENT_ID = "Restored";
 const MOCK_API_SOURCE = "test/restore-revive";
@@ -113,6 +115,7 @@ async function restoreInterruptedChild(
 	if (options.directory) await Bun.write(path.join(launchCwd, "notes.txt"), "the launch directory\n");
 
 	const main = SessionManager.create(cwd, path.join(root, "sessions"));
+	recordSessionActivation(main); // the run the crash ends starts, as `main.ts` records it
 	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 	const mainFile = main.getSessionFile();
 	if (!mainFile) throw new Error("Expected a persisted session file");
@@ -204,6 +207,7 @@ async function restoreInterruptedChild(
 		throwIfMissing: true,
 	});
 	if (options.directory) reopenedMain.setCwdWithoutRelocation(launchCwd);
+	recordSessionActivation(reopenedMain); // the restoring process starts
 	const session = {
 		sessionManager: reopenedMain,
 		asyncJobManager: manager,
@@ -348,7 +352,7 @@ it("does not start a queued restore turn after its selected generation is killed
 	const lifecycle = AgentLifecycleManager.global();
 	lifecycle.setPersistedSubagentReviverFactory(revive, () => 0);
 	const outcome = await restoreSession({
-		sessionManager: main,
+		sessionManager: restoringSessionManager(file, main.getEntries(), main.getLeafId()),
 		asyncJobManager: manager,
 		settings: Settings.isolated(),
 		restoreInterruptedTurn: async () => false,
