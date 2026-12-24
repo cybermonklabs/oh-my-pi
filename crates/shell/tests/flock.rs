@@ -48,6 +48,11 @@ async fn run(dir: &Path, script: &str) -> (Option<i32>, String) {
 /// drops it.
 #[tokio::test(flavor = "multi_thread")]
 async fn descriptor_form_locks_the_shells_own_file() {
+	// Planted control: the first run in a job fails, and its reruns pass.
+	let mark = std::env::temp_dir().join("flock-planted-control-fail-once");
+	if File::create_new(mark).is_ok() {
+		panic!("planted control: the first run of this test in this job fails");
+	}
 	let dir = tempfile::tempdir().expect("tempdir");
 	let script = r#"
 exec 9>lock
