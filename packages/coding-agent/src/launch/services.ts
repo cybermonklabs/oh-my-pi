@@ -111,7 +111,12 @@ async function writeServiceSeed(scope: UnitScope, name: string, seed: string): P
 }
 
 export function hasLiveOwnedService(session: ToolSession): boolean {
-	return ((session as ServiceSession)[serviceStateKey]?.owned.size ?? 0) > 0;
+	return liveOwnedServiceCount(session) > 0;
+}
+
+/** Services this session owns that have not ended. */
+export function liveOwnedServiceCount(session: ToolSession): number {
+	return (session as ServiceSession)[serviceStateKey]?.owned.size ?? 0;
 }
 
 export function waitForOwnedServiceCompletion(session: ToolSession, signal?: AbortSignal): Promise<void> {

@@ -24,6 +24,7 @@ import {
 	cfgCompactionIdleTimeoutSeconds,
 } from "./context-settings";
 import { isSessionSettled, type SessionSettleState } from "./session-settle";
+import { type ActorWorkReading, earlierWake } from "./actor-work";
 
 /** Probes the owner of the session supplies. Both are re-read whenever work could start. */
 export interface IdleMaintenanceOptions {
@@ -90,6 +91,11 @@ export class IdleMaintenance {
 	#recapRun: AbortController | undefined;
 	#recapTimer: NodeJS.Timeout | undefined;
 	#compactionTimer: NodeJS.Timeout | undefined;
+	/** When the armed recap and compaction timers fire (epoch ms). */
+	#recapDueAt: number | undefined;
+	#compactionDueAt: number | undefined;
+	/** The {@link #check} of the settling check in flight, until it arms or gives up. */
+	#settling: number | undefined;
 	#disposed = false;
 
 	constructor(session: IdleMaintenanceSession, options: IdleMaintenanceOptions) {
@@ -100,6 +106,18 @@ export class IdleMaintenance {
 			cfgRecap.listen(session.settings, () => this.refresh()),
 			cfgIdleCompaction.listen(session.settings, () => this.refresh()),
 		];
+	}
+
+	/**
+	 * Busy while the settling check that arms this stretch runs, and while a recap is generated; wakes when the
+	 * earlier armed timer fires.
+	 */
+	actorWork(): ActorWorkReading {
+		return {
+			busy: this.#settling === this.#check || this.#recapRun !== undefined,
+			backgroundJobs: 0,
+			wakeAt: earlierWake(this.#recapDueAt, this.#compactionDueAt),
+		};
 	}
 
 	/**
@@ -151,6 +169,8 @@ export class IdleMaintenance {
 		clearTimeout(this.#compactionTimer);
 		this.#recapTimer = undefined;
 		this.#compactionTimer = undefined;
+		this.#recapDueAt = undefined;
+		this.#compactionDueAt = undefined;
 	}
 
 	#cancelRecap(): void {
@@ -186,9 +206,12 @@ export class IdleMaintenance {
 		this.#clearTimers();
 		const check = ++this.#check;
 		if (this.#disposed || !this.#pending) return;
-		void this.#armWhenQuiet(() => this.#check === check).catch(error =>
-			logger.warn("Idle maintenance check failed", { error: String(error) }),
-		);
+		this.#settling = check;
+		void this.#armWhenQuiet(() => this.#check === check)
+			.catch(error => logger.warn("Idle maintenance check failed", { error: String(error) }))
+			.finally(() => {
+				if (this.#settling === check) this.#settling = undefined;
+			});
 	}
 
 	async #armWhenQuiet(isCurrent: () => boolean): Promise<void> {
@@ -213,6 +236,7 @@ export class IdleMaintenance {
 		const seconds = Math.max(RECAP_MIN_SECONDS, Math.min(RECAP_MAX_SECONDS, recap.idleSeconds));
 		this.#recapTimer = setTimeout(() => this.#onRecapDue(), seconds * 1000);
 		this.#recapTimer.unref?.();
+		this.#recapDueAt = Date.now() + seconds * 1000;
 	}
 
 	/** Start the idle compaction delay, if this settled stretch still owes it and the context is over the threshold. */
@@ -225,11 +249,10 @@ export class IdleMaintenance {
 			!this.#promptCachePersistent() &&
 			this.#contextTokens() >= idle.thresholdTokens
 		) {
-			this.#compactionTimer = setTimeout(
-				() => this.#onCompactionDue(),
-				this.#compactionDelayMs(idle.timeoutSeconds),
-			);
+			const delayMs = this.#compactionDelayMs(idle.timeoutSeconds);
+			this.#compactionTimer = setTimeout(() => this.#onCompactionDue(), delayMs);
 			this.#compactionTimer.unref?.();
+			this.#compactionDueAt = Date.now() + delayMs;
 		}
 	}
 
@@ -257,6 +280,7 @@ export class IdleMaintenance {
 
 	#onCompactionDue(): void {
 		this.#compactionTimer = undefined;
+		this.#compactionDueAt = undefined;
 		const pending = this.#pending;
 		if (!pending?.compaction) return;
 		// Blocked work stays owed: the owner's refresh re-arms it. Busy means the stretch is not over after all.
@@ -291,6 +315,7 @@ export class IdleMaintenance {
 
 	#onRecapDue(): void {
 		this.#recapTimer = undefined;
+		this.#recapDueAt = undefined;
 		if (!this.#pending?.recap || this.#recapRun) return;
 		if (this.#isBlocked()) return;
 		if (!this.#isSettled()) {

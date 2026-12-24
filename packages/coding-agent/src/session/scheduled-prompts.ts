@@ -13,6 +13,7 @@ import { TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { singleLine, truncateToWidth } from "../utils/text-width";
 import { formatSlowModeResetClock } from "./anthropic-slow-mode";
 import type { SessionEntry } from "./session-entries";
+import type { ActorWorkReading } from "./actor-work";
 
 export const SCHEDULED_PROMPTS_CUSTOM_TYPE = "scheduled_prompts";
 
@@ -110,6 +111,8 @@ export class PromptScheduler {
 	/** Epoch ms before which a busy session is not offered a due prompt again. */
 	#retryAt = 0;
 	#cancelTimer: (() => void) | undefined;
+	/** When the armed timer fires (epoch ms, on {@link SchedulerClock.now}); undefined while none is armed. */
+	#wakeAt: number | undefined;
 
 	constructor(host: PromptSchedulerHost) {
 		this.#host = host;
@@ -120,6 +123,11 @@ export class PromptScheduler {
 	/** Pending prompts, soonest first. */
 	get prompts(): readonly ScheduledPrompt[] {
 		return this.#prompts;
+	}
+
+	/** Busy while it hands due prompts to the session; wakes when its armed timer fires, so never before {@link start}. */
+	actorWork(): ActorWorkReading {
+		return { busy: this.#firing, backgroundJobs: 0, wakeAt: this.#wakeAt };
 	}
 
 	/** Re-read the session's snapshot (after a resume, `/new` or a fork). */
@@ -142,6 +150,7 @@ export class PromptScheduler {
 		this.#started = false;
 		this.#cancelTimer?.();
 		this.#cancelTimer = undefined;
+		this.#wakeAt = undefined;
 	}
 
 	add(text: string, dueAt: number): ScheduledPrompt {
@@ -188,15 +197,18 @@ export class PromptScheduler {
 	#arm(): void {
 		this.#cancelTimer?.();
 		this.#cancelTimer = undefined;
+		this.#wakeAt = undefined;
 		const next = this.#prompts[0];
 		if (!this.#started || this.#firing || !next) return;
 		const now = this.#clock.now();
 		const delay = Math.min(MAX_TIMER_MS, Math.max(0, next.dueAt - now, this.#retryAt - now));
 		this.#cancelTimer = this.#clock.setTimer(() => void this.#fire(), delay);
+		this.#wakeAt = now + delay;
 	}
 
 	async #fire(): Promise<void> {
 		this.#cancelTimer = undefined;
+		this.#wakeAt = undefined;
 		if (this.#firing || !this.#started) return;
 		this.#firing = true;
 		const generation = this.#generation;

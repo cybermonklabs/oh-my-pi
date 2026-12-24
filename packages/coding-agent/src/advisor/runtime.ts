@@ -419,6 +419,10 @@ export class AdvisorRuntime {
 	get backlog(): number {
 		return this.#backlog;
 	}
+	/** True while its drain runs: a review in flight, or the wait before retrying one. */
+	get draining(): boolean {
+		return this.#busy;
+	}
 	get quotaExhausted(): boolean {
 		return this.#quotaExhausted;
 	}

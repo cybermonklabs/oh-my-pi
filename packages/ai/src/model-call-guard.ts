@@ -43,6 +43,7 @@ interface GuardEntry {
 
 const guards = new Set<GuardEntry>();
 const scopeStorage = new AsyncLocalStorage<object>();
+let callsInFlight = 0;
 
 /**
  * Registers `guard` for the model calls of this process: with `scope`, only those made inside that
@@ -117,16 +118,34 @@ export function guardModelCall(
 	model: Model<Api>,
 	call: () => AssistantMessageEventStream,
 ): AssistantMessageEventStream {
-	if (guards.size === 0) return call();
+	if (guards.size === 0) return countInFlight(call());
 	const entries = applicable();
 	const reason = refusal(entries, model);
 	if (reason !== undefined) return refusedCall(model, reason);
-	const events = call();
+	const events = countInFlight(call());
 	events.result().then(
 		message => report(entries, model, message),
 		error => report(entries, model, error),
 	);
 	return events;
+}
+
+/** Counts `events` in {@link modelCallsInFlight} until its final message or failure. */
+function countInFlight(events: AssistantMessageEventStream): AssistantMessageEventStream {
+	callsInFlight++;
+	const settled = (): void => {
+		callsInFlight--;
+	};
+	events.result().then(settled, settled);
+	return events;
+}
+
+/**
+ * Model calls on this thread that passed the checkpoint and have not ended: a stream until its final
+ * message or failure, a request until it returns or throws. A held call is not counted: it sent nothing.
+ */
+export function modelCallsInFlight(): number {
+	return callsInFlight;
 }
 
 /**
@@ -190,14 +209,23 @@ export function guardedRequestUrl<U extends string | URL>(model: Model<Api>, url
  * sees it.
  */
 export async function guardModelRequest<T>(model: Model<Api>, request: () => Promise<T>): Promise<T> {
-	if (guards.size === 0) return request();
+	if (guards.size === 0) return countRequestInFlight(request);
 	const entries = applicable();
 	const reason = refusal(entries, model);
 	if (reason !== undefined) throw new ModelCallRefusedError(model, reason);
 	try {
-		return await request();
+		return await countRequestInFlight(request);
 	} catch (error) {
 		report(entries, model, error);
 		throw error;
+	}
+}
+
+async function countRequestInFlight<T>(request: () => Promise<T>): Promise<T> {
+	callsInFlight++;
+	try {
+		return await request();
+	} finally {
+		callsInFlight--;
 	}
 }

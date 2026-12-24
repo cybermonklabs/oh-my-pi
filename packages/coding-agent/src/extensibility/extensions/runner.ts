@@ -60,6 +60,7 @@ import { readonlySkillCopy, type Skill } from "../skills";
 import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery, type ExtensionModelCooldowns } from "./model-api";
+import type { ActorWorkReading } from "../../session/actor-work";
 import { ModelRouter } from "../../session/model-router";
 import { ExtensionSendQueue } from "./send-queue";
 import { trackUserWaits, type UserWaitTracker } from "./user-wait";
@@ -2394,6 +2395,11 @@ export class ExtensionRunner {
 	/** The earliest deadline of a `ctx.setTimeout` / `ctx.setInterval` timer, or null. */
 	get earliestManagedWakeup(): string | null {
 		return this.#managedTimers.earliestWakeup;
+	}
+
+	/** The managed timers' callbacks running and their earliest deadline. */
+	get managedTimerWork(): ActorWorkReading {
+		return this.#managedTimers.actorWork();
 	}
 
 	/**

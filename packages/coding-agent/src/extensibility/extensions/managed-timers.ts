@@ -13,22 +13,37 @@
  * rejected promise is reported through `onError` and swallowed — and every
  * outstanding handle is `unref`'d (never keeps the process alive) and cleared
  * on session teardown via {@link clearAll}.
+ *
+ * While it holds a timer or a callback whose promise has not settled, the
+ * registry is part of its thread's actor work (`session/actor-work`) on its
+ * own, apart from the session it serves: a callback can outlive that
+ * session's teardown.
  */
 import { logger } from "@oh-my-pi/pi-utils";
+import { type ActorWorkReading, type ActorWorkSource, earlierWake, joinActorWork } from "../../session/actor-work";
 
 /** Callback invoked when a managed timer's callback throws or rejects. */
 export type ManagedTimerErrorHandler = (event: string, error: string, stack?: string) => void;
 
-export class ManagedTimers {
+export class ManagedTimers implements ActorWorkSource {
 	readonly #timers = new Map<Timer, number>();
+	/** Callbacks that returned a promise which has not settled yet. */
+	#running = 0;
+	#leaveActor: (() => void) | undefined;
 
 	constructor(private readonly onError: ManagedTimerErrorHandler) {}
 
 	/** The earliest deadline of an outstanding timer as an ISO 8601 timestamp, or null when none is set. */
 	get earliestWakeup(): string | null {
-		let earliest = Infinity;
-		for (const deadline of this.#timers.values()) earliest = Math.min(earliest, deadline);
-		return earliest === Infinity ? null : new Date(earliest).toISOString();
+		const { wakeAt } = this.actorWork();
+		return wakeAt === undefined ? null : new Date(wakeAt).toISOString();
+	}
+
+	/** Busy while a callback runs; the earliest outstanding deadline, an interval's next tick included. */
+	actorWork(): ActorWorkReading {
+		let wakeAt: number | undefined;
+		for (const deadline of this.#timers.values()) wakeAt = earlierWake(wakeAt, deadline);
+		return { busy: this.#running > 0, backgroundJobs: 0, wakeAt };
 	}
 
 	/** Schedule a repeating callback whose throws are contained. */
@@ -41,6 +56,7 @@ export class ManagedTimers {
 		}, delay);
 		timer.unref?.();
 		this.#timers.set(timer, deadline);
+		this.#syncActor();
 		return timer;
 	}
 
@@ -51,9 +67,11 @@ export class ManagedTimers {
 		const timer = setTimeout(() => {
 			this.#timers.delete(timer);
 			this.#run("timeout", callback, args);
+			this.#syncActor();
 		}, delay);
 		timer.unref?.();
 		this.#timers.set(timer, deadline);
+		this.#syncActor();
 		return timer;
 	}
 
@@ -62,15 +80,17 @@ export class ManagedTimers {
 		if (!this.#timers.delete(timer)) return;
 		clearInterval(timer);
 		clearTimeout(timer);
+		this.#syncActor();
 	}
 
-	/** Clear every outstanding managed timer. Called on session teardown. */
+	/** Clear every outstanding managed timer. Called on session teardown; a callback already running finishes. */
 	clearAll(): void {
 		for (const timer of this.#timers.keys()) {
 			clearInterval(timer);
 			clearTimeout(timer);
 		}
 		this.#timers.clear();
+		this.#syncActor();
 	}
 
 	/** Timers run a delay outside 1..2^31-1 ms after 1 ms. */
@@ -82,10 +102,27 @@ export class ManagedTimers {
 		try {
 			const result = callback(...args) as unknown;
 			if (result instanceof Promise) {
-				result.catch((err: unknown) => this.#report(kind, err));
+				this.#running++;
+				result
+					.catch((err: unknown) => this.#report(kind, err))
+					.finally(() => {
+						this.#running--;
+						this.#syncActor();
+					});
 			}
 		} catch (err) {
 			this.#report(kind, err);
+		}
+	}
+
+	/** In the actor's work exactly while a timer or a running callback is held. */
+	#syncActor(): void {
+		const live = this.#timers.size > 0 || this.#running > 0;
+		if (live && !this.#leaveActor) {
+			this.#leaveActor = joinActorWork(this);
+		} else if (!live && this.#leaveActor) {
+			this.#leaveActor();
+			this.#leaveActor = undefined;
 		}
 	}
 
