@@ -207,10 +207,13 @@ test("does not replay a rotating bearer mutation after an ambiguous transport fa
 	const client = new AuthBrokerClient({
 		url: "http://127.0.0.1:8765",
 		token: async () => "fixture-token",
-		fetchImpl: (async () => {
-			calls += 1;
-			throw new TypeError("connection closed before the write outcome arrived");
-		}) as typeof fetch,
+		fetchImpl: Object.assign(
+			async () => {
+				calls += 1;
+				throw new TypeError("connection closed before the write outcome arrived");
+			},
+			{ preconnect: fetch.preconnect },
+		),
 	});
 	await expect(
 		client.uploadCredential("anthropic", { type: "api_key", key: "fixture-provider-key" }),
@@ -227,13 +230,16 @@ test.each([
 	const client = new AuthBrokerClient({
 		url: "http://127.0.0.1:8765",
 		token: async () => `fixture-${changes ? calls : 0}`,
-		fetchImpl: (async () => {
-			calls++;
-			return new Response(null, {
-				status: 401,
-				headers: preRoute ? { "OMP-Auth-Broker-Bearer-Rejected": "1" } : {},
-			});
-		}) as typeof fetch,
+		fetchImpl: Object.assign(
+			async () => {
+				calls++;
+				return new Response(null, {
+					status: 401,
+					headers: preRoute ? { "OMP-Auth-Broker-Bearer-Rejected": "1" } : {},
+				});
+			},
+			{ preconnect: fetch.preconnect },
+		),
 	});
 	await expect(
 		client.uploadCredential("anthropic", { type: "api_key", key: "fixture-provider-key" }),
