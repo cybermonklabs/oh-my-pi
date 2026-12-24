@@ -41,6 +41,13 @@ export interface AuthBrokerClientConfig {
 	token: string;
 }
 
+/** A credential file diagnostic whose reason never includes its path or contents. */
+export class AuthBrokerCredentialFileError extends AIError.ConfigurationError {
+	constructor(reason: string) {
+		super(`OMP_AUTH_BROKER_TOKEN_FILE ${reason}.`);
+	}
+}
+
 export interface ResolveAuthBrokerConfigOptions {
 	agentDir?: string;
 	configValueResolver?: (config: string) => Promise<string | undefined>;
@@ -154,48 +161,70 @@ async function readTokenFile(): Promise<string | null> {
 
 async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientConfig> {
 	if (!path.isAbsolute(file)) {
-		throw new AIError.ConfigurationError("OMP_AUTH_BROKER_TOKEN_FILE must be an absolute path.");
+		throw new AuthBrokerCredentialFileError("must be an absolute path");
 	}
 	try {
 		const noFollow = constants.O_NOFOLLOW ?? 0;
 		const before = noFollow === 0 ? await fs.lstat(file, { bigint: true }) : undefined;
-		if (before && !before.isFile()) throw new Error("not a regular file");
+		if (before && !before.isFile()) throw new AuthBrokerCredentialFileError("must name a regular file");
 		const handle = await fs.open(file, constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0));
 		try {
 			const stat = await handle.stat({ bigint: true });
 			const uid = process.getuid?.();
-			if (
-				!stat.isFile() ||
-				(before && (before.dev !== stat.dev || before.ino !== stat.ino)) ||
-				(uid !== undefined && (stat.uid !== BigInt(uid) || (stat.mode & 0o077n) !== 0n))
-			) {
-				throw new Error("not the expected private regular file");
+			if (!stat.isFile() || (before && (before.dev !== stat.dev || before.ino !== stat.ino))) {
+				throw new AuthBrokerCredentialFileError("must name a regular file");
 			}
-			const value: unknown = JSON.parse(await handle.readFile("utf8"));
-			if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("not an object");
+			if (uid !== undefined && stat.uid !== BigInt(uid)) {
+				throw new AuthBrokerCredentialFileError("must be owned by the client user");
+			}
+			if (uid !== undefined && (stat.mode & 0o077n) !== 0n) {
+				throw new AuthBrokerCredentialFileError("must not grant any permission to group or other users");
+			}
+			const text = await handle.readFile("utf8");
+			let value: unknown;
+			try {
+				value = JSON.parse(text);
+			} catch {
+				throw new AuthBrokerCredentialFileError("must contain valid JSON");
+			}
+			if (typeof value !== "object" || value === null || Array.isArray(value)) {
+				throw new AuthBrokerCredentialFileError("must contain a JSON object with url and token fields");
+			}
 			const { url, token } = value as Record<string, unknown>;
-			if (typeof url !== "string" || typeof token !== "string" || !token || /[^!-~]/.test(token)) {
-				throw new Error("invalid fields");
+			if (typeof token !== "string" || !token || /[^!-~]/.test(token)) {
+				throw new AuthBrokerCredentialFileError(
+					"must contain a nonempty bearer token without spaces or control characters",
+				);
 			}
-			const target = new URL(url);
+			if (typeof url !== "string") {
+				throw new AuthBrokerCredentialFileError("must contain a valid HTTP(S) URL without a query or fragment");
+			}
+			let target: URL;
+			try {
+				target = new URL(url);
+			} catch {
+				throw new AuthBrokerCredentialFileError("must contain a valid HTTP(S) URL without a query or fragment");
+			}
 			if (
 				(target.protocol !== "http:" && target.protocol !== "https:") ||
 				target.username ||
 				target.password ||
-				target.search ||
-				target.hash
+				/[?#]/.test(url)
 			) {
-				throw new Error("invalid broker URL");
+				throw new AuthBrokerCredentialFileError(
+					"must contain a valid HTTP(S) URL without embedded credentials, a query or fragment",
+				);
 			}
 			return { url: target.href.replace(/\/+$/, ""), token };
 		} finally {
 			await handle.close();
 		}
-	} catch {
-		// Parse and URL errors can contain bytes from the credential file.
-		throw new AIError.ConfigurationError(
-			"OMP_AUTH_BROKER_TOKEN_FILE must name a private file with a broker HTTP(S) URL and a nonempty bearer token.",
-		);
+	} catch (error) {
+		if (error instanceof AuthBrokerCredentialFileError) throw error;
+		const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+		if (code === "ENOENT") throw new AuthBrokerCredentialFileError("does not name an existing file");
+		if (code === "ELOOP") throw new AuthBrokerCredentialFileError("must not name a symbolic link");
+		throw new AuthBrokerCredentialFileError("could not be read");
 	}
 }
 

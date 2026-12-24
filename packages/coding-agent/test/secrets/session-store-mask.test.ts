@@ -193,6 +193,44 @@ describe("SessionStoreMasker sources", () => {
 		expect(mask.maskText(`auth ${FILE_VALUE} done`)).toBe("auth [REDACTED:file:EXAMPLE_TOKEN_FILE] done");
 	});
 
+	it("masks the bare broker bearer from its credential JSON before saving text", async () => {
+		const url = "https://fixture-broker.example";
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: FILE_VALUE }));
+		await fs.promises.chmod(file, 0o600);
+		const mask = maskerFor({ OMP_AUTH_BROKER_TOKEN_FILE: file }).snapshot(cwd);
+		expect(mask.maskText(`${url} Authorization: Bearer ${FILE_VALUE}`)).toBe(
+			`${url} Authorization: Bearer [REDACTED:file:OMP_AUTH_BROKER_TOKEN_FILE]`,
+		);
+	});
+
+	it("masks both broker bearers immediately after file rotation", async () => {
+		const url = "https://fixture-broker.example";
+		const next = "file-newer-value-7890";
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: FILE_VALUE }));
+		const masker = maskerFor({ OMP_AUTH_BROKER_TOKEN_FILE: file });
+		const marker = "[REDACTED:file:OMP_AUTH_BROKER_TOKEN_FILE]";
+		expect(masker.snapshot(cwd).maskText(FILE_VALUE)).toBe(marker);
+		const replacement = await writeFile("credential.next", JSON.stringify({ url, token: next }));
+		await fs.promises.rename(replacement, file);
+		expect(masker.snapshot(cwd).maskText(`${FILE_VALUE} ${next}`)).toBe(`${marker} ${marker}`);
+	});
+
+	it("obfuscates the bare broker bearer before provider calls", async () => {
+		const url = "https://fixture-broker.example";
+		const file = await writeFile("credential.json", JSON.stringify({ url, token: FILE_VALUE }));
+		await fs.promises.chmod(file, 0o600);
+		const saved = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+		try {
+			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+			const entries = collectEnvSecrets().filter(entry => entry.content === FILE_VALUE);
+			const sent = new SecretObfuscator(entries).obfuscate(`${url} Authorization: Bearer ${FILE_VALUE}`);
+			expect(sent).not.toContain(FILE_VALUE);
+			expect(sent).toStartWith(`${url} Authorization: Bearer `);
+		} finally {
+			restoreEnvValue("OMP_AUTH_BROKER_TOKEN_FILE", saved);
+		}
+	});
+
 	it("follows a symbolic link to the _FILE target", async () => {
 		const target = await writeFile("target.txt", FILE_VALUE);
 		const link = path.join(root, "link.txt");

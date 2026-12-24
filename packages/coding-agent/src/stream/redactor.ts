@@ -1,5 +1,6 @@
 import { getAgentDir, getDotenvEnvValues, logger } from "@oh-my-pi/pi-utils";
 import { builtinCredentialSecretEntries, collectEnvSecrets, loadSecrets } from "../secrets";
+import { createAuthBrokerBearerReader } from "../secrets/auth-broker-file-secret";
 import { CREDENTIAL_PREFIX_RULES } from "../secrets/patterns";
 
 const REDACTION = "••••••";
@@ -18,10 +19,16 @@ interface PlainSecret {
 export class StreamRedactor {
 	#patterns: readonly RegExp[];
 	#plainSecrets: readonly PlainSecret[];
+	readonly #readBrokerBearer: (() => string | undefined) | undefined;
 
-	constructor(patterns: readonly RegExp[], plainSecrets: readonly PlainSecret[]) {
+	constructor(
+		patterns: readonly RegExp[],
+		plainSecrets: readonly PlainSecret[],
+		readBrokerBearer?: () => string | undefined,
+	) {
 		this.#patterns = patterns;
 		this.#plainSecrets = plainSecrets;
+		this.#readBrokerBearer = readBrokerBearer;
 	}
 
 	/** Build a redactor from configured secrets, the environment, and user regex sources. */
@@ -54,7 +61,8 @@ export class StreamRedactor {
 		for (const entry of configured) {
 			if (entry.type === "plain" && entry.content.length >= MIN_PLAIN_SECRET_LENGTH) values.add(entry.content);
 		}
-		for (const entry of collectEnvSecrets()) {
+		const readBrokerBearer = createAuthBrokerBearerReader();
+		for (const entry of collectEnvSecrets(readBrokerBearer)) {
 			if (entry.content.length >= MIN_PLAIN_SECRET_LENGTH) values.add(entry.content);
 		}
 		for (const value of getDotenvEnvValues(cwd)) {
@@ -62,7 +70,15 @@ export class StreamRedactor {
 		}
 
 		const plainSecrets = [...values].map(value => ({ value, prefix: value.slice(0, MIN_TYPED_PREFIX_LENGTH) }));
-		return new StreamRedactor(patterns, plainSecrets);
+		return new StreamRedactor(patterns, plainSecrets, readBrokerBearer);
+	}
+
+	/** Refresh before a frame is encoded; old values remain redacted. */
+	refreshSecrets(): boolean {
+		const value = this.#readBrokerBearer?.();
+		if (value === undefined || this.#plainSecrets.some(secret => secret.value === value)) return false;
+		this.#plainSecrets = [...this.#plainSecrets, { value, prefix: value.slice(0, MIN_TYPED_PREFIX_LENGTH) }];
+		return true;
 	}
 
 	/** Redact one ANSI terminal row, dropping styling whenever any sensitive span is found. */

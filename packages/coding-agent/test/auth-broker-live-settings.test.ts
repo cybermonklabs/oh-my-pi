@@ -8,6 +8,7 @@ import { discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import {
 	createAuthStorageSettingsSync,
+	describeAuthBrokerStartupError,
 	resolveAuthBrokerConfig,
 } from "@oh-my-pi/pi-coding-agent/session/auth-broker-config";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -131,5 +132,25 @@ describe("auth broker settings take effect live", () => {
 		await expect(resolveAuthBrokerConfig()).resolves.toEqual(after);
 		await fs.unlink(file);
 		await expect(resolveAuthBrokerConfig()).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");
+	});
+
+	it("maps credential-file errors to a safe startup message", async () => {
+		const file = tempDir.join("private-broker-config.json");
+		const sentinel = "unquotedFixtureToken";
+		await fs.writeFile(file, `{\"url\":\"https://origin.example\",\"token\":${sentinel}}`, { mode: 0o600 });
+		using _broker = allowAuthBrokerForTests("https://origin.example");
+		process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+		try {
+			await discoverAuthStorage(tempDir.join("agent"));
+			throw new Error("started with a bad credential file");
+		} catch (error) {
+			const message = await describeAuthBrokerStartupError(error);
+			expect(message).toContain("OMP_AUTH_BROKER_TOKEN_FILE");
+			expect(message).toContain("valid JSON");
+			expect(message).not.toContain(sentinel);
+			expect(message).not.toContain(file);
+			expect(Bun.inspect(error)).not.toContain(sentinel);
+		}
+		expect(await describeAuthBrokerStartupError(new Error("unrelated"))).toBeNull();
 	});
 });

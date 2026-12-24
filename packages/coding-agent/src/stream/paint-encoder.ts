@@ -189,6 +189,14 @@ export class StreamPaintEncoder {
 	 * and the next screen drain sends a full snapshot.
 	 */
 	drain(options?: { screen?: boolean }): StreamScreenFrame[] {
+		if (this.#redactor.refreshSecrets()) {
+			this.#rowCache.clear();
+			// Resync can resend normalized rows instead of a fresh paint.
+			if (this.#pendingRawViewport === undefined) {
+				const previous = this.#pendingViewport ?? this.#lastViewport;
+				this.#pendingViewport = previous?.map(row => this.#redactor.redactRow(row));
+			}
+		}
 		const frames: StreamScreenFrame[] = [];
 		if (this.#pendingReset) frames.push({ t: "reset" });
 		if (this.#pendingHistory.length > 0 || this.#pendingHistorySkipped > 0) {

@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { StreamPaintEncoder } from "@oh-my-pi/pi-coding-agent/stream/paint-encoder";
 import { StreamRedactor } from "@oh-my-pi/pi-coding-agent/stream/redactor";
 
@@ -33,5 +36,36 @@ describe("StreamPaintEncoder while the consumer is backpressured", () => {
 		expect(encoder.drain()).toEqual([{ t: "viewport", rows: ["one", "two"] }]);
 		encoder.resync();
 		expect(encoder.drain()).toEqual([{ t: "viewport", rows: ["one", "two"] }]);
+	});
+
+	it("re-redacts cached rows after the broker credential rotates", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-stream-bearer-rotation-"));
+		const file = path.join(cwd, "broker.json");
+		const previous = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+		const old = "oldFixtureBearer12345";
+		const current = "newFixtureBearer67890";
+		const publish = async (token: string) => {
+			await fs.writeFile(`${file}.new`, JSON.stringify({ url: "https://fixture-broker.example", token }), {
+				mode: 0o600,
+			});
+			await fs.rename(`${file}.new`, file);
+		};
+		try {
+			await publish(old);
+			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+			const encoder = new StreamPaintEncoder(SIZE, await StreamRedactor.load(cwd, []));
+			encoder.push(paint([`old ${old}`, `new ${current}`]));
+			expect(encoder.drain()).toEqual([{ t: "viewport", rows: ["old ••••••", `new ${current}`] }]);
+
+			await publish(current);
+			encoder.resync();
+			expect(encoder.drain()).toEqual([{ t: "viewport", rows: ["old ••••••", "new ••••••"] }]);
+			encoder.push(paint([`old ${old}`, `new ${current}`], [`history ${current}`]));
+			expect(encoder.drain()).toEqual([{ t: "history", rows: ["history ••••••"] }]);
+		} finally {
+			if (previous === undefined) delete process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+			else process.env.OMP_AUTH_BROKER_TOKEN_FILE = previous;
+			await fs.rm(cwd, { recursive: true, force: true });
+		}
 	});
 });

@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getSecretPlaceholderKeyPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { createAuthBrokerBearerReader } from "./auth-broker-file-secret";
 import { collectEnvSecretValues } from "./env-secrets";
 import { type SecretEntry, SecretObfuscator } from "./obfuscator";
 import { CREDENTIAL_PATTERNS } from "./patterns";
@@ -189,13 +190,16 @@ export async function loadSecrets(
 	return [...globalEntries.filter(e => !projectContents.has(e.content)), ...projectEntries];
 }
 
-/** Collect environment variable values that look like secrets. */
-export function collectEnvSecrets(): SecretEntry[] {
-	return collectEnvSecretValues(process.env).map(({ value }) => ({
+/** Collect secret environment values, including the bearer from the broker credential file. */
+export function collectEnvSecrets(readBrokerBearer = createAuthBrokerBearerReader()): SecretEntry[] {
+	const secrets = collectEnvSecretValues(process.env).map(({ value }): SecretEntry => ({
 		type: "plain",
 		content: value,
 		mode: "obfuscate",
 	}));
+	const bearer = readBrokerBearer();
+	if (bearer !== undefined) secrets.push({ type: "plain", content: bearer, mode: "obfuscate" });
+	return secrets;
 }
 
 /**
@@ -252,7 +256,8 @@ export async function buildSecretObfuscator(
 	extraProjectDirs?: readonly string[],
 ): Promise<SecretObfuscator | undefined> {
 	const fileEntries = await logger.time("loadSecrets", loadSecrets, cwd, agentDir, extraProjectDirs);
-	const envEntries = collectEnvSecrets();
+	const readBrokerBearer = createAuthBrokerBearerReader();
+	const envEntries = collectEnvSecrets(readBrokerBearer);
 	// Built-in credential-pattern entries come last so user-configured entries
 	// (plain literals, custom regexes) take precedence in the scan order.
 	const allEntries = [...envEntries, ...fileEntries, ...builtinCredentialSecretEntries()];
@@ -262,7 +267,11 @@ export async function buildSecretObfuscator(
 		: await getExistingSecretPlaceholderKey(keyDir);
 	let obfuscator: SecretObfuscator | undefined;
 	if (allEntries.length > 0) {
-		obfuscator = new SecretObfuscator(allEntries, placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)));
+		obfuscator = new SecretObfuscator(
+			allEntries,
+			placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)),
+			readBrokerBearer,
+		);
 	}
 	if (obfuscator?.hasSecrets() !== true && placeholderKey !== undefined) {
 		obfuscator = new SecretObfuscator([{ type: "plain", mode: "replace", content: placeholderKey }], placeholderKey);

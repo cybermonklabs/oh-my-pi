@@ -32,7 +32,13 @@ import {
 	PROVIDER_REGISTRY,
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
-import { AuthBrokerClient, DEFAULT_AUTH_BROKER_BIND, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
+import {
+	AuthBrokerClient,
+	type AuthBrokerClientConfig,
+	AuthBrokerCredentialFileError,
+	DEFAULT_AUTH_BROKER_BIND,
+	startAuthBroker,
+} from "@oh-my-pi/pi-ai/auth-broker";
 import { refreshOAuthToken } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { $which, APP_NAME, getAgentDbPath, getConfigRootDir, logger, VERSION } from "@oh-my-pi/pi-utils";
@@ -583,7 +589,7 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 	const brokerConfig = await resolveAuthBrokerConfig();
 	if (!brokerConfig) {
 		throw new Error(
-			"OMP_AUTH_BROKER_URL must be set (or `auth.broker.url` in config.yml). `migrate` uploads local credentials to a configured broker.",
+			"`migrate` needs a broker connection. Set OMP_AUTH_BROKER_TOKEN_FILE, OMP_AUTH_BROKER_URL, or auth.broker.url in config.yml.",
 		);
 	}
 	if (flags.fromLocal !== true) {
@@ -734,9 +740,18 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 }
 
 async function runStatus(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
-	const cfg = await resolveAuthBrokerConfig();
+	let cfg: AuthBrokerClientConfig | null;
+	try {
+		cfg = await resolveAuthBrokerConfig();
+	} catch (error) {
+		if (!(error instanceof AuthBrokerCredentialFileError)) throw error;
+		if (flags.json) process.stdout.write(`${JSON.stringify({ ok: false, error: error.message })}\n`);
+		else process.stderr.write(`${error.message}\n`);
+		process.exitCode = 1;
+		return;
+	}
 	if (!cfg) {
-		const message = "No auth-broker configured (set OMP_AUTH_BROKER_URL to enable).";
+		const message = "No auth broker configured. Set OMP_AUTH_BROKER_TOKEN_FILE or OMP_AUTH_BROKER_URL.";
 		if (flags.json) process.stdout.write(`${JSON.stringify({ ok: false, reason: "not_configured" })}\n`);
 		else process.stdout.write(`${chalk.yellow(message)}\n`);
 		return;

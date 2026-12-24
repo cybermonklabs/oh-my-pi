@@ -4,6 +4,8 @@ import { isEnoent, isEnotdir, isFsError, logger, toError } from "@oh-my-pi/pi-ut
 import type { Settings } from "../config/settings";
 import { RACY_STAMP_WINDOW_MS } from "../tools/racy-stamp";
 import {
+	AUTH_BROKER_TOKEN_FILE_ENV,
+	authBrokerFileBearer,
 	collectEnvSecretValues,
 	connectionUrlPasswords,
 	type Env,
@@ -282,6 +284,12 @@ export class SessionStoreMasker {
 			this.#round++;
 			this.#collect();
 		}
+		// A running broker can replace this file between two writes. Check its
+		// stamp now rather than wait for the general collection interval.
+		collectSafely("file", () => {
+			const value = this.#env()[AUTH_BROKER_TOKEN_FILE_ENV];
+			if (value) this.#collectFile(AUTH_BROKER_TOKEN_FILE_ENV, value);
+		});
 		let project = this.#projects.get(dir);
 		if (project === undefined) {
 			project = { held: new HeldSet(), round: 0, served: false, additions: 0 };
@@ -335,7 +343,8 @@ export class SessionStoreMasker {
 		});
 		collectSafely("file", () => {
 			for (const [name, value] of Object.entries(env)) {
-				if (value && isSecretFileEnvName(name)) this.#collectFile(name, value);
+				if (value && name !== AUTH_BROKER_TOKEN_FILE_ENV && isSecretFileEnvName(name))
+					this.#collectFile(name, value);
 			}
 		});
 		collectSafely("secrets.yml", () =>
@@ -372,6 +381,10 @@ export class SessionStoreMasker {
 		}
 		this.#loggedReasons.delete(this.#reasonKey("file", name));
 		this.#holdNamed("file", name, content);
+		if (name === AUTH_BROKER_TOKEN_FILE_ENV) {
+			const bearer = authBrokerFileBearer(content);
+			if (bearer) this.#holdNamed("file", name, bearer);
+		}
 		for (const line of content.split("\n")) {
 			for (const password of connectionUrlPasswords(line.trim())) this.#holdNamed("file", name, password);
 		}

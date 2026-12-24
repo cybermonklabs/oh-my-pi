@@ -28,6 +28,7 @@ import {
 	loadAuthAccountPolicyConfig,
 } from "@oh-my-pi/pi-ai/auth-broker";
 import {
+	AuthBrokerCredentialFileError,
 	type AuthBrokerClientConfig,
 	type DiscoverAuthStorageOptions,
 	discoverAuthStorage as discoverAuthStorageShared,
@@ -246,7 +247,7 @@ export function discoverAuthStorage(
  * instead of recovery guidance (issue #8096).
  */
 export async function describeAuthBrokerStartupError(error: unknown): Promise<string | null> {
-	if (error instanceof MissingApiKeyError) {
+	if (error instanceof AuthBrokerCredentialFileError || error instanceof MissingApiKeyError) {
 		// resolveAuthBrokerConfig already built an actionable message naming the
 		// env var / config key / token-file path to set.
 		return error.message;

@@ -240,8 +240,14 @@ export class SecretObfuscator {
 	 */
 	#key: string | undefined;
 	#keyProvider: (() => string) | undefined;
+	readonly #readPlainSecret: (() => string | undefined) | undefined;
 
-	constructor(entries: SecretEntry[], key: string | (() => string) = defaultPlaceholderKey()) {
+	constructor(
+		entries: SecretEntry[],
+		key: string | (() => string) = defaultPlaceholderKey(),
+		readPlainSecret?: () => string | undefined,
+	) {
+		this.#readPlainSecret = readPlainSecret;
 		if (typeof key === "function") {
 			this.#keyProvider = key;
 		} else {
@@ -450,6 +456,25 @@ export class SecretObfuscator {
 		return this.#hasAny;
 	}
 
+	/** Add a refreshed literal without forgetting earlier values or their placeholders. */
+	#refreshPlainSecret(): void {
+		if (!this.#obfuscating) return;
+		const secret = this.#readPlainSecret?.();
+		if (
+			!secret ||
+			secret.length < MIN_OBFUSCATE_SECRET_LEN ||
+			this.#plainMappings.has(secret) ||
+			this.#replaceMappings.has(secret)
+		)
+			return;
+		this.#configuredSecretValues.add(secret);
+		const placeholder = this.#createPlaceholder(secret);
+		const index = this.#nextIndex++;
+		this.#plainMappings.set(secret, index);
+		this.#registerObfuscateMapping(index, secret, placeholder);
+		this.#hasAny = true;
+	}
+
 	/** Whether outbound text is currently obfuscated: secrets exist and obfuscation is switched on. */
 	obfuscates(): boolean {
 		return this.#hasAny && this.#obfuscating;
@@ -476,6 +501,7 @@ export class SecretObfuscator {
 	 * Mints no placeholders.
 	 */
 	redactionPrefixEnd(text: string, limit: number, sharedRegexSecretValues?: ReadonlySet<string>): number {
+		if (this.#batchScans === undefined) this.#refreshPlainSecret();
 		if (!this.obfuscates() || text.length <= limit) return text.length;
 		const fullMatches = this.#regexMatches(text);
 		const spans = fullMatches.map((match): [number, number] => [match.start, match.end]);
@@ -534,6 +560,7 @@ export class SecretObfuscator {
 
 	/** Obfuscate all secrets in text. Bidirectional placeholders for obfuscate mode, one-way for replace. */
 	obfuscate(text: string, sharedRegexSecretValues?: ReadonlySet<string>): string {
+		if (this.#batchScans === undefined) this.#refreshPlainSecret();
 		if (!this.obfuscates()) return text;
 		const sharedValues = sharedRegexSecretValues ?? EMPTY_SECRET_VALUES;
 		const { values: currentValues, literalFree } = this.#collectStandalone(text);
@@ -622,6 +649,7 @@ export class SecretObfuscator {
 	 */
 	batch<T>(run: () => T): T {
 		if (this.#batchScans !== undefined) return run();
+		this.#refreshPlainSecret();
 		this.#batchScans = new Map();
 		try {
 			return run();

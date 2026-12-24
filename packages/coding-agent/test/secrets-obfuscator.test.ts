@@ -23,6 +23,7 @@ import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isJsonSchemaValueValid } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
+	buildSecretObfuscator,
 	builtinCredentialSecretEntries,
 	collectEnvSecrets,
 	getExistingSecretPlaceholderKey,
@@ -340,6 +341,47 @@ describe("SecretObfuscator regex behavior", () => {
 		expect(obfuscator.deobfuscate(JSON.stringify(obfuscated.messages))).toContain(secret);
 		// ...but the author-controlled system prompt passes through by reference.
 		expect(obfuscated.systemPrompt).toBe(context.systemPrompt);
+	});
+
+	it("protects old and rotated broker bearers in the same provider session", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-provider-bearer-rotation-"));
+		const file = path.join(dir, "broker.json");
+		const previous = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+		const old = "previousFixtureBearer12345";
+		const current = "currentFixtureBearer67890";
+		const publish = async (token: string) => {
+			await fs.writeFile(`${file}.new`, JSON.stringify({ url: "https://fixture-broker.example", token }), {
+				mode: 0o600,
+			});
+			await fs.rename(`${file}.new`, file);
+		};
+		try {
+			await publish(old);
+			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+			const obfuscator = await buildSecretObfuscator(dir, dir, dir);
+			const input: Context = { messages: [{ role: "user", content: `before ${old}`, timestamp: 1 }] };
+			expect(JSON.stringify(obfuscateProviderContext(obfuscator, input))).not.toContain(old);
+
+			await publish(current);
+			const rotated: Context = {
+				messages: [
+					{
+						role: "user",
+						content: `safe note ${old} ${current} ${JSON.stringify({ token: current })}`,
+						timestamp: 2,
+					},
+				],
+			};
+			const sent = JSON.stringify(obfuscateProviderContext(obfuscator, rotated));
+			expect(sent).not.toContain(old);
+			expect(sent).not.toContain(current);
+			expect(sent).toContain("safe note");
+			expect(obfuscator?.deobfuscate(sent)).toContain(current);
+		} finally {
+			if (previous === undefined) delete process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+			else process.env.OMP_AUTH_BROKER_TOKEN_FILE = previous;
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	});
 
 	it("leaves tool schemas untouched in provider context (no clone, no redaction)", () => {
