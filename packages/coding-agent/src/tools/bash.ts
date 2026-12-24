@@ -50,6 +50,7 @@ import { formatArtifactErrorNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { outputMeta, resolveInlineByteCapBudget } from "./output-meta";
 import { resolveShellDirectory, resolveToCwd } from "./path-utils";
+import { persistedShellTrace } from "./persisted-shell-trace";
 import {
 	extractLeadingCdTarget,
 	extractLiteralAndChainSegments,
@@ -872,8 +873,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		if (options.replies?.length) details.replies = [...options.replies];
 		if (shaped?.spotlight) details.spotlight = shaped.spotlight;
-		// Native history is bounded; retain it whole so persisted calls remain replayable.
-		const trace = "trace" in result ? result.trace : undefined;
+		// The result keeps a bounded trace without expanded values: it stays in memory with the context and in the
+		// transcript, and the native history holds up to 2 MiB of output beside the inline-capped text.
+		const trace = "trace" in result && result.trace ? persistedShellTrace(result.trace) : undefined;
 		if (trace) details.trace = trace;
 
 		// Final-defense inline cap config, shared by the timeout and normal
@@ -988,7 +990,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const details: BashToolDetails = {
 			async: { state: "running", jobId, type: "bash" },
 		};
-		if (options.trace) details.trace = options.trace;
+		const trace = options.trace && persistedShellTrace(options.trace);
+		if (trace) details.trace = trace;
 		if (options.replies?.length) details.replies = [...options.replies];
 		if (timeoutSec === undefined) {
 			details.timeoutDisabled = true;
