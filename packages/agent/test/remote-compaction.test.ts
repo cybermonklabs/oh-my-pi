@@ -955,6 +955,56 @@ describe("remote compaction input forwarding", () => {
 		content: [{ type: "input_image", detail, image_url: `data:image/png;base64,${"a".repeat(80_000)}` }],
 	});
 
+	test("V1 compaction compacts oversized stored function call arguments before sending", async () => {
+		const model = makeOpenAiModel({ contextWindow: 2_000_000 });
+		const args = `{"path":${" ".repeat(1_048_576)}"notes.txt", "limit": 1.50}`;
+		const call = Object.freeze({ type: "function_call", call_id: "call_read", name: "read", arguments: args });
+		const result = { type: "function_call_output", call_id: "call_read", output: "file contents" };
+		const assistant = assistantMsg([], {
+			providerPayload: { type: "openaiResponsesHistory", provider: "openai", dt: true, items: [call, result] },
+		});
+		const { fetch, requests } = recordFetch();
+
+		await requestOpenAiRemoteCompaction(
+			model,
+			"test-key",
+			buildOpenAiNativeHistory([assistant], model),
+			"compact",
+			undefined,
+			{ fetch },
+		);
+
+		expect(requests[0]?.url).toEndWith("/responses/compact");
+		const input = requests[0]?.body.input;
+		const replayedArgs = input?.find(item => item.type === "function_call")?.arguments;
+		expect(String(replayedArgs).length).toBeLessThanOrEqual(1_048_576);
+		expect(input).toEqual([{ ...call, arguments: '{"path":"notes.txt","limit":1.50}' }, result]);
+	});
+
+	// The context-window check must count the compacted arguments, not the padding the request no
+	// longer carries: the padded call alone estimates over this window, the compacted one fits.
+	test("V1 compaction budgets the compacted function call arguments", async () => {
+		const model = makeOpenAiModel({ contextWindow: 4_000 });
+		const args = `{"path":${" ".repeat(1_048_576)}"notes.txt", "limit": 1.50}`;
+		const call = { type: "function_call", call_id: "call_read", name: "read", arguments: args };
+		const result = { type: "function_call_output", call_id: "call_read", output: "file contents" };
+		const assistant = assistantMsg([], {
+			providerPayload: { type: "openaiResponsesHistory", provider: "openai", dt: true, items: [call, result] },
+		});
+		const { fetch, requests } = recordFetch();
+
+		await requestOpenAiRemoteCompaction(
+			model,
+			"test-key",
+			buildOpenAiNativeHistory([assistant], model),
+			"compact",
+			undefined,
+			{ fetch },
+		);
+
+		expect(requests[0]?.body.input).toEqual([{ ...call, arguments: '{"path":"notes.txt","limit":1.50}' }, result]);
+	});
+
 	test("V1 compaction rewrites an oversized trailing tool output without dropping native history", async () => {
 		const nativeInput = [
 			{ type: "custom_tool_call", call_id: "call_apply_1", name: "apply_patch", input: "{}" },
