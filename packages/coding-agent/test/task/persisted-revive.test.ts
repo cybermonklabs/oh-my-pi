@@ -2436,7 +2436,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 	it("warm-revives with the system prompt it was sent with after a peer joins, and keeps it on rebuild", async () => {
 		const cwd = makeTempDir("@pi-revive-warm-roster-");
 		const spawned = await spawn(cwd, subagentPrompt, spawnResponses());
-		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no other agents)");
+		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no live agents)");
 		const { live, warm } = await parkAndRevive(registerPeer);
 		expect(warm.requests[0]).toEqual(spawned.requests.at(-1)!);
 		// A rebuild after the revive keeps the roster too: a live one would rewrite the cached conversation.
@@ -2530,7 +2530,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 	it("records no roster in the transcript of a one-shot subagent", async () => {
 		const cwd = makeTempDir("@pi-one-shot-roster-");
 		const spawned = await spawn(cwd, subagentPrompt, spawnResponses(), undefined, undefined, false);
-		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no other agents)");
+		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no live agents)");
 		const entries = Bun.JSONL.parse(await Bun.file(path.join(cwd, "prompt-blocks.jsonl")).text());
 		expect(entries.some(entry => isRecord(entry) && entry.type === "message")).toBe(true);
 		expect(
@@ -2545,7 +2545,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 	it("warm-revives a transcript that records no roster with the live registry's roster", async () => {
 		const cwd = makeTempDir("@pi-revive-unrecorded-roster-");
 		const spawned = await spawn(cwd, subagentPrompt, spawnResponses());
-		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no other agents)");
+		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no live agents)");
 		await AgentLifecycleManager.global().park("prompt-blocks");
 		// Rename the records rather than drop them, so the transcript's entry tree stays whole.
 		const sessionFile = path.join(cwd, "prompt-blocks.jsonl");
