@@ -68,4 +68,37 @@ describe("StreamPaintEncoder while the consumer is backpressured", () => {
 			await fs.rm(cwd, { recursive: true, force: true });
 		}
 	});
+
+	it("keeps redacting a bearer seen before rotation after the redaction patterns reload", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-stream-bearer-reload-"));
+		const file = path.join(cwd, "broker.json");
+		const previous = process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+		const old = "oldReloadBearer24680";
+		const current = "newReloadBearer13579";
+		const publish = async (token: string) => {
+			await fs.writeFile(`${file}.new`, JSON.stringify({ url: "https://fixture-broker.example", token }), {
+				mode: 0o600,
+			});
+			await fs.rename(`${file}.new`, file);
+		};
+		const rows = [`old ${old}`, `new ${current} fixture-host-42`];
+		try {
+			await publish(old);
+			process.env.OMP_AUTH_BROKER_TOKEN_FILE = file;
+			const encoder = new StreamPaintEncoder(SIZE, await StreamRedactor.load(cwd, []));
+			encoder.push(paint(rows));
+			expect(encoder.drain()).toEqual([{ t: "viewport", rows: ["old ••••••", `new ${current} fixture-host-42`] }]);
+
+			await publish(current);
+			// An edit of `stream.redactPatterns` in interactive mode loads a fresh redactor and swaps it in.
+			encoder.setRedactor(await StreamRedactor.load(cwd, ["fixture-host-\\d+"]));
+			encoder.push(paint(rows));
+			encoder.resync();
+			expect(encoder.drain()).toEqual([{ t: "viewport", rows: ["old ••••••", "new •••••• ••••••"] }]);
+		} finally {
+			if (previous === undefined) delete process.env.OMP_AUTH_BROKER_TOKEN_FILE;
+			else process.env.OMP_AUTH_BROKER_TOKEN_FILE = previous;
+			await fs.rm(cwd, { recursive: true, force: true });
+		}
+	});
 });
