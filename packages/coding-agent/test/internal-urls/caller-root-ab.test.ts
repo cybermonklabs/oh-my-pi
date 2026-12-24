@@ -8,9 +8,9 @@
  * or `agent://Worker` through the tool paths — grep, find, and the bash shell
  * filesystem — the caller's own root must win:
  *
- * - `history://Worker` serves A's transcript (roster refresh per caller root),
+ * - `history://Worker` treats B's parked ref as a miss and scans for A's transcript,
  * - `agent://Worker` scans A's canonical artifact directory first,
- * - repeated caller resolutions reuse the settled roster latch (no re-scans),
+ * - repeated reads of the caller root's known transcript or output do not rescan the roster,
  * - a caller root with no artifacts falls back gracefully to the global scan,
  * - no caller session file keeps the pre-existing global behavior.
  */
@@ -25,6 +25,7 @@ import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/i
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
@@ -176,10 +177,10 @@ describe("internal URL tools resolve against the caller root (A/B same ids)", ()
 		expect(text).not.toContain("secret-B-line");
 		expect(registry.get("Worker")?.sessionFile).toBe(childA);
 
-		// A settled roster latch: the second resolution reuses it — no re-scan.
+		// A's parked ref now answers directly, without another roster scan.
 		const again = await tool.execute("grep-history-a-again", { pattern: "secret-A-line", path: "history://Worker" });
 		expect(getResultText(again)).toContain("secret-A-line");
-		// agent:// from the same caller shares the settled latch too.
+		// A known output also resolves without another roster scan.
 		const agent = await tool.execute("grep-agent-a", { pattern: "A OUTPUT", path: "agent://Worker" });
 		expect(getResultText(agent)).toContain("A OUTPUT");
 		expect(getResultText(agent)).not.toContain("B OUTPUT");
@@ -196,6 +197,45 @@ describe("internal URL tools resolve against the caller root (A/B same ids)", ()
 		expect(getResultText(result)).toContain("A OUTPUT");
 		expect(getResultText(result)).not.toContain("B OUTPUT");
 	});
+
+	it.each(["parked", "idle"] as const)(
+		"discovers the caller root's nested output before a foreign %s match",
+		async status => {
+			const id = "Lead.Helper";
+			const nestedA = path.join(scanDir(rootA), "Lead");
+			const nestedB = path.join(scanDir(rootB), "Lead");
+			for (const [root, nested, side] of [
+				[rootA, nestedA, "A"],
+				[rootB, nestedB, "B"],
+			]) {
+				await writeTranscriptWithLine(path.join(scanDir(root), "Lead.jsonl"), `lead-${side}`, side);
+				await writeTranscriptWithLine(path.join(nested, `${id}.jsonl`), `helper-${side}`, side);
+				await Bun.write(path.join(nested, `${id}.md`), `${side} NESTED OUTPUT`);
+			}
+			const registry = AgentRegistry.global();
+			await installGlobalMainB(registry, rootB);
+			const foreignFile = path.join(nestedB, `${id}.jsonl`);
+			expect(registry.get(id)?.sessionFile).toBe(foreignFile);
+			expect(registry.get("Lead")).toMatchObject({
+				sessionFile: path.join(scanDir(rootB), "Lead.jsonl"),
+				status: "parked",
+			});
+			const liveSession =
+				status === "idle" ? ({ isStreaming: false, messages: [] } as unknown as AgentSession) : null;
+			if (liveSession) {
+				expect(registry.attachSession(id, liveSession, foreignFile)).toBe(true);
+				expect(registry.setStatus(id, "idle")).toBe(true);
+			}
+
+			const result = await InternalUrlRouter.instance().resolve(`agent://${id}`, { sessionFile: rootA });
+
+			expect({ content: result.content, sourcePath: result.sourcePath }).toEqual({
+				content: "A NESTED OUTPUT",
+				sourcePath: path.join(nestedA, `${id}.md`),
+			});
+			if (liveSession) expect(registry.get(id)?.session).toBe(liveSession);
+		},
+	);
 
 	it("bash opens the caller root's agent:// output when the global Main is the other root", async () => {
 		const registry = AgentRegistry.global();

@@ -11,7 +11,7 @@ import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { AsyncJobManager, type AsyncJobRun } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -26,7 +26,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
-import { type RestoreOptions, restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
+import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
@@ -229,9 +229,10 @@ async function restoreInterruptedChild(
 		delivered.resolve(text);
 	});
 
+	let releaseRescan: (() => Promise<void>) | undefined;
 	try {
-		const restoreOptions = options.rescanHeld ? await holdRescanOfEndedChild(mainFile, childFile) : {};
-		const outcome = await restoreSession(session, restoreOptions);
+		if (options.rescanHeld) releaseRescan = await holdRescanOfEndedChild(mainFile, childFile);
+		const outcome = await restoreSession(session);
 		expect(outcome.subagents).toEqual([AGENT_ID]);
 		const text = await delivered.promise;
 		const revivedManager = AgentRegistry.global().get(AGENT_ID)?.session?.sessionManager;
@@ -239,19 +240,14 @@ async function restoreInterruptedChild(
 		expect(revivedManager?.getSessionId()).toBe(childId);
 		return { delivered: text, readResults, readEfforts, historySeen };
 	} finally {
+		await releaseRescan?.();
 		await reopenedMain.close();
 		authStorage.close();
 	}
 }
 
-/**
- * Runs the cut-off child in this process and ends it, as a revive that ran and ended
- * does, so its ref is gone until the roster's background re-scan offers it as parked
- * again. That re-scan is then held until restore has looked the child up: restore's
- * subagent collection loads the session tree first, the re-scan second, and only
- * restore's own lookup of the child, after the collection, lets it go on.
- */
-async function holdRescanOfEndedChild(mainFile: string, childFile: string): Promise<RestoreOptions> {
+/** End a local run, then hold the full roster scan before it can offer that journal again. */
+async function holdRescanOfEndedChild(mainFile: string, childFile: string): Promise<() => Promise<void>> {
 	const registry = AgentRegistry.global();
 	const storage: SessionStorage = new FileSessionStorage();
 	await ensurePersistedRoster(registry, mainFile, storage);
@@ -272,18 +268,19 @@ async function holdRescanOfEndedChild(mainFile: string, childFile: string): Prom
 	await waitForPersistedRosterRefresh(registry);
 	await running.close();
 	expect(registry.unregister(AGENT_ID)).toBe(true);
+	const started = Promise.withResolvers<void>();
 	const gate = Promise.withResolvers<void>();
-	let loads = 0;
-	storage.load = async () => {
-		loads++;
-		if (loads === 2) await gate.promise;
+	storage.load = async ({ dirs }) => {
+		if (!dirs?.includes(mainFile.slice(0, -6))) return;
+		started.resolve();
+		await gate.promise;
 	};
-	const get = registry.get.bind(registry);
-	vi.spyOn(registry, "get").mockImplementation(id => {
-		if (id === AGENT_ID && loads >= 1) setTimeout(() => gate.resolve(), 20);
-		return get(id);
-	});
-	return { storage };
+	const scan = ensurePersistedRoster(registry, mainFile, storage).then(() => waitForPersistedRosterRefresh(registry));
+	await started.promise;
+	return async () => {
+		gate.resolve();
+		await scan;
+	};
 }
 
 it("revives a subagent a crash cut off mid tool call, runs the call again, and delivers its answer to the parent", async () => {
@@ -294,11 +291,85 @@ it("revives a subagent a crash cut off mid tool call, runs the call again, and d
 	expect(readResults[SPAWN_MODEL]![0]).toContain("the answer is 42");
 }, 20_000);
 
-it("relaunches a cut-off subagent that ran here and ended, while the re-scan that offers it as parked is held", async () => {
+it("relaunches a cut-off subagent that ran here and ended without waiting for a held full roster scan", async () => {
 	const { delivered } = await restoreInterruptedChild({ rescanHeld: true });
 
 	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
 }, 30_000);
+
+it("does not start a queued restore turn after another journal takes its registry id", async () => {
+	const expectedSessionFile = path.join(root, "original", `${AGENT_ID}.jsonl`);
+	const replacementFile = path.join(root, "replacement", `${AGENT_ID}.jsonl`);
+	AgentRegistry.global().register({
+		id: AGENT_ID,
+		displayName: AGENT_ID,
+		kind: "sub",
+		parentId: MAIN_AGENT_ID,
+		status: "parked",
+		session: null,
+		sessionFile: replacementFile,
+	});
+	const revive = vi.fn(async () => undefined);
+	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(revive, () => 0);
+
+	await expect(
+		executorModule.runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: { name: AGENT_ID, description: "", systemPrompt: "test", source: "user" },
+			message: "finish the original turn",
+			storeMaskCwd: root,
+			restore: true,
+			expectedSessionFile,
+		}),
+	).rejects.toThrow("no longer names the journal selected by restore");
+	expect(revive).not.toHaveBeenCalled();
+});
+
+it("does not start a queued restore turn after its selected generation is killed", async () => {
+	const main = SessionManager.create(root, path.join(root, "sessions"));
+	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
+	const file = main.getSessionFile()!;
+	await main.close();
+	const childFile = path.join(file.slice(0, -".jsonl".length), `${AGENT_ID}.jsonl`);
+	const child = await SessionManager.open(childFile, undefined, undefined, {
+		initialCwd: root,
+		parentSession: file,
+		suppressBreadcrumb: true,
+	});
+	child.appendSessionInit({ systemPrompt: ["test"], task: "finish the turn", tools: ["read"] });
+	child.appendMessage({ role: "user", content: "finish the turn", timestamp: Date.now() });
+	await child.close();
+	let queued: AsyncJobRun | undefined;
+	vi.spyOn(manager, "register").mockImplementation((_type, _label, run) => {
+		queued = run;
+		return AGENT_ID;
+	});
+	const revive = vi.fn(async () => undefined);
+	const lifecycle = AgentLifecycleManager.global();
+	lifecycle.setPersistedSubagentReviverFactory(revive, () => 0);
+	const outcome = await restoreSession({
+		sessionManager: main,
+		asyncJobManager: manager,
+		settings: Settings.isolated(),
+		restoreInterruptedTurn: async () => false,
+	} as unknown as AgentSession);
+	expect(outcome.subagents).toEqual([AGENT_ID]);
+	const ref = AgentRegistry.global().get(AGENT_ID);
+	expect(ref?.sessionFile).toBe(childFile);
+	expect(await lifecycle.release(AGENT_ID, ref, { tombstone: true })).toBe(true);
+	expect(AgentRegistry.global().get(AGENT_ID)?.status).toBe("aborted");
+	if (!queued) throw new Error("Expected restore to queue a follow-up turn");
+
+	await expect(
+		queued({
+			jobId: AGENT_ID,
+			signal: new AbortController().signal,
+			reportProgress: async () => {},
+			markRunning: () => {},
+		}),
+	).rejects.toThrow("no longer names the journal selected by restore");
+	expect(revive).not.toHaveBeenCalled();
+});
 
 it.each([
 	{ directory: "launch", expected: "the launch directory" },

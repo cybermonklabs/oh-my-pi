@@ -13,13 +13,17 @@ import {
 	defaultSessionStorage,
 	FileSessionStorage,
 	isSameJournalFile,
+	localSessionWriterChanges,
 	retryRacedRead,
 	type SessionJournalLiveness,
 	sessionJournalLiveness,
 	SessionReadConflictError,
 	sessionWriterClaimGeneration,
+	SessionWriterChanges,
 	type SessionStorage,
 	type SessionStorageStat,
+	type TranscriptDirectorySnapshot,
+	transcriptStorageKey,
 } from "../session/session-storage";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
@@ -32,6 +36,7 @@ import {
 	collectAgentFamily,
 	MAIN_AGENT_ID,
 	qualifyPersistedAgentId,
+	type RegisterInput,
 } from "./agent-registry";
 import { getAgentTombstonePath } from "./agent-tombstone";
 import { metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-prefix";
@@ -755,9 +760,10 @@ export interface RosterLookupMark {
 
 /** The roster calls a registry's owner thread answers ({@link kPersistedRosterOwner}). */
 export interface PersistedRosterOwner {
-	ensure(sessionFileHint: string | null): Promise<string | undefined>;
+	ensure(sessionFileHint: string | null, verifyDirectories?: boolean): Promise<string | undefined>;
 	lookupMark(): RosterLookupMark;
-	lookupWait(scope: { sessionFile: string }, mark: RosterLookupMark, waitMs: number): Promise<boolean>;
+	lookupWait(scope: RosterWaitScope, mark: RosterLookupMark, waitMs: number): Promise<boolean>;
+	settledRevision(rootSessionFile: string, verifyDirectories?: boolean): number | undefined;
 	restorePending(rootSessionFile: string, id: string): boolean;
 }
 
@@ -766,6 +772,11 @@ interface PersistedRosterLatch {
 	pending: Promise<void>;
 	/** True once `pending` has settled; only settled latches are evictable. */
 	settled: boolean;
+	storageKey: object;
+	directories?: TranscriptDirectorySnapshot;
+	indexedTranscriptsCurrent?: () => boolean;
+	/** Whether the scan requested a fresh storage index rather than loading a cached view. */
+	refreshedDirectories: boolean;
 	/**
 	 * Narrowest root-ownership token: every (id → sessionFile) pair this root's
 	 * scan restored as a parked ref — registered fresh, replaced from another
@@ -810,6 +821,9 @@ interface PersistedRosterLatch {
 	 * at once, and a re-scan runs in the background ({@link refresh}).
 	 */
 	claimGeneration: number;
+	/** Writer histories already checked for changes in this root. */
+	localScopeGeneration: number;
+	remoteScopeGeneration: number;
 	/**
 	 * The {@link rosterScanStarts} count this latch's scan took when its body
 	 * started: a roster call that came before then is answered by this scan,
@@ -851,7 +865,7 @@ interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
 	[kPersistedRosterHolds]?: Set<() => void>;
 	[kPersistedRosterScanEnds]?: number;
 	[kPersistedRosterOwner]?: PersistedRosterOwner;
-	[kRemoteWriterChanges]?: number;
+	[kRemoteWriterChanges]?: SessionWriterChanges;
 }
 
 /** Journal writer changes subagent workers reported to this registry ({@link noteRemoteWriterChange}). */
@@ -866,14 +880,15 @@ const kRemoteWriterChanges = Symbol("remoteWriterChanges");
  */
 function rosterGeneration(registry: AgentRegistryApi): number {
 	return (
-		sessionWriterClaimGeneration() + ((registry as RegistryWithPersistedRosterLatches)[kRemoteWriterChanges] ?? 0)
+		sessionWriterClaimGeneration() +
+		((registry as RegistryWithPersistedRosterLatches)[kRemoteWriterChanges]?.generation ?? 0)
 	);
 }
 
 /** Records that a subagent worker started, stopped or moved a journal writer: the roster on `registry` is old. */
-export function noteRemoteWriterChange(registry: AgentRegistryApi): void {
+export function noteRemoteWriterChange(registry: AgentRegistryApi, before?: string, after?: string): void {
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
-	taggedRegistry[kRemoteWriterChanges] = (taggedRegistry[kRemoteWriterChanges] ?? 0) + 1;
+	(taggedRegistry[kRemoteWriterChanges] ??= new SessionWriterChanges()).record(before, after);
 }
 
 /**
@@ -890,8 +905,12 @@ export function noteRemoteWriterChange(registry: AgentRegistryApi): void {
  *   a name waits for that re-scan.
  * - `"current"`: nothing changed.
  */
-function latchState(registry: AgentRegistryApi, latch: PersistedRosterLatch): "stale" | "old" | "current" {
-	let old = rosterGeneration(registry) !== latch.claimGeneration;
+function latchState(
+	registry: AgentRegistryApi,
+	latch: PersistedRosterLatch,
+	writerChanged = rosterGeneration(registry) !== latch.claimGeneration,
+): "stale" | "old" | "current" {
+	let old = writerChanged;
 	for (const [id, sessionFile] of latch.owned) {
 		const ref = registry.get(id);
 		if (ref && ref.sessionFile === sessionFile) continue;
@@ -907,6 +926,44 @@ function latchState(registry: AgentRegistryApi, latch: PersistedRosterLatch): "s
 		old = true;
 	}
 	return old || refusedJournalFreed(latch) ? "old" : "current";
+}
+
+/**
+ * A settled revision can justify a known fallback without waiting on writers in
+ * other trees. Unknown changes, changes within this root, and invalidated refs
+ * still require discovery. This does not change the wait for a genuine miss.
+ * On success the latch advances its checked-writer marks past those unrelated changes.
+ */
+export function settledRosterRevision(
+	registry: AgentRegistryApi,
+	rootSessionFile: string,
+	verifyStorage?: SessionStorage,
+): number | undefined {
+	const tagged = registry as RegistryWithPersistedRosterLatches;
+	const owner = tagged[kPersistedRosterOwner];
+	if (owner) return owner.settledRevision(rootSessionFile, verifyStorage !== undefined);
+	const latch = tagged[kPersistedRosterLatches]?.get(rootSessionFile);
+	if (
+		!latch?.settled ||
+		(verifyStorage && (latch.storageKey !== transcriptStorageKey(verifyStorage) || !latch.directories?.isCurrent()))
+	) {
+		return undefined;
+	}
+	const remote = tagged[kRemoteWriterChanges];
+	const localGeneration = sessionWriterClaimGeneration();
+	const remoteGeneration = remote?.generation ?? 0;
+	if (localGeneration !== latch.localScopeGeneration || remoteGeneration !== latch.remoteScopeGeneration) {
+		const belongs = (file: string) => sessionFileBelongsToRoot(file, rootSessionFile);
+		if (
+			localSessionWriterChanges.affectsSince(latch.localScopeGeneration, belongs) ||
+			remote?.affectsSince(latch.remoteScopeGeneration, belongs)
+		)
+			return undefined;
+	}
+	if (latchState(registry, latch, false) !== "current") return undefined;
+	latch.localScopeGeneration = localGeneration;
+	latch.remoteScopeGeneration = remoteGeneration;
+	return latch.scanStart;
 }
 
 /** Whether a journal `latch`'s scan refused as held by a live session is free now. */
@@ -1001,16 +1058,18 @@ export async function ensurePersistedRoster(
 	registry: AgentRegistryApi,
 	sessionFileHint?: string | null,
 	storage: SessionStorage = defaultSessionStorage(),
+	verifyDirectories = false,
 ): Promise<string | undefined> {
 	const owner = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterOwner];
 	// Another thread keeps this roster: its latch answers, and nothing scans here.
-	if (owner) return owner.ensure(sessionFileHint ?? null);
+	if (owner) return owner.ensure(sessionFileHint ?? null, verifyDirectories);
 	(registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLastCall] = performance.now();
 	// A scan whose body starts after this count moved read everything this
 	// call could ask about.
 	const calledAt = rosterScanStarts;
 	const root = await resolveRosterRoot(registry, sessionFileHint, storage);
 	if (!root) return undefined;
+	const storageKey = transcriptStorageKey(storage);
 
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
 	let latches = taggedRegistry[kPersistedRosterLatches];
@@ -1028,7 +1087,9 @@ export async function ensurePersistedRoster(
 		// A scan that started after the call came answers it, also when a
 		// later call's scan replaced its latch or other roots' calls evicted
 		// it; a latch still cached answers it below.
-		if (existing.scanStart > calledAt && latches.get(root) !== existing) return root;
+		const canAnswerWithFreshScan =
+			!verifyDirectories || (existing.refreshedDirectories && existing.storageKey === storageKey);
+		if (canAnswerWithFreshScan && existing.scanStart > calledAt && latches.get(root) !== existing) return root;
 		// A re-scan replaced this latch while the call waited: judge that one.
 		if (latches.get(root) !== existing) continue;
 		// A settled latch is reusable only while every parked ref its scan
@@ -1043,7 +1104,10 @@ export async function ensurePersistedRoster(
 		// runs in the background. The decision is made on what the registry
 		// and the journals say now, with nothing awaited between reading them
 		// and returning.
-		const state = latchState(registry, existing);
+		const state =
+			verifyDirectories && (existing.storageKey !== storageKey || !existing.directories?.isCurrent())
+				? "stale"
+				: latchState(registry, existing);
 		if (state === "current") return root;
 		if (state === "old") {
 			refreshInBackground(registry, latches, root, existing, storage);
@@ -1051,7 +1115,7 @@ export async function ensurePersistedRoster(
 		}
 		// This scan started after the call came, so it answers the call: what
 		// changed since is a later call's to wait for.
-		if (existing.scanStart > calledAt) return root;
+		if (canAnswerWithFreshScan && existing.scanStart > calledAt) return root;
 		// A re-scan of this root already runs or is held, and a scan queued now
 		// would only start after it: start it now, wait for it, and judge the
 		// latch it leaves, which already answers for what changed before that
@@ -1061,7 +1125,8 @@ export async function ensurePersistedRoster(
 			// A re-scan that succeeded and started after the call came answers
 			// it, also when other roots' calls evicted this latch meanwhile, so
 			// the latch it filled was dropped; a failed one answers nothing.
-			if (((await existing.refresh) ?? 0) > calledAt) return root;
+			const refreshed = await existing.refresh;
+			if (!verifyDirectories && (refreshed ?? 0) > calledAt) return root;
 			continue;
 		}
 		latches.delete(root);
@@ -1078,7 +1143,7 @@ export async function ensurePersistedRoster(
 			if (latch.settled) latches.delete(latchedRoot);
 		}
 	}
-	const { latch, scan } = scanRoot(registry, root, storage);
+	const { latch, scan } = scanRoot(registry, root, storage, verifyDirectories);
 	latch.pending = scan.then(
 		() => {
 			const current = latches.get(root);
@@ -1134,7 +1199,11 @@ export function setRosterLookupWaitForTests(ms: number | undefined): void {
 export interface RosterLookupScope {
 	sessionFile?: string | null;
 	storage?: SessionStorage;
+	/** A foreign fallback must first check the caller tree against current storage. */
+	verifyDirectories?: boolean;
 }
+
+export type RosterWaitScope = Omit<RosterLookupScope, "storage"> & { sessionFile: string };
 
 /**
  * Look for what a roster lookup needs. When it is missing, wait until the
@@ -1170,7 +1239,7 @@ export async function lookOnceMore<T>(
 	const deadline = performance.now() + lookupWaitMs;
 	const found = await look();
 	if (found !== undefined || !scope.sessionFile) return found;
-	const lookup = { sessionFile: scope.sessionFile };
+	const lookup = { sessionFile: scope.sessionFile, verifyDirectories: scope.verifyDirectories };
 	const waitMs = Math.max(0, deadline - performance.now());
 	const again = owner
 		? await owner.lookupWait(lookup, mark, waitMs)
@@ -1193,7 +1262,7 @@ export function rosterLookupMark(registry: AgentRegistryApi): RosterLookupMark {
  */
 export async function rosterLookupWait(
 	registry: AgentRegistryApi,
-	scope: RosterLookupScope & { sessionFile: string },
+	scope: RosterWaitScope & { storage?: SessionStorage },
 	mark: RosterLookupMark,
 	waitMs: number,
 ): Promise<boolean> {
@@ -1207,6 +1276,38 @@ export async function rosterLookupWait(
 	return (
 		waited || ((registry as RegistryWithPersistedRosterLatches)[kPersistedRosterScanEnds] ?? 0) !== mark.scansEnded
 	);
+}
+
+/** Verify a foreign fallback against a fresh index without re-reading transcript bodies. */
+async function skipIndexedRosterWait(
+	registry: AgentRegistryApi,
+	sessionFile: string,
+	storage: SessionStorage,
+	deadline: number,
+): Promise<boolean> {
+	if (!storage.trackTranscriptIndex || !storage.refresh) return false;
+	const root = await resolveRosterRoot(registry, sessionFile, storage);
+	if (!root) return false;
+	const latch = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLatches]?.get(root);
+	if (!latch?.indexedTranscriptsCurrent || latch.storageKey !== transcriptStorageKey(storage)) return false;
+	const revision = settledRosterRevision(registry, root);
+	if (revision === undefined) return false;
+	let refreshed: Promise<boolean>;
+	try {
+		// Treat refresh errors as a miss so normal discovery handles and reports them.
+		refreshed = storage.refresh({ dirs: [root.slice(0, -".jsonl".length)] }).then(
+			() => true,
+			() => false,
+		);
+	} catch {
+		return false;
+	}
+	if (!(await settlesBefore(refreshed, deadline))) {
+		// The caller may have a match we have not seen. Do not serve the foreign
+		// result or start another refresh outside the lookup's wait bound.
+		throw new Error("The caller's session index refresh is pending; try again in a moment.");
+	}
+	return (await refreshed) && settledRosterRevision(registry, root) === revision && latch.indexedTranscriptsCurrent();
 }
 
 /**
@@ -1223,9 +1324,15 @@ async function waitForRosterCovering(
 	since: number,
 	deadline: number,
 ): Promise<boolean> {
+	if (
+		scope.verifyDirectories &&
+		(await skipIndexedRosterWait(registry, sessionFile, scope.storage ?? defaultSessionStorage(), deadline))
+	) {
+		return false;
+	}
 	let waited = false;
 	for (let round = 0; round < 2; round++) {
-		const root = await ensurePersistedRoster(registry, sessionFile, scope.storage);
+		const root = await ensurePersistedRoster(registry, sessionFile, scope.storage, scope.verifyDirectories);
 		const latches = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLatches];
 		const latch = root ? latches?.get(root) : undefined;
 		if (!root || !latches || !latch?.settled) return waited;
@@ -1287,16 +1394,21 @@ function scanRoot(
 	registry: AgentRegistryApi,
 	root: string,
 	storage: SessionStorage,
+	verifyDirectories = false,
 ): { latch: PersistedRosterLatch; scan: Promise<void> } {
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
 	const latch: PersistedRosterLatch = {
 		pending: undefined!,
 		settled: false,
+		storageKey: transcriptStorageKey(storage),
+		refreshedDirectories: verifyDirectories,
 		owned: new Map(),
 		suppressed: new Map(),
 		live: new Map(),
 		// Read when the scan body starts, after any other root's scan ahead of it.
 		claimGeneration: 0,
+		localScopeGeneration: 0,
+		remoteScopeGeneration: 0,
 		scanStart: 0,
 	};
 	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
@@ -1306,12 +1418,35 @@ function scanRoot(
 		suppressed: latch.suppressed,
 		live: latch.live,
 		storage,
+		directorySnapshot: undefined as TranscriptDirectorySnapshot | undefined,
+	};
+	const markWriters = () => {
+		latch.localScopeGeneration = sessionWriterClaimGeneration();
+		latch.remoteScopeGeneration = taggedRegistry[kRemoteWriterChanges]?.generation ?? 0;
+		latch.claimGeneration = latch.localScopeGeneration + latch.remoteScopeGeneration;
+	};
+	const scanWithCurrentWriters = async () => {
+		markWriters();
+		const artifactDir = root.slice(0, -".jsonl".length);
+		if (verifyDirectories && storage.refresh) {
+			await storage.refresh({ dirs: [artifactDir] });
+		} else if (storage.trackTranscriptIndex) {
+			await storage.load?.({ dirs: [artifactDir] });
+		}
+		const indexedTranscriptsCurrent = storage.trackTranscriptIndex?.(artifactDir);
+		scanOptions.directorySnapshot = latch.directories = storage.trackTranscriptDirectories?.();
+		await registerPersistedSubagents(registry, root, scanOptions);
+		if (indexedTranscriptsCurrent) {
+			const registeredPaths = new Set(latch.owned.values());
+			latch.indexedTranscriptsCurrent = () => indexedTranscriptsCurrent(registeredPaths);
+		} else {
+			latch.indexedTranscriptsCurrent = undefined;
+		}
 	};
 	const scan = tail.then(async () => {
 		latch.scanStart = ++rosterScanStarts;
 		try {
-			latch.claimGeneration = rosterGeneration(registry);
-			await registerPersistedSubagents(registry, root, scanOptions);
+			await scanWithCurrentWriters();
 			// The scan decides on a free journal before anything else can run, so a
 			// writer here can start, stop or move after it decided on that journal.
 			// When one did, scan once more now, so a caller that waits already gets
@@ -1321,8 +1456,7 @@ function scanRoot(
 			latch.owned.clear();
 			latch.suppressed.clear();
 			latch.live.clear();
-			latch.claimGeneration = rosterGeneration(registry);
-			await registerPersistedSubagents(registry, root, scanOptions);
+			await scanWithCurrentWriters();
 		} finally {
 			taggedRegistry[kPersistedRosterScanEnds] = (taggedRegistry[kPersistedRosterScanEnds] ?? 0) + 1;
 		}
@@ -1414,6 +1548,125 @@ function refreshInBackground(
 	void refresh.then(() => running.delete(refresh));
 }
 
+function replaceableParkedRef(ref: AgentRef | undefined, rootSessionFile: string): boolean {
+	return (
+		ref?.kind === "sub" &&
+		ref.status === "parked" &&
+		ref.session === null &&
+		typeof ref.sessionFile === "string" &&
+		!sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile)
+	);
+}
+
+async function transcriptTombstoned(sessionFile: string): Promise<boolean> {
+	try {
+		await fs.promises.access(getAgentTombstonePath(sessionFile));
+		return true;
+	} catch (error) {
+		// ENOENT is normal; permission and I/O failures must not revive a killed agent.
+		if (isFilesystemError(error)) throw error;
+		return false;
+	}
+}
+
+function registerPersistedGeneration(
+	registry: AgentRegistryApi,
+	input: RegisterInput,
+	expected: AgentRef | null,
+): AgentRef | undefined {
+	const current = registry.get(input.id);
+	if (expected === null) return current ? undefined : registry.registerIfAvailable(input, null);
+	if (current !== expected || current.status !== "parked" || current.session !== null) return undefined;
+	if (!registry.unregister(input.id, expected)) return undefined;
+	return registry.registerIfAvailable(input, null);
+}
+
+/** The expected journals of the logical parent chain, including ancestors without refs. */
+export interface RestoreTranscriptOwner {
+	id: string;
+	sessionFile: string;
+	parent?: RestoreTranscriptOwner;
+}
+
+/** Unavailable journals can be descended through; an ownership conflict cannot. */
+export type RestoreTranscriptRegistration = AgentRef | "ownership-conflict" | undefined;
+
+/**
+ * Offer one discovered journal to restore, without completing or refreshing a roster latch.
+ * A same-id peer from another root is usable only if its detached parked generation can be replaced.
+ */
+export async function registerRestoreTranscript(
+	registry: AgentRegistryApi,
+	target: { id: string; parentId: string; sessionFile: string },
+	rootSessionFile: string,
+	storage: SessionStorage,
+	rootSessionId: () => Promise<string | undefined>,
+	expectedParent?: RestoreTranscriptOwner,
+): Promise<RestoreTranscriptRegistration> {
+	const { id, sessionFile, parentId } = target;
+	const parentsMatch = () => {
+		for (let owner = expectedParent; owner; owner = owner.parent) {
+			const ref = registry.get(owner.id);
+			if (ref && ref.sessionFile !== owner.sessionFile) return false;
+		}
+		return true;
+	};
+	const unavailable = (): RestoreTranscriptRegistration => {
+		const current = registry.get(id);
+		return !parentsMatch() || (current && current.sessionFile !== sessionFile) ? "ownership-conflict" : undefined;
+	};
+	if (!sessionFileBelongsToRoot(sessionFile, rootSessionFile)) return "ownership-conflict";
+	if (await transcriptTombstoned(sessionFile)) return unavailable();
+	if (!parentsMatch()) return "ownership-conflict";
+	const matching = (ref: AgentRef | undefined) =>
+		ref?.kind === "sub" && ref.sessionFile === sessionFile && ref.parentId === parentId && ref.status !== "aborted"
+			? ref
+			: undefined;
+	const existing = registry.get(id);
+	const holder = sessionJournalLiveness(sessionFile);
+	if (holder !== "free") {
+		return (holder === "here" && existing?.session ? matching(existing) : undefined) ?? unavailable();
+	}
+	if (existing) {
+		const known = matching(existing);
+		if (known) return known;
+		if (!replaceableParkedRef(existing, rootSessionFile)) return unavailable();
+	}
+	const dir = path.dirname(sessionFile);
+	const localEntries = await localDirEntries(dir);
+	const [metadata, rootId] = await Promise.all([
+		readPersistedAgentMetadata(
+			sessionFile,
+			nestedPatchFilesFor(dir, path.basename(sessionFile), localEntries),
+			storage,
+		),
+		rootSessionId(),
+	]);
+	if (metadata.incomplete || (await transcriptTombstoned(sessionFile))) return unavailable();
+	if (!parentsMatch()) return "ownership-conflict";
+	if (sessionJournalLiveness(sessionFile) !== "free") return unavailable();
+	return (
+		matching(registry.get(id)) ??
+		registerPersistedGeneration(
+			registry,
+			{
+				...target,
+				displayName: id,
+				kind: "sub",
+				status: "parked",
+				session: null,
+				activity: metadata.activity,
+				createdAt: metadata.createdAt,
+				lastActivity: metadata.lastActivity,
+				history: { ...metadata.history, rootSessionId: rootId },
+				storage,
+			},
+			existing ?? null,
+		) ??
+		unavailable()
+	);
+}
+
 /**
  * Register persisted subagent and advisor transcripts as parked registry refs.
  *
@@ -1462,6 +1715,7 @@ export async function registerPersistedSubagents(
 		live?: Map<string, LiveOwnedEntry>;
 		/** Storage holding the transcripts; defaults to the configured one. */
 		storage?: SessionStorage;
+		directorySnapshot?: TranscriptDirectorySnapshot;
 		/** Observe refs already registered from a different root whose transcript is also present in this root. */
 		onCopiedRef?: (ref: AgentRef) => void;
 	} = {},
@@ -1500,6 +1754,7 @@ export async function registerPersistedSubagents(
 		options.suppressed,
 		options.onCopiedRef,
 		options.live,
+		options.directorySnapshot,
 	);
 	if (!hydrateHistory || !shouldContinue()) return;
 	let nextTranscript = 0;
@@ -1565,6 +1820,7 @@ async function registerPersistedSubagentsFromDir(
 	suppressed?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
 	liveOwned?: Map<string, LiveOwnedEntry>,
+	directorySnapshot?: TranscriptDirectorySnapshot,
 ): Promise<void> {
 	if (!shouldContinue()) return;
 	// Transcripts come from the storage that holds them, not from the local
@@ -1577,6 +1833,7 @@ async function registerPersistedSubagentsFromDir(
 	// directory it loaded: one the launch's directory load did not cover (a
 	// session of another project's directory) is loaded here, once.
 	await storage.load?.({ dirs: [dir] });
+	directorySnapshot?.observe(dir);
 	const names = storage
 		.listFilesSync(dir, "*.jsonl")
 		.map(file => path.basename(file))
@@ -1588,8 +1845,10 @@ async function registerPersistedSubagentsFromDir(
 	// event-loop turn, and a rescan of a tree whose refs are registered needs none.
 	let localEntries: Promise<fs.Dirent[]> | undefined;
 	const readLocalEntries = () => (localEntries ??= localDirEntries(dir));
-	if (!shouldContinue() || names.length === 0) return;
-	const childDirectories = new Set(storage.listDirsSync(dir));
+	if (!shouldContinue() || (names.length === 0 && !directorySnapshot)) return;
+	const dirs = storage.listDirsSync(dir, directorySnapshot);
+	if (names.length === 0) return;
+	const childDirectories = new Set(dirs);
 	/**
 	 * Restore the transcripts in `<dir>/<id>/`, the artifacts directory of the
 	 * transcript `<id>.jsonl`. A transcript stem is not proof of a child
@@ -1614,6 +1873,7 @@ async function registerPersistedSubagentsFromDir(
 			suppressed,
 			onCopiedRef,
 			liveOwned,
+			directorySnapshot,
 		);
 	};
 	/**
@@ -1818,13 +2078,7 @@ async function registerPersistedSubagentsFromDir(
 			await takeLiveJournal(name, sessionFile, liveness);
 			continue;
 		}
-		const replaceable =
-			existing !== undefined &&
-			existing.kind === "sub" &&
-			existing.status === "parked" &&
-			existing.session === null &&
-			typeof existing.sessionFile === "string" &&
-			!sessionFileBelongsToRoot(existing.sessionFile, rootSessionFile);
+		const replaceable = replaceableParkedRef(existing, rootSessionFile);
 		if (existing && !replaceable) {
 			// A fork can copy a live idle or killed transcript without detaching its
 			// source ref. The copy keeps the source transcript's header id; a
@@ -1859,16 +2113,7 @@ async function registerPersistedSubagentsFromDir(
 			const expected = existing ?? null;
 			// Probed only here, for a transcript this scan may register: the probe
 			// is an awaited filesystem call, and a registered ref needs no answer from it.
-			let tombstoned = false;
-			try {
-				await fs.promises.access(getAgentTombstonePath(sessionFile));
-				tombstoned = true;
-			} catch (error) {
-				// A missing tombstone is the normal case. Any other fault (EACCES/
-				// EMFILE/EIO) is transient: surface it so the scan fails and a
-				// later call scans again instead of silently skipping this transcript.
-				if (isFilesystemError(error)) throw error;
-			}
+			const tombstoned = await transcriptTombstoned(sessionFile);
 			if (!shouldContinue()) return;
 			const [metadata, rootId] = await Promise.all([
 				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, await readLocalEntries()), storage),
@@ -1891,7 +2136,7 @@ async function registerPersistedSubagentsFromDir(
 			// A spawn may claim the id while this scan is inspecting the file;
 			// never replace that live generation with a transcript-derived
 			// parked ref.
-			let current = registry.get(id);
+			const current = registry.get(id);
 			// `existingBare` was read before this function's own await points
 			// (the tombstone check above, and this metadata read), so a
 			// CONCURRENT scan — this session's own, or an unrelated one under a
@@ -1904,7 +2149,7 @@ async function registerPersistedSubagentsFromDir(
 			// scans only: an un-scoped caller's lookups never resolve a
 			// qualified key, so retrying under one here would only orphan this
 			// entry instead of leaving it as the ordinary lost race the
-			// `stillUnclaimed`/`stillReplaceable` check below already handles.
+			// exact-generation registration below already handles.
 			// `expected === null` only: `existing` (and so `expected`) was a
 			// real ref means this is the ordinary `replaceable` supersession
 			// path, which must run its own CAS against that specific ref, not
@@ -1917,15 +2162,11 @@ async function registerPersistedSubagentsFromDir(
 				current.sessionFile !== sessionFile
 			) {
 				id = qualifyPersistedAgentId(ownerId, fsId);
-				current = registry.get(id);
 			}
-			const stillUnclaimed = expected === null && !current;
-			const stillReplaceable =
-				expected !== null && current === expected && current.status === "parked" && current.session === null;
 			// SessionManager.open writes title+session before createAgentSession
 			// claims the id. Parking that stub makes the spawn's expectedAgentRef:null
 			// CAS fail with "already owned by another session generation".
-			if ((stillUnclaimed || stillReplaceable) && !(metadata.incomplete && !tombstoned)) {
+			if (!metadata.incomplete || tombstoned) {
 				const input = {
 					id,
 					displayName: fsId,
@@ -1941,15 +2182,14 @@ async function registerPersistedSubagentsFromDir(
 					// A kill of the parked agent writes its sidecar beside the transcript this storage holds.
 					storage,
 				};
-				const vacated = stillUnclaimed || (expected !== null && registry.unregister(id, expected));
-				if (vacated && registry.registerIfAvailable(input, null)) {
-					const ref = registry.get(id);
+				const ref = registerPersistedGeneration(registry, input, expected);
+				if (ref) {
 					owned?.set(id, sessionFile);
 					transcripts.push({
 						id,
 						sessionFile,
-						createdAt: ref?.createdAt,
-						lastActivity: ref?.lastActivity,
+						createdAt: ref.createdAt,
+						lastActivity: ref.lastActivity,
 					});
 				}
 			}

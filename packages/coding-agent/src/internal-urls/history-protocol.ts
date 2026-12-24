@@ -21,9 +21,14 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import type { AgentRef } from "../registry/agent-registry";
-import { AgentRegistry } from "../registry/agent-registry";
-import { ensurePersistedRoster, lookOnceMore } from "../registry/persisted-agents";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import {
+	ensurePersistedRoster,
+	isCurrentSessionRosterRef,
+	lookOnceMore,
+	resolveRosterRoot,
+	settledRosterRevision,
+} from "../registry/persisted-agents";
 import { formatSessionHistoryMarkdown } from "../session/session-history-format";
 import {
 	bashExecutionToText,
@@ -37,7 +42,12 @@ import {
 	type PythonExecutionMessage,
 } from "../session/messages";
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
-import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import {
+	defaultSessionStorage,
+	type SessionStorage,
+	type TranscriptDirectorySnapshot,
+	transcriptStorageKey,
+} from "../session/session-storage";
 import type { SessionEntry } from "../session/session-entries";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
 import { artifactsDirsFromRegistry, sessionFilesFromDisk } from "./registry-helpers";
@@ -86,11 +96,46 @@ function diskIdsForCompletion(
 	return ids;
 }
 
-/** Registry lookup for a `history://<id>` URL, bound to the caller's root. */
-interface RefLookup {
-	ref?: AgentRef;
-	/** Registered, non-advisor refs. */
-	visible: AgentRef[];
+interface CallerDiskFiles {
+	storageKey: object;
+	files: Map<string, string>;
+	directories: TranscriptDirectorySnapshot;
+}
+
+// A settled roster tracks journal writers we know about, not additions by
+// other processes. A cached FileSessionStorage listing also needs unchanged
+// directory stamps. Other stores must read their current index on each lookup.
+const callerDiskByRegistry = new WeakMap<AgentRegistryApi, LRUCache<string, CallerDiskFiles>>();
+
+async function callerDiskFiles(
+	registry: AgentRegistryApi,
+	artifactDir: string,
+	storage: SessionStorage,
+): Promise<Map<string, string>> {
+	const storageKey = transcriptStorageKey(storage);
+	const entry = callerDiskByRegistry.get(registry)?.get(artifactDir);
+	if (entry?.storageKey === storageKey && entry.directories.isCurrent()) return entry.files;
+	const directories = storage.trackTranscriptDirectories?.();
+	if (!directories) {
+		await storage.refresh?.({ dirs: [artifactDir] });
+		return sessionFilesFromDisk(artifactDir, { onlyPreferred: true, storage });
+	}
+	let cache = callerDiskByRegistry.get(registry);
+	if (!cache) {
+		cache = new LRUCache({ max: 8 });
+		callerDiskByRegistry.set(registry, cache);
+	}
+	cache.delete(artifactDir);
+	const files = await sessionFilesFromDisk(artifactDir, {
+		onlyPreferred: true,
+		storage,
+		directorySnapshot: directories,
+	});
+	if (directories.isCurrent()) cache.set(artifactDir, { storageKey, files, directories });
+	return files;
+}
+
+interface HistoryScope {
 	/** Caller root's artifact dir, scanned first by on-disk fallbacks. */
 	preferredArtifactDir?: string;
 	/** Restrict fallback scans to the caller's artifact tree. */
@@ -98,6 +143,30 @@ interface RefLookup {
 	/** Storage holding the caller's transcript tree ({@link ResolveContext.storage}). */
 	storage: SessionStorage;
 }
+
+interface DiskTranscript {
+	id: string;
+	file: string;
+}
+
+function matchDiskTranscript(
+	files: Map<string, string>,
+	agentId: string,
+	exactOnly = false,
+): DiskTranscript | undefined {
+	const exact = files.get(agentId);
+	if (exact) return { id: agentId, file: exact };
+	if (exactOnly) return undefined;
+	const lower = agentId.toLowerCase();
+	let match: DiskTranscript | undefined;
+	for (const [id, file] of files) {
+		if (id.toLowerCase() === lower) match = { id, file };
+	}
+	return match;
+}
+
+type RefLookup = HistoryScope &
+	({ ref: AgentRef } | { ref?: undefined; disk: DiskTranscript } | { ref?: undefined; visible: AgentRef[] });
 
 /** True for `history://current/<path>`; throws unless the route is exactly `current/full`. */
 function isCurrentFullRoute(url: InternalUrl): boolean {
@@ -357,69 +426,77 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		if (isCurrentFullRoute(url)) return null;
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) return null;
-		const { ref, preferredArtifactDir, onlyPreferred, storage } = await this.#lookup(agentId, context);
+		const lookup = await this.#lookup(agentId, context);
+		if ("disk" in lookup) return lookup.disk.file;
+		const { ref, preferredArtifactDir, onlyPreferred, storage } = lookup;
 		if (ref?.sessionFile) return ref.sessionFile;
 		if (ref?.session) return null;
 		return (await this.#findOnDisk(ref?.id ?? agentId, storage, preferredArtifactDir, onlyPreferred))?.file ?? null;
 	}
 
 	/**
-	 * The registry roster as the caller sees it: the caller root's persisted
-	 * roster is refreshed first, and its artifact dir leads every on-disk scan.
-	 * Both the bare index and `history://<id>` lookups read this one source,
-	 * through the caller's session tree storage.
-	 */
-	async #roster(context: ResolveContext | undefined): Promise<Omit<RefLookup, "ref">> {
-		const storage = context?.storage ?? defaultSessionStorage();
-		// A seance sees only the consulted session's transcript tree, read in place.
-		const seanceDir = context?.session?.seanceSourceArtifactsDir ?? context?.seanceSourceArtifactsDir;
-		if (seanceDir) return { visible: [], preferredArtifactDir: seanceDir, onlyPreferred: true, storage };
-		const registry = AgentRegistry.global();
-		// A caller resolving a possibly-parked id refreshes its own root's
-		// persisted roster first: a same-named parked ref restored by another
-		// root's scan must not be served (or listed as known) in its place.
-		// The refresh is latched per root, so a settled roster never re-scans.
-		const rootSessionFile = context?.sessionFile
-			? await ensurePersistedRoster(registry, context.sessionFile, storage)
-			: undefined;
-		// On-disk fallbacks scan the caller root's artifact directory first, so a
-		// same-named transcript restored by another root's scan never shadows
-		// this caller's own on-disk transcript.
-		const preferredArtifactDir = rootSessionFile?.slice(0, -".jsonl".length);
-		// Advisor transcripts are observability-only — surfaced in the Agent Hub, never
-		// in the agent-facing roster. Hide them from the index, lookup, and completions.
-		const visible = registry.list().filter(ref => ref.kind !== "advisor");
-		return { visible, preferredArtifactDir, storage };
-	}
-
-	/**
-	 * Find the registry ref for `agentId`, skipping advisor transcripts. An
-	 * exact-id ref is the transcript itself; without one, wait once for the
-	 * running roster re-scan and look again ({@link lookOnceMore}), since an
-	 * agent here that just ended is absent until that re-scan offers it as
-	 * parked. Only then fall back to a case-insensitive match, so another
-	 * agent whose id differs only in case is never served in its place (the
-	 * callers' disk fallbacks come after this too). A seance reads only its
-	 * source's tree: no registry ref and no wait.
+	 * An exact live ref or parked ref in the caller's tree can answer without
+	 * restoring the roster. A foreign parked ref needs a settled caller
+	 * roster and a check for a caller-tree transcript before it can answer.
+	 * Exact ids take precedence over case-insensitive matches.
+	 * Seance reads bypass the registry and search only the consulted tree.
 	 */
 	async #lookup(agentId: string, context: ResolveContext | undefined): Promise<RefLookup> {
+		const storage = context?.storage ?? defaultSessionStorage();
+		const seanceDir = context?.session?.seanceSourceArtifactsDir ?? context?.seanceSourceArtifactsDir;
+		if (seanceDir) return { visible: [], preferredArtifactDir: seanceDir, onlyPreferred: true, storage };
+
 		const registry = AgentRegistry.global();
-		let roster!: Omit<RefLookup, "ref">;
+		const sessionFile = context?.sessionFile;
+		const rootSessionFile = sessionFile ? await resolveRosterRoot(registry, sessionFile, storage) : undefined;
+		const preferredArtifactDir = rootSessionFile?.slice(0, -".jsonl".length);
 		const exact = await lookOnceMore(
 			registry,
-			async () => {
-				roster = await this.#roster(context);
-				if (roster.onlyPreferred) return null;
+			() => {
 				const ref = registry.get(agentId);
-				return ref && ref.kind !== "advisor" ? ref : undefined;
+				if (ref && ref.kind !== "advisor" && isCurrentSessionRosterRef(ref, rootSessionFile)) return ref;
+				if (rootSessionFile && settledRosterRevision(registry, rootSessionFile) !== undefined) {
+					if (ref && ref.kind !== "advisor") return null;
+					const lower = agentId.toLowerCase();
+					if (
+						registry
+							.list()
+							.some(candidate => candidate.kind !== "advisor" && candidate.id.toLowerCase() === lower)
+					) {
+						return null;
+					}
+				}
+				return undefined;
 			},
-			{ sessionFile: context?.sessionFile, storage: context?.storage },
+			{ sessionFile, storage },
 		);
-		if (exact) return { ...roster, ref: exact };
-		if (roster.onlyPreferred) return { ...roster, ref: undefined };
-		// Case-insensitive fallback: agent ids are human-typed (e.g. AuthLoader).
-		const lower = agentId.toLowerCase();
-		return { ...roster, ref: roster.visible.find(candidate => candidate.id.toLowerCase() === lower) };
+		if (exact) return { ref: exact, preferredArtifactDir, storage };
+
+		let fallback = registry.get(agentId);
+		if (!fallback || fallback.kind === "advisor") {
+			const visible = registry.list().filter(ref => ref.kind !== "advisor");
+			const lower = agentId.toLowerCase();
+			fallback = undefined;
+			for (const candidate of visible) {
+				if (candidate.id.toLowerCase() !== lower) continue;
+				if (isCurrentSessionRosterRef(candidate, rootSessionFile)) {
+					return { ref: candidate, preferredArtifactDir, storage };
+				}
+				fallback ??= candidate;
+			}
+			if (!fallback) return { visible, preferredArtifactDir, storage };
+		}
+
+		// Discovery can leave a caller transcript unregistered, for example if it
+		// has only a header. Check the caller's tree before serving a foreign ref.
+		if (preferredArtifactDir && rootSessionFile && !isCurrentSessionRosterRef(fallback, rootSessionFile)) {
+			const files = await callerDiskFiles(registry, preferredArtifactDir, storage);
+			const disk = matchDiskTranscript(files, agentId, fallback.id === agentId);
+			if (disk) {
+				return { disk, preferredArtifactDir, storage };
+			}
+		}
+		return { ref: fallback, preferredArtifactDir, storage };
 	}
 
 	#resolveCurrentFull(url: InternalUrl, context: ResolveContext | undefined): InternalResource {
@@ -445,8 +522,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		if (isCurrentFullRoute(url)) return this.#resolveCurrentFull(url, context);
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) {
-			const { visible, preferredArtifactDir, onlyPreferred, storage } = await this.#roster(context);
-			const content = await this.#renderIndex(visible, storage, preferredArtifactDir, onlyPreferred);
+			const content = await this.#renderIndex(context);
 			return {
 				url: url.href,
 				content,
@@ -455,14 +531,16 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			};
 		}
 
-		const { ref, visible, preferredArtifactDir, onlyPreferred, storage } = await this.#lookup(agentId, context);
+		const lookup = await this.#lookup(agentId, context);
+		if ("disk" in lookup) return this.#renderDiskTranscript(url.href, lookup.disk, lookup.storage);
+		const { ref, preferredArtifactDir, onlyPreferred, storage } = lookup;
 		if (!ref) {
 			// Registry miss — the agent may have been unregistered or lost on resume.
 			// Serve its transcript straight from disk if the session file persists.
-			const disk = await this.#resolveFromDisk(agentId, storage, preferredArtifactDir, onlyPreferred);
-			if (disk) return { ...disk, url: url.href };
+			const disk = await this.#findOnDisk(agentId, storage, preferredArtifactDir, onlyPreferred);
+			if (disk) return this.#renderDiskTranscript(url.href, disk, storage);
 
-			const known = visible.map(candidate => candidate.id);
+			const known = lookup.visible.map(candidate => candidate.id);
 			const knownStr = known.length > 0 ? known.join(", ") : "none";
 			throw new Error(`Unknown agent: ${agentId}\nKnown agents: ${knownStr}\nList all with history://`);
 		}
@@ -478,8 +556,8 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		} else {
 			// No live session and no retained sessionFile — try the disk scan before
 			// giving up, in case the transcript lingers under an artifacts dir.
-			const disk = await this.#resolveFromDisk(ref.id, storage, preferredArtifactDir, onlyPreferred);
-			if (disk) return { ...disk, url: url.href };
+			const disk = await this.#findOnDisk(ref.id, storage, preferredArtifactDir, onlyPreferred);
+			if (disk) return this.#renderDiskTranscript(url.href, disk, storage);
 			if (ref.status === "running") {
 				// Registered before its session or JSONL exists: the worker is alive,
 				// its transcript just has not been written yet.
@@ -512,25 +590,11 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		};
 	}
 
-	/**
-	 * Load a transcript for `agentId` from an on-disk `.jsonl` session file,
-	 * matched case-insensitively. Returns `undefined` when no file is found.
-	 * `preferredArtifactDir` — the caller root's artifact directory, when
-	 * known — is scanned before every registry-derived dir, so a same-id
-	 * transcript from another root cannot shadow the caller's own.
-	 */
-	async #resolveFromDisk(
-		agentId: string,
-		storage: SessionStorage,
-		preferredArtifactDir?: string,
-		onlyPreferred = false,
-	): Promise<InternalResource | undefined> {
-		const match = await this.#findOnDisk(agentId, storage, preferredArtifactDir, onlyPreferred);
-		if (!match) return undefined;
+	async #renderDiskTranscript(url: string, match: DiskTranscript, storage: SessionStorage): Promise<InternalResource> {
 		const messages = await loadSessionMessagesReadOnly(match.file, storage);
 		const content = formatSessionHistoryMarkdown(messages, { title: `${match.id} (on disk)` });
 		return {
-			url: "",
+			url,
 			content,
 			contentType: "text/markdown",
 			size: Buffer.byteLength(content, "utf-8"),
@@ -545,27 +609,24 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		storage: SessionStorage,
 		preferredArtifactDir?: string,
 		onlyPreferred = false,
-	): Promise<{ id: string; file: string } | undefined> {
+	): Promise<DiskTranscript | undefined> {
 		const files = onlyPreferred
 			? await sessionFilesFromDisk(preferredArtifactDir, { onlyPreferred: true, storage })
 			: await sessionFilesFromDisk(preferredArtifactDir, { storage });
-		const lower = agentId.toLowerCase();
-		let match: { id: string; file: string } | undefined;
-		for (const [id, file] of files) {
-			if (id === agentId || id.toLowerCase() === lower) {
-				match = { id, file };
-				if (id === agentId) break;
-			}
-		}
-		return match;
+		return matchDiskTranscript(files, agentId);
 	}
 
-	async #renderIndex(
-		refs: AgentRef[],
-		storage: SessionStorage,
-		preferredArtifactDir: string | undefined,
-		onlyPreferred = false,
-	): Promise<string> {
+	async #renderIndex(context: ResolveContext | undefined): Promise<string> {
+		const storage = context?.storage ?? defaultSessionStorage();
+		const seanceDir = context?.session?.seanceSourceArtifactsDir ?? context?.seanceSourceArtifactsDir;
+		const registry = AgentRegistry.global();
+		// The index includes parked transcripts that have not been registered yet.
+		const rootSessionFile =
+			!seanceDir && context?.sessionFile
+				? await ensurePersistedRoster(registry, context.sessionFile, storage)
+				: undefined;
+		const refs = seanceDir ? [] : registry.list().filter(ref => ref.kind !== "advisor");
+		const preferredArtifactDir = rootSessionFile?.slice(0, -".jsonl".length);
 		const entries: IndexEntry[] = refs.map(ref => ({
 			id: ref.id,
 			status: ref.status,
@@ -575,8 +636,8 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		}));
 		// Merge on-disk transcripts for agents absent from the registry.
 		const registered = new Set(refs.map(ref => ref.id));
-		const disk = onlyPreferred
-			? await sessionFilesFromDisk(preferredArtifactDir, { onlyPreferred: true, storage })
+		const disk = seanceDir
+			? await sessionFilesFromDisk(seanceDir, { onlyPreferred: true, storage })
 			: await sessionFilesFromDisk(preferredArtifactDir, { storage });
 		for (const id of disk.keys()) {
 			if (registered.has(id)) continue;

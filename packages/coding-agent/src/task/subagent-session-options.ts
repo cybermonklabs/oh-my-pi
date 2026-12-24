@@ -133,7 +133,7 @@ export interface SubagentPromptInputs {
 	outputSchema: unknown;
 	outputSchemaOverridesAgent: boolean;
 	ircEnabled: boolean;
-	/** Root of the session tree, resolved at each build; peer rows render scoped to it, so a session switch hides stale parked trees. */
+	/** Session tree root for the parked peer count. Live peer rows use registry visibility. */
 	ircRoot: { sessionFile?: string };
 	/**
 	 * Peer roster each prompt block the live session rendered shows, keyed by that block. Made by each build: a warm
@@ -339,7 +339,7 @@ export interface SubagentBuildInput {
 	spec: SubagentSpawnSpec;
 	live: SubagentLiveInputs;
 	sessionManager: SessionManager;
-	/** The store the subagent's transcripts live in, whose persisted roster its prompt's peer rows scope to. */
+	/** The transcript store used to resolve the root for the parked count. Live peer rows use registry visibility. */
 	storage: SessionStorage | undefined;
 	model: SubagentBuildModel;
 	/** The model `spec.prewalk.target` names; without it the build arms no prewalk. */
@@ -933,9 +933,8 @@ function pruneIrcRenders(ircRenders: Map<string, IrcPeerRosterData>, held: reado
 }
 
 /**
- * Resolves the root of the session tree a subagent's prompt scopes its peer rows to. It restores no parked
- * transcript: the prompt counts the parked peers the registry already holds, and a lookup that needs a parked
- * agent scans for it then.
+ * Resolves the root used to count parked peers already in the registry. Live peer rows use registry
+ * visibility, not the root. This does not restore parked transcripts; lookups discover them on demand.
  */
 async function resolveSubagentIrcRoot(
 	inputs: SubagentPromptInputs,

@@ -23,6 +23,7 @@ import {
 	collectPendingToolCalls,
 	createInterruptedToolResults,
 	createInterruptedTurnAbortMessage,
+	hasRestorableTurn,
 	restoreSkippedCallReason,
 	type RestoreSkippedCalls,
 	SESSION_EXIT_CUSTOM_TYPE,
@@ -33,17 +34,19 @@ import {
 	GENERIC_ABORT_SENTINEL,
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
-import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { activeBranch, type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { MemorySessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as subSessionsModule from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
+import { readRestoreTranscripts } from "@oh-my-pi/pi-coding-agent/task/restore-transcripts";
 import { TASK_LAUNCH_DISCARDED_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { VIBE_CLI_AGENT, VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import type { SingleResult, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
 import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
 const zeroUsage = {
 	input: 0,
@@ -130,10 +133,10 @@ async function writeSubagent(
 	cwd: string,
 	id: string,
 	messages: Message[],
-	options?: { agent?: string; normalExit?: boolean; spawnCallId?: string },
+	options?: { agent?: string; normalExit?: boolean; spawnCallId?: string; storage?: SessionStorage },
 ): Promise<string> {
 	const file = path.join(mainFile.slice(0, -6), `${id}.jsonl`);
-	const manager = await SessionManager.open(file, undefined, undefined, {
+	const manager = await SessionManager.open(file, undefined, options?.storage, {
 		initialCwd: cwd,
 		parentSession: mainFile,
 		suppressBreadcrumb: true,
@@ -426,7 +429,12 @@ describe("restoreSession (omp --restore)", () => {
 	 * the parent's own resumed turn, called with the cut-off calls that started relaunched subagents.
 	 * `extraEntries` join the parent's entries as a file holding them would give them (a corrupt one).
 	 */
-	async function restoreParent(main: SessionManager, mainFile: string, extraEntries: readonly SessionEntry[] = []) {
+	async function restoreParent(
+		main: SessionManager,
+		mainFile: string,
+		extraEntries: readonly SessionEntry[] = [],
+		storage?: SessionStorage,
+	) {
 		const entries = [...main.getEntries(), ...extraEntries];
 		const leafId = main.getLeafId();
 		await main.close();
@@ -436,21 +444,24 @@ describe("restoreSession (omp --restore)", () => {
 			.spyOn(executorModule, "runSubagentFollowUpTurn")
 			.mockImplementation(async options => subagentResult(options.id));
 		const restoreTurn = vi.fn(async (_options: RestoreSkippedCalls) => false);
-		const outcome = await restoreSession({
-			sessionManager: { getSessionFile: () => mainFile, getEntries: () => entries, getLeafId: () => leafId },
-			asyncJobManager: manager,
-			settings: Settings.isolated(),
-			restoreInterruptedTurn: restoreTurn,
-		} as unknown as AgentSession);
+		const outcome = await restoreSession(
+			{
+				sessionManager: { getSessionFile: () => mainFile, getEntries: () => entries, getLeafId: () => leafId },
+				asyncJobManager: manager,
+				settings: Settings.isolated(),
+				restoreInterruptedTurn: restoreTurn,
+			} as unknown as AgentSession,
+			{ storage },
+		);
 		for (const id of outcome.subagents) await manager.getJob(id)?.promise;
 		return { outcome, followUp, restoreTurn };
 	}
 
 	/** A parent session that asked for work: its file, and the manager that writes it. */
-	function openParent(): { main: SessionManager; mainFile: string; cwd: string } {
+	function openParent(storage?: SessionStorage): { main: SessionManager; mainFile: string; cwd: string } {
 		tempDir = TempDir.createSync("@pi-restore-parent-waits-");
 		const cwd = tempDir.path();
-		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"), storage);
 		const mainFile = main.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
 		main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
@@ -500,6 +511,413 @@ describe("restoreSession (omp --restore)", () => {
 		expect(delivered).toEqual(["Cut"]);
 	});
 
+	it.each(["prompt", "tool result"] as const)(
+		"bounds restore reads with 2,000 large finished subagent transcripts (%s)",
+		async body => {
+			const storage = new MemorySessionStorage();
+			const { main, mainFile, cwd } = openParent(storage);
+			const largeText = "x".repeat(200_000);
+			const longFinished: Message[] =
+				body === "prompt"
+					? [{ role: "user", content: largeText, timestamp: Date.now() }, finished[1]!]
+					: [
+							...cutOff,
+							{
+								role: "toolResult",
+								toolCallId: "call_1",
+								toolName: "read",
+								content: [{ type: "text", text: largeText }],
+								isError: false,
+								timestamp: Date.now(),
+							},
+							finished[1]!,
+						];
+			for (let index = 0; index < 2_000; index++) {
+				await writeSubagent(mainFile, cwd, `Finished${index}`, longFinished, { storage, normalExit: true });
+			}
+			const cutFile = await writeSubagent(mainFile, cwd, "Cut", cutOff, { storage });
+			const fullReads: string[] = [];
+			let bytesRead = 0;
+			const read = storage.readText.bind(storage);
+			const slices = storage.readTextSlices.bind(storage);
+			vi.spyOn(storage, "readText").mockImplementation(async file => {
+				const text = await read(file);
+				if (file !== mainFile) {
+					fullReads.push(file);
+					bytesRead += Buffer.byteLength(text);
+				}
+				return text;
+			});
+			vi.spyOn(storage, "readTextSlices").mockImplementation(async (file, prefix, suffix) => {
+				const windows = await slices(file, prefix, suffix);
+				if (file !== mainFile) bytesRead += Buffer.byteLength(windows[0]) + Buffer.byteLength(windows[1]);
+				return windows;
+			});
+			try {
+				const { outcome, followUp } = await restoreParent(main, mainFile, [], storage);
+				expect(outcome.subagents).toEqual(["Cut"]);
+				expect(followUp).toHaveBeenCalledTimes(1);
+				expect(followUp.mock.calls[0]?.[0]).toMatchObject({ id: "Cut", restore: true, message: "Cut task" });
+				console.info("Restore I/O:", { relaunched: outcome.subagents, fullReads: fullReads.length, bytesRead });
+				expect(fullReads.length).toBe(1);
+				expect(fullReads[0]).toBe(cutFile);
+				expect(bytesRead).toBeLessThan(9 * 1024 * 1024);
+			} finally {
+				for (let index = 0; index < 2_000; index++) AgentRegistry.global().unregister(`Finished${index}`);
+			}
+		},
+		60_000,
+	);
+
+	it("relaunches the worker from the restored root when another root has the same id", async () => {
+		const { main, mainFile, cwd } = openParent();
+		const otherFile = path.join(cwd, "other.jsonl");
+		AgentRegistry.global().register({
+			id: "Cut",
+			displayName: "Cut",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			status: "parked",
+			session: null,
+			sessionFile: path.join(otherFile.slice(0, -6), "Cut.jsonl"),
+		});
+		const file = await writeSubagent(mainFile, cwd, "Cut", cutOff);
+		const { outcome, followUp } = await restoreParent(main, mainFile);
+		expect(outcome.subagents).toEqual(["Cut"]);
+		expect(AgentRegistry.global().get("Cut")?.sessionFile).toBe(file);
+		expect(followUp.mock.calls[0]?.[0]).toMatchObject({ id: "Cut", expectedSessionFile: file });
+	});
+
+	it.each(["finished", "header-only", "foreign owner"] as const)("judges a child of a %s ancestor", async ancestor => {
+		const { main, mainFile, cwd } = openParent();
+		const outerFile = path.join(mainFile.slice(0, -6), "Outer.jsonl");
+		if (ancestor === "finished") {
+			await writeSubagent(mainFile, cwd, "Outer", finished);
+		} else {
+			const outer = await SessionManager.open(outerFile, undefined, undefined, {
+				initialCwd: cwd,
+				parentSession: mainFile,
+				suppressBreadcrumb: true,
+			});
+			await outer.ensureOnDisk();
+			await outer.close();
+		}
+		const childFile = await writeSubagent(outerFile, cwd, "Inner", cutOff);
+		const registry = AgentRegistry.global();
+		const foreignFile = path.join(cwd, "different-root", "Outer.jsonl");
+		if (ancestor === "foreign owner") {
+			registry.register({
+				id: "Outer",
+				displayName: "Outer",
+				kind: "sub",
+				parentId: MAIN_AGENT_ID,
+				session: null,
+				status: "parked",
+				sessionFile: foreignFile,
+			});
+		}
+
+		const { outcome } = await restoreParent(main, mainFile);
+		if (ancestor === "foreign owner") {
+			expect(outcome.subagents).toEqual([]);
+			expect(registry.get("Inner")).toBeUndefined();
+			expect(registry.get("Outer")?.sessionFile).toBe(foreignFile);
+			return;
+		}
+		expect(outcome.subagents).toEqual(["Inner"]);
+		const child = AgentRegistry.global().get("Inner");
+		expect(child?.sessionFile).toBe(childFile);
+		expect(child?.parentId).toBe("Outer");
+		expect(AgentRegistry.global().get("Outer")?.sessionFile).toBe(ancestor === "finished" ? outerFile : undefined);
+	});
+
+	it.each([false, true])(
+		"checks ownership across two header-only ancestors (foreign owner: %s)",
+		async foreignOwner => {
+			const { main, mainFile, cwd } = openParent();
+			const outerFile = path.join(mainFile.slice(0, -6), "Outer.jsonl");
+			const middleFile = path.join(outerFile.slice(0, -6), "Middle.jsonl");
+			for (const [file, parentSession] of [
+				[outerFile, mainFile],
+				[middleFile, outerFile],
+			] as const) {
+				const ancestor = await SessionManager.open(file, undefined, undefined, {
+					initialCwd: cwd,
+					parentSession,
+					suppressBreadcrumb: true,
+				});
+				await ancestor.ensureOnDisk();
+				await ancestor.close();
+			}
+			const childFile = await writeSubagent(middleFile, cwd, "Inner", cutOff);
+			const registry = AgentRegistry.global();
+			const foreignFile = path.join(cwd, "different-root", "Outer.jsonl");
+			if (foreignOwner) {
+				registry.register({
+					id: "Outer",
+					displayName: "Outer",
+					kind: "sub",
+					parentId: MAIN_AGENT_ID,
+					session: null,
+					status: "parked",
+					sessionFile: foreignFile,
+				});
+			}
+
+			const { outcome } = await restoreParent(main, mainFile);
+			expect(registry.get("Middle")).toBeUndefined();
+			expect(registry.get("Outer")?.sessionFile).toBe(foreignOwner ? foreignFile : undefined);
+			expect(outcome.subagents).toEqual(foreignOwner ? [] : ["Inner"]);
+			if (foreignOwner) expect(registry.get("Inner")).toBeUndefined();
+			else expect(registry.get("Inner")).toMatchObject({ sessionFile: childFile, parentId: "Middle" });
+		},
+	);
+
+	it("relaunches behind a torn record but not a real reset with the same tail window", async () => {
+		const storage = new MemorySessionStorage();
+		const { main, mainFile, cwd } = openParent(storage);
+		const timestamp = new Date().toISOString();
+		const prefix =
+			[
+				{ type: "session", id: "header", version: 3, timestamp, cwd },
+				{
+					type: "session_init",
+					id: "init",
+					parentId: null,
+					timestamp,
+					systemPrompt: ["prompt"],
+					tools: ["read"],
+					task: "worker task",
+				},
+				{
+					type: "message",
+					id: "u",
+					parentId: "init",
+					timestamp,
+					message: { role: "user", content: "work", timestamp: Date.now() },
+				},
+			]
+				.map(record => JSON.stringify(record))
+				.join("\n") + "\n".repeat(5_000);
+		const suffix = " ".repeat(5_000) + '\n{"type":"reset_boundary","id":"reset","parentId":"u"}\n';
+		const valid = prefix + '{"type":"custom","id":"unused","parentId":"u"}' + suffix;
+		const torn = prefix + '{"unfinished":' + suffix;
+		expect(torn.slice(0, 4_096)).toBe(valid.slice(0, 4_096));
+		expect(torn.slice(-4_096)).toBe(valid.slice(-4_096));
+		await storage.writeText(path.join(mainFile.slice(0, -6), "Done.jsonl"), valid);
+		await storage.writeText(path.join(mainFile.slice(0, -6), "Cut.jsonl"), torn);
+		const finishedFile = path.join(mainFile.slice(0, -6), "Older.jsonl");
+		const reply = {
+			type: "message",
+			id: "answer",
+			parentId: "u",
+			timestamp,
+			message: assistant({ content: [{ type: "text", text: "x".repeat(6_000) }] }),
+		};
+		const exit = {
+			type: "custom",
+			id: "exit",
+			parentId: "answer",
+			timestamp,
+			customType: SESSION_EXIT_CUSTOM_TYPE,
+			data: { kind: "normal", reason: "dispose", recordedAt: timestamp },
+		};
+		await storage.writeText(
+			finishedFile,
+			prefix + '{"unfinished":' + " ".repeat(70_000) + `\n${JSON.stringify(reply)}\n${JSON.stringify(exit)}\n`,
+		);
+		const read = vi.spyOn(storage, "readText");
+		const { outcome } = await restoreParent(main, mainFile, [], storage);
+		expect(outcome.subagents).not.toContain("Done");
+		expect(outcome.subagents).toEqual(["Cut"]);
+		expect(read.mock.calls.some(([file]) => file === finishedFile)).toBe(false);
+	});
+
+	it("uses the parent's owed call without reading finished siblings' bodies", async () => {
+		const storage = new MemorySessionStorage();
+		const { main, mainFile, cwd } = openParent(storage);
+		const ids = ["Done", "Worker", "Outer", "Older"];
+		const messages: Message[] = [
+			{ role: "user", content: "x".repeat(200_000), timestamp: Date.now() },
+			assistant({ content: [{ type: "text", text: "Read the notes." }] }),
+			{ role: "user", content: "Finish the task.", timestamp: Date.now() },
+			finished[1]!,
+		];
+		for (const id of ids) {
+			await writeSubagent(mainFile, cwd, id, messages, { storage, normalExit: true, spawnCallId: "call_old" });
+		}
+		main.appendMessage(toolCallMessage("call_pool", "eval"));
+		await recordEvalAgentJobs({ sessionManager: main } as unknown as ToolSession, ids, "owed", ["call_pool"]);
+		main.appendMessage(toolResultMessage("call_pool", "eval", { [SKIP_FLAG]: true }, true));
+		const read = vi.spyOn(storage, "readText");
+		let windowBytes = 0;
+		const slices = storage.readTextSlices.bind(storage);
+		vi.spyOn(storage, "readTextSlices").mockImplementation(async (file, prefix, suffix) => {
+			const windows = await slices(file, prefix, suffix);
+			if (file !== mainFile) windowBytes += Buffer.byteLength(windows[0]) + Buffer.byteLength(windows[1]);
+			return windows;
+		});
+		try {
+			const { outcome, restoreTurn } = await restoreParent(main, mainFile, [], storage);
+			expect(outcome.subagents).toEqual([]);
+			expect(restoreTurn).toHaveBeenCalledWith({ relaunched: {}, ran: { call_pool: [...ids].sort() } });
+			expect(read.mock.calls.filter(([file]) => file !== mainFile)).toHaveLength(0);
+			expect(windowBytes).toBeLessThanOrEqual(ids.length * 8_192);
+		} finally {
+			for (const id of ids) AgentRegistry.global().unregister(id);
+		}
+	});
+
+	it("does not read finished siblings for an old skip in a finished root", async () => {
+		const storage = new MemorySessionStorage();
+		const { main, mainFile, cwd } = openParent(storage);
+		for (const id of ["Done", "Older"]) {
+			await writeSubagent(
+				mainFile,
+				cwd,
+				id,
+				[{ role: "user", content: "x".repeat(200_000), timestamp: Date.now() }, finished[1]!],
+				{ storage, normalExit: true, spawnCallId: "call_pool" },
+			);
+		}
+		main.appendMessage(toolCallMessage("call_pool", "eval"));
+		main.appendMessage(toolResultMessage("call_pool", "eval", { [SKIP_FLAG]: true }, true));
+		main.appendMessage(finished[1]!);
+		const read = vi.spyOn(storage, "readText");
+
+		const { outcome } = await restoreParent(main, mainFile, [], storage);
+		expect(outcome).toEqual({ subagents: [], turn: false });
+		expect(read.mock.calls.filter(([file]) => file !== mainFile)).toHaveLength(0);
+	});
+
+	it("warns about corrupt headers with or without a kill marker", async () => {
+		const storage = new MemorySessionStorage();
+		const { main, mainFile, cwd } = openParent(storage);
+		const file = await writeSubagent(
+			mainFile,
+			cwd,
+			"LiveBad",
+			[{ role: "user", content: "x".repeat(200_000), timestamp: Date.now() }, finished[1]!],
+			{ storage, normalExit: true },
+		);
+		const contents = await storage.readText(file);
+		const corrupt = contents.replace('"type":"session"', '"type":"invalid_header"');
+		await storage.writeText(file, corrupt);
+		const killedFile = path.join(path.dirname(file), "KilledBad.jsonl");
+		await storage.writeText(killedFile, corrupt);
+		await fs.mkdir(path.dirname(killedFile), { recursive: true });
+		await fs.writeFile(getAgentTombstonePath(killedFile), "");
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+
+		const { outcome } = await restoreParent(main, mainFile, [], storage);
+		expect(outcome.subagents).toEqual([]);
+		expect(warn).toHaveBeenCalledWith("Subagent transcript unreadable; not restored", { key: "LiveBad" });
+		expect(warn).toHaveBeenCalledWith("Subagent transcript unreadable; not restored", { key: "KilledBad" });
+	});
+
+	it("agrees with the full reader on deterministic malformed and branched transcripts", async () => {
+		const storage = new MemorySessionStorage();
+		const { main, mainFile, cwd } = openParent(storage);
+		await main.close();
+		const timestamp = new Date().toISOString();
+		const line = (entry: object) => `${JSON.stringify(entry)}\n`;
+		const prefix =
+			line({ type: "session", id: "header", version: 3, timestamp, cwd }) +
+			line({
+				type: "session_init",
+				id: "init",
+				parentId: null,
+				timestamp,
+				systemPrompt: ["prompt"],
+				tools: ["read"],
+				task: "work",
+			}) +
+			line({ type: "message", id: "u", parentId: "init", timestamp, message: cutOff[0] });
+		const shapes = [
+			"finished",
+			"torn-glued",
+			"torn-padded",
+			"torn-before-finish",
+			"compaction",
+			"branch-switch",
+			"null-leaf",
+			"dangling-leaf",
+			"credential-error",
+		] as const;
+		const expected = new Map<string, boolean>();
+		let seed = 0x5eed1e;
+		const padding = "<test-padding>";
+		for (const boundary of [3_072, 4_096, 16_384, 65_536, 200_000]) {
+			for (const shape of shapes) {
+				seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
+				const marker = { type: "custom", customType: "fixture", timestamp };
+				const padded = line({ ...marker, id: "p", parentId: "u", data: padding });
+				const answer = line({
+					type: "message",
+					id: "a",
+					parentId: "p",
+					timestamp,
+					message:
+						shape === "credential-error"
+							? assistant({ stopReason: "error", credentialUnavailable: true })
+							: finished[1],
+				});
+				const exit = line({
+					...marker,
+					id: "e",
+					parentId: "a",
+					customType: SESSION_EXIT_CUSTOM_TYPE,
+					data: { kind: "normal", reason: "dispose", recordedAt: timestamp },
+				});
+				const reset = line({ type: "reset_boundary", id: "r", parentId: "u", timestamp });
+				const torn = '{"unfinished":' + padding;
+				const body = {
+					finished: padded + answer + exit,
+					"torn-glued": torn + reset,
+					"torn-padded": torn + "\n" + reset,
+					"torn-before-finish": torn + "\n" + answer + exit,
+					compaction:
+						padded +
+						line({
+							type: "compaction",
+							id: "c",
+							parentId: "p",
+							timestamp,
+							firstKeptEntryId: "u",
+							summary: "summary",
+							tokensBefore: 1,
+						}),
+					"branch-switch":
+						padded + answer + exit + line({ ...marker, id: "fork", parentId: "e", activeLeafId: "u" }),
+					"null-leaf":
+						padded + answer + exit + line({ ...marker, id: "clear", parentId: "e", activeLeafId: null }),
+					"dangling-leaf": line({ ...marker, id: "d", parentId: "u", activeLeafId: "missing", data: padding }),
+					"credential-error": padded + answer + exit,
+				}[shape];
+				const key = `${shape}-${boundary}`;
+				const file = path.join(mainFile.slice(0, -6), `${key}.jsonl`);
+				const template = prefix + body;
+				const size = boundary + (seed % 9) - 4;
+				const paddingBytes = size - Buffer.byteLength(template) + padding.length;
+				await storage.writeText(file, template.replace(padding, " ".repeat(paddingBytes)));
+				const loaded = await subSessionsModule.loadSubSession(
+					{ key, file, parent: null, agentId: key, aborted: false, compressed: false },
+					storage,
+				);
+				if (!loaded) throw new Error(`Expected a readable fixture: ${key}`);
+				expected.set(key, hasRestorableTurn(activeBranch(loaded.entries, loaded.leafId)));
+			}
+		}
+		const read = vi.spyOn(storage, "readText");
+		const { subSessions } = await readRestoreTranscripts(mainFile, storage, sub => ({ id: sub.agentId }));
+		expect(expected.get("finished-200000")).toBe(false);
+		expect(expected.get("torn-padded-200000")).toBe(true);
+		for (const [key, restorable] of expected) {
+			expect(Object.hasOwn(subSessions, key), key).toBe(restorable);
+		}
+		expect(read.mock.calls.some(([file]) => path.basename(file) === "finished-200000.jsonl")).toBe(false);
+	});
+
 	it("keeps no subagent transcript it read while a subagent it relaunched still runs", async () => {
 		// If this regresses, every transcript `--restore` read stays in memory for as long as any relaunched
 		// subagent runs: on a session with hundreds of subagents, gigabytes for hours.
@@ -511,12 +929,14 @@ describe("restoreSession (omp --restore)", () => {
 		manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
 		const { promise: turnEnds, resolve: endTurn } = Promise.withResolvers<SingleResult>();
 		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(() => turnEnds);
-		const collect = subSessionsModule.collectSubSessions;
-		let collected: WeakRef<object> | undefined;
-		const collector = vi.spyOn(subSessionsModule, "collectSubSessions").mockImplementation(async (file, options) => {
-			const subSessions = await collect(file, options);
-			collected = new WeakRef(subSessions);
-			return subSessions;
+		const load = subSessionsModule.loadSubSession;
+		const collected: WeakRef<SessionEntry>[] = [];
+		const loader = vi.spyOn(subSessionsModule, "loadSubSession").mockImplementation(async (...args) => {
+			const sub = await load(...args);
+			// Both the loaded entries and the selected branch hold this message entry.
+			const message = sub?.entries.find(entry => entry.type === "message");
+			if (message) collected.push(new WeakRef(message));
+			return sub;
 		});
 
 		const outcome = await restoreSession({
@@ -528,16 +948,16 @@ describe("restoreSession (omp --restore)", () => {
 		expect(outcome.subagents).toEqual(["Cut"]);
 		expect(manager.getJob("Cut")?.status).toBe("running");
 		// The spy's own record of the call's result would hold the transcripts.
-		collector.mockClear();
-		for (let round = 0; round < 5 && collected?.deref() !== undefined; round++) {
+		loader.mockClear();
+		for (let round = 0; round < 5 && collected.some(ref => ref.deref() !== undefined); round++) {
 			// A WeakRef keeps its target until the current task ends: let one end, with no timer, before collecting.
 			const { promise: taskEnded, resolve } = Promise.withResolvers<void>();
 			setImmediate(resolve);
 			await taskEnded;
 			Bun.gc(true);
 		}
-		expect(collected).toBeDefined();
-		expect(collected?.deref()).toBeUndefined();
+		expect(collected).toHaveLength(2);
+		expect(collected.every(ref => ref.deref() === undefined)).toBe(true);
 
 		endTurn(subagentResult("Cut"));
 		await manager.getJob("Cut")!.promise;
@@ -651,6 +1071,25 @@ describe("restoreSession (omp --restore)", () => {
 
 		expect(outcome).toEqual({ turn: false, subagents: ["ErrorHere"] });
 		await manager.getJob("ErrorHere")!.promise;
+	});
+
+	it("loads the full transcript when its selected leaf is outside the tail window", async () => {
+		const { main, mainFile, cwd } = openParent();
+		const file = path.join(mainFile.slice(0, -6), "Cut.jsonl");
+		const sub = await SessionManager.open(file, undefined, undefined, {
+			initialCwd: cwd,
+			parentSession: mainFile,
+			suppressBreadcrumb: true,
+		});
+		sub.appendSessionInit({ systemPrompt: ["sub prompt"], task: "Cut task", tools: ["read"] });
+		const input = sub.appendMessage(cutOff[0]!);
+		sub.appendMessage(cutOff[1]!);
+		sub.appendMessageToBranch(assistant({ content: [{ type: "text", text: "x".repeat(200_000) }] }), input);
+		await sub.close();
+
+		const { outcome, followUp } = await restoreParent(main, mainFile);
+		expect(outcome.subagents).toEqual(["Cut"]);
+		expect(followUp).toHaveBeenCalledTimes(1);
 	});
 
 	it("relaunches a subagent of the parent's current conversation, not one of a branch it left or from before its /clear", async () => {
@@ -1999,6 +2438,17 @@ describe("restoreSession (omp --restore)", () => {
 			);
 		});
 	}
+
+	it("keeps an earlier restore's skip when the finished worker's spawn record is outside the tail", async () => {
+		const { outcome, restoreTurn } = await replayedEvalBatch(
+			[{ role: "user", content: "x".repeat(200_000), timestamp: Date.now() }, finished[1]!],
+			[{ id: "Worker", aborted: true }],
+			{ text: restoreSkippedCallReason(["Worker"]), details: { [SKIP_FLAG]: true } },
+		);
+
+		expect(outcome.subagents).toEqual([]);
+		expect(restoreTurn).toHaveBeenCalledWith({ relaunched: {}, ran: { call_eval: ["Worker"] } });
+	});
 
 	/**
 	 * A parent whose process ended inside its reply's `call_eval` and `call_bash`, after the cell's subagent `Worker`

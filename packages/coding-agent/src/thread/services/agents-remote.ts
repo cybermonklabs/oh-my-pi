@@ -134,14 +134,19 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		this.awaits = new RemoteAgentAwaits(remote);
 		this.#listeners = new ForwardedListeners("agent-registry", forward => remote.callSync("subscribe", forward));
 		this[kPersistedRosterOwner] = {
-			ensure: sessionFileHint => remote.call("rosterEnsure", sessionFileHint),
+			ensure: (sessionFileHint, verifyDirectories) =>
+				remote.call("rosterEnsure", sessionFileHint, verifyDirectories),
 			lookupMark: () => remote.callSync("rosterLookupMark"),
 			lookupWait: (scope, mark, waitMs) => remote.call("rosterLookupWait", scope, mark, waitMs),
+			settledRevision: (rootSessionFile, verifyDirectories) =>
+				remote.callSync("rosterSettledRevision", rootSessionFile, verifyDirectories),
 			restorePending: (rootSessionFile, id) => remote.callSync("rosterRestorePending", rootSessionFile, id),
 		};
 		// Main's roster cannot see this thread's journal leases: report each
 		// writer that stops or moves, once the lease is settled.
-		this.#stopWriterReports = onSessionWriterRelease(() => remote.callSync("rosterWriterChanged"));
+		this.#stopWriterReports = onSessionWriterRelease((before, after) =>
+			remote.callSync("rosterWriterChanged", before, after),
+		);
 	}
 
 	/** Stops reporting this thread's journal writer changes to main. */

@@ -354,8 +354,8 @@ export class SessionAppendBatchRolledBackError extends Error {
  * takes the title from the backend read it makes, with the bytes.
  */
 interface IndexEntry {
-	size: number;
-	mtimeMs: number;
+	readonly size: number;
+	readonly mtimeMs: number;
 	/**
 	 * Set on an entry restored after a failed removal: the backend may have
 	 * deleted part of the path (Redis deletes the file key before the
@@ -1601,6 +1601,42 @@ export class IndexedSessionStorage implements SessionStorage {
 		return this.#keysWithPrefix(prefix, reportKeysVisited).filter(key =>
 			matchesGlobSegment(path.basename(key), pattern),
 		);
+	}
+
+	trackTranscriptIndex(dir: string): ((registeredPaths: ReadonlySet<string>) => boolean) | undefined {
+		const resolved = path.resolve(dir);
+		if (this.#backend.scopeReads !== "range" || !this.#dirLoaded(resolved)) return undefined;
+		const prefix = artifactsKeyPrefix(resolved);
+		const before = new Map<string, IndexEntry>();
+		const keys = this.#index.keysUnder(resolved);
+		reportKeysVisited(keys.length);
+		for (const key of keys) {
+			if (!key.endsWith(".jsonl")) continue;
+			const entry = this.#index.get(key);
+			// Refresh reads the canonical range, not another spelling for a key.
+			if (!entry || entry.unconfirmed || !key.startsWith(prefix)) return undefined;
+			before.set(key, entry);
+		}
+		return registeredPaths => {
+			let count = 0;
+			const currentKeys = this.#index.keysUnder(resolved);
+			reportKeysVisited(currentKeys.length);
+			for (const key of currentKeys) {
+				if (!key.endsWith(".jsonl")) continue;
+				const old = before.get(key);
+				const current = this.#index.get(key);
+				if (
+					!old ||
+					!current ||
+					current.unconfirmed ||
+					(!registeredPaths.has(key) && (current.size !== old.size || current.mtimeMs !== old.mtimeMs))
+				) {
+					return false;
+				}
+				count++;
+			}
+			return count === before.size;
+		};
 	}
 
 	/** Every key the store holds; only after a whole load ({@link refresh} without a scope). */
