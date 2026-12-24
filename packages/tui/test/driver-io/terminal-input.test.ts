@@ -179,6 +179,26 @@ describe("ProcessTerminalInput lifecycle", () => {
 		expect(h.events.listenerCount("exit")).toBe(0);
 	});
 
+	it("releases only its own listeners when a driver started since owns stdin, raw mode and the modes", async () => {
+		const stdin = new FakeStdin();
+		const sentinels = Buffer.from(`${DA1}${DA1}${DA1}`);
+		const first = setup({ stdin });
+		const firstStart = first.input.start();
+		stdin.emit("data", sentinels);
+		await firstStart;
+		const second = setup({ stdin });
+		const secondStart = second.input.start();
+		stdin.emit("data", sentinels);
+		await secondStart;
+		first.writes.length = 0;
+		first.input.stop({ terminal: false });
+		expect(first.out()).toBe("");
+		expect([stdin.isRaw, stdin.paused]).toEqual([true, false]);
+		expect(stdin.listenerCount("data")).toBe(1);
+		expect(first.events.listenerCount("exit")).toBe(0);
+		second.input.stop();
+	});
+
 	it("ignores a raw-mode restore failure on a revoked pty but propagates others", async () => {
 		const revoked = await started();
 		revoked.stdin.rawError = Object.assign(new Error("EIO"), { code: "EIO" });

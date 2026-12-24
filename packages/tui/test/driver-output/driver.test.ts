@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { InputEvent, TerminalCapabilities, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
+import { activeTerminalDriver } from "@oh-my-pi/pi-tui/driver/session";
 import type { ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
 import { ALT_LEAVE, AUTOWRAP_ON, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
@@ -35,12 +36,20 @@ class FakeInput implements TerminalInput {
 		this.#port = port;
 	}
 
+	/** Held here, once its modes are out, while set. */
+	startGate: Promise<void> | undefined;
+
 	async start(): Promise<void> {
 		this.log.push("start");
 		this.#port.write("<modes>");
+		await this.startGate;
 	}
 
-	async stop(): Promise<void> {
+	async stop(options?: { readonly terminal?: boolean }): Promise<void> {
+		if (options?.terminal === false) {
+			this.log.push("release");
+			return;
+		}
 		this.log.push("stop");
 		this.#port.write("<restore>");
 	}
@@ -213,6 +222,42 @@ describe("createTerminalDriver terminal quirks", () => {
 		} finally {
 			setJamoWidth("platform");
 		}
+	});
+
+	it("leaves the jamo width to a driver started while an earlier one was still starting", async () => {
+		const held = Promise.withResolvers<void>();
+		try {
+			const starting = setup({ id: "ghostty" }, {}, {}, (_driver, input) => {
+				input.startGate = held.promise;
+			});
+			const second = await setup({ id: "warp" });
+			expect(jamoWidth()).toBe(1);
+			held.resolve();
+			const first = await starting;
+			expect(jamoWidth()).toBe(1);
+			await second.driver.stop();
+			await first.driver.stop();
+		} finally {
+			setJamoWidth("platform");
+		}
+	});
+
+	it("leaves the terminal to a driver started since when an earlier one stops", async () => {
+		const drained = vi.fn(async (flush: () => Promise<void>) => {
+			await flush();
+		});
+		const first = await setup({}, {}, {}, (_driver, input) => {
+			input.drainInput = drained;
+		});
+		const second = await setup();
+		const before = first.output().length;
+		await first.driver.stop();
+		expect(first.output().slice(before)).toBe("");
+		expect(drained).not.toHaveBeenCalled();
+		expect(first.input.log).toEqual(["start", "release"]);
+		expect(activeTerminalDriver()).toBe(second.driver);
+		await second.driver.stop();
+		expect(second.input.log).toEqual(["start", "stop"]);
 	});
 
 	it.each(["drain", "shutdown"])("ES-14 holds a backlogged frame until %s", async outcome => {

@@ -69,8 +69,11 @@ export interface TerminalInput extends Pick<
 	restoreSequence?(options?: { readonly idempotentOnly?: boolean }): string;
 	/** Stdin listeners owned by this input half while started. */
 	stdinListeners?(): TerminalStdinListenerMap;
-	/** Relinquish stdin synchronously (also works when a drain is in progress). */
-	stop(): void;
+	/**
+	 * Relinquish stdin synchronously (also works when a drain is in progress). `terminal: false` releases only this
+	 * instance's listeners, drain and decoder: a driver started since owns stdin, raw mode and the terminal's modes.
+	 */
+	stop(options?: { readonly terminal?: boolean }): void;
 	/** The writer is switching to (`true`) or back from the alternate screen; returns the bytes to wrap the switch in. */
 	switchScreen(alternate: boolean): ScreenSwitch;
 	setMouse(tracking: MouseTracking, reportFocus?: boolean): void;

@@ -16023,13 +16023,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.setModel(model, role, options);
 	}
 
-	/** Selects a model for this session without updating persisted model settings. */
+	/**
+	 * Selects a model for this session without updating persisted model settings. Once `signal` aborts, a
+	 * selection still loading the model's metadata ends without committing it.
+	 */
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
 		options?: TemporaryModelOptions,
+		signal?: AbortSignal,
 	): Promise<void> {
-		await this.#models.setModelTemporary(model, thinkingLevel, options);
+		await this.#models.setModelTemporary(
+			model,
+			thinkingLevel,
+			options,
+			"explicit",
+			signal && (() => !signal.aborted),
+		);
 	}
 
 	/** Apply an agent URL change using the same session-only controls as the model and effort pickers. */

@@ -549,7 +549,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		return promise;
 	}
 
-	#quiesce(): void {
+	/** End this instance's probes and timers; `restore` also writes the input-mode restoration to the terminal. */
+	#quiesce(restore = true): void {
 		this.#started = false;
 		for (const cancel of this.#cancels) cancel();
 		this.#cancels.clear();
@@ -570,11 +571,11 @@ export class ProcessTerminalInput implements TerminalInput {
 		}
 		this.#syncCprPending();
 
-		const idempotentRestore = this.#idempotentRestoreSequence();
-		const popRestore = this.#popRestoreSequence();
+		const idempotentRestore = restore ? this.#idempotentRestoreSequence() : "";
+		const popRestore = restore ? this.#popRestoreSequence() : "";
 		this.#lastIdempotentRestore = idempotentRestore;
 		this.#lastPopRestore = popRestore;
-		this.#port.write(`${idempotentRestore}${popRestore}`);
+		if (restore) this.#port.write(`${idempotentRestore}${popRestore}`);
 		this.#cursorShape = undefined;
 		this.#progress = false;
 		this.#cancelProgress = null;
@@ -592,10 +593,11 @@ export class ProcessTerminalInput implements TerminalInput {
 		return { data: this.#onData, end: this.#onEnd, close: this.#onClose, error: this.#onError };
 	}
 
-	stop(): void {
+	stop(options?: { readonly terminal?: boolean }): void {
 		if (!this.#started && !this.#drain) return;
+		const terminal = options?.terminal !== false;
 		try {
-			if (this.#started) this.#quiesce();
+			if (this.#started) this.#quiesce(terminal);
 		} finally {
 			this.#drain?.finish();
 			this.#drain = undefined;
@@ -607,21 +609,23 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#stdin.off("end", this.#onEnd);
 			this.#stdin.off("close", this.#onClose);
 			this.#stdin.off("error", this.#onError);
-			this.#stdin.pause();
+			if (terminal) this.#stdin.pause();
 			this.#stdout.off("resize", this.#onOsResize);
 			if (this.#platform !== "win32") this.#events.off("SIGWINCH", this.#onOsResize);
 			this.#events.off("exit", this.#onExit);
-			try {
-				if (this.#tmuxApcTitlesOff) {
-					setTmuxPaneApcTitles(true, this.#env, this.#tmux);
-					this.#tmuxApcTitlesOff = false;
+			if (terminal) {
+				try {
+					if (this.#tmuxApcTitlesOff) {
+						setTmuxPaneApcTitles(true, this.#env, this.#tmux);
+						this.#tmuxApcTitlesOff = false;
+					}
+					if (this.#savedConsoleMode !== null) {
+						this.#consoleMode.restore(this.#savedConsoleMode);
+						this.#savedConsoleMode = null;
+					}
+				} finally {
+					this.#leaveRawMode();
 				}
-				if (this.#savedConsoleMode !== null) {
-					this.#consoleMode.restore(this.#savedConsoleMode);
-					this.#savedConsoleMode = null;
-				}
-			} finally {
-				this.#leaveRawMode();
 			}
 		}
 

@@ -32,7 +32,7 @@ import {
 } from "./output";
 import { sendNotification, type TerminalNotification } from "./notify";
 import { createProcessInput, type ProcessInputOptions } from "./process";
-import { claimTerminal, releaseTerminal } from "./session";
+import { activeTerminalDriver, claimTerminal, releaseTerminal } from "./session";
 import { type Signal, signal } from "../reactive";
 
 /** How long a hangup raised on a lost terminal may take to reach its handler before the process quits itself. */
@@ -399,14 +399,16 @@ export function createTerminalDriver(
 	const release = (): void => {
 		if (released) return;
 		released = true;
+		// A driver started since owns stdin, raw mode and the descriptors: this one gives up only its own listeners.
+		const owner = activeTerminalDriver() === driver;
 		try {
-			terminal.stop();
+			terminal.stop(owner ? undefined : { terminal: false });
 		} finally {
 			releaseTerminal(driver);
 			if (ownsProcessTerminal) {
 				output.off("error", onStdoutError);
 				process.off("SIGWINCH", refreshSize);
-				releaseTerminalOutput();
+				if (owner) releaseTerminalOutput();
 			}
 		}
 	};
@@ -448,6 +450,19 @@ export function createTerminalDriver(
 	};
 	const handBack = async (emergency: boolean): Promise<void> => {
 		handingBack = true;
+		// The screen and input-mode restoration, the input drain and its re-emits hand the terminal back: a driver
+		// started since owns it, so this one only stops its own writer.
+		if (activeTerminalDriver() !== driver) {
+			try {
+				cancelKittyHold?.();
+				stopStallPoll();
+				writer.abandon();
+			} finally {
+				release();
+				handingBack = false;
+			}
+			return;
+		}
 		try {
 			stopWriter(emergency);
 		} finally {
@@ -528,7 +543,8 @@ export function createTerminalDriver(
 				}
 			}
 			await terminal.start();
-			if (!running) return;
+			// Stopped meanwhile, or a driver started since owns the terminal and set its width.
+			if (!running || activeTerminalDriver() !== driver) return;
 			setJamoWidth(resolveJamoWidth(terminal.identity.id, env));
 			let kittyHold: Promise<void> | undefined;
 			if (terminal.identity.id === "ghostty" && terminal.capabilities.images === "kitty") {

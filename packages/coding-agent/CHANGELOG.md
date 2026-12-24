@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Quitting while the interactive session is still starting now ends startup cleanly: the interrupted startup no longer goes on into setup screens, transcript replay or the prompt, and the work it started (plan-mode entry, restored modes, theme loads, extension dialogs and session_start work) publishes nothing more.
+
 ## [19.8.11] - 2026-12-23
 
 ### Added
