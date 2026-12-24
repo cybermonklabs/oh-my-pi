@@ -9,8 +9,14 @@ import { getRoleInfo } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { IrcBus, type IrcBusApi } from "../irc/bus";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { registerPersistedSubagents, sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	MAIN_AGENT_ID,
+	sessionFileBelongsToRoot,
+} from "../registry/agent-registry";
+import { registerPersistedSubagents } from "../registry/persisted-agents";
 import { WINDOW_ENTRY_PATCH_HOOKS } from "../session/entry-patches";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
 import { defaultSessionStorage, readSessionLinesFrom, type SessionStorage } from "../session/session-storage";

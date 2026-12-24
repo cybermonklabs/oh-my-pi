@@ -32,6 +32,8 @@ import {
 } from "../../registry/agent-lifecycle";
 import type {
 	AgentHistorySummary,
+	AgentReadQuery,
+	AgentReadSnapshots,
 	AgentRef,
 	AgentRefExpectation,
 	AgentRegistryApi,
@@ -242,6 +244,11 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 
 	isRunning(ref: AgentRef): boolean {
 		return this.#remote.callSync("isRunning", ref);
+	}
+
+	/** One call: main takes every field of the snapshot in one synchronous step. */
+	readSnapshot(query: AgentReadQuery): AgentReadSnapshots {
+		return this.#remote.callSync("readSnapshot", query);
 	}
 
 	/** Subscribes on the session's own thread view and reports each transition to main in order. */

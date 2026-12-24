@@ -418,6 +418,7 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		list: registry => registry.list(),
 		listVisibleTo: (registry, id) => registry.listVisibleTo(id),
 		isRunning: (registry, ref) => registry.isRunning(ref),
+		readSnapshot: (registry, query) => registry.readSnapshot(query),
 		subscribe: (registry, listener: RegistryListener) =>
 			bridge.forward(listener, forward => registry.onChange(forward)),
 		awaitsHold: (registry, waiter, awaited, options) => bridge.track(registry.awaits.hold(waiter, awaited, options)),

@@ -13,6 +13,8 @@ import type {
 } from "../../registry/agent-lifecycle";
 import type {
 	AgentHistorySummary,
+	AgentReadQuery,
+	AgentReadSnapshots,
 	AgentRef,
 	AgentRefExpectation,
 	AgentRegistryApi,
@@ -71,6 +73,7 @@ export type AgentRegistryProtocol = {
 	list: RpcMethod<[], AgentRef[]>;
 	listVisibleTo: RpcMethod<[id: string], AgentRef[]>;
 	isRunning: RpcMethod<[ref: AgentRef], boolean>;
+	readSnapshot: RpcMethod<[query: AgentReadQuery], AgentReadSnapshots>;
 	/** One forwarding subscription per worker; returns a sync unsubscribe. */
 	subscribe: RpcMethod<[listener: RegistryListener], () => void>;
 	awaitsHold: RpcMethod<[waiter: string, awaited: readonly string[], options: { interruptible: boolean }], () => void>;

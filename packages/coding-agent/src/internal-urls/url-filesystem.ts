@@ -37,7 +37,7 @@ import { TIER_RANK } from "../tools/approval";
 import { UrlContainmentError } from "./filesystem-resource";
 import { parseInternalUrl } from "./parse";
 import { InternalUrlRouter } from "./router";
-import type { InternalResource, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
+import type { InternalResource, ProtocolHandler, ResolveContext, RoutedRead, SchemeSpec } from "./types";
 
 const URL_PATH_RE = /^([a-z][a-z0-9+.-]*):\/\/(.*)$/is;
 /** Symlink hops before ELOOP (Linux MAXSYMLINKS). */
@@ -283,9 +283,11 @@ export interface InternalUrlFilesystemOptions {
 }
 
 /**
- * Session-bound filesystem for URL paths in one embedded-shell run. Construct one
- * per run with that run's own abort signal; handles opened through it live until
- * the shell closes them.
+ * Session-bound filesystem for URL paths in one embedded-shell run or one search
+ * tool call. Construct one per run with that run's own abort signal; handles
+ * opened through it live until the shell closes them. A URL whose handler
+ * chooses what it names ({@link ProtocolHandler.route}) is chosen once per
+ * filesystem: every operation of the call reads that choice.
  */
 export class InternalUrlFilesystem {
 	readonly #router: InternalUrlRouter;
@@ -298,6 +300,8 @@ export class InternalUrlFilesystem {
 	readonly #sandboxRoots = new Set<string>();
 	/** Enumerated leaf URLs → content, per enumerable scheme. */
 	readonly #leaves = new Map<string, Promise<Map<string, string>>>();
+	/** Each routed URL's one choice for this filesystem ({@link ProtocolHandler.route}). */
+	readonly #routes = new Map<string, Promise<RoutedRead>>();
 	/** Same session and policy without the run's signal, for cleanup the shell performs after a cancel. */
 	#cleanupFs: InternalUrlFilesystem | undefined;
 
@@ -664,6 +668,16 @@ export class InternalUrlFilesystem {
 		const { handler, spec } = route;
 		const target = parseUrlPath(input, spec);
 		const url = formatUrlPath(target);
+		if (handler?.route && !create) {
+			let routed = this.#routes.get(url);
+			if (!routed) {
+				routed = handler.route(parseInternalUrl(url), this.#context);
+				this.#routes.set(url, routed);
+			}
+			const chosen = await routed;
+			if ("path" in chosen) return { kind: "host", url, spec, path: chosen.path };
+			return this.#resourceNode(url, spec, chosen.resource);
+		}
 		if (!handler?.locate || spec.backing !== "file") {
 			if (create) throw this.#readOnly({ url, spec });
 			return this.#virtualNode(route, target, url);
@@ -766,6 +780,11 @@ export class InternalUrlFilesystem {
 			const message = error instanceof Error ? error.message : String(error);
 			throw new UrlFsError(message.startsWith("MCP resource read error") ? "EIO" : "ENOENT", message);
 		}
+		return this.#resourceNode(url, spec, resource);
+	}
+
+	/** The read-only node holding `resource`, which renders `url`. */
+	#resourceNode(url: string, spec: SchemeSpec, resource: InternalResource): VirtualNode {
 		if (resource.isDirectory) {
 			return {
 				kind: "virtual",

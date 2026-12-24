@@ -4,11 +4,14 @@
  */
 
 import * as path from "node:path";
-import { AgentRegistry } from "../registry/agent-registry";
+import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import { type CallerIndexLookup, indexedRosterRevision, refreshCallerIndex } from "../registry/persisted-agents";
 import {
 	defaultSessionStorage,
 	type SessionStorage,
 	type TranscriptDirectorySnapshot,
+	transcriptStorageKey,
 } from "../session/session-storage";
 
 const extraArtifactsDirs = new Set<string>();
@@ -142,6 +145,82 @@ export async function sessionFilesFromDisk(
 		scan(dir, 0);
 	}
 	return found;
+}
+
+interface CallerDiskFiles {
+	storageKey: object;
+	files: Map<string, string>;
+	/** Plain file stores: the directory stamps the listing took. */
+	directories?: TranscriptDirectorySnapshot;
+	/** Other stores: the roster revision whose caller-tree index rows the listing read. */
+	revision?: number;
+}
+
+// A settled roster tracks journal writers we know about, not additions by
+// other processes. A file listing is reused only while its directory stamps
+// hold, and an indexed listing only while a refreshed index still matches the
+// roster it was read under. Other stores list again.
+const callerDiskByRegistry = new WeakMap<AgentRegistryApi, LRUCache<string, CallerDiskFiles>>();
+
+/**
+ * Transcripts in the tree of the caller root `root`, keyed by agent id: a
+ * lookup reads them before it serves another root's agent. A store without
+ * directory stamps first refreshes the caller tree within the lookup's
+ * deadline, once per lookup ({@link refreshCallerIndex}).
+ */
+export async function callerDiskFiles(
+	registry: AgentRegistryApi,
+	root: string,
+	storage: SessionStorage,
+	lookup: CallerIndexLookup,
+): Promise<Map<string, string>> {
+	const artifactDir = root.slice(0, -".jsonl".length);
+	const storageKey = transcriptStorageKey(storage);
+	let cache = callerDiskByRegistry.get(registry);
+	const entry = cache?.get(artifactDir);
+	const directories = storage.trackTranscriptDirectories?.();
+	let revision: number | undefined;
+	if (directories) {
+		if (entry?.storageKey === storageKey && entry.directories?.isCurrent()) return entry.files;
+	} else {
+		revision = await refreshCallerIndex(registry, root, storage, lookup);
+		if (revision !== undefined && entry?.storageKey === storageKey && entry.revision === revision) return entry.files;
+	}
+	cache?.delete(artifactDir);
+	const files = await sessionFilesFromDisk(artifactDir, {
+		onlyPreferred: true,
+		storage,
+		directorySnapshot: directories,
+	});
+	const reusable = directories
+		? directories.isCurrent()
+		: revision !== undefined && indexedRosterRevision(registry, root, storage) === revision;
+	if (reusable) {
+		if (!cache) {
+			cache = new LRUCache({ max: 8 });
+			callerDiskByRegistry.set(registry, cache);
+		}
+		cache.set(artifactDir, { storageKey, files, directories, revision });
+	}
+	return files;
+}
+
+/** An on-disk transcript of agent `id`. */
+export interface DiskTranscript {
+	id: string;
+	file: string;
+}
+
+/** The transcript in `files` for `agentId`: the exact id, else the last case-insensitive match. */
+export function matchDiskTranscript(files: Map<string, string>, agentId: string): DiskTranscript | undefined {
+	const exact = files.get(agentId);
+	if (exact) return { id: agentId, file: exact };
+	const lower = agentId.toLowerCase();
+	let match: DiskTranscript | undefined;
+	for (const [id, file] of files) {
+		if (id.toLowerCase() === lower) match = { id, file };
+	}
+	return match;
 }
 
 /**

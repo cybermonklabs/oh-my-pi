@@ -469,8 +469,8 @@ function customOneLiner(msg: CustomMessage | HookMessage, transform?: ToolIOTran
  * equivalent loaded from a session file) — the same shapes
  * `session-dump-format.ts` consumes.
  */
-export function formatSessionHistoryMarkdown(messages: unknown[], opts?: HistoryFormatOptions): string {
-	const typed = messages as AgentMessage[];
+export function formatSessionHistoryMarkdown(messages: readonly unknown[], opts?: HistoryFormatOptions): string {
+	const typed = messages as readonly AgentMessage[];
 	const lines: string[] = [];
 	if (opts?.title) {
 		lines.push(`# ${opts.title}`, "");
