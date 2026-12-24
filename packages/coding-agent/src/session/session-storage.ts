@@ -489,6 +489,57 @@ export interface SessionStorageScope {
 	readonly prefixes?: readonly string[];
 }
 
+function directoryStamp(dir: string): fs.BigIntStats | null | undefined {
+	try {
+		const stat = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+		return stat === undefined ? null : stat.isDirectory() ? stat : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Stamps taken before listing each directory, including an absent artifact root. */
+class FileTranscriptDirectorySnapshot implements TranscriptDirectorySnapshot {
+	readonly #stamps = new Map<string, fs.BigIntStats | null>();
+	#valid = true;
+
+	observe(dir: string): void {
+		if (!this.#valid) return;
+		const stamp = directoryStamp(dir);
+		if (stamp === undefined) this.invalidate();
+		else this.#stamps.set(dir, stamp);
+	}
+
+	invalidate(): void {
+		this.#valid = false;
+		this.#stamps.clear();
+	}
+
+	isCurrent(): boolean {
+		if (!this.#valid || this.#stamps.size === 0) return false;
+		for (const [dir, before] of this.#stamps) {
+			const now = directoryStamp(dir);
+			if (before === null && now === null) continue;
+			if (
+				!before ||
+				!now ||
+				before.dev !== now.dev ||
+				before.ino !== now.ino ||
+				before.mtimeNs !== now.mtimeNs ||
+				before.ctimeNs !== now.ctimeNs
+			)
+				return false;
+		}
+		return true;
+	}
+}
+/** Stored directory observations for a transcript walk; unsupported stores omit this capability. */
+export interface TranscriptDirectorySnapshot {
+	observe(dir: string): void;
+	invalidate(): void;
+	isCurrent(): boolean;
+}
+
 export interface SessionStorage {
 	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
 	readonly crossesWorkerBoundary?: boolean;
@@ -564,7 +615,11 @@ export interface SessionStorage {
 	 * derive the names from the keys below `dir`. A missing `dir` lists as
 	 * empty; any other fault throws, as in {@link listFilesSync}.
 	 */
-	listDirsSync(dir: string): string[];
+	listDirsSync(dir: string, snapshot?: TranscriptDirectorySnapshot): string[];
+	/** File-directory evidence, when this storage can detect changes made by another process. */
+	trackTranscriptDirectories?(): TranscriptDirectorySnapshot | undefined;
+	/** Capture loaded transcript rows; after refresh, compare size and time only for unregistered paths. */
+	trackTranscriptIndex?(dir: string): ((registeredPaths: ReadonlySet<string>) => boolean) | undefined;
 	/**
 	 * Bring the synchronous view ({@link existsSync}, {@link statSync}, the
 	 * listings) up to date with writes other processes made to a shared
@@ -1245,8 +1300,32 @@ interface SessionLease {
 const sessionLeases = new Map<string, SessionLease>();
 const unverifiedSessionRelease = () => {};
 
-/** Bumped each time a holder here starts or stops writing a journal, or moves its writer to another file. */
-let writerClaimGeneration = 0;
+/** Bounded writer history. An unknown path or a change that aged out cannot prove a tree unchanged. */
+export class SessionWriterChanges {
+	readonly #recent: ({ before?: string; after?: string } | undefined)[] = Array.from({ length: 64 });
+	#generation = 0;
+
+	get generation(): number {
+		return this.#generation;
+	}
+
+	record(before?: string, after?: string): void {
+		this.#recent[this.#generation++ % this.#recent.length] =
+			before || after ? { before: before && path.resolve(before), after: after && path.resolve(after) } : undefined;
+	}
+
+	affectsSince(since: number, belongs: (file: string) => boolean): boolean {
+		if (this.#generation - since > this.#recent.length) return true;
+		for (let at = since; at < this.#generation; at++) {
+			const change = this.#recent[at % this.#recent.length];
+			if (!change || (change.before && belongs(change.before)) || (change.after && belongs(change.after)))
+				return true;
+		}
+		return false;
+	}
+}
+
+export const localSessionWriterChanges = new SessionWriterChanges();
 
 /**
  * A count that changes whenever a holder in this process starts or stops
@@ -1255,10 +1334,10 @@ let writerClaimGeneration = 0;
  * from those answers is stale once the count has moved since it was built.
  */
 export function sessionWriterClaimGeneration(): number {
-	return writerClaimGeneration;
+	return localSessionWriterChanges.generation;
 }
 
-const writerClaimListeners = new Set<() => void>();
+const writerClaimListeners = new Set<(before?: string, after?: string) => void>();
 
 /**
  * Call `listener` after a holder here stops writing a journal or moves its
@@ -1269,15 +1348,18 @@ const writerClaimListeners = new Set<() => void>();
  * reported. A listener that throws is logged and changes nothing here.
  * Returns the unsubscribe.
  */
-export function onSessionWriterRelease(listener: () => void): () => void {
+export function onSessionWriterRelease(listener: (before?: string, after?: string) => void): () => void {
 	writerClaimListeners.add(listener);
 	return () => writerClaimListeners.delete(listener);
 }
 
-function notifyWriterClaimChange(): void {
+function notifyWriterClaimChange(before: string | undefined, after?: string): void {
+	if (writerClaimListeners.size === 0) return;
+	const priorFile = before && path.resolve(before);
+	const nextFile = after && path.resolve(after);
 	for (const listener of writerClaimListeners) {
 		try {
-			listener();
+			listener(priorFile, nextFile);
 		} catch (err) {
 			// A lost report leaves another thread's roster blind to this change.
 			logger.warn("Session writer change listener failed", { error: toError(err).message });
@@ -1841,6 +1923,14 @@ async function* readFileWindow(path: string, fromByte: number, limit: number): A
 	}
 }
 
+/**
+ * Compare this key with a resolved tree path. Plain file stores read the same
+ * filesystem; an indexed store or a custom subclass keeps its own identity.
+ */
+export function transcriptStorageKey(storage: SessionStorage): object {
+	return Object.getPrototypeOf(storage) === FileSessionStorage.prototype ? FileSessionStorage : storage;
+}
+
 export class FileSessionStorage implements SessionStorage {
 	readonly crossesWorkerBoundary = true;
 
@@ -2209,6 +2299,10 @@ export class FileSessionStorage implements SessionStorage {
 		return { size: stats.size, mtimeMs: stats.mtimeMs, mtime: stats.mtime, birthtimeMs: stats.birthtimeMs };
 	}
 
+	trackTranscriptDirectories(): TranscriptDirectorySnapshot | undefined {
+		return transcriptStorageKey(this) === FileSessionStorage ? new FileTranscriptDirectorySnapshot() : undefined;
+	}
+
 	listFilesSync(dir: string, pattern: string): string[] {
 		try {
 			// Bun.Glob walks no symlink unless asked, and a transcript placed in
@@ -2225,13 +2319,17 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	listDirsSync(dir: string): string[] {
+	listDirsSync(dir: string, snapshot?: TranscriptDirectorySnapshot): string[] {
 		let entries: fs.Dirent[];
 		try {
 			entries = fs.readdirSync(dir, { withFileTypes: true });
 		} catch (err) {
 			if (isMissingDirectory(err)) return [];
 			throw err;
+		}
+		// A transcript symlink's target can appear or vanish without changing this directory.
+		if (snapshot && entries.some(entry => entry.name.endsWith(".jsonl") && entry.isSymbolicLink())) {
+			snapshot.invalidate();
 		}
 		// Real directories only: a transcript stem such as "." or ".." would
 		// revisit an ancestor, and a symlinked directory can loop back into the
@@ -2620,23 +2718,24 @@ export class FileSessionStorage implements SessionStorage {
 			// One writer per journal, so one path: it tells a journal this
 			// process is running from a copy of it that shares the session id.
 			claim.writerPath = sessionPath;
-			writerClaimGeneration++;
+			localSessionWriterChanges.record(undefined, sessionPath);
 		}
 		let released = false;
 		const release = () => {
 			if (released) return;
 			released = true;
+			const writerPath = claim.writerPath;
 			if (writer) {
 				claim.writers--;
 				if (claim.writers === 0) claim.writerPath = undefined;
-				writerClaimGeneration++;
+				localSessionWriterChanges.record(writerPath);
 			}
 			if (--claim.holders === 0) {
 				sessionLeases.delete(sessionId);
 				claim.lease.release();
 			}
 			// Told once the lease is settled, so a listener cannot hold it.
-			if (writer) notifyWriterClaimChange();
+			if (writer) notifyWriterClaimChange(writerPath);
 		};
 		return release;
 	}
@@ -2655,9 +2754,10 @@ export class FileSessionStorage implements SessionStorage {
 	retargetWriterClaim(sessionId: string, sessionPath: string): void {
 		const held = sessionLeases.get(sessionId);
 		if (held && held.writers > 0) {
+			const priorPath = held.writerPath;
 			held.writerPath = sessionPath;
-			writerClaimGeneration++;
-			notifyWriterClaimChange();
+			localSessionWriterChanges.record(priorPath, sessionPath);
+			notifyWriterClaimChange(priorPath, sessionPath);
 		}
 	}
 

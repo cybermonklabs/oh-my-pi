@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 // The SDK first, as the session runtime loads it: the thread services below import it back.
 import "@oh-my-pi/pi-coding-agent/sdk";
 import {
 	ensurePersistedRoster,
 	lookOnceMore,
+	settledRosterRevision,
 	waitForPersistedRosterRefresh,
 } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -17,6 +19,7 @@ import {
 	MemorySessionStorage,
 	onSessionWriterRelease,
 	sessionJournalLiveness,
+	sessionWriterClaimGeneration,
 	setDefaultSessionStorage,
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -199,6 +202,96 @@ describe("a subagent worker's roster", () => {
 		const found = await lookOnceMore(worker, () => worker.get("Fresh"), { sessionFile: rootFile });
 		expect(found?.sessionFile).toBe(freshFile);
 	}, 30_000);
+
+	it("reuses a settled worker roster after foreign writer reports, but not caller-tree reports", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-scope-");
+		const rootFile = await writeTranscript(tempDir.path(), "root", tempDir.path());
+		using worker = workerProxyOf(main);
+		expect(settledRosterRevision(worker, rootFile)).toBeUndefined();
+		await ensurePersistedRoster(worker, rootFile);
+		const revision = settledRosterRevision(worker, rootFile);
+		expect(revision).toBeDefined();
+
+		const serve = serveRegistry({} as never);
+		const foreign = tempDir.join("foreign", "Peer.jsonl");
+		serve.rosterWriterChanged(main, foreign);
+		expect(settledRosterRevision(worker, rootFile)).toBe(revision);
+
+		const local = tempDir.join("root", "Peer.jsonl");
+		serve.rosterWriterChanged(main, foreign, local);
+		expect(settledRosterRevision(worker, rootFile)).toBeUndefined();
+	});
+
+	it("keeps one verified file roster across main and worker lookups of the same root", async () => {
+		using tempDir = TempDir.createSync("@omp-shared-file-roster-");
+		const root = await writeTranscript(tempDir.join("a"), "main", tempDir.path());
+		const rootDir = root.slice(0, -".jsonl".length);
+		await writeTranscript(rootDir, "Old", tempDir.path());
+		const foreign = await writeTranscript(tempDir.join("b", "main"), "Worker", tempDir.path());
+		await Bun.write(tempDir.join("b", "main", "Worker.md"), "foreign output");
+		main.register({ id: "Main", displayName: "main", kind: "main", session: null, sessionFile: root });
+		main.register({
+			id: "Worker",
+			displayName: "foreign worker",
+			kind: "sub",
+			session: null,
+			sessionFile: foreign,
+			status: "idle",
+		});
+
+		const listings = countListings(rootDir);
+		try {
+			const router = InternalUrlRouter.instance();
+			const context = { sessionFile: root, storage: defaultSessionStorage() };
+			const generation = sessionWriterClaimGeneration();
+			const url = "agent://Worker";
+			expect((await router.resolve(url, context)).content).toBe("foreign output");
+			const initial = { revision: settledRosterRevision(main, root), listings: listings.count() };
+			expect(initial.revision).toBeDefined();
+			expect(initial.listings).toBe(1);
+
+			using worker = workerProxyOf(main);
+			const workerStorage = new FileSessionStorage();
+			const workerHit = await lookOnceMore(worker, () => settledRosterRevision(worker, root, workerStorage), {
+				sessionFile: root,
+				verifyDirectories: true,
+			});
+			const workerState = { revision: settledRosterRevision(main, root), listings: listings.count() };
+			expect((await router.resolve(url, context)).content).toBe("foreign output");
+			const mainState = { revision: settledRosterRevision(main, root), listings: listings.count() };
+
+			expect(sessionWriterClaimGeneration()).toBe(generation);
+			expect({ workerHit, workerState, mainState }).toEqual({
+				workerHit: initial.revision,
+				workerState: initial,
+				mainState: initial,
+			});
+		} finally {
+			listings.restore();
+			InternalUrlRouter.resetForTests();
+		}
+	});
+
+	it("does not share a verified roster with unrelated stores using the same root key", async () => {
+		using tempDir = TempDir.createSync("@omp-roster-storage-identity-");
+		const root = await writeTranscript(tempDir.path(), "main", tempDir.path());
+		const rootDir = root.slice(0, -".jsonl".length);
+		const workerFile = await writeTranscript(rootDir, "Worker", tempDir.path());
+		class OtherStorage extends FileSessionStorage {}
+		const original = new FileSessionStorage();
+		await ensurePersistedRoster(main, root, original, true);
+		expect(main.get("Worker")?.sessionFile).toBe(workerFile);
+
+		const revision = settledRosterRevision(main, root);
+		expect(revision).toBeDefined();
+		expect(settledRosterRevision(main, root, original)).toBe(revision);
+		expect(settledRosterRevision(main, root, new OtherStorage())).toBeUndefined();
+		const isolated = new MemorySessionStorage();
+		expect(settledRosterRevision(main, root, isolated)).toBeUndefined();
+		isolated.writeTextSync(root, await original.readText(root));
+		await ensurePersistedRoster(main, root, isolated, true);
+		expect(settledRosterRevision(main, root)).not.toBe(revision);
+	});
 
 	it("reports each journal writer that stops on a worker to the main thread before the release returns", async () => {
 		using tempDir = TempDir.createSync("@omp-worker-roster-report-");
