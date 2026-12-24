@@ -70,6 +70,11 @@ export interface TerminalInput extends Pick<
 	/** Stdin listeners owned by this input half while started. */
 	stdinListeners?(): TerminalStdinListenerMap;
 	/**
+	 * A driver started since owns the terminal: from now on this input restores nothing of it at process exit. Its
+	 * listeners stay until {@link TerminalInput.stop}.
+	 */
+	relinquish?(): void;
+	/**
 	 * Relinquish stdin synchronously (also works when a drain is in progress). `terminal: false` releases only this
 	 * instance's listeners, drain and decoder: a driver started since owns stdin, raw mode and the terminal's modes.
 	 */

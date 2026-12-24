@@ -15,6 +15,29 @@ function fakeStream() {
 	};
 }
 
+/** Makes the OS hold the next fd write: its bytes land at once, and its completion waits for `release()`. */
+function holdNextWrite(): { readonly release: () => void; readonly restore: () => void } {
+	const released = Promise.withResolvers<void>();
+	const write = spyOn(fs, "write").mockImplementationOnce(
+		Object.assign(
+			(...args: unknown[]) => {
+				const callback = args.at(-1);
+				if (typeof callback !== "function") throw new Error("fs.write without a callback");
+				const written: unknown = Reflect.apply(fs.writeSync, fs, args.slice(0, -1));
+				void released.promise.then(() => Reflect.apply(callback, undefined, [null, written, args[1]]));
+			},
+			{ __promisify__: fs.write.__promisify__ },
+		),
+	);
+	return {
+		release: () => released.resolve(),
+		restore: () => {
+			released.resolve();
+			write.mockRestore();
+		},
+	};
+}
+
 describe("streamSink", () => {
 	it("splits large writes for a ConPTY host at line terminators, keeping every byte", () => {
 		const row = `\x1b[2;1Hrow ${"é".repeat(30)}\r`;
@@ -246,6 +269,96 @@ describe("streamSink", () => {
 		} finally {
 			vi.useRealTimers();
 			write.mockRestore();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("writes nothing of a small tail discardQueued() drops while an EAGAIN retry is pending", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-discard-"));
+		const eagain = Promise.withResolvers<void>();
+		const failWithEagain = Object.assign(
+			(...args: unknown[]) => {
+				const callback = args.at(-1);
+				queueMicrotask(() => {
+					if (typeof callback === "function") callback(Object.assign(new Error("EAGAIN"), { code: "EAGAIN" }), 0);
+					eagain.resolve();
+				});
+			},
+			{ __promisify__: fs.write.__promisify__ },
+		);
+		const write = spyOn(fs, "write").mockImplementationOnce(failWithEagain);
+		vi.useFakeTimers();
+		try {
+			const outPath = path.join(dir, "out.bin");
+			const fd = fs.openSync(outPath, "w");
+			try {
+				const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => false });
+				sink.write("stale frame");
+				await eagain.promise;
+				sink.discardQueued?.();
+				vi.advanceTimersByTime(10);
+				await sink.flush();
+				expect(sink.pending()).toBe(0);
+				expect(fs.readFileSync(outPath, "utf8")).toBe("");
+			} finally {
+				fs.closeSync(fd);
+			}
+		} finally {
+			vi.useRealTimers();
+			write.mockRestore();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("calls onIdle back only once a batch its drain callback queued has gone out", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-idle-"));
+		const held = holdNextWrite();
+		try {
+			const outPath = path.join(dir, "out.bin");
+			const fd = fs.openSync(outPath, "w");
+			try {
+				const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => false });
+				const batch = "Z".repeat(100 * 1024);
+				sink.write("first");
+				sink.onDrain(() => sink.write(batch));
+				const idle = Promise.withResolvers<number>();
+				sink.onIdle?.(() => idle.resolve(sink.pending()));
+				held.release();
+				expect(await idle.promise).toBe(0);
+				expect(fs.readFileSync(outPath, "utf8")).toBe(`first${batch}`);
+			} finally {
+				fs.closeSync(fd);
+			}
+		} finally {
+			held.restore();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("never calls an idle callback whose wait was cancelled", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-idle-cancel-"));
+		const held = holdNextWrite();
+		try {
+			const outPath = path.join(dir, "out.bin");
+			const fd = fs.openSync(outPath, "w");
+			try {
+				const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => false });
+				sink.write("first");
+				let cancelledRan = false;
+				const cancel = sink.onIdle?.(() => {
+					cancelledRan = true;
+				});
+				const idle = Promise.withResolvers<void>();
+				sink.onIdle?.(idle.resolve);
+				cancel?.();
+				held.release();
+				await idle.promise;
+				expect(cancelledRan).toBe(false);
+			} finally {
+				fs.closeSync(fd);
+			}
+		} finally {
+			held.restore();
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});

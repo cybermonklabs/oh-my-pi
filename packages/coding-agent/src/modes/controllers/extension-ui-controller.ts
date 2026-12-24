@@ -409,7 +409,9 @@ export class ExtensionUiController {
 			setHeader: () => {},
 			getToolsExpanded: () => this.ctx.toolOutputExpanded,
 			setToolsExpanded: this.#live(expanded => this.ctx.setToolsExpanded(expanded), noop),
-			openTerminal: launchTerminal,
+			openTerminal: this.#live(launchTerminal, () =>
+				Promise.reject(new Error("The interactive session has stopped")),
+			),
 		};
 		this.ctx.setToolUIContext(uiContext, true);
 		this.#toolUIContext = uiContext;

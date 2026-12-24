@@ -296,4 +296,41 @@ describe("ThemeController loads that end unapplied", () => {
 		await following;
 		expect(published).toHaveLength(1);
 	});
+
+	it("applies a terminal's capabilities a successor follows while a cancelled reload of them still loads", async () => {
+		const themes = controller();
+		const loading = holdLoad("dark");
+		const cancel = new AbortController();
+		const cancelled = themes.applyCapabilities(PALETTE_DARK, cancel.signal);
+		await loading.entered;
+		cancel.abort();
+		await themes.applyCapabilities(PALETTE_DARK);
+		loading.release();
+		await cancelled;
+		expect(published).toHaveLength(2);
+		expect(published.at(-1)!.depth).toBe("256");
+	});
+
+	it("applies on the next follow the capabilities a follow cancelled before it began took in", async () => {
+		const themes = controller();
+		await themes.applyCapabilities(PALETTE_DARK, AbortSignal.abort());
+		expect(published).toHaveLength(1);
+		await themes.applyCapabilities(PALETTE_DARK);
+		expect(published).toHaveLength(2);
+		expect(published.at(-1)!.depth).toBe("256");
+	});
+
+	it("keeps a preview shown after a reload was cancelled when the terminal is followed again unchanged", async () => {
+		const themes = controller();
+		const loading = holdLoad("dark");
+		const cancel = new AbortController();
+		const cancelled = themes.applyCapabilities(PALETTE_DARK, cancel.signal);
+		await loading.entered;
+		cancel.abort();
+		expect((await themes.preview("titanium")).success).toBe(true);
+		loading.release();
+		await cancelled;
+		await themes.applyCapabilities(PALETTE_DARK);
+		expect(published.map(theme => theme.name)).toEqual(["dark", "titanium"]);
+	});
 });

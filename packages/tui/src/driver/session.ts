@@ -17,21 +17,36 @@ import type { TerminalIdentity, TerminalStdinListenerMap } from "./io";
 import { sendNotification, type TerminalNotification } from "./notify";
 
 let active: ProcessTerminalDriver | null = null;
+/**
+ * The driver of the last claim, until its hand-back is over or another driver claims: a released owner whose
+ * teardown is still going out holds the terminal too. Weak, so a stopped driver and its renderer are not kept alive.
+ */
+let holder: WeakRef<ProcessTerminalDriver> | undefined;
+/** How each claiming driver stops writing at once when a later claim replaces it; keyed weakly by the driver. */
+const revokers = new WeakMap<ProcessTerminalDriver, () => void>();
 let restore: (() => Promise<void>) | undefined;
 let restoreRegistered = false;
 let detected: DetectedTerminal | undefined;
 let stdoutErrorsHandled = false;
 let activeStdinListeners: TerminalStdinListenerMap | null = null;
 
-/** Record `driver` as the terminal's owner (its `start`). */
+/**
+ * Record `driver` as the terminal's owner (its `start`). The driver that held the terminal before is revoked at
+ * once, so nothing it still has queued, or starts later, lands on the new owner's screen.
+ */
 export function claimTerminal(
 	driver: ProcessTerminalDriver,
 	restoreOwner: () => Promise<void>,
 	stdinListeners?: TerminalStdinListenerMap,
+	revoke?: () => void,
 ): void {
+	const previous = holder?.deref();
+	if (revoke) revokers.set(driver, revoke);
+	holder = new WeakRef(driver);
 	active = driver;
 	restore = restoreOwner;
 	activeStdinListeners = stdinListeners ?? null;
+	if (previous !== undefined && previous !== driver) revokers.get(previous)?.();
 	if (restoreRegistered) return;
 	restoreRegistered = true;
 	// Only the actual exit event cannot await replies. Signals and fatal errors
@@ -53,6 +68,19 @@ export function releaseTerminal(driver: ProcessTerminalDriver): void {
 /** The started driver that owns the terminal in this thread, if any. */
 export function activeTerminalDriver(): ProcessTerminalDriver | null {
 	return active;
+}
+
+/** Whether `driver` owns the terminal, or released it last and its hand-back is not over yet. */
+export function holdsTerminal(driver: ProcessTerminalDriver): boolean {
+	return active === driver || (active === null && holder?.deref() === driver);
+}
+
+/**
+ * `driver`'s hand-back is over and its sink is idle (no write in flight, no replay armed): it no longer holds the
+ * terminal.
+ */
+export function forgetTerminalHolder(driver: ProcessTerminalDriver): void {
+	if (active !== driver && holder?.deref() === driver) holder = undefined;
 }
 
 /** Stdin listeners owned by the active terminal driver, if any. */

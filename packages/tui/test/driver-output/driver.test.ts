@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { InputEvent, TerminalCapabilities, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
-import { activeTerminalDriver } from "@oh-my-pi/pi-tui/driver/session";
+import { activeTerminalDriver, holdsTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import type { ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
 import { ALT_LEAVE, AUTOWRAP_ON, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
@@ -145,6 +145,168 @@ async function setup(
 	return { driver, input: input!, output: () => out };
 }
 
+/**
+ * A terminal that reads nothing until `drain()`, which reads all it was sent. Its queue follows `streamSink`'s
+ * contract, callback timing included: a read, `syncWrites`, `dropQueued` or `discardQueued` resolves the drain and
+ * flush waiters synchronously, then the idle waiters if nothing is queued after them; `syncWrites("drop")` writes a
+ * queued tail of at most 8 KiB and an idle `dropQueued()` keeps one queued.
+ */
+function unreadSink(): {
+	readonly sink: StreamSink;
+	readonly delivered: () => string;
+	readonly queued: () => string;
+	readonly drain: () => void;
+} {
+	let queued = "";
+	let synced = false;
+	let delivered = "";
+	let waiters: (() => void)[] = [];
+	let idlers: (() => void)[] = [];
+	const settle = (): void => {
+		const settled = waiters;
+		waiters = [];
+		for (const waiter of settled) waiter();
+		// Nothing is ever in flight here: idle means nothing queued once the drain callbacks ran.
+		if (queued.length > 0) return;
+		const idle = idlers;
+		idlers = [];
+		for (const idler of idle) idler();
+	};
+	const sink: StreamSink = {
+		write: data => {
+			if (synced) delivered += data;
+			else queued += data;
+		},
+		flush: () => {
+			if (queued.length === 0) return Promise.resolve();
+			const flushed = Promise.withResolvers<void>();
+			waiters.push(flushed.resolve);
+			return flushed.promise;
+		},
+		pending: () => queued.length,
+		onDrain: callback => {
+			if (queued.length === 0) callback();
+			else waiters.push(callback);
+		},
+		onIdle: callback => {
+			if (queued.length === 0) {
+				callback();
+				return () => {};
+			}
+			idlers.push(callback);
+			return () => {
+				idlers = idlers.filter(idler => idler !== callback);
+			};
+		},
+		syncWrites: policy => {
+			synced = true;
+			const kept = policy === "flush" || queued.length <= 8 * 1024;
+			const result = kept || queued.length === 0 ? "flushed" : "dropped";
+			if (kept) delivered += queued;
+			queued = "";
+			settle();
+			return result;
+		},
+		dropQueued: () => {
+			if (queued.length <= 8 * 1024) return "flushed";
+			queued = "";
+			settle();
+			return "dropped";
+		},
+		discardQueued: () => {
+			queued = "";
+			settle();
+		},
+		asyncWrites: () => {
+			synced = false;
+		},
+	};
+	return {
+		sink,
+		delivered: () => delivered,
+		queued: () => queued,
+		drain: () => {
+			delivered += queued;
+			queued = "";
+			settle();
+		},
+	};
+}
+
+/**
+ * A real `streamSink` on a file. `holdNext()` makes the OS hold the next fd write: its bytes land at once, but its
+ * completion callback waits for `release()`, as a write the OS still holds does.
+ */
+function heldFileSink() {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tui-driver-held-"));
+	const file = path.join(dir, "out.bin");
+	const fd = fs.openSync(file, "a");
+	const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd });
+	const released = Promise.withResolvers<void>();
+	const submitted = Promise.withResolvers<void>();
+	const writes = vi.spyOn(fs, "write");
+	return {
+		sink,
+		size: () => fs.statSync(file).size,
+		text: () => fs.readFileSync(file, "utf8"),
+		holdNext: (): Promise<void> => {
+			writes.mockImplementationOnce(
+				Object.assign(
+					(...args: unknown[]) => {
+						const callback = args.at(-1);
+						if (typeof callback !== "function") throw new Error("fs.write without a callback");
+						const written: unknown = Reflect.apply(fs.writeSync, fs, args.slice(0, -1));
+						void released.promise.then(() => Reflect.apply(callback, undefined, [null, written, args[1]]));
+						submitted.resolve();
+					},
+					{ __promisify__: fs.write.__promisify__ },
+				),
+			);
+			return submitted.promise;
+		},
+		release: () => released.resolve(),
+		cleanup: () => {
+			released.resolve();
+			writes.mockRestore();
+			fs.closeSync(fd);
+			fs.rmSync(dir, { recursive: true, force: true });
+		},
+	};
+}
+
+/**
+ * `sink` with its idle waits counted. A wait is live from `onIdle` until the sink runs its callback or the caller
+ * cancels it: a live wait is a callback the sink still holds. `ran` counts the callbacks the sink ran.
+ */
+function countedIdle(sink: StreamSink): { readonly sink: StreamSink; readonly idle: { live: number; ran: number } } {
+	const idle = { live: 0, ran: 0 };
+	const onIdle = sink.onIdle!;
+	return {
+		sink: {
+			...sink,
+			onIdle: callback => {
+				let live = true;
+				idle.live++;
+				const end = (): void => {
+					if (!live) return;
+					live = false;
+					idle.live--;
+				};
+				const cancel = onIdle(() => {
+					idle.ran++;
+					end();
+					callback();
+				});
+				return () => {
+					end();
+					cancel();
+				};
+			},
+		},
+		idle,
+	};
+}
+
 describe("createTerminalDriver", () => {
 	it("routes the input half's bytes and frames through one sink, in order", async () => {
 		const { driver, input, output } = await setup();
@@ -258,6 +420,424 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(activeTerminalDriver()).toBe(second.driver);
 		await second.driver.stop();
 		expect(second.input.log).toEqual(["start", "stop"]);
+	});
+
+	it("leaves the output it still had queued unwritten when it stops after a driver started since", async () => {
+		const unread = unreadSink();
+		const first = await setup({}, unread.sink);
+		first.driver.present({ viewport: ["inline"], cursor: null });
+		const second = await setup();
+		await first.driver.stop();
+		unread.drain();
+		expect(unread.delivered()).toBe("");
+		expect(first.input.log).toEqual(["start", "release"]);
+		await second.driver.stop();
+	});
+
+	it("writes no restore after its stalled output wait when a driver started meanwhile owns the terminal", async () => {
+		vi.useFakeTimers();
+		try {
+			const unread = unreadSink();
+			const first = await setup({}, unread.sink, {}, (_driver, input) => {
+				input.drainInput = async flush => {
+					void flush();
+				};
+				input.restoreSequence = () => "<input-restore>";
+			});
+			first.driver.present({ viewport: ["inline"], cursor: null });
+			const stopping = first.driver.stop();
+			const second = await setup();
+			for (let i = 0; i < 18; i++) {
+				vi.advanceTimersByTime(200);
+				await Promise.resolve();
+			}
+			await stopping;
+			expect(unread.delivered()).toBe("");
+			expect(activeTerminalDriver()).toBe(second.driver);
+			await second.driver.stop();
+			unread.drain();
+			expect(unread.delivered()).toBe("");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("writes nothing over a driver started meanwhile when restoreNow interrupts its hand-back", async () => {
+		const drained = Promise.withResolvers<void>();
+		const unread = unreadSink();
+		const first = await setup({}, unread.sink, {}, (_driver, input) => {
+			input.drainInput = async () => drained.promise;
+			input.restoreSequence = () => "<input-restore>";
+		});
+		first.driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
+		const stopping = first.driver.stop();
+		const second = await setup();
+		first.driver.restoreNow();
+		expect(unread.delivered()).toBe("");
+		drained.resolve();
+		unread.drain();
+		await stopping;
+		expect(unread.delivered()).toBe("");
+		expect(activeTerminalDriver()).toBe(second.driver);
+		await second.driver.stop();
+	});
+
+	it("writes nothing over a driver started since when restoreNow reaches the one it replaced", async () => {
+		const unread = unreadSink();
+		const first = await setup({}, unread.sink);
+		first.driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
+		const second = await setup();
+		first.driver.restoreNow();
+		expect(unread.delivered()).toBe("");
+		expect(first.input.log).toEqual(["start", "release"]);
+		expect(activeTerminalDriver()).toBe(second.driver);
+		unread.drain();
+		await second.driver.stop();
+	});
+
+	it("writes nothing when restoreNow reaches a driver that a successor replaced and then released", async () => {
+		const unread = unreadSink();
+		const first = await setup({}, unread.sink);
+		first.driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
+		const second = await setup();
+		await second.driver.stop();
+		expect(activeTerminalDriver()).toBeNull();
+		first.driver.restoreNow();
+		expect(unread.delivered()).toBe("");
+		expect(first.input.log).toEqual(["start", "release"]);
+		unread.drain();
+	});
+
+	it("writes nothing from its renderer's teardown when restoreNow reaches a driver started since replaced", async () => {
+		let written = "";
+		const renderer = { stop: () => {} };
+		const first = createTerminalDriver(
+			{
+				env: {},
+				sink: { write: data => void (written += data), flush: async () => {} },
+				input: port => new FakeInput(port),
+			},
+			() => renderer.stop(),
+		);
+		renderer.stop = () => first.writeRaw("<surface-close>");
+		await first.start();
+		const second = await setup();
+		const before = written.length;
+		first.restoreNow();
+		expect(written.slice(before)).toBe("");
+		await second.driver.stop();
+	});
+
+	it("lets the owner's renderer teardown write when restoreNow reaches the owner", async () => {
+		let written = "";
+		const renderer = { stop: () => {} };
+		const driver = createTerminalDriver(
+			{
+				env: {},
+				sink: { write: data => void (written += data), flush: async () => {} },
+				input: port => new FakeInput(port),
+			},
+			() => renderer.stop(),
+		);
+		renderer.stop = () => driver.writeRaw("<surface-close>");
+		await driver.start();
+		driver.restoreNow();
+		expect(written).toContain("<surface-close>");
+	});
+
+	it("writes none of a frame's unsent remainder once a driver started since claims the terminal", async () => {
+		const held = heldFileSink();
+		try {
+			const first = await setup({}, held.sink);
+			await held.sink.flush();
+			const submitted = held.holdNext();
+			first.driver.writeRaw("F".repeat(256 * 1024));
+			await submitted;
+			const stopping = first.driver.stop();
+			const second = await setup();
+			const claimed = held.size();
+			held.release();
+			await stopping;
+			await held.sink.flush();
+			expect(held.size()).toBe(claimed);
+			expect(held.text()).not.toContain("<restore>");
+			await second.driver.stop();
+		} finally {
+			held.cleanup();
+		}
+	});
+
+	it("writes no replay over a driver that claims after restoreNow left a write in flight", async () => {
+		const held = heldFileSink();
+		try {
+			const first = await setup({}, held.sink);
+			await held.sink.flush();
+			const submitted = held.holdNext();
+			first.driver.writeRaw("F".repeat(256 * 1024));
+			await submitted;
+			first.driver.restoreNow();
+			const second = await setup();
+			const claimed = held.size();
+			held.release();
+			await held.sink.flush();
+			expect(held.size()).toBe(claimed);
+			await second.driver.stop();
+		} finally {
+			held.cleanup();
+		}
+	});
+
+	it("writes no replay over a driver that claims after restoreNow interrupted a stop with a write in flight", async () => {
+		const held = heldFileSink();
+		const drained = Promise.withResolvers<void>();
+		try {
+			const first = await setup({}, held.sink, {}, (_driver, input) => {
+				input.drainInput = async () => drained.promise;
+			});
+			await held.sink.flush();
+			const submitted = held.holdNext();
+			first.driver.writeRaw("F".repeat(256 * 1024));
+			await submitted;
+			const stopping = first.driver.stop();
+			first.driver.restoreNow();
+			drained.resolve();
+			await stopping;
+			const second = await setup();
+			const claimed = held.size();
+			held.release();
+			await held.sink.flush();
+			expect(held.size()).toBe(claimed);
+			await second.driver.stop();
+		} finally {
+			drained.resolve();
+			held.cleanup();
+		}
+	});
+
+	it("leaves no idle callback in its sink once a driver started since claims after restoreNow left a write in flight", async () => {
+		const held = heldFileSink();
+		const counted = countedIdle(held.sink);
+		try {
+			const first = await setup({}, counted.sink);
+			await held.sink.flush();
+			const submitted = held.holdNext();
+			first.driver.writeRaw("F".repeat(256 * 1024));
+			await submitted;
+			first.driver.restoreNow();
+			// The hand-back waits for the sink to go idle.
+			expect(counted.idle.live).toBe(1);
+			const second = await setup();
+			expect(counted.idle.live).toBe(0);
+			held.release();
+			await held.sink.flush();
+			expect(counted.idle.ran).toBe(0);
+			await second.driver.stop();
+		} finally {
+			held.cleanup();
+		}
+	});
+
+	it("leaves no idle callback in its sink when its hand-back ends after a driver started since claimed", async () => {
+		vi.useFakeTimers();
+		const held = heldFileSink();
+		const counted = countedIdle(held.sink);
+		try {
+			const first = await setup({}, counted.sink, {}, (_driver, input) => {
+				input.drainInput = async flush => {
+					void flush();
+				};
+			});
+			await held.sink.flush();
+			const submitted = held.holdNext();
+			first.driver.writeRaw("F".repeat(256 * 1024));
+			await submitted;
+			let stopped = false;
+			const stopping = first.driver.stop().then(() => {
+				stopped = true;
+			});
+			const second = await setup();
+			// The hand-back gives up waiting while the OS still holds the write.
+			for (let i = 0; i < 40 && !stopped; i++) {
+				vi.advanceTimersByTime(200);
+				await Promise.resolve();
+				await Promise.resolve();
+			}
+			await stopping;
+			expect(counted.idle.live).toBe(0);
+			held.release();
+			await held.sink.flush();
+			expect(counted.idle.ran).toBe(0);
+			await second.driver.stop();
+		} finally {
+			vi.useRealTimers();
+			held.cleanup();
+		}
+	});
+
+	it("ends a driver's hold once the write its restoreNow left in flight completes", async () => {
+		const held = heldFileSink();
+		const counted = countedIdle(held.sink);
+		try {
+			const first = await setup({}, counted.sink);
+			await held.sink.flush();
+			const submitted = held.holdNext();
+			first.driver.writeRaw("F".repeat(256 * 1024));
+			await submitted;
+			first.driver.restoreNow();
+			expect(holdsTerminal(first.driver)).toBe(true);
+			held.release();
+			await held.sink.flush();
+			expect(counted.idle.ran).toBe(1);
+			expect(holdsTerminal(first.driver)).toBe(false);
+		} finally {
+			held.cleanup();
+		}
+	});
+
+	it("queues nothing from a repaint its discarded backlog's drain starts when a driver started since claims", async () => {
+		const unread = unreadSink();
+		const first = await setup({}, unread.sink);
+		const repaint = () => first.driver.present({ viewport: ["repaint"], cursor: null });
+		first.driver.onResize(repaint);
+		// A backlog the terminal has not read: the next frame waits for its drain, then repaints.
+		first.driver.writeRaw("x".repeat(64 * 1024 + 1));
+		repaint();
+		const second = await setup();
+		expect(unread.queued()).toBe("");
+		expect(unread.delivered()).toBe("");
+		await second.driver.stop();
+	});
+
+	it("writes nothing more once a driver started since claims the terminal while it still runs", async () => {
+		const first = await setup();
+		const second = await setup();
+		const before = first.output().length;
+		first.driver.writeRaw("<late>");
+		first.driver.present({ viewport: ["late frame"], cursor: null });
+		expect(first.output().slice(before)).toBe("");
+		await second.driver.stop();
+	});
+
+	it("forgets a driver as the terminal's holder once its hand-back finished", async () => {
+		const { driver } = await setup();
+		expect(holdsTerminal(driver)).toBe(true);
+		await driver.stop();
+		expect(holdsTerminal(driver)).toBe(false);
+	});
+
+	it("writes none of the tail its hand-back left queued once a driver started since claims the terminal", async () => {
+		vi.useFakeTimers();
+		try {
+			const unread = unreadSink();
+			const first = await setup({}, unread.sink, {}, (_driver, input) => {
+				input.drainInput = async flush => {
+					void flush();
+				};
+			});
+			first.driver.present({ viewport: ["inline"], cursor: null });
+			let stopped = false;
+			const stopping = first.driver.stop().then(() => {
+				stopped = true;
+			});
+			for (let i = 0; i < 40 && !stopped; i++) {
+				vi.advanceTimersByTime(200);
+				await Promise.resolve();
+				await Promise.resolve();
+			}
+			await stopping;
+			// The terminal read nothing: the hand-back gave up waiting and left its tail queued.
+			expect(unread.queued()).not.toBe("");
+			const second = await setup();
+			unread.drain();
+			expect(unread.delivered()).toBe("");
+			await second.driver.stop();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("keeps holding the terminal while its sink still writes a batch a drain callback queued", async () => {
+		vi.useFakeTimers();
+		const held = heldFileSink();
+		try {
+			const first = await setup({}, held.sink, {}, (_driver, input) => {
+				input.drainInput = async flush => {
+					void flush();
+				};
+			});
+			await held.sink.flush();
+			const submitted = held.holdNext();
+			first.driver.writeRaw("F".repeat(256 * 1024));
+			await submitted;
+			let stopped = false;
+			const stopping = first.driver.stop().then(() => {
+				stopped = true;
+			});
+			for (let i = 0; i < 40 && !stopped; i++) {
+				vi.advanceTimersByTime(200);
+				await Promise.resolve();
+				await Promise.resolve();
+			}
+			await stopping;
+			vi.useRealTimers();
+			// The hand-back gave up on the held write and queued its restore behind it. Once that restore went out, the
+			// sink's owner queues a batch larger than one 64 KiB write, and a driver starts before that write completes.
+			let before = 0;
+			const claimed = Promise.withResolvers<{ holding: boolean; second: TerminalDriver }>();
+			held.sink.onDrain(() => {
+				before = held.size();
+				held.sink.write("Z".repeat(100 * 1024));
+				void Promise.resolve().then(async () => {
+					const holding = holdsTerminal(first.driver);
+					const { driver } = await setup();
+					claimed.resolve({ holding, second: driver });
+				});
+			});
+			held.release();
+			const { holding, second } = await claimed.promise;
+			await held.sink.flush();
+			expect(holding).toBe(true);
+			// Of the batch, only the write the OS held at the claim reached the terminal.
+			expect(held.size() - before).toBe(64 * 1024);
+			await second.stop();
+		} finally {
+			vi.useRealTimers();
+			held.cleanup();
+		}
+	});
+
+	it("still yields to a later claim after a restart outlived its earlier hand-back's tail", async () => {
+		vi.useFakeTimers();
+		try {
+			const unread = unreadSink();
+			const first = await setup({}, unread.sink, {}, (_driver, input) => {
+				input.drainInput = async flush => {
+					void flush();
+				};
+			});
+			first.driver.present({ viewport: ["inline"], cursor: null });
+			let stopped = false;
+			const stopping = first.driver.stop().then(() => {
+				stopped = true;
+			});
+			for (let i = 0; i < 40 && !stopped; i++) {
+				vi.advanceTimersByTime(200);
+				await Promise.resolve();
+				await Promise.resolve();
+			}
+			await stopping;
+			await first.driver.start();
+			// The earlier hand-back's tail goes out while the restarted driver holds the terminal.
+			unread.drain();
+			const second = await setup();
+			const before = unread.delivered().length;
+			first.driver.writeRaw("<late>");
+			unread.drain();
+			expect(unread.delivered().slice(before)).toBe("");
+			await second.driver.stop();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it.each(["drain", "shutdown"])("ES-14 holds a backlogged frame until %s", async outcome => {
@@ -479,33 +1059,7 @@ describe("createTerminalDriver terminal quirks", () => {
 	});
 
 	it("delivers a stop's queued teardown when restoreNow interrupts it, without leaving a screen it never entered", async () => {
-		/** A terminal that has not read anything yet: writes wait until `syncWrites` flushes or drops them. */
-		const busySink = () => {
-			const gate = Promise.withResolvers<void>();
-			let queued = "";
-			let synced = false;
-			let delivered = "";
-			const sink: StreamSink = {
-				write: data => {
-					if (synced) delivered += data;
-					else queued += data;
-				},
-				flush: () => gate.promise,
-				pending: () => queued.length,
-				onDrain: callback => void gate.promise.then(callback),
-				syncWrites: policy => {
-					synced = true;
-					if (policy === "flush") delivered += queued;
-					queued = "";
-				},
-				asyncWrites: () => {
-					synced = false;
-				},
-			};
-			return { sink, delivered: () => delivered, drain: () => gate.resolve() };
-		};
-
-		const fullscreen = busySink();
+		const fullscreen = unreadSink();
 		const { driver } = await setup({}, fullscreen.sink);
 		driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
 		const stopping = driver.stop();
@@ -520,7 +1074,7 @@ describe("createTerminalDriver terminal quirks", () => {
 		driver.restoreNow();
 		expect(fullscreen.delivered()).toBe(handedBack);
 
-		const inline = busySink();
+		const inline = unreadSink();
 		const { driver: inlineDriver } = await setup({}, inline.sink);
 		inlineDriver.present({ viewport: ["live"], cursor: null });
 		const inlineStopping = inlineDriver.stop();

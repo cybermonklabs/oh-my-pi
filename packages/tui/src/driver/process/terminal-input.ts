@@ -104,6 +104,11 @@ export interface ProcessInputOptions {
 	/** Reads Windows Terminal's displayed cell aspect from its settings (genuine local WT only). */
 	readonly windowsTerminalCell?: (env: Env, platform: NodeJS.Platform) => Promise<number | null>;
 	readonly decoder?: Omit<InputDecoderOptions, "clock" | "backspaceIsCtrl">;
+	/**
+	 * Whether this input's driver still holds the terminal (default: always). At process exit an input whose driver
+	 * no longer does releases only its own listeners: stdin, raw mode and the console are the owner's to restore.
+	 */
+	readonly holdsTerminal?: () => boolean;
 }
 
 /** Turns on VT input on a native Windows console; returns the previous mode to restore. */
@@ -171,6 +176,12 @@ const NORMAL_KEYS = "\x1b[?1l\x1b>";
 
 /** Raw-mode restore failures of a revoked pty (terminal closed), which needs no restoring. */
 const REVOKED_TTY_ERRNOS = ["EIO", "EBADF", "ENXIO", "ENOTTY"] as const;
+
+/**
+ * The raw mode each stdin had before the first input to start on it took it over. An input that starts while another
+ * still holds the terminal sees raw mode, so the one that hands the terminal back restores this, not what it saw.
+ */
+const rawModeBaselines = new WeakMap<TtyInput, boolean>();
 
 /** Whether `error` is a revoked-pty errno, as `.code` or as Bun's codeless "setRawMode failed with errno: <n>". */
 function isRevokedTtyError(error: unknown): boolean {
@@ -250,6 +261,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	/** A genuine local Windows Terminal: its settings give the displayed cell aspect. */
 	readonly #windowsTerminal: boolean;
 	readonly #readWindowsTerminalCell: (env: Env, platform: NodeJS.Platform) => Promise<number | null>;
+	readonly #holdsTerminal: () => boolean;
 	#baseline: TerminalCapabilities;
 	readonly #inputListeners = new Set<(event: InputEvent) => void>();
 	readonly #resizeListeners = new Set<(columns: number, rows: number) => void>();
@@ -261,7 +273,6 @@ export class ProcessTerminalInput implements TerminalInput {
 	#capabilities: TerminalCapabilities;
 	#started = false;
 	#drain: { promise: Promise<void>; activity(): void; da1(): void; finish(): void } | undefined;
-	#wasRaw = false;
 	/** The `hello` went out with this start's mode probes. */
 	#helloSent = false;
 	/** The batch carrying the `hello` settled without its reply: no TSP terminal reads this pane. */
@@ -373,6 +384,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#consoleMode = options.consoleMode ?? nativeConsoleMode;
 		this.#windowsTerminal = detected.identity.id === "windowsTerminal";
 		this.#readWindowsTerminalCell = options.windowsTerminalCell ?? windowsTerminalCellAspect;
+		this.#holdsTerminal = options.holdsTerminal ?? (() => true);
 		this.#backgroundTrusted = !(this.#platform === "darwin" && hasMultiplexerSession("zellij", env));
 		this.#schemeOwner = multiplexerOwnsColorScheme(env);
 		// A grid-owning multiplexer inside the Herdr terminal (one known only by TERM
@@ -593,6 +605,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		return { data: this.#onData, end: this.#onEnd, close: this.#onClose, error: this.#onError };
 	}
 
+	relinquish(): void {
+		this.#events.off("exit", this.#onExit);
+	}
+
 	stop(options?: { readonly terminal?: boolean }): void {
 		if (!this.#started && !this.#drain) return;
 		const terminal = options?.terminal !== false;
@@ -778,7 +794,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	#enterRawMode(): void {
 		const stdin = this.#stdin;
 		if (!stdin.isTTY || !stdin.setRawMode) return;
-		this.#wasRaw = stdin.isRaw ?? false;
+		if (!rawModeBaselines.has(stdin)) rawModeBaselines.set(stdin, stdin.isRaw ?? false);
 		try {
 			stdin.setRawMode(true);
 		} catch (error) {
@@ -789,8 +805,10 @@ export class ProcessTerminalInput implements TerminalInput {
 	#leaveRawMode(): void {
 		const stdin = this.#stdin;
 		if (!stdin.isTTY || !stdin.setRawMode) return;
+		const baseline = rawModeBaselines.get(stdin) ?? false;
+		rawModeBaselines.delete(stdin);
 		try {
-			stdin.setRawMode(this.#wasRaw);
+			stdin.setRawMode(baseline);
 		} catch (error) {
 			if (isRevokedTtyError(error)) return;
 			throw error;
@@ -827,7 +845,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	readonly #onExit = (): void => {
 		try {
-			this.stop();
+			this.stop(this.#holdsTerminal() ? undefined : { terminal: false });
 		} catch (error) {
 			logger.warn("failed to restore raw mode on exit", { error: String(error) });
 		}

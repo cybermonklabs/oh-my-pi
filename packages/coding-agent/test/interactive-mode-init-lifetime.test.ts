@@ -8,9 +8,11 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import * as cfgProtocol from "@oh-my-pi/pi-coding-agent/internal-urls/cfg-protocol";
 import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/live-command-controller";
-import { InteractiveMode, InteractiveModeStoppedError } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { InteractiveModeStoppedError } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode-stopped-error";
 import type { UsageFallbackConfirmer } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import * as linkTargets from "@oh-my-pi/pi-coding-agent/session/transcript/link-targets";
+import * as terminalLaunch from "@oh-my-pi/pi-coding-agent/subprocess/terminal-launch";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import * as autoQa from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
@@ -337,8 +339,11 @@ it("drops what a startup extension publishes after its mode stops", async () => 
 	const c = new InitCase();
 	await useProject(c);
 	const exported = "OMP_INIT_LIFETIME_LATE_EXPORT";
-	c.restore(() => {
-		delete Bun.env[exported];
+	const previous = Bun.env[exported];
+	// The held handler writes it once released: put it back only after the case's work settles.
+	c.free(() => {
+		if (previous === undefined) delete Bun.env[exported];
+		else Bun.env[exported] = previous;
 		__resetShellConfigCacheForTests();
 	});
 	// Terminal titles reach the active driver only from a terminal process.
@@ -600,8 +605,11 @@ it("replays session_start to an extension added after the stop without taking it
 	const c = new InitCase();
 	await useProject(c);
 	const exported = "OMP_INIT_LIFETIME_REPLAY_EXPORT";
-	c.restore(() => {
-		delete Bun.env[exported];
+	const previous = Bun.env[exported];
+	// The replayed handler writes it: put it back only after the case's work settles.
+	c.free(() => {
+		if (previous === undefined) delete Bun.env[exported];
+		else Bun.env[exported] = previous;
 		__resetShellConfigCacheForTests();
 	});
 	const { mode, extensions } = await createMode(c, () => {});
@@ -613,7 +621,9 @@ it("replays session_start to an extension added after the stop without taking it
 			Bun.env[exported] = "late";
 		});
 	}, "late");
-	await c.wait(extensions!.runner.addExtensions([late]));
+	const adding = extensions!.runner.addExtensions([late]);
+	c.observe(adding);
+	await c.wait(adding);
 	expect(getShellConfig().env[exported]).toBeUndefined();
 });
 
@@ -825,32 +835,23 @@ it("publishes no terminal-driven theme a stopped mode's startup was still loadin
 	expect(published).not.toHaveBeenCalled();
 });
 
-it("uninstalls its session switch reconcilers on stop", async () => {
+it("touches nothing of a session that starts a new session after its mode stopped", async () => {
 	const c = new InitCase();
 	await useProject(c);
 	const { mode, fixture } = await createMode(c);
 	const session = fixture.session;
-	let before: unknown;
-	let after: unknown;
-	const setBefore = session.setSessionBeforeSwitchReconciler.bind(session);
-	const setAfter = session.setSessionSwitchReconciler.bind(session);
-	vi.spyOn(session, "setSessionBeforeSwitchReconciler").mockImplementation(next => {
-		before = next;
-		setBefore(next);
-	});
-	vi.spyOn(session, "setSessionSwitchReconciler").mockImplementation(next => {
-		after = next;
-		setAfter(next);
-	});
 	await c.wait(c.ownInit(mode.init({ suppressWelcomeIntro: true })));
-	expect(before).toBeFunction();
-	expect(after).toBeFunction();
+	await c.wait(mode.handlePlanModeCommand());
+	expect(mode.planModeEnabled).toBe(true);
 	mode.stop();
-	expect(before).toBeNull();
-	expect(after).toBeNull();
+	const restored = vi.spyOn(session, "restoreNonMCPToolPresentation");
+	const modes = vi.spyOn(mode.statusLine, "setModes");
+	expect(await c.wait(session.newSession())).toBe(true);
+	expect(restored).not.toHaveBeenCalled();
+	expect(modes).not.toHaveBeenCalled();
 });
 
-it("reports no mode change from a session switch reconcile the stop interrupted", async () => {
+it("reports nothing and quiesces no workers from a session switch reconcile the stop interrupted", async () => {
 	const c = new InitCase();
 	await useProject(c);
 	const { mode, fixture, extensions } = await createMode(c, () => {});
@@ -877,9 +878,124 @@ it("reports no mode change from a session switch reconcile the stop interrupted"
 	await c.wait(removing.entered);
 	mode.stop();
 	const emitted = vi.spyOn(extensions!.runner, "emit");
+	const modes = vi.spyOn(mode.statusLine, "setModes");
+	const suspended = vi.spyOn(VibeSessionRegistry.global(), "suspendScope");
 	removing.release();
 	await c.wait(reconciling);
 	expect(emitted.mock.calls.map(([event]) => event.type)).not.toContain("mode_changed");
+	expect(modes).not.toHaveBeenCalled();
+	expect(suspended).not.toHaveBeenCalled();
+});
+
+it("reports no vibe exit from a session switch reconcile the stop interrupted while it suspended workers", async () => {
+	const c = new InitCase();
+	await useProject(c);
+	const { mode, fixture } = await createMode(c);
+	const session = fixture.session;
+	c.restore(() => VibeSessionRegistry.resetGlobalForTests());
+	// The test session builds no vibe tools: entering vibe mode switches to none.
+	vi.spyOn(session, "activateVibeTools").mockResolvedValue(undefined);
+	let reconcile: (() => Promise<void>) | null = null;
+	const setReconciler = session.setSessionSwitchReconciler.bind(session);
+	vi.spyOn(session, "setSessionSwitchReconciler").mockImplementation(next => {
+		reconcile ??= next;
+		setReconciler(next);
+	});
+	await c.wait(c.ownInit(mode.init({ suppressWelcomeIntro: true })));
+	await c.wait(mode.handleVibeModeCommand());
+	expect(mode.vibeModeEnabled).toBe(true);
+	// The session switched to records no mode: reconciling it leaves vibe mode.
+	fixture.sessionManager.appendModeChange("none");
+	const suspending = new Hold(c);
+	const registry = VibeSessionRegistry.global();
+	const suspend = registry.suspendScope.bind(registry);
+	vi.spyOn(registry, "suspendScope").mockImplementation(async (...args) => suspending.pass(await suspend(...args)));
+	const reconciling = reconcile!();
+	c.observe(reconciling);
+	await c.wait(suspending.entered);
+	mode.stop();
+	const modes = vi.spyOn(mode.statusLine, "setModes");
+	suspending.release();
+	await c.wait(reconciling);
+	expect(modes).not.toHaveBeenCalled();
+});
+
+it("reports no plan exit from a session switch reconcile the stop interrupted", async () => {
+	const c = new InitCase();
+	await useProject(c);
+	const { mode, fixture } = await createMode(c);
+	const session = fixture.session;
+	let reconcile: (() => Promise<void>) | null = null;
+	const setReconciler = session.setSessionSwitchReconciler.bind(session);
+	vi.spyOn(session, "setSessionSwitchReconciler").mockImplementation(next => {
+		reconcile ??= next;
+		setReconciler(next);
+	});
+	await c.wait(c.ownInit(mode.init({ suppressWelcomeIntro: true })));
+	await c.wait(mode.handlePlanModeCommand());
+	expect(mode.planModeEnabled).toBe(true);
+	// The session switched to records no mode: reconciling it leaves plan mode.
+	fixture.sessionManager.appendModeChange("none");
+	const restoring = new Hold(c);
+	const restore = session.restoreNonMCPToolPresentation.bind(session);
+	vi.spyOn(session, "restoreNonMCPToolPresentation").mockImplementation(async (...args) =>
+		restoring.pass(await restore(...args)),
+	);
+	const reconciling = reconcile!();
+	c.observe(reconciling);
+	await c.wait(restoring.entered);
+	mode.stop();
+	const modes = vi.spyOn(mode.statusLine, "setModes");
+	restoring.release();
+	await c.wait(reconciling);
+	expect(modes).not.toHaveBeenCalled();
+	expect(session.getPlanModeState()).toBeUndefined();
+});
+
+it("reports no goal exit from a session switch reconcile the stop interrupted", async () => {
+	const c = new InitCase();
+	await useProject(c);
+	const { mode, fixture } = await createMode(c);
+	const session = fixture.session;
+	const now = Date.now();
+	fixture.sessionManager.appendModeChange("goal", {
+		goal: {
+			id: "init-lifetime-goal",
+			objective: "Ship the lifetime",
+			status: "active",
+			tokensUsed: 0,
+			timeUsedSeconds: 0,
+			createdAt: now,
+			updatedAt: now,
+		},
+	});
+	let reconcile: (() => Promise<void>) | null = null;
+	const setReconciler = session.setSessionSwitchReconciler.bind(session);
+	vi.spyOn(session, "setSessionSwitchReconciler").mockImplementation(next => {
+		reconcile ??= next;
+		setReconciler(next);
+	});
+	await c.wait(c.ownInit(mode.init({ suppressWelcomeIntro: true })));
+	expect(mode.goalModePaused).toBe(true);
+	// The test session builds no goal tool: its roster reports the one the restore added.
+	const enabled = session.getEnabledToolNames.bind(session);
+	vi.spyOn(session, "getEnabledToolNames").mockImplementation(() => [...enabled(), "goal"]);
+	// The session switched to records no mode: reconciling it leaves goal mode.
+	fixture.sessionManager.appendModeChange("none");
+	const removing = new Hold(c);
+	const setTools = session.setActiveToolsByName.bind(session);
+	vi.spyOn(session, "setActiveToolsByName").mockImplementation(async (...args) =>
+		removing.pass(await setTools(...args)),
+	);
+	const reconciling = reconcile!();
+	c.observe(reconciling);
+	await c.wait(removing.entered);
+	mode.stop();
+	const modes = vi.spyOn(mode.statusLine, "setModes");
+	removing.release();
+	await c.wait(reconciling);
+	expect(modes).not.toHaveBeenCalled();
+	expect(session.getGoalModeState()).toBeUndefined();
 });
 
 it("quiesces no vibe workers for a session switch the stop interrupted", async () => {
@@ -1268,4 +1384,88 @@ it("draws no link targets a stopped mode's streaming reply was still resolving",
 	resolving.release();
 	await c.wait(ended);
 	expect(drawn).not.toHaveBeenCalled();
+});
+
+it("warns about no plan model a stopped startup failed to load", async () => {
+	const c = new InitCase();
+	await useProject(c);
+	const { mode, fixture } = await createMode(c, undefined, { settings: { "plan.defaultOnStartup": true } });
+	const session = fixture.session;
+	const registry = session.modelRegistry;
+	const planModel = { ...session.model!, id: "init-lifetime-plan-model" };
+	vi.spyOn(session, "resolveRoleModelWithThinking").mockReturnValue({
+		model: planModel,
+		explicitThinkingLevel: false,
+		warning: undefined,
+	});
+	vi.spyOn(registry, "hasConfiguredAuth").mockReturnValue(true);
+	const metadata = new Hold(c);
+	vi.spyOn(registry, "refreshSelectedModelMetadata").mockImplementation(async () => {
+		await metadata.pass(undefined);
+		throw new Error("metadata failed");
+	});
+	const starting = c.ownInit(mode.init({ suppressWelcomeIntro: true }));
+	await c.wait(metadata.entered);
+	mode.stop();
+	const warned = vi.spyOn(mode, "showWarning");
+	metadata.release();
+	await expect(starting).rejects.toBeInstanceOf(InteractiveModeStoppedError);
+	expect(warned).not.toHaveBeenCalled();
+});
+
+it("mounts no working row after a compaction queue flush the stop interrupted", async () => {
+	const c = new InitCase();
+	await useProject(c);
+	const { mode, fixture } = await createMode(c);
+	await c.wait(c.ownInit(mode.init({ suppressWelcomeIntro: true })));
+	// A stream still runs: the end of a compaction puts the working row back for it.
+	Object.defineProperty(fixture.session, "isStreaming", { configurable: true, get: () => true });
+	c.restore(() => Reflect.deleteProperty(fixture.session, "isStreaming"));
+	const flushing = new Hold(c);
+	const flush = mode.flushCompactionQueue.bind(mode);
+	vi.spyOn(mode, "flushCompactionQueue").mockImplementation(async options => flushing.pass(await flush(options)));
+	const ended = mode.eventController.dispatchSessionEvent({
+		type: "auto_compaction_end",
+		action: "context-full",
+		result: undefined,
+		aborted: false,
+		willRetry: false,
+		skipped: true,
+	});
+	c.observe(ended);
+	await c.wait(flushing.entered);
+	mode.stop();
+	const working = vi.spyOn(mode, "ensureWorkingRow");
+	flushing.release();
+	await c.wait(ended);
+	expect(working).not.toHaveBeenCalled();
+});
+
+it("opens no terminal for a startup extension after its mode stops", async () => {
+	const c = new InitCase();
+	await useProject(c);
+	const launched = vi
+		.spyOn(terminalLaunch, "launchTerminal")
+		.mockResolvedValue({ multiplexer: "tmux", placement: "window" });
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	c.stop(() => release.resolve());
+	let opened: Promise<PromiseSettledResult<unknown>[]> | undefined;
+	const { mode } = await createMode(c, pi => {
+		pi.on("session_start", async (_event, ctx) => {
+			entered.resolve();
+			await release.promise;
+			opened = Promise.allSettled([
+				ctx.ui.openTerminal?.({ multiplexer: "tmux", placement: "window", command: ["true"], cwd: process.cwd() }),
+			]);
+		});
+	});
+	const starting = c.ownInit(mode.init({ suppressWelcomeIntro: true }));
+	await c.wait(entered.promise);
+	mode.stop();
+	release.resolve();
+	await expect(starting).rejects.toBeInstanceOf(InteractiveModeStoppedError);
+	const [outcome] = await c.wait(opened!);
+	expect(outcome?.status).toBe("rejected");
+	expect(launched).not.toHaveBeenCalled();
 });

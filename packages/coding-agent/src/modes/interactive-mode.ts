@@ -266,6 +266,7 @@ import { SSHCommandController } from "./controllers/ssh-command-controller";
 import { TanCommandController } from "./controllers/tan-command-controller";
 import { TodoCommandController } from "./controllers/todo-command-controller";
 import { evaluateLoopCondition, type LoopConditionVerdict } from "./loop-condition";
+import { InteractiveModeStoppedError } from "./interactive-mode-stopped-error";
 import {
 	consumeLoopLimitIteration,
 	createLoopLimitRuntime,
@@ -795,14 +796,6 @@ type PlanPreModelState = {
 	identity?: string;
 	thinkingLevel?: ConfiguredThinkingLevel;
 };
-
-/** `init()`'s rejection once `stop()` ends the mode: its startup was cancelled, not failed. */
-export class InteractiveModeStoppedError extends Error {
-	constructor() {
-		super("interactive mode stopped");
-		this.name = "InteractiveModeStoppedError";
-	}
-}
 
 // Process-wide registrations belong to the mode that installed them last: a mode stopped late, after a
 // successor started, must leave the successor's in place.
@@ -4788,7 +4781,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			try {
 				await this.session.setModelTemporary(transition.model, transition.thinkingLevel, undefined, signal);
 			} catch (error) {
-				this.showWarning(`Failed to switch to plan model for plan mode: ${errorMessage(error)}`);
+				// The stop ended the startup that asked for it: a failure is no news to anyone.
+				if (!signal?.aborted)
+					this.showWarning(`Failed to switch to plan model for plan mode: ${errorMessage(error)}`);
 			}
 		}
 	}
@@ -4806,10 +4801,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
+	/**
+	 * Leave the transient modes. A stop (`signal`) that lands during one of its awaits lets the session's and tools'
+	 * cleanup complete, but no mode status is published after it and no vibe workers are suspended.
+	 */
 	async #clearTransientModeState(options?: {
 		preserveVibe?: boolean;
 		vibeScopeAlreadySuspended?: boolean;
 		restorePlanModel?: boolean;
+		signal?: AbortSignal;
 	}): Promise<void> {
 		if (this.planModeEnabled) {
 			const previousModel = this.#planModePreviousModelState;
@@ -4825,7 +4825,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.#pendingModelSwitch = undefined;
 				this.#pendingPlanModelSwitch = false;
 				this.#planModeHasEntered = false;
-				this.#updatePlanModeStatus();
+				if (!options?.signal?.aborted) this.#updatePlanModeStatus();
 			}
 			if (options?.restorePlanModel) await this.#restorePlanPreviousModel(previousModel ?? {});
 		}
@@ -4833,7 +4833,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.goalModeEnabled || this.goalModePaused) {
 			await this.#removeGoalToolPreservingRoster();
 			this.session.setGoalModeState(undefined);
-			this.#resetGoalMode(false);
+			this.#resetGoalMode(false, !options?.signal?.aborted);
 		}
 
 		if (this.vibeModeEnabled && !options?.preserveVibe) {
@@ -4844,9 +4844,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.vibeModeEnabled = false;
 			this.#vibeModePreviousTools = undefined;
 			this.#vibeModeOwnerScope = undefined;
+			if (options?.signal?.aborted) return;
 			if (ownerScope && !options?.vibeScopeAlreadySuspended) {
 				await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
 			}
+			if (options?.signal?.aborted) return;
 			this.#updateVibeModeStatus();
 		}
 
@@ -4882,6 +4884,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			preserveVibe,
 			vibeScopeAlreadySuspended,
 			restorePlanModel: Object.keys(sessionContext.models).length === 0,
+			signal,
 		});
 		if (signal?.aborted) return;
 		await VibeSessionRegistry.global().rehydrate(vibeSession, signal);
@@ -5219,7 +5222,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Leave goal mode (optionally paused): continuation state cleared, status refreshed. */
-	#resetGoalMode(paused: boolean): void {
+	#resetGoalMode(paused: boolean, report = true): void {
 		this.goalModeEnabled = false;
 		this.goalModePaused = paused;
 		this.#goalToolAddedByMode = false;
@@ -5227,7 +5230,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#resetGoalContinuationSuppression();
 		this.cancelGoalContinuation();
 		this.syncIdleMaintenanceView();
-		this.#updateGoalModeStatus();
+		if (report) this.#updateGoalModeStatus();
 	}
 
 	async #hasPlanModeDraftContent(planFilePath: string): Promise<boolean> {

@@ -94,7 +94,10 @@ export class ThemeController {
 	#reloadTimer: NodeJS.Timeout | undefined;
 	#watching = false;
 	#loadError: ThemeLoadError | undefined;
-	/** A cancelled reload left the absorbed capabilities or settings unpublished: the next follow reloads. */
+	/**
+	 * A cancelled reload left the absorbed capabilities or settings unpublished: the next follow reloads, unless a
+	 * preview or an applied theme published them since.
+	 */
 	#unpublished = false;
 	readonly #publish: (theme: ResolvedTheme, cause: ThemeChangeCause) => void;
 
@@ -230,6 +233,8 @@ export class ThemeController {
 		try {
 			const theme = await loadTheme(name, this.options);
 			if (request !== this.#request) return { success: false, error: "Theme preview superseded by a newer request" };
+			// It carries the absorbed capabilities: an unchanged follow must not reload the remembered theme over it.
+			this.#unpublished = false;
 			this.#publish(theme, "preview");
 			return { success: true };
 		} catch (error) {
@@ -285,24 +290,25 @@ export class ThemeController {
 	async #reload(cause: ThemeChangeCause, signal?: AbortSignal): Promise<void> {
 		const name = this.#auto ? this.#autoName() : this.#name;
 		const request = ++this.#request;
+		// A cancel leaves the absorbed change unpublished from that moment: a follow of the same capabilities while
+		// the cancelled load still runs must reload them.
+		const onAbort = () => {
+			if (request === this.#request) this.#unpublished = true;
+		};
+		if (signal?.aborted) onAbort();
+		else signal?.addEventListener("abort", onAbort, { once: true });
 		try {
 			const theme = await loadTheme(name, this.options);
-			if (request !== this.#request) return;
-			if (signal?.aborted) {
-				this.#unpublished = true;
-				return;
-			}
+			if (request !== this.#request || signal?.aborted) return;
 			this.#apply(name, theme, cause);
 		} catch (error) {
 			logger.warn("Theme reload failed", { name, error: errorMessage(error) });
 			if (request !== this.#request || !this.#auto) return;
 			const fallback = await loadTheme(FALLBACK_THEME, this.options);
-			if (request !== this.#request) return;
-			if (signal?.aborted) {
-				this.#unpublished = true;
-				return;
-			}
+			if (request !== this.#request || signal?.aborted) return;
 			this.#apply(FALLBACK_THEME, fallback, cause, { name, error: errorMessage(error) });
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
 		}
 	}
 

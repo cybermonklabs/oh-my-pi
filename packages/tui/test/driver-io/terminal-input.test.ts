@@ -2,6 +2,8 @@ import { describe, expect, it } from "bun:test";
 import { EventEmitter } from "node:events";
 import * as os from "node:os";
 import type { InputEvent, TerminalCapabilities } from "../../src/driver/contract";
+import { createTerminalDriver } from "../../src/driver/index";
+import type { TerminalPort } from "../../src/driver/io";
 import { type ProcessInputOptions, ProcessTerminalInput } from "../../src/driver/process";
 import { kittyQueryFile } from "../../src/driver/images/kitty";
 import { FakeClock } from "./fake-clock";
@@ -196,8 +198,67 @@ describe("ProcessTerminalInput lifecycle", () => {
 		expect([stdin.isRaw, stdin.paused]).toEqual([true, false]);
 		expect(stdin.listenerCount("data")).toBe(1);
 		expect(first.events.listenerCount("exit")).toBe(0);
+		// The last owner hands back the terminal as it was before the first of them took it: cooked.
 		second.input.stop();
+		expect([stdin.isRaw, stdin.paused]).toEqual([false, true]);
 	});
+
+	it("releases only its own listeners at process exit once its driver no longer holds the terminal", async () => {
+		const h = await started({ holdsTerminal: () => false });
+		h.events.emit("exit");
+		expect([h.stdin.isRaw, h.stdin.paused]).toEqual([true, false]);
+		expect(h.stdin.listenerCount("data")).toBe(0);
+	});
+
+	it.each([
+		["builds", false],
+		["is given", true],
+	] as const)(
+		"leaves the raw mode to a driver started since when the process exits (an input the driver %s)",
+		async (_, given) => {
+			const stdin = new FakeStdin();
+			stdin.isRaw = true;
+			const stdout = Object.assign(new EventEmitter(), { columns: 100, rows: 30 });
+			const events = new EventEmitter();
+			const start = async () => {
+				const inputOptions: ProcessInputOptions = {
+					stdin,
+					stdout,
+					events,
+					clock: new FakeClock(),
+					env: {},
+					platform: "darwin",
+					conpty: false,
+					tmux: () => null,
+					windowsTerminalCell: async () => null,
+				};
+				const driver = createTerminalDriver({
+					...(given
+						? { input: (port: TerminalPort) => new ProcessTerminalInput(port, inputOptions) }
+						: inputOptions),
+					sink: {
+						// The terminal answers each cursor query and DA1 sentinel at once, in order.
+						write: data => {
+							const replies = (data.match(/\x1b\[6n|\x1b\[c/g) ?? []).map(query =>
+								query === "\x1b[c" ? DA1 : "\x1b[1;1R",
+							);
+							if (replies.length > 0) queueMicrotask(() => stdin.emit("data", Buffer.from(replies.join(""))));
+						},
+						flush: async () => {},
+					},
+					env: {},
+				});
+				await driver.start();
+				return driver;
+			};
+			await start();
+			const second = await start();
+			events.emit("exit");
+			// Raw when the first started: the last owner hands it back raw.
+			expect(stdin.isRaw).toBe(true);
+			await second.stop();
+		},
+	);
 
 	it("ignores a raw-mode restore failure on a revoked pty but propagates others", async () => {
 		const revoked = await started();

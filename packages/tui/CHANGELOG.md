@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `StreamSink.discardQueued()` drops the queued output without writing any of it, and `StreamSink.onIdle()` calls back once the sink will write nothing more on its own, counting output that its drain callbacks queue; it returns a function that cancels the wait. `claimTerminal()` takes an optional `revoke` callback, run when a later driver claims the terminal; `holdsTerminal()` tells whether a driver still holds the terminal, and `forgetTerminalHolder()` ends a stopped driver's hold. `TerminalInput.relinquish()` and the `holdsTerminal` input option keep a replaced input from restoring the terminal at process exit.
+
+### Fixed
+
+- When a new terminal driver takes over the terminal, the driver it replaced stops writing at once: its queued output, its restore sequences and any repaint it starts are dropped instead of garbling the new driver's screen. At process exit it no longer restores raw mode, stdin or the console over the new driver's.
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

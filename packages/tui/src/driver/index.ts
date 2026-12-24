@@ -32,7 +32,7 @@ import {
 } from "./output";
 import { sendNotification, type TerminalNotification } from "./notify";
 import { createProcessInput, type ProcessInputOptions } from "./process";
-import { activeTerminalDriver, claimTerminal, releaseTerminal } from "./session";
+import { activeTerminalDriver, claimTerminal, forgetTerminalHolder, holdsTerminal, releaseTerminal } from "./session";
 import { type Signal, signal } from "../reactive";
 
 /** How long a hangup raised on a lost terminal may take to reach its handler before the process quits itself. */
@@ -115,6 +115,19 @@ function envFlag(value: string | undefined): boolean | undefined {
 	return undefined;
 }
 
+/**
+ * A callback that ends `driver`'s hold on the terminal once its sink is idle. The sink keeps it until then, so it
+ * refers to the driver only weakly. It is made here, not inside {@link createTerminalDriver}: a closure made there
+ * keeps that function's whole scope alive, the driver included.
+ */
+function holdEnder(driver: ProcessTerminalDriver): () => void {
+	const ref = new WeakRef(driver);
+	return () => {
+		const held = ref.deref();
+		if (held) forgetTerminalHolder(held);
+	};
+}
+
 /** Compose the process terminal driver. `stopRenderer` releases a host that cannot stop itself on a fatal exit. */
 export function createTerminalDriver(
 	options: TerminalDriverOptions = {},
@@ -157,15 +170,24 @@ export function createTerminalDriver(
 				},
 			});
 	const base: OutputSink = options.sink ?? stream!;
+	// Set once a later driver claims the terminal: from then on nothing this one writes reaches it.
+	let revoked = false;
 	// Hosts reset bracketed paste (iTerm2's state toggle, tmux panes): re-assert it with output.
 	const sink: OutputSink = {
-		write: data => base.write(half.input?.rearmsPaste ? `\x1b[?2004h${data}` : data),
+		write: data => {
+			if (revoked) return;
+			base.write(half.input?.rearmsPaste ? `\x1b[?2004h${data}` : data);
+		},
 		flush: () => base.flush(),
 	};
 	const port: TerminalPort = { write: data => sink.write(data) };
 	const terminal =
 		options.input?.(port) ??
-		createProcessInput(port, terminalOutput ? { ...options, stdout: terminalOutput } : options);
+		createProcessInput(port, {
+			...options,
+			...(terminalOutput ? { stdout: terminalOutput } : {}),
+			holdsTerminal: () => holdsTerminal(driver),
+		});
 	half.input = terminal;
 	const capabilities: Signal<TerminalCapabilities> = signal(terminal.capabilities);
 	const replayListeners = new Set<ReplayListener>();
@@ -379,6 +401,45 @@ export function createTerminalDriver(
 		stopStallPoll();
 		writer.stop(emergency);
 	};
+	/**
+	 * Stop without handing the terminal back, for a driver a newer one replaced. The writer goes inert before the
+	 * queue is dropped: dropping it runs the drain callbacks, and a repaint they start must find nothing to write.
+	 */
+	const abandonOutput = (): void => {
+		cancelKittyHold?.();
+		stopStallPoll();
+		writer.abandon();
+		stream?.discardQueued?.();
+	};
+	/** Cancels the wait of this driver's last hand-back for its sink to go idle, while that wait is pending. */
+	let cancelIdleWait: (() => void) | undefined;
+	const endIdleWait = (): void => {
+		cancelIdleWait?.();
+		cancelIdleWait = undefined;
+	};
+	/** A later driver claimed the terminal: this one writes nothing from now on, queued output included. */
+	const revoke = (): void => {
+		revoked = true;
+		// Its hold ended with the claim: the sink keeps no callback of it.
+		endIdleWait();
+		abandonOutput();
+		// The owner restores stdin, raw mode and the console at exit, not this input.
+		terminal.relinquish?.();
+	};
+	/**
+	 * The hand-back is over: once its sink is idle (nothing queued or in flight, no replay armed), this driver no
+	 * longer holds the terminal. Until then a later claim must still revoke it.
+	 */
+	const finishHandBack = (): void => {
+		endIdleWait();
+		// A later claim already ended the hold, and the sink must keep no callback of this driver.
+		if (!holdsTerminal(driver)) return;
+		const forget = holdEnder(driver);
+		if (!stream) forget();
+		else if (stream.onIdle) cancelIdleWait = stream.onIdle(forget);
+		else if (stream.pending() > 0) stream.onDrain(forget);
+		else forget();
+	};
 	const waitBounded = async (ms: number, pending?: Promise<void>): Promise<void> => {
 		const slice = Promise.withResolvers<void>();
 		const timer = setTimeout(slice.resolve, ms);
@@ -439,6 +500,11 @@ export function createTerminalDriver(
 			await waitBounded(1000, pending);
 		}
 		if (flushed || restoredNow || !stream) return;
+		// A driver started while this one waited owns the terminal now: nothing of this one may land on its screen.
+		if (!holdsTerminal(driver)) {
+			stream.discardQueued?.();
+			return;
+		}
 		// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
 		const nativeClose = pendingNativeClose;
 		const outcome = stream.dropQueued ? stream.dropQueued() : stream.syncWrites?.("drop");
@@ -451,12 +517,10 @@ export function createTerminalDriver(
 	const handBack = async (emergency: boolean): Promise<void> => {
 		handingBack = true;
 		// The screen and input-mode restoration, the input drain and its re-emits hand the terminal back: a driver
-		// started since owns it, so this one only stops its own writer.
-		if (activeTerminalDriver() !== driver) {
+		// started since owns it, so this one only stops its own writer and drops what it still had queued.
+		if (!holdsTerminal(driver)) {
 			try {
-				cancelKittyHold?.();
-				stopStallPoll();
-				writer.abandon();
+				abandonOutput();
 			} finally {
 				release();
 				handingBack = false;
@@ -488,6 +552,7 @@ export function createTerminalDriver(
 				}
 			} finally {
 				handingBack = false;
+				finishHandBack();
 			}
 		}
 	};
@@ -525,7 +590,10 @@ export function createTerminalDriver(
 			stopping = undefined;
 			running = true;
 			released = false;
-			claimTerminal(driver, restoreOwner, ownsProcessTerminal ? terminal.stdinListeners?.() : undefined);
+			revoked = false;
+			// A restart ends the earlier hand-back's wait: this driver holds the terminal again.
+			endIdleWait();
+			claimTerminal(driver, restoreOwner, ownsProcessTerminal ? terminal.stdinListeners?.() : undefined, revoke);
 			dead = false;
 			restoredNow = false;
 			pendingNativeClose = "";
@@ -576,9 +644,22 @@ export function createTerminalDriver(
 		stop: () => stop(false),
 		restoreNow() {
 			if (!running && !handingBack) return;
+			restoredNow = true;
+			// Decided before the renderer's teardown, which can write (a native surface close goes through `writeRaw`).
+			if (!holdsTerminal(driver)) {
+				// A driver started since owns the terminal: nothing of this one may land on its screen.
+				running = false;
+				abandonOutput();
+				try {
+					stopRenderer?.();
+				} finally {
+					release();
+				}
+				return;
+			}
 			// A stop in progress already queued its teardown (screen, cursor, input modes) and cannot write it
 			// again: it goes out. A running session drops its stale frames and tears down afresh.
-			restoredNow = true;
+			const interruptsStop = handingBack;
 			try {
 				stopRenderer?.();
 			} finally {
@@ -597,6 +678,8 @@ export function createTerminalDriver(
 					stopWriter(true);
 				} finally {
 					release();
+					// The interrupted stop finishes its own hand-back.
+					if (!interruptsStop) finishHandBack();
 				}
 			}
 		},

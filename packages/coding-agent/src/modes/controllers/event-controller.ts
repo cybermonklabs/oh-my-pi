@@ -3637,6 +3637,7 @@ export class EventController {
 		}
 		this.ctx.syncComposerState();
 		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
+		if (this.#disposed) return;
 		this.#ensureWorkingLoaderWhileStreaming();
 	}
 

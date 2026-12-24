@@ -11,7 +11,8 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
-import { InteractiveMode, InteractiveModeStoppedError } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { InteractiveModeStoppedError } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode-stopped-error";
 import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
 import {
 	applyStartupComposerPreferences,
@@ -672,6 +673,8 @@ describe("startup prepaint frame", () => {
 		c.term.dispose();
 
 		const adopted = await c.prepaint();
+		// Adopted without a mode to stop it, and its lease no longer stops it: the case owns its shell from here.
+		c.stop(() => adopted.frame.shell.stop());
 		adopted.adopt();
 		adopted.dispose();
 		await c.term.settle();

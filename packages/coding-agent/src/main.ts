@@ -99,6 +99,7 @@ import {
 import type { MCPManager } from "./mcp";
 import { cfgMcpAllowedServers } from "./mcp/settings";
 import type { InteractiveMode } from "./modes/interactive-mode";
+import { InteractiveModeStoppedError } from "./modes/interactive-mode-stopped-error";
 import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./modes/foreign-config-migration";
 import { formatSessionContinuationNotice } from "./modes/persistence-failure";
 import { claimRpcInput } from "./modes/rpc/rpc-input";
@@ -739,8 +740,7 @@ async function runInteractiveMode(
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
 	// Interactive-only graph boundary; login dialogs and overlays load on first real use.
-	const { InteractiveMode: InteractiveModeConstructor, InteractiveModeStoppedError } =
-		await import("./modes/interactive-mode");
+	const { InteractiveMode: InteractiveModeConstructor } = await import("./modes/interactive-mode");
 	let mode: InteractiveMode;
 	try {
 		// The interactive mode adopts a started frame; a frame still starting would be started twice.
