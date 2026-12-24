@@ -2455,11 +2455,10 @@ fn another_threads_refused_clone3_does_not_choose_this_threads_call() {
 #[test]
 fn the_utility_and_its_child_get_the_tool_oom_score() {
 	let score = "/proc/self/oom_score_adj";
-	let Some(before) =
-		crate::host::below_tool_score(module_path!(), "the_utility_and_its_child_get_the_tool_oom_score")
-	else {
+	if !crate::host::alone(module_path!(), "the_utility_and_its_child_get_the_tool_oom_score", &[]) {
 		return;
-	};
+	}
+	let before = omp_shell::testkit::oom::below_tool_score();
 	let dir = tempfile::tempdir().unwrap();
 	let program = dir.path().join("score-locale");
 	crate::testprog::write(

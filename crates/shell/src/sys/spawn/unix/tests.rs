@@ -382,38 +382,10 @@ fn parked_waiters_report_each_external_its_own_exit() {
 	assert!(s.leftovers().unwrap().is_empty());
 }
 
-/// For test `name` (its path below this module): its OOM adjustment in a
-/// process of its own ([`alone`]), lowered there below 1000
-/// ([`crate::testkit::oom::lowered_score`]); `None` in the process that ran
-/// it there, which returns, and where the value stays at 1000, where the
-/// test skips. A test that a tool process of this build runs (a bash tool
-/// command) starts at 1000 already, so a child reading 1000 would not show
-/// that its own spawn set it; the value of the test runner itself never
-/// changes.
-#[cfg(target_os = "linux")]
-fn below_tool_score(name: &str) -> Option<String> {
-	if !alone(name) {
-		return None;
-	}
-	let score = std::path::Path::new("/proc/self/oom_score_adj");
-	let read = || std::fs::read_to_string(score);
-	let write = |value: &str| {
-		let _ = std::fs::write(score, value);
-	};
-	let baseline = crate::testkit::oom::lowered_score(read, write).ok()?;
-	if baseline.is_none() {
-		eprintln!(
-			"skipping: the baseline OOM adjustment in {score:?} stays at 1000, so a child reading \
-			 1000 would not show that its spawn set it"
-		);
-	}
-	baseline
-}
-
 /// Failure mode: an OOM adjustment that cannot be lowered from 1000 passes
 /// as a baseline, and the score tests then pass where a child only inherits
 /// the 1000 its host has; or one that can be lowered, or is below 1000
-/// already, gives no baseline, and the score tests skip; or a failed read is
+/// already, gives no baseline, and the score tests fail; or a failed read is
 /// taken for a value that stays at 1000.
 #[cfg(target_os = "linux")]
 #[test]
@@ -463,9 +435,10 @@ fn a_score_that_stays_at_1000_is_no_baseline() {
 /// its child the OOM adjustment of tool processes, and leaves the host's.
 #[cfg(target_os = "linux")]
 fn check_tool_oom_score(name: &str, redirs: Option<ChildRedirs>) {
-	let Some(before) = below_tool_score(name) else {
+	if !alone(name) {
 		return;
-	};
+	}
+	let before = crate::testkit::oom::below_tool_score();
 	let score = "/proc/self/oom_score_adj";
 	let env = EnvView::default();
 	let a = sh("read -r score < /proc/self/oom_score_adj; printf '%s\\n' \"$score\"; /bin/cat \
@@ -511,9 +484,10 @@ fn redirected_spawn_sets_tool_oom_score() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_low_open_files_limit_keeps_the_tool_oom_score() {
-	if below_tool_score("a_low_open_files_limit_keeps_the_tool_oom_score").is_none() {
+	if !alone("a_low_open_files_limit_keeps_the_tool_oom_score") {
 		return;
 	}
+	crate::testkit::oom::below_tool_score();
 	let env = EnvView::default();
 	let s = NativeSpawner::default();
 	let (_, hard) = crate::sys::rlimit::get(Rlimit::Nofile).unwrap();
@@ -617,6 +591,8 @@ const ALONE_FOR: Duration = Duration::from_secs(120);
 /// every test in it, and under libtest (`cargo test`, Bazel) the other
 /// tests share the test's process. The process is killed and reaped where
 /// it outlasts [`ALONE_FOR`], and ends with this one.
+/// A passing run's output is dropped, so a body run here must fail where it
+/// cannot check what it tests: an early return there passes unseen.
 fn alone(name: &str) -> bool {
 	use std::{io::Read as _, process::Stdio, sync::mpsc};
 

@@ -355,11 +355,10 @@ fn project_origin_is_the_marked_directory_above_the_watched_paths() {
 #[test]
 fn the_notifier_gets_the_tool_oom_score() {
 	let score = "/proc/self/oom_score_adj";
-	let Some(before) =
-		crate::host::below_tool_score(module_path!(), "the_notifier_gets_the_tool_oom_score")
-	else {
+	if !crate::host::alone(module_path!(), "the_notifier_gets_the_tool_oom_score", &[]) {
 		return;
-	};
+	}
+	let before = omp_shell::testkit::oom::below_tool_score();
 	let dir = tempfile::tempdir().unwrap();
 	let record = dir.path().join("record");
 	crate::host::executable(

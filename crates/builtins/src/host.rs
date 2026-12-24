@@ -2874,6 +2874,8 @@ const ALONE_FOR: Duration = Duration::from_secs(120);
 /// `PATH`) reaches no other test: under libtest (`cargo test`, Bazel) the
 /// tests share their process. The process is killed and reaped where it
 /// outlasts [`ALONE_FOR`], and ends with this one.
+/// A passing run's output is dropped, so a body run here must fail where it
+/// cannot check what it tests: an early return there passes unseen.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
 	use std::{
@@ -2943,31 +2945,6 @@ pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) 
 	assert!(status.success(), "the test alone failed: {said}");
 	assert!(said.contains("1 passed"), "the process ran no test: {said}");
 	false
-}
-
-/// For test `name` of module `module` (its `module_path!()`): its OOM
-/// adjustment in a process of its own ([`alone`]), lowered there below 1000
-/// where it was 1000; `None` in the process that ran it there, and where
-/// the kernel keeps it at 1000 (a privileged writer set that as the
-/// minimum), so a test that reads 1000 in a child cannot tell whether the
-/// child's spawn set it. A test that a tool process of this build runs (a
-/// bash tool command) starts at 1000; the value of the test runner itself
-/// never changes.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn below_tool_score(module: &str, name: &str) -> Option<String> {
-	if !alone(module, name, &[]) {
-		return None;
-	}
-	let score = "/proc/self/oom_score_adj";
-	if std::fs::read_to_string(score).ok()?.trim() == "1000" {
-		let _ = std::fs::write(score, "999");
-	}
-	let baseline = std::fs::read_to_string(score).ok()?;
-	if baseline.trim() == "1000" {
-		eprintln!("skipping: this process's OOM adjustment cannot go below 1000");
-		return None;
-	}
-	Some(baseline)
 }
 
 impl ChildEnv {
@@ -4332,11 +4309,10 @@ mod testing {
 	#[test]
 	fn child_env_sets_oom_score_without_changing_the_host() {
 		let score = "/proc/self/oom_score_adj";
-		let Some(before) =
-			super::below_tool_score(module_path!(), "child_env_sets_oom_score_without_changing_the_host")
-		else {
+		if !super::alone(module_path!(), "child_env_sets_oom_score_without_changing_the_host", &[]) {
 			return;
-		};
+		}
+		let before = omp_shell::testkit::oom::below_tool_score();
 		let (host, _) = Host::for_test("oom-score", "", "/");
 		let mut command = host.child_env().command("/bin/sh").unwrap();
 		command.args([
@@ -4433,11 +4409,14 @@ mod testing {
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_tool_program_whose_score_write_is_refused_still_starts() {
-		let Some(before) =
-			super::below_tool_score(module_path!(), "a_tool_program_whose_score_write_is_refused_still_starts")
-		else {
+		if !super::alone(
+			module_path!(),
+			"a_tool_program_whose_score_write_is_refused_still_starts",
+			&[],
+		) {
 			return;
-		};
+		}
+		let before = omp_shell::testkit::oom::below_tool_score();
 		let mut command = std::process::Command::new("/bin/cat");
 		command.arg("/proc/self/oom_score_adj");
 		refuse_opens_for_writing(&mut command);
@@ -4456,9 +4435,10 @@ mod testing {
 	fn tool_programs_keep_their_spawn_errors_and_argv0() {
 		use std::{ffi::OsStr, os::unix::fs::PermissionsExt as _, process::Command};
 
-		if super::below_tool_score(module_path!(), "tool_programs_keep_their_spawn_errors_and_argv0").is_none() {
+		if !super::alone(module_path!(), "tool_programs_keep_their_spawn_errors_and_argv0", &[]) {
 			return;
 		}
+		omp_shell::testkit::oom::below_tool_score();
 		let dir = tempfile::tempdir().unwrap();
 		let plain = dir.path().join("plain");
 		std::fs::write(&plain, "exit 0\n").unwrap();
@@ -4492,11 +4472,11 @@ mod testing {
 	fn a_program_relative_to_the_working_directory_runs_there() {
 		use std::process::Command;
 
-		if super::below_tool_score(module_path!(), "a_program_relative_to_the_working_directory_runs_there")
-			.is_none()
-		{
+		if !super::alone(module_path!(), "a_program_relative_to_the_working_directory_runs_there", &[
+		]) {
 			return;
 		}
+		omp_shell::testkit::oom::below_tool_score();
 		let dir = tempfile::tempdir().unwrap();
 		executable(dir.path(), "tool", "#!/bin/sh\nprintf '%s ' \"$0\"; /bin/cat /proc/self/oom_score_adj\n");
 		for (program, path) in [("tool", ""), ("tool", "/nonexistent::/bin"), ("./tool", "/bin")] {
