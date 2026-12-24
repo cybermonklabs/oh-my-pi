@@ -39,7 +39,7 @@ import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { productIdentityKeys } from "@oh-my-pi/pi-catalog/identity";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { isRecord, isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
+import { isRecord, isUnexpectedSocketCloseMessage, logger, prompt, sleepLong } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { isApiKeyCommandFailureMessage } from "../config/api-key-resolver";
 import type { ModelRegistry } from "../config/model-registry";
@@ -635,7 +635,7 @@ export interface TurnRecoveryHost {
 	 */
 	unexpectedStopAbortSignal?(): AbortSignal;
 	sessionId(): string;
-	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
+	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
 	queueHiddenNextTurnMessage?(message: {
 		customType: string;
 		content: string;
@@ -673,6 +673,10 @@ export interface TurnRecoveryHost {
 	 * usage-limit error and never substitutes for live grant eligibility.
 	 */
 	maybeAutoRedeemReset(activeBlockUnblockAtMs?: number): Promise<ResetRecoveryResult>;
+	/** Sleeps `delayMs` on a monotonic clock; rejects once `signal` aborts. The retry policy's waits run here. */
+	sleep(delayMs: number, signal: AbortSignal): Promise<void>;
+	/** Sleeps until the wall-clock `deadlineMs`, time suspended included; rejects once `signal` aborts. */
+	sleepUntil(deadlineMs: number, signal: AbortSignal): Promise<void>;
 	runAutoCompaction(
 		reason: "overflow" | "threshold" | "idle" | "incomplete",
 		willRetry: boolean,
@@ -734,6 +738,109 @@ type PendingRetryError = {
 	note: string;
 };
 
+/** The walk budgets of one retry saga, owned by its record: a walk that ends gets new ones. */
+type RetryWalk = {
+	/** Selectors a classifier refusal has already moved off, as `provider/id` (see `#refusalWalkKey`). */
+	readonly refusalTried: Set<string>;
+	/**
+	 * `provider/id` of each model a classifier refusal came from, which every spelling and route that resolves to
+	 * that model shares. Every fallback search in the saga passes over an entry that resolves to one
+	 * (`#refusedInTurn`): the walk after a failed request, whatever failed, the step past a spent fallback, and the
+	 * check before a model call.
+	 */
+	readonly refusedModels: Set<string>;
+	/**
+	 * The catalog's product keys (`productIdentityKeys`) of each such model: the key of the id its provider is sent
+	 * and the key of its own catalog id, each when it has one. The same model on another provider, under another
+	 * spelling or on a route of it shares one of them, and different products that share a class, family and
+	 * revision do not.
+	 */
+	readonly refusedIdentities: Set<string>;
+	/**
+	 * The provider of a long usage limit the walk after it left. Every run of the saga passes over that provider's
+	 * models ({@link TurnRecovery.routeRequest}'s turn tests).
+	 */
+	walkExcludedProvider: string | undefined;
+	/**
+	 * Routes the walk held back (`#routeAfterFailure`): each route it walked away from (the requested model only
+	 * until the next walk, which may go back to it once its cooldown ends), and each route it held for a signer retry
+	 * or a refusal credit. Every run of the saga passes over them (`routeRequest`).
+	 */
+	readonly heldRoutes: Set<string>;
+	/** Per-model account walk allowance, snapshotted once per walk. */
+	readonly accountPolicyRotationsRemaining: Map<string, number>;
+	/** Whether the saga already resampled a `reasoning_extraction` refusal that arrived mid-stream. */
+	midStreamRefusalResampled: boolean;
+	/**
+	 * The saga continues an answer a rate limit cut off after its text rendered
+	 * ({@link RetryPolicyOptions.continueCommittedText}), so a rate limit on any attempt of it stays on this model: a
+	 * continuation refused with an HTTP 429 at request time fails as a plain retryable error, and must not walk
+	 * `retry.fallbackChains` with the cut-off answer. Any other refusal of a continuation (an overload, a server
+	 * error, a usage limit) walks the chain as it would after a stream stall.
+	 */
+	continuingCommittedText: boolean;
+};
+
+/**
+ * One automatic retry saga. A path that ends, resolves or resets a saga holds its record from its
+ * own synchronous start and acts only on that record, so a saga that opens while the path awaits
+ * is never the one it ends.
+ */
+export type RetrySaga = {
+	/** A failure that settles while the saga is open joins it as its next attempt. */
+	attempt: number;
+	/** The wait an in-flight `prompt()` holds while a retry is outstanding. */
+	wait: PromiseWithResolvers<void> | undefined;
+	/** Failed attempts the saga retried; its close marks them recovered or superseded. */
+	readonly pending: PendingRetryError[];
+	walk: RetryWalk;
+	/**
+	 * The current attempt's backoff, reset, rotation or route wait, kept until its continuation runs; `abortRetry()`
+	 * cancels it, and taking the saga retires it.
+	 */
+	abortController: AbortController | undefined;
+	genericAbortStreak: number;
+	/**
+	 * The failed turn whose automatic retry is scheduled or running: a retry that the usage check refuses ends on that
+	 * turn's error as well as the check's.
+	 */
+	retriedTurn: AssistantMessage | undefined;
+	/** Identifies the saga in its `auto_retry_start` and `auto_retry_end` events. */
+	readonly id: number;
+	/** A path has started to end the saga after taking it; no other path ends it again. */
+	ending: boolean;
+	/** Its `auto_retry_start` was published: its end must be published too, or a retry window stays open. */
+	announced: boolean;
+	/**
+	 * `abortRetry()` cancelled the saga. A cancel can find no armed wait to abort (during the attempt save, or between
+	 * one wait's end and the next one's start), so the saga keeps it: the next wait armed for it starts aborted, the
+	 * policy ends it after the save, and no continuation of it may run.
+	 */
+	cancelRequested: boolean;
+};
+
+/**
+ * The attribution of a turn that produced output, tagged with the session it belongs to. `read` orders attributions by
+ * when they were read, at each reply's end: a reply's settle can come after a later reply's.
+ */
+type ServedAttribution = { attribution: ServingModel; sessionId: string; read: number };
+
+/** Who served a reply: the attribution it records, and the fallback route whose first success it may be. */
+type ServedReply = { served: ServedAttribution | undefined; fallback: { role: string; served: boolean } | undefined };
+
+function newRetryWalk(): RetryWalk {
+	return {
+		refusalTried: new Set(),
+		refusedModels: new Set(),
+		refusedIdentities: new Set(),
+		walkExcludedProvider: undefined,
+		heldRoutes: new Set(),
+		accountPolicyRotationsRemaining: new Map(),
+		midStreamRefusalResampled: false,
+		continuingCommittedText: false,
+	};
+}
+
 /** The session entry of a failed assistant turn on the current branch; a stamp is written through `patchEntries` by its id. */
 type RecoveryTarget = {
 	entryId: string;
@@ -794,6 +901,9 @@ type RetryErrorCompletion = { status: "recovered"; supersedingMessage: Assistant
 
 /** The `auto_retry_end` a closing retry saga publishes; its `retryErrors` come from the close itself. */
 type RetrySagaEnd = Omit<Extract<AgentSessionEvent, { type: "auto_retry_end" }>, "type" | "retryErrors">;
+
+/** The `auto_retry_start` an attempt of a retry saga publishes. */
+type RetrySagaStart = Omit<Extract<AgentSessionEvent, { type: "auto_retry_start" }>, "type" | "saga">;
 
 /** The holds of a turn's walk that every route choice reads: the models that refused, and the routes the walk left. */
 export interface RouteHolds {
@@ -862,7 +972,6 @@ export class TurnRecovery {
 	readonly #exclusiveRetryFallbackRole: string | undefined;
 	/** The session's own list candidates ({@link modelCandidates}); a session switch replaces them. */
 	#modelCandidates: ModelCandidates | undefined;
-	#retryAbortController: AbortController | undefined;
 	/**
 	 * Whether the latest {@link abortRetry} stops the turn (the user's Esc, an abort)
 	 * rather than cutting it off (a process exit or shutdown). Every cancelled wait
@@ -871,53 +980,29 @@ export class TurnRecovery {
 	 * both and reads the call that cancelled it.
 	 */
 	#retryCancelStopsTurn = false;
-	#retryAttempt = 0;
+	/** The open retry saga; a saga that ended is detached from here before its end awaits anything. */
+	#saga: RetrySaga | undefined;
+	/**
+	 * Sagas taken from the pointer whose end has not finished. A saga enters only at its take and leaves only when its
+	 * end finishes ({@link #endTakenSaga}); the retry waiters wait for every saga here, as for the open one.
+	 */
+	readonly #takenSagas = new Set<RetrySaga>();
+	/** Settles when {@link #takenSagas} empties. */
+	#takenSagasEnded: PromiseWithResolvers<void> | undefined;
+	/** Stops the extension wait of each retry end being delivered ({@link #deliverRetryEnd}); a session abort calls them. */
+	readonly #endDeliveryReleases = new Set<() => void>();
+	/**
+	 * The failures that ended a cancelled saga ({@link #closeCancelledSaga}): a later recovery entry for the same failure
+	 * starts nothing.
+	 */
+	readonly #cancelEndingFailures = new WeakSet<AssistantMessage>();
+	#retrySagaCount = 0;
 	/**
 	 * Fallbacks the router passed over for context fit in the current retry saga because another candidate that can
 	 * serve fit (`routeRequest`'s `unfit`), since the saga's latest walk ({@link #routeAfterFailure}) chose again.
 	 */
 	#contextFitRejections: string[] = [];
-	/**
-	 * The retry saga continues an answer a rate limit cut off after its text
-	 * rendered ({@link RetryPolicyOptions.continueCommittedText}), so a rate
-	 * limit on any attempt of it stays on this model: a continuation refused
-	 * with an HTTP 429 at request time fails as a plain retryable error, and
-	 * must not walk `retry.fallbackChains` with the cut-off answer. Any other
-	 * refusal of a continuation (an overload, a server error, a usage limit)
-	 * walks the chain as it would after a stream stall.
-	 * Cleared in `resolveRetry()` and wherever `#retryAttempt` goes back to 0.
-	 */
-	#continuingCommittedText = false;
-	#genericAbortStreak = 0;
-	/**
-	 * Selectors a classifier refusal has already moved off in the current retry saga; see the walk
-	 * bound below. Cleared when the saga ends: in `resolveRetry()`, which every end of a saga goes through (an
-	 * answer, the exhausted budget, a cancelled wait, an abort), and which an end that awaits calls as it takes the
-	 * saga (`#takeRetrySaga()`), so no turn inherits another turn's walk and no ending saga clears a newer one's.
-	 */
-	readonly #refusalWalkTried = new Set<string>();
-	/**
-	 * `provider/id` of each model a classifier refusal came from in the current retry saga,
-	 * which every spelling and route that resolves to that model shares. Every fallback search
-	 * in the saga passes over an entry that resolves to one (`#refusedInTurn`): the walk after a
-	 * failed request, whatever failed, the step past a spent fallback, and the check before a
-	 * model call. Cleared with `#refusalWalkTried`.
-	 */
-	readonly #refusedModels = new Set<string>();
-	/**
-	 * The catalog's product keys (`productIdentityKeys`) of each such model: the key of the id
-	 * its provider is sent and the key of its own catalog id, each when it has one. The same
-	 * model on another provider, under another spelling or on a route of it shares one of them,
-	 * and different products that share a class, family and revision do not. Cleared with
-	 * `#refusalWalkTried`.
-	 */
-	readonly #refusedIdentities = new Set<string>();
 	readonly #refusalRetries = new Map<string, number>();
-	/**
-	 * The provider of a long usage limit the walk after it left. Every run of the saga passes over that
-	 * provider's models ({@link routeRequest}'s turn tests); `resolveRetry()` clears it.
-	 */
-	#walkExcludedProvider: string | undefined;
 	/**
 	 * Why the session moved off the model its context names, kept until a turn is served on another model.
 	 * Anchored like {@link #lastServed}: a move made in another transcript says nothing about this one.
@@ -927,11 +1012,7 @@ export class TurnRecovery {
 		| undefined;
 	/** Identity the context last named as serving it, anchored to that transcript like {@link #lastServed}. */
 	#contextServing: { identity: string; sessionId: string } | undefined;
-	/** Per-model account walk allowance, snapshotted once and cleared when the retry saga ends. */
-	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
-	#retryPromise: Promise<void> | undefined;
-	#retryResolve: (() => void) | undefined;
 	/**
 	 * Set while the session serves on a route other than its requested model (`onRouteInstalled`): the
 	 * chain key that names it, whether a turn on it has settled (gates the one-shot
@@ -939,13 +1020,6 @@ export class TurnRecovery {
 	 * then records itself too).
 	 */
 	#routedFallback: { role: string; served: boolean; recorded: boolean } | undefined;
-	/**
-	 * Routes the saga's walk held back (`#routeAfterFailure`): each route it walked away from (the requested
-	 * model only until the next walk, which may go back to it once its cooldown ends), and each route it held
-	 * for a signer retry or a refusal credit. Every run of the saga passes over them (`routeRequest`). Cleared
-	 * when the saga ends, with the refusal walk.
-	 */
-	readonly #heldRoutes = new Set<string>();
 	/**
 	 * Why the session last left a route: the failure the record site recorded (`failedTurnFallbackCause`, or the usage
 	 * check's), for the move's notice, event and flagged `model_change`.
@@ -956,17 +1030,13 @@ export class TurnRecovery {
 	 * for the model asked for then: its usage limit is the old provider's, not one the new requested model shares.
 	 */
 	#requestedChangedAt: number | undefined;
+	/** Set by the walk of `saga` for that saga's next request; its take clears it. */
 	#activeFallbackCreditRedemption?: {
 		targetSelector: string;
 		handle: AnthropicFallbackCreditHandle;
+		saga: RetrySaga;
 	};
 	#usageReserveApproval: { model: string; sessionId: string } | undefined;
-	#pendingRetryErrors: PendingRetryError[] = [];
-	/**
-	 * The failed turn whose automatic retry is scheduled or running, until the saga ends: a retry that the usage check
-	 * refuses ends on that turn's error as well as the check's.
-	 */
-	#retriedTurn: AssistantMessage | undefined;
 	/**
 	 * Failed turns kept in context to be continued from: by a retry
 	 * (`preserveFailedTurn`), or by a stream-stall or malformed-call
@@ -1007,7 +1077,11 @@ export class TurnRecovery {
 	 * clear it. The id — not the file — is the anchor because an unpersisted
 	 * session has no file, and comparing two `undefined`s would never invalidate.
 	 */
-	#lastServed: { attribution: ServingModel; sessionId: string } | undefined;
+	#lastServed: ServedAttribution | undefined;
+	/** Counts attribution reads; see {@link ServedAttribution}. */
+	#servedReads = 0;
+	/** Who served each reply with output, read when it ended; its settle records this. */
+	readonly #replyReads = new WeakMap<AssistantMessage, ServedReply>();
 	/**
 	 * Session whose current model was reached by fallback routing rather than by
 	 * the configured primary, or `undefined` when it was not. Tracked separately
@@ -1043,11 +1117,6 @@ export class TurnRecovery {
 	 * resending the reasoning and paying for the same refusal again.
 	 */
 	#demotedReasoningRestoredFor: string | undefined;
-	/**
-	 * Whether the current retry saga already resampled a `reasoning_extraction`
-	 * refusal that arrived mid-stream. Cleared in `resolveRetry()`.
-	 */
-	#midStreamRefusalResampled = false;
 	/** Memoized bootstrap answer, for the window before anything has served. */
 	#bootstrapCache:
 		| { model: Model; level: ThinkingLevel | undefined; routed: boolean; value: ServingModel }
@@ -1073,7 +1142,7 @@ export class TurnRecovery {
 
 	/** Current automatic retry attempt. */
 	get attempt(): number {
-		return this.#retryAttempt;
+		return this.#saga?.attempt ?? 0;
 	}
 
 	/**
@@ -1089,9 +1158,18 @@ export class TurnRecovery {
 		this.#modelCandidates = candidates;
 	}
 
-	/** Promise settled when the active retry saga finishes. */
+	/** Settles when the open retry saga's wait is released, or else when every taken saga has ended. */
 	get retryPromise(): Promise<void> | undefined {
-		return this.#retryPromise;
+		return this.#saga?.wait?.promise ?? this.#takenSagasEnded?.promise;
+	}
+
+	/**
+	 * The open retry saga, if any. A caller that reads it before an await passes it back to the
+	 * methods that end or resolve a saga, which then act only on that saga, never on one that
+	 * opened while the caller awaited.
+	 */
+	get retrySaga(): RetrySaga | undefined {
+		return this.#saga;
 	}
 
 	/** Whether the CURRENT session's model was reached by fallback routing. */
@@ -1242,28 +1320,28 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Records which model produced this turn, re-arms the one-shot Responses
-	 * request-body-timeout recovery, marks an active fallback as having served,
-	 * marks `continued` the kept turns this turn continued from, and closes a
-	 * successful retry saga, annotating recovered persisted errors in the same
-	 * write.
+	 * Reads who served `message`, a reply that has just ended, when it produced output, and takes the open retry saga,
+	 * which such a reply answers. The caller calls this before anything awaits on the reply, so a failure that settles
+	 * while the reply is still delivered or saved opens a retry of its own, and a route change meanwhile cannot
+	 * change the attribution. It hands the saga to {@link onAssistantSettledSuccessfully}, or on any other exit to
+	 * {@link endAnsweredRetrySaga}.
 	 */
-	async onAssistantSettledSuccessfully(message: AssistantMessage): Promise<void> {
-		if (!assistantTurnProducedOutput(message)) {
-			return;
-		}
-		// A turn that produced output is forward progress: later history growth is
-		// new, so the next exact full-replay body-read timeout gets its own single
-		// shake-and-retry. Back-to-back timeouts never reach this point, so the
-		// one-shot bound on an unchanged-request loop is unaffected.
-		this.#requestBodyReadTimeoutRecoveryPromptSequence = undefined;
+	takeRetrySagaAnsweredBy(message: AssistantMessage): RetrySaga | undefined {
+		if (!assistantTurnProducedOutput(message)) return undefined;
+		this.#replyReads.set(message, this.#servedReply());
+		return this.#takeRetrySaga(this.#saga);
+	}
+
+	/** Who serves the session's model now, as a reply it produced records it. */
+	#servedReply(): ServedReply {
 		const model = this.#host.model();
+		if (!model) return { served: undefined, fallback: undefined };
 		const sessionId = this.#host.sessionManager.getSessionId();
 		// A run that kept its fallback past a change of the requested model served this turn on that fallback.
 		const runFallback = this.#runFallback?.sessionId === sessionId ? this.#runFallback.routed : undefined;
-		if (model) {
-			const level = this.#servingThinkingLevel();
-			this.#lastServed = {
+		const level = this.#servingThinkingLevel();
+		return {
+			served: {
 				attribution: {
 					selector: formatRetryFallbackSelector(model, level),
 					modelIdentity: formatModelStringWithRouting(model),
@@ -1272,62 +1350,115 @@ export class TurnRecovery {
 					contextWindow: model.contextWindow,
 				},
 				sessionId,
-			};
+				read: ++this.#servedReads,
+			},
+			fallback: runFallback ?? this.#routedFallback,
+		};
+	}
+
+	/**
+	 * Records which model produced this turn, re-arms the one-shot Responses
+	 * request-body-timeout recovery, marks an active fallback as having served,
+	 * marks `continued` the kept turns this turn continued from, and closes `answered`, the retry saga the turn
+	 * took when it ended ({@link takeRetrySagaAnsweredBy}), if any, annotating its recovered persisted errors in the
+	 * same write. The turn records who served it as read when it ended, unless a later read has settled since; a
+	 * turn the session did not read at its end (a direct caller) reads now.
+	 */
+	async onAssistantSettledSuccessfully(message: AssistantMessage, answered?: RetrySaga): Promise<void> {
+		try {
+			if (!assistantTurnProducedOutput(message)) {
+				return;
+			}
+			// A turn that produced output is forward progress: later history growth is
+			// new, so the next exact full-replay body-read timeout gets its own single
+			// shake-and-retry. Back-to-back timeouts never reach this point, so the
+			// one-shot bound on an unchanged-request loop is unaffected.
+			this.#requestBodyReadTimeoutRecoveryPromptSequence = undefined;
+			const { served, fallback } = this.#replyReads.get(message) ?? this.#servedReply();
+			this.#replyReads.delete(message);
+			if (served && (!this.#lastServed || this.#lastServed.read < served.read)) {
+				this.#lastServed = served;
+				await this.#announceServingChange(served.attribution);
+			}
+			// Independent of the retry saga below: a usage-aware fallback is applied
+			// before a request without ever opening a saga, and it still
+			// owns every turn it serves, so its success is announced whether or not
+			// the turn closed a saga.
+			if (served && fallback && !fallback.served) {
+				fallback.served = true;
+				await this.#host.emitSessionEvent({
+					type: "retry_fallback_succeeded",
+					model: served.attribution.selector,
+					role: fallback.role,
+				});
+			}
+			if (!answered) await this.#writeRecoveryStamps(await this.#continuedStamps());
+		} finally {
+			// The saga is no longer the open one: a throw above must not leave it unclosed.
+			if (answered) {
+				await this.#closeRetrySaga(
+					answered,
+					{ success: true, attempt: answered.attempt },
+					{ retryErrors: { status: "recovered", supersedingMessage: message } },
+				);
+			}
 		}
-		if (model) await this.#announceServingChange(this.#lastServed!.attribution);
-		// Independent of the retry saga below: a usage-aware fallback is applied
-		// before a request without ever incrementing `#retryAttempt`, and it still
-		// owns every turn it serves. Gating this on the saga left such a fallback
-		// permanently unproven, hiding it from observers for the whole session.
-		const routedFallback = runFallback ?? this.#routedFallback;
-		if (routedFallback && !routedFallback.served && model) {
-			routedFallback.served = true;
-			await this.#host.emitSessionEvent({
-				type: "retry_fallback_succeeded",
-				model:
-					this.#lastServed?.attribution.selector ??
-					formatRetryFallbackSelector(model, this.#servingThinkingLevel()),
-				role: routedFallback.role,
-			});
-		}
-		if (this.#retryAttempt === 0) {
-			await this.#writeRecoveryStamps(await this.#continuedStamps());
+	}
+
+	/**
+	 * Ends `answered`, a saga a reply took ({@link takeRetrySagaAnsweredBy}), when the reply's handling
+	 * exits before {@link onAssistantSettledSuccessfully}. A reply that a newer prompt generation
+	 * superseded (an abort, a session switch) is dropped, so its saga ends as cancelled, as that abort
+	 * would have ended it. Any other exit is a throw while the reply was delivered, saved or measured;
+	 * the reply did produce output, so the saga closes as recovered by it. A saga whose end an abort
+	 * already started is left to that end.
+	 */
+	async endAnsweredRetrySaga(answered: RetrySaga, message: AssistantMessage, superseded: boolean): Promise<void> {
+		if (superseded) {
+			await this.#publishCancelledEnd(answered, { detachExtensions: true });
 			return;
 		}
 		await this.#closeRetrySaga(
-			{ success: true, attempt: this.#retryAttempt },
+			answered,
+			{ success: true, attempt: answered.attempt },
 			{ retryErrors: { status: "recovered", supersedingMessage: message } },
 		);
 	}
 
-	/** Closes a failed retry saga when no compaction continuation took ownership. */
-	async onErrorSettledWithoutRetry(message: AssistantMessage, compaction: RecoveryCompactionResult): Promise<void> {
-		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
-		const attempt = this.#retryAttempt;
-		// Taking the saga also ends the continuation of a rate-limited answer (`resolveRetry`).
-		const retriedTurn = this.#retriedTurn;
-		const saga = this.#takeRetrySaga();
-		try {
+	/**
+	 * Ends `saga`, the retry saga that was open when a failed run ended, when no compaction
+	 * continuation took it over. It releases the wait a failure that joined the saga meanwhile made.
+	 */
+	async onErrorSettledWithoutRetry(
+		message: AssistantMessage,
+		compaction: RecoveryCompactionResult,
+		saga: RetrySaga | undefined,
+	): Promise<void> {
+		if (message.stopReason !== "error" || compaction.continuationScheduled) return;
+		const ended = this.#takeRetrySaga(saga);
+		if (!ended) return;
+		const retriedTurn = ended.retriedTurn;
+		await this.#endTakenSaga(ended, () =>
 			// The usage check refused the retry before its request, as it does before dispatch: the retry failed locally.
-			await this.#host.emitSessionEvent(
+			this.#deliverRetryEnd(
 				retriedTurn && this.#isUsagePreflightBlocked(message)
 					? {
 							type: "auto_retry_end",
+							saga: ended.id,
 							success: false,
-							attempt,
+							attempt: ended.attempt,
 							finalError: retryContinuationFailedLocally(message.errorMessage ?? "Unknown error", retriedTurn),
 						}
 					: {
 							type: "auto_retry_end",
+							saga: ended.id,
 							success: false,
-							attempt,
+							attempt: ended.attempt,
 							finalError: message.errorMessage,
 							kind: retryFailureKind(message.errorId),
 						},
-			);
-		} finally {
-			saga.release();
-		}
+			),
+		);
 	}
 
 	/** Persists an otherwise skipped terminal empty error turn. */
@@ -1335,9 +1466,15 @@ export class TurnRecovery {
 		return this.#persistTerminalEmptyErrorTurn(message);
 	}
 
-	/** Handles empty terminal assistant turns and schedules bounded recovery. */
-	handleEmptyAssistantStop(message: AssistantMessage): Promise<"continue" | "terminal" | undefined> {
-		return this.#handleEmptyAssistantStop(message);
+	/**
+	 * Handles empty terminal assistant turns and schedules bounded recovery. Its retry cap ends
+	 * `saga`, the retry saga that was open when the turn's run ended.
+	 */
+	handleEmptyAssistantStop(
+		message: AssistantMessage,
+		saga: RetrySaga | undefined,
+	): Promise<"continue" | "terminal" | undefined> {
+		return this.#handleEmptyAssistantStop(message, saga);
 	}
 
 	/** Classifies suspicious terminal stops and schedules bounded recovery. */
@@ -1740,131 +1877,182 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Whether `model` refused in the current retry saga, under any name: by its `provider/id`,
+	 * Whether `model` refused in the retry saga whose walk is `walk`, under any name: by its `provider/id`,
 	 * which every spelling and route that resolves to it shares (an alias such as `pi/default`,
 	 * an id without the catalog revision suffix, `@upstream`), or by one of its product keys
 	 * (`productIdentityKeys`), which the same model served by another provider or on another
 	 * route shares.
 	 */
-	#refusedInTurn(model: Model): boolean {
-		if (this.#refusedModels.has(`${model.provider}/${model.id}`)) return true;
-		if (this.#refusedIdentities.size === 0) return false;
-		return productIdentityKeys(model).some(key => this.#refusedIdentities.has(key));
+	#refusedInTurn(walk: RetryWalk, model: Model): boolean {
+		if (walk.refusedModels.has(`${model.provider}/${model.id}`)) return true;
+		if (walk.refusedIdentities.size === 0) return false;
+		return productIdentityKeys(model).some(key => walk.refusedIdentities.has(key));
 	}
 
-	/** Records `model`, the model a classifier refusal came from, by every key `#refusedInTurn` reads. */
-	#recordRefusedModel(model: Model): void {
-		this.#refusedModels.add(`${model.provider}/${model.id}`);
-		for (const key of productIdentityKeys(model)) this.#refusedIdentities.add(key);
+	/** Records `model`, the model a classifier refusal came from, in `walk` by every key `#refusedInTurn` reads. */
+	#recordRefusedModel(walk: RetryWalk, model: Model): void {
+		walk.refusedModels.add(`${model.provider}/${model.id}`);
+		for (const key of productIdentityKeys(model)) walk.refusedIdentities.add(key);
 	}
 
 	/** The turn's walk holds every route choice reads (`routeRequest`): the refused models and the held routes, sorted. */
 	routeHolds(): RouteHolds {
-		return { refusedModels: [...this.#refusedModels].sort(), heldRoutes: [...this.#heldRoutes].sort() };
+		const walk = this.#saga?.walk;
+		return {
+			refusedModels: [...(walk?.refusedModels ?? [])].sort(),
+			heldRoutes: [...(walk?.heldRoutes ?? [])].sort(),
+		};
 	}
 
 	/**
-	 * Resolve the retry promise; end its refusal walk and continuation of a rate-limited answer. An end of a
-	 * saga that awaits takes the saga first ({@link #takeRetrySaga}).
+	 * Resolves the wait of `saga` and ends its walk, while `saga` is still the open saga. The saga
+	 * stays open: a failure that settles later joins it, with a walk of its own.
 	 */
-	resolveRetry(): void {
-		this.#refusalWalkTried.clear();
-		this.#midStreamRefusalResampled = false;
-		this.#heldRoutes.clear();
-		this.#refusedModels.clear();
-		this.#refusedIdentities.clear();
-		this.#walkExcludedProvider = undefined;
-		this.#accountPolicyRotationsRemaining.clear();
-		this.#continuingCommittedText = false;
-		if (this.#retryResolve) {
-			this.#retryResolve();
-			this.#retryResolve = undefined;
-			this.#retryPromise = undefined;
+	resolveRetry(saga: RetrySaga | undefined): void {
+		if (!saga || this.#saga !== saga) return;
+		saga.walk = newRetryWalk();
+		this.#releaseRetryWait(saga);
+	}
+
+	/**
+	 * Ends `saga`, the retry saga that was open when an aborted run ended, if it is still open: an abort cut it short
+	 * while its retried request ran. Nothing else closes it: without this the announced retry never gets its
+	 * `auto_retry_end`, and the next turn's saga starts with the aborted one's attempts spent, so a refusal in it gets
+	 * no same-model retry. The aborted request already left its own record, so no stopped-turn record is added.
+	 */
+	async resolveAbortedRetry(aborted: AssistantMessage, saga: RetrySaga | undefined): Promise<void> {
+		if (!saga) return;
+		await this.#endCancelledRetry(saga, aborted, false);
+	}
+
+	/**
+	 * Detaches `saga` while it is the open saga, so a reply or failure that settles later finds no
+	 * saga to end again and opens one of its own, and holds it among the taken sagas until its end
+	 * finishes, so the retry waiters wait for that end. It retires what the saga still holds for an
+	 * attempt that will not run: its armed wait, so a policy call still running on it returns at its
+	 * next step instead of sleeping out a backoff, and the fallback credit its walk set for that
+	 * attempt's request, which any later request to the target would otherwise redeem. Returns it, or
+	 * undefined when another path has already ended it.
+	 */
+	#takeRetrySaga(saga: RetrySaga | undefined): RetrySaga | undefined {
+		if (!saga || this.#saga !== saga) return undefined;
+		this.#saga = undefined;
+		if (this.#takenSagas.size === 0) this.#takenSagasEnded = Promise.withResolvers<void>();
+		this.#takenSagas.add(saga);
+		if (this.#activeFallbackCreditRedemption?.saga === saga) this.#activeFallbackCreditRedemption = undefined;
+		// Abort last: the signal's listeners run synchronously and must find the saga already taken.
+		const wait = saga.abortController;
+		saga.abortController = undefined;
+		wait?.abort();
+		return saga;
+	}
+
+	/**
+	 * The one place a taken saga ends. The first path to end `saga` runs `publish` (the records and
+	 * the `auto_retry_end` of that end); the saga then leaves the taken sagas and its wait is released,
+	 * also when `publish` throws. A later path finds the end started and does nothing, so a saga ends
+	 * exactly once.
+	 */
+	async #endTakenSaga(saga: RetrySaga, publish?: () => Promise<void>): Promise<void> {
+		if (saga.ending) return;
+		saga.ending = true;
+		try {
+			if (publish) await publish();
+		} finally {
+			this.#takenSagas.delete(saga);
+			this.#releaseRetryWait(saga);
+			if (this.#takenSagas.size === 0) {
+				this.#takenSagasEnded?.resolve();
+				this.#takenSagasEnded = undefined;
+			}
 		}
 	}
 
-	/**
-	 * Ends the retry saga an abort cut short while its retried request ran. Nothing else closes it:
-	 * without this the announced retry never gets its `auto_retry_end`, and the next turn's saga
-	 * starts with the aborted one's attempts spent, so a refusal in it gets no same-model retry.
-	 * The aborted request already left its own record, so no stopped-turn record is added.
-	 */
-	async resolveAbortedRetry(aborted: AssistantMessage): Promise<void> {
-		if (this.#retryAttempt === 0) {
-			this.resolveRetry();
-			return;
-		}
-		await this.#endCancelledRetry(aborted, false);
+	/** Releases the wait an in-flight `prompt()` holds on `saga`. */
+	#releaseRetryWait(saga: RetrySaga): void {
+		const wait = saga.wait;
+		saga.wait = undefined;
+		wait?.resolve();
 	}
 
 	/**
-	 * Ends a retry saga: records its outcome in the session (the terminal empty
-	 * error turn, the annotations on the attempts it retried), publishes
-	 * `auto_retry_end`, then resolves `retryPromise`. The close takes the saga
-	 * before its first await ({@link #takeRetrySaga}): a reply that settles while
-	 * the outcome is written finds no open saga and does not close it a second
-	 * time, and a saga that starts meanwhile keeps its own attempt count, errors,
-	 * refusal walk and retry promise.
-	 * Publishing and releasing run in `finally`, so a session write that throws
+	 * Ends `saga`, which the caller took ({@link #takeRetrySaga}) before its own first await. It
+	 * records the outcome in the session (the terminal empty error turn, or the stopped turn of a
+	 * user stop, and the annotations on the attempts the saga retried) and publishes `auto_retry_end`,
+	 * and the end then releases the saga's wait. Publishing runs in `finally`, so a session write that throws
 	 * (a full disk, an unwritable transcript) still ends the saga before its
 	 * error propagates. Left pending, `retryPromise` keeps the in-flight prompt
 	 * waiting for a retry that never runs: the session reports streaming for
 	 * good and queues every later message as a steer that never drains.
 	 */
 	async #closeRetrySaga(
+		saga: RetrySaga,
 		end: RetrySagaEnd,
-		record: { terminalTurn?: AssistantMessage; retryErrors?: RetryErrorCompletion },
+		record: { terminalTurn?: AssistantMessage; stoppedTurn?: AssistantMessage; retryErrors?: RetryErrorCompletion },
 	): Promise<void> {
-		const saga = this.#takeRetrySaga();
-		let retryErrors: RetryErrorUpdate[] | undefined;
-		try {
-			if (record.terminalTurn) await this.persistTerminalEmptyErrorTurn(record.terminalTurn);
-			if (record.retryErrors) {
-				retryErrors = await this.#markPendingRetryErrors(saga.pendingRetryErrors, record.retryErrors);
-			}
-		} finally {
+		await this.#endTakenSaga(saga, async () => {
+			let retryErrors: RetryErrorUpdate[] | undefined;
 			try {
-				await this.#host.emitSessionEvent({
+				if (record.stoppedTurn) await this.#recordStoppedTurn(record.stoppedTurn);
+				else if (record.terminalTurn) await this.persistTerminalEmptyErrorTurn(record.terminalTurn);
+				if (record.retryErrors) retryErrors = await this.#markPendingRetryErrors(saga.pending, record.retryErrors);
+			} finally {
+				await this.#deliverRetryEnd({
 					type: "auto_retry_end",
+					saga: saga.id,
 					...end,
 					...(retryErrors ? { retryErrors } : {}),
 				});
-			} finally {
-				saga.release();
 			}
+		});
+	}
+
+	/**
+	 * Publishes a retry's `auto_retry_end` and waits for the extensions that hear it, unless a session abort is or
+	 * becomes active. A session abort can wait for retry-end processing, so an end that kept waiting would hold the
+	 * abort until the extension returned or its handler budget ran out. The caller awaits its own records before
+	 * this; only the extension wait is released.
+	 */
+	async #deliverRetryEnd(
+		end: Extract<AgentSessionEvent, { type: "auto_retry_end" }>,
+		options?: { detachExtensions?: boolean },
+	): Promise<void> {
+		const delivery = this.#host.emitSessionEvent(end, options);
+		const extensionWaitReleased = Promise.withResolvers<void>();
+		this.#endDeliveryReleases.add(extensionWaitReleased.resolve);
+		if (this.#host.abortInProgress()) extensionWaitReleased.resolve();
+		const released = extensionWaitReleased.promise.then(() => {
+			// Abort stopped waiting on extension observers; nothing awaits this delivery any more.
+			delivery.catch(error => {
+				logger.warn("Retry end extension delivery failed after abort", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+		});
+		try {
+			await Promise.race([delivery, released]);
+		} finally {
+			this.#endDeliveryReleases.delete(extensionWaitReleased.resolve);
 		}
 	}
 
 	/**
-	 * Takes the current retry saga for an end that awaits (a close that writes the
-	 * saga's outcome, a cancelled wait, the publishing of `auto_retry_end`), before
-	 * its first await: sets the attempt count to 0, takes the pending errors,
-	 * clears the refusal walk and detaches the retry promise. `release` resolves
-	 * that promise once the end is done. A reply that settles meanwhile finds no
-	 * open saga, and a saga that starts meanwhile makes a promise, a walk and an
-	 * attempt count of its own, which this end neither resolves nor clears.
+	 * Ends the open saga with `failure` when the user cancelled it while its retried request was in flight, before a
+	 * recovery entry probes a route, joins the saga or publishes a start for a retry that will not happen: the saga
+	 * keeps its attempt, and a cancel that stops the turn records the stopped turn. Returns that end's promise; for a
+	 * failure that already ended a cancelled saga at an earlier entry, an already settled promise; undefined, in the
+	 * caller's own step, when there is nothing to end.
 	 */
-	#takeRetrySaga(): { pendingRetryErrors: PendingRetryError[]; release: () => void } {
-		this.#retryAttempt = 0;
-		this.#retriedTurn = undefined;
-		const pendingRetryErrors = this.#pendingRetryErrors;
-		this.#clearPendingRetryErrors();
-		const promise = this.#retryPromise;
-		const resolve = this.#retryResolve;
-		// Detached first, so resolveRetry() clears only the walk.
-		this.#retryResolve = undefined;
-		this.resolveRetry();
-		return {
-			pendingRetryErrors,
-			release: () => {
-				resolve?.();
-				if (this.#retryPromise === promise) this.#retryPromise = undefined;
-			},
-		};
-	}
-
-	#clearPendingRetryErrors(): void {
-		this.#pendingRetryErrors = [];
+	#closeCancelledSaga(failure: AssistantMessage): Promise<void> | undefined {
+		if (this.#cancelEndingFailures.has(failure)) return Promise.resolve();
+		const cancelled = this.#saga?.cancelRequested ? this.#takeRetrySaga(this.#saga) : undefined;
+		if (!cancelled) return undefined;
+		this.#cancelEndingFailures.add(failure);
+		return this.#closeRetrySaga(
+			cancelled,
+			{ success: false, attempt: cancelled.attempt, finalError: failure.errorMessage },
+			this.#retryCancelStopsTurn ? { stoppedTurn: failure } : { terminalTurn: failure },
+		);
 	}
 
 	/**
@@ -1914,12 +2102,19 @@ export class TurnRecovery {
 		return parts.join("; ");
 	}
 
+	/**
+	 * Records a failed attempt of `saga`, for its close to mark recovered or superseded. An attempt
+	 * saved after another path took `saga` stays out of it: that record's close may already be marking
+	 * its list.
+	 */
 	async #recordPendingRetryError(
+		saga: RetrySaga,
 		message: AssistantMessage,
 		id: number,
 		options: { switchedCredential: boolean; switchedModel: boolean; delayMs: number },
 	): Promise<void> {
 		await this.persistTerminalEmptyErrorTurn(message);
+		if (this.#saga !== saga) return;
 		const persistenceKey = sessionMessagePersistenceKey(message);
 		if (!persistenceKey) return;
 		const branch = this.#host.sessionManager.getBranchView();
@@ -1931,15 +2126,15 @@ export class TurnRecovery {
 				(sameMessageContent(entry.message, message) || this.#isSameAssistantMessage(entry.message, message)),
 		);
 		if (!branchEntry) return;
-		if (this.#pendingRetryErrors.some(error => error.entryId === branchEntry.id)) return;
+		if (saga.pending.some(error => error.entryId === branchEntry.id)) return;
 		const rateLimited = AIError.is(id, AIError.Flag.UsageLimit);
 		const recovery = this.#retryRecoveryKind(id, options.switchedCredential, options.switchedModel, options.delayMs);
 		const note = this.#retryRecoveryNote(recovery, rateLimited);
-		this.#pendingRetryErrors.push({
+		saga.pending.push({
 			entryId: branchEntry.id,
 			persistenceKey,
 			recovery,
-			attempt: this.#retryAttempt,
+			attempt: saga.attempt,
 			note,
 		});
 	}
@@ -2067,7 +2262,10 @@ export class TurnRecovery {
 		);
 	}
 
-	async #handleEmptyAssistantStop(assistantMessage: AssistantMessage): Promise<"continue" | "terminal" | undefined> {
+	async #handleEmptyAssistantStop(
+		assistantMessage: AssistantMessage,
+		saga: RetrySaga | undefined,
+	): Promise<"continue" | "terminal" | undefined> {
 		const providerEmptyOutput = this.#isRecoverableProviderEmptyOutput(assistantMessage);
 		if (!isEmptyAssistantStop(assistantMessage) && !providerEmptyOutput) {
 			this.#emptyStopRetryCount = 0;
@@ -2113,23 +2311,31 @@ export class TurnRecovery {
 				provider: assistantMessage.provider,
 				outputTokens,
 			});
-			const attempt = this.#retryAttempt > 0 ? this.#retryAttempt : attempts;
-			const saga = this.#takeRetrySaga();
-			try {
-				await this.#host.emitSessionEvent({
-					type: "auto_retry_end",
-					success: false,
-					attempt,
-					finalError,
-				});
-			} finally {
-				saga.release();
-			}
-			// A turn with no actionable output carries no transcript value, while its
-			// provider usage can anchor the next prompt at the full failed-request size
-			// and re-trigger compaction at the same boundary. Remove every capped
-			// empty output; toolUse orphans still need this for Anthropic history.
-			await this.dropPersistedAssistantTurnDurably(assistantMessage);
+			const capped = this.#takeRetrySaga(saga);
+			// Empty-stop retries announce no start; a cap that ends no retry saga ends that series as a saga of its own.
+			const sagaId = capped?.id ?? ++this.#retrySagaCount;
+			const attempt = capped ? capped.attempt : attempts;
+			const publish = async () => {
+				try {
+					// A turn with no actionable output carries no transcript value, while its
+					// provider usage can anchor the next prompt at the full failed-request size
+					// and re-trigger compaction at the same boundary. Remove every capped
+					// empty output; toolUse orphans still need this for Anthropic history.
+					// Remove it before observers hear the end: the cut moves the branch back to before
+					// this turn, and would take a prompt that started meanwhile off the branch with it.
+					await this.dropPersistedAssistantTurnDurably(assistantMessage);
+				} finally {
+					await this.#deliverRetryEnd({
+						type: "auto_retry_end",
+						saga: sagaId,
+						success: false,
+						attempt,
+						finalError,
+					});
+				}
+			};
+			if (capped) await this.#endTakenSaga(capped, publish);
+			else await publish();
 			return "terminal";
 		}
 		// The reparented leaf must be durably persisted before the retry continues:
@@ -2573,7 +2779,7 @@ export class TurnRecovery {
 	 * abort (`#isDisposed`), or a session-induced streaming-edit guard abort
 	 * (`StreamingEditGuard.abortTriggered` — failed-patch
 	 * preview) is deliberate and MUST settle the turn instead: routing it through
-	 * retry would orphan `#retryPromise` on a continuation the guard skips
+	 * retry would orphan the saga's wait on a continuation the guard skips
 	 * (hanging the in-flight `prompt()`) or silently undo the guard's intended
 	 * abort. Deliberate user interrupts (`UserInterrupt`) and silent aborts carry
 	 * their own marker, not the generic sentinel, so they never match here.
@@ -2622,7 +2828,7 @@ export class TurnRecovery {
 		if (
 			this.#requestBodyReadTimeoutRecoveryPromptSequence === promptSequence ||
 			!retrySettings.enabled ||
-			retrySettings.maxRetries <= this.#retryAttempt ||
+			retrySettings.maxRetries <= this.attempt ||
 			this.#host.isDisposed() ||
 			this.#host.abortInProgress() ||
 			this.#host.isCompacting() ||
@@ -2914,8 +3120,13 @@ export class TurnRecovery {
 	 * there is no same-model retry left, so the fallback-chain consult is the
 	 * only recovery.
 	 */
-	#holdsChainForConnectionRetry(message: AssistantMessage, id: number, retryBudgetExhausted: boolean): boolean {
-		if (retryBudgetExhausted || this.#retryAttempt > CONNECTION_FAILURE_CHAIN_HOLD_ATTEMPTS) return false;
+	#holdsChainForConnectionRetry(
+		message: AssistantMessage,
+		id: number,
+		attempt: number,
+		retryBudgetExhausted: boolean,
+	): boolean {
+		if (retryBudgetExhausted || attempt > CONNECTION_FAILURE_CHAIN_HOLD_ATTEMPTS) return false;
 		if (message.stopReason !== "error" || !AIError.retriable(id)) return false;
 		if (this.#host.streamingEditAbortTriggered()) return false;
 		if (AIError.is(id, AIError.Flag.Timeout)) return false;
@@ -3186,11 +3397,12 @@ export class TurnRecovery {
 	/**
 	 * What the router is asked for a run whose requested model is `requested`: its candidates
 	 * ({@link routeCandidates}), the session's effort cap, and the turn's own tests of a candidate. A
-	 * candidate the turn passes over (`excludes`): a model that made a classifier refusal in the turn
-	 * (under any name: `#refusedInTurn`), a model of the provider a long usage limit left
-	 * (`#walkExcludedProvider`), and a route the turn's walk held back (`#heldRoutes`: a fallback it left,
-	 * the requested model it left until the next walk, a same-provider Anthropic model while the signer of
-	 * the replayed thinking is retried, or a model that would forfeit a live refusal credit). With
+	 * candidate the turn passes over (`excludes`), as the walk of the retry saga open when the request was built
+	 * holds them: a model that made a classifier refusal in the turn (under any name: `#refusedInTurn`), a model of
+	 * the provider a long usage limit left (`walkExcludedProvider`), and a route the turn's walk held back
+	 * (`heldRoutes`: a fallback it left, the requested model it left until the next walk, a same-provider Anthropic
+	 * model while the signer of the replayed thinking is retried, or a model that would forfeit a live refusal
+	 * credit). With
 	 * `retry.usageAwareFallback` on, a candidate whose usage is spent does not
 	 * serve (`admits`). The agent's route hook, the side requests and the record site all ask this one
 	 * request, so the route the record site counts on is the route the next run takes.
@@ -3201,10 +3413,12 @@ export class TurnRecovery {
 		// A candidate whose window cannot hold the context is passed over while another candidate that can serve
 		// (not cooling, not held back by the turn) holds it; when none does, each stays a candidate and the run
 		// compacts to fit the route it takes (or stops on the overflow).
+		const saga = this.#saga;
 		const turnExcludes = (model: Model): boolean =>
-			this.#refusedInTurn(model) ||
-			this.#walkExcludedProvider === model.provider ||
-			this.#heldRoutes.has(formatModelStringWithRouting(model));
+			saga !== undefined &&
+			(this.#refusedInTurn(saga.walk, model) ||
+				saga.walk.walkExcludedProvider === model.provider ||
+				saga.walk.heldRoutes.has(formatModelStringWithRouting(model)));
 		const fitting = new Map<string, boolean>();
 		const fits = (model: Model): boolean => {
 			const route = formatModelStringWithRouting(model);
@@ -3230,7 +3444,7 @@ export class TurnRecovery {
 					router.cooldownOf(candidate) === undefined &&
 					fits(candidate.model),
 			);
-			if (anotherFits && this.#retryAttempt > 0) {
+			if (anotherFits && saga !== undefined) {
 				const skipped = `${model.provider}/${model.id}`;
 				if (!this.#contextFitRejections.includes(skipped)) this.#contextFitRejections.push(skipped);
 			}
@@ -3298,34 +3512,33 @@ export class TurnRecovery {
 		if (!retrySettings.enabled) return false;
 		if (cyberPolicy && (!retrySettings.modelFallback || this.#host.modelFallbackDisabled?.())) return false;
 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
-		const open = await this.#host
-			.modelRouter()
-			.choose({ ...this.routeRequest(this.#host.requestedModel() ?? serving), admits: undefined, key: false });
-		if (open.kind === "none" || open.kind === "aborted") return false;
+		const cancelEnd = this.#closeCancelledSaga(message);
+		if (cancelEnd) {
+			await cancelEnd;
+			return false;
+		}
+		// Read at once, so the generation and the saga below are taken in the step that passed the checks above: a
+		// reply that took the open saga during an await would leave this continuation to open a saga of its own.
+		const open = this.#host.modelRouter().chooseNow(this.routeRequest(this.#host.requestedModel() ?? serving));
+		if (open.kind === "none") return false;
 
 		const generation = this.#host.promptGeneration();
-		this.#beginRetryAttempt();
-		const retryAbortController = new AbortController();
-		this.#retryAbortController?.abort();
-		this.#retryAbortController = retryAbortController;
-		await this.#host.emitSessionEvent({
-			type: "auto_retry_start",
-			attempt: this.#retryAttempt,
+		const saga = this.#beginRetryAttempt();
+		const retryAbortController = this.#armRetryWait(saga);
+		await this.#announceRetryStart(saga, {
+			attempt: saga.attempt,
 			maxAttempts: retrySettings.maxRetries,
 			delayMs: 0,
 			errorMessage: message.errorMessage || "Unknown error",
 			errorId: message.errorId,
 		});
 		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
-			return this.#endCancelledRetry(message, this.#host.abortInProgress() && this.#retryCancelStopsTurn);
+			return this.#endCancelledRetry(saga, message, this.#host.abortInProgress() && this.#retryCancelStopsTurn);
 		}
-		if (retryAbortController.signal.aborted) {
-			if (this.#retryAbortController !== retryAbortController) return false;
-			return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
-		}
+		if (retryAbortController.signal.aborted) return this.#stopAbortedRetryWait(saga, retryAbortController, message);
 		this.#lastFailureCause = failedTurnFallbackCause(message);
 		await this.#dropRefusedTurn(message);
-		this.#scheduleRetryContinue(message, generation, retryAbortController);
+		this.#scheduleRetryContinue(saga, message, generation, retryAbortController);
 		return true;
 	}
 
@@ -3494,10 +3707,14 @@ export class TurnRecovery {
 		this.#requestedChangedAt = Date.now();
 	}
 
-	/** Ends a retry saga whose continued run the route hook stopped before any request (`model_cooldown`). */
-	async endRetryOnRouteStop(stop: AgentRouteStop): Promise<void> {
-		if (this.#retryAttempt === 0) return;
-		await this.#closeRetrySaga({ success: false, attempt: this.#retryAttempt, finalError: stop.reason }, {});
+	/**
+	 * Ends `saga`, the retry saga that was open when the run ended, whose continued run the route hook stopped before
+	 * any request (`model_cooldown`).
+	 */
+	async endRetryOnRouteStop(stop: AgentRouteStop, saga: RetrySaga | undefined): Promise<void> {
+		const stopped = this.#takeRetrySaga(saga);
+		if (!stopped) return;
+		await this.#closeRetrySaga(stopped, { success: false, attempt: stopped.attempt, finalError: stop.reason }, {});
 	}
 
 	/**
@@ -3897,15 +4114,17 @@ export class TurnRecovery {
 	 * - `cancelled`: an abort stopped the key reads.
 	 * The failed route is the serving model's `provider/id` with its `@upstream`; a classifier refusal
 	 * cools it too (`cause: "refusal"`, the fixed 5 minutes), and keeps the refused model out of the rest
-	 * of the saga besides. The route the walk leaves is held back (`#heldRoutes`), so the run the walk
+	 * of the saga besides. The route the walk leaves is held back (the saga's `heldRoutes`), so the run the walk
 	 * chose takes the turn: a fallback for the rest of the saga, so a turn whose fallbacks keep failing
 	 * ends; the requested model only until the next walk, which goes back to it once its cooldown ends
 	 * (or waits for it within `retry.maxDelayMs`, as for any cooling candidate). While the signer of the
 	 * latest reply's thinking is retried, or a live refusal credit can be redeemed, a same-provider
 	 * Anthropic model that cannot read that thinking is held back too, and a switch to a credit target
-	 * queues the credit's redemption.
+	 * queues the credit's redemption. All of it is `saga`'s: a saga another path took or cancelled during the key
+	 * reads gets no hold, record or credit (`cancelled`).
 	 */
 	async #routeAfterFailure(
+		saga: RetrySaga,
 		failed: AssistantMessage,
 		serving: Model,
 		options: {
@@ -3922,7 +4141,7 @@ export class TurnRecovery {
 		const requested = this.#host.requestedModel() ?? serving;
 		// The requested model the last walk left is held back only until this walk: the run that walk chose has
 		// taken the turn, and this one may go back to it.
-		this.#heldRoutes.delete(formatModelStringWithRouting(requested));
+		saga.walk.heldRoutes.delete(formatModelStringWithRouting(requested));
 		// The walk decides each candidate's eligibility again: only what it (or a later run's hook) passes over for fit
 		// is named at the saga's end.
 		this.#contextFitRejections.length = 0;
@@ -3961,9 +4180,7 @@ export class TurnRecovery {
 			latestAssistant !== undefined &&
 			serving.provider === latestAssistant.provider &&
 			serving.id === latestAssistant.model;
-		const controller = new AbortController();
-		this.#retryAbortController?.abort();
-		this.#retryAbortController = controller;
+		const controller = this.#armRetryWait(saga);
 		const otherwiseExcluded = (candidate: RouteCandidate): boolean =>
 			formatModelStringWithRouting(candidate.model) === failedRoute || request.excludes?.(candidate) === true;
 		let held: (model: Model) => boolean = () => false;
@@ -4016,7 +4233,7 @@ export class TurnRecovery {
 				signal: controller.signal,
 			});
 		} finally {
-			if (this.#retryAbortController === controller) this.#retryAbortController = undefined;
+			if (saga.abortController === controller) saga.abortController = undefined;
 		}
 		if (answer.kind === "aborted" || controller.signal.aborted) return "cancelled";
 		const outcome: RouteAfterFailure =
@@ -4033,18 +4250,22 @@ export class TurnRecovery {
 		// by. Every other walk cools the failed route, also one that found no route to go to.
 		if (outcome === "same") return outcome;
 		this.#host.modelRouter().recordFailure(serving, options.failure);
+		// The record's listeners run caller code (the transcript's cooldown entry), which can take or cancel the saga:
+		// a walk for a saga that has ended holds nothing back and queues no credit.
+		if (this.#saga !== saga || saga.cancelRequested) return "cancelled";
 		if (outcome === "end") return outcome;
 		this.#lastFailureCause = failedTurnFallbackCause(failed);
 		// The saga does not go back to a fallback it walked away from, even once that route's cooldown ends: a turn
 		// whose fallbacks keep failing ends. The requested model is held until the next walk (above).
-		this.#heldRoutes.add(failedRoute);
+		saga.walk.heldRoutes.add(failedRoute);
 		for (const candidate of candidates) {
-			if (held(candidate.model)) this.#heldRoutes.add(formatModelStringWithRouting(candidate.model));
+			if (held(candidate.model)) saga.walk.heldRoutes.add(formatModelStringWithRouting(candidate.model));
 		}
 		if (answer.kind === "model" && creditHandle && canRedeem(answer.candidate.model)) {
 			this.#activeFallbackCreditRedemption = {
 				targetSelector: `${answer.candidate.model.provider}/${answer.candidate.model.id}`,
 				handle: creditHandle,
+				saga,
 			};
 		}
 		return outcome;
@@ -4205,17 +4426,20 @@ export class TurnRecovery {
 	 * @returns true if retry was initiated, false if max retries exceeded or disabled
 	 */
 	async #handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
+		const joined: { saga?: RetrySaga } = {};
 		try {
-			return await this.#applyRetryPolicy(message, options);
+			return await this.#applyRetryPolicy(message, joined, options);
 		} catch (error) {
 			// The policy's dead ends close their own saga through
 			// #closeRetrySaga, so a write that throws there has already closed
 			// it. A throw anywhere else on the way, such as recording an attempt
-			// before its retry is scheduled, leaves the saga open, and nothing
-			// else would close it.
-			if (this.#retryResolve) {
+			// before its retry is scheduled, leaves the saga this failure joined
+			// open, and nothing else would close it.
+			const failed = this.#takeRetrySaga(joined.saga);
+			if (failed) {
 				await this.#closeRetrySaga(
-					{ success: false, attempt: this.#retryAttempt, finalError: message.errorMessage },
+					failed,
+					{ success: false, attempt: failed.attempt, finalError: message.errorMessage },
 					{},
 				);
 			}
@@ -4224,32 +4448,50 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Counts an attempt of the retry saga. Its first resets the per-saga counts and creates
-	 * the promise that waitForRetry() awaits.
+	 * Counts an attempt of the open retry saga, or opens one, in the caller's synchronous step, and returns it: every
+	 * later step of the caller acts on that saga only. A new saga resets the per-saga counts. An in-flight `prompt()`
+	 * waits on the saga's wait until its retry settles.
 	 */
-	#beginRetryAttempt(): void {
-		if (this.#retryAttempt === 0) {
-			this.#genericAbortStreak = 0;
+	#beginRetryAttempt(): RetrySaga {
+		let saga = this.#saga;
+		if (!saga) {
+			saga = {
+				attempt: 0,
+				wait: undefined,
+				pending: [],
+				walk: newRetryWalk(),
+				abortController: undefined,
+				genericAbortStreak: 0,
+				retriedTurn: undefined,
+				id: ++this.#retrySagaCount,
+				ending: false,
+				announced: false,
+				cancelRequested: false,
+			};
+			this.#saga = saga;
 			this.#refusalRetries.clear();
 			this.#contextFitRejections.length = 0;
 			this.#usageLimitFailedCredentialIds.clear();
 		}
-		this.#retryAttempt++;
-		// The saga's promise, made on its first attempt, which waitForRetry() awaits. One
-		// promise per saga: a saga whose end is still running has given up its resolver
-		// (#takeRetrySaga), so a saga that starts meanwhile makes a promise of its own.
-		if (!this.#retryResolve) {
-			const { promise, resolve } = Promise.withResolvers<void>();
-			this.#retryPromise = promise;
-			this.#retryResolve = resolve;
-		}
+		saga.attempt++;
+		saga.wait ??= Promise.withResolvers<void>();
+		return saga;
 	}
 
 	/**
-	 * The retry policy {@link #handleRetryableError} applies. A throw outside
-	 * its dead ends leaves the saga for the caller to close.
+	 * The retry policy {@link #handleRetryableError} applies. It joins the open saga, or opens one,
+	 * before its first await and reports it in `joined`; every later step acts on that saga only.
+	 * A throw outside its dead ends leaves the saga for the caller to close.
+	 *
+	 * The first statement after each await checks that the saga is still open. Once another path has
+	 * taken it, that path owns its end, and the failure handled here is one attempt of it. So the call
+	 * stops and returns true.
 	 */
-	async #applyRetryPolicy(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
+	async #applyRetryPolicy(
+		message: AssistantMessage,
+		joined: { saga?: RetrySaga },
+		options?: RetryPolicyOptions,
+	): Promise<boolean> {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
 		// The Fireworks Fast→base degrade is an intrinsic model-selection safety net,
@@ -4259,10 +4501,16 @@ export class TurnRecovery {
 		const classifierRefusal = this.isClassifierRefusal(message);
 
 		const generation = this.#host.promptGeneration();
-		this.#beginRetryAttempt();
-		this.#genericAbortStreak =
+		const cancelEnd = this.#closeCancelledSaga(message);
+		if (cancelEnd) {
+			await cancelEnd;
+			return false;
+		}
+		const saga = this.#beginRetryAttempt();
+		joined.saga = saga;
+		saga.genericAbortStreak =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)
-				? this.#genericAbortStreak + 1
+				? saga.genericAbortStreak + 1
 				: 0;
 
 		// All attempts on the current model are spent. Don't fail yet: the
@@ -4275,9 +4523,9 @@ export class TurnRecovery {
 			? Math.min(retrySettings.maxRetries, 1)
 			: retrySettings.maxRetries;
 		// A failing apiKey command has its own cap, like the other per-kind retry
-		// limits, counted within this retry run (`#retryAttempt` is 1 on its first failure).
+		// limits, counted within this retry run (the saga's attempt is 1 on its first failure).
 		this.#keyCommandRetryCount = isApiKeyCommandFailureMessage(message.errorMessage)
-			? (this.#retryAttempt === 1 ? 0 : this.#keyCommandRetryCount) + 1
+			? (saga.attempt === 1 ? 0 : this.#keyCommandRetryCount) + 1
 			: 0;
 		const keyCommandCapReached = this.#keyCommandRetryCount > KEY_COMMAND_MAX_RETRIES;
 		if (keyCommandCapReached) {
@@ -4295,9 +4543,9 @@ export class TurnRecovery {
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
 		const retryBudgetExhausted =
 			transportRetriesExhausted ||
-			this.#retryAttempt > maxRetries ||
+			saga.attempt > maxRetries ||
 			keyCommandCapReached ||
-			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
+			saga.genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
 		const oldProviderLimitFor = (model: Model | undefined): boolean =>
 			requestProvider !== undefined &&
@@ -4321,6 +4569,7 @@ export class TurnRecovery {
 		const staleOpenAIResponsesReplayError = AIError.is(id, AIError.Flag.StaleResponsesItem);
 		const accountPolicyDenial = AIError.is(id, AIError.Flag.AccountPolicy);
 		let recordedUsageLimitOutcome = await this.#usageLimitOutcomes.get(message);
+		if (this.#saga !== saga) return true;
 		let staleUsageLimit = oldProviderLimitFor(this.#host.model());
 		if (staleUsageLimit) recordedUsageLimitOutcome = undefined;
 		let parsedRetryAfterMs = staleUsageLimit
@@ -4328,12 +4577,12 @@ export class TurnRecovery {
 			: this.#parseRetryAfterMsFromError(errorMessage, message.errorRetryAfterMs);
 		let parsedRetryAtMs = parsedRetryAfterMs === undefined ? undefined : Date.now() + parsedRetryAfterMs;
 		// Spread held wire retries across the whole backoff window.
-		const connectionHold = this.#holdsChainForConnectionRetry(message, id, retryBudgetExhausted);
+		const connectionHold = this.#holdsChainForConnectionRetry(message, id, saga.attempt, retryBudgetExhausted);
 		let delayMs = staleOpenAIResponsesReplayError
 			? 0
 			: connectionHold
-				? calculateFullJitterRetryDelayMs(retrySettings.baseDelayMs, this.#retryAttempt)
-				: calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
+				? calculateFullJitterRetryDelayMs(retrySettings.baseDelayMs, saga.attempt)
+				: calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, saga.attempt);
 		// Transient rate/concurrency caps stay on the same credential, but must
 		// honor their reason-specific windows. The default exponential base
 		// (≈500ms, capped at 8s) otherwise re-hits the cap and burns the retry
@@ -4394,12 +4643,13 @@ export class TurnRecovery {
 			const rotated = recordedUsageLimitOutcome.switchedCredential && !retryBudgetExhausted && !repeatedCredential;
 			let restored = false;
 			if (!rotated) {
-				const resetAbortController = new AbortController();
-				this.#retryAbortController?.abort();
-				this.#retryAbortController = resetAbortController;
+				const resetAbortController = this.#armRetryWait(saga);
 				const startedAtMs = Date.now();
 				try {
 					for (let attempt = 0; ; attempt++) {
+						// A redemption spends a saved reset: none may start once a cancel or a take aborted this wait,
+						// including one that landed during the policy's earlier awaits and armed it aborted.
+						resetAbortController.signal.throwIfAborted();
 						const result = await this.#host.maybeAutoRedeemReset(parsedRetryAtMs);
 						resetAbortController.signal.throwIfAborted();
 						if (result.restored) {
@@ -4416,14 +4666,14 @@ export class TurnRecovery {
 						);
 						if (retrySettings.maxDelayMs > 0 && Date.now() - startedAtMs + readDelayMs > retrySettings.maxDelayMs)
 							break;
-						await sleepLong(readDelayMs, resetAbortController.signal);
+						await this.#host.sleep(readDelayMs, resetAbortController.signal);
+						resetAbortController.signal.throwIfAborted();
 					}
 				} catch (error) {
 					if (!resetAbortController.signal.aborted) throw error;
-					if (this.#retryAbortController !== resetAbortController) return false;
-					return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
+					return this.#stopAbortedRetryWait(saga, resetAbortController, message);
 				} finally {
-					if (this.#retryAbortController === resetAbortController) this.#retryAbortController = undefined;
+					if (saga.abortController === resetAbortController) saga.abortController = undefined;
 				}
 			}
 			if (rotated || restored) {
@@ -4506,11 +4756,11 @@ export class TurnRecovery {
 			usageLimitWaitMs = undefined;
 			siblingAvailabilityWaitMs = undefined;
 			switchedCredential = false;
-			delayMs = calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
+			delayMs = calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, saga.attempt);
 		}
 		const allowModelFallback =
 			options?.allowModelFallback !== false &&
-			!(rateLimited && (options?.continueCommittedText || this.#continuingCommittedText)) &&
+			!(rateLimited && (options?.continueCommittedText || saga.walk.continuingCommittedText)) &&
 			!this.#host.modelFallbackDisabled?.();
 		const currentSelector = currentModel
 			? formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel())
@@ -4518,15 +4768,13 @@ export class TurnRecovery {
 		if (accountPolicyDenial && currentModel) {
 			const accountPolicyKey = `${currentModel.provider}/${currentModel.id}`;
 			const rotationsRemaining =
-				this.#accountPolicyRotationsRemaining.get(accountPolicyKey) ??
+				saga.walk.accountPolicyRotationsRemaining.get(accountPolicyKey) ??
 				Math.max(0, this.#host.modelRegistry.authStorage.credentials.list(currentModel.provider).length - 1);
-			this.#accountPolicyRotationsRemaining.set(accountPolicyKey, Math.max(0, rotationsRemaining - 1));
+			saga.walk.accountPolicyRotationsRemaining.set(accountPolicyKey, Math.max(0, rotationsRemaining - 1));
 			// `rotate` may sleep out a sibling's short block; register its signal
 			// as the retry controller so `abortRetry()` cancels that wait exactly
 			// like the backoff sleep below.
-			const rotateAbortController = new AbortController();
-			this.#retryAbortController?.abort();
-			this.#retryAbortController = rotateAbortController;
+			const rotateAbortController = this.#armRetryWait(saga);
 			try {
 				const rotation = await this.#host.modelRegistry.authStorage.limits.rotate(
 					currentModel.provider,
@@ -4540,6 +4788,7 @@ export class TurnRecovery {
 						waitForSibling: rotationsRemaining > 0,
 					},
 				);
+				if (this.#saga !== saga) return true;
 				switchedCredential = rotation.switched;
 				poolUnavailableReason = rotation.poolUnavailableReason;
 				// Rotation is advisory: expired blocks or a repeatedly offered sibling
@@ -4547,10 +4796,9 @@ export class TurnRecovery {
 				switchedCredential &&= rotationsRemaining > 0;
 			} catch (error) {
 				if (!rotateAbortController.signal.aborted) throw error;
-				if (this.#retryAbortController !== rotateAbortController) return false;
-				return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
+				return this.#stopAbortedRetryWait(saga, rotateAbortController, message);
 			} finally {
-				if (this.#retryAbortController === rotateAbortController) this.#retryAbortController = undefined;
+				if (saga.abortController === rotateAbortController) saga.abortController = undefined;
 			}
 			if (switchedCredential) delayMs = 0;
 		}
@@ -4654,11 +4902,11 @@ export class TurnRecovery {
 			!stripDemotedReasoning &&
 			!retryBudgetExhausted &&
 			refusalKey !== undefined &&
-			!this.#refusalWalkTried.has(refusalKey) &&
+			!saga.walk.refusalTried.has(refusalKey) &&
 			refusalRetries < CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES;
 		const resampleMidStreamRefusal =
 			sameModelRefusalRetry &&
-			!this.#midStreamRefusalResampled &&
+			!saga.walk.midStreamRefusalResampled &&
 			message.stopDetails?.category === "reasoning_extraction" &&
 			message.content.some(
 				block =>
@@ -4670,7 +4918,7 @@ export class TurnRecovery {
 			this.#refusalRetries.set(refusalKey, refusalRetries + 1);
 			delayMs = 0;
 			if (resampleMidStreamRefusal) {
-				this.#midStreamRefusalResampled = true;
+				saga.walk.midStreamRefusalResampled = true;
 				logger.info("Classifier refused a turn mid-stream; resampling it on the same model", {
 					model: currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined,
 				});
@@ -4697,7 +4945,7 @@ export class TurnRecovery {
 			// one model at most once per turn, so A -> B -> A terminates whatever the
 			// chains say.
 			const refusalWalkKey = this.#refusalWalkKey(currentSelector);
-			const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(refusalWalkKey);
+			const refusalWalkRepeats = classifierRefusal && saga.walk.refusalTried.has(refusalWalkKey);
 			// Whether the code below makes another attempt on this model that can
 			// succeed. Each term is a branch below that, with no switch, ends the turn
 			// instead: a spent budget, a refusal or account-policy denial, a
@@ -4756,20 +5004,20 @@ export class TurnRecovery {
 					options?.fireworksFastFallback === true);
 			if (walks && currentModel) {
 				if (classifierRefusal) {
-					this.#refusalWalkTried.add(refusalWalkKey);
+					saga.walk.refusalTried.add(refusalWalkKey);
 					// The walk passes over an entry by the model it resolves to, so the
 					// model in use is recorded, not only its selector.
-					this.#recordRefusedModel(currentModel);
+					this.#recordRefusedModel(saga.walk, currentModel);
 				}
 				// After a long usage limit, every run of the saga passes over that provider's models.
-				if (longUsageLimitFallback) this.#walkExcludedProvider = currentModel.provider;
+				if (longUsageLimitFallback) saga.walk.walkExcludedProvider = currentModel.provider;
 				// A usage-limit wait already knows when this provider can serve
 				// the session again (report reset, merged credential block,
 				// sibling unblock); cooling down for less sends the return back
 				// to a still-exhausted primary. A switched credential means a
 				// sibling is free now, and that wait covers only the spent one.
 				const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
-				routeAfterFailure = await this.#routeAfterFailure(message, currentModel, {
+				routeAfterFailure = await this.#routeAfterFailure(saga, message, currentModel, {
 					sameModelRetry: deferToSameModel && !retryBudgetExhausted,
 					retriesFailedRoute: sameModelRetryAvailable,
 					// A classifier refusal cools the refused route like any failure that walks, for the fixed time.
@@ -4783,8 +5031,9 @@ export class TurnRecovery {
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
 				});
+				if (this.#saga !== saga) return true;
 				if (routeAfterFailure === "cancelled") {
-					return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
+					return this.#endCancelledRetry(saga, message, this.#retryCancelStopsTurn);
 				}
 				switchedModel = routeAfterFailure === "switch" || routeAfterFailure === "await";
 			}
@@ -4819,11 +5068,11 @@ export class TurnRecovery {
 			// The spent attempts and their backoff belong to the replaced provider.
 			// Give the selected model its first request without inheriting the old
 			// provider's fail-fast cap or reset window.
-			this.#retryAttempt = 1;
+			saga.attempt = 1;
 			delayMs = 0;
 		} else if (retryBudgetExhausted) {
 			if (!switchedModel && !switchedCredential) {
-				const attempt = this.#retryAttempt - 1;
+				const attempt = saga.attempt - 1;
 				// A transport-exhausted failure was never retried here; keep its own explanation.
 				AIError.editErrorText(message, text => {
 					const terminalText = poolUnavailableReason ? `${text}\n\n${poolUnavailableReason}` : text;
@@ -4831,16 +5080,20 @@ export class TurnRecovery {
 						? terminalText
 						: `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${terminalText || "Unknown error"}`;
 				});
-				await this.#closeRetrySaga(
-					{
-						success: false,
-						attempt,
-						finalError: withFitSkipped(terminalError),
-						kind: retryFailureKind(id),
-						resetAtMs: providerStatedResetAtMs(parsedRetryAtMs, recordedUsageLimitOutcome),
-					},
-					{ terminalTurn: message, retryErrors: { status: "superseded" } },
-				);
+				const exhausted = this.#takeRetrySaga(saga);
+				if (exhausted) {
+					await this.#closeRetrySaga(
+						exhausted,
+						{
+							success: false,
+							attempt,
+							finalError: withFitSkipped(terminalError),
+							kind: retryFailureKind(id),
+							resetAtMs: providerStatedResetAtMs(parsedRetryAtMs, recordedUsageLimitOutcome),
+						},
+						{ terminalTurn: message, retryErrors: { status: "superseded" } },
+					);
+				}
 				return false;
 			}
 			// A fallback model that can serve now gets a fresh retry budget; a wait for a cooling one
@@ -4848,8 +5101,8 @@ export class TurnRecovery {
 			// instead keeps the cumulative attempt count while bypassing the
 			// same-route budget: every distinct account must be tried first.
 			if (routeAfterFailure === "switch") {
-				this.#retryAttempt = 1;
-				this.#genericAbortStreak = 0;
+				saga.attempt = 1;
+				saga.genericAbortStreak = 0;
 			}
 		}
 		if (
@@ -4859,27 +5112,16 @@ export class TurnRecovery {
 			!switchedModel
 		) {
 			if (poolUnavailableReason) AIError.editErrorText(message, text => `${text}\n\n${poolUnavailableReason}`);
-			// A prior attempt in this saga already announced `auto_retry_start`
-			// (retryAttempt was incremented for each call to this method, so > 1
-			// means at least one earlier attempt started the loop) but this
-			// attempt is not going to retry — the saga must close with its own
-			// `auto_retry_end` so subscribers tracking retry-outstanding state
-			// (e.g. suppressing a duplicate error toast) don't stay latched on
-			// an announcement that never resolves.
-			if (this.#retryAttempt > 1) {
-				await this.#closeRetrySaga(
-					{
-						success: false,
-						attempt: this.#retryAttempt - 1,
-						finalError: withFitSkipped(terminalError),
-						kind: retryFailureKind(id),
-					},
-					{ terminalTurn: message },
-				);
-			} else {
-				this.#retryAttempt = 0;
-				this.resolveRetry();
-			}
+			// This attempt will not retry. A saga whose start was published, or
+			// that an earlier attempt joined, closes with its own `auto_retry_end`
+			// (`#endRetrySagaWithoutRetry`), so subscribers tracking
+			// retry-outstanding state (e.g. suppressing a duplicate error toast)
+			// don't stay latched on an announcement that never resolves.
+			await this.#endRetrySagaWithoutRetry(
+				saga,
+				{ finalError: withFitSkipped(terminalError), kind: retryFailureKind(id) },
+				message,
+			);
 			return false;
 		}
 		// A fallback switch was the whole reason we entered (Fast→base degrade or
@@ -4893,57 +5135,50 @@ export class TurnRecovery {
 			!this.isRetryableError(message)
 		) {
 			// Same auto_retry_end backstop as the classifier-refusal branch above.
-			if (this.#retryAttempt > 1) {
-				await this.#closeRetrySaga(
-					{
-						success: false,
-						attempt: this.#retryAttempt - 1,
-						finalError: withFitSkipped(errorMessage),
-						kind: retryFailureKind(id),
-					},
-					{ terminalTurn: message },
-				);
-			} else {
-				this.#retryAttempt = 0;
-				this.resolveRetry();
-			}
+			await this.#endRetrySagaWithoutRetry(
+				saga,
+				{ finalError: withFitSkipped(errorMessage), kind: retryFailureKind(id) },
+				message,
+			);
 			return false;
 		}
 
 		// The fail-fast cap (`exceedsDelayCap`, defined above the chain consult).
 		if (!switchedCredential && !switchedModel && (billingCap || exceedsDelayCap(delayMs))) {
-			const attempt = this.#retryAttempt;
-			this.#retryAttempt = 0;
-			await this.#closeRetrySaga(
-				{
-					success: false,
-					attempt,
-					// A billing cap has no wait to report — the account is out of
-					// money — so the message the user acts on is the provider's own.
-					finalError: billingCap
-						? errorMessage
-						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms).${fitSkipped ? ` ${fitSkipped}` : ""} Original error: ${errorMessage}`,
-					kind: retryFailureKind(id),
-					resetAtMs: providerStatedResetAtMs(parsedRetryAtMs, recordedUsageLimitOutcome),
-				},
-				{ terminalTurn: message },
-			);
+			const capped = this.#takeRetrySaga(saga);
+			if (capped) {
+				await this.#closeRetrySaga(
+					capped,
+					{
+						success: false,
+						attempt: capped.attempt,
+						// A billing cap has no wait to report — the account is out of
+						// money — so the message the user acts on is the provider's own.
+						finalError: billingCap
+							? errorMessage
+							: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms).${fitSkipped ? ` ${fitSkipped}` : ""} Original error: ${errorMessage}`,
+						kind: retryFailureKind(id),
+						resetAtMs: providerStatedResetAtMs(parsedRetryAtMs, recordedUsageLimitOutcome),
+					},
+					{ terminalTurn: message },
+				);
+			}
 			return false;
 		}
 
-		await this.#recordPendingRetryError(message, id, { switchedCredential, switchedModel, delayMs });
+		await this.#recordPendingRetryError(saga, message, id, { switchedCredential, switchedModel, delayMs });
+		if (this.#saga !== saga) return true;
+		// A cancel during the save found no wait to abort.
+		if (saga.cancelRequested) return this.#endCancelledRetry(saga, message, this.#retryCancelStopsTurn);
 		if (preserveFailedTurn) this.#keepTurn(message);
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
 		const usageResetDeadline = AIError.is(id, AIError.Flag.UsageLimit) ? Date.now() + delayMs : undefined;
 
 		// Registered before the retry is announced: an `abortRetry()` from an `auto_retry_start` listener
 		// (the user's Esc as the retry notice appears) cancels this retry instead of finding none.
-		const retryAbortController = new AbortController();
-		this.#retryAbortController?.abort();
-		this.#retryAbortController = retryAbortController;
-		await this.#host.emitSessionEvent({
-			type: "auto_retry_start",
-			attempt: this.#retryAttempt,
+		const retryAbortController = this.#armRetryWait(saga);
+		await this.#announceRetryStart(saga, {
+			attempt: saga.attempt,
 			maxAttempts: maxRetries,
 			delayMs,
 			errorMessage,
@@ -4951,12 +5186,9 @@ export class TurnRecovery {
 		});
 		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
 			// A newer prompt alone supersedes the retry: the turn goes on in that prompt.
-			return this.#endCancelledRetry(message, this.#host.abortInProgress() && this.#retryCancelStopsTurn);
+			return this.#endCancelledRetry(saga, message, this.#host.abortInProgress() && this.#retryCancelStopsTurn);
 		}
-		if (retryAbortController.signal.aborted) {
-			if (this.#retryAbortController !== retryAbortController) return false;
-			return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
-		}
+		if (retryAbortController.signal.aborted) return this.#stopAbortedRetryWait(saga, retryAbortController, message);
 
 		// Resolved stream-stall tools and proven-unexecuted malformed/refused
 		// calls keep their assistant/result pair. Continuation then sees explicit
@@ -4970,22 +5202,19 @@ export class TurnRecovery {
 			);
 		}
 
-		this.#maybeInjectMalformedFunctionCallRedirect(id, maxRetries, preserveFailedTurn, switchedModel);
+		this.#maybeInjectMalformedFunctionCallRedirect(id, saga.attempt, maxRetries, preserveFailedTurn, switchedModel);
 
 		// Quota waits follow the wall clock; ordinary backoff stays monotonic.
 		try {
 			if (usageResetDeadline !== undefined) {
-				await sleepUntil(usageResetDeadline, retryAbortController.signal);
+				await this.#host.sleepUntil(usageResetDeadline, retryAbortController.signal);
 			} else {
-				await sleepLong(delayMs, retryAbortController.signal);
+				await this.#host.sleep(delayMs, retryAbortController.signal);
 			}
 		} catch {
-			if (this.#retryAbortController !== retryAbortController) {
-				return false;
-			}
-			// Aborted during sleep - emit end event so UI can clean up
-			return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
+			return this.#stopAbortedRetryWait(saga, retryAbortController, message);
 		}
+		if (this.#saga !== saga) return true;
 
 		// The identity-keyed removal above can miss when a context rebuild
 		// recreated the failed turn's message object between settle and retry
@@ -5006,42 +5235,92 @@ export class TurnRecovery {
 		// with tool calls already ends in their synthetic results, which tell the
 		// next turn to reissue them.
 		if (options?.continueCommittedText) {
-			this.#continuingCommittedText = true;
+			saga.walk.continuingCommittedText = true;
 			if (this.#host.promptGeneration() === generation && isTextOnlyTurn(message)) {
-				this.#appendContinueReminder(message, rateLimitContinueTemplate, this.#retryAttempt, maxRetries);
+				this.#appendContinueReminder(message, rateLimitContinueTemplate, saga.attempt, maxRetries);
 			}
 		}
 
-		this.#scheduleRetryContinue(message, generation, retryAbortController);
+		this.#scheduleRetryContinue(saga, message, generation, retryAbortController);
 		return true;
 	}
 
 	/**
-	 * Retries via continue() outside the agent_end event callback chain. A
+	 * Publishes the `auto_retry_start` of `saga`'s attempt while `saga` is still open, checked in the
+	 * same step: a start after its saga's end would hold every retry window open. `announced` is set
+	 * before the emit, whose subscribers run synchronously and may end the saga.
+	 */
+	async #announceRetryStart(saga: RetrySaga, start: RetrySagaStart): Promise<void> {
+		if (this.#saga !== saga) return;
+		saga.announced = true;
+		await this.#host.emitSessionEvent({ type: "auto_retry_start", saga: saga.id, ...start });
+	}
+
+	/**
+	 * A wait owned by `saga`'s current attempt, cancelled by `abortRetry()`; already aborted when `saga` is no longer
+	 * open, so its take already retired what it waited for, or when a cancel arrived before the wait began.
+	 */
+	#armRetryWait(saga: RetrySaga): AbortController {
+		const controller = new AbortController();
+		if (this.#saga !== saga) {
+			controller.abort();
+			return controller;
+		}
+		saga.abortController?.abort();
+		saga.abortController = controller;
+		if (saga.cancelRequested) controller.abort();
+		return controller;
+	}
+
+	/**
+	 * Ends a policy call whose wait `controller` on `saga` was aborted. A taken saga is the taker's to end (true); an
+	 * open saga whose wait a newer attempt replaced belongs to that attempt (false); otherwise a cancel aborted it,
+	 * and the saga ends as cancelled.
+	 */
+	#stopAbortedRetryWait(
+		saga: RetrySaga,
+		controller: AbortController,
+		failed: AssistantMessage,
+	): Promise<boolean> | boolean {
+		if (this.#saga !== saga) return true;
+		if (saga.abortController !== controller) return false;
+		return this.#endCancelledRetry(saga, failed, this.#retryCancelStopsTurn);
+	}
+
+	/**
+	 * Retries `saga` via continue() outside the agent_end event callback chain, while `saga` is open. A
 	 * continuation that still fails locally must close the retry saga —
 	 * otherwise auto_retry_end never fires, retryPromise stays pending, and
 	 * the in-flight prompt() (and the TUI retry indicator) hang forever.
 	 * `retryAbortController` is the attempt's own controller, which stays
-	 * registered until the continuation runs: an abort before `continue()`
-	 * skips the continuation and closes the saga as cancelled.
+	 * registered until the continuation runs: an abort or a cancel before `continue()`
+	 * skips the continuation and closes the saga as cancelled. The continuation may claim the agent and call the
+	 * provider only while `saga` is open and not cancelled, and this attempt's controller is its live one.
 	 */
-	#scheduleRetryContinue(message: AssistantMessage, generation: number, retryAbortController: AbortController): void {
-		this.#retriedTurn = message;
+	#scheduleRetryContinue(
+		saga: RetrySaga,
+		message: AssistantMessage,
+		generation: number,
+		retryAbortController: AbortController,
+	): void {
+		if (this.#saga !== saga) return;
+		saga.retriedTurn = message;
+		const current = (): boolean => this.#saga === saga && saga.abortController === retryAbortController;
 		this.#host.scheduleAgentContinue({
 			source: "automatic-retry",
 			delayMs: 1,
 			generation,
-			shouldContinue: () => this.#retryAttempt > 0 && !retryAbortController.signal.aborted,
+			shouldContinue: () => current() && !saga.cancelRequested && !retryAbortController.signal.aborted,
 			onSkip: () => {
-				if (!retryAbortController.signal.aborted || this.#retryAbortController !== retryAbortController) return;
-				void this.#endCancelledRetry(message, this.#retryCancelStopsTurn).catch(error =>
+				if (!current() || (!saga.cancelRequested && !retryAbortController.signal.aborted)) return;
+				void this.#endCancelledRetry(saga, message, this.#retryCancelStopsTurn).catch(error =>
 					logger.error("Closing a retry saga after its continuation was skipped threw", {
 						error: error instanceof Error ? error.message : String(error),
 					}),
 				);
 			},
 			onError: error =>
-				void this.#failRetryAfterLocalContinueError(message, error).catch(failure =>
+				void this.#failRetryAfterLocalContinueError(saga, message, error).catch(failure =>
 					logger.error("Closing a retry saga after a failed local continuation threw", {
 						error: failure instanceof Error ? failure.message : String(failure),
 					}),
@@ -5050,30 +5329,57 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Closes a retry saga whose credential wait or backoff sleep was aborted. A user
-	 * stop (`stopped`) ends the turn as well ({@link #recordStoppedTurn}); a process
+	 * Closes `saga` after a cancel of its credential wait, backoff sleep or continuation; a no-op once another path
+	 * took it. A user stop (`stopped`) ends the turn as well ({@link #recordStoppedTurn}); a process
 	 * exit or a newer prompt leaves the turn as its failed attempt left it.
 	 */
-	async #endCancelledRetry(failed: AssistantMessage, stopped: boolean): Promise<false> {
-		const attempt = this.#retryAttempt;
-		this.#retryAbortController = undefined;
-		// The saga is taken before the first await, so a saga that starts meanwhile keeps its own state.
-		const saga = this.#takeRetrySaga();
-		try {
-			if (stopped) await this.#recordStoppedTurn(failed);
-		} finally {
-			try {
-				await this.#host.emitSessionEvent({
-					type: "auto_retry_end",
-					success: false,
-					attempt,
-					finalError: RETRY_CANCELLED,
-				});
-			} finally {
-				saga.release();
-			}
-		}
+	async #endCancelledRetry(saga: RetrySaga, failed: AssistantMessage, stopped: boolean): Promise<false> {
+		const cancelled = this.#takeRetrySaga(saga);
+		if (cancelled) await this.#publishCancelledEnd(cancelled, { stoppedTurn: stopped ? failed : undefined });
 		return false;
+	}
+
+	/**
+	 * Publishes the cancelled end of `cancelled`, a saga already taken, and releases its wait; a no-op
+	 * once another path has started to end it. `stoppedTurn` is a failed attempt whose turn a user stop ends.
+	 */
+	async #publishCancelledEnd(
+		cancelled: RetrySaga,
+		options: { detachExtensions?: boolean; stoppedTurn?: AssistantMessage } = {},
+	): Promise<void> {
+		await this.#endTakenSaga(cancelled, async () => {
+			try {
+				if (options.stoppedTurn) await this.#recordStoppedTurn(options.stoppedTurn);
+			} finally {
+				const end: Extract<AgentSessionEvent, { type: "auto_retry_end" }> = {
+					type: "auto_retry_end",
+					saga: cancelled.id,
+					success: false,
+					attempt: cancelled.attempt,
+					finalError: RETRY_CANCELLED,
+				};
+				await this.#deliverRetryEnd(end, options.detachExtensions ? { detachExtensions: true } : undefined);
+			}
+		});
+	}
+
+	/**
+	 * Ends `saga` at a dead end of the retry policy that will not retry. A saga whose start was
+	 * published closes with its own `auto_retry_end`, and so does one an earlier attempt joined; a
+	 * saga this attempt opened that announced nothing ends silently.
+	 */
+	async #endRetrySagaWithoutRetry(
+		saga: RetrySaga,
+		end: { finalError: string; kind: string | undefined },
+		terminalTurn: AssistantMessage,
+	): Promise<void> {
+		const ended = this.#takeRetrySaga(saga);
+		if (!ended) return;
+		if (ended.announced || ended.attempt > 1) {
+			await this.#closeRetrySaga(ended, { success: false, attempt: ended.attempt - 1, ...end }, { terminalTurn });
+		} else {
+			await this.#endTakenSaga(ended);
+		}
 	}
 
 	/**
@@ -5112,20 +5418,20 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Close the retry saga when the scheduled continue() failed locally (no
+	 * Close `saga` when its scheduled continue() failed locally (no
 	 * provider request was made). Mirrors the other retry dead-ends: emit the
 	 * closing `auto_retry_end` so subscribers stop showing retry progress, and
 	 * resolve the retry promise so the in-flight prompt() unwinds (issue #5382).
 	 */
-	async #failRetryAfterLocalContinueError(message: AssistantMessage, error: unknown): Promise<void> {
-		if (this.#retryAttempt === 0) return;
-		const attempt = this.#retryAttempt;
-		this.#retryAttempt = 0;
+	async #failRetryAfterLocalContinueError(saga: RetrySaga, message: AssistantMessage, error: unknown): Promise<void> {
+		const failed = this.#takeRetrySaga(saga);
+		if (!failed) return;
 		const localError = error instanceof Error ? error.message : String(error);
 		await this.#closeRetrySaga(
+			failed,
 			{
 				success: false,
-				attempt,
+				attempt: failed.attempt,
 				finalError: retryContinuationFailedLocally(localError, message),
 			},
 			{ terminalTurn: message },
@@ -5134,6 +5440,7 @@ export class TurnRecovery {
 
 	#maybeInjectMalformedFunctionCallRedirect(
 		id: number,
+		attempt: number,
 		maxRetries: number,
 		preserveFailedTurn: boolean,
 		switchedModel: boolean,
@@ -5142,7 +5449,7 @@ export class TurnRecovery {
 		if (preserveFailedTurn || switchedModel) return;
 		// Live context only, not saved: this retry drops the failed turn, so a rebuilt context has no turn for it to follow.
 		const reminder = prompt.render(malformedFunctionCallRetryTemplate, {
-			retryCount: this.#retryAttempt,
+			retryCount: attempt,
 			maxRetries,
 		});
 		this.#host.agent.appendMessage({
@@ -5154,16 +5461,34 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Cancel an in-progress retry. The cancel stops the turn (the user's Esc, an
-	 * abort) unless `cutOff`: a process exit or shutdown cuts the turn off instead,
-	 * and `omp --restore` goes on with it as its failed attempt left it.
+	 * Cancel the in-progress retry: the open saga's wait ends now, its armed wait or queued continuation is cancelled,
+	 * and no further attempt of it starts. The cancel stops the turn (the user's Esc, an abort) unless `cutOff`: a
+	 * process exit or shutdown cuts the turn off instead, and `omp --restore` goes on with it as its failed attempt
+	 * left it.
 	 */
 	abortRetry(options: { cutOff?: boolean } = {}): void {
 		this.#retryCancelStopsTurn = options.cutOff !== true;
-		this.#retryAbortController?.abort();
 		this.#usageLimitFailedCredentialIds.clear();
-		// Note: _retryAttempt is reset in the catch block of _autoRetry
-		this.resolveRetry();
+		// During a session abort no retry end may keep waiting for its extensions.
+		if (this.#host.abortInProgress()) for (const release of this.#endDeliveryReleases) release();
+		const saga = this.#saga;
+		if (!saga) return;
+		saga.abortController?.abort();
+		saga.cancelRequested = true;
+		this.resolveRetry(saga);
+	}
+
+	/**
+	 * Ends as cancelled, once session abort has drained the work, each saga a reply took whose end has not started. A
+	 * reply's handling can outlast the abort, which waits for no `message_end`, and until it ends its saga every retry
+	 * waiter would wait for that end.
+	 */
+	async finishAbortedRetry(): Promise<void> {
+		await Promise.all(
+			Array.from(this.#takenSagas, taken =>
+				taken.ending ? undefined : this.#publishCancelledEnd(taken, { detachExtensions: true }),
+			),
+		);
 	}
 
 	async #promptAgentWithIdleRetry(
@@ -5206,7 +5531,7 @@ export class TurnRecovery {
 
 	/** Whether auto-retry is currently in progress */
 	get isRetrying(): boolean {
-		return this.#retryPromise !== undefined;
+		return this.#saga?.wait !== undefined;
 	}
 
 	/** Whether auto-retry is enabled */
@@ -5288,6 +5613,8 @@ export class TurnRecovery {
 	 */
 	async retry(prunedTerminalFailure?: AssistantMessage, options?: { replayTools?: boolean }): Promise<boolean> {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
+		// The fresh attempt replaces this saga only: one that opens while the tools are stripped is not ours to reset.
+		const replaced = this.#saga;
 
 		const replayTools = options?.replayTools !== false;
 		const messages = this.#host.agent.state.messages;
@@ -5327,9 +5654,11 @@ export class TurnRecovery {
 			// The live context holds nothing of the stored turn: only the mark goes.
 			await this.#recordRetryReplacedTurn(decision.stored);
 		}
-		// Reset retry budget for a fresh attempt
-		this.#retryAttempt = 0;
-		this.#continuingCommittedText = false;
+		// Reset retry budget for a fresh attempt. A saga whose start was published still gets its own
+		// end: every retry window waits for the end of the saga it saw start.
+		const reset = this.#takeRetrySaga(replaced);
+		if (reset?.announced) await this.#publishCancelledEnd(reset);
+		else if (reset) await this.#endTakenSaga(reset);
 
 		// Re-attempt the turn
 		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });

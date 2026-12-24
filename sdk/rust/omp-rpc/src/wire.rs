@@ -4029,6 +4029,9 @@ pub struct AutoRetryStartEvent {
 	pub delay_ms: i64,
 	#[serde(rename = "errorMessage")]
 	pub error_message: String,
+	/// The retry saga this attempt belongs to; its `auto_retry_end` carries the same number. Absent from older servers.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub saga: Option<i64>,
 	#[serde(rename = "errorId", default, skip_serializing_if = "Option::is_none")]
 	pub error_id: Option<i64>,
 }
@@ -4037,6 +4040,9 @@ pub struct AutoRetryStartEvent {
 pub struct AutoRetryEndEvent {
 	pub success: bool,
 	pub attempt: i64,
+	/// The retry saga that ended; it can end after a newer saga started. An empty-stop cap that ends no retry saga carries a number no start named. Absent from older servers.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub saga: Option<i64>,
 	#[serde(rename = "finalError", default, skip_serializing_if = "Option::is_none")]
 	pub final_error: Option<String>,
 	/// Error kind of the failure that ended the retry: kind labels joined by `|` (e.g. `usage-limit`, `transient|usage-limit`), or `status:<code>` for an error known only by its HTTP status; test membership, not equality.

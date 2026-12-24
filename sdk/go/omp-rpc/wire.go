@@ -4338,7 +4338,9 @@ type AutoRetryStartEvent struct {
 	MaxAttempts  int64  `json:"maxAttempts"`
 	DelayMs      int64  `json:"delayMs"`
 	ErrorMessage string `json:"errorMessage"`
-	ErrorID      *int64 `json:"errorId,omitempty"`
+	// The retry saga this attempt belongs to; its `auto_retry_end` carries the same number. Absent from older servers.
+	Saga    *int64 `json:"saga,omitempty"`
+	ErrorID *int64 `json:"errorId,omitempty"`
 }
 
 func (v *AutoRetryStartEvent) UnmarshalJSON(data []byte) error {
@@ -4353,6 +4355,7 @@ func (v *AutoRetryStartEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("maxAttempts", &out.MaxAttempts)
 	d.required("delayMs", &out.DelayMs)
 	d.required("errorMessage", &out.ErrorMessage)
+	d.optional("saga", &out.Saga)
 	d.optional("errorId", &out.ErrorID)
 	if d.err != nil {
 		return d.err
@@ -4367,8 +4370,10 @@ func (v AutoRetryStartEvent) MarshalJSON() ([]byte, error) {
 }
 
 type AutoRetryEndEvent struct {
-	Success    bool    `json:"success"`
-	Attempt    int64   `json:"attempt"`
+	Success bool  `json:"success"`
+	Attempt int64 `json:"attempt"`
+	// The retry saga that ended; it can end after a newer saga started. An empty-stop cap that ends no retry saga carries a number no start named. Absent from older servers.
+	Saga       *int64  `json:"saga,omitempty"`
 	FinalError *string `json:"finalError,omitempty"`
 	// Error kind of the failure that ended the retry: kind labels joined by `|` (e.g. `usage-limit`, `transient|usage-limit`), or `status:<code>` for an error known only by its HTTP status; test membership, not equality.
 	Kind *string `json:"kind,omitempty"`
@@ -4388,6 +4393,7 @@ func (v *AutoRetryEndEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.constant("type", "auto_retry_end")
 	d.required("success", &out.Success)
 	d.required("attempt", &out.Attempt)
+	d.optional("saga", &out.Saga)
 	d.optional("finalError", &out.FinalError)
 	d.optional("kind", &out.Kind)
 	d.optional("resetAtMs", &out.ResetAtMs)

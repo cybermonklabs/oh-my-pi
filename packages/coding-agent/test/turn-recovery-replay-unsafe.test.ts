@@ -17,7 +17,7 @@ import {
 	TurnRecovery,
 	type TurnRecoveryHost,
 } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { sleepLong, sleepUntil, TempDir } from "@oh-my-pi/pi-utils";
 import { createProviderErrorMessage } from "../../ai/src/providers/error-message";
 import { streamFactoryDroidGemini } from "../../ai/src/providers/factory-droid/gemini";
 import { captureFetch, gemini as factoryGemini } from "../../ai/test/helpers/factory-droid";
@@ -186,6 +186,8 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		syncAfterModelChange: async () => {},
 		resetCurrentResponsesProviderSession: () => {},
 		maybeAutoRedeemReset: async () => ({ restored: false }),
+		sleep: sleepLong,
+		sleepUntil,
 		runAutoCompaction: async () => ({ continuationScheduled: false }) as RecoveryCompactionResult,
 		shakeForRequestBodyReadTimeout: async () => options.shakeSucceeds === true,
 		withBashBranchTransition: <T>(operation: () => T): T => operation(),
@@ -385,7 +387,10 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		])("%s", async (_label, between, second) => {
 			const recovery = rec({ shakeSucceeds: true });
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-retry");
-			if (between) await recovery.onAssistantSettledSuccessfully(settled(between));
+			if (between) {
+				const reply = settled(between);
+				await recovery.onAssistantSettledSuccessfully(reply, recovery.takeRetrySagaAnsweredBy(reply));
+			}
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe(second);
 		});
 	});

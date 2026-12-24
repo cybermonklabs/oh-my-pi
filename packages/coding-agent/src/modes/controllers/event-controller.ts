@@ -11,7 +11,7 @@ import { extractTextContent } from "../../commit/utils";
 import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
 import type { AgentSessionEvent } from "../../session/agent-session";
-import type { WakeSources } from "../../session/agent-session-events";
+import { retryEndRelation, type WakeSources } from "../../session/agent-session-events";
 import {
 	isSilentAbort,
 	isUserInterruptAbort,
@@ -378,7 +378,8 @@ export class EventController {
 		| undefined = undefined;
 	#restorePinnedErrorInline = true;
 	#retrySupersededAssistantComponents = new Map<string, AssistantView>();
-	#retrySupersededAssistantQueue: AssistantView[] = [];
+	/** Replies hidden at an `auto_retry_start`, with the saga that start named; only that saga's end shows or drops them. */
+	#retrySupersededAssistantQueue: { readonly view: AssistantView; readonly saga: number | undefined }[] = [];
 	// Set when `auto_retry_start` fires and cleared by `auto_retry_end` (both
 	// outcomes) — true for exactly the window a retry is outstanding. Gates
 	// `sendErrorNotification`: the wire-level `agent_end` for a retryable
@@ -388,6 +389,8 @@ export class EventController {
 	// mid-retry blip or the final settle — only the retry lifecycle events
 	// (never deferred) can tell them apart.
 	#retryPending = false;
+	/** The newest saga whose `auto_retry_start` the view saw; only that saga's end clears {@link #retryPending}. */
+	#retrySaga: number | undefined;
 	/** Next-message prediction offered as composer ghost text after a completed turn. */
 	readonly composerPrediction: ComposerPredictionController;
 	#ircExpiryTimers = new Map<string, NodeJS.Timeout>();
@@ -1347,6 +1350,11 @@ export class EventController {
 		this.#pinnedErrorMessage = undefined;
 		this.#restorePinnedErrorInline = true;
 		this.#retryPending = this.ctx.viewSession.isRetrying;
+		this.#retrySaga = undefined;
+		// The rebuild drops the old transcript's replies, and a focused session numbers its retries from 1 too: no later
+		// end may show or take a reply hidden here.
+		this.#retrySupersededAssistantComponents.clear();
+		this.#retrySupersededAssistantQueue = [];
 		this.composerPrediction.cancel();
 		for (const timer of this.#ircExpiryTimers.values()) {
 			clearTimeout(timer);
@@ -1415,40 +1423,51 @@ export class EventController {
 		this.#terminalProgressActive = false;
 	}
 
-	#trackRetrySupersededAssistantComponent(component: AssistantView | undefined): void {
+	#trackRetrySupersededAssistantComponent(component: AssistantView | undefined, saga: number | undefined): void {
 		if (!component) return;
 		const persistenceKey = messagePersistenceKey(component);
 		if (persistenceKey) this.#retrySupersededAssistantComponents.set(persistenceKey, component);
-		if (!this.#retrySupersededAssistantQueue.includes(component)) {
-			this.#retrySupersededAssistantQueue.push(component);
+		if (!this.#retrySupersededAssistantQueue.some(entry => entry.view === component)) {
+			this.#retrySupersededAssistantQueue.push({ view: component, saga });
 		}
 	}
 
-	#takeRetrySupersededAssistantComponent(persistenceKey: string | undefined): AssistantView | undefined {
+	/** Takes the reply `end` reports by `persistenceKey`, else the first reply still hidden for `end`'s saga. */
+	#takeRetrySupersededAssistantComponent(
+		persistenceKey: string | undefined,
+		end: Extract<AgentSessionEvent, { type: "auto_retry_end" }>,
+	): AssistantView | undefined {
 		if (persistenceKey) {
 			const component = this.#retrySupersededAssistantComponents.get(persistenceKey);
 			if (component) {
 				this.#retrySupersededAssistantComponents.delete(persistenceKey);
 				this.#retrySupersededAssistantQueue = this.#retrySupersededAssistantQueue.filter(
-					item => item !== component,
+					entry => entry.view !== component,
 				);
 				return component;
 			}
 		}
-		while (this.#retrySupersededAssistantQueue.length > 0) {
-			const component = this.#retrySupersededAssistantQueue.shift();
-			if (!component) continue;
-			const key = messagePersistenceKey(component);
-			if (key && this.#retrySupersededAssistantComponents.get(key) !== component) continue;
+		for (const entry of this.#retrySupersededAssistantQueue) {
+			if (retryEndRelation(end, entry.saga) !== "own") continue;
+			this.#retrySupersededAssistantQueue = this.#retrySupersededAssistantQueue.filter(item => item !== entry);
+			const key = messagePersistenceKey(entry.view);
+			if (key && this.#retrySupersededAssistantComponents.get(key) !== entry.view) continue;
 			if (key) this.#retrySupersededAssistantComponents.delete(key);
-			return component;
+			return entry.view;
 		}
 		return undefined;
 	}
 
-	#clearRetrySupersededAssistantComponents(): void {
-		this.#retrySupersededAssistantComponents.clear();
-		this.#retrySupersededAssistantQueue = [];
+	/** Drops the replies hidden for `end`'s saga; another saga's replies wait for that saga's own end. */
+	#clearRetrySupersededAssistantComponents(end: Extract<AgentSessionEvent, { type: "auto_retry_end" }>): void {
+		this.#retrySupersededAssistantQueue = this.#retrySupersededAssistantQueue.filter(entry => {
+			if (retryEndRelation(end, entry.saga) !== "own") return true;
+			const key = messagePersistenceKey(entry.view);
+			if (key && this.#retrySupersededAssistantComponents.get(key) === entry.view) {
+				this.#retrySupersededAssistantComponents.delete(key);
+			}
+			return false;
+		});
 	}
 
 	async #handleAgentStart(_event: Extract<AgentSessionEvent, { type: "agent_start" }>): Promise<void> {
@@ -2907,7 +2926,8 @@ export class EventController {
 
 	async #handleAutoRetryStart(event: Extract<AgentSessionEvent, { type: "auto_retry_start" }>): Promise<void> {
 		this.#retryPending = true;
-		this.#trackRetrySupersededAssistantComponent(this.#lastAssistantComponent);
+		this.#retrySaga = event.saga;
+		this.#trackRetrySupersededAssistantComponent(this.#lastAssistantComponent, event.saga);
 		// A retry supersedes the just-failed turn: its assistant + tool calls are
 		// pruned from context and re-streamed. Remove the cards that a synthetic
 		// aborted/error completion settled in place at message_end so the retry's
@@ -2960,8 +2980,18 @@ export class EventController {
 	}
 
 	async #handleAutoRetryEnd(event: Extract<AgentSessionEvent, { type: "auto_retry_end" }>): Promise<void> {
-		this.#retryPending = false;
-		this.ctx.clearWorking("retry");
+		const relation = retryEndRelation(event, this.#retrySaga);
+		const own = relation === "own";
+		// An older saga's end never changes the pinned banner: the newest retry, or a turn after it, owns it. While a window
+		// is open only its own end changes it; with no window open, an end no start named handles it.
+		const handlesBanner = own || (!this.#retryPending && relation !== "older");
+		// Only the end of the newest retry the view saw closes its window. An older saga's end, or one no start named,
+		// shows its own outcome below and leaves that retry's row, pending state and hidden replies alone; the banner
+		// follows `handlesBanner`.
+		if (own) {
+			this.#retryPending = false;
+			this.ctx.clearWorking("retry");
+		}
 		const pinned = this.#pinnedErrorMessage;
 		// Recovery can prefix the live text before pinning and append pool/context-fit
 		// diagnostics to finalError. Match raw text, then retain both kinds of detail.
@@ -2971,9 +3001,9 @@ export class EventController {
 				: (retryFailureDisplayText(pinned.live, event.finalError, event.attempt) ??
 					retryFailureDisplayText(pinned.atPin, event.finalError, event.attempt));
 		const terminalFailurePinned =
-			!event.success && this.#pinnedErrorComponent !== undefined && pinnedFailureText !== undefined;
+			handlesBanner && !event.success && this.#pinnedErrorComponent !== undefined && pinnedFailureText !== undefined;
 		let stalePinnedErrorCleared = false;
-		if (!event.success && this.#pinnedErrorComponent && !terminalFailurePinned) {
+		if (handlesBanner && !event.success && this.#pinnedErrorComponent && !terminalFailurePinned) {
 			this.#pinnedErrorComponent.errorPinned.set(false);
 			this.#pinnedErrorComponent = undefined;
 			this.#pinnedErrorMessage = undefined;
@@ -2982,19 +3012,7 @@ export class EventController {
 			stalePinnedErrorCleared = true;
 		}
 		let appliedRetryUpdate = false;
-		for (const retryError of event.retryErrors ?? []) {
-			const component = this.#takeRetrySupersededAssistantComponent(retryError.persistenceKey);
-			if (!component) continue;
-			const recovered = component.message.peek();
-			if (recovered && retryError.retryRecovery) {
-				batch(() => {
-					component.errorPinned.set(false);
-					component.message.set({
-						...recovered,
-						retryRecovery: retryError.retryRecovery,
-					});
-				});
-			}
+		for (const component of this.#markRetriedReplies(event)) {
 			if (!terminalFailurePinned && this.#pinnedErrorComponent === component) {
 				this.#pinnedErrorComponent = undefined;
 				this.#pinnedErrorMessage = undefined;
@@ -3005,18 +3023,21 @@ export class EventController {
 		if (!event.success) {
 			// Attempts the saga did not account for (a cancelled wait, a failed
 			// local continuation) were hidden at `auto_retry_start`; show their errors.
-			for (const component of this.#retrySupersededAssistantQueue) {
-				if (component !== this.#pinnedErrorComponent) component.errorPinned.set(false);
+			for (const entry of this.#retrySupersededAssistantQueue) {
+				if (retryEndRelation(event, entry.saga) === "own" && entry.view !== this.#pinnedErrorComponent) {
+					entry.view.errorPinned.set(false);
+				}
 			}
 		}
 		if (
+			handlesBanner &&
 			!terminalFailurePinned &&
 			!stalePinnedErrorCleared &&
 			(appliedRetryUpdate || (event.retryErrors?.length ?? 0) > 0)
 		) {
 			this.ctx.clearPinnedError();
 		}
-		this.#clearRetrySupersededAssistantComponents();
+		this.#clearRetrySupersededAssistantComponents(event);
 		if (!event.success) {
 			if (terminalFailurePinned) {
 				// Keep the request dump, provider explanation and terminal annotations.
@@ -3030,6 +3051,27 @@ export class EventController {
 			}
 		}
 		this.#ensureWorkingLoaderWhileStreaming();
+	}
+
+	/** Marks the replies of the attempts `event` reports as recovered or superseded; returns the replies it marked. */
+	#markRetriedReplies(event: Extract<AgentSessionEvent, { type: "auto_retry_end" }>): AssistantView[] {
+		const marked: AssistantView[] = [];
+		for (const retryError of event.retryErrors ?? []) {
+			const component = this.#takeRetrySupersededAssistantComponent(retryError.persistenceKey, event);
+			if (!component) continue;
+			const recovered = component.message.peek();
+			if (recovered && retryError.retryRecovery) {
+				batch(() => {
+					component.errorPinned.set(false);
+					component.message.set({
+						...recovered,
+						retryRecovery: retryError.retryRecovery,
+					});
+				});
+			}
+			marked.push(component);
+		}
+		return marked;
 	}
 
 	async #handleRetryFallbackApplied(

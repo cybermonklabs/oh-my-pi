@@ -24,6 +24,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import {
 	answer,
 	branchConversation,
@@ -738,6 +739,8 @@ describe("a kept and continued turn in the context rebuilt from the session file
 			waitForSessionMessagePersistence: (message: AgentMessage) =>
 				message === turn ? turnWritten.promise : Promise.resolve(),
 			persistedAssistantEntryId: () => undefined,
+			sleep: sleepLong,
+			sleepUntil,
 		} as unknown as TurnRecoveryHost;
 		const reminderRecorded = Promise.withResolvers<void>();
 		sessionManager.onEntryAppended = entry => {

@@ -11,7 +11,7 @@ import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { removeSyncWithRetries, Snowflake, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 
 // Regression: `--model` used to record the `default` role without its effort,
 // so cycling back into that role with ctrl+p ran at the previous role's effort.
@@ -112,6 +112,8 @@ describe("--model role override thinking suffix", () => {
 					settings: session.settings,
 					modelRegistry: session.modelRegistry,
 					configWarnings: [],
+					sleep: sleepLong,
+					sleepUntil,
 				} as unknown as TurnRecoveryHost);
 				const keys = recovery.retryFallbackChainKeys(lead, session.model);
 				return keys.flatMap(key => recovery.findRetryFallbackCandidates(key, lead).map(candidate => candidate.raw));

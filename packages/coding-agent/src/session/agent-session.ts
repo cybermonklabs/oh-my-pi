@@ -140,6 +140,8 @@ import {
 	postmortem,
 	prompt,
 	Serial,
+	sleepLong,
+	sleepUntil,
 	Snowflake,
 	stringifyDeepJson,
 	structuredCloneDeep,
@@ -750,6 +752,7 @@ import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey }
 import {
 	MODEL_FALLBACK_NOTICE_TYPE,
 	type RetryFallbackStateSnapshot,
+	type RetrySaga,
 	type RouteHolds,
 	TurnRecovery,
 	type TurnRecoveryHost,
@@ -1094,6 +1097,9 @@ type AgentEndEvent = Extract<AgentEvent, { type: "agent_end" }>;
 
 /** How a model loop's routing ends it; see {@link AgentSession} `#endLoop`. */
 type LoopEndOptions = { continuing?: boolean };
+
+/** A retry saga a reply took at its `message_end`; `settling` once the success settle owns its end. */
+type AnsweredRetrySaga = { readonly saga: RetrySaga; settling: boolean };
 
 /** A model loop's end, held while its run stays open; see {@link AgentSession} `#endLoop`. */
 interface LoopEnd {
@@ -3911,7 +3917,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptSequence: () => this.#promptSequence,
 			unexpectedStopAbortSignal: () => this.#postPromptTasksAbortController.signal,
 			sessionId: () => this.sessionId,
-			emitSessionEvent: event => this.#emitSessionEvent(event),
+			emitSessionEvent: (event, options) => this.#emitSessionEvent(event, options),
 			queueHiddenNextTurnMessage: async message => {
 				await this.sendCustomMessage(
 					{
@@ -3934,6 +3940,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#tools.syncAfterModelChange(previousEditMode, previousModel, options),
 			resetCurrentResponsesProviderSession: reason => this.#resetCurrentResponsesProviderSession(reason),
 			maybeAutoRedeemReset: activeBlockUnblockAtMs => this.#maybeAutoRedeemReset(activeBlockUnblockAtMs),
+			sleep: (delayMs, signal) => sleepLong(delayMs, signal),
+			sleepUntil: (deadlineMs, signal) => sleepUntil(deadlineMs, signal),
 			runAutoCompaction: (reason, willRetry, options) =>
 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
@@ -7485,7 +7493,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#processAgentEvent = async (event: AgentEvent, endSnapshot?: DeferredAgentEnd): Promise<void> => {
+		const reply = event.type === "message_end" && event.message.role === "assistant" ? event.message : undefined;
+		// A reply with output answers the open retry saga. It takes that saga before any await, so a failure that
+		// settles while the reply is still being delivered or saved opens a retry of its own instead of joining it.
+		const answered = reply ? this.#recovery.takeRetrySagaAnsweredBy(reply) : undefined;
+		if (!reply || !answered) return this.#processAgentEventBody(event, endSnapshot);
+		const generation = this.#promptGeneration;
+		const answer: AnsweredRetrySaga = { saga: answered, settling: false };
+		try {
+			await this.#processAgentEventBody(event, endSnapshot, answer);
+		} finally {
+			// Every exit before the success settle still ends the taken saga: one that did not would publish no
+			// `auto_retry_end` and keep every retry waiter waiting for it.
+			if (!answer.settling) {
+				await this.#recovery.endAnsweredRetrySaga(answered, reply, this.#promptGeneration !== generation);
+			}
+		}
+	};
+
+	#processAgentEventBody = async (
+		event: AgentEvent,
+		endSnapshot?: DeferredAgentEnd,
+		answer?: AnsweredRetrySaga,
+	): Promise<void> => {
 		const eventPromptGeneration = this.#promptGeneration;
+		// Snapshot before any await: this loop end settles only the retry saga open when it arrived. While the
+		// handler awaits, another run can start (a job result's run keeps no prompt in flight) and open a newer one.
+		const retrySaga = this.#recovery.retrySaga;
 		const stopState = this.#agentRunStopState;
 		if (event.type === "agent_end") {
 			this.#preparedRun = undefined;
@@ -7799,7 +7833,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						completion: speculativeHandoff,
 					};
 				}
-				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg);
+				if (answer) answer.settling = true;
+				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg, answer?.saga);
 				// Broker deployments: report this request's burn so the broker can
 				// attribute token usage per install. No-op with a local auth store.
 				this.#modelRegistry.authStorage.usage.observe({
@@ -7911,7 +7946,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// took it), a retry it continued ends with it, and a fresh persistent session writes its file so
 			// closing before any assistant reply does not lose the prompt the run recorded.
 			if (event.stop) {
-				await this.#recovery.endRetryOnRouteStop(event.stop);
+				await this.#recovery.endRetryOnRouteStop(event.stop, retrySaga);
 				await this.settleInFlightMessagePersistence();
 				if (event.messages.length > 0) await this.sessionManager.ensureOnDisk();
 			}
@@ -8058,7 +8093,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (successfulYieldMessage || this.#yieldTerminationPending) {
 						await stop("successful-yield");
 					} else if (msg.stopReason === "aborted") {
-						this.#recovery.resolveRetry();
+						this.#recovery.resolveRetry(retrySaga);
 						this.#resetSessionStopContinuationState();
 						if (ttsrAbortPendingAtAgentEnd) settleContinuing();
 						else await stop("aborted");
@@ -8108,7 +8143,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// tool_result and corrupts message history. The handler also
 			// schedules its own retry, so a real empty stop never needs the
 			// active-goal threshold pre-empt below.
-			const emptyOutputRecovery = await this.#recovery.handleEmptyAssistantStop(msg);
+			const emptyOutputRecovery = await this.#recovery.handleEmptyAssistantStop(msg, retrySaga);
 			if (emptyOutputRecovery === "continue") {
 				maintenanceRoute("empty-stop-handled");
 				settleContinuing();
@@ -8170,7 +8205,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						continuationScheduled: compactionResult.continuationScheduled,
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
 					});
-					this.#recovery.resolveRetry();
+					this.#recovery.resolveRetry(retrySaga);
 					if (compactionResult.continuationScheduled) settleContinuing();
 					else await stop("active-goal-compaction-blocked");
 					return;
@@ -8202,8 +8237,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// hidden retry while #ttsrAbortPending is still true.
 			if (msg.stopReason === "aborted") {
 				// A TTSR self-repair retry goes on; any other abort ends the retry saga it cut short.
-				if (ttsrAbortPendingAtAgentEnd) this.#recovery.resolveRetry();
-				else await this.#recovery.resolveAbortedRetry(msg);
+				if (ttsrAbortPendingAtAgentEnd) this.#recovery.resolveRetry(retrySaga);
+				else await this.#recovery.resolveAbortedRetry(msg, retrySaga);
 				this.#resetSessionStopContinuationState();
 				if (ttsrAbortPendingAtAgentEnd) settleContinuing();
 				else await stop("aborted");
@@ -8295,7 +8330,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// persisting one would replay an empty assistant turn on reload.
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
-			this.#recovery.resolveRetry();
+			this.#recovery.resolveRetry(retrySaga);
 
 			if (!checkedCompaction) {
 				maintenanceRoute("bottom-checkCompaction");
@@ -8309,7 +8344,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A dead end or a terminal timeout that took the stored turn out of the live context leaves no retry to
 			// record it: record the drop, so a rebuild drops the turn too.
 			await this.#recovery.recordDroppedTurn(msg);
-			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
+			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult, retrySaga);
 			if (compactionResult.continuationScheduled) {
 				settleContinuing();
 				return;
@@ -8729,9 +8764,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						!hasIndependentWork() &&
 						this.#advisors.autoResumeSuppressed &&
 						!this.#hasDrainableSteer();
+					// An automatic retry's saga can be taken or cancelled during the usage preflight: a retry that ended
+					// starts no turn observer.
+					if (isAutomaticRetry && request.options.shouldContinue && !request.options.shouldContinue()) {
+						return { status: "skipped", reason: "should-continue-false" };
+					}
 					if (!taggedFollowUpWake && !this.agent.state.isStreaming) onStart?.();
 					// An Esc can abort an automatic retry after it passed scheduling checks but before
-					// `continue()` claims the agent. Recheck that retry's controller at this final boundary.
+					// `continue()` claims the agent, and the turn observer runs caller code that can end it.
+					// Recheck that retry's saga at this final boundary.
 					// Only the retry: other sources' predicates read state this run's own in-flight count
 					// changes (a queued-message drain reads `isStreaming`), so rechecking them here skips
 					// them every time, and the drain reschedules itself without end.
@@ -19134,6 +19175,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// otherwise hold /new and every abort for the full handler timeout.
 			await this.#drainAgentEndMaintenance();
 			this.#recovery.abortRetry({ cutOff });
+			await this.#recovery.finishAbortedRetry();
 			await this.#cancelPostPromptTasks(turnAbortReason);
 			// `/compact` disconnects the agent subscription until its finally block.
 			// Do not let abort-and-replace callers start a new prompt before that cleanup

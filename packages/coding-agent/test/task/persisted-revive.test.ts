@@ -66,7 +66,7 @@ import { resolveEffectiveSubagentPolicy } from "@oh-my-pi/pi-coding-agent/task/s
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
-import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, sleepLong, sleepUntil, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { descriptorsUnder, HAS_PROC_FD } from "../helpers/open-descriptors";
@@ -1225,6 +1225,8 @@ describe("persisted subagent revival", () => {
 					hasProvider: () => true,
 				},
 				configWarnings: [],
+				sleep: sleepLong,
+				sleepUntil,
 			} as unknown as TurnRecoveryHost,
 			{
 				exclusiveRetryFallbackRole: created.options?.exclusiveRetryFallbackRole,
