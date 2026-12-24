@@ -2,11 +2,22 @@ import { createSyntheticToolResultMessage, type AgentMessage } from "@oh-my-pi/p
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "../async/job-manager";
 import type { SessionEntry } from "./session-entries";
+import type { SessionManager } from "./session-manager";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SessionReducer } from "./session-reducers";
 
 export const TOOL_EXECUTION_START_CUSTOM_TYPE = "tool_execution_start";
 export const SESSION_EXIT_CUSTOM_TYPE = "session_exit";
+/** Persisted boundary between activations of a top-level session: a process start, or a switch to the session. */
+export const SESSION_ACTIVATION_CUSTOM_TYPE = "session_activation";
+
+/**
+ * Records that a persisted root session became active, before it starts new work: `omp --restore`
+ * goes on only with subagents active since the activation before its own (`task/restore.ts`).
+ */
+export function recordSessionActivation(manager: SessionManager): void {
+	if (manager.getSessionFile()) manager.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
+}
 
 /**
  * Compact projection of tool-call arguments persisted with the start marker.
@@ -590,7 +601,7 @@ function interruptedToolResults(
 					text:
 						context === "fork"
 							? "The parent session may still be running this tool; its outcome is unknown."
-							: "Previous OMP process exited before this tool returned; its outcome is unknown.",
+							: INTERRUPTED_TOOL_RESULT_TEXT,
 				},
 			],
 			isError: true,
@@ -598,6 +609,20 @@ function interruptedToolResults(
 		});
 	}
 	return results;
+}
+
+/** The text of each result exit recovery gives a call that its process left without one. */
+const INTERRUPTED_TOOL_RESULT_TEXT = "Previous OMP process exited before this tool returned; its outcome is unknown.";
+
+/**
+ * Whether `message` is a result exit recovery wrote for a call its process left without one
+ * ({@link createInterruptedToolResults}): a record of a cut-off turn, written when a later process
+ * opened the session, not a turn the session took.
+ */
+export function isInterruptedToolResult(message: AgentMessage): boolean {
+	if (message.role !== "toolResult" || message.isError !== true || message.content.length !== 1) return false;
+	const [part] = message.content;
+	return part?.type === "text" && part.text === INTERRUPTED_TOOL_RESULT_TEXT;
 }
 
 function isToolCallContent(value: unknown): value is ToolCallContent {

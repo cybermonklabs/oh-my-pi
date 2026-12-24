@@ -29,6 +29,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	hasRestorableTurn,
 	INTERRUPTED_TURN_ERROR,
+	recordSessionActivation,
 	SESSION_EXIT_CUSTOM_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { activeBranch } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -424,6 +425,7 @@ describe("omp --restore after the user cleared the parent of nested subagents", 
 		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
 		const mainFile = main.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
+		recordSessionActivation(main); // the parent's last run starts
 		// Before the /clear: the parent spawned Outer, and Outer spawned Inner, which was stranded.
 		appendParentTaskTurn(main, "Outer");
 		await writeFinishedSubagent(mainFile, cwd, "Outer", "Inner");
@@ -448,8 +450,10 @@ describe("omp --restore after the user cleared the parent of nested subagents", 
 		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options =>
 			subagentResult(options.id, 0),
 		);
+		const restoring = await SessionManager.open(mainFile);
+		recordSessionActivation(restoring); // the restoring process starts, as `main.ts` records it
 		const session = {
-			sessionManager: await SessionManager.open(mainFile),
+			sessionManager: restoring,
 			asyncJobManager: manager,
 			settings: Settings.isolated(),
 			restoreInterruptedTurn: vi.fn(async () => false),
