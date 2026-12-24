@@ -7243,7 +7243,11 @@ def selftest_in(d):
           [(lbl, ["omp-builtins::z"], []) for lbl, _, _ in got_])
     # Reading a retry stays linear in its output: one test printing many distinct skip lines costs in proportion to them
     # (151b1777 searched a list for each line: 8 times the lines took about 64 times the CPU). The CPU time of the reading
-    # at two sizes is compared, the best of three each, so the box's load does not decide it.
+    # at two sizes 8 times apart is compared, the best of three each, so the box's load does not decide it. Each
+    # measurement repeats the reading until it spans at least 0.2 s of CPU: a sandbox's process clock can step in 10 ms,
+    # where one reading of 2,500 lines often reads as no time at all and the ratio is then any number. A reader that
+    # searches a list for each skip line (planted in place of skip_reading) must fail the same bound at 1,000 and 8,000
+    # lines, where it takes about 40 times the CPU (at 500 and 4,000 its fixed cost brings that down to about 25).
     from time import process_time as cpu_clock
 
     def reading_cpu(n_):
@@ -7252,14 +7256,33 @@ def selftest_in(d):
         r_ = json.load(open(rj))
         best = None
         for _ in range(3):
-            t0_ = cpu_clock()
-            retry_reading(r_, "k", p_, "101")
-            spent = cpu_clock() - t0_
-            best = spent if best is None else min(best, spent)
+            calls_, t0_ = 0, cpu_clock()
+            while True:
+                retry_reading(r_, "k", p_, "101")
+                calls_ += 1
+                spent = cpu_clock() - t0_
+                if spent >= 0.2:
+                    break
+            best = spent / calls_ if best is None else min(best, spent / calls_)
         return best
-    small_, large_ = reading_cpu(2500), reading_cpu(20000)
-    check("record_retry reads a retry's skip lines in linear time (8 times the lines, under 24 times the CPU)",
-          large_ < 24 * max(small_, 1e-3), True)
+
+    def reads_linearly(small_n, large_n):
+        return reading_cpu(large_n) < 24 * reading_cpu(small_n)
+
+    def list_skip_reading(name, out, rules):
+        lines = []
+        for line_ in out.splitlines():
+            if SKIP_MARKER.search(line_) and line_.strip() not in lines:
+                lines.append(line_.strip())
+        return (lines, None) if lines else None
+    kept_skip_reading = g["skip_reading"]
+    g["skip_reading"] = list_skip_reading
+    try:
+        planted_linear = reads_linearly(1000, 8000)
+    finally:
+        g["skip_reading"] = kept_skip_reading
+    check("record_retry reads a retry's skip lines in linear time (8 times the lines, under 24 times the CPU), and a "
+          "reader that searches a list for each line does not", (reads_linearly(2500, 20000), planted_linear), (True, False))
     # Each retry stands as its unit's first attempt would. One that did not read whole (an exit that is not the runner's:
     # 134 past its footer, 124 from the hang bound; no suite footer) blocks KNOWN as one that left nothing to read does,
     # whatever a later retry reads, and the summary says why (d8ec8107 recorded it `fail` with only a note, so a later
