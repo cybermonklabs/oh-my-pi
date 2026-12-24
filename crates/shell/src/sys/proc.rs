@@ -88,6 +88,24 @@ pub fn list() -> io::Result<Vec<ProcInfo>> {
 	sys::list()
 }
 
+/// The number of pids that libproc's `proc_listallpids` returned, `n`, or
+/// the failure it stands for. libproc returns 0, not -1, when the system
+/// call fails (its `proc_listpids` turns the -1 into 0:
+/// `libsyscall/wrappers/libproc/libproc.c:45-73`, xnu-11417.140.69), and a
+/// list of every process holds the caller at least, so 0 is a failure, as
+/// a negative count is: read as an empty table it would leave every
+/// session and group without members.
+#[cfg_attr(
+	not(target_os = "macos"),
+	allow(dead_code, reason = "macOS's list reads it; its test runs everywhere")
+)]
+fn listallpids_count(n: i32) -> io::Result<usize> {
+	match usize::try_from(n) {
+		Ok(n) if n > 0 => Ok(n),
+		_ => Err(io::Error::last_os_error()),
+	}
+}
+
 /// The process `pid`, if it exists.
 pub fn info(pid: i32) -> Option<ProcInfo> {
 	sys::info(pid)
@@ -513,22 +531,19 @@ mod sys {
 
 	pub fn list() -> io::Result<Vec<ProcInfo>> {
 		// SAFETY: a null buffer with size 0 is libproc's sizing query.
-		let reported = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
-		if reported <= 0 {
-			return Err(io::Error::last_os_error());
-		}
+		let reported =
+			super::listallpids_count(unsafe { libc::proc_listallpids(ptr::null_mut(), 0) })?;
 		// Leave room for processes started since the sizing query.
-		let capacity = (reported as usize).saturating_mul(2).max(1024);
+		let capacity = reported.saturating_mul(2).max(1024);
 		let mut pids = vec![0i32; capacity];
 		let bytes = i32::try_from(capacity * mem::size_of::<i32>())
 			.map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
 		// SAFETY: `pids` is writable for `bytes` bytes; libproc writes at most
 		// that and returns the number of pids.
-		let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-		if n < 0 {
-			return Err(io::Error::last_os_error());
-		}
-		pids.truncate((n as usize).min(capacity));
+		let n = super::listallpids_count(unsafe {
+			libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes)
+		})?;
+		pids.truncate(n.min(capacity));
 		Ok(pids
 			.into_iter()
 			.filter(|&pid| pid > 0)
@@ -630,6 +645,17 @@ mod tests {
 		command.arg(crate::testkit::child::LIFETIME.as_secs().to_string());
 		crate::testkit::child::dies_with_this_process(&mut command);
 		command
+	}
+
+	/// A count from `proc_listallpids` is one only above 0: libproc gives 0
+	/// for a failed system call, and a list of every process holds the
+	/// caller, so 0 and a negative count are failures, not an empty table.
+	#[test]
+	fn a_process_count_of_none_is_a_failure() {
+		assert_eq!(listallpids_count(3).ok(), Some(3), "a list of 3");
+		for n in [0, -1] {
+			assert!(listallpids_count(n).is_err(), "proc_listallpids's answer {n} read as a count");
+		}
 	}
 
 	#[test]
