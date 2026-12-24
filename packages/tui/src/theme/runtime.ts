@@ -94,6 +94,28 @@ export class ThemeController {
 	#reloadTimer: NodeJS.Timeout | undefined;
 	#watching = false;
 	#loadError: ThemeLoadError | undefined;
+	/**
+	 * A cancelled reload, or an appearance or slot change that waited on an explicit switch, left the absorbed
+	 * capabilities or settings unpublished. A follow reloads them once no explicit switch or preview is loading,
+	 * unless an applied theme published them since. A shown preview also ends this: it carries the absorbed
+	 * capabilities, and the restore that ends it applies a held slot or appearance.
+	 */
+	#unpublished = false;
+	/**
+	 * A slot change an explicit switch held, which no applied theme has published yet. Whichever reload applies it, a
+	 * follow or the restore that ends a preview, publishes it as the settings change it is.
+	 */
+	#slotUnpublished = false;
+	/**
+	 * The request of an explicit switch still loading. Auto mode ends only when it commits, so until then it owns the
+	 * request against an appearance-only change or a slot change, which would otherwise reload the auto slot over it.
+	 */
+	#selecting: number | undefined;
+	/**
+	 * The request of a preview still loading. It owns the request against a reload of unpublished state: once shown,
+	 * the preview carries the absorbed capabilities, and the restore that ends it applies a held slot or appearance.
+	 */
+	#previewing: number | undefined;
 	readonly #publish: (theme: ResolvedTheme, cause: ThemeChangeCause) => void;
 
 	constructor(
@@ -163,20 +185,35 @@ export class ThemeController {
 	/**
 	 * Follow the terminal: depth from its color support, the auto slot from its
 	 * appearance, emoji glyph forms from its emoji support, the typo mark from its
-	 * underline styles. Reloads only when one changed.
+	 * underline styles. Reloads only when one changed, or when a cancelled reload
+	 * left the last change unpublished; a reload still loading when `signal` aborts
+	 * publishes nothing. While an explicit switch loads, an appearance-only change
+	 * reloads nothing: auto mode applies it at a later follow if the switch ends
+	 * without committing. Unpublished state reloads nothing while an explicit
+	 * switch or a preview loads.
 	 */
-	async applyCapabilities(capabilities: ThemeCapabilities): Promise<void> {
-		if (!this.#absorb(capabilities)) return;
-		await this.#reload("terminal");
+	async applyCapabilities(capabilities: ThemeCapabilities, signal?: AbortSignal): Promise<void> {
+		if (
+			!this.#absorb(capabilities) &&
+			(!this.#unpublished || this.#selectionPending() || this.#previewing === this.#request)
+		)
+			return;
+		await this.#reload(this.#slotUnpublished ? "settings" : "terminal", signal);
+	}
+
+	#selectionPending(): boolean {
+		return this.#selecting === this.#request;
 	}
 
 	#absorb(capabilities: ThemeCapabilities): boolean {
 		const depth = depthOf(capabilities);
 		const appearance = capabilities.dark ? "dark" : "light";
 		const { emoji, styledUnderlines, italics } = capabilities;
+		const appearanceChanged = this.#auto && appearance !== this.#appearance;
+		const deferred = appearanceChanged && this.#selectionPending();
 		const changed =
 			depth !== this.#depth ||
-			(this.#auto && appearance !== this.#appearance) ||
+			(appearanceChanged && !deferred) ||
 			emoji.vs16Wide !== this.#emoji.vs16Wide ||
 			emoji.bareFits !== this.#emoji.bareFits ||
 			styledUnderlines !== this.#styledUnderlines ||
@@ -186,42 +223,71 @@ export class ThemeController {
 		this.#emoji = emoji;
 		this.#styledUnderlines = styledUnderlines;
 		this.#italics = italics;
+		if (deferred) this.#unpublished = true;
 		return changed;
 	}
 
-	/** Switch to `name` and leave auto mode. On failure the built-in dark theme is applied. */
-	async setTheme(name: string): Promise<ThemeResult> {
-		this.#auto = false;
+	/**
+	 * Switch to `name` and leave auto mode. On failure the built-in dark theme is applied. A switch still
+	 * loading when `signal` aborts, or when a newer request or disposal supersedes it, applies nothing and keeps
+	 * the mode.
+	 */
+	async setTheme(name: string, signal?: AbortSignal): Promise<ThemeResult> {
+		if (signal?.aborted) return { success: false, error: "Theme change cancelled" };
 		const request = ++this.#request;
+		this.#selecting = request;
 		try {
 			const theme = await loadTheme(name, this.options);
-			if (request !== this.#request) return { success: false, error: "Theme change superseded by a newer request" };
+			const dropped = this.#dropSwitch(request, signal);
+			if (dropped) return dropped;
+			this.#auto = false;
 			this.#apply(name, theme, "switch");
 			return { success: true };
 		} catch (error) {
-			if (request !== this.#request) return { success: false, error: "Theme change superseded by a newer request" };
+			const superseded = this.#dropSwitch(request);
+			if (superseded) return superseded;
 			const fallback = await loadTheme(FALLBACK_THEME, this.options);
+			const dropped = this.#dropSwitch(request, signal);
+			if (dropped) return dropped;
+			this.#auto = false;
 			this.#apply(FALLBACK_THEME, fallback, "switch");
 			return { success: false, error: errorMessage(error) };
+		} finally {
+			if (this.#selecting === request) this.#selecting = undefined;
 		}
 	}
 
-	/** Show `name` without changing the mode or the remembered theme; a failure keeps the current theme. */
+	/** Why a switch that loaded must not apply: a newer request (or disposal) took over, or its caller cancelled it. */
+	#dropSwitch(request: number, signal?: AbortSignal): ThemeResult | undefined {
+		if (request !== this.#request) return { success: false, error: "Theme change superseded by a newer request" };
+		if (signal?.aborted) return { success: false, error: "Theme change cancelled" };
+		return undefined;
+	}
+
+	/**
+	 * Show `name` without changing the mode or the remembered theme; a failure keeps the current theme. While it
+	 * loads, a follow reloads no unpublished state over it.
+	 */
 	async preview(name: string): Promise<ThemeResult> {
 		const request = ++this.#request;
+		this.#previewing = request;
 		try {
 			const theme = await loadTheme(name, this.options);
 			if (request !== this.#request) return { success: false, error: "Theme preview superseded by a newer request" };
+			// It carries the absorbed capabilities: an unchanged follow must not reload the remembered theme over it.
+			this.#unpublished = false;
 			this.#publish(theme, "preview");
 			return { success: true };
 		} catch (error) {
 			return { success: false, error: errorMessage(error) };
+		} finally {
+			if (this.#previewing === request) this.#previewing = undefined;
 		}
 	}
 
-	/** Re-apply the remembered theme (ends a preview). */
+	/** Re-apply the remembered theme (ends a preview). A slot change a switch held publishes as a settings change. */
 	async restore(): Promise<void> {
-		await this.#reload("preview");
+		await this.#reload(this.#slotUnpublished ? "settings" : "preview");
 	}
 
 	/** Return to auto mode: the appearance picks the dark or light slot. */
@@ -230,16 +296,27 @@ export class ThemeController {
 		await this.#reload("settings");
 	}
 
-	/** Change the theme of one auto slot; re-evaluates when auto mode is on. */
+	/**
+	 * Change the theme of one auto slot; re-evaluates when auto mode is on. While an explicit switch loads, the slot
+	 * reloads nothing: if the switch ends without committing, a later follow, or the restore that ends a preview that
+	 * took over, applies it.
+	 */
 	async setSlot(appearance: "dark" | "light", name: string): Promise<void> {
 		if (appearance === "dark") this.#darkName = name;
 		else this.#lightName = name;
-		if (this.#auto) await this.#reload("settings");
+		if (!this.#auto) return;
+		if (this.#selectionPending()) {
+			this.#unpublished = true;
+			this.#slotUnpublished = true;
+			return;
+		}
+		await this.#reload("settings");
 	}
 
-	async setSymbolPreset(preset: SymbolPreset | undefined): Promise<void> {
+	/** A reload still loading when `signal` aborts publishes nothing. */
+	async setSymbolPreset(preset: SymbolPreset | undefined, signal?: AbortSignal): Promise<void> {
 		this.#symbolPreset = preset;
-		await this.#reload("settings");
+		await this.#reload("settings", signal);
 	}
 
 	async setColorBlindMode(enabled: boolean): Promise<void> {
@@ -256,24 +333,35 @@ export class ThemeController {
 		this.#rewatch();
 	}
 
-	/** Stop watching and cancel pending reloads. */
+	/** Stop watching and cancel pending reloads; a load still in flight applies nothing. */
 	dispose(): void {
+		this.#request++;
 		this.#watching = false;
 		this.#unwatch();
 	}
 
-	async #reload(cause: ThemeChangeCause): Promise<void> {
+	async #reload(cause: ThemeChangeCause, signal?: AbortSignal): Promise<void> {
 		const name = this.#auto ? this.#autoName() : this.#name;
 		const request = ++this.#request;
+		// A cancel leaves the absorbed change unpublished from that moment: a follow of the same capabilities while
+		// the cancelled load still runs must reload them.
+		const onAbort = () => {
+			if (request === this.#request) this.#unpublished = true;
+		};
+		if (signal?.aborted) onAbort();
+		else signal?.addEventListener("abort", onAbort, { once: true });
 		try {
 			const theme = await loadTheme(name, this.options);
-			if (request === this.#request) this.#apply(name, theme, cause);
+			if (request !== this.#request || signal?.aborted) return;
+			this.#apply(name, theme, cause);
 		} catch (error) {
 			logger.warn("Theme reload failed", { name, error: errorMessage(error) });
 			if (request !== this.#request || !this.#auto) return;
 			const fallback = await loadTheme(FALLBACK_THEME, this.options);
-			if (request === this.#request)
-				this.#apply(FALLBACK_THEME, fallback, cause, { name, error: errorMessage(error) });
+			if (request !== this.#request || signal?.aborted) return;
+			this.#apply(FALLBACK_THEME, fallback, cause, { name, error: errorMessage(error) });
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
 		}
 	}
 
@@ -282,6 +370,8 @@ export class ThemeController {
 		const renamed = name !== this.#name;
 		this.#name = name;
 		this.#loadError = loadError;
+		this.#unpublished = false;
+		this.#slotUnpublished = false;
 		this.#publish(theme, cause);
 		if (renamed && this.#watching) this.#rewatch();
 	}
