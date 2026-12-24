@@ -560,7 +560,9 @@ describe("features that read older entries, on a session whose older bodies are 
 				return { executed, sent: wireUndated(mock.calls.map(call => call.context.messages)) };
 			};
 			const fromCold = await restored(cold);
-			expect(fromCold.executed).toEqual(["again"]);
+			// The cut-off call's outcome is unknown, so the model answers from it instead of the call running again.
+			expect(fromCold.executed).toEqual([]);
+			expect(fromCold.sent).toHaveLength(1);
 			expect(fromCold).toEqual(await restored(whole));
 		},
 		CASE_TIMEOUT_MS,

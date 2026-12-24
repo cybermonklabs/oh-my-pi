@@ -15,7 +15,7 @@ import {
 	type SessionHeader,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 /** Larger than any value a cold entry keeps in memory. */
@@ -196,6 +196,44 @@ describe("cold entries after load-time passes", () => {
 	});
 });
 
+it("retries a streamed prefix cut short by ENOENT instead of adopting it as the complete session", async () => {
+	using dir = TempDir.createSync("@omp-cold-replaced-load-");
+	const file = dir.join("session.jsonl");
+	// A valid prefix fits in the first chunk; the padding keeps the transcript on the streaming path.
+	const transcript = (id: string): string =>
+		[
+			{ type: "session", version: CURRENT_SESSION_VERSION, id, timestamp: TIMESTAMP, cwd: dir.path() },
+			{ type: "custom", id: `${id}-entry`, parentId: null, customType: "note", timestamp: TIMESTAMP },
+		]
+			.map(record => `${JSON.stringify(record)}\n`)
+			.join("") + "\n".repeat(8 * 1024 * 1024);
+	const replacement = transcript("replacement");
+	class ReplacedStorage extends MemorySessionStorage {
+		#replace = true;
+
+		async *readChunks(file: string, fromByte = 0): AsyncGenerator<Uint8Array> {
+			const bytes = Buffer.from(this.readTextSync(file), "utf8").subarray(fromByte);
+			for (let start = 0; start < bytes.byteLength; start += 1024 * 1024) {
+				if (start > 0 && this.#replace) {
+					this.#replace = false;
+					this.writeTextSync(file, replacement);
+					throw Object.assign(new Error(`File not found: ${file}`), { code: "ENOENT" });
+				}
+				yield bytes.subarray(start, start + 1024 * 1024);
+			}
+		}
+	}
+	const storage = new ReplacedStorage();
+	storage.writeTextSync(file, transcript("partial"));
+	const manager = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+	try {
+		expect(manager.getSessionId()).toBe("replacement");
+		expect(manager.getEntries().map(entry => entry.id)).toEqual(["replacement-entry"]);
+	} finally {
+		await manager.close();
+	}
+});
+
 function bundledModel(provider: "anthropic", id: string): Model {
 	const model = getBundledModel(provider, id);
 	if (!model) throw new Error(`Expected the bundled ${provider}/${id}`);
@@ -214,14 +252,14 @@ describe("stored system prompts of a resumed session", () => {
 			suppressBreadcrumb: true,
 		});
 		const livePrompt = new AppendOnlySystemPrompt(live);
-		livePrompt.record(primary, [`primary before ${BODY}`]);
-		livePrompt.record(other, [`other before ${BODY}`]);
+		livePrompt.record(primary, [`primary before ${BODY}`], [`primary before ${BODY}`]);
+		livePrompt.record(other, [`other before ${BODY}`], [`other before ${BODY}`]);
 		live.appendMessage(user(`u1 ${BODY}`));
 		live.appendMessage(assistant(`a1 ${BODY}`));
 		const keep = live.appendMessage(user("keep"));
 		const compaction = live.appendCompaction(`summary ${BODY}`, undefined, keep, 1000);
 		const current = [`primary now ${BODY}`, "Check the build output."];
-		livePrompt.record(primary, current);
+		livePrompt.record(primary, current, current);
 		live.appendMessage(assistant("after"));
 		await live.flush();
 		const file = live.getSessionFile();
@@ -249,7 +287,7 @@ describe("stored system prompts of a resumed session", () => {
 			expect(prompt.change(other, otherLive, [])).toBeUndefined();
 			expect(resumed.coldStoreStats().materializations).toBe(0);
 			// That request records the live build, which leads the other model's later requests.
-			prompt.record(other, otherLive);
+			prompt.record(other, otherLive, otherLive);
 			expect(prompt.leading(other)).toEqual(otherLive);
 		} finally {
 			await resumed.close();

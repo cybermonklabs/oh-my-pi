@@ -20,9 +20,7 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 	readonly name = "reflect";
 	readonly approval = "read" as const;
 	readonly label = "Reflect";
-	get description(): string {
-		return prompt.render(reflectDescription);
-	}
+	readonly description = prompt.render(reflectDescription);
 	readonly parameters = memoryReflectSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";

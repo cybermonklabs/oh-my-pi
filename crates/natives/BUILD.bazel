@@ -18,6 +18,12 @@ _X64_RUSTC_FLAGS = [
     "-Ztune-cpu=generic",
 ]
 
+# linux-x64-modern, the second addon of the linux-x64 release binary, targets
+# x86-64-v3 (AVX2); by default the loader picks it where the CPU lists avx2.
+# As with the x86-64-v2 flags above, only this package's targets take it:
+# their dependencies keep rustc's default x86-64 codegen.
+_X64_MODERN_RUSTC_FLAGS = ["-Ctarget-cpu=x86-64-v3"]
+
 # Only Darwin links need an SDK. The env file is empty on mac hosts so rustc
 # keeps native Xcode discovery; Linux cross links get an absolute SDKROOT
 # before rustc could fall back to the unavailable xcrun.
@@ -99,6 +105,7 @@ rust_binary(
         "-Cpanic=abort",
         "-Cstrip=symbols",
     ] + select({
+        "//bazel/variants:x86_64_modern": _X64_MODERN_RUSTC_FLAGS,
         "@platforms//cpu:x86_64": _X64_RUSTC_FLAGS,
         "//conditions:default": [],
     }) + select({
@@ -226,6 +233,7 @@ rust_shared_library(
     rustc_env = _NATIVES_SOURCES["rustc_env"],
     rustc_env_files = _NATIVES_SOURCES["rustc_env_files"],
     rustc_flags = select({
+        "//bazel/variants:x86_64_modern": _X64_MODERN_RUSTC_FLAGS,
         "@platforms//cpu:x86_64": _X64_RUSTC_FLAGS,
         "//conditions:default": [],
     }) + select({

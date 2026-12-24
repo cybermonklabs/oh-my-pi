@@ -5,6 +5,16 @@ import * as path from "node:path";
 const repoRoot = path.resolve(import.meta.dir, "..");
 const fixture = path.join(import.meta.dir, "test-preload.fixture.ts");
 
+/**
+ * The per-test timeout of the fixture's run, which also bounds each hook of that run, a preloaded
+ * file's included. Bun's default, 5 s, is too short for a loaded runner: the test starts a Worker, a
+ * shell and a terminal, and took 5.5 s to 12 s on a machine at a load of 2,400. A child that hangs
+ * still ends at this timeout, and its case then shows the child's own report.
+ */
+const FIXTURE_TIMEOUT_MS = 60_000;
+/** A case's bound: the fixture's timeout, and the time the child takes to start and to exit. */
+const CASE_TIMEOUT_MS = FIXTURE_TIMEOUT_MS + 60_000;
+
 /** Every directory a `bun test` run starts in: the repository root and each workspace with tests. */
 async function testRoots(): Promise<string[]> {
 	const manifest: { workspaces: string[] | { packages: string[] } } = await Bun.file(
@@ -34,7 +44,7 @@ describe("the test preload", () => {
 	it.each(roots)(
 		"marks every child a direct `bun test` in %s spawns",
 		async root => {
-			const proc = Bun.spawn([process.execPath, "test", fixture], {
+			const proc = Bun.spawn([process.execPath, "test", "--timeout", String(FIXTURE_TIMEOUT_MS), fixture], {
 				cwd: path.join(repoRoot, root),
 				env: { ...process.env, PI_TEST_RUNTIME: undefined },
 				stdin: "ignore",
@@ -47,8 +57,14 @@ describe("the test preload", () => {
 				proc.exited,
 			]);
 			const line = `${stdout}\n${stderr}`.split("\n").find(entry => entry.startsWith("CHILD_MARKERS "));
-			expect({ exitCode, received: line && JSON.parse(line.slice("CHILD_MARKERS ".length)) }).toEqual({
+			expect({
+				exitCode,
+				// Bun writes the run's report, with each failure, to stderr.
+				stderr: exitCode === 0 ? "" : stderr,
+				received: line && JSON.parse(line.slice("CHILD_MARKERS ".length)),
+			}).toEqual({
 				exitCode: 0,
+				stderr: "",
 				received: {
 					bunSpawn: "1",
 					bunSpawnCmd: "1",
@@ -68,6 +84,6 @@ describe("the test preload", () => {
 				},
 			});
 		},
-		30_000,
+		CASE_TIMEOUT_MS,
 	);
 });

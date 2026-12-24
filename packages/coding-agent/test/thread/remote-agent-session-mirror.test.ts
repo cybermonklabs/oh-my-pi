@@ -9,12 +9,7 @@ import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi
 import { transformAssistantReplayText } from "../../src/secrets/message-transform";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
 import type { SessionEntry, SessionMessageEntry } from "../../src/session/session-entries";
-import {
-	emptyMirrorState,
-	emptyViewState,
-	RemoteAgentSession,
-	SessionHostClient,
-} from "../../src/thread/remote-agent-session";
+import { emptyMirrorState, RemoteAgentSession, SessionHostClient } from "../../src/thread/remote-agent-session";
 import type { RemoteObject } from "../../src/thread/rpc";
 import type { SessionHostProtocol } from "../../src/thread/session-mirror";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
@@ -183,7 +178,7 @@ describe("worker session mirror: one object for a message both lists hold", () =
 		}).toEqual({ appendReads: 0, prunedShared: false, unchangedUnshared: 0, appended: 2 * HISTORY });
 	});
 
-	it("shares a watch's catch-up and an entry replace with the messages main holds", () => {
+	it("shares a catch-up of entries and an entry replace with the messages main holds", () => {
 		// If this regresses, a worker subagent main starts watching after it ran holds every message twice on
 		// main, once in its message list and once in its entry list, or an entry replace does.
 		const remote = openMirror([note(toolResult(0))]);
@@ -193,30 +188,25 @@ describe("worker session mirror: one object for a message both lists hold", () =
 			messageEntry(`e${index}`, index === 0 ? null : `e${index - 1}`, toolResult(index)),
 		);
 
-		// The first watch catches up with every entry; messages appended unwatched pair with the next one's.
-		const rate = { tokens: [0, 0, 0], time: [0, 0, 0], advancedTo: null, hiddenRate: 0, pending: "" };
-		remote.applyView(
-			{ ...emptyViewState(), leafId: "e3" },
-			{ kind: "append", entries: note(sent.slice(0, 4)) },
-			rate,
-		);
-		const firstWatch = sharedAt(remote);
+		// A watch feeds its catch-up through this entries delta; messages appended unwatched pair with the next one's.
+		remote.applyEntries({ kind: "append", entries: note(sent.slice(0, 4)) });
+		const firstCatchUp = sharedAt(remote);
 		for (let index = 4; index < 6; index++)
 			remote.applyMessages({ kind: "append", messages: [note(toolResult(index))] });
-		remote.applyView({ ...emptyViewState(), leafId: "e5" }, { kind: "append", entries: note(sent.slice(4)) }, rate);
-		const secondWatch = sharedAt(remote);
+		remote.applyEntries({ kind: "append", entries: note(sent.slice(4)) });
+		const secondCatchUp = sharedAt(remote);
 
 		const before = [...remote.messages];
 		remote.applyEntries({ kind: "replace", entries: note(sent) });
 		const replaced = sharedAt(remote);
 		expect({
-			firstWatch,
-			secondWatch,
+			firstCatchUp,
+			secondCatchUp,
 			replaced,
 			messagesKept: remote.messages.every((message, index) => message === before[index]),
 		}).toEqual({
-			firstWatch: [true, true, true, true],
-			secondWatch: [true, true, true, true, true, true],
+			firstCatchUp: [true, true, true, true],
+			secondCatchUp: [true, true, true, true, true, true],
 			replaced: [true, true, true, true, true, true],
 			messagesKept: true,
 		});
@@ -318,4 +308,29 @@ describe("worker session mirror: one object for a message both lists hold", () =
 
 		expect(sharedAt(remote)).toEqual([true, false, true, false, false]);
 	}, 30_000);
+});
+
+describe("worker session mirror: the transcript a capped rebuild reads", () => {
+	it("starts the transcript at the entry the rebuild names, as a local session does", () => {
+		// If this regresses, rebuilding a large worker-homed session's transcript on main draws its whole history.
+		const remote = openMirror();
+		const prompts: UserMessage[] = Array.from({ length: 4 }, (_, index) => ({
+			role: "user",
+			content: `prompt ${index}`,
+			timestamp: BASE + index,
+		}));
+		remote.applyMessages({ kind: "append", messages: note(prompts) });
+		remote.applyEntries({
+			kind: "append",
+			entries: note(
+				prompts.map((prompt, index) => messageEntry(`e${index}`, index === 0 ? null : `e${index - 1}`, prompt)),
+			),
+		});
+		const transcript = (transcriptFromEntryId?: string) =>
+			remote.buildTranscriptSessionContext({ transcriptFromEntryId }).messages.map(textOf);
+		expect({ whole: transcript(), fromE2: transcript("e2") }).toEqual({
+			whole: ["prompt 0", "prompt 1", "prompt 2", "prompt 3"],
+			fromE2: ["prompt 2", "prompt 3"],
+		});
+	});
 });

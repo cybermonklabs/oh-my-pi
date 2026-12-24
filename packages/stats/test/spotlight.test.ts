@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
-import { closeDb, initDb } from "@oh-my-pi/omp-stats/db";
+import { closeDb, initDb, upsertSpotlightNeeds } from "@oh-my-pi/omp-stats/db";
 import { handleApi, startServer } from "@oh-my-pi/omp-stats/server";
 import type { SpotlightAgentScope, SpotlightDashboardStats } from "@oh-my-pi/omp-stats/shared-types";
 import {
@@ -915,5 +915,44 @@ describe("Spotlight ingest", () => {
 
 		const stats = await dashboard();
 		expect(stats.sessionList.map(s => s.sessionFile)).toEqual([freshFile]);
+	});
+});
+
+describe("Spotlight needed lines", () => {
+	const need = (sessionFile: string, toolCallId: string, file: string, reread: [number, number][]) => ({
+		sessionFile,
+		toolCallId,
+		file,
+		open: true,
+		reread,
+		edit: [] as [number, number][],
+	});
+
+	// If this regresses, later needs lose earlier ranges or the first file, or a fork takes over its parent's needs.
+	it("merges one write's needs of a call into its first file and skips another transcript's copy", async () => {
+		const database = await initDb();
+
+		const changes = upsertSpotlightNeeds([
+			need("/s/parent.jsonl", "call-1", "/repo/a.ts", [[1, 2]]),
+			need("/s/parent.jsonl", "call-1", "/repo/b.ts", [[7, 9]]),
+			need("/s/fork.jsonl", "call-1", "/repo/a.ts", [[20, 30]]),
+		]);
+
+		const rows = database
+			.query<{ session_file: string; file: string; reread: string }, []>(
+				"SELECT session_file, file, reread FROM spotlight_needs",
+			)
+			.all();
+		expect(changes).toBe(2);
+		expect(rows.map(row => [row.session_file, row.file, JSON.parse(row.reread)])).toEqual([
+			[
+				"/s/parent.jsonl",
+				"/repo/a.ts",
+				[
+					[1, 2],
+					[7, 9],
+				],
+			],
+		]);
 	});
 });

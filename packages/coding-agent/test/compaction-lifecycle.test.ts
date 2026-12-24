@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { CompactionCancelledError, type CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
+import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -10,7 +11,7 @@ afterEach(() => {
 
 // `executeCompaction` must not leak transient UI on cancel or success.
 describe("executeCompaction UI lifecycle", () => {
-	function buildCtx(compact: () => Promise<unknown>) {
+	function buildCtx(compact: () => Promise<unknown>, overrides: { session?: object; sessionManager?: object } = {}) {
 		let working: string | undefined;
 		// Working row at the instant the rebuild runs: proves cleanup happens BEFORE the rebuild.
 		let workingAtRebuild: string | undefined | null = null;
@@ -25,9 +26,12 @@ describe("executeCompaction UI lifecycle", () => {
 			}),
 			maintenanceInterruptKey: () => "escape",
 			present: vi.fn(),
-			session: { compact },
+			session: overrides.session ?? { compact },
 			// handleCompactCommand compacts only a session with at least two messages.
-			sessionManager: { getEntries: () => [{ type: "message" }, { type: "message" }] },
+			sessionManager: overrides.sessionManager ?? {
+				isHistoryLoaded: () => true,
+				getEntries: () => [{ type: "message" }, { type: "message" }],
+			},
 			rebuildChatFromMessages: vi.fn(() => {
 				workingAtRebuild = working;
 			}),
@@ -71,8 +75,7 @@ describe("executeCompaction UI lifecycle", () => {
 		expect(workingAtRebuild()).toBeUndefined();
 	});
 
-	// Only a person's action ends the session's cyber-policy hold: a compaction takes its origin from its
-	// caller and never forces one.
+	// A compaction takes its origin from its caller and never forces one.
 	describe("the origin a compaction carries", () => {
 		const done = async (): Promise<CompactionResult<unknown>> => ({
 			summary: "",
@@ -115,6 +118,65 @@ describe("executeCompaction UI lifecycle", () => {
 			);
 			expect(originOf(none)).toBeUndefined();
 		});
+	});
+
+	it("hands a partially loaded session to the guarded compaction at once, so Esc during its read of older entries cancels", async () => {
+		// A session read from its newest compaction on: its older entries are read inside `session.compact()`, which
+		// reports compacting from the call on, and a cancel that came during the read ends it as a cancellation.
+		const read = Promise.withResolvers<void>();
+		const reading = Promise.withResolvers<void>();
+		let loaded = false;
+		const sessionManager = {
+			isHistoryLoaded: () => loaded,
+			loadHistory: vi.fn(async () => {
+				reading.resolve();
+				await read.promise;
+				loaded = true;
+			}),
+			getEntries: () => {
+				if (!loaded) throw new SessionHistoryNotLoadedError("list the session's entries");
+				return [{ type: "message" }, { type: "message" }];
+			},
+		};
+		let compacting = false;
+		let cancelled = false;
+		const session = {
+			get isCompacting() {
+				return compacting;
+			},
+			abortCompaction: () => {
+				if (compacting) cancelled = true;
+			},
+			compact: vi.fn(async (): Promise<CompactionResult<unknown>> => {
+				compacting = true;
+				try {
+					if (!sessionManager.isHistoryLoaded()) await sessionManager.loadHistory();
+					if (cancelled) throw new CompactionCancelledError();
+					return { summary: "", firstKeptEntryId: "", tokensBefore: 0 };
+				} finally {
+					compacting = false;
+				}
+			}),
+		};
+		const { ctx } = buildCtx(session.compact, { session, sessionManager });
+		// Esc as InputController dispatches it: it cancels context maintenance while the session reports compacting.
+		const escape = () => {
+			if (session.isCompacting) session.abortCompaction();
+		};
+
+		const outcome = new CommandController(ctx as unknown as InteractiveModeContext).handleCompactCommand(
+			undefined,
+			undefined,
+			undefined,
+			{ origin: "outside" },
+		);
+		await reading.promise;
+		escape();
+		read.resolve();
+
+		expect(await outcome).toBe("cancelled");
+		expect(session.compact).toHaveBeenCalledTimes(1);
+		expect(ctx.showError).toHaveBeenCalledWith("Compaction cancelled");
 	});
 });
 
@@ -179,6 +241,7 @@ describe("compaction queued for the next yield", () => {
 			getSessionId: () => "s1",
 			getBranch: () => sessionManager.branch,
 			getEntries: () => [{ type: "message" }],
+			isHistoryLoaded: () => true,
 		};
 		const ctx = {
 			session,

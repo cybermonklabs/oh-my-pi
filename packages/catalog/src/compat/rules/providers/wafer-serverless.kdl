@@ -3,6 +3,8 @@
 provider "wafer-serverless" {
 	default-model "GLM-5.1"
 	env "WAFER_SERVERLESS_API_KEY"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "pass.wafer.ai"
 	discovery label="Wafer Serverless" oauth-provider="wafer-serverless"
 
 	thinking-mode "effort"

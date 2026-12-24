@@ -97,10 +97,15 @@ export async function listArchivedSessionFiles(agentDir?: string): Promise<strin
 
 /**
  * Archived transcripts whose file name carries `sessionArg` as an id prefix,
- * newest session first. The name is `<timestamp>_<id>.jsonl.gz`, so this needs
- * no decompression and stays cheap with a large archive.
+ * newest session first. With `exact`, only the archive whose id is exactly
+ * `sessionArg`. The name is `<timestamp>_<id>.jsonl.gz`, so this needs no
+ * decompression and stays cheap with a large archive.
  */
-export async function findArchivedSessionFiles(sessionArg: string, agentDir?: string): Promise<string[]> {
+export async function findArchivedSessionFiles(
+	sessionArg: string,
+	agentDir?: string,
+	exact = false,
+): Promise<string[]> {
 	const needle = sessionArg.toLowerCase();
 	if (!needle) return [];
 	const matches: string[] = [];
@@ -108,7 +113,7 @@ export async function findArchivedSessionFiles(sessionArg: string, agentDir?: st
 		const name = path.basename(file, ARCHIVED_SESSION_SUFFIX).toLowerCase();
 		const separator = name.lastIndexOf("_");
 		const id = separator < 0 ? name : name.slice(separator + 1);
-		if (name.startsWith(needle) || id.startsWith(needle)) matches.push(file);
+		if (exact ? id === needle : name.startsWith(needle) || id.startsWith(needle)) matches.push(file);
 	}
 	return matches;
 }

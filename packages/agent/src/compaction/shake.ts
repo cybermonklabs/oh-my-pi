@@ -45,7 +45,11 @@ export interface ShakeConfig {
 	 * the boundary — that is its job as a compaction-class reducer.
 	 */
 	keepBoundaryId?: string;
-	/** Session-owned index of calls before the compaction boundary. */
+	/**
+	 * The session's cache of the tool calls before {@link keepBoundaryId}, kept
+	 * across passes (see {@link PrefixToolCallCache}). Undefined = each pass
+	 * indexes those calls itself on its first miss.
+	 */
 	prefixToolCalls?: PrefixToolCallCache;
 }
 
@@ -317,8 +321,9 @@ export function collectShakeRegions(entries: SessionEntry[], tokenizer: Tokenize
 	if (n === 0) return [];
 
 	// Entries before the compaction boundary are summarized away and never sent —
-	// shaking them only churns persisted history (no prompt/cache effect), so the
-	// walk reads none of them.
+	// shaking them only churns persisted history (no prompt/cache effect), so
+	// neither the token count nor the region walk reads them. Only a kept result
+	// whose call lies there and is not cached reads that prefix (`SentToolCalls`).
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
 
 	// Tokens of all entries strictly more recent than index i, from the boundary on;

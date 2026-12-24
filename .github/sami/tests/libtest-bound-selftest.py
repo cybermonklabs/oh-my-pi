@@ -13,11 +13,14 @@ import importlib.util
 import json
 import os
 import re
+import select
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+import types
 
 here = os.path.dirname(os.path.abspath(__file__))
 argv = sys.argv[1:]
@@ -29,6 +32,530 @@ if "--config" in argv:
 runner = os.path.abspath(argv[0]) if argv else os.path.join(here, "..", "libtest-bound.py")
 fake = os.path.join(here, "fake-libtest.py")
 JSON = ["-Z", "unstable-options", "--format", "json"]
+ODD = b"p) q\xff"  # fake-libtest.py's process name: a space, a ")" and a byte that is no UTF-8
+
+# The runner with hooks a case sets in the environment, so that a case acts at a point of the
+# runner's run (a file the hook makes), not after a guessed time. A hook makes its file ENTERED,
+# then waits until the file WAIT exists (and holds the text _TEXT, when given; texts joined by "|"
+# must each be there), at most SECS s (default 20; WAIT "-": SECS s):
+#   HOOK_TABLE_ENTERED, _WAIT, _TEXT, _SECS: at the runner's first read of the process table (stop()).
+#   HOOK_GUARD_SECS: the guard's first read waits that long, as a host with a large process table
+#     makes it wait (about 1 s for 24,000 processes).
+#   HOOK_CLOSE_ENTERED, _WAIT, _TEXT, _SECS: at the runner's first Binary.close(), its decision,
+#     before close() does anything.
+#   HOOK_QUIET_FILE: at that first close(), the file gets how long libtest had reported nothing, on
+#     the runner's clock (the silence that made the decision).
+#   HOOK_LOG_ENTERED, _WAIT, _TEXT, _SECS: at the first read of the --logfile within Binary.close(),
+#     after it has read the pipe's bytes.
+#   HOOK_READ_ENTERED, _WAIT, _TEXT, _SECS: at the first read of the pipe within Binary.close(),
+#     after it has measured how many bytes the pipe holds.
+#   HOOK_TAIL_ENTERED, _WAIT, _TEXT, _SECS: at the runner's first wait for the newline of the
+#     --logfile's last line (Binary.wait_tail), before it waits.
+#   HOOK_CLOSED_MAKE: the file is made once the runner's first Binary.close() has returned.
+#   HOOK_CLOSED_LOG: the file gets a line `deciding` as each Binary.close() of the runner's begins,
+#     and `closed` once it has returned.
+#   HOOK_AWAIT_GROWN: the second Binary.close() first waits until HOOK_CLOSED_LOG's file has the line
+#     `grew 1` (fake-libtest.py's loggrow writes it after the byte), at most 20 s.
+#   HOOK_UNREAD_AT_EXIT: the runner reads none of the binary's output until the binary has exited and
+#     Binary.finish() has begun; in finish() the runner's clock reads true once (finish()'s deadline
+#     for a child holding the pipe is taken from it), then HOOK_UNREAD_AT_EXIT s further on: the bytes
+#     the binary wrote are all still in the pipe, and that deadline has passed at the next reading.
+#   HOOK_CLOCK_FILE, _TEXT, _JUMP: the runner's clock stands still until the runner has taken the
+#     run's start (t0, the clock's first reading after the binary started, which reads the still
+#     clock) and the file holds the text (texts joined by "|": each), then stands HOOK_CLOCK_JUMP s
+#     (default 30) further on; a bound or budget passes only so. The default passes the cases' 5 s run
+#     budget and none of their 60 s bounds (long.toml), so the budget is what passes, whichever of the
+#     two the runner checks first after the jump. A marker the binary writes can come before t0: the
+#     jump still comes after it.
+#   HOOK_CLOCK_T0, _JUMP: the same, the clock jumping as soon as the runner has taken t0.
+#   HOOK_CLOCK_STEP: each reading of the runner's clock stands that many seconds after the last.
+#   HOOK_HOST_FILE: the file gets a line `<pid> <kind> <event> <time>` (the runner process's own
+#     clock, which a hooked runner clock does not change) for each step of the runner that the host
+#     schedules, not the runner: "list start"/"list end" around each run of the binary's --list,
+#     "table start"/"table end" around each read of the process table, "binary start" as the binary
+#     is started and "binary end" when its first bytes are read, "wait start"/"wait end" around each
+#     of the runner's waits for the binary's output (select()), with "waitfor <s>" before each, the
+#     timeout that wait asks for. And "runner boot" once the runner is loaded, "runner decide" as each
+#     Binary.close() begins, "runner gone" once Binary.finish() has the binary's exit status, "runner
+#     end" once the runner's main() has returned. host_marks() and own_time() read it: the runner's
+#     own time between two marks is the time not spent in a host step.
+#   HOOK_CONTROLLED_TABLE: the runner's process table is its own tree (os.listdir("/proc") gives the
+#     runner's pid and its descendants, found through /proc/<pid>/task/<tid>/children), so a read of
+#     it takes milliseconds on any machine while the runner's code reads it as ever; each listing
+#     appends to the file the number of pids it gave.
+#   HOOK_WATCH_PIDS, HOOK_WATCH_FILE: at the entry of the runner's first stop() (not the guard's),
+#     the file gets "alive <pid> <comm in hex>" when the process the fake noted in its pids file as
+#     "odd <pid> <comm in hex>" lives (no zombie) with that comm, else "not-alive <pid> <comm in hex
+#     or -> <state, or -, or the reading that failed>". While that stop() runs, the hook records
+#     each os.kill() and os.killpg() it calls, and whether the call succeeded; just before each
+#     call aimed at that process (its pid or its group, as read at the entry) it reads the
+#     process's state, and only its state: the name is read once, at the entry. Once stop()
+#     returns, the hook waits up to 5 s for that process to be gone
+#     (none, or a zombie) and for how it ended: its exit status as the fake, its parent, read it
+#     ("odd-status <pid> <status>" in the pids file), or as the hook's own waitid() read it once
+#     the process became the runner's child (on Linux the hook makes the runner a subreaper at the
+#     entry, so the process becomes its child when the fake ends first). A call counts only if it
+#     succeeded and the process was alive, no zombie, just before it: the kernel reports success
+#     for a signal to a zombie, so a matching signal alone does not show who sent it. The file then
+#     gets "not-killed <pid> <each call> dead-before-first-call:<state>" when the process was a
+#     zombie or gone before the first call aimed at it (someone else ended it); "unjudged <pid>
+#     could not read the child's status: subreaper refused" on Linux where prctl failed and no
+#     status was read; "killed <pid>" when the process died of a signal that a call which counts
+#     sent. Where no status could be read and the system has no subreaper (macOS: the fake ended
+#     first, or its Python has no os.waitid), it gets "killed-unread <pid>" if a call that counts
+#     sent SIGKILL, the signal the runner sends: another signal (SIGIO, which macOS ignores) plus
+#     an outside kill would read as the runner's otherwise.
+#     Else it gets "not-killed <pid> <each call> ended:<signal:N, exit:N or unread>": a call that
+#     failed (ESRCH, the process already reaped), a signal that does not kill, or a process that
+#     ended for any other reason (an outside signal) reads "not-killed". Each call reads
+#     "pid:<pid>" or "group:<group>", then ":<signal>:<ok or errno>:<state just before, or ->".
+#     Then "gone <pid>" when that process is gone within the 5 s, else "running <pid> <state, or
+#     the reading that failed>".
+#     hooked-runner.py RUNNER RUNNER-ARGUMENTS...
+HOOKED_RUNNER = """\
+import errno, importlib.util, os, signal, subprocess, sys, threading, time, types
+spec = importlib.util.spec_from_file_location("libtest_bound", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+env, me = os.environ, os.getpid()
+# The real calls: the hook wraps os.kill and os.killpg while the runner's stop() runs, and its own
+# readings (process()) go around the wrapper.
+real_kill, real_killpg = os.kill, os.killpg
+
+
+def holds(path, text):
+    try:
+        with open(path) as f:
+            got = f.read()
+    except OSError:
+        return False
+    return all(t in got for t in text.split("|"))
+
+
+def process(pid, name=True):
+    # (its state, its comm in hex) as /proc, or ps where there is no /proc (macOS), shows pid; None
+    # where no process has it. The comm is read as fake-libtest.py's comm_of() reads it, and only
+    # with name: else it reads "-", so a failed name reading cannot fail a state reading. A zombie
+    # reads ("Z", "-"): its name is not read. A ps that hangs past 30 s, exits nonzero or prints no
+    # state is a reading that failed, ("ps-timed-out" or "ps-failed", "-"), never absence: no
+    # process has pid only where ps prints no state and kill(pid, 0) then finds no pid either.
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            stat = f.read()
+        comm = b""
+        if name:
+            with open(f"/proc/{pid}/comm", "rb") as f:
+                comm = f.read().rstrip(b"\\n")
+        return stat[stat.rfind(b")") + 2:][:1].decode("ascii", "replace"), comm.hex() if name else "-"
+    except FileNotFoundError:
+        if os.path.isdir("/proc"):
+            return None
+    except OSError:
+        return None
+
+    def ps(field):
+        # Its output, or None where ps exited nonzero or printed nothing.
+        p = subprocess.run(["ps", "-o", f"{field}=", "-p", str(pid)], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=30)
+        out = p.stdout.strip(b" \\n")
+        return out if p.returncode == 0 and out else None
+
+    try:
+        state = ps("stat")
+        if state is None:
+            try:
+                real_kill(pid, 0)
+            except ProcessLookupError:
+                return None
+            except OSError:
+                pass
+            return "ps-failed", "-"
+        if state[:1] == b"Z":
+            return "Z", "-"
+        comm = ps("ucomm") if name else b""
+    except subprocess.TimeoutExpired:
+        return "ps-timed-out", "-"
+    except (OSError, subprocess.SubprocessError):
+        return "ps-failed", "-"
+    if comm is None:
+        return "ps-failed", "-"
+    return state[:1].decode("ascii", "replace"), comm.hex() if name else "-"
+
+
+def noted(path):
+    try:
+        for line in open(path):
+            f = line.split()
+            if len(f) == 3 and f[0] == "odd" and f[1].isdigit():
+                return int(f[1]), f[2]
+    except OSError:
+        pass
+    return None, None
+
+
+def subreaper():
+    # Linux only: the runner becomes the parent of each orphan below it (PR_SET_CHILD_SUBREAPER), so
+    # the hook's waitid() reads how the process ended when the fake, its parent, ends first. False
+    # where prctl fails.
+    try:
+        import ctypes
+        return ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0
+    except (OSError, AttributeError):
+        return False
+
+
+def reap(pid, out, done):
+    # Once pid is this process's child (it was reparented here) and has ended, reaps it and appends
+    # ("signal", N) or ("exit", N) to out.
+    while not done.is_set():
+        try:
+            r = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG)
+        except ChildProcessError:
+            r = None
+        except OSError:
+            return
+        if r is not None:
+            out.append(("signal" if r.si_code in (os.CLD_KILLED, os.CLD_DUMPED) else "exit", r.si_status))
+            return
+        time.sleep(0.005)
+
+
+def ended(pid, reaped):
+    # How pid ended, ("signal", N) or ("exit", N): as the hook's waitid() read it, or as the fake (its
+    # parent) noted it, "odd-status <pid> <status as Popen gives it, -N for signal N>"; None unread.
+    if reaped:
+        return reaped[0]
+    try:
+        for line in open(env["HOOK_WATCH_PIDS"]):
+            f = line.split()
+            if len(f) == 3 and f[0] == "odd-status" and f[1] == str(pid):
+                code = int(f[2])
+                return ("signal", -code) if code < 0 else ("exit", code)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def hook(name):
+    entered = env[f"HOOK_{name}_ENTERED"]
+    wait_for, text = env.get(f"HOOK_{name}_WAIT", "-"), env.get(f"HOOK_{name}_TEXT", "")
+    open(entered, "w").close()
+    end = time.monotonic() + float(env.get(f"HOOK_{name}_SECS", "20"))
+    while time.monotonic() < end and not (wait_for != "-" and holds(wait_for, text)):
+        time.sleep(0.02)
+
+
+if env.get("HOOK_TABLE_ENTERED") or env.get("HOOK_GUARD_SECS"):
+    real_table, first_table = mod.proc_table, [True]
+
+    def table():
+        if first_table:
+            first_table.clear()
+            if os.getpid() != me:
+                time.sleep(float(env.get("HOOK_GUARD_SECS", "0")))
+            elif env.get("HOOK_TABLE_ENTERED"):
+                hook("TABLE")
+        return real_table()
+
+    mod.proc_table = table
+if any(env.get(f"HOOK_{n}") for n in ("CLOSE_ENTERED", "QUIET_FILE", "LOG_ENTERED", "READ_ENTERED",
+                                      "CLOSED_MAKE", "CLOSED_LOG")) and hasattr(mod.Binary, "close"):
+    real_close, real_log, real_read = mod.Binary.close, mod.Binary.read_log, mod.Binary.read
+    first_close, first_log, first_read, closing, closes = [1], [1], [1], [], [0]
+
+    def close(self, *args, **kwargs):
+        closes[0] += 1
+        if env.get("HOOK_AWAIT_GROWN") and closes[0] == 2:
+            end = time.monotonic() + 20
+            while time.monotonic() < end and "grew 1" not in open(env["HOOK_CLOSED_LOG"]).read().split("\\n"):
+                time.sleep(0.02)
+        if env.get("HOOK_CLOSED_LOG"):
+            with open(env["HOOK_CLOSED_LOG"], "a") as f:
+                f.write("deciding\\n")
+        first = bool(first_close)
+        if first_close:
+            first_close.clear()
+            if env.get("HOOK_QUIET_FILE"):
+                with open(env["HOOK_QUIET_FILE"], "w") as f:
+                    f.write(repr(mod.time.monotonic() - self.last))
+            if env.get("HOOK_CLOSE_ENTERED"):
+                hook("CLOSE")
+        closing.append(1)
+        try:
+            held = real_close(self, *args, **kwargs)
+        finally:
+            closing.pop()
+        if first and env.get("HOOK_CLOSED_MAKE"):
+            open(env["HOOK_CLOSED_MAKE"], "w").close()
+        if env.get("HOOK_CLOSED_LOG"):
+            with open(env["HOOK_CLOSED_LOG"], "a") as f:
+                f.write("closed\\n")
+        return held
+
+    def read_log(self, *args, **kwargs):
+        if closing and first_log and env.get("HOOK_LOG_ENTERED"):
+            first_log.clear()
+            hook("LOG")
+        return real_log(self, *args, **kwargs)
+
+    def read(self, *args, **kwargs):
+        if closing and first_read and env.get("HOOK_READ_ENTERED"):
+            first_read.clear()
+            hook("READ")
+        return real_read(self, *args, **kwargs)
+
+    mod.Binary.close, mod.Binary.read_log, mod.Binary.read = close, read_log, read
+if env.get("HOOK_HOST_FILE"):
+    def mark(kind, event):
+        with open(env["HOOK_HOST_FILE"], "a") as f:
+            f.write(f"{os.getpid()} {kind} {event} {time.monotonic():.6f}\\n")
+
+    def timed(kind, real):
+        def call(*args, **kwargs):
+            mark(kind, "start")
+            try:
+                return real(*args, **kwargs)
+            finally:
+                mark(kind, "end")
+        return call
+
+    mark("runner", "boot")
+    mod.listed, mod.proc_table = timed("list", mod.listed), timed("table", mod.proc_table)
+    # The runner's waits for the binary's output: its select() calls, the module's. Each also marks the
+    # timeout it asks for ("waitfor <s>"), which is the runner's own choice, not the binary's pace.
+    timed_select = timed("wait", mod.select.select)
+
+    def select_h(rlist, wlist, xlist, timeout=None):
+        mark("waitfor", f"{timeout}")
+        return timed_select(rlist, wlist, xlist, timeout)
+
+    mod.select = type("Select", (), {"select": staticmethod(select_h)})
+    real_init_h, real_read_h, real_finish_h = mod.Binary.__init__, mod.Binary.read, mod.Binary.finish
+    real_close_h = getattr(mod.Binary, "close", None)  # an older runner (0bd54fda) has no close()
+    first_data = [1]
+
+    def init_h(self, *args, **kwargs):
+        mark("binary", "start")
+        real_init_h(self, *args, **kwargs)
+
+    def read_h(self, *args, **kwargs):
+        got = real_read_h(self, *args, **kwargs)
+        if got and first_data:
+            first_data.clear()
+            mark("binary", "end")
+        return got
+
+    def close_h(self, *args, **kwargs):
+        mark("runner", "decide")
+        return real_close_h(self, *args, **kwargs)
+
+    def finish_h(self):
+        self.proc.wait()
+        mark("runner", "gone")
+        return real_finish_h(self)
+
+    mod.Binary.__init__, mod.Binary.read, mod.Binary.finish = init_h, read_h, finish_h
+    if real_close_h is not None:
+        mod.Binary.close = close_h
+if env.get("HOOK_CONTROLLED_TABLE"):
+    # The process table the runner reads is its own tree: os.listdir("/proc") gives the runner's pid
+    # and its descendants (/proc/<pid>/task/<tid>/children), so reading the table takes milliseconds,
+    # whatever the machine runs, while the runner's own code reads it as ever. Each listing appends the
+    # number of pids it gave to the file. Where /proc cannot be listed (macOS) the listing fails as it
+    # does there, and the runner reads its table from ps, as ever. Every other call goes to os.
+    real_os = os
+
+    def tree():
+        found, todo = [], [real_os.getpid()]
+        while todo:
+            q = todo.pop()
+            found.append(q)
+            try:
+                for tid in real_os.listdir(f"/proc/{q}/task"):
+                    with open(f"/proc/{q}/task/{tid}/children") as f:
+                        todo += [int(c) for c in f.read().split()]
+            except OSError:
+                pass
+        return found
+
+    def listdir_c(path="."):
+        if path != "/proc":
+            return real_os.listdir(path)
+        real_os.listdir("/proc")  # OSError where there is no /proc
+        pids = tree()
+        with open(env["HOOK_CONTROLLED_TABLE"], "a") as f:
+            f.write(f"{len(pids)}\\n")
+        return [str(q) for q in pids]
+
+    controlled = types.ModuleType("os")
+    controlled.__getattr__ = lambda name: getattr(real_os, name)
+    controlled.listdir = listdir_c
+    mod.os = controlled
+if env.get("HOOK_UNREAD_AT_EXIT") and hasattr(mod.Binary, "finish"):
+    real_read_u, real_finish_u, finishing = mod.Binary.read, mod.Binary.finish, []
+
+    def read_u(self, *args, **kwargs):
+        if not finishing:
+            time.sleep(0.01)
+            return 0
+        return real_read_u(self, *args, **kwargs)
+
+    def finish_u(self):
+        self.proc.wait()
+        base = mod.time
+
+        class Late:
+            sleep = staticmethod(time.sleep)
+
+            @staticmethod
+            def monotonic():
+                readings.append(1)
+                return base.monotonic() + (float(env["HOOK_UNREAD_AT_EXIT"]) if len(readings) > 1 else 0)
+
+        readings = []
+
+        mod.time = Late
+        finishing.append(1)
+        return real_finish_u(self)
+
+    mod.Binary.read, mod.Binary.finish = read_u, finish_u
+if env.get("HOOK_TAIL_ENTERED") and hasattr(mod.Binary, "wait_tail"):
+    real_wait_tail, first_tail = mod.Binary.wait_tail, [1]
+
+    def wait_tail(self):
+        if first_tail:
+            first_tail.clear()
+            hook("TAIL")
+        return real_wait_tail(self)
+
+    mod.Binary.wait_tail = wait_tail
+if env.get("HOOK_CLOCK_FILE") or env.get("HOOK_CLOCK_T0") or env.get("HOOK_CLOCK_STEP"):
+    still, t0, steps = time.monotonic(), [], [0]
+    real_init = mod.Binary.__init__
+
+    def init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        t0.append("next")
+
+    mod.Binary.__init__ = init
+
+    class Clock:
+        sleep = staticmethod(time.sleep)
+
+        @staticmethod
+        def monotonic():
+            if env.get("HOOK_CLOCK_STEP"):
+                steps[0] += 1
+                return still + steps[0] * float(env["HOOK_CLOCK_STEP"])
+            if t0 == ["next"]:  # the runner takes t0: it reads the still clock
+                t0[0] = "taken"
+                return still
+            jumped = t0 == ["taken"] and (bool(env.get("HOOK_CLOCK_T0"))
+                                          or holds(env["HOOK_CLOCK_FILE"], env.get("HOOK_CLOCK_TEXT", "")))
+            return still + (float(env.get("HOOK_CLOCK_JUMP", "30")) if jumped else 0)
+
+    mod.time = Clock
+if env.get("HOOK_WATCH_FILE"):
+    real_stop, first_stop = mod.stop, [1]
+
+    def stop(*args, **kwargs):
+        if not first_stop or os.getpid() != me:
+            return real_stop(*args, **kwargs)
+        first_stop.clear()
+        pid, comm = noted(env["HOOK_WATCH_PIDS"])
+        seen = process(pid) if pid else None
+        try:
+            group = os.getpgid(pid) if pid else None
+        except OSError:
+            group = None
+        reaped, done = [], threading.Event()
+        # Linux has a subreaper; a refused one leaves the status unread when the fake ends first.
+        linux = sys.platform.startswith("linux")
+        reaping = bool(pid) and linux and subreaper()
+        if reaping:
+            threading.Thread(target=reap, args=(pid, reaped, done), daemon=True).start()
+        with open(env["HOOK_WATCH_FILE"], "a") as f:
+            if seen is not None and seen[0] not in ("", "Z", "X") and seen[1] == comm:
+                f.write(f"alive {pid} {comm}\\n")
+            else:
+                f.write(f"not-alive {pid} {seen[1] if seen else '-'} {seen[0] if seen else '-'}\\n")
+        # Each signal the runner's stop() sends, as (pid, None, signal, error, before) or (None,
+        # group, signal, error, before), error None where the call succeeded: os.kill() with a pid
+        # below -1 signals that group. Before is the process's state read just before a call aimed
+        # at it (its pid or its group): a state letter, "none" (no process has the pid), or the
+        # reading that failed; None for a call aimed elsewhere, which is not read.
+        sent = []
+
+        def aimed(p, g):
+            return bool(pid) and (p == pid or (group is not None and g == group))
+
+        def call(real, target, sig, *a):
+            before = None
+            if aimed(*target):
+                now = process(pid, name=False)
+                before = now[0] if now else "none"
+            try:
+                r = real(*a)
+            except OSError as e:
+                sent.append((*target, sig, errno.errorcode.get(e.errno, str(e.errno)), before))
+                raise
+            sent.append((*target, sig, None, before))
+            return r
+
+        def kill(p, sig):
+            return call(real_kill, (p, None) if p > 0 else (None, -p), sig, p, sig)
+
+        def killpg(g, sig):
+            return call(real_killpg, (None, g), sig, g, sig)
+
+        try:
+            os.kill, os.killpg = kill, killpg
+            return real_stop(*args, **kwargs)
+        finally:
+            os.kill, os.killpg = real_kill, real_killpg
+            # The calls aimed at that pid or its group. A call counts only if it succeeded and the
+            # process was alive, no zombie, just before it: the kernel reports success for a signal
+            # sent to a zombie, whoever killed it. The signals of the calls that count.
+            aims = [c for c in sent if aimed(c[0], c[1])]
+            sigs = {sig for p, g, sig, err, before in aims
+                    if err is None and before is not None and len(before) == 1 and before not in "ZX"}
+            end, gone_at, seen, death = time.monotonic() + 5, None, None, None
+            while pid:
+                seen, death = process(pid, name=False), ended(pid, reaped)
+                if seen is None or seen[0] in ("Z", "X"):
+                    gone_at = gone_at or time.monotonic()
+                    # Without a subreaper the fake notes the status before it ends or never.
+                    if death or (not reaping and time.monotonic() > gone_at + 0.5):
+                        break
+                if time.monotonic() > end:
+                    break
+                time.sleep(0.02)
+            done.set()
+            calls = ",".join((f"pid:{p}" if p else f"group:{g}") + f":{sig}:{err or 'ok'}:{before or '-'}"
+                             for p, g, sig, err, before in sent) or "none"
+            with open(env["HOOK_WATCH_FILE"], "a") as f:
+                if aims and aims[0][4] in ("Z", "X", "none"):
+                    # Dead before the runner's first call aimed at it: someone else ended it.
+                    f.write(f"not-killed {pid} {calls} dead-before-first-call:{aims[0][4]}\\n")
+                elif death is None and pid and linux and not reaping:
+                    f.write(f"unjudged {pid} could not read the child's status: subreaper refused\\n")
+                elif death and death[0] == "signal" and death[1] in sigs:
+                    f.write(f"killed {pid}\\n")
+                elif death is None and not reaping and signal.SIGKILL in sigs:
+                    f.write(f"killed-unread {pid}\\n")
+                else:
+                    f.write(f"not-killed {pid} {calls} ended:{':'.join(map(str, death)) if death else 'unread'}\\n")
+                f.write(f"gone {pid}\\n" if pid and (seen is None or seen[0] in ("Z", "X"))
+                        else f"running {pid} {seen[0] if seen else '-'}\\n")
+
+    mod.stop = stop
+code = mod.main(sys.argv[2:])
+if env.get("HOOK_HOST_FILE"):
+    mark("runner", "end")
+sys.exit(code)
+"""
+
+
 
 
 def config(default, slow4):
@@ -43,16 +570,81 @@ slow-timeout = {{ period = "1s", terminate-after = 9 }}
 """
 
 
+def _rust_test_parts():
+    """rust-test.sh's reader of a libtest log, as that file has it: untangle() (a bash function),
+    the jq program check_libtest() runs, and that program's first part, which takes the events."""
+    with open(os.path.join(here, "..", "rust-test.sh")) as f:
+        src = f.read()
+    start = src.index("\nuntangle() {\n") + 1
+    untangle = src[start:src.index("\n}\n", start) + 3]
+    opener = "record=\"$(jq -R -s -r '"
+    begin = src.index(opener) + len(opener)
+    program = src[begin:src.index("' \"$log\")\"", begin)]
+    return untangle, program, program[:program.index(" as $events")].strip()
+
+
+UNTANGLE, CHECK_LIBTEST, EVENTS = _rust_test_parts()
+JQ = shutil.which("jq")
+
+
+def rust_row(text, program):
+    """program's output (jq -R -s, raw) on text as the Rust row reads a test's log: rust-test.sh's
+    own untangle() first, then its own jq program (check_libtest)."""
+    if JQ is None:
+        raise SystemExit("libtest-bound-selftest.py: no jq on PATH, which rust-test.sh's reader needs")
+    with tempfile.TemporaryDirectory() as d:
+        log = os.path.join(d, "test.log")
+        with open(log, "wb") as f:
+            f.write(text.encode("utf-8", "surrogateescape") if isinstance(text, str) else text)
+        subprocess.run(["bash", "-c", UNTANGLE + 'untangle label "$1" >/dev/null', "untangle", log], check=True,
+                       stdin=subprocess.DEVNULL)
+        return subprocess.run([JQ, "-R", "-s", "-r", program, log], check=True, capture_output=True,
+                              stdin=subprocess.DEVNULL).stdout.decode()
+
+
 def events(text):
-    out = []
-    for line in text.splitlines():
-        i = line.find('{"type"')
-        if i >= 0:
-            try:
-                out.append(json.JSONDecoder().raw_decode(line, i)[0])
-            except ValueError:
-                pass
-    return out
+    """libtest's events, as the Rust row reads them: rust-test.sh's untangle() and its jq program's
+    events (split("\\n"), fromjson, objects), run here on the runner's output."""
+    return json.loads(rust_row(text, f"{EVENTS} | tojson"))
+
+
+def rust_record(text):
+    """(planned, reported, suite end) as rust-test.sh's check_libtest reads a log: it calls a log
+    incomplete unless reported is planned and the suite end is not "none"."""
+    planned, reported, ended, _ = rust_row(text, CHECK_LIBTEST).rstrip("\n").split("\t")
+    return int(planned), int(reported), ended
+
+
+def _sc():
+    """sc.py, the reader of the sami-checks rows that run a binary under the runner (set.sh,
+    gvisor-run.sh), loaded from that file as it is. sc.py imports tomllib, which its parse_libtest
+    never calls: where this Python has none, a module with nothing in it stands in while sc.py
+    loads, so that a call into it would fail, not pass, and is taken away again (config-reader
+    reads whether this Python has tomllib)."""
+    stand_in = False
+    try:
+        import tomllib  # noqa: F401
+    except ImportError:
+        sys.modules["tomllib"] = types.ModuleType("tomllib")
+        stand_in = True
+    try:
+        spec = importlib.util.spec_from_file_location("sc", os.path.join(here, "..", "..", "sami-checks", "sc.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        if stand_in:
+            del sys.modules["tomllib"]
+    return mod
+
+
+def sc_reads(text, code):
+    """sc.py's verdict on a record and the binary's exit code, as those rows read it: its
+    parse_libtest, which every version of sc.py has (status, passed, failed, failures)."""
+    with tempfile.TemporaryDirectory() as d:
+        log = os.path.join(d, "test.log")
+        with open(log, "wb") as f:
+            f.write(text.encode("utf-8", "surrogateescape"))
+        return _sc().parse_libtest(log, str(code), 0, "rust_test", "selftest", "libtest-bound-selftest")
 
 
 def results(evs):
@@ -78,11 +670,14 @@ def env_for(spec, log, env_extra=None):
     return dict(env, FAKE_SPEC=spec, FAKE_LOG=log, **(env_extra or {}))
 
 
-def run(td, tests, args, cfg="nextest.toml", runner_on=True, extra=None, timeout=40, env_extra=None, stdin_closed=False):
+def run(td, tests, args, cfg="nextest.toml", runner_on=True, extra=None, timeout=40, env_extra=None, stdin_closed=False,
+        wrap=None):
+    """The fake under the runner (or under WRAP, the runner's place taken by a command that runs it)."""
     spec, log = write_spec(td, tests, extra)
     cmd = [fake, *args]
     if runner_on:
-        cmd = [sys.executable, runner, "--nextest-config", os.path.join(td, cfg), "--package", "pkg", "--", *cmd]
+        cmd = [sys.executable, *(wrap or [runner]), "--nextest-config", os.path.join(td, cfg), "--package", "pkg",
+               "--", *cmd]
     t0 = time.monotonic()
     try:
         p = subprocess.run(cmd, env=env_for(spec, log, env_extra), capture_output=True, timeout=timeout,
@@ -120,8 +715,24 @@ def pid_of(path, what):
     return None
 
 
+def odd_of(path):
+    """(pid, comm in hex or "-") of the process the fake named ODD, from the "odd" line of its pids
+    file, written once that process lived; None if there is none."""
+    try:
+        for line in open(path):
+            f = line.split()
+            if len(f) == 3 and f[0] == "odd" and f[1].isdigit():
+                return int(f[1]), f[2]
+    except OSError:
+        pass
+    return None
+
+
 def gone(pid):
-    """Whether pid names no live process: none, or a zombie its new parent has not reaped yet."""
+    """Whether pid names no live process: none, or a zombie its new parent has not reaped yet, as
+    /proc shows it, or ps where there is no /proc (macOS). A reading that fails is not gone: as in
+    the hook's process(), a ps that exits nonzero or prints no state is a failed reading, whatever
+    it printed, and is gone only where kill(pid, 0) then finds no pid either."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -129,12 +740,29 @@ def gone(pid):
     except PermissionError:
         return False
     try:
-        with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] == "Z"
+        # Bytes: a process's name (comm) is any bytes, a ")" or no UTF-8 among them.
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            return f.read().rsplit(b")", 1)[1].split()[0] == b"Z"
     except FileNotFoundError:
-        return os.path.isdir("/proc")
+        if os.path.isdir("/proc"):
+            return True
     except OSError:
         return False
+    try:
+        p = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    state = p.stdout.strip()
+    if p.returncode == 0 and state:
+        return state[:1] == "Z"
+    try:
+        os.kill(pid, 0)  # ps failed: gone only if the pid is gone now too
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def wait_gone(pids, secs=3.0):
@@ -144,6 +772,56 @@ def wait_gone(pids, secs=3.0):
             return False
         time.sleep(0.05)
     return True
+
+
+def host_marks(path):
+    """The hooked runner's marks (HOOK_HOST_FILE): [(kind, event, time)] of the runner process, the one
+    that wrote "runner boot" (the guard, forked from it, may write marks of its own)."""
+    try:
+        rows = [line.split() for line in open(path)]
+    except OSError:
+        return []
+    rows = [r for r in rows if len(r) == 4]
+    boot = [r[0] for r in rows if r[1:3] == ["runner", "boot"]]
+    return [(r[1], r[2], float(r[3])) for r in rows if boot and r[0] == boot[0]]
+
+
+def mark_time(marks, kind, event, last=False):
+    times = [t for k, e, t in marks if (k, e) == (kind, event)]
+    return (times[-1] if last else times[0]) if times else None
+
+
+def table_reads(marks, since, until):
+    """How many reads of the process table the runner began between since and until (None when either
+    is unknown)."""
+    if since is None or until is None:
+        return None
+    return sum(1 for k, e, t in marks if (k, e) == ("table", "start") and since <= t <= until)
+
+
+HOST_STEPS = ("list", "table", "binary")
+
+
+def own_time(marks, since, until, steps=HOST_STEPS):
+    """The runner's own time from since to until: that span less the time it spent in its host
+    steps (each run of the binary's --list, each read of the process table, the binary's start until
+    its first bytes; with "wait" in steps, also its waits for the binary's output), where the host's
+    scheduling, not the runner, sets how long they take. A step still open at until counts to
+    until."""
+    spans, opened = [], {}
+    for kind, event, t in marks:
+        if kind in steps:
+            if event == "start":
+                opened[kind] = t
+            elif kind in opened:
+                spans.append((opened.pop(kind), t))
+    spans += [(t, until) for t in opened.values()]
+    covered, reach = 0.0, since
+    for a, b in sorted((max(a, since), min(b, until)) for a, b in spans):
+        if b > max(a, reach):
+            covered += b - max(a, reach)
+            reach = b
+    return (until - since) - covered
 
 
 def has_line(path, text):
@@ -190,11 +868,27 @@ def main():
         good += bool(cond)
         print(f"{'ok  ' if cond else 'FAIL'} {name}: {detail}")
 
+    stops = []  # (case, its record's events): every run the runner stopped, for runner-writes-only-failures
     with tempfile.TemporaryDirectory() as td:
         for name, d, s4 in (("nextest.toml", 2, 6), ("short.toml", 2, 2), ("long.toml", 60, 60)):
             with open(os.path.join(td, name), "w") as f:
                 f.write(config(d, s4))
         base = {f"m::t{i}": "pass" for i in range(8)}
+        hooked = [os.path.join(td, "hooked-runner.py"), runner]
+        with open(hooked[0], "w") as f:
+            f.write(HOOKED_RUNNER)
+
+        def mine(evs, name):
+            """The record's events for name that the runner wrote: each carries its name."""
+            return [e for e in evs if e.get("name") == name and "libtest-bound" in str(e.get("stdout", ""))]
+
+        def by_budget(evs, name):
+            why = [e.get("stdout", "") for e in evs if e.get("name") == name and e.get("event") == "failed"]
+            return bool(why) and why[0].startswith("libtest-bound:") and "run budget of 5 s" in why[0]
+
+        def by_silence(evs, name):
+            why = [e.get("stdout", "") for e in evs if e.get("name") == name and e.get("event") == "failed"]
+            return bool(why) and why[0].startswith("libtest-bound:") and "had reported no test for" in why[0]
 
         # No stall: the binary's own run, byte for byte but its timings (one thread: a fixed order).
         t = {**base, "m::bad": "fail"}
@@ -211,22 +905,60 @@ def main():
         code1, out1, _, _, _ = run(td, base, [*JSON, "--logfile", os.path.join(td, "own.log")])
         warn = "warning: `--logfile` is deprecated"
         case("logfile-warning", code == code1 == 0 and warn not in out and out1.startswith(warn)
-             and out1[len(warn):].startswith('{"type": "suite"'),
+             and out1[len(warn):].startswith('{ "type": "suite"'),
              f"exit {code} and {code1}, runner's option: warning {warn in out}; caller's: warning first "
              f"{out1.startswith(warn)}")
 
-        # Plant 1: a hung test is killed and named in libtest's record, at its bound.
+        # Plant 1: a hung test is killed and named in libtest's record, at its bound: the record says
+        # its silence bound (2 s in nextest.toml) fired, and it fired when libtest had reported
+        # nothing for 2 s on the runner's clock, which here steps 0.25 s at each reading. The
+        # decision's own reading is one step past the silence that made it. The stop itself, from
+        # that decision until the binary is gone, must take the runner less than 10 s of its own time,
+        # and the whole run, from the runner loaded until its main() returns, less than 15 s of it: its
+        # own time is the time not spent in its host steps (own_time(): the --list runs, the process
+        # table's reads, the binary's start, and before the decision its waits for the binary's output,
+        # which the binary's pace sets), which a loaded machine stretches and the runner does not
+        # decide. Both read the runner process's own clock, which the stepped clock does not change.
+        # What the runner does decide is counted: the stop reads the process table at most 4 times
+        # (stop()'s cap; a read takes about 1 s on a machine of 24,000 processes), and each wait for
+        # the binary's output before the decision asks for at most 1 s. The time inside a table read
+        # is bounded on the wall clock in stop-wall-time, with a table that the case controls.
         t = {**base, "m::stuck": "hang", **{f"m::z{i}": "pass" for i in range(3)}}
-        code, out, err, secs, argv = run(td, t, [*JSON, "--test-threads", "2"])
+        quiet_file, host_file = os.path.join(td, "hang-quiet"), os.path.join(td, "hang-host")
+        code, out, err, secs, argv = run(td, t, [*JSON, "--test-threads", "2"], wrap=hooked,
+                                         env_extra={"HOOK_CLOCK_STEP": "0.25", "HOOK_QUIET_FILE": quiet_file,
+                                                    "HOOK_HOST_FILE": host_file})
         evs = events(out)
+        stops.append(("hang-named", evs))
         res, ends = results(evs), suite_ends(evs)
         named = [e for e in evs if e.get("name") == "m::stuck" and e.get("event") == "failed"]
         start = [e for e in evs if e.get("type") == "suite" and e.get("event") == "started"]
         add_up = bool(ends and start) and (ends[-1]["passed"] + ends[-1]["failed"] + ends[-1]["ignored"]
                                            + ends[-1].get("not_run", 0) == start[0]["test_count"])
-        case("hang-named", code == 101 and res.get("m::stuck") == ["failed"] and named
-             and "libtest-bound:" in named[0].get("stdout", "") and len(ends) == 1 and add_up and secs < 15,
-             f"exit {code}, m::stuck {res.get('m::stuck')}, suite ends {len(ends)}, counts add up {add_up}, {secs:.1f} s")
+        why = named[0].get("stdout", "") if named else ""
+        bound_fired = (why.startswith("libtest-bound:") and "had reported no test for" in why
+                       and "(this one's is 2 s," in why)
+        try:
+            quiet = float(open(quiet_file).read())
+        except (OSError, ValueError):
+            quiet = None
+        marks = host_marks(host_file)
+        boot, decide = mark_time(marks, "runner", "boot"), mark_time(marks, "runner", "decide", last=True)
+        gone, end = mark_time(marks, "runner", "gone"), mark_time(marks, "runner", "end")
+        stopping = own_time(marks, decide, gone) if decide is not None and gone is not None else None
+        whole = (own_time(marks, boot, decide, HOST_STEPS + ("wait",)) + own_time(marks, decide, end)
+                 if boot is not None and decide is not None and end is not None else None)
+        reads = table_reads(marks, decide, gone)
+        asked = [float(e) for k, e, at in marks if k == "waitfor" and decide is not None and at < decide]
+        at_bound = quiet is not None and 2.25 - 1e-6 <= quiet < 2.6
+        case("hang-named", code == 101 and res.get("m::stuck") == ["failed"] and bound_fired and len(ends) == 1
+             and add_up and at_bound and stopping is not None and stopping < 10 and whole is not None and whole < 15
+             and reads is not None and reads <= 4 and bool(asked) and max(asked) <= 1.0,
+             f"exit {code}, m::stuck {res.get('m::stuck')}, silence bound fired {bound_fired}, silence at the "
+             f"decision's reading {quiet} s (at least 2.25 and below 2.6 when it fires at 2 s), decision to binary "
+             f"gone {stopping} s of the runner's own time (below 10) with {reads} table reads (at most 4), suite "
+             f"ends {len(ends)}, counts add up {add_up}, the whole run {whole} s of its own time (below 15; "
+             f"{secs:.1f} s in all), waits before the decision ask at most {max(asked) if asked else None} s (1)")
 
         # Plant 2: a binary that dies of SIGSEGV is reported as that: its status, nothing added.
         code, out, err, _, _ = run(td, base, [*JSON], extra={"segv_after": 3})
@@ -238,7 +970,9 @@ def main():
         # stalls three threads; the fourth reports the other tests before the stall.
         t = {"m::a_hold": "lockhang", "m::b_wait": "lock", "m::c_wait": "lock", **base}
         code, out, err, _, argv = run(td, t, [*JSON, "--test-threads", "4"])
-        res = results(events(out))
+        evs = events(out)
+        stops.append(("once-each", evs))
+        res = results(evs)
         runs = [a for a in argv if "--list" not in a]
         twice = [n for n, v in res.items() if len(v) != 1]
         case("once-each", code == 101 and not twice and len(runs) == 1
@@ -261,15 +995,21 @@ def main():
         case("other-package", code == 101 and results(events(out)).get("m::slow3") == ["failed"], f"exit {code}")
 
         # A result event cut by a child's bytes on stdout: the logfile still has the result, so the
-        # stall names only the test that hangs, and the record gets the cut result's event, once, so
-        # that the suite end adds up (1 passed, 1 failed, 8 not run, of 10).
+        # stall names only the test that hangs. The runner writes no result libtest reported, so the
+        # cut result stays out of the record: no event of the runner's for it, and it is not named.
+        # The 8 tests after the hung one are not_run, and the suite end counts one failure: its counts
+        # fall one short of the suite's 10 tests (the cut result), and the Rust row reads the record
+        # as incomplete.
         code, out, err, secs, _ = run(td, {**base, "m::a_cut": "split", "m::stuck": "hang"}, [*JSON, "--test-threads", "1"])
         evs = events(out)
-        res, (add_up, not_run) = results(evs), adds_up(evs)
+        stops.append(("cut-event", evs))
+        res, ends = results(evs), suite_ends(evs)
         failed = sorted(n for n, v in res.items() if "failed" in v)
-        case("cut-event", code == 101 and failed == ["m::stuck"] and res.get("m::a_cut") == ["ok"] and add_up
-             and not_run == 8,
-             f"exit {code}, failed {failed}, m::a_cut {res.get('m::a_cut')}, counts add up {add_up}, not_run {not_run}")
+        counts = [(e["passed"], e["failed"], e["ignored"], e.get("not_run")) for e in ends]
+        case("cut-event", code == 101 and failed == ["m::stuck"] and "m::a_cut" not in res and not mine(evs, "m::a_cut")
+             and counts == [(0, 1, 0, 8)],
+             f"exit {code}, failed {failed}, m::a_cut {res.get('m::a_cut')} (the runner's events for it "
+             f"{len(mine(evs, 'm::a_cut'))}), suite ends' (passed, failed, ignored, not_run) {counts} of 10 tests")
 
         # Bazel's timeout for the target (TEST_TIMEOUT) at or below a selected test's bound: the
         # runner could never fail that test at its bound, so it refuses before the binary runs.
@@ -289,35 +1029,51 @@ def main():
              and cj not in (0, 101, "timeout") and "m::slow4 (6 s)" in ej,
              f"not run: exit {ci}, m::slow4 {results(events(oi)).get('m::slow4')}; with --ignored: exit {cj}")
 
-        # The run budget (LIBTEST_BOUND_RUN_BUDGET, from a target's BUILD.bazel env). Eight tests of
-        # 0.4 s on one thread: each reports long before its 60 s bound, so only the budget can stop
-        # them. Past a 1 s budget the run fails at the budget, long before its own 3.2 s: tests that
-        # had not started are not_run, the target is named on stderr and in the test it was running
-        # (when one was), and the counts add up. Three tests of 0.2 s under a 3 s budget, and with no
-        # budget, are the binary's own run, byte for byte but its timings.
-        t = {f"m::s{i}": "slow:0.4" for i in range(8)}
+        # The run budget (LIBTEST_BOUND_RUN_BUDGET, from a target's BUILD.bazel env), on the runner's
+        # clock as the case sets it: it stands still until the case's marker, so that no case depends
+        # on how fast this host starts or runs the binary. m::s0 and m::s1 pass, and m::s2 never ends,
+        # long before its 60 s bound, so only the budget can stop it: the clock jumps past the 5 s
+        # budget once m::s2 runs. The run then fails at the budget: m::s2 is named failed by it, the 5
+        # tests after it are not_run, the target is named on stderr, and the counts add up. Three
+        # tests of 0.2 s under a 3 s budget, the clock stepped to 2.5 s once the runner has taken the
+        # run's start (t0, a hook there: a marker the binary writes can come before it), and with no
+        # budget, are the binary's own run, byte for byte but its timings: a budget that fired early
+        # would show. The control, a 2 s budget on the same clock, must fire: the step is seen.
+        pf = os.path.join(td, "pids-budget")
+        t = {f"m::s{i}": "hang" if i == 2 else "pass" for i in range(8)}
         one = [*JSON, "--test-threads", "1"]
         target = "//crates/pkg:pkg_test"
-        cb, ob, eb, sb, _ = run(td, t, one, cfg="long.toml",
-                                env_extra={"LIBTEST_BOUND_RUN_BUDGET": "1", "TEST_TARGET": target})
+        cb, ob, eb, sb, _ = run(td, t, one, cfg="long.toml", extra={"pids_file": pf}, wrap=hooked,
+                                env_extra={"LIBTEST_BOUND_RUN_BUDGET": "5", "TEST_TARGET": target,
+                                           "HOOK_CLOCK_FILE": pf, "HOOK_CLOCK_TEXT": "running m::s2"})
         evs = events(ob)
-        add_up, not_run = adds_up(evs)
+        stops.append(("run-budget-crossed", evs))
+        res, (add_up, not_run) = results(evs), adds_up(evs)
         why = [e.get("stdout", "") for e in evs if e.get("type") == "test" and e.get("event") == "failed"]
-        named = all(w.startswith("libtest-bound:") and "past its run budget of 1 s" in w and target in w for w in why)
-        case("run-budget-crossed", cb == 101 and len(why) <= 1 and named and f"{target} ran" in eb
-             and "past its run budget of 1 s" in eb and add_up and (not_run or 0) >= 1,
-             f"exit {cb}, failed {len(why)} named {named}, counts add up {add_up}, not_run {not_run}, {sb:.1f} s, "
-             f"stderr {eb.strip()[:120]!r}")
+        named = all(w.startswith("libtest-bound:") and "past its run budget of 5 s" in w and target in w for w in why)
+        case("run-budget-crossed", cb == 101 and res.get("m::s2") == ["failed"] and len(why) == 1 and named
+             and res.get("m::s0") == res.get("m::s1") == ["ok"] and f"{target} ran" in eb
+             and "past its run budget of 5 s" in eb and add_up and not_run == 5,
+             f"exit {cb}, failed {len(why)} named {named}, m::s2 {res.get('m::s2')}, counts add up {add_up}, "
+             f"not_run {not_run}, {sb:.1f} s, stderr {eb.strip()[:120]!r}")
+        clean_up([pid_of(pf, "binary")])
 
         def bare(text):
             return re.sub(r'"exec_time": [0-9.]+', "", text)
 
         t = {f"m::s{i}": "slow:0.2" for i in range(3)}
+        pf = os.path.join(td, "pids-budget-under")
         alone_code, alone_out, _, _, _ = run(td, t, one, runner_on=False)
-        cu, ou, eu, _, _ = run(td, t, one, cfg="long.toml", env_extra={"LIBTEST_BOUND_RUN_BUDGET": "3", "TEST_TARGET": target})
+        under = {"TEST_TARGET": target, "HOOK_CLOCK_T0": "1", "HOOK_CLOCK_JUMP": "2.5"}
+        cu, ou, eu, _, _ = run(td, t, one, cfg="long.toml", extra={"pids_file": pf}, wrap=hooked,
+                               env_extra={**under, "LIBTEST_BOUND_RUN_BUDGET": "3"})
+        cc, _, ec, _, _ = run(td, t, one, cfg="long.toml", extra={"pids_file": pf}, wrap=hooked,
+                              env_extra={**under, "LIBTEST_BOUND_RUN_BUDGET": "2"})
         same_u = bare(ou) == bare(alone_out)
-        case("run-budget-under", cu == alone_code == 0 and same_u and eu == "",
-             f"exit {cu} (alone {alone_code}), same bytes {same_u}, stderr {eu.strip()[:80]!r}")
+        case("run-budget-under", cu == alone_code == 0 and same_u and eu == "" and cc == 101
+             and "past its run budget of 2 s" in ec,
+             f"exit {cu} (alone {alone_code}), same bytes {same_u}, stderr {eu.strip()[:80]!r}; control (2 s budget): "
+             f"exit {cc}, stderr {ec.strip()[:80]!r}")
         cn, on, en, _, _ = run(td, t, one, cfg="long.toml", env_extra={"TEST_TARGET": target})
         same_n = bare(on) == bare(alone_out)
         case("run-budget-unset", cn == 0 and same_n and en == "", f"exit {cn}, same bytes {same_n}, stderr {en.strip()[:80]!r}")
@@ -336,46 +1092,117 @@ def main():
 
         # SIGTERM, the caller's bound for the whole run (Bazel's test timeout): the binary is stopped,
         # the record names the test it was running as stopped from outside, not by its bound, and
-        # the tests that had not started are not_run.
-        pf = os.path.join(td, "pids-term")
-        spec, log = write_spec(td, {"m::a_run": "hang", **base}, {"pids_file": pf})
-        p = subprocess.Popen([sys.executable, runner, "--nextest-config", os.path.join(td, "long.toml"), "--package",
-                              "pkg", "--", fake, *JSON, "--test-threads", "1"], env=env_for(spec, log),
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
-        binary, code, out, secs, stopped = None, "not run", b"", 0.0, False
-        try:
-            # The fake's test thread writes "running" after libtest's started event is on stdout.
-            for _ in range(200):
-                if has_line(pf, "running m::a_run"):
-                    break
-                time.sleep(0.05)
-            binary = pid_of(pf, "binary")
-            t0 = time.monotonic()
-            p.send_signal(signal.SIGTERM)
+        # the tests that had not started are not_run. Bazel kills the runner 15 s after SIGTERM
+        # (--local_termination_grace_seconds), so from SIGTERM to its end the runner must take less
+        # than 10 s of its own time: the time not spent reading the process table, the one host step
+        # its stop takes (own_time()); and it reads the table at most 4 times, stop()'s cap. The time
+        # inside those reads is bounded on the wall clock in stop-wall-time. No test binary runs
+        # then: the binary's whole list, for the suite end's filtered_out (m::t7 is skipped here: 1),
+        # was taken before the binary started, so the fake's log of its runs is the same at the end as
+        # at SIGTERM. The case reads as it goes and gives up once the runner has spent 20 s of its own
+        # time, or 120 s in all from SIGTERM, its wait for the exit included (a host step that never
+        # ends). The binary never ends by itself, so a runner that ends has stopped it.
+        def sigterm_run(name, env_more=None):
+            pf, host_file = os.path.join(td, f"{name}-pids"), os.path.join(td, f"{name}-host")
+            spec, log = write_spec(td, {"m::a_run": "hang", **base}, {"pids_file": pf})
+            p = subprocess.Popen([sys.executable, *hooked, "--nextest-config", os.path.join(td, "long.toml"),
+                                  "--package", "pkg", "--", fake, *JSON, "--test-threads", "1", "--skip", "m::t7"],
+                                 env=env_for(spec, log, {"HOOK_HOST_FILE": host_file, **(env_more or {})}),
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            got = {"binary": None, "code": "not run", "out": b"", "own": None, "wall": None, "reads": None,
+                   "stopped": False, "runs_at_term": "", "runs_at_end": "-"}
             try:
-                out, _ = p.communicate(timeout=20)
-                code = p.returncode
-            except subprocess.TimeoutExpired:
-                p.kill()
-                clean_up([binary])
+                # The fake's test thread writes "running" after libtest's started event is on stdout.
+                for _ in range(200):
+                    if has_line(pf, "running m::a_run"):
+                        break
+                    time.sleep(0.05)
+                got["binary"] = pid_of(pf, "binary")
+                got["runs_at_term"] = open(log).read() if os.path.exists(log) else ""
+                t0 = time.monotonic()
+                p.send_signal(signal.SIGTERM)
+                fd, chunks, ended = p.stdout.fileno(), [], False
+                while True:
+                    now = time.monotonic()
+                    if own_time(host_marks(host_file), t0, now) > 20 or now - t0 > 120:
+                        break
+                    if select.select([fd], [], [], 1.0)[0]:
+                        data = os.read(fd, 65536)
+                        if not data:
+                            ended = True
+                            break
+                        chunks.append(data)
+                got["out"] = b"".join(chunks)
+                left = max(0.1, min(20.0, 120 - (time.monotonic() - t0)))
                 try:
-                    out, _ = p.communicate(timeout=10)
+                    got["code"] = p.wait(timeout=left) if ended else "past 20 s of its own time or 120 s in all"
                 except subprocess.TimeoutExpired:
-                    out = b""
-                code = "timeout"
-            secs = time.monotonic() - t0
-            stopped = bool(binary) and wait_gone([binary])
-        finally:
-            if p.poll() is None:
-                p.kill()
-            clean_up([binary or pid_of(pf, "binary")])
-        evs = events(out.decode())
-        res, (add_up, not_run) = results(evs), adds_up(evs)
-        named = [e.get("stdout", "") for e in evs if e.get("name") == "m::a_run" and e.get("event") == "failed"]
-        case("outer-stop", code == 143 and res.get("m::a_run") == ["failed"] and named[0].startswith("libtest-bound:")
-             and "SIGTERM" in named[0] and add_up and not_run == 8 and stopped and secs < 10,
-             f"exit {code}, m::a_run {res.get('m::a_run')}, counts add up {add_up}, not_run {not_run}, "
-             f"binary stopped {stopped}, {secs:.1f} s")
+                    got["code"] = f"no exit {left:.0f} s after its output ended"
+                marks = host_marks(host_file)
+                end = mark_time(marks, "runner", "end")
+                if end is not None:
+                    got["own"], got["wall"] = own_time(marks, t0, end), end - t0
+                    got["reads"] = table_reads(marks, t0, end)
+                got["runs_at_end"] = open(log).read() if os.path.exists(log) else ""
+                got["stopped"] = bool(got["binary"]) and wait_gone([got["binary"]])
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                clean_up([got["binary"] or pid_of(pf, "binary")])
+            evs = events(got["out"].decode(errors="replace"))
+            stops.append((name, evs))
+            res, (add_up, not_run), ends = results(evs), adds_up(evs), suite_ends(evs)
+            named = [e.get("stdout", "") for e in evs if e.get("name") == "m::a_run" and e.get("event") == "failed"]
+            filtered = [e.get("filtered_out") for e in ends]
+            got["record"] = (got["code"] == 143 and res.get("m::a_run") == ["failed"] and bool(named)
+                             and named[0].startswith("libtest-bound:") and "SIGTERM" in named[0] and add_up
+                             and not_run == 7 and filtered == [1] and got["stopped"])
+            got["detail"] = (f"exit {got['code']}, m::a_run {res.get('m::a_run')}, counts add up {add_up}, not_run "
+                             f"{not_run}, filtered_out {filtered}, binary stopped {got['stopped']}")
+            return got
+
+        g = sigterm_run("outer-stop")
+        runs_after = g["runs_at_end"].count("\n") - g["runs_at_term"].count("\n")
+        case("outer-stop", g["record"] and g["own"] is not None and g["own"] < 10 and g["reads"] is not None
+             and g["reads"] <= 4 and g["runs_at_end"] == g["runs_at_term"],
+             f"{g['detail']}, {g['own']} s of the runner's own time after SIGTERM (below 10) with {g['reads']} "
+             f"table reads (at most 4), binary runs after SIGTERM {runs_after}")
+
+        # The stop's whole time on the wall clock, with a process table the case controls: the
+        # runner's own tree (HOOK_CONTROLLED_TABLE), so a read of it takes milliseconds on any machine
+        # while the runner's code reads it as ever. Time spent inside a read (a delay in the runner's
+        # own scan) then shows. From SIGTERM to the runner's end, and from a silence stop's decision to
+        # the runner's end, each less than 10 s on the wall clock, the bound since 9ae88b95.
+        controlled = os.path.join(td, "wall-controlled")
+        g = sigterm_run("wall-sigterm", {"HOOK_CONTROLLED_TABLE": controlled})
+        sizes = [int(x) for x in open(controlled).read().split()] if os.path.exists(controlled) else []
+        host_file = os.path.join(td, "wall-silence-host")
+        code, out, err, secs, _ = run(td, {"m::stuck": "hang", "m::ok": "pass"}, [*JSON, "--test-threads", "2"],
+                                      wrap=hooked, env_extra={"HOOK_HOST_FILE": host_file,
+                                                              "HOOK_CONTROLLED_TABLE": controlled})
+        evs = events(out)
+        stops.append(("wall-silence", evs))
+        marks = host_marks(host_file)
+        decide, end = mark_time(marks, "runner", "decide", last=True), mark_time(marks, "runner", "end")
+        silence_wall = end - decide if decide is not None and end is not None else None
+        silence_ok = code == 101 and results(evs).get("m::stuck") == ["failed"] and by_silence(evs, "m::stuck")
+        sizes_all = [int(x) for x in open(controlled).read().split()] if os.path.exists(controlled) else []
+        # Where /proc can be listed, the controlled table must see the runner's tree (the runner, the
+        # guard and the binary at least): a kernel without /proc/<pid>/task/<tid>/children would give
+        # the runner alone. Where it cannot (macOS), the runner reads its table from ps, uncontrolled,
+        # and no listing is controlled; the wall-clock bounds hold the same.
+        has_proc = os.path.isdir("/proc/self")
+        if has_proc:
+            table_ok = bool(sizes) and len(sizes_all) > len(sizes) and 3 <= max(sizes_all) < 50
+            table = (f"controlled table read {len(sizes_all)} times, at most "
+                     f"{max(sizes_all) if sizes_all else None} pids (at least 3, below 50)")
+        else:
+            table_ok, table = not sizes_all, f"no /proc: the table is ps's (controlled listings {len(sizes_all)}, 0)"
+        case("stop-wall-time", g["record"] and g["wall"] is not None and g["wall"] < 10 and silence_ok
+             and silence_wall is not None and silence_wall < 10 and table_ok,
+             f"SIGTERM: {g['detail']}, {g['wall']} s on the wall clock to the runner's end (below 10); silence "
+             f"stop: exit {code}, m::stuck by its bound {silence_ok}, {silence_wall} s on the wall clock from the "
+             f"decision to the runner's end (below 10); {table}")
 
         # The binary's descendants are stopped with it: a child in a session and group of its own
         # (the binary's descendant, found in the process table), and a grandchild whose parent had
@@ -387,6 +1214,586 @@ def main():
         stopped = all(pids.values()) and wait_gone(list(pids.values()))
         left = clean_up(list(pids.values()))
         case("descendants-stopped", code == 101 and stopped, f"exit {code}, pids {pids}, left running {left}")
+
+        # A process named with a space, a ")" and a byte that is no UTF-8 (omp-builtins'
+        # proc_snapshot tests start `p\377q`), in the binary's process group, as /proc/PID/stat
+        # holds it: the runner reads the process table at the bound all the same, fails the hung
+        # test by name, saying its silence bound (2 s in nextest.toml) fired, and stops that process
+        # with the binary. No clock of the whole call is asserted (a loaded machine is slow to start
+        # and list); run()'s timeout stops a runner that never ends. "Stopped" checks something only
+        # if the process lived until the stop, and the runner stopped it: the hooked runner reads,
+        # as stop() begins, that the process the fake noted lives with the comm the fake noted;
+        # records each signal the runner's stop() sent to that pid or its process group, whether
+        # the call succeeded and the process's state just before it; and, once stop() returns,
+        # reads that it is gone and that it died of a signal such a call sent, by its exit status
+        # (HOOK_WATCH_FILE). A call counts only where the process was alive, no zombie, just before
+        # it, and a process already dead before the first call aimed at it fails the case: someone
+        # else ended it. A stop that sent it no signal, or only calls that failed or a signal it did
+        # not die of, fails the case, whatever else ended it. Only where no subreaper reads the
+        # status (not Linux) and the fake did not note it (it ended first, or its Python, macOS's
+        # before 3.13, has no os.waitid) is a call that counts, with SIGKILL, the signal the runner
+        # sends, the evidence; the case then says the status was unread. An outside SIGKILL sent
+        # from a few milliseconds before the hook's reading of the state until the runner's own
+        # call reads as the runner's kill (the commit body says why that stays).
+        # On Linux, where prctl refuses the subreaper and no status was read, the
+        # case fails and says so, without judging the stop. Its name must be ODD where /proc is
+        # read, else (macOS's ps) that of the link or of sleep.
+        pf, wf = os.path.join(td, "pids-odd"), os.path.join(td, "watch-odd")
+        code, out, err, secs, _ = run(td, {**base, "m::odd": "namehang"}, [*JSON, "--test-threads", "1"],
+                                      extra={"pids_file": pf}, wrap=hooked,
+                                      env_extra={"HOOK_WATCH_PIDS": pf, "HOOK_WATCH_FILE": wf})
+        evs = events(out)
+        stops.append(("odd-process-name", evs))
+        res, (add_up, _) = results(evs), adds_up(evs)
+        named = [e.get("stdout", "") for e in evs if e.get("name") == "m::odd" and e.get("event") == "failed"]
+        why = named[0] if named else ""
+        bound_fired = (why.startswith("libtest-bound:") and "had reported no test for" in why
+                       and "(this one's is 2 s," in why)
+        odd, binary = odd_of(pf), pid_of(pf, "binary")
+        named_odd = bool(odd) and (odd[1] == ODD.hex() if os.path.isdir("/proc")
+                                   else odd[1] in (ODD.hex(), b"p) q".hex(), b"sleep".hex()))
+        try:
+            watched = open(wf).read().splitlines()
+        except OSError:
+            watched = []
+        killed = ("killed",) if sys.platform.startswith("linux") else ("killed", "killed-unread")
+        at_stop = bool(odd) and any(watched == [f"alive {odd[0]} {odd[1]}", f"{k} {odd[0]}", f"gone {odd[0]}"]
+                                    for k in killed)
+        stopped = bool(odd and binary) and wait_gone([binary, odd[0]])
+        left = clean_up([binary, odd[0] if odd else None])
+        unjudged = next((w.split(" ", 2)[2] for w in watched if w.startswith("unjudged ")), None)
+        unread = (("the macOS limit: no subreaper, and the fake's Python has no os.waitid (macOS before Python 3.13), "
+                   "so no status is read at all" if odd and has_line(pf, f"odd-status-unread {odd[0]} no-os.waitid")
+                   else "the macOS limit: no subreaper, and the fake ended before it noted the status")
+                  if any(w.startswith("killed-unread ") for w in watched) else None)
+        note = (f"not judged: {unjudged}; " if unjudged else "") + (f"status unread ({unread}); " if unread else "")
+        case("odd-process-name", code == 101 and res.get("m::odd") == ["failed"] and bound_fired and add_up
+             and named_odd and at_stop and stopped,
+             f"{note}exit {code}, m::odd {res.get('m::odd')}, silence bound fired {bound_fired}, counts add up "
+             f"{add_up}, comm {odd[1] if odd else None}, at the stop {watched}, stopped {stopped}, left running "
+             f"{left}, {secs:.1f} s, stderr {err.strip()[-100:]!r}")
+
+        # A result libtest writes after the runner decided to stop the binary, here while stop() reads
+        # the process table, changes nothing: the test reads failed by its silence bound, once, and
+        # nothing libtest writes after the decision (that result, the tests after it, its own suite
+        # end) is in the record; the 8 tests after it are not_run. The test passes only once stop()
+        # has begun its read, and that read waits until the result is written.
+        entered, wrote = os.path.join(td, "late-entered"), os.path.join(td, "late-wrote")
+        code, out, err, secs, _ = run(td, {**base, "m::late": "until"}, [*JSON, "--test-threads", "1"],
+                                      extra={"until": entered, "wrote": wrote}, wrap=hooked,
+                                      env_extra={"HOOK_TABLE_ENTERED": entered, "HOOK_TABLE_WAIT": wrote})
+        evs = events(out)
+        stops.append(("late-result-stays-failed", evs))
+        res, (add_up, not_run) = results(evs), adds_up(evs)
+        named = [e.get("stdout", "") for e in evs if e.get("name") == "m::late" and e.get("event") == "failed"]
+        bound_fired = bool(named) and named[0].startswith("libtest-bound:") and "had reported no test for" in named[0]
+        late = os.path.exists(wrote)
+        case("late-result-stays-failed", code == 101 and late and res.get("m::late") == ["failed"] and bound_fired
+             and add_up and not_run == 8,
+             f"exit {code}, result written during stop() {late}, m::late {res.get('m::late')}, bound fired "
+             f"{bound_fired}, counts add up {add_up}, not_run {not_run}, {secs:.1f} s, stderr {err.strip()[-100:]!r}")
+
+        # A child's text with no newline yet when the runner decides, and after it on the same line a
+        # result libtest writes after the decision (while stop() reads the table): the child's text
+        # passes through and its line is ended, the late result is not in the record, and the test
+        # reads failed by its silence bound, once.
+        entered, wrote = os.path.join(td, "prompt-entered"), os.path.join(td, "prompt-wrote")
+        code, out, err, secs, _ = run(td, {**base, "m::late": "promptuntil"}, [*JSON, "--test-threads", "1"],
+                                      extra={"until": entered, "wrote": wrote}, wrap=hooked,
+                                      env_extra={"HOOK_TABLE_ENTERED": entered, "HOOK_TABLE_WAIT": wrote})
+        evs = events(out)
+        stops.append(("late-event-after-plain-text", evs))
+        res, (add_up, not_run) = results(evs), adds_up(evs)
+        named = [e.get("stdout", "") for e in evs if e.get("name") == "m::late" and e.get("event") == "failed"]
+        bound_fired = bool(named) and named[0].startswith("libtest-bound:") and "had reported no test for" in named[0]
+        prompt = "a child's prompt: \n" in out
+        case("late-event-after-plain-text", code == 101 and os.path.exists(wrote) and res.get("m::late") == ["failed"]
+             and bound_fired and prompt and add_up and not_run == 8,
+             f"exit {code}, m::late {res.get('m::late')}, bound fired {bound_fired}, the prompt's line ended "
+             f"{prompt}, counts add up {add_up}, not_run {not_run}, {secs:.1f} s")
+
+        # A result libtest wrote just before the runner decided, not read yet (written as the decision
+        # begins, at a silence bound): the runner reads all libtest has written before it decides, so
+        # the result counts, the silence is over, and the run goes on to libtest's own end.
+        entered, wrote = os.path.join(td, "edge-entered"), os.path.join(td, "edge-wrote")
+        code, out, err, secs, _ = run(td, {**base, "m::edge": "until"}, [*JSON, "--test-threads", "1"],
+                                      extra={"until": entered, "wrote": wrote}, wrap=hooked,
+                                      env_extra={"HOOK_CLOSE_ENTERED": entered, "HOOK_CLOSE_WAIT": wrote})
+        evs = events(out)
+        res = results(evs)
+        case("result-before-decision-reads-ok", code == 0 and os.path.exists(wrote) and res.get("m::edge") == ["ok"]
+             and all(res.get(n) == ["ok"] for n in base) and len(suite_ends(evs)) == 1 and "libtest-bound:" not in out,
+             f"exit {code}, the decision began {os.path.exists(entered)}, m::edge {res.get('m::edge')}, "
+             f"suite ends {len(suite_ends(evs))}, {secs:.1f} s")
+
+        def at_cutoff(name, tests, threads, hook, wait_text, more_extra=None, more_env=None):
+            """A run whose 5 s budget passes once the first test waits (the clock jumps then), and whose
+            decision waits at hook (CLOSE: before it reads the pipe; LOG: after the pipe's bytes,
+            before the --logfile) until the pids file holds wait_text, the file "until" made as that
+            wait begins."""
+            pf, entered, wrote = (os.path.join(td, f"{name}-{n}") for n in ("pids", "entered", "wrote"))
+            code, out, err, secs, _ = run(
+                td, tests, [*JSON, "--test-threads", str(threads)], cfg="long.toml", wrap=hooked,
+                extra={"pids_file": pf, "until": entered, "wrote": wrote, **(more_extra or {})},
+                env_extra={"LIBTEST_BOUND_RUN_BUDGET": "5", "HOOK_CLOCK_FILE": pf, "HOOK_CLOCK_TEXT": f"waiting {min(tests)}",
+                           f"HOOK_{hook}_ENTERED": entered, f"HOOK_{hook}_WAIT": pf, f"HOOK_{hook}_TEXT": wait_text,
+                           **(more_env or {})})
+            clean_up([pid_of(pf, "binary")])
+            evs = events(out)
+            stops.append((name, evs))
+            return code, evs, out, os.path.exists(wrote), secs
+
+        # One cutoff, the pipe's first: at the decision the runner reads the bytes the pipe holds,
+        # then the --logfile to its end. m::a's result (its --logfile line, then its event) and m::b's
+        # started event are written between the two (the hook holds the --logfile read until m::b
+        # runs), at the run budget. The --logfile read sees m::a finished, so the runner does not name
+        # it; its event and m::b's start came after the pipe's bytes were taken, so neither is in the
+        # record: m::a's result is missing (no event for it, of libtest's or the runner's), never
+        # counted twice and never named, and m::b counts not_run. Read the --logfile before the pipe
+        # and the pipe's bytes would hold m::b's start, so the runner would fail m::b, which started
+        # after the --logfile's cutoff.
+        code, evs, out, wrote, secs = at_cutoff("cutoff", {"m::a": "until", "m::b": "hang"}, 1, "LOG", "running m::b")
+        res, (_, not_run) = results(evs), adds_up(evs)
+        b_out = not [e for e in evs if e.get("name") == "m::b"]
+        case("one-cutoff-for-pipe-and-logfile", code == 101 and wrote and "m::a" not in res and not mine(evs, "m::a")
+             and b_out and not_run == 1,
+             f"exit {code}, m::a {res.get('m::a')} (the runner's events for it {len(mine(evs, 'm::a'))}), m::b left out "
+             f"{b_out}, not_run {not_run}, {secs:.1f} s")
+
+        # A result in the --logfile at the decision whose event on stdout a child's line cut (m::edge,
+        # written as the decision begins, at a silence bound, while m::hang hangs): the runner reads
+        # the --logfile at the decision too, so m::edge has finished, the silence is over and the run
+        # goes on. At the next silence bound only m::hang is failed, by it; m::edge, whose event no
+        # reader can take, is not named and gets no event of the runner's.
+        entered, wrote = os.path.join(td, "logcut-entered"), os.path.join(td, "logcut-wrote")
+        code, out, err, secs, _ = run(td, {"m::edge": "untilcut", "m::hang": "hang"}, [*JSON, "--test-threads", "2"],
+                                      extra={"until": entered, "wrote": wrote}, wrap=hooked,
+                                      env_extra={"HOOK_CLOSE_ENTERED": entered, "HOOK_CLOSE_WAIT": wrote})
+        evs = events(out)
+        stops.append(("logfile-read-at-cutoff", evs))
+        res = results(evs)
+        case("logfile-read-at-cutoff", code == 101 and os.path.exists(wrote) and "m::edge" not in res
+             and not mine(evs, "m::edge") and res.get("m::hang") == ["failed"] and by_silence(evs, "m::hang"),
+             f"exit {code}, m::edge {res.get('m::edge')} (the runner's events for it {len(mine(evs, 'm::edge'))}), "
+             f"m::hang {res.get('m::hang')} by its bound {by_silence(evs, 'm::hang')}, {secs:.1f} s")
+
+        # The cutoff is a snapshot: what the pipe holds when the runner measures it, and no more. At
+        # the run budget, a child's line is in the pipe (written while the decision waits); m::snap's
+        # result (its --logfile line, then its event) comes while close() reads the pipe. Reading on
+        # until the pipe is empty would take its event (and a writer that never lets the pipe empty
+        # would hold close(), and SIGTERM, forever); not reading the pipe at the decision would lose
+        # the child's line. The record holds the child's line and not m::snap's event; the --logfile,
+        # read after the pipe, holds m::snap's result, so it is not named either. m::z, which starts
+        # after m::snap's result (no test that finishes follows it: one would finish while the hook
+        # holds the gap between the pipe and the --logfile), is not in the record and counts not_run.
+        pf, half, entered, entered2, wrote = (os.path.join(td, f"snap-{n}")
+                                              for n in ("pids", "half", "entered", "entered2", "wrote"))
+        code, out, err, secs, _ = run(td, {"m::snap": "snapshot", "m::z": "hang"}, [*JSON, "--test-threads", "1"],
+                                      cfg="long.toml", wrap=hooked,
+                                      extra={"pids_file": pf, "half": half, "until": entered, "until2": entered2,
+                                             "wrote": wrote},
+                                      env_extra={"LIBTEST_BOUND_RUN_BUDGET": "5", "HOOK_CLOCK_FILE": pf,
+                                                 "HOOK_CLOCK_TEXT": "waiting m::snap", "HOOK_CLOSE_ENTERED": entered,
+                                                 "HOOK_CLOSE_WAIT": half, "HOOK_READ_ENTERED": entered2,
+                                                 "HOOK_READ_WAIT": wrote})
+        clean_up([pid_of(pf, "binary")])
+        evs = events(out)
+        stops.append(("close-reads-only-its-snapshot", evs))
+        res, (_, not_run) = results(evs), adds_up(evs)
+        line = "a child's line\n" in out
+        z_out = not [e for e in evs if e.get("name") == "m::z"]
+        case("close-reads-only-its-snapshot", code == 101 and os.path.exists(wrote) and "m::snap" not in res
+             and not mine(evs, "m::snap") and line and z_out and not_run == 1,
+             f"exit {code}, result written during close() {os.path.exists(wrote)}, m::snap {res.get('m::snap')} (the "
+             f"runner's events for it {len(mine(evs, 'm::snap'))}), the child's line {line}, m::z left out {z_out}, "
+             f"not_run {not_run}, {secs:.1f} s")
+
+        # A result whose --logfile line was written before the decision and whose event comes after it
+        # (during stop()), at the run budget: the --logfile read at the decision sees m::a finished, so
+        # the runner does not name it, and its later event is not in the record: its result is
+        # missing, never wrong. m::b, which starts after that event, is not in the record and counts
+        # not_run.
+        code, evs, out, wrote, secs = at_cutoff(
+            "logfirst", {"m::a": "loguntil2", "m::b": "hang"}, 1, "CLOSE", "logged m::a",
+            more_extra={"until2": os.path.join(td, "logfirst-entered2")},
+            more_env={"HOOK_TABLE_ENTERED": os.path.join(td, "logfirst-entered2"),
+                      "HOOK_TABLE_WAIT": os.path.join(td, "logfirst-wrote")})
+        res, (_, not_run) = results(evs), adds_up(evs)
+        b_out = not [e for e in evs if e.get("name") == "m::b"]
+        case("result-event-after-cutoff", code == 101 and wrote and "m::a" not in res and not mine(evs, "m::a")
+             and b_out and not_run == 1,
+             f"exit {code}, event written during stop() {wrote}, m::a {res.get('m::a')} (the runner's events for it "
+             f"{len(mine(evs, 'm::a'))}), m::b left out {b_out}, not_run {not_run}, {secs:.1f} s")
+
+        # A result event that a child's line cuts at the decision: m::a's --logfile line, then its event
+        # cut by a child's line, then m::b's start, all written while the decision waits at the run
+        # budget, before the runner reads the pipe. The --logfile read after the pipe's bytes sees m::a
+        # finished: it is not named, and its result, which no reader can take from its cut event, is
+        # missing from the record, with no event of the runner's for it. m::b is failed by the budget,
+        # by name.
+        code, evs, out, wrote, secs = at_cutoff("notblamed", {"m::a": "untilcut", "m::b": "hang"}, 1, "CLOSE",
+                                                "running m::b")
+        res, (_, not_run) = results(evs), adds_up(evs)
+        case("cut-result-not-blamed", code == 101 and wrote and "m::a" not in res and not mine(evs, "m::a")
+             and res.get("m::b") == ["failed"] and by_budget(evs, "m::b") and not_run == 0,
+             f"exit {code}, m::a {res.get('m::a')} (the runner's events for it {len(mine(evs, 'm::a'))}), m::b "
+             f"{res.get('m::b')} by the budget {by_budget(evs, 'm::b')}, not_run {not_run}, {secs:.1f} s")
+
+        # The runner's events are written as libtest writes them (`{ "type": "test", `). rust-test.sh's
+        # untangle() moves an event that follows a child's text on its line to a line of its own, and
+        # holds that text until a line that is not such an event: m::a's result comes after a child's
+        # prompt with no newline, then m::b starts and never ends. The held prompt goes in front of
+        # the next line in another form, so an event of the runner's in another form would not be
+        # read: here m::b reads failed by its bound, m::a ok, and the suite end is read.
+        pf, until, wrote = (os.path.join(td, f"form-{n}") for n in ("pids", "until", "wrote"))
+        open(until, "w").close()
+        code, out, err, secs, _ = run(td, {"m::a": "promptuntil", "m::b": "hang"}, [*JSON, "--test-threads", "1"],
+                                      extra={"pids_file": pf, "until": until, "wrote": wrote})
+        clean_up([pid_of(pf, "binary")])
+        evs = events(out)
+        stops.append(("runner-events-in-libtest-form", evs))
+        res = results(evs)
+        tangled = "a child's prompt: { \"type\": \"test\", \"name\": \"m::a\"" in out
+        case("runner-events-in-libtest-form", code == 101 and tangled and res.get("m::a") == ["ok"]
+             and res.get("m::b") == ["failed"] and by_silence(evs, "m::b") and len(suite_ends(evs)) == 1,
+             f"exit {code}, the prompt before m::a's event {tangled}, m::a {res.get('m::a')}, m::b {res.get('m::b')} "
+             f"by its bound {by_silence(evs, 'm::b')}, suite ends {len(suite_ends(evs))}, {secs:.1f} s")
+
+        # A result event whole at the cutoff whose newline has not come (pipe backpressure or a short
+        # write can split an event before its newline): the runner reads the event on the
+        # line not yet ended as it closes the record, so the suite end counts the result the record
+        # holds. m::a never ends; m::b's event is whole, with no newline, when the run budget passes.
+        # m::b reads ok, from libtest's own event, m::a is failed by the budget, and the counts add up.
+        pf = os.path.join(td, "nonewline-pids")
+        code, out, err, secs, _ = run(td, {"m::a": "hang", "m::b": "nonewline"}, [*JSON, "--test-threads", "2"],
+                                      cfg="long.toml", wrap=hooked, extra={"pids_file": pf},
+                                      env_extra={"LIBTEST_BOUND_RUN_BUDGET": "5", "HOOK_CLOCK_FILE": pf,
+                                                 "HOOK_CLOCK_TEXT": "half m::b"})
+        clean_up([pid_of(pf, "binary")])
+        evs = events(out)
+        stops.append(("event-whole-at-cutoff", evs))
+        res, (add_up, not_run) = results(evs), adds_up(evs)
+        case("event-whole-at-cutoff", code == 101 and res.get("m::b") == ["ok"] and not mine(evs, "m::b")
+             and res.get("m::a") == ["failed"] and by_budget(evs, "m::a") and add_up and not_run == 0,
+             f"exit {code}, m::b {res.get('m::b')} (the runner's {len(mine(evs, 'm::b'))}), m::a {res.get('m::a')} by "
+             f"the budget {by_budget(evs, 'm::a')}, counts add up {add_up}, not_run {not_run}, {secs:.1f} s")
+
+        # The --logfile reader is strict: a line counts only as `ok NAME`, `failed NAME`, `ignored
+        # NAME` or `ignored: <message> NAME`, NAME a test that --list names. m::a fails as a
+        # should_panic test whose panic message is not the one expected: its entry is three lines,
+        # the first ending with the word "string" (no test), the second the panic message, escaped,
+        # holding `ok m::c`, the third ending with m::a; it reads failed, once, from libtest's own
+        # event. m::b is ignored with the one-line message `needs m::c`: its entry is read (its event
+        # comes only during stop(), after the cutoff), so it is not named. m::c never ends: no word of
+        # a message counts it finished, so its silence bound fails it, and not_run is 0 (a word taken
+        # for a test would make it -1).
+        pf, entered, wrote = (os.path.join(td, f"strict-{n}") for n in ("pids", "entered", "wrote"))
+        code, out, err, secs, _ = run(td, {"m::a": "msgfail", "m::b": "ignoredlate", "m::c": "hang"},
+                                      [*JSON, "--test-threads", "3"], wrap=hooked,
+                                      extra={"pids_file": pf, "until": entered, "wrote": wrote},
+                                      env_extra={"HOOK_TABLE_ENTERED": entered, "HOOK_TABLE_WAIT": wrote})
+        clean_up([pid_of(pf, "binary")])
+        evs = events(out)
+        stops.append(("logfile-strict", evs))
+        res, (_, not_run) = results(evs), adds_up(evs)
+        case("logfile-strict", code == 101 and os.path.exists(wrote) and res.get("m::a") == ["failed"]
+             and not mine(evs, "m::a") and "m::b" not in res and not mine(evs, "m::b") and res.get("m::c") == ["failed"]
+             and by_silence(evs, "m::c") and not_run == 0,
+             f"exit {code}, m::a {res.get('m::a')} (the runner's {len(mine(evs, 'm::a'))}), m::b {res.get('m::b')} (the "
+             f"runner's {len(mine(evs, 'm::b'))}), m::c {res.get('m::c')} by its bound {by_silence(evs, 'm::c')}, "
+             f"not_run {not_run}, {secs:.1f} s")
+
+        # A failed result with a message (should_panic) comes from its own event on stdout, never
+        # from the --logfile, whose message can span lines: libtest's text for a wrong panic message
+        # ends its first line with the word "string", and here a selected test is named `string`
+        # and never ends. Its silence bound fails it, by name; tests::wrong_msg reads failed, once,
+        # from libtest's own event, and not_run is 0.
+        pf = os.path.join(td, "word-pids")
+        code, out, err, secs, _ = run(td, {"string": "hang", "tests::wrong_msg": "msgfail"},
+                                      [*JSON, "--test-threads", "2"], extra={"pids_file": pf})
+        clean_up([pid_of(pf, "binary")])
+        evs = events(out)
+        stops.append(("logfile-message-word-is-a-test", evs))
+        res, (_, not_run) = results(evs), adds_up(evs)
+        case("logfile-message-word-is-a-test", code == 101 and res.get("string") == ["failed"]
+             and by_silence(evs, "string") and res.get("tests::wrong_msg") == ["failed"]
+             and not mine(evs, "tests::wrong_msg") and not_run == 0,
+             f"exit {code}, string {res.get('string')} by its bound {by_silence(evs, 'string')}, tests::wrong_msg "
+             f"{res.get('tests::wrong_msg')} (the runner's {len(mine(evs, 'tests::wrong_msg'))}), not_run {not_run}, "
+             f"{secs:.1f} s")
+
+        # An entry of the --logfile whose newline has not come when the runner reads it at the cutoff
+        # (libtest writes `ok NAME`, its time and its newline in separate writes). m::a never ends;
+        # m::b writes `ok m::b`, and its newline and its event only during stop(); the run budget
+        # passes in between. The entry is whole: m::b is a selected test, and no other selected test's
+        # name begins with it. So m::b is not named (its event is after the cutoff: no result), and
+        # m::a is failed by the budget.
+        def entry_run(name, tests, extra, env):
+            pf, until, wrote = (os.path.join(td, f"{name}-{n}") for n in ("pids", "until", "wrote"))
+            code, out, err, secs, _ = run(td, tests, [*JSON, "--test-threads", "2"], cfg="long.toml", wrap=hooked,
+                                          extra={"pids_file": pf, "until": until, "wrote": wrote, **extra},
+                                          env_extra={"LIBTEST_BOUND_RUN_BUDGET": "5", "HOOK_CLOCK_FILE": pf,
+                                                     **{k: v.replace("@UNTIL", until).replace("@WROTE", wrote)
+                                                        for k, v in env.items()}})
+            clean_up([pid_of(pf, "binary")])
+            evs = events(out)
+            stops.append((name, evs))
+            return code, evs, os.path.exists(wrote), secs
+
+        during_stop = {"HOOK_TABLE_ENTERED": "@UNTIL", "HOOK_TABLE_WAIT": "@WROTE"}
+        code, evs, wrote, secs = entry_run("entry-newline", {"m::a": "hang", "m::b": "lognl"}, {},
+                                           {"HOOK_CLOCK_TEXT": "logged m::b", **during_stop})
+        res, (_, not_run) = results(evs), adds_up(evs)
+        case("logfile-entry-before-its-newline", code == 101 and wrote and "m::b" not in res and not mine(evs, "m::b")
+             and res.get("m::a") == ["failed"] and by_budget(evs, "m::a") and not_run == 0,
+             f"exit {code}, newline written during stop() {wrote}, m::b {res.get('m::b')} (the runner's "
+             f"{len(mine(evs, 'm::b'))}), m::a {res.get('m::a')} by the budget {by_budget(evs, 'm::a')}, not_run "
+             f"{not_run}, {secs:.1f} s")
+
+        # The same where the entry's name begins another selected test's name: `ok m::a` may be the
+        # start of `ok m::a_b`. The runner then waits once for what comes after it. Where m::a_b's
+        # entry was written so (`ok m::a`, the rest of its name only during stop()), nothing comes:
+        # m::a, which never ends, is not counted finished and is failed by the budget, and so is
+        # m::a_b, whose entry is not whole. Where m::a passed and its newline comes while the runner
+        # waits, m::a counts finished and is not named; m::a_b, which never ends, is failed.
+        code, evs, wrote, secs = entry_run("entry-prefix", {"m::a": "hang", "m::a_b": "lognl"}, {"name_cut": 4},
+                                           {"HOOK_CLOCK_TEXT": "logged m::a_b", **during_stop})
+        res, (_, not_run) = results(evs), adds_up(evs)
+        part = (code == 101 and wrote and res.get("m::a") == ["failed"] and by_budget(evs, "m::a")
+                and res.get("m::a_b") == ["failed"] and by_budget(evs, "m::a_b") and not_run == 0)
+        detail = (f"part of m::a_b's name: exit {code}, m::a {res.get('m::a')}, m::a_b {res.get('m::a_b')}, "
+                  f"not_run {not_run}; ")
+        code, evs, wrote, secs = entry_run("entry-prefix-ended", {"m::a": "lognl", "m::a_b": "hang"}, {},
+                                           {"HOOK_CLOCK_TEXT": "logged m::a|running m::a_b",
+                                            "HOOK_TAIL_ENTERED": "@UNTIL", "HOOK_TAIL_WAIT": "@WROTE"})
+        res, (_, not_run) = results(evs), adds_up(evs)
+        ended = (code == 101 and wrote and "m::a" not in res and not mine(evs, "m::a")
+                 and res.get("m::a_b") == ["failed"] and by_budget(evs, "m::a_b") and not_run == 0)
+        case("logfile-entry-prefix-of-another", part and ended,
+             f"{detail}m::a's newline during the wait: exit {code}, newline written {wrote}, m::a {res.get('m::a')} "
+             f"(the runner's {len(mine(evs, 'm::a'))}), m::a_b {res.get('m::a_b')}, not_run {not_run}")
+
+        # The tail's time has begun (`ok m::a <0.100s>`, its newline not written yet): m::a's name has
+        # ended, so the entry counts with no wait, although m::a begins m::a_b's name. m::a is not
+        # named (its event comes only after the cutoff), the runner never waits for the tail, and m::a_b,
+        # which never ends, is failed by the budget.
+        tail_hook = os.path.join(td, "time-begun-tail")
+        code, evs, wrote, secs = entry_run("entry-time-begun", {"m::a": "lognl", "m::a_b": "hang"}, {"log_time": True},
+                                           {"HOOK_CLOCK_TEXT": "logged m::a|running m::a_b",
+                                            "HOOK_TAIL_ENTERED": tail_hook, "HOOK_TAIL_SECS": "0"})
+        res, (_, not_run) = results(evs), adds_up(evs)
+        waited = os.path.exists(tail_hook)
+        case("logfile-entry-time-begun", code == 101 and "m::a" not in res and not mine(evs, "m::a") and not waited
+             and res.get("m::a_b") == ["failed"] and by_budget(evs, "m::a_b") and not_run == 0,
+             f"exit {code}, m::a {res.get('m::a')} (the runner's {len(mine(evs, 'm::a'))}), the tail waited for "
+             f"{waited}, m::a_b {res.get('m::a_b')} by the budget {by_budget(evs, 'm::a_b')}, not_run {not_run}, "
+             f"{secs:.1f} s")
+
+        # A tail that ends with a test's name already reported can only be a longer name being
+        # written (libtest writes a test's entry once): m::a passed, its entry whole, and m::ab's entry
+        # stands at `ok m::a` when the silence bound passes. That is progress, with no wait for it: the
+        # run goes on, m::ab's entry and event come once the decision is over, and libtest ends its own
+        # record (exit 0, nothing of the runner's).
+        tail_hook, closed, wrote = (os.path.join(td, f"reported-name-{n}") for n in ("tail", "closed", "wrote"))
+        code, out, err, secs, _ = run(td, {"m::a": "pass", "m::ab": "lognl"}, [*JSON, "--test-threads", "1"],
+                                      wrap=hooked, extra={"until": closed, "wrote": wrote, "name_cut": 4},
+                                      env_extra={"HOOK_CLOSED_MAKE": closed, "HOOK_TAIL_ENTERED": tail_hook,
+                                                 "HOOK_TAIL_SECS": "0"})
+        res = results(events(out))
+        waited = os.path.exists(tail_hook)
+        case("logfile-tail-of-a-reported-name", code == 0 and os.path.exists(closed) and res.get("m::a") == ["ok"]
+             and res.get("m::ab") == ["ok"] and not waited and "libtest-bound" not in out,
+             f"exit {code}, a decision came {os.path.exists(closed)}, m::a {res.get('m::a')}, m::ab "
+             f"{res.get('m::ab')}, the tail waited for {waited}, the runner's text {'libtest-bound' in out}, "
+             f"{secs:.1f} s")
+
+        # In a silence stop, a --logfile entry still being written is progress, once until libtest next
+        # reports a test started or finished: libtest is writing. `ok m::a` (m::a begins m::a_b's
+        # name) has no newline when m::a_b's silence bound passes; nothing comes within the wait, so it
+        # does not count, but the run goes on. Its newline and event come once that decision is over:
+        # m::a reads ok, from its own event, not named, and at the next silence bound m::a_b, which
+        # never ends, is failed by it. Once only: where the entry never moves (`ok m::a` is the start
+        # of m::a_b's entry, whose rest never comes, and m::a never ends), the next silence bound stops
+        # the binary, both are failed by it, and the reason gives the whole silence, from m::a_b's
+        # start: at least two bounds (4 s).
+        pf, closed, wrote = (os.path.join(td, f"tail-progress-{n}") for n in ("pids", "closed", "wrote"))
+        code, out, err, secs, _ = run(td, {"m::a": "lognl", "m::a_b": "hang"}, [*JSON, "--test-threads", "2"],
+                                      wrap=hooked, extra={"pids_file": pf, "until": closed, "wrote": wrote},
+                                      env_extra={"HOOK_CLOSED_MAKE": closed})
+        clean_up([pid_of(pf, "binary")])
+        evs = events(out)
+        stops.append(("entry-tail-progress", evs))
+        res = results(evs)
+        moved = (code == 101 and os.path.exists(wrote) and res.get("m::a") == ["ok"] and not mine(evs, "m::a")
+                 and res.get("m::a_b") == ["failed"] and by_silence(evs, "m::a_b"))
+        detail = (f"exit {code}, m::a's newline written {os.path.exists(wrote)}, m::a {res.get('m::a')} (the "
+                  f"runner's {len(mine(evs, 'm::a'))}), m::a_b {res.get('m::a_b')} by its bound "
+                  f"{by_silence(evs, 'm::a_b')}, {secs:.1f} s")
+        pf, until, wrote = (os.path.join(td, f"tail-stuck-{n}") for n in ("pids", "until", "wrote"))
+        code, out, err, secs, _ = run(td, {"m::a": "hang", "m::a_b": "lognl"}, [*JSON, "--test-threads", "2"],
+                                      extra={"pids_file": pf, "until": until, "wrote": wrote, "name_cut": 4})
+        clean_up([pid_of(pf, "binary")])
+        evs = events(out)
+        stops.append(("entry-tail-stuck", evs))
+        res = results(evs)
+        why = [e.get("stdout", "") for e in evs if e.get("name") == "m::a_b" and e.get("event") == "failed"]
+        quiet = re.search(r"had reported no test for (\d+) s", why[0]) if why else None
+        stuck = (code == 101 and res.get("m::a") == res.get("m::a_b") == ["failed"] and by_silence(evs, "m::a")
+                 and by_silence(evs, "m::a_b") and quiet is not None and int(quiet.group(1)) >= 4)
+        case("logfile-unended-entry-is-progress", moved and stuck,
+             f"{detail}; the entry never moving: exit {code}, m::a {res.get('m::a')}, m::a_b {res.get('m::a_b')}, "
+             f"the silence in the reason {quiet.group(1) if quiet else None} s (at least 4), {secs:.1f} s")
+
+        # The grace is one bound for each silence, however the entry grows: m::aaaa's entry grows one
+        # byte of its name after each decision (`ok m::a`, `ok m::aa`, `ok m::aaa`), each the name of a
+        # selected test that never ends, and never finishes. The first silence bound gives one more
+        # bound; the second stops the binary, two decisions in all, and all four are failed by it. The
+        # entry has grown (`grew 1`, which the fake writes after the byte) before the second decision
+        # begins: that decision waits for the marker (HOOK_AWAIT_GROWN), so a fake slow between the
+        # byte and the marker cannot fail the case, and an entry that never grows does (no marker).
+        # The cap is tested on a moving entry, which a grace for each place would extend again.
+        pf, closes = (os.path.join(td, f"tail-grows-{n}") for n in ("pids", "closes"))
+        code, out, err, secs, _ = run(td, {"m::a": "hang", "m::aa": "hang", "m::aaa": "hang", "m::aaaa": "loggrow"},
+                                      [*JSON, "--test-threads", "4"], wrap=hooked,
+                                      extra={"pids_file": pf, "name_cut": 4, "grow_file": closes},
+                                      env_extra={"HOOK_CLOSED_LOG": closes, "HOOK_AWAIT_GROWN": "1"})
+        clean_up([pid_of(pf, "binary")])
+        evs = events(out)
+        stops.append(("entry-grows", evs))
+        res = results(evs)
+        try:
+            marks = open(closes).read().splitlines()
+        except OSError:
+            marks = []
+        decisions = marks.count("closed")
+        deciding = [i for i, m in enumerate(marks) if m == "deciding"]
+        grew_first = "grew 1" in marks and len(deciding) > 1 and marks.index("grew 1") < deciding[1]
+        hung = ("m::a", "m::aa", "m::aaa", "m::aaaa")
+        case("logfile-growing-entry-one-grace", code == 101 and decisions == 2 and grew_first
+             and all(res.get(n) == ["failed"] and by_silence(evs, n) for n in hung),
+             f"exit {code}, decisions {decisions} (2 expected), grown before the second {grew_first} ({marks}), "
+             f"{[(n, res.get(n)) for n in hung]}, {secs:.1f} s")
+
+        # A decision that a report ends spends no grace. At the first silence bound the --logfile
+        # holds, written as that decision begins, m::done's whole entry and then `ok m::a`, the start
+        # of m::aaa's entry (m::a and m::aa begin its name). m::done's result ends that silence, so
+        # the unfinished entry gives no grace there. After that decision the entry grows to
+        # `ok m::aa`, and at the next bound it gives that silence its one grace: a third decision
+        # stops the binary, and m::a, m::aa and m::aaa are failed by their bound, m::done not named.
+        pf, closes, until, wrote = (os.path.join(td, f"grace-kept-{n}") for n in ("pids", "closes", "until", "wrote"))
+        code, out, err, secs, _ = run(td, {"m::a": "hang", "m::aa": "hang", "m::aaa": "loggrow", "m::done": "hang"},
+                                      [*JSON, "--test-threads", "4"], wrap=hooked,
+                                      extra={"pids_file": pf, "name_cut": 4, "grow_file": closes, "grow_max": 1,
+                                             "done": "m::done", "until": until, "wrote": wrote},
+                                      env_extra={"HOOK_CLOSED_LOG": closes, "HOOK_CLOSE_ENTERED": until,
+                                                 "HOOK_CLOSE_WAIT": wrote})
+        clean_up([pid_of(pf, "binary")])
+        evs = events(out)
+        stops.append(("grace-kept", evs))
+        res = results(evs)
+        try:
+            marks = open(closes).read().splitlines()
+        except OSError:
+            marks = []
+        decisions = marks.count("closed")
+        hung = ("m::a", "m::aa", "m::aaa")
+        case("grace-not-spent-by-a-report", code == 101 and os.path.exists(wrote) and decisions == 3
+             and all(res.get(n) == ["failed"] and by_silence(evs, n) for n in hung) and "m::done" not in res,
+             f"exit {code}, decisions {decisions} (3 expected: {marks}), {[(n, res.get(n)) for n in hung]}, "
+             f"m::done {res.get('m::done')}, {secs:.1f} s")
+
+        # Bytes the binary wrote before it exited are read, however late the runner comes to them:
+        # the runner reads nothing until the binary has exited, and its clock passes the deadline for
+        # a child holding the pipe at once. The record is the binary's, byte for byte but each event's
+        # exec_time (a run alone gives the bytes to compare), and the exit code its own.
+        def timeless(text):
+            return re.sub(r'"exec_time": [0-9.]+', '"exec_time": T', text)
+
+        one = [*JSON, "--test-threads", "1"]
+        code_alone, out_alone, _, _, _ = run(td, {"m::a": "pass", "m::b": "fail"}, one, runner_on=False)
+        code, out, err, secs, _ = run(td, {"m::a": "pass", "m::b": "fail"}, one, wrap=hooked,
+                                      env_extra={"HOOK_UNREAD_AT_EXIT": "5"})
+        same = timeless(out) == timeless(out_alone) and "suite" in out_alone
+        case("finish-reads-what-the-binary-wrote", code == code_alone == 101 and same,
+             f"exit {code} (alone {code_alone}), output {len(out)} B, the binary's alone {len(out_alone)} B, "
+             f"the same {same}, {secs:.1f} s")
+
+        # The event on the line not yet ended at a decision is read before the silence is checked
+        # again: m::sp fails with a message (its --logfile entry is not read), and its event is whole
+        # but its newline has not come when its silence bound
+        # passes. The event ends the silence: the run goes on, m::sp's newline comes once the decision
+        # is over, and libtest ends its own record (exit 101, its own suite end, nothing of the
+        # runner's).
+        quiet, closed = os.path.join(td, "unended-quiet"), os.path.join(td, "unended-closed")
+        code, out, err, secs, _ = run(td, {"m::sp": "msgnonl"}, [*JSON, "--test-threads", "1"], wrap=hooked,
+                                      extra={"until": closed},
+                                      env_extra={"HOOK_QUIET_FILE": quiet, "HOOK_CLOSED_MAKE": closed})
+        evs = events(out)
+        res, ends = results(evs), suite_ends(evs)
+        own_end = len(ends) == 1 and "not_run" not in ends[0]
+        case("unended-event-before-recheck", code == 101 and os.path.exists(quiet) and res.get("m::sp") == ["failed"]
+             and own_end and "libtest-bound" not in out,
+             f"exit {code}, the decision began {os.path.exists(quiet)}, m::sp {res.get('m::sp')}, libtest's own suite "
+             f"end {own_end}, the runner's text {'libtest-bound' in out}, {secs:.1f} s")
+
+        # That reading does not start a test again: m::b's started event has no newline (m::a's has),
+        # and both never end. The silence bound still passes (the started event is read once, not at
+        # each decision): both are failed by it.
+        pf = os.path.join(td, "startnonl-pids")
+        code, out, err, secs, _ = run(td, {"m::a": "hang", "m::b": "startnonl"}, [*JSON, "--test-threads", "2"],
+                                      extra={"pids_file": pf})
+        clean_up([pid_of(pf, "binary")])
+        evs = events(out)
+        stops.append(("started-unended", evs))
+        res = results(evs)
+        case("unended-started-keeps-the-bound", code == 101 and res.get("m::a") == res.get("m::b") == ["failed"]
+             and by_silence(evs, "m::a") and by_silence(evs, "m::b"),
+             f"exit {code}, m::a {res.get('m::a')} by its bound {by_silence(evs, 'm::a')}, m::b {res.get('m::b')} by "
+             f"its bound {by_silence(evs, 'm::b')}, {secs:.1f} s")
+
+        # libtest's own record of frozen_job_list_forks_test (sami-checks run 49711649884, job
+        # 153142531728, log lines 5776 to 5806: 14 tests, one failed), replayed without its suite
+        # end, the run budget passing then. The runner's record must be what the Rust row reads as
+        # whole, 14 planned and 14 reported, also when a child's text comes before one result event,
+        # no newline between, and the child's line goes on after it: the row reads that event
+        # (untangle()), and the runner adds nothing of its own but its suite end. sc.py reads the
+        # record as FAIL (its counts are the suite end's, one test failed), 13 passed and 1 failed.
+        replay = os.path.join(here, "fixtures", "frozen-job-list-forks-test.jsonl")
+        replayed = [ev["name"] for ev in map(json.loads, open(replay))
+                    if ev.get("type") == "test" and ev.get("event") == "started"]
+        for name, around in (("replay-real-record", None),
+                             ("replay-event-after-child-text", ["a_lastpipe_pipelines_job_ends_with_its_last_stage",
+                                                                "a child's text: ", "the rest of the child's line"])):
+            pf = os.path.join(td, f"pids-{name}")
+            code, out, err, secs, _ = run(td, {n: "replayed" for n in replayed}, [*JSON], cfg="long.toml",
+                                          extra={"pids_file": pf, "replay": replay, "replay_wrap": around},
+                                          wrap=hooked, env_extra={"LIBTEST_BOUND_RUN_BUDGET": "5", "HOOK_CLOCK_FILE": pf,
+                                                                  "HOOK_CLOCK_TEXT": "replayed"})
+            clean_up([pid_of(pf, "binary")])
+            evs = events(out)
+            stops.append((name, evs))
+            record = rust_record(out)
+            sc = sc_reads(out, code)
+            sc_read = (sc["status"], sc["passed"], sc["failed"], len(sc["failures"]))
+            case(name, code == 101 and len(replayed) == 14 and record == (14, 14, "failed")
+                 and sc_read == ("FAIL", 13, 1, 1),
+                 f"exit {code}, tests in the record {len(replayed)}; the Rust row: planned, reported, suite end "
+                 f"{record}; sc.py: status, passed, failed, failures {sc_read} ({sc['note']!r})")
+
+        # A binary that lives on after libtest's own suite end, past the 2 s silence bound, then exits
+        # 0: libtest reported every test, so the runner does not stop it for a silence, also when it
+        # could not read a result (m::a's ignored event, which carries a message, is cut, so the
+        # --logfile cannot be read from its entry on, and m::b's event is cut too): exit 0, nothing of
+        # the runner's. With m::a's event whole (the --logfile is read past its entry), and with the
+        # binary exiting at once, the same.
+        runs = []
+        for first, linger in (("ignoredmsgcut", 6), ("ignoredmsg", 6), ("ignoredmsgcut", 0)):
+            code, out, err, secs, _ = run(td, {"m::a": first, "m::b": "split"}, [*JSON, "--test-threads", "1"],
+                                          extra={"linger": linger})
+            runs.append((code, "libtest-bound:" in out, round(secs, 1)))
+        case("binary-lives-past-its-suite-end", all(c == 0 and not mine for c, mine, _ in runs),
+             f"(exit, the runner's text in the record, s) with m::a's event cut and 6 s after the suite end, "
+             f"with it whole, and with no time after it: {runs}")
 
         # SIGKILL to the caller's process group (`timeout -k`, Bazel after SIGTERM's grace) reaches
         # the runner but no process in the binary's group: the guard stops the binary and its
@@ -428,6 +1835,42 @@ def main():
         everyone = ("binary", "child", "orphan")
         case("caller-group-killed-mid-test", *kill_callers_group("mid-test", "orphan", everyone))
 
+        # The same SIGKILL while the runner's stop() reads the process table (Bazel's SIGKILL after
+        # SIGTERM's grace, `timeout -k`), here at a silence bound: the runner has killed nothing yet,
+        # and the guard stops the binary and its descendants, the one in a session of its own too.
+        # The runner leads a session here, as under Bazel. The guard's first read takes 2 s here, as
+        # on a host with a large process table: a binary that died meanwhile would leave its
+        # descendants to init, out of the guard's reach.
+        pf, entered = os.path.join(td, "pids-stop-in-group"), os.path.join(td, "stop-entered-in-group")
+        spec, log = write_spec(td, {**base, "m::spawner": "spawnhang"}, {"pids_file": pf})
+        p = subprocess.Popen([sys.executable, *hooked,
+                              "--nextest-config", os.path.join(td, "nextest.toml"), "--package", "pkg", "--",
+                              fake, *JSON, "--test-threads", "1"],
+                             env=env_for(spec, log, {"HOOK_TABLE_ENTERED": entered, "HOOK_TABLE_SECS": "60",
+                                                     "HOOK_GUARD_SECS": "2"}),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                             preexec_fn=os.setsid)
+        pids, under_way, done = {}, False, False
+        try:
+            for _ in range(600):
+                if os.path.exists(entered):
+                    break
+                time.sleep(0.05)
+            under_way = os.path.exists(entered)
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait(timeout=10)
+            time.sleep(3.0)  # the guard's first read of the table (2 s here), then its kills
+            pids = {k: pid_of(pf, k) for k in ("binary", "child", "orphan")}
+            done = under_way and all(pids.values()) and wait_gone(list(pids.values()), 5.0)
+        except subprocess.TimeoutExpired:
+            done = False
+        finally:
+            if p.poll() is None:
+                p.kill()
+            left = clean_up([v for v in pids.values() if v] or [pid_of(pf, "binary")])
+        case("caller-group-killed-during-stop", done,
+             f"stop() under way {under_way}, pids {pids}, left running {left}")
+
         # A caller that closed stdin: the guard's pipe must not land on fd 0, where the guard puts
         # /dev/null (the guard would read the run's end there and quit before the binary starts, or
         # stop it). A healthy run passes, and the guard still stops the binary at a caller-group kill.
@@ -449,6 +1892,8 @@ def main():
 
         # Text that is not an event passes through; the stall's record starts on a line of its own.
         code, out, err, _, _ = run(td, {**base, "m::stuck": "hang"}, [*JSON], extra={"plain_lines": True})
+        evs = events(out)
+        stops.append(("plain-lines", evs))
         lines_ok = all(line.startswith("{") or line == "a child's line" for line in out.splitlines() if line)
         case("plain-lines", code == 101 and "a child's line" in out and lines_ok, f"exit {code}")
 
@@ -476,6 +1921,65 @@ def main():
         code, out, err, _, argv_log = run(td, base, [*JSON], cfg="odd.toml")
         case("config-unknown-form", code not in (0, 101) and "odd.toml:3" in err and not argv_log,
              f"exit {code}, stderr {err.strip()[:120]!r}, binary runs {len(argv_log)}")
+
+        # Each `failed` event the runner writes names its cause in "stopped_by" (for the gvisor-absent
+        # composition's retry reading, which leaves out only an "outer" event of a retry that ended
+        # with 124 or 143): "outer" where SIGTERM stopped the runner, "budget" where the run passed
+        # its run budget, "stall" where libtest reported nothing past a test's silence bound; a
+        # failure libtest reported itself never carries the key. m::bad fails on its own here before
+        # m::stuck's bound stops the binary. Over every run stopped above, too: a runner event always
+        # carries one of the three, and libtest's own events never the key.
+        pf = os.path.join(td, "cause-pids")
+        code, out, err, secs, _ = run(td, {"m::bad": "fail", "m::stuck": "hang"}, [*JSON, "--test-threads", "1"],
+                                      extra={"pids_file": pf})
+        clean_up([pid_of(pf, "binary")])
+        own_evs = events(out)
+
+        def causes(evs):
+            return sorted({e.get("stopped_by", "-") for e in evs if e.get("type") == "test"
+                           and str(e.get("stdout", "")).startswith("libtest-bound:")})
+
+        by_case = dict(stops)
+        want = {"outer-stop": ["outer"], "wall-sigterm": ["outer"], "run-budget-crossed": ["budget"],
+                "hang-named": ["stall"]}
+        got_causes = {k: causes(by_case.get(k, [])) for k in want}
+        own_marked = [e.get("name") for _, evs in [*stops, ("cause", own_evs)] for e in evs
+                      if e.get("type") == "test" and "stopped_by" in e
+                      and not str(e.get("stdout", "")).startswith("libtest-bound:")]
+        unmarked = [(name, e.get("name")) for name, evs in [*stops, ("cause", own_evs)] for e in evs
+                    if str(e.get("stdout", "")).startswith("libtest-bound:") and e.get("type") == "test"
+                    and e.get("stopped_by") not in ("outer", "budget", "stall")]
+        bad_own = [e for e in own_evs if e.get("name") == "m::bad" and e.get("event") == "failed"]
+        case("stopped-by-names-the-cause", got_causes == want and causes(own_evs) == ["stall"] and len(bad_own) == 1
+             and "stopped_by" not in bad_own[0] and not own_marked and not unmarked,
+             f"causes by case {got_causes} (want {want}); here m::stuck {causes(own_evs)}, m::bad's own failure "
+             f"{[sorted(e) for e in bad_own]}; libtest's events with the key {own_marked}; runner events without "
+             f"a cause {unmarked}")
+
+        # The runner never writes a result that libtest reported: in the record of every run it
+        # stopped above, each event that carries the runner's name is a `failed` of a test whose
+        # stdout starts with its note, and no test the runner failed has another result there.
+        wrong = []
+        for name, evs in stops:
+            res = results(evs)
+            for e in evs:
+                if "libtest-bound" not in str(e.get("stdout", "")):
+                    continue
+                own = e.get("type") == "test" and e.get("event") == "failed" and e["stdout"].startswith("libtest-bound:")
+                if not own or res.get(e.get("name")) != ["failed"]:
+                    wrong.append((name, e.get("name"), e.get("event"), res.get(e.get("name"))))
+        failed_by_runner = sum(str(e.get("stdout", "")).startswith("libtest-bound:") for _, evs in stops for e in evs)
+        expected = {"hang-named", "once-each", "run-budget-crossed", "outer-stop", "odd-process-name", "cut-event",
+                    "late-result-stays-failed", "late-event-after-plain-text", "cutoff", "logfile-read-at-cutoff",
+                    "close-reads-only-its-snapshot", "logfirst", "notblamed", "event-whole-at-cutoff", "logfile-strict",
+                    "runner-events-in-libtest-form", "replay-real-record", "replay-event-after-child-text", "plain-lines",
+                    "logfile-message-word-is-a-test", "entry-newline", "entry-prefix", "entry-prefix-ended",
+                    "entry-time-begun", "entry-tail-progress", "started-unended", "entry-tail-stuck",
+                    "entry-grows", "grace-kept", "wall-sigterm", "wall-silence"}
+        read = [name for name, _ in stops]
+        case("runner-writes-only-failures", sorted(read) == sorted(expected) and failed_by_runner > 0 and not wrong,
+             f"stopped runs read {len(read)} of {len(expected)} (missing {sorted(expected - set(read))}), failures "
+             f"the runner wrote {failed_by_runner}, events of the runner's that are not a failure of its own {wrong}")
     print(f"SELFTEST {good} of {total} cases as expected")
     return 0 if good == total else 1
 

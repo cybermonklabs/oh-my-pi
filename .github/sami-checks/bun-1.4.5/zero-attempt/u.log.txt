@@ -1,0 +1,9 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+attempt 0 Skipping fixture: no device
+(pass) reads the fixture [0.09ms]
+
+ 1 pass
+ 0 fail
+Ran 1 test across 1 file. [31.00ms]

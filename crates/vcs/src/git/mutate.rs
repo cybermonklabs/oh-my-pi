@@ -6993,7 +6993,10 @@ mod tests {
 		assert_eq!(result.clone_error, None);
 		assert!(result.cloned_with.is_some());
 		assert_eq!(fs::read_to_string(&outside_file).unwrap(), "outside\n");
-		assert!(fs::symlink_metadata(linked.join("dir")).is_err());
+		// The source ignores `dir`, and a clean clone carries what the source
+		// ignores as it is: the symlink stays, still naming the outside
+		// directory, which the target's removal of `dir/file` did not enter.
+		assert_eq!(fs::read_link(linked.join("dir")).unwrap(), outside.path());
 	}
 
 	#[cfg(unix)]

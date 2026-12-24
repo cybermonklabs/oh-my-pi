@@ -245,6 +245,8 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 		this.#timeThinking(event);
 
 		if (event.type === "error" && event.error.stopReason === "error") {
+			// A call a guard held ends on the hold's failure, whichever transport built the reply.
+			AIError.markReplyOfHeldModelCall(event.error);
 			AIError.classifyMessage(event.error);
 		}
 
@@ -295,6 +297,7 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 		this.done = true;
 		if (result !== undefined) {
 			if (result.stopReason === "error") {
+				AIError.markReplyOfHeldModelCall(result);
 				AIError.classifyMessage(result);
 			}
 			this.resultSettled = true;

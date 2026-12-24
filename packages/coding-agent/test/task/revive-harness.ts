@@ -902,7 +902,10 @@ export class ReviveEnv {
 	/** Run a kept-alive subagent to its result; its session stays live and adopted. */
 	async spawn(options: ExecutorOptions): Promise<SpawnedSubagent> {
 		const result = await runSubprocess(options);
-		if (result.exitCode !== 0) throw new Error(`Spawn of ${options.id} failed: ${result.error ?? result.stderr}`);
+		// An aborted run (its runtime limit, a kill) names why in abortReason and leaves error unset.
+		if (result.exitCode !== 0) {
+			throw new Error(`Spawn of ${options.id} failed: ${result.error ?? result.abortReason ?? result.stderr}`);
+		}
 		const lastRequest = this.requests.at(-1);
 		if (!lastRequest) throw new Error(`Spawn of ${options.id} sent no request`);
 		return { id: options.id, sessionFile: path.join(this.artifactsDir, `${options.id}.jsonl`), lastRequest };

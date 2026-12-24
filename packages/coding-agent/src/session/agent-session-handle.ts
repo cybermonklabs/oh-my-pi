@@ -54,7 +54,7 @@ import type { CustomMessage } from "./messages";
 import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
-import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
+import type { ModelFallbackOf, ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -211,6 +211,13 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getEntries(): SessionEntry[];
 	/** Entries from the root to `fromId` (default: the current leaf). */
 	getBranch(fromId?: string): SessionEntry[];
+	/**
+	 * Whether the session holds every entry: false after a resume read it from its newest compaction on, until
+	 * {@link loadHistory} has read the older ones. Absent on a session that always holds them (a worker-homed mirror).
+	 */
+	isHistoryLoaded?(): boolean;
+	/** Read the entries before the newest compaction's cut of a session a resume read from it on (`SessionManager.loadHistory`). */
+	loadHistory?(): Promise<void>;
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
 	/** How many times the active branch's context was compacted. */
@@ -345,6 +352,10 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly hasInterruptibleInput: boolean;
 	/** Tool execution updates of tools still running, for mid-tool attach. */
 	activeToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[];
+	/** The updates of {@link activeToolExecutionUpdates} whose call is still executing or whose background job still runs. */
+	unsettledToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[];
+	/** The update of {@link activeToolExecutionUpdates} kept for `toolCallId`, if any. */
+	toolExecutionUpdate(toolCallId: string): ToolExecutionUpdateEvent | undefined;
 	/** Await persistence of messages already emitted. */
 	settleInFlightMessagePersistence(): Promise<void>;
 	/** Session context for transcript rendering. */
@@ -361,11 +372,14 @@ export interface AgentViewSession extends AgentSessionHandle {
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void;
 	/** Advance to the next thinking level. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined;
-	/** Switch model without persisting it as the default. */
+	/**
+	 * Switch model without persisting it as the default. `options.fallbackOf` records the selector the model stands in
+	 * for, whose chain served it (`ModelChangeEntry.fallbackOf`).
+	 */
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; fallbackOf?: ModelFallbackOf },
 	): Promise<void>;
 	/** Model-role cycle for the given role order. */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined;

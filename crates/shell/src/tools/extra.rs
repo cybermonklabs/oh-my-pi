@@ -608,6 +608,86 @@ impl CommandRunner for Runner {
 			}
 		})
 	}
+
+	#[cfg(test)]
+	fn on_finished(&mut self, command: &ShellCommand) -> Option<Box<dyn FnOnce() + Send>> {
+		finished_watch::on_finished(command)
+	}
+}
+
+/// Test-only: tells a test when the adapter has published that a command
+/// ended ([`CommandRunner::on_finished`]), so it can wait for that moment
+/// instead of a deadline.
+#[cfg(test)]
+pub(crate) mod finished_watch {
+	use std::sync::{
+		Mutex,
+		atomic::{AtomicU64, Ordering},
+	};
+
+	use omp_builtins::extras::ShellCommand;
+
+	/// The words watched, each with where to say its command ended.
+	static WATCHED: Mutex<Vec<(String, flume::Sender<()>)>> = Mutex::new(Vec::new());
+	/// The number in the next watch's word.
+	static NEXT: AtomicU64 = AtomicU64::new(0);
+
+	/// A watch made by [`watch`]; dropping it ends the watch.
+	pub(crate) struct Watch {
+		word: String,
+		ends: flume::Receiver<()>,
+	}
+
+	impl Watch {
+		/// The watch's own word (`first-` and a number no other watch of this
+		/// process has), to give the watched command as an argument.
+		pub(crate) fn word(&self) -> &str {
+			&self.word
+		}
+
+		/// Gets one message, once the adapter has published the end of the
+		/// first command started with [`Watch::word`] as an argument.
+		pub(crate) fn ends(&self) -> flume::Receiver<()> {
+			self.ends.clone()
+		}
+	}
+
+	impl Drop for Watch {
+		fn drop(&mut self) {
+			WATCHED
+				.lock()
+				.expect("watched words")
+				.retain(|(word, _)| *word != self.word);
+		}
+	}
+
+	/// A new watch with a word of its own; only the first command started
+	/// with that word is watched.
+	pub(crate) fn watch() -> Watch {
+		let word = format!("first-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+		let (ended, ends) = flume::bounded(1);
+		WATCHED
+			.lock()
+			.expect("watched words")
+			.push((word.clone(), ended));
+		Watch { word, ends }
+	}
+
+	/// The notice for `command` when one of its arguments is a watched word,
+	/// whose watch then ends: no later command can take it.
+	pub(super) fn on_finished(command: &ShellCommand) -> Option<Box<dyn FnOnce() + Send>> {
+		let mut watched = WATCHED.lock().expect("watched words");
+		let at = watched.iter().position(|(word, _)| {
+			command
+				.args()
+				.iter()
+				.any(|arg| arg.as_encoded_bytes() == word.as_bytes())
+		})?;
+		let (_, ended) = watched.swap_remove(at);
+		Some(Box::new(move || {
+			let _ = ended.send(());
+		}))
+	}
 }
 
 /// The error a utility sees once the driver dropped its command unanswered:
@@ -1136,5 +1216,41 @@ mod tests {
 		};
 		assert_eq!(file, dir.path().join("python3.11.exe"));
 		assert!(executable(dir.path().join("missing"), dir.path()).is_none());
+	}
+
+	/// The lookup reports the file that runs, not the name it was asked
+	/// for: off Unix `tool` is `tool.exe`, and the shell runs a path with a
+	/// separator as written, so `<dir>/tool` would run nothing. Nothing is
+	/// missing; a directory is missing off Unix and refused on Unix, as
+	/// `execve` refuses it (`a_command_lookup_fails_as_execve_fails`); on
+	/// Unix a file without an execute bit is refused (off Unix there is no
+	/// execute bit to read).
+	#[test]
+	fn a_lookup_reports_the_file_that_runs() {
+		let root = tempfile::tempdir().expect("tempdir");
+		let dir = root.path();
+		let tool = dir.join(if cfg!(windows) { "tool.exe" } else { "tool" });
+		std::fs::write(&tool, b"#!/bin/sh\n").expect("tool");
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt as _;
+			std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
+				.expect("executable");
+		}
+		let found = executable(dir.join("tool"), dir);
+		assert!(matches!(&found, Some(Candidate::Runs(path)) if *path == tool), "{}", tool.display());
+		assert!(executable(dir.join("missing"), dir).is_none());
+		#[cfg(unix)]
+		assert!(
+			matches!(executable(dir.to_path_buf(), dir), Some(Candidate::Denied)),
+			"a directory runs nothing"
+		);
+		#[cfg(not(unix))]
+		assert!(executable(dir.to_path_buf(), dir).is_none(), "a directory runs nothing");
+		#[cfg(unix)]
+		{
+			std::fs::write(dir.join("notes.txt"), b"plain\n").expect("notes.txt");
+			assert!(matches!(executable(dir.join("notes.txt"), dir), Some(Candidate::Denied)));
+		}
 	}
 }

@@ -19,6 +19,65 @@ export function isSettledJobFrame(details: unknown): boolean {
 }
 
 /**
+ * Whether a background job call's `details`, its stored result or a frame, name `job`: by the job they record
+ * (`details.async.jobId`), or by one of their spawns' agents (`details.progress[].id`), which a batch's other jobs
+ * run as.
+ */
+export function detailsNameJob(details: unknown, job: { readonly id: string; readonly agentId?: string }): boolean {
+	if (!isRecord(details)) return false;
+	if (isRecord(details.async) && details.async.jobId === job.id) return true;
+	return (
+		job.agentId !== undefined &&
+		Array.isArray(details.progress) &&
+		details.progress.some(spawn => isRecord(spawn) && spawn.id === job.agentId)
+	);
+}
+
+/** A job as a job snapshot lists it, with what the parked-card rule reads. */
+interface SnapshotJob {
+	readonly id: string;
+	readonly agentId?: string;
+	readonly status: string;
+	readonly endTime?: number;
+}
+
+/**
+ * What a parked card's own jobs (the ones `names` picks) leave it showing: `running` while one is in the snapshot's
+ * running list; `cancelled` while none is and one was cancelled but has not ended, so the card still takes that job's
+ * frames; else undefined, as every one has ended or is gone. The live job pass and the rebuild must agree on it.
+ */
+export function ownJobsState(
+	snapshot: { readonly running?: readonly SnapshotJob[]; readonly recent?: readonly SnapshotJob[] } | null | undefined,
+	names: (job: SnapshotJob) => boolean,
+): "running" | "cancelled" | undefined {
+	if (snapshot?.running?.some(names)) return "running";
+	const cancelled = snapshot?.recent?.some(
+		job => names(job) && job.status === "cancelled" && job.endTime === undefined,
+	);
+	return cancelled ? "cancelled" : undefined;
+}
+
+/**
+ * The calls of `unsettled` that ended while their session saw none of their events, as a session away from its
+ * agent sees none: each one the agent no longer executes (`executing`) whose kept frame (`frameOf`) names no job of
+ * `running`.
+ */
+export function callsSettledUnseen(
+	unsettled: Iterable<string>,
+	frameOf: (toolCallId: string) => { readonly partialResult?: { readonly details?: unknown } } | undefined,
+	executing: ReadonlySet<string>,
+	running: readonly { readonly id: string; readonly agentId?: string }[],
+): string[] {
+	const settled: string[] = [];
+	for (const toolCallId of unsettled) {
+		if (executing.has(toolCallId)) continue;
+		const details = frameOf(toolCallId)?.partialResult?.details;
+		if (!running.some(job => detailsNameJob(details, job))) settled.push(toolCallId);
+	}
+	return settled;
+}
+
+/**
  * How a returned call's card follows the background job it started: `always` on every surface,
  * `native` only on Tern, `viewport` on Tern and, on a plain terminal, until the card's first content
  * row enters scrollback (see {@link followsViewportOnly}).
@@ -30,13 +89,20 @@ const JOB_CARD_TOOLS: Record<string, "always" | "native" | "viewport"> = {
 };
 
 /**
+ * Whether a running background job of `toolName` keeps a card subscribed to its frames on this
+ * surface (`native`): `always` and `viewport` tools everywhere, `native` ones only on Tern.
+ */
+export function jobCardParks(toolName: string, native: boolean): boolean {
+	const mode = JOB_CARD_TOOLS[toolName];
+	return mode !== undefined && (mode !== "native" || native);
+}
+
+/**
  * Whether a call that returned with `details.async.state === "running"` keeps its card subscribed
- * to job frames. Shared by the live event path and the rebuild.
+ * to job frames ({@link jobCardParks}). Shared by the live event path and the rebuild.
  */
 export function parksAsBackground(toolName: string, details: unknown, native: boolean): boolean {
-	const mode = JOB_CARD_TOOLS[toolName];
-	if (mode === undefined || (mode === "native" && !native)) return false;
-	return asyncJobState(details) === "running";
+	return jobCardParks(toolName, native) && asyncJobState(details) === "running";
 }
 
 /**

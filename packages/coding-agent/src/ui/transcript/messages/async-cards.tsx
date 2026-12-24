@@ -157,6 +157,32 @@ export function asyncResultRows(details: AsyncResultDetails | undefined, indent?
 	return rows;
 }
 
+export interface RunningJobFacts {
+	readonly type: string;
+	readonly label: string;
+	/** What it is for, in the model's words (the `i` of the call that started it). */
+	readonly intent?: string;
+	readonly startTime: number;
+}
+
+/** A job with no frame has no tool card yet, but must remain visible after the capped transcript. */
+export function RunningJob(props: { job: RunningJobFacts; visible: Reactive<boolean> }): JSXNode {
+	const { job } = props;
+	const since = `since ${new Date(job.startTime).toLocaleTimeString()}`;
+	const label = "Background job running";
+	const row: StatusRow = {
+		parts: [
+			{ text: `${currentTheme().symbols.symbol("status.running")} ${label}`, color: "accent" },
+			{ text: `[${job.type}]`, color: "dim" },
+			{ text: job.label, color: "accent" },
+			{ text: since, color: "dim" },
+			job.intent ? { text: job.intent, color: "muted" } : undefined,
+		],
+		native: { tone: "info", message: [{ t: label }, ...statusFacts([job.type, job.label, since, job.intent])] },
+	};
+	return <ActivityRows rows={[row]} visible={props.visible} />;
+}
+
 /** The receipt a job other than a task leaves: its id (Show unfolds its tool card) over what it was for, else its label. */
 function jobReceipt(job: AsyncResultJob): Receipt {
 	const name = job.jobId ?? "unknown";

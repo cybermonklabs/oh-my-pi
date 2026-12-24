@@ -1657,21 +1657,26 @@ describe("queued user delivery policy", () => {
 			{ content: ["done"] },
 		]);
 		await session.prompt("original");
+		// The handler answers otherwise from here on.
 		manager.appendCustomEntry("policy-mode", { enabled: false });
 		await session.followUp("internal continuation", undefined, { synthetic: true });
 		await session.waitForIdle();
+		// A prepared run is still going when /new replaces the session.
 		const running = session.prompt("in flight");
 		await live.promise;
 		expect(await session.newSession()).toBe(true);
 		await running.catch(() => {});
+		// The new transcript is empty, so an agent's steer, not a follow-up, starts its first run.
 		await session.steer("carry on", undefined, { attribution: "agent" });
 		await session.waitForIdle();
 
 		expect(events.map(event => event.reason)).toEqual(["prompt", "wake", "prompt", "wake"]);
 		expect(requests.map(request => request.systemPrompt)).toEqual([
 			[...BASE, "policy:original", "independent policy"],
+			// The handler's answer when the batch started its run, not the override the run before committed.
 			[...BASE, "independent policy"],
 			[...BASE, "independent policy"],
+			// The new session's transcript holds no policy entry, so the handler applies its policy again.
 			[...BASE, "policy:", "independent policy"],
 		]);
 	});
@@ -1697,6 +1702,7 @@ describe("queued user delivery policy", () => {
 				}),
 			},
 		);
+		// The summary comes from the hook, so the compaction sends no request of its own.
 		extensions[0]!.handlers.set("session_before_compact", [
 			async (...args: unknown[]): Promise<SessionBeforeCompactResult> => {
 				const { preparation } = args[0] as SessionBeforeCompactEvent;
@@ -1712,10 +1718,13 @@ describe("queued user delivery policy", () => {
 			},
 		]);
 		await session.prompt("original");
+		// A prepared run is going, under the handler's override, when an agent steer is queued behind it.
 		const running = session.prompt("in flight");
 		await live.promise;
 		await session.steer("carry on", undefined, { attribution: "agent" });
+		// The handler answers otherwise from here on.
 		manager.appendCustomEntry("policy-mode", { enabled: false });
+		// /compact aborts the run while the session is disconnected from the agent, and drains the steer afterwards.
 		await session.compact();
 		await running.catch(() => {});
 		await session.waitForIdle();
@@ -1724,6 +1733,7 @@ describe("queued user delivery policy", () => {
 		expect(requests.map(request => request.systemPrompt)).toEqual([
 			[...BASE, "policy:original", "independent policy"],
 			[...BASE, "policy:in flight", "independent policy"],
+			// The handler's answer when the steer started its run, not the override of the run /compact aborted.
 			[...BASE, "independent policy"],
 		]);
 	});
@@ -1731,6 +1741,7 @@ describe("queued user delivery policy", () => {
 	it("prepares the run agent messages start with the handlers' current answer after a prompt that committed its preparation and ended before its run went live", async () => {
 		const { requests, events, manager } = setup();
 		await session.prompt("original");
+		// The next prompt commits its preparation, then waits in pre-prompt maintenance before its run goes live.
 		const reached = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const maintain = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
@@ -1747,18 +1758,22 @@ describe("queued user delivery policy", () => {
 		});
 		const dropped = session.prompt("dropped", { throwOnDrop: true });
 		await reached.promise;
+		// A /tree move to the first prompt invalidates the waiting prompt's setup with no abort: the prompt ends there.
 		const first = manager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user");
 		if (!first) throw new Error("Expected the first prompt's entry");
 		await session.navigateTree(first.id);
 		release.resolve();
 		await expect(dropped).rejects.toBeInstanceOf(PromptDroppedError);
+		// The handler answers otherwise from here on.
 		manager.appendCustomEntry("policy-mode", { enabled: false });
+		// The move left the transcript empty, so an agent's steer starts the next run.
 		await session.steer("carry on", undefined, { attribution: "agent" });
 		await session.waitForIdle();
 
 		expect(events.map(event => event.reason)).toEqual(["prompt", "prompt", "wake"]);
 		expect(requests.map(request => request.systemPrompt)).toEqual([
 			[...BASE, "policy:original", "independent policy"],
+			// The handler's answer when the steer started its run, not the override the dropped prompt committed.
 			[...BASE, "independent policy"],
 		]);
 	});

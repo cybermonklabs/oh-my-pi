@@ -1,6 +1,7 @@
 import type { SQLQueryBindings } from "bun:sqlite";
 import { logger } from "@oh-my-pi/pi-utils";
 import { polyphonicRecallEnabled } from "../../config";
+import { expiryRetiresAt, normalizeExpiry } from "../../util/datetime";
 import { generateId, stableMemoryId } from "../../util/ids";
 import { aaakEncode } from "../aaak";
 import { REGEX_EXTRACTION_MAX_INPUT_CHARS } from "../entities";
@@ -9,6 +10,7 @@ import { type ExtractedFactCategories, heuristicExtractFacts } from "../extracti
 import { clipHead } from "../text-window";
 import { clampVeracity, VERACITY_WEIGHTS, type Veracity, VeracityConsolidator } from "../veracity-consolidation";
 import { authorFilter, scheduleEmbedding } from "./helpers";
+import { sourceLiveParams, sourceLiveSql } from "./source-lifecycle";
 import type { BeamMemoryState, BeamStats, JsonValue, MemoriaRetrieveResult, Metadata, SleepResult } from "./types";
 
 type Row = Record<string, unknown>;
@@ -543,7 +545,7 @@ export function consolidateToEpisodic(
 			importance,
 			json(metadata),
 			sourceWmIds.join(","),
-			options.validUntil ?? null,
+			normalizeExpiry(options.validUntil ?? null),
 			scope,
 			beam.authorId,
 			beam.authorType,
@@ -872,10 +874,15 @@ function searchMemoria(
 		for (let i = 0; i < search.columns.length; i++) params.push(like);
 	}
 	const where = clauses.length === 0 ? "1=1" : clauses.join(" OR ");
-	params.push(topK);
+	// A projection is retired with its source by the same rule as fact recall.
+	params.push(...sourceLiveParams(isoNow()), topK);
 	const results = asRows(
 		beam.db
-			.query(`SELECT * FROM ${search.table} WHERE session_id = ? AND (${where}) ORDER BY ${search.orderBy} LIMIT ?`)
+			.query(
+				`SELECT * FROM ${search.table} WHERE session_id = ? AND (${where})
+				 AND ${sourceLiveSql(`${search.table}.source_memory_id`)}
+				 ORDER BY ${search.orderBy} LIMIT ?`,
+			)
 			.all(...params),
 	);
 	return { ability: search.ability, query, results };
@@ -1134,11 +1141,20 @@ export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
 		for (const chunk of splitSleepItems(beam, source, items)) {
 			const ids = chunk.items.map(item => rowValue(item, "id")).filter((id): id is string => id !== null);
 			let scope = "session";
+			// The summary expires with the first of its items to expire, by instant, not by
+			// string order (`+010000-…` sorts before `2026-…`); one that does not parse counts as
+			// already expired, so it is the earliest.
 			let validUntil: string | null = null;
+			let validUntilAt = Number.POSITIVE_INFINITY;
 			for (const item of chunk.items) {
 				if (rowValue(item, "scope") === "global") scope = "global";
 				const itemValidUntil = rowValue(item, "valid_until");
-				if (itemValidUntil && (validUntil === null || itemValidUntil < validUntil)) validUntil = itemValidUntil;
+				const itemAt = expiryRetiresAt(itemValidUntil);
+				if (itemValidUntil === null || itemAt === null) continue;
+				if (itemAt < validUntilAt) {
+					validUntil = itemValidUntil;
+					validUntilAt = itemAt;
+				}
 			}
 			const sleepSummary = buildSleepSummary(beam, source, chunk);
 			encodedItems += sleepSummary.encodedItems;

@@ -2,6 +2,7 @@
  * Interactive mode for the coding agent.
  * Handles TUI rendering and user interaction, delegating business logic to AgentSession.
  */
+import { sessionFactsReducer } from "../session/open-facts";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -121,6 +122,7 @@ import {
 import {
 	type AgentSessionHandle,
 	type AgentViewSession,
+	type AgentViewSessionManager,
 	isAgentViewSession,
 	isLocalAgentSession,
 } from "../session/agent-session-handle";
@@ -150,6 +152,7 @@ import {
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
 import type { ShakeMode } from "../session/shake-types";
+import { attachStorageUserWarnings } from "../session/storage-user-warnings";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { formatCoarseDuration } from "./view-model/chrome/format";
@@ -180,7 +183,11 @@ import {
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { type AutoQaGrievance, setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
-import { GOAL_COMPLETED_CUSTOM_TYPE, TODO_HUD_STATE_CUSTOM_TYPE } from "../session/session-entries";
+import {
+	GOAL_COMPLETED_CUSTOM_TYPE,
+	type ModelFallbackOf,
+	TODO_HUD_STATE_CUSTOM_TYPE,
+} from "../session/session-entries";
 import { createTodoHudStateData, getTodoHudVisibility } from "../tools/todo";
 import { isClosedTodo, type TodoItem, type TodoPhase } from "../tools/details/todo";
 import type { SpotlightDetails } from "../tools/details/spotlight";
@@ -364,6 +371,7 @@ import {
 	cfgTuiRenderEmbeds,
 	cfgTuiRenderSvg,
 	cfgTuiResizeScrollback,
+	cfgTuiScrollbackRows,
 	cfgTuiScreen,
 	cfgTuiCopyOnSelect,
 	cfgTuiWheelLines,
@@ -473,6 +481,7 @@ import { JOBS_SHEET, JobsPanel } from "../ui/overlays/pickers/jobs-panel";
 import { hasExtensionLinks, LinkBrowser, type LinkReply } from "../ui/overlays/pickers/link-browser";
 import { showSheet } from "../ui/overlays/sheet";
 import {
+	BlockIndex,
 	type BlockOptions,
 	type InputInterceptor,
 	mountNode,
@@ -558,6 +567,7 @@ const cfgLiveUiSettings = combine({
 	"tui.wheelLines": cfgTuiWheelLines,
 	"tui.scrollbar": cfgTuiScrollbar,
 	"tui.exitTranscript": cfgTuiExitTranscript,
+	"tui.scrollbackRows": cfgTuiScrollbackRows,
 	"tui.fullscreenMouse": cfgTuiFullscreenMouse,
 	"tui.titleState": cfgTuiTitleState,
 	"tui.titleSpinner": cfgTuiTitleSpinner,
@@ -695,11 +705,11 @@ function readPersistedToolNames(value: unknown): string[] | undefined {
 }
 
 export function shouldEnterPlanModeOnStartup(
-	sessionManager: Pick<SessionManager, "buildSessionContext" | "getEntries">,
+	sessionManager: Pick<SessionManager, "buildSessionContext" | "readReducer">,
 	sessionSettings: Settings,
 ): boolean {
 	const hasConversationContext = sessionManager.buildSessionContext().messages.length > 0;
-	const hasExplicitMode = sessionManager.getEntries().some(entry => entry.type === "mode_change");
+	const hasExplicitMode = sessionManager.readReducer(sessionFactsReducer).explicitMode;
 	return (
 		!hasConversationContext &&
 		!hasExplicitMode &&
@@ -918,7 +928,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	yieldCompaction: YieldCompaction | undefined = undefined;
 	compactionQueueOrigin: ConversationPosition | undefined = undefined;
 	pendingTools = new Map<string, PendingTool>();
-	transcriptBlocks = new WeakMap<AgentMessage, TranscriptBlock>();
+	transcriptBlocks = new BlockIndex<AgentMessage>();
 	bashRun: ExecRun | undefined = undefined;
 	pythonRun: ExecRun | undefined = undefined;
 	isPythonMode = false;
@@ -999,11 +1009,24 @@ export class InteractiveMode implements InteractiveModeContext {
 				? { registry, unsubscribe: registry.subscribe(() => this.#queueHudPillsSync()) }
 				: undefined;
 		}
+		// The strip's rows and cards were mounted from a job snapshot, and a parked card waits for its job's frames: a
+		// job that ends without a result delivery or a last frame (cancelled, one consumed by `wait`) would otherwise
+		// stay shown as running until the next rebuild. A job's settle notifies a job-list change too.
 		if (this.#jobSettleListener?.manager !== manager) {
 			this.#jobSettleListener?.unsubscribe();
-			this.#jobSettleListener = manager
-				? { manager, unsubscribe: manager.onJobSettled(() => this.#queueHudPillsSync()) }
-				: undefined;
+			if (manager) {
+				const unsubscribeSettled = manager.onJobSettled(() => this.#queueHudPillsSync());
+				const unsubscribeChanged = manager.onJobsChanged(() => this.#eventController.settleRunningJobs());
+				this.#jobSettleListener = {
+					manager,
+					unsubscribe: () => {
+						unsubscribeSettled();
+						unsubscribeChanged();
+					},
+				};
+			} else {
+				this.#jobSettleListener = undefined;
+			}
 		}
 	}
 	#hudPillsSyncQueued = false;
@@ -2059,6 +2082,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#frame.scrollbar.set(cfgTuiScrollbar.get(this.settings));
 		this.#frame.exitTranscript.set(cfgTuiExitTranscript.get(this.settings));
 		this.#frame.fullscreenMouse.set(cfgTuiFullscreenMouse.get(this.settings));
+		const scrollbackRows = cfgTuiScrollbackRows.get(this.settings);
+		this.#frame.historyRows.set(scrollbackRows > 0 ? scrollbackRows : Infinity);
 		const hyperlinks = cfgTuiHyperlinks.get(this.settings);
 		this.#frame.hyperlinks.set(hyperlinks === "off" ? false : hyperlinks === "always" ? true : undefined);
 		this.#frame.textSizing.set(cfgTuiTextSizing.get(this.settings));
@@ -2372,6 +2397,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			}),
 		);
 
+		// The todo HUD's stored choice and the composer prediction below read the branch, and the transcript replay
+		// that follows init reads it whole: a session a resume read from its newest compaction on reads its older
+		// entries first, or each of those reads meets the fence at the cut.
+		if (!this.sessionManager.isHistoryLoaded()) await this.sessionManager.loadHistory();
+
 		await logger.time("InteractiveMode.init:todos", () => this.#loadTodoList());
 
 		this.#syncFrameSettings();
@@ -2393,7 +2423,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		setProgramStatusEnabled(cfgTerminalProgramStatus.get(this.settings));
 		this.#probeProgramStatus();
 		initProgramResume({
-			sessionFile: () => (this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined),
+			// Resume reports are written synchronously, so they read the store's loaded view, not a store read.
+			sessionFile: () => {
+				const view = this.sessionManager.persistenceView();
+				return view === "confirmed" || view === "pending" ? this.sessionManager.getSessionFile() : undefined;
+			},
 			cwd: () => this.sessionManager.getCwd(),
 		});
 		setTerminalSessionSource({
@@ -2418,6 +2452,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.sessionManager.onPersistenceNotice(notice => this.showWarning(formatPersistenceNotice(notice)), {
 				includeArchive: true,
 			}),
+			// The storage provider's warnings, the ones it raised before this mode started first.
+			attachStorageUserWarnings(message => this.showWarning(message)),
 			this.sessionManager.onSessionNameChanged(() => {
 				setSessionTerminalTitle(this.sessionManager.getSessionName(), this.sessionManager.getCwd());
 				this.#handleSessionAccentInputsChanged();
@@ -3668,6 +3704,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"tui.scrollbar",
 				"tui.exitTranscript",
 				"tui.fullscreenMouse",
+				"tui.scrollbackRows",
 			)
 		)
 			this.#syncFrameSettings();
@@ -3972,6 +4009,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	rebuildChatFromMessages(): void {
+		// The rebuild reads the session's branch: of a session read from its newest compaction on, it runs once the
+		// entries before the cut are read, or it meets the session's fence.
+		const manager = this.viewSession.sessionManager;
+		if (manager.isHistoryLoaded?.() === false) {
+			void this.#afterSessionHistory(manager, () => this.rebuildChatFromMessages());
+			return;
+		}
 		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
 		// their live blocks in place, the replay lands above them (#3656).
 		const transcript = this.shell.transcript;
@@ -3986,9 +4030,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				live.add(tool.block);
 			}
 		}
-		const context = this.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-		});
+		const { context, from } = this.#uiHelpers.buildTranscriptContext();
 		const preservedLiveToolCallIds = new Set<string>();
 		// A call whose result already landed in the replay is drawn by the replay (#6516), except a running
 		// background job's (later frames still fill its block, unless it follows the viewport only) and a read
@@ -4010,7 +4052,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 			live.delete(resolved.block);
 		}
-		this.transcriptBlocks = new WeakMap();
+		// Every call still in `livePendingTools` keeps its live card across the rebuild, also one the replay does
+		// not draw (still executing, or behind the cap or the cut), so the strip after the transcript mounts no
+		// second card for it.
+		for (const toolCallId of livePendingTools.keys()) preservedLiveToolCallIds.add(toolCallId);
+		this.transcriptBlocks = new BlockIndex();
 		this.#frame.welcomeBlock = undefined;
 		// One update for the whole replay: in Tern each update walks the whole transcript.
 		batch(() => {
@@ -4021,7 +4067,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			try {
 				if (!cfgStartupQuiet.get(settings)) this.#frame.showWelcome();
 				this.#syncHeaderExtras();
-				this.renderSessionContext(context, { preservedLiveToolCallIds });
+				this.renderSessionContext(context, { preservedLiveToolCallIds, transcriptFromEntryId: from });
 			} finally {
 				transcript.setInsertionPoint(undefined);
 			}
@@ -4243,7 +4289,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const ownerScope = this.#vibeModeOwnerScope;
 		if (!this.vibeModeEnabled || !ownerScope) return;
 		// A switch of the parent session stops the workers' turns and their own jobs.
-		await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager, "stop");
+		await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
 		this.#vibeScopeSuspendedForSwitch = true;
 	}
 
@@ -4409,7 +4455,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#vibeModePreviousTools = undefined;
 			this.#vibeModeOwnerScope = undefined;
 			if (ownerScope && !options?.vibeScopeAlreadySuspended) {
-				await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager, "stop");
+				await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
 			}
 			this.#updateVibeModeStatus();
 		}
@@ -5231,9 +5277,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			reviewOwner: object;
 			/**
 			 * The pick's origin: `"outside"` for a person's pick in the review, and for an extension's only
-			 * when it passes `origin: "outside"`. The compaction and the prompt the pick starts carry it, and it
-			 * changes no behaviour: no input ends the session's cyber-policy hold, which ends only at its
-			 * deadline (`retry.cyberPolicyCooldownMs`).
+			 * when it passes `origin: "outside"`. The compaction and prompt the pick starts carry it.
 			 */
 			origin: InputOrigin | undefined;
 		},
@@ -6366,7 +6410,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			process.stderr.write(`${chalk.yellow(message)}\n`);
 		}
 
-		const sessionId = this.#resumableSessionId();
+		// A store that cannot be read for the session is reported in place of the hint: the session closed, but
+		// whether it can be resumed is unknown.
+		let sessionId: string | undefined;
+		try {
+			sessionId = await this.#resumableSessionId();
+		} catch (err) {
+			process.stderr.write(`\n${chalk.red(`Could not read the session from its store: ${errorMessage(err)}`)}\n`);
+		}
 		if (sessionId) {
 			// Command on its own line so triple-click selects just the command (#11001).
 			process.stderr.write(`\n${chalk.dim("Resume this session with")}\n${chalk.dim(resumeCommand(sessionId))}\n`);
@@ -6434,7 +6485,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	/**
 	 * Tear down as a process exit, then relaunch with the original argv, restoring this session when on disk.
 	 * The teardown cuts running turns off (main and subagents) instead of stopping them, so the relaunch goes on
-	 * with them through `--restore` exactly as after a crash.
+	 * with them through `--restore` exactly as after a crash. Whether the session exists is read from the store
+	 * after the teardown closed it; a store that fails that read is reported, and nothing is relaunched.
 	 * POSIX replaces the process image; the Windows launcher waits for this runtime to exit before relaunching.
 	 */
 	async restart(): Promise<void> {
@@ -6459,7 +6511,16 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 
-		const sessionFile = this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined;
+		let sessionFile: string | undefined;
+		try {
+			sessionFile = (await this.sessionManager.isSessionOnDisk()) ? this.sessionManager.getSessionFile() : undefined;
+		} catch (err) {
+			process.stderr.write(
+				`${chalk.red(`Restart could not read the session from its store: ${errorMessage(err)}`)}\n`,
+			);
+			await postmortem.quit(1);
+			return;
+		}
 		const cmd = buildResumeArgv(sessionFile, this.sessionManager.getCwd());
 		const resumeToken = getProgramResumeToken();
 		await postmortem.cleanup();
@@ -6504,11 +6565,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	/** Session id only when its file was written (persistence is lazy; `--resume` needs the file, #8860). */
-	#resumableSessionId(): string | undefined {
+	/**
+	 * Session id only when its file was written (persistence is lazy; `--resume` needs the file, #8860). Read from the
+	 * store after the teardown closed the session; a failed read rejects.
+	 */
+	async #resumableSessionId(): Promise<string | undefined> {
 		const sessionId = this.sessionManager.getSessionId();
 		const sessionFile = this.sessionManager.getSessionFile();
-		return sessionId && sessionFile && this.sessionManager.isSessionOnDisk() ? sessionId : undefined;
+		return sessionId && sessionFile && (await this.sessionManager.isSessionOnDisk()) ? sessionId : undefined;
 	}
 
 	/** Claim the one-shot `shutdown()`/`restart()` close before any await. */
@@ -6524,13 +6588,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#closeAttempt = undefined;
 	}
 
-	/** Unsaved or failed persistence leaves scrollback as the transcript's only complete copy. */
+	/**
+	 * Unsaved or failed persistence leaves scrollback as the transcript's only complete copy. The exit cannot wait
+	 * for a store read, so the store's loaded view answers ({@link SessionManager.persistenceView}): a file it holds
+	 * no view of (a session of another directory, after the close let go of it) is unknown, and flushes in full too.
+	 */
 	#exitFlush(): HistoryFlushOptions {
 		if (
 			this.#teardownFailed ||
 			this.sessionManager.hasPersistenceFailure() ||
 			!this.sessionManager.getSessionId() ||
-			!this.sessionManager.isSessionConfirmedOnDisk()
+			this.sessionManager.persistenceView() !== "confirmed"
 		) {
 			return {};
 		}
@@ -6648,6 +6716,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			entries,
 			clipped,
 		);
+	}
+
+	historyBeforeTranscript(): readonly AgentMessage[] {
+		return this.#uiHelpers.historyBeforeTranscript();
 	}
 
 	presentMessage(
@@ -6937,13 +7009,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	resetTranscript(): void {
-		this.transcriptBlocks = new WeakMap();
+		this.transcriptBlocks = new BlockIndex();
 		this.#frame.welcomeBlock = undefined;
 		this.#headerBlocks = [];
 		this.shell.transcript.clear();
 		this.#frame.showWelcome();
 		this.#syncHeaderExtras();
 		this.#commandController.clearCommandReport();
+		// A replay still building would draw the old session into this transcript, or restore its maps over it.
+		this.#uiHelpers.supersedeReplays();
 	}
 
 	showStatus(message: string, options?: ShowStatusOptions): void {
@@ -7549,8 +7623,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showModelSelector(options);
 	}
 
-	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void> {
-		return this.#selectorController.switchSessionModel(model, thinkingLevel, speed);
+	switchSessionModel(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		speed?: ModelSpeed,
+		fallbackOf?: ModelFallbackOf,
+	): Promise<void> {
+		return this.#selectorController.switchSessionModel(model, thinkingLevel, speed, fallbackOf);
 	}
 
 	showPluginSelector(mode?: "install" | "uninstall"): Promise<void> {
@@ -7558,15 +7637,37 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showUserMessageSelector(startAt?: string): Promise<void> {
-		return this.#selectorController.showUserMessageSelector(startAt);
+		return this.#afterSessionHistory(this.sessionManager, () =>
+			this.#selectorController.showUserMessageSelector(startAt),
+		);
 	}
 
 	showCopySelector(): Promise<void> {
-		return this.#selectorController.showCopySelector();
+		return this.#afterSessionHistory(this.sessionManager, () => this.#selectorController.showCopySelector());
 	}
 
 	showTreeSelector(): Promise<void> {
-		return this.#selectorController.showTreeSelector();
+		return this.#afterSessionHistory(this.sessionManager, () => this.#selectorController.showTreeSelector());
+	}
+
+	/**
+	 * Run `then` once `manager`'s session holds the entries before its newest compaction's cut, for a view that
+	 * lists them (the tree, rewind and copy selectors, the full inline history): at once when it holds them, after
+	 * `loadHistory` when a resume read it from that compaction on. A failed read is shown, and `then` does not run.
+	 */
+	async #afterSessionHistory(
+		manager: Pick<AgentViewSessionManager, "isHistoryLoaded" | "loadHistory">,
+		then: () => void | Promise<void>,
+	): Promise<void> {
+		if (manager.loadHistory && manager.isHistoryLoaded?.() === false) {
+			try {
+				await manager.loadHistory();
+			} catch (error) {
+				this.showError(`Failed to read the session's older entries: ${errorMessage(error)}`);
+				return;
+			}
+		}
+		await then();
 	}
 
 	showThinkingSelector(): void {

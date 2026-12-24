@@ -72,6 +72,10 @@ export type MnemopiStoreHostApi = Record<string, never>;
 export type MnemopiBankProtocol = {
 	remember: RpcMethod<[memory: string | RememberInput, options: RememberFacadeOptions], string>;
 	get: RpcMethod<[id: string], MnemopiStoredMemoryRow | null>;
+	/** Whether recall hides the fact `factId` because its source is retired (Mnemopi's source-lifecycle rule). */
+	factSourceRetired: RpcMethod<[factId: string], boolean>;
+	/** Whether recall hides a working or episodic row `get` returned: superseded, or expired. Runs no query. */
+	memoryRowRetired: RpcMethod<[row: MnemopiStoredMemoryRow], boolean>;
 	update: RpcMethod<[id: string, content: string | null, importance: number | null], boolean>;
 	forget: RpcMethod<[id: string], boolean>;
 	invalidate: RpcMethod<[id: string, replacementId: string | null], boolean>;

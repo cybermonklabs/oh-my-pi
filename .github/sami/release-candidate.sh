@@ -20,12 +20,13 @@
 #           line, which carry-check.sh writes, names the newest v*-sami.* tag
 #           not on this commit: a release published after the candidate's
 #           carry check was not compared with it. Then it copies the archives
-#           and notes to $RUNNER_TEMP/candidate/publish/, checks each copy's
-#           sha256, and writes tag, files (the archives) and notes_path (the
-#           copied notes) to $GITHUB_OUTPUT. No step output carries body
-#           text. See sami-build.yml's publish comment for automatic
-#           publication limits and the manual procedure. It reads the tags
-#           of the checkout it runs in.
+#           and their sidecars and the notes to $RUNNER_TEMP/candidate/publish/,
+#           checks each copy's sha256, and writes tag, files (the archives and
+#           their sidecars) and notes_path (the copied notes) to
+#           $GITHUB_OUTPUT. No step output carries body text. See
+#           sami-build.yml's publish comment for automatic publication limits
+#           and the manual procedure. It reads the tags of the checkout it
+#           runs in.
 # Each failure writes ::error lines and a step summary and exits 1, so the
 # job publishes nothing.
 set -euo pipefail
@@ -143,8 +144,8 @@ previous_line() {
 verify() {
 	need GITHUB_REPOSITORY GITHUB_SHA CANDIDATE_BRANCH RUN_ID RELEASE_TARGETS RUNNER_TEMP GITHUB_OUTPUT
 	[[ "$RUN_ID" =~ ^[0-9]+$ ]] || fail "RUN_ID is not a run id: $RUN_ID"
-	local dir="$RUNNER_TEMP/candidate" t d x known base listing archive sidecar want got tag i notes noted prev pub notes_sum
-	local -a errors=() entries=() archives=() sums=() tags=()
+	local dir="$RUNNER_TEMP/candidate" t d x known base listing archive sidecar side want got tag i notes noted prev pub notes_sum fdelim
+	local -a errors=() entries=() archives=() sums=() sidesums=() tags=()
 	echo "::group::$(gh --version | sed -n 1p): gh attestation verify --help"
 	gh attestation verify --help
 	echo "::endgroup::"
@@ -180,13 +181,18 @@ verify() {
 	[ "${#errors[@]}" = 0 ] || fail "${errors[@]}"
 
 	# Each archive: its sidecar is attested and is one sha256sum line, the
-	# archive's own sha256 is the sidecar's, and the archive is attested.
+	# archive's own sha256 is the sidecar's, and the archive is attested. The
+	# sidecar's sha256 is taken before its checks and again after them, and the
+	# publisher gets a copy only with those bytes: a sidecar changed while or
+	# after it was checked is refused.
 	for archive in "${archives[@]}"; do
 		sidecar="$archive.sha256"
 		base="${archive##*/}"
 		want=""
+		side="$(sha256sum -- "$sidecar" | cut -d ' ' -f 1)"
 		if attested "$sidecar"; then
-			if [ "$(wc -l <"$sidecar")" = 1 ] && [[ "$(cat -- "$sidecar")" =~ ^([0-9a-f]{64})\ \ (.+)$ ]] && [ "${BASH_REMATCH[2]}" = "$base" ]; then
+			if [ "$(wc -l <"$sidecar")" = 1 ] && [[ "$(cat -- "$sidecar")" =~ ^([0-9a-f]{64})\ \ (.+)$ ]] && [ "${BASH_REMATCH[2]}" = "$base" ] &&
+				printf '%s  %s\n' "${BASH_REMATCH[1]}" "$base" | cmp -s -- - "$sidecar"; then
 				want="${BASH_REMATCH[1]}"
 			else
 				errors+=("$base.sha256 is not exactly one line '<sha256>  $base'")
@@ -194,6 +200,9 @@ verify() {
 		else
 			errors+=("$base.sha256: $why")
 		fi
+		got="$(sha256sum -- "$sidecar" | cut -d ' ' -f 1)"
+		[ "$got" = "$side" ] || errors+=("$base.sha256 changed while it was checked: sha256 $side, then $got")
+		sidesums+=("$side")
 		got="$(sha256sum -- "$archive" | cut -d ' ' -f 1)"
 		if [ -n "$want" ] && [ "$got" != "$want" ]; then
 			errors+=("$base: sha256 $got; the candidate run attested $want")
@@ -230,20 +239,30 @@ verify() {
 	fi
 	[ "${#errors[@]}" = 0 ] || fail "${errors[@]}"
 
-	# Publish copies of the checked files, each checked again after the copy.
+	# Publish copies of the checked files, each checked again after the copy:
+	# each archive and its sidecar, which the candidate run attested alike.
 	pub="$dir/publish"
 	mkdir -- "$pub"
 	for i in "${!archives[@]}"; do
-		cp -- "${archives[$i]}" "$pub/"
+		cp -- "${archives[$i]}" "${archives[$i]}.sha256" "$pub/"
 		got="$(sha256sum -- "$pub/${archives[$i]##*/}" | cut -d ' ' -f 1)"
 		[ "$got" = "${sums[$i]}" ] || fail "the copy of ${archives[$i]##*/} has sha256 $got, not ${sums[$i]}"
+		got="$(sha256sum -- "$pub/${archives[$i]##*/}.sha256" | cut -d ' ' -f 1)"
+		[ "$got" = "${sidesums[$i]}" ] || fail "the copy of ${archives[$i]##*/}.sha256 has sha256 $got, not ${sidesums[$i]}"
 	done
 	cp -- "$notes" "$pub/carry-notes.md"
 	got="$(sha256sum -- "$pub/carry-notes.md" | cut -d ' ' -f 1)"
 	[ "$got" = "$notes_sum" ] || fail "the copy of carry-notes.md has sha256 $got, not $notes_sum"
+	fdelim="CANDIDATE_FILES_$(od -An -N 16 -t x1 /dev/urandom | tr -d ' \n')"
 	{
 		echo "tag=${tags[0]}"
-		echo "files=$pub/*.tar.gz"
+		# The publisher gets exactly the copies checked above, by name, one a
+		# line: a file added to publish/ later is not uploaded.
+		echo "files<<$fdelim"
+		for i in "${!archives[@]}"; do
+			printf '%s\n%s\n' "$pub/${archives[$i]##*/}" "$pub/${archives[$i]##*/}.sha256"
+		done
+		echo "$fdelim"
 		echo "notes_path=$pub/carry-notes.md"
 	} >>"$GITHUB_OUTPUT"
 

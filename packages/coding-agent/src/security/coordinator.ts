@@ -16,7 +16,6 @@ import type { AgentSession } from "../session/agent-session";
 import type { AiuTotals } from "../session/aiu-billing";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
 import type { AuthStorage } from "../session/auth-storage";
-import type { CyberPolicyClosureApi } from "../session/cyber-policy-closure";
 import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { SessionManager } from "../session/session-manager";
 import { createSecurityAuthResolver, selectSecurityAuth } from "./auth";
@@ -90,8 +89,6 @@ export interface SecurityCoordinatorHost {
 	rootSessionId: string | undefined;
 	agentId?: string;
 	asyncJobManager?: AsyncJobManagerApi;
-	/** The host session tree's cyber-policy closure; a scan session shares it. */
-	cyberPolicyClosure?: CyberPolicyClosureApi;
 }
 
 export interface SecurityPreflightInput {
@@ -269,7 +266,6 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 			providerResolver: model => input.host.modelRegistry.turnResolver(model, providerSessionId),
 		}),
 		providerSessionId,
-		cyberPolicyClosure: input.host.cyberPolicyClosure,
 		sessionManager: input.sessionManager,
 		customTools: [input.publicationTool],
 		toolNames: SECURITY_SESSION_TOOLS,

@@ -3,6 +3,7 @@
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
@@ -17,6 +18,7 @@ import {
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
 import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -379,8 +381,49 @@ async function generateTitleOnlineWithModels(
 	// markers work uniformly everywhere.
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
+	// After OpenAI refuses the title input with `cyber_policy`, this request's walk skips its other OpenAI and
+	// unknown-family candidates (`refusal-walk.ts`).
+	const walk = new RefusalWalk();
 
-	for (const model of models) {
+	// Walk the models in order. A model with a usable later model fast-fails its
+	// rate limit and the walk moves on; the last usable model keeps its provider
+	// retries. The look-ahead only decides that: each model's own attempt reads
+	// its key again, so a key that became available after the look-ahead (or one
+	// that was revoked since) is judged as it is when the request is sent.
+	const resolveKey = async (model: Model): Promise<string | undefined> => {
+		try {
+			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
+				const foregroundCredential = registry.authStorage.oauth
+					.accounts(model.provider, credentialSourceSessionId)
+					.find(account => account.active);
+				if (foregroundCredential) {
+					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
+				}
+			}
+			const key = await registry.getApiKey(model, sessionId, { signal });
+			signal?.throwIfAborted();
+			return key;
+		} catch (error) {
+			signal?.throwIfAborted();
+			logger.debug("title-generator: credential lookup failed", {
+				provider: model.provider,
+				id: model.id,
+				error: String(error),
+			});
+			return undefined;
+		}
+	};
+	// Each attempt judges its later models as they are now: an answer from an
+	// earlier attempt's look-ahead may have changed since. A model this
+	// request's walk skips after a refusal is no successor.
+	const laterModelUsable = async (from: number): Promise<boolean> => {
+		for (const later of walk.candidates(models.slice(from), candidate => candidate)) {
+			if (await resolveKey(later)) return true;
+		}
+		return false;
+	};
+
+	for (const [step, model] of walk.candidates(models.entries(), ([, candidate]) => candidate)) {
 		const modelName = `${model.provider}/${model.id}`;
 		const modelContext = {
 			titleSessionId: sessionId,
@@ -403,15 +446,7 @@ async function generateTitleOnlineWithModels(
 		}
 
 		try {
-			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
-				const foregroundCredential = registry.authStorage.oauth
-					.accounts(model.provider, credentialSourceSessionId)
-					.find(account => account.active);
-				if (foregroundCredential) {
-					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
-				}
-			}
-			const apiKey = await registry.getApiKey(model, sessionId);
+			const apiKey = await resolveKey(model);
 			if (!apiKey) {
 				logger.warn("title-generator: no API key", { ...modelContext, reason: "missing-api-key" });
 				continue;
@@ -427,6 +462,10 @@ async function generateTitleOnlineWithModels(
 			// request is already recorded; metadataResolver can then return the correct
 			// account_uuid rather than the snapshot-at-call-site value.
 			const metadata = metadataResolver?.(model.provider);
+			// A later model that can serve makes a resend of a rate limit here pure
+			// latency: fast-fail and move on. The last usable model keeps its retries.
+			const nextModelUsable = supportsRateLimitRetryControl(model) && (await laterModelUsable(step + 1));
+			signal?.throwIfAborted();
 
 			// Title generation is a 3-7 word task, but the ceiling has to survive
 			// backends that ignore `disableReasoning` (see TITLE_MAX_TOKENS above).
@@ -470,6 +509,7 @@ async function generateTitleOnlineWithModels(
 							// transport, where no credential or header await follows.
 							beforeDispatch: agentPauseGate.dispatchHold(signal),
 							signal,
+							retryRateLimits: nextModelUsable ? false : undefined,
 						},
 					);
 					// Every attempt that reached the provider was billed, failures included,
@@ -477,7 +517,12 @@ async function generateTitleOnlineWithModels(
 					reportTitleAttempt(onUsage, message, userMessage, modelContext);
 					return message;
 				},
-				{ signal, provider: model.provider, baseUrl: model.baseUrl },
+				{
+					signal,
+					provider: model.provider,
+					baseUrl: model.baseUrl,
+					retryRateLimits: nextModelUsable ? false : undefined,
+				},
 			);
 
 			if (response.stopReason === "aborted" || signal?.aborted) {
@@ -490,6 +535,7 @@ async function generateTitleOnlineWithModels(
 			}
 
 			if (response.stopReason === "error") {
+				walk.note(model, response);
 				logger.warn("title-generator: response error", {
 					...modelContext,
 					reason: "provider-response-error",
@@ -530,6 +576,7 @@ async function generateTitleOnlineWithModels(
 				});
 				return null;
 			}
+			walk.note(model, err);
 			logger.warn("title-generator: error", {
 				...modelContext,
 				reason: "exception",

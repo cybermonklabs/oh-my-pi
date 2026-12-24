@@ -20,6 +20,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/orphan-registry";
 import { getDaemonRuntimeDir } from "@oh-my-pi/pi-utils";
 import type { Browser } from "puppeteer-core";
+import { chromiumWithDepartedClient, targetIdOf } from "../helpers/departed-browser-target";
+import { chromiumAvailable } from "./chromium-probe";
+
+const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
 /** Unique per-test scope so registry dirs never collide across the suite. */
 function makeScope(): SharedTargetScope {
@@ -359,4 +363,18 @@ describe("orphan-registry — reap", () => {
 		expect([...retry.targets]).toEqual([]);
 		expect(await Bun.file(ownerFile(scope, dead)).exists()).toBe(false);
 	});
+});
+
+describe.skipIf(!CHROMIUM_AVAILABLE)("orphan-registry — closeCdpTarget in a real Chromium", () => {
+	it("closes a target through a connection whose first listed browser target belongs to a client that left", async () => {
+		// A browser-target session per close attached to `Browser#target()`, which can name a DevTools client that
+		// has left: the close then failed and the page stayed open.
+		const departed = await chromiumWithDepartedClient();
+		try {
+			const page = await departed.browser.newPage();
+			expect(await closeCdpTarget(departed.browser, targetIdOf(page.target()))).toBe(true);
+		} finally {
+			await departed.close();
+		}
+	}, 60_000);
 });

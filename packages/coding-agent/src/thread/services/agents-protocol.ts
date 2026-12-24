@@ -21,6 +21,7 @@ import type {
 	RegisterInput,
 	RegistryListener,
 } from "../../registry/agent-registry";
+import type { RosterLookupMark, RosterReuse, RosterWaitScope } from "../../registry/persisted-agents";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { RpcMethod } from "../rpc";
 
@@ -68,6 +69,14 @@ export type AgentRegistryProtocol = {
 	awaitsWaitersOn: RpcMethod<[target: string], AwaitWaiter[]>;
 	/** One forwarding subscription per worker; returns a sync unsubscribe. */
 	awaitsSubscribe: RpcMethod<[listener: () => void], () => void>;
+	/** The persisted roster main keeps for every thread (`PersistedRosterOwner`). */
+	rosterEnsure: RpcMethod<[sessionFileHint: string | null, reuse?: RosterReuse], string | undefined>;
+	rosterLookupMark: RpcMethod<[], RosterLookupMark>;
+	rosterLookupWait: RpcMethod<[scope: RosterWaitScope, mark: RosterLookupMark, waitMs: number], boolean>;
+	rosterSettledRevision: RpcMethod<[rootSessionFile: string, verify?: boolean], number | undefined>;
+	rosterRestorePending: RpcMethod<[rootSessionFile: string, id: string], boolean>;
+	/** A journal writer on the worker stopped or moved, from `before` (to `after`): main's roster is old. */
+	rosterWriterChanged: RpcMethod<[before?: string, after?: string], void>;
 };
 
 /** `AgentLifecycleApi` over the link (the persisted reviver factory and the process exit's teardown stay main-only). */

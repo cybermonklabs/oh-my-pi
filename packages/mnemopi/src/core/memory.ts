@@ -5,6 +5,7 @@ import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { dbPath as configuredDbPath } from "../config";
 import { closeQuietly } from "../db";
 import type { MemoryInput, Metadata } from "../types";
+import { normalizeExpiry } from "../util/datetime";
 import { BankManager } from "./banks";
 import { BeamMemory, buildBeamAnnotations, initBeam } from "./beam/index";
 import { reconcileEmbeddingModel } from "./beam/store";
@@ -327,7 +328,7 @@ function toRememberOptions(input: string | RememberInput, options: RememberFacad
 		source: options.source ?? memory?.source ?? "conversation",
 		importance: options.importance ?? memory?.importance ?? 0.5,
 		metadata: options.metadata ?? memory?.metadata ?? null,
-		valid_until: normalizeDate(options.valid_until ?? options.validUntil ?? memory?.valid_until),
+		valid_until: normalizeExpiry(options.valid_until ?? options.validUntil ?? memory?.valid_until),
 		scope: options.scope ?? memory?.scope ?? "session",
 		extractEntities:
 			options.extractEntities ??
@@ -450,7 +451,7 @@ export class Mnemopi {
 			if (options.db !== undefined) {
 				const opened = this.beam.db;
 				initBeam(options.db);
-				Object.defineProperty(this.beam, "db", { value: options.db });
+				this.beam.moveContentHashBackfill(options.db);
 				Object.defineProperty(this.beam, "annotations", {
 					value: buildBeamAnnotations(options.db, this.dbPath),
 				});
@@ -480,6 +481,7 @@ export class Mnemopi {
 			if (this.#closed) return;
 			this.#closed = true;
 			if (this.#ownsDb) this.beam.close();
+			else this.beam.moveContentHashBackfill(null);
 		});
 	}
 

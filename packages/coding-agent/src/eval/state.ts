@@ -20,6 +20,18 @@ export function isEvalStateContext(message: AgentMessage | undefined): message i
 	return message?.role === "custom" && message.customType === EVAL_STATE_CONTEXT_TYPE;
 }
 
+/** True for transcript messages that create, use, or report on eval runtime state. */
+export function isEvalActivity(message: AgentMessage): boolean {
+	if (message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval")) {
+		return true;
+	}
+	return (
+		message.role === "assistant" &&
+		Array.isArray(message.content) &&
+		message.content.some(block => block.type === "toolCall" && block.name === "eval")
+	);
+}
+
 const MAX_SESSION_BUCKETS = 256;
 const MAX_LOADED_PATHS = 12;
 const MAX_FIELD_CHARS = 512;

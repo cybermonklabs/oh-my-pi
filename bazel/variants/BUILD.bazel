@@ -1,0 +1,32 @@
+# x64 ISA variant of a shipped addon. `modern` (x86-64-v3, needs AVX2) is
+# carried only by //bazel/platforms:linux-x64-modern; every other platform
+# takes `default`, which keeps the other x64 platforms at the x86-64-v2 floor.
+# //crates/natives selects -Ctarget-cpu on :x86_64_modern.
+
+package(default_visibility = ["//visibility:public"])
+
+constraint_setting(
+    name = "cpu_variant",
+    default_constraint_value = ":default",
+)
+
+constraint_value(
+    name = "default",
+    constraint_setting = ":cpu_variant",
+)
+
+constraint_value(
+    name = "modern",
+    constraint_setting = ":cpu_variant",
+)
+
+# A specialization of the bare @platforms//cpu:x86_64 key that the x86-64-v2
+# selects use: both match a modern platform, and Bazel takes the setting whose
+# constraints are a superset instead of reporting an ambiguous match.
+config_setting(
+    name = "x86_64_modern",
+    constraint_values = [
+        "@platforms//cpu:x86_64",
+        ":modern",
+    ],
+)

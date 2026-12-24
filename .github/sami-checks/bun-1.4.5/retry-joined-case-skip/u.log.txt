@@ -1,0 +1,15 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+case 1 | skipped: device absent; case 71 | export function throwFromHelper() {
+2 | 	throw new Error("the helper failed");
+                                        ^
+error: the helper failed
+      at throwFromHelper (/mnt/scratch/sami/session-tmp/bunfx7.cmf4vp/retry-joined-case-skip/helper.ts:2:37)
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfx7.cmf4vp/retry-joined-case-skip/case.test.ts:8:3)
+(pass) backs up (attempt 2) [0.11ms]
+
+ 1 pass
+ 0 fail
+ 1 expect() calls
+Ran 1 test across 1 file. [677.00ms]
