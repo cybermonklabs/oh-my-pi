@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="2" assertions="1" failures="0" skipped="0" time="0.062658136">
+  <testsuite name="case.test.ts" file="case.test.ts" tests="2" assertions="1" failures="0" skipped="0" time="0.038238212" hostname="sami-devbox">
+    <testcase name="warns about a sparse file" classname="" time="0.035673" file="case.test.ts" line="2" assertions="0" />
+    <testcase name="passes plain" classname="" time="0.00005" file="case.test.ts" line="3" assertions="1" />
+  </testsuite>
+</testsuites>

@@ -362,9 +362,8 @@ fn the_notifier_gets_the_tool_oom_score() {
 	};
 	let dir = tempfile::tempdir().unwrap();
 	let record = dir.path().join("record");
-	crate::host::executable(
-		dir.path(),
-		"notify-send",
+	crate::testprog::write(
+		&dir.path().join("notify-send"),
 		&format!(
 			"#!/bin/sh\nread -r score < /proc/self/oom_score_adj\nprintf '%s %s\\n' \"$score\" \"$1\" > '{}'\n",
 			record.display()

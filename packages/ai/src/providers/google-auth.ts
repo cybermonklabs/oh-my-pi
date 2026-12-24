@@ -203,6 +203,7 @@ async function exchangeWorkforceRefreshToken(
 async function fetchMetadataToken(
 	signal: AbortSignal | undefined,
 	fetchImpl: FetchImpl,
+	requireMetadataFlavor = false,
 ): Promise<TokenResponse | undefined> {
 	const timeout = AbortSignal.timeout(2000);
 	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -210,13 +211,33 @@ async function fetchMetadataToken(
 		const response = await fetchImpl(METADATA_TOKEN_URL, {
 			method: "GET",
 			headers: { "Metadata-Flavor": "Google" },
+			...(requireMetadataFlavor ? { redirect: "error" } : {}),
 			signal: combined,
 		});
-		if (!response.ok) return undefined;
+		if (!response.ok || (requireMetadataFlavor && response.headers.get("Metadata-Flavor") !== "Google"))
+			return undefined;
 		return (await response.json()) as TokenResponse;
 	} catch {
 		return undefined;
 	}
+}
+
+let directMetadataToken: CachedToken | undefined;
+
+/** Use only the machine or pod's own managed identity, not local ADC files. */
+export async function getMetadataGoogleAccessToken(signal?: AbortSignal): Promise<string | undefined> {
+	if (directMetadataToken && directMetadataToken.expiresAtMs - 60_000 > Date.now()) return directMetadataToken.token;
+	const token = await fetchMetadataToken(signal, fetch, true);
+	if (
+		!token ||
+		typeof token.access_token !== "string" ||
+		!/^[A-Za-z0-9._~+/=-]+$/.test(token.access_token) ||
+		!Number.isFinite(token.expires_in) ||
+		token.expires_in <= 0
+	)
+		return undefined;
+	directMetadataToken = { token: token.access_token, expiresAtMs: Date.now() + token.expires_in * 1_000 };
+	return token.access_token;
 }
 
 async function postForToken(

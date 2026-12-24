@@ -263,6 +263,28 @@ const marked = (text: string) => [{ type: "input_text", text, prompt_cache_break
 
 // These tests exercise the public provider stream against real Bun HTTP/WS endpoints.
 describe("standard OpenAI Responses WebSocket opt-in", () => {
+	it("passes the exact sent frame only to the request's own hold", async () => {
+		const fixture = endpoint();
+		const retained: unknown[] = [];
+		const beforeDispatch = Object.assign(() => {}, {
+			onWireRequest: (_transport: string, _model: Model, _url: unknown, _headers: unknown, body: unknown) =>
+				retained.push(body),
+		});
+		for (const text of ["first frame", "second frame"]) {
+			const context: Context = { messages: [{ role: "user", content: text, timestamp: 1 }] };
+			const result = await streamOpenAIResponses(fixture.model, context, {
+				...fixture.options,
+				preferWebsockets: true,
+				beforeDispatch,
+			}).result();
+			expect(result.stopReason).toBe("stop");
+		}
+		expect(fixture.upgrades).toHaveLength(1);
+		expect(fixture.requests).toHaveLength(2);
+		expect(fixture.requests[0]!.wireText).not.toBe(fixture.requests[1]!.wireText);
+		expect(retained).toEqual(fixture.requests.map(request => request.wireText));
+	});
+
 	// Each WebSocket send (the first, a transient-stream retry, a fallback) reads the model-call guards before it
 	// goes out. Called past the call's own checkpoint, a held model sends nothing over WebSocket or HTTP; with no
 	// hold the same call sends one WebSocket request (the control).

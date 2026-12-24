@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="2" assertions="2" failures="0" skipped="0" time="0.032626078">
+  <testsuite name="case.test.ts" file="case.test.ts" tests="2" assertions="2" failures="0" skipped="0" time="0.002036351" hostname="sami-devbox">
+    <testsuite name="enum" file="case.test.ts" line="2" tests="2" assertions="2" failures="0" skipped="0" time="0" hostname="sami-devbox">
+      <testcase name="validates" classname="enum" time="0.000041" file="case.test.ts" line="3" assertions="1" />
+      <testcase name="validates&#10;skipped: a valid enum label" classname="enum" time="0.00001" file="case.test.ts" line="4" assertions="1" />
+    </testsuite>
+  </testsuite>
+</testsuites>

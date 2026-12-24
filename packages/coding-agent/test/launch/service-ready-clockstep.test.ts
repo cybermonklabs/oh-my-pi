@@ -5,6 +5,7 @@
 // pre-launch delay against it. Neither case may extend the ready wait past its configured budget. Real daemon IPC
 // and real waits are required here: fake timers would not exercise a wall-clock step.
 import { expect, it, spyOn, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as os from "node:os";
 import { Process } from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
@@ -123,6 +124,31 @@ it("does not cut a service's ready wait across a forward step with a broker that
 }, 30_000);
 
 /**
+ * Whether every thread of `pid` reads stopped or ended, the rule of the daemon's stop walk. The walk stops, and later
+ * resumes, any process it does not find so, and that resume also cancels a SIGSTOP still pending here.
+ */
+function everyThreadStopped(pid: number): boolean {
+	if (process.platform !== "linux") {
+		return Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)])
+			.stdout.toString()
+			.trim()
+			.startsWith("T");
+	}
+	return fs.readdirSync(`/proc/${pid}/task`).every(tid => {
+		let stat: string;
+		try {
+			stat = fs.readFileSync(`/proc/${pid}/task/${tid}/stat`, "utf8");
+		} catch (error) {
+			// A thread that ended since the listing runs no more.
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+			throw error;
+		}
+		const state = stat[stat.lastIndexOf(")") + 2];
+		return state === "T" || state === "t" || state === "Z" || state === "X";
+	});
+}
+
+/**
  * Replaces a running service with one that never becomes ready: the replace takes the daemon's 2 s stop grace before
  * the KILL, all before the new service's launch. Once ready, the replaced service is stopped (`SIGSTOP`): its process
  * shell cannot run the `SIGTERM` handler that cancels its command, so the daemon's TERM stays pending through the grace.
@@ -161,6 +187,11 @@ async function replaceTakes(
 		const replacedPid = replaced.daemon.pids[0];
 		if (replacedPid === undefined) throw new Error("the replaced service has no pid");
 		expect(Process.fromPid(replacedPid)?.signal(os.constants.signals.SIGSTOP)).toBe(true);
+		await waitFor(
+			() => everyThreadStopped(replacedPid),
+			`every thread of the replaced service ${replacedPid} to stop`,
+			10_000,
+		);
 	}
 	const requested = performance.now();
 	const outcome = await startService(

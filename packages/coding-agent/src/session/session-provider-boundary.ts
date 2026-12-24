@@ -17,6 +17,7 @@ import { convertToLlm } from "./messages";
 import { cfgCompactionV2RetainedMessageBudget } from "./context-settings";
 import {
 	getReadableCompactionEntry,
+	modelContextReducer,
 	type SessionContext,
 	type TranscriptSessionContextOptions,
 } from "./session-context";
@@ -115,7 +116,7 @@ export class SessionProviderBoundary {
 	 */
 	buildDisplaySessionContext(
 		model = this.#host.model(),
-		options?: Pick<SessionContextBuildOptions, "measureOnly">,
+		options?: Pick<SessionContextBuildOptions, "measureOnly" | "allowOpenAiNativeCompactionReplay">,
 	): SessionContext {
 		return this.#host.sessionManager.buildSessionContext({
 			inFlightToolCallIds: this.#inFlightToolCallIds(),
@@ -123,6 +124,7 @@ export class SessionProviderBoundary {
 			model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
 			measureOnly: options?.measureOnly,
+			allowOpenAiNativeCompactionReplay: options?.allowOpenAiNativeCompactionReplay,
 		});
 	}
 
@@ -131,7 +133,12 @@ export class SessionProviderBoundary {
 	 * provider-native compaction the other can), so the context built for one does not serve the other.
 	 */
 	readsOtherCompaction(a: Model | undefined, b: Model | undefined): boolean {
-		const branch = this.#host.sessionManager.getBranch();
+		const manager = this.#host.sessionManager;
+		if (!manager.isHistoryLoaded()) {
+			manager.readReducer(modelContextReducer, { model: a });
+			manager.readReducer(modelContextReducer, { model: b });
+		}
+		const branch = manager.isHistoryLoaded() ? manager.getBranchView() : manager.getBranchFromCut();
 		return getReadableCompactionEntry(branch, a) !== getReadableCompactionEntry(branch, b);
 	}
 
@@ -168,6 +175,7 @@ export class SessionProviderBoundary {
 		return this.#host.sessionManager.buildSessionContext({
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
+			transcriptFromEntryId: options?.transcriptFromEntryId,
 			inFlightToolCallIds: keepLive ? this.#host.runToolCallIds() : undefined,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
 		});

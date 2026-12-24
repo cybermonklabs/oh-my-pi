@@ -23,7 +23,7 @@ import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 /** A current-version transcript: header, one user turn, one assistant reply. */
 function transcript(headerId: string, cwd: string, user: string, assistant: string): string {
@@ -93,13 +93,13 @@ describe("a session resumed from SQL session storage", () => {
 
 		// The session as a migrated one looks: both transcripts are rows, and
 		// nothing of this session is on the filesystem.
-		const written = await SqlSessionStorage.create({ client: new SQL(database) });
+		const written = await SqlSessionStorage.create({ client: openTestSqlClient(database) });
 		await written.writeText(rootFile, transcript("01a1854c", cwd, "root turn", "root reply"));
 		await written.writeText(childFile, transcript("child-session", cwd, "child brief", "child reply"));
 		await written.drain();
 
 		// A later process opens the same table and resumes the root session.
-		setDefaultSessionStorage(await SqlSessionStorage.create({ client: new SQL(database) }));
+		setDefaultSessionStorage(await SqlSessionStorage.create({ client: openTestSqlClient(database) }));
 		AgentRegistry.global().register({
 			id: "Main",
 			displayName: "main",
@@ -124,7 +124,7 @@ describe("a session resumed from SQL session storage", () => {
 		using tempDir = TempDir.createSync("@omp-sql-resume-");
 		const cwd = tempDir.join("project");
 		const database = `sqlite://${tempDir.join("sessions.db")}`;
-		const storage = await SqlSessionStorage.create({ client: new SQL(database) });
+		const storage = await SqlSessionStorage.create({ client: openTestSqlClient(database) });
 		setDefaultSessionStorage(storage);
 
 		const id = "01a1880d-aaaa-7000-9000-000000000001";
@@ -142,7 +142,7 @@ describe("a session resumed from SQL session storage", () => {
 		using tempDir = TempDir.createSync("@omp-sql-rename-");
 		const cwd = tempDir.join("project");
 		const database = `sqlite://${tempDir.join("sessions.db")}`;
-		const storage = await SqlSessionStorage.create({ client: new SQL(database) });
+		const storage = await SqlSessionStorage.create({ client: openTestSqlClient(database) });
 		setDefaultSessionStorage(storage);
 
 		const id = "01a1880d-cccc-7000-9000-000000000003";
@@ -157,7 +157,7 @@ describe("a session resumed from SQL session storage", () => {
 		const reopened = await SessionManager.open(
 			sessionFile,
 			undefined,
-			await SqlSessionStorage.create({ client: new SQL(database) }),
+			await SqlSessionStorage.create({ client: openTestSqlClient(database) }),
 			{ suppressBreadcrumb: true },
 		);
 		const persisted = reopened.getSessionName();

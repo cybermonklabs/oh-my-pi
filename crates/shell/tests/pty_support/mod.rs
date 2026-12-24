@@ -37,6 +37,10 @@
 
 #![allow(dead_code, reason = "each test crate uses a subset")]
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod ownership;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod still;
 pub mod vt;
 
 #[path = "../obash_support/executable.rs"]
@@ -62,7 +66,20 @@ use omp_shell::{
 	sys::tty,
 };
 
+#[cfg(target_os = "linux")]
+#[allow(unused_imports, reason = "each test crate uses a subset")]
+pub use self::still::calls_absent;
 pub use self::vt::Screen;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(unused_imports, reason = "each test crate uses a subset")]
+pub use self::{
+	ownership::{
+		Facts, Id, Kernel, Os, Pin, end_session, end_session_with, group_order, kill_pinned,
+		list_processes, listallpids_answer, listed, live, process_id, signal_group_parents_first,
+		signal_group_parents_first_with, stopped,
+	},
+	still::{now, switches_absent},
+};
 
 /// Set every signal but `KILL` and `STOP` to its default in the child
 /// about to exec, whatever the test runner left ignored: a terminal,
@@ -275,7 +292,7 @@ impl Spawn {
 
 	/// The window size.
 	#[must_use]
-	pub fn size(mut self, rows: u16, cols: u16) -> Self {
+	pub const fn size(mut self, rows: u16, cols: u16) -> Self {
 		self.rows = rows;
 		self.cols = cols;
 		self
@@ -299,7 +316,7 @@ impl Spawn {
 	/// Have [`Self::spawn`] create the FIFO and write the
 	/// [`ZLE_SYNC_SCRIPT`] that [`Pty::zle_sync`] needs.
 	#[must_use]
-	pub fn zle_sync(mut self) -> Self {
+	pub const fn zle_sync(mut self) -> Self {
 		self.sync = true;
 		self
 	}
@@ -680,7 +697,7 @@ impl Pty {
 		let deadline = Instant::now() + timeout;
 		loop {
 			self.pump()?;
-			if unread(&term)? == 0 {
+			if keys_unread(&term)? == Some(0) {
 				break;
 			}
 			if Instant::now() >= deadline {
@@ -718,7 +735,7 @@ impl Pty {
 		let term = self.open_tty()?;
 		loop {
 			self.pump()?;
-			if unread(&term)? == 0 {
+			if keys_unread(&term)? == Some(0) {
 				break;
 			}
 			if Instant::now() >= deadline {
@@ -830,104 +847,56 @@ impl Pty {
 		Ok(())
 	}
 
-	/// Send `signal` to the terminal's foreground process group (what the
-	/// line discipline does for `^C`, `^\`, `^Z` with `ISIG`).
-	///
-	/// # Errors
-	///
-	/// When the group cannot be read or signalled.
-	pub fn signal_foreground(&self, signal: i32) -> io::Result<()> {
-		let pgid = tty::foreground(self.master.as_raw_fd())?;
-		// SAFETY: kill takes integer ids.
-		if unsafe { libc::kill(-pgid, signal) } == -1 {
-			return Err(io::Error::last_os_error());
-		}
-		Ok(())
+	/// The terminal's foreground process group read from the shell, the
+	/// session leader, alone ([`controlling_foreground_group`]: the `tpgid`
+	/// of its `/proc/PID/stat`); `None` where it gives none (off Linux, or
+	/// the shell is gone).
+	#[must_use]
+	pub fn foreground_group_of_the_session_leader(&self) -> Option<i32> {
+		controlling_foreground_group(self.pid())
 	}
 
-	/// Wait until `programs` all run, not stopped, in one process group that
-	/// is not the shell's (a job's), then send `signal` to that group: what
-	/// the line discipline does for `^Z` or `^C` once the job has the
-	/// terminal, without reading the terminal's foreground group, which
-	/// gVisor does not answer ([`foreground_group`]), and without waiting
-	/// for the shell to hand the job the terminal after `fg`.
+	/// The terminal's foreground process group read on the master alone
+	/// (`tcgetpgrp`): `None` where the master does not answer (gVisor).
 	///
 	/// # Errors
 	///
-	/// When the group cannot be signalled, or `TimedOut` (with the output so
-	/// far).
-	pub fn signal_job(
-		&mut self,
-		programs: &[&str],
-		signal: i32,
-		timeout: Duration,
-	) -> io::Result<()> {
-		let what = format!("{programs:?} running in a job's process group");
-		let shell = self.pid();
-		let mut group = None;
-		self.wait_processes(timeout, &what, |_, procs| {
-			let runs_all = |g: i32| {
-				programs.iter().all(|p| {
-					procs
-						.iter()
-						.any(|q| q.pgid == g && !q.stopped && q.comm == *p)
-				})
-			};
-			group = procs
-				.iter()
-				.map(|q| q.pgid)
-				.find(|&g| g != shell && runs_all(g));
-			group.is_some()
-		})?;
-		let pgid = group.ok_or_else(|| self.timeout(&what))?;
-		// SAFETY: kill takes integer ids.
-		if unsafe { libc::kill(-pgid, signal) } == -1 {
-			return Err(io::Error::last_os_error());
+	/// When the master answers neither a group nor `ENOTTY`.
+	pub fn foreground_group_on_the_master(&self) -> io::Result<Option<i32>> {
+		match tty::foreground(self.master.as_raw_fd()) {
+			Ok(group) => Ok(Some(group)),
+			Err(e) if e.raw_os_error() == Some(libc::ENOTTY) => Ok(None),
+			Err(e) => Err(e),
 		}
-		Ok(())
 	}
 
 	/// Wait until `programs` all run in the terminal's foreground process
 	/// group, a job's and not the shell's: the command just typed has
-	/// started every process the keys `^Z` and `^C` are meant to signal.
-	/// `true` when the foreground group was read.
-	///
-	/// Where it cannot be read ([`foreground_group`]; `false`), the wait is
-	/// for `programs` all running, not stopped, in one group that is not the
-	/// shell's. That is the same fact for a job that has just started: a
-	/// job-control shell gives a job a group of its own, and each of the
-	/// job's processes makes that group the terminal's foreground before it
-	/// execs (zsh's `entersubsh`, obash's spawner), so a process that runs
-	/// its program already has the terminal. It is not the same fact for a
-	/// job `bg` already continued: after `fg` the job runs before the shell
-	/// gives it the terminal (zsh's `bin_fg` prints the `running` line
-	/// before `attachtty`), so a caller that needs the terminal handed over
-	/// treats `false` there as nothing compared.
+	/// started every process the keys `^Z` and `^C` are meant to signal, and
+	/// a job `fg` resumed has the terminal (zsh's `bin_fg` prints the
+	/// `running` line before `attachtty`, so the job runs before it has
+	/// it). The group is read on the master, else from the session leader
+	/// ([`foreground_group`]), which answers on every kernel the checks run
+	/// on (Linux and macOS on the master, gVisor from `/proc`); a poll that
+	/// reads none does not satisfy the wait.
 	///
 	/// # Errors
 	///
-	/// When the group cannot be read, or `TimedOut` (with the output so
-	/// far).
-	pub fn wait_job_running(&mut self, programs: &[&str], timeout: Duration) -> io::Result<bool> {
+	/// When the master answers an error other than `ENOTTY`, or `TimedOut`
+	/// (with the output so far).
+	pub fn wait_job_running(&mut self, programs: &[&str], timeout: Duration) -> io::Result<()> {
 		let what = format!("{programs:?} running in the terminal's foreground");
 		let shell = self.pid();
-		let mut read = false;
 		self.wait_processes(timeout, &what, |fg, procs| {
-			let running_in = |group: i32| {
+			fg.is_some_and(|group| {
 				group != shell
 					&& programs.iter().all(|p| {
 						procs
 							.iter()
 							.any(|q| q.pgid == group && !q.stopped && q.comm == *p)
 					})
-			};
-			read = fg.is_some();
-			match fg {
-				Some(fg) => running_in(fg),
-				None => procs.iter().any(|q| running_in(q.pgid)),
-			}
-		})?;
-		Ok(read)
+			})
+		})
 	}
 
 	/// Wait until no process the shell started is left (dead processes the
@@ -954,7 +923,7 @@ impl Pty {
 		let deadline = Instant::now() + timeout;
 		loop {
 			self.pump()?;
-			let fg = foreground_group(&self.master)?;
+			let fg = foreground_group(&self.master, self.pid())?;
 			if done(fg, &descendants(self.pid())?) {
 				return Ok(());
 			}
@@ -1013,18 +982,49 @@ impl Drop for Pty {
 }
 
 /// The foreground process group of the terminal whose master is `master`
-/// (`tcgetpgrp`), or `None` where the master does not answer: gVisor (GKE
-/// Sandbox) gives `ENOTTY` for `TIOCGPGRP` on any descriptor of a terminal
-/// that is not the caller's controlling terminal, the master included
-/// (`ThreadGroup::ForegroundProcessGroup`,
-/// `pkg/sentry/kernel/thread_group.go`), where Linux answers on the master to
-/// anyone holding it.
-fn foreground_group(master: &fs::File) -> io::Result<Option<i32>> {
+/// (`tcgetpgrp`), else the group the session leader `shell` has its
+/// terminal's foreground as ([`controlling_foreground_group`]); `None`
+/// where neither answers.
+///
+/// gVisor (GKE Sandbox) gives `ENOTTY` for `TIOCGPGRP` on any descriptor of
+/// a terminal that is not the caller's controlling terminal, the master
+/// included (`ThreadGroup::ForegroundProcessGroup`,
+/// `pkg/sentry/kernel/thread_group.go`), where Linux answers on the master
+/// to anyone holding it. It is the same fact either way: Linux's `tpgid`
+/// is `tcgetpgrp` of the process's controlling terminal
+/// (`fs/proc/array.c`), and gVisor's is the foreground group of that
+/// terminal's session (`ThreadGroup::ControllingTTYStat`). Measured for one
+/// pty whose session runs a foreground `sleep`: on the runner's kernel both
+/// readings are the job's group; under runsc release-20261116.0 (systrap),
+/// as root and as uid 1000, the master gives `ENOTTY` (errno 25) and
+/// `tpgid` is the job's group.
+fn foreground_group(master: &fs::File, shell: i32) -> io::Result<Option<i32>> {
 	match tty::foreground(master.as_raw_fd()) {
 		Ok(group) => Ok(Some(group)),
-		Err(e) if e.raw_os_error() == Some(libc::ENOTTY) => Ok(None),
+		Err(e) if e.raw_os_error() == Some(libc::ENOTTY) => Ok(controlling_foreground_group(shell)),
 		Err(e) => Err(e),
 	}
+}
+
+/// The foreground process group of `pid`'s controlling terminal, the
+/// `tpgid` field of `/proc/PID/stat`: `None` where the process is gone, has
+/// no controlling terminal, or its terminal has no foreground group.
+#[cfg(target_os = "linux")]
+fn controlling_foreground_group(pid: i32) -> Option<i32> {
+	// `PID (COMM) STATE PPID PGRP SESSION TTY_NR TPGID …`; COMM may hold
+	// spaces, so the fields are read after its closing parenthesis.
+	let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+	let rest: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+	let terminal: i32 = rest.get(4)?.parse().ok()?;
+	let group: i32 = rest.get(5)?.parse().ok()?;
+	(terminal != 0 && group > 0).then_some(group)
+}
+
+/// Off Linux there is no `/proc/PID/stat` to read it from; the master
+/// answers there.
+#[cfg(not(target_os = "linux"))]
+const fn controlling_foreground_group(_pid: i32) -> Option<i32> {
+	None
 }
 
 /// A process a shell started ([`descendants`]).
@@ -1127,29 +1127,106 @@ fn descendants_by_parent(pid: i32) -> io::Result<Vec<Proc>> {
 /// blocks does not wait so ([`wait_until_it_waits`]). Bounded as every
 /// wait ([`TIMEOUT`]): then it fails, naming the processes still running.
 ///
-/// Blocked is read per platform ([`running_below`]): on Linux the state in
-/// `/proc/PID/stat`, on macOS the threads `proc_pidinfo` counts as
-/// running. A wait that returns at once is no wait: where a caller gets
-/// the promise on one platform and nothing on another, a signal lands at
-/// an arbitrary point of the command there, and a command that polls (a
-/// loop around `/bin/sleep 0.01`) takes an `INT` as its own child's
-/// business — the macOS failures of `process_signals`'
-/// `bash_acts_on_int_only_once_its_foreground_command_died_of_it`, 10 of
-/// 40 runs at Cut18 where the Linux legs of the same trees showed none.
+/// A wait that returns at once is no wait: where a caller gets the promise
+/// on one platform and nothing on another, a signal lands at an arbitrary
+/// point of the command there, and a command that polls (a loop around
+/// `/bin/sleep 0.01`) takes an `INT` as its own child's business — the
+/// macOS failures of `process_signals`'
+/// `bash_acts_on_int_only_once_its_foreground_command_died_of_it`,
+/// 10 of 40 runs at Cut18 where the Linux legs of the same trees showed
+/// none.
+///
+/// What it proves, read per platform (`still::look_itself`):
+/// - Every thread of each process was blocked at once, all through the span
+///   between two looks [`still::LOOK_GAP`] apart: each look reads every
+///   thread's state and its count of context switches (Linux:
+///   `/proc/PID/task/TID/stat` and `status`; macOS: `pti_numrunning` and
+///   `pti_csw` of the task), and the second finds every thread blocked with the
+///   count the first read. One look is no moment when all were blocked: a
+///   thread read asleep can be woken by one read later, asleep again by then.
+/// - On Linux, an obash is parked, not in the launcher window: its engine
+///   thread is blocked in the `poll` it parks in
+///   (`/proc/PID/task/PID/syscall`). At each spawn that thread waits on a futex
+///   in `Launcher::run` while the launcher thread (`serve`, `launch`) finishes
+///   the spawn of a program that has already run, before obash's wait for it
+///   begins (`wait_starts`, `bash/vm/command.rs`); every thread can be asleep
+///   then, which still looks cannot tell from the wait. That window is all the
+///   `poll` excludes: the engine parks in the same `poll` for any blocked step
+///   (`process::wait_runnable`), also a spawn whose program the kernel refused
+///   as busy (`ETXTBSY`, `Started::Busy`, `sys/spawn/mod.rs`), which waits on a
+///   timer before its next try with no process started yet. No program a test
+///   of these runs runs is open for writing, so no such spawn comes before its
+///   wait there.
+///
+/// Under gVisor neither holds past the round-1 promise, every thread
+/// blocked at each read: it counts no context switches (each count reads
+/// 0) and has no `syscall` file (`still::switches_absent`,
+/// `still::calls_absent`). Every caller (`process_signals`' INT test among
+/// them) has only that there; a signal that comes early there is a flaky
+/// failure, not a false pass. So there one look that finds every thread
+/// blocked ends the wait (`still::Looks::take`): a second look would see
+/// only the threads and their `sched_yield` calls, and require them the
+/// same, which a command that polls (a new `/bin/sleep` each 10 ms) does
+/// not keep for two looks of gVisor's `/proc`. On macOS the first holds
+/// with `pti_csw`, which XNU sums one thread at a time, and the second has
+/// no reading (no wait channel in `proc_threadinfo`); obash spawns on its
+/// engine thread there, with no handoff before its wait.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn wait_blocked(pid: i32) {
+	wait_blocked_window(pid);
+}
+
+/// [`wait_blocked`], returning the span its two last looks prove every
+/// thread blocked in, from the end of the first to the start of the
+/// second, in `CLOCK_MONOTONIC` nanoseconds ([`now`]); where no context
+/// switch is counted (gVisor), the span of its one last look, which proves
+/// each thread blocked only at its own read.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn wait_blocked_window(pid: i32) -> (u64, u64) {
+	wait_looks(pid, still::Looks::default(), true)
+}
+
+/// Two looks at `pid` and below, `gap` apart, as [`wait_blocked`] takes
+/// them: the still moment they prove, if any. Where context switches are
+/// counted, none for a process whose counts move between the two looks;
+/// where they are not (gVisor), the second look's own span once it finds
+/// every thread blocked.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[must_use]
+pub fn two_looks(pid: i32, gap: Duration) -> Option<(u64, u64)> {
+	let mut looks = still::Looks::default();
+	let _ = looks.take(pid, true);
+	std::thread::sleep(gap);
+	looks.take(pid, true).0
+}
+
+/// [`wait_blocked`] for `pid` and below, `pid` held to obash's park
+/// whatever program it runs: its first thread blocked in `poll` (Linux).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn wait_parked(pid: i32) {
+	wait_looks(pid, still::Looks::parked(pid), true);
+}
+
+/// Look at `pid` (and below with `below`) until two looks in a row make a
+/// still moment ([`still::Looks::take`]), bounded by [`TIMEOUT`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_looks(pid: i32, mut looks: still::Looks, below: bool) -> (u64, u64) {
 	let deadline = Instant::now() + TIMEOUT;
 	loop {
-		let mut running = Vec::new();
-		running_below(pid, &mut running);
-		if running.is_empty() {
-			return;
+		let (window, running) = looks.take(pid, below);
+		if let Some(window) = window {
+			return window;
 		}
 		assert!(
 			Instant::now() < deadline,
-			"after {TIMEOUT:?}, still running below {pid} (pid, state, name): {running:?}"
+			"after {TIMEOUT:?}, still running below {pid} (pid, state, name), or none running in two \
+			 looks with no thread switched between them: {running:?}"
 		);
-		std::thread::sleep(Duration::from_millis(5));
+		std::thread::sleep(if running.is_empty() {
+			still::LOOK_GAP
+		} else {
+			still::RUN_PAUSE
+		});
 	}
 }
 
@@ -1179,14 +1256,22 @@ pub fn wait_until_it_waits(pid: i32) {
 	let Some(program) = program_path(pid) else {
 		return;
 	};
+	// Looks as [`wait_blocked`] takes them: two with the same switch counts
+	// where a sleep's switches are counted; under gVisor, which counts only a
+	// thread's `sched_yield` calls, not the switch of a sleep or a blocking
+	// wait ([`switches_absent`]), one look that finds every thread blocked
+	// (since 2e0e061c), which proves each thread blocked only at its own read.
+	let mut looks = still::Looks::default();
 	loop {
 		let copies: Vec<i32> = children(pid)
 			.into_iter()
 			.filter(|&kid| program_path(kid).is_some_and(|p| p == program))
 			.collect();
-		let mut running = Vec::new();
-		running_itself(pid, &mut running);
-		if copies.is_empty() || running.is_empty() {
+		if copies.is_empty() {
+			return;
+		}
+		let (window, running) = looks.take(pid, false);
+		if window.is_some() {
 			return;
 		}
 		assert!(
@@ -1194,7 +1279,11 @@ pub fn wait_until_it_waits(pid: i32) {
 			"after {TIMEOUT:?}, {pid} still runs, not waiting for its copies {copies:?} (pid, state, \
 			 name): {running:?}"
 		);
-		std::thread::sleep(Duration::from_millis(5));
+		std::thread::sleep(if running.is_empty() {
+			still::LOOK_GAP
+		} else {
+			still::RUN_PAUSE
+		});
 	}
 }
 
@@ -1215,8 +1304,10 @@ fn program_path(pid: i32) -> Option<std::path::PathBuf> {
 /// into a signal (`^C`): a shell still running then (returning from a
 /// `zle -F` handler) can leave the signal unanswered. On Linux this is
 /// [`wait_blocked`]. On macOS, until none of its threads runs
-/// (`pti_numrunning` of `proc_pidinfo`'s `PROC_PIDTASKINFO`). Bounded as
-/// every wait ([`TIMEOUT`]): then it fails. Elsewhere it returns at once.
+/// (`pti_numrunning` of `proc_pidinfo`'s `PROC_PIDTASKINFO`) in two looks
+/// with its context switches (`pti_csw`) unchanged, as [`wait_blocked`]
+/// takes them. Bounded as every wait ([`TIMEOUT`]): then it fails.
+/// Elsewhere it returns at once.
 #[cfg(target_os = "linux")]
 pub fn wait_shell_blocked(pid: i32) {
 	wait_blocked(pid);
@@ -1225,25 +1316,14 @@ pub fn wait_shell_blocked(pid: i32) {
 /// [`wait_shell_blocked`] on macOS.
 #[cfg(target_os = "macos")]
 pub fn wait_shell_blocked(pid: i32) {
-	let deadline = Instant::now() + TIMEOUT;
-	loop {
-		let running = running_threads(pid);
-		if running == Some(0) {
-			return;
-		}
-		assert!(
-			Instant::now() < deadline,
-			"after {TIMEOUT:?}, shell {pid} still runs (running threads: {running:?})"
-		);
-		thread::sleep(Duration::from_millis(5));
-	}
+	wait_looks(pid, still::Looks::default(), false);
 }
 
 /// The threads of `pid` running now (`pti_numrunning` of `proc_pidinfo`'s
 /// `PROC_PIDTASKINFO`); `None` where that cannot be read: a process that
 /// has gone, a zombie whose task is gone, and anything else that refuses
-/// the read. macOS's reading of blocked, which `/proc/PID/stat` gives on
-/// Linux.
+/// the read. macOS's reading of blocked, which each thread's
+/// `/proc/PID/task/TID/stat` gives on Linux.
 #[cfg(target_os = "macos")]
 fn running_threads(pid: i32) -> Option<i32> {
 	let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
@@ -1271,20 +1351,35 @@ fn running_below(pid: i32, out: &mut Vec<(i32, String, String)>) {
 	}
 }
 
-/// `pid`, into `out` with its state and name, if it is running or in an
-/// uninterruptible wait (state `R` or `D`); whether it is there at all
-/// ([`wait_until_it_waits`], [`running_below`]).
+/// `pid`, into `out` with the id, state and name of each thread of it that
+/// is running or in an uninterruptible wait (state `R` or `D`); whether it
+/// is there at all ([`wait_until_it_waits`], [`running_below`]). Each
+/// thread, not only the first one, whose state `/proc/PID/stat` gives:
+/// obash's thread waits on a futex (`S`) while its launcher thread
+/// finishes the spawn of a command that has already started, before obash
+/// begins its wait for that command.
 #[cfg(target_os = "linux")]
 fn running_itself(pid: i32, out: &mut Vec<(i32, String, String)>) -> bool {
-	let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+	let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
 		return false;
 	};
-	let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
-		return false;
-	};
-	let state = stat[close + 1..].split_whitespace().next().unwrap_or("");
-	if matches!(state, "R" | "D") {
-		out.push((pid, state.to_owned(), stat[open + 1..close].to_owned()));
+	for task in tasks.flatten() {
+		// A thread may have ended meanwhile.
+		let Ok(stat) = fs::read_to_string(task.path().join("stat")) else {
+			continue;
+		};
+		let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+			continue;
+		};
+		let state = stat[close + 1..].split_whitespace().next().unwrap_or("");
+		if matches!(state, "R" | "D") {
+			let tid = task
+				.file_name()
+				.to_str()
+				.and_then(|t| t.parse().ok())
+				.unwrap_or(pid);
+			out.push((tid, state.to_owned(), stat[open + 1..close].to_owned()));
+		}
 	}
 	true
 }
@@ -1292,7 +1387,7 @@ fn running_itself(pid: i32, out: &mut Vec<(i32, String, String)>) -> bool {
 /// The children of `pid`: each of its threads' `children` file, or, where
 /// `/proc` has none, a scan of every process's parent.
 #[cfg(target_os = "linux")]
-fn children(pid: i32) -> Vec<i32> {
+pub fn children(pid: i32) -> Vec<i32> {
 	let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
 		return Vec::new();
 	};
@@ -1334,12 +1429,166 @@ fn proc_stat(pid: i32) -> Option<(Proc, i32)> {
 	Some((Proc { pgid, stopped: *state == "T", comm: stat[open + 1..close].to_owned() }, parent))
 }
 
+/// A watch for the exit of a process that runs now, made while it runs:
+/// once [`Self::exited`] says so, the process is a zombie that its parent's
+/// `wait4` finds, or gone. That is all it shows. It does not show that the
+/// kernel has sent the parent the exit's `SIGCHLD`, nor that the parent
+/// has taken it:
+///
+/// - Linux: `exit_notify` makes the process a zombie and sends the parent its
+///   `SIGCHLD` under one hold of `tasklist_lock`, which the parent's `wait4`
+///   takes too, so the parent finds no zombie before its signal is sent; but
+///   the read here (`/proc/PID/stat`) takes no such lock, and can show `Z` a
+///   few instructions before the signal goes.
+/// - macOS: the zombie is marked (2773 below) one statement before the signal
+///   is sent (2779), with no lock held across the two, so the read here can
+///   come between them.
+/// - Neither system tells another process that a process took a signal, and
+///   macOS shows no process's pending signals (`sysctl` `KERN_PROC` fills
+///   `p_sigignore` and `p_sigcatch`, `bsd/kern/kern_sysctl.c` 1185-1186, and no
+///   pending set; `proc_pidinfo` has none). A shell that holds `SIGCHLD`
+///   blocked (zsh while a builtin writes) reads as blocked whether the signal
+///   is pending or not yet sent.
+///
+/// A caller that needs the signal taken waits after this until all is
+/// blocked in two looks 5 ms apart (`process_signals`' `quiet_below`), and
+/// relies on those looks for it: no control here shows a run that drained
+/// before its shell took the signal. On the macOS runner the child was
+/// already a zombie right after `NOTE_EXIT` in 1000 of 1000 runs (platform
+/// checks run 50075179555), so the zombie step below has not been seen to
+/// matter either; it stands on the kernel source.
+///
+/// Linux: the process is a zombie (`Z`, or `X` as it goes) or gone. A gone
+/// pid that names a new process reads as running: a caller waits and fails
+/// at its bound, never passes early.
+///
+/// macOS: a kqueue `EVFILT_PROC` `NOTE_EXIT` registered here, and then the
+/// zombie itself. XNU's `proc_exit` (`bsd/kern/kern_exit.c`,
+/// xnu-12377.121.6) sends `NOTE_EXIT` (2704) before it marks the zombie
+/// (`p_stat = SZOMB`, 2773), the state `wait4` reaps (3100), and signals the
+/// parent in the next statement (`psignal(pp, SIGCHLD)`, 2779): after
+/// `NOTE_EXIT` alone the parent could find no zombie to reap yet. The
+/// state is read with `proc_pidinfo`'s `PROC_PIDTBSDINFO` and a nonzero
+/// argument, which looks among the zombies too (`proc_info.c` 2199-2208,
+/// `pbi_status` is `p_stat`, 688). The look holds the zombie for its
+/// duration (`proc_find_zombref` sets `P_LIST_WAITING`, `kern_proc.c`
+/// 1136): a parent's `wait4` then sleeps and walks its children again from
+/// the first (`kern_exit.c` 3086-3095), so the look changes no reap order.
+/// The watch is registered while the process runs because XNU hides an
+/// exiting process from `proc_find` (`P_REF_DEAD`, 2269) well before its
+/// exit is done.
+pub struct ExitWatch {
+	pid: i32,
+	#[cfg(target_os = "macos")]
+	kq:  OwnedFd,
+	#[cfg(target_os = "macos")]
+	end: std::cell::Cell<bool>,
+}
+
+impl ExitWatch {
+	/// Watch process `pid`, which must run now.
+	///
+	/// # Errors
+	///
+	/// macOS: when the kqueue cannot be made or the process is gone.
+	#[allow(clippy::unnecessary_wraps, reason = "the macOS version can fail")]
+	#[cfg_attr(
+		not(target_os = "macos"),
+		allow(clippy::missing_const_for_fn, reason = "the macOS version makes a kqueue")
+	)]
+	pub fn new(pid: i32) -> io::Result<Self> {
+		#[cfg(target_os = "macos")]
+		{
+			// SAFETY: kqueue takes no arguments; a new descriptor we own.
+			let raw = unsafe { libc::kqueue() };
+			if raw == -1 {
+				return Err(io::Error::last_os_error());
+			}
+			// SAFETY: `raw` is a fresh descriptor nothing else owns.
+			let kq = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+			let change = libc::kevent {
+				ident:  usize::try_from(pid).unwrap_or(0),
+				filter: libc::EVFILT_PROC,
+				flags:  libc::EV_ADD,
+				fflags: libc::NOTE_EXIT,
+				data:   0,
+				udata:  std::ptr::null_mut(),
+			};
+			// SAFETY: one valid change, no events out, no wait.
+			let rc = unsafe {
+				libc::kevent(
+					kq.as_raw_fd(),
+					&raw const change,
+					1,
+					std::ptr::null_mut(),
+					0,
+					std::ptr::null(),
+				)
+			};
+			if rc == -1 {
+				return Err(io::Error::last_os_error());
+			}
+			Ok(Self { pid, kq, end: std::cell::Cell::new(false) })
+		}
+		#[cfg(not(target_os = "macos"))]
+		Ok(Self { pid })
+	}
+
+	/// Whether the process has exited (see [`ExitWatch`]).
+	#[cfg(target_os = "linux")]
+	#[must_use]
+	pub fn exited(&self) -> bool {
+		let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", self.pid)) else {
+			return true;
+		};
+		let state = stat
+			.rfind(')')
+			.and_then(|close| stat[close + 1..].split_whitespace().next());
+		matches!(state, Some("Z" | "X"))
+	}
+
+	/// Whether the process has exited (see [`ExitWatch`]).
+	#[cfg(target_os = "macos")]
+	#[must_use]
+	pub fn exited(&self) -> bool {
+		if !self.end.get() {
+			let mut event = std::mem::MaybeUninit::<libc::kevent>::zeroed();
+			let now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+			// SAFETY: room for one event, no changes, no wait.
+			let n = unsafe {
+				libc::kevent(
+					self.kq.as_raw_fd(),
+					std::ptr::null(),
+					0,
+					event.as_mut_ptr(),
+					1,
+					&raw const now,
+				)
+			};
+			// SAFETY: kevent filled the event when it returned one.
+			if n == 1 && unsafe { event.assume_init() }.fflags & libc::NOTE_EXIT != 0 {
+				self.end.set(true);
+			}
+		}
+		self.end.get() && zombie_or_gone(self.pid)
+	}
+
+	/// Whether the process has exited: where no state of it can be read,
+	/// gone (a zombie reads as running, so a caller fails at its bound).
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	#[must_use]
+	pub fn exited(&self) -> bool {
+		// SAFETY: kill with signal 0 only checks that the process is there.
+		unsafe { libc::kill(self.pid, 0) != 0 }
+	}
+}
+
 /// Each of `pid` and the processes below it that has a thread running now
 /// ([`running_threads`]), into `out` with that count and its name
 /// ([`wait_blocked`]); one gone is none. The Linux reading is the state
-/// `R` or `D` of `/proc/PID/stat`.
+/// `R` or `D` of each thread's `/proc/PID/task/TID/stat`.
 #[cfg(target_os = "macos")]
-fn running_below(pid: i32, out: &mut Vec<(i32, String, String)>) {
+pub fn running_below(pid: i32, out: &mut Vec<(i32, String, String)>) {
 	if running_itself(pid, out) {
 		for kid in children(pid) {
 			running_below(kid, out);
@@ -1364,7 +1613,7 @@ fn running_itself(pid: i32, out: &mut Vec<(i32, String, String)>) -> bool {
 /// The children of `pid` (`proc_listchildpids`), at most 256: more than
 /// any shell of these tests starts.
 #[cfg(target_os = "macos")]
-fn children(pid: i32) -> Vec<i32> {
+pub fn children(pid: i32) -> Vec<i32> {
 	let mut kids = vec![0 as libc::pid_t; 256];
 	let size = libc::c_int::try_from(kids.len() * std::mem::size_of::<libc::pid_t>()).unwrap_or(0);
 	// SAFETY: `kids` has room for `size` bytes.
@@ -1400,6 +1649,25 @@ fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
 		unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), want) };
 	// SAFETY: proc_pidinfo filled it when it returned its size.
 	(got == want).then(|| unsafe { info.assume_init() })
+}
+
+/// Whether process `pid` is a zombie (`SZOMB`) or gone: `proc_pidinfo`'s
+/// `PROC_PIDTBSDINFO` with a nonzero argument, which finds a zombie too
+/// ([`ExitWatch`]), or no process by that pid (`ESRCH`).
+#[cfg(target_os = "macos")]
+fn zombie_or_gone(pid: i32) -> bool {
+	/// `SZOMB` of `<sys/proc.h>`.
+	const SZOMB: u32 = 5;
+	let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+	let want = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(0);
+	// SAFETY: `info` has room for one `proc_bsdinfo`.
+	let got =
+		unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, info.as_mut_ptr().cast(), want) };
+	if got == want {
+		// SAFETY: proc_pidinfo filled it when it returned its size.
+		return unsafe { info.assume_init() }.pbi_status == SZOMB;
+	}
+	io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// The command name `info` carries (the program file's name).
@@ -1465,7 +1733,41 @@ pub fn differential(
 	Ok((obash, zsh))
 }
 
-/// Bytes typed on terminal `tty` that no reader has taken yet.
+/// Bytes typed on terminal `tty` that no reader has taken yet; `None`
+/// while the kernel would retype them for the count (the caller waits and
+/// asks again). It reads the terminal only: it stops no process (a hold
+/// of the shell's group at each count disturbed the pty suites' job
+/// control, sami checks run 50051105887).
+///
+/// A BSD kernel (macOS) sets `PENDIN` when `ICANON` comes back on, which
+/// a shell does between the lines of an unfinished command, and the next
+/// count of the input runs `ttypend` first (`FIONREAD` and a poll both go
+/// through `ttnread`): it feeds the keys still unread through the line
+/// discipline again, which echoes them while `ECHO` is on. The count
+/// would print the keys it measures, so it is not asked there; the flag
+/// goes once the shell reads or leaves canonical mode. Linux never sets
+/// `PENDIN` and retypes nothing.
+///
+/// The shell may change the modes between the reading of them and the
+/// count. The modes are read again right before the count, and a change
+/// there (`PENDIN` set, as the shell's `ICANON` makes a BSD kernel do) is
+/// `None` with no count asked, so the count does not retype the keys; the
+/// modes are read once more after the count, and a count they changed
+/// under is `None` too. No reading order closes the window between the
+/// second reading and the count: XNU sets `PENDIN` in the shell's
+/// `tcsetattr` as `ICANON` comes on (`ttioctl`'s `TIOCSETA`,
+/// `bsd/kern/tty.c:1361` in xnu-12377.121.6), and `FIONREAD` (1150),
+/// `select` (1666) and the kqueue read filter (3422) all count through
+/// `ttnread`, which runs `ttypend` first when `PENDIN` is set (1730-1731),
+/// in one call, so between two calls of ours the shell can always come. A
+/// count there retypes the keys and takes `PENDIN` back: canonical mode
+/// came on across the count and `PENDIN` is gone after it, which is an
+/// error here, not a `None`, so the test that asked fails and says why
+/// instead of reading a screen the count changed. A shell that turns
+/// canonical mode on and off again across the count leaves the readings
+/// equal and is not seen; a test that needs the count exact holds the
+/// shell still ([`keys_unread_around`], [`HeldStill`]). Linux keeps
+/// `PENDIN` as set and retypes nothing.
 ///
 /// On Linux a write to the pty's other side reaches the terminal's input
 /// queue through a kernel worker, later: `FIONREAD` counts only what
@@ -1475,21 +1777,251 @@ pub fn differential(
 /// so for the short writes of these tests (far below the queue's 4096
 /// bytes) the count after it includes what was written before. It is not a
 /// fence in general: a worker stopped for a full queue goes on later.
-/// Elsewhere the poll changes nothing.
-fn unread(tty: &fs::File) -> io::Result<usize> {
-	let mut fd = libc::pollfd { fd: tty.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-	// SAFETY: one valid pollfd, no wait.
-	if unsafe { libc::poll(&raw mut fd, 1, 0) } == -1 {
-		return Err(io::Error::last_os_error());
+///
+/// # Errors
+///
+/// When the terminal's modes or its count cannot be read.
+pub fn keys_unread(tty: &fs::File) -> io::Result<Option<usize>> {
+	keys_unread_around(tty, None, || {}, fionread)
+}
+
+/// The process group of a shell, or one process, stopped (`SIGSTOP`) until
+/// this is dropped, which continues it (`SIGCONT`): while it holds, no
+/// process of the group runs, so none changes the terminal (the
+/// typed-ahead test's count, [`keys_unread_around`]), or the process does
+/// nothing (`process_signals`' substitution row, [`Self::stop_one`]).
+pub struct HeldStill {
+	/// `kill`'s target: a group as its negated id.
+	target: i32,
+}
+
+impl HeldStill {
+	/// Stop the process group of `shell` and wait until each process of it
+	/// that `shell` is or has below it is stopped, out of any system call
+	/// (Linux: every thread in state `T`; macOS: `SSTOP` and no thread
+	/// running), for at most [`TIMEOUT`].
+	///
+	/// # Errors
+	///
+	/// When `shell` is gone, when a process of the group is stopped
+	/// already ([`already_stopped`]: the `SIGCONT` would continue it, which
+	/// the test did not ask for; a zombie or a gone one is no such process),
+	/// or when the group is not stopped within [`TIMEOUT`]; the group is
+	/// continued then.
+	pub fn stop(shell: i32) -> io::Result<Self> {
+		// SAFETY: getpgid takes an integer id.
+		let group = unsafe { libc::getpgid(shell) };
+		if group <= 0 {
+			return Err(io::Error::last_os_error());
+		}
+		let members = || {
+			let mut out = vec![shell];
+			let mut todo = vec![shell];
+			while let Some(p) = todo.pop() {
+				for kid in children(p) {
+					todo.push(kid);
+					// SAFETY: as above; a gone process is -1.
+					if unsafe { libc::getpgid(kid) } == group {
+						out.push(kid);
+					}
+				}
+			}
+			out
+		};
+		if let Some(p) = members().into_iter().find(|&p| already_stopped(p)) {
+			return Err(io::Error::other(format!(
+				"process {p} of the shell's group {group} is stopped already"
+			)));
+		}
+		// SAFETY: kill takes integer ids.
+		if unsafe { libc::kill(-group, libc::SIGSTOP) } == -1 {
+			return Err(io::Error::last_os_error());
+		}
+		let held = Self { target: -group };
+		let deadline = Instant::now() + TIMEOUT;
+		loop {
+			let running: Vec<i32> = members()
+				.into_iter()
+				.filter(|&p| !stopped_or_gone(p))
+				.collect();
+			if running.is_empty() {
+				return Ok(held);
+			}
+			if Instant::now() >= deadline {
+				return Err(io::Error::other(format!(
+					"the shell's group {group} not stopped after {TIMEOUT:?}: {running:?} still run"
+				)));
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
 	}
+
+	/// Stop process `pid` alone and wait until it is stopped, out of any
+	/// system call, for at most [`TIMEOUT`].
+	///
+	/// # Errors
+	///
+	/// When `pid` is gone, or not stopped within [`TIMEOUT`]; it is
+	/// continued then.
+	pub fn stop_one(pid: i32) -> io::Result<Self> {
+		// SAFETY: kill takes integer ids.
+		if unsafe { libc::kill(pid, libc::SIGSTOP) } == -1 {
+			return Err(io::Error::last_os_error());
+		}
+		let held = Self { target: pid };
+		let deadline = Instant::now() + TIMEOUT;
+		while !stopped_or_gone(pid) {
+			if Instant::now() >= deadline {
+				return Err(io::Error::other(format!("{pid} not stopped after {TIMEOUT:?}")));
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		Ok(held)
+	}
+}
+
+impl Drop for HeldStill {
+	fn drop(&mut self) {
+		// SAFETY: kill takes integer ids; a gone target is ESRCH.
+		unsafe { libc::kill(self.target, libc::SIGCONT) };
+	}
+}
+
+/// Whether process `pid` is stopped, out of any system call, or gone:
+/// every thread in state `T` or `t` (a zombie or dead one counts).
+#[cfg(target_os = "linux")]
+fn stopped_or_gone(pid: i32) -> bool {
+	let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+		return true;
+	};
+	tasks.flatten().all(|task| {
+		fs::read_to_string(task.path().join("stat")).map_or(true, |stat| {
+			let state = stat
+				.rfind(')')
+				.and_then(|close| stat[close + 1..].split_whitespace().next());
+			matches!(state, None | Some("T" | "t" | "Z" | "X"))
+		})
+	})
+}
+
+/// Whether process `pid` is stopped (`SSTOP`) with no thread running (one
+/// still in a system call runs until it returns), or gone.
+#[cfg(target_os = "macos")]
+fn stopped_or_gone(pid: i32) -> bool {
+	/// `SSTOP` of `<sys/proc.h>`.
+	const SSTOP: u32 = 4;
+	bsd_info(pid).is_none_or(|info| info.pbi_status == SSTOP && running_threads(pid) == Some(0))
+}
+
+/// Elsewhere no process state can be read: stopped once signalled.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const fn stopped_or_gone(_pid: i32) -> bool {
+	true
+}
+
+/// Whether process `pid` is there and stopped already, before any hold of
+/// ours ([`HeldStill::stop`]): state `T` or `t`. A zombie or a gone one is
+/// not: it takes no `SIGCONT`.
+#[cfg(target_os = "linux")]
+fn already_stopped(pid: i32) -> bool {
+	fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+		let state = stat
+			.rfind(')')
+			.and_then(|close| stat[close + 1..].split_whitespace().next());
+		matches!(state, Some("T" | "t"))
+	})
+}
+
+/// Whether process `pid` is there and stopped already (`SSTOP`), before
+/// any hold of ours ([`HeldStill::stop`]); a zombie or a gone one is not.
+#[cfg(target_os = "macos")]
+fn already_stopped(pid: i32) -> bool {
+	/// `SSTOP` of `<sys/proc.h>`.
+	const SSTOP: u32 = 4;
+	bsd_info(pid).is_some_and(|info| info.pbi_status == SSTOP)
+}
+
+/// Elsewhere no process state can be read: none is known to be stopped.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const fn already_stopped(_pid: i32) -> bool {
+	false
+}
+
+/// The bytes typed on terminal `tty` that no reader has taken yet
+/// (`FIONREAD`), which on a BSD kernel retypes them while `PENDIN` is set.
+///
+/// # Errors
+///
+/// When the count cannot be read.
+pub fn fionread(tty: &fs::File) -> io::Result<usize> {
 	let mut n: libc::c_int = 0;
 	// The ioctl request's integer type differs between platforms.
-	let fionread = libc::FIONREAD as _;
+	let request = libc::FIONREAD as _;
 	// SAFETY: FIONREAD stores an int through the pointer.
-	if unsafe { libc::ioctl(tty.as_raw_fd(), fionread, &raw mut n) } == -1 {
+	if unsafe { libc::ioctl(tty.as_raw_fd(), request, &raw mut n) } == -1 {
 		return Err(io::Error::last_os_error());
 	}
 	Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// [`keys_unread`], running `between` after the first reading of the modes
+/// and taking the count with `count` ([`fionread`]), both while `shell`'s
+/// group, when one is given, is held still ([`HeldStill::stop`]): a test's
+/// stand-ins for a process that changes the modes there, and the hold that
+/// a test which needs the count exact puts on the shell, which no wait of
+/// [`Pty`] does.
+///
+/// # Errors
+///
+/// As [`keys_unread`].
+pub fn keys_unread_around(
+	tty: &fs::File,
+	shell: Option<i32>,
+	between: impl FnOnce(),
+	count: impl FnOnce(&fs::File) -> io::Result<usize>,
+) -> io::Result<Option<usize>> {
+	let _still = shell.map(HeldStill::stop).transpose()?;
+	let lflag = || -> io::Result<libc::tcflag_t> {
+		let mut modes = std::mem::MaybeUninit::<libc::termios>::zeroed();
+		// SAFETY: tcgetattr writes one termios through the valid pointer.
+		if unsafe { libc::tcgetattr(tty.as_raw_fd(), modes.as_mut_ptr()) } == -1 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: tcgetattr succeeded.
+		Ok(unsafe { modes.assume_init() }.c_lflag)
+	};
+	let before = lflag()?;
+	if before & libc::PENDIN != 0 {
+		return Ok(None);
+	}
+	between();
+	#[cfg(target_os = "linux")]
+	{
+		let mut fd = libc::pollfd { fd: tty.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+		// SAFETY: one valid pollfd, no wait.
+		if unsafe { libc::poll(&raw mut fd, 1, 0) } == -1 {
+			return Err(io::Error::last_os_error());
+		}
+	}
+	if lflag()? != before {
+		return Ok(None);
+	}
+	let n = count(tty)?;
+	let after = lflag()?;
+	if after != before {
+		if cfg!(not(target_os = "linux"))
+			&& before & libc::ICANON == 0
+			&& after & libc::ICANON != 0
+			&& after & libc::PENDIN == 0
+		{
+			return Err(io::Error::other(
+				"the terminal went canonical just before the count, and the count retyped the unread \
+				 keys (BSD ttnread runs ttypend): a process not held still changed the modes",
+			));
+		}
+		return Ok(None);
+	}
+	Ok(Some(n))
 }
 
 /// The terminal side of a fresh pty, for tests that need a bare one.

@@ -157,20 +157,27 @@ function isReadProjectionNotice(line: string): boolean {
 	return isReadTruncationNotice(line) || isColumnTruncationNotice(line);
 }
 
-/** `normalizeToLF(text).length` without the copy: each CRLF collapses to one LF; a lone CR stays one char. */
-function lfNormalizedLength(text: string): number {
+/** `normalizeToLF(text).length` without the copy: each LF absorbs the run of CR before it; any other CR stays. */
+export function lfNormalizedLength(text: string): number {
 	let length = text.length;
-	for (let at = text.indexOf("\r\n"); at !== -1; at = text.indexOf("\r\n", at + 2)) length--;
+	for (let at = text.indexOf("\r\n"); at !== -1; at = text.indexOf("\r\n", at + 2)) {
+		for (let cr = at; cr >= 0 && text.charCodeAt(cr) === 0x0d; cr--) length--;
+	}
 	return length;
 }
 
-/** The last non-blank line of `content`, bounded by CR or LF without normalizing; `undefined` when blank. */
-function lastContentLine(content: string): string | undefined {
+/**
+ * The last non-blank line of `content` without normalizing the payload, bounded in the raw text
+ * by LF less the CR run before it (exactly the line normalization would produce); `undefined` when
+ * blank.
+ */
+export function lastContentLine(content: string): string | undefined {
 	const contentEnd = content.trimEnd().length;
 	if (contentEnd === 0) return undefined;
-	const start = Math.max(content.lastIndexOf("\n", contentEnd - 1), content.lastIndexOf("\r", contentEnd - 1)) + 1;
-	let end = contentEnd;
-	while (end < content.length && content[end] !== "\n" && content[end] !== "\r") end++;
+	const start = content.lastIndexOf("\n", contentEnd - 1) + 1;
+	const lf = content.indexOf("\n", contentEnd);
+	let end = lf === -1 ? content.length : lf;
+	if (lf !== -1) while (end > contentEnd && content.charCodeAt(end - 1) === 0x0d) end--;
 	return content.slice(start, end);
 }
 

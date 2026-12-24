@@ -85,6 +85,7 @@ const serveMnemopiState: RpcServe<MnemopiSessionState, MnemopiSessionStateProtoc
 	getScopedRecallTargets: state => state.getScopedRecallTargets().map(target => ({ bank: target.bank })),
 	getGlobalRetainTarget: state => ({ bank: state.getGlobalRetainTarget().bank }),
 	getScopedMemory: (state, id) => state.getScopedMemory(id),
+	hasScopedMemory: (state, id) => state.hasScopedMemory(id),
 	editScopedMemory: (state, op, id, options) => state.editScopedMemory(op, id, options),
 	collectScopedRecallResults: (state, query) => state.collectScopedRecallResults(query),
 	formatScopedRecallContext: (state, results, format) => state.formatScopedRecallContext(results, format),

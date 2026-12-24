@@ -38,7 +38,7 @@ describe("native addon embedding", () => {
 		const addon = "pi_natives.linux-x64.node";
 		const nativeDir = await nativeDirWith({
 			[addon]: `addon ${stamp}`.repeat(64),
-			// Historical CPU-variant files are not part of U's one-addon manifest.
+			// Without `modern`, a binary embeds its one addon whatever else the directory holds.
 			"pi_natives.linux-x64-modern.node": `unselected ${stamp}`,
 			"pi_natives.linux-x64-baseline.node": `unselected ${stamp}`,
 		});
@@ -51,6 +51,34 @@ describe("native addon embedding", () => {
 			"embedded-addon.js",
 		]);
 		expect(await embed()).toEqual(first);
+	});
+
+	it("embeds the x86-64-v3 addon beside the x86-64-v2 one with `modern`, and no other variant file", async () => {
+		const stamp = "PI_NATIVES_VERSION_STAMP:18.1.1\0";
+		const modern = "pi_natives.linux-x64-modern.node";
+		const nativeDir = await nativeDirWith({
+			"pi_natives.linux-x64.node": `addon ${stamp}`.repeat(64),
+			[modern]: `modern ${stamp}`.repeat(64),
+			"pi_natives.linux-x64-baseline.node": `unselected ${stamp}`,
+		});
+		const embed = () =>
+			embeddedAddonFiles({ platform: "linux", arch: "x64", modern: true, nativeDir, version: "18.1.1" });
+		const first = await embed();
+		await fs.utimes(path.join(nativeDir, modern), 1, 1);
+		expect(Object.keys(first).map(key => path.basename(key))).toEqual([
+			"pi_natives.linux-x64.node.zst",
+			"pi_natives.linux-x64-modern.node.zst",
+			"embedded-addon.js",
+		]);
+		expect(await embed()).toEqual(first);
+	});
+
+	it("refuses to embed with `modern` when the modern addon is missing", async () => {
+		const nativeDir = await nativeDirWith({ "pi_natives.linux-x64.node": "addon PI_NATIVES_VERSION_STAMP:18.1.1\0" });
+		const expected = path.join(await fs.realpath(nativeDir), "pi_natives.linux-x64-modern.node");
+		await expect(
+			embeddedAddonFiles({ platform: "linux", arch: "x64", modern: true, nativeDir, version: "18.1.1" }),
+		).rejects.toThrow(`No native addon found for linux-x64: expected ${expected}`);
 	});
 
 	it("names each build by a digest of its addons' bytes, not their size", async () => {
@@ -103,6 +131,44 @@ describe("native addon embedding", () => {
 		const extracted = embeddedAddonPath(cacheDir, embeddedAddon.file);
 		expect(extractEmbeddedAddon({ file: embeddedAddon.file, targetDir: cacheDir })).toBe(extracted);
 		expect(await Bun.file(extracted).text()).toBe(addon);
+	});
+
+	it("emits a modern entry beside `file` with `modern`, each extracting back to its own addon", async () => {
+		const addons: Record<string, string> = {
+			"pi_natives.linux-x64.node": "x86-64-v2 binary__piNativesV18_1_1\0",
+			"pi_natives.linux-x64-modern.node": "x86-64-v3 binary__piNativesV18_1_1\0",
+		};
+		const nativeDir = await nativeDirWith(addons);
+		const outDir = tempDir("pi-natives-embed-out-");
+		const cacheDir = tempDir("pi-natives-embed-cache-");
+		const files = await embeddedAddonFiles({
+			platform: "linux",
+			arch: "x64",
+			modern: true,
+			nativeDir,
+			version: "18.1.1",
+		});
+		for (const filePath in files) await Bun.write(path.join(outDir, path.basename(filePath)), files[filePath]);
+		const realOutDir = await fs.realpath(outDir);
+		const entry = (filename: string): EmbeddedAddonFile => ({
+			filename,
+			size: addons[filename].length,
+			sha256: new Bun.CryptoHasher("sha256").update(addons[filename]).digest("hex"),
+			zstdPath: path.join(realOutDir, `${filename}.zst`),
+		});
+
+		// Dynamic: the manifest under test is generated into a per-test temp dir.
+		const { embeddedAddon }: { embeddedAddon: EmbeddedAddon } = await import(path.join(outDir, "embedded-addon.js"));
+		expect(embeddedAddon).toEqual({
+			platformTag: "linux-x64",
+			version: "18.1.1",
+			file: entry("pi_natives.linux-x64.node"),
+			modern: entry("pi_natives.linux-x64-modern.node"),
+		});
+		for (const file of [embeddedAddon.file, embeddedAddon.modern!]) {
+			expect(extractEmbeddedAddon({ file, targetDir: cacheDir })).toBe(embeddedAddonPath(cacheDir, file));
+			expect(await Bun.file(embeddedAddonPath(cacheDir, file)).text()).toBe(addons[file.filename]);
+		}
 	});
 });
 
@@ -197,11 +263,34 @@ describe("embedded addon extraction", () => {
 		// Unhashed files belong to node_modules staging, not to extraction.
 		const staged = path.join(testDir, "pi_natives.win32-x64.node");
 		await Bun.write(staged, "staged");
-		expect(pruneStaleEmbeddedAddons({ targetDir: testDir, keepHash: current.sha256, inUse: () => false })).toEqual([
-			path.dirname(embeddedAddonPath(testDir, older)),
-		]);
+		expect(
+			pruneStaleEmbeddedAddons({ targetDir: testDir, keepHashes: [current.sha256], inUse: () => false }),
+		).toEqual([path.dirname(embeddedAddonPath(testDir, older))]);
 		expect(await fs.exists(embeddedAddonPath(testDir, current))).toBe(true);
 		expect(await fs.exists(staged)).toBe(true);
+	});
+
+	it("keeps both of a build's extractions when it embeds a modern addon beside its x86-64-v2 one", async () => {
+		// The fallback was extracted when the modern addon once failed; a later start that loads the modern
+		// addon must not reclaim it, nor the modern one when the fallback is what loaded.
+		const baseline = await embeddedFile("pi_natives.linux-x64.node", "aaaa", "x86-64-v2");
+		const modern = await embeddedFile("pi_natives.linux-x64-modern.node", "aaaa", "x86-64-v3");
+		const older = await embeddedFile("pi_natives.linux-x64.node", "bbbb", "older build");
+		const longAgo = new Date(Date.now() - 2 * 24 * 60 * 60_000);
+		for (const file of [baseline, modern, older]) {
+			extract(file);
+			nodeFs.utimesSync(path.dirname(embeddedAddonPath(testDir, file)), longAgo, longAgo);
+		}
+
+		const removed = pruneStaleEmbeddedAddons({
+			targetDir: testDir,
+			keepHashes: [modern.sha256, baseline.sha256],
+			inUse: () => false,
+		});
+
+		expect(removed).toEqual([path.dirname(embeddedAddonPath(testDir, older))]);
+		expect(await readExtracted(baseline)).toBe("x86-64-v2");
+		expect(await readExtracted(modern)).toBe("x86-64-v3");
 	});
 
 	it("keeps another build's addon while that build is starting, even when it was extracted long ago", async () => {
@@ -217,7 +306,7 @@ describe("embedded addon extraction", () => {
 		expect(extract(y)).toBeNull();
 		// Build x loads concurrently and prunes other builds of this version.
 		extract(x);
-		expect(pruneStaleEmbeddedAddons({ targetDir: testDir, keepHash: x.sha256 })).toEqual([]);
+		expect(pruneStaleEmbeddedAddons({ targetDir: testDir, keepHashes: [x.sha256] })).toEqual([]);
 		expect(await fs.exists(embeddedAddonPath(testDir, y))).toBe(true);
 	});
 });

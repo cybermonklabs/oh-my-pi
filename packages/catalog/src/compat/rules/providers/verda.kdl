@@ -1,6 +1,8 @@
 provider "verda" {
 	default-model "kimi-k3-1-pro"
 	env "VERDA_INFERENCE_API_KEY"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "inference.verda.com"
 	base-url "https://inference.verda.com/v1"
 	dynamic-models-authoritative #true
 	skip-cross-provider-reference-fills #true

@@ -179,6 +179,8 @@ export class AppFrame {
 	readonly scrollbar: Signal<boolean> = signal(true);
 	readonly exitTranscript: Signal<boolean> = signal(true);
 	readonly fullscreenMouse: Signal<boolean> = signal(true);
+	/** `tui.scrollbackRows`: rows of scrollback the terminal keeps above its screen (`Infinity`: no bound). */
+	readonly historyRows: Signal<number> = signal(Infinity);
 	readonly #shape: Signal<string>;
 	readonly #quiet: Signal<boolean>;
 	/** Tip rolls, latched when the frame is built so the tip stays put for the session. */
@@ -281,6 +283,7 @@ export class AppFrame {
 			scrollbar: this.scrollbar,
 			exitTranscript: this.exitTranscript,
 			fullscreenMouse: this.fullscreenMouse,
+			historyRows: this.historyRows,
 			...(this.#terminal?.clock ? { clock: this.#terminal.clock } : {}),
 			// A fresh screen is an inline concern: the fullscreen session leaves the shell's scrollback alone.
 			...(options.clearHistory && this.screen.peek() === "inline" ? { clear: true } : {}),

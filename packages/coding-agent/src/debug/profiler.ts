@@ -193,13 +193,17 @@ export async function startCpuProfile(): Promise<ProfilerSession> {
 
 	return {
 		async stop(): Promise<CpuProfile> {
-			const result = await session.post("Profiler.stop");
-			await session.post("Profiler.disable");
-			session.disconnect();
-			release();
+			let profile: Profiler.Profile;
+			try {
+				profile = (await session.post("Profiler.stop")).profile;
+				await session.post("Profiler.disable");
+			} finally {
+				session.disconnect();
+				release();
+			}
 
-			markIdleGaps(result.profile);
-			const data = JSON.stringify(result.profile, null, 2);
+			markIdleGaps(profile);
+			const data = JSON.stringify(profile, null, 2);
 			const markdown = formatProfileAsMarkdown(data);
 
 			return { data, markdown };

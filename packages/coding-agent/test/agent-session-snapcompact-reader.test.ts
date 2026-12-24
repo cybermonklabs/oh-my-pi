@@ -3,12 +3,14 @@
 // A model without image input must get the archive's kept text in place of frames, as must one whose catalog rule says
 // it reads that text better (DeepSeek V4.1 Flash), and a model that reads another frame shape best the archive
 // re-rendered in its own. The original stays intact.
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "bun:test";
+import * as path from "node:path";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { useAgentDir } from "./helpers/settings-test-state";
@@ -543,4 +545,73 @@ describe("snapcompact archive read by another model", () => {
 			expect(seen).toEqual(atRequest);
 		},
 	);
+
+	// A large session resumes read from its newest compaction on: the entries before the cut stay unread, and a
+	// path walk that reaches them throws. Side requests must decide the same way there, without reading them. Beside
+	// a snapcompact archive the context also keeps the user prompts from before its kept entries, which the resume
+	// record does not hold, so the first context build of that session reads the older history, as a resume's does.
+	it("gives side requests to Claude no reasoning after a resume read from the newest compaction on, reading no history and deciding once", async () => {
+		const tempDir = TempDir.createSync("@omp-partial-side-requests-");
+		onTestFinished(() => tempDir.removeSync());
+		const cwd = path.join(tempDir.absolute(), "partial-side-requests");
+		const sessionDir = path.join(cwd, "sessions");
+		/** Stores a session whose older turns fill most of its file, then `seed`'s compaction, and resumes it alone. */
+		async function resume(seed: (manager: SessionManager) => Promise<unknown>): Promise<SessionManager> {
+			const manager = SessionManager.create(cwd, sessionDir);
+			const older = "o".repeat(100_000);
+			for (let turn = 0; turn < 12; turn++) {
+				manager.appendMessage({ role: "user", content: `older turn ${turn}: ${older}`, timestamp: Date.now() });
+				manager.appendMessage(gptReply([{ type: "text", text: `older reply ${turn}` }]));
+			}
+			await seed(manager);
+			await manager.flush();
+			const sessionFile = manager.getSessionFile()!;
+			await manager.close();
+			const resumed = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
+			expect(resumed.isHistoryLoaded()).toBe(false);
+			return resumed;
+		}
+
+		const archived = await resume(manager => seedArchive(manager, EXTENSION_SUMMARY));
+		await archived.withHistory(() => archived.buildSessionContext());
+		expect(archived.isHistoryLoaded()).toBe(true);
+		const { session } = startSession(archived, gpt);
+		const archiveScans = vi.spyOn(snapcompact, "archiveIncludesThinking");
+		const scansAtCall: number[] = [];
+		const imagesAtCall: string[][] = [];
+		for (let call = 0; call < 3; call++) {
+			const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+			scansAtCall.push(archiveScans.mock.calls.length);
+			imagesAtCall.push(sent.images);
+			expect(sent.text).toContain(EXTENSION_FACT);
+			expect(sent.text).toContain("older turn 11:");
+			expect(sent.text).not.toContain(REASONING);
+		}
+		expect(scansAtCall[0]).toBeGreaterThan(0);
+		expect(scansAtCall.slice(1)).toEqual([scansAtCall[0]!, scansAtCall[0]!]);
+		// The frames sent are the no-reasoning variant's.
+		const compaction = archived.getLoadedBranch().findLast(entry => entry.type === "compaction");
+		if (compaction?.type !== "compaction") throw new Error("Expected the resumed compaction entry");
+		const variant = snapcompact.getPreservedArchive(compaction.preserveData)?.withoutThinking;
+		if (!variant) throw new Error("Expected the archive's no-reasoning variant");
+		expect(snapcompact.archiveSourceText(variant.archive)).not.toContain(REASONING);
+		const variantFrames = variant.archive.frames.map(frame => frame.data);
+		expect(variantFrames.length).toBeGreaterThan(0);
+		expect(imagesAtCall).toEqual([variantFrames, variantFrames, variantFrames]);
+
+		const plain = await resume(async manager => {
+			const keptId = manager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+			manager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
+			manager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+		});
+		const plainSession = startSession(plain, gpt).session;
+		// The branch as far back as the manager holds it: the whole branch once the history is loaded.
+		const branchLookups = vi.spyOn(plain.getLoadedBranch(), "findLast");
+		for (let call = 0; call < 3; call++) {
+			const sent = requestContent(await plainSession.convertMessagesToLlm(plainSession.messages, undefined, claude));
+			expect(sent.text).toContain(EXTENSION_FACT);
+		}
+		expect(branchLookups).toHaveBeenCalledTimes(1);
+		expect(plain.isHistoryLoaded()).toBe(false);
+	});
 });

@@ -67,8 +67,9 @@ describe("MemorySessionStorage indexed mirror", () => {
 
 		expect({
 			from: await readSessionTextFrom(storage, path, offset),
+			range: storage.readTextRangeSync(path, offset, Buffer.byteLength(body)),
 			tail: (await storage.readTextSlices(path, 0, Buffer.byteLength(rest)))[1],
-		}).toEqual({ from: { text: rest, size: Buffer.byteLength(body) }, tail: rest });
+		}).toEqual({ from: { text: rest, size: Buffer.byteLength(body) }, range: rest, tail: rest });
 	});
 
 	test("subsequent append after readText appends after materialized content", async () => {

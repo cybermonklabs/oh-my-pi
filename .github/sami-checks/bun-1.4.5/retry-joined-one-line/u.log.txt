@@ -1,0 +1,14 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+calling helper: 1 | export function helper(skipped = false) { throw new Error("the backup was skipped"); }
+                                                                                      ^
+error: the backup was skipped
+      at helper (/mnt/scratch/sami/session-tmp/bunfx4.mxW2UJ/retry-joined-one-line/helper.ts:1:83)
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfx4.mxW2UJ/retry-joined-one-line/case.test.ts:8:3)
+(pass) backs up (attempt 2) [0.03ms]
+
+ 1 pass
+ 0 fail
+ 1 expect() calls
+Ran 1 test across 1 file. [91.00ms]

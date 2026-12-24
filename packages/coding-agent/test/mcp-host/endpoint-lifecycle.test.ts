@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
+import { createMCPJsonRpcError, MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import {
 	decodeHostError,
 	MCP_HOST_ERROR_CODE,
@@ -237,6 +237,15 @@ describe("McpEndpoint upstream lifecycle", () => {
 		const { decoded } = hostError(await link.call(1, "tools/call", { name: "alpha" }));
 		expect(decoded).toMatchObject({ failure: "connect", retryable: true, code: "ENOENT", message: "spawn ENOENT" });
 		await link.status({ state: "failed" });
+	});
+
+	it("reports a start whose initialize the server refused as never sent, keeping the server's error", async () => {
+		const refusal = { code: -32602, message: "Unsupported client" };
+		upstreams.startError = createMCPJsonRpcError("stdio", refusal);
+		const link = attachLink(unit());
+		const { decoded } = hostError(await link.call(1, "tools/call", { name: "alpha" }));
+		expect(decoded).toMatchObject({ failure: "json_rpc", requestSent: false, rpc: refusal });
+		expect(upstreams.count("tools/call")).toBe(0);
 	});
 
 	it("bounds a start by the spec's timeout", async () => {

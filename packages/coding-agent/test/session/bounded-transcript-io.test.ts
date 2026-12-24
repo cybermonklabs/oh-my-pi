@@ -44,7 +44,7 @@ import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessio
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { mockSchedulerWaitWithClock } from "../helpers/mock-scheduler-clock";
-import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, openTestSqlClient } from "../helpers/sql-session-storage";
 
 /** A value longer than this means a transcript was read, written or parsed whole. */
 const WHOLE_VALUE_LIMIT = 16 * 1024 * 1024;
@@ -994,7 +994,7 @@ describe.each(sqlTargets)("a 64 MiB transcript on $name SQL storage", ({ url }) 
 		const cwd = dir.join("project");
 		fs.mkdirSync(cwd, { recursive: true });
 		const transcript = await writeLongTranscript(cwd, dir.join("sessions"));
-		const client = new RecordingSqlClient(new SQL(url(dir.path())));
+		const client = new RecordingSqlClient(openTestSqlClient(url(dir.path())));
 		const table = `omp_bounded_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
 		const storage = await SqlSessionStorage.create({ client, table });
 		cleanups.push(async () => {

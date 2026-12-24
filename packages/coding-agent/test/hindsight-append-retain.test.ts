@@ -32,6 +32,8 @@ import {
 	type FakeSourceFact,
 	heldRequest,
 	holdAndStop,
+	type HoldMode,
+	maskedStore,
 	messageTexts,
 	newSession,
 	otherSession,
@@ -198,7 +200,10 @@ function expectInOrder(text: string, values: readonly string[]): void {
 
 describe("Hindsight append retain", () => {
 	beforeEach(startClock);
-	afterEach(stopClock);
+	afterEach(() => {
+		delete Bun.env.OMP_HINDSIGHT_TEST_ISSUE;
+		stopClock();
+	});
 
 	it("three user turns with a card's turn between them go to one document, each message once", async () => {
 		const bank = new FakeBank();
@@ -1277,6 +1282,99 @@ describe("Hindsight append retain", () => {
 		expect(bank.documents.size).toBe(1);
 		expectAppendDocumentId([...bank.documents.keys()][0], headerId);
 		expectEachOnce(bank, turn("one"));
+	});
+
+	it("with the store mask on, an append stopped after its send is resent after the resume with the same request body and operation id", async () => {
+		const textSecret = "k2-body-secret-9b4e";
+		const metaSecret = "k2-meta-secret";
+		const fileSecret = "k2-file-secret";
+		const issueValue = `ACME-${metaSecret}`;
+		const filePath = `src/${fileSecret}-mod.ts`;
+		Bun.env.OMP_HINDSIGHT_TEST_ISSUE = issueValue;
+		const config = appendConfig({
+			"hindsight.retainMetadata": { issue: "env:OMP_HINDSIGHT_TEST_ISSUE" },
+			"hindsight.retainEntityKeys": ["issue"],
+		});
+		const cases: [mode: HoldMode, label: string][] = [
+			["store-and-hold", "the bank stored the append"],
+			["drop-and-hold", "the bank did not store the append"],
+		];
+
+		for (const [mode, label] of cases) {
+			const dir = tempDir();
+			const bank = new FakeBank();
+			const sessionManager = newSession(dir);
+			const store = maskedStore(dir.path());
+			store.hold({
+				TEXT_SECRET_TOKEN: textSecret,
+				META_SECRET_TOKEN: metaSecret,
+				FILE_SECRET_TOKEN: fileSecret,
+			});
+			store.bind(sessionManager);
+			const first = new Process(sessionManager, bank, config);
+			const headerId = headerIdOf(first);
+			first.userTurn("question one");
+			await first.endTurn();
+
+			const held = bank.next(mode);
+			const questionTwo = `question two about ${textSecret}`;
+			const replyTwo = `reply to question two about ${textSecret}`;
+			appendToolTurn(first, questionTwo, replyTwo, [
+				{ id: "call-read-k2", name: "read", args: { path: filePath }, resultText: "file body" },
+			]);
+			first.emitEnd();
+			await arrival(held, `the append of question two (${label})`);
+			const firstSend = heldRequest(held);
+			const file = sessionFileOf(sessionManager);
+			await first.stop();
+
+			const from = bank.requests.length;
+			const reopened = await reopen(dir, file);
+			store.bind(reopened);
+			const second = new Process(reopened, bank, config);
+			second.userTurn("question three");
+			await second.endTurn();
+			await second.exit();
+
+			const maskedText = store.mask(textSecret);
+			const maskedIssue = store.mask(issueValue);
+			const maskedFile = store.mask(filePath);
+			const docId = expectAppendDocumentId(firstSend.documentId, headerId);
+			const opId = expectUuid(firstSend.operationId);
+			expect(firstSend.updateMode, label).toBe("append");
+			expect(firstSend.content, label).toContain(maskedText);
+			expect(firstSend.content, label).toContain(maskedFile);
+			expect(firstSend.content, label).not.toContain(textSecret);
+			expect(firstSend.content, label).not.toContain(fileSecret);
+			expect(firstSend.metadata, label).toEqual({ session_id: headerId, issue: maskedIssue });
+			expect(firstSend.metadata?.issue, label).not.toContain(metaSecret);
+			expect(sortEntities(firstSend.entities), label).toEqual(
+				sortEntities([
+					{ text: maskedIssue, type: "issue" },
+					{ text: maskedFile, type: "file" },
+				]),
+			);
+			expect(JSON.stringify(firstSend.entities), label).not.toContain(metaSecret);
+			expect(JSON.stringify(firstSend.entities), label).not.toContain(fileSecret);
+
+			const resend = bank.requests[from];
+			expect(resend?.documentId, label).toBe(docId);
+			expect(resend?.updateMode, label).toBe("append");
+			expect(resend?.operationId, label).toBe(opId);
+			expect(resend?.content, label).toBe(firstSend.content);
+			expect(resend?.context, label).toBe(firstSend.context);
+			expect(resend?.metadata, label).toEqual(firstSend.metadata);
+			expect(resend?.entities, label).toEqual(firstSend.entities);
+
+			expect(bank.documents.size, label).toBe(1);
+			expectEachOnce(bank, [
+				...turn("one"),
+				store.mask(questionTwo),
+				store.mask(replyTwo),
+				store.mask(`read ${filePath}`),
+				...turn("three"),
+			]);
+		}
 	});
 });
 

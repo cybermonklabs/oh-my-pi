@@ -224,6 +224,24 @@ fn a_trapped_signal_still_runs_its_trap_after_exec() {
 	assert_eq!(plain.stdout, b"caught\nafter 20\n");
 }
 
+/// The `CHLD` runs a trap the check between commands started holds for the
+/// next child's end (`VprocRare::chld_held`, kept in the root's store
+/// record) outlive each snapshot: restored in this process (`step`) and in
+/// a new one (`exec`), the run prints what bash 5.3.20 prints, as the plain
+/// run does. A restore that dropped them printed `chld mid chld end`.
+#[test]
+fn a_held_chld_run_survives_each_restore() {
+	const HELD: &str =
+		"trap \"echo chld; /usr/bin/true\" CHLD; /usr/bin/true; echo mid; /usr/bin/true; echo end";
+	for (fault, mode) in
+		[("1:1", "step"), ("1:2", "step"), ("1:1", "exec"), ("1:2", "exec"), ("1:3", "exec")]
+	{
+		let (plain, line) = same_as_plain(HELD, fault, mode, &[]);
+		assert_eq!(String::from_utf8_lossy(&plain.stdout), "chld\nmid\nchld\nchld\nend\n");
+		assert!(num(&line, "restored") > 0, "{mode} {fault}: {line:?}");
+	}
+}
+
 /// A bash EXIT trap makes the restored process catch bash's terminating
 /// signals again, every one the platform has: `EMT`, which Linux lacks
 /// (number 0), is not asked for, or the restore fails with `could not
@@ -238,6 +256,50 @@ fn an_exit_trap_survives_exec_with_its_terminating_signals() {
 	);
 	assert_eq!(String::from_utf8_lossy(&plain.stdout), "a\nb\nc\nd\ne\nx\n");
 	assert!(num(&line, "restored") > 0, "{line:?}");
+}
+
+/// The injector counts ops across the shell's steps: a step that ends
+/// because the shell waits for its own output to be out (a descriptor
+/// written through a writer thread: a socket here; on macOS every pipe)
+/// does not start the count of K ops again. The script writes at every
+/// command, so with the count started again at each wait no snapshot ever
+/// landed (macOS: `snapshots=0` for
+/// [`an_exit_trap_survives_exec_with_its_terminating_signals`]).
+#[test]
+fn the_count_of_ops_goes_on_across_waits_for_output() {
+	use std::io::Read as _;
+	let dir = tempfile::tempdir().unwrap();
+	let stats_path = dir.path().join("stats");
+	let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+	let mut cmd = obash_support::obash();
+	cmd.args([
+		"--fault=1:3",
+		"--fault-mode=exec",
+		"-c",
+		"trap 'echo x' EXIT; echo a; echo b; echo c; echo d; echo e",
+	])
+	.env("PI_SHELL_FAULT_STATS", &stats_path)
+	.stdout(std::os::fd::OwnedFd::from(theirs.try_clone().unwrap()))
+	.stderr(std::os::fd::OwnedFd::from(theirs));
+	let child = cmd.spawn().unwrap();
+	// The command's copies of the socket close here, so the read below
+	// ends once obash's do.
+	drop(cmd);
+	let reader = std::thread::spawn(move || {
+		let mut out = Vec::new();
+		(&ours).read_to_end(&mut out).unwrap();
+		out
+	});
+	let status = obash_support::finish(child, obash_support::LIMIT).status;
+	let out = reader.join().unwrap();
+	assert_eq!(
+		(String::from_utf8_lossy(&out), status.code()),
+		("a\nb\nc\nd\ne\nx\n".into(), Some(0))
+	);
+	let lines = stats(&stats_path);
+	assert_eq!(lines.len(), 1, "one stats line per process: {lines:?}");
+	assert!(num(&lines[0], "restored") > 0, "{:?}", lines[0]);
+	assert_eq!(num(&lines[0], "restored"), num(&lines[0], "snapshots"), "{:?}", lines[0]);
 }
 
 /// obash forwards caught OS signals to the engine between steps; the step

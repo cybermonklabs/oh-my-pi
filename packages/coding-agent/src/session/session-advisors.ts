@@ -44,6 +44,7 @@ import type {
 import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import {
@@ -72,6 +73,7 @@ import {
 	type AdvisorHeldUpdates,
 	AdvisorOutputQuarantinedError,
 	AdvisorRuntime,
+	type AdvisorTurnRecovery,
 	buildAdvisorQuarantineSourceText,
 	isClassifierRefusal,
 	quarantineAdvisorUnsafeOutput,
@@ -129,7 +131,6 @@ import {
 	type RetryFallbackSelector,
 	retryFallbackAdmits,
 } from "./retry-fallback-chains";
-import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import {
 	keylessServing,
 	type ModelRouter,
@@ -137,6 +138,7 @@ import {
 	type RouteFailure,
 	type RouteRequest,
 } from "./model-router";
+import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { getOpenAiRemoteCompactionPayload } from "./session-context";
 import { formatSessionDumpText } from "./session-dump-format";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
@@ -391,6 +393,12 @@ interface ActiveAdvisor {
 	 * over them until the batch ends (served or failed), so a batch whose routes keep failing ends.
 	 */
 	heldRoutes: Set<string>;
+	/**
+	 * The current batch's request walk (`refusal-walk.ts`): after OpenAI refuses the batch with `cyber_policy`, its
+	 * route hook skips the batch's remaining OpenAI and unknown-family routes. Replaced when the batch is served or
+	 * dropped (`#resetRecoveryBudgets`).
+	 */
+	refusalWalk: RefusalWalk;
 	/** Why the hook passed over the routes before the one it chose: the route change's reason. */
 	routePassReason: string | undefined;
 	/** The effort the route a hook switched away from ran at: the route change names it (`from`). */
@@ -407,6 +415,18 @@ interface ActiveAdvisor {
 	routeAutoThinking: boolean;
 	/** Set while a route other than the requested one serves; `served` gates `retry_fallback_succeeded`. */
 	routedFallback: { role: string; served: boolean } | undefined;
+	/**
+	 * The route whose latest request asked the provider to hand a 429 back after one request
+	 * (`retryRateLimits: false`), because another route could take it; undefined when it kept the
+	 * provider's retries. Recovery reads it to judge a 429 by its class ({@link SessionAdvisors}'s
+	 * `#recoverAdvisorTurn`).
+	 */
+	rateLimitFastFailed?: string;
+	/**
+	 * A route whose requests keep the provider's 429 retries for the rest of the batch (cleared with the
+	 * recovery budgets). Set by recovery when a fast-failed 429 is of a class `retry.fallbackOn` does not walk.
+	 */
+	keepRateLimitRetriesFor?: string;
 	/**
 	 * Consecutive provider-block waits (usage limit or timed rate limit), bounded
 	 * by retry.maxRetries. Reset on turn success, abandonment, and conversation
@@ -623,10 +643,6 @@ export interface SessionAdvisorsHost {
 	): RetryFallbackSelector[];
 	/** The session's model router: the advisor's route hook asks it, and its error handler records failures in it. */
 	modelRouter(): ModelRouter;
-	/** Records a `cyber_policy` refusal in the session tree's closure (`cyber-policy-closure.ts`). */
-	recordCyberPolicyRefusal(failure: unknown): void;
-	/** The session tree's cyber-policy closure: an advisor sends no batch to a route it closes. */
-	cyberPolicyClosure(): CyberPolicyClosureApi;
 	createCodexCompactionContext(options: {
 		trigger: CodexCompactionContext["trigger"];
 		reason: CodexCompactionContext["reason"];
@@ -1565,17 +1581,34 @@ export class SessionAdvisors {
 				});
 			};
 			const baseAdvisorStreamFn = this.#advisorStreamFn ?? streamSimple;
-			const advisorStreamFn: StreamFn = (requestModel, context, streamOptions) => {
+			const advisorStreamFn: StreamFn = async (requestModel, context, streamOptions) => {
 				if (
 					cfgOffline.get(this.#host.settings) &&
 					requestModel.provider !== this.#host.agent.state.model?.provider
 				) {
 					throw new Error("Advisor model is outside the active provider under --offline.");
 				}
+				// A rate limit on a model with a usable next chain entry fast-fails
+				// after one request; recovery then judges the 429 by its class and
+				// moves forward to that entry when `retry.fallbackOn` walks that class
+				// (`#recoverAdvisorTurn`). The look-ahead resolves the next route's key
+				// (`router.choose`), so a chain of only keyless entries leaves the
+				// model's provider retries on. A route recovery sent back for a class
+				// it does not walk keeps the provider's retries for the rest of the batch.
+				// A request whose move would end the batch (its third failed request)
+				// keeps them too: the successor would never be sent.
+				const route = formatModelStringWithRouting(requestModel);
+				const takeRateLimit =
+					advisorRef.runtime.canMoveFailingBatch &&
+					advisorRef.keepRateLimitRetriesFor !== route &&
+					supportsRateLimitRetryControl(requestModel) &&
+					(await this.#advisorHasUsableRouteNow(advisorRef, requestModel, streamOptions?.signal));
+				advisorRef.rateLimitFastFailed = takeRateLimit ? route : undefined;
 				// Read per request so transport setting changes reach existing advisors.
 				const options = {
 					...streamOptions,
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
+					...(takeRateLimit ? { retryRateLimits: false } : {}),
 				};
 				// The advisor bills its own lane, whose ledger counts delivered replies only: an attempt
 				// a retry discards stays out of it rather than landing in the primary session's journal.
@@ -1891,6 +1924,7 @@ export class SessionAdvisors {
 				requested: { model: advisorModel, thinkingLevel: advisorThinkingLevel, autoThinking: advisorAutoThinking },
 				refusedRoutes: new Set(),
 				heldRoutes: new Set(),
+				refusalWalk: new RefusalWalk(),
 				routePassReason: undefined,
 				routeFromLevel: undefined,
 				batchTokens: undefined,
@@ -2302,6 +2336,7 @@ export class SessionAdvisors {
 	 */
 	#advisorExcludes(advisor: ActiveAdvisor, model: Model): boolean {
 		const route = formatModelStringWithRouting(model);
+		if (advisor.refusalWalk.skips(model)) return true;
 		return advisor.refusedRoutes.has(route) || advisor.heldRoutes.has(route);
 	}
 
@@ -2526,6 +2561,32 @@ export class SessionAdvisors {
 	}
 
 	/**
+	 * Whether a rate limit on the model an advisor request runs on has another
+	 * route that can serve now: retries and model fallback are on, and the router —
+	 * resolving the next route's key, the same walk {@link #recoverAdvisorTurn} uses
+	 * to move — would move the batch off `model` to a route that serves now. A chain
+	 * of only keyless entries leaves the model's provider retries on. Whether
+	 * `retry.fallbackOn` walks the 429 depends on its class (a usage limit or not),
+	 * which only the received 429 tells: recovery judges it there and sends a class
+	 * it does not walk back to the route with the provider's retries. Reads nothing
+	 * it mutates.
+	 */
+	async #advisorHasUsableRouteNow(advisor: ActiveAdvisor, model: Model, signal?: AbortSignal): Promise<boolean> {
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
+		const currentRoute = formatModelStringWithRouting(model);
+		const next = await this.#host.modelRouter().choose({
+			candidates: this.#advisorRouteCandidates(advisor),
+			excludes: candidate =>
+				formatModelStringWithRouting(candidate.model) === currentRoute ||
+				this.#advisorExcludes(advisor, candidate.model),
+			keySessionId: advisor.providerSessionId,
+			signal,
+		});
+		return next.kind === "model";
+	}
+
+	/**
 	 * Apply the advisor's configured provider-failure fallback chain after
 	 * same-provider credential rotation has no usable sibling. `error` is a provider's failure of a request
 	 * the batch's run sent, on the route its hook installed for the run (the agent's model): a batch the hook
@@ -2536,7 +2597,7 @@ export class SessionAdvisors {
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean | "switched"> {
+	): Promise<AdvisorTurnRecovery> {
 		if (error instanceof AdvisorOutputQuarantinedError) return false;
 
 		const failedMessage = failedMessages.findLast(
@@ -2566,10 +2627,6 @@ export class SessionAdvisors {
 		if (overflowVeto) {
 			return false;
 		}
-		// A cyber-policy refusal closes every OpenAI route to the walk below (and to the main agent and
-		// every other advisor) until its deadline (`retry.cyberPolicyCooldownMs`); no input ends it. It is not an
-		// account policy, so no credential rotation either.
-		this.#host.recordCyberPolicyRefusal(assistantFailure ?? error);
 
 		const accountPolicyDenial = AIError.is(errorId, AIError.Flag.AccountPolicy);
 		if (accountPolicyDenial) {
@@ -2587,9 +2644,32 @@ export class SessionAdvisors {
 			currentModel.baseUrl,
 			assistantFailure?.errorRetryAfterMs,
 		);
+		// A `cyber_policy` refusal judges the batch, not the account or the route: it marks no usage limit and cools no
+		// route, so nothing outlives the batch; the batch's own walk skips its OpenAI routes (`refusal-walk.ts`).
+		const cyberPolicyRefusal = AIError.isCyberPolicyRefusal(assistantFailure) || AIError.isCyberPolicyRefusal(error);
+		if (cyberPolicyRefusal)
+			advisor.refusalWalk.note(currentModel, AIError.isCyberPolicyRefusal(error) ? error : assistantFailure);
 		const usageLimit =
-			AIError.is(errorId, AIError.Flag.UsageLimit) ||
-			isUsageLimitOutcome(extractHttpStatusFromError(error), message, assistantFailure?.errorRetryAfterMs);
+			!cyberPolicyRefusal &&
+			(AIError.is(errorId, AIError.Flag.UsageLimit) ||
+				isUsageLimitOutcome(extractHttpStatusFromError(error), message, assistantFailure?.errorRetryAfterMs));
+		// The request fast-failed this 429 because another route could take it. Recovery walks only the class
+		// `retry.fallbackOn` admits; a 429 of the other class goes back to its route with the provider's own
+		// retries, as if it had never fast-failed — before any usage-limit bookkeeping, which those retries would
+		// have come before. The route keeps its retries for the rest of the batch, so this happens once per batch
+		// and route. The replay leaves the batch's failure count as it was (`"replay"`): the resend, which carries
+		// the provider's retries, is the request whose outcome counts, so a route that keeps refusing still ends
+		// the batch, and an earlier walk's failures cannot end it before the promised retries run.
+		const fastFailedRoute = advisor.rateLimitFastFailed;
+		advisor.rateLimitFastFailed = undefined;
+		if (
+			fastFailedRoute === formatModelStringWithRouting(currentModel) &&
+			(assistantFailure?.errorStatus ?? extractHttpStatusFromError(error)) === 429 &&
+			!retryFallbackAdmits(cfgRetry.get(this.#host.settings).fallbackOn, usageLimit)
+		) {
+			advisor.keepRateLimitRetriesFor = fastFailedRoute;
+			return "replay";
+		}
 		let usageRetryAtMs: number | undefined;
 		let usageBlockedUntilMs: number | undefined;
 		let usageRequestedBlockedUntilMs: number | undefined;
@@ -2668,7 +2748,7 @@ export class SessionAdvisors {
 		if (next.kind === "aborted") return waitOrDecline();
 		// A classifier refusal cools the refused route like any failure that walks, for the fixed time (`cause:
 		// "refusal"`), whatever the walk finds, and the advisor passes over the route besides until a compaction or new
-		// conversation replaces the content. A cyber-policy refusal also cooled every OpenAI route (the tree's closure).
+		// conversation replaces the content.
 		const refusal = assistantFailure !== undefined && isClassifierRefusal(assistantFailure);
 		const errorMessage = `Advisor request failed: ${message}`;
 		const failure: RouteFailure = refusal
@@ -2680,10 +2760,10 @@ export class SessionAdvisors {
 			// retried on the same route by the runtime (sami's same-model retry), which a cooldown would hold back. A
 			// refusal, which the runtime resends to the refusing route no more, ends the batch, and cools that route
 			// as every walk that finds nothing does.
-			if (refusal) router.recordFailure(currentModel, failure);
+			if (refusal && !cyberPolicyRefusal) router.recordFailure(currentModel, failure);
 			return waitOrDecline();
 		}
-		router.recordFailure(currentModel, failure);
+		if (!cyberPolicyRefusal) router.recordFailure(currentModel, failure);
 		if (next.kind === "model" || next.kind === "wait") {
 			// The batch does not go back to a fallback it walked away from, even once its cooldown ends, so a batch whose
 			// fallbacks keep failing ends; the requested model is held until the next walk (above).
@@ -2712,7 +2792,10 @@ export class SessionAdvisors {
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
+		advisor.keepRateLimitRetriesFor = undefined;
 		advisor.heldRoutes.clear();
+		// A served or dropped batch ends its request; the next batch walks with nothing skipped.
+		advisor.refusalWalk = new RefusalWalk();
 	}
 
 	/** Resume only on a newly unblocked or newly added candidate for the paused request. */
@@ -3074,8 +3157,10 @@ export class SessionAdvisors {
 			reason: "context_limit",
 			phase,
 		});
-
-		for (const candidate of candidates) {
+		// After OpenAI refuses the advisor history with `cyber_policy`, this compaction's walk skips its other OpenAI
+		// and unknown-family candidates (`refusal-walk.ts`).
+		const walk = new RefusalWalk();
+		for (const candidate of walk.candidates(candidates, model => model)) {
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisorProviderSessionId, { signal });
 			if (!apiKey) continue;
 			if (
@@ -3140,6 +3225,7 @@ export class SessionAdvisors {
 				break;
 			} catch (error) {
 				if (signal.aborted) throw error;
+				walk.note(candidate, error);
 				const id = AIError.classify(error, candidate.api);
 				if (error instanceof NativeCompactionError && !AIError.is(id, AIError.Flag.AuthFailed)) {
 					nativeCompactionFailure ??= { error, provider: candidate.provider };

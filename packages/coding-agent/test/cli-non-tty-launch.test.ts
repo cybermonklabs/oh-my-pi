@@ -374,12 +374,14 @@ describe("--no-session under session.storage: sql", () => {
 		expect(run.stderr).not.toContain(NO_API_KEY);
 	}, 30_000);
 
-	it("still refuses a storage kind other than file or sql at start-up", async () => {
+	it("still refuses an unknown storage kind at start-up", async () => {
 		using tempDir = TempDir.createSync("@omp-no-session-bad-kind-");
 		const run = await launchWithoutTerminal(tempDir, ["say ok"], { env: { OMP_SESSION_STORAGE: "launch-probe" } });
 
 		expect(run.exitCode, run.stderr).toBe(1);
-		expect(run.stderr).toContain('OMP_SESSION_STORAGE is "launch-probe"; expected "file" or "sql"');
+		expect(run.stderr).toContain(
+			'OMP_SESSION_STORAGE is "launch-probe"; expected "file", "sql", or environment-only "module"',
+		);
 		expect(run.stderr).not.toContain(NO_API_KEY);
 	}, 30_000);
 });

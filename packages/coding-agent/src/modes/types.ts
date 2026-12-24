@@ -45,6 +45,7 @@ import type { ToolActivityMode } from "./settings";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext } from "../session/session-context";
+import type { ModelFallbackOf } from "../session/session-entries";
 import type { SessionContinuation } from "../session/session-listing";
 import type { SessionManager } from "../session/session-manager";
 import type { RefreshSkillsOptions } from "../session/session-tools";
@@ -73,6 +74,7 @@ import type {
 import type { ErrorBannerAction } from "../ui/overlays/panels/error-banner";
 import type { HookSelectorProps } from "../ui/overlays/pickers/hook-selector";
 import type {
+	BlockIndex,
 	BlockOptions,
 	InputInterceptor,
 	OverlayHandle,
@@ -144,8 +146,7 @@ export type SubmittedUserInput = {
 	dispatched?: boolean;
 	/**
 	 * `"outside"` for input a person typed or the CLI passed; unset for loop iterations, goal continuations
-	 * and other submissions the mode makes. The session's prompt carries it, and it changes no behaviour: no
-	 * input ends the session's cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 * and other submissions the mode makes. The session's prompt carries it.
 	 */
 	origin?: InputOrigin;
 	cancelled: boolean;
@@ -414,6 +415,11 @@ export interface RenderSessionContextOptions {
 	updateFooter?: boolean;
 	/** Tool calls whose existing live block remains the sole render owner across a rebuild. */
 	preservedLiveToolCallIds?: ReadonlySet<string>;
+	/**
+	 * The entry the transcript starts at under `display.historyReplayMessages`: the replay reads no tool start
+	 * marker of the session before it.
+	 */
+	transcriptFromEntryId?: string;
 }
 
 export interface RenderInitialMessagesOptions {
@@ -708,8 +714,8 @@ export interface InteractiveModeContext {
 	/** While a queued compaction runs, the conversation the input it held in `compactionQueuedMessages`
 	 *  belongs to; checked when that input is flushed. */
 	compactionQueueOrigin: ConversationPosition | undefined;
-	/** The block showing each rendered message (user, assistant, custom, summaries). Replaces `transcriptMessageComponents`. */
-	transcriptBlocks: WeakMap<AgentMessage, TranscriptBlock>;
+	/** The block showing each rendered message (user, assistant, custom, summaries), while it is mounted. */
+	transcriptBlocks: BlockIndex<AgentMessage>;
 	/** Live tool calls by tool call id (several read ids share one group handle). */
 	pendingTools: Map<string, PendingTool>;
 	/** The user `!` run in progress, if any (its block draws it). */
@@ -812,6 +818,11 @@ export interface InteractiveModeContext {
 	 * open in may have started above them. Dispose it when the page closes.
 	 */
 	createTranscriptReplica(entries: readonly TranscriptEntryLike[], clipped: boolean): TranscriptReplica;
+	/**
+	 * The stored messages above the transcript shown under `display.historyReplayMessages`, read from the session;
+	 * empty while the transcript shows the whole history.
+	 */
+	historyBeforeTranscript(): readonly AgentMessage[];
 	/**
 	 * Mount a tool call's block: a tool card, or a reply block for a built-in `write` to a reply
 	 * URL (`out://`). Wired to the display flags; registers nothing in {@link pendingTools}.
@@ -1083,8 +1094,16 @@ export interface InteractiveModeContext {
 	/** Open the fullscreen git UI, optionally pinned to a revision (`/git <rev>`). */
 	showGitUi(revision?: string): void;
 	showModelSelector(options?: { temporaryOnly?: boolean }): void;
-	/** Session-only switch to an already-resolved model (`/switch`, `/model <selector>`), then its `:<speed>`; compacts first when over context. */
-	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void>;
+	/**
+	 * Session-only switch to an already-resolved model (`/switch`, `/model <selector>`), then its `:<speed>`; compacts
+	 * first when over context. `fallbackOf` records the selector the model stands in for, whose chain served it.
+	 */
+	switchSessionModel(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		speed?: ModelSpeed,
+		fallbackOf?: ModelFallbackOf,
+	): Promise<void>;
 	showPluginSelector(mode?: "install" | "uninstall"): Promise<void>;
 	showUserMessageSelector(startAt?: string): Promise<void>;
 	showCopySelector(): Promise<void>;

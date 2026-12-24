@@ -57,6 +57,15 @@ pub fn open_regular(path: &Path) -> io::Result<(RegularFile, FileInfo)> {
 	Ok((RegularFile::Host(super::HostFile(handle)), info))
 }
 
+/// [`super::HostFile::stable_stamps`] for a file opened with
+/// [`std::fs::File`]: whether every change to a file on `file`'s filesystem
+/// (whose stamp is `stamp`) yields a different stamp.
+#[cfg(unix)]
+pub fn stable_stamps_of(file: &std::fs::File, stamp: &super::Stamp) -> bool {
+	use std::os::fd::AsRawFd;
+	native::stable_stamps_fd(file.as_raw_fd(), stamp)
+}
+
 /// Describes the file or directory at `path`, following a final symlink only
 /// with `follow`.
 ///

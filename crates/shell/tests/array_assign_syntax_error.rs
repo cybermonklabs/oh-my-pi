@@ -1,5 +1,5 @@
 //! A declaration's unparsable compound string reports array assign and
-//! makes bash's plain discard or non-interactive POSIX FORCE_EOF jump.
+//! makes bash's plain discard or non-interactive POSIX `FORCE_EOF` jump.
 
 #![cfg(unix)]
 

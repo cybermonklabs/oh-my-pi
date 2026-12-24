@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { agentPauseGate, type AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { Api, Context, completeSimple, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import type { Api, Context, completeSimple, ImageContent, Model, TextContent } from "@oh-my-pi/pi-ai";
 import type { ModelSpec, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
@@ -15,7 +16,7 @@ import {
 	ImageDescriptions,
 	type StagedImageDescriptionFiles,
 } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { logger, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "../helpers/ucodingagen14";
 
 // 1x1 transparent PNG, and a second, distinct 1x1 red PNG.
@@ -127,6 +128,13 @@ async function savedImage(text: string): Promise<string> {
 	const file = text.match(/path="local:\/\/([^"]+)"/)![1]!;
 	const bytes = await Bun.file(artifacts.join("local", file)).bytes();
 	return Buffer.from(bytes).toString("base64");
+}
+
+/** A result in which every image is expected to have its block; any image without one fails the case. */
+function savedBlocks(blocks: readonly (TextContent | undefined)[]): TextContent[] {
+	const saved = blocks.filter((block): block is TextContent => block !== undefined);
+	expect(saved).toHaveLength(blocks.length);
+	return saved;
 }
 
 describe("describeAttachedImagesForTextModel", () => {
@@ -296,13 +304,14 @@ describe("describeAttachedImagesForTextModel", () => {
 		};
 		// Span two read chunks so a matching prefix cannot hide a mismatched tail.
 		const bytes = Buffer.alloc(64 * 1024 + 1, 0x61);
-		const blocks = await describeAttachedImagesForTextModel(
+		const described = await describeAttachedImagesForTextModel(
 			[
 				{ type: "image", data: bytes.toString("base64"), mimeType: "image/png" },
 				{ type: "image", data: RED_1X1_PNG_BASE64, mimeType: "image/png" },
 			],
 			deps,
 		);
+		const blocks = savedBlocks(described);
 		expect(stub.calls).toHaveLength(0);
 		expect(blocks).toHaveLength(2);
 		for (const block of blocks) expect(block.text).toContain("No vision-capable model");
@@ -340,10 +349,11 @@ describe("describeAttachedImagesForTextModel", () => {
 			.resize(2, 2, { fit: "fill", filter: "nearest" })
 			.png()
 			.toBase64();
-		const blocks = await describeAttachedImagesForTextModel(
+		const described = await describeAttachedImagesForTextModel(
 			[TINY_PNG_BASE64, RED_1X1_PNG_BASE64, resized].map(data => ({ type: "image", data, mimeType: "image/png" })),
 			deps,
 		);
+		const blocks = savedBlocks(described);
 		if (!staged) throw new Error("No deferred image publication");
 		const localDir = path.join(artifactsDir, "local");
 		const [reused, fresh, blocked] = blocks.map(block =>
@@ -411,12 +421,70 @@ describe("describeAttachedImagesForTextModel", () => {
 	});
 
 	it("is content-addressed: identical images reuse one saved file path", async () => {
-		const blocks = await describeAttachedImagesForTextModel(
+		const described = await describeAttachedImagesForTextModel(
 			[TINY, TINY],
 			makeDeps([textModel, visionModel], makeCompleteStub("desc").fn),
 		);
+		const blocks = savedBlocks(described);
 		const paths = blocks.map(block => block.text.match(/path="(local:\/\/[^"]+)"/)![1]);
 		expect(paths[0]).toBe(paths[1]);
+	});
+
+	it("saves nothing when another session takes over while the vision credential resolves", async () => {
+		const stub = makeCompleteStub("should not be used");
+		const deps = makeDeps([textModel, visionModel], stub.fn);
+		let session = { id: "first-session", artifactsDir: artifacts.join("first") };
+		deps.localProtocolOptions = { getArtifactsDir: () => session.artifactsDir, getSessionId: () => session.id };
+		deps.modelRegistry.getApiKey = async () => {
+			session = { id: "second-session", artifactsDir: artifacts.join("second") };
+			return "test-key";
+		};
+
+		const blocks = await describeAttachedImagesForTextModel([TINY], deps);
+
+		expect(blocks).toHaveLength(1);
+		expect(blocks[0]).toBeUndefined();
+		expect(stub.calls).toHaveLength(0);
+		// Neither session's `local://` holds the image, and the private staging is gone.
+		expect(await fs.readdir(artifacts.path())).toEqual([]);
+	});
+
+	it("keeps a published image's description when its staging cannot be removed", async () => {
+		const stub = makeCompleteStub("A man holding a red balloon.");
+		const deps = makeDeps([textModel, visionModel], stub.fn);
+		const rmSync = nodeFs.rmSync.bind(nodeFs);
+		vi.spyOn(nodeFs, "rmSync").mockImplementation((target, options) => {
+			if (path.basename(String(target)).startsWith(".image-")) {
+				throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+			}
+			rmSync(target, options);
+		});
+		const warn = vi.spyOn(logger, "warn");
+
+		const [block] = await describeAttachedImagesForTextModel([TINY], deps);
+
+		expect(block?.text).toContain("A man holding a red balloon.");
+		expect(await savedImage(block!.text)).toBe(TINY_PNG_BASE64);
+		expect(warn).toHaveBeenCalledWith("failed to remove staged image attachments", {
+			error: "EBUSY: resource busy or locked",
+		});
+	});
+
+	it("keeps each description at its image's position when an earlier image cannot be saved", async () => {
+		const deps = makeDeps([textModel, visionModel], makeCompleteStub("A described image.").fn);
+		const [first] = await describeAttachedImagesForTextModel([TINY], deps);
+		const blockedName = first!.text.match(/path="local:\/\/([^"]+)"/)![1]!;
+		const localDir = artifacts.join("local");
+		await fs.rm(localDir, { recursive: true });
+		// A directory under the first image's name refuses its link; the second image saves as usual.
+		await fs.mkdir(path.join(localDir, blockedName), { recursive: true });
+
+		const blocks = await describeAttachedImagesForTextModel([TINY, image(RED_PNG_BASE64)], deps);
+
+		// The ask tool attaches `blocks[i]` after the i-th image.
+		expect(blocks).toHaveLength(2);
+		expect(blocks[0]).toBeUndefined();
+		expect(await savedImage(blocks[1]!.text)).toBe(RED_PNG_BASE64);
 	});
 
 	it("holds the paid description at the gate when a pause lands while the api key resolves", async () => {

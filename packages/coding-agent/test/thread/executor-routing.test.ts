@@ -56,6 +56,7 @@ setDefaultTimeout(TEST_TIMEOUT_MS);
 const SCRIPT_ID = Bun.randomUUIDv7("hex");
 const HANG_TASK = `omp-test-scripted-hang-${SCRIPT_ID}`;
 const BG_JOB_TASK = `omp-test-scripted-bg-job-${SCRIPT_ID}`;
+const READ_ROSTER_TASK = `omp-test-read-roster-${SCRIPT_ID}`;
 /** In the routed agent's system prompt only, so a request without it is never the run's own turn. */
 const AGENT_MARKER = `omp-test-agent-${SCRIPT_ID}`;
 /** The one eval custom tool of the runs that carry one. */
@@ -145,8 +146,9 @@ function chunks(reply: Reply): string {
  * {@link AGENT_MARKER}) are scripted, by their last user message: containing
  * {@link BG_JOB_TASK} → an async `bash` call; containing {@link DEFINE_TOOL_TASK} → an `eval`
  * call running {@link DEFINE_TOOL_CODE}; containing {@link CALL_TOOL_TASK} → a
- * {@link PARENT_LOOKUP} call; containing {@link HANG_TASK} → no answer until the request is
- * aborted. A tool result is answered with `tool said: …`; everything else (the job's
+ * {@link PARENT_LOOKUP} call; containing {@link READ_ROSTER_TASK} → a bare `history://` read;
+ * containing {@link HANG_TASK} → no answer until the request is aborted. A tool result is answered with `tool said: …`
+ * (or `pong` when the roster read lists Closing); everything else (the job's
  * completion notice, side requests) → `pong`.
  */
 class FakeModelServer {
@@ -230,10 +232,13 @@ class FakeModelServer {
 			this.runRequests.push({ model: String(Reflect.get(body, "model")), toolNames });
 		}
 		let reply: Reply = { text: "pong" };
+		const readRoster = runTurn && userText.includes(READ_ROSTER_TASK);
 		if (runTurn && last?.role === "tool") {
 			const result = messageText(last.content);
 			this.toolResults.push(result);
-			reply = { text: `tool said: ${result}` };
+			reply = { text: readRoster && result.includes("| Closing |") ? "pong" : `tool said: ${result}` };
+		} else if (readRoster) {
+			reply = { tool: "read", args: { path: "history://" } };
 		} else if (runTurn && userText.includes(BG_JOB_TASK)) {
 			reply = { tool: "bash", args: { command: "echo bg-done", async: true } };
 		} else if (runTurn && userText.includes(DEFINE_TOOL_TASK)) {
@@ -457,6 +462,62 @@ describe("subagent runs routed into pooled workers", () => {
 		expect(pool.forThread(mirrorOf(AgentRegistry.global().get("FileStorage")?.session).home)?.alive).toBe(true);
 	});
 
+	// If this regresses, the executor builds a child's key with `path.join`, or its open resolves it: a `./` parent's
+	// child is stored under another key's tree, a revive by its key finds nothing, and the parent's move leaves it.
+	it(
+		"keeps a dot-relative parent's spelling in its child's stored key on a keyed store, revives the child there and moves it with the parent",
+		async () => {
+			const previous = process.cwd();
+			process.chdir(root);
+			cleanups.push(() => process.chdir(previous));
+			const storage = new MemorySessionStorage();
+			const source = path.join(root, "sources", "parent-source.jsonl");
+			const header = {
+				type: "session",
+				version: 3,
+				id: Bun.randomUUIDv7(),
+				timestamp: new Date().toISOString(),
+				cwd,
+			};
+			await storage.writeText(source, `${JSON.stringify(header)}\n`);
+			const parentKey = "./dot-parent.jsonl";
+			const parent = await SessionManager.forkFrom(source, cwd, undefined, storage, {
+				sessionFile: parentKey,
+				copyArtifacts: false,
+				suppressBreadcrumb: true,
+			});
+			cleanups.push(() => parent.close());
+			const childKey = "./dot-parent/DotChild.jsonl";
+			const run = await runSubprocess(
+				runOptions("DotChild", "ping", {
+					sessionStorage: storage,
+					artifactsDir: "./dot-parent",
+					sessionFile: parentKey,
+				}),
+			);
+			expect(run.error).toBeUndefined();
+			expect(run.output).toBe("pong");
+			expect(AgentRegistry.global().get("DotChild")?.session?.sessionManager.getSessionFile()).toBe(childKey);
+			expect(await storage.readText(childKey)).toContain("pong");
+			expect([storage.existsSync("dot-parent/DotChild.jsonl"), storage.existsSync(path.resolve(childKey))]).toEqual([
+				false,
+				false,
+			]);
+			await AgentLifecycleManager.global().park("DotChild");
+			const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: "DotChild", body: "wake" });
+			expect(receipt.outcome).toBe("revived");
+			const woken = AgentRegistry.global().get("DotChild")?.session;
+			await waitFor(() => !woken?.isStreaming && !woken?.ircWakesPending);
+			expect(woken?.sessionManager.getSessionFile()).toBe(childKey);
+			await AgentLifecycleManager.global().park("DotChild");
+			await parent.moveTo(cwd, path.join(root, "moved-parent"));
+			const movedChild = path.join(root, "moved-parent", "dot-parent", "DotChild.jsonl");
+			expect([storage.existsSync(childKey), storage.existsSync(movedChild)]).toEqual([false, true]);
+			expect(await storage.readText(movedChild)).toContain("pong");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
 	it("warms a worker with a throwaway session sealed off from main, then runs subagents there", async () => {
 		const failures: string[] = [];
 		const unregister = logger.registerLogSink(event => {
@@ -647,7 +708,7 @@ describe("subagent runs routed into pooled workers", () => {
 		const placement = await pool.acquire();
 		const worker = placement.worker;
 		if (!worker) throw new Error("the pool kept the run on the main thread");
-		const { bridge } = agentsThreadService.globals?.(worker) as AgentsThreadGlobals;
+		const { bridge } = agentsThreadService.globals!(worker) as AgentsThreadGlobals;
 		const opened = vi.spyOn(bridge, "opened");
 		cleanups.push(() => opened.mockRestore());
 		placement.release();
@@ -678,8 +739,9 @@ describe("subagent runs routed into pooled workers", () => {
 			registry.setHistory(ref.id, { rootSessionId: "before-peer-scan" }, sessionFile);
 			const releaseOpenBusy = worker.beginRun();
 			try {
+				// Subagent startup does not scan persisted peers, so the observer reads the roster on demand.
 				const active = await runSubprocess(
-					runOptions("OpenPeerObserver", "ping", {
+					runOptions("OpenPeerObserver", READ_ROSTER_TASK, {
 						artifactsDir,
 						agent: { ...AGENT, tools: ["read", "write"] },
 						enableIrc: true,
@@ -745,7 +807,7 @@ describe("subagent runs routed into pooled workers", () => {
 			const releaseBusy = worker.beginRun();
 			try {
 				const observed = await runSubprocess(
-					runOptions("PeerObserver", "ping", {
+					runOptions("PeerObserver", READ_ROSTER_TASK, {
 						artifactsDir,
 						agent: { ...AGENT, tools: ["read", "write"] },
 						enableIrc: true,
@@ -1225,6 +1287,27 @@ describe("subagent runs routed into pooled workers", () => {
 				storeMaskCwd: cwd,
 			});
 			expect(again.output).toBe("pong");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"kills a worker-homed child whose transcript directory is gone, and marks the transcript its session writes back",
+		async () => {
+			const running = runSubprocess(runOptions("WorkerGone", HANG_TASK));
+			await server.hung();
+			const ref = AgentRegistry.global().get("WorkerGone");
+			if (!ref?.sessionFile) throw new Error("no session file on the ref");
+			mirrorOf(ref.session);
+			await fs.rm(path.dirname(ref.sessionFile), { recursive: true, force: true });
+
+			// The child's dispose (in its worker) writes the vanished transcript back; the kill then marks it.
+			expect(await AgentLifecycleManager.global().release("WorkerGone", ref, { tombstone: true })).toBe(true);
+			await running;
+
+			expect(await fs.exists(ref.sessionFile)).toBe(true);
+			expect(await fs.exists(`${ref.sessionFile}.tombstone`)).toBe(true);
+			expect(AgentRegistry.global().get("WorkerGone")?.status).toBe("aborted");
 		},
 		TEST_TIMEOUT_MS,
 	);

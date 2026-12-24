@@ -180,6 +180,7 @@ function createContext(overrides: ContextOptions = {}) {
 	const generateTitle = vi.fn(overrides.generateTitle ?? (async (_context: string) => null));
 	const activeToolNames = overrides.activeToolNames ?? ["read", "bash"];
 	const session = {
+		applyPendingPrompt: async (_reason: string) => {},
 		agent: { promptCacheKey: overrides.parentPromptCacheKey, normalizedTools: () => [] },
 		model: { provider: "anthropic", id: "claude-sonnet-4-5" },
 		asyncJobManager: { register },
@@ -196,8 +197,6 @@ function createContext(overrides: ContextOptions = {}) {
 		getEnabledToolNames: vi.fn(() => overrides.enabledToolNames ?? activeToolNames),
 		getMountedToolCommandNames: vi.fn(() => []),
 		modelRegistry: { authStorage: { marker: "auth" } },
-		// The clone must share the root's cyber-policy closure.
-		cyberPolicyClosure: { marker: "root-closure" },
 		preparedExtensions: overrides.preparedExtensions,
 		effectiveExtensionRoots: overrides.effectiveExtensionRoots,
 		extensionPaths: overrides.extensionPaths,
@@ -554,8 +553,6 @@ describe("TanCommandController", () => {
 				providerPromptCacheKey: "parent-session",
 				parentTaskPrefix: tan.harness.agentId,
 				agentDisplayName: "tan",
-				// The clone forks the transcript: the root's hold holds it, and its refusal holds the root.
-				cyberPolicyClosure: { marker: "root-closure" },
 			}),
 		);
 	});

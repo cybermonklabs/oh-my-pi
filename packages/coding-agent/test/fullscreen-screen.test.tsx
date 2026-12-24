@@ -81,6 +81,8 @@ describe("fullscreen screen mode", () => {
 	});
 
 	it("leaves the whole transcript on the normal screen at exit without erasing scrollback", async () => {
+		// The exit flush writes the settled prefix; finished output is settled, as `present` does.
+		for (const block of term.frame.shell.transcript.blocks()) term.frame.shell.transcript.settle(block);
 		await term.frame.shell.stop();
 		expect(term.engine.isMainScreen).toBe(true);
 		const text = term.text();

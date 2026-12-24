@@ -43,12 +43,12 @@ const SERIAL_COMMAND_MS = 3_000;
 const EXIT_BUDGET_MS = HELD_HANDLER_MS + 15_000;
 
 /**
- * Spawn the slow-startup RPC agent in `temp`, with a minimal environment: the child must not read
+ * Spawn the RPC agent `fixture` names in `temp`, with a minimal environment: the child must not read
  * the developer's or the runner's home-rooted plugin and config state, which would make a test
  * machine-dependent.
  */
-const spawnSlowStartupAgent = (temp: TempDir, handlerMs: number, extraEnv: Record<string, string> = {}) =>
-	Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "slow-startup-rpc-agent.ts")], {
+const spawnRpcAgent = (temp: TempDir, fixture: string, extraEnv: Record<string, string> = {}) =>
+	Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", fixture)], {
 		cwd: temp.path(),
 		env: {
 			PATH: Bun.env.PATH,
@@ -60,13 +60,16 @@ const spawnSlowStartupAgent = (temp: TempDir, handlerMs: number, extraEnv: Recor
 			CI: "true",
 			PI_NO_TITLE: "1",
 			PI_TEST_RUNTIME: "1",
-			OMP_STARTUP_HANDLER_MS: String(handlerMs),
 			...extraEnv,
 		},
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
 	});
+
+/** Spawn the slow-startup RPC agent in `temp`, its `session_start` handler blocking for `handlerMs`. */
+const spawnSlowStartupAgent = (temp: TempDir, handlerMs: number, extraEnv: Record<string, string> = {}) =>
+	spawnRpcAgent(temp, "slow-startup-rpc-agent.ts", { OMP_STARTUP_HANDLER_MS: String(handlerMs), ...extraEnv });
 
 describe("RPC startup input dispatch", () => {
 	test("a command sent after the ready frame is answered while a slow startup handler still runs", async () => {
@@ -990,4 +993,76 @@ describe("RPC startup input dispatch", () => {
 			await temp.remove();
 		}
 	}, 120_000);
+
+	/**
+	 * Input is read before extension startup whether or not `initializeExtensions` waits for the
+	 * turns its handlers start, so all `drainSends: false` still decides is when a frame of a type
+	 * startup holds runs if a `session_start` handler started a turn: during that turn, as it would
+	 * during any other, or only once that turn ends. This is the case that fails when the option is
+	 * dropped; no other case of this file has a `session_start` handler start a turn.
+	 *
+	 * The fixture's startup turn streams until it is aborted, and this case aborts it only once it
+	 * has read every answer below, so no clock decides whether a frame was answered during the turn.
+	 * A `steer` sent right after the ready frame earns the answer a steer sent during any turn
+	 * earns: it joins the turn and is answered `success`. The `get_state` sent once it is answered
+	 * shows the turn still streaming, so the steer did not wait it out. Without the option the steer
+	 * waits for a turn that never ends on its own, so the case fails at its timeout.
+	 */
+	test("frames held for startup run during a turn a session_start handler started: a steer joins it", async () => {
+		const temp = await TempDir.create("@omp-rpc-startup-turn-");
+		const child = spawnRpcAgent(temp, "startup-turn-rpc-agent.ts");
+		try {
+			// One waiter per frame this case reads, settled by the first frame of its key: a response
+			// is keyed by its type and id, any other frame by its type alone.
+			const frames = new Map<string, PromiseWithResolvers<Record<string, unknown>>>();
+			const frameFor = (key: string) => {
+				let waiter = frames.get(key);
+				if (!waiter) {
+					waiter = Promise.withResolvers<Record<string, unknown>>();
+					frames.set(key, waiter);
+				}
+				return waiter;
+			};
+			const rejectWaiters = (reason: unknown) => {
+				for (const waiter of frames.values()) waiter.reject(reason);
+			};
+			void (async () => {
+				for await (const frame of readJsonl<unknown>(child.stdout as ReadableStream<Uint8Array>)) {
+					if (!isRecord(frame)) continue;
+					frameFor(frame.type === "response" ? `response ${String(frame.id)}` : String(frame.type)).resolve(frame);
+				}
+				// A no-op for every waiter already settled; the others fail their wait at once.
+				rejectWaiters(new Error("the agent closed its output before it wrote the frame"));
+			})().catch((readError: unknown) => {
+				// As in the cases above: reported through the waits rather than left unobserved.
+				rejectWaiters(readError);
+			});
+			const send = async (command: Record<string, unknown>) => {
+				child.stdin.write(`${JSON.stringify(command)}\n`);
+				await child.stdin.flush();
+			};
+
+			await frameFor("ready").promise;
+			await send({ type: "steer", message: "steer the startup turn", id: "steer" });
+			const steered = await frameFor("response steer").promise;
+			expect(steered).toMatchObject({ command: "steer", success: true });
+
+			// The turn a `session_start` handler started still streams, so the steer was answered
+			// during it rather than after it.
+			await send({ type: "get_state", id: "state" });
+			const state = await frameFor("response state").promise;
+			expect(state).toMatchObject({ command: "get_state", success: true, data: { isStreaming: true } });
+
+			await send({ type: "abort", id: "abort" });
+			await frameFor("agent_end").promise;
+			const aborted = await frameFor("response abort").promise;
+			expect(aborted).toMatchObject({ command: "abort", success: true });
+			child.stdin.end();
+			expect(await child.exited).toBe(0);
+		} finally {
+			child.kill();
+			await child.exited;
+			await temp.remove();
+		}
+	}, 60_000);
 });

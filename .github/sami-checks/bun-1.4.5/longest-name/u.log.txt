@@ -1,0 +1,11 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+(pass) enum > validates [0.04ms]
+(pass) enum > validates
+skipped: a valid enum label [0.01ms]
+
+ 2 pass
+ 0 fail
+ 2 expect() calls
+Ran 2 tests across 1 file. [32.00ms]

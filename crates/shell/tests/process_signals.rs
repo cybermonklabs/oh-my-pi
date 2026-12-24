@@ -888,17 +888,34 @@ fn notice_pid(out: &[u8]) -> Option<u64> {
 /// before it opens the file, as bash's child does: no file is left. And a
 /// job stopped before it decided, then continued, runs its command then,
 /// as bash's child does once continued: the error line, status 127. Each
-/// form runs as a `-c` string and in a script file. The first form, the
-/// function forms and the stopped ones are compared live with bash 5.3.20
-/// (pids masked), bash's side of a row run until it shows none of bash's own
-/// races ([`bash_without_its_races`]); the others with its goldens only. The
-/// real bash sometimes loses the signal to its child (the error line and no
-/// notice; measured over three runs of 10 on gVisor, up to 3 for
-/// `nosuchcmd` and `/no/such/file`, 6 for `./f` and 8 for the pipeline; on
-/// runc, once in 10 for the `set -x` form): bash's own race, made wider by
-/// the gVisor defect of google/gvisor#17983 (a signal sent to a process in
-/// `execve` is dropped; filed for `SIGSTOP`). Compare them live again once
-/// gVisor fixes it.
+/// form runs as a `-c` string and in a script file, against its golden. The
+/// stop/continue row without `set -m` prints the same whatever bash's
+/// timing (the job is continued before it can run, and `wait %1` reports
+/// its end), so it is also compared live with bash 5.3.20, each form once.
+///
+/// The first form, the function forms, the stopped ones and the notice's
+/// pid are compared live with bash 5.3.20 (pids masked) through gated twins,
+/// one run each: bash's own `kill` races its child, which can reach its
+/// error, its trace or its end before the signal, and bash's reap of the
+/// killed job races the `wait` that prints its notice (no notice in all 5
+/// tries of the macOS row of sami checks run 49942187812). A twin's job
+/// first opens the FIFO `$G`, which no process writes, so it blocks before
+/// its command or its trace; bash's twin has no `kill`, and the test kills
+/// the job once bash waits for it ([`killed_once_it_waits`]), so bash reaps
+/// it in `wait`, which prints the notice. obash's job may be no process at
+/// all, so obash runs the twin with its own `kill`, and the two must print
+/// the same but for that `kill`'s trace line. The stopped form's twin takes
+/// its stop blocked there too, and the test opens `$G` once the shell waits
+/// for the continued job ([`released_once_it_waits`]).
+///
+/// Each row writes its output to a regular file, which every platform
+/// writes at once, and prints it at its end: nothing the shell writes
+/// between `&` and `kill` lets the job run first, so a row tests that the
+/// signal is held before the job runs, not which of two racing processes
+/// writes first. Written to a pipe, that is a race in bash too: on a socket
+/// (the route obash takes for every pipe on macOS, where its write of the
+/// shell's `+ kill -KILL %1` lets the job run) bash 5.3 printed the job's
+/// `+ f` in 2 of 10 runs of the function form.
 #[test]
 fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 	let dir = tempfile::tempdir().expect("a directory for the scripts");
@@ -911,44 +928,36 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 	let bash = real_bash_golden();
 	let mut wrong = Vec::new();
 	let mut check = |script: &str, want: &dyn Fn(&str) -> String, group: bool, live: bool| {
-		let script = format!("exec 2>&1; {script}");
+		let log = dir.path().join("row.log").display().to_string();
+		let script =
+			format!("exec 3>&1 >'{log}' 2>&1; {script}; {{ set +x; }} 2>/dev/null; cat '{log}' >&3");
 		fs::write(&path, format!("{script}\n")).expect("write the script");
+		let theirs = |run: fn(&OsStr, &str, &Path) -> Run| {
+			bash
+				.as_ref()
+				.filter(|_| live)
+				.map(|b| ("the real bash", run(b.as_os_str(), &script, &path)))
+		};
 		let runs = [
-			(
-				"bash",
-				Run::script(obash, "bash", &script),
-				bash
-					.as_ref()
-					.filter(|_| live)
-					.map(|b| Run::script(b, "bash", &script)),
-			),
+			("bash", Run::script(obash, "bash", &script), theirs(|b, s, _| Run::script(b, "bash", s))),
 			(
 				file.as_str(),
 				Run::new(obash, "bash", &[&path]),
-				bash
-					.as_ref()
-					.filter(|_| live)
-					.map(|b| Run::new(b, "bash", &[&path])),
+				theirs(|b, _, p| Run::new(b, "bash", &[p])),
 			),
 		];
 		for (name, ours, theirs) in runs {
-			let (ours, theirs) = if group {
-				(ours.own_group(), theirs.map(Run::own_group))
-			} else {
-				(ours, theirs)
-			};
-			let ours = ours.go();
-			let got = (
-				String::from_utf8_lossy(&mask_stage_pids(&mask_pids(&ours.stdout))).into_owned(),
-				ours.end(),
-			);
-			let out = want(name);
-			if got != (out.clone(), Some(Exit(0))) {
-				wrong.push(format!("{name}: {script:?}\n  got:  {got:?}\n  want: {out:?}"));
-			}
-			if let Some(theirs) = theirs {
-				let theirs = bash_without_its_races(&theirs, &out);
-				assert_eq!(masked_stages(&ours), masked_stages(&theirs), "{name}: {script:?}");
+			for (who, run) in std::iter::once(("obash", ours)).chain(theirs) {
+				let run = if group { run.own_group() } else { run };
+				let got = run.go();
+				let got = (
+					String::from_utf8_lossy(&mask_stage_pids(&mask_pids(&got.stdout))).into_owned(),
+					got.end(),
+				);
+				let out = want(name);
+				if got != (out.clone(), Some(Exit(0))) {
+					wrong.push(format!("{who}, {name}: {script:?}\n  got:  {got:?}\n  want: {out:?}"));
+				}
 			}
 		}
 	};
@@ -964,9 +973,9 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 		": ${u?unset}",
 		"/bin/true > /no/such/dir/f",
 	];
-	for (i, cmd) in forms.into_iter().enumerate() {
+	for cmd in forms {
 		let script = format!("{cmd} & kill -KILL %1; echo \"st=$?\"; wait; echo \"w=$?\"");
-		check(&script, &|name| killed(name, cmd), false, i == 0);
+		check(&script, &|name| killed(name, cmd), false, false);
 	}
 	let k = desc(libc::SIGKILL);
 	let stages = [(k.as_str(), "nosuchcmd"), (k.as_str(), "nosuch2")];
@@ -1011,9 +1020,8 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 		false,
 		false,
 	);
-	for (before, body) in
-		[("", "(( 1 ))"), ("", "case x in x) ;; esac"), ("g() { (( 1 )); }; ", "g")]
-	{
+	let functions = [("", "(( 1 ))"), ("", "case x in x) ;; esac"), ("g() { (( 1 )); }; ", "g")];
+	for (before, body) in functions {
 		check(
 			&format!(
 				"{before}f() {{ {body}; }}; set -x; f & kill -KILL %1; echo \"st=$?\"; wait; echo \
@@ -1021,7 +1029,7 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 			),
 			&|name| killed_with_xtrace(name, "f"),
 			false,
-			true,
+			false,
 		);
 	}
 	// A job's command substitution takes the signal before it traces.
@@ -1034,38 +1042,20 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 		);
 	}
 	let not_found = |name: &str| format!("{name}: line 1: nosuchcmd: command not found\nw=127\n");
-	check(
-		"nosuchcmd & kill -STOP %1; kill -CONT %1; wait %1; echo \"w=$?\"",
-		&not_found,
-		false,
-		true,
-	);
+	let stop_cont = "nosuchcmd & kill -STOP %1; kill -CONT %1; wait %1; echo \"w=$?\"";
+	check(stop_cont, &not_found, false, true);
 	check(
 		"set -m; nosuchcmd & kill -STOP %1; /bin/sleep 0.3; jobs; kill -CONT %1; wait %1; echo \
 		 \"w=$?\"",
 		&|name| format!("[1]+  {:<27}nosuchcmd\n{}", "Stopped", not_found(name)),
 		true,
-		true,
+		false,
 	);
 	// Its notice names `$!`.
 	let script = "exec 2>&1; nosuchcmd & kill -KILL %1; echo \"bang=$!\"; wait";
-	let shells = std::iter::once(std::path::PathBuf::from(obash)).chain(bash.clone());
-	for (i, shell) in shells.enumerate() {
-		let run = Run::script(&shell, "bash", script);
-		let outcome = if i == 0 {
-			run.go()
-		} else {
-			bash_without_its_races(&run, &killed("bash", "nosuchcmd"))
-		};
-		let out = outcome.stdout;
-		let text = String::from_utf8_lossy(&out);
-		let bang = text
-			.lines()
-			.find_map(|l| l.strip_prefix("bang=")?.parse::<u64>().ok());
-		if bang.is_none() || bang != notice_pid(&out) {
-			wrong
-				.push(format!("{shell:?}: {script:?}\n  the notice does not name $!\n  out: {text:?}"));
-		}
+	bang_named("obash", script, &Run::script(obash, "bash", script).go().stdout, &mut wrong);
+	if let Some(bash) = &bash {
+		killed_job_twins(obash.as_ref(), bash.as_os_str(), dir.path(), &mut wrong);
 	}
 	// Across the shell's own snapshot and restore at every op.
 	let script = "exec 2>&1; nosuchcmd & kill -KILL %1; echo \"st=$?\"; wait; echo \"w=$?\"";
@@ -1087,131 +1077,211 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 	assert!(wrong.is_empty(), "{} of the cases differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
-/// One of the real bash's own races that a live row's run of it can show,
-/// known by its mark in bash's output where the row's golden has none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BashRace {
-	/// The child reached its error before the parent's `kill`: no `Killed`
-	/// notice.
-	LostKill,
-	/// The child reached its error before the parent's `kill` took it: its
-	/// `command not found` line, where the golden has none, and then its
-	/// `Killed` notice.
-	LateKill,
-	/// bash reaped the killed job only after `wait` returned: its `w=` line
-	/// comes before its `Killed` notice.
-	LateReap,
-	/// The child reached its error before the parent's `kill -STOP`: its
-	/// `command not found` line comes before its `Stopped` line, or no
-	/// `Stopped` line comes.
-	LostStop,
-	/// The child traced under `set -x` before the parent's `kill` took it: a
-	/// trace line the golden lacks, and then its `Killed` notice.
-	LateTrace,
+/// A run of `script` by `shell` printed `out`: its notice must name the pid
+/// `$!` showed (its `bang=` line); else a line goes into `wrong`.
+fn bang_named(shell: &str, script: &str, out: &[u8], wrong: &mut Vec<String>) {
+	let text = String::from_utf8_lossy(out);
+	let bang = text
+		.lines()
+		.find_map(|l| l.strip_prefix("bang=")?.parse::<u64>().ok());
+	if bang.is_none() || bang != notice_pid(out) {
+		wrong.push(format!("{shell}: {script:?}\n  the notice does not name $!\n  out: {text:?}"));
+	}
 }
 
-impl BashRace {
-	/// The race `out`, a run of the real bash, shows where `want`, the row's
-	/// golden, shows none; `None` when it shows none.
-	fn in_run(want: &str, out: &[u8]) -> Option<Self> {
-		fn first(text: &str, mark: fn(&str) -> bool) -> Option<usize> {
-			text.lines().position(mark)
-		}
-		fn killed(line: &str) -> bool {
-			line.contains("Killed")
-		}
-		fn waited(line: &str) -> bool {
-			line.starts_with("w=")
-		}
-		fn stopped(line: &str) -> bool {
-			line.contains("Stopped")
-		}
-		fn not_found(line: &str) -> bool {
-			line.contains("command not found")
-		}
-		fn traced(line: &str) -> bool {
-			line.starts_with('+')
-		}
-		let text = String::from_utf8_lossy(out);
-		if let Some(notice) = first(want, killed) {
-			let Some(theirs) = first(&text, killed) else {
-				return Some(Self::LostKill);
+/// The gated twins of the live rows of
+/// [`bash_reports_a_job_killed_before_its_program_fails_to_start`], run by
+/// `bash` (the test kills the job once bash waits, [`killed_once_it_waits`])
+/// and by `obash` (its own `kill`), each as a `-c` string and in a script
+/// file in `dir`, one run each: their outputs (pids masked) must match but
+/// for obash's `+ kill -KILL %1` trace line, and each notice must name the
+/// pid `$!` showed ([`bang_named`]). A difference goes into `wrong`.
+fn killed_job_twins(obash: &OsStr, bash: &OsStr, dir: &Path, wrong: &mut Vec<String>) {
+	let gate = dir.join("gate");
+	let name = CString::new(gate.as_os_str().as_bytes()).expect("a path with no NUL");
+	// SAFETY: a NUL-terminated path that lives across the call.
+	assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "make the FIFO $G");
+	let path = dir.join("twin.sh");
+	let log = dir.join("twin.log").display().to_string();
+	let wrapped =
+		|s: &str| format!("exec 3>&1 >'{log}' 2>&1; {s}; {{ set +x; }} 2>/dev/null; cat '{log}' >&3");
+	let runs = |shell: &OsStr, script: &str| {
+		fs::write(&path, format!("{script}\n")).expect("write the script");
+		[Run::script(shell, "bash", script), Run::new(shell, "bash", &[&path])]
+			.map(|run| run.env("G", &gate).env("F", dir.join("slept")).own_group())
+	};
+	// The job blocks opening `$G` before its command, or its call's trace.
+	let rows = [
+		"nosuchcmd <\"$G\" & {K}echo \"st=$?\"; wait; echo \"w=$?\"",
+		"f() { (( 1 )); }; set -x; { f; } <\"$G\" & {K}echo \"st=$?\"; wait; echo \"w=$?\"",
+		"f() { case x in x) ;; esac; }; set -x; { f; } <\"$G\" & {K}echo \"st=$?\"; wait; echo \
+		 \"w=$?\"",
+		"g() { (( 1 )); }; f() { g; }; set -x; { f; } <\"$G\" & {K}echo \"st=$?\"; wait; echo \
+		 \"w=$?\"",
+	];
+	for row in rows {
+		let theirs = wrapped(&row.replace("{K}", ""));
+		let ours = wrapped(&row.replace("{K}", "kill -KILL %1; "));
+		for form in 0..2 {
+			let bash_run = runs(bash, &theirs)
+				.into_iter()
+				.nth(form)
+				.expect("two forms");
+			let theirs_out = killed_once_it_waits(bash_run, &theirs, 1, libc::SIGKILL);
+			let obash_run = runs(obash, &ours).into_iter().nth(form).expect("two forms");
+			let ours_out = obash_run.spawn().end_within(EVENT_LIMIT, &ours);
+			let ours_out = Outcome {
+				stdout: String::from_utf8_lossy(&ours_out.stdout)
+					.replace("+ kill -KILL %1\n", "")
+					.into_bytes(),
+				..ours_out
 			};
-			if first(want, not_found).is_none() && first(&text, not_found).is_some() {
-				return Some(Self::LateKill);
-			}
-			if text
-				.lines()
-				.any(|line| traced(line) && !want.lines().any(|wanted| wanted == line))
-			{
-				return Some(Self::LateTrace);
-			}
-			let after = first(want, waited).is_none_or(|w| w > notice);
-			if after && first(&text, waited).is_some_and(|w| w < theirs) {
-				return Some(Self::LateReap);
+			if masked_stages(&ours_out) != masked_stages(&theirs_out) {
+				wrong.push(format!(
+					"twin {row:?} ({}):\n  obash: {:?}\n  bash:  {:?}",
+					["-c", "file"][form],
+					masked_stages(&ours_out),
+					masked_stages(&theirs_out)
+				));
 			}
 		}
-		if let Some(stop) = first(want, stopped) {
-			let theirs = first(&text, stopped);
-			let after = first(want, not_found).is_none_or(|e| e > stop);
-			if after && first(&text, not_found).is_some_and(|e| theirs.is_none_or(|s| e < s)) {
-				return Some(Self::LostStop);
-			}
-		}
-		None
 	}
-
-	/// What bash's output showed.
-	const fn what(self) -> &'static str {
-		match self {
-			Self::LostKill => "no `Killed` notice: its child reached its error before the kill",
-			Self::LateKill => {
-				"its `command not found` line came with its `Killed` notice: its child reached its \
-				 error before the kill took it"
-			},
-			Self::LateTrace => {
-				"a trace line its golden lacks came with its `Killed` notice: its child traced before \
-				 the kill took it"
-			},
-			Self::LateReap => "its `w=` line came before its `Killed` notice: it reaped the job late",
-			Self::LostStop => {
-				"its `command not found` line came before `Stopped`: its child reached its error \
-				 before the stop"
-			},
+	// The notice names `$!`.
+	let bang = "exec 2>&1; nosuchcmd <\"$G\" & {K}echo \"bang=$!\"; wait";
+	let theirs = bang.replace("{K}", "");
+	let [bash_run, _] = runs(bash, &theirs);
+	bang_named(
+		"bash",
+		&theirs,
+		&killed_once_it_waits(bash_run, &theirs, 1, libc::SIGKILL).stdout,
+		wrong,
+	);
+	let ours = bang.replace("{K}", "kill -KILL %1; ");
+	let [obash_run, _] = runs(obash, &ours);
+	bang_named("obash", &ours, &obash_run.spawn().end_within(EVENT_LIMIT, &ours).stdout, wrong);
+	// Stopped and continued, blocked before its command: the test opens `$G`
+	// once the shell waits for the continued job, which then fails.
+	let stopped = wrapped(
+		"set -m; nosuchcmd <\"$G\" & kill -STOP %1; /bin/sleep 0.3; : >\"$F\"; jobs; kill -CONT %1; \
+		 wait %1; echo \"w=$?\"",
+	);
+	for form in 0..2 {
+		let [ours, theirs] = [obash, bash].map(|shell| {
+			let run = runs(shell, &stopped)
+				.into_iter()
+				.nth(form)
+				.expect("two forms");
+			released_once_it_waits(run, &stopped, &gate, &dir.join("slept"))
+		});
+		if masked_stages(&ours) != masked_stages(&theirs) {
+			wrong.push(format!(
+				"twin {stopped:?} ({}):\n  obash: {:?}\n  bash:  {:?}",
+				["-c", "file"][form],
+				masked_stages(&ours),
+				masked_stages(&theirs)
+			));
 		}
 	}
 }
 
-/// Run bash's side of a live row `run` until a run shows none of bash's own
-/// races ([`BashRace`]) where the row's golden `want` shows none, at most 5
-/// times, and give that run. The real bash loses the signal or the stop to
-/// its child in some runs (the child reaches its error before the parent's
-/// `kill`; seen once in 10 runs on runc, and up to 8 in 10 for a pipeline on
-/// gVisor, google/gvisor#17983), its child prints its error before the kill
-/// takes it (seen on runc), its child traces under `set -x` before the kill
-/// takes it (seen on runc and gVisor), and it reaps a killed job before or
-/// after `wait` returns (its notice before or after the `w=` line; seen on
-/// runc); a row compares what bash prints once none of that happened. A bash
-/// that shows a race in all 5 runs fails the test, naming the race: a row
-/// never passes without a run of bash it compared. obash's side runs once and
-/// must equal its golden: its job takes a held signal before it acts, in
-/// every run.
-fn bash_without_its_races(run: &Run, want: &str) -> Outcome {
-	let mut races = Vec::new();
-	let mut last = String::new();
-	for _ in 0..5 {
-		let theirs = run.go();
-		let Some(race) = BashRace::in_run(want, &theirs.stdout) else {
-			return theirs;
-		};
-		races.push(format!("{race:?} ({})", race.what()));
-		last = String::from_utf8_lossy(&theirs.stdout).into_owned();
+/// `run`, whose job blocks opening the FIFO `gate`, once the shell made
+/// `mark` and the shell and all below it are blocked ([`quiet_below`]): the
+/// test opens `gate` for writing, as soon as the job opens it to read, and
+/// closes it, and the job goes on. Bounded by [`EVENT_LIMIT`] at each step.
+/// The shell's process group and those of its jobs, each in one of its own
+/// (`set -m`), are under a [`JobGroups`] from the start: a step that fails
+/// kills them all; at the end the output is read with a bound
+/// ([`process_support::Started::end_within_killing`]).
+fn released_once_it_waits(run: Run, what: &str, gate: &Path, mark: &Path) -> Outcome {
+	let _ = fs::remove_file(mark);
+	let mut groups = JobGroups::new(run.spawn());
+	let pid = groups.shell;
+	let deadline = Instant::now() + EVENT_LIMIT;
+	while !mark.exists() {
+		groups.note();
+		assert!(Instant::now() < deadline, "{what:?}: no {} after {EVENT_LIMIT:?}", mark.display());
+		std::thread::sleep(Duration::from_millis(5));
 	}
-	panic!(
-		"the real bash showed one of its own races in all 5 runs, so the row compared none: {}\n  \
-		 want: {want:?}\n  bash's last run: {last:?}",
-		races.join("; ")
-	);
+	quiet_below(pid);
+	groups.note();
+	// An open of the write end that does not block fails with `ENXIO` until
+	// the job opens it to read.
+	loop {
+		match fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(gate)
+		{
+			Ok(writer) => break drop(writer),
+			Err(e) if e.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline => {
+				std::thread::sleep(Duration::from_millis(5));
+			},
+			Err(e) => panic!("{what:?}: open {} to write: {e}", gate.display()),
+		}
+	}
+	groups.end_within_killing(EVENT_LIMIT, what)
+}
+
+/// A shell started in a process group of its own ([`Run::own_group`]) whose
+/// jobs run in groups of their own (`set -m`), with those groups: each look
+/// ([`Self::note`]) adds the group of each child the shell holds now.
+/// Dropped before [`Self::end_within_killing`] ended it (a step panicked),
+/// it looks once more, kills the shell's group and each job's with
+/// `SIGKILL` and reaps the shell, so no process outlives the test: a job's
+/// group outlives a kill of the shell's, and a job reparented once the
+/// shell is gone is found by no later look.
+struct JobGroups {
+	started: Option<process_support::Started>,
+	shell:   libc::pid_t,
+	groups:  Vec<libc::pid_t>,
+}
+
+impl JobGroups {
+	fn new(started: process_support::Started) -> Self {
+		let shell = libc::pid_t::try_from(started.child.id()).expect("a pid");
+		Self { started: Some(started), shell, groups: Vec::new() }
+	}
+
+	/// Add the group of each child the shell holds now.
+	fn note(&mut self) {
+		for kid in pty_support::children(self.shell) {
+			// SAFETY: getpgid takes an integer id; a gone one is -1.
+			let group = unsafe { libc::getpgid(kid) };
+			if group > 0 && group != self.shell && !self.groups.contains(&group) {
+				self.groups.push(group);
+			}
+		}
+	}
+
+	/// [`process_support::Started::end_within_killing`] for the shell and
+	/// every group noted; once it returns, the drop kills nothing.
+	fn end_within_killing(mut self, limit: Duration, what: &str) -> Outcome {
+		self.note();
+		let started = self.started.take().expect("the shell is still here");
+		let out = started.end_within_killing(limit, what, &self.groups);
+		self.groups.clear();
+		out
+	}
+}
+
+impl Drop for JobGroups {
+	fn drop(&mut self) {
+		let Some(mut started) = self.started.take() else {
+			for &g in &self.groups {
+				// SAFETY: kill takes integer ids; a gone group is ESRCH.
+				unsafe { libc::kill(-g, libc::SIGKILL) };
+			}
+			return;
+		};
+		self.note();
+		// SAFETY: as above; the shell's own group, its leader not reaped.
+		unsafe { libc::kill(-self.shell, libc::SIGKILL) };
+		for &g in &self.groups {
+			// SAFETY: as above.
+			unsafe { libc::kill(-g, libc::SIGKILL) };
+		}
+		let _ = started.child.wait();
+	}
 }
 
 /// A job `kill` named before obash spawned its program keeps its notice, and
@@ -2183,9 +2253,6 @@ fn an_interactive_jobs_l_shows_each_process_of_a_job_as_it_is() -> io::Result<()
 /// a bash 5.3 or later ([`real_bash_golden`]). The `^Z` is typed once the
 /// job runs in the terminal's foreground group, so it stops the job only if
 /// `fg` gave the job the terminal ([`pty_support::Pty::wait_job_running`]).
-/// Where that group cannot be read (gVisor answers `TIOCGPGRP` on the
-/// master with `ENOTTY`), the test sends the `TSTP` to the job's group
-/// itself ([`pty_support::Pty::signal_job`]), which does not check that.
 #[test]
 fn an_interactive_bg_runs_each_process_of_a_stopped_job_again() -> io::Result<()> {
 	let want = format!("[1]+ PID {:<27}/bin/sleep 30\n     PID {:<25}| read x &\n", "Running", "");
@@ -2207,11 +2274,8 @@ fn an_interactive_bg_runs_each_process_of_a_stopped_job_again() -> io::Result<()
 		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
 		shell.write("fg\r")?;
 		shell.wait_screen(TIMEOUT, |s| s.contents().ends_with("/bin/sleep 30 | read x"))?;
-		if shell.wait_job_running(&["sleep"], TIMEOUT)? {
-			shell.write("\x1a")?;
-		} else {
-			shell.signal_job(&["sleep"], libc::SIGTSTP, TIMEOUT)?;
-		}
+		shell.wait_job_running(&["sleep"], TIMEOUT)?;
+		shell.write("\x1a")?;
 		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 3)?;
 		shell.write("bg\r")?;
 		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 4)?;
@@ -2300,9 +2364,8 @@ fn job_row(row: &str) -> String {
 /// a newline first for a stop): how the job ended, never read from its
 /// status alone, so a job that exited with 137 is `Exit 137`, and only a
 /// signal seen to end it is named (`Killed`). Five shells: `^Z` stops a
-/// foreground program (typed once the job holds the terminal; where the
-/// terminal's group cannot be read, the `TSTP` goes to the job's group,
-/// [`pty_support::Pty::signal_job`]); a background program exits with 137
+/// foreground program (typed once the job holds the terminal,
+/// [`pty_support::Pty::wait_job_running`]); a background program exits with 137
 /// once the file `$F` exists; `kill -KILL` ends a background program; two
 /// background programs end before the same prompt (each notice keeps the
 /// job's mark, `[1]-` and `[2]+`); a job started in `$F.d` ends after
@@ -2393,17 +2456,15 @@ fn an_interactive_bash_announces_a_job_as_jobs_lists_it() -> io::Result<()> {
 			let prompts = |screen: &str| screen.lines().filter(|row| row.starts_with("P$")).count();
 			shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 1)?;
 			shell.write(format!("{first}\r"))?;
-			let mut at = 2;
-			if let Some(next) = next {
+			let at = if let Some(next) = next {
 				shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
 				fs::write(&file, "")?;
 				shell.write(format!("{next}\r"))?;
-				at = 3;
-			} else if shell.wait_job_running(&["sleep"], TIMEOUT)? {
-				shell.write("\x1a")?;
+				3
 			} else {
-				shell.signal_job(&["sleep"], libc::SIGTSTP, TIMEOUT)?;
-			}
+				ctrl_z(&mut shell)?;
+				2
+			};
 			shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == at)?;
 			let screen = shell.screen().contents();
 			let typed = format!("P$ {first}");
@@ -2420,16 +2481,11 @@ fn an_interactive_bash_announces_a_job_as_jobs_lists_it() -> io::Result<()> {
 	Ok(())
 }
 
-/// `^Z` for the foreground job running `/bin/sleep`: typed once the job holds
-/// the terminal ([`pty_support::Pty::wait_job_running`]), else (where the
-/// terminal's group cannot be read) `TSTP` to the job's group
-/// ([`pty_support::Pty::signal_job`]).
+/// `^Z` for the foreground job running `/bin/sleep`, typed once the job holds
+/// the terminal ([`pty_support::Pty::wait_job_running`]).
 fn ctrl_z(shell: &mut pty_support::Pty) -> io::Result<()> {
-	if shell.wait_job_running(&["sleep"], TIMEOUT)? {
-		shell.write("\x1a")
-	} else {
-		shell.signal_job(&["sleep"], libc::SIGTSTP, TIMEOUT)
-	}
+	shell.wait_job_running(&["sleep"], TIMEOUT)?;
+	shell.write("\x1a")
 }
 
 /// Two more notices of an interactive bash
@@ -2551,12 +2607,11 @@ fn a_subshells_notice_names_the_pid_the_shell_shows_for_it() {
 /// counts them for `run_sigchld_trap`): for each process of a pipeline job,
 /// not once for the job. Checked-in goldens: bash 5.2.21 and 5.3.20 print
 /// the same lines here, the notice padded to 24 and 27 columns (compared
-/// live only with a bash 5.3 or later, [`real_bash_golden`]). A process
-/// that ends while the trap runs is not counted (`run_pending_traps` warns
-/// `bad value in trap_list[17]`), so each stage after the first ends only
-/// once the trap has run for the one before it (`W1`, `W2`: the trap's
-/// lines in `$F`; or once the shell is gone or a zombie, so that a shell
-/// killed at the limit leaves no process holding its output). Each first
+/// live only with a bash 5.3 or later, [`real_bash_golden`]). Each stage
+/// after the first ends only once the trap has run for the one before it
+/// (`W1`, `W2`: the trap's lines in `$F`; or once the shell is gone or a
+/// zombie, so that a shell killed at the limit leaves no process holding its
+/// output), so each run is one `wait` reaped. Each first
 /// stage ends only once the shell sleeps, in `wait` ([`KILLER`]'s test):
 /// bash runs the trap in `wait` for a child it reaps there, while one that
 /// ended before `wait` may get its trap only once `wait` returns (bash on
@@ -2565,7 +2620,14 @@ fn a_subshells_notice_names_the_pid_the_shell_shows_for_it() {
 /// input to its end instead), and `kill %1` ends every process at once: bash
 /// reaps them together. That kill is `TERM`, which gets no notice: after
 /// `kill -KILL %1` the point of the notice is a race in bash (its trap run,
-/// `wait`), where obash reaps the job at once.
+/// `wait`), where obash reaps the job at once. "Together" is bash's own
+/// timing: bash on macOS sometimes reaps a stage `kill %1` ended only while
+/// its trap runs, and drops its run (the macOS row of sami-checks run
+/// 49761507979: Homebrew bash 5.3 printed one `chld` for the two-stage row,
+/// two on the retry). So bash and obash also run a twin of those rows, one
+/// run each, whose job the test kills once the shell waits
+/// ([`killed_once_it_waits`]); obash's side runs the row itself too, and
+/// must print the golden.
 #[test]
 fn bash_runs_the_chld_trap_for_each_process_of_a_pipeline_job() {
 	use stage::{E0, PF, R0};
@@ -2657,13 +2719,892 @@ fn bash_runs_the_chld_trap_for_each_process_of_a_pipeline_job() {
 			wrong.push(format!("{script:?}\n  got:  {got:?}\n  want: {out:?}"));
 		}
 		if let Some(bash) = real_bash_golden() {
-			let theirs = run(bash.as_os_str(), "bash").unwrap_or_else(|out| {
-				panic!("{script:?}: bash still ran after {EVENT_LIMIT:?}: {out:?}")
-			});
-			assert_eq!(masked_stages(&ours), masked_stages(&theirs), "{script:?}");
+			// A `kill %1` row: bash's own `kill` races its reaps (above), so
+			// bash and obash run its twin, whose job this test kills once the
+			// shell waits ([`killed_once_it_waits`]); obash ran the row itself
+			// above, against the same golden.
+			let (mine, theirs) = if script.contains(" kill -TERM %1;") {
+				let twin = script.replace(" kill -TERM %1;", "");
+				let stages = twin.matches("/bin/sleep").count();
+				let obash = OsStr::new(pty_support::obash());
+				let run = |shell: &OsStr| Run::script(shell, "bash", &twin);
+				let theirs = killed_once_it_waits(run(bash.as_os_str()), &twin, stages, libc::SIGTERM);
+				(killed_once_it_waits(run(obash), &twin, stages, libc::SIGTERM), theirs)
+			} else {
+				let theirs = Run::script(bash.as_os_str(), "bash", &script)
+					.env("F", dir.path().join(format!("{n}.bash")))
+					.spawn()
+					.end_within(EVENT_LIMIT, &script);
+				(ours, theirs)
+			};
+			assert_eq!(masked_stages(&mine), masked_stages(&theirs), "{script:?}");
+			let golden =
+				String::from_utf8_lossy(&mask_stage_pids(&mask_pids(&theirs.stdout))).into_owned();
+			assert_eq!((golden.as_str(), theirs.end()), (out.as_str(), Some(Exit(0))), "{script:?}");
 		}
 	}
 	assert!(wrong.is_empty(), "{} of the cases differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// `run`, a shell, the `stages` processes of its job killed with `sig`
+/// from here once the shell and all below it are blocked: the shell in
+/// `wait`, each stage started (or blocked before its command). bash's own
+/// `kill %1` can end the job before bash waits, and bash then takes its end
+/// in at the next check of its traps, inside the trap `wait` started for
+/// the next one, which drops that run, or reaps it outside `wait`, which
+/// then prints no notice of it; killed while bash waits, every stage is
+/// reaped by `wait` itself, which runs the trap once for each and prints
+/// the notice. `what` names the run in a failure.
+fn killed_once_it_waits(run: Run, what: &str, stages: usize, sig: libc::c_int) -> Outcome {
+	let started = run.spawn();
+	let pid = libc::pid_t::try_from(started.child.id()).expect("a pid");
+	let deadline = Instant::now() + EVENT_LIMIT;
+	let kids = loop {
+		if pty_support::children(pid).len() == stages {
+			quiet_below(pid);
+			let kids = pty_support::children(pid);
+			if kids.len() == stages {
+				break kids;
+			}
+		}
+		assert!(Instant::now() < deadline, "{what:?}: no {stages} stages below {pid}");
+		std::thread::sleep(Duration::from_millis(5));
+	};
+	for kid in kids {
+		// SAFETY: kill takes integer ids; the shell has not reaped its stage.
+		assert_eq!(unsafe { libc::kill(kid, sig) }, 0, "kill stage {kid}");
+	}
+	started.end_within(EVENT_LIMIT, what)
+}
+
+/// bash forks for a command before it finds that it cannot run it: the
+/// child reports the failure and exits with 127 or 126, and its end runs
+/// the `CHLD` trap as any child's does (`execute_disk_command` forks, then
+/// the child's `search_for_command` or `shell_execve` fails). So do a name
+/// not found, a path that is no file, a directory and a file without
+/// execute permission. Golden: bash 5.3.20 on Linux (the trap's line, then
+/// the next command's, on standard output; the message on standard error),
+/// compared live with a bash 5.3 or later ([`real_bash_golden`]).
+///
+/// Inside the trap a `wait` started, such a command is the trap's own
+/// child, which the trap's own `wait_for` reaps: its run is dropped
+/// (`run_pending_traps` warns `bad value in trap_list[N]`, N the platform's
+/// `SIGCHLD`), and the trap runs once. Each run is bounded: a shell that
+/// ran the trap again for it would run it for ever.
+#[test]
+fn bash_runs_the_chld_trap_for_a_command_that_fails_to_run() {
+	let dir = tempfile::tempdir().expect("a directory for the file");
+	let plain = dir.path().join("plain");
+	fs::write(&plain, "echo never\n").expect("write the file");
+	let bash = real_bash_golden();
+	let mut rows = Vec::new();
+	for (cmd, status) in
+		[("nosuchcmd", 127), ("/no/such", 127), ("./no/such", 127), ("/", 126), (r#""$F""#, 126)]
+	{
+		let script = format!("trap 'echo chld' CHLD; {cmd}; echo \"st=$?\"; echo end");
+		rows.push((script, format!("chld\nst={status}\nend\n"), true));
+	}
+	for cmd in ["nosuchcmd", "/no/such", "./no/such"] {
+		let script =
+			format!("trap 'echo chld; {cmd} 2>/dev/null' CHLD; /usr/bin/true & wait; echo end");
+		rows.push((script, "chld\nend\n".to_owned(), false));
+	}
+	let warning = format!("run_pending_traps: bad value in trap_list[{}]", libc::SIGCHLD);
+	let mut wrong = Vec::new();
+	for (script, want, says) in &rows {
+		let shells = std::iter::once(("obash", OsString::from(pty_support::obash())))
+			.chain(bash.clone().map(|b| ("the real bash", b.into_os_string())));
+		for (who, shell) in shells {
+			let got = match Run::script(&shell, "bash", script)
+				.env("F", &plain)
+				.own_group()
+				.spawn()
+				.ended_within(EVENT_LIMIT)
+			{
+				Ok(got) => got,
+				Err(got) => {
+					let out = String::from_utf8_lossy(&got.stdout);
+					wrong.push(format!(
+						"{who}: {script:?}\n  still running after {EVENT_LIMIT:?}, killed; {} lines, \
+						 first {:?}",
+						out.lines().count(),
+						out.lines().take(3).collect::<Vec<_>>()
+					));
+					continue;
+				},
+			};
+			let out = String::from_utf8_lossy(&got.stdout);
+			let err = String::from_utf8_lossy(&got.stderr);
+			// The command's message, or nothing but bash's warning.
+			let stderr_right = if *says {
+				!err.is_empty()
+			} else {
+				err.lines().all(|l| l.contains(&warning))
+			};
+			if out != **want || got.end() != Some(Exit(0)) || !stderr_right {
+				wrong.push(format!("{who}: {script:?}\n  got:  {got:?}\n  want: {want:?}"));
+			}
+		}
+	}
+	assert!(wrong.is_empty(), "{} of the runs differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A `CHLD` trap that runs while other children of the shell end, and the
+/// runs of the trap those ends owe, as bash 5.3.20 and zsh 5.9 make them.
+///
+/// bash: the trap a `wait` starts (`run_sigchld_trap` from `waitchld`) runs
+/// with `SIGCHLD` blocked, so a child that ends meanwhile stays unreaped.
+/// The next wait for a child reaps it: one the trap makes (its program, its
+/// `wait` for a job still running or left unreaped, a `$( )`), whose runs
+/// the check after it drops (`run_pending_traps` finds the trap's slot busy
+/// and warns `bad value in trap_list[N]`, N the platform's `SIGCHLD`), or
+/// `wait` once the trap is over, which runs the trap for it. A `$( )`'s wait
+/// takes the zombies in the kernel's order, oldest first on Linux and newest
+/// first on macOS: a trap's own child that has ended when bash waits goes
+/// first there, alone (the `$( )` row; the other rows' own child still
+/// runs). A `wait "$b"` among two zombies takes them oldest first on Linux,
+/// and obash does so everywhere; on macOS bash takes either first, so there
+/// the two-zombie rows hold obash to its own output and take either of
+/// bash's. The
+/// trap the check between commands starts (`run_pending_traps`,
+/// `SIG_INPROGRESS`) keeps every run owed while it runs, its own children's
+/// too, for the next check a caught signal starts once it is over (the next
+/// child reaped).
+///
+/// zsh: a child that ends while the trap runs gets no run (`dotrapargs`
+/// marks the signal ignored while its trap runs), but for one that ends
+/// while the trap's last command, a builtin, writes to a full pipe: zsh
+/// holds `SIGCHLD` across that write and takes it once the trap is over. A
+/// command after the write takes it inside the trap.
+///
+/// The rows are the shapes the round-2 and round-3 reviews of
+/// `fix/sami-checks-macos` probed. Each is gated, not timed
+/// ([`trap_running_run`]); its golden was measured so on Linux, and the
+/// `$( )` and late-job rows' also on macOS, and each is compared live with
+/// a bash 5.3 or later ([`real_bash_golden`]) and a zsh 5.9, but for the
+/// real bash on macOS in the two-zombie rows, which may print either of its
+/// two measured outputs there.
+#[test]
+fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
+	let lines = |words: &str| format!("{}\n", words.replace(' ', "\n"));
+	let trap = |body: &str| format!("trap '{body}' CHLD; ");
+	// The trap's mark, then its line on the full pipe.
+	let (bt, zt) = (r#"echo >>"$F.t""#, r#"print >>"$F.t""#);
+	let jobs = "{B} & {C} & {A} & wait; echo end";
+	let pipe = "{B} | {C} & {A} & wait; echo end";
+	let busy = r#"{B} & {C} & {A} & until [ -e "$F.end" ]; do :; done; echo end"#;
+	let subst = r#"{B} & {C} & {A} & until [ -e "$F.end" ]; do :; done; :; x=$(:); echo end"#;
+	let mid =
+		r#"{B} & {C} & {A} & until [ -e "$F.end" ]; do :; done; echo mid; /usr/bin/true; echo end"#;
+	let a_waits = "{A} & wait; echo end";
+	let a_busy = r#"{A} & until [ -e "$F.end" ]; do :; done; echo end"#;
+	let a_mid = r#"{A} & until [ -e "$F.end" ]; do :; done; echo mid; /usr/bin/true; echo end"#;
+	let read = |print: &str| format!(r#"read -r x <"$F.go"; {print} chld"#);
+	let guard = format!(r#"{bt}; [ -n "$g" ] || {{ g=1; /usr/bin/true & wait "$!"; }}; echo T"#);
+	let procsub = "exec 4< <({P}); ";
+	let fn_writes = |tail: &str| format!("TRAPCHLD() {{ {zt}; print chld{tail}; }}; ");
+	let three = lines("chld chld chld end");
+	let one = lines("chld end");
+	let mut rows: Vec<(&'static str, String, String)> = vec![
+		// The trap a `wait` started, waiting in builtins: each child counts.
+		("bash", format!("{}{jobs}", trap(&format!("{bt}; echo chld"))), three.clone()),
+		("bash", format!("{}{pipe}", trap(&format!("{bt}; echo chld"))), three.clone()),
+		("bash", format!("{}{jobs}", trap(&format!("{bt}; {}", read("echo")))), three.clone()),
+		// Between commands: the trap's first run; the two it kept and the
+		// substitution's, at the check the substitution's end starts.
+		(
+			"bash",
+			format!("{}{subst}", trap(&format!("{bt}; {}", read("echo")))),
+			lines("chld chld chld chld end"),
+		),
+		// A wait of the trap's own reaps the children that ended: dropped. The
+		// trap's own child ({D}) still runs when that wait starts, so the wait
+		// reaps the others first whatever order the kernel returns zombies in.
+		("bash", format!("{}{jobs}", trap(&format!("{bt}; /bin/echo chld"))), one.clone()),
+		("bash", format!("{}{busy}", trap(&format!("{bt}; /bin/echo chld"))), one.clone()),
+		("bash", format!("{}{jobs}", trap(&format!("{bt}; echo chld; {{D}}"))), one.clone()),
+		(
+			"bash",
+			format!("{}{jobs}", trap(&format!(r#"{bt}; echo chld; {{D}} & wait "$!""#))),
+			one.clone(),
+		),
+		(
+			"bash",
+			format!("{}{jobs}", trap(&format!("{bt}; echo chld; x=$(exec >&-; {{D}})"))),
+			one.clone(),
+		),
+		// A `$( )` whose child kept its output open to its end: bash reads the
+		// output to its end, then waits, and finds that child ended. Each
+		// `waitpid(-1)` takes one zombie: Linux the oldest (the jobs first,
+		// dropped), XNU the newest (`pinsertchild` puts a new child at the
+		// head of `p_children`, `wait4` walks it from there), so on macOS the
+		// substitution's child goes alone and `wait` later takes the jobs,
+		// each with its run, whose `$( )` again goes alone. Each child (`{S}`,
+		// one per run) is gated, and the shell held still until it is a
+		// zombie ([`trap_running_run`]): with `x=$(:)`, bash 5.3.20 on macOS
+		// printed `chld chld chld end` in 242 of 250 runs and `chld chld end`
+		// in 8 (platform checks run 50030166477).
+		(
+			"bash",
+			format!("{}{jobs}", trap(&format!("{bt}; echo chld; x=$({{S}})"))),
+			if cfg!(target_os = "macos") {
+				three.clone()
+			} else {
+				one.clone()
+			},
+		),
+		// A `wait` for a job that ended before the trap reaps nothing (bash's
+		// `wait_for` calls `waitchld` only for a job it thinks running): the
+		// runs stay owed.
+		(
+			"bash",
+			format!(
+				"/usr/bin/true & p=$!; wait $p; {}{jobs}",
+				trap(&format!("{bt}; echo chld; wait $p"))
+			),
+			three.clone(),
+		),
+		(
+			"bash",
+			format!(
+				"/usr/bin/true & p=$!; while kill -0 $p 2>/dev/null; do :; done; {}{jobs}",
+				trap(&format!("{bt}; echo chld; wait $p"))
+			),
+			three.clone(),
+		),
+		// So does one for a job a wait of the trap's own has reaped already
+		// (its program `{D}`'s): a job that ends after (`{L}`) keeps its run.
+		(
+			"bash",
+			format!(
+				"{}{{B}} & b=$!; {{C}} & {{L}} & {{A}} & wait; echo end",
+				trap(&format!(
+					r#"{bt}; read -r x <"$F.go"; [ -n "$g" ] || {{ g=1; {{D}}; read -r y <"$F.late"; wait "$b"; }}; echo chld"#
+				))
+			),
+			lines("chld chld end"),
+		),
+		// A `wait` for a job that ended while the trap ran reaps it, and its
+		// run is dropped; a job that ends while the trap still runs, after that
+		// wait has returned (`{L}`, let go once the trap has marked `$F.w`;
+		// the trap goes on once `L` has exited), keeps its run. The only
+		// zombie the wait finds is `B`, so the kernel's order does not matter.
+		(
+			"bash",
+			format!(
+				"{}{{B}} & b=$!; {{L}} & {{A}} & wait; echo end",
+				trap(&format!(
+					r#"{bt}; read -r x <"$F.go"; [ -n "$g" ] || {{ g=1; wait "$b"; echo >>"$F.w"; read -r y <"$F.late"; }}; echo chld"#
+				))
+			),
+			lines("chld chld end"),
+		),
+		// Between commands: kept until the next child is reaped, or for ever.
+		(
+			"bash",
+			format!("{}{mid}", trap(&format!("{bt}; echo chld"))),
+			lines("chld mid chld chld chld end"),
+		),
+		("bash", format!("{}{busy}", trap(&format!("{bt}; echo chld"))), one.clone()),
+		(
+			"bash",
+			format!("{}{mid}", trap(&format!("{bt}; echo chld; /usr/bin/true"))),
+			lines("chld mid chld chld chld chld end"),
+		),
+		// The trap's own job, waited for with `wait "$!"`, or its program.
+		("bash", format!("{}{a_waits}", trap(&guard)), lines("T end")),
+		("bash", format!("{}{a_busy}", trap(&guard)), lines("T end")),
+		("bash", format!("{}{a_mid}", trap(&guard)), lines("T mid T T end")),
+		(
+			"bash",
+			format!("{}{a_mid}", trap(&format!("{bt}; /usr/bin/true; echo T"))),
+			lines("T mid T T end"),
+		),
+		// A process substitution opened before the trap ends while it runs.
+		(
+			"bash",
+			format!("{procsub}{}{a_waits}", trap(&format!("{bt}; echo chld"))),
+			lines("chld chld end"),
+		),
+		(
+			"bash",
+			format!("{procsub}{}{a_mid}", trap(&format!("{bt}; echo chld"))),
+			lines("chld mid chld chld end"),
+		),
+		// zsh: the write is the trap's last command; one run per job.
+		("zsh", format!("{}{jobs}", trap(&format!("{zt}; print chld"))), three.clone()),
+		("zsh", format!("{}{pipe}", trap(&format!("{zt}; print chld"))), lines("chld chld end")),
+		("zsh", format!("{}{jobs}", fn_writes("")), three.clone()),
+		("zsh", format!("{}{busy}", trap(&format!("{zt}; print chld"))), three.clone()),
+		("zsh", format!("{}{busy}", fn_writes("")), three),
+		// The trap waits in a `read`, or for its program: none.
+		("zsh", format!("{}{jobs}", trap(&format!("{zt}; {}", read("print")))), one.clone()),
+		("zsh", format!("{}{busy}", trap(&format!("{zt}; {}", read("print")))), one.clone()),
+		("zsh", format!("{}{jobs}", trap(&format!("{zt}; /bin/echo chld"))), one.clone()),
+		// A command after the write: none.
+		("zsh", format!("{}{jobs}", trap(&format!("{zt}; print chld; :"))), one.clone()),
+		(
+			"zsh",
+			format!("{}{jobs}", trap(&format!("{zt}; print chld; print more"))),
+			lines("chld more end"),
+		),
+		("zsh", format!("{}{jobs}", fn_writes("; :")), one.clone()),
+		("zsh", format!("{}{busy}", trap(&format!("{zt}; print chld; :"))), one.clone()),
+	];
+	// A `wait` for one of two jobs that ended while the trap ran: bash's
+	// `wait_for` takes one zombie per `waitpid(-1)` until it has that job,
+	// on Linux the oldest first (so `B` alone, then `B` and `C`); the runs
+	// of the jobs it reaped are dropped, the others stay owed. bash 5.3.20
+	// on Linux: `chld chld end`, `chld end`, 3 of 3 runs each. obash takes
+	// the oldest first on every platform. On macOS bash gives either output
+	// in either row, also once each child is a zombie
+	// ([`pty_support::ExitWatch`]): `chld end` 132 and `chld chld end` 68
+	// times in 200 runs of `wait "$b"`, 91 and 109 of `wait "$c"` (platform
+	// checks run 50075179555), so there the real bash may print either.
+	let either = [one.clone(), lines("chld chld end")];
+	let mut takes_either = Vec::new();
+	for (job, set, want) in
+		[("b", "{B} & b=$!; {C} &", lines("chld chld end")), ("c", "{B} & {C} & c=$!;", one)]
+	{
+		let script = format!(
+			"{}{set} {{A}} & wait; echo end",
+			trap(&format!(
+				r#"{bt}; read -r x <"$F.go"; [ -n "$g" ] || {{ g=1; wait "${job}"; }}; echo chld"#
+			))
+		);
+		if cfg!(target_os = "macos") {
+			takes_either.push(script.clone());
+		}
+		rows.push(("bash", script, want));
+	}
+	let bash = real_bash_golden();
+	let zsh = zsh_oracle::version_is_5_9().then(zsh_oracle::path);
+	let obash = OsStr::new(pty_support::obash());
+	let mut wrong = Vec::new();
+	for (name, script, want) in &rows {
+		let real = if *name == "zsh" {
+			zsh.clone()
+		} else {
+			bash.clone()
+		};
+		let shells = std::iter::once(("obash", obash.to_owned()))
+			.chain(real.map(|path| ("the real shell", path.into_os_string())));
+		for (who, shell) in shells {
+			// bash's warning of the runs it dropped, which obash does not give.
+			let warns = who == "the real shell" && *name == "bash";
+			let wanted = |got: &String| {
+				got == want
+					|| (who == "the real shell" && takes_either.contains(script) && either.contains(got))
+			};
+			match trap_running_run(&shell, name, script, warns) {
+				Ok(got) if wanted(&got) => {},
+				Ok(got) => {
+					wrong
+						.push(format!("{who} as {name}: {script:?}\n  got:  {got:?}\n  want: {want:?}"));
+				},
+				Err(why) => wrong.push(format!("{who} as {name}: {script:?}\n  {why}")),
+			}
+		}
+	}
+	assert!(wrong.is_empty(), "{} of the runs differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A run of a row of
+/// [`a_chld_trap_runs_again_for_children_that_end_while_it_runs`]: `script`
+/// run by `shell` as `name`, in a process group of its own, with its
+/// standard output on a pipe this test filled, so the trap's line waits
+/// until the test reads; what it printed, or why the run failed. Its
+/// standard error must be empty but for bash's `bad value in
+/// trap_list[N]` warnings where `warns` (N is the platform's `SIGCHLD`: 17
+/// on Linux, 20 on macOS).
+///
+/// `{A}`, `{B}`, `{C}`, `{D}`, `{L}` and `{P}` in `script` are children
+/// that each hold a FIFO of their own, `$F.g<x>`, write their pid to
+/// `$F.<x>` and block reading it. One FIFO each: XNU gives a FIFO's end of
+/// file to one blocked reader and then takes it back (`fifo_read` clears
+/// `SS_CANTRCVMORE`), so a second reader of a shared one never ends (the
+/// macOS hang of runs 49939506067 and 49942187812). `{D}` is the trap's own
+/// program, so it has no single quotes: the trap's text is in single quotes.
+/// `{S}` is the body of a `$( )` of the trap's, run once per trap run: the
+/// shell's own fork adds its `$BASHPID` to `$F.s` and reads one line of its
+/// FIFO, which this test keeps open and gives one line per `S`.
+///
+/// The steps, each a fact the test waits for rather than a time: every
+/// child but `D` holds its FIFO, and a shell that waits for its jobs blocks
+/// in that wait; `A`'s goes, `A` ends, and the trap marks
+/// `$F.t` and blocks (its write, a `read` of the FIFO `$F.go`, its
+/// program's write); once the shell and all below it are blocked
+/// ([`quiet_below`]), the FIFOs of `B`, `C` and `P` go; once each of their
+/// children has exited and is a zombie its parent can reap, or gone
+/// ([`pty_support::ExitWatch`], made while it held its FIFO), and all are
+/// blocked again, the test makes `$F.end`, gives `$F.go` its lines and
+/// reads the output to its end. The exit watch shows that the shell's
+/// `wait4` would find each child; nothing here sees the shell take the
+/// child's `SIGCHLD` ([`pty_support::ExitWatch`] says why), and the two
+/// quiet looks of [`quiet_below`] stand for that.
+/// With a `D`, once `D` holds its FIFO and all are blocked again (the shell
+/// in its wait for `D`, having reaped every child that had ended), `D`'s
+/// FIFO goes too. For each `S`, once it is there and all are blocked, the
+/// shell is stopped (`SIGSTOP`), `S`'s FIFO gets its line, and once `S` is a
+/// zombie the shell goes on (`SIGCONT`), until the shell ends. With an `L`,
+/// a job that ends later: once `D` has exited, or the trap has marked
+/// `$F.w` (where the script marks it), and all are blocked, `L`'s FIFO
+/// goes, and once `L` has exited and all are blocked again, the FIFO
+/// `$F.late` gets a line.
+/// Bounded: every step and every line the test writes to a FIFO (without
+/// blocking: a FIFO that stays full fails the step) share one deadline,
+/// [`EVENT_LIMIT`] from the start; a failed step, or a shell still running
+/// after [`EVENT_LIMIT`] more, kills the whole group, and the output is
+/// waited for at most [`EVENT_LIMIT`] more again, as a child outside the
+/// group could hold it.
+fn trap_running_run(
+	shell: &OsStr,
+	name: &'static str,
+	script: &str,
+	warns: bool,
+) -> Result<String, String> {
+	use std::{io::Read as _, os::fd::AsRawFd as _, sync::mpsc};
+	let dir = tempfile::tempdir().expect("a directory for the marks");
+	let f = dir.path().join("f");
+	let at = |ext: &str| {
+		let mut path = f.clone().into_os_string();
+		path.push(ext);
+		std::path::PathBuf::from(path)
+	};
+	// Opened for reading and writing, so that neither this open nor the
+	// children's waits for the other end, and dropping it gives its reader
+	// the end of the file; without blocking, so a write to a full one
+	// returns (`put`).
+	let fifo = |ext: &str| {
+		use std::os::unix::fs::OpenOptionsExt as _;
+		let path = CString::new(at(ext).into_os_string().into_vec()).expect("a path with no NUL");
+		// SAFETY: a NUL-terminated path that lives across the call.
+		assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "make the FIFO {ext}");
+		fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(at(ext))
+			.expect("open the FIFO")
+	};
+	// A shell that waits for its jobs (`& wait;`) must be in `wait` when `A`
+	// ends: an `A` that ends before, between commands, starts the trap the
+	// check between commands runs, which keeps the later runs for good (bash
+	// 5.3.20 printed `chld end` so once in 20 runs here, at load 600).
+	let waits = script.contains("& wait;");
+	let mut script = script.to_owned();
+	let mut gates = Vec::new();
+	for c in ['A', 'B', 'C', 'D', 'L', 'P', 'S'] {
+		let mark = format!("{{{c}}}");
+		if script.contains(&mark) {
+			let x = c.to_ascii_lowercase();
+			let child = match c {
+				'D' => {
+					format!(r#"/bin/sh -c "exec 3<\"\$F.g{x}\"; echo \$\$ >\"\$F.{x}\"; read y <&3""#)
+				},
+				// The body of a `$( )`, run by the shell's own fork, once per
+				// trap run: each adds its `$BASHPID` and reads one line.
+				'S' => format!(r#"echo $BASHPID >>"$F.{x}"; read -r y <"$F.g{x}""#),
+				_ => format!("/bin/sh -c 'exec 3<\"$F.g{x}\"; echo $$ >\"$F.{x}\"; read y <&3'"),
+			};
+			script = script.replace(&mark, &child);
+			gates.push((x, fifo(&format!(".g{x}"))));
+		}
+	}
+	// The children there before the trap runs; `D` and `S` are the trap's
+	// own.
+	let names: Vec<char> = gates
+		.iter()
+		.map(|(x, _)| *x)
+		.filter(|x| !matches!(x, 'd' | 's'))
+		.collect();
+	// Those that end while the trap waits for `$F.go`.
+	let early: Vec<char> = names
+		.iter()
+		.copied()
+		.filter(|x| !matches!(x, 'a' | 'l'))
+		.collect();
+	let own = gates.iter().any(|(x, _)| *x == 'd');
+	let subst = gates.iter().any(|(x, _)| *x == 's');
+	// The trap marks `$F.w` once its `wait` has returned.
+	let waited = script.contains(r#""$F.w""#);
+	let late = gates.iter().any(|(x, _)| *x == 'l').then(|| fifo(".late"));
+	let go = fifo(".go");
+	let (out, filled) = io::pipe().expect("a pipe for the output");
+	let fd = filled.as_raw_fd();
+	// SAFETY: fcntl on a descriptor this test owns.
+	let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+	// SAFETY: as above.
+	assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) }, 0);
+	let mut filler = &filled;
+	while filler.write(&[b'.'; 512]).is_ok() {}
+	// SAFETY: as above; the shell gets the pipe blocking, as a pipe is.
+	assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+	let started = Run::script(shell, name, &script)
+		.env("F", &f)
+		.own_group()
+		.spawn_writing_to(filled);
+	let mut child = started.child;
+	let pid = libc::pid_t::try_from(child.id()).expect("a pid");
+	// SAFETY: kill takes integer ids; the group is the shell's own.
+	let kill_group = || unsafe { libc::kill(-pid, libc::SIGKILL) };
+	let (tx, rx) = mpsc::channel();
+	let err = child.stderr.take().expect("the shell's error pipe");
+	let marked = |ext: &str| fs::metadata(at(ext)).is_ok_and(|m| m.len() > 0);
+	// The exit watches of the children, each made while the child holds its
+	// FIFO ([`pty_support::ExitWatch`]); none for a pid that names no
+	// process (obash's subshell is a vproc, whose `$BASHPID` is no OS pid).
+	let watches = std::cell::RefCell::new(Vec::<(char, Option<pty_support::ExitWatch>)>::new());
+	let watch = |x: char| -> Result<(), String> {
+		let pid = fs::read_to_string(at(&format!(".{x}")))
+			.ok()
+			.and_then(|s| s.trim().parse::<libc::pid_t>().ok())
+			.ok_or_else(|| format!("no pid of {x}"))?;
+		// SAFETY: kill with signal 0 only checks that the process is there.
+		let w = if unsafe { libc::kill(pid, 0) } == 0 {
+			Some(pty_support::ExitWatch::new(pid).map_err(|e| format!("watch {x} ({pid}): {e}"))?)
+		} else {
+			None
+		};
+		watches.borrow_mut().push((x, w));
+		Ok(())
+	};
+	// Each of the children `xs` has exited.
+	let exited = |xs: &[char]| {
+		xs.iter().all(|x| {
+			watches
+				.borrow()
+				.iter()
+				.any(|(y, w)| y == x && w.as_ref().is_none_or(pty_support::ExitWatch::exited))
+		})
+	};
+	let deadline = Instant::now() + EVENT_LIMIT;
+	// Wait for `done`; an error once the shell ended or at the deadline.
+	let until = |child: &mut std::process::Child, what: &str, done: &dyn Fn() -> bool| {
+		while !done() {
+			if let Ok(Some(status)) = child.try_wait() {
+				return Err(format!("the shell ended ({status}) before {what}"));
+			}
+			if Instant::now() >= deadline {
+				return Err(format!("no {what} after {EVENT_LIMIT:?}"));
+			}
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		Ok(())
+	};
+	let put = |file: &fs::File, bytes: &[u8], what: &str| fifo_put(file, bytes, deadline, what);
+	// Steps, with a panic in one (a bound of `quiet_below`) as their error.
+	let caught = |steps: &mut dyn FnMut() -> Result<(), String>| {
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(steps)).unwrap_or_else(|panic| {
+			let text = panic
+				.downcast_ref::<String>()
+				.map(String::as_str)
+				.or_else(|| panic.downcast_ref::<&str>().copied())
+				.unwrap_or("a panic");
+			Err(format!("a step failed: {text}"))
+		})
+	};
+	let mut stepped = caught(&mut || {
+		until(&mut child, "children holding their FIFOs", &|| {
+			names.iter().all(|x| marked(&format!(".{x}")))
+		})?;
+		for &x in &names {
+			watch(x)?;
+		}
+		if waits {
+			quiet_below(pid);
+		}
+		gates.retain(|(x, _)| *x != 'a');
+		until(&mut child, "trap run", &|| marked(".t"))?;
+		quiet_below(pid);
+		gates.retain(|(x, _)| matches!(x, 'd' | 'l' | 's'));
+		until(&mut child, "exits of the other children", &|| exited(&early))?;
+		quiet_below(pid);
+		fs::write(at(".end"), "").expect("make $F.end");
+		put(&go, &b"go\n".repeat(8), "give the trap its lines")?;
+		Ok(())
+	});
+	if stepped.is_err() {
+		kill_group();
+	}
+	// Read only now: a read before the steps are done would make room in the
+	// pipe, and the trap's write would not wait.
+	for (i, mut from) in [(0, Box::new(out) as Box<dyn io::Read + Send>), (1, Box::new(err))] {
+		let tx = tx.clone();
+		std::thread::spawn(move || {
+			let mut text = Vec::new();
+			let _ = from.read_to_end(&mut text);
+			let _ = tx.send((i, text));
+		});
+	}
+	drop(tx);
+	if own && stepped.is_ok() {
+		stepped = caught(&mut || {
+			until(&mut child, "the trap's own child holding its FIFO", &|| marked(".d"))?;
+			watch('d')?;
+			quiet_below(pid);
+			gates.retain(|(x, _)| *x != 'd');
+			Ok(())
+		});
+		if stepped.is_err() {
+			kill_group();
+		}
+	}
+	// Each `$( )` of the trap's (`S`, one per trap run) is let go with a line
+	// of its own on its FIFO, which this test keeps open, so every one finds
+	// a writer and reads its line, and the shell is held still (`SIGSTOP`)
+	// from before that line to after `S` is a zombie
+	// ([`pty_support::ExitWatch`]): XNU closes a process's descriptors
+	// before it makes it a zombie (`proc_exit`: `fdt_invalidate`, then
+	// `p_stat = SZOMB`), so a bash that ran on could read the end of the
+	// output and wait in between, while `S` was not yet a zombie (`chld chld
+	// end` in 8 of 250 runs of `x=$(:)` on macOS, platform checks run
+	// 50030166477). Held still, it reads the end and waits once `S` is one,
+	// on either system. The steps end with the shell.
+	if subst && stepped.is_ok() {
+		stepped = caught(&mut || {
+			let mut released = 0;
+			loop {
+				// Whole lines only: a line still being written is no pid yet.
+				let pids: Vec<libc::pid_t> = fs::read_to_string(at(".s"))
+					.unwrap_or_default()
+					.split_inclusive('\n')
+					.filter_map(|l| l.strip_suffix('\n')?.trim().parse().ok())
+					.collect();
+				if let Some(&s) = pids.get(released) {
+					if Instant::now() >= deadline {
+						return Err(format!(
+							"S number {} still coming after {EVENT_LIMIT:?}",
+							released + 1
+						));
+					}
+					released += 1;
+					// SAFETY: kill with signal 0 only checks that the process is
+					// there.
+					let w = if unsafe { libc::kill(s, 0) } == 0 {
+						Some(
+							pty_support::ExitWatch::new(s)
+								.map_err(|e| format!("watch S number {released} ({s}): {e}"))?,
+						)
+					} else {
+						None
+					};
+					quiet_below(pid);
+					let still = pty_support::HeldStill::stop_one(pid)
+						.map_err(|e| format!("hold the shell: {e}"))?;
+					let (_, gate) = gates
+						.iter()
+						.find(|(x, _)| *x == 's')
+						.expect("the gate of S");
+					put(gate, b"go\n", &format!("let S number {released} go"))?;
+					until(&mut child, &format!("the exit of S number {released}"), &|| {
+						w.as_ref().is_none_or(pty_support::ExitWatch::exited)
+					})?;
+					drop(still);
+				} else if child.try_wait().is_ok_and(|s| s.is_some()) {
+					return Ok(());
+				} else if Instant::now() >= deadline {
+					return Err(format!("no end after {EVENT_LIMIT:?}, {released} S let go"));
+				} else {
+					std::thread::sleep(Duration::from_millis(5));
+				}
+			}
+		});
+		if stepped.is_err() {
+			kill_group();
+		}
+	}
+	if let Some(late) = late.as_ref()
+		&& stepped.is_ok()
+	{
+		stepped = caught(&mut || {
+			if own {
+				until(&mut child, "the trap's own child's exit", &|| exited(&['d']))?;
+			}
+			if waited {
+				until(&mut child, "the trap's mark after its wait", &|| marked(".w"))?;
+			}
+			quiet_below(pid);
+			gates.clear();
+			until(&mut child, "the exit of L", &|| exited(&['l']))?;
+			quiet_below(pid);
+			put(late, b"go\n", "give the trap its late line")?;
+			Ok(())
+		});
+		if stepped.is_err() {
+			kill_group();
+		}
+	}
+	let end = Instant::now() + EVENT_LIMIT;
+	let status = loop {
+		match child.try_wait() {
+			Ok(Some(status)) => break Some(status),
+			Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+			_ => {
+				kill_group();
+				let _ = child.wait();
+				break None;
+			},
+		}
+	};
+	let mut texts = [None, None];
+	let end = Instant::now() + EVENT_LIMIT;
+	while texts.iter().any(Option::is_none) {
+		if let Ok((i, text)) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+			texts[i] = Some(text);
+		} else {
+			kill_group();
+			return Err(format!("its output still open {EVENT_LIMIT:?} after its end ({status:?})"));
+		}
+	}
+	let [Some(out), Some(err)] = texts else {
+		unreachable!("both read")
+	};
+	let printed = String::from_utf8_lossy(&out).replace('.', "");
+	let warning = format!("run_pending_traps: bad value in trap_list[{}]", libc::SIGCHLD);
+	let errors: String = String::from_utf8_lossy(&err)
+		.lines()
+		.filter(|l| !(warns && l.contains(&warning)))
+		.collect();
+	stepped?;
+	match status {
+		Some(s) if s.success() && errors.is_empty() => Ok(printed),
+		Some(s) => Err(format!("it printed {printed:?} and {errors:?}, and ended {s}")),
+		None => Err(format!("still running after {EVENT_LIMIT:?}, killed: {printed:?} {errors:?}")),
+	}
+}
+
+/// Write `bytes` to the FIFO `file`, which [`trap_running_run`] opens
+/// without blocking, waiting while it is full and writing again after an
+/// interruption; an error on a write that takes nothing, which would
+/// otherwise loop, and once `deadline` has passed after any write that left
+/// bytes unwritten, so no write of the test goes on for ever: neither on a
+/// FIFO nothing reads nor on writes that keep being interrupted.
+fn fifo_put(
+	mut file: impl io::Write,
+	bytes: &[u8],
+	deadline: Instant,
+	what: &str,
+) -> Result<(), String> {
+	let mut rest = bytes;
+	while !rest.is_empty() {
+		match file.write(rest) {
+			Ok(0) => return Err(format!("{what}: the FIFO took no byte")),
+			Ok(n) => rest = &rest[n..],
+			Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+			Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+				std::thread::sleep(Duration::from_millis(5));
+			},
+			Err(e) => return Err(format!("{what}: {e}")),
+		}
+		if !rest.is_empty() && Instant::now() >= deadline {
+			return Err(format!(
+				"{what}: {} of {} bytes still unwritten at the deadline",
+				rest.len(),
+				bytes.len()
+			));
+		}
+	}
+	Ok(())
+}
+
+// Failure mode: `fifo_put` looped for ever on a writer that kept failing
+// without blocking: one interrupted every time (it checked its deadline only
+// when the FIFO was full), or one that took no byte. Each must end with an
+// error: the interrupted one by its deadline, 50 ms on, the other at once.
+// Bounded: each runs on a thread of its own and must return within 10 s.
+#[test]
+fn fifo_put_ends_however_the_writes_fail() {
+	/// A writer whose every write ends as `0` says.
+	struct Fails(io::ErrorKind);
+	impl io::Write for Fails {
+		fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+			match self.0 {
+				io::ErrorKind::WriteZero => Ok(0),
+				kind => Err(kind.into()),
+			}
+		}
+
+		fn flush(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+	for (kind, want) in [
+		(io::ErrorKind::Interrupted, "still unwritten at the deadline"),
+		(io::ErrorKind::WriteZero, "took no byte"),
+	] {
+		let (tx, rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let deadline = Instant::now() + Duration::from_millis(50);
+			let _ = tx.send(fifo_put(Fails(kind), b"go\n", deadline, "a line"));
+		});
+		let got = rx
+			.recv_timeout(Duration::from_secs(10))
+			.unwrap_or_else(|_| panic!("fifo_put still writing 10 s on, every write {kind:?}"));
+		let err = got.expect_err("every write failed, yet fifo_put returned Ok");
+		assert!(err.contains(want), "every write {kind:?}: {err}");
+	}
+}
+
+/// Wait until process `pid` and every process below it is blocked, stopped
+/// or a zombie, each of its threads, in two looks in a row 5 ms apart: on
+/// Linux every task's state in `/proc`, where [`pty_support::wait_blocked`]
+/// reads the main thread's alone (obash's helper threads take the ends of
+/// its children), and on macOS the threads `proc_pidinfo` counts as running
+/// ([`pty_support::running_below`]). One look is not enough: it reads a
+/// parent before its children, and a child whose exit comes in between
+/// shows as a zombie while the `SIGCHLD` it sent still wakes the parent;
+/// the second look reads the parent after that. Bounded by
+/// [`EVENT_LIMIT`]: then it fails, naming the threads still running.
+fn quiet_below(pid: libc::pid_t) {
+	/// The running threads (state `R` or `D`) of `pid` and of the processes
+	/// below it, into `out`.
+	#[cfg(target_os = "linux")]
+	fn running(pid: libc::pid_t, out: &mut Vec<String>) {
+		let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+			return;
+		};
+		for task in tasks.flatten() {
+			if let Ok(stat) = fs::read_to_string(task.path().join("stat"))
+				&& let Some(close) = stat.rfind(')')
+				&& matches!(stat[close + 1..].split_whitespace().next(), Some("R" | "D"))
+			{
+				out.push(stat.clone());
+			}
+			for kid in fs::read_to_string(task.path().join("children"))
+				.unwrap_or_default()
+				.split_whitespace()
+				.filter_map(|kid| kid.parse().ok())
+			{
+				running(kid, out);
+			}
+		}
+	}
+	/// The processes with a running thread, `pid` and below, into `out`.
+	#[cfg(target_os = "macos")]
+	fn running(pid: libc::pid_t, out: &mut Vec<String>) {
+		let mut found = Vec::new();
+		pty_support::running_below(pid, &mut found);
+		out.extend(found.into_iter().map(|p| format!("{p:?}")));
+	}
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	{
+		let deadline = Instant::now() + EVENT_LIMIT;
+		let mut quiet = 0;
+		while quiet < 2 {
+			let mut out = Vec::new();
+			running(pid, &mut out);
+			if out.is_empty() {
+				quiet += 1;
+			} else {
+				quiet = 0;
+				assert!(Instant::now() < deadline, "after {EVENT_LIMIT:?}, still running: {out:?}");
+			}
+			std::thread::sleep(Duration::from_millis(5));
+		}
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	pty_support::wait_blocked(pid);
 }
 
 /// The pids a notice of `script` (two processes that write their own pids
@@ -3189,6 +4130,115 @@ fn bash_keeps_a_waited_status_and_deletes_a_reported_job_after_the_freeze() {
 	assert!(wrong.is_empty(), "{} of the cases differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// Every thread of obash but its main one blocks the signals a trap can
+/// catch: the kernel then gives a signal sent to the process to the main
+/// thread, whose handler has run before that thread looks at anything that
+/// came after the signal, such as the end of the child that sent it. A
+/// thread that takes one runs the handler when it is next scheduled, and on
+/// a loaded machine the main thread acted first on what followed:
+/// `/bin/sh -c 'kill -INT $PPID; kill -INT $$'` ended, and its notice of a
+/// killed job was written, before bash's `INT` trap ran in its `wait_for`
+/// ([`bash_keeps_a_waited_status_and_deletes_a_reported_job_after_the_freeze`]).
+/// The threads are read while the shell waits for its second program, its
+/// first having started the spawn's own threads, over the whole 64-signal
+/// mask; not `KILL` and `STOP`, which no thread blocks, nor the signals a
+/// libc keeps for itself (32 up to `SIGRTMIN`). A sample of each of the
+/// spawn's threads (`omp-reap` and `omp-spawn`) is required: a check that
+/// read some other helper says nothing of them. The fault signals (`ILL`,
+/// `TRAP`, `BUS`, `FPE`, `SEGV`, `SYS`), raised in the thread that faults,
+/// stay open on each of them but the spawn's launcher (`omp-spawn`), which
+/// blocks every signal across each clone and between them: a blocked fault
+/// ends the process without running the host's handler. obash blocks none
+/// of them in its main thread, from which every helper inherits.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_main_thread_takes_the_shells_signals() {
+	const FAULTS: [libc::c_int; 6] =
+		[libc::SIGILL, libc::SIGTRAP, libc::SIGBUS, libc::SIGFPE, libc::SIGSEGV, libc::SIGSYS];
+	let unread = |sig: libc::c_int| {
+		sig == libc::SIGKILL || sig == libc::SIGSTOP || (32..libc::SIGRTMIN()).contains(&sig)
+	};
+	let script = "trap 'echo int' INT; /bin/true; /bin/sleep 30";
+	let mut shell = Run::obash("bash", &["-c", script]).own_group().spawn();
+	let pid = shell.child.id();
+	let comm = |pid: &str| fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+	let deadline = Instant::now() + EVENT_LIMIT;
+	let waits = loop {
+		let sleeping = fs::read_dir(format!("/proc/{pid}/task"))
+			.into_iter()
+			.flatten()
+			.flatten()
+			.filter_map(|task| fs::read_to_string(task.path().join("children")).ok())
+			.any(|kids| {
+				kids
+					.split_whitespace()
+					.any(|kid| comm(kid).trim() == "sleep")
+			});
+		if sleeping || Instant::now() >= deadline {
+			break sleeping;
+		}
+		std::thread::sleep(Duration::from_millis(5));
+	};
+	let mut helpers = Vec::new();
+	if waits {
+		for task in fs::read_dir(format!("/proc/{pid}/task"))
+			.expect("the shell's threads")
+			.flatten()
+		{
+			let tid = task.file_name().to_string_lossy().into_owned();
+			if tid == pid.to_string() {
+				continue;
+			}
+			let Ok(status) = fs::read_to_string(task.path().join("status")) else {
+				continue;
+			};
+			let blocked = status
+				.lines()
+				.find_map(|line| line.strip_prefix("SigBlk:"))
+				.and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+				.expect("a thread's blocked signals");
+			let open = |sig: libc::c_int| blocked & (1 << (sig - 1)) == 0;
+			let taken: Vec<libc::c_int> = (1..=64)
+				.filter(|&sig| !unread(sig) && !FAULTS.contains(&sig) && open(sig))
+				.collect();
+			let name = comm(&format!("{pid}/task/{tid}")).trim().to_owned();
+			let faults_blocked: Vec<libc::c_int> = if name == "omp-spawn" {
+				Vec::new()
+			} else {
+				FAULTS.into_iter().filter(|&sig| !open(sig)).collect()
+			};
+			helpers.push((name, taken, faults_blocked));
+		}
+	}
+	// SAFETY: kill takes integer ids; the shell is not reaped yet.
+	unsafe { libc::kill(-libc::pid_t::try_from(pid).expect("a pid"), libc::SIGKILL) };
+	let _ = shell.child.wait();
+	assert!(waits, "the shell ran no /bin/sleep within {EVENT_LIMIT:?}");
+	assert!(!helpers.is_empty(), "the shell ran its programs with no thread but its main one");
+	let names: Vec<&str> = helpers.iter().map(|(name, ..)| name.as_str()).collect();
+	for want in ["omp-reap", "omp-spawn"] {
+		assert!(names.contains(&want), "no sample of the thread {want}; the samples: {names:?}");
+	}
+	let taking: Vec<_> = helpers
+		.iter()
+		.filter(|(_, taken, _)| !taken.is_empty())
+		.map(|(name, taken, _)| (name, taken))
+		.collect();
+	assert!(
+		taking.is_empty(),
+		"threads (name, signals not blocked) take the shell's signals: {taking:?}"
+	);
+	let deaf: Vec<_> = helpers
+		.iter()
+		.filter(|(_, _, faults)| !faults.is_empty())
+		.map(|(name, _, faults)| (name, faults))
+		.collect();
+	assert!(
+		deaf.is_empty(),
+		"threads (name, fault signals blocked) die of a fault unhandled: {deaf:?}"
+	);
+}
+
 /// bash 5.3.20 deletes no job in a function substitution (`${ …; }`,
 /// `function_substitute`'s `freeze_jobs_list (-1)`) nor in the last stage
 /// of a pipeline it runs in the shell (`lastpipe`, `freeze_jobs_list (1)`):
@@ -3441,7 +4491,12 @@ fn bash_keeps_a_job_a_function_substitution_or_lastpipe_marked_reported() {
 /// zsh 5.9, `zsh_oracle::version_is_5_9`); pids masked; a row whose shell is
 /// still running after [`EVENT_LIMIT`] fails. The job of [`KILLER`]'s form
 /// ends once the shell blocks, in `wait`; the one waiting for `FLAG` once
-/// the trap or the foreground command made it.
+/// the trap or the foreground command made it. zsh runs the trap from its
+/// `SIGCHLD` handler, with the descriptors of the command it interrupts: a
+/// trap that writes to standard error, set before a loop of `kill -0 $!
+/// 2>/dev/null` waits for its job, writes there itself (`{ …; } 2>&1`, the
+/// same file after `exec 2>&1`), or its message goes to `/dev/null` when
+/// the job ends inside that `kill`.
 #[test]
 fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 	const X3: &str = "/bin/sh -c 'exit 3'";
@@ -3460,7 +4515,7 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 	// operand names.
 	let release =
 		format!("/bin/sh -c ': > {flag}; while kill -0 \"$0\" 2>/dev/null; do sleep 0.01; done'");
-	let two = "trap 'print chld; wait $a; print a=$?; wait $b; print b=$?' CHLD";
+	let two = "trap '{ print chld; wait $a; print a=$?; wait $b; print b=$?; } 2>&1' CHLD";
 	let mut rows: Vec<(String, String)> = vec![
 		(
 			format!(
@@ -3495,8 +4550,8 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 			"chld\nzsh:wait:1: %1: no such job\nin=127\nst=137\nnext\n".to_owned(),
 		),
 		(
-			"trap 'print chld; wait $p; print in=$?' CHLD; /bin/sh -c 'exit 3' & p=$!; while kill -0 \
-			 $! 2>/dev/null; do :; done; print mid; wait $p; print st=$?"
+			"trap '{ print chld; wait $p; print in=$?; } 2>&1' CHLD; /bin/sh -c 'exit 3' & p=$!; \
+			 while kill -0 $! 2>/dev/null; do :; done; print mid; wait $p; print st=$?"
 				.to_owned(),
 			format!("chld\n{gone}in=127\nmid\nst=3\n"),
 		),
@@ -3519,8 +4574,8 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 		),
 		(
 			format!(
-				"trap 'print chld; wait %1; print a=$?; wait %2; print b=$?' CHLD; {X3} & a=$!; \
-				 {GONE}; {e} & b=$!; wait $b; print st=$?\nprint next"
+				"trap '{{ print chld; wait %1; print a=$?; wait %2; print b=$?; }} 2>&1' CHLD; {X3} & \
+				 a=$!; {GONE}; {e} & b=$!; wait $b; print st=$?\nprint next"
 			),
 			"chld\nzsh:wait:1: %1: no such job\na=127\nzsh:wait:1: %2: no such \
 			 job\nb=127\nchld\nzsh:wait:1: %1: no such job\na=127\nzsh:wait:1: %2: no such \
@@ -4935,8 +5990,11 @@ fn cores(dir: &Path) -> Vec<String> {
 /// what a run starts, since a pipe `core_pattern` (systemd-coredump,
 /// apport) ignores a limit of 0; elsewhere no pipe `core_pattern` exists
 /// and `ulimit -c 0` does. The control: `/bin/sh` killed by `SIGQUIT` with
-/// the limit raised dumps a core here; where it does not (no core dump can
-/// be seen, as under gVisor), the test says so.
+/// the limit raised dumps a core here; where it does not (gVisor dumps no
+/// core and never sets `WCOREDUMP`), the test records that with what the
+/// control gave (`ABSENT: core dumps: ...`, `omp_shell::testkit::absent`), or
+/// prints it where nothing records it, and still checks that the shell
+/// dies of the signal.
 #[test]
 fn an_exec_d_programs_core_dump_signal_leaves_no_core_of_the_shell() {
 	let program = if cfg!(target_os = "linux") {
@@ -4950,11 +6008,18 @@ fn an_exec_d_programs_core_dump_signal_leaves_no_core_of_the_shell() {
 		.dumping_in(control_dir.path())
 		.go();
 	if !control.core {
-		zsh_oracle::uncompared(&format!(
-			"no core dump can be seen here: /bin/sh killed by SIGQUIT with its core size limit \
-			 raised dumped no core (it died of {:?})",
+		let line = format!(
+			"ABSENT: core dumps: /bin/sh killed by SIGQUIT with its core size limit raised has no \
+			 WCOREDUMP and left {} core file(s) (it died of {:?})",
+			cores(control_dir.path()).len(),
 			control.signal
-		));
+		);
+		if !omp_shell::testkit::absent::record(
+			"an_exec_d_programs_core_dump_signal_leaves_no_core_of_the_shell",
+			&line,
+		) {
+			eprintln!("{line}");
+		}
 	}
 	let dir = tempfile::tempdir().expect("a directory for the shell's core");
 	let ours = Run::obash("zsh", &args).dumping_in(dir.path()).go();
@@ -4974,39 +6039,167 @@ fn an_exec_d_programs_core_dump_signal_leaves_no_core_of_the_shell() {
 }
 
 /// Shell code of a command's `/bin/sh -c` script that waits until the run
-/// has sent its signal ([`Run::go_signalled`] makes `$F.sent` then), so the
-/// signal comes while the command runs, however late the run sends it, and
-/// not in a time the command allows.
+/// has sent its signal, so the signal comes while the command runs,
+/// however late the run sends it, and not in a time the command allows:
+/// a `/bin/cat` reads the FIFO the run holds open until the signal is
+/// sent (`$F.fifo`, [`Run::go_signalled`]), and it ends at that FIFO's end,
+/// which comes once the run drops its end after the send, or of the signal
+/// itself where the signal reaches it. A command that reaches it only
+/// after the send opens the empty regular file the run has put in the
+/// FIFO's place by then, and goes on at once
+/// ([`a_command_that_reaches_sent_after_the_send_goes_on`]).
 ///
 /// Only for a command that traps an `INT`, or ignores it, or that the
-/// signal does not reach: it is a loop around a forked `/bin/sleep`, so an
-/// `INT` reaches the command's own `/bin/sh` while that `/bin/sh` waits
-/// for a child of its own, and what it then does is that shell's
-/// business. A bash there holds an `INT` that comes while it waits for
-/// its foreground child and acts on it only if that child died of the
-/// `INT` (`wait_sigint_handler` and `set_job_status_and_cleanup`, the
-/// rule this file's bash cases are about): a polled `/bin/sleep 0.01`
-/// that ends by itself in the moment the signal arrives leaves the whole
-/// `INT` swallowed, and the command goes on and exits 0. Measured with
-/// bash 5.2.21: a child that sends its parent an `INT` and exits 0 leaves
-/// bash going on, and the same child killed by the `INT` leaves bash dead
-/// of it. macOS's `/bin/sh` is a bash (Apple's 3.2); the ubuntu runners'
-/// is dash, which takes an untrapped `INT` as the script's end whatever
-/// the child it waits for did (`onsig`, then `onint`), so only the macOS
-/// legs showed it: 10 of 40 runs at Cut18 (platform checks run
-/// 46047970164), every failure a command that had to die of the signal.
-/// The rule is `INT`'s alone: a `TERM` or `HUP` that the command's shell
-/// does not trap ends it wherever it is.
-const SENT: &str = "until [ -e \"$F.sent\" ]; do /bin/sleep 0.01; done";
+/// signal does not reach, as an `INT` reaches the command's own `/bin/sh`
+/// while that `/bin/sh` waits for its `cat`, and what it then does is that
+/// shell's business: where its `INT` is trapped the `cat` dies of it (a
+/// trap is reset to the default in a child) and the shell runs its trap
+/// once the `cat` has ended (POSIX defers a trap while a foreground
+/// command runs); where it is ignored, the `cat` inherits that and reads
+/// on to the FIFO's end. A bash there holds an `INT` that comes while it
+/// waits for its foreground child and acts on it only if that child died
+/// of the `INT` (`wait_sigint_handler` and `set_job_status_and_cleanup`,
+/// the rule this file's bash cases are about); the `cat` cannot end by
+/// itself before the signal, so it never ends in the moment the signal
+/// comes. A poll in its place (a loop around `/bin/sleep 0.01`) did: one
+/// that ended by itself in the moment the signal arrived left the whole
+/// `INT` swallowed, and the command went on and exited 0 (macOS's `/bin/sh`
+/// is a bash, Apple's 3.2; 10 of 40 runs at Cut18, platform checks run
+/// 46047970164). The `cat` can still lose the `INT` on macOS where a group
+/// signal reaches it first: XNU signals a group child first, the `cat`
+/// dies and is reaped, and bash 3.2 drops a trapped `INT` that comes
+/// after that reap (forced, the `cat` signalled first lost 74 of 100 in
+/// psig-macos-int's run 50433353285, 221 of 300 in 50432472359, and 153 of
+/// 200 in 50437837288, as 83 and 70 of 100).
+/// `fix/sami-checks-gvisor-late-int`'s parent-first group signal covers that;
+/// this member covers the poll. And the poll forked a new `sleep` each 10 ms,
+/// so the processes below the shell changed while [`Run::when_blocked`]'s two
+/// looks read them, and a look slower than one poll natively found a new set
+/// each time until its bound ran out (`wait_blocked`'s two-look rule; the
+/// `fix/sami-checks-psig-int` member's 2e0e061c note). A `cat` blocked on the
+/// FIFO forks nothing. The rule is `INT`'s alone: a `TERM` or `HUP` that the
+/// command's shell does not trap ends it wherever it is.
+const SENT: &str = "/bin/cat \"$F.fifo\" >/dev/null";
 
-/// A command that must die of the signal: it reads the FIFO
-/// [`Run::go_signalled`] holds open until the signal is sent, so it
-/// blocks at once, forks nothing, and can end by nothing but the signal
-/// (an untrapped `INT` at its default kills it, wherever the signal finds
-/// it: the `/bin/sh` before its `exec`, or this program after it). No
-/// poll, so no child of its own whose end its shell could read as the
-/// signal's answer ([`SENT`]), and no time bound to outlast the run.
-const BLOCKS: &str = "/bin/cat \"$F.fifo\"";
+/// A command that reaches [`SENT`] only once the run has sent its signal
+/// goes on at once: the run has put a regular file in the FIFO's place
+/// before it dropped its end, so a late `/bin/cat` of `$F.fifo` reads its
+/// end where one of the FIFO itself would block in its open for ever, with
+/// no writer left (the INT test's busy row hung so under gVisor, Job
+/// builds/infra-psigint-r14-gvisor-root-f2zg8). The shell ignores `INT`,
+/// makes `$F`, waits for `$F.sent` and then runs `SENT` in place of a
+/// `/bin/sh` under a 5 s alarm (Perl's, which an `exec` keeps, so a blocked
+/// `cat` dies of it).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_command_that_reaches_sent_after_the_send_goes_on() {
+	let script = format!(
+		"trap '' INT; : > \"$F\"; until [ -e \"$F.sent\" ]; do /bin/sleep 0.01; done; /bin/sleep \
+		 0.05; /usr/bin/perl -e 'alarm 5; exec @ARGV' /bin/sh -c 'exec {SENT}'; echo sent=$?"
+	);
+	let dir = tempfile::tempdir().expect("a directory for the start file");
+	let started = dir.path().join("started");
+	let out = Run::script("/bin/sh", "sh", &script)
+		.env("F", &started)
+		.go_signalled(&started, libc::SIGINT, false);
+	assert_eq!(
+		(String::from_utf8_lossy(&out.stdout).into_owned(), out.end()),
+		("sent=0\n".to_owned(), Some(Exit(0))),
+		"a SENT after the send did not end with its FIFO: {out:?}"
+	);
+}
+
+/// A command that must die of the signal, which makes `mark` (a shell word,
+/// such as `"$F"`) once it is ready: it blocks `INT` (Perl's
+/// `sigprocmask`), opens the FIFO the run holds open (`$F.fifo`, which
+/// opens at once while the run holds it), reads its own mask back and
+/// writes into `mark` whether it has `INT` (`masked`), and only then
+/// publishes `mark` whole (a rename), so a run that waits for `mark`
+/// signals a command whose mask is set, and the mark says what the mask
+/// was when it was published. It polls for `$F.sent`, which
+/// [`Run::go_signalled`] makes once its one signal has been sent, writes
+/// whether `INT` is pending then into `mark` with `.pending` added
+/// (`sigpending`), then unblocks `INT`, so a pending `INT`, at its
+/// default, ends it there: natively 0 to 10 ms after the send (its poll's
+/// period), not at the send. Where no `INT` is pending (ignored, or sent
+/// to the shell alone) it reads the FIFO it opened to its end, which comes
+/// once the run drops its end after the send, and ends with status 0. It
+/// forks nothing (it polls by `select`), so no child of its own whose end
+/// its shell could read as the signal's answer ([`SENT`]), and no time
+/// bound to outlast the run.
+///
+/// So the command dies of the run's signal only once the signal has been
+/// sent to every process of the run, its shell among them. gVisor sends a
+/// group signal one member at a time with no lock across its loop
+/// (`pkg/sentry/syscalls/linux/sys_signal.go:126-144`, `Kill`,
+/// release-20261116.0, where Linux holds `tasklist_lock` across
+/// `__kill_pgrp_info`), so a
+/// command killed at the send can die, and be reaped, before its shell has
+/// its own copy: with `cat` alone (`/bin/cat "$F.fifo"`) the real bash
+/// 5.2.21 under gVisor printed `moresub` for `sub` in `( trap 'echo sub'
+/// EXIT; … ; echo more ); echo after`, once in about 1,250 runs (Job
+/// `infra-psigint-r5-gvisor-rf2zk`, as uid 1000): its subshell acted on its
+/// `INT` only after it had reaped `cat` and left its wait (an `INT` before
+/// its `wait_for` is acted on at `CHECK_TERMSIG` and prints `sub`, never
+/// `more`: bash's trap.c:800-801, sig.c:546, jobs.c:3795). The same row
+/// printed `moresub` 20 of 20 times with `cat` signalled first, and `sub`,
+/// dead of `INT`, 100 of 100 with it signalled first but holding `INT` as
+/// here (gVisor Job `infra-psigint-wait-review-7xsqj`).
+fn blocks(mark: &str) -> String {
+	format!(
+		"/usr/bin/perl -MPOSIX -e \"sigprocmask(SIG_BLOCK, POSIX::SigSet->new(SIGINT)); open(my \
+		 \\$f, q(<), \\$ARGV[2]) or die; my \\$s = POSIX::SigSet->new; sigprocmask(SIG_BLOCK, \
+		 POSIX::SigSet->new, \\$s); open(my \\$m, q(>), qq(\\$ARGV[0].tmp)) or die; print {{\\$m}} \
+		 (\\$s->ismember(SIGINT) ? qq(masked\\n) : qq(unmasked\\n)); close(\\$m); \
+		 rename(qq(\\$ARGV[0].tmp), \\$ARGV[0]) or die; select(undef, undef, undef, 0.01) until -e \
+		 \\$ARGV[1]; sigpending(\\$s); open(my \\$p, q(>), qq(\\$ARGV[0].pending)) or die; print \
+		 {{\\$p}} (\\$s->ismember(SIGINT) ? qq(pending\\n) : qq(none\\n)); close(\\$p); \
+		 sigprocmask(SIG_UNBLOCK, POSIX::SigSet->new(SIGINT)); 1 while <\\$f>\" {mark} \"$F.sent\" \
+		 \"$F.fifo\""
+	)
+}
+
+/// The command [`blocks`] makes holds `INT` from the moment it makes its
+/// mark: the mark it publishes says its mask had `INT` then (`masked`, the
+/// command's own reading of its mask, so it is true whatever the timing),
+/// an `INT` sent once the mark exists is pending in the command when
+/// `$F.sent` appears (its own `sigpending`, which a command that died of
+/// that `INT` at once never writes), and it dies of that `INT` once
+/// `$F.sent` exists. So a run that waits for `$F` signals a command whose
+/// mask is set. On Linux and macOS alike: the command reads its own mask,
+/// which no other process can read on macOS.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_command_that_must_die_holds_int_from_its_mark_on() {
+	let dir = tempfile::tempdir().expect("a directory for the files");
+	let started = dir.path().join("started");
+	let fifo = started.with_extension("fifo");
+	let held = held_fifo(&fifo);
+	let mut command = std::process::Command::new("/bin/sh")
+		.args(["-c", &format!("exec {}", blocks("\"$F\""))])
+		.env("F", &started)
+		.spawn()
+		.expect("start the command");
+	let pid = libc::pid_t::try_from(command.id()).expect("a pid");
+	let deadline = Instant::now() + TIMEOUT;
+	while !started.exists() {
+		assert!(Instant::now() < deadline, "the command never made its mark");
+		std::thread::yield_now();
+	}
+	let mark = fs::read_to_string(&started).expect("read the mark");
+	// SAFETY: kill takes integer ids; the child is not reaped yet.
+	assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0, "signal the command");
+	fs::File::create(started.with_extension("sent")).expect("mark the signal sent");
+	drop(held);
+	let status = command.wait().expect("reap the command");
+	let pending = fs::read_to_string(started.with_extension("pending")).unwrap_or_default();
+	assert_eq!(mark, "masked\n", "the command published its mark before its mask had INT");
+	assert_eq!(
+		pending, "pending\n",
+		"the INT sent once the mark existed was not pending in the command when $F.sent appeared"
+	);
+	assert_eq!(status.signal(), Some(libc::SIGINT), "the command ended by {status:?}");
+}
 
 /// A signal case: `shell` runs `script` with `-c` and gets `sig` from
 /// outside (`group`: sent to its process group, else to the shell alone)
@@ -5055,22 +6248,1536 @@ fn sent(
 	run.go_signalled(&started, sig, group)
 }
 
+/// A signalled run leaves no process of its own running once it has
+/// returned ([`Run::go_signalled`]): the command the shell starts in the
+/// background outlives the shell, its output goes elsewhere, and nothing
+/// waits for it, so it would wait for `$F.sent` after the run's directory
+/// is gone, or sleep on, as the real bash's `& wait` rows of
+/// [`bash_acts_on_int_only_once_its_foreground_command_died_of_it`] left
+/// theirs, thousands of them over repeated runs. The shell is `/bin/sh`,
+/// which leaves its background command running as bash does (obash ends
+/// its own with itself). The command writes its pid to `$F.pid` first; a
+/// process ended by then is gone, or a zombie its new parent has yet to
+/// reap ([`pty_support::live`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_signalled_run_leaves_none_of_its_processes_running() {
+	let script = format!(
+		"trap 'echo t' INT; /bin/sh -c 'echo $$ > \"$F.pid\"; : > \"$F\"; {SENT}; exec /bin/sleep \
+		 30' >/dev/null 2>&1 & wait; echo w=$?"
+	);
+	let dir = tempfile::tempdir().expect("a directory for the start file");
+	let started = dir.path().join("started");
+	let out = Run::script("/bin/sh", "sh", &script)
+		.env("F", &started)
+		.when_blocked()
+		.go_signalled(&started, libc::SIGINT, false);
+	let pid: libc::pid_t = fs::read_to_string(started.with_extension("pid"))
+		.expect("the command's pid")
+		.trim()
+		.parse()
+		.expect("a pid");
+	let deadline = Instant::now() + TIMEOUT;
+	while pty_support::live(pid) {
+		assert!(
+			Instant::now() < deadline,
+			"process {pid} of the run still ran {TIMEOUT:?} after the run returned: {out:?}"
+		);
+		std::thread::sleep(Duration::from_millis(5));
+	}
+}
+
+/// A FIFO at `path`, held open for reading and writing: a process that
+/// reads it blocks until the returned file is dropped, then reads its end
+/// and ends, with no signal sent to it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn held_fifo(path: &Path) -> fs::File {
+	let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a path");
+	// SAFETY: a NUL-ended path.
+	assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo {}", path.display());
+	fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.open(path)
+		.expect("hold the FIFO open")
+}
+
+/// A run's cleanup ends every process of the run's session, whatever its
+/// environment holds ([`Run::go_signalled_ending`]): the shell's background
+/// `env -i /bin/sh` (its own environment empty) and the `env -i /bin/sh`
+/// it starts, both reading the held FIFO (the second through fd 3: a
+/// background command's standard input is `/dev/null` before its own
+/// redirections), each writing its pid, which the test reads only to see
+/// it gone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_run_ends_each_process_of_its_session_whatever_its_environment() {
+	let dir = tempfile::tempdir().expect("a directory for the start file");
+	let started = dir.path().join("started");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (out, ended) = Run::script(
+		"/bin/sh",
+		"sh",
+		"trap 'exit 0' INT; env -i /bin/sh -c 'echo $$ > \"$1.1\"; exec 3<&0; /usr/bin/env -i \
+		 /bin/sh -c \"echo \\$\\$ > \\\"$1.2\\\"; read y\" <&3 3<&- & read x' sh \"$F\" <\"$H\" \
+		 >/dev/null 2>&1 & until [ -e \"$F.2\" ]; do /bin/sleep 0.01; done; : > \"$F\"; wait",
+	)
+	.env("F", &started)
+	.env("H", &hold)
+	.when_blocked()
+	.go_signalled_ending(&started, libc::SIGINT, false);
+	let pids: Vec<libc::pid_t> = ["1", "2"]
+		.iter()
+		.map(|n| {
+			fs::read_to_string(started.with_extension(n))
+				.expect("a pid")
+				.trim()
+				.parse()
+				.expect("a pid")
+		})
+		.collect();
+	let alive: Vec<_> = pids.iter().filter(|&&pid| pty_support::live(pid)).collect();
+	drop(held);
+	assert!(ended.is_ok(), "the run's cleanup failed: {ended:?}; the run gave {out:?}");
+	assert!(alive.is_empty(), "processes of the run still ran after its cleanup: {alive:?}");
+}
+
+/// A run's cleanup ends no process outside the run's session, also ones
+/// that hold the run's `F=` entry: a `/bin/sh` the test starts beside the
+/// run's shell (a sibling of it, a child of the test) and a `/bin/cat` the
+/// test starts through a `/bin/sh` that ends at once (an orphan, as a
+/// process the run left would be), both reading the held FIFO, are still
+/// there once the run has returned, and end when the test drops the FIFO
+/// ([`Run::go_signalled_ending`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_run_ends_no_process_outside_its_session_even_one_holding_its_entry() {
+	let dir = tempfile::tempdir().expect("a directory for the start file");
+	let started = dir.path().join("started");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let mut sibling = std::process::Command::new("/bin/sh")
+		.args(["-c", "read x <\"$H\"; :"])
+		.env("F", &started)
+		.env("H", &hold)
+		.spawn()
+		.expect("start the sibling");
+	let sibling_pid = libc::pid_t::try_from(sibling.id()).expect("a pid");
+	let orphan = std::process::Command::new("/bin/sh")
+		.args(["-c", "/bin/cat \"$H\" >/dev/null 2>&1 & echo $!"])
+		.env("F", &started)
+		.env("H", &hold)
+		.output()
+		.expect("start the orphan");
+	let orphan: libc::pid_t = String::from_utf8_lossy(&orphan.stdout)
+		.trim()
+		.parse()
+		.expect("the orphan's pid");
+	let (out, ended) = Run::script("/bin/sh", "sh", "trap 'exit 0' INT; : > \"$F\"; read x <\"$H\"")
+		.env("F", &started)
+		.env("H", &hold)
+		.when_blocked()
+		.go_signalled_ending(&started, libc::SIGINT, false);
+	let lives = (pty_support::live(sibling_pid), pty_support::live(orphan));
+	drop(held);
+	let sibling_end = sibling.wait().expect("reap the sibling");
+	assert!(ended.is_ok(), "the run's cleanup failed: {ended:?}; the run gave {out:?}");
+	assert_eq!(
+		lives,
+		(true, true),
+		"the run's cleanup ended the sibling {sibling_pid} or the orphan {orphan} (alive?), outside \
+		 the run, holding its entry; the sibling's end: {sibling_end:?}"
+	);
+	assert!(sibling_end.success(), "the sibling ended by {sibling_end:?}");
+}
+
+/// A `/bin/cat` reading `hold`, in a session of its own, with its pid and
+/// start time.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cat_leading_a_session(hold: &Path) -> (std::process::Child, pty_support::Id) {
+	use std::os::unix::process::CommandExt as _;
+	let mut cat = std::process::Command::new("/bin/cat");
+	cat.arg(hold).stdout(std::process::Stdio::null());
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		cat.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let cat = cat.spawn().expect("start cat");
+	let pid = libc::pid_t::try_from(cat.id()).expect("a pid");
+	let id = pty_support::process_id(pid).expect("cat's start time");
+	(cat, id)
+}
+
+/// A signal the cleanup fails to send fails it, naming the process and the
+/// failure, rather than reading as a clean end: a `/bin/cat` leading a
+/// session of its own, reading the held FIFO, whose every signal fails
+/// (`EPERM`, an [`pty_support::Os`] the test gives), is named and still
+/// runs; a cleanup that sends the signal ends it
+/// ([`pty_support::end_session_with`]). The first look runs whole whatever
+/// its deadline, so a short one still names the process. The `cat`, kept
+/// stopped by the looks' group stops, is resumed through its pin by the
+/// system's resume ([`pty_support::Os::resume`], which this `Os` leaves as
+/// it is), so the failure names no failed resume.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_failed_signal_fails_the_cleanup_naming_it() {
+	struct Refusing;
+	impl pty_support::Os for Refusing {
+		fn kill(&mut self, _: i32, _: &pty_support::Pin) -> std::io::Result<()> {
+			Err(std::io::Error::from_raw_os_error(libc::EPERM))
+		}
+	}
+	let refusal = std::io::Error::from_raw_os_error(libc::EPERM).to_string();
+	let (failure, leader) = cleanup_of_a_cat(&mut Refusing);
+	assert!(
+		failure.contains(&leader.0.to_string()) && failure.contains(&refusal),
+		"the cleanup's failure names not process {} and its refusal: {failure}",
+		leader.0
+	);
+	assert!(
+		!failure.contains("resume failed"),
+		"the system's resume of process {} through its pin failed: {failure}",
+		leader.0
+	);
+}
+
+/// A cleanup that cannot list the processes fails, naming the failure,
+/// rather than reading as a clean end: with the list failing (`EMFILE`, an
+/// [`pty_support::Os`] the test gives) a `/bin/cat` leading a session of
+/// its own runs on and the cleanup names the error; a cleanup that lists
+/// ends it ([`pty_support::end_session_with`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cleanup_that_cannot_list_the_processes_fails() {
+	struct Blind;
+	impl pty_support::Os for Blind {
+		fn list(&mut self) -> std::io::Result<Vec<i32>> {
+			Err(std::io::Error::from_raw_os_error(libc::EMFILE))
+		}
+	}
+	let error = std::io::Error::from_raw_os_error(libc::EMFILE).to_string();
+	let (failure, _) = cleanup_of_a_cat(&mut Blind);
+	assert!(failure.contains(&error), "the cleanup's failure names not the list's error: {failure}");
+}
+
+/// A session that cannot be read when the cleanup asks it again, with the
+/// process pinned, leaves the process unaccounted for: no clean end. The
+/// session of a `/bin/cat` leading a session of its own reads `EIO` when
+/// it is asked right after the `cat`'s state was read, which is the ask
+/// again (an [`pty_support::Os`] the test gives); the cleanup names the
+/// error, and the `cat` runs on until a cleanup that reads it ends it
+/// ([`pty_support::end_session_with`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cleanup_that_cannot_ask_a_session_again_fails() {
+	struct AskedAgain {
+		/// The process whose state was read last, until a session is asked.
+		read: Option<i32>,
+	}
+	impl pty_support::Os for AskedAgain {
+		fn session(&mut self, pid: i32) -> std::io::Result<Option<i32>> {
+			if self.read.take() == Some(pid) {
+				return Err(std::io::Error::from_raw_os_error(libc::EIO));
+			}
+			pty_support::Os::session(&mut pty_support::Kernel, pid)
+		}
+
+		fn facts(&mut self, pid: i32) -> std::io::Result<pty_support::Facts> {
+			self.read = Some(pid);
+			pty_support::Os::facts(&mut pty_support::Kernel, pid)
+		}
+	}
+	let error = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+	let (failure, _) = cleanup_of_a_cat(&mut AskedAgain { read: None });
+	assert!(
+		failure.contains("asked again") && failure.contains(&error),
+		"the cleanup's failure names not the session asked again: {failure}"
+	);
+}
+
+/// A signal that finds no process (`ESRCH`) ends the cleanup's account of
+/// a process only once a read after it finds it gone: one still running
+/// with its start time stays in it (on macOS a pin from before an `exec`
+/// finds no process). With every signal finding no process (an
+/// [`pty_support::Os`] the test gives), a `/bin/cat` leading a session of
+/// its own is named at the deadline and runs on until a cleanup that
+/// signals it ends it ([`pty_support::end_session_with`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_signal_that_finds_no_process_ends_no_account_of_one_running() {
+	struct Missing;
+	impl pty_support::Os for Missing {
+		fn kill(&mut self, _: i32, _: &pty_support::Pin) -> std::io::Result<()> {
+			Err(std::io::Error::from_raw_os_error(libc::ESRCH))
+		}
+	}
+	let (failure, leader) = cleanup_of_a_cat(&mut Missing);
+	assert!(
+		failure.contains(&leader.0.to_string()) && failure.contains("found no process, yet it runs"),
+		"the cleanup's failure names not process {} its signal missed: {failure}",
+		leader.0
+	);
+}
+
+/// A process whose signal found no process, and whose state cannot be
+/// read after it, is unaccounted for: no clean end. Every signal finds no
+/// process and the read after it fails (`EIO`, an [`pty_support::Os`] the
+/// test gives); the cleanup names that read, and a `/bin/cat` leading a
+/// session of its own runs on until a cleanup that signals it ends it
+/// ([`pty_support::end_session_with`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cleanup_that_cannot_read_a_process_its_signal_missed_fails() {
+	struct MissedUnread {
+		missed: bool,
+	}
+	impl pty_support::Os for MissedUnread {
+		fn kill(&mut self, _: i32, _: &pty_support::Pin) -> std::io::Result<()> {
+			self.missed = true;
+			Err(std::io::Error::from_raw_os_error(libc::ESRCH))
+		}
+
+		fn facts(&mut self, pid: i32) -> std::io::Result<pty_support::Facts> {
+			if std::mem::take(&mut self.missed) {
+				return Err(std::io::Error::from_raw_os_error(libc::EIO));
+			}
+			pty_support::Os::facts(&mut pty_support::Kernel, pid)
+		}
+	}
+	let error = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+	let (failure, _) = cleanup_of_a_cat(&mut MissedUnread { missed: false });
+	assert!(
+		failure.contains("once its signal found no process") && failure.contains(&error),
+		"the cleanup's failure names not the read after the missed signal: {failure}"
+	);
+}
+
+/// The cleanup, asking `os`, of the session of a `/bin/cat` leading it and
+/// reading a held FIFO, with a 300 ms deadline: its failure, which a test
+/// requires, and the `cat`'s identity. The `cat` must still run after it,
+/// resumed from the stops of that cleanup, and a cleanup asking the system
+/// within [`TIMEOUT`] must then end it with `SIGKILL`
+/// ([`cleanup_of_a_cat_then`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cleanup_of_a_cat(os: &mut dyn pty_support::Os) -> (String, pty_support::Id) {
+	let (failure, leader, ended) = cleanup_of_a_cat_then(os, &mut pty_support::Kernel, TIMEOUT);
+	assert!(ended.is_ok(), "the cleanup asking the system failed: {ended:?}");
+	(failure, leader)
+}
+
+/// [`cleanup_of_a_cat`], its second cleanup asking `then` (a test makes
+/// that one fail) with the deadline `within`, whose end it returns. Where
+/// that cleanup fails, the helper kills its own `cat` (an unreaped child)
+/// before it waits for it, so the failure cannot hang the test; the `cat`
+/// then must have died of that `SIGKILL` all the same. The first cleanup
+/// must leave the `cat` running, not stopped: it stops the leader's group
+/// in each look, and resumes it before it returns
+/// ([`pty_support::end_session_with`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cleanup_of_a_cat_then(
+	os: &mut dyn pty_support::Os,
+	then: &mut dyn pty_support::Os,
+	within: Duration,
+) -> (String, pty_support::Id, Result<(), String>) {
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (mut cat, leader) = cat_leading_a_session(&hold);
+	let first =
+		pty_support::end_session_with(leader, Instant::now() + Duration::from_millis(300), os);
+	let lived = pty_support::live(leader.0);
+	let resumed = !pty_support::stopped(leader.0);
+	let ended = pty_support::end_session_with(leader, Instant::now() + within, then);
+	if ended.is_err() {
+		let _ = cat.kill();
+	}
+	let status = cat.wait().expect("reap cat");
+	drop(held);
+	let failure = first.expect_err("the cleanup ended clean");
+	assert!(lived, "process {} ended though no signal reached it: {failure}", leader.0);
+	assert!(resumed, "the failed cleanup left process {} stopped: {failure}", leader.0);
+	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
+	(failure, leader, ended)
+}
+
+/// A cat test whose second cleanup fails reports that failure and ends: it
+/// kills its own `cat` before it waits for it, so the `cat`, reading a
+/// FIFO the test holds open, cannot hold the test until its timeout. Both
+/// cleanups here cannot list the processes (an [`pty_support::Os`] the
+/// test gives); the second has 2 s.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cat_test_whose_second_cleanup_fails_ends() {
+	struct Blind;
+	impl pty_support::Os for Blind {
+		fn list(&mut self) -> std::io::Result<Vec<i32>> {
+			Err(std::io::Error::from_raw_os_error(libc::EMFILE))
+		}
+	}
+	let error = std::io::Error::from_raw_os_error(libc::EMFILE).to_string();
+	let (_, _, ended) = cleanup_of_a_cat_then(&mut Blind, &mut Blind, Duration::from_secs(2));
+	let failure = ended.expect_err("a second cleanup that could not list ended clean");
+	assert!(
+		failure.contains(&error),
+		"the second cleanup's failure names not its list's error: {failure}"
+	);
+}
+
+/// A resume that fails fails the cleanup, naming it: each signal to a
+/// `/bin/cat` leading a session of its own is refused (`EPERM`), so its
+/// pin is kept, and its resume through that pin fails (`EIO`, an
+/// [`pty_support::Os`] the test gives); the cleanup names both. The
+/// resume of the leader's group (the system's) still reaches the `cat`, so
+/// it runs on until a cleanup asking the system ends it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_resume_that_fails_fails_the_cleanup_naming_it() {
+	struct Stuck;
+	impl pty_support::Os for Stuck {
+		fn kill(&mut self, _: i32, _: &pty_support::Pin) -> std::io::Result<()> {
+			Err(std::io::Error::from_raw_os_error(libc::EPERM))
+		}
+
+		fn resume(&mut self, _: i32, _: &pty_support::Pin) -> std::io::Result<()> {
+			Err(std::io::Error::from_raw_os_error(libc::EIO))
+		}
+	}
+	let error = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+	let (failure, leader) = cleanup_of_a_cat(&mut Stuck);
+	assert!(
+		failure.contains("its resume failed")
+			&& failure.contains(&format!("SIGCONT to {}", leader.0))
+			&& failure.contains(&error),
+		"the cleanup's failure names not the failed resume of {}: {failure}",
+		leader.0
+	);
+}
+
+/// A cleanup that found its session empty still fails if the resume of the
+/// leader's group fails: the session holds only its ended, unreaped
+/// leader, and `SIGCONT` to its group fails (`EIO`, an [`pty_support::Os`]
+/// the test gives), so the cleanup names that and ends with an error.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_resume_that_fails_fails_a_cleanup_that_found_nothing() {
+	use std::os::unix::process::CommandExt as _;
+	struct NoCont;
+	impl pty_support::Os for NoCont {
+		fn signal_group(&mut self, pgid: i32, sig: libc::c_int) -> std::io::Result<()> {
+			if sig == libc::SIGCONT {
+				return Err(std::io::Error::from_raw_os_error(libc::EIO));
+			}
+			pty_support::Os::signal_group(&mut pty_support::Kernel, pgid, sig)
+		}
+	}
+	let mut shell = std::process::Command::new("/bin/sh");
+	shell.args(["-c", "exit 0"]);
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		shell.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let mut shell = shell.spawn().expect("start the shell");
+	let pid = libc::pid_t::try_from(shell.id()).expect("a pid");
+	let leader = pty_support::process_id(pid).expect("the shell's start time");
+	let deadline = Instant::now() + TIMEOUT;
+	while pty_support::live(pid) {
+		assert!(Instant::now() < deadline, "the shell never ended");
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let ended = pty_support::end_session_with(leader, Instant::now() + TIMEOUT, &mut NoCont);
+	shell.wait().expect("reap the shell");
+	let error = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+	let failure = ended.expect_err("a cleanup whose resume failed ended clean");
+	assert!(
+		failure.contains("no process left, but its resume failed") && failure.contains(&error),
+		"the cleanup's failure names not the failed resume of the group: {failure}"
+	);
+}
+
+/// A pin that fails (here `ENOSYS`, as `pidfd_open` on a kernel before
+/// 5.3, from an [`pty_support::Os`] the test gives) fails the cleanup,
+/// naming it, and signals nothing: a `/bin/cat` leading a session of its
+/// own runs on until a cleanup that pins it ends it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cleanup_that_cannot_pin_a_process_fails() {
+	struct Unpinned;
+	impl pty_support::Os for Unpinned {
+		fn pin(&mut self, _: i32) -> std::io::Result<Option<pty_support::Pin>> {
+			Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
+		}
+	}
+	let error = std::io::Error::from_raw_os_error(libc::ENOSYS).to_string();
+	let (failure, _) = cleanup_of_a_cat(&mut Unpinned);
+	assert!(
+		failure.contains("its pin") && failure.contains(&error),
+		"the cleanup's failure names not the pin's error: {failure}"
+	);
+}
+
+/// A signal that finds no process (`ESRCH`) while another process of the
+/// session has the pid keeps the pid in the cleanup's account: the old
+/// identity is gone, but a member has its pid. Every signal finds no
+/// process, and the read after it gives another live process (the `cat`'s
+/// own facts with a start time one past its own, so certainly another),
+/// whose session, asked of the `cat`'s pid, is the `cat`'s (an
+/// [`pty_support::Os`] the test gives); the cleanup names the pid at the
+/// deadline, and a `/bin/cat` leading a session of its own runs on until a
+/// cleanup that signals it ends it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_member_that_took_a_missed_pid_stays_in_the_account() {
+	struct Replaced {
+		missed: bool,
+	}
+	impl pty_support::Os for Replaced {
+		fn kill(&mut self, _: i32, _: &pty_support::Pin) -> std::io::Result<()> {
+			self.missed = true;
+			Err(std::io::Error::from_raw_os_error(libc::ESRCH))
+		}
+
+		fn facts(&mut self, pid: i32) -> std::io::Result<pty_support::Facts> {
+			let facts = pty_support::Os::facts(&mut pty_support::Kernel, pid)?;
+			if std::mem::take(&mut self.missed) {
+				return Ok(facts.started_at(facts.start() + 1));
+			}
+			Ok(facts)
+		}
+	}
+	let (failure, leader) = cleanup_of_a_cat(&mut Replaced { missed: false });
+	assert!(
+		failure.contains(&leader.0.to_string())
+			&& failure.contains("another process of the session has its pid"),
+		"the cleanup's failure names not pid {}, which a member took: {failure}",
+		leader.0
+	);
+}
+
+/// A process that its signal found no process for (`ESRCH`), and that
+/// still runs with its start time, is kept only while it is of the
+/// session: one that left it (on macOS, a member that ran `setsid` then a
+/// new program, after the look's last session read) is not the run's.
+/// Every signal finds no process, and the session read right after it
+/// reads the `cat`'s session as another (an [`pty_support::Os`] the test
+/// gives): each look leaves the `cat` out, the cleanup ends clean, and a
+/// cleanup asking the system then ends the `cat`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_missed_process_that_left_the_session_leaves_the_account() {
+	struct Left {
+		missed: bool,
+	}
+	impl pty_support::Os for Left {
+		fn kill(&mut self, _: i32, _: &pty_support::Pin) -> std::io::Result<()> {
+			self.missed = true;
+			Err(std::io::Error::from_raw_os_error(libc::ESRCH))
+		}
+
+		fn session(&mut self, pid: i32) -> std::io::Result<Option<i32>> {
+			let session = pty_support::Os::session(&mut pty_support::Kernel, pid)?;
+			Ok(if std::mem::take(&mut self.missed) {
+				session.map(|s| -s)
+			} else {
+				session
+			})
+		}
+	}
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (mut cat, leader) = cat_leading_a_session(&hold);
+	let first = pty_support::end_session_with(
+		leader,
+		Instant::now() + Duration::from_millis(300),
+		&mut Left { missed: false },
+	);
+	let lived = pty_support::live(leader.0);
+	let ended = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	if ended.is_err() {
+		let _ = cat.kill();
+	}
+	let status = cat.wait().expect("reap cat");
+	drop(held);
+	assert!(first.is_ok(), "a process that left the session stayed in the account: {first:?}");
+	assert!(lived, "process {} ended though no signal reached it", leader.0);
+	assert!(ended.is_ok(), "the cleanup asking the system failed: {ended:?}");
+	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
+}
+
+/// A kill through a stale pin reaches no process: a pid version one past a
+/// live `/bin/cat`'s own makes XNU find no process (`ESRCH`), and the `cat`
+/// runs on until a cleanup that pins it again ends it
+/// ([`pty_support::kill_pinned`]).
+#[cfg(target_os = "macos")]
+#[test]
+fn a_kill_through_a_stale_pin_reaches_no_process() {
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (mut cat, leader) = cat_leading_a_session(&hold);
+	let pin = pty_support::Os::pin(&mut pty_support::Kernel, leader.0);
+	let stale = match &pin {
+		Ok(Some(pty_support::Pin::Version(version))) => Some(pty_support::kill_pinned(
+			&pty_support::Pin::Version(version.wrapping_add(1)),
+			leader.0,
+		)),
+		_ => None,
+	};
+	let lived = pty_support::live(leader.0);
+	let ended = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	if ended.is_err() {
+		let _ = cat.kill();
+	}
+	let status = cat.wait().expect("reap cat");
+	drop(held);
+	let stale =
+		stale.unwrap_or_else(|| panic!("no pin of the cat: {:?}", pin.as_ref().map(Option::is_some)));
+	assert_eq!(
+		stale.as_ref().err().and_then(std::io::Error::raw_os_error),
+		Some(libc::ESRCH),
+		"the kill through a stale pin gave {stale:?}"
+	);
+	assert!(lived, "the cat died of a kill through a stale pin");
+	assert!(ended.is_ok(), "the cleanup asking the system failed: {ended:?}");
+	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
+}
+
+/// What `proc_listallpids` returns is a count only above 0: libproc turns
+/// a failed system call into 0 (`libproc.c:45-73`), and a real list holds
+/// the caller at least, so 0 and a negative count are both errors
+/// ([`pty_support::listallpids_answer`], which macOS's list reads every
+/// answer through).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_process_list_of_none_is_a_failure() {
+	assert_eq!(pty_support::listallpids_answer(3).ok(), Some(3), "a list of 3");
+	for n in [0, -1] {
+		assert!(
+			pty_support::listallpids_answer(n).is_err(),
+			"proc_listallpids's answer {n} read as a list"
+		);
+	}
+}
+
+/// A chain of members that each start the next and end, one handoff once
+/// each of the first `handoffs` lists of a cleanup is taken, the last
+/// member starting a `/bin/cat` that reads a held FIFO
+/// ([`pty_support::end_session_with`]): the cleanup's end, those of the
+/// chain's processes still alive after it, and the `cat`'s pid where it
+/// was started.
+///
+/// A `/bin/sh` leading a session of its own starts member 1 (in a process
+/// group of its own where `own_group`, through Perl's `setpgrp`) and ends;
+/// the test waits until it has ended (it stays unreaped) and member 1 has
+/// written its pid. Member `k` writes its pid to `$D/m<k>` and waits on
+/// the FIFO `$D/g<k>`. An [`pty_support::Os`] the test gives lets member
+/// `k` go once list `k` is taken, and returns that list only once member
+/// `k` has ended and its successor has written its pid (or the `cat` its
+/// pid), or once member `k` is stopped, so it can start no successor: the
+/// list then lacks the successor, whenever the handoff came.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cleanup_of_a_chain(
+	handoffs: usize,
+	own_group: bool,
+) -> (Result<(), String>, Vec<libc::pid_t>, Option<libc::pid_t>) {
+	use std::{io::Write as _, os::unix::process::CommandExt as _};
+	struct Chain {
+		dir:      std::path::PathBuf,
+		gates:    Vec<fs::File>,
+		handoffs: usize,
+		done:     usize,
+	}
+	fn pid_in(path: &Path) -> Option<libc::pid_t> {
+		fs::read_to_string(path)
+			.ok()
+			.and_then(|p| p.trim().parse().ok())
+	}
+	impl pty_support::Os for Chain {
+		fn list(&mut self) -> std::io::Result<Vec<i32>> {
+			let pids = pty_support::Os::list(&mut pty_support::Kernel)?;
+			if self.done < self.handoffs {
+				self.done += 1;
+				let k = self.done;
+				if let Some(member) = pid_in(&self.dir.join(format!("m{k}"))) {
+					self.gates[k - 1]
+						.write_all(b"go\n")
+						.expect("let the member go");
+					let next = if k == self.handoffs {
+						self.dir.join("child")
+					} else {
+						self.dir.join(format!("m{}", k + 1))
+					};
+					let deadline = Instant::now() + TIMEOUT;
+					while !pty_support::stopped(member)
+						&& (pty_support::live(member) || pid_in(&next).is_none())
+					{
+						assert!(Instant::now() < deadline, "member {k} neither handed off nor stopped");
+						std::thread::sleep(Duration::from_millis(5));
+					}
+				}
+			}
+			Ok(pids)
+		}
+	}
+	let dir = tempfile::tempdir().expect("a directory for the files");
+	let d = dir.path();
+	let held = held_fifo(&d.join("hold"));
+	let gates: Vec<fs::File> = (1..=handoffs)
+		.map(|k| held_fifo(&d.join(format!("g{k}"))))
+		.collect();
+	for k in 1..=handoffs {
+		let next = if k == handoffs {
+			"/bin/cat \"$D/hold\" >/dev/null 2>&1 & echo $! >\"$D/child\"".to_owned()
+		} else {
+			format!("/bin/sh \"$D/s{}.sh\" & exit 0", k + 1)
+		};
+		fs::write(
+			d.join(format!("s{k}.sh")),
+			format!("echo $$ >\"$D/m{k}\"; read x <\"$D/g{k}\"; {next}\n"),
+		)
+		.expect("write a member's script");
+	}
+	let first = if own_group {
+		"/usr/bin/perl -e 'setpgrp(0, 0) or die; exec @ARGV' /bin/sh \"$D/s1.sh\" & exit 0"
+	} else {
+		"/bin/sh \"$D/s1.sh\" & exit 0"
+	};
+	let mut shell = std::process::Command::new("/bin/sh");
+	shell.args(["-c", first]).env("D", d);
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		shell.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let mut shell = shell.spawn().expect("start the shell");
+	let pid = libc::pid_t::try_from(shell.id()).expect("a pid");
+	let leader = pty_support::process_id(pid).expect("the shell's start time");
+	let deadline = Instant::now() + TIMEOUT;
+	while pty_support::live(pid) || pid_in(&d.join("m1")).is_none() {
+		assert!(Instant::now() < deadline, "the shell never ended, or member 1 never started");
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let mut os = Chain { dir: d.to_path_buf(), gates, handoffs, done: 0 };
+	let ended = pty_support::end_session_with(leader, Instant::now() + TIMEOUT, &mut os);
+	let alive: Vec<libc::pid_t> = (1..=handoffs)
+		.map(|k| d.join(format!("m{k}")))
+		.chain([d.join("child")])
+		.filter_map(|p| pid_in(&p))
+		.filter(|&p| pty_support::live(p))
+		.collect();
+	if !alive.is_empty() {
+		let _ = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	}
+	let child = pid_in(&d.join("child"));
+	drop(os);
+	shell.wait().expect("reap the shell");
+	drop(held);
+	(ended, alive, child)
+}
+
+/// A chain of members in the leader's process group that hands off once
+/// in each of two looks (both reviewers' probe, round 7) ends with the
+/// run: each look ends by stopping the group, so the member the next look
+/// lets go is stopped, starts no successor, and that look finds it
+/// ([`cleanup_of_a_chain`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_chain_that_hands_off_in_every_look_ends_with_the_run() {
+	let (ended, alive, _) = cleanup_of_a_chain(2, false);
+	assert!(ended.is_ok(), "the cleanup failed: {ended:?}");
+	assert!(alive.is_empty(), "the cleanup ended clean with {alive:?} of the chain still running");
+}
+
+/// A member in a process group of its own, which the group stop does not
+/// reach, that starts a child after a look's list and ends before that look
+/// reads it leaves the child out of that look: the cleanup ends clean only
+/// after two looks in a row found nothing, so the next look finds the
+/// child and ends it ([`cleanup_of_a_chain`]). The child must have been
+/// started: a member the stop reached would start none.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_child_started_after_a_list_is_found_by_the_next_look() {
+	let (ended, alive, child) = cleanup_of_a_chain(1, true);
+	assert!(ended.is_ok(), "the cleanup failed: {ended:?}");
+	assert!(child.is_some(), "the member in a group of its own started no child");
+	assert!(
+		alive.is_empty(),
+		"the cleanup ended clean with {alive:?}, started after its list, running"
+	);
+}
+
+/// A member caught in a fork by a look's stop keeps the next look unclean,
+/// where a stop reaches only a snapshot of the group (XNU, gVisor): the
+/// child it forked runs on unstopped, starts a `/bin/cat` that reads a
+/// held FIFO and ends before the next look reads it, but the member,
+/// stopped and alive, is in that look's list. The cleanup ends clean only
+/// once the `cat`, stopped by a later look's stop, is found and ended
+/// ([`pty_support::end_session_with`]).
+///
+/// A `/bin/sh` leading a session of its own starts `W` and ends (it stays
+/// unreaped). Each process waits on a FIFO the test holds, then: `W`
+/// starts `M` and ends; `M` starts `P` and waits for it; `P` starts the
+/// `cat` and ends. An [`pty_support::Os`] the test gives opens the gates:
+/// `W`'s once the first list is taken (`M` is in no list of that look);
+/// at that look's stop, `M`'s, and then it stops `M` alone, as a stop that
+/// caught `M` in its fork would, `P` left running; and `P`'s once the next
+/// list is taken, returning that list only once `P` has ended and the
+/// `cat` has started. Every later stop is the system's.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_member_caught_in_a_fork_by_the_stop_keeps_the_next_look_unclean() {
+	use std::{io::Write as _, os::unix::process::CommandExt as _};
+	fn pid_in(path: &Path) -> Option<libc::pid_t> {
+		fs::read_to_string(path)
+			.ok()
+			.and_then(|p| p.trim().parse().ok())
+	}
+	fn until(what: &str, done: &mut dyn FnMut() -> bool) {
+		let deadline = Instant::now() + TIMEOUT;
+		while !done() {
+			assert!(Instant::now() < deadline, "{what}");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+	}
+	struct Snapshot {
+		dir:   std::path::PathBuf,
+		gates: Vec<fs::File>,
+		stage: usize,
+	}
+	impl Snapshot {
+		fn open(&mut self, k: usize) {
+			self.gates[k].write_all(b"go\n").expect("open a gate");
+		}
+
+		fn pid(&self, name: &str) -> Option<libc::pid_t> {
+			pid_in(&self.dir.join(name))
+		}
+	}
+	impl pty_support::Os for Snapshot {
+		fn list(&mut self) -> std::io::Result<Vec<i32>> {
+			let pids = pty_support::Os::list(&mut pty_support::Kernel)?;
+			match self.stage {
+				0 => {
+					let w = self.pid("w").expect("W's pid");
+					self.open(0);
+					until("W never started M and ended", &mut || {
+						!pty_support::live(w) && self.pid("m").is_some()
+					});
+					self.stage = 1;
+				},
+				2 => {
+					let p = self.pid("p").expect("P's pid");
+					self.open(2);
+					until("P never started the cat and ended", &mut || {
+						!pty_support::live(p) && self.pid("c").is_some()
+					});
+					self.stage = 3;
+				},
+				_ => {},
+			}
+			Ok(pids)
+		}
+
+		fn signal_group(&mut self, pgid: i32, sig: libc::c_int) -> std::io::Result<()> {
+			if self.stage == 1 && sig == libc::SIGSTOP {
+				let m = self.pid("m").expect("M's pid");
+				self.open(1);
+				until("M never started P", &mut || self.pid("p").is_some());
+				// SAFETY: kill takes integer ids; M is this test's run's.
+				assert_eq!(unsafe { libc::kill(m, libc::SIGSTOP) }, 0, "stop M");
+				until("M never stopped", &mut || pty_support::stopped(m));
+				self.stage = 2;
+				return Ok(());
+			}
+			pty_support::Os::signal_group(&mut pty_support::Kernel, pgid, sig)
+		}
+	}
+	let dir = tempfile::tempdir().expect("a directory for the files");
+	let d = dir.path();
+	let held = held_fifo(&d.join("hold"));
+	let gates: Vec<fs::File> = (0..3)
+		.map(|k| held_fifo(&d.join(format!("g{k}"))))
+		.collect();
+	for (name, gate, next) in [
+		("w", 0, "/bin/sh \"$D/m.sh\" & exit 0"),
+		("m", 1, "/bin/sh \"$D/p.sh\" & wait"),
+		("p", 2, "/bin/cat \"$D/hold\" >/dev/null 2>&1 & echo $! >\"$D/c\"; exit 0"),
+	] {
+		fs::write(
+			d.join(format!("{name}.sh")),
+			format!("echo $$ >\"$D/{name}\"; read x <\"$D/g{gate}\"; {next}\n"),
+		)
+		.expect("write a script");
+	}
+	let mut shell = std::process::Command::new("/bin/sh");
+	shell
+		.args(["-c", "/bin/sh \"$D/w.sh\" & exit 0"])
+		.env("D", d);
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		shell.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let mut shell = shell.spawn().expect("start the shell");
+	let pid = libc::pid_t::try_from(shell.id()).expect("a pid");
+	let leader = pty_support::process_id(pid).expect("the shell's start time");
+	until("the shell never ended, or W never started", &mut || {
+		!pty_support::live(pid) && pid_in(&d.join("w")).is_some()
+	});
+	let mut os = Snapshot { dir: d.to_path_buf(), gates, stage: 0 };
+	let ended = pty_support::end_session_with(leader, Instant::now() + TIMEOUT, &mut os);
+	let stage = os.stage;
+	let made: Vec<(&str, Option<libc::pid_t>)> = ["w", "m", "p", "c"]
+		.into_iter()
+		.map(|n| (n, pid_in(&d.join(n))))
+		.collect();
+	let alive: Vec<(&str, libc::pid_t)> = made
+		.iter()
+		.filter_map(|&(n, p)| p.filter(|&p| pty_support::live(p)).map(|p| (n, p)))
+		.collect();
+	if !alive.is_empty() {
+		let _ = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	}
+	drop(os);
+	shell.wait().expect("reap the shell");
+	drop(held);
+	assert_eq!(stage, 3, "the fixture's gates did not all open: {made:?}");
+	assert!(ended.is_ok(), "the cleanup failed: {ended:?}");
+	assert!(alive.is_empty(), "the cleanup ended clean with {alive:?} still running");
+}
+
+/// The deadline ends no cleanup whose looks find nothing: a look after a
+/// clean one always runs whole, and a clean look past the deadline goes on
+/// to the next look instead of failing. Each list here takes longer than
+/// the whole deadline (an [`pty_support::Os`] the test gives), and the
+/// session holds only its ended, unreaped leader: the cleanup ends clean.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cleanup_whose_looks_find_nothing_outlasts_its_deadline() {
+	use std::os::unix::process::CommandExt as _;
+	struct Slow;
+	impl pty_support::Os for Slow {
+		fn list(&mut self) -> std::io::Result<Vec<i32>> {
+			std::thread::sleep(Duration::from_millis(100));
+			pty_support::Os::list(&mut pty_support::Kernel)
+		}
+	}
+	let mut shell = std::process::Command::new("/bin/sh");
+	shell.args(["-c", "exit 0"]);
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		shell.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let mut shell = shell.spawn().expect("start the shell");
+	let pid = libc::pid_t::try_from(shell.id()).expect("a pid");
+	let leader = pty_support::process_id(pid).expect("the shell's start time");
+	let deadline = Instant::now() + TIMEOUT;
+	while pty_support::live(pid) {
+		assert!(Instant::now() < deadline, "the shell never ended");
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let ended =
+		pty_support::end_session_with(leader, Instant::now() + Duration::from_millis(50), &mut Slow);
+	shell.wait().expect("reap the shell");
+	assert!(ended.is_ok(), "a cleanup whose looks found nothing failed at its deadline: {ended:?}");
+}
+
+/// A list of processes whose call fills its buffer is asked again with
+/// twice the room, since a full buffer may have left processes out
+/// ([`pty_support::listed`], which macOS's list takes: XNU's
+/// `proc_listpids` stops at the buffer's end and returns success); one that
+/// fills every buffer fails.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_process_list_that_fills_its_buffer_is_asked_again() {
+	let mut rooms = Vec::new();
+	let listed = pty_support::listed(4, &mut |pids| {
+		rooms.push(pids.len());
+		if rooms.len() < 3 {
+			pids.fill(7);
+			Ok(pids.len())
+		} else {
+			pids[..3].copy_from_slice(&[1, 2, 3]);
+			Ok(3)
+		}
+	});
+	assert_eq!(listed.ok(), Some(vec![1, 2, 3]), "the list, asked with rooms {rooms:?}");
+	assert_eq!(rooms, [4, 8, 16], "the rooms the list was asked with");
+	let full = pty_support::listed(4, &mut |pids| Ok(pids.len()));
+	assert!(full.is_err(), "a list that filled every buffer read as whole: {full:?}");
+}
+
+/// A session's id names it only while its leader is unreaped: once the
+/// leader is reaped and its members are gone, the id can be another
+/// session's, so the cleanup refuses a session whose leader, named by pid
+/// and start time, is gone, and signals nothing. A `/bin/cat` leading a
+/// session of its own is killed and reaped; the cleanup of its session then
+/// fails, saying so ([`pty_support::end_session`]). A run keeps its shell
+/// unreaped until its cleanup has ended ([`Run::go_signalled`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cleanup_refuses_a_session_whose_leader_is_reaped() {
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (mut cat, leader) = cat_leading_a_session(&hold);
+	cat.kill().expect("kill cat");
+	cat.wait().expect("reap cat");
+	drop(held);
+	let ended = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	let failure = ended.expect_err("the cleanup of a session whose leader was reaped ended clean");
+	assert!(
+		failure.contains("gone"),
+		"the cleanup's failure says not its leader is gone: {failure}"
+	);
+}
+
+/// A session whose leader has ended but is unreaped is still the run's to
+/// end: the leader keeps its pid and start time as a zombie, and the
+/// cleanup reads them so (on macOS through `proc_pidinfo`'s
+/// `PROC_PIDTBSDINFO` asked with a nonzero argument, which finds a zombie
+/// too; asked with 0 it reads one as gone), and ends each member. A
+/// `/bin/sh` leading a session of its own starts a `/bin/cat` reading the
+/// held FIFO and ends; while it is unreaped the cleanup ends the `cat` and
+/// succeeds ([`pty_support::end_session`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_cleanup_ends_the_session_of_an_unreaped_leader() {
+	use std::os::unix::process::CommandExt as _;
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let mut shell = std::process::Command::new("/bin/sh");
+	shell
+		.args(["-c", "/bin/cat \"$1\" >/dev/null 2>&1 & echo $!", "sh"])
+		.arg(&hold)
+		.stdout(std::process::Stdio::piped());
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		shell.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let mut shell = shell.spawn().expect("start the shell");
+	let pid = libc::pid_t::try_from(shell.id()).expect("a pid");
+	let leader = pty_support::process_id(pid).expect("the shell's start time");
+	let mut line = String::new();
+	std::io::BufRead::read_line(
+		&mut std::io::BufReader::new(shell.stdout.take().expect("the shell's output")),
+		&mut line,
+	)
+	.expect("read cat's pid");
+	let cat: libc::pid_t = line.trim().parse().expect("cat's pid");
+	let deadline = Instant::now() + TIMEOUT;
+	while pty_support::live(pid) {
+		assert!(Instant::now() < deadline, "the shell never ended");
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let zombie = pty_support::process_id(pid);
+	let ended = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	let cat_lives = pty_support::live(cat);
+	shell.wait().expect("reap the shell");
+	drop(held);
+	assert_eq!(zombie, Some(leader), "the unreaped shell read as another process, or none");
+	assert!(ended.is_ok(), "the cleanup of an unreaped leader's session failed: {ended:?}");
+	assert!(!cat_lives, "the cleanup left the session's cat {cat} running");
+}
+
+/// A signal to a run's process group reaches each process of the group
+/// before every process that waits for it, and no process outside the
+/// group ([`Run::go_signalled`], `pty_support::signal_group_parents_first`): a
+/// shell that waits for a command the signal kills has its own signal first, so
+/// it cannot reap the command before it, which bash takes as a death by a
+/// signal it never got, and goes on (on gVisor, whose `kill` of a group
+/// gives no such order). The shell, in a session of its own, starts `a`,
+/// which starts `a1` in the background and waits for `a2`; then `b`; then
+/// `g`, which moves to a process group of its own (Perl's `setpgrp`). Each
+/// opens the held FIFO, then writes its pid, then reads the FIFO, so each
+/// is blocked, none ending, while the order is read. The order is read from
+/// an [`pty_support::Os`] that records each pid in place of signalling it;
+/// then the session's sweep ends every process of the tree while the shell
+/// is unreaped, so its pid names that session alone
+/// (`pty_support::end_session`). Not the FIFO's end: a reader that opened
+/// the FIFO after the test let it go waits in `open` for ever (once in 200
+/// runs under gVisor as root), and macOS lost it, the shell still waiting
+/// 10 s later, 2 of 2 runs (CI run 50233241070).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_group_signal_reaches_each_process_before_those_that_wait_for_it() {
+	use std::os::unix::process::CommandExt as _;
+	let dir = tempfile::tempdir().expect("a directory for the pid files");
+	let marks = dir.path().join("f");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let mut shell = std::process::Command::new("/bin/sh");
+	shell
+		.args([
+			"-c",
+			"/bin/sh -c '/bin/sh -c \"exec 3< \\\"\\$H\\\"; echo \\$\\$ > \\\"\\$F.t1\\\"; mv \
+			 \\\"\\$F.t1\\\" \\\"\\$F.a1\\\"; read x <&3\" & /bin/sh -c \"exec 3< \\\"\\$H\\\"; echo \
+			 \\$\\$ > \\\"\\$F.t2\\\"; mv \\\"\\$F.t2\\\" \\\"\\$F.a2\\\"; read x <&3\"; wait' & \
+			 echo $! > \"$F.ta\"; mv \"$F.ta\" \"$F.a\"; /bin/sh -c 'exec 3< \"$H\"; echo $$ > \
+			 \"$F.tb\"; mv \"$F.tb\" \"$F.b\"; read x <&3' & /usr/bin/perl -e 'setpgrp(0, 0); \
+			 open(my $h, \"<\", $ENV{H}) or die; open(my $o, \">\", \"$ENV{F}.tg\") or die; print $o \
+			 \"$$\\n\"; close($o); rename(\"$ENV{F}.tg\", \"$ENV{F}.g\") or die; <$h>' & until [ -e \
+			 \"$F.a1\" ] && [ -e \"$F.a2\" ] && [ -e \"$F.b\" ] && [ -e \"$F.g\" ]; do /bin/sleep \
+			 0.01; done; wait",
+		])
+		.env("F", &marks)
+		.env("H", &hold)
+		.stdout(std::process::Stdio::null());
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		shell.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let mut shell = shell.spawn().expect("start the shell");
+	let root = libc::pid_t::try_from(shell.id()).expect("a pid");
+	let leader = pty_support::process_id(root).expect("the shell's start time");
+	let names = ["a", "a1", "a2", "b", "g"];
+	let deadline = Instant::now() + TIMEOUT;
+	while !names.iter().all(|n| marks.with_extension(n).exists()) {
+		assert!(
+			Instant::now() < deadline,
+			"the run's processes wrote no pid file within {TIMEOUT:?}"
+		);
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let [first, first_bg, first_fg, second, grouped] = names.map(|n| {
+		fs::read_to_string(marks.with_extension(n))
+			.expect("a pid file")
+			.trim()
+			.parse::<libc::pid_t>()
+			.expect("a pid")
+	});
+	/// Records each pid it is asked to signal, and signals none.
+	struct Recorder(Vec<i32>);
+	impl pty_support::Os for Recorder {
+		fn signal(&mut self, pid: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			self.0.push(pid);
+			Ok(())
+		}
+	}
+	let mut recorder = Recorder(Vec::new());
+	let sent = pty_support::signal_group_parents_first_with(root, libc::SIGINT, &mut recorder);
+	let order = recorder.0;
+	let (left, status) = swept_and_reaped(&mut shell, leader);
+	drop(held);
+	assert!(sent.is_ok(), "the group's signals failed: {sent:?}");
+	let at = |pid| order.iter().position(|&sent_to| sent_to == pid);
+	assert_eq!(
+		at(grouped),
+		None,
+		"process {grouped}, in a group of its own, was signalled: {order:?}"
+	);
+	for (parent, child) in [(root, first), (root, second), (first, first_bg), (first, first_fg)] {
+		assert!(
+			matches!((at(parent), at(child)), (Some(before), Some(after)) if before < after),
+			"process {parent} not signalled before its child {child}: {order:?}"
+		);
+	}
+	let mut once = order.clone();
+	once.sort_unstable();
+	once.dedup();
+	assert_eq!(once.len(), order.len(), "a process was signalled twice: {order:?}");
+	assert_eq!(status.signal(), Some(libc::SIGKILL), "the shell ended by {status:?}");
+	assert!(left.is_ok(), "the run's cleanup failed: {left:?}");
+}
+
+/// End the session `leader` leads with its sweep (`pty_support::end_session`)
+/// while `child`, its leader, is unreaped, then reap the child: the sweep's
+/// result and the child's end. Where the sweep fails, the child is killed
+/// first (it is unreaped, so its pid is still its own), so a sweep that left
+/// it running fails the test at once rather than hanging in its wait.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn swept_and_reaped(
+	child: &mut std::process::Child,
+	leader: pty_support::Id,
+) -> (Result<(), String>, std::process::ExitStatus) {
+	let swept = pty_support::end_session(leader, Instant::now() + TIMEOUT);
+	if swept.is_err() {
+		let _ = child.kill();
+	}
+	(swept, child.wait().expect("reap the child"))
+}
+
+/// A `/bin/cat` in a session and process group of its own, reading the held
+/// FIFO `hold`: the child, its pid and its [`pty_support::Id`]. End it with
+/// [`swept_and_reaped`], not by the FIFO's end: a `cat` that opens the FIFO
+/// after the test let it go waits in `open` for a writer for ever (Jobs
+/// `infra-glint-r6-*`, where it hung at its first runs as root).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cat_of_its_own(hold: &Path) -> (std::process::Child, i32, pty_support::Id) {
+	use std::os::unix::process::CommandExt as _;
+	let mut cat = std::process::Command::new("/bin/cat");
+	cat.arg(hold).stdout(std::process::Stdio::null());
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		cat.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let cat = cat.spawn().expect("start cat");
+	let pid = libc::pid_t::try_from(cat.id()).expect("a pid");
+	let id = pty_support::process_id(pid).expect("cat's start time");
+	(cat, pid, id)
+}
+
+/// A group signal that reaches no process, or fails, fails, naming what it
+/// could not do, where `kill(-pgid, sig)` fails with `ESRCH` or its error
+/// (`pty_support::signal_group_parents_first`), each through an
+/// [`pty_support::Os`] the test gives: a group id that is no pid (0 or below),
+/// refused before anything is listed or signalled; a list of processes that
+/// cannot be read; a group none of whose processes is listed; and a `/bin/cat`
+/// leading a group of its own ([`cat_of_its_own`]) whose group, pin, state or
+/// parent cannot be read, or whose every signal fails (`EPERM`), each named
+/// with its pid and its error.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_group_signal_that_reaches_no_process_or_fails_is_an_error() {
+	/// Fails the test if asked to list or to signal.
+	struct Untouched;
+	impl pty_support::Os for Untouched {
+		fn list(&mut self) -> io::Result<Vec<i32>> {
+			panic!("an invalid group's processes were listed");
+		}
+
+		fn signal(&mut self, pid: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			panic!("process {pid} was signalled for an invalid group");
+		}
+	}
+	/// Lists what it holds (`None`: a list that fails), and signals none.
+	struct Listing(Option<Vec<i32>>);
+	impl pty_support::Os for Listing {
+		fn list(&mut self) -> io::Result<Vec<i32>> {
+			self
+				.0
+				.clone()
+				.ok_or_else(|| io::Error::from_raw_os_error(libc::EACCES))
+		}
+
+		fn signal(&mut self, _: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			Ok(())
+		}
+	}
+	/// Fails one read (`what`) of process `pid` with `EIO`, and signals none.
+	struct Unreadable {
+		pid:  i32,
+		what: &'static str,
+	}
+	impl Unreadable {
+		fn fails(&self, pid: i32, what: &str) -> io::Result<()> {
+			if pid == self.pid && what == self.what {
+				Err(io::Error::from_raw_os_error(libc::EIO))
+			} else {
+				Ok(())
+			}
+		}
+	}
+	impl pty_support::Os for Unreadable {
+		fn group(&mut self, pid: i32) -> io::Result<Option<i32>> {
+			self.fails(pid, "group")?;
+			pty_support::Os::group(&mut pty_support::Kernel, pid)
+		}
+
+		fn pin(&mut self, pid: i32) -> io::Result<Option<pty_support::Pin>> {
+			self.fails(pid, "pin")?;
+			pty_support::Os::pin(&mut pty_support::Kernel, pid)
+		}
+
+		fn facts(&mut self, pid: i32) -> io::Result<pty_support::Facts> {
+			self.fails(pid, "state")?;
+			pty_support::Os::facts(&mut pty_support::Kernel, pid)
+		}
+
+		fn parent(&mut self, pid: i32) -> io::Result<i32> {
+			self.fails(pid, "parent")?;
+			pty_support::Os::parent(&mut pty_support::Kernel, pid)
+		}
+
+		fn signal(&mut self, _: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			Ok(())
+		}
+	}
+	/// Refuses every signal.
+	struct Refusing;
+	impl pty_support::Os for Refusing {
+		fn signal(&mut self, _: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			Err(io::Error::from_raw_os_error(libc::EPERM))
+		}
+	}
+	for pgid in [0, -1] {
+		let refused =
+			pty_support::signal_group_parents_first_with(pgid, libc::SIGINT, &mut Untouched);
+		assert!(
+			refused
+				.as_ref()
+				.is_err_and(|e| e.contains(&format!("no process group {pgid}"))),
+			"group {pgid}: {refused:?}"
+		);
+	}
+	let this = i32::try_from(std::process::id()).expect("a pid");
+	let unreadable =
+		pty_support::signal_group_parents_first_with(this, libc::SIGINT, &mut Listing(None));
+	let denied = io::Error::from_raw_os_error(libc::EACCES).to_string();
+	assert!(
+		unreadable.as_ref().is_err_and(|e| e.contains(&denied)),
+		"a group signal whose list failed: {unreadable:?}"
+	);
+	let empty = pty_support::signal_group_parents_first_with(
+		this,
+		libc::SIGINT,
+		&mut Listing(Some(Vec::new())),
+	);
+	assert!(empty.is_err(), "a group signal that reached no process: {empty:?}");
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (mut cat, pid, cat_id) = cat_of_its_own(&hold);
+	let mut wrong = Vec::new();
+	let io_error = io::Error::from_raw_os_error(libc::EIO).to_string();
+	for what in ["group", "pin", "state", "parent"] {
+		let failed =
+			pty_support::signal_group_parents_first_with(pid, libc::SIGINT, &mut Unreadable {
+				pid,
+				what,
+			});
+		let named = format!("{pid}");
+		if !failed
+			.as_ref()
+			.is_err_and(|e| e.contains(&named) && e.contains(&io_error))
+		{
+			wrong.push(format!("its {what} unread: {failed:?}"));
+		}
+	}
+	let failed = pty_support::signal_group_parents_first_with(pid, libc::SIGINT, &mut Refusing);
+	let (ended, status) = swept_and_reaped(&mut cat, cat_id);
+	drop(held);
+	let refusal = io::Error::from_raw_os_error(libc::EPERM).to_string();
+	if !failed
+		.as_ref()
+		.is_err_and(|e| e.contains(&pid.to_string()) && e.contains(&refusal))
+	{
+		wrong.push(format!("every send failed: {failed:?}"));
+	}
+	assert!(wrong.is_empty(), "process {pid}: {}", wrong.join("; "));
+	assert!(ended.is_ok(), "the sweep of cat's session failed: {ended:?}");
+	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
+}
+
+/// A member whose signal finds no process (`ESRCH`) while it still runs
+/// with the start time it was read with is signalled again through a new
+/// pin, and fails the group signal, named, if that finds no process too: on
+/// macOS a pin names the pid version, which a new program changes
+/// (`pty_support::Pin`), and the fixtures' commands publish their mark
+/// before they `exec` (`process_signals`' `blocks`). Each case through an
+/// [`pty_support::Os`] the test gives, for a `/bin/cat` leading a group of
+/// its own ([`cat_of_its_own`]): its first signal finds no process, then
+/// every one does.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_group_signal_signals_again_a_member_that_runs_on_after_its_signal_found_none() {
+	/// Answers `ESRCH` to the first `misses` signals, then records each.
+	struct Stale {
+		misses: usize,
+		asked:  usize,
+		sent:   Vec<i32>,
+	}
+	impl pty_support::Os for Stale {
+		fn signal(&mut self, pid: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			self.asked += 1;
+			if self.asked <= self.misses {
+				return Err(io::Error::from_raw_os_error(libc::ESRCH));
+			}
+			self.sent.push(pid);
+			Ok(())
+		}
+	}
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (mut cat, pid, cat_id) = cat_of_its_own(&hold);
+	let mut once = Stale { misses: 1, asked: 0, sent: Vec::new() };
+	let again = pty_support::signal_group_parents_first_with(pid, libc::SIGINT, &mut once);
+	let mut always = Stale { misses: usize::MAX, asked: 0, sent: Vec::new() };
+	let never = pty_support::signal_group_parents_first_with(pid, libc::SIGINT, &mut always);
+	let (ended, status) = swept_and_reaped(&mut cat, cat_id);
+	drop(held);
+	assert!(
+		again.is_ok() && once.sent == [pid],
+		"a stale pin, then a live one: {again:?}, sent to {:?}",
+		once.sent
+	);
+	assert!(
+		never
+			.as_ref()
+			.is_err_and(|e| e.contains(&pid.to_string()) && e.contains("found no process")),
+		"every signal found no process while cat ran: {never:?}"
+	);
+	assert!(ended.is_ok(), "the sweep of cat's session failed: {ended:?}");
+	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
+}
+
+/// A group signal lists the processes twice and signals a member either
+/// list has: one list can leave out a process that ran all along (XNU lists
+/// at most the processes it counted, plus 20, before it took its lock:
+/// `pty_support::list_processes`). Through an [`pty_support::Os`] the test
+/// gives, whose first list leaves out a `/bin/cat` leading a group of its
+/// own ([`cat_of_its_own`]) and whose second has it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_group_signal_signals_a_member_either_of_its_two_lists_has() {
+	/// Lists without `left_out` first, then the whole list; records each
+	/// signal.
+	struct Missing {
+		left_out: i32,
+		lists:    usize,
+		sent:     Vec<i32>,
+	}
+	impl pty_support::Os for Missing {
+		fn list(&mut self) -> io::Result<Vec<i32>> {
+			self.lists += 1;
+			let mut all = pty_support::list_processes()?;
+			if self.lists == 1 {
+				all.retain(|&p| p != self.left_out);
+			}
+			Ok(all)
+		}
+
+		fn signal(&mut self, pid: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			self.sent.push(pid);
+			Ok(())
+		}
+	}
+	let dir = tempfile::tempdir().expect("a directory for the FIFO");
+	let hold = dir.path().join("hold");
+	let held = held_fifo(&hold);
+	let (mut cat, pid, cat_id) = cat_of_its_own(&hold);
+	let mut os = Missing { left_out: pid, lists: 0, sent: Vec::new() };
+	let sent = pty_support::signal_group_parents_first_with(pid, libc::SIGINT, &mut os);
+	let (ended, status) = swept_and_reaped(&mut cat, cat_id);
+	drop(held);
+	assert!(
+		sent.is_ok() && os.sent == [pid],
+		"cat, left out of the first list: {sent:?}, sent to {:?}",
+		os.sent
+	);
+	assert!(ended.is_ok(), "the sweep of cat's session failed: {ended:?}");
+	assert_eq!(status.signal(), Some(libc::SIGKILL), "cat ended by {status:?}");
+}
+
+/// The contract a group signal keeps is narrower than `kill` of the group:
+/// it needs a live leader (`pty_support::signal_group_parents_first`). A leader
+/// of a group of its own that has ended, unreaped, fails it, naming the leader,
+/// where `kill(-pgid, sig)` succeeds; the run's shell is that leader, and it is
+/// signalled only while it waits.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_group_signal_needs_a_live_leader() {
+	use std::os::unix::process::CommandExt as _;
+	/// Records each signal, and sends none.
+	struct Recorder(Vec<i32>);
+	impl pty_support::Os for Recorder {
+		fn signal(&mut self, pid: i32, _: &pty_support::Pin, _: libc::c_int) -> io::Result<()> {
+			self.0.push(pid);
+			Ok(())
+		}
+	}
+	let mut leader = std::process::Command::new("/bin/sh");
+	leader.args(["-c", "exit 0"]);
+	// SAFETY: setsid is async-signal-safe and changes only the child.
+	unsafe {
+		leader.pre_exec(|| {
+			if libc::setsid() < 0 {
+				return Err(io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	let mut leader = leader.spawn().expect("start the leader");
+	let pid = libc::pid_t::try_from(leader.id()).expect("a pid");
+	let deadline = Instant::now() + TIMEOUT;
+	// A zombie reads not live, and keeps its pid until it is reaped below.
+	while pty_support::live(pid) {
+		assert!(Instant::now() < deadline, "the leader {pid} still ran after {TIMEOUT:?}");
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let mut os = Recorder(Vec::new());
+	let sent = pty_support::signal_group_parents_first_with(pid, libc::SIGINT, &mut os);
+	let status = leader.wait().expect("reap the leader");
+	assert!(
+		sent
+			.as_ref()
+			.is_err_and(|e| e.contains(&format!("the leader {pid} was not signalled"))),
+		"a group whose leader had ended: {sent:?}, sent to {:?}",
+		os.0
+	);
+	assert!(status.success(), "the leader ended by {status:?}");
+}
+
+/// The order a group signal takes ([`pty_support::group_order`], members as
+/// a pid, its parent and its start time): the leader first, each process
+/// before its children, siblings newest first, and every member once, also
+/// those whose parent links make a cycle, as a pid taken again during the
+/// scan of the processes can (`11` and `12` here, each the other's parent,
+/// `13` the child of `12`), each of them after its parent but where that
+/// parent is one of the cycle's.
+#[test]
+fn a_group_signal_orders_every_member_parents_first() {
+	let members =
+		[(20, 10, 5), (12, 11, 3), (10, 1, 1), (21, 10, 6), (13, 12, 4), (11, 12, 2), (22, 20, 7)];
+	let order: Vec<i32> = pty_support::group_order(10, &members)
+		.into_iter()
+		.map(|i| members[i].0)
+		.collect();
+	let mut once = order.clone();
+	once.sort_unstable();
+	assert_eq!(once, [10, 11, 12, 13, 20, 21, 22], "each member once: {order:?}");
+	let at = |pid| order.iter().position(|&p| p == pid).unwrap_or(usize::MAX);
+	assert_eq!(order[0], 10, "the leader first: {order:?}");
+	for (parent, child) in [(10, 20), (10, 21), (20, 22), (12, 13)] {
+		assert!(at(parent) < at(child), "{parent} not before its child {child}: {order:?}");
+	}
+	assert!(at(21) < at(20), "the newer sibling 21 not first: {order:?}");
+}
+
 /// Run each case under obash and, where it exists, the real shell: both
 /// print the same and end the same.
 fn run_sent(cases: Vec<SentCase>) {
-	run_sent_raced(cases, &[]);
-}
-
-/// [`run_sent`], where the real shell may also print and end as `raced`
-/// says for the case of that script (its own timing picks one); obash
-/// prints and ends as the case says.
-fn run_sent_raced(cases: Vec<SentCase>, raced: &[(String, &[u8], End)]) {
-	assert!(
-		raced
-			.iter()
-			.all(|(row, ..)| cases.iter().any(|c| c.script == *row)),
-		"each raced row is a case"
-	);
 	for SentCase { shell, script, sig, group, stdout, end, waits } in cases {
 		let ours = sent(OsStr::new(pty_support::obash()), shell, &script, sig, group, waits);
 		let shown = format!(
@@ -5084,17 +7791,11 @@ fn run_sent_raced(cases: Vec<SentCase>, raced: &[(String, &[u8], End)]) {
 		);
 		if let Some(real) = real(shell) {
 			let theirs = sent(real.as_os_str(), shell, &script, sig, group, waits);
-			let other = raced
-				.iter()
-				.find(|(row, ..)| *row == script)
-				.map(|&(_, out, end)| (out.to_vec(), Some(end)));
-			if other != Some((theirs.stdout.clone(), theirs.end())) {
-				assert_eq!(
-					(&ours.stdout, ours.end()),
-					(&theirs.stdout, theirs.end()),
-					"{shown}: {theirs:?}"
-				);
-			}
+			assert_eq!(
+				(&ours.stdout, ours.end()),
+				(&theirs.stdout, theirs.end()),
+				"{shown}: {theirs:?}"
+			);
 		}
 	}
 }
@@ -5306,7 +8007,7 @@ fn an_execd_program_leaves_no_exit_trap_to_run() {
 /// shell's group. The command makes `$F` once it has started, and each
 /// shell is signalled only once it and all it runs have blocked
 /// ([`Run::when_blocked`]); a command that must die of the `INT` blocks
-/// on the run's FIFO and can end by nothing else ([`BLOCKS`]), and one
+/// once the run has sent it and can end by nothing else ([`blocks`]), and one
 /// that catches or ignores it waits for the run to send it ([`SENT`]).
 #[test]
 fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
@@ -5319,10 +8020,10 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 	let hold = &child;
 	let quiet =
 		format!("/bin/sh -c 'trap : INT; : > \"$F\"; {SENT}; /bin/sleep 1; echo child-done'");
-	// One that dies of `INT` (`cat` takes it at its default), with no shell
-	// of its own between it and the signal and no end but the signal
-	// ([`BLOCKS`]).
-	let dies = BLOCKS;
+	// One that dies of `INT` once the run has sent it, which makes `$F` once
+	// its mask is set, with no shell of its own between it and the signal
+	// and no end but the signal or the run's end ([`blocks`]).
+	let dies = blocks("\"$F\"");
 	let script = format!("trap 'echo x' EXIT; {child}; echo after");
 	let case = |script, group, stdout, end| SentCase {
 		shell: "bash",
@@ -5341,35 +8042,38 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 	// Shell code that makes `$F`, then runs on, never blocking, until the run
 	// has sent the signal.
 	let busy = ": > \"$F\"; until [ -e \"$F.sent\" ]; do :; done";
-	// The pipeline whose every stage dies of the `INT`: bash 5.2.21 goes on
-	// now and then (`after`), its stages' statuses `130 0` (the last stage's
-	// `/bin/sh` took no `INT`, and what it ran read its input to the end) or
-	// `130 130`: bash alone on gVisor under load, signalled as here once each
-	// process was blocked, 4 runs in 12,600 of this row, 5 in 10,000 with the
-	// last stage reading its input itself and the first waiting on a FIFO.
-	// bash's timing, not the run's; obash prints the golden.
+	// The pipeline whose every stage dies of the `INT`. The real bash 5.2.21
+	// under gVisor went on now and then (`after`), its stages' statuses
+	// `130 0` or `130 130`, when a group signal reached the processes in an
+	// order Linux's never gives: `130 130`, both stages reaped before the
+	// root's own `INT` came; `130 0`, the first stage's death ended the last
+	// stage's input, and its `cat` ended at the end of its input before its
+	// own `INT` came. Each came every time with the group signalled one
+	// process at a time 50 ms apart, the first stage free to die at its own
+	// signal, and the root last (`130 130`: the last stage first, 80 of 80;
+	// `130 0`: the first stage first, 80 of 80; natively and under gVisor,
+	// as root and as uid 1000). [`blocks`] lets the first stage die only once
+	// every process has been sent the signal, and [`Run::go_signalled`] sends
+	// it parents first: neither came in 10,000 runs of this row under gVisor
+	// (half as root, half as uid 1000) nor in 2,000 natively, with
+	// `echo after ${PIPESTATUS[*]}` to read the statuses (Jobs
+	// `infra-glint-r7-*`, `infra-glint-r8-*`).
 	let pipeline =
-		format!("trap 'echo x' EXIT; /bin/sh -c ': > \"$F.a\"; exec {BLOCKS}' | {last}; echo after");
-	let raced = [(pipeline.clone(), &b"after\nx\n"[..], Exit(0))];
+		format!("trap 'echo x' EXIT; /bin/sh -c 'exec {}' | {last}; echo after", blocks("\"$F.a\""));
 	let cases = vec![
 		case(script.clone(), false, b"child-done\nafter\nx\n", Exit(0)),
 		case(script, true, b"child-int\nchild-done\nafter\nx\n", Exit(0)),
+		case(format!("trap 'echo x' EXIT; /bin/sh -c 'exec {dies}'; echo after"), true, b"x\n", died),
 		case(
-			format!("trap 'echo x' EXIT; /bin/sh -c ': > \"$F\"; exec {BLOCKS}'; echo after"),
-			true,
-			b"x\n",
-			died,
-		),
-		case(
-			format!("trap 'echo x' EXIT; ( : > \"$F\"; {dies}; echo after-sleep ); echo after"),
+			format!("trap 'echo x' EXIT; ( {dies}; echo after-sleep ); echo after"),
 			true,
 			b"x\n",
 			died,
 		),
 		case(
 			format!(
-				"trap 'echo x' EXIT; printf 'a\\nb\\n' | while read -r l; do : > \"$F\"; {dies}; echo \
-				 $l; done; echo after"
+				"trap 'echo x' EXIT; printf 'a\\nb\\n' | while read -r l; do {dies}; echo $l; done; \
+				 echo after"
 			),
 			true,
 			b"x\n",
@@ -5464,7 +8168,7 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 			b"child-int\nchild-done\nmore\nafter\n",
 			Exit(0),
 		),
-		case(format!("/bin/sh -c ': > \"$F\"; exec {BLOCKS}'; echo after"), true, b"", died),
+		case(format!("/bin/sh -c 'exec {dies}'; echo after"), true, b"", died),
 		case(
 			format!("exec 3>&1; v=$({hold} >&3); echo after $v"),
 			true,
@@ -5505,10 +8209,7 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 		// A subshell that dies of it through its own EXIT trap: its parent
 		// reads a death by `SIGINT`, also where the trap runs a program.
 		case(
-			format!(
-				"( trap 'echo sub' EXIT; /bin/sh -c ': > \"$F\"; exec {BLOCKS}'; echo more ); echo \
-				 after"
-			),
+			format!("( trap 'echo sub' EXIT; /bin/sh -c 'exec {dies}'; echo more ); echo after"),
 			true,
 			b"sub\n",
 			died,
@@ -5644,7 +8345,27 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 			)
 		},
 	];
-	run_sent_raced(cases, &raced);
+	run_sent(cases);
+}
+
+/// A command that must die of an `INT` it never gets ends all the same, and
+/// its shell goes on: the `INT` goes to the shell alone, and the command
+/// ([`blocks`]), with no `INT` pending once the run has sent it, reads the
+/// run's FIFO to the end the run gives it and ends with status 0, so bash,
+/// whose foreground command did not die of `INT`, prints `after`. A
+/// command that opened the FIFO only once the run had let it go would wait
+/// for a writer for ever.
+#[test]
+fn a_command_that_never_gets_the_int_ends_with_the_run() {
+	run_sent(vec![SentCase {
+		shell:  "bash",
+		script: format!("/bin/sh -c 'exec {}'; echo after", blocks("\"$F\"")),
+		sig:    libc::SIGINT,
+		group:  false,
+		stdout: b"after\n",
+		end:    Exit(0),
+		waits:  true,
+	}]);
 }
 
 /// A command that must die of the group's `INT` only after shell work of its
@@ -5653,7 +8374,7 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 /// signal 200 ms after it came, still running, with a child of its own, when
 /// the shell that waits for it takes the signal. A trap runs whatever the
 /// polled sleep did, so no `/bin/sh` swallows the signal (the reason
-/// [`BLOCKS`] replaced [`SENT`] for a command that must die of it). `mark`
+/// [`blocks`] replaced [`SENT`] for a command that must die of it). `mark`
 /// is the file it makes once it has started, if any.
 fn dies_later(mark: Option<&str>) -> String {
 	let make = mark.map_or_else(String::new, |m| format!(": > \"{m}\"; "));
@@ -5667,10 +8388,10 @@ fn dies_later(mark: Option<&str>) -> String {
 /// whose foreground command dies of the `INT`, with a command that dies of it
 /// only after work of its own ([`dies_later`]): the shell acts on the `INT`
 /// it held once the command it waited for died of it, however long after the
-/// signal, and not when the signal came. In those rows the command is `cat`
-/// on the run's FIFO ([`BLOCKS`]), which the `kill` that sends the signal
-/// also kills, so a shell that decides from whether its command still runs
-/// when it takes the `INT` passes them; this command still runs then. Each
+/// signal, and not when the signal came. In those rows the command
+/// ([`blocks`]) dies within 10 ms of the send, so a shell that decides from
+/// whether its command still runs when it takes the `INT` can pass them;
+/// this command runs on for its own work then. Each
 /// row runs alone, and the test names every row that fails.
 #[test]
 fn bash_acts_on_int_once_a_command_that_works_after_it_dies_of_it() {
@@ -5687,9 +8408,13 @@ fn bash_acts_on_int_once_a_command_that_works_after_it_dies_of_it() {
 		waits: true,
 	};
 	let died = Signal(libc::SIGINT);
+	// The real bash goes on (`after`) here only when a group signal reaches
+	// the processes in an order Linux's never gives, as for the pipeline row
+	// of [`blocks`] beside it: with the root signalled last, 50 ms after the
+	// last stage, it printed `after 130 130` 80 of 80 times, and in 10,000
+	// runs under gVisor and 2,000 natively it never went on (Jobs
+	// `infra-glint-r7-*`, `infra-glint-r8-*`).
 	let pipeline = format!("trap 'echo x' EXIT; {} | {last}; echo after", dies_later(Some("$F.a")));
-	// bash's own timing, as for the row of `BLOCKS` it stands beside.
-	let raced = [(pipeline.clone(), &b"after\nx\n"[..], Exit(0))];
 	let rows = [
 		(
 			"an external",
@@ -5730,13 +8455,8 @@ fn bash_acts_on_int_once_a_command_that_works_after_it_dies_of_it() {
 	];
 	let mut wrong = Vec::new();
 	for (row, case) in rows {
-		let alternative: Vec<_> = raced
-			.iter()
-			.filter(|(script, ..)| *script == case.script)
-			.cloned()
-			.collect();
 		let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-			run_sent_raced(vec![case], &alternative);
+			run_sent(vec![case]);
 		}));
 		if let Err(payload) = run {
 			let text = payload
@@ -5794,8 +8514,9 @@ fn a_second_terminating_signal_ends_the_exit_trap_at_once() {
 /// as for a job (`wait_for`), and goes on where the process caught it. The
 /// substitution ignores `INT` and makes `$F`. In the first row it closes its
 /// output once the run has sent the signal ([`SENT`]), then waits for
-/// `$F.checked`, which the test makes once the shell has ended: a shell that
-/// waited for the substitution's process would never end. In the second it
+/// `$F.checked`, which nothing makes: a shell that waited for the
+/// substitution's process would never end, and the run ends that process
+/// once the shell has ended ([`Run::go_signalled`]). In the second it
 /// closes its output first, then waits for the signal, and ends.
 #[test]
 fn bash_acts_on_a_held_int_once_the_substitutions_output_ends() {
@@ -5820,7 +8541,6 @@ fn bash_acts_on_a_held_int_once_the_substitutions_output_ends() {
 				.env("F", &started)
 				.when_blocked()
 				.go_signalled(&started, libc::SIGINT, false);
-			fs::File::create(started.with_extension("checked")).expect("let the substitution end");
 			(String::from_utf8_lossy(&out.stdout).into_owned(), out.end())
 		};
 		assert_eq!(run(OsStr::new(pty_support::obash())), ended, "{script}");

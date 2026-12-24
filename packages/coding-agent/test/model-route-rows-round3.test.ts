@@ -16,7 +16,6 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
 import {
 	advisorBatch,
-	CYBER_POLICY,
 	clockAt,
 	HOUR_MS,
 	OK,
@@ -395,9 +394,11 @@ describe("model-route rows: review round 3", () => {
 		const { live, requests } = rows.session({
 			model: rows.sol,
 			chains: { [SOL_ROUTE]: [OPUS_ROUTE] },
+			maxRetries: 0,
 			settings: { "compaction.methodOrder": ["soft"] },
 			seed: manager => seedRemoteCompaction(manager, rows.sol, 300),
-			answer: model => (model.identity.class === "openai" ? CYBER_POLICY : { content: ["answered by Claude"] }),
+			// An ordinary outage of Sol walks the turn to Claude at once.
+			answer: model => (model.identity.class === "openai" ? OVERLOADED : { content: ["answered by Claude"] }),
 		});
 		// Claude cools briefly, so the turn waits, and an extension writes its note then.
 		rows.registry.suppressSelector(OPUS_ROUTE, Date.now() + 100);

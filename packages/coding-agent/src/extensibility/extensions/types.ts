@@ -109,9 +109,11 @@ import type { LoopLimitConfig } from "../../modes/loop-limit";
 import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import type { EphemeralTurnOptions, EphemeralTurnResult, InputOrigin } from "../../session/agent-session-types";
+import type { CarryRule, CarryRuleOptions, CarryRuleSpec } from "../../session/cold-entry-policy";
 import type { CompactMode } from "../../session/compact-modes";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
+import type { SessionReducer } from "../../session/session-reducers";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
 import type { ApprovalMode } from "../../tools/approval";
@@ -645,8 +647,7 @@ export interface CompactOptions {
 	readerModel?: Model;
 	/**
 	 * `"outside"` when a person (`/compact` typed) or an RPC client asked for this compaction; unset for
-	 * compactions the session starts. It changes no behaviour: no input of either origin ends the session's
-	 * cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 * compactions the session starts.
 	 */
 	origin?: InputOrigin;
 }
@@ -699,8 +700,7 @@ export interface ExtensionModelQuery {
 	recordFailure(model: Model, options: ExtensionModelFailure): number;
 	/**
 	 * When the cooldown of `model` ends (epoch ms), or undefined while none runs: the cooldown its
-	 * route has, and for an OpenAI model (or one whose family the catalog cannot tell) the session
-	 * tree's `cyber_policy` hold, whichever ends later. No run sends a request to `model` before then.
+	 * route has. No run sends a request to `model` before then.
 	 * A walk-only cooldown (a usage limit of a model that has no other candidate) is not one: a session
 	 * that asks for the model still sends to it.
 	 */
@@ -941,6 +941,17 @@ export interface WithdrawQueuedResult {
 	readonly taken: readonly string[];
 }
 
+/**
+ * Work that keeps a session busy. The session that owns the async job manager (the top-level session) counts the
+ * running jobs (`backgroundJobs`) and pending job-result deliveries (part of `turnRunning`) of every agent on that
+ * manager, its subagents' included; any other session counts only its own.
+ */
+export interface PendingWork {
+	turnRunning: boolean;
+	backgroundJobs: number;
+	earliestWakeup: string | null;
+}
+
 export interface ExtensionContext {
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
@@ -957,6 +968,8 @@ export interface ExtensionContext {
 	 * does. Returns false when this session owns no running job by that id, or no session owns the context.
 	 */
 	cancelAsyncJob(id: string): boolean;
+	/** Live work and the next managed timer deadline (ISO 8601), if any; {@link PendingWork} says whose jobs count. */
+	pendingWork(): PendingWork;
 	/** Compact the session context (interactive mode shows UI). */
 	compact(instructionsOrOptions?: string | CompactOptions): Promise<void>;
 	/** Whether UI is available (false in print/RPC mode) */
@@ -994,9 +1007,7 @@ export interface ExtensionContext {
 	 * `tiers` by role name; without it the approval runs on the tier selected in the
 	 * overlay's model slider. `role` applies only to approvals (`execute`, `compact`, `keep`).
 	 * Pass `input.origin: "outside"` only when the answer relays a person's pick; an extension's own answer
-	 * leaves it unset. The approval or refinement the answer starts carries it, and it changes no behaviour:
-	 * no input of either origin ends the session's `cyber_policy` hold, which ends only at its deadline
-	 * (`retry.cyberPolicyCooldownMs`).
+	 * leaves it unset. The approval or refinement the answer starts carries it.
 	 * False when that review is not open, the choice is disabled (with `input.role`, on that tier) or
 	 * missing its feedback, `input.role` names no selectable tier or accompanies a non-approval choice,
 	 * or the mode has no plan review.
@@ -1995,6 +2006,8 @@ export interface BeforeAgentStartEventResult {
 	message?: CustomMessagePayload;
 	/** Replace policy for the next request and its continuations, until the next preparation. Extensions chain in order. */
 	systemPrompt?: string[];
+	/** Start a fresh Responses prefix when this replacement changes the leading policy. */
+	replaceSystemPromptPrefix?: boolean;
 }
 
 export interface BeforeSubagentSpawnEventResult {
@@ -2484,13 +2497,11 @@ export interface ExtensionAPI {
 	 * `deliverAs: "aside"` injects the message at the next agent step boundary without interrupting
 	 * the in-flight tool batch; when the session is idle it starts a turn (plan mode, or a user
 	 * interrupt's auto-resume suppression, folds it into context instead). With `triggerTurn: true`,
-	 * an aside no running turn consumes still starts a turn in plan mode and under that suppression;
-	 * only a user interrupt after the send folds it.
+	 * an aside no running turn consumes still starts a turn in plan mode and under that suppression,
+	 * also when the user interrupts after the send.
 	 *
 	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
-	 * harness on their behalf). Unset, the message counts as made inside the session. It changes no
-	 * behaviour: no message of either origin ends the session's cyber-policy hold, which ends only at its
-	 * deadline (`retry.cyberPolicyCooldownMs`). An omp without the option ignores it.
+	 * harness on their behalf). Unset, the message counts as made inside the session.
 	 *
 	 * Resolves once the message is delivered: queued, appended or folded, and for a turn this call starts, once
 	 * that turn ends. Rejects when the send fails; for a turn this call started that could go to no model (every
@@ -2530,6 +2541,36 @@ export interface ExtensionAPI {
 
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
 	appendEntry<T = unknown>(customType: string, data?: T): void;
+
+	/**
+	 * Declare what a compaction's resume record carries of the entries named `name`: the `custom` entries and
+	 * `custom_message`s of that `customType`, a type this extension writes (`appendEntry`, `sendMessage`), and the
+	 * results of this extension's tool of that name. A resume that reads only the entries from the newest
+	 * compaction on then gets what this extension's readers need of the older ones. `rule` is `"newest-on-path"`
+	 * (the newest on the branch the compaction is on), `"newest"` (on any branch), `"all-on-path"`, `"all"` or
+	 * `"none"`, with `options` (`key`: a `data`/`details` field a newest rule keeps one entry for each value of;
+	 * `maxAgeMs` from the entry's `timestamp` and `untilField`, a field holding Unix ms, end an entry's carrying), or
+	 * a {@link CarryRuleSpec}: `accepts` selects the entries its readers take and `key` is a field or a function
+	 * giving one key or several. For projections, bounded counts or folds, use {@link registerSessionReducer}.
+	 * Applies to every session of the process; a later declaration for the name replaces an earlier one.
+	 * Throws for any other rule or option (`rule` and `accepts` belong to a {@link CarryRuleSpec}, never to
+	 * `options`), and for a type omp itself writes.
+	 */
+	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void;
+
+	/**
+	 * Register an open-time reader as a session reducer, whose bounded state each compaction's resume record stores.
+	 * Ids belong to this extension's resolved module path, or for a host's inline factory to that factory's
+	 * process-local identity; another owner cannot replace one. The same prepared extension may rebind it across
+	 * sessions and threads, and a child session in the same process may rebind the same inline factory. The owner
+	 * joins the record digest, so loading the same module from another path, or an inline factory in a new process,
+	 * refuses each earlier record whole: every reducer then reads complete history.
+	 * Read it through `ctx.sessionManager.readReducer(reducer, query)`.
+	 */
+	registerSessionReducer<State, Answer, Query = void>(
+		reducer: SessionReducer<State, Answer, Query>,
+		settings?: unknown,
+	): void;
 
 	/** Execute a shell command. */
 	exec(command: string, args: string[], options?: ExecOptions): Promise<ExecResult>;
@@ -2656,7 +2697,7 @@ export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
 	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules"
 > {
-	/** Base URL for the API endpoint. Required when defining models. */
+	/** Base URL for the API endpoint. Required when defining models. Surrounding whitespace is trimmed, and a blank value counts as unset. */
 	baseUrl?: string;
 	/**
 	 * API key or environment variable name. Required when defining models unless oauth is provided.
@@ -2697,7 +2738,12 @@ export interface ProviderConfig extends Pick<
 	 * provider name): a successful roster is reused for two hours, a failed or partial
 	 * one is retried after five minutes. Receives the resolved API key (undefined
 	 * when unauthenticated). When combined with `models`, the static models remain as fallbacks
-	 * alongside the live catalog.
+	 * alongside the live catalog. A returned row keeps its own `baseUrl`, unless this
+	 * registration's `baseUrl` or a models.yml `baseUrl` covers its API; a row without one takes
+	 * this registration's `baseUrl`, which its cache stores with it, or, when the registration sets
+	 * none, the provider's effective URL for the row's API at each read (an earlier registration's,
+	 * else a models.yml `baseUrl` that covers it). A row with neither is offered with no root: its
+	 * transport then resolves its own endpoint, or refuses the request.
 	 */
 	fetchDynamicModels?: (apiKey: string | undefined) => Promise<readonly ProviderModelConfig[]>;
 }
@@ -2792,7 +2838,7 @@ export type SendMessageHandler = <T = unknown>(
 	 * an internal continuation without surfacing the message in the editable pending queue.
 	 * `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight
 	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn (plan mode or
-	 * interrupt suppression folds into context unless `triggerTurn` is set and no user interrupt came after the send).
+	 * interrupt suppression folds into context unless `triggerTurn` is set).
 	 */
 	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside"; origin?: InputOrigin },
 ) => Promise<void> | void;
@@ -2813,8 +2859,7 @@ export interface SendUserInputOptions {
 	/**
 	 * `"outside"` when the text is a person's own input that the extension relays (a bridge's typed Send);
 	 * the extension's own input leaves it unset. The prompt, skill or command the text submits carries it.
-	 * It changes no behaviour: no input of either origin ends the session's cyber-policy hold, which ends
-	 * only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 * This records the origin of the input.
 	 */
 	origin?: InputOrigin;
 }
@@ -2973,6 +3018,10 @@ export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionAction
 export interface Extension {
 	path: string;
 	resolvedPath: string;
+	/** Hash of the entry source the load's graph walk read, kept when a prepared factory is rebound. */
+	moduleHash?: string;
+	/** Reducers declared by this factory, used to admit its open-time hooks before any runs. */
+	sessionReducerIds?: Set<string>;
 	label?: string;
 	handlers: Map<string, HandlerFn[]>;
 	tools: Map<string, RegisteredTool<any, any>>;
@@ -3018,6 +3067,7 @@ export interface ExtensionPathEntry {
  */
 export interface PreparedExtension extends ExtensionPathEntry {
 	resolvedPath: string;
+	moduleHash?: string;
 	factory: ExtensionFactory | null;
 	error: string | null;
 }

@@ -144,3 +144,7 @@ and `package.json`. Release publishing generates one leaf package per supported
 `optionalDependencies`, so package managers install only the host platform's
 native addon. x64 addons are built for the x86-64-v2 floor; hot
 paths pick AVX2 and newer extensions at runtime through CPU-feature detection.
+The compiled linux-x64 `omp` binary also embeds `pi_natives.linux-x64-modern.node`,
+an x86-64-v3 build that it loads where `/proc/cpuinfo` lists `avx2`
+(`PI_NATIVE_VARIANT=modern|baseline` overrides the choice); npm leaves never
+carry it.
