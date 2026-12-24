@@ -1227,7 +1227,12 @@ fn getbyte(zw: &mut Zw<'_, '_>, keytimeout: bool) -> Byte {
 	// is read, and again after: the read or poll that finds the input is
 	// where a signal sent before it reaches the process. A caught resize
 	// goes to the engine first (the reader redraws); what was found waits.
-	if resize_caught(zw.cx, &zw.k.ctl) {
+	// A caught `SIGINT` parks the editor too, before a key or a `zle -F`
+	// handler: with keys ready the drive parks only for display output or a
+	// shell-function widget, so the run loop would deliver it only once a key
+	// typed behind the `^C` had drawn or run one, and zsh (whose handler sets
+	// `errflag` at once) leaves those keys to the next line.
+	if resize_or_int_caught(zw.cx, &zw.k.ctl) {
 		return Byte::Pending(WaitKey::Read { fd: 0 });
 	}
 	// The display precedes the key read and any trap unblocking the vproc.
@@ -1244,6 +1249,9 @@ fn getbyte(zw: &mut Zw<'_, '_>, keytimeout: bool) -> Byte {
 				b'\n' => b'\r',
 				b => b,
 			};
+			// Only a resize waits here: the byte returned by the read that let
+			// an interrupt in stays with this line, as zsh reads one key after
+			// an interrupt.
 			if resize_caught(zw.cx, &zw.k.ctl) {
 				// Read again once the resize is handled.
 				zw.ed.unget.push_front(b);
@@ -1267,7 +1275,7 @@ fn getbyte(zw: &mut Zw<'_, '_>, keytimeout: bool) -> Byte {
 			for (i, w) in zw.zle.watches.iter().enumerate() {
 				let h = zw.vp.fds.handle(w.fd);
 				if h.is_open() && h.poll_read(&mut tcx, &mut []).is_ready() {
-					if resize_caught(zw.cx, &zw.k.ctl) {
+					if resize_or_int_caught(zw.cx, &zw.k.ctl) {
 						return Byte::Pending(WaitKey::Read { fd: 0 });
 					}
 					return Byte::Watch(i);
@@ -1327,6 +1335,11 @@ fn getbyte(zw: &mut Zw<'_, '_>, keytimeout: bool) -> Byte {
 fn resize_caught(cx: &mut Cx<'_>, ctl: &crate::bash::vm::control::Ctl) -> bool {
 	cx.host.forward_signals();
 	ctl.signal_pending(Signal::Winch)
+}
+
+/// [`resize_caught`], or a caught `SIGINT` not yet delivered ([`getbyte`]).
+fn resize_or_int_caught(cx: &mut Cx<'_>, ctl: &crate::bash::vm::control::Ctl) -> bool {
+	resize_caught(cx, ctl) || ctl.signal_pending(Signal::Int)
 }
 
 /// zsh's lookup of `seq` in the local keymap, then the current one

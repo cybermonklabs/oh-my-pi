@@ -495,13 +495,47 @@ mod ctrl_c_and_the_next_editor {
 	/// (`ISIG` without `NOFLSH`), and they arrive while the editor's modes (no
 	/// echo) are in effect. The first key is `^@` (set-mark-command), which
 	/// changes no text: zsh 5.9 reads one key after an INT into the line it
-	/// abandons, obash none, and either way `echo $?` starts the next line.
+	/// abandons; obash none when it waits for a key, at most one when the `^C`
+	/// comes while it reads; either way `echo $?` starts the next line.
 	#[test]
 	fn keys_after_ctrl_c_in_its_write_start_the_next_line() {
 		assert!(have_real_zsh(), "no real zsh to compare with");
 		let run = |pty: &mut Pty| -> io::Result<()> {
 			start(pty)?;
 			pty.write("\x03\x00echo $?\r")?;
+			pty.read_some(TIMEOUT)?;
+			pty.zle_sync(TIMEOUT)
+		};
+		let (ours, real) = match differential(spawn(false), spawn(true), run) {
+			Ok(s) => s,
+			Err(e) => panic!("pty session failed: {e}"),
+		};
+		assert!(ours.contains("\n130\n"), "obash did not run the keys typed with ^C:\n{ours}");
+		assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
+	}
+
+	/// Keys typed after `^C` while the editor is still reading keys typed
+	/// before it start the next line as well. Both shells bind `^B` to
+	/// set-mark-command, which changes no text, and the first write holds
+	/// more `^B` than the terminal queues in non-canonical mode (4095
+	/// bytes), so the rest of it, then the `^C` and the keys after it, wait
+	/// until the editor's reads make room: the `^C` comes while the editor
+	/// reads. The key after the `^C` is `^B` too, so an editor that takes
+	/// the interrupt before its next key, or after one more (zsh 5.9),
+	/// abandons `echo abc`; one that reads on past it reads `e` into the
+	/// line it abandons and runs `cho $?` next.
+	#[test]
+	fn keys_after_ctrl_c_while_the_editor_reads_start_the_next_line() {
+		/// The terminal's input queue in non-canonical mode, and 64 more.
+		const AHEAD: usize = 4095 + 64;
+		assert!(have_real_zsh(), "no real zsh to compare with");
+		// Not `^@`: the editor's modes disable the suspend character as 0,
+		// and gVisor's terminal takes `^@` for it.
+		let spawn = |real: bool| super::spawn(real, "bindkey '^B' set-mark-command");
+		let run = |pty: &mut Pty| -> io::Result<()> {
+			start(pty)?;
+			pty.write([2u8; AHEAD])?;
+			pty.write("\x03\x02echo $?\r")?;
 			pty.read_some(TIMEOUT)?;
 			pty.zle_sync(TIMEOUT)
 		};
