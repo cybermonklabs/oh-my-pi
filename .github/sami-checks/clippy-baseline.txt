@@ -16,5 +16,24 @@
 #
 # From run 45380232583 on 509a2d77 (Cut8's release), less its 3 function_casts_as_integer findings
 # (sys/proc.rs, x11/mpx.rs, pidwait.rs), which 92c2ce63761 fixed. The omp-natives and omp-shell
-# findings run 49711649884 on 9ae88b95 read are fixed in code by the commit that left this file
-# with no lines, so every crate the row lints has no baseline: any finding fails it.
+# findings run 49711649884 on 9ae88b95 read are fixed in code, so none of them is listed here.
+#
+# Upstream's code: each line below is a finding that a clippy run with clippy.sh's flags reads at
+# upstream eb1436866133 in the same file, with the same lint, message and source line, and the fork
+# has not changed that line. The fork's own findings are fixed in code and never listed, so the row
+# fails on every finding that upstream does not have.
+omp-natives	crates/natives/src/desktop/linux/x11/remap_tests.rs	clippy::allow_attributes_without_reason	2	`allow` attribute without specifying a reason
+omp-natives	crates/natives/src/desktop/linux/x11/remap_tests.rs	clippy::undocumented_unsafe_blocks	1	unsafe block missing a safety comment
+omp-natives	crates/natives/src/desktop/win32/value_write.rs	unused_imports	1	unused imports: `GeneralCategoryGroup` and `Ucd`
+omp-natives	crates/natives/src/ipc/mod.rs	clippy::unused_async_trait_impl	1	unused `async` for async trait impl function with no `.await` statements
+omp-natives	crates/natives/src/ipc/touch/owner.rs	clippy::collection_is_never_read	1	collection is never read
+omp-natives	crates/natives/src/shell/change_privacy.rs	dead_code	1	function `is_credential_file_name` is never used
+omp-natives	crates/natives/src/shell/changes.rs	clippy::semicolon_if_nothing_returned	1	consider adding a `;` to the last statement for consistent formatting
+omp-natives	crates/natives/src/shell/changes.rs	dead_code	1	function `has_seccomp_tracking` is never used
+omp-shell	crates/shell/src/approval.rs	clippy::needless_raw_string_hashes	1	unnecessary hashes around raw string literal
+omp-shell	crates/shell/src/bash/mem.rs	clippy::items_after_test_module	1	items after a test module
+omp-shell	crates/shell/src/shell/tests/session.rs	clippy::single_match_else	1	you seem to be trying to use `match` for destructuring a single pattern. Consider using `if let`
+omp-vcs	crates/vcs/src/git/mutate.rs	clippy::format_collect	1	use of `format!` to build up a string from an iterator
+omp-vcs	crates/vcs/src/git/mutate.rs	clippy::unnecessary_wraps	1	this function's return value is unnecessarily wrapped by `Option`
+omp-xfs	crates/xfs/src/grep/tests.rs	clippy::redundant_clone	1	redundant clone
+omp-xfs	crates/xfs/src/walk/tests.rs	clippy::used_underscore_binding	1	used underscore-prefixed binding
