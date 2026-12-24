@@ -384,58 +384,79 @@ fn parked_waiters_report_each_external_its_own_exit() {
 
 /// For test `name` (its path below this module): its OOM adjustment in a
 /// process of its own ([`alone`]), lowered there below 1000
-/// ([`lowered_score`]); `None` in the process that ran it there, which
-/// returns, and where the value stays at 1000, where the test skips. A test
-/// that a tool process of this build runs (a bash tool command) starts at
-/// 1000 already, so a child reading 1000 would not show that its own spawn
-/// set it; the value of the test runner itself never changes.
+/// ([`crate::testkit::oom::lowered_score`]); `None` in the process that ran
+/// it there, which returns, and where the value stays at 1000, where the
+/// test skips. A test that a tool process of this build runs (a bash tool
+/// command) starts at 1000 already, so a child reading 1000 would not show
+/// that its own spawn set it; the value of the test runner itself never
+/// changes.
 #[cfg(target_os = "linux")]
 fn below_tool_score(name: &str) -> Option<String> {
 	if !alone(name) {
 		return None;
 	}
-	lowered_score(std::path::Path::new("/proc/self/oom_score_adj"))
-}
-
-/// The OOM adjustment in `score`, lowered from 1000 to 999 where it was
-/// 1000, as read back; `None`, saying the test skips, where it stays at
-/// 1000 (the kernel refuses 999 below a minimum a privileged writer set):
-/// a test reading 1000 in a child could not tell then whether the child's
-/// spawn set it.
-#[cfg(target_os = "linux")]
-fn lowered_score(score: &std::path::Path) -> Option<String> {
-	if std::fs::read_to_string(score).ok()?.trim() == "1000" {
-		let _ = std::fs::write(score, "999");
-	}
-	let baseline = std::fs::read_to_string(score).ok()?;
-	if baseline.trim() == "1000" {
+	let score = std::path::Path::new("/proc/self/oom_score_adj");
+	let read = || std::fs::read_to_string(score);
+	let write = |value: &str| {
+		let _ = std::fs::write(score, value);
+	};
+	let baseline = crate::testkit::oom::lowered_score(read, write).ok()?;
+	if baseline.is_none() {
 		eprintln!(
 			"skipping: the baseline OOM adjustment in {score:?} stays at 1000, so a child reading \
 			 1000 would not show that its spawn set it"
 		);
-		return None;
 	}
-	Some(baseline)
+	baseline
 }
 
 /// Failure mode: an OOM adjustment that cannot be lowered from 1000 passes
 /// as a baseline, and the score tests then pass where a child only inherits
-/// the 1000 its host has. A read-only file stands for the refused write.
+/// the 1000 its host has; or one that can be lowered, or is below 1000
+/// already, gives no baseline, and the score tests skip; or a failed read is
+/// taken for a value that stays at 1000.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_score_that_stays_at_1000_is_no_baseline() {
-	use std::os::unix::fs::PermissionsExt;
+	use std::cell::Cell;
 
-	// SAFETY: no arguments.
-	if unsafe { libc::geteuid() } == 0 {
-		eprintln!("skipping: root writes a read-only file");
-		return;
+	use crate::testkit::oom::lowered_score;
+
+	// The value, the minimum a privileged writer set, the baseline taken
+	// and the number of writes.
+	for (value, minimum, baseline, wrote) in
+		[(1000, 1000, None, 1), (1000, 0, Some("999\n"), 1), (0, 0, Some("0\n"), 0)]
+	{
+		let score = Cell::new(value);
+		let writes = Cell::new(0);
+		let read = || Ok(format!("{}\n", score.get()));
+		let write = |text: &str| {
+			let new: i16 = text.trim().parse().unwrap();
+			writes.set(writes.get() + 1);
+			// A writer without CAP_SYS_RESOURCE cannot go below the minimum
+			// (Linux `fs/proc/base.c`, `__set_oom_adj`).
+			if new >= minimum {
+				score.set(new);
+			}
+		};
+		let taken = lowered_score(read, write).unwrap();
+		assert_eq!(taken.as_deref(), baseline, "{value} over a minimum of {minimum}");
+		assert_eq!(writes.get(), wrote, "writes to {value} over a minimum of {minimum}");
 	}
-	let dir = tempfile::tempdir().unwrap();
-	let score = dir.path().join("oom_score_adj");
-	std::fs::write(&score, "1000\n").unwrap();
-	std::fs::set_permissions(&score, std::fs::Permissions::from_mode(0o444)).unwrap();
-	assert_eq!(lowered_score(&score), None, "a baseline of 1000 was taken");
+	// A read that fails, before the write or only after it, is the read's
+	// error, not a value that stays at 1000.
+	for failing in [1, 2] {
+		let reads = Cell::new(0);
+		let read = || {
+			reads.set(reads.get() + 1);
+			if reads.get() == failing {
+				return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+			}
+			Ok("1000\n".to_owned())
+		};
+		let err = lowered_score(read, |_: &str| {}).unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "read {failing} failed");
+	}
 }
 
 /// Test `name`'s check that a spawn (with `redirs`) gives the program and

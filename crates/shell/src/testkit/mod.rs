@@ -12,6 +12,8 @@
 //! - [`store_conformance`]: the `StateStore` contract, for any store.
 //! - `program` (Unix): a program a test writes and then runs, written so that
 //!   no other test's child can make the kernel refuse to run it.
+//! - `oom` (Linux): whether a process's OOM adjustment can serve the tool OOM
+//!   score tests as a baseline.
 //! - [`golden`]: the golden event checker.
 
 pub mod child;
@@ -20,6 +22,8 @@ pub mod fault;
 pub mod golden;
 mod host;
 mod memfs;
+#[cfg(target_os = "linux")]
+pub mod oom;
 #[cfg(unix)]
 pub mod program;
 mod rng;
