@@ -15,10 +15,10 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as daemonClient from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
-import type { DaemonClient, DaemonOp } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
+import type { DaemonClient, DaemonOp, DaemonUnitEvent } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { describeService } from "@oh-my-pi/pi-coding-agent/launch/services";
+import { describeService, startService } from "@oh-my-pi/pi-coding-agent/launch/services";
 import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -48,7 +48,10 @@ function runnerFor(sessionManager: SessionManager): ExtensionRunner {
 	return new ExtensionRunner([], new ExtensionRuntime(), harness.cwd, sessionManager, harness.modelRegistry);
 }
 
-/** A top-level session that owns `jobs`, and its extension context. */
+/**
+ * A top-level session that owns `jobs`, and its extension context. Its own services are off, so it does not ask a
+ * daemon on this machine for the services an earlier process left running (see the cold-resume test).
+ */
 function actor() {
 	const jobs = new AsyncJobManager({});
 	managers.push(jobs);
@@ -56,6 +59,7 @@ function actor() {
 	const runner = runnerFor(sessionManager);
 	const { session } = harness.create({
 		sessionManager,
+		settings: { "launch.enabled": false },
 		config: { extensionRunner: runner, ownedAsyncJobManager: jobs, agentId: "Main" },
 	});
 	return { jobs, session, ctx: runner.createContext() };
@@ -216,6 +220,33 @@ it("counts a timer callback that outlives its subagent's disposal until it settl
 	expect(ctx.pendingWork().turnRunning).toBe(true);
 
 	release.resolve();
+	await returned.promise;
+	await settle();
+	expect(ctx.pendingWork()).toEqual({ turnRunning: false, backgroundJobs: 0, earliestWakeup: null });
+});
+
+it("counts a fired timer's callback as work until the promise-like value it returned settles", async () => {
+	const { jobs, ctx } = actor();
+	const { ctx: childCtx } = subagent(jobs);
+	const began = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const returned = Promise.withResolvers<void>();
+	childCtx.setTimeout(() => {
+		const work = (async () => {
+			began.resolve();
+			await release.promise;
+			returned.resolve();
+		})();
+		// A thenable that is no native Promise, as another realm or a promise library returns.
+		// oxlint-disable-next-line unicorn/no-thenable -- that thenable is the case under test
+		return { then: work.then.bind(work) };
+	}, 1);
+	await began.promise;
+	try {
+		expect(ctx.pendingWork()).toEqual({ turnRunning: true, backgroundJobs: 0, earliestWakeup: null });
+	} finally {
+		release.resolve();
+	}
 	await returned.promise;
 	await settle();
 	expect(ctx.pendingWork()).toEqual({ turnRunning: false, backgroundJobs: 0, earliestWakeup: null });
@@ -434,6 +465,50 @@ it("counts a subagent's side turn as work until it settles", async () => {
 	expect(ctx.pendingWork().turnRunning).toBe(false);
 });
 
+it("counts a subagent's side turn as work while it still delivers output after the subagent's disposal", async () => {
+	const { jobs, ctx } = actor();
+	const delivering = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const { session: child } = subagent(jobs, {
+		messages: [userMessage("hello"), assistantMessage("hi")],
+		config: {
+			sideStreamFn: () => {
+				const stream = new AssistantMessageEventStream();
+				const message = assistantMessage("recap");
+				stream.push({ type: "start", partial: message });
+				stream.push({ type: "text_delta", contentIndex: 0, delta: "recap", partial: message });
+				stream.push({ type: "done", reason: "stop", message });
+				return stream;
+			},
+		},
+	});
+	let settled = false;
+	const turn = child
+		.runEphemeralTurn({
+			promptText: "Recap the session.",
+			onTextDelta: async () => {
+				delivering.resolve();
+				await release.promise;
+			},
+		})
+		.finally(() => {
+			settled = true;
+		});
+	try {
+		await delivering.promise;
+		await child.dispose();
+		await settle();
+		// The consumer this test holds still has the turn's output.
+		expect(settled).toBe(false);
+		expect(ctx.pendingWork().turnRunning).toBe(true);
+	} finally {
+		release.resolve();
+		await turn;
+	}
+	await settle();
+	expect(ctx.pendingWork().turnRunning).toBe(false);
+});
+
 it("counts a subagent's manual compaction as work until it settles", async () => {
 	const { jobs, ctx } = actor();
 	const began = Promise.withResolvers<void>();
@@ -519,6 +594,96 @@ function serviceUnit(key: string, owner: string, state: UnitSnapshot["state"]): 
 	};
 }
 
+/** A daemon client double whose unit transitions the test sends itself. */
+function daemonDouble(request: (operation: DaemonOp) => Promise<unknown>) {
+	const unitSinks: Array<(event: DaemonUnitEvent) => void> = [];
+	const client = {
+		onCompletion: () => () => {},
+		onNotify: () => () => {},
+		onReconnect: () => () => {},
+		onUnit: (sink: (event: DaemonUnitEvent) => void) => {
+			unitSinks.push(sink);
+			return () => {};
+		},
+		close() {},
+		request,
+	} as unknown as DaemonClient;
+	const transition = (unit: UnitSnapshot) => {
+		for (const sink of unitSinks) sink({ ev: "unit", unit });
+	};
+	return { client, transition };
+}
+
+// First of the service tests: once a daemon client is followed, the actor learns of services from its transitions.
+it("counts a service an earlier process left running once the daemon on this machine names it, until it ends", async () => {
+	const survivor = serviceUnit("survivor", "earlier-session", "running");
+	const listed = Promise.withResolvers<void>();
+	const { client, transition } = daemonDouble(async operation => {
+		if (operation.op !== "list") throw new Error(`unexpected daemon op ${operation.op}`);
+		listed.resolve();
+		return { units: [survivor] };
+	});
+	vi.spyOn(daemonClient, "probeDaemon").mockResolvedValue({ close() {} } as unknown as DaemonClient);
+	vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
+	const jobs = new AsyncJobManager({});
+	managers.push(jobs);
+	const sessionManager = SessionManager.inMemory(harness.cwd);
+	const runner = runnerFor(sessionManager);
+	harness.create({
+		sessionManager,
+		settings: { "launch.enabled": true },
+		config: { extensionRunner: runner, ownedAsyncJobManager: jobs, agentId: "Main" },
+	});
+	const ctx = runner.createContext();
+	// Until the daemon answers, a service this process has not seen can be running.
+	expect(ctx.pendingWork().turnRunning).toBe(true);
+
+	await listed.promise;
+	await settle();
+	expect(ctx.pendingWork()).toEqual({ turnRunning: false, backgroundJobs: 1, earliestWakeup: null });
+
+	transition({ ...survivor, state: "exited" });
+	expect(ctx.pendingWork().backgroundJobs).toBe(0);
+});
+
+it("counts a running service held on a lease without an owner as the actor's background work until it ends", async () => {
+	const { jobs, ctx } = actor();
+	const proc = Bun.spawn(["sh", "-c", "exec sleep 60"], { stdout: "ignore", stderr: "ignore" });
+	const watcher = { ...serviceUnit("watcher", "child-session", "running"), pids: [proc.pid], owner: undefined };
+	const { client, transition } = daemonDouble(async operation => {
+		if (operation.op !== "open") throw new Error(`unexpected daemon op ${operation.op}`);
+		return { unit: watcher, lease: "lease-1", created: true };
+	});
+	vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
+	const tools = {
+		cwd: harness.cwd,
+		hasUI: false,
+		getAgentId: () => "Child",
+		getSessionId: () => "child-session",
+		getSessionFile: () => null,
+		settings: Settings.isolated({
+			"launch.enabled": true,
+			"launch.ownerNotifications": false,
+			"launch.persist": false,
+		}),
+	} as unknown as ToolSession;
+	subagent(jobs, { config: { evalToolSession: tools } });
+	try {
+		await startService(tools, { name: "watcher", command: "exec sleep 60" });
+		// The daemon double's unit runs this test's own child, which is still alive.
+		expect(proc.exitCode).toBeNull();
+		expect(ctx.pendingWork().backgroundJobs).toBe(1);
+
+		proc.kill();
+		await proc.exited;
+		transition({ ...watcher, state: "exited" });
+		expect(ctx.pendingWork().backgroundJobs).toBe(0);
+	} finally {
+		proc.kill();
+		await proc.exited;
+	}
+});
+
 it("counts a live service a subagent owns as the actor's background work", async () => {
 	const { jobs, ctx } = actor();
 	let state: UnitSnapshot["state"] = "running";
@@ -526,6 +691,7 @@ it("counts a live service a subagent owns as the actor's background work", async
 		onCompletion: () => () => {},
 		onNotify: () => () => {},
 		onReconnect: () => () => {},
+		onUnit: () => () => {},
 		close() {},
 		request: async (operation: DaemonOp) => {
 			if (operation.op !== "describe") throw new Error(`unexpected daemon op ${operation.op}`);

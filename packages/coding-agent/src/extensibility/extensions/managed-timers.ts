@@ -98,12 +98,15 @@ export class ManagedTimers implements ActorWorkSource {
 		return ms >= 1 && ms <= 2_147_483_647 ? Math.trunc(ms) : 1;
 	}
 
+	/** Busy from the callback's entry until it returns, or until the promise-like value it returned settles. */
 	#run(kind: "interval" | "timeout", callback: (...args: unknown[]) => void, args: unknown[]): void {
+		this.#running++;
+		let pending = false;
 		try {
 			const result = callback(...args) as unknown;
-			if (result instanceof Promise) {
-				this.#running++;
-				result
+			if (isPromiseLike(result)) {
+				pending = true;
+				Promise.resolve(result)
 					.catch((err: unknown) => this.#report(kind, err))
 					.finally(() => {
 						this.#running--;
@@ -112,6 +115,8 @@ export class ManagedTimers implements ActorWorkSource {
 			}
 		} catch (err) {
 			this.#report(kind, err);
+		} finally {
+			if (!pending) this.#running--;
 		}
 	}
 
@@ -132,4 +137,13 @@ export class ManagedTimers implements ActorWorkSource {
 		logger.warn("Extension timer callback threw", { event: `${kind}_callback`, error: message });
 		this.onError(`${kind}_callback`, message, stack);
 	}
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+	return (
+		(typeof value === "object" || typeof value === "function") &&
+		value !== null &&
+		"then" in value &&
+		typeof value.then === "function"
+	);
 }

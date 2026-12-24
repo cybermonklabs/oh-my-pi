@@ -196,6 +196,7 @@ describe("bash internal URLs outside the embedded shell", () => {
 			onCompletion: () => () => {},
 			onNotify: () => () => {},
 			onReconnect: () => () => {},
+			onUnit: () => () => {},
 			close() {},
 			async request(operation: { op: string; proc?: ProcSpec }) {
 				if (operation.op === "open") {

@@ -6,7 +6,7 @@ import { formatDuration } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { compileNotifyPattern } from "../async/notify";
-import { canonicalProjectDir, DaemonTimeoutError, daemonClient } from "../daemon/client";
+import { canonicalProjectDir, DaemonTimeoutError, daemonClient, probeDaemon } from "../daemon/client";
 import { daemonDir, unitLogDir } from "../daemon/paths";
 import {
 	DAEMON_OUTPUT_PATTERN_FLAGS,
@@ -26,6 +26,7 @@ import type { ToolSession } from "../tools";
 import { isSharedBrowserUnit } from "../tools/browser/shared-daemon";
 import { resolveToCwd } from "../tools/path-utils";
 import { cfgLaunchEnabled, cfgLaunchOwnerNotifications, cfgLaunchPersist } from "../tools/settings";
+import { joinActorWork } from "../session/actor-work";
 
 /** Unit kind of every named service. */
 const SERVICE_KIND = "proc";
@@ -111,12 +112,13 @@ async function writeServiceSeed(scope: UnitScope, name: string, seed: string): P
 }
 
 export function hasLiveOwnedService(session: ToolSession): boolean {
-	return liveOwnedServiceCount(session) > 0;
+	return ((session as ServiceSession)[serviceStateKey]?.owned.size ?? 0) > 0;
 }
 
-/** Services this session owns that have not ended. */
-export function liveOwnedServiceCount(session: ToolSession): number {
-	return (session as ServiceSession)[serviceStateKey]?.owned.size ?? 0;
+/** Services this session owns or holds on its lease that have not ended: its share of the actor's background work. */
+export function liveServiceCount(session: ToolSession): number {
+	const state = (session as ServiceSession)[serviceStateKey];
+	return (state?.owned.size ?? 0) + (state?.unownedLeases.size ?? 0);
 }
 
 export function waitForOwnedServiceCompletion(session: ToolSession, signal?: AbortSignal): Promise<void> {
@@ -148,6 +150,7 @@ function openOwner(session: ToolSession, notify?: string): string | undefined {
 }
 
 function track(session: ToolSession, unit: UnitSnapshot): void {
+	noteServiceUnit(unit);
 	if (unit.kind !== SERVICE_KIND) return;
 	const owner = serviceOwner(session);
 	if (unit.owner !== owner) return;
@@ -164,12 +167,91 @@ function track(session: ToolSession, unit: UnitSnapshot): void {
 
 /** Remember a unit this session opened on its lease without an owner, so a daemon reconnect retakes the lease. */
 function trackUnownedLease(session: ToolSession, unit: UnitSnapshot): void {
+	noteServiceUnit(unit);
 	const leases = serviceState(session).unownedLeases;
 	// An owned, non-lease or ended unit under this name is no longer ours to keep leased.
 	if (unit.owner !== undefined || unit.policy.hold !== "leases" || TERMINAL_STATES[unit.state])
 		leases.delete(unit.key);
 	else leases.set(unit.key, { scope: unit.scope, id: unit.id });
 }
+
+/**
+ * Live project service units of this process's daemon, by unit id, whoever owns or holds them: a service runs as a
+ * process of the daemon, which the client starts on this machine, so each one is background work of the actor. Kept
+ * from every snapshot a request returns and from the daemon's unit transitions, so a unit that ends leaves the count
+ * whether or not any session receives its completion.
+ */
+const liveServiceUnits = new Map<string, UnitSnapshot>();
+/** Unit ids a transition updated while a full listing was in flight: the listing's older snapshot must not undo it. */
+let unitsTouchedDuringListing: Set<string> | undefined;
+/** The client whose unit transitions update {@link liveServiceUnits}. */
+let watchedClient: DaemonClient | undefined;
+/** A listing of the daemon's units in flight: until it answers, units this process has not seen may be live. */
+let boardListings = 0;
+let boardSeeding = false;
+
+function noteServiceUnit(unit: UnitSnapshot, removed = false): void {
+	if (unit.kind !== SERVICE_KIND || unit.scope.kind !== "project") return;
+	if (removed || TERMINAL_STATES[unit.state]) liveServiceUnits.delete(unit.id);
+	else liveServiceUnits.set(unit.id, unit);
+}
+
+/** Follow `client`'s unit transitions, and list its units again after it reconnects to a (possibly new) daemon. */
+function watchServiceBoard(client: DaemonClient): void {
+	if (watchedClient === client) return;
+	watchedClient = client;
+	client.onUnit(event => {
+		unitsTouchedDuringListing?.add(event.unit.id);
+		noteServiceUnit(event.unit, event.removed);
+	});
+	client.onReconnect(() => {
+		liveServiceUnits.clear();
+		void listServiceBoard(client);
+	});
+}
+
+async function listServiceBoard(client: DaemonClient): Promise<void> {
+	boardListings++;
+	const touched = new Set<string>();
+	unitsTouchedDuringListing = touched;
+	try {
+		const { units } = await client.request({ op: "list", kind: SERVICE_KIND });
+		for (const unit of units) if (!touched.has(unit.id)) noteServiceUnit(unit);
+	} catch (error) {
+		logger.warn("Failed to list the daemon's services for the actor's background work", { error: String(error) });
+	} finally {
+		if (unitsTouchedDuringListing === touched) unitsTouchedDuringListing = undefined;
+		boardListings--;
+	}
+}
+
+/**
+ * Learn the services a daemon already running on this machine holds, without starting one: after a cold resume, a
+ * service an earlier process started can still run before any session of this process asks about it. Skipped while
+ * a client's transitions already keep the count; the actor reads busy until the daemon answers or is found absent.
+ */
+export function seedServiceBoard(): void {
+	if (boardSeeding || watchedClient) return;
+	boardSeeding = true;
+	boardListings++;
+	void (async () => {
+		const probe = await probeDaemon();
+		if (!probe) return;
+		probe.close();
+		const client = await daemonClient();
+		watchServiceBoard(client);
+		await listServiceBoard(client);
+	})()
+		.catch(error => logger.warn("Failed to learn the daemon's running services", { error: String(error) }))
+		.finally(() => {
+			boardSeeding = false;
+			boardListings--;
+		});
+}
+
+joinActorWork({
+	actorWork: () => ({ busy: boardListings > 0, backgroundJobs: liveServiceUnits.size, wakeAt: undefined }),
+});
 
 function notifyListeners(session: ToolSession): void {
 	for (const listener of serviceState(session).listeners) listener();
@@ -203,6 +285,17 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 			omitted: event.omitted,
 			stopped: event.stopped,
 		});
+	});
+	// A held unit that ends drops out of this session's count, whether or not an owner event reports it.
+	const unsubscribeUnits = client.onUnit(event => {
+		const { unit } = event;
+		if (!event.removed && !TERMINAL_STATES[unit.state]) return;
+		const { owned, unownedLeases } = serviceState(session);
+		if (unownedLeases.get(unit.key)?.id === unit.id) unownedLeases.delete(unit.key);
+		if (owned.get(unit.key)?.id === unit.id) {
+			owned.delete(unit.key);
+			notifyListeners(session);
+		}
 	});
 	// Leases died with the old connection: retake them before the units' idle grace runs out.
 	const unsubscribeReconnect = client.onReconnect(() => {
@@ -253,6 +346,7 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 	});
 	const detach = (): void => {
 		unsubscribeNotify();
+		unsubscribeUnits();
 		unsubscribeReconnect();
 		unsubscribe({ preservePending: true });
 		state.subscribed = false;
@@ -274,6 +368,7 @@ async function request<O extends DaemonOp>(
 ): Promise<DaemonResult<O["op"]>> {
 	// The first connect (and daemon spawn) is shared: a caller's abort leaves it running for the others.
 	const client = await untilAborted(signal, daemonClient);
+	watchServiceBoard(client);
 	subscribe(session, client);
 	return client.request(operation, signal);
 }
@@ -293,7 +388,10 @@ export async function listServices(session: ToolSession, signal?: AbortSignal): 
 	);
 	const owner = serviceOwner(session);
 	serviceState(session).owned.clear();
-	for (const unit of units) if (unit.owner === owner) track(session, unit);
+	for (const unit of units) {
+		noteServiceUnit(unit);
+		if (unit.owner === owner) track(session, unit);
+	}
 	return units;
 }
 
@@ -599,6 +697,8 @@ export async function restartService(session: ToolSession, name: string, signal?
 /** Remove an adopted service from the project registry without signalling its process. */
 export async function detachService(session: ToolSession, name: string, signal?: AbortSignal): Promise<UnitSnapshot> {
 	const { unit } = await request(session, { op: "detach", unit: await serviceRef(session, name) }, signal);
+	// No longer a unit of the daemon: its process is the caller's from here on.
+	noteServiceUnit(unit, true);
 	const { owned, unownedLeases } = serviceState(session);
 	unownedLeases.delete(name);
 	if (owned.get(name)?.id === unit.id) {

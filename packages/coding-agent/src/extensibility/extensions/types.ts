@@ -954,7 +954,11 @@ export interface PendingWork {
 	 * a user command, a timer callback, a model request in flight, a session's teardown.
 	 */
 	turnRunning: boolean;
-	/** Running background jobs, live services a session owns and live subagent worker threads. */
+	/**
+	 * Running background jobs, live subagent worker threads, and live services: for the top-level session every
+	 * service of the daemon on this machine, whoever owns or holds it; for any other session the services it owns or
+	 * holds on its lease.
+	 */
 	backgroundJobs: number;
 	/**
 	 * The earliest moment work starts on its own (ISO 8601), or null: a `ctx.setTimeout` or `ctx.setInterval` timer, a

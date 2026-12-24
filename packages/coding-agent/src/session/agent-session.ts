@@ -312,11 +312,12 @@ import { obfuscateProviderError, obfuscateProviderStream, obfuscateRawSseEvent }
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { SessionSecrets } from "../secrets/session-secrets";
-import { hasLiveOwnedService, liveOwnedServiceCount } from "../launch/services";
+import { hasLiveOwnedService, liveServiceCount, seedServiceBoard } from "../launch/services";
 import {
 	type ActorWorkReading,
 	type ActorWorkSource,
 	combineActorWork,
+	holdActorWork,
 	joinActorWork,
 	NO_ACTOR_WORK,
 	readActorWork,
@@ -873,6 +874,7 @@ import {
 	cfgTodoEnabled,
 	NATIVE_TODO_BACKEND,
 	cfgToolsApproval,
+	cfgLaunchEnabled,
 } from "../tools/settings";
 import { cfgTtsrJudge } from "../export/ttsr-settings";
 
@@ -5030,6 +5032,8 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 		this.#watchModelAvailabilitySettings();
 		// Left only once disposal has finished: a disposing session's teardown is work of its actor.
 		this.#leaveActorWork = joinActorWork(this);
+		// The actor counts every live service of the daemon on this machine, an earlier process's included.
+		if (this.#ownedAsyncJobManager && cfgLaunchEnabled.get(this.settings)) seedServiceBoard();
 		// Last: makes the session addressable by its instance key (and, on a worker, published to main).
 		registerLocalSession(this);
 	}
@@ -5810,10 +5814,13 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 		// Subagents share the owner's manager, and one can read idle while its job runs (its delivery or turns
 		// suppressed): only the owner's count keeps such a job from looking like no work.
 		const ownerFilter = this.#ownedAsyncJobManager || !this.#agentId ? undefined : { ownerId: this.#agentId };
+		// The service board (`../launch/services`) counts every live service of the actor once; a subagent counts its own.
 		const work = this.#ownedAsyncJobManager ? readActorWork() : this.actorWork();
+		const ownServices =
+			!this.#ownedAsyncJobManager && this.#evalToolSession ? liveServiceCount(this.#evalToolSession) : 0;
 		return {
 			turnRunning: work.busy || (manager?.hasPendingDeliveries(ownerFilter) ?? false),
-			backgroundJobs: (manager?.getRunningJobs(ownerFilter).length ?? 0) + work.backgroundJobs,
+			backgroundJobs: (manager?.getRunningJobs(ownerFilter).length ?? 0) + work.backgroundJobs + ownServices,
 			earliestWakeup: work.wakeAt === undefined ? null : new Date(work.wakeAt).toISOString(),
 		};
 	}
@@ -5848,7 +5855,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 					false) ||
 				// Delivered but not injected yet, or a peer message, waiting for the turn it starts.
 				this.#wakeSources()?.queued === true,
-			backgroundJobs: this.#evalToolSession ? liveOwnedServiceCount(this.#evalToolSession) : 0,
+			backgroundJobs: 0,
 			wakeAt: undefined,
 		};
 		return combineActorWork([
@@ -21024,12 +21031,15 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 	 */
 	async runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
 		this.#sideTurns++;
+		// Its own lease, not the session's: the turn can still deliver output after the session's disposal has ended.
+		const leaveActorWork = holdActorWork();
 		try {
 			// Public and called directly (`/btw`, `/omfg`, an extension's context): its model calls are this
 			// tree's, in its scope, so another tree's hold does not see them as made outside every session.
 			return await this.#inLogContext(() => this.#runEphemeralTurn(args));
 		} finally {
 			this.#sideTurns--;
+			leaveActorWork();
 		}
 	}
 

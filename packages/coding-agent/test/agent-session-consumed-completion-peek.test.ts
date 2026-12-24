@@ -105,7 +105,13 @@ describe("AgentSession peek at consumed background completions", () => {
 		const request = (_operation: unknown, signal?: AbortSignal) =>
 			untilAborted(signal, Promise.withResolvers<never>().promise);
 		const subscribe = () => () => {};
-		const broker = { request, onCompletion: subscribe, onNotify: subscribe, onReconnect: subscribe };
+		const broker = {
+			request,
+			onCompletion: subscribe,
+			onNotify: subscribe,
+			onReconnect: subscribe,
+			onUnit: subscribe,
+		};
 		vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(broker as unknown as DaemonClient);
 		const { session, run } = createSession(gatedJob("build", "bash"), { launch: true });
 

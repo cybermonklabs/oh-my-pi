@@ -100,6 +100,7 @@ describe("bash leading cd filesystem root", () => {
 			onCompletion: () => () => {},
 			onNotify: () => () => {},
 			onReconnect: () => () => {},
+			onUnit: () => () => {},
 			close: () => {},
 			request: async (operation: DaemonOp) => {
 				started.push(operation);

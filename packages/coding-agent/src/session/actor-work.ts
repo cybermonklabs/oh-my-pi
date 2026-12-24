@@ -42,6 +42,13 @@ export function joinActorWork(source: ActorWorkSource): () => void {
 	};
 }
 
+const RUNNING: ActorWorkSource = { actorWork: () => ({ busy: true, backgroundJobs: 0, wakeAt: undefined }) };
+
+/** Counts one piece of work under way in this thread's actor until the returned release, which is idempotent. */
+export function holdActorWork(): () => void {
+	return joinActorWork(RUNNING);
+}
+
 /** The earlier of two wake times, either of which may be unset. */
 export function earlierWake(a: number | undefined, b: number | undefined): number | undefined {
 	if (a === undefined) return b;
