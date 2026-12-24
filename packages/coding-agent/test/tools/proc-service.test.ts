@@ -11,7 +11,7 @@ import { InternalUrlRouter } from "../../src/internal-urls/router";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { SessionManager } from "../../src/session/session-manager";
 import { startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
+import { createDaemonBrokerClient, type DaemonBrokerClient, DaemonBrokerTimeoutError } from "../../src/launch/client";
 import * as daemonClient from "../../src/launch/client";
 import {
 	DAEMON_IDLE_GRACE_ENV,
@@ -20,6 +20,7 @@ import {
 	type DaemonOperation,
 	type DaemonRpcResult,
 } from "../../src/launch/protocol";
+import { canonicalProjectDir, daemonRuntimeDir } from "../../src/launch/paths";
 import { BashTool } from "../../src/tools/bash";
 import { WriteTool } from "../../src/tools/write";
 import { sharedBrowserDaemonName } from "../../src/tools/browser/shared-daemon";
@@ -1045,6 +1046,123 @@ describe("bash services via proc://", () => {
 				pid: 12345,
 			});
 			expect(result.content[0]?.type === "text" ? result.content[0].text : "").toContain("READY");
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("reports a service's state and its log file's lines when the broker's logs request times out", async () => {
+		using temp = TempDir.createSync("@omp-proc-service-logs-timeout-");
+		const cwd = path.join(temp.path(), "project");
+		await fs.mkdir(cwd);
+		const runtimeDir = daemonRuntimeDir(await canonicalProjectDir(cwd));
+		const client = await createDaemonBrokerClient(cwd, { idleGraceMs: 5_000 });
+		const brokerRequest = client.request.bind(client);
+		// What the client rejects with once a busy broker leaves a logs request unanswered past its deadline.
+		const logsTimeout = vi.spyOn(client, "request").mockImplementation(async (operation, signal) => {
+			if (operation.op === "logs") throw new Error("Daemon logs request timed out");
+			return brokerRequest(operation, signal);
+		});
+		const spy = vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(client);
+		const oldTitle = process.title;
+		const broker = startBroker(cwd, runtimeDir);
+		const session = toolSession(cwd);
+		const proc = new ProcProtocolHandler();
+		try {
+			const started = await new BashTool(session).execute("service", {
+				command: "printf 'submitted job daemon-go-7xk2p\\n'; sleep 30",
+				name: "job-launcher",
+				ready: { log: "submitted", timeout: 5 },
+				pty: false,
+			});
+			const startText = started.content.map(part => (part.type === "text" ? part.text : "")).join("");
+			expect(started.details?.service).toMatchObject({ name: "job-launcher", state: "ready", ready: true });
+			expect(startText).toMatch(/^job-launcher: ready pid=\d+ ready\n/);
+			expect(startText).toContain("Daemon logs request timed out");
+			expect(startText).toContain("submitted job daemon-go-7xk2p");
+
+			const reads = await Promise.all(
+				Array.from({ length: 4 }, () => proc.resolve(parseInternalUrl("proc://job-launcher"), { session })),
+			);
+			for (const read of reads) {
+				expect(read.content).toMatch(/^job-launcher \[service\] — ready — up \S+ — pid \d+\n/);
+				expect(read.content).toContain("Daemon logs request timed out");
+				expect(read.content).toContain("submitted job daemon-go-7xk2p");
+				expect(read.details?.proc).toMatchObject({ daemon: { name: "job-launcher", state: "ready" } });
+			}
+
+			await new BashTool(session).execute("failing", {
+				command: "printf 'step 3 failed\\n'; exit 3",
+				name: "failing-step",
+				pty: false,
+			});
+			await brokerRequest({ op: "wait", name: "failing-step", for: "exit", timeoutMs: 5_000 });
+			const exited = await proc.resolve(parseInternalUrl("proc://failing-step"), { session });
+			expect(exited.content).toMatch(/^failing-step \[service\] — failed — .*\nready=false .* exit=3\n/);
+			expect(exited.content).toContain("step 3 failed");
+		} finally {
+			await brokerRequest({ op: "stop", name: "job-launcher", timeoutMs: 1_000 }).catch(() => undefined);
+			await brokerRequest({ op: "shutdown" }).catch(() => undefined);
+			client.close();
+			await broker;
+			setProcessName(oldTitle);
+			logsTimeout.mockRestore();
+			spy.mockRestore();
+		}
+	}, 20_000);
+
+	it.each([
+		{
+			label: "the service's state",
+			describe: async (): Promise<DaemonRpcResult> => {
+				const now = Date.now();
+				return {
+					op: "describe",
+					daemon: {
+						name: "late-start",
+						id: "late-start-id",
+						state: "running",
+						pid: 4242,
+						owner: "Main",
+						createdAt: now,
+						startedAt: now,
+						restartCount: 0,
+						outputBytes: 0,
+						persist: false,
+						detached: false,
+					},
+				} as DaemonRpcResult;
+			},
+			expected: ["late-start is running (pid 4242)", "read proc://late-start"],
+		},
+		{
+			label: "an unknown state when the status request fails too",
+			describe: async (): Promise<DaemonRpcResult> => {
+				throw new DaemonBrokerTimeoutError("Daemon describe request timed out");
+			},
+			expected: ["its state is unknown: Daemon describe request timed out"],
+		},
+	])("reports $label when the broker's start request times out", async ({ describe, expected }) => {
+		const client = {
+			projectDir: process.cwd(),
+			onCompletion: () => () => {},
+			close() {},
+			async request(operation: DaemonOperation): Promise<DaemonRpcResult> {
+				if (operation.op === "start") throw new DaemonBrokerTimeoutError("Daemon start request timed out");
+				if (operation.op === "describe") return describe();
+				throw new Error(`Unexpected broker op ${operation.op}`);
+			},
+		} as unknown as DaemonBrokerClient;
+		const spy = vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(client);
+		try {
+			const message = await rejectionMessage(
+				new BashTool(toolSession(process.cwd())).execute("late-start", {
+					command: "sleep 600",
+					name: "late-start",
+				}),
+			);
+			expect(message).toStartWith("Service start request timed out; ");
+			for (const part of expected) expect(message).toContain(part);
 		} finally {
 			spy.mockRestore();
 		}

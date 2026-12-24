@@ -130,6 +130,7 @@
 
 ### Fixed
 
+- `read proc://<service>` and a named `bash` service start no longer fail with only "Daemon logs request timed out" when the daemon broker is slow to answer: they report the service's state (running, ready, or its exit code), and the last lines of its log come from the log file, after a note that names the broker's error.
 - The first subagent started after a restart no longer waits for a scan of every earlier transcript in its session tree before its session exists. Its prompt lists the live peers and counts the parked peers already known; `history://`, `agent://`, messages to parked agents and restore still find parked agents on demand. In a session tree of 4,341 transcripts in SQL session storage, creating that subagent's session had taken 1,120,515 ms.
 - Remote MCP servers can recover without a restart when their first connection fails after a header command returns no value. A command failure from another request does not trigger a retry, and disconnecting or replacing the server with an on-demand config cancels its retry.
 - An interrupted reinstall of the same marketplace plugin version no longer leaves the installed plugin pointing to a missing cache directory.

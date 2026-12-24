@@ -9,13 +9,13 @@ import { isEnoent, isRecord, logger, postmortem, procmgr, sanitizeText, setProce
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { hostHasInheritableConsole } from "../eval/py/spawn-options";
 import { replaceFileWithRetry } from "../utils/atomic-file";
-import {
-	truncateHead,
-	truncateHeadBytes,
-	truncateTail,
-	truncateTailBytes,
-} from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { managedDaemonEnv } from "../subprocess/worker-client";
+import {
+	DAEMON_LOG_FILE,
+	DAEMON_PREVIOUS_LOG_FILE,
+	type DaemonLogFilesRead,
+	readDaemonLogFiles,
+} from "./daemon-log-files";
 import {
 	DAEMON_META_FILE,
 	DAEMON_SPEC_FILE,
@@ -53,7 +53,6 @@ import { quotePosixArgv } from "../utils/shell-quote";
 const DEFAULT_IDLE_GRACE_MS = 3_000;
 const MAX_REQUEST_BYTES = 1024 * 1024;
 const MAX_LOG_BYTES = 25 * 1024 * 1024;
-const LOG_READ_BYTES = 2 * 1024 * 1024;
 const READINESS_BUFFER_CHARS = 64 * 1024;
 const RESTART_MAX_DELAY_MS = 30_000;
 const RESTART_BACKOFF_BASE_MS = 1_000;
@@ -77,8 +76,6 @@ const PID_FILE = "broker.pid";
  * bind its endpoint before the lease is treated as stale (issue #11080).
  */
 const LEASE_HANDOFF_GRACE_MS = 500;
-const LOG_FILE = "output.log";
-const PREVIOUS_LOG_FILE = "output.previous.log";
 const DAEMON_SPAWN_OPTIONS = resolveDaemonSpawnOptions({
 	platform: process.platform,
 	hostHasInheritableConsole: hostHasInheritableConsole(),
@@ -182,9 +179,7 @@ interface BrokerLease {
 	lock: FileLock;
 }
 
-interface DaemonLogRead {
-	text: string;
-	terminalOutput: string;
+interface DaemonLogRead extends DaemonLogFilesRead {
 	cursor: number;
 }
 
@@ -334,20 +329,6 @@ async function writeFileAtomic(filePath: string, content: string): Promise<void>
 	await replaceFileWithRetry(tempPath, filePath);
 }
 
-async function fileTextSlice(filePath: string, head: boolean): Promise<string> {
-	try {
-		const stat = await fs.stat(filePath);
-		const file = Bun.file(filePath);
-		if (stat.size <= LOG_READ_BYTES) return await file.text();
-		return head
-			? await file.slice(0, LOG_READ_BYTES).text()
-			: await file.slice(Math.max(0, stat.size - LOG_READ_BYTES)).text();
-	} catch (error) {
-		if (isEnoent(error)) return "";
-		throw error;
-	}
-}
-
 class DaemonLog {
 	readonly #path: string;
 	readonly #previousPath: string;
@@ -368,8 +349,8 @@ class DaemonLog {
 	/** Opens an empty log for a newly started daemon, discarding output from any earlier daemon of the same name. */
 	static async create(dir: string): Promise<DaemonLog> {
 		await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-		const logPath = path.join(dir, LOG_FILE);
-		const previousPath = path.join(dir, PREVIOUS_LOG_FILE);
+		const logPath = path.join(dir, DAEMON_LOG_FILE);
+		const previousPath = path.join(dir, DAEMON_PREVIOUS_LOG_FILE);
 		await Promise.all([fs.rm(previousPath, { force: true }), fs.rm(logPath, { force: true })]);
 		const file = Bun.file(logPath);
 		return new DaemonLog(logPath, previousPath, file, file.writer());
@@ -378,8 +359,8 @@ class DaemonLog {
 	/** Opens a log for a relaunch of the same daemon, keeping the prior generation's output as the previous log. */
 	static async open(dir: string): Promise<DaemonLog> {
 		await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-		const logPath = path.join(dir, LOG_FILE);
-		const previousPath = path.join(dir, PREVIOUS_LOG_FILE);
+		const logPath = path.join(dir, DAEMON_LOG_FILE);
+		const previousPath = path.join(dir, DAEMON_PREVIOUS_LOG_FILE);
 		await fs.rm(previousPath, { force: true });
 		try {
 			await fs.rename(logPath, previousPath);
@@ -405,7 +386,7 @@ class DaemonLog {
 	read(head: boolean, lines: number, cursor: number, grep?: string): Promise<DaemonLogRead> {
 		const snapshot = this.#queue.then(async () => {
 			await this.#writer.flush();
-			return DaemonLog.readFiles(this.#path, this.#previousPath, head, lines, cursor, grep);
+			return { ...(await readDaemonLogFiles(this.#path, this.#previousPath, head, lines, grep)), cursor };
 		});
 		// Appends that arrive after this call queue behind the file snapshot, so its
 		// cursor can never include bytes that its terminal replay did not read. A read
@@ -423,40 +404,6 @@ class DaemonLog {
 			await this.#writer.end();
 		});
 		return this.#closing;
-	}
-
-	static async readFiles(
-		logPath: string,
-		previousPath: string,
-		head: boolean,
-		lines: number,
-		cursor: number,
-		grep?: string,
-	): Promise<DaemonLogRead> {
-		const [previous, current] = await Promise.all([fileTextSlice(previousPath, head), fileTextSlice(logPath, head)]);
-		const combined = `${previous}${previous && current && !previous.endsWith("\n") ? "\n" : ""}${current}`;
-		const terminalOutput = head
-			? truncateHeadBytes(combined, LOG_READ_BYTES).text
-			: truncateTailBytes(combined, LOG_READ_BYTES).text;
-		let text = sanitizeText(terminalOutput);
-		if (grep) {
-			let pattern: RegExp;
-			try {
-				pattern = new RegExp(grep, "u");
-			} catch (error) {
-				throw new Error(`Invalid log regex: ${error instanceof Error ? error.message : String(error)}`);
-			}
-			text = text
-				.split("\n")
-				.filter(line => pattern.test(line))
-				.join("\n");
-		}
-		const options = { maxLines: lines, maxBytes: 256 * 1024 };
-		return {
-			text: head ? truncateHead(text, options).content : truncateTail(text, options).content,
-			terminalOutput,
-			cursor,
-		};
 	}
 
 	async #rotate(): Promise<void> {
@@ -1399,7 +1346,7 @@ class DaemonBroker {
 	}
 
 	async #launchDetached(record: ManagedDaemon, generation: number): Promise<void> {
-		const logPath = path.join(record.dir, LOG_FILE);
+		const logPath = path.join(record.dir, DAEMON_LOG_FILE);
 		const output = await fs.open(logPath, "a", 0o600);
 		try {
 			const process = Bun.spawn([record.spec.application, ...record.spec.args], {
@@ -1450,7 +1397,7 @@ class DaemonBroker {
 
 	async #readDetachedOutput(record: ManagedDaemon, generation: number): Promise<void> {
 		if (!record.spec.detached || generation !== record.generation) return;
-		const logPath = path.join(record.dir, LOG_FILE);
+		const logPath = path.join(record.dir, DAEMON_LOG_FILE);
 		let size: number;
 		try {
 			size = (await fs.stat(logPath)).size;
@@ -1759,16 +1706,18 @@ class DaemonBroker {
 			timedOut = !changed;
 		}
 		const lines = Math.max(1, Math.min(1_000, Math.floor(operation.lines)));
-		const output = record.log
+		const output: DaemonLogRead = record.log
 			? await record.log.read(operation.head, lines, record.snapshot.outputBytes, operation.grep)
-			: await DaemonLog.readFiles(
-					path.join(record.dir, LOG_FILE),
-					path.join(record.dir, PREVIOUS_LOG_FILE),
-					operation.head,
-					lines,
-					record.snapshot.outputBytes,
-					operation.grep,
-				);
+			: {
+					...(await readDaemonLogFiles(
+						path.join(record.dir, DAEMON_LOG_FILE),
+						path.join(record.dir, DAEMON_PREVIOUS_LOG_FILE),
+						operation.head,
+						lines,
+						operation.grep,
+					)),
+					cursor: record.snapshot.outputBytes,
+				};
 		const terminalOutput = record.spec.pty && operation.grep === undefined ? output.terminalOutput : undefined;
 		const terminalRows =
 			terminalOutput !== undefined && operation.renderTerminalRows === true

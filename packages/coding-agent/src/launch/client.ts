@@ -70,6 +70,9 @@ export interface DaemonBrokerClient {
 /** A request reached the broker and the broker rejected the operation. */
 export class DaemonBrokerRejectedError extends Error {}
 
+/** The broker did not answer a request before its deadline; the operation may still take effect. */
+export class DaemonBrokerTimeoutError extends Error {}
+
 async function readOrCreateToken(runtimeDir: string): Promise<string> {
 	await fs.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
 	const tokenPath = path.join(runtimeDir, TOKEN_FILE);
@@ -168,7 +171,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 			this.#pending.delete(id);
 			if (operation.op === "open") this.#abandonedOpens.set(id, operation);
 			pending.removeAbort?.();
-			reject(new Error(`Daemon ${operation.op} request timed out`));
+			reject(new DaemonBrokerTimeoutError(`Daemon ${operation.op} request timed out`));
 		}, requestTimeoutMs(operation));
 		const pending: PendingRequest = { operation, resolve, reject, timer };
 		if (signal) {

@@ -5,9 +5,10 @@ import type { DaemonSnapshot, DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
 import { formatDuration, replaceTabs } from "@oh-my-pi/pi-tui/render/render-utils";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { getDaemonRuntimeDir, logger, sanitizeText } from "@oh-my-pi/pi-utils";
-import { type DaemonBrokerClient, daemonClientForProject } from "./client";
-import { canonicalProjectDir } from "./paths";
-import type { DaemonOperation, DaemonRpcResult } from "./protocol";
+import { type DaemonBrokerClient, DaemonBrokerTimeoutError, daemonClientForProject } from "./client";
+import { DAEMON_LOG_FILE, DAEMON_PREVIOUS_LOG_FILE, readDaemonLogFiles } from "./daemon-log-files";
+import { canonicalProjectDir, readStoredDaemonRecord } from "./paths";
+import { type DaemonOperation, type DaemonRpcResult, parseDaemonSnapshot, parseDaemonSpec } from "./protocol";
 import { renderTerminalOutputIsolated } from "./terminal-output-worker-client";
 import type { ToolSession } from "../tools";
 import { resolveToCwd } from "../tools/path-utils";
@@ -157,9 +158,38 @@ export async function findService(
 	return (await listServices(session, signal)).find(daemon => daemon.name === name);
 }
 
-export async function serviceLogPath(session: ToolSession, name: string): Promise<string> {
+async function serviceDir(session: ToolSession, name: string): Promise<string> {
 	const canonical = await canonicalProjectDir(session.cwd);
-	return path.join(getDaemonRuntimeDir(canonical), "daemons", name, "output.log");
+	return path.join(getDaemonRuntimeDir(canonical), "daemons", name);
+}
+
+export async function serviceLogPath(session: ToolSession, name: string): Promise<string> {
+	return path.join(await serviceDir(session, name), DAEMON_LOG_FILE);
+}
+
+/** A service as its broker last stored it on disk. */
+interface StoredService {
+	daemon: DaemonSnapshot;
+	pty: boolean;
+}
+
+async function storedService(dir: string): Promise<StoredService | undefined> {
+	try {
+		const stored = await readStoredDaemonRecord(dir);
+		if (!stored) return undefined;
+		return { daemon: parseDaemonSnapshot(stored.meta.daemon), pty: parseDaemonSpec(stored.spec).pty };
+	} catch {
+		// No record (no such service) or a torn one: nothing is known of the service.
+		return undefined;
+	}
+}
+
+/**
+ * The state of service `name` as its broker last stored it, for a caller whose broker
+ * request failed; undefined when no readable record exists.
+ */
+export async function readStoredService(session: ToolSession, name: string): Promise<DaemonSnapshot | undefined> {
+	return (await storedService(await serviceDir(session, name)))?.daemon;
 }
 
 /** Render legacy broker PTY bytes outside the client process. */
@@ -172,24 +202,73 @@ export async function renderServiceLogTerminalRows(
 	return renderTerminalOutputIsolated(result.terminalText, { head: false, maxRows: lines });
 }
 
+/** A service's last 1,000 log lines, as `proc://` and a service start show them. */
+export interface ServiceLogs {
+	text: string;
+	terminalRows?: string[];
+	/** Why the broker gave no log; `text` then holds the last lines of the service's log files. */
+	brokerError?: string;
+}
+
+/** The service's last 1,000 log lines read from its log files, for a caller whose broker request failed with `brokerError`. */
+export async function serviceLogsFromFiles(
+	session: ToolSession,
+	name: string,
+	brokerError: string,
+): Promise<ServiceLogs> {
+	const dir = await serviceDir(session, name);
+	try {
+		const [files, stored] = await Promise.all([
+			readDaemonLogFiles(path.join(dir, DAEMON_LOG_FILE), path.join(dir, DAEMON_PREVIOUS_LOG_FILE), false, 1_000),
+			storedService(dir),
+		]);
+		const rows = stored?.pty
+			? await renderTerminalOutputIsolated(files.terminalOutput, { head: false, maxRows: 1_000 }).catch(
+					() => undefined,
+				)
+			: undefined;
+		return {
+			text: replaceTabs(sanitizeText(rows?.join("\n") ?? files.text)),
+			...(rows ? { terminalRows: rows } : {}),
+			brokerError,
+		};
+	} catch (error) {
+		logger.warn("Service log files unreadable", { dir, error: error instanceof Error ? error.message : String(error) });
+		return { text: "", brokerError };
+	}
+}
+
+/**
+ * The service's log through the broker. A broker that fails to give it must not hide the
+ * state its caller already holds, so the lines then come from the log files. A caller abort
+ * still throws.
+ */
 export async function serviceLogsWithRows(
 	session: ToolSession,
 	name: string,
 	signal?: AbortSignal,
-): Promise<{ text: string; terminalRows?: string[] }> {
-	const result = await request(
-		session,
-		{
-			op: "logs",
-			name,
-			lines: 1_000,
-			head: false,
-			follow: false,
-			timeoutMs: 1_000,
-			renderTerminalRows: true,
-		},
-		signal,
-	);
+): Promise<ServiceLogs> {
+	let result: DaemonRpcResult;
+	try {
+		result = await request(
+			session,
+			{
+				op: "logs",
+				name,
+				lines: 1_000,
+				head: false,
+				follow: false,
+				timeoutMs: 1_000,
+				renderTerminalRows: true,
+			},
+			signal,
+		);
+	} catch (error) {
+		if (signal?.aborted) throw error;
+		const brokerError = error instanceof Error ? error.message : String(error);
+		logger.warn("Daemon broker logs failed; reading the service's log files", { name, error: brokerError });
+		return serviceLogsFromFiles(session, name, brokerError);
+	}
 	if (result.op !== "logs") throw new Error("Unexpected daemon logs response");
 	const rows = await renderServiceLogTerminalRows(result).catch(() => undefined);
 	return {
@@ -198,8 +277,14 @@ export async function serviceLogsWithRows(
 	};
 }
 
-export async function serviceLogs(session: ToolSession, name: string, signal?: AbortSignal): Promise<string> {
-	return (await serviceLogsWithRows(session, name, signal)).text;
+/**
+ * The log text a tool result shows. Lines read from the log files end with a note that says
+ * so and repeats `state`: a tail read (`proc://<name>:-N`) keeps the last lines only.
+ */
+export function serviceLogText(logs: ServiceLogs, state: string): string {
+	if (logs.brokerError === undefined) return logs.text;
+	const note = `[${state}; log read from file; daemon broker: ${logs.brokerError}]`;
+	return logs.text ? `${logs.text}\n${note}` : note;
 }
 
 /**
@@ -216,8 +301,9 @@ function serviceDirectory(cwd: string | undefined, sessionCwd: string): string {
  * Start a session-owned daemon and wait for its requested readiness condition.
  * `readyInterrupt` ends only the readiness wait, after the broker acknowledged
  * the launch: the call then resolves `readyInterrupted` with the launched
- * snapshot while the service keeps starting. Validation, connection, and launch
- * failures still reject.
+ * snapshot while the service keeps starting. A readiness wait the broker fails
+ * resolves with the launched snapshot and `readyWaitError`. Validation,
+ * connection, and launch failures still reject.
  */
 export async function startService(
 	session: ToolSession,
@@ -228,6 +314,7 @@ export async function startService(
 	daemon: DaemonSnapshot;
 	readyTimedOut: boolean;
 	readyInterrupted: boolean;
+	readyWaitError?: string;
 }> {
 	if (!cfgLaunchEnabled.get(session.settings)) throw new ToolError("Service launch is disabled in this session.");
 	if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/.test(params.name))
@@ -283,7 +370,21 @@ export async function startService(
 			awaitReady: readyInterrupt === undefined,
 		},
 		signal,
-	);
+	).catch(async (error: unknown) => {
+		if (!(error instanceof DaemonBrokerTimeoutError)) throw error;
+		// The broker may have started the service anyway: say where it stands.
+		let state: string;
+		try {
+			const described = await request(session, { op: "describe", name: params.name }, signal);
+			if (described.op !== "describe") throw new Error("Unexpected daemon describe response");
+			const { daemon } = described;
+			state = `${params.name} is ${daemon.state}${daemon.pid === undefined ? "" : ` (pid ${daemon.pid})`}${daemon.exitCode === undefined ? "" : ` (exit ${daemon.exitCode})`}; read proc://${params.name}`;
+		} catch (statusError) {
+			if (signal?.aborted) throw statusError;
+			state = `its state is unknown: ${statusError instanceof Error ? statusError.message : String(statusError)}`;
+		}
+		throw new ToolError(`Service start request timed out; ${state}.`);
+	});
 	const answeredAt = performance.now();
 	if (result.op !== "start") throw new Error("Unexpected daemon start response");
 	const launched = result.daemon;
@@ -318,7 +419,9 @@ export async function startService(
 	} catch (error) {
 		if (readyInterrupt.aborted && !signal?.aborted)
 			return { daemon: launched, readyTimedOut: false, readyInterrupted: true };
-		throw error;
+		if (signal?.aborted) throw error;
+		const readyWaitError = error instanceof Error ? error.message : String(error);
+		return { daemon: launched, readyTimedOut: false, readyInterrupted: false, readyWaitError };
 	}
 }
 

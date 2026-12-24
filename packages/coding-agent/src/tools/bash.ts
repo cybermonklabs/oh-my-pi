@@ -44,7 +44,7 @@ import { rewriteGitWorktreeAdd } from "./bash-worktree-rewrite";
 import { canUseInteractiveBashPty } from "./bash-pty-selection";
 import { resolveEvalBackends } from "./eval-backends";
 import { invalidateGithubCacheForBashCommand, invalidateGithubCacheForBashResult } from "./gh-cache-invalidation";
-import { serviceLogs, startService, type ServiceReady } from "../launch/services";
+import { serviceLogsWithRows, serviceLogText, startService, type ServiceReady } from "../launch/services";
 import { isFindEnabled } from "./jfind";
 import { formatArtifactErrorNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
@@ -1406,16 +1406,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					details: { service: { name, state: daemon.state, ready: false, timedOut: false, pid: daemon.pid } },
 				};
 			}
-			const lines = [
-				`${daemon.name}: ${daemon.state}${daemon.pid === undefined ? "" : ` pid=${daemon.pid}`}${daemon.readyAt === undefined ? "" : " ready"}`,
-			];
+			const state = `${daemon.name}: ${daemon.state}${daemon.pid === undefined ? "" : ` pid=${daemon.pid}`}${daemon.readyAt === undefined ? "" : " ready"}`;
+			const lines = [state];
 			if (service.readyTimedOut)
 				lines.push(
 					`NOT ready — readiness timed out after ${ready?.timeout ?? 30}s; process state: ${daemon.state}.`,
 				);
+			if (service.readyWaitError !== undefined)
+				lines.push(
+					`Readiness unknown — the daemon broker failed the readiness wait (${service.readyWaitError}); the service launched. Read proc://${name} for status.`,
+				);
 			if (daemon.exitReason) lines.push(`Reason: ${daemon.exitReason}`);
 			lines.push(...pendingNotices);
-			const log = await serviceLogs(this.session, name, signal);
+			const log = serviceLogText(await serviceLogsWithRows(this.session, name, signal), state);
 			if (log) lines.push(log);
 			return {
 				content: [{ type: "text", text: lines.join("\n") }],

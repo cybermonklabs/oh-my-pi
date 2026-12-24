@@ -15,9 +15,13 @@ import {
 	findService,
 	listServicesTolerant,
 	modeService,
+	readStoredService,
 	sendService,
+	type ServiceLogs,
 	serviceLogPath,
+	serviceLogsFromFiles,
 	serviceLogsWithRows,
+	serviceLogText,
 	serviceStatus,
 	stopService,
 } from "../launch/services";
@@ -105,6 +109,27 @@ function textResource(
 		...(sourcePath ? { sourcePath } : {}),
 		...(isDirectory ? { isDirectory } : {}),
 	};
+}
+
+/** A service's state header, then its log; `stored` marks state read from the broker's record on disk. */
+async function serviceResource(
+	url: InternalUrl,
+	session: ToolSession,
+	service: DaemonSnapshot,
+	logs: ServiceLogs,
+	stored = false,
+): Promise<InternalResource> {
+	const exit = service.exitCode === undefined ? "" : ` exit=${service.exitCode}`;
+	const header = `${serviceStatus(service)}\nready=${service.readyAt !== undefined || service.state === "ready" || service.state === "running"} persist=${service.persist} detached=${service.detached}${exit}`;
+	const log = serviceLogText(logs, `${serviceStatus(service)}${exit}${stored ? " (stored state)" : ""}`);
+	const sourcePath = await serviceLogPath(session, service.name);
+	return textResource(
+		url,
+		`${header}${log ? `\n${log}` : ""}`,
+		(await Bun.file(sourcePath).exists()) ? sourcePath : undefined,
+		undefined,
+		{ daemon: service, log: logs.text, ...("terminalRows" in logs ? { terminalRows: logs.terminalRows } : {}) },
+	);
 }
 
 /**
@@ -212,18 +237,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		const service = services.find(item => item.name === id);
 		const job = jobs.find(item => item.id === id) ?? (service ? undefined : runningJobOfAgent(jobs, id));
 		if (job && service) throw new Error(`proc://${id} is ambiguous: both job ${id} and service ${id} exist.`);
-		if (service) {
-			const header = `${serviceStatus(service)}\nready=${service.readyAt !== undefined || service.state === "ready" || service.state === "running"} persist=${service.persist} detached=${service.detached}${service.exitCode === undefined ? "" : ` exit=${service.exitCode}`}`;
-			const sourcePath = await serviceLogPath(session, id);
-			const logs = await serviceLogsWithRows(session, id, context?.signal);
-			return textResource(
-				url,
-				`${header}${logs.text ? `\n${logs.text}` : ""}`,
-				(await Bun.file(sourcePath).exists()) ? sourcePath : undefined,
-				undefined,
-				{ daemon: service, log: logs.text, ...("terminalRows" in logs ? { terminalRows: logs.terminalRows } : {}) },
-			);
-		}
+		if (service) return serviceResource(url, session, service, await serviceLogsWithRows(session, id, context?.signal));
 		if (job) {
 			const snapshot = snapshotJobs(session, [job])[0];
 			const lines = [
@@ -256,8 +270,13 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				false,
 				{ agents: [agent] },
 			);
-		if (servicesError)
+		if (servicesError) {
+			// The broker did not list its services; its stored record still says what it last knew.
+			const stored = await readStoredService(session, id);
+			if (stored)
+				return serviceResource(url, session, stored, await serviceLogsFromFiles(session, id, servicesError), true);
 			throw new Error(`Background job or service not found: ${id} (services unavailable: ${servicesError})`);
+		}
 		throw new Error(`Background job or service not found: ${id}`);
 	}
 
