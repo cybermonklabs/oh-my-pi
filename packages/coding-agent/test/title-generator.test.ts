@@ -414,17 +414,7 @@ describe("title generator", () => {
 		expect(attemptedIds(complete)).toEqual([primary.id, fallback.id]);
 	});
 
-	it.each([
-		["missing", async () => undefined, "title-generator: no API key", { reason: "missing-api-key" }],
-		[
-			"throwing",
-			async () => {
-				throw new Error("credential lookup failed");
-			},
-			"title-generator: error",
-			{ reason: "exception", error: "credential lookup failed" },
-		],
-	])("logs and returns null when title credentials are %s", async (_label, getApiKey, logMessage, fields) => {
+	it("logs and returns null when title credentials are missing", async () => {
 		const model = sonnet();
 		const complete = mockComplete("<title>Unexpected</title>");
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
@@ -432,15 +422,48 @@ describe("title generator", () => {
 		expect(
 			await generateSessionTitle(
 				"Investigate the resolver",
-				registry([model], getApiKey),
+				registry([model], async () => undefined),
 				tinySettings(model),
 				"s-1",
 			),
 		).toBeNull();
 		expect(complete).not.toHaveBeenCalled();
 		expect(warn).toHaveBeenCalledWith(
-			logMessage,
-			expect.objectContaining({ titleSessionId: "s-1", provider: model.provider, id: model.id, ...fields }),
+			"title-generator: no API key",
+			expect.objectContaining({
+				titleSessionId: "s-1",
+				provider: model.provider,
+				id: model.id,
+				reason: "missing-api-key",
+			}),
+		);
+	});
+
+	it("logs and returns null when title credential lookup throws", async () => {
+		const model = sonnet();
+		const complete = mockComplete("<title>Unexpected</title>");
+		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
+
+		expect(
+			await generateSessionTitle(
+				"Investigate the resolver",
+				registry([model], async () => {
+					throw new Error("credential lookup failed");
+				}),
+				tinySettings(model),
+				"s-1",
+			),
+		).toBeNull();
+		expect(complete).not.toHaveBeenCalled();
+		// A credential lookup that throws does not end the walk: the model is
+		// treated as not usable and logged; with no other model the title is null.
+		expect(debug).toHaveBeenCalledWith(
+			"title-generator: credential lookup failed",
+			expect.objectContaining({
+				provider: model.provider,
+				id: model.id,
+				error: expect.stringContaining("credential lookup failed"),
+			}),
 		);
 	});
 
@@ -474,7 +497,10 @@ describe("title generator", () => {
 
 		expect(title).toBeNull();
 		expect(complete).toHaveBeenCalledTimes(1);
-		expect(apiKeyCalls).toBe(1);
+		// Two key lookups, one request: the walk resolves the next model's key to
+		// decide whether the primary may fast-fail, then the primary's request is
+		// cancelled before the fallback is tried.
+		expect(apiKeyCalls).toBe(2);
 	});
 
 	// #4355: a model catalogued `reasoning: false` that still emits thinking (Qwen3 via llama.cpp) needs the same

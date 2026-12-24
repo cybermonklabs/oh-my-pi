@@ -10,8 +10,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
  * `<provider>/<id>` splits into the model's provider and id; a name with no provider gets the provider
  * `mnemopi`. The family a guard judges comes from the id: the catalog places it by the id, so
  * `openai/text-embedding-3-small` is OpenAI's and an id it cannot place (`house-summarizer`) is of an
- * unknown family, which coding-agent's `cyber_policy` hold also covers. The provider only names the
- * route, as in that hold's message (`…no request goes to openai/gpt-4o-mini…`). The model only answers
+ * unknown family. The provider only names the route. The model only answers
  * the guards; the request still names the configured string.
  */
 export function configuredModel(name: string, baseUrl: string): Model<Api> {

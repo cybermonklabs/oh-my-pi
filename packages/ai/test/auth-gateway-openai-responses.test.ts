@@ -1,18 +1,31 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
+import { startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
+import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import { createMockModel, MOCK_API, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import {
 	buildTransformedCodexRequestBody,
 	convertCodexResponsesMessages,
 	convertOpenAICodexResponsesTools,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { encodeResponse, encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { ResponseInput } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import type { AssistantMessage, AssistantMessageEvent, Context, ModelSpec, ToolCall } from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import capturedCodex0154Tools from "./fixtures/codex-0154-additional-tools.json" with { type: "json" };
 import { createCodexModel } from "./helpers";
 import { assistant, eventsFor, readSse, type SseFrame, startMockGateway, streamOf, usage } from "./helpers/tai7";
+
+/** The placeholder a client presents to the test gateways as its key: their `bearerTokens` accept it. */
+const GATEWAY_PLACEHOLDER = "test-token";
 
 const responsesModel = (id: string, spec: Partial<ModelSpec<"openai-responses">> = {}) =>
 	buildModel({
@@ -990,5 +1003,644 @@ describe("auth-gateway OpenAI Responses route", () => {
 			{ name: "computer", description: "", parameters: {}, native: { type: "computer" } },
 		]);
 		expect(gw.mock.calls[0]!.options).toMatchObject({ toolChoice: { type: "computer" }, include });
+	});
+});
+
+describe("auth-gateway OpenAI Responses signed tool-call replay", () => {
+	// A Gemini tool call's thought signature is the item id a client echoes back; it can land only at
+	// toolcall_end (OpenRouter's encrypted details). The gateway streams the call's deltas and `.done` under the
+	// id its added item carried and gives the signature only to the finished item, so the client decodes a turn
+	// whose keys agree and runs the call, and a client that echoes the finished item gets a 200 and sends the
+	// signature on to the provider. With the signature as the `.done`'s item id, the turn ended at length.
+	it.each([
+		{
+			name: "a signature that lands only at toolcall_end (openai-completions)",
+			early: false,
+			api: "openai-completions",
+		},
+		{ name: "a signature known at toolcall_start (google-generative-ai)", early: true, api: "google-generative-ai" },
+	])("runs a signed call and replays its signature through the gateway: $name", async ({ early, api }) => {
+		registerMockApi();
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-signed-replay-"));
+		const storage = await AuthStorage.create(path.join(dir, "auth.db"));
+		storage.keys.setRuntime("openai", "test-key");
+		const mock = createMockModel({ provider: "openai", id: "mock/signed-replay" });
+		const signature = `sig_${"A".repeat(4096)}`;
+		const call: ToolCall = { type: "toolCall", id: "call_sig", name: "edit", arguments: { path: "a.ts" } };
+		const signed: ToolCall = { ...call, thoughtSignature: signature };
+		const reply = (content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"]) => ({
+			role: "assistant" as const,
+			content,
+			api,
+			provider: "openai",
+			model: "mock/signed-replay",
+			usage: usage(),
+			stopReason,
+			timestamp: Date.now(),
+		});
+		const upstreamContexts: Context[] = [];
+		registerCustomApi(MOCK_API, (_model, context) => {
+			upstreamContexts.push(context);
+			const turn = upstreamContexts.length;
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => {
+				if (turn === 1) {
+					const partial = reply([early ? signed : call], "toolUse");
+					stream.push({ type: "start", partial });
+					stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+					stream.push({ type: "toolcall_delta", contentIndex: 0, delta: '{"path":"a.ts"}', partial });
+					stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: signed, partial });
+					stream.push({ type: "done", reason: "toolUse", message: reply([signed], "toolUse") });
+				} else {
+					const message = { ...reply([{ type: "text", text: "done" }], "stop"), api: MOCK_API };
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "text_start", contentIndex: 0, partial: message });
+					stream.push({ type: "text_delta", contentIndex: 0, delta: "done", partial: message });
+					stream.push({ type: "text_end", contentIndex: 0, content: "done", partial: message });
+					stream.push({ type: "done", reason: "stop", message });
+				}
+			});
+			return stream;
+		});
+		const gateway = startAuthGateway({
+			bind: "127.0.0.1:0",
+			bearerTokens: ["test-token"],
+			storage,
+			resolveModel: () => mock.model,
+			version: "test",
+		});
+
+		try {
+			const client = buildModel({
+				api: "openai-responses",
+				name: "Gateway",
+				id: "mock/signed-replay",
+				provider: "openai",
+				baseUrl: `${gateway.url}/v1`,
+				contextWindow: 8192,
+				maxTokens: 2048,
+				input: ["text"],
+				reasoning: false,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			});
+			const tools = [
+				{
+					name: "edit",
+					description: "Edit a file",
+					parameters: { type: "object", properties: { path: { type: "string" } } },
+				},
+			];
+			const user = { role: "user" as const, content: "edit a.ts", timestamp: Date.now() };
+
+			const first = await streamOpenAIResponses(
+				client,
+				{ messages: [user], tools },
+				{ apiKey: GATEWAY_PLACEHOLDER },
+			).result();
+			expect(first.stopReason).toBe("toolUse");
+			expect(first.content).toEqual([expect.objectContaining({ type: "toolCall", arguments: { path: "a.ts" } })]);
+
+			// The next turn echoes the finished item, as a client that sends `output` back as input does.
+			const payload: unknown = first.providerPayload;
+			const finished =
+				typeof payload === "object" && payload !== null && "items" in payload && Array.isArray(payload.items)
+					? payload.items
+					: [];
+			expect(finished).toEqual([
+				expect.objectContaining({ type: "function_call", id: signature, call_id: "call_sig" }),
+			]);
+			const response = await fetch(`${gateway.url}/v1/responses`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
+				body: JSON.stringify({
+					model: "mock/signed-replay",
+					input: [
+						{ role: "user", content: "edit a.ts" },
+						...finished,
+						{ type: "function_call_output", call_id: "call_sig", output: "edited" },
+					],
+				}),
+			});
+			expect(response.status).toBe(200);
+			await response.text();
+			const replayed = upstreamContexts[1]?.messages
+				.flatMap(message => (message.role === "assistant" ? message.content : []))
+				.find(block => block.type === "toolCall");
+			expect(replayed).toMatchObject({ id: "call_sig", thoughtSignature: signature });
+		} finally {
+			await gateway.close();
+			storage.close();
+			await fs.rm(dir, { recursive: true, force: true });
+			clearCustomApis();
+		}
+	});
+
+	// A client may check that every event of an item names the id its `output_item.added` carried: the OpenAI
+	// Node SDK (openai 7.79.0) throws "expected item_id '<added id>', got '<other id>'" on any other, and so
+	// rejects a stream whose call changes its id at the `.done`, the finished item or the response (a signed
+	// call's late signature, or an unsigned call's id minted again for the response).
+	// A Gemini call from openai-completions is held until it ends, since its signature can arrive there; any
+	// other call streams its added item and each argument delta as they come (two deltas: added, 2 deltas,
+	// `.done`, finished item and response make six ids).
+	it.each([
+		{
+			name: "a Gemini signature that lands only at toolcall_end (openai-completions)",
+			early: false,
+			api: "openai-completions",
+			model: "gemini-3.1-pro-preview",
+			signed: true,
+		},
+		{
+			name: "a signature known at toolcall_start (google-generative-ai)",
+			early: true,
+			api: "google-generative-ai",
+			model: "gemini-3.1-pro-preview",
+			signed: true,
+		},
+		{
+			name: "an unsigned call (anthropic-messages)",
+			early: true,
+			api: "anthropic-messages",
+			model: "claude-sonnet-4-5",
+			signed: false,
+		},
+		{
+			name: "an unsigned call from a non-Gemini model streams live (openai-completions)",
+			early: true,
+			api: "openai-completions",
+			model: "gpt-5",
+			signed: false,
+		},
+	])("keeps one id for a call across all its events: $name", async ({ early, api, model, signed: isSigned }) => {
+		const signature = `sig_${"B".repeat(512)}`;
+		const call: ToolCall = { type: "toolCall", id: "call_sig", name: "edit", arguments: { path: "a.ts" } };
+		const signed: ToolCall = isSigned ? { ...call, thoughtSignature: signature } : call;
+		const message = (content: AssistantMessage["content"]): AssistantMessage => ({
+			role: "assistant",
+			api,
+			provider: "openai",
+			model,
+			content,
+			usage: usage(),
+			stopReason: "toolUse",
+			timestamp: 1_700_000_000_000,
+		});
+		const stream = new AssistantMessageEventStream();
+		queueMicrotask(() => {
+			const partial = message([early ? signed : call]);
+			stream.push({ type: "start", partial });
+			stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+			stream.push({ type: "toolcall_delta", contentIndex: 0, delta: '{"path":', partial });
+			stream.push({ type: "toolcall_delta", contentIndex: 0, delta: '"a.ts"}', partial });
+			stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: signed, partial });
+			stream.push({ type: "done", reason: "toolUse", message: message([signed]) });
+		});
+
+		const idOf = (value: unknown): unknown =>
+			typeof value === "object" && value !== null && "id" in value ? value.id : undefined;
+		const ids: unknown[] = [];
+		for (const { data } of await readSse(encodeStream(stream, "gpt-5"))) {
+			if (data.type === "response.output_item.added" || data.type === "response.output_item.done") {
+				ids.push(idOf(data.item));
+			} else if (
+				data.type === "response.function_call_arguments.delta" ||
+				data.type === "response.function_call_arguments.done"
+			) {
+				ids.push(data.item_id);
+			} else if (data.type === "response.completed") {
+				const response = data.response;
+				const output =
+					typeof response === "object" && response !== null && "output" in response ? response.output : [];
+				ids.push(...(Array.isArray(output) ? output.map(idOf) : []));
+			}
+		}
+		// The added item, the deltas (a held call sends its argument text in one), the `.done`, the finished item
+		// and the response's output.
+		expect(ids).toHaveLength(early ? 6 : 5);
+		expect(ids.every(id => id === ids[0])).toBe(true);
+		if (isSigned) expect(ids[0]).toBe(signature);
+	});
+
+	// A client appends each added item at its output index: the OpenAI Node SDK's `accumulateResponse`
+	// (openai 7.79.0) throws "missing output at index 1" when an added item at index 1 comes before the one at
+	// index 0. openai-completions keeps a tool call open while text or reasoning streams, and the gateway holds
+	// that call until it ends, so the call takes its output index when its added item goes out.
+	it.each([
+		{ name: "a held Gemini call signed at its start, then text", model: "gemini-3.1-pro-preview", follow: "text" },
+		{ name: "a held Gemini signed call, then reasoning", model: "gemini-3.1-pro-preview", follow: "thinking" },
+		{ name: "control: a non-Gemini call that is not held, then text", model: "gpt-5", follow: "text" },
+	] as const)("adds each item in output index order: $name", async ({ model, follow }) => {
+		const api = "openai-completions";
+		const signed: ToolCall = {
+			type: "toolCall",
+			id: "call_sig",
+			name: "edit",
+			arguments: { path: "a.ts" },
+			thoughtSignature: "sig_order",
+		};
+		const after =
+			follow === "text"
+				? ({ type: "text", text: "done" } as const)
+				: ({ type: "thinking", thinking: "check", thinkingSignature: "" } as const);
+		const partial: AssistantMessage = {
+			role: "assistant",
+			api,
+			provider: "openai",
+			model,
+			content: [signed, after],
+			usage: usage(),
+			stopReason: "toolUse",
+			timestamp: 1_700_000_000_000,
+		};
+		const stream = new AssistantMessageEventStream();
+		queueMicrotask(() => {
+			stream.push({ type: "start", partial });
+			stream.push({ type: "toolcall_start", contentIndex: 0, partial });
+			stream.push({ type: "toolcall_delta", contentIndex: 0, delta: '{"path":"a.ts"}', partial });
+			if (follow === "text") {
+				stream.push({ type: "text_start", contentIndex: 1, partial });
+				stream.push({ type: "text_delta", contentIndex: 1, delta: "done", partial });
+				stream.push({ type: "text_end", contentIndex: 1, content: "done", partial });
+			} else {
+				stream.push({ type: "thinking_start", contentIndex: 1, partial });
+				stream.push({ type: "thinking_delta", contentIndex: 1, delta: "check", partial });
+				stream.push({ type: "thinking_end", contentIndex: 1, content: "check", partial });
+			}
+			stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: signed, partial });
+			stream.push({ type: "done", reason: "toolUse", message: partial });
+		});
+
+		const idOf = (value: unknown): unknown =>
+			typeof value === "object" && value !== null && "id" in value ? value.id : undefined;
+		const idAt = new Map<unknown, unknown>();
+		const addedIndexes: unknown[] = [];
+		const later: Array<[unknown, unknown]> = [];
+		let completedIds: unknown[] = [];
+		for (const { data } of await readSse(encodeStream(stream, "gpt-5"))) {
+			if (data.type === "response.output_item.added") {
+				addedIndexes.push(data.output_index);
+				idAt.set(data.output_index, idOf(data.item));
+			} else if (data.type === "response.output_item.done") {
+				later.push([data.output_index, idOf(data.item)]);
+			} else if (
+				data.type === "response.function_call_arguments.delta" ||
+				data.type === "response.function_call_arguments.done"
+			) {
+				later.push([data.output_index, data.item_id]);
+			} else if (data.type === "response.completed") {
+				const response = data.response;
+				const output =
+					typeof response === "object" && response !== null && "output" in response ? response.output : [];
+				completedIds = Array.isArray(output) ? output.map(idOf) : [];
+			}
+		}
+		expect(addedIndexes).toEqual([0, 1]);
+		// Each later event of a call names the output index its added item carried.
+		for (const [index, id] of later) if (id === "sig_order") expect(idAt.get(index)).toBe(id);
+		// The response lists the call at its output index: after the item that followed it, when held.
+		const callIndex = model === "gpt-5" ? 0 : 1;
+		expect(idAt.get(callIndex)).toBe("sig_order");
+		expect(completedIds[callIndex]).toBe("sig_order");
+		expect(completedIds).toHaveLength(2);
+	});
+});
+
+describe("auth-gateway OpenAI Responses replay to a real openai-completions provider", () => {
+	// The gateway serves the turn with the openai-completions provider itself (its transformMessages included)
+	// against a local Chat Completions server, which records each request. A replayed Responses turn comes
+	// labeled as the gateway's wire (`openai` / `openai-responses`), so unless the gateway adopts it as the
+	// resolved model's own turn, transformMessages treats it as another model's and drops its signature, and
+	// Gemini answers 400 "Function call is missing a thought_signature".
+	/** A Chat Completions request body as the local server recorded it. */
+	interface RecordedChatRequest {
+		messages?: Array<{ role: string; tool_calls?: Array<Record<string, unknown>> }>;
+	}
+	async function replayThroughGateway(
+		...callItems: Array<Record<string, unknown>>
+	): Promise<{ status: number; requests: RecordedChatRequest[] }> {
+		const requests: RecordedChatRequest[] = [];
+		const upstream = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch: async request => {
+				requests.push((await request.json()) as RecordedChatRequest);
+				const chunk = (delta: Record<string, unknown>, finish: string | null) =>
+					`data: ${JSON.stringify({
+						id: "chatcmpl-1",
+						object: "chat.completion.chunk",
+						created: 0,
+						model: "google/gemini-2.5-pro",
+						choices: [{ index: 0, delta, finish_reason: finish }],
+					})}\n\n`;
+				return new Response(
+					`${chunk({ role: "assistant", content: "done" }, null)}${chunk({}, "stop")}data: [DONE]\n\n`,
+					{
+						headers: { "content-type": "text/event-stream" },
+					},
+				);
+			},
+		});
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-completions-replay-"));
+		const storage = await AuthStorage.create(path.join(dir, "auth.db"));
+		storage.keys.setRuntime("gemini-compat", "upstream-key");
+		const model = buildModel({
+			api: "openai-completions",
+			name: "Gemini 2.5 Pro (compatible)",
+			id: "google/gemini-2.5-pro",
+			provider: "gemini-compat",
+			baseUrl: `http://127.0.0.1:${upstream.port}/v1`,
+			contextWindow: 1_048_576,
+			maxTokens: 8192,
+			input: ["text"],
+			reasoning: true,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		const gateway = startAuthGateway({
+			bind: "127.0.0.1:0",
+			bearerTokens: ["test-token"],
+			storage,
+			resolveModel: () => model,
+			version: "test",
+		});
+		try {
+			const response = await fetch(`${gateway.url}/v1/responses`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
+				body: JSON.stringify({
+					model: "google/gemini-2.5-pro",
+					input: [
+						{ role: "user", content: "look it up" },
+						...callItems,
+						...callItems.map(item => ({ type: "function_call_output", call_id: item.call_id, output: "ok" })),
+					],
+					tools: [{ type: "function", name: "lookup", parameters: { type: "object", properties: {} } }],
+				}),
+			});
+			await response.text();
+			return { status: response.status, requests };
+		} finally {
+			await gateway.close();
+			upstream.stop(true);
+			storage.close();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	}
+	const replayedCall = (requests: RecordedChatRequest[]) =>
+		requests[0]?.messages?.find(message => message.role === "assistant")?.tool_calls?.[0];
+
+	it("replays a signed call's Gemini signature to the provider", async () => {
+		// The item id the gateway gave the call: the signature as the openai-completions provider stored it.
+		const signature = JSON.stringify({ perCall: { google: { thought_signature: "sig-123" } } });
+		const { status, requests } = await replayThroughGateway({
+			type: "function_call",
+			id: signature,
+			call_id: "call_1",
+			name: "lookup",
+			arguments: "{}",
+			status: "completed",
+		});
+
+		expect(status).toBe(200);
+		expect(replayedCall(requests)).toMatchObject({ extra_content: { google: { thought_signature: "sig-123" } } });
+	});
+
+	it("control: an unsigned call replays with no signature", async () => {
+		const { status, requests } = await replayThroughGateway({
+			type: "function_call",
+			id: "fc_unsigned",
+			call_id: "call_1",
+			name: "lookup",
+			arguments: "{}",
+			status: "completed",
+		});
+
+		expect(status).toBe(200);
+		expect(replayedCall(requests)).toMatchObject({ id: "call_1", function: { name: "lookup" } });
+		expect(replayedCall(requests)).not.toHaveProperty("extra_content");
+	});
+
+	it("sends no signature for a call without an envelope in a turn adopted for its signed call", async () => {
+		const signature = JSON.stringify({ perCall: { google: { thought_signature: "sig-123" } } });
+		const call = (callId: string, id: string) => ({
+			type: "function_call",
+			id,
+			call_id: callId,
+			name: "lookup",
+			arguments: "{}",
+			status: "completed",
+		});
+		const { requests } = await replayThroughGateway(call("call_1", signature), call("call_2", "fc_second"));
+
+		const calls = requests[0]?.messages?.find(message => message.role === "assistant")?.tool_calls ?? [];
+		expect(calls).toHaveLength(2);
+		expect(calls[0]).toMatchObject({ id: "call_1", extra_content: { google: { thought_signature: "sig-123" } } });
+		expect(calls[1]).toMatchObject({ id: "call_2" });
+		expect(calls[1]).not.toHaveProperty("extra_content");
+	});
+});
+
+describe("auth-gateway OpenAI Responses replay of a message-level Gemini signature", () => {
+	it("adopts a turn whose call's item id is a message-level signature envelope", async () => {
+		const recorded: Array<Record<string, unknown>> = [];
+		const upstream = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch: async request => {
+				recorded.push((await request.json()) as Record<string, unknown>);
+				return Response.json({ error: { message: "recorded", type: "invalid_request_error" } }, { status: 400 });
+			},
+		});
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-message-signature-"));
+		const storage = await AuthStorage.create(path.join(dir, "auth.db"));
+		storage.keys.setRuntime("gemini-compat", "upstream-key");
+		const model = buildModel({
+			api: "openai-completions",
+			name: "Gemini 2.5 Pro (compatible)",
+			id: "google/gemini-2.5-pro",
+			provider: "gemini-compat",
+			baseUrl: `http://127.0.0.1:${upstream.port}/v1`,
+			contextWindow: 1_048_576,
+			maxTokens: 8192,
+			input: ["text"],
+			reasoning: true,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		const gateway = startAuthGateway({
+			bind: "127.0.0.1:0",
+			bearerTokens: ["test-token"],
+			storage,
+			resolveModel: () => model,
+			version: "test",
+		});
+		try {
+			const response = await fetch(`${gateway.url}/v1/responses`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
+				body: JSON.stringify({
+					model: "google/gemini-2.5-pro",
+					input: [
+						{ role: "user", content: "look it up" },
+						{
+							type: "function_call",
+							id: JSON.stringify({ message: { thought_signature: "msg-sig" } }),
+							call_id: "call_1",
+							name: "lookup",
+							arguments: "{}",
+							status: "completed",
+						},
+						{ type: "function_call_output", call_id: "call_1", output: "ok" },
+					],
+					tools: [{ type: "function", name: "lookup", parameters: { type: "object", properties: {} } }],
+				}),
+			});
+			await response.text();
+		} finally {
+			await gateway.close();
+			upstream.stop(true);
+			storage.close();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+		const messages = (recorded[0]?.messages ?? []) as Array<Record<string, unknown>>;
+		expect(messages.find(message => message.role === "assistant")).toMatchObject({ thought_signature: "msg-sig" });
+	});
+});
+
+describe("auth-gateway OpenAI Responses replay of an unsigned turn keeps each provider's own handling", () => {
+	// Only a call whose item id is a Gemini signature envelope makes the gateway adopt a replayed turn as the
+	// resolved model's own. Any other item id (`fc_…`, a client's own id) leaves the turn labeled as the
+	// gateway's wire, so each provider handles the turn's reasoning as another model's. Adopting such a turn would
+	// send Anthropic the reasoning item's JSON as a thinking-block signature (a 400) and send native Gemini the
+	// call's item id as a thought signature. A local server records each provider's request.
+	async function recordReplay(
+		provider: string,
+		id: string,
+		requested: string,
+		...callIds: string[]
+	): Promise<{ path: string; body: Record<string, unknown> }> {
+		const recorded: Array<{ path: string; body: Record<string, unknown> }> = [];
+		const upstream = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch: async request => {
+				recorded.push({
+					path: new URL(request.url).pathname,
+					body: (await request.json()) as Record<string, unknown>,
+				});
+				return Response.json({ error: { message: "recorded", type: "invalid_request_error" } }, { status: 400 });
+			},
+		});
+		const bundled = getBundledModel(provider as never, id);
+		if (!bundled) throw new Error(`expected bundled model ${provider}/${id}`);
+		const basePath = new URL(bundled.baseUrl).pathname;
+		const model = { ...bundled, baseUrl: `http://127.0.0.1:${upstream.port}${basePath === "/" ? "" : basePath}` };
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-unsigned-replay-"));
+		const storage = await AuthStorage.create(path.join(dir, "auth.db"));
+		storage.keys.setRuntime(model.provider, "upstream-key");
+		const gateway = startAuthGateway({
+			bind: "127.0.0.1:0",
+			bearerTokens: ["test-token"],
+			storage,
+			resolveModel: () => model,
+			version: "test",
+		});
+		try {
+			const response = await fetch(`${gateway.url}/v1/responses`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
+				body: JSON.stringify({
+					model: requested,
+					input: [
+						{ role: "user", content: "look it up" },
+						{ type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "I should look it up." }] },
+						...callIds.map((callId, index) => ({
+							type: "function_call",
+							id: callId,
+							call_id: `call_${index + 1}`,
+							name: "lookup",
+							arguments: "{}",
+							status: "completed",
+						})),
+						...callIds.map((_, index) => ({
+							type: "function_call_output",
+							call_id: `call_${index + 1}`,
+							output: "ok",
+						})),
+					],
+					tools: [{ type: "function", name: "lookup", parameters: { type: "object", properties: {} } }],
+				}),
+			});
+			await response.text();
+			const [first] = recorded;
+			if (!first) throw new Error("the provider sent no request");
+			return first;
+		} finally {
+			await gateway.close();
+			upstream.stop(true);
+			storage.close();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	}
+
+	it("Anthropic: the call goes with no thinking block", async () => {
+		// The foreign reasoning is dropped or sent as text; either way no thinking block goes, whose signature would
+		// be the reasoning item's JSON.
+		const { body } = await recordReplay("anthropic", "claude-sonnet-4-5", "claude-sonnet-4-5", "fc_123");
+		const messages = body.messages as Array<{ role: string; content: Array<{ type: string }> }>;
+		const types = messages.find(message => message.role === "assistant")?.content.map(part => part.type) ?? [];
+		expect(types).toContain("tool_use");
+		expect(types).not.toContain("thinking");
+		expect(types).not.toContain("redacted_thinking");
+	});
+
+	it("DeepSeek on openai-completions: the reasoning goes as think text, not as reasoning_content", async () => {
+		const { body } = await recordReplay("deepseek", "deepseek-v4-pro", "deepseek-v4-pro", "fc_123");
+		const messages = body.messages as Array<Record<string, unknown>>;
+		expect(messages.find(message => message.role === "assistant")).toMatchObject({
+			content: "<think>\nI should look it up.\n</think>",
+			reasoning_content: "",
+		});
+	});
+
+	it("OpenAI under another model id: the reasoning goes as an assistant message before the call", async () => {
+		const { body } = await recordReplay("openai", "gpt-5", "gpt-5-alias", "fc_123");
+		const input = body.input as Array<Record<string, unknown>>;
+		expect(input.map(item => item.type ?? item.role)).toEqual([
+			"user",
+			"message",
+			"function_call",
+			"function_call_output",
+		]);
+		expect(input[1]).toMatchObject({
+			role: "assistant",
+			content: [{ type: "output_text", text: "<think>\nI should look it up.\n</think>" }],
+		});
+	});
+
+	it("native Gemini: a call whose item id is not a signature goes with no thought signature", async () => {
+		const { body } = await recordReplay("google", "gemini-2.5-pro", "gemini-2.5-pro", "abcd1234");
+		const contents = body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+		expect(contents.find(content => content.role === "model")?.parts).toEqual([
+			{ text: "```thinking\nI should look it up.\n```" },
+			{ functionCall: { name: "lookup", args: {} } },
+		]);
+	});
+
+	it("control: native Gemini gets the raw signature of a call whose item id is a signature envelope", async () => {
+		const envelope = JSON.stringify({ perCall: { google: { thought_signature: "c2lnLTEyMw==" } } });
+		const { body } = await recordReplay("google", "gemini-2.5-pro", "gemini-2.5-pro", envelope);
+		const contents = body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+		const call = contents.find(content => content.role === "model")?.parts.find(part => "functionCall" in part);
+		expect(call).toEqual({ functionCall: { name: "lookup", args: {} }, thoughtSignature: "c2lnLTEyMw==" });
+	});
+
+	it("native Gemini: in a turn adopted for its signed call, a call whose item id is not a signature goes unsigned", async () => {
+		const envelope = JSON.stringify({ perCall: { google: { thought_signature: "c2lnLTEyMw==" } } });
+		const { body } = await recordReplay("google", "gemini-2.5-pro", "gemini-2.5-pro", envelope, "abcd1234");
+		const contents = body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+		const calls = contents.find(content => content.role === "model")?.parts.filter(part => "functionCall" in part);
+		expect(calls).toEqual([
+			{ functionCall: { name: "lookup", args: {} }, thoughtSignature: "c2lnLTEyMw==" },
+			{ functionCall: { name: "lookup", args: {} } },
+		]);
 	});
 });

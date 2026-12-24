@@ -378,7 +378,8 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(review.mock.calls[1]?.[0]).not.toContain("First plan");
 	});
 
-	// A person's pick ends the hold; an extension's own answer does not.
+	// A person's pick in the review is input from outside the session; an extension's answer is so only when the
+	// extension says it relays a person's pick (`input.origin`).
 	it.each([
 		["an extension's own approval carries no origin", undefined, undefined],
 		["an approval an extension relays as a person's carries outside", "outside", "outside"],

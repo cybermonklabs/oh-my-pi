@@ -10,8 +10,7 @@ import geminiSystemTemplate from "./factory-droid-gemini-system.md" with { type:
 import { type GeminiImageResponse, geminiImageResult } from "./google-generative-ai";
 import {
 	decodeImageResponse,
-	errorMessage,
-	ImageApiError,
+	imageResponseError,
 	modelHeaders,
 	parseImageApiResponse,
 	validateImageInput,
@@ -145,10 +144,10 @@ export async function generateFactoryDroidImage(
 					signal: options.signal,
 				});
 				if (!response.ok) {
-					throw new ImageApiError(
-						`${model.provider}/${model.id} image request failed (${response.status}): ${errorMessage(await response.text())}`,
-						response.status,
-						{ headers: response.headers },
+					throw imageResponseError(
+						`${model.provider}/${model.id} image request failed`,
+						response,
+						await response.text(),
 					);
 				}
 				if (!response.body) {

@@ -1117,6 +1117,25 @@ describe("advisor", () => {
 			},
 		);
 
+		it("does not prompt the advisor when its update hook disposes the runtime", async () => {
+			const updateStarted = Promise.withResolvers<void>();
+			const h = advisorHarness({
+				messages: ["hello"],
+				host: h => ({
+					// The hook reaches the primary session's listeners, which can end the session and its advisors.
+					beginAdvisorUpdate: () => {
+						h.runtime.dispose();
+						updateStarted.resolve();
+					},
+				}),
+			});
+			h.runtime.onTurnEnd();
+			await updateStarted.promise;
+			await Promise.resolve();
+
+			expect(h.inputs).toHaveLength(0);
+		});
+
 		it("supersede cancels the review in flight and holds its update for the next dispatch", async () => {
 			const gate = heldPrompt();
 			const h = advisorHarness({
@@ -3125,6 +3144,31 @@ describe("advisor", () => {
 			await settleUntil(() => h.inputs.length >= 3 && h.runtime.backlog === 0);
 			expect(h.inputs).toHaveLength(3);
 			expect(switches.errors).toHaveLength(2);
+		});
+
+		it("ends the batch on a cyber_policy refusal that also reads as a quota error, with no quota pause or requeue", async () => {
+			const { h, quotaNotified } = quotaAdvisor(
+				call =>
+					call === 1
+						? "insufficient_quota: you have exceeded your rate limit. cyber_policy: This content was flagged for possible cybersecurity risk."
+						: undefined,
+				{ onTurnError: async () => false },
+			);
+			h.turn();
+			await settleUntil(() => h.failures.length === 1 || h.runtime.quotaExhausted);
+
+			// One request, surfaced once: no quota pause, no requeue of the refused batch.
+			expect(h.inputs).toHaveLength(1);
+			expect(h.runtime.quotaExhausted).toBe(false);
+			expect(quotaNotified()).toBe(0);
+			expect(h.failures).toHaveLength(1);
+			expect(h.runtime.backlog).toBe(0);
+
+			// The advisor is not latched: the next update is reviewed.
+			h.turn("next-turn");
+			await settleUntil(() => h.inputs.length === 2);
+			expect(h.sent(1)).toContain("next-turn");
+			h.runtime.dispose();
 		});
 
 		it("drops stale quota handling when reset happens during onTurnError", async () => {

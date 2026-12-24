@@ -15,6 +15,7 @@ import { resolveSessionLeafId, type SessionEntry, type SessionHeader } from "./s
 import { loadEntriesFromFileStream, loadSessionFile, type SessionLoadResult } from "./session-loader";
 import { applyEntryPatches } from "./entry-patches";
 import { applyToolResultPrunes } from "./tool-result-prunes";
+import { awaitSessionArtifactsCopied } from "./artifact-copies";
 import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
 
 /** Persisted child transcript (subagent or opted-in advisor), keyed by slash-joined path. */
@@ -76,41 +77,47 @@ export async function collectSubSessions(
 	options: CollectSubSessionsOptions = {},
 ): Promise<Record<string, SubSession>> {
 	const result: Record<string, SubSession> = {};
-	for (const found of await listSubSessionFiles(sessionFile, options)) {
-		const loaded = await loadCollectedSession(
-			found.file,
-			found.file.endsWith(".jsonl.gz"),
-			options.storage ?? defaultSessionStorage(),
-		);
-		if (!loaded) continue;
-		const { entries: fileEntries, malformedRecords, invalidHeader } = loaded;
-		// Empty files load as [] and are skipped; a corrupt or missing header is reported so exports do
-		// not look complete while omitting the transcript.
-		if (!invalidHeader && fileEntries.length > 0) {
-			applyToolResultPrunes(fileEntries);
-			applyEntryPatches(fileEntries);
-			const header = (fileEntries.find(e => e.type === "session") as SessionHeader | undefined) ?? null;
-			const entries = fileEntries.filter((e): e is SessionEntry => e.type !== "session");
-			result[found.key] = {
-				agentId: found.agentId,
-				parent: found.parent,
-				header,
-				entries,
-				leafId: resolveSessionLeafId(entries),
-				aborted: found.aborted,
-				malformedRecords,
-			};
-		} else if (invalidHeader) {
-			options.onUnreadable?.(found.key);
-		}
+	const storage = options.storage ?? defaultSessionStorage();
+	for (const file of await listSubSessionFiles(sessionFile, { ...options, storage })) {
+		const sub = await loadSubSession(file, storage, options.onUnreadable);
+		if (sub) result[file.key] = sub;
 	}
 	return result;
+}
+
+/** Load one discovered transcript and replay the entries' patches and prunes. */
+export async function loadSubSession(
+	found: SubSessionFile,
+	storage: SessionStorage,
+	onUnreadable?: UnreadableSubSessionHandler,
+): Promise<SubSession | undefined> {
+	const loaded = await loadCollectedSession(found.file, found.file.endsWith(".jsonl.gz"), storage);
+	if (!loaded) return undefined;
+	const { entries: fileEntries, malformedRecords, invalidHeader } = loaded;
+	// Report a corrupt or missing header so an export does not look complete while omitting the transcript.
+	if (invalidHeader) onUnreadable?.(found.key);
+	if (invalidHeader || fileEntries.length === 0) return undefined;
+	applyToolResultPrunes(fileEntries);
+	applyEntryPatches(fileEntries);
+	const header = (fileEntries.find(e => e.type === "session") as SessionHeader | undefined) ?? null;
+	const entries = fileEntries.filter((e): e is SessionEntry => e.type !== "session");
+	return {
+		agentId: found.agentId,
+		parent: found.parent,
+		header,
+		entries,
+		leafId: resolveSessionLeafId(entries),
+		aborted: found.aborted,
+		malformedRecords,
+	};
 }
 
 /**
  * Child transcript files stored next to a session file, each before its own
  * children, siblings by name. Reads directories only. Advisors and compressed
- * transcripts are opt-in, as in {@link collectSubSessions}.
+ * transcripts are opt-in, as in {@link collectSubSessions}. A session this
+ * process just moved onto `sessionFile` is listed once its artifacts are copied
+ * in; past the wait it throws `SessionArtifactsPendingError` rather than list part.
  */
 export async function listSubSessionFiles(sessionFile: string, scope: SubSessionScope = {}): Promise<SubSessionFile[]> {
 	const found: SubSessionFile[] = [];
@@ -118,8 +125,12 @@ export async function listSubSessionFiles(sessionFile: string, scope: SubSession
 		scope.includeCompressed && sessionFile.endsWith(".jsonl.gz") ? sessionFile.slice(0, -3) : sessionFile;
 	if (!transcriptName.endsWith(".jsonl")) return found;
 	const storage = scope.storage ?? defaultSessionStorage();
-	await storage.refresh?.();
-	await listSubSessionDir(transcriptName.slice(0, -6), null, found, scope, storage);
+	const subdirectory = transcriptName.slice(0, -6);
+	// A key-indexed store lists only directories it loaded: the session's own subdirectory, with every level under it,
+	// read again so the listing holds what other processes wrote there.
+	await storage.refresh?.({ dirs: [subdirectory] });
+	await awaitSessionArtifactsCopied(transcriptName);
+	await listSubSessionDir(subdirectory, null, found, scope, storage);
 	return found;
 }
 

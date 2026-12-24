@@ -68,12 +68,22 @@ function exclusive(): Disposable {
 }
 
 /**
- * Hold `storage`'s release of its claims, which a stop awaits before it ends the process, for the rest of the test.
- * `reached` turns true once a stop got there, its stop line written.
+ * Hold `storage`'s release of its claims, which a stop awaits before it ends the process, until disposed.
+ * `reached` turns true once a stop got there, its stop line written. A release called meanwhile never settles, so
+ * the stop that awaits it stays parked and never ends the process, also once the hold is disposed. Disposing gives
+ * the store its own release back for every later call: declared after `await using db`, the hold is disposed first,
+ * and the fixture's teardown, which awaits the store's release too, releases the claims and closes the client.
  */
-function holdClaimRelease(storage: SqlSessionStorage): { reached: boolean } {
-	const hold = { reached: false };
-	// The store's `releaseHeldClaims` is a readonly field; this store alone gets one that never settles.
+function holdClaimRelease(storage: SqlSessionStorage): Disposable & { reached: boolean } {
+	// The store's `releaseHeldClaims` is a readonly field of its own: kept, to put back.
+	const own = Object.getOwnPropertyDescriptor(storage, "releaseHeldClaims");
+	if (!own) throw new Error("the store has no release of its claims to hold");
+	const hold = {
+		reached: false,
+		[Symbol.dispose]() {
+			Object.defineProperty(storage, "releaseHeldClaims", own);
+		},
+	};
 	Object.defineProperty(storage, "releaseHeldClaims", {
 		value: () => {
 			hold.reached = true;
@@ -126,9 +136,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`OMP_SESSION_EXCLUSIVE=1 stop on SQL storage (${adapter})`, () => {
 		it("rejects flush, flushSync and close with the stop once an older build put another session over its file", async () => {
 			using _exclusive = exclusive();
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			await storage.writeText(file, transcript(ID, "before"));
 			await storage.drain();
@@ -165,9 +175,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 	describe.skipIf(!url)(`OMP_SESSION_EXCLUSIVE=1 stop on SQL lease rows (${adapter})`, () => {
 		it("rejects flush, flushSync and close with the stop once the fence refused a write after a takeover", async () => {
 			using _exclusive = exclusive();
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			await storage.writeText(file, transcript(ID, "before"));
 			const manager = await resume(storage, file);
@@ -226,7 +236,7 @@ const STORED = [
 /** Another omp process with its own store on `db`'s database; a `claim` command makes it hold a session. */
 function anotherProcess(db: LeaseDb): Promise<LeaseProcess> {
 	return LeaseProcess.start(
-		{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
+		{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL, durable: db.durable },
 		db.dir.join("holder"),
 	);
 }
@@ -251,9 +261,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			it(`negative control: lets flush, flushSync and close resolve when the stop left every entry stored: ${what}`, async () => {
 				// A negative control: it passes without this change too. If it fails, a stop alone rejects: a caller is
 				// told entries are unsaved that storage holds.
-				await using db = await openLeaseDb(adapter, url ?? "");
+				await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 				const storage = await db.open({ lease: STILL });
-				const hold = holdClaimRelease(storage);
+				using hold = holdClaimRelease(storage);
 				const file = sessionFile(db);
 				await storage.writeText(file, content);
 				await storage.drain();
@@ -279,9 +289,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 
 		it("rejects flush, flushSync and close with the stop once the seal dropped a turn appended during its wait", async () => {
 			// Storage holds every entry the resume read, as in the case above: only the dropped turn is unsaved.
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			await storage.writeText(file, transcript(ID, "stored"));
 			await storage.drain();
@@ -357,13 +367,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		it("lets AgentSession.dispose() resolve once the heartbeat found the lease taken over, every turn stored", async () => {
 			// If this fails, the dispose's own exit marker, which the seal drops, makes close() report the stop.
 			using _exclusive = exclusive();
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const tempDir = TempDir.createSync("@omp-exclusive-stop-dispose-");
 			const authStorage = createInMemoryAuthStorage();
 			authStorage.keys.setRuntime("anthropic", "test-key");
 			try {
 				const storage = await db.open({ lease: FAST });
-				const hold = holdClaimRelease(storage);
+				using hold = holdClaimRelease(storage);
 				const file = sessionFile(db);
 				await storage.writeText(file, transcript(ID, "before"));
 				await storage.drain();
@@ -403,9 +413,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			// A negative control: it passes without this change too. If it fails, a load that leaves no byte-level proof
 			// of its entries counts them unsaved until a write.
 			using _exclusive = exclusive();
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const storage = await db.open({ lease: FAST });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			const torn = `${transcript(ID, "before")}${TORN}`;
 			await storage.writeText(file, torn);
@@ -433,9 +443,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			// If this fails, the switch loads the other session, and flush and close judge that one: they resolve,
 			// though the turn the stop's cause refused is not stored.
 			using _exclusive = exclusive();
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
 			await storage.writeText(file, transcript(ID, "before"));
@@ -480,9 +490,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		it("refuses a work pool's append to a session it left once the session stopped", async () => {
 			// If this fails, a second manager opens the other session outside the seal and writes it after the stop.
 			using _exclusive = exclusive();
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const storage = await db.open({ lease: FAST });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
 			await storage.writeText(file, transcript(ID, "before"));
@@ -523,9 +533,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		it("rejects with the stop under OMP_SESSION_EXCLUSIVE=1, the turn unsaved", async () => {
 			// If this fails, nothing moves or stops a sealed session, the refusal latches nothing, and close resolves.
 			using _exclusive = exclusive();
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			await storage.writeText(file, transcript(ID, "before"));
 			await storage.drain();
@@ -544,7 +554,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		it("moves the session to a sibling that holds the turn without OMP_SESSION_EXCLUSIVE=1", async () => {
 			// If this fails, close resolves with the turn stored nowhere, or before the move's copy of the session's
 			// artifacts and subagent transcripts reached the sibling's folder, though a mode exits right after the close.
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const storage = await db.open({ lease: STILL });
 			const file = sessionFile(db);
 			const stem = file.slice(0, -".jsonl".length);
@@ -588,9 +598,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			// The negative control of the cases above, which passes without this change too: the same close with the
 			// lease still this store's.
 			using _exclusive = exclusive();
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			await storage.writeText(file, transcript(ID, "before"));
 			await storage.drain();
@@ -649,9 +659,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				else delete process.env.OMP_SESSION_EXCLUSIVE;
 				const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 				try {
-					await using db = await openLeaseDb(adapter, url ?? "");
+					await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 					const storage = await db.open({ lease: STILL });
-					const hold = holdClaimRelease(storage);
+					using hold = holdClaimRelease(storage);
 					const file = sessionFile(db);
 					const stem = file.slice(0, -".jsonl".length);
 					const child = path.join(stem, "Worker.jsonl");
@@ -703,13 +713,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			// If this fails, the switch's rollback puts back the manager's state from before the turn: the turn is
 			// dropped, the file reads as current, and flush and close resolve with the turn stored nowhere.
 			using _exclusive = exclusive();
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const tempDir = TempDir.createSync("@omp-exclusive-stop-switch-");
 			const authStorage = createInMemoryAuthStorage();
 			authStorage.keys.setRuntime("anthropic", "test-key");
 			try {
 				const storage = await db.open({ lease: STILL });
-				holdClaimRelease(storage);
+				using _hold = holdClaimRelease(storage);
 				const file = sessionFile(db);
 				const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
 				await storage.writeText(file, transcript(ID, "before"));
@@ -762,9 +772,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		it("takes no lease of the target: it rejects at once, without waiting for the target's holder", async () => {
 			// If this fails, the stopped manager first waits for and takes the target's lease, then rejects.
 			using _exclusive = exclusive();
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
 			await storage.writeText(file, transcript(ID, "before"));
@@ -804,9 +814,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			// after the earlier checks: the switch sets the other file, records the stopped session as left, and flush
 			// and close judge the other session, though the turn is stored nowhere.
 			using _exclusive = exclusive();
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
 			await storage.writeText(file, transcript(ID, "before"));
@@ -858,9 +868,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			// If this fails, the switch releases the stopped session's claim before it refuses (it refuses only after
 			// it loaded the target): another process can claim the session while this one still lives, its turn unsaved.
 			using _exclusive = exclusive();
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
 			await storage.writeText(file, transcript(ID, "before"));
@@ -911,9 +921,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			// session an older build put over the file after the earlier checks: the switch sets the other file,
 			// records the stopped session as left, and flush and close judge the other session.
 			using _exclusive = exclusive();
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const storage = await db.open({ lease: STILL });
-			const hold = holdClaimRelease(storage);
+			using hold = holdClaimRelease(storage);
 			const file = sessionFile(db);
 			const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
 			await storage.writeText(file, transcript(ID, "before"));

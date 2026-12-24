@@ -1,7 +1,16 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { detectCompiledBinary, resolveLoaderCandidates, resolveRuntimeCandidates } from "../native/loader-state.js";
+import {
+	cpuinfoHasAvx2,
+	detectCompiledBinary,
+	type EmbeddedAddon,
+	type EmbeddedAddonFile,
+	resolveLoaderCandidates,
+	resolveRuntimeCandidates,
+	selectCpuVariant,
+	selectEmbeddedAddonFiles,
+} from "../native/loader-state.js";
 import { useTempDirs } from "./helpers/tnatives1";
 
 const VERSION = "19.0.1";
@@ -93,14 +102,179 @@ describe("native loader candidate resolution", () => {
 		const userData = "/home/u/.local/bin/pi_natives.linux-x64.node";
 		const candidates = [path.join(versionedDir, "pi_natives.linux-x64.node"), userData];
 		const own = path.join(versionedDir, "embedded-aaaa", "pi_natives.linux-x64.node");
-		const resolve = (hasEmbedded: boolean, embedded: string | null) =>
+		const modern = path.join(versionedDir, "embedded-bbbb", "pi_natives.linux-x64-modern.node");
+		const resolve = (hasEmbedded: boolean, embedded: string[]) =>
 			resolveRuntimeCandidates({ candidates, versionedDir, hasEmbedded, embedded, staged: null });
 
-		expect(resolve(true, own)).toEqual([own, userData]);
+		expect(resolve(true, [own])).toEqual([own, userData]);
+		// A modern addon's x86-64-v2 fallback comes after it and before any other location.
+		expect(resolve(true, [modern, own])).toEqual([modern, own, userData]);
 		// Extraction failed: only non-cache locations remain.
-		expect(resolve(true, null)).toEqual([userData]);
+		expect(resolve(true, [])).toEqual([userData]);
 		// Without an embedded addon the version directory is still a valid source.
-		expect(resolve(false, null)).toEqual(candidates);
+		expect(resolve(false, [])).toEqual(candidates);
+	});
+});
+
+/**
+ * Only the linux-x64 release binary embeds two addons: an x86-64-v3 ("modern") one, which needs AVX2, and the
+ * x86-64-v2 `file`. Its loader reads the CPU's flags in the first context that loads the addon; the child processes
+ * it starts inherit that verdict through a private env key, and its worker threads through worker environment data,
+ * which a worker keeps when it is given an environment of its own. `PI_NATIVE_VARIANT` wins over the cache and the
+ * CPU and is never cached.
+ */
+describe("the CPU variant a binary with a modern addon loads", () => {
+	const CACHE_KEY = "__PI_NATIVE_VARIANT_CACHE";
+	const addon = (filename: string): EmbeddedAddonFile => ({
+		filename,
+		size: 1,
+		sha256: "1".padStart(64, "0"),
+		zstdPath: `/$bunfs/root/${filename}.zst`,
+	});
+	const modernFile = addon("pi_natives.linux-x64-modern.node");
+	const linuxX64: EmbeddedAddon = {
+		platformTag: "linux-x64",
+		version: VERSION,
+		file: addon("pi_natives.linux-x64.node"),
+		modern: modernFile,
+	};
+	// Two processors of /proc/cpuinfo, trimmed: Haswell and later list avx2; Sandy Bridge lists avx alone.
+	const cpuinfo = (flags: string) =>
+		`processor\t: 0\nvendor_id\t: GenuineIntel\nflags\t\t: ${flags}\n\nprocessor\t: 1\nvendor_id\t: GenuineIntel\nflags\t\t: ${flags}\n`;
+	const withAvx2 = cpuinfo("fpu sse4_2 popcnt avx f16c avx2 bmi1 bmi2 fma movbe");
+	const withoutAvx2 = cpuinfo("fpu sse4_2 popcnt avx");
+
+	it("chooses the modern addon, with the x86-64-v2 one as its fallback, when /proc/cpuinfo lists avx2", () => {
+		const result = selectCpuVariant({
+			arch: "x64",
+			override: undefined,
+			env: {},
+			detectAvx2: () => cpuinfoHasAvx2(withAvx2),
+		});
+
+		expect(result).toEqual({ variant: "modern", source: "detect", cacheEnvKey: CACHE_KEY, cacheEnvValue: "modern" });
+		expect(selectEmbeddedAddonFiles({ embeddedAddon: linuxX64, variant: result.variant })).toEqual({
+			primary: modernFile,
+			fallback: linuxX64.file,
+		});
+	});
+
+	it("chooses the x86-64-v2 addon alone when /proc/cpuinfo lists no avx2", () => {
+		const result = selectCpuVariant({
+			arch: "x64",
+			override: undefined,
+			env: {},
+			detectAvx2: () => cpuinfoHasAvx2(withoutAvx2),
+		});
+
+		expect(result).toEqual({
+			variant: "baseline",
+			source: "detect",
+			cacheEnvKey: CACHE_KEY,
+			cacheEnvValue: "baseline",
+		});
+		expect(selectEmbeddedAddonFiles({ embeddedAddon: linuxX64, variant: result.variant })).toEqual({
+			primary: linuxX64.file,
+			fallback: null,
+		});
+	});
+
+	it("lets PI_NATIVE_VARIANT=baseline win over a /proc/cpuinfo that lists avx2", () => {
+		let read = false;
+		const result = selectCpuVariant({
+			arch: "x64",
+			override: "baseline",
+			env: {},
+			detectAvx2: () => {
+				read = true;
+				return cpuinfoHasAvx2(withAvx2);
+			},
+		});
+
+		expect(result).toEqual({ variant: "baseline", source: "override" });
+		expect(read).toBe(false);
+		expect(selectEmbeddedAddonFiles({ embeddedAddon: linuxX64, variant: result.variant }).primary).toBe(
+			linuxX64.file,
+		);
+	});
+
+	it("takes the variant of the thread that started it over its own PI_NATIVE_VARIANT, cached verdict and CPU", () => {
+		let reads = 0;
+		const result = selectCpuVariant({
+			arch: "x64",
+			inherited: "baseline",
+			override: "modern",
+			env: { [CACHE_KEY]: "modern" },
+			detectAvx2: () => {
+				reads++;
+				return true;
+			},
+		});
+
+		// A worker given an environment of its own would otherwise load the other addon into the same process.
+		expect(result).toEqual({ variant: "baseline", source: "thread" });
+		expect(reads).toBe(0);
+		expect(
+			selectCpuVariant({ arch: "x64", inherited: "garbage", override: "modern", env: {}, detectAvx2: () => false }),
+		).toEqual({ variant: "modern", source: "override" });
+	});
+
+	it("loads the one addon of a binary that embeds no modern addon, whatever the variant", () => {
+		// A one-addon linux-x64 build, and every darwin, win32 and arm64 binary.
+		const oneAddon: EmbeddedAddon = { platformTag: "linux-x64", version: VERSION, file: linuxX64.file };
+		for (const variant of ["modern", "baseline", null] as const) {
+			expect(selectEmbeddedAddonFiles({ embeddedAddon: oneAddon, variant })).toEqual({
+				primary: oneAddon.file,
+				fallback: null,
+			});
+		}
+	});
+
+	it.each([
+		// A child process whose own detection would fail loads the addon its parent chose.
+		["takes a cached verdict without reading the CPU", null, "modern", false, "modern", "cache", false],
+		// The user may set the override per invocation; children evaluate it themselves.
+		[
+			"takes PI_NATIVE_VARIANT over a cached verdict, and caches nothing",
+			"baseline",
+			"modern",
+			true,
+			"baseline",
+			"override",
+			false,
+		],
+		[
+			"ignores a PI_NATIVE_VARIANT and a cached verdict it does not know",
+			"garbage",
+			"also-garbage",
+			true,
+			"modern",
+			"detect",
+			true,
+		],
+	] as const)("%s", (_label, override, cached, avx2, variant, source, caches) => {
+		let reads = 0;
+		const result = selectCpuVariant({
+			arch: "x64",
+			override,
+			env: { [CACHE_KEY]: cached },
+			detectAvx2: () => {
+				reads++;
+				return avx2;
+			},
+		});
+
+		expect(result).toMatchObject({ variant, source });
+		expect(result.cacheEnvKey).toBe(caches ? CACHE_KEY : undefined);
+		expect(result.cacheEnvValue).toBe(caches ? variant : undefined);
+		expect(reads).toBe(source === "detect" ? 1 : 0);
+	});
+
+	it("has no variant on another architecture, and caches none", () => {
+		for (const arch of ["arm64", "ia32"]) {
+			const result = selectCpuVariant({ arch, override: "modern", env: {}, detectAvx2: () => true });
+			expect(result).toEqual({ variant: null, source: "non-x64" });
+		}
 	});
 });
 

@@ -35,6 +35,18 @@ import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { formatKeyHint } from "../ui/keys/hints";
 import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMetadata } from "../thinking/levels";
 
+export const cfgCaptureProviderRequests = register({
+	id: "session.captureProviderRequests",
+	type: "boolean",
+	default: false,
+});
+
+export const cfgProviderCaptureDestination = register({
+	id: "session.providerCaptureDestination",
+	type: "string",
+	default: undefined,
+});
+
 const EMPTY_NUMBER_RECORD: Record<string, number> = {};
 const EMPTY_STRING_ARRAYS_RECORD: Record<string, string[]> = {};
 const EMPTY_STRING_RECORD: Record<string, string> = {};
@@ -1083,19 +1095,6 @@ export const cfgRetryFallbackChains = register({
 		label: "Retry Fallback Chains",
 		description:
 			'JSON object mapping model roles, model selectors ("provider/model-id"), or provider wildcards ("provider/*") to ordered fallback selectors, e.g. {"default":["openai/gpt-4o-mini"],"google/*":["google-vertex/*"]}. Model-oriented keys apply whenever that model/provider is active, regardless of role; a "provider/*" entry keeps the failing model\'s id and swaps the provider. An id-prefixed wildcard ("openrouter/google/*") re-prefixes the failing model\'s bare id (google/gemini-x -> openrouter/google/gemini-x) and, used as a key, matches only that provider\'s ids under the prefix. A fallback entry may carry an explicit thinking suffix ("provider/model:low", ":high", ":max", ":off"); a bare entry inherits the failing turn\'s effort, and "provider/*" entries always inherit.',
-	},
-});
-
-export const cfgRetryCyberPolicyCooldownMs = register({
-	id: "retry.cyberPolicyCooldownMs",
-	type: "number",
-	default: 60 * 60 * 1000,
-	ui: {
-		tab: "model",
-		group: "Retry & Fallback",
-		label: "Cyber Policy Cooldown",
-		description:
-			"How long, in ms, OpenAI's cyber_policy refusal keeps every OpenAI route (and every route the catalog cannot classify) unused for the session tree. The turn goes on on the next model of the fallback chain that is not cooling meanwhile; once the time ends, the next run may return to OpenAI. Only the time ends it, not any input.",
 	},
 });
 

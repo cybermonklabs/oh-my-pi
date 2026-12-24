@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { logger } from "@oh-my-pi/pi-utils";
-import { signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { anchoredRows, RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { createSurface, type Surface, type SurfaceTemplate, settle } from "@oh-my-pi/pi-tui/surface";
@@ -906,6 +906,143 @@ describe("TermBackend main surface", () => {
 		expect(driver.history).toEqual(lines("a", 5));
 		render();
 		expect(driver.frames.at(-1)!.history).toBeUndefined();
+	});
+});
+
+describe("TermBackend history cap", () => {
+	/**
+	 * `count` settled 3-row blocks `b<i>` under a 6-row live `tail` that fills the screen, so every
+	 * one of them retires whole; the cap's owner drops what it releases from `main`.
+	 */
+	function capped(count: number, limit: number) {
+		const cap = signal(limit);
+		const released: UiNode[] = [];
+		let main!: Signal<readonly UiNode[]>;
+		const mounted = mount(
+			() => {
+				main = signal([
+					...Array.from(
+						{ length: count },
+						(_, i) => (<rows key={`b${i}`} lines={lines(`b${i}r`, 3)} />) as UiNode,
+					),
+					(<rows key="tail" lines={lines("tail", 6)} />) as UiNode,
+				]);
+				return { main };
+			},
+			{
+				separator: () => 1,
+				historyCap: {
+					rows: cap,
+					release: nodes => {
+						released.push(...nodes);
+						const gone = new Set(nodes);
+						main.set(main.peek().filter(node => !gone.has(node)));
+					},
+				},
+			},
+		);
+		for (const node of mounted.surface.main().slice(0, count)) settle(node);
+		return { ...mounted, cap, released };
+	}
+
+	/** The history rows of blocks `b<from>` to `b<to - 1>`, a blank row between each two. */
+	const blockRows = (from: number, to: number): string[] =>
+		Array.from({ length: to - from }, (_, i) => lines(`b${from + i}r`, 3)).flatMap((rows, i) =>
+			i === 0 ? rows : ["", ...rows],
+		);
+	const keys = (nodes: readonly UiNode[]): (string | undefined)[] => nodes.map(node => node.key());
+
+	it("keeps only the newest committed blocks within the cap, and a replay writes just those", () => {
+		// 94 rows of scrollback above the 6-row screen: 100 rows above the newest committed row.
+		const { driver, surface, released, render } = capped(3_000, 94);
+		render();
+		// All 3,000 blocks went to history (4 rows each with its separator), so the 25 newest fill those rows.
+		expect(driver.history).toEqual(blockRows(0, 3_000));
+		expect(keys(released)).toEqual(Array.from({ length: 2_975 }, (_, i) => `b${i}`));
+		expect(keys(surface.main())).toEqual([...Array.from({ length: 25 }, (_, i) => `b${2_975 + i}`), "tail"]);
+		// Leaving `main` that way is no change to history: nothing replays.
+		render();
+		expect(driver.frames.some(frame => frame.history?.kind === "replay")).toBe(false);
+		expect(driver.history).toEqual(blockRows(0, 3_000));
+
+		driver.replay();
+		expect(render()).toEqual(lines("tail", 6));
+		const replay = driver.frames.at(-1)!.history!;
+		expect(replay.kind).toBe("replay");
+		expect(replay.rows.length).toBeLessThanOrEqual(100);
+		expect(driver.history).toEqual(blockRows(2_975, 3_000));
+	});
+
+	it("writes only the newest blocks within a lowered cap on a replay, then releases the rest", () => {
+		const { driver, surface, cap, released, render } = capped(300, 94);
+		render();
+		expect(keys(surface.main())[0]).toBe("b275");
+		released.length = 0;
+
+		cap.set(34);
+		driver.replay();
+		render();
+		expect(driver.frames.at(-1)!.history!.kind).toBe("replay");
+		expect(driver.history).toEqual(blockRows(290, 300));
+		expect(keys(released)).toEqual(Array.from({ length: 15 }, (_, i) => `b${275 + i}`));
+		expect(keys(surface.main())).toEqual([...Array.from({ length: 10 }, (_, i) => `b${290 + i}`), "tail"]);
+		render();
+		expect(driver.frames.filter(frame => frame.history?.kind === "replay")).toHaveLength(1);
+	});
+
+	it("releases what a lowered cap no longer reaches without a replay or a new batch", () => {
+		const { driver, surface, cap, released, render } = capped(300, 94);
+		render();
+		released.length = 0;
+		const history = driver.history.slice();
+
+		cap.set(34);
+		render();
+		expect(driver.frames.at(-1)!.history).toBeUndefined();
+		expect(keys(released)).toEqual(Array.from({ length: 15 }, (_, i) => `b${275 + i}`));
+		expect(keys(surface.main())).toEqual([...Array.from({ length: 10 }, (_, i) => `b${290 + i}`), "tail"]);
+		render();
+		expect(driver.frames.some(frame => frame.history?.kind === "replay")).toBe(false);
+		expect(driver.history).toEqual(history);
+	});
+
+	it("counts the separator a block wrote with its first rows once a later batch retires the rest", () => {
+		const tail = signal(lines("t", 1));
+		const released: UiNode[] = [];
+		let main!: Signal<readonly UiNode[]>;
+		const { driver, surface, render } = mount(
+			() => {
+				main = signal([
+					(<rows key="a" lines={lines("a", 3)} />) as UiNode,
+					(<rows key="b" lines={lines("b", 5)} />) as UiNode,
+					(<rows key="tail" lines={tail} />) as UiNode,
+				]);
+				return { main };
+			},
+			{
+				separator: () => 1,
+				historyCap: {
+					rows: () => 0,
+					release: nodes => {
+						released.push(...nodes);
+						main.set(main.peek().filter(node => !nodes.includes(node)));
+					},
+				},
+			},
+		);
+		settle(surface.main()[0]!);
+		settle(surface.main()[1]!);
+		render();
+		// Only the first row of `b` has to leave: it goes with the separator above it.
+		expect(driver.history).toEqual([...lines("a", 3), "", "b0"]);
+		expect(released).toEqual([]);
+
+		tail.set(lines("t", 6));
+		render();
+		expect(driver.history).toEqual([...lines("a", 3), "", ...lines("b", 5)]);
+		// With no scrollback, the 6 rows `b` wrote across both batches fill the 6-row screen: `a` is past it.
+		expect(keys(released)).toEqual(["a"]);
+		expect(keys(surface.main())).toEqual(["b", "tail"]);
 	});
 });
 

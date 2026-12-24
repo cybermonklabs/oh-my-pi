@@ -1,0 +1,20 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+1 | import {test, expect} from "bun:test";
+2 | let n = 0;
+3 | test("lists pages, skipping discarded ones", () => { n++; expect(n).toBe(2); }, { retry: 2 });
+                                                                        ^
+error: expect(received).toBe(expected)
+
+Expected: 2
+Received: 1
+
+      at <anonymous> (/mnt/scratch/sami/session-tmp/gva13.axyfh4/fix/f5/case.test.ts:3:69)
+(pass) lists pages, skipping discarded ones (attempt 2) [0.02ms]
+(pass) passes plain [0.03ms]
+
+ 2 pass
+ 0 fail
+ 2 expect() calls
+Ran 2 tests across 1 file. [19.00ms]

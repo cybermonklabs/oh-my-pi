@@ -203,6 +203,7 @@ async fn grep_at(socket: &Path, dir: &Path, opts: &GrepOptions) -> Option<GrepRe
 				truncated: m.truncated,
 				column:    m.column.filter(|&column| column > 0),
 				count:     count.then_some(m.count),
+				version:   None,
 			})
 			.collect(),
 		total_matches:      reply.total_matches,
@@ -860,6 +861,7 @@ mod tests {
 					truncated: true,
 					column:    Some(7),
 					count:     None,
+					version:   None,
 				}],
 				total_matches:      3,
 				files_with_matches: 2,

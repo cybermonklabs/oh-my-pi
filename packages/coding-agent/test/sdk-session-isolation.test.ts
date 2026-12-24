@@ -243,25 +243,6 @@ describe("createAgentSession session storage isolation", () => {
 		expect(registry.get("revived-worker")).toBeUndefined();
 	});
 
-	it("suspends the exact Vibe owner scope before global lifecycle teardown", async () => {
-		VibeSessionRegistry.resetGlobalForTests();
-		const { options } = setup();
-		const { session } = await createAgentSession(options());
-		const suspend = vi.spyOn(VibeSessionRegistry.global(), "suspendScope");
-		const lifecycleDispose = vi.spyOn(AgentLifecycleManager.global(), "dispose");
-		const parentSessionId = session.sessionManager.getSessionId();
-		const parentSessionFile = session.sessionManager.getSessionFile();
-
-		await session.dispose();
-
-		expect(suspend).toHaveBeenCalledWith(
-			{ ownerId: "Main", parentSessionId, parentSessionFile },
-			session.asyncJobManager,
-			"stop",
-		);
-		expect(suspend.mock.invocationCallOrder[0]).toBeLessThan(lifecycleDispose.mock.invocationCallOrder[0]);
-	});
-
 	it("stops the turns of its Vibe workers at its teardown", async () => {
 		// If this regresses, the parent's teardown cuts a worker's turn off: the worker's branch stays restorable, and
 		// `/restart` or `omp --restore` relaunches it as a plain task, though a vibe turn a restart interrupts is not

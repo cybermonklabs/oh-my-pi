@@ -48,8 +48,9 @@ const HEADER_RESTORE_VERSION = 1;
  * Explicit compatibility gate for materialized rows. Bump whenever buildModel
  * semantics change without an app-version change. The compiled-rules content
  * hash catches every KDL policy edit even when the package version is unchanged.
+ * Every writer and the composed startup catalog share this stamp.
  */
-const MODEL_MATERIALIZATION_VERSION = 2;
+const MODEL_MATERIALIZATION_VERSION = 3;
 const plainModelPolicy = `app-${VERSION}:builder-${MODEL_MATERIALIZATION_VERSION}:rules-${rules.version}-${rules.hash}`;
 // Old binaries must never mistake a compact compat reference for a resolved compat record.
 const compactModelPolicy = `${plainModelPolicy}:compat-ref-1`;

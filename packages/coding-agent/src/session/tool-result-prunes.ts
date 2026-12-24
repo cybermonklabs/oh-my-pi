@@ -69,7 +69,7 @@ function isToolResultPruneRecord(value: unknown): value is ToolResultPruneRecord
 	);
 }
 
-function isToolResultPruneData(value: unknown): value is ToolResultPruneData {
+export function isToolResultPruneData(value: unknown): value is ToolResultPruneData {
 	return (
 		typeof value === "object" &&
 		value !== null &&
@@ -77,6 +77,15 @@ function isToolResultPruneData(value: unknown): value is ToolResultPruneData {
 		Array.isArray(value.results) &&
 		value.results.every(isToolResultPruneRecord)
 	);
+}
+
+/**
+ * The ids of the tool results a `tool_result_prune` record names: none for another entry, and none for a malformed
+ * record, which a load skips.
+ */
+export function toolResultPruneTargets(entry: FileEntry): string[] {
+	if (entry.type !== "custom" || entry.customType !== TOOL_RESULT_PRUNE_CUSTOM_TYPE) return [];
+	return isToolResultPruneData(entry.data) ? entry.data.results.map(result => result.entryId) : [];
 }
 
 /**

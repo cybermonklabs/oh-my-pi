@@ -8,6 +8,7 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { TtsrTool } from "@oh-my-pi/pi-coding-agent/session/ttsr-outputs";
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 
 const CONDITION = "FORBIDDEN";
 
@@ -37,7 +38,7 @@ interface CoordinatorHostBundle {
 	appendMessage: Mock<(message: AgentMessage) => void>;
 	replaceMessages: Mock<(messages: AgentMessage[]) => void>;
 	waitForIdle: Mock<() => Promise<void>>;
-	schedulePostPromptTask: Mock<(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }) => void>;
+	schedulePostPromptTask: Mock<TtsrCoordinatorHost["schedulePostPromptTask"]>;
 }
 
 function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
@@ -51,7 +52,10 @@ function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
 	});
 	const waitForIdle = vi.fn(async () => undefined);
 	const schedulePostPromptTask = vi.fn(
-		(_task: (signal: AbortSignal) => Promise<void>, _options?: { delayMs?: number }) => undefined,
+		(
+			_task: (signal: AbortSignal) => Promise<void>,
+			_options?: Parameters<TtsrCoordinatorHost["schedulePostPromptTask"]>[1],
+		) => undefined,
 	);
 	const scheduleAgentContinue = vi.fn(
 		(_options: Parameters<TtsrCoordinatorHost["scheduleAgentContinue"]>[0]) => undefined,
@@ -427,6 +431,26 @@ describe("TTSR stream buffers", () => {
 		expect(emitSessionEvent.mock.calls.filter(([event]) => isTrigger(event))).toHaveLength(1);
 	});
 
+	it("matches a rule at the bottom of toolcall_end arguments nested past JSON.stringify's reach", async () => {
+		const { coordinator, emitSessionEvent } = coordinatorFor("tool:mcp");
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "call-1",
+			name: "mcp",
+			arguments: nestedChain({ leaf: CONDITION }),
+		};
+		const message = assistantMessage([toolCall]);
+
+		coordinator.onTurnStart();
+		coordinator.onAssistantMessageStart();
+		// No deltas arrive, so the final arguments alone seed the snapshot.
+		await coordinator.checkMessageUpdate(
+			update(message, { type: "toolcall_end", contentIndex: 0, partial: message as never, toolCall }),
+		);
+
+		expect(emitSessionEvent.mock.calls.filter(([event]) => event.type === "ttsr_triggered")).toHaveLength(1);
+	});
+
 	it("reminds a tool call of a non-interrupting rule when its toolcall_end never arrived", async () => {
 		const { host } = makeHost();
 		const manager = new TtsrManager({ enabled: true, contextMode: "discard", interruptMode: "never" });
@@ -716,5 +740,174 @@ describe("TTSR interrupt retry", () => {
 		expect(host.recordDroppedTurn).toHaveBeenCalledTimes(2);
 		expect(host.recordDroppedTurn).toHaveBeenCalledWith(interrupted);
 		expect(host.recordDroppedTurn).toHaveBeenCalledWith(abortedTail);
+	});
+
+	/**
+	 * A discard-mode interrupt of a reply, its retry task started on `signal`, and the record of the dropped reply held
+	 * until the test resolves `record`. Returns once the task has called the recorder.
+	 */
+	async function heldDropRecord(signal: AbortSignal = new AbortController().signal) {
+		const bundle = makeHost();
+		const { host, appendMessage, schedulePostPromptTask } = bundle;
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "always",
+			repeatMode: "once",
+		});
+		expect(manager.addRule(makeRule("text"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		appendMessage.mockImplementation(message => {
+			host.agent.state.messages.push(message);
+		});
+		const record = Promise.withResolvers<void>();
+		const recorderCalled = Promise.withResolvers<void>();
+		(host.recordDroppedTurn as Mock<TtsrCoordinatorHost["recordDroppedTurn"]>).mockImplementation(() => {
+			recorderCalled.resolve();
+			return record.promise;
+		});
+		const prompt = { role: "user", content: "write it", timestamp: 1 } as AgentMessage;
+		const interrupted = assistantMessage();
+		host.agent.state.messages.push(prompt, interrupted);
+		coordinator.onAssistantMessageStart();
+		expect(await coordinator.checkMessageUpdate(textDelta(interrupted, CONDITION))).toBe(true);
+		const task = schedulePostPromptTask.mock.calls[0]?.[0];
+		if (!task) throw new Error("Expected a scheduled retry task");
+		const retry = task(signal);
+		// Without a wait on the record, the task stores the injection and schedules the retry in the same synchronous
+		// step that calls the recorder, so both have happened by the time this resumes.
+		await recorderCalled.promise;
+		return { ...bundle, coordinator, prompt, interrupted, record, retry };
+	}
+
+	it("stores the injection and schedules the retry only after the dropped reply's record settles", async () => {
+		const { host, appendMessage, scheduleAgentContinue, prompt, record, retry } = await heldDropRecord();
+		expect(host.agent.state.messages).toEqual([prompt]);
+		expect(appendMessage).not.toHaveBeenCalled();
+		expect(host.persistAppendedMessage).not.toHaveBeenCalled();
+		expect(scheduleAgentContinue).not.toHaveBeenCalled();
+
+		record.resolve();
+		await retry;
+
+		const injected = host.agent.state.messages[1];
+		expect(host.agent.state.messages).toHaveLength(2);
+		expect(injected).toMatchObject({ role: "custom", customType: "ttsr-injection" });
+		expect(host.persistAppendedMessage).toHaveBeenCalledWith(injected);
+		expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
+	});
+
+	const supersessions: Array<[string, (host: TtsrCoordinatorHost, controller: AbortController) => void]> = [
+		[
+			"a newer prompt starts",
+			host => {
+				host.promptGeneration = () => 1;
+			},
+		],
+		["its task is cancelled", (_host, controller) => controller.abort()],
+	];
+	it.each(supersessions)("neither injects nor retries when %s during the record", async (_name, supersede) => {
+		const controller = new AbortController();
+		const { host, coordinator, appendMessage, scheduleAgentContinue, prompt, record, retry } = await heldDropRecord(
+			controller.signal,
+		);
+		supersede(host, controller);
+		record.resolve();
+		await retry;
+
+		expect(host.agent.state.messages).toEqual([prompt]);
+		expect(appendMessage).not.toHaveBeenCalled();
+		expect(host.persistAppendedMessage).not.toHaveBeenCalled();
+		expect(scheduleAgentContinue).not.toHaveBeenCalled();
+		expect(coordinator.resumeGate).toBeUndefined();
+		expect(coordinator.abortPending).toBe(false);
+	});
+
+	it.each(["aborted", "error"] as const)(
+		"keeps the injection and the resume gate when the interrupted reply's %s end arrives during the record",
+		async stopReason => {
+			const { host, coordinator, scheduleAgentContinue, interrupted, record, retry } = await heldDropRecord();
+			// The session calls `onAssistantMessageEnd` after its own awaits on the reply's `message_end`, so the
+			// interrupted reply's end can arrive after the agent went idle and the retry task started.
+			coordinator.onAssistantMessageEnd({ ...interrupted, stopReason } as AssistantMessage);
+			expect(coordinator.abortPending).toBe(true);
+			expect(coordinator.resumeGate).toBeDefined();
+
+			record.resolve();
+			await retry;
+
+			const injected = host.agent.state.messages[1];
+			expect(injected).toMatchObject({
+				role: "custom",
+				customType: "ttsr-injection",
+				details: { rules: ["stream-boundary-text"] },
+			});
+			expect(host.persistAppendedMessage).toHaveBeenCalledWith(injected);
+			expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
+			expect(scheduleAgentContinue.mock.calls[0]?.[0]).toMatchObject({ source: "ttsr-interrupt" });
+			expect(coordinator.abortPending).toBe(false);
+			expect(coordinator.resumeGate).toBeDefined();
+		},
+	);
+
+	it("ends the interrupt when the host skips its retry task before the task starts", async () => {
+		const { host, followUp, appendMessage, schedulePostPromptTask, scheduleAgentContinue } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "always",
+			repeatMode: "once",
+		});
+		expect(manager.addRule(makeRule("text"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const interrupted = assistantMessage();
+		host.agent.state.messages.push(interrupted);
+		coordinator.onAssistantMessageStart();
+		expect(await coordinator.checkMessageUpdate(textDelta(interrupted, CONDITION))).toBe(true);
+
+		// A cancellation during the task's start delay: the host calls `onSkip` and never runs the task.
+		schedulePostPromptTask.mock.calls[0]?.[1]?.onSkip?.();
+		expect(coordinator.abortPending).toBe(false);
+		expect(coordinator.resumeGate).toBeUndefined();
+
+		// A later reply that ends normally finds no pending injection left to deliver as a notice.
+		coordinator.onAssistantMessageStart();
+		coordinator.onAssistantMessageEnd({ ...assistantMessage(), stopReason: "stop" } as AssistantMessage);
+		expect(followUp).not.toHaveBeenCalled();
+		expect(appendMessage).not.toHaveBeenCalled();
+		expect(scheduleAgentContinue).not.toHaveBeenCalled();
+	});
+
+	it("keeps a newer interrupt's state when the host skips an older interrupt's retry task", async () => {
+		const { host, appendMessage, schedulePostPromptTask, scheduleAgentContinue } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "keep",
+			interruptMode: "always",
+			repeatMode: "once",
+		});
+		expect(manager.addRule(makeRule("text"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		appendMessage.mockImplementation(message => {
+			host.agent.state.messages.push(message);
+		});
+		const first = { ...assistantMessage(), timestamp: 1 } as AgentMessage;
+		const second = { ...assistantMessage(), timestamp: 2 } as AgentMessage;
+		host.agent.state.messages.push(first);
+		coordinator.onAssistantMessageStart();
+		expect(await coordinator.checkMessageUpdate(textDelta(first, CONDITION))).toBe(true);
+		host.agent.state.messages.push(second);
+		coordinator.onAssistantMessageStart();
+		expect(await coordinator.checkMessageUpdate(textDelta(second, CONDITION))).toBe(true);
+		const secondTask = schedulePostPromptTask.mock.calls[1]?.[0];
+		if (!secondTask) throw new Error("Expected the newer interrupt's retry task");
+
+		schedulePostPromptTask.mock.calls[0]?.[1]?.onSkip?.();
+		expect(coordinator.abortPending).toBe(true);
+		expect(coordinator.resumeGate).toBeDefined();
+
+		await secondTask(new AbortController().signal);
+		expect(host.agent.state.messages.at(-1)).toMatchObject({ role: "custom", customType: "ttsr-injection" });
+		expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
 	});
 });

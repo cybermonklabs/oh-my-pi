@@ -47,6 +47,8 @@ import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
 import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
+import type { TranscriptEntryLike } from "../../session/transcript/transcript-entry";
+import type { TranscriptBlock } from "../../ui/shell";
 import { continuesConversation } from "../utils/conversation-position";
 import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
@@ -116,7 +118,7 @@ import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
-import { cfgTerminalShowImages } from "../settings";
+import { cfgTerminalShowImages, cfgTuiScrollbackRows } from "../settings";
 import { cfgProviderAppendOnlyContext } from "../../session/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../../commands/settings";
 import { flagConsumesValue, restartArgv } from "../../cli/flag-tables";
@@ -530,20 +532,49 @@ export class CommandController {
 			const width = Math.max(1, this.ctx.shell.size().columns);
 			const env = staticEnvironment(currentTheme());
 			const renderedLines: string[] = [];
-			for (const block of this.ctx.shell.transcript.blocks()) {
-				// The terminal draws a blank row between blocks unless both pack as compact rows.
-				if (renderedLines.length > 0 && !block.compact()) renderedLines.push("");
-				for (const row of renderBlock(block.node, width, { env }).rows)
-					renderedLines.push(replaceTabs(Bun.stripANSI(row)));
+			const render = (blocks: readonly TranscriptBlock[]): void => {
+				for (const block of blocks) {
+					// The terminal draws a blank row between blocks unless both pack as compact rows.
+					if (renderedLines.length > 0 && !block.compact()) renderedLines.push("");
+					for (const row of renderBlock(block.node, width, { env }).rows)
+						renderedLines.push(replaceTabs(Bun.stripANSI(row)));
+				}
+			};
+			// Under `display.historyReplayMessages` the transcript holds only the newest stored history: the rest is
+			// replayed from the session into a transcript of its own, so the dump stays whole.
+			const history = this.ctx.historyBeforeTranscript();
+			if (history.length > 0) {
+				const replica = this.ctx.createTranscriptReplica(
+					history.map((message, index): TranscriptEntryLike => ({
+						type: "message",
+						id: `history-${index}`,
+						parentId: null,
+						timestamp: "",
+						message,
+					})),
+					false,
+				);
+				try {
+					render(replica.blocks());
+				} finally {
+					replica.dispose();
+				}
 			}
+			render(this.ctx.shell.transcript.blocks());
 			const rendered = renderedLines.join("\n").trimEnd();
 			if (!rendered) {
 				this.ctx.showError("No messages to dump yet.");
 				return;
 			}
+			// The terminal renderer drops the oldest blocks past its scrollback cap: say the dump lacks them.
+			const released = this.ctx.shell.transcript.releasedCount;
+			const note =
+				released > 0
+					? `The ${released} oldest blocks are not in this dump: they left memory past tui.scrollbackRows (${cfgTuiScrollbackRows.get(this.ctx.settings)} rows).`
+					: undefined;
 			const tmpPath = path.join(os.tmpdir(), `${Snowflake.next()}-tmp.txt`);
-			await Bun.write(tmpPath, `${rendered}\n`);
-			this.ctx.showStatus(`Debug transcript written to:\n${tmpPath}`);
+			await Bun.write(tmpPath, note ? `${note}\n\n${rendered}\n` : `${rendered}\n`);
+			this.ctx.showStatus(`Debug transcript written to:\n${tmpPath}${note ? `\n${note}` : ""}`);
 		} catch (error: unknown) {
 			this.ctx.showError(
 				`Failed to write debug transcript: ${error instanceof Error ? error.message : "Unknown error"}`,
@@ -629,6 +660,18 @@ export class CommandController {
 	}
 
 	async handleSessionCommand(): Promise<void> {
+		// The info counts every entry: those before the newest compaction's cut are read first.
+		const sessionManager = this.ctx.session.sessionManager;
+		if (sessionManager.isHistoryLoaded?.() === false) {
+			try {
+				await sessionManager.loadHistory();
+			} catch (error: unknown) {
+				this.ctx.showError(
+					`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
+				);
+				return;
+			}
+		}
 		const stats = this.ctx.session.getSessionStats();
 		const premiumRequests =
 			"premiumRequests" in stats && typeof stats.premiumRequests === "number"
@@ -1549,7 +1592,7 @@ export class CommandController {
 
 		// After a `/fork`, the current session ID is changed to the forked one,
 		// so the session ID before the fork is the one we want to show in the hint.
-		const previousSessionId = this.ctx.sessionManager.isSessionOnDisk()
+		const previousSessionId = (await this.ctx.sessionManager.isSessionOnDisk())
 			? this.ctx.sessionManager.getSessionId()
 			: undefined;
 
@@ -1721,7 +1764,7 @@ export class CommandController {
 	 * unconfirmed one is reported here rather than retried, since Tern may still open the fork.
 	 */
 	async #forkIntoTern(tern: TernPane, placement: "pane" | "window"): Promise<string | undefined> {
-		if (!this.ctx.sessionManager.isSessionOnDisk()) return "the current session has not been persisted yet";
+		if (!(await this.ctx.sessionManager.isSessionOnDisk())) return "the current session has not been persisted yet";
 		const client = new TernSocketClient({ socketPath: tern.socketPath });
 		let forked: TernForked;
 		try {
@@ -1940,6 +1983,7 @@ export class CommandController {
 	/** Relocate only while #withSessionMove holds the BTW gate; false means no successful move. */
 	async #relocateSession(resolvedPath: string): Promise<boolean> {
 		if (resolvedPath === path.resolve(this.ctx.sessionManager.getCwd())) return false;
+		if (this.ctx.sessionManager.isHistoryLoaded?.() === false) await this.ctx.sessionManager.loadHistory();
 
 		const previousState = this.ctx.sessionManager.captureState();
 		try {
@@ -2172,16 +2216,25 @@ export class CommandController {
 		this.ctx.statusLine.refreshVcs();
 	}
 
+	/**
+	 * Whether `/compact` and `/handoff` refuse the session up front for holding fewer than two `message` entries. A
+	 * session read from its newest compaction on is not counted here: a read of its older entries here would run before
+	 * the session's compaction or handoff holds the session, where Esc cannot cancel it. That operation reads them
+	 * inside its guard and refuses a session with nothing to compact or hand off itself.
+	 */
+	#holdsTooFewMessages(): boolean {
+		const sessionManager = this.ctx.sessionManager;
+		if (!sessionManager.isHistoryLoaded()) return false;
+		return sessionManager.getEntries().filter(entry => entry.type === "message").length < 2;
+	}
+
 	async handleCompactCommand(
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
 	): Promise<CompactionOutcome> {
-		const entries = this.ctx.sessionManager.getEntries();
-		const messageCount = entries.filter(e => e.type === "message").length;
-
-		if (messageCount < 2) {
+		if (this.#holdsTooFewMessages()) {
 			this.ctx.showWarning("Nothing to compact (no messages yet)");
 			return "ok";
 		}
@@ -2336,8 +2389,7 @@ export class CommandController {
 		/**
 		 * `"outside"` only from a person's action (`/compact`, a queued `/compact`, a model switch, plan
 		 * approve-and-compact); a `/loop` compaction passes none, and an extension's `ctx.compact()` keeps
-		 * its own `CompactOptions.origin`. The session's compaction gets it, and it changes no behaviour: no
-		 * input ends the cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+		 * its own `CompactOptions.origin`. The session's compaction gets it.
 		 */
 		origin?: CompactOptions["origin"],
 	): Promise<CompactionOutcome> {

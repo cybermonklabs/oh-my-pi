@@ -130,15 +130,15 @@ describe("HostLink recovery", () => {
 			return reload.then(() => {});
 		};
 
-		const call = link.request("tools/call", { name: "whoami" });
+		const call = link.request("resources/read", { uri: "res://whoami" });
 		const first = host.tunnel;
-		first.push({ id: (await first.next("tools/call")).id, error: encodeHostError(unauthorized()) });
+		first.push({ id: (await first.next("resources/read")).id, error: encodeHostError(unauthorized()) });
 		const second = await host.attached(2);
 		// The reload meets a server that refuses the credentials minted a moment ago.
 		second.push({ id: (await second.next("server/discover")).id, error: encodeHostError(unauthorized()) });
-		second.push({ id: (await second.next("tools/call")).id, result: { content: [] } });
+		second.push({ id: (await second.next("resources/read")).id, result: { contents: [] } });
 
-		expect(await call).toEqual({ content: [] });
+		expect(await call).toEqual({ contents: [] });
 		expect(await reloads[0]).toMatchObject({ failure: "http_status", code: 401 });
 		expect(refreshes).toBe(1);
 		expect(host.tunnels).toHaveLength(2);

@@ -138,6 +138,26 @@ describe("McpProtocolHandler", () => {
 		expect(resource.notes).toEqual(["MCP server: my-server"]);
 	});
 
+	it("reads through the calling session's own manager before the process's", async () => {
+		// If this regresses, a session's tool (or a startup hook, before the session holds the process slot) that
+		// reads `mcp://` in a multi-session host gets another session's servers.
+		const docAt = (server: string, text: string) => {
+			const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
+			resources.set(server, { resources: [{ uri: "test://doc", name: "doc" }], templates: [] });
+			return createMockManager({
+				servers: [server],
+				resources,
+				readResult: { contents: [{ uri: "test://doc", text }] },
+			});
+		};
+		MCPManager.setInstance(docAt("process-server", "the process's"));
+		const router = InternalUrlRouter.instance();
+		const caller = { ...createToolSession(), mcpManager: docAt("caller-server", "the caller's") };
+
+		expect((await router.resolve("mcp://test://doc", { session: caller })).content).toBe("the caller's");
+		expect((await router.resolve("mcp://test://doc")).content).toBe("the process's");
+	});
+
 	it("cancels a resource read the server never answers", async () => {
 		const resources = new Map<string, Catalog>();
 		resources.set("slow", catalog(["test://slow"]));
@@ -472,6 +492,15 @@ describe("skill:// falls back to an MCP resource with the same URI", () => {
 		expect(text).toContain("L2\nL3");
 		expect(text).not.toContain("L1");
 		expect(text).not.toContain("L4");
+	});
+
+	it("serves an unknown skill from the calling session's own MCP manager before the process's", async () => {
+		MCPManager.setInstance(figmaManager("process copy"));
+		const caller = { ...createToolSession(), mcpManager: figmaManager("caller copy") };
+		const router = InternalUrlRouter.instance();
+
+		expect((await router.resolve(skillUri, { skills: [], session: caller })).content).toBe("caller copy");
+		expect((await router.resolve(skillUri, { skills: [] })).content).toBe("process copy");
 	});
 
 	it("reads a skill resource while its only MCP server is still connecting", async () => {

@@ -1,0 +1,43 @@
+import {expect,it} from 'bun:test';
+import * as path from 'node:path';
+import {SessionManager} from '@oh-my-pi/pi-coding-agent/session/session-manager';
+import {probeSessionFile} from '@oh-my-pi/pi-coding-agent/session/session-loader';
+import {AcpAgent} from '@oh-my-pi/pi-coding-agent/modes/acp/acp-agent';
+import type {AgentSideConnection} from '@oh-my-pi/pi-utils/acp';
+import {defaultSessionStorage,setDefaultSessionStorage} from '@oh-my-pi/pi-coding-agent/session/session-storage';
+import {listSessions,listAllSessions,listAllSessionsForPicker,listRecentSessions,getRecentSessions} from '@oh-my-pi/pi-coding-agent/session/session-listing';
+import {serializeTitleSlot} from '@oh-my-pi/pi-coding-agent/session/session-title-slot';
+import {configs,fixture,header,turn,X,Y} from './sol8-fixture';
+const slot=serializeTitleSlot({title:'physical-slot',source:'user',updatedAt:'t0'});
+function body(name:string,cwd:string):string{
+ const h={type:'session',version:3,id:Y,cwd,timestamp:'2026-12-06T00:00:00.000Z',title:'header-title',pad:'p'.repeat(5200)};
+ if(name.startsWith('streamed-')){const short=body(name.slice(9),cwd);return short+' '.repeat(Math.max(0,8*1024*1024+1-Buffer.byteLength(short)))+'\n';}
+ if(name==='pretty')return slot+JSON.stringify(h,null,2)+'\n'+turn('pretty turn');
+ if(name==='pretty-no-title')return JSON.stringify({...h,title:undefined},null,2)+'\n'+turn('pretty no title');
+ if(name==='nested-pretty')return slot+JSON.stringify({...h,nested:{id:X,pad:'n'.repeat(6000)}},null,2)+'\n'+turn('nested turn');
+ if(name==='damaged-no-title')return '{damaged}\n'+header(Y,cwd)+turn('recoverable turn');
+ if(name==='invalid-no-title')return '{"type":"session","id":"'+Y+'","cwd":'+JSON.stringify(cwd)+',}\n'+turn('invalid first');
+ if(name==='truncated-no-title')return '{"type":"session","id":"'+Y+'","cwd":'+JSON.stringify(cwd);
+ if(name==='crlf-slot')return slot.replace(/\n/g,'\r\n')+JSON.stringify(h)+'\r\n'+turn('crlf turn').replace(/\n/g,'\r\n');
+ if(name==='long-title-slot')return JSON.stringify({type:'title',v:1,title:'physical'.repeat(100),updatedAt:'t0',pad:''})+'\n'+JSON.stringify(h)+'\n'+turn('long slot turn');
+ if(name==='blank-title')return serializeTitleSlot({title:'',updatedAt:'t0'})+JSON.stringify(h)+'\n'+turn('blank title');
+ if(name==='short-title')return JSON.stringify({type:'title',v:1,title:'physical-slot',updatedAt:'t0',pad:''})+'\n'+header(Y,cwd,'p'.repeat(300))+turn('short title');
+ if(name==='no-slot')return JSON.stringify(h)+'\n'+turn('no slot');
+ throw Error(name);
+}
+const cases=['pretty','streamed-pretty','streamed-nested-pretty','pretty-no-title','streamed-pretty-no-title','damaged-no-title','streamed-damaged-no-title','invalid-no-title','truncated-no-title','crlf-slot','streamed-crlf-slot','long-title-slot','blank-title','short-title','no-slot'];
+for(const[kind,url]of configs){if(kind==='file')continue;for(const name of cases)it.skipIf(!url)(`SOL10 LIST ${kind} ${name}`,async()=>{
+ await using scope=new AsyncDisposableStack();const{tmp,storage}=await fixture(scope,kind,url!);const prev=defaultSessionStorage();setDefaultSessionStorage(storage);scope.defer(()=>setDefaultSessionStorage(prev));
+ const cwd=tmp.join('a'),dir=SessionManager.getDefaultSessionDir(cwd,undefined,storage),file=path.join(dir,'edge.jsonl');await storage.writeText(file,body(name,cwd));
+ if(!name.endsWith('no-title')&&!['blank-title','short-title','long-title-slot'].includes(name))await storage.updateSessionTitle(file,{title:'shown-title',source:'user',updatedAt:'t1'});await storage.drain();
+ const probed=await probeSessionFile(file,storage);const actualId=probed.header?.id;let opened:{id?:string,title?:string}={};
+ if(actualId){const m=await SessionManager.open(file,dir,storage,{suppressBreadcrumb:true});try{opened={id:m.getSessionId(),title:m.getSessionName()};}finally{await m.close();}expect(opened.id).toBe(actualId);}
+ const direct=await listSessions(dir,storage),manager=await SessionManager.list(cwd,dir,storage),all=await listAllSessions(storage),picker=await listAllSessionsForPicker(storage,new Set()),recent=await listRecentSessions({sessionDir:dir,limit:5}),welcome=await getRecentSessions(dir,5,storage);
+ const acp=new AcpAgent({} as AgentSideConnection,async()=>{throw Error('UNEXPECTED_FACTORY');});const rpc=await acp.listSessions({cwd});const rpcAll=await acp.extMethod('_omp/sessions/listAll',{});
+ const rows=[direct,manager,all,await picker.complete,recent].map(xs=>{const s=xs.find(s=>s.path===file);return s?{id:s.id,title:s.title}:null;});
+ const extRows=rpcAll.sessions;if(!Array.isArray(extRows))throw Error('Missing extension sessions');
+ const rpcRows=[rpc.sessions,extRows].map(xs=>{const s=xs.find(s=>s&&typeof s==='object'&&'sessionId' in s&&(s.sessionId===Y||s.sessionId===X));return s?{id:s.sessionId,title:s.title}:null;});
+ const actual={kind,name,probe:actualId,opened,rows,rpcRows,welcome:welcome.find(s=>s.path===file)?.name};console.log('SOL10_LIST',JSON.stringify(actual));
+ for(const row of [...rows,...rpcRows])expect(row).toEqual(actualId?opened:null);
+ if(actualId&&opened.title)expect(actual.welcome).toBe(opened.title);else if(!actualId)expect(actual.welcome).toBeUndefined();
+},120000);}

@@ -148,6 +148,11 @@ describe("decodeKey: kitty keyboard protocol and modifyOtherKeys", () => {
 	])("takes text of %j from the text field, only without non-shift modifiers: %s", (seq, text) => {
 		expect(decodeKey(seq, kitty)?.text).toBe(text);
 	});
+
+	it.each(["\x1b[27;1;1114112u", "\x1b[97:1114112;2u"])("drops %j: a codepoint past U+10FFFF names no text", seq => {
+		expect(() => decodeKey(seq, kitty)).not.toThrow();
+		expect(decodeKey(seq, kitty)).toBeNull();
+	});
 });
 
 function setup(options: InputDecoderOptions = {}) {

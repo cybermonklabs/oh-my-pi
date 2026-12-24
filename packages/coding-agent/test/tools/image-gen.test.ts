@@ -214,6 +214,82 @@ describe("imageGenTool catalog routing", () => {
 		expect(error.message.length).toBeLessThan(gatewayPage.length / 4);
 	});
 
+	// After OpenAI refuses the prompt with `cyber_policy`, the image request's own walk drops the next OpenAI image
+	// route before trying it and answers on xAI (`refusal-walk.ts`). Control: an ordinary 503 walks both OpenAI
+	// routes.
+	it.each([
+		[
+			"a cyber_policy refusal",
+			400,
+			{ error: { code: "cyber_policy", message: "flagged for cybersecurity risk" } },
+			false,
+		],
+		["an ordinary 503 (control)", 503, { error: { message: "upstream unavailable" } }, true],
+	] as const)("after %s the image walk reaches xAI", async (_label, status, body, triesSecondOpenAi) => {
+		const first = catalogModel("openai", "gpt-image-1", "openai-images");
+		const second = catalogModel("openai", "gpt-image-1-mini", "openai-images");
+		const xai = catalogModel("xai", "grok-2-image", "openai-images");
+		expect(first.identity.class).toBe("openai");
+		expect(second.identity.class).toBe("openai");
+		expect(xai.identity.class).not.toBe("openai");
+		const settings = Settings.isolated({
+			modelRoles: { image: "openai/gpt-image-1" },
+			"retry.fallbackChains": { image: ["openai/gpt-image-1-mini", "xai/grok-2-image"] },
+		});
+		const sent: string[] = [];
+		const fetchMock: FetchImpl = async (input, init) => {
+			const requestBody: unknown = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+			sent.push(
+				requestBody && typeof requestBody === "object" && "model" in requestBody
+					? String(requestBody.model)
+					: input.toString(),
+			);
+			return input.toString().startsWith("https://xai.example")
+				? imageResponse()
+				: new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+		};
+		const ctx = createContext({ models: [first, second, xai], settings, fetch: fetchMock });
+		const result = await generate(ctx);
+		expect(result.details?.model).toBe("grok-2-image");
+		// The requests that went out, by model: after the refusal, none to the other OpenAI image route.
+		expect(sent).toEqual(
+			triesSecondOpenAi ? ["gpt-image-1", "gpt-image-1-mini", "grok-2-image"] : ["gpt-image-1", "grok-2-image"],
+		);
+	});
+
+	// The hosted Responses path (an OpenAI image model behind a chat carrier) carries the refusal's code too, also
+	// when its message does not name it: the walk drops the next OpenAI image route and answers on xAI.
+	it("after a cyber_policy refusal on the hosted path the image walk reaches xAI", async () => {
+		const first = catalogModel("openai", "gpt-image-1", "openai-responses");
+		const second = catalogModel("openai", "gpt-image-1-mini", "openai-responses");
+		const xai = catalogModel("xai", "grok-2-image", "openai-images");
+		const carrier = catalogModel("openai", "gpt-5.5", "openai-responses", "chat");
+		const settings = Settings.isolated({
+			modelRoles: { image: "openai/gpt-image-1" },
+			"retry.fallbackChains": { image: ["openai/gpt-image-1-mini", "xai/grok-2-image"] },
+		});
+		const sent: string[] = [];
+		const fetchMock: FetchImpl = async (input, init) => {
+			const requestBody = (typeof init?.body === "string" ? JSON.parse(init.body) : {}) as {
+				model?: string;
+				tools?: Array<{ model?: string }>;
+			};
+			sent.push(requestBody.tools?.[0]?.model ?? requestBody.model ?? input.toString());
+			return input.toString().startsWith("https://xai.example")
+				? imageResponse()
+				: Response.json({ error: { code: "cyber_policy", message: "Request rejected." } }, { status: 400 });
+		};
+		const ctx = createContext({
+			models: [first, second, xai, carrier],
+			settings,
+			fetch: fetchMock,
+			activeModel: carrier,
+		});
+		const result = await generate(ctx);
+		expect(result.details?.model).toBe("grok-2-image");
+		expect(sent).toEqual(["gpt-image-1", "grok-2-image"]);
+	});
+
 	it("propagates transport I/O failures without trying the next model", async () => {
 		const { run, requests } = imageClient({ models: [first, second], settings: imageRole(first, second) }, () => {
 			throw new TypeError("socket closed");

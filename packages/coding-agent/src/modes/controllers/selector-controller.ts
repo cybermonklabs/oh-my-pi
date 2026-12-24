@@ -71,7 +71,7 @@ import { isTranscriptEntry, type TranscriptEntry } from "../../session/session-c
 import { isUserRequestEntry } from "../../session/transcript/transcript-entry";
 import { jobResults } from "../../session/transcript/tool-execution";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
-import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
+import type { ModelFallbackOf, SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
 	findSessionContinuation,
 	listSessionsReadOnly,
@@ -555,7 +555,8 @@ export class SelectorController {
 			? this.ctx.session.modelRegistry.authStorage.oauth.identity(currentProvider, this.ctx.session.sessionId)
 			: undefined;
 		const usageModelSelectors = this.ctx.session.getUsageReportingModelSelectors(reports);
-		const storage = this.ctx.sessionManager.getStorage();
+		// The storage holding this session's transcripts, else the default one sessions are written to.
+		const storage = this.ctx.sessionManager?.getStorage?.() ?? defaultSessionStorage();
 		const menu = this.#claimMenu(kind);
 		const size = this.ctx.shell.size;
 		const dashboard = new UsageDashboardModel({
@@ -872,9 +873,15 @@ export class SelectorController {
 	 * applies the resolved model without persisting it. Compacts first when the
 	 * transcript exceeds the target's context window, mirroring an over-context
 	 * pick in the alt+p picker. A `speed` sets the main session's tier once the
-	 * switch lands, like `/fast` does. Failures surface as status errors.
+	 * switch lands, like `/fast` does. Failures surface as status errors. `fallbackOf`
+	 * records the selector the model stands in for, whose chain served it.
 	 */
-	async switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void> {
+	async switchSessionModel(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		speed?: ModelSpeed,
+		fallbackOf?: ModelFallbackOf,
+	): Promise<void> {
 		if (speed && this.ctx.focusedAgentId) {
 			this.ctx.showError(`A :${speed} suffix sets the main session's service tier; unfocus the subagent first.`);
 			return;
@@ -883,7 +890,14 @@ export class SelectorController {
 		const contextWindow = model.contextWindow ?? 0;
 		const overContext = contextWindow > 0 && contextTokens > contextWindow;
 		try {
-			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel, overContext);
+			await this.#applySessionModel(
+				model,
+				`${model.provider}/${model.id}`,
+				thinkingLevel,
+				overContext,
+				undefined,
+				fallbackOf,
+			);
 			// A cancelled compaction keeps the old model, whose tier the speed must not touch.
 			if (speed && modelsAreEqual(this.ctx.session.model, model)) {
 				this.ctx.session.setModelSpeed(speed);
@@ -912,12 +926,13 @@ export class SelectorController {
 		thinkingLevel: ConfiguredThinkingLevel | undefined,
 		compactFirst: boolean,
 		beforeCompact?: () => void,
+		fallbackOf?: ModelFallbackOf,
 	): Promise<void> {
 		const target = this.ctx.viewSession;
 		const focusedAgentId = this.ctx.focusedAgentId;
 		const apply = async () => {
 			// Without a slider level, the session's level carries over (clamped to the model).
-			await target.setModelTemporary(model, thinkingLevel);
+			await target.setModelTemporary(model, thinkingLevel, fallbackOf ? { fallbackOf } : undefined);
 			this.ctx.statusLine.refresh();
 			this.ctx.updateEditorBorderColor();
 			if (focusedAgentId) {
@@ -1719,7 +1734,7 @@ export class SelectorController {
 			const dropped =
 				at < 0 ? 0 : branch.slice(isUserTarget ? at : at + 1).filter(e => isUserRequestEntry(e)).length;
 			// Undo resumes the file the rewind leaves; an unpersisted session has none to return to.
-			const sourceFile = this.ctx.sessionManager.isSessionOnDisk()
+			const sourceFile = (await this.ctx.sessionManager.isSessionOnDisk())
 				? this.ctx.sessionManager.getSessionFile()
 				: undefined;
 			await this.ctx.prepareSessionSwitch();
@@ -1841,7 +1856,9 @@ export class SelectorController {
 	async #forkAt(entryId: string): Promise<void> {
 		// An entry fork requires an idle session; stop the running turn first.
 		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
-		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
+		const previous = (await this.ctx.sessionManager.isSessionOnDisk())
+			? this.ctx.sessionManager.getSessionId()
+			: undefined;
 		try {
 			if (!(await this.ctx.session.fork(entryId))) {
 				this.ctx.showError("Fork failed (session not persisted or cancelled)");
@@ -2952,7 +2969,8 @@ export class SelectorController {
 			remote,
 			sessionFile,
 			sessionId: this.ctx.sessionManager.getSessionId(),
-			storage: this.ctx.sessionManager.getStorage(),
+			// Without the session manager's storage the runtime reads the default session storage.
+			storage: this.ctx.sessionManager.getStorage?.(),
 		});
 		const size = this.ctx.shell.size;
 		let cancelled = false;

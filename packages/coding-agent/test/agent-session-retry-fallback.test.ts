@@ -15,6 +15,8 @@ import {
 	type FetchImpl,
 	type Message,
 } from "@oh-my-pi/pi-ai";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import * as aiStream from "@oh-my-pi/pi-ai/stream";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -23,13 +25,17 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { MODEL_FALLBACK_NOTICE_TYPE } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { gatewaySessionOptions } from "./helpers/anthropic-gateway";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	convertToLlm,
+	MODEL_FALLBACK_NOTICE_TYPE,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { setPatchedFields } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
 import {
 	cfgPersonality,
 	cfgRetryEnabled,
@@ -74,7 +80,7 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { type MockResponse, createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { type MockModel, type MockResponse, createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { parseModelPattern, formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -1070,6 +1076,28 @@ describe("AgentSession retry fallback", () => {
 		expect(sent[3]).not.toContain(MINI);
 	});
 
+	it("adds no notice for a fallback move no turn was served on once the model is switched by hand (retry.fallbackNotice)", async () => {
+		const { session, sent, requested } = noticeRun({
+			chains: [MINI],
+			settings: {
+				"retry.fallbackNotice": true,
+				"retry.maxRetries": 1,
+				// The primary still cools (45 to 75 s) when its fallback fails: past this bound the turn ends rather than wait.
+				"retry.maxDelayMs": 1_000,
+			},
+			respond: model => (sel(model) === FLASH ? { content: [`ok:${sel(model)}`] } : { throw: OVERLOADED_503 }),
+		});
+
+		// The primary and its fallback both refuse, so no turn is served on the fallback.
+		await turn(session, "First turn: every model of the chain refuses");
+		await session.setModel(bundled(FLASH));
+		await turn(session, "Second turn on the model picked by hand");
+		await turn(session, "Third turn: which model are you?");
+
+		expect(requested.slice(-2)).toEqual([FLASH, FLASH]);
+		expect(sent.slice(-2).flatMap(fallbackNotices)).toEqual([]);
+	});
+
 	it("sends one notice on the return to the primary (retry.fallbackNotice)", async () => {
 		let primaryCredential = false;
 		const getApiKey = h.registry.getApiKey.bind(h.registry);
@@ -1135,6 +1163,32 @@ describe("AgentSession retry fallback", () => {
 		expect(fallbackNotices(sent[1])).toEqual([]);
 		expect(fallbackNotices(sent[2])).toEqual([`Fallback: ${SONNET} → ${MINI}`]);
 		expect(sent[2]).toContain(OVERLOADED_503);
+	});
+
+	it("adds no notice in a new session for a fallback move made in the previous one (retry.fallbackNotice)", async () => {
+		let refuse = true;
+		const { session, sent } = noticeRun({
+			chains: [MINI],
+			settings: {
+				"retry.fallbackNotice": true,
+				"retry.maxRetries": 1,
+				// The primary still cools (45 to 75 s) when its fallback fails: past this bound the turn ends rather than wait.
+				"retry.maxDelayMs": 1_000,
+			},
+			respond: model => (refuse ? { throw: OVERLOADED_503 } : { content: [`ok:${sel(model)}`] }),
+		});
+
+		// The move to the fallback is made, but no turn is served on it before the transcript changes.
+		await turn(session, "First turn: every model of the chain refuses");
+		await session.newSession();
+		// Both models' cooldowns end before the new session's first turn.
+		h.registry.clearSuppressedSelectors();
+		refuse = false;
+		await turn(session, "First turn of the new session");
+		await turn(session, "Second turn: which model are you?");
+
+		expect(sel(session.model!)).toBe(SONNET);
+		expect(sent.slice(-2).flatMap(fallbackNotices)).toEqual([]);
 	});
 
 	it("re-syncs the edit-mode system prompt after a retry-fallback model swap (#11983)", async () => {
@@ -3037,27 +3091,52 @@ describe("AgentSession retry fallback", () => {
 			roles: { advisor: SONNET },
 			respond: { [SONNET]: [{ throw: "service unavailable: 503 overloaded" }] },
 		});
+		// The fallback credential is resolved twice: first by the pre-request
+		// look-ahead (the retryRateLimits decision), then by recovery when the
+		// primary's turn fails. The late lookup this test is named for is
+		// recovery's, so let the look-ahead resolve at once and block only the
+		// second lookup. getApiKey honors its abort signal in production, so a
+		// session transition aborts that in-flight recovery lookup; this mock
+		// models the abort instead of ignoring it.
+		let fallbackLookups = 0;
 		const credentialStarted = Promise.withResolvers<void>();
-		const releaseCredential = Promise.withResolvers<void>();
-		const credentialReturned = Promise.withResolvers<void>();
 		let credentialSignal: AbortSignal | undefined;
+		let credentialAborted = false;
 		vi.spyOn(h.registry, "getApiKey").mockImplementation(async (model, _sessionId, options) => {
 			if (sel(model) === GPT4O) {
-				credentialSignal = options?.signal;
-				credentialStarted.resolve();
-				await releaseCredential.promise;
-				credentialReturned.resolve();
+				fallbackLookups += 1;
+				if (fallbackLookups >= 2) {
+					credentialSignal = options?.signal;
+					credentialStarted.resolve();
+					const { promise: untilAbort, reject } = Promise.withResolvers<void>();
+					const signal = options?.signal;
+					const onAbort = () => {
+						credentialAborted = true;
+						reject(new DOMException("Aborted", "AbortError"));
+					};
+					if (signal?.aborted) onAbort();
+					else signal?.addEventListener("abort", onAbort, { once: true });
+					await untilAbort;
+				}
 			}
 			return `${model.provider}-test-key`;
 		});
 
-		await session.prompt("Trigger advisor fallback");
+		// The advisor's pre-request lookup can keep the prompt in its catch-up
+		// phase. Start the transition while the lookup is blocked, rather than
+		// waiting for the prompt that the transition itself must unblock.
+		const prompt = session.prompt("Trigger advisor fallback");
 		await credentialStarted.promise;
 		await session.newSession();
-		releaseCredential.resolve();
-		await credentialReturned.promise;
+		await prompt;
 		await Bun.sleep(0);
 
+		// The contract: the credential lookup in flight at the session transition
+		// is aborted, and the aborted fallback is never applied — the advisor is
+		// back on its configured primary. Remove the abort propagation and this
+		// fails: `credentialAborted`/`credentialSignal.aborted` stay false and the
+		// advisor lands on the fallback.
+		expect(credentialAborted).toBe(true);
 		expect(credentialSignal?.aborted).toBe(true);
 		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(SONNET);
 	});
@@ -3562,7 +3641,7 @@ describe("AgentSession retry fallback", () => {
 			failure: {
 				stopReason: "error",
 				errorMessage:
-					"This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
+					'403 {"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization."}}',
 			},
 			attempts: 1,
 		},
@@ -4868,6 +4947,99 @@ describe("AgentSession retry fallback", () => {
 		expect(promotion.requested).not.toContain(disableModelFallback ? GPT4O : MINI);
 	});
 
+	// A `cyber_policy` refusal that also reads as a context overflow is never replayed: the refusal guard refuses the
+	// send to the promoted OpenAI model, so the larger model's handler never runs. An ordinary overflow still promotes
+	// and answers. The stream runs through pi-ai's `streamSimple`, so the process guard sees each call.
+	it.each([
+		{
+			label: "a cyber_policy refusal that also reads as a context overflow is not replayed on the promoted model",
+			errorMessage:
+				"cyber_policy: This content was flagged for possible cybersecurity risk. context_length_exceeded: This model's maximum context length is 4000 tokens.",
+			refusal: true,
+		},
+		{
+			label: "an ordinary context overflow still promotes to the larger model and answers (control)",
+			errorMessage: "context_length_exceeded: This model's maximum context length is 4000 tokens.",
+			refusal: false,
+		},
+	])("context promotion after an overflow error: $label", async ({ errorMessage, refusal }) => {
+		const mockApiSource = `test/retry-fallback-promotion-${refusal}`;
+		registerMockApi(mockApiSource);
+		const modelsConfigPath = path.join(tempDir.path(), `refusal-overflow-${refusal}.json`);
+		await Bun.write(
+			modelsConfigPath,
+			JSON.stringify({
+				providers: {
+					openai: {
+						modelOverrides: {
+							"gpt-4o-mini": { contextWindow: 4000, contextPromotionTarget: "openai/gpt-4o" },
+							"gpt-4o": { contextWindow: 1_000_000 },
+						},
+					},
+				},
+			}),
+		);
+		modelRegistry = new ModelRegistry(authStorage, modelsConfigPath);
+		const small = modelRegistry.find("openai", "gpt-4o-mini");
+		const large = modelRegistry.find("openai", "gpt-4o");
+		if (!small || !large) throw new Error("Expected override models to resolve");
+
+		const sent: string[] = [];
+		const mocks = new Map<string, MockModel>();
+		const mockFor = (model: Model): MockModel => {
+			const key = `${model.provider}/${model.id}`;
+			let mock = mocks.get(key);
+			if (!mock) {
+				mock = createMockModel({
+					id: model.id,
+					provider: model.provider,
+					handler: () => {
+						sent.push(key);
+						return model.id === small.id ? { stopReason: "error", errorMessage } : { content: ["ok"] };
+					},
+				});
+				mocks.set(key, mock);
+			}
+			return mock;
+		};
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: small, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, options) => aiStream.streamSimple(mockFor(model).model, context, options),
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({
+				"compaction.enabled": true,
+				"compaction.methodOrder": ["soft"],
+				"compaction.thresholdTokens": -1,
+				"contextPromotion.enabled": true,
+				"retry.baseDelayMs": 1,
+			}),
+			modelRegistry,
+		});
+
+		await session.prompt("A short request");
+		await session.waitForIdle();
+
+		const smallId = `${small.provider}/${small.id}`;
+		const largeId = `${large.provider}/${large.id}`;
+		if (refusal) {
+			// The refused content was never sent to the promoted OpenAI model, and nothing answered the turn.
+			expect(sent).toEqual([smallId]);
+			expect(
+				session.messages.some(
+					message => message.role === "assistant" && message.content.some(block => block.type === "text"),
+				),
+			).toBe(false);
+		} else {
+			expect(sent).toEqual([smallId, largeId]);
+			expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+		}
+		unregisterCustomApis(mockApiSource);
+	});
+
 	it.each([false, true])("disableModelFallback=%p gates usage-aware fallback", async disableModelFallback => {
 		depleteUsageOf(h, "claude-sonnet-4-5");
 		const usage = h.fallback({ chains: [MINI], settings: RESERVE_AUTO, session: { disableModelFallback } });
@@ -5362,6 +5534,193 @@ describe("AgentSession retry fallback", () => {
 		expect(session.getContextUsage()?.contextWindow).toBe(400_000);
 	});
 
+	describe("a redirected endpoint's periodic refresh", () => {
+		const PERIOD = 30 * 60 * 1000;
+		/** A session on `model` that rebinds after discovery, as the CLI builds it. */
+		const startSession = (registry: ModelRegistry, model: Model<Api> | undefined) => {
+			if (!model) throw new Error("Expected the endpoint's model in the registry");
+			const agent = new Agent({
+				getApiKey: candidate => `${candidate.provider}-test-key`,
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: () => {
+					throw new Error("Not exercised");
+				},
+			});
+			return h.session({
+				agent,
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				modelRegistry: registry,
+				rebindModelAfterDiscovery: true,
+			});
+		};
+		/**
+		 * Lands one periodic refresh and lets the session react to it. The first background refresh is
+		 * the one the startup refinement (#10488) waits for, so each row lands an unchanged list first.
+		 */
+		const landPeriodicRefresh = async (registry: ModelRegistry) => {
+			vi.advanceTimersByTime(PERIOD);
+			await registry.awaitBackgroundRefresh();
+			for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+		};
+		/** Counts the session's `model_changed` events. */
+		const countModelChanges = (active: AgentSession) => {
+			const counter = { changes: 0 };
+			active.subscribe(event => {
+				if (event.type === "model_changed") counter.changes++;
+			});
+			return counter;
+		};
+
+		it("keeps the active model's description through a later periodic refresh until the next pick", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			const gateway = "https://gateway.example/v1";
+			const configPath = path.join(dir.path(), "models.json");
+			// Built from parts so the repository's secret scan does not read the fixture as a credential.
+			const providers = { anthropic: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
+			await Bun.write(configPath, JSON.stringify({ providers }));
+			let contextLength = 150_000;
+			const fetch: FetchImpl = async input =>
+				String(input).startsWith(gateway)
+					? Response.json({ data: [{ id: "claude-sonnet-4-5", max_input_tokens: contextLength }] })
+					: new Response("", { status: 404 });
+			vi.useFakeTimers();
+			try {
+				const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
+				await registry.refreshProvider("anthropic", "online");
+				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+				expect(active.model?.contextWindow).toBe(150_000);
+				await landPeriodicRefresh(registry);
+				const counter = countModelChanges(active);
+
+				// A later list re-describes the model in the registry, not in the running session.
+				contextLength = 120_000;
+				await landPeriodicRefresh(registry);
+				const refreshed = registry.find("anthropic", "claude-sonnet-4-5");
+				expect(refreshed?.contextWindow).toBe(120_000);
+				expect({ window: active.model?.contextWindow, changes: counter.changes }).toEqual({
+					window: 150_000,
+					changes: 0,
+				});
+
+				// The next pick takes the registry's current description.
+				await active.setModel(refreshed!);
+				expect(active.model?.contextWindow).toBe(120_000);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("follows a vendor-protocol entry's periodic refresh: a new model is listed, and the active model's window stays until the next pick", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			const gateway = "https://gateway.example/teams/claude";
+			const configPath = path.join(dir.path(), "models.json");
+			// Built from parts so the repository's secret scan does not read the fixture as a credential.
+			const providers = {
+				"claude-team": { api: "anthropic-messages", baseUrl: gateway, ["api" + "Key"]: "gateway-key" },
+			};
+			await Bun.write(configPath, JSON.stringify({ providers }));
+			let rows: Array<Record<string, unknown>> = [{ id: "claude-sonnet-4-5", max_input_tokens: 150_000 }];
+			const fetch: FetchImpl = async input =>
+				String(input).startsWith(`${gateway}/v1/models`)
+					? Response.json({ data: rows })
+					: new Response("", { status: 404 });
+			vi.useFakeTimers();
+			try {
+				const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
+				await registry.refreshProvider("claude-team", "online");
+				const offered = () =>
+					registry
+						.getAvailable()
+						.filter(model => model.provider === "claude-team")
+						.map(model => model.id)
+						.sort();
+				expect(offered()).toEqual(["claude-sonnet-4-5"]);
+				const active = startSession(registry, registry.find("claude-team", "claude-sonnet-4-5"));
+				expect(active.model?.contextWindow).toBe(150_000);
+				await landPeriodicRefresh(registry);
+				const counter = countModelChanges(active);
+
+				rows = [{ id: "claude-sonnet-4-5", max_input_tokens: 120_000 }, { id: "claude-opus-4-5" }];
+				await landPeriodicRefresh(registry);
+				expect(offered()).toEqual(["claude-opus-4-5", "claude-sonnet-4-5"]);
+				expect(registry.find("claude-team", "claude-sonnet-4-5")?.contextWindow).toBe(120_000);
+				expect({ window: active.model?.contextWindow, changes: counter.changes }).toEqual({
+					window: 150_000,
+					changes: 0,
+				});
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("keeps the active model when its endpoint lists it under the provider's prefix instead: that listing is another model", async () => {
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			const gateway = "https://gateway.example/v1";
+			const configPath = path.join(dir.path(), "models.json");
+			// Built from parts so the repository's secret scan does not read the fixture as a credential.
+			const providers = { openai: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
+			await Bun.write(configPath, JSON.stringify({ providers }));
+			let listedId = "gpt-5";
+			const fetch: FetchImpl = async input =>
+				String(input).startsWith(gateway)
+					? Response.json({ data: [{ id: listedId }] })
+					: new Response("", { status: 404 });
+			vi.useFakeTimers();
+			try {
+				const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
+				await registry.refreshProvider("openai", "online");
+				const active = startSession(registry, registry.find("openai", "gpt-5"));
+				expect(active.model?.requestModelId ?? active.model?.id).toBe("gpt-5");
+
+				// The endpoint now lists the model under the provider's prefix. That listing is a model of
+				// its own, offered under its listed id; the active model is not re-described by it and is
+				// still sent under its own id.
+				listedId = "openai/gpt-5";
+				await registry.refreshProvider("openai", "online");
+				const listed = registry.find("openai", "openai/gpt-5");
+				expect(listed && (listed.requestModelId ?? listed.id)).toBe("openai/gpt-5");
+				expect(active.model?.id).toBe("gpt-5");
+				expect(active.model?.requestModelId ?? active.model?.id).toBe("gpt-5");
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("does not re-describe a running session when the endpoint's 30-minute refresh lands a new window", async () => {
+			// A caller-supplied registry runs no startup background refresh, so the session's startup
+			// refinement is still waiting when the roster's periodic pass runs. That pass is no startup
+			// refresh and must not release it: the session keeps the window it started with.
+			using dir = TempDir.createSync("@omp-endpoint-roster-");
+			const gateway = "https://gateway.example/v1";
+			const configPath = path.join(dir.path(), "models.json");
+			// Built from parts so the repository's secret scan does not read the fixture as a credential.
+			const providers = { anthropic: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
+			await Bun.write(configPath, JSON.stringify({ providers }));
+			let contextLength = 150_000;
+			const fetch: FetchImpl = async input =>
+				String(input).startsWith(gateway)
+					? Response.json({ data: [{ id: "claude-sonnet-4-5", max_input_tokens: contextLength }] })
+					: new Response("", { status: 404 });
+			vi.useFakeTimers();
+			try {
+				const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
+				await registry.refreshProvider("anthropic", "online");
+				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+				expect(active.model?.contextWindow).toBe(150_000);
+
+				contextLength = 120_000;
+				vi.advanceTimersByTime(PERIOD);
+				await registry.awaitBackgroundRefresh();
+				for (let turn = 0; turn < 5; turn++) await Promise.resolve();
+				// Control: the periodic pass ran and the registry has the new window.
+				expect(registry.find("anthropic", "claude-sonnet-4-5")?.contextWindow).toBe(120_000);
+				expect(active.model?.contextWindow).toBe(150_000);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+	});
+
 	it("keeps an upstream pin when the post-discovery rebind refreshes the window", async () => {
 		const routedModel = (contextWindow: number, upstream?: string) =>
 			catalogModel({
@@ -5564,12 +5923,13 @@ describe("AgentSession retry fallback", () => {
 
 	describe("when a retry saga's session write throws", () => {
 		// A saga annotates the attempts it retried on its way out (the give-up after an exhausted budget
-		// and the close of a successful retry) by appending one entry_patch record after setting the
-		// markers on the live entries. Appends record their own write failures instead of throwing, so
-		// the "record" rows inject a throw at that append, and the "error-turn" rows inject one at the
-		// append of an empty error turn, to cover every exit. The saga must close anyway and publish its
-		// auto_retry_end. Left open, prompt() hangs as in #5382, `isStreaming` stays true, and every
-		// later message (an extension's wake-up) is queued as a steer that never drains.
+		// and the close of a successful retry) by appending one entry_patch record
+		// (`SessionManager.patchEntries`) after setting the markers on the live entries. Appends record their
+		// own write failures instead of throwing, so the "record" rows inject a throw at that append, and the
+		// "error-turn" rows inject one at the append of an empty error turn, to cover every exit. The saga
+		// must close anyway and publish its auto_retry_end. Left open, prompt() hangs as in #5382,
+		// `isStreaming` stays true, and every later message (an extension's wake-up) is queued as a steer
+		// that never drains.
 		const delivery = "DELIVERY-1 from an extension";
 
 		it.each(SAGA_WRITE_FAILURES)("$name", async scenario => {
@@ -5588,9 +5948,15 @@ describe("AgentSession retry fallback", () => {
 
 			let failedWrites = 0;
 			if (scenario.failingWrite === "record") {
-				const appendCustomEntry = sessionManager.appendCustomEntry.bind(sessionManager);
-				vi.spyOn(sessionManager, "appendCustomEntry").mockImplementation((customType, data) => {
-					if (customType !== "entry_patch") return appendCustomEntry(customType, data);
+				// The saga's record write sets the markers on the live entries, then appends the record: the throw
+				// comes at that append, so the markers are set and no record lands.
+				vi.spyOn(sessionManager, "patchEntries").mockImplementation(async patches => {
+					for (const patch of patches) {
+						const target = sessionManager.getEntry(patch.entryId);
+						if (!target) throw new Error(`Expected session entry ${patch.entryId}`);
+						setPatchedFields(target, patch);
+					}
+					sessionManager.notifyBodyMutated();
 					failedWrites++;
 					throw new Error("EACCES: permission denied, open 'session.jsonl'");
 				});

@@ -322,7 +322,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					const held = holdNextPartWrite(db, client);
 					const zero = writer.append(lines.zero);
 					await held.reached;
-					// The batch's part insert fails, unsent, after its row grew: the transaction rolls back.
+					// The batch's statement that carries its lines fails, unsent (on MySQL and SQLite its part insert,
+					// after its row grew; on PostgreSQL its one statement): the transaction rolls back.
 					const batched = lines.one + lines.two + lines.three;
 					client.beforeStatement = (_query, values) => {
 						if (!values.includes(batched)) return;
@@ -357,8 +358,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						{ committed: true, lines: ["zero"] },
 						{ committed: false, lines: ["one", "two", "three"] },
 						{ committed: true, lines: ["one"] },
-						// Refused at its size check, before it bound its line; the third line sends nothing.
-						{ committed: false, lines: [] },
+						// Refused at its size check, so the third line sends nothing. On MySQL and SQLite the check comes
+						// before the line is bound; on PostgreSQL it is in the statement that carries the line.
+						{ committed: false, lines: adapter === "postgres" ? ["two"] : [] },
 					]);
 					const stored = header + lines.zero + lines.one + foreign;
 					expect({ row: await db.row(file), indexed: storage.statSync(file).size }).toEqual({

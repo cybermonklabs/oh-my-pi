@@ -18,6 +18,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const previousStorage = defaultSessionStorage();
@@ -79,7 +80,7 @@ for (const kind of ["file", "sql"] as const) {
 			if (kind === "file") {
 				storage = new FileSessionStorage();
 			} else {
-				client = new SQL(`sqlite:${tempDir.join("sessions.db")}`);
+				client = openTestSqlClient(`sqlite:${tempDir.join("sessions.db")}`);
 				clients.push(client);
 				storage = await SqlSessionStorage.create({ client });
 			}
@@ -155,7 +156,7 @@ for (const kind of ["file", "sql"] as const) {
 			if (kind === "file") {
 				storage = new FileSessionStorage();
 			} else {
-				client = new SQL(`sqlite:${tempDir.join("sessions.db")}`);
+				client = openTestSqlClient(`sqlite:${tempDir.join("sessions.db")}`);
 				clients.push(client);
 				storage = await SqlSessionStorage.create({ client });
 			}

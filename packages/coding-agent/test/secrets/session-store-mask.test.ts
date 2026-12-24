@@ -529,6 +529,48 @@ describe("K23: a refresh whose read of a source fails", () => {
 			{ kind: "secrets.yml", source: projectYml, cause: "EIO" },
 		]);
 	});
+
+	it("K23 (same tick): reads again a source rotated to a value of the same length in the clock tick of its last read, after the read that follows fails", async () => {
+		const [ymlBefore, ymlAfter] = ["yml-held-value-A1", "yml-held-value-A2"];
+		const [fileBefore, fileAfter] = ["file-held-value-B1", "file-held-value-B2"];
+		const tokenFile = await writeFile("rotating.txt", fileBefore);
+		await Bun.write(projectYml, plainYml(ymlBefore));
+		const files = [tokenFile, projectYml];
+		// Each stat the masker takes of either file is the one its first read saw: the stat a rewrite of
+		// the same length leaves when it falls in the tick of the filesystem's clock that read fell in.
+		const realStatSync = fs.statSync;
+		const firstSeen = new Map<string, fs.BigIntStats>();
+		spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+			const stat = realStatSync(file, options);
+			if (typeof file !== "string" || !files.includes(file)) return stat;
+			if (!firstSeen.has(file)) firstSeen.set(file, stat as fs.BigIntStats);
+			return firstSeen.get(file);
+		}) as typeof fs.statSync);
+		// The first read comes in the millisecond of the files' last change, as it does right after the writes.
+		clock = Math.max(...files.map(file => Number(realStatSync(file, { bigint: true }).ctimeNs / 1_000_000n)));
+		const masker = maskerFor({ EXAMPLE_TOKEN_FILE: tokenFile });
+		const text = [ymlBefore, fileBefore, ymlAfter, fileAfter].join(" ");
+		const beforeRotation = [YML_MARKER, FILE_MARKER, ymlAfter, fileAfter].join(" ");
+		expect(masker.snapshot(cwd).maskText(text)).toBe(beforeRotation);
+
+		// Both rotate in that tick, and the next read of each fails in a way that leaves the file's stat as it is.
+		await Bun.write(projectYml, plainYml(ymlAfter));
+		await Bun.write(tokenFile, fileAfter);
+		const pending = failNextReads(files);
+		const warnings = sourceReadWarnings();
+		await nextRun();
+		clock += MINUTE;
+		expect(masker.snapshot(cwd).maskText(text)).toBe(beforeRotation);
+		expect(pending.size).toBe(0);
+
+		await nextRun();
+		clock += MINUTE;
+		expect(masker.snapshot(cwd).maskText(text)).toBe([YML_MARKER, FILE_MARKER, YML_MARKER, FILE_MARKER].join(" "));
+		expect(warnings()).toEqual([
+			{ kind: "file", source: "EXAMPLE_TOKEN_FILE", cause: "EIO" },
+			{ kind: "secrets.yml", source: projectYml, cause: "EIO" },
+		]);
+	});
 });
 
 describe("K32: a source rewritten in the clock tick of its read", () => {

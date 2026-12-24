@@ -167,7 +167,11 @@ export interface TokenizerOptions {
 	 * reasoning or its signature. Default: true.
 	 */
 	nativeHistoryReplay?: boolean;
-	/** Text sent instead of each image or archive frame; unset charges its pixels. */
+	/**
+	 * Text sent instead of each image or archive frame; unset charges its pixels.
+	 * A request that collapses a run of adjacent images into one notice is
+	 * overcounted by the rest.
+	 */
 	imagePlaceholder?: string;
 }
 
@@ -406,10 +410,9 @@ export class Tokenizer {
 	/**
 	 * Per-message estimate memo. Keyed by message identity, deliberately not a
 	 * symbol-tagged property: callers spread messages to derive throwaway
-	 * variants for counting (`estimateBranchSummaryTokens` does
-	 * `countMessage({ ...message, content: truncated })`), and a property-borne
-	 * cache would ride along the spread. Identity keying gives clones a fresh
-	 * count.
+	 * variants for counting (`countMessage({ ...message, content: kept })`),
+	 * and a property-borne cache would ride along the spread. Identity keying
+	 * gives clones a fresh count.
 	 */
 	#estimates = new WeakMap<AgentMessage, MessageEstimate>();
 

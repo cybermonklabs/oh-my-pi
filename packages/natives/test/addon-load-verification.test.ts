@@ -94,6 +94,10 @@ describe("hostProbeFilename", () => {
 		["the host's own target", ["linux-arm64"], glibcArm64, "pi_natives.linux-arm64.node"],
 		["the host target requested as `host`", ["host"], glibcArm64, "pi_natives.linux-arm64.node"],
 		["the host's own x64 target", ["linux-x64"], glibcX64, "pi_natives.linux-x64.node"],
+		// The release builds both linux-x64 addons in one call. Only the x86-64-v2 one, the host target, is
+		// probed: dlopening the x86-64-v3 addon would fail a valid build on a host without AVX2.
+		["the modern x64 addon alone", ["linux-x64-modern"], glibcX64, null],
+		["both x64 addons", ["linux-x64", "linux-x64-modern"], glibcX64, "pi_natives.linux-x64.node"],
 		["cross-compiled targets", ["win32-x64", "darwin-arm64"], glibcArm64, null],
 	])("%s probes %p", (_label, targets, info, expected) => {
 		expect(hostProbeFilename(targets, info)).toBe(expected);

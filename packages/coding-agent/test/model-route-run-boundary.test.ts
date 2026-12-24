@@ -10,9 +10,11 @@ import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { modelCooldownHoldMessage } from "@oh-my-pi/pi-coding-agent/session/model-cooldown-guard";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -21,15 +23,10 @@ import { TempDir } from "@oh-my-pi/pi-utils";
  * route other than the agent's model replaces the run's one copy of the messages with the history rebuilt for
  * it. The case: a session on openai/gpt-6.2-sol, chain -> anthropic/claude-opus-5-5, whose earlier history
  * OpenAI compacted remotely; Claude cannot read that compaction, and the history behind it does not fit
- * Claude. OpenAI refuses the next turn with an empty reply and `cyber_policy`. Synthetic providers only:
+ * Claude. Synthetic providers only:
  * every request goes through pi-ai's real `streamSimple`, so the process's model-call guard sees it.
  */
 const MOCK_API_SOURCE = "test/model-route-run-boundary";
-const CYBER_POLICY: MockResponse = {
-	stopReason: "error",
-	errorMessage:
-		"cyber_policy: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.",
-};
 const GPT = { provider: "openai", id: "gpt-6.2-sol" } as const;
 const CLAUDE = { provider: "anthropic", id: "claude-opus-5-5" } as const;
 /** Claude's window here: the history behind the remote compaction is several times larger. */
@@ -260,11 +257,15 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 		expect(roughTokens(request!.context)).toBeLessThan(CLAUDE_WINDOW * 0.75);
 	}
 
+	// The run-boundary routing a walk takes: the model-cooldown guard holds GPT's call (another session cooled its route
+	// while the call was out), so the held reply is dropped and the turn goes on on Claude in a new run.
 	it.each([
 		["with automatic compaction on", true],
 		["with automatic compaction off", false],
-	])("an empty cyber_policy refusal goes on on Claude in the same session, %s", async (_label, autoCompaction) => {
+	])("a held call goes on on Claude in the same session, %s", async (_label, autoCompaction) => {
 		const { gpt, claude } = models();
+		const gptRoute = `${gpt.provider}/${gpt.id}`;
+		const claudeRoute = `${claude.provider}/${claude.id}`;
 		const summarizers = stubSummaries();
 		const executed: string[] = [];
 		const note: AgentTool = {
@@ -281,8 +282,15 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 			autoCompaction,
 			tools: [note],
 			answer: (model, attempt) => {
-				if (model.identity.class === "openai")
-					return attempt === 1 ? CYBER_POLICY : { content: ["answered by GPT"] };
+				if (model.identity.class === "openai") {
+					if (attempt !== 1) return { content: ["answered by GPT"] };
+					const untilMs = Date.now() + 60 * 60 * 1000;
+					modelRegistry.suppressSelector(gptRoute, untilMs, "error: 503 Service Unavailable");
+					return {
+						stopReason: "error",
+						errorMessage: modelCooldownHoldMessage(gptRoute, untilMs, "error: 503 Service Unavailable"),
+					};
+				}
 				// Claude's first answer of a run calls a tool, so that run makes a second request.
 				return attempt % 2 === 1
 					? { content: [{ type: "toolCall", name: "note", arguments: {} }] }
@@ -294,9 +302,7 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 		await live.prompt(PROMPT);
 		await live.waitForIdle();
 
-		// The first request went to OpenAI on its own compaction, and was refused.
-		const gptRoute = `${gpt.provider}/${gpt.id}`;
-		const claudeRoute = `${claude.provider}/${claude.id}`;
+		// The first request went to GPT on its own compaction, and was held.
 		expect(requests[0]?.route).toBe(gptRoute);
 		expect(countFacts(requestText(requests[0]!.context))).toBe(0);
 		// The next request went to Claude, in the same session, in a new run, on a context Claude reads and that fits.
@@ -306,16 +312,17 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 		// The serving route stayed Claude for the whole run: its tool call ran and the run's next request went to Claude.
 		expect(executed).toHaveLength(1);
 		expect(requests[2]!.run).toBe(requests[1]!.run);
-		// No part of the refused reply is left in the context, the stored branch or a request.
-		for (const request of requests.slice(1)) expect(requestText(request.context)).not.toContain("cyber_policy");
-		expect(JSON.stringify(live.messages)).not.toContain("cyber_policy");
+		// No part of the held reply is left in the context, the stored branch or a request.
+		for (const request of requests.slice(1))
+			expect(requestText(request.context)).not.toContain("The route is cooling");
+		expect(JSON.stringify(live.messages)).not.toContain("The route is cooling");
 		const branch = live.sessionManager.getBranch();
 		for (const entry of branch) {
 			if (entry.type === "model_change" && (entry.model === claudeRoute || entry.fallback !== undefined)) {
 				expect(entry.resolvedModelIsFallback).toBe(true);
 			}
 		}
-		// U records the refusal text as the `reason` of a flagged fallback install's cause, never as replayable
+		// U records the failure's text as the `reason` of a flagged fallback install's cause, never as replayable
 		// conversation; its `from` and `trigger` stay in the scan.
 		expect(
 			JSON.stringify(
@@ -325,31 +332,15 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 						: entry,
 				),
 			),
-		).not.toContain("cyber_policy");
+		).not.toContain("The route is cooling");
 		expect(live.messages.findLast(message => message.role === "assistant")?.stopReason).toBe("stop");
-		// The compaction for Claude ran on Claude, sent nothing to OpenAI, and Claude reads its result.
+		// The compaction for Claude ran on Claude and sent nothing to OpenAI.
 		expect(summarizers.length).toBeGreaterThan(0);
 		expect(summarizers.filter(model => model.identity.class !== "anthropic")).toEqual([]);
 		const compaction = live.sessionManager.getBranch().findLast(entry => entry.type === "compaction");
 		expect(compaction?.type === "compaction" && compaction.method).toBe("soft");
-		// The requested model stayed GPT; the refusal cools every OpenAI route for retry.cyberPolicyCooldownMs (1 h).
 		expect(live.requestedModel?.id).toBe(gpt.id);
 		expect(live.model?.id).toBe(claude.id);
-		const endsAt = live.cyberPolicyClosure.endsAt;
-		expect(endsAt).toBeDefined();
-		expect(endsAt! - Date.now()).toBeGreaterThan(60 * 60 * 1000 - 60_000);
-
-		// A person's next prompt while the cooldown runs still goes to Claude: no OpenAI request.
-		await live.prompt("And the next lemma", { origin: "outside" });
-		await live.waitForIdle();
-		expect(requests.slice(1).filter(request => request.family !== "anthropic")).toEqual([]);
-
-		// Once the cooldown ends, the next run returns to the session's own model.
-		setSystemTime(new Date(endsAt! + 1_000));
-		await live.prompt("Back on GPT?", { origin: "outside" });
-		await live.waitForIdle();
-		expect(requests.at(-1)?.route).toBe(gptRoute);
-		expect(live.model?.id).toBe(gpt.id);
 	});
 
 	it("a remotely compacted session resumed with Claude as its serving route sends Claude a context it reads and that fits it", async () => {
@@ -448,6 +439,162 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 			expect(live.model?.id).toBe(claude.id);
 		},
 	);
+
+	it.each([
+		{ label: "without fallback, compaction on", fallback: false, autoCompaction: true },
+		{ label: "without fallback, compaction off", fallback: false, autoCompaction: false },
+		{ label: "after fallback, compaction on", fallback: true, autoCompaction: true },
+		{ label: "after fallback, compaction off", fallback: true, autoCompaction: false },
+	])("a typed model switch fits the selected route's history: $label", async ({ fallback, autoCompaction }) => {
+		const { gpt, claude } = models();
+		const summarizers = stubSummaries();
+		const start = Date.now();
+		const until = start + 10 * 60_000;
+		if (fallback) modelRegistry.suppressSelector(`${claude.provider}/${claude.id}`, until);
+		const executed: string[] = [];
+		const note: AgentTool = {
+			name: "note",
+			label: "Note",
+			description: "Records a note",
+			parameters: type({}),
+			execute: async id => {
+				executed.push(id);
+				setSystemTime(new Date(until + 60_000));
+				const result = await sendSessionUserInput(live, `/model ${claude.provider}/${claude.id}`, {
+					origin: "outside",
+					tag: "switch-model",
+					deliverAs: "steer",
+				});
+				expect(result.handled).toBe("command");
+				return { content: [{ type: "text", text: "noted" }] };
+			},
+		};
+		const { live, requests } = startSession({
+			autoCompaction,
+			requestClaude: fallback,
+			tools: [note],
+			answer: (model, attempt) =>
+				model.identity.class === "openai" && attempt === 1
+					? { content: [{ type: "toolCall", name: "note", arguments: {} }] }
+					: { content: ["done"] },
+		});
+		expectHistoryTooLargeForClaude(live, claude);
+		await live.prompt(PROMPT);
+		await live.waitForIdle();
+
+		expect(requests.map(request => request.route)).toEqual([
+			`${gpt.provider}/${gpt.id}`,
+			`${claude.provider}/${claude.id}`,
+		]);
+		expect(requests.map(request => request.run)).toEqual([1, 2]);
+		expect(executed).toHaveLength(1);
+		expectReadableFittingClaudeRequest(requests[1]);
+		expect(summarizers.length).toBeGreaterThan(0);
+		expect(summarizers.every(model => model.identity.class === "anthropic")).toBe(true);
+	});
+
+	it("fits a second selection made at the old run's end before the continuation chooses", async () => {
+		const { claude } = models();
+		stubSummaries();
+		const note: AgentTool = {
+			name: "note",
+			label: "Note",
+			description: "Records a note",
+			parameters: type({}),
+			execute: async () => {
+				await live.setModel(claude);
+				return { content: [{ type: "text", text: "noted" }] };
+			},
+		};
+		const { live, requests } = startSession({
+			autoCompaction: false,
+			tools: [note],
+			answer: (model, attempt) =>
+				model.identity.class === "openai" && attempt === 1
+					? { content: [{ type: "toolCall", name: "note", arguments: {} }] }
+					: { content: ["done"] },
+		});
+		let selection: Promise<unknown> | undefined;
+		live.agent.subscribe(event => {
+			if (event.type === "agent_end" && !selection) selection = live.setModel(claude);
+		});
+		await live.prompt(PROMPT);
+		await live.waitForIdle();
+		await selection;
+		expect(requests).toHaveLength(2);
+		expectReadableFittingClaudeRequest(requests[1]);
+	});
+
+	it("does not strand a selection when its handoff is interrupted before the next run", async () => {
+		const { gpt, claude } = models();
+		const note: AgentTool = {
+			name: "note",
+			label: "Note",
+			description: "Records a note",
+			parameters: type({}),
+			execute: async () => {
+				await live.setModel(claude);
+				return { content: [{ type: "text", text: "noted" }] };
+			},
+		};
+		const { live, requests } = startSession({
+			autoCompaction: false,
+			tools: [note],
+			answer: (model, attempt) =>
+				model.identity.class === "openai" && attempt === 1
+					? { content: [{ type: "toolCall", name: "note", arguments: {} }] }
+					: { content: ["done"] },
+		});
+		let interrupted: Promise<void> | undefined;
+		live.agent.subscribe(event => {
+			if (event.type === "agent_end" && !interrupted) interrupted = live.abort();
+		});
+		await live.prompt(PROMPT);
+		await interrupted;
+		await live.waitForIdle();
+		expect(requests.map(request => request.route)).toEqual([`${gpt.provider}/${gpt.id}`]);
+		expect(live.requestedModel?.id).toBe(claude.id);
+		await live.setModel(claude);
+		expect(live.model?.id).toBe(claude.id);
+	});
+
+	it("a typed switch whose history cannot be fitted stops with context_overflow before sending to the selected model", async () => {
+		const { gpt, claude } = models();
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "too large ".repeat(CLAUDE_WINDOW * 2),
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+		}));
+		const note: AgentTool = {
+			name: "note",
+			label: "Note",
+			description: "Records a note",
+			parameters: type({}),
+			execute: async () => {
+				await sendSessionUserInput(live, `/model ${claude.provider}/${claude.id}`, {
+					origin: "outside",
+					tag: "switch-model",
+					deliverAs: "steer",
+				});
+				return { content: [{ type: "text", text: "noted" }] };
+			},
+		};
+		const { live, requests } = startSession({
+			autoCompaction: false,
+			tools: [note],
+			answer: (_model, attempt) =>
+				attempt === 1 ? { content: [{ type: "toolCall", name: "note", arguments: {} }] } : { content: ["done"] },
+		});
+		const stops: Array<string | undefined> = [];
+		live.subscribe(event => {
+			if (event.type === "agent_end") stops.push(event.stop?.code);
+		});
+		await live.prompt(PROMPT);
+		await live.waitForIdle();
+		expect(requests.map(request => request.route)).toEqual([`${gpt.provider}/${gpt.id}`]);
+		expect(stops).toContain("context_overflow");
+		expect(live.requestedModel?.id).toBe(claude.id);
+	});
 
 	it("c-boundary (4): a fallback history that no compaction fits to Claude ends the returned run with context_overflow, and Claude is sent nothing", async () => {
 		const { gpt, claude } = models();

@@ -26,6 +26,7 @@ interface MCPTransportErrorOptions {
 	failure: MCPFailureClass;
 	message: string;
 	retryable: boolean;
+	requestSent?: boolean;
 	code?: string | number;
 	data?: string;
 	traceId?: string;
@@ -55,8 +56,10 @@ export class MCPTransportError extends Error {
 	readonly stage: MCPFailureStage;
 	/** Stable machine-readable failure classification. */
 	readonly failure: MCPFailureClass;
-	/** Whether reconnecting and replaying follows the existing safe-retry policy. */
+	/** Whether the failure class permits recovery. This does not prove the request was unsent. */
 	readonly retryable: boolean;
+	/** True when the request reached the transport or could have reached it. */
+	readonly requestSent: boolean;
 	/** Transport, HTTP, subprocess, or JSON-RPC error code when available. */
 	readonly code: string | number | undefined;
 	/** Bounded, credential-redacted JSON-RPC error data. */
@@ -81,6 +84,7 @@ export class MCPTransportError extends Error {
 		this.stage = options.stage;
 		this.failure = options.failure;
 		this.retryable = options.retryable;
+		this.requestSent = options.requestSent ?? true;
 		this.code = options.code;
 		this.data = options.data;
 		this.traceId = options.traceId;
@@ -97,6 +101,25 @@ export function nonRetryableMCPTransportError(error: MCPTransportError): MCPTran
 		failure: error.failure,
 		message: error.message,
 		retryable: false,
+		requestSent: error.requestSent,
+		code: error.code,
+		data: error.data,
+		traceId: error.traceId,
+		rpc: error.rpc,
+		cause: error,
+	});
+}
+
+/** Record that the request failed before it was handed to the server, so it may be sent again. */
+export function unsentMCPTransportError(error: MCPTransportError): MCPTransportError {
+	if (!error.requestSent) return error;
+	return new MCPTransportError({
+		transport: error.transport,
+		stage: error.stage,
+		failure: error.failure,
+		message: error.message,
+		retryable: error.retryable,
+		requestSent: false,
 		code: error.code,
 		data: error.data,
 		traceId: error.traceId,
@@ -109,6 +132,22 @@ function errorCode(error: unknown): string | number | undefined {
 	if (!isRecord(error)) return undefined;
 	if (typeof error.code === "string" || typeof error.code === "number") return error.code;
 	return error.cause === undefined ? undefined : errorCode(error.cause);
+}
+
+const PRE_DISPATCH_CODES: Record<string, true> = {
+	ECONNREFUSED: true,
+	CONNECTIONREFUSED: true,
+	ENETUNREACH: true,
+	EHOSTUNREACH: true,
+	ENOTFOUND: true,
+	EAI_AGAIN: true,
+	FAILEDTOOPENSOCKET: true,
+};
+
+/** A fetch error code that establishes that no connection was opened. */
+export function isMCPPreDispatchFetchError(error: unknown): boolean {
+	const code = errorCode(error);
+	return typeof code === "string" && Object.hasOwn(PRE_DISPATCH_CODES, code.toUpperCase());
 }
 
 function sanitizeDiagnosticText(value: string, maxChars: number): string {
@@ -235,7 +274,7 @@ function missingCapabilityMessage(error: JsonRpcError): string {
 /** Classify an arbitrary transport exception while removing runtime-only advice. */
 export function normalizeMCPTransportError(
 	error: unknown,
-	options: { transport: MCPTransportKind; stage: MCPFailureStage; traceId?: string },
+	options: { transport: MCPTransportKind; stage: MCPFailureStage; traceId?: string; requestSent?: boolean },
 ): MCPTransportError {
 	if (error instanceof MCPTransportError) return error;
 	const message = sanitizeDiagnosticText(error instanceof Error ? error.message : String(error), MAX_MESSAGE_CHARS);
@@ -246,13 +285,7 @@ export function normalizeMCPTransportError(
 	let retryable = false;
 
 	if (
-		normalizedCode === "ECONNREFUSED" ||
-		normalizedCode === "CONNECTIONREFUSED" ||
-		normalizedCode === "ENETUNREACH" ||
-		normalizedCode === "EHOSTUNREACH" ||
-		normalizedCode === "ENOTFOUND" ||
-		normalizedCode === "EAI_AGAIN" ||
-		normalizedCode === "FAILEDTOOPENSOCKET" ||
+		(typeof normalizedCode === "string" && Object.hasOwn(PRE_DISPATCH_CODES, normalizedCode)) ||
 		/\b(?:ECONNREFUSED|ConnectionRefused|ENETUNREACH|EHOSTUNREACH|ENOTFOUND|EAI_AGAIN|FailedToOpenSocket)\b/i.test(
 			message,
 		)
@@ -288,6 +321,7 @@ export function normalizeMCPTransportError(
 		failure,
 		message: message || "Unknown MCP transport failure",
 		retryable,
+		requestSent: options.requestSent,
 		code,
 		traceId: safeTraceId(options.traceId),
 		cause: error,
@@ -295,16 +329,6 @@ export function normalizeMCPTransportError(
 }
 
 function nextStep(error: MCPTransportError): string {
-	// Every connection-class failure is retryable before dispatch, so a non-retryable one was lost after sending.
-	if (
-		!error.retryable &&
-		(error.failure === "connect" ||
-			error.failure === "eof" ||
-			error.failure === "reset" ||
-			error.failure === "closed")
-	) {
-		return "The connection was lost after the request was sent, so it may already have run; check its effect before retrying.";
-	}
 	switch (error.failure) {
 		case "connect":
 			return "Check that the MCP server is running and reachable, then retry.";
@@ -336,7 +360,12 @@ function nextStep(error: MCPTransportError): string {
 }
 
 /** Render an MCP tool failure as stable, actionable diagnostic fields. */
-export function formatMCPToolFailure(error: unknown, serverName: string, toolName: string): string {
+export function formatMCPToolFailure(
+	error: unknown,
+	serverName: string,
+	toolName: string,
+	requestSent: boolean,
+): string {
 	const diagnostic =
 		error instanceof MCPTransportError
 			? error
@@ -348,12 +377,15 @@ export function formatMCPToolFailure(error: unknown, serverName: string, toolNam
 		`transport: ${diagnostic.transport}`,
 		`stage: ${diagnostic.stage}`,
 		`failure: ${diagnostic.failure}`,
-		`retryable: ${diagnostic.retryable ? "yes" : "no"}`,
+		`retryable: ${requestSent ? "no" : "yes"}`,
 		`message: ${diagnostic.message}`,
 	];
 	if (diagnostic.code !== undefined) lines.push(`code: ${String(diagnostic.code)}`);
 	if (diagnostic.traceId !== undefined) lines.push(`trace_id: ${diagnostic.traceId}`);
 	if (diagnostic.data !== undefined) lines.push(`data: ${diagnostic.data}`);
-	lines.push(`next: ${nextStep(diagnostic)}`);
+	// A server's own JSON-RPC error keeps its advice; every other failure of a sent call leaves its effect unknown.
+	lines.push(
+		`next: ${requestSent && !diagnostic.rpc ? "Check the tool's effect before retrying." : nextStep(diagnostic)}`,
+	);
 	return lines.join("\n");
 }
