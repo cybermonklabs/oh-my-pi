@@ -1,0 +1,22 @@
+test(shell,builtins): fail the OOM-score tests that cannot check
+
+Eleven tests check that a tool spawn sets the tool OOM score. Each
+runs its body alone in a child process, and first lowers that
+process's OOM adjustment from 1000, since a child that reads 1000
+shows nothing where its parent already had 1000. Where the value
+stayed at 1000, the helper printed a skip line and the test returned
+early; where the value could not be read, it returned early with no
+line at all. The child's output is dropped when it passes, so those
+runs passed having checked nothing, and no test gate saw the skip.
+
+The lowering now lives in one function, testkit::oom::below_tool_score
+in omp-shell. It panics where the value cannot be read or stays at
+1000. The helper alone() still decides where the body runs, and each
+of the 11 tests calls both. The two copies of the old helper, in
+omp-shell's sys/spawn/unix/tests.rs and omp-builtins' host.rs, are
+gone.
+
+No product code changes.
+
+Omp-Session: 01a25961-743a-79c1-9004-146dde27aff7
+Legion-Role: implementer

@@ -1,0 +1,24 @@
+diff --git a/crates/shell/src/testkit/oom.rs b/crates/shell/src/testkit/oom.rs
+index 6ac8f35..eb7353d 100644
+--- a/crates/shell/src/testkit/oom.rs
++++ b/crates/shell/src/testkit/oom.rs
+@@ -38,10 +38,17 @@ pub fn lowered_score(
+ /// Where `/proc/self/oom_score_adj` cannot be read, or stays at 1000.
+ pub fn below_tool_score() -> String {
+ 	let score = std::path::Path::new("/proc/self/oom_score_adj");
+-	let read = || std::fs::read_to_string(score);
++	let plant = std::env::var("R215_PLANT").ok();
++	let read = || match plant.as_deref() {
++		Some("stuck") => Ok("1000\n".to_owned()),
++		Some("unreadable") => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
++		_ => std::fs::read_to_string(score),
++	};
+ 	// Only the read after the write says whether the write took.
+ 	let write = |value: &str| {
+-		let _ = std::fs::write(score, value);
++		if !matches!(plant.as_deref(), Some("stuck" | "unreadable")) {
++			let _ = std::fs::write(score, value);
++		}
+ 	};
+ 	match lowered_score(read, write) {
+ 		Ok(Some(baseline)) => baseline,

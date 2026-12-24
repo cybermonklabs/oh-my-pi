@@ -1,0 +1,296 @@
+diff --git a/crates/builtins/src/host.rs b/crates/builtins/src/host.rs
+index 9ea24b2e1a2..603ffbc0a5a 100644
+--- a/crates/builtins/src/host.rs
++++ b/crates/builtins/src/host.rs
+@@ -2874,6 +2874,8 @@ const ALONE_FOR: Duration = Duration::from_secs(120);
+ /// `PATH`) reaches no other test: under libtest (`cargo test`, Bazel) the
+ /// tests share their process. The process is killed and reaped where it
+ /// outlasts [`ALONE_FOR`], and ends with this one.
++/// A passing run's output is dropped, so a body run here must fail where it
++/// cannot check what it tests: an early return there passes unseen.
+ #[cfg(all(test, target_os = "linux"))]
+ pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
+ 	use std::{
+@@ -2945,31 +2947,6 @@ pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)])
+ 	false
+ }
+ 
+-/// For test `name` of module `module` (its `module_path!()`): its OOM
+-/// adjustment in a process of its own ([`alone`]), lowered there below 1000
+-/// where it was 1000; `None` in the process that ran it there, and where
+-/// the kernel keeps it at 1000 (a privileged writer set that as the
+-/// minimum), so a test that reads 1000 in a child cannot tell whether the
+-/// child's spawn set it. A test that a tool process of this build runs (a
+-/// bash tool command) starts at 1000; the value of the test runner itself
+-/// never changes.
+-#[cfg(all(test, target_os = "linux"))]
+-pub(crate) fn below_tool_score(module: &str, name: &str) -> Option<String> {
+-	if !alone(module, name, &[]) {
+-		return None;
+-	}
+-	let score = "/proc/self/oom_score_adj";
+-	if std::fs::read_to_string(score).ok()?.trim() == "1000" {
+-		let _ = std::fs::write(score, "999");
+-	}
+-	let baseline = std::fs::read_to_string(score).ok()?;
+-	if baseline.trim() == "1000" {
+-		eprintln!("skipping: this process's OOM adjustment cannot go below 1000");
+-		return None;
+-	}
+-	Some(baseline)
+-}
+-
+ impl ChildEnv {
+ 	/// Builds a `Command` for `program` with the shell's working directory and
+ 	/// environment, stderr piped, and (unix) in a new session with no
+@@ -4332,11 +4309,10 @@ mod testing {
+ 	#[test]
+ 	fn child_env_sets_oom_score_without_changing_the_host() {
+ 		let score = "/proc/self/oom_score_adj";
+-		let Some(before) =
+-			super::below_tool_score(module_path!(), "child_env_sets_oom_score_without_changing_the_host")
+-		else {
++		if !super::alone(module_path!(), "child_env_sets_oom_score_without_changing_the_host", &[]) {
+ 			return;
+-		};
++		}
++		let before = omp_shell::testkit::oom::below_tool_score();
+ 		let (host, _) = Host::for_test("oom-score", "", "/");
+ 		let mut command = host.child_env().command("/bin/sh").unwrap();
+ 		command.args([
+@@ -4433,11 +4409,14 @@ mod testing {
+ 	#[cfg(target_os = "linux")]
+ 	#[test]
+ 	fn a_tool_program_whose_score_write_is_refused_still_starts() {
+-		let Some(before) =
+-			super::below_tool_score(module_path!(), "a_tool_program_whose_score_write_is_refused_still_starts")
+-		else {
++		if !super::alone(
++			module_path!(),
++			"a_tool_program_whose_score_write_is_refused_still_starts",
++			&[],
++		) {
+ 			return;
+-		};
++		}
++		let before = omp_shell::testkit::oom::below_tool_score();
+ 		let mut command = std::process::Command::new("/bin/cat");
+ 		command.arg("/proc/self/oom_score_adj");
+ 		refuse_opens_for_writing(&mut command);
+@@ -4456,9 +4435,10 @@ mod testing {
+ 	fn tool_programs_keep_their_spawn_errors_and_argv0() {
+ 		use std::{ffi::OsStr, os::unix::fs::PermissionsExt as _, process::Command};
+ 
+-		if super::below_tool_score(module_path!(), "tool_programs_keep_their_spawn_errors_and_argv0").is_none() {
++		if !super::alone(module_path!(), "tool_programs_keep_their_spawn_errors_and_argv0", &[]) {
+ 			return;
+ 		}
++		omp_shell::testkit::oom::below_tool_score();
+ 		let dir = tempfile::tempdir().unwrap();
+ 		let plain = dir.path().join("plain");
+ 		std::fs::write(&plain, "exit 0\n").unwrap();
+@@ -4492,11 +4472,11 @@ mod testing {
+ 	fn a_program_relative_to_the_working_directory_runs_there() {
+ 		use std::process::Command;
+ 
+-		if super::below_tool_score(module_path!(), "a_program_relative_to_the_working_directory_runs_there")
+-			.is_none()
+-		{
++		if !super::alone(module_path!(), "a_program_relative_to_the_working_directory_runs_there", &[
++		]) {
+ 			return;
+ 		}
++		omp_shell::testkit::oom::below_tool_score();
+ 		let dir = tempfile::tempdir().unwrap();
+ 		executable(dir.path(), "tool", "#!/bin/sh\nprintf '%s ' \"$0\"; /bin/cat /proc/self/oom_score_adj\n");
+ 		for (program, path) in [("tool", ""), ("tool", "/nonexistent::/bin"), ("./tool", "/bin")] {
+diff --git a/crates/builtins/src/locale/tests.rs b/crates/builtins/src/locale/tests.rs
+index f4d63a7a3c4..84fc69033f0 100644
+--- a/crates/builtins/src/locale/tests.rs
++++ b/crates/builtins/src/locale/tests.rs
+@@ -2455,11 +2455,10 @@ fn another_threads_refused_clone3_does_not_choose_this_threads_call() {
+ #[test]
+ fn the_utility_and_its_child_get_the_tool_oom_score() {
+ 	let score = "/proc/self/oom_score_adj";
+-	let Some(before) =
+-		crate::host::below_tool_score(module_path!(), "the_utility_and_its_child_get_the_tool_oom_score")
+-	else {
++	if !crate::host::alone(module_path!(), "the_utility_and_its_child_get_the_tool_oom_score", &[]) {
+ 		return;
+-	};
++	}
++	let before = omp_shell::testkit::oom::below_tool_score();
+ 	let dir = tempfile::tempdir().unwrap();
+ 	let program = dir.path().join("score-locale");
+ 	crate::testprog::write(
+diff --git a/crates/builtins/src/rg.rs b/crates/builtins/src/rg.rs
+index 95ee08b57ab..faf84df7424 100644
+--- a/crates/builtins/src/rg.rs
++++ b/crates/builtins/src/rg.rs
+@@ -2533,11 +2533,14 @@ mod tests {
+ 	#[tokio::test]
+ 	async fn decompressor_and_its_child_inherit_tool_oom_score() {
+ 		let score = "/proc/self/oom_score_adj";
+-		let Some(before) =
+-			crate::host::below_tool_score(module_path!(), "decompressor_and_its_child_inherit_tool_oom_score")
+-		else {
++		if !crate::host::alone(
++			module_path!(),
++			"decompressor_and_its_child_inherit_tool_oom_score",
++			&[],
++		) {
+ 			return;
+-		};
++		}
++		let before = omp_shell::testkit::oom::below_tool_score();
+ 		let mut command = std::process::Command::new("/bin/sh");
+ 		command.args([
+ 			"-c",
+diff --git a/crates/builtins/src/sed.rs b/crates/builtins/src/sed.rs
+index c093c05c30e..8f6f7ace58f 100644
+--- a/crates/builtins/src/sed.rs
++++ b/crates/builtins/src/sed.rs
+@@ -10191,11 +10191,11 @@ mod tests {
+ 	#[test]
+ 	fn builtin_execute_substitution_sets_tool_oom_score() {
+ 		let score = "/proc/self/oom_score_adj";
+-		let Some(before) =
+-			crate::host::below_tool_score(module_path!(), "builtin_execute_substitution_sets_tool_oom_score")
+-		else {
++		if !crate::host::alone(module_path!(), "builtin_execute_substitution_sets_tool_oom_score", &[
++		]) {
+ 			return;
+-		};
++		}
++		let before = omp_shell::testkit::oom::below_tool_score();
+ 		let (code, capture) = crate::host::run_util::<Sed>(
+ 			&["s/^run //e"],
+ 			"run read -r score < /proc/self/oom_score_adj; printf '%s\\n' \"$score\"; \
+diff --git a/crates/builtins/src/watchexec/tests.rs b/crates/builtins/src/watchexec/tests.rs
+index 9f3f47756b7..0bcb26a5370 100644
+--- a/crates/builtins/src/watchexec/tests.rs
++++ b/crates/builtins/src/watchexec/tests.rs
+@@ -355,11 +355,10 @@ fn project_origin_is_the_marked_directory_above_the_watched_paths() {
+ #[test]
+ fn the_notifier_gets_the_tool_oom_score() {
+ 	let score = "/proc/self/oom_score_adj";
+-	let Some(before) =
+-		crate::host::below_tool_score(module_path!(), "the_notifier_gets_the_tool_oom_score")
+-	else {
++	if !crate::host::alone(module_path!(), "the_notifier_gets_the_tool_oom_score", &[]) {
+ 		return;
+-	};
++	}
++	let before = omp_shell::testkit::oom::below_tool_score();
+ 	let dir = tempfile::tempdir().unwrap();
+ 	let record = dir.path().join("record");
+ 	crate::host::executable(
+diff --git a/crates/shell/src/sys/spawn/unix/tests.rs b/crates/shell/src/sys/spawn/unix/tests.rs
+index 9be8ff94449..4e9e4b3f059 100644
+--- a/crates/shell/src/sys/spawn/unix/tests.rs
++++ b/crates/shell/src/sys/spawn/unix/tests.rs
+@@ -382,34 +382,6 @@ fn parked_waiters_report_each_external_its_own_exit() {
+ 	assert!(s.leftovers().unwrap().is_empty());
+ }
+ 
+-/// For test `name` (its path below this module): its OOM adjustment in a
+-/// process of its own ([`alone`]), lowered there below 1000
+-/// ([`crate::testkit::oom::lowered_score`]); `None` in the process that ran
+-/// it there, which returns, and where the value stays at 1000, where the
+-/// test skips. A test that a tool process of this build runs (a bash tool
+-/// command) starts at 1000 already, so a child reading 1000 would not show
+-/// that its own spawn set it; the value of the test runner itself never
+-/// changes.
+-#[cfg(target_os = "linux")]
+-fn below_tool_score(name: &str) -> Option<String> {
+-	if !alone(name) {
+-		return None;
+-	}
+-	let score = std::path::Path::new("/proc/self/oom_score_adj");
+-	let read = || std::fs::read_to_string(score);
+-	let write = |value: &str| {
+-		let _ = std::fs::write(score, value);
+-	};
+-	let baseline = crate::testkit::oom::lowered_score(read, write).ok()?;
+-	if baseline.is_none() {
+-		eprintln!(
+-			"skipping: the baseline OOM adjustment in {score:?} stays at 1000, so a child reading \
+-			 1000 would not show that its spawn set it"
+-		);
+-	}
+-	baseline
+-}
+-
+ /// Failure mode: an OOM adjustment that cannot be lowered from 1000 passes
+ /// as a baseline, and the score tests then pass where a child only inherits
+ /// the 1000 its host has; or one that can be lowered, or is below 1000
+@@ -463,9 +435,10 @@ fn a_score_that_stays_at_1000_is_no_baseline() {
+ /// its child the OOM adjustment of tool processes, and leaves the host's.
+ #[cfg(target_os = "linux")]
+ fn check_tool_oom_score(name: &str, redirs: Option<ChildRedirs>) {
+-	let Some(before) = below_tool_score(name) else {
++	if !alone(name) {
+ 		return;
+-	};
++	}
++	let before = crate::testkit::oom::below_tool_score();
+ 	let score = "/proc/self/oom_score_adj";
+ 	let env = EnvView::default();
+ 	let a = sh("read -r score < /proc/self/oom_score_adj; printf '%s\\n' \"$score\"; /bin/cat \
+@@ -511,9 +484,10 @@ fn redirected_spawn_sets_tool_oom_score() {
+ #[cfg(target_os = "linux")]
+ #[test]
+ fn a_low_open_files_limit_keeps_the_tool_oom_score() {
+-	if below_tool_score("a_low_open_files_limit_keeps_the_tool_oom_score").is_none() {
++	if !alone("a_low_open_files_limit_keeps_the_tool_oom_score") {
+ 		return;
+ 	}
++	crate::testkit::oom::below_tool_score();
+ 	let env = EnvView::default();
+ 	let s = NativeSpawner::default();
+ 	let (_, hard) = crate::sys::rlimit::get(Rlimit::Nofile).unwrap();
+@@ -617,6 +591,8 @@ const ALONE_FOR: Duration = Duration::from_secs(120);
+ /// every test in it, and under libtest (`cargo test`, Bazel) the other
+ /// tests share the test's process. The process is killed and reaped where
+ /// it outlasts [`ALONE_FOR`], and ends with this one.
++/// A passing run's output is dropped, so a body run here must fail where it
++/// cannot check what it tests: an early return there passes unseen.
+ fn alone(name: &str) -> bool {
+ 	use std::{io::Read as _, process::Stdio, sync::mpsc};
+ 
+diff --git a/crates/shell/src/testkit/oom.rs b/crates/shell/src/testkit/oom.rs
+index 7014667a244..6ac8f356b7e 100644
+--- a/crates/shell/src/testkit/oom.rs
++++ b/crates/shell/src/testkit/oom.rs
+@@ -26,3 +26,31 @@ pub fn lowered_score(
+ 	let baseline = read()?;
+ 	Ok((baseline.trim() != "1000").then_some(baseline))
+ }
++
++/// This process's OOM adjustment, lowered from 1000 ([`lowered_score`]), for
++/// a test that runs alone in a process of its own (the write changes the
++/// whole process's value). That process's passing output is dropped, so a
++/// value that cannot serve as a baseline fails the test instead of letting it
++/// return early.
++///
++/// # Panics
++///
++/// Where `/proc/self/oom_score_adj` cannot be read, or stays at 1000.
++pub fn below_tool_score() -> String {
++	let score = std::path::Path::new("/proc/self/oom_score_adj");
++	let read = || std::fs::read_to_string(score);
++	// Only the read after the write says whether the write took.
++	let write = |value: &str| {
++		let _ = std::fs::write(score, value);
++	};
++	match lowered_score(read, write) {
++		Ok(Some(baseline)) => baseline,
++		Ok(None) => panic!(
++			"the OOM adjustment in {score:?} stays at 1000: a writer that held CAP_SYS_RESOURCE set \
++			 1000 as its minimum, and this process does not hold CAP_SYS_RESOURCE, so a child \
++			 reading 1000 would not show that its spawn set it; run the test where the process \
++			 starts below 1000 or holds CAP_SYS_RESOURCE"
++		),
++		Err(err) => panic!("reading {score:?}: {err}"),
++	}
++}

@@ -1,0 +1,9 @@
+Merge the builtins refused-write test fix into the shell baseline fix
+
+The next commit removes the silent early returns of the OOM-score
+tests in omp-shell and omp-builtins. It edits text that both parents
+changed, so it needs both as ancestors. The parents change disjoint
+files, and this merge adds no change of its own.
+
+Omp-Session: 01a25961-743a-79c1-9004-146dde27aff7
+Legion-Role: implementer

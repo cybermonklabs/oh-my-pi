@@ -1,0 +1,183 @@
+{
+ "apiVersion": "batch/v1",
+ "kind": "Job",
+ "metadata": {
+  "generateName": "infra8093-r215-grade-probe-",
+  "namespace": "grade",
+  "labels": {
+   "kueue.x-k8s.io/queue-name": "legion",
+   "kueue.x-k8s.io/max-exec-time-seconds": "14400",
+   "owner": "engineering",
+   "project": "infra",
+   "lane": "session-01a25961-743a-79c1-9004-146dde27aff7",
+   "theorem.dev/omp-session": "01a25961-743a-79c1-9004-146dde27aff7"
+  },
+  "annotations": {
+   "theorem.dev/omp-session-title": "INFRA-8093 row 214 (author evidence): zle takes a caught ^C before the next key, M3 1dd2b0cb + patch, runc"
+  }
+ },
+ "spec": {
+  "suspend": true,
+  "backoffLimit": 2,
+  "ttlSecondsAfterFinished": 3600,
+  "activeDeadlineSeconds": 14400,
+  "podFailurePolicy": {
+   "rules": [
+    {
+     "action": "Count",
+     "onPodConditions": [
+      {
+       "type": "DisruptionTarget",
+       "status": "True"
+      }
+     ]
+    },
+    {
+     "action": "FailJob",
+     "onExitCodes": {
+      "containerName": "grader",
+      "operator": "NotIn",
+      "values": [
+       0,
+       137,
+       143
+      ]
+     }
+    }
+   ]
+  },
+  "template": {
+   "metadata": {
+    "labels": {
+     "theorem.dev/kind": "infra8093-r215-leg2",
+     "owner": "engineering",
+     "project": "infra",
+     "lane": "session-01a25961-743a-79c1-9004-146dde27aff7",
+     "theorem.dev/omp-session": "01a25961-743a-79c1-9004-146dde27aff7"
+    },
+    "annotations": {
+     "node.gke.io/enable-writable-cgroups.grader": "true",
+     "theorem.dev/omp-session-title": "INFRA-8093 row 214 (author evidence): zle takes a caught ^C before the next key, M3 1dd2b0cb + patch, runc"
+    }
+   },
+   "spec": {
+    "restartPolicy": "Never",
+    "serviceAccountName": "grade-jobs",
+    "automountServiceAccountToken": false,
+    "enableServiceLinks": false,
+    "activeDeadlineSeconds": 14400,
+    "nodeSelector": {
+     "cloud.google.com/compute-class": "grade",
+     "node.gke.io/enable-writable-cgroups": "true"
+    },
+    "tolerations": [
+     {
+      "key": "grade",
+      "operator": "Equal",
+      "value": "true",
+      "effect": "NoSchedule"
+     }
+    ],
+    "affinity": {
+     "nodeAffinity": {
+      "requiredDuringSchedulingIgnoredDuringExecution": {
+       "nodeSelectorTerms": [
+        {
+         "matchExpressions": [
+          {
+           "key": "cloud.google.com/gke-nodepool",
+           "operator": "NotIn",
+           "values": [
+            "grade-spot"
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     }
+    },
+    "securityContext": {
+     "seccompProfile": {
+      "type": "Unconfined"
+     },
+     "appArmorProfile": {
+      "type": "Unconfined"
+     }
+    },
+    "containers": [
+     {
+      "name": "grader",
+      "image": "us-west1-docker.pkg.dev/theorem-agent-infra/grade-mirror/google-cloud-cli@sha256:98c1ee595323614b2047419ac313080c65c033d166eca1f8d642ea6925d47a25",
+      "command": [
+       "/bin/sh",
+       "-c",
+       "#!/bin/sh\n# cgroup-init (strict): grading-tools' docker/cgroup-init.sh with three changes.\n# - It enables what production's per-step cgroup uses:\n#   - +memory: limits._create_cgroup writes memory.max on each grading-step-* cgroup.\n#   - +pids: limits._bound_step_pids writes pids.max there; without the controller it falls back to RLIMIT_NPROC.\n#   - Not +cpu: no per-step code writes cpu.max.\n# - It exits non-zero when any step fails. The original ignores every failure, so a pod it could not set up ran its\n#   steps under rlimits only.\n# - It refuses unless it starts at the root of a private cgroup namespace.\n#   cgroup-init PROGRAM [ARG...]   then execs PROGRAM. It is the container command of the first-node check pod.\n# Every process of the container moves into the leaf /sys/fs/cgroup/init, under the kernel's \"no internal processes\"\n# rule. A process that `kubectl exec` starts later lands there as well: runc falls back to the init process's cgroup\n# when joining the container's cgroup fails (runc libcontainer/process_linux.go, issue #2356).\nset -eu\nCG=/sys/fs/cgroup\nfail() { echo \"cgroup-init: $*\" >&2; exit 97; }\n[ \"$(cat /proc/self/cgroup)\" = \"0::/\" ] || fail \"not at the root of a private cgroup namespace: $(cat /proc/self/cgroup)\"\n[ \"$(stat -f -c %T \"$CG\")\" = cgroup2fs ] || fail \"$CG is not a cgroup2 mount\"\nmkdir -p \"$CG/init\" 2>/dev/null || fail \"mkdir $CG/init: $(mkdir \"$CG/init\" 2>&1)\"\ntries=0\nwhile :; do\n  while IFS= read -r p; do\n    if ! echo \"$p\" 2>/dev/null >\"$CG/init/cgroup.procs\"; then\n      [ ! -d \"/proc/$p\" ] || fail \"cannot move pid $p into $CG/init: $( (echo \"$p\" >\"$CG/init/cgroup.procs\") 2>&1)\"\n    fi\n  done <\"$CG/cgroup.procs\"\n  if echo \"+memory +pids\" 2>/dev/null >\"$CG/cgroup.subtree_control\"; then break; fi\n  tries=$((tries + 1))\n  # A process that entered the root between the move and the write makes the write fail with EBUSY: move it, retry.\n  [ \"$tries\" -lt 50 ] || fail \"cannot enable +memory +pids: $( (echo \"+memory +pids\" >\"$CG/cgroup.subtree_control\") 2>&1)\"\n  sleep 0.1\ndone\nfor c in memory pids; do\n  grep -qw \"$c\" \"$CG/cgroup.subtree_control\" || fail \"$c is not in $CG/cgroup.subtree_control: $(cat \"$CG/cgroup.subtree_control\")\"\ndone\n# grading-tools reads its limits from the process's own cgroup only (sandbox/limits.py), and a fresh init/ reads\n# memory.max and pids.max `max`, so the engine sized itself from the node's MemTotal. Copy the container's own limits\n# into init/ and refuse when the read-back differs. cpu.max is copied only when the cpu controller exposes it there;\n# on the static-CPU-manager pool the CPU bound is the exclusive cpuset, and cpu.max reads `max`.\nfor f in memory.max pids.max cpu.max; do\n  if [ ! -f \"$CG/$f\" ] || [ ! -f \"$CG/init/$f\" ]; then continue; fi\n  want=$(cat \"$CG/$f\")\n  echo \"$want\" 2>/dev/null >\"$CG/init/$f\" || fail \"cannot write $CG/init/$f: $( (echo \"$want\" >\"$CG/init/$f\") 2>&1)\"\n  got=$(cat \"$CG/init/$f\")\n  [ \"$got\" = \"$want\" ] || fail \"$CG/init/$f reads '$got' after writing '$want'\"\ndone\nfor f in memory.max pids.max; do\n  [ -f \"$CG/init/$f\" ] || fail \"$CG/init/$f is missing\"\ndone\necho \"cgroup-init: processes in $CG/init; $CG/cgroup.subtree_control: $(cat \"$CG/cgroup.subtree_control\"); init memory.max $(cat \"$CG/init/memory.max\") pids.max $(cat \"$CG/init/pids.max\")\" >&2\nexec \"$@\"\n",
+       "cgroup-init"
+      ],
+      "args": [
+       "/bin/sh",
+       "-c",
+       "echo dry"
+      ],
+      "env": [
+       {
+        "name": "MODE",
+        "value": "grade"
+       },
+       {
+        "name": "JOBS",
+        "valueFrom": {
+         "resourceFieldRef": {
+          "containerName": "grader",
+          "resource": "limits.cpu"
+         }
+        }
+       },
+       {
+        "name": "MEM_LIMIT",
+        "valueFrom": {
+         "resourceFieldRef": {
+          "containerName": "grader",
+          "resource": "limits.memory"
+         }
+        }
+       },
+       {
+        "name": "NODE_NAME",
+        "valueFrom": {
+         "fieldRef": {
+          "fieldPath": "spec.nodeName"
+         }
+        }
+       }
+      ],
+      "securityContext": {
+       "privileged": false,
+       "allowPrivilegeEscalation": false,
+       "procMount": "Unmasked",
+       "capabilities": {
+        "add": []
+       }
+      },
+      "volumeMounts": [
+       {
+        "name": "scratch",
+        "mountPath": "/scratch"
+       }
+      ]
+     }
+    ],
+    "volumes": [
+     {
+      "name": "scratch",
+      "emptyDir": {
+       "sizeLimit": "100Gi"
+      }
+     }
+    ],
+    "hostUsers": false
+   }
+  }
+ }
+}

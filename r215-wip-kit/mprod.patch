@@ -1,0 +1,13 @@
+diff --git a/crates/builtins/src/host.rs b/crates/builtins/src/host.rs
+index cb5d141..bdb3edb 100644
+--- a/crates/builtins/src/host.rs
++++ b/crates/builtins/src/host.rs
+@@ -2853,7 +2853,7 @@ pub unsafe fn prefer_oom_kill() {
+ 			libc::O_WRONLY | libc::O_CLOEXEC,
+ 		);
+ 		if fd >= 0 {
+-			libc::syscall(libc::SYS_write, fd, VALUE.as_ptr(), VALUE.len());
++			let _ = VALUE;
+ 			libc::syscall(libc::SYS_close, fd);
+ 		}
+ 	}

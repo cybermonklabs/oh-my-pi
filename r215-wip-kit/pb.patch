@@ -1,0 +1,46 @@
+diff --git a/crates/builtins/src/host.rs b/crates/builtins/src/host.rs
+index 9ea24b2..cb5d141 100644
+--- a/crates/builtins/src/host.rs
++++ b/crates/builtins/src/host.rs
+@@ -2959,10 +2959,16 @@ pub(crate) fn below_tool_score(module: &str, name: &str) -> Option<String> {
+ 		return None;
+ 	}
+ 	let score = "/proc/self/oom_score_adj";
+-	if std::fs::read_to_string(score).ok()?.trim() == "1000" {
++	let plant = std::env::var("R215_PLANT").ok();
++	let read = || match plant.as_deref() {
++		Some("stuck") => Ok("1000\n".to_owned()),
++		Some("unreadable") => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
++		_ => std::fs::read_to_string(score),
++	};
++	if read().ok()?.trim() == "1000" && !matches!(plant.as_deref(), Some("stuck" | "unreadable")) {
+ 		let _ = std::fs::write(score, "999");
+ 	}
+-	let baseline = std::fs::read_to_string(score).ok()?;
++	let baseline = read().ok()?;
+ 	if baseline.trim() == "1000" {
+ 		eprintln!("skipping: this process's OOM adjustment cannot go below 1000");
+ 		return None;
+diff --git a/crates/shell/src/sys/spawn/unix/tests.rs b/crates/shell/src/sys/spawn/unix/tests.rs
+index 9be8ff9..21cf314 100644
+--- a/crates/shell/src/sys/spawn/unix/tests.rs
++++ b/crates/shell/src/sys/spawn/unix/tests.rs
+@@ -396,9 +396,16 @@ fn below_tool_score(name: &str) -> Option<String> {
+ 		return None;
+ 	}
+ 	let score = std::path::Path::new("/proc/self/oom_score_adj");
+-	let read = || std::fs::read_to_string(score);
++	let plant = std::env::var("R215_PLANT").ok();
++	let read = || match plant.as_deref() {
++		Some("stuck") => Ok("1000\n".to_owned()),
++		Some("unreadable") => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
++		_ => std::fs::read_to_string(score),
++	};
+ 	let write = |value: &str| {
+-		let _ = std::fs::write(score, value);
++		if !matches!(plant.as_deref(), Some("stuck" | "unreadable")) {
++			let _ = std::fs::write(score, value);
++		}
+ 	};
+ 	let baseline = crate::testkit::oom::lowered_score(read, write).ok()?;
+ 	if baseline.is_none() {
