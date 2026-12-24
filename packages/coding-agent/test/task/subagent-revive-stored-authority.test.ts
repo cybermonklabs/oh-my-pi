@@ -24,7 +24,11 @@ import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { cfgTaskMaxRecursionDepth, cfgTaskSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/settings";
+import {
+	cfgTaskMaxRecursionDepth,
+	cfgTaskMaxRuntimeMs,
+	cfgTaskSoftRequestBudget,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { localSession } from "../helpers/local-session";
@@ -517,12 +521,16 @@ describe("a cold revive of a record whose stored wake limit was edited to none, 
 	let frames: LifecycleFrame[] = [];
 
 	beforeAll(async () => {
-		const opened = await spawnAndPark(id, { "task.maxRuntimeMs": 2_000 });
+		// The live limit under test is set after the spawn: set before it, it would also time the spawn's own run,
+		// which a host stall can hold past it. The spawn stores a limit well above the longest stall these tests have
+		// shown (14.8 s), for the edit to remove.
+		const opened = await spawnAndPark(id, { "task.maxRuntimeMs": 60_000 });
 		env = opened.env;
 		frames = recordFrames(env.eventBus);
 		await editStoredSpawnSpecs(opened.sessionFile, spec => {
 			part(spec, "wake").maxRuntimeMs = 0;
 		});
+		cfgTaskMaxRuntimeMs.override(opened.env.settings, 2_000);
 		env.dropWarmReviver(id);
 	}, 60_000);
 
