@@ -28,6 +28,8 @@ import {
 	collectPendingToolCalls,
 	createInterruptedToolResults,
 	createInterruptedTurnAbortMessage,
+	INTERRUPTED_TURN_ERROR,
+	isInterruptedToolResult,
 	restoreSkippedCallReason,
 	type RestoreSkippedCalls,
 	SESSION_EXIT_CUSTOM_TYPE,
@@ -838,6 +840,154 @@ describe("restoreSession (omp --restore)", () => {
 		} as unknown as AgentSession;
 
 		expect(await restoreSession(session)).toEqual({ turn: true, subagents: [] });
+	});
+
+	/**
+	 * A parent whose earlier run a SIGTERM ended inside subagent Older's tool call, then the parent's last run, begun at
+	 * 2026-12-24T15:00:00Z, in which a process opens Older without prompting it. Opening a parked subagent (to show it,
+	 * say) runs exit recovery on its transcript as `sdk.ts` does: it writes the interrupted results of its pending calls,
+	 * then, unless `resultsOnly` (a process that dies between the two), the interrupted-turn record, each entry stamped
+	 * as written then. Older's transcript comes back still open in that process; `next` moves the clock one second on.
+	 */
+	async function openRepairedOlder(resultsOnly = false) {
+		const tick = clockFrom(Date.parse("2026-12-18T10:00:00.000Z"));
+		const { main, mainFile, cwd } = openParent();
+		tick();
+		const olderFile = await writeSubagent(mainFile, cwd, "Older", cutOff);
+		const older = await SessionManager.open(olderFile, undefined, undefined, { suppressBreadcrumb: true });
+		older.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+			reason: "sigterm",
+			kind: "signal",
+			recordedAt: new Date().toISOString(),
+		});
+		await older.close();
+		const next = clockFrom(Date.parse("2026-12-24T15:00:00.000Z"));
+		recordSessionActivation(main);
+		next();
+		const opened = await SessionManager.open(olderFile, undefined, undefined, { suppressBreadcrumb: true });
+		const branch = opened.getBranch();
+		const abort = createInterruptedTurnAbortMessage(branch);
+		const results = createInterruptedToolResults(branch);
+		if (!abort || results.length === 0) throw new Error("Expected exit recovery to repair Older's turn");
+		for (const result of results) opened.appendMessage(result);
+		if (!resultsOnly) opened.appendMessage(abort);
+		return { main, mainFile, cwd, opened, next };
+	}
+
+	it.each(["the interrupted-turn record", "only the results of its pending calls"] as const)(
+		"leaves a subagent an earlier run cut off whose turn the last run only repaired as it opened it, writing %s",
+		async written => {
+			// If this regresses, either record of a turn an earlier run cut off reads as work of the last run, and the
+			// subagent is relaunched.
+			const { main, mainFile, cwd, opened, next } = await openRepairedOlder(
+				written === "only the results of its pending calls",
+			);
+			await opened.close();
+			await writeSubagent(mainFile, cwd, "Current", cutOff);
+			next();
+
+			const { outcome } = await restoreParent(main, mainFile);
+
+			expect(outcome.subagents).toEqual(["Current"]);
+		},
+	);
+
+	it.each(["a prompt", "a tool result"] as const)(
+		"goes on with a subagent the last run repaired as it opened it and then worked in, ending on %s",
+		async ending => {
+			// The guard beside the repair cases: only exit recovery's records of the earlier cut are read past. If this
+			// regresses, a subagent the last run went on working with after the repair reads as left by the earlier run,
+			// and its cut-off work is lost.
+			const { main, mainFile, cwd, opened, next } = await openRepairedOlder();
+			next();
+			opened.appendMessage({ role: "user", content: "go on", timestamp: Date.now() });
+			if (ending === "a tool result") {
+				opened.appendMessage(toolCallMessage("call_2", "read"));
+				const result: ToolResultMessage = {
+					role: "toolResult",
+					toolCallId: "call_2",
+					toolName: "read",
+					content: [{ type: "text", text: "b.ts contents" }],
+					isError: false,
+					timestamp: Date.now(),
+				};
+				opened.appendMessage(result);
+			}
+			await opened.close();
+			await writeSubagent(mainFile, cwd, "Current", cutOff);
+			next();
+
+			const { outcome } = await restoreParent(main, mainFile);
+
+			expect(outcome.subagents).toEqual(["Current", "Older"]);
+		},
+	);
+
+	it("goes on with a subagent whose only work in the last run is a tool result, for a call made before that run", async () => {
+		// A result a tool returned is work whatever call it answers; only exit recovery's results are passed over.
+		// If this regresses, a subagent whose call returned in the last run reads as left by an earlier run, and is
+		// not relaunched.
+		const tick = clockFrom(Date.parse("2026-12-24T15:00:00.000Z"));
+		const { main, mainFile, cwd } = openParent();
+		tick();
+		const cutFile = await writeSubagent(mainFile, cwd, "Cut", cutOff);
+		tick();
+		recordSessionActivation(main);
+		tick();
+		const cut = await SessionManager.open(cutFile, undefined, undefined, { suppressBreadcrumb: true });
+		const result: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "call_1",
+			toolName: "read",
+			content: [{ type: "text", text: "a.ts contents" }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		cut.appendMessage(result);
+		await cut.close();
+		tick();
+
+		const { outcome } = await restoreParent(main, mainFile);
+
+		expect(outcome.subagents).toEqual(["Cut"]);
+	});
+
+	it("goes on with a subagent its last run cut off live, whose cut-off request began before that run's activation", async () => {
+		// A running process that shuts down writes the interrupted-turn record live, with `completedAt`, from the
+		// reply it cuts off, whose timestamp a provider can set when the request starts. If this regresses, that
+		// start reads as the time of the cut, a cut in the last run reads as older work, and the subagent is not
+		// relaunched.
+		const tick = clockFrom(Date.parse("2026-12-24T15:00:00.000Z"));
+		const { main, mainFile, cwd } = openParent();
+		tick();
+		const streamedFile = await writeSubagent(mainFile, cwd, "Streamed", [
+			{ role: "user", content: "work", timestamp: Date.now() },
+		]);
+		const requestStartedAt = Date.now();
+		tick();
+		recordSessionActivation(main);
+		tick();
+		const streamed = await SessionManager.open(streamedFile, undefined, undefined, { suppressBreadcrumb: true });
+		streamed.appendMessage(
+			assistant({
+				content: [{ type: "text", text: "Looking at a.ts" }],
+				stopReason: "aborted",
+				errorMessage: INTERRUPTED_TURN_ERROR,
+				timestamp: requestStartedAt,
+				completedAt: Date.now(),
+			}),
+		);
+		streamed.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+			reason: "sigterm",
+			kind: "signal",
+			recordedAt: new Date().toISOString(),
+		});
+		await streamed.close();
+		tick();
+
+		const { outcome } = await restoreParent(main, mainFile);
+
+		expect(outcome.subagents).toEqual(["Streamed"]);
 	});
 
 	it("row 8: relaunches a subagent whose turn ended because its key could not be resolved, even after a normal exit", async () => {
@@ -3608,4 +3758,59 @@ describe("restoreSession (omp --restore)", () => {
 		await sub.close();
 		setSystemTime();
 	}
+});
+
+describe("isInterruptedToolResult", () => {
+	const branch = cutOff.map((message, index): SessionEntry => ({
+		type: "message",
+		id: `entry_${index}`,
+		parentId: index === 0 ? null : `entry_${index - 1}`,
+		timestamp: new Date(message.timestamp).toISOString(),
+		message,
+	}));
+	const toolResult = (isError: boolean, text: string): ToolResultMessage => ({
+		role: "toolResult",
+		toolCallId: "call_1",
+		toolName: "read",
+		content: [{ type: "text", text }],
+		isError,
+		timestamp: Date.now(),
+	});
+
+	it("is true of the result exit recovery gives a call its process left without one", () => {
+		const [recovered] = createInterruptedToolResults(branch);
+		if (!recovered) throw new Error("Expected exit recovery to give call_1 a result");
+		expect(isInterruptedToolResult(recovered)).toBe(true);
+	});
+
+	it("is false of a tool's own successful result", () => {
+		expect(isInterruptedToolResult(toolResult(false, "a.ts contents"))).toBe(false);
+	});
+
+	it("is false of a tool's own error with other text", () => {
+		expect(isInterruptedToolResult(toolResult(true, "ENOENT: no such file or directory, open 'a.ts'"))).toBe(false);
+	});
+
+	it("is false of a result with exit recovery's text and another content block", () => {
+		const [recovered] = createInterruptedToolResults(branch);
+		if (!recovered) throw new Error("Expected exit recovery to give call_1 a result");
+		const extended: ToolResultMessage = {
+			...recovered,
+			content: [...recovered.content, { type: "text", text: "more" }],
+		};
+		expect(isInterruptedToolResult(extended)).toBe(false);
+	});
+
+	it("is false of the result a fork gives a call its parent may still be running", () => {
+		const [forked] = createInterruptedToolResults(branch, "fork");
+		if (!forked) throw new Error("Expected the fork to give call_1 a result");
+		expect(isInterruptedToolResult(forked)).toBe(false);
+	});
+
+	it("is true of a tool's own error whose whole text is exit recovery's", () => {
+		// Results exit recovery wrote in earlier releases carry no provenance marker, so they are recognized by this
+		// shape and text, and a tool's own error with the same shape and text matches too.
+		const literal = "Previous OMP process exited before this tool returned; its outcome is unknown.";
+		expect(isInterruptedToolResult(toolResult(true, literal))).toBe(true);
+	});
 });

@@ -42,6 +42,7 @@ import {
 	endsOnCredentialUnavailableTurn,
 	hasRestorableTurn,
 	lastBatchStarted,
+	isInterruptedToolResult,
 	isInterruptedTurnAbort,
 	isRestoreSkippedCallResult,
 	type RestoreSkippedCalls,
@@ -90,11 +91,25 @@ function previousActivation(
 	return undefined;
 }
 
+/**
+ * When the branch `entries` was last active, in epoch ms: when its last message was written, undefined with none or
+ * an unreadable time. A later process that only opens a subagent (to show it, say) runs exit recovery on a turn an
+ * earlier process cut off: it writes interrupted results for the pending calls ({@link isInterruptedToolResult}), which
+ * are passed over, then the interrupted-turn record ({@link isInterruptedTurnAbort}), which counts at the time it gives
+ * for the cut, not when it was written. Either can be the last that process wrote.
+ */
 function lastMessageTime(entries: readonly SessionEntry[]): number | undefined {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
-		if (entry.type !== "message") continue;
-		const timestamp = Date.parse(entry.timestamp);
+		if (entry.type !== "message" || isInterruptedToolResult(entry.message)) continue;
+		const { message } = entry;
+		// Exit recovery writes its interrupted-turn record without `completedAt` and gives it the cut's time. A running
+		// process that shuts down writes the same record live, with `completedAt`; its timestamp can be when the cut
+		// request started, before the activation of the run that cut it, so that record counts when it was written.
+		const timestamp =
+			message.role === "assistant" && message.completedAt === undefined && isInterruptedTurnAbort(message)
+				? message.timestamp
+				: Date.parse(entry.timestamp);
 		return Number.isFinite(timestamp) ? timestamp : undefined;
 	}
 	return undefined;
