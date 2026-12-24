@@ -10,6 +10,8 @@
  * the server only checks a bearer token against an allow-list per request.
  */
 
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { type Type, type } from "@oh-my-pi/omptype";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AuthCredentialSnapshotEntry, AuthStorage, StoredCredentialBlock } from "../auth-storage";
@@ -34,7 +36,9 @@ import type {
 	SnapshotStreamSnapshotEvent,
 } from "./types";
 import {
+	AUTH_BROKER_BEARER_REJECTED_HEADER,
 	AUTH_BROKER_CAPABILITIES_HEADER,
+	AUTH_BROKER_CAPABILITY_BEARER_RETIRED,
 	AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
 	AUTH_BROKER_CLIENT_VERSION_HEADER,
 	AUTH_BROKER_VERSION_HEADER,
@@ -60,6 +64,8 @@ const AUTH_RECOVERY_REFRESH_OPTIONS = { reuseRecentMint: true } as const;
 const USAGE_PROBE_REFRESH_OPTIONS = { reason: "usage-probe" } as const;
 const TEXT_ENCODER = new TextEncoder();
 const SSE_KEEPALIVE = TEXT_ENCODER.encode(": keepalive\n\n");
+/** Sent before the broker closes a stream whose bearer it no longer accepts, to a client that announced it. */
+const SSE_BEARER_RETIRED = TEXT_ENCODER.encode("event: retired\ndata: {}\n\n");
 
 export interface AuthBrokerServerOptions {
 	/** Underlying credential storage (wraps the local SQLite store on the broker). */
@@ -68,6 +74,8 @@ export interface AuthBrokerServerOptions {
 	bind?: string;
 	/** Accept any of these bearer tokens. Empty disables auth (loopback only). */
 	bearerTokens: string[];
+	/** Read the accepted bearer SHA-256 digests from a file instead of bearerTokens. */
+	bearerDigestsFile?: string;
 	/** Honor forwarded peer headers only when the connecting proxy is trusted. Default false. */
 	trustProxyHeaders?: boolean;
 	/** Broker version string surfaced on `/v1/healthz` and in every response's `OMP-Auth-Broker-Version` header. */
@@ -110,13 +118,93 @@ function empty(status: number, headers?: Record<string, string>): Response {
 	return new Response(null, { status, headers });
 }
 
-function isAuthorized(req: Request, tokens: ReadonlySet<string>): boolean {
-	if (tokens.size === 0) return true;
+function rejectBearer(): Response {
+	return json(
+		401,
+		{ error: "unauthorized" },
+		{ [AUTH_BROKER_BEARER_REJECTED_HEADER]: "1", "Cache-Control": "no-store" },
+	);
+}
+
+function isAuthorized(req: Request, tokens: ReadonlySet<string>, digestMode: boolean): boolean {
+	if (tokens.size === 0) return !digestMode;
 	const header = req.headers.get("authorization");
 	if (!header) return false;
+	if (digestMode) {
+		// A digest admits only a nonempty bearer of visible ASCII, the rule a credential file's token follows,
+		// after the scheme and HTTP whitespace (space or tab) only: no other character is trimmed away.
+		const token = header.match(/^Bearer[ \t]+([!-~]+)[ \t]*$/i)?.[1];
+		return token !== undefined && tokens.has(Bun.SHA256.hash(token, "hex"));
+	}
 	const match = header.match(/^Bearer\s+(.+)$/i);
 	if (!match) return false;
 	return tokens.has(match[1].trim());
+}
+
+/** Two 64-character digests, each ended by a newline. */
+const BEARER_DIGESTS_FILE_MAX_BYTES = 130;
+/** The digest of an empty bearer, which no request can present: a file holding it hashed an unset value. */
+const EMPTY_BEARER_DIGEST = Bun.SHA256.hash("", "hex");
+
+/** The digests in the first `length` bytes of `buffer`, which holds one byte beyond the file limit. */
+function parseBearerDigests(buffer: Buffer, length: number): Set<string> {
+	if (length > BEARER_DIGESTS_FILE_MAX_BYTES) throw new Error("expected one or two digest lines");
+	// One digest per line; only the last line's newline is optional. No other whitespace is accepted.
+	const text = buffer.toString("utf8", 0, length);
+	const lines = (text.endsWith("\n") ? text.slice(0, -1) : text).split("\n");
+	const digests = new Set(lines);
+	if (lines.length !== digests.size || lines.length > 2 || !lines.every(line => /^[a-f0-9]{64}$/.test(line))) {
+		throw new Error("expected one or two distinct digest lines");
+	}
+	if (digests.has(EMPTY_BEARER_DIGEST)) throw new Error("expected digests of nonempty bearers");
+	return digests;
+}
+
+const BEARER_DIGESTS_OPEN_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+
+/** Read the digest file at startup, which must refuse an invalid file before the broker answers anything. */
+function readBearerDigests(file: string): Set<string> {
+	try {
+		const fd = openSync(file, BEARER_DIGESTS_OPEN_FLAGS);
+		try {
+			if (!fstatSync(fd).isFile()) throw new Error("expected a regular file");
+			// Read one byte beyond the limit, so a longer file is refused without reading all of it.
+			const buffer = Buffer.alloc(BEARER_DIGESTS_FILE_MAX_BYTES + 1);
+			let length = 0;
+			while (length < buffer.length) {
+				const read = readSync(fd, buffer, length, buffer.length - length, length);
+				if (read === 0) break;
+				length += read;
+			}
+			return parseBearerDigests(buffer, length);
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		throw new Error("Invalid auth broker bearer digest file");
+	}
+}
+
+/** Reread the digest file while the broker runs, without blocking its requests on a slow filesystem. */
+async function readBearerDigestsAsync(file: string): Promise<Set<string>> {
+	try {
+		const handle = await open(file, BEARER_DIGESTS_OPEN_FLAGS);
+		try {
+			if (!(await handle.stat()).isFile()) throw new Error("expected a regular file");
+			const buffer = Buffer.alloc(BEARER_DIGESTS_FILE_MAX_BYTES + 1);
+			let length = 0;
+			while (length < buffer.length) {
+				const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+				if (bytesRead === 0) break;
+				length += bytesRead;
+			}
+			return parseBearerDigests(buffer, length);
+		} finally {
+			await handle.close();
+		}
+	} catch {
+		throw new Error("Invalid auth broker bearer digest file");
+	}
 }
 
 /** Whether the request's `OMP-Auth-Broker-Capabilities` comma list names `capability`. */
@@ -502,8 +590,10 @@ async function serveSnapshot(
 	source: SnapshotSource,
 	gate: GenerationGate,
 	peer: string,
+	reauthorize?: () => boolean,
 ): Promise<Response> {
 	await source.reload();
+	if (reauthorize?.() === false) return rejectBearer();
 	const clientSupportsCodexMeterBlockScopes = announcesCapability(
 		req,
 		AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
@@ -532,6 +622,7 @@ async function serveSnapshot(
 	if (result === "aborted" || req.signal.aborted) return empty(499, snapshotHeaders(currentGeneration));
 
 	await source.reload();
+	if (reauthorize?.() === false) return rejectBearer();
 	currentGeneration = source.generation;
 	if (currentGeneration !== clientGeneration) {
 		const body = source.build(clientSupportsCodexMeterBlockScopes);
@@ -580,6 +671,10 @@ interface SnapshotStreamSubscriber {
 	lastGeneration: number;
 	/** Enqueue one encoded frame; `false` once the connection is gone. */
 	write(chunk: Uint8Array): boolean;
+	reauthorize?: () => boolean;
+	/** Close the stream because its bearer is no longer accepted, telling a client that announced the capability. */
+	retire(): void;
+	close(): void;
 }
 
 /**
@@ -675,6 +770,7 @@ class SnapshotStreamHub {
 	#unsubscribe: (() => void) | undefined;
 	#processing = false;
 	#bumpPending = false;
+	#closed = false;
 
 	constructor(storage: AuthStorage, source: SnapshotSource) {
 		this.#storage = storage;
@@ -682,6 +778,11 @@ class SnapshotStreamHub {
 	}
 
 	add(subscriber: SnapshotStreamSubscriber): void {
+		// A stream whose first load ends after the broker closed gets no subscription; it closes at once.
+		if (this.#closed) {
+			subscriber.close();
+			return;
+		}
 		this.#subscribers.add(subscriber);
 		this.#unsubscribe ??= this.#storage.credentials.onGeneration(() => {
 			void this.#processGenerationBump();
@@ -695,7 +796,14 @@ class SnapshotStreamHub {
 		this.#unsubscribe = undefined;
 	}
 
+	revokeUnauthorized(): void {
+		for (const subscriber of this.#subscribers) {
+			if (subscriber.reauthorize?.() === false) subscriber.retire();
+		}
+	}
+
 	close(): void {
+		this.#closed = true;
 		this.#subscribers.clear();
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
@@ -741,14 +849,24 @@ class SnapshotStreamHub {
 	}
 }
 
-function serveSnapshotStream(
+async function serveSnapshotStream(
 	req: Request,
 	source: SnapshotSource,
 	hub: SnapshotStreamHub,
 	peer: string,
 	keepaliveMs: number,
-): Response {
+	reauthorize?: () => boolean,
+): Promise<Response> {
 	const openedAt = Date.now();
+	// A broker that can retire bearers loads before it answers. It then checks the bearer and writes the
+	// first frame with no await between them, so a bearer retired during the load gets the marked 401,
+	// which the client replays with its new bearer, instead of a 200 stream that ends with no snapshot.
+	if (reauthorize) {
+		await source.reload();
+		if (!reauthorize()) return rejectBearer();
+		// The client left during the load: open no stream, so no subscriber outlives it.
+		if (req.signal.aborted) return empty(499);
+	}
 	let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
 	let keepaliveTimer: NodeJS.Timeout | undefined;
 	let abortHandler: (() => void) | null = null;
@@ -774,8 +892,26 @@ function serveSnapshotStream(
 		logger.info("auth-broker stream closed", { peer, durationMs: Date.now() - openedAt });
 	};
 
+	const announcesRetirement =
+		reauthorize !== undefined && announcesCapability(req, AUTH_BROKER_CAPABILITY_BEARER_RETIRED);
+	const retire = (): void => {
+		if (closed) return;
+		if (announcesRetirement && controller) {
+			try {
+				controller.enqueue(SSE_BEARER_RETIRED);
+			} catch {
+				// The client is already gone; closing below is all that is left.
+			}
+		}
+		cleanup();
+	};
+
 	const write = (chunk: Uint8Array): boolean => {
 		if (closed || !controller) return false;
+		if (reauthorize?.() === false) {
+			retire();
+			return false;
+		}
 		try {
 			controller.enqueue(chunk);
 			return true;
@@ -792,12 +928,22 @@ function serveSnapshotStream(
 		sent: new Map(),
 		lastGeneration: -1,
 		write,
+		reauthorize,
+		retire,
+		close: cleanup,
 	};
 
 	const stream = new ReadableStream<Uint8Array>({
 		async start(c) {
 			controller = c;
-			await source.reload();
+			// Listen before the load: a client that leaves during it must not leave a subscriber behind.
+			abortHandler = (): void => cleanup();
+			req.signal.addEventListener("abort", abortHandler);
+			if (req.signal.aborted) {
+				cleanup();
+				return;
+			}
+			if (!reauthorize) await source.reload();
 			const initial = source.build(subscriber.codexMeterBlockScopes);
 			subscriber.lastGeneration = initial.generation;
 			for (const entry of initial.credentials) subscriber.sent.set(entry.id, fingerprintEntry(entry));
@@ -810,8 +956,7 @@ function serveSnapshotStream(
 			// Registered synchronously after the initial build: any later fan-out
 			// builds a snapshot at least as new as the one this client just got.
 			hub.add(subscriber);
-			abortHandler = (): void => cleanup();
-			req.signal.addEventListener("abort", abortHandler);
+			if (closed) return;
 			logger.info("auth-broker stream opened", {
 				peer,
 				clientVersion: clientVersion(req),
@@ -838,7 +983,27 @@ function serveSnapshotStream(
 /** Boot the broker. Caller owns lifecycle; `handle.close()` to stop. */
 export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServerHandle {
 	const bind = parseBind(opts.bind ?? DEFAULT_AUTH_BROKER_BIND);
-	const tokens = new Set<string>(opts.bearerTokens);
+	const digestFile = opts.bearerDigestsFile;
+	let tokens = digestFile === undefined ? new Set(opts.bearerTokens) : readBearerDigests(digestFile);
+	const authorize = (req: Request) => isAuthorized(req, tokens, digestFile !== undefined);
+	/**
+	 * Read a route's body, then check its bearer again and call `mutate` in one synchronous step. The body arrives
+	 * after the route's first bearer check, and in digest mode the bearer may be retired meanwhile. With no await
+	 * between the check and the call, no other job, a digest reread included, can run between them, so a retired
+	 * bearer never starts a mutation. The marked 401 says that none ran. Every route that reads a body goes
+	 * through here.
+	 */
+	const withAuthorizedBody = async <t>(
+		req: Request,
+		schema: Type<t>,
+		options: { allowEmpty?: boolean },
+		mutate: (data: Type<t>["infer"]) => Response | Promise<Response>,
+	): Promise<Response> => {
+		const parsed = await parseBody(req, schema, options);
+		if (!authorize(req)) return rejectBearer();
+		if (!parsed.ok) return parsed.response;
+		return mutate(parsed.data);
+	};
 	const version = opts.version;
 	const streamKeepaliveMs = opts.streamKeepaliveMs ?? DEFAULT_STREAM_KEEPALIVE_MS;
 	const externalChangePollMs = opts.externalChangePollMs ?? DEFAULT_EXTERNAL_CHANGE_POLL_MS;
@@ -868,20 +1033,34 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const body: HealthzResponse = { ok: true, version };
 					return json(200, body);
 				}
-				if (!isAuthorized(req, tokens)) {
+				if (!authorize(req)) {
 					logger.info("auth-broker request unauthorized", {
 						method: req.method,
 						path: loggablePath(pathname),
 						peer: socketPeer,
 					});
-					return json(401, { error: "unauthorized" });
+					return digestFile === undefined ? json(401, { error: "unauthorized" }) : rejectBearer();
 				}
 				const peer = resolvePeer(req, socketPeer, opts.trustProxyHeaders);
 				if (req.method === "GET" && pathname === "/v1/snapshot/stream") {
-					return serveSnapshotStream(req, snapshotSource, streamHub, peer, streamKeepaliveMs);
+					return await serveSnapshotStream(
+						req,
+						snapshotSource,
+						streamHub,
+						peer,
+						streamKeepaliveMs,
+						digestFile === undefined ? undefined : () => authorize(req),
+					);
 				}
 				if (req.method === "GET" && pathname === "/v1/snapshot") {
-					return serveSnapshot(req, url, snapshotSource, generationGate, peer);
+					return serveSnapshot(
+						req,
+						url,
+						snapshotSource,
+						generationGate,
+						peer,
+						digestFile === undefined ? undefined : () => authorize(req),
+					);
 				}
 				if (req.method === "GET" && pathname === "/v1/usage") {
 					try {
@@ -917,30 +1096,30 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					return json(200, { generatedAt: Date.now(), entries });
 				}
 				if (req.method === "POST" && pathname === "/v1/usage/observed") {
-					const parsed = await parseBody(req, clientUsageReportRequestSchema);
-					if (!parsed.ok) return parsed.response;
-					// Arktype's inferred union collides the `entries` field with
-					// Array.prototype.entries; the schema already validated the shape.
-					const report = parsed.data as ClientUsageReportRequest;
-					// The version header names the sending process, and only a report of its own
-					// carries it: an auth-gateway relays its callers' reports without one.
-					const reporterVersion = clientVersion(req);
-					try {
-						const recorded = opts.storage.usage.recordClient({ ...report, version: reporterVersion });
-						if (!recorded) return json(501, { error: "broker store does not persist client usage" });
-						logger.debug("auth-broker client usage recorded", {
-							peer,
-							installId: report.installId,
-							hostname: report.hostname,
-							version: reporterVersion,
-							entries: report.entries.length,
-						});
-						return json(200, { ok: true });
-					} catch (error) {
-						const message = error instanceof Error ? error.message : String(error);
-						logger.warn("auth-broker client usage record failed", { peer, error: message });
-						return json(500, { error: message });
-					}
+					return await withAuthorizedBody(req, clientUsageReportRequestSchema, {}, data => {
+						// Arktype's inferred union collides the `entries` field with
+						// Array.prototype.entries; the schema already validated the shape.
+						const report = data as ClientUsageReportRequest;
+						// The version header names the sending process, and only a report of its own
+						// carries it: an auth-gateway relays its callers' reports without one.
+						const reporterVersion = clientVersion(req);
+						try {
+							const recorded = opts.storage.usage.recordClient({ ...report, version: reporterVersion });
+							if (!recorded) return json(501, { error: "broker store does not persist client usage" });
+							logger.debug("auth-broker client usage recorded", {
+								peer,
+								installId: report.installId,
+								hostname: report.hostname,
+								version: reporterVersion,
+								entries: report.entries.length,
+							});
+							return json(200, { ok: true });
+						} catch (error) {
+							const message = error instanceof Error ? error.message : String(error);
+							logger.warn("auth-broker client usage record failed", { peer, error: message });
+							return json(500, { error: message });
+						}
+					});
 				}
 				if (req.method === "GET" && pathname === "/v1/usage/clients") {
 					const sinceMsRaw = url.searchParams.get("sinceMs");
@@ -1002,92 +1181,93 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				const disableMatch = req.method === "POST" ? pathname.match(DISABLE_ROUTE) : null;
 				if (disableMatch) {
 					const id = Number.parseInt(disableMatch[1], 10);
-					const parsed = await parseBody(req, credentialDisableRequestSchema, {
-						allowEmpty: true,
-					});
-					if (!parsed.ok) return parsed.response;
-					const cause =
-						parsed.data.cause && parsed.data.cause.length > 0 ? parsed.data.cause : "disabled via auth-broker";
-					const ok = await opts.storage.credentials.disable(id, cause);
-					if (!ok) {
-						logger.info("auth-broker disable miss", { id, peer, cause });
-						return json(404, { error: `No credential with id=${id}` });
-					}
-					logger.info("auth-broker credential disabled", { id, peer, cause });
-					const response: CredentialDisableResponse = { ok: true };
-					return json(200, response);
+					return await withAuthorizedBody(
+						req,
+						credentialDisableRequestSchema,
+						{ allowEmpty: true },
+						async data => {
+							const cause = data.cause && data.cause.length > 0 ? data.cause : "disabled via auth-broker";
+							const ok = await opts.storage.credentials.disable(id, cause);
+							if (!ok) {
+								logger.info("auth-broker disable miss", { id, peer, cause });
+								return json(404, { error: `No credential with id=${id}` });
+							}
+							logger.info("auth-broker credential disabled", { id, peer, cause });
+							const response: CredentialDisableResponse = { ok: true };
+							return json(200, response);
+						},
+					);
 				}
 				const disableIfMatchesMatch = req.method === "POST" ? pathname.match(DISABLE_IF_MATCHES_ROUTE) : null;
 				if (disableIfMatchesMatch) {
 					const id = Number.parseInt(disableIfMatchesMatch[1], 10);
-					const parsed = await parseBody(req, credentialDisableIfMatchesRequestSchema);
-					if (!parsed.ok) return parsed.response;
-					const cause =
-						parsed.data.cause && parsed.data.cause.length > 0 ? parsed.data.cause : "disabled via auth-broker";
-					const outcome = opts.storage.credentials.disableIfWireMatches(id, parsed.data.expectedData, cause);
-					if (outcome === "missing") {
-						logger.info("auth-broker disable miss", { id, peer, cause });
-						return json(404, { error: `No credential with id=${id}` });
-					}
-					if (outcome === "mismatch") {
-						logger.info("auth-broker disable skipped: credential changed", { id, peer, cause });
-						return json(409, { error: `Credential id=${id} no longer matches` });
-					}
-					logger.info("auth-broker credential disabled", { id, peer, cause });
-					const response: CredentialDisableResponse = { ok: true };
-					return json(200, response);
+					return await withAuthorizedBody(req, credentialDisableIfMatchesRequestSchema, {}, data => {
+						const cause = data.cause && data.cause.length > 0 ? data.cause : "disabled via auth-broker";
+						const outcome = opts.storage.credentials.disableIfWireMatches(id, data.expectedData, cause);
+						if (outcome === "missing") {
+							logger.info("auth-broker disable miss", { id, peer, cause });
+							return json(404, { error: `No credential with id=${id}` });
+						}
+						if (outcome === "mismatch") {
+							logger.info("auth-broker disable skipped: credential changed", { id, peer, cause });
+							return json(409, { error: `Credential id=${id} no longer matches` });
+						}
+						logger.info("auth-broker credential disabled", { id, peer, cause });
+						const response: CredentialDisableResponse = { ok: true };
+						return json(200, response);
+					});
 				}
 				const blockMatch = req.method === "POST" ? pathname.match(BLOCK_ROUTE) : null;
 				if (blockMatch) {
 					const id = Number.parseInt(blockMatch[1], 10);
-					const parsed = await parseBody(req, credentialBlockRequestSchema);
-					if (!parsed.ok) return parsed.response;
-					const block: StoredCredentialBlock = {
-						credentialId: id,
-						providerKey: parsed.data.providerKey,
-						blockScope: parsed.data.blockScope,
-						blockedUntilMs: parsed.data.blockedUntilMs,
-					};
-					if (!opts.storage.credentials.snapshot().credentials.some(entry => entry.id === id)) {
-						logger.info("auth-broker credential block miss", { id, peer });
-						return json(404, { error: `No credential with id=${id}` });
-					}
-					try {
-						opts.storage.blocks.upsert(block);
-						const response: CredentialBlockResponse = { ok: true };
-						logger.info("auth-broker credential block upserted", {
-							id,
-							peer,
-							providerKey: block.providerKey,
-							blockScope: block.blockScope,
-							blockedUntilMs: block.blockedUntilMs,
-						});
-						return json(200, response);
-					} catch (error) {
-						const message = error instanceof Error ? error.message : String(error);
-						logger.warn("auth-broker credential block upsert failed", { id, peer, error: message });
-						const status = message.includes("No credential with id") ? 404 : 500;
-						return json(status, { error: message });
-					}
+					return await withAuthorizedBody(req, credentialBlockRequestSchema, {}, data => {
+						const block: StoredCredentialBlock = {
+							credentialId: id,
+							providerKey: data.providerKey,
+							blockScope: data.blockScope,
+							blockedUntilMs: data.blockedUntilMs,
+						};
+						if (!opts.storage.credentials.snapshot().credentials.some(entry => entry.id === id)) {
+							logger.info("auth-broker credential block miss", { id, peer });
+							return json(404, { error: `No credential with id=${id}` });
+						}
+						try {
+							opts.storage.blocks.upsert(block);
+							const response: CredentialBlockResponse = { ok: true };
+							logger.info("auth-broker credential block upserted", {
+								id,
+								peer,
+								providerKey: block.providerKey,
+								blockScope: block.blockScope,
+								blockedUntilMs: block.blockedUntilMs,
+							});
+							return json(200, response);
+						} catch (error) {
+							const message = error instanceof Error ? error.message : String(error);
+							logger.warn("auth-broker credential block upsert failed", { id, peer, error: message });
+							const status = message.includes("No credential with id") ? 404 : 500;
+							return json(status, { error: message });
+						}
+					});
 				}
 				const blockDeleteMatch = req.method === "DELETE" ? pathname.match(BLOCK_ROUTE) : null;
 				if (blockDeleteMatch) {
 					const id = Number.parseInt(blockDeleteMatch[1], 10);
-					const parsed = await parseBody(req, credentialBlockDeleteRequestSchema);
-					if (!parsed.ok) return parsed.response;
-					if (!opts.storage.credentials.snapshot().credentials.some(entry => entry.id === id)) {
-						return json(404, { error: `No credential with id=${id}` });
-					}
-					try {
-						opts.storage.blocks.delete(id, parsed.data.providerKey, parsed.data.blockScope);
-						const response: CredentialBlocksDeleteResponse = { ok: true };
-						logger.info("auth-broker credential block deleted", { id, peer, ...parsed.data });
-						return json(200, response);
-					} catch (error) {
-						const message = error instanceof Error ? error.message : String(error);
-						logger.warn("auth-broker credential block delete failed", { id, peer, error: message });
-						return json(500, { error: message });
-					}
+					return await withAuthorizedBody(req, credentialBlockDeleteRequestSchema, {}, data => {
+						if (!opts.storage.credentials.snapshot().credentials.some(entry => entry.id === id)) {
+							return json(404, { error: `No credential with id=${id}` });
+						}
+						try {
+							opts.storage.blocks.delete(id, data.providerKey, data.blockScope);
+							const response: CredentialBlocksDeleteResponse = { ok: true };
+							logger.info("auth-broker credential block deleted", { id, peer, ...data });
+							return json(200, response);
+						} catch (error) {
+							const message = error instanceof Error ? error.message : String(error);
+							logger.warn("auth-broker credential block delete failed", { id, peer, error: message });
+							return json(500, { error: message });
+						}
+					});
 				}
 				const blocksDeleteMatch = req.method === "DELETE" ? pathname.match(BLOCKS_ROUTE) : null;
 				if (blocksDeleteMatch) {
@@ -1109,29 +1289,29 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					}
 				}
 				if (req.method === "POST" && pathname === "/v1/credential") {
-					const parsed = await parseBody(req, credentialUploadRequestSchema);
-					if (!parsed.ok) return parsed.response;
-					const { provider, credential } = parsed.data;
-					try {
-						const entries = await opts.storage.credentials.upsert(provider, credential);
-						const identity =
-							credential.type === "oauth"
-								? (credential.email ?? credential.accountId ?? credential.projectId ?? "(no identity)")
-								: "(api key)";
-						logger.info("auth-broker credential upserted", {
-							provider,
-							type: credential.type,
-							identity,
-							peer,
-							providerTotal: entries.length,
-						});
-						const response: CredentialUploadResponse = { entries };
-						return json(200, response);
-					} catch (error) {
-						const message = error instanceof Error ? error.message : String(error);
-						logger.warn("auth-broker upload failed", { provider, peer, error: message });
-						return json(500, { error: message });
-					}
+					return await withAuthorizedBody(req, credentialUploadRequestSchema, {}, async data => {
+						const { provider, credential } = data;
+						try {
+							const entries = await opts.storage.credentials.upsert(provider, credential);
+							const identity =
+								credential.type === "oauth"
+									? (credential.email ?? credential.accountId ?? credential.projectId ?? "(no identity)")
+									: "(api key)";
+							logger.info("auth-broker credential upserted", {
+								provider,
+								type: credential.type,
+								identity,
+								peer,
+								providerTotal: entries.length,
+							});
+							const response: CredentialUploadResponse = { entries };
+							return json(200, response);
+						} catch (error) {
+							const message = error instanceof Error ? error.message : String(error);
+							logger.warn("auth-broker upload failed", { provider, peer, error: message });
+							return json(500, { error: message });
+						}
+					});
 				}
 				return json(404, { error: `No route: ${req.method} ${pathname}` });
 			} catch (error) {
@@ -1145,6 +1325,40 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 		}),
 	});
 
+	// The file's state as last applied: its digests in order, or `undefined` while it is invalid.
+	let appliedDigests = digestFile === undefined ? undefined : [...tokens].sort().join("\n");
+	let rereading = false;
+	let stopped = false;
+	// One reread at a time; a reread that finishes after `close()` changes nothing.
+	const rereadDigests = async (): Promise<void> => {
+		if (digestFile === undefined || rereading || stopped) return;
+		rereading = true;
+		let next: Set<string> | undefined;
+		try {
+			next = await readBearerDigestsAsync(digestFile);
+		} catch {
+			next = undefined;
+		} finally {
+			rereading = false;
+		}
+		if (stopped) return;
+		const digests = next && [...next].sort().join("\n");
+		if (digests === appliedDigests) return;
+		appliedDigests = digests;
+		if (next) {
+			tokens = next;
+		} else {
+			tokens.clear();
+			logger.warn("auth-broker bearer digest file is invalid; denying bearer authentication");
+		}
+		streamHub.revokeUnauthorized();
+	};
+	// Reread the bounded file on a timer rather than watch its stat: a watch whose first sample came after a
+	// replacement would take the replacement as its baseline and never report it.
+	const digestPoll = digestFile === undefined ? undefined : setInterval(() => void rereadDigests(), 500);
+	digestPoll?.unref?.();
+	void rereadDigests();
+
 	const boundHost = server.hostname ?? bind.hostname;
 	const boundPort = server.port ?? bind.port;
 	return {
@@ -1152,6 +1366,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 		port: boundPort,
 		hostname: boundHost,
 		close: async () => {
+			stopped = true;
+			clearInterval(digestPoll);
 			refresher?.stop();
 			generationGate.close();
 			streamHub.close();

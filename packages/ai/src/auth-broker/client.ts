@@ -33,7 +33,9 @@ import type {
 	UsageStaleResponse,
 } from "./types";
 import {
+	AUTH_BROKER_BEARER_REJECTED_HEADER,
 	AUTH_BROKER_CAPABILITIES_HEADER,
+	AUTH_BROKER_CAPABILITY_BEARER_RETIRED,
 	AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
 	AUTH_BROKER_CLIENT_VERSION_HEADER,
 	AUTH_BROKER_VERSION_HEADER,
@@ -75,11 +77,74 @@ const RESPONSE_SCHEMAS = {
 
 type AuthBrokerResponseSchemaName = keyof typeof RESPONSE_SCHEMAS;
 
+interface BearerRecovery {
+	source: () => Promise<string>;
+	used: boolean;
+	/** Set when `source` threw during recovery: a credential problem, not a transport failure. */
+	failed?: boolean;
+}
+
+/**
+ * Whether `response` is a 401 the broker marked, for a request whose bearer comes from a source and that has not
+ * been sent again yet. Decided in the continuation of the fetch, so any other answer, and every answer in static
+ * mode, is handled there as on a client without a source.
+ */
+function recoversBearer(recovery: BearerRecovery | undefined, response: Response): recovery is BearerRecovery {
+	return (
+		recovery !== undefined &&
+		!recovery.used &&
+		response.status === 401 &&
+		response.headers.get(AUTH_BROKER_BEARER_REJECTED_HEADER) === "1"
+	);
+}
+
+/** The caller's signal, which also ends `timeoutMs` from now. */
+function withTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+}
+
+/**
+ * Read the bearer from `source` until `signal` ends: the caller's signal, with a timeout when the read has one.
+ * A stalled read must not outlive either, and a read whose `signal` has already ended does not start. Whichever
+ * comes first decides the outcome: the source's bearer or its error, which propagates as it is, or the end of
+ * `signal`, an {@link AuthBrokerError} that says whether the caller aborted or the timeout passed. The read keeps
+ * running after `signal` ends, and its outcome stays observed.
+ */
+async function readBearer(
+	source: () => Promise<string>,
+	signal: AbortSignal | undefined,
+	callerSignal: AbortSignal | undefined,
+): Promise<string> {
+	if (!signal) return source();
+	// Decided when `signal` ends. A caller signal aborts the composite `signal` at once, so the caller ended the
+	// read exactly when its own signal is aborted by then; a caller abort after the timeout changes nothing.
+	const ending = (): AuthBrokerError =>
+		new AuthBrokerError(callerSignal?.aborted ? "Auth broker request aborted" : "Auth broker bearer read timed out", {
+			cause: signal.reason,
+		});
+	if (signal.aborted) throw ending();
+	const ended = Promise.withResolvers<never>();
+	const onAbort = (): void => ended.reject(ending());
+	// Listening before the source runs: a source may abort the caller itself before it returns.
+	signal.addEventListener("abort", onAbort, { once: true });
+	try {
+		// A source that throws before it returns reaches the race below like one whose promise rejects.
+		const read = Promise.try(source);
+		void read.catch(() => {});
+		// `ended` first: when the source aborted the caller before it returned, both have settled and the abort,
+		// which came first, decides.
+		return await Promise.race([ended.promise, read]);
+	} finally {
+		signal.removeEventListener("abort", onAbort);
+	}
+}
+
 export interface AuthBrokerClientOptions {
 	/** Base URL (e.g. `https://broker.tailnet:8765`). Trailing slashes are trimmed. */
 	url: string;
-	/** Bearer token used for everything except `healthz`. */
-	token: string;
+	/** Bearer, or an async source read before each authenticated request or stream connection. */
+	token: string | (() => Promise<string>);
 	/** Per-request timeout in milliseconds. Default 10s. */
 	timeoutMs?: number;
 	/** Retry connection errors this many times. Default 1. */
@@ -136,7 +201,7 @@ const DISABLED_CREDENTIALS_CAPABILITIES = `${AUTH_BROKER_CAPABILITY_CODEX_METER_
 
 export class AuthBrokerClient {
 	readonly #baseUrl: string;
-	readonly #token: string;
+	readonly #token: AuthBrokerClientOptions["token"];
 	readonly #timeoutMs: number;
 	readonly #maxRetries: number;
 	readonly #fetch: typeof fetch;
@@ -212,25 +277,40 @@ export class AuthBrokerClient {
 	 * answers 404 — older brokers predate this endpoint and the caller should
 	 * fall back to long-polling for the remainder of its lifetime. Any other 404
 	 * (a proxy without a route yet) is an ordinary {@link AuthBrokerError}.
+	 *
+	 * A client whose bearer comes from a source announces {@link AUTH_BROKER_CAPABILITY_BEARER_RETIRED}. When
+	 * the broker sends `retired` and closes the stream, the stream ends without an error, and the caller
+	 * reconnects at once with the source's current bearer.
 	 */
 	async *openSnapshotStream(opts: { signal?: AbortSignal } = {}): AsyncGenerator<SnapshotStreamEvent> {
-		const url = `${this.#baseUrl}/v1/snapshot/stream`;
-		const headers: Record<string, string> = {
-			[AUTH_BROKER_CLIENT_VERSION_HEADER]: VERSION,
-			Accept: "text/event-stream",
-			Authorization: `Bearer ${this.#token}`,
-			[AUTH_BROKER_CAPABILITIES_HEADER]: AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
-		};
 		if (opts.signal?.aborted) {
 			throw new AuthBrokerError("Auth broker request aborted", { cause: opts.signal.reason });
 		}
+		const url = `${this.#baseUrl}/v1/snapshot/stream`;
+		const token = this.#token;
+		const headers: Record<string, string> = {
+			[AUTH_BROKER_CLIENT_VERSION_HEADER]: VERSION,
+			Accept: "text/event-stream",
+			Authorization: `Bearer ${typeof token === "string" ? token : await readBearer(token, opts.signal, opts.signal)}`,
+			[AUTH_BROKER_CAPABILITIES_HEADER]:
+				typeof token === "string"
+					? AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES
+					: `${AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES},${AUTH_BROKER_CAPABILITY_BEARER_RETIRED}`,
+		};
 		// No timeout: this connection is intentionally long-lived. Caller's signal
 		// is the only cancel path.
-		const response = await this.#fetch(url, {
+		const init = {
 			method: "GET",
 			headers: this.#withConnection(headers),
 			signal: opts.signal,
-		});
+			redirect: typeof token === "string" ? undefined : ("error" as const),
+		};
+		const recovery: BearerRecovery | undefined =
+			typeof token === "string" ? undefined : { source: token, used: false };
+		const first = await this.#fetch(url, init);
+		const response = recoversBearer(recovery, first)
+			? await this.#recoverRejectedBearer(url, init, first, recovery, opts.signal)
+			: first;
 		if (!response.ok) this.#dropConnection = true;
 		if (response.status === 404) {
 			// Drain the body so the socket can be reused; tiny payload.
@@ -262,8 +342,18 @@ export class AuthBrokerClient {
 		this.#noteBrokerVersion(response.headers);
 
 		let sawFirstEvent = false;
+		let retired = false;
 		for await (const sse of readSseEvents(response.body, opts.signal)) {
 			if (sse.event === null && sse.data === "") continue; // keepalive comment frames
+			// Only a client that announced the capability gets this event, after its snapshot; the broker closes
+			// the stream after it, so nothing later is read.
+			if (recovery && sse.event === "retired") {
+				if (!sawFirstEvent) {
+					throw new AuthBrokerError("Auth broker stream did not start with snapshot", { body: sse.data });
+				}
+				retired = true;
+				break;
+			}
 			let parsed: unknown;
 			try {
 				parsed = JSON.parse(sse.data);
@@ -288,6 +378,7 @@ export class AuthBrokerClient {
 			}
 			yield event;
 		}
+		if (retired) return;
 		if (!opts.signal?.aborted) {
 			throw new AuthBrokerError(
 				sawFirstEvent
@@ -536,6 +627,45 @@ export class AuthBrokerClient {
 		}
 	}
 
+	/**
+	 * Send `init` once more with the bearer `recovery` reads now, after `response`, a 401 that the broker marked
+	 * ({@link recoversBearer}): it rejected the bearer before any mutation the request asked for ran. The reread and
+	 * the replay each end with `callerSignal`, and also `timeoutMs` after they start when a timeout is given: the
+	 * first attempt may have spent its own, as a snapshot long-poll does when the broker rejects it at the end of its
+	 * wait. A source that fails sets `recovery.failed`, and its error propagates as it is.
+	 */
+	async #recoverRejectedBearer(
+		url: string,
+		init: RequestInit & { headers: Record<string, string> },
+		response: Response,
+		recovery: BearerRecovery,
+		callerSignal: AbortSignal | undefined,
+		timeoutMs?: number,
+	): Promise<Response> {
+		// The rejection is an error answer, so the next request drops its pooled connection, also one sent while the
+		// bearer is read again.
+		this.#dropConnection = true;
+		let bearer: string;
+		try {
+			// The reread ends with the caller, and with a timeout of its own when the request has one.
+			const readSignal = timeoutMs === undefined ? callerSignal : withTimeout(callerSignal, timeoutMs);
+			bearer = await readBearer(recovery.source, readSignal, callerSignal);
+		} catch (error) {
+			recovery.failed = true;
+			void response.body?.cancel().catch(() => {});
+			throw error;
+		}
+		const authorization = `Bearer ${bearer}`;
+		if (authorization === init.headers.Authorization || callerSignal?.aborted) return response;
+		recovery.used = true;
+		// Not awaited: the rejection's body must not hold up the replay or spend its deadline.
+		void response.body?.cancel().catch(() => {});
+		const signal = timeoutMs === undefined ? callerSignal : withTimeout(callerSignal, timeoutMs);
+		// The replay is sent with Connection: close in any case; it takes the flag if no other request took it first.
+		const headers = { ...this.#withConnection(init.headers), Authorization: authorization, Connection: "close" };
+		return this.#fetch(url, { ...init, headers, signal });
+	}
+
 	async #fetchRaw(
 		method: "GET" | "POST" | "DELETE",
 		path: string,
@@ -553,7 +683,8 @@ export class AuthBrokerClient {
 		const url = `${this.#baseUrl}${path}`;
 		const headers: Record<string, string> = { Accept: "application/json", ...opts.headers };
 		if (!opts.relayed) headers[AUTH_BROKER_CLIENT_VERSION_HEADER] = VERSION;
-		if (auth) headers.Authorization = `Bearer ${this.#token}`;
+		const token = this.#token;
+		if (auth && typeof token === "string") headers.Authorization = `Bearer ${token}`;
 		let payload: string | undefined;
 		if (opts.body !== undefined) {
 			payload = JSON.stringify(opts.body);
@@ -566,17 +697,35 @@ export class AuthBrokerClient {
 			throw new AuthBrokerError("Auth broker request aborted", { cause: opts.signal.reason });
 		}
 
+		const recovery: BearerRecovery | undefined =
+			auth && typeof token !== "string" ? { source: token, used: false } : undefined;
+		// In rotating mode do not retry a mutation whose transport failed after an unknown outcome.
+		const maxRetries = recovery && method !== "GET" ? 0 : this.#maxRetries;
+		const timeoutMs = opts.timeoutMs ?? this.#timeoutMs;
+
 		let lastError: unknown;
-		for (let attempt = 0; attempt <= this.#maxRetries; attempt += 1) {
-			const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? this.#timeoutMs);
-			const signal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
+		for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+			// The bearer read has a timeout of its own: a slow read must not spend the transport's, which a
+			// long-poll needs whole to receive the broker's answer at the end of its wait.
+			if (recovery) {
+				const bearer = await readBearer(recovery.source, withTimeout(opts.signal, timeoutMs), opts.signal);
+				headers.Authorization = `Bearer ${bearer}`;
+			}
+			// Each attempt, and the replay after a marked bearer rejection, gets its own timeout from when it is sent.
+			const signal = withTimeout(opts.signal, timeoutMs);
 			try {
-				const response = await this.#fetch(url, {
+				const init = {
 					method,
 					headers: this.#withConnection(headers),
 					body: payload,
 					signal,
-				});
+					// A client that reads its bearer from a source follows no redirect, even on a request without a bearer.
+					redirect: typeof token === "string" ? undefined : ("error" as const),
+				};
+				const first = await this.#fetch(url, init);
+				const response = recoversBearer(recovery, first)
+					? await this.#recoverRejectedBearer(url, init, first, recovery, opts.signal, timeoutMs)
+					: first;
 				this.#noteBrokerVersion(response.headers);
 				if (!response.ok && response.status !== 304) {
 					this.#dropConnection = true;
@@ -597,6 +746,8 @@ export class AuthBrokerClient {
 				return response;
 			} catch (error) {
 				lastError = error;
+				// The bearer source failed while recovering a rejection: report it as it is, without a retry.
+				if (recovery?.failed) throw error;
 				// Caller-driven abort wins over retry — the caller said stop.
 				if (opts.signal?.aborted) {
 					if (error instanceof AuthBrokerError && error.status !== undefined) throw error;
@@ -606,10 +757,10 @@ export class AuthBrokerClient {
 					// HTTP errors (4xx/5xx) don't retry — caller knows what to do.
 					throw error;
 				}
-				if (attempt >= this.#maxRetries) break;
+				if (attempt >= maxRetries) break;
 			}
 		}
-		throw new AuthBrokerError(`Auth broker request failed after ${this.#maxRetries + 1} attempt(s)`, {
+		throw new AuthBrokerError(`Auth broker request failed after ${maxRetries + 1} attempt(s)`, {
 			cause: lastError,
 		});
 	}

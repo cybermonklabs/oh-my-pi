@@ -70,10 +70,11 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 				OMP_AUTH_BROKER_TOKEN_FILE: credentialFile,
 			},
 			async () => {
-				await expect(resolveAuthBrokerConfig({ agentDir })).resolves.toEqual(credential);
-				await expect(resolveAuthBrokerConfig({ agentDir: path.join(agentDir, "other") })).resolves.toEqual(
-					credential,
-				);
+				expect(await resolveAuthBrokerConfig({ agentDir })).toEqual({ ...credential, credentialFile });
+				await expect(resolveAuthBrokerConfig({ agentDir: path.join(agentDir, "other") })).resolves.toEqual({
+					...credential,
+					credentialFile,
+				});
 			},
 		);
 	});
@@ -142,7 +143,7 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 		Object.defineProperty(constants, "O_NOFOLLOW", { value: undefined });
 		try {
 			await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: original }, async () => {
-				await expect(resolveAuthBrokerConfig({ agentDir })).resolves.toEqual(credential);
+				expect(await resolveAuthBrokerConfig({ agentDir })).toEqual({ ...credential, credentialFile: original });
 			});
 			await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: link }, async () => {
 				await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("OMP_AUTH_BROKER_TOKEN_FILE");
@@ -196,7 +197,7 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 		using _broker = allowAuthBrokerForTests(credential.url);
 		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
 			await fs.writeFile(file, JSON.stringify(credential), { mode: 0o600 });
-			expect(await resolveAuthBrokerConfig({ agentDir })).toEqual(credential);
+			expect(await resolveAuthBrokerConfig({ agentDir })).toEqual({ ...credential, credentialFile: file });
 
 			// Discovery must not accept a file that outbound maskers would skip for size.
 			await fs.writeFile(file, JSON.stringify({ ...credential, padding: "x".repeat(1024 * 1024) }));
@@ -220,7 +221,7 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 		await fs.writeFile(file, JSON.stringify(credential), { mode: 0o600 });
 		const owner = (await fs.stat(file)).uid;
 		await withEnv({ OMP_AUTH_BROKER_TOKEN_FILE: file }, async () => {
-			expect(await resolveAuthBrokerConfig({ agentDir })).toEqual(credential);
+			expect(await resolveAuthBrokerConfig({ agentDir })).toEqual({ ...credential, credentialFile: file });
 			const getuid = vi.spyOn(process, "getuid").mockReturnValue(owner + 1);
 			try {
 				await expect(resolveAuthBrokerConfig({ agentDir })).rejects.toThrow("owned by the client user");

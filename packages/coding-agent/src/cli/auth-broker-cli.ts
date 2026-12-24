@@ -32,9 +32,9 @@ import {
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
 import {
-	AuthBrokerClient,
 	type AuthBrokerClientConfig,
 	AuthBrokerCredentialFileError,
+	createAuthBrokerClient,
 	DEFAULT_AUTH_BROKER_BIND,
 	openLocalAuthCredentialStore,
 	startAuthBroker,
@@ -66,6 +66,7 @@ export interface AuthBrokerCommandArgs {
 	flags: {
 		json?: boolean;
 		bind?: string;
+		bearerDigestsFile?: string;
 		trustProxyHeaders?: boolean;
 		regenerate?: boolean;
 		via?: string;
@@ -154,7 +155,7 @@ async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	postmortem.exitCleanlyOnStopSignals();
 
 	const bind = flags.bind ?? DEFAULT_AUTH_BROKER_BIND;
-	const token = await ensureToken();
+	const bearerTokens = flags.bearerDigestsFile === undefined ? [await ensureToken()] : [];
 	applyUnpausedProviders(await resolveEffectiveSettings());
 	const store = await openLocalAuthCredentialStore();
 	const storage = createBrokerAuthStorage(store);
@@ -162,12 +163,15 @@ async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const handle = startAuthBroker({
 		storage,
 		bind,
-		bearerTokens: [token],
+		bearerTokens,
+		bearerDigestsFile: flags.bearerDigestsFile,
 		trustProxyHeaders: flags.trustProxyHeaders,
 		version: VERSION,
 	});
 	logger.info("auth-broker listening", { url: handle.url });
-	logger.info("auth-broker bearer token loaded", { path: getTokenFilePath(), mode: "0600" });
+	if (flags.bearerDigestsFile === undefined) {
+		logger.info("auth-broker bearer token loaded", { path: getTokenFilePath(), mode: "0600" });
+	}
 
 	// Stopping returns from `serve` and leaves the exit to the process signal handler, which first
 	// waits for a refresh still saving a token the provider already rotated. Exiting here would
@@ -509,7 +513,7 @@ async function runImport(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 
 	const brokerConfig = await resolveAuthBrokerConfig();
 	if (brokerConfig) {
-		const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
+		const client = createAuthBrokerClient(brokerConfig);
 		for (const entry of entries) {
 			try {
 				await client.uploadCredential(entry.provider, entry.credential);
@@ -598,7 +602,7 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 		);
 	}
 
-	const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
+	const client = createAuthBrokerClient(brokerConfig);
 	const snapshotResult = await client.fetchSnapshot();
 	if (snapshotResult.status !== 200) throw new Error("Auth broker returned no snapshot");
 	const existing = snapshotResult.snapshot.credentials;
@@ -765,7 +769,7 @@ async function runStatus(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 		else process.stdout.write(`${chalk.yellow(message)}\n`);
 		return;
 	}
-	const client = new AuthBrokerClient({ url: cfg.url, token: cfg.token });
+	const client = createAuthBrokerClient(cfg);
 	try {
 		const health = await client.healthz();
 		if (flags.json) {

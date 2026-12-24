@@ -50,12 +50,21 @@ import { DEFAULT_SNAPSHOT_CACHE_TTL_MS, type SnapshotResponse } from "./types";
 export interface AuthBrokerClientConfig {
 	url: string;
 	token: string;
+	/** Absolute private file to reopen when this client authorizes a request. */
+	credentialFile?: string;
 }
 
 /** Keep malformed credential diagnostics safe to print before masking starts. */
 export class AuthBrokerCredentialFileError extends AIError.ConfigurationError {
 	constructor(reason: string) {
 		super(`${AUTH_BROKER_TOKEN_FILE_ENV} ${reason}.`);
+	}
+}
+
+/** The path named one file at its link check and another at its open: a replacement landed between them. */
+class AuthBrokerCredentialFileReplacedError extends AuthBrokerCredentialFileError {
+	constructor() {
+		super("must name a regular file");
 	}
 }
 
@@ -204,6 +213,19 @@ async function readTokenFile(): Promise<string | null> {
 }
 
 async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientConfig> {
+	// Without O_NOFOLLOW the path is checked with lstat before it is opened, and an atomic replacement,
+	// which is how the credential rotates, can land between the two. Read it again; a path that keeps
+	// changing fails as before.
+	for (let attempt = 1; ; attempt += 1) {
+		try {
+			return await readBrokerCredentialFileOnce(file);
+		} catch (error) {
+			if (!(error instanceof AuthBrokerCredentialFileReplacedError) || attempt >= 3) throw error;
+		}
+	}
+}
+
+async function readBrokerCredentialFileOnce(file: string): Promise<AuthBrokerClientConfig> {
 	if (!path.isAbsolute(file)) {
 		throw new AuthBrokerCredentialFileError("must be an absolute path");
 	}
@@ -215,8 +237,9 @@ async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientC
 		try {
 			const stat = await handle.stat({ bigint: true });
 			const uid = process.getuid?.();
-			if (!stat.isFile() || (before && (before.dev !== stat.dev || before.ino !== stat.ino))) {
-				throw new AuthBrokerCredentialFileError("must name a regular file");
+			if (!stat.isFile()) throw new AuthBrokerCredentialFileError("must name a regular file");
+			if (before && (before.dev !== stat.dev || before.ino !== stat.ino)) {
+				throw new AuthBrokerCredentialFileReplacedError();
 			}
 			if (uid !== undefined && stat.uid !== BigInt(uid)) {
 				throw new AuthBrokerCredentialFileError("must be owned by the client user");
@@ -273,7 +296,7 @@ async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientC
 					"must contain a valid HTTP(S) URL without embedded credentials, a query or fragment",
 				);
 			}
-			return { url: target.href.replace(/\/+$/, ""), token };
+			return { url: target.href.replace(/\/+$/, ""), token, credentialFile: file };
 		} finally {
 			await handle.close();
 		}
@@ -284,6 +307,28 @@ async function readBrokerCredentialFile(file: string): Promise<AuthBrokerClientC
 		if (code === "ELOOP") throw new AuthBrokerCredentialFileError("must not name a symbolic link");
 		throw new AuthBrokerCredentialFileError("could not be read");
 	}
+}
+
+/**
+ * Attach a client to this broker URL for its entire lifetime, while allowing its bearer to rotate.
+ * A file-backed client reads its credential file before each authenticated request.
+ */
+export function createAuthBrokerClient(config: AuthBrokerClientConfig): AuthBrokerClient {
+	const { url, token, credentialFile } = config;
+	if (credentialFile === undefined) return new AuthBrokerClient({ url, token });
+	// Compared, and sent to, as the file's URL is: parsed, with trailing slashes trimmed.
+	const pinnedUrl = URL.canParse(url) ? new URL(url).href.replace(/\/+$/, "") : url;
+	return new AuthBrokerClient({
+		url: pinnedUrl,
+		token: async () => {
+			const current = await readBrokerCredentialFile(credentialFile);
+			if (current.url !== pinnedUrl) {
+				throw new AuthBrokerCredentialFileError("changed its broker URL; restart to use the new broker");
+			}
+			observeAuthBrokerFileBearer(credentialFile, current.token);
+			return current.token;
+		},
+	});
 }
 
 type ReadAuthSettings = () => Promise<PersistedAuthSettings>;
@@ -757,9 +802,11 @@ async function openCredentialStore(
 	const brokerConfig = options.brokerConfig;
 	if (brokerConfig) {
 		const accountPool = options.accountPool ?? (await loadAuthBrokerAccountPool());
-		const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
+		const client = createAuthBrokerClient(brokerConfig);
 		const cachePath = options.cachePath ?? getAuthBrokerSnapshotCachePath();
-		const ttlMs = resolveSnapshotTtlMs();
+		// A file-backed client can already be using a different bearer than its
+		// startup value. Never persist fresh provider credentials under that old binding.
+		const ttlMs = brokerConfig.credentialFile === undefined ? resolveSnapshotTtlMs() : 0;
 		// Coalesced fire-and-forget: the first snapshot lands immediately (so a
 		// fresh boot seeds the cache), bursts collapse into one trailing write,
 		// and anything pending is flushed on shutdown.
