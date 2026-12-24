@@ -1,5 +1,5 @@
 // Always null on disk. Standalone binary builds replace this module in memory
-// with the target's manifest and the zstd frame of its one addon (scripts/embed-native.ts).
+// with the target's manifest and the zstd frames of its addons (scripts/embed-native.ts).
 
 /**
  * @typedef {Object} EmbeddedAddonFile
@@ -13,7 +13,8 @@
  * @typedef {Object} EmbeddedAddon
  * @property {string} platformTag
  * @property {string} version
- * @property {EmbeddedAddonFile} file The one addon this binary embeds.
+ * @property {EmbeddedAddonFile} file The x86-64-v2 or only addon, loaded unless `modern` is chosen.
+ * @property {EmbeddedAddonFile} [modern] The x86-64-v3 addon a linux-x64 release also embeds.
  */
 
 /** @type {EmbeddedAddon|null} */

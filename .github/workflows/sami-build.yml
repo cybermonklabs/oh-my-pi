@@ -292,12 +292,14 @@ jobs:
     if: ${{ !cancelled() && github.ref != 'refs/heads/sami' && needs.version.result == 'success' && needs.bazel_lock.outputs.lock != 'regenerated' }}
     cache-mode: write
     # Each leg sets the id of its own mise-* artifact, which the attest job
-    # downloads by id. The other leg's output is empty, and an empty output
-    # is not set and does not clear the first leg's value (GitHub's workflow
-    # syntax, "Using Job Outputs in a Matrix Job").
+    # downloads by id; the linux-x64 leg also sets the id of its
+    # natives-linux-x64 artifact. The other leg's outputs are empty, and an
+    # empty output is not set and does not clear the value its own leg set
+    # (GitHub's workflow syntax, "Using Job Outputs in a Matrix Job").
     outputs:
       mise-linux-x64-artifact-id: ${{ matrix.target == 'linux-x64' && steps.upload-mise.outputs.artifact-id || '' }}
       mise-darwin-arm64-artifact-id: ${{ matrix.target == 'darwin-arm64' && steps.upload-mise.outputs.artifact-id || '' }}
+      natives-linux-x64-artifact-id: ${{ matrix.target == 'linux-x64' && steps.upload-natives.outputs.artifact-id || '' }}
     env:
       # The release build cache. The restore and save steps must name the
       # same paths. The bounds keep one entry per target small next to
@@ -327,7 +329,11 @@ jobs:
         include:
           - runner: ubuntu-22.04
             target: linux-x64
-            native_targets: linux-x64
+            # Two addons: pi_natives.linux-x64.node (x86-64-v2) and
+            # pi_natives.linux-x64-modern.node (x86-64-v3), which the binary
+            # loads where /proc/cpuinfo lists avx2. The binary embeds both, a
+            # step below starts each one, and attest attests both files.
+            native_targets: linux-x64 linux-x64-modern
           # GitHub retired the macOS 14 image on 2026-11-02, and refuses
           # macos-14 since. macos-15 is the host upstream's CI builds
           # darwin-arm64 on; a newer host can raise the binary's minimum macOS.
@@ -425,6 +431,36 @@ jobs:
           out="$(HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/data" "$bin" --smoke-test)"
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -qxF 'smoke-test: ok'
+      # The linux-x64 binary embeds both addons and picks one at its start:
+      # the modern addon where /proc/cpuinfo lists avx2, else the x86-64-v2
+      # one. Each variant starts here with a fresh natives directory, and must
+      # extract the very addon the native build made, under the directory its
+      # sha256 names. A modern start extracts the modern addon alone, since
+      # the x86-64-v2 one is extracted only after the modern one fails to
+      # load. attest attests the same two files, so a binary that dropped
+      # either addon, or embedded other bytes, is not released.
+      - name: Check the binary's two embedded addons
+        if: matrix.target == 'linux-x64'
+        run: |
+          fail() { echo "::error title=Embedded addons::$1"; exit 1; }
+          grep -qw avx2 /proc/cpuinfo || fail "this runner's CPU lists no avx2, so the modern addon cannot start here"
+          bin="./packages/coding-agent/binaries/omp-linux-x64"
+          for variant in modern baseline; do
+            if [ "$variant" = modern ]; then addon=pi_natives.linux-x64-modern.node; else addon=pi_natives.linux-x64.node; fi
+            sha="$(sha256sum "packages/natives/native/$addon" | cut -d' ' -f1)"
+            runtime_dir="$(mktemp -d)"
+            out="$(HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/data" PI_NATIVES_DIR="$runtime_dir/natives" PI_NATIVE_VARIANT="$variant" "$bin" --smoke-test)"
+            printf '%s\n' "$out"
+            printf '%s\n' "$out" | grep -qxF 'smoke-test: ok' || fail "the $variant start printed no 'smoke-test: ok'"
+            extracted="$(cd "$runtime_dir/natives" && find . -name '*.node' -printf '%P\n' | LC_ALL=C sort | tr '\n' ' ')"
+            echo "PI_NATIVE_VARIANT=$variant extracted: $extracted"
+            # A healthy start extracts one file: every thread and child the smoke test starts should take
+            # the start's variant. A second one means the modern addon failed to load and the start fell
+            # back, or some thread or child of the start took the other variant.
+            [ "$(find "$runtime_dir/natives" -name '*.node' | wc -l)" = 1 ] &&
+              [ -n "$(find "$runtime_dir/natives" -path "*/embedded-$sha/$addon" -type f)" ] ||
+              fail "the $variant start extracted [$extracted], not $addon with sha256 $sha alone"
+          done
       - name: Package mise asset
         env:
           TAG: ${{ needs.version.outputs.tag }}
@@ -451,6 +487,20 @@ jobs:
           path: |
             release/*.tar.gz
             release/*.tar.gz.sha256
+          if-no-files-found: error
+      # The two linux-x64 addons, which attest attests by this artifact's id,
+      # one step each: a run without the modern addon fails there and
+      # publishes nothing. publish downloads only mise-* and release-notes,
+      # so these files are no release asset.
+      - name: Upload the linux-x64 addons
+        id: upload-natives
+        if: matrix.target == 'linux-x64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: natives-linux-x64
+          path: |
+            packages/natives/native/pi_natives.linux-x64.node
+            packages/natives/native/pi_natives.linux-x64-modern.node
           if-no-files-found: error
       # Only a push to release-candidate saves the cache; a dispatch or any other
       # event only restores. cache-mode takes no expression, so this condition
@@ -531,16 +581,18 @@ jobs:
   attest:
     # The only job that can sign: no other job, and not the workflow, holds
     # id-token: write. It attests the archives and their sidecars that both
-    # legs of release_binary uploaded, and the release notes carry uploaded,
-    # once all three succeeded, and runs no repository code: no checkout and
-    # no run step, only actions/download-artifact and
-    # actions/attest-build-provenance, pinned by commit. It downloads the
-    # three artifacts by the ids their upload steps gave: a job of this run
-    # can delete an artifact and upload another under its name, but not
-    # under its id, so what it attests is what carry and release_binary
-    # uploaded. Each file has its own attest step, so a missing file fails
-    # this job and the candidate run is red before sami moves. Harness cases
-    # W39 to W67
+    # legs of release_binary uploaded, the two linux-x64 addons (x86-64-v2 and
+    # x86-64-v3) that the linux-x64 leg built and its binary embeds, and the
+    # release notes carry uploaded, once all three succeeded, and runs no
+    # repository code: no checkout and no run step, only
+    # actions/download-artifact and actions/attest-build-provenance, pinned by
+    # commit. It downloads the four artifacts by the ids their upload steps
+    # gave: a job of this run can delete an artifact and upload another under
+    # its name, but not under its id, so what it attests is what carry and
+    # release_binary uploaded. Each file has its own attest step, so a missing
+    # file fails this job and the candidate run is red before sami moves: a
+    # release cannot drop the modern addon without this job failing. Harness
+    # cases W39 to W67 and W89 to W91
     # (.github/sami/tests/run.sh) keep it so. It runs only on a push to
     # release-candidate, so the public transparency log gets no trial entries.
     # This if: does not keep a dispatch run's files out of a release: GitHub
@@ -567,12 +619,12 @@ jobs:
       - name: Download the archives and the release notes
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          artifact-ids: ${{ needs.carry.outputs.notes-artifact-id }},${{ needs.release_binary.outputs.mise-linux-x64-artifact-id }},${{ needs.release_binary.outputs.mise-darwin-arm64-artifact-id }}
+          artifact-ids: ${{ needs.carry.outputs.notes-artifact-id }},${{ needs.release_binary.outputs.mise-linux-x64-artifact-id }},${{ needs.release_binary.outputs.mise-darwin-arm64-artifact-id }},${{ needs.release_binary.outputs.natives-linux-x64-artifact-id }}
           path: ${{ runner.temp }}/attest
       # One step per file: a subject-path that matches no file fails its
       # step ("Could not find subject at path", actions/attest's
       # src/subject.ts at 508db95d, which this action runs), so a missing
-      # archive, sidecar or notes file fails the job.
+      # archive, sidecar, addon or notes file fails the job.
       - name: Attest the linux-x64 archive
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -589,6 +641,14 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/attest/mise-darwin-arm64/*.tar.gz.sha256
+      - name: Attest the linux-x64 addon
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/attest/natives-linux-x64/pi_natives.linux-x64.node
+      - name: Attest the linux-x64 modern addon
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/attest/natives-linux-x64/pi_natives.linux-x64-modern.node
       - name: Attest the release notes
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

@@ -74,6 +74,7 @@
 
 ### Changed
 
+- The linux-x64 `omp` binary embeds an x86-64-v3 (AVX2) native addon beside the x86-64-v2 one and loads it on CPUs that list `avx2`, falling back to the x86-64-v2 addon if it fails to load; `PI_NATIVE_VARIANT=baseline` forces the x86-64-v2 addon. The archive grows by about the second addon's compressed size.
 - A subagent parked while its worker still runs another no longer keeps a reviver closure on the main thread and on the worker: main keeps its adoption as plain data, and the worker keeps its revive state in one table, so it still revives warm on a follow-up.
 - A skill rediscovery that finds the same skills keeps the list subagents share, rather than leaving each later spawn and parked child with another copy.
 - Resuming or switching to a session whose provider was removed now walks that model's exact `retry.fallbackChains` key to the same model under its new provider, or refuses with `--model` and migration-key remedies instead of silently using the default model

@@ -10,6 +10,8 @@ interface BinaryTarget {
 	arch: string;
 	target: Bun.Build.CompileTarget;
 	outfile: string;
+	/** Also embed the x86-64-v3 addon, `pi_natives.<id>-modern.node`; the build fails without it. */
+	modern?: boolean;
 }
 
 const repoRoot = path.join(import.meta.dir, "..");
@@ -38,6 +40,7 @@ const targets: BinaryTarget[] = [
 		arch: "x64",
 		target: "bun-linux-x64-baseline",
 		outfile: "packages/coding-agent/binaries/omp-linux-x64",
+		modern: true,
 	},
 	{
 		id: "linux-arm64",

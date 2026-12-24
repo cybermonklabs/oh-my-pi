@@ -57,9 +57,9 @@ Current root capabilities include:
 - `win32-x64`
 - `win32-arm64`
 
-Every platform ships one addon named `pi_natives.<platform>-<arch>.node`. x64 addons are built for the x86-64-v2 floor; hot paths pick AVX2 and newer extensions at runtime through CPU-feature detection inside the Rust code.
+Every platform ships one addon named `pi_natives.<platform>-<arch>.node`. x64 addons are built for the x86-64-v2 floor; hot paths pick AVX2 and newer extensions at runtime through CPU-feature detection inside the Rust code. The linux-x64 release binary alone also embeds `pi_natives.linux-x64-modern.node`, built for x86-64-v3, and loads it where `/proc/cpuinfo` lists `avx2` ([CPU variant of the linux-x64 binary](natives-addon-loader-runtime.md#cpu-variant-of-the-linux-x64-binary)).
 
-The loader probes only `pi_natives.<platform>-<arch>.node`.
+Workspace loads, package installs and Windows staging probe only `pi_natives.<platform>-<arch>.node`.
 
 The published core package contains loader JS, declarations, and metadata but no `.node` files. Release publishing generates `@oh-my-pi/pi-natives-<platform>-<arch>` optional-dependency leaf packages and injects them at the same version into the core manifest. `LEAF_TARGETS` in `gen-npm-packages.ts` is the authoritative publish target list. Each leaf's `package.json` records its addons (`nativeAddons`): each one's size and SHA-256 and the set's digest, computed when the leaf is generated.
 
@@ -69,7 +69,7 @@ For a normal installed package, the platform leaf is probed before the core pack
 
 Compiled mode is detected by a populated embedded manifest, `PI_COMPILED`, or a Bun embedded marker in `import.meta.url`. It probes the versioned cache and legacy user-data directory before package/executable locations. `getNativesDir()` (`@oh-my-pi/pi-natives/natives-dir`, shared with pi-utils) names the natives directory; [The natives directory](natives-addon-loader-runtime.md#the-natives-directory) has the rule.
 
-A populated manifest references one `<addon>.node.zst` frame and its build-time SHA-256. Extraction accepts only a basename filename, verifies decompressed size and SHA-256, and durably publishes into `<getNativesDir()>/<version>/embedded-<sha256>/`. Same-size builds of one release therefore never share an extracted file. Windows `node_modules` installs instead stage the leaf's addon into `<version>-<first 12 hex digits of its build-time digest>`, with the same checks and durable writes, leaving the package-manager copy unlocked. A leaf without valid addon records loads in place.
+A populated manifest references one `<addon>.node.zst` frame and its build-time SHA-256, and in the linux-x64 release a second, `modern`, for the x86-64-v3 addon. Extraction accepts only a basename filename, verifies decompressed size and SHA-256, and durably publishes into `<getNativesDir()>/<version>/embedded-<sha256>/`. Same-size builds of one release therefore never share an extracted file. Windows `node_modules` installs instead stage the leaf's addon into `<version>-<first 12 hex digits of its build-time digest>`, with the same checks and durable writes, leaving the package-manager copy unlocked. A leaf without valid addon records loads in place.
 
 After a successful load, the main thread best-effort removes caches idle for a day, regardless of version, while preserving its own directory, recent or in-use copies, grammars, prerelease/non-cache names and ordinary files. Cleanup claims directories by rename and rechecks activity and kernel holders before deletion. A start whose own candidate disappears during a claim restores and retries it once. Complete cached addons also load when their cache is read-only.
 
@@ -104,8 +104,8 @@ For the supporting-crate map, see [`native-crates.md`](./native-crates.md). For 
 ## Runtime flow
 
 1. A consumer imports the eager root or a lazy subpath.
-2. `loadNative()` computes mode, platform, the single addon filename, and ordered candidates.
-3. Embedded extraction or Windows staging may prepend a cache candidate.
+2. `loadNative()` computes mode, platform, the single addon filename, the CPU variant of a binary that embeds a modern addon, and ordered candidates.
+3. Embedded extraction or Windows staging may prepend a cache candidate; a modern addon's x86-64-v2 fallback follows it, and is extracted only if the modern addon fails to load.
 4. Candidates are required in order and install/compiled loads are release-stamp-validated.
 5. The optional post-load runtime hook runs, then cache directories unused for a day are cleaned up best-effort.
 6. The root binds generated named exports; lazy subpaths invoke selected bindings through wrappers.
