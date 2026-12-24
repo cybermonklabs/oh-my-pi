@@ -8,6 +8,7 @@ import { JsRuntime, type RuntimeHooks } from "@oh-my-pi/pi-coding-agent/eval/js/
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { createBrowserPreludeDefinition } from "@oh-my-pi/pi-coding-agent/tools/browser/prelude-definition";
 import { EvalTool, getEvalToolDescription } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { getEvalDocTopics } from "@oh-my-pi/pi-coding-agent/tools/eval-doc-topics";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
@@ -61,6 +62,32 @@ function fixturePrelude(documentation: string, fields: Partial<EvalPreludeDefini
 		},
 		...fields,
 	};
+}
+
+/** A prelude whose `documentation` and `firstCallDocumentation` getters count their reads, like the browser's. */
+function countingPrelude(fields: Partial<EvalPreludeDefinition>) {
+	const reads = { documentation: 0, firstCallDocumentation: 0 };
+	const prelude: EvalPreludeDefinition = {
+		...fixturePrelude("COUNTED DOCUMENTATION", fields),
+		get documentation() {
+			reads.documentation++;
+			return "Fixture summary line.\n\nCOUNTED DOCUMENTATION";
+		},
+		get firstCallDocumentation() {
+			reads.firstCallDocumentation++;
+			return "FIRST CALL GUIDE";
+		},
+	};
+	return { prelude, reads };
+}
+
+/** A session that lists the browser prelude and can send its first-call guide. */
+function browserSession(act: "auto" | "on" | "off", modelRegistry?: ToolSession["modelRegistry"]) {
+	const session = makeSession({ settings: { "act.enabled": act }, preludes: () => [browser] });
+	session.modelRegistry = modelRegistry;
+	session.noteEvalPreludeCall = () => {};
+	const browser = createBrowserPreludeDefinition(session, { invoke: async () => ({ content: [] }) });
+	return { session, browser };
 }
 
 describe("eval tool description", () => {
@@ -207,6 +234,86 @@ describe("eval tool description", () => {
 		expect(new EvalTool(session).description).not.toContain("No `read` needed");
 		session.noteEvalPreludeCall = () => {};
 		expect(new EvalTool(session).description).toContain("No `read` needed");
+	});
+
+	it("lists a prelude without reading its documentation or first-call guide", () => {
+		const { prelude, reads } = countingPrelude({ summary: "Fixture summary line.", hasFirstCallGuide: true });
+		const session = makeSession({ preludes: () => [prelude] });
+		session.noteEvalPreludeCall = () => {};
+		const tool = new EvalTool(session);
+		const texts = Array.from({ length: 5 }, () => tool.description);
+		expect(reads).toEqual({ documentation: 0, firstCallDocumentation: 0 });
+		expect(new Set(texts).size).toBe(1);
+		expect(texts[0]).toContain("No `read` needed");
+		// A guide flag lists the prelude exactly as a nonblank guide does.
+		const plain = fixturePrelude("COUNTED DOCUMENTATION", {
+			summary: "Fixture summary line.",
+			firstCallDocumentation: "FIRST CALL GUIDE",
+		});
+		const plainSession = makeSession({ preludes: () => [plain] });
+		plainSession.noteEvalPreludeCall = () => {};
+		expect(new EvalTool(plainSession).description).toBe(texts[0]);
+	});
+
+	// Each act gate resolves the judge role over the full catalog; a request reads the description 4 times.
+	it("lists the browser prelude without running its act gate, as its rendered documentation would", () => {
+		let getAvailableCalls = 0;
+		const registry = {
+			getAvailable: () => {
+				getAvailableCalls++;
+				return [];
+			},
+		} as unknown as ToolSession["modelRegistry"];
+		const tool = new EvalTool(browserSession("auto", registry).session);
+		const texts = Array.from({ length: 5 }, () => tool.description);
+		expect(getAvailableCalls).toBe(0);
+		expect(new Set(texts).size).toBe(1);
+
+		const on = browserSession("on");
+		const off = browserSession("off");
+		expect(on.browser.documentation).not.toBe(off.browser.documentation);
+		expect(new EvalTool(on.session).description).toBe(texts[0]);
+		expect(new EvalTool(off.session).description).toBe(texts[0]);
+
+		// A definition without a summary or a guide flag is listed from its rendered documentation.
+		const rendered = fixturePrelude("", {
+			name: "browser",
+			documentation: off.browser.documentation,
+			firstCallDocumentation: off.browser.firstCallDocumentation,
+		});
+		const renderedSession = makeSession({ settings: { "act.enabled": "off" }, preludes: () => [rendered] });
+		renderedSession.noteEvalPreludeCall = () => {};
+		expect(new EvalTool(renderedSession).description).toBe(texts[0]);
+	});
+
+	it("renders the listing again when a summary, a guide, an inline doc or the prelude set changes", () => {
+		const linked = fixturePrelude("LINKED DOCUMENTATION", { summary: "First summary." });
+		const derived = fixturePrelude("DERIVED DOCUMENTATION", { name: "derived" });
+		const inline = fixturePrelude("FIRST INLINE DOC", { name: "inline", inlineDocumentation: true });
+		const preludes = [linked, derived, inline];
+		const session = makeSession({ preludes: () => preludes });
+		session.noteEvalPreludeCall = () => {};
+		const tool = new EvalTool(session);
+		expect(tool.description).toContain("`fixture`: First summary.");
+		expect(tool.description).toContain("FIRST INLINE DOC");
+		expect(tool.description).not.toContain("No `read` needed");
+
+		linked.summary = "Second summary.";
+		expect(tool.description).toContain("`fixture`: Second summary.");
+		expect(tool.description).not.toContain("First summary.");
+		derived.documentation = "Derived first line.\n\nDERIVED DOCUMENTATION";
+		expect(tool.description).toContain("`derived`: Derived first line.");
+		linked.firstCallDocumentation = "FIRST CALL GUIDE";
+		expect(tool.description).toContain("No `read` needed");
+		inline.documentation = "Fixture summary line.\n\nSECOND INLINE DOC";
+		expect(tool.description).toContain("SECOND INLINE DOC");
+		expect(tool.description).not.toContain("FIRST INLINE DOC");
+
+		const changed = tool.description;
+		preludes.push(fixturePrelude("ADDED DOCUMENTATION", { name: "added" }));
+		expect(tool.description).toContain("help://eval/added");
+		preludes.pop();
+		expect(tool.description).toBe(changed);
 	});
 });
 

@@ -12,7 +12,12 @@ import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../eval/bridge-timeout";
 import { IdleTimeout } from "../eval/idle-timeout";
-import { evalPreludeSummary, getEnabledEvalPreludes, noteEvalPreludesNamed } from "../eval/preludes";
+import {
+	evalPreludeSummary,
+	getEnabledEvalPreludes,
+	hasEvalPreludeGuide,
+	noteEvalPreludesNamed,
+} from "../eval/preludes";
 import { type PreparedEvalSource, prepareEvalSource } from "../eval/input";
 import type { BackendProbeOptions } from "../eval/probe";
 import { defaultEvalSessionId } from "../eval/session-id";
@@ -133,7 +138,12 @@ export function getEvalToolDescription(options: EvalToolDescriptionOptions = {})
 	const preludes: { name: string; summary: string }[] = [];
 	const firstCallPreludes: { name: string; summary: string }[] = [];
 	const inlinePreludes: { name: string; documentation: string }[] = [];
-	for (const prelude of options.preludes ?? []) {
+	// An inline listing needs both each summary and its full topic. Read live documentation
+	// (e.g. computer's act helpers) once, not separately for the two render paths.
+	const definitions: EvalToolDescriptionOptions["preludes"] = options.inlineTopics
+		? options.preludes?.map(({ name, documentation, summary }) => ({ name, documentation, summary }))
+		: options.preludes;
+	for (const prelude of definitions ?? []) {
 		if (prelude.inlineDocumentation && !options.inlineTopics) {
 			const documentation = prelude.documentation.trim();
 			if (documentation) inlinePreludes.push({ name: prelude.name, documentation });
@@ -142,20 +152,39 @@ export function getEvalToolDescription(options: EvalToolDescriptionOptions = {})
 		const summary = evalPreludeSummary(prelude);
 		if (summary === undefined) continue;
 		// Without `read` every topic is inlined in full, so a first-call guide changes nothing there.
-		const firstCall = prelude.firstCallDocumentation?.trim() && options.firstCallGuides && !options.inlineTopics;
+		const firstCall = options.firstCallGuides && !options.inlineTopics && hasEvalPreludeGuide(prelude);
 		(firstCall ? firstCallPreludes : preludes).push({ name: prelude.name, summary });
 	}
-	const inlineTopics = options.inlineTopics ? Object.values(getEvalDocTopics(options)) : [];
+	const inlineTopics = options.inlineTopics ? getEvalDocTopics({ ...options, preludes: definitions }) : undefined;
 	const description = prompt.doc(evalDescription, {
 		...evalTemplateContext(options),
 		preludes,
 		firstCallPreludes: firstCallPreludes.length > 0 ? firstCallPreludes : undefined,
 		toolNames: options.toolNames,
 		inlinePreludes,
-		inlineTopics: inlineTopics.length > 0,
+		inlineTopics: inlineTopics !== undefined,
 	});
-	for (const topic of inlineTopics) description.block("inlineTopics").append(topic);
+	for (const name in inlineTopics) description.block("inlineTopics").append(inlineTopics[name]);
 	return description.render();
+}
+
+type DescribedPrelude = NonNullable<EvalToolDescriptionOptions["preludes"]>[number];
+
+/**
+ * The fields of `prelude` that {@link getEvalToolDescription} reads under `options`, as plain values it renders the
+ * same text from. A definition can compute `documentation` and `firstCallDocumentation` in getters (the browser's run
+ * the act gate), and comparing the definition whole on each description read would run them all.
+ */
+function listedPrelude(prelude: DescribedPrelude, options: EvalToolDescriptionOptions): DescribedPrelude {
+	const { name } = prelude;
+	if (options.inlineTopics) return { name, documentation: prelude.documentation, summary: prelude.summary };
+	if (prelude.inlineDocumentation) return { name, documentation: prelude.documentation, inlineDocumentation: true };
+	const summary = evalPreludeSummary(prelude);
+	// The listing reads no documentation once it has a summary; without one, the documentation was blank.
+	if (summary === undefined || !options.firstCallGuides || !hasEvalPreludeGuide(prelude)) {
+		return { name, documentation: "", summary };
+	}
+	return { name, documentation: "", summary, hasFirstCallGuide: true };
 }
 
 /** The single cell an eval call runs, resolved against its backend. */
@@ -254,11 +283,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 	get description(): string {
 		const options = this.#descriptionOptions();
-		// Compared with a copy of the options the description was rendered from, so a prelude or tool name list the
+		const inputs = { ...options, preludes: options.preludes?.map(prelude => listedPrelude(prelude, options)) };
+		// Compared with a copy of the inputs the description was rendered from, so a prelude or tool name list the
 		// embedder changes in place still renders it again.
-		if (!sameRenderInputs(this.#descriptionInputs, options)) {
-			this.#description = getEvalToolDescription(options);
-			this.#descriptionInputs = renderInputsSnapshot(options);
+		if (!sameRenderInputs(this.#descriptionInputs, inputs)) {
+			this.#description = getEvalToolDescription(inputs);
+			this.#descriptionInputs = renderInputsSnapshot(inputs);
 		}
 		return this.#description;
 	}

@@ -113,6 +113,7 @@
 
 ### Fixed
 
+- Listing the browser prelude in the eval tool's description no longer resolves the `judge` role when `act.enabled` is `auto` and the session can read the prelude's topic; each model request resolved it up to 8 times, adding a few milliseconds before the request was sent.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.
