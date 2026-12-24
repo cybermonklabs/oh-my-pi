@@ -642,7 +642,7 @@ export async function getDiagnosticsForFile(
 				// Use custom linter client if configured
 				if (serverConfig.createClient) {
 					const linterClient = getLinterClient(serverName, serverConfig, cwd);
-					const diagnostics = await linterClient.lint(absolutePath, boundSignal);
+					const diagnostics = await linterClient.lint(absolutePath, boundSignal, pipelineBudgetMs);
 					return { serverName, serverConfig, diagnostics };
 				}
 
