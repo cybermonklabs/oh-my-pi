@@ -17,15 +17,20 @@ use pty_support::{
 	Pty, Spawn, TIMEOUT, ZLE_SYNC_SCRIPT, differential, have_real_zsh, wait_shell_blocked,
 };
 
-/// `zsh -f -i` with `PS1`/`RPS1` and the rc file `rc` (sourced with `.`
-/// as the first command, since `-f` skips `.zshrc`), in its own home
-/// directory: the prompt (`%~`) reads `~` wherever the tests run.
+/// [`interactive`] of obash as `zsh`, or of the real zsh.
 fn spawn(real: bool, rc: &str) -> Spawn {
 	let s = if real {
 		Spawn::real_zsh()
 	} else {
 		Spawn::zsh()
 	};
+	interactive(s, rc)
+}
+
+/// `s` as `zsh -f -i` with `PS1`/`RPS1` and the rc file `rc` (sourced with
+/// `.` as the first command, since `-f` skips `.zshrc`), in its own home
+/// directory: the prompt (`%~`) reads `~` wherever the tests run.
+fn interactive(s: Spawn, rc: &str) -> Spawn {
 	let home = s.home().to_owned();
 	s.args(["-f", "-i"])
 		.env("PS1", "%~ %# ")
@@ -380,23 +385,40 @@ fn keys_typed_one_at_a_time_across_a_running_line() {
 }
 
 /// What reaches the shell between `^C` at the prompt and the next line
-/// editor: how long the terminal keeps the modes that echo, and the keys
+/// editor: where the terminal's echoing modes begin and end, and the keys
 /// that come in the same write as the `^C`. Linux only: the terminal side's
 /// modes are read through `/proc/PID/fd/0`.
 #[cfg(target_os = "linux")]
 mod ctrl_c_and_the_next_editor {
+	#[cfg(not(feature = "test-support"))]
+	compile_error!(
+		"tests/zle_pty.rs needs omp-shell's `test-support` feature on Linux (its timed-wait \
+		 observer and work reader): run `bun run test:rs`, or pass `--features test-support`"
+	);
+
 	use std::{
-		fs, io,
-		os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+		fs,
+		io::{self, Write as _},
+		os::{
+			fd::AsRawFd,
+			unix::{fs::OpenOptionsExt, process::ExitStatusExt as _},
+		},
+		path::{Path, PathBuf},
+		process::ExitStatus,
+		sync::Arc,
 		time::{Duration, Instant},
 	};
 
-	use omp_shell::{bash::TermFlag, sys::tty};
+	use omp_shell::{
+		bash::TermFlag,
+		sys::{
+			timed_waits::{self, Observation},
+			tty,
+			work::{self, Work},
+		},
+	};
 
 	use crate::pty_support::{Pty, Spawn, TIMEOUT, differential, have_real_zsh, wait_blocked};
-
-	/// The pause between `^C` and the next key a typist leaves, 60 ms.
-	const KEY: Duration = Duration::from_millis(60);
 
 	/// `zsh -f -i` as the other cases of this file run it, with no rc of its
 	/// own.
@@ -429,65 +451,369 @@ mod ctrl_c_and_the_next_editor {
 			.open(path)
 	}
 
+	/// The rc of [`ctrl_c_gives_the_terminal_back_to_the_editor_within_zshs_time`].
+	/// While `~/arm` exists, `precmd` and then the next line's `zle-line-init`
+	/// each make a file (`~/in-precmd`, `~/in-line-init`) and wait for a line
+	/// on the FIFO `~/gate`.
+	const HOLD_RC: &str = concat!(
+		"mkfifo ~/gate\nexec {gate}<>~/gate\n_held=0\n",
+		"precmd() {\n  [[ -e ~/arm ]] || return 0\n  _held=1\n  : >~/in-precmd\n",
+		"  local n; read -r -u $gate n\n}\n",
+		"zle-line-init() {\n  (( _held )) || return 0\n  _held=0\n  : >~/in-line-init\n",
+		"  local n; read -r -u $gate n\n}\nzle -N zle-line-init\n",
+	);
+
+	/// `(echo, canonical input)` of terminal `term`.
+	fn modes(term: &fs::File) -> io::Result<(bool, bool)> {
+		let attrs = tty::attrs(term.as_raw_fd())?;
+		Ok((attrs.get(TermFlag::Echo), attrs.get(TermFlag::Icanon)))
+	}
+
+	/// The modes of terminal `term` once a hook of [`HOLD_RC`] has made
+	/// `~/name` and the shell sleeps in the hook's wait on `~/gate`
+	/// ([`asleep`], with obash's `work`). Each look feeds the screen, which
+	/// answers the shell's terminal queries, and ends the wait once the shell
+	/// has ended.
+	fn held(
+		pty: &mut Pty,
+		home: &Path,
+		name: &str,
+		term: &fs::File,
+		work: Option<&work::Reader>,
+	) -> io::Result<(bool, bool)> {
+		let deadline = Instant::now() + TIMEOUT;
+		while !home.join(name).exists() {
+			match pty.wait(Duration::ZERO) {
+				Ok(status) => return Err(ended(status)),
+				Err(e) if e.kind() == io::ErrorKind::TimedOut => {},
+				Err(e) => return Err(e),
+			}
+			if Instant::now() >= deadline {
+				return Err(io::Error::new(io::ErrorKind::TimedOut, format!("no ~/{name}")));
+			}
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		asleep(pty, work)?;
+		modes(term)
+	}
+
+	/// Each thread of process `pid`, in the order of its id: (tid, state,
+	/// voluntary switches, involuntary switches), from
+	/// `/proc/PID/task/TID/status`. A thread gone since the listing is left
+	/// out.
+	fn threads(pid: i32) -> io::Result<Vec<(String, String, String, String)>> {
+		let mut look = Vec::new();
+		for task in fs::read_dir(format!("/proc/{pid}/task"))? {
+			let tid = task?.file_name().to_string_lossy().into_owned();
+			let Ok(status) = fs::read_to_string(format!("/proc/{pid}/task/{tid}/status")) else {
+				continue;
+			};
+			let field = |name: &str| {
+				let value = status.lines().find_map(|line| line.strip_prefix(name));
+				value.unwrap_or("?").trim().to_owned()
+			};
+			look.push((
+				tid,
+				field("State:"),
+				field("voluntary_ctxt_switches:"),
+				field("nonvoluntary_ctxt_switches:"),
+			));
+		}
+		look.sort_unstable();
+		Ok(look)
+	}
+
+	/// Wait until the shell has nothing left to do but wait for the test.
+	///
+	/// Every thread must sleep through two looks in a row ([`threads`]): the
+	/// same threads, each `S` at both, with the same switch counts. One look
+	/// reads the threads one by one, and a thread can wake another between
+	/// two reads; a thread that sleeps at both looks and was not switched
+	/// out between them did not run, so all of them slept at once between
+	/// the looks, and none was giving a wake, which takes a running thread.
+	///
+	/// With `work`, obash's engine must then park once more with no turn of
+	/// a vproc since before the first look. An engine woken but not yet run
+	/// turns before it parks again, and gVisor shows it sleeping, with switch
+	/// counts that never move. A turn takes the looks again. A spin ends the
+	/// wait with the counts: a busy loop would never let the engine settle.
+	/// Each look feeds the screen.
+	fn asleep(pty: &mut Pty, work: Option<&work::Reader>) -> io::Result<()> {
+		let pid = pty.pid();
+		let deadline = Instant::now() + TIMEOUT;
+		let start = work.map(work::Reader::read);
+		let mut last = Vec::new();
+		// The work read before the last look.
+		let mut before_last = None;
+		// Once two looks in a row were equal: the turns before the first of
+		// them, and the parks after the second, which a later park passes.
+		let mut settling: Option<(u64, u64)> = None;
+		loop {
+			let now = work.map(work::Reader::read);
+			if let (Some(start), Some(now)) = (start, now)
+				&& now.spins != start.spins
+			{
+				return Err(io::Error::other(format!(
+					"obash's engine spun while the test waited for it to sleep: {:?}",
+					now.since(start)
+				)));
+			}
+			if let (Some((turns, parks)), Some(now)) = (settling, now) {
+				if now.turns != turns {
+					settling = None;
+					last.clear();
+				} else if now.parks > parks {
+					return Ok(());
+				}
+			} else {
+				let look = threads(pid)?;
+				let slept =
+					!look.is_empty() && look.iter().all(|(_, state, ..)| state.starts_with('S'));
+				if slept && look == last {
+					let Some(reader) = work else {
+						return Ok(());
+					};
+					settling = before_last.map(|first: Work| (first.turns, reader.read().parks));
+				}
+				before_last = now;
+				last = look;
+			}
+			match pty.wait(Duration::ZERO) {
+				Ok(status) => return Err(ended(status)),
+				Err(e) if e.kind() == io::ErrorKind::TimedOut => {},
+				Err(e) => return Err(e),
+			}
+			if Instant::now() >= deadline {
+				return Err(io::Error::new(
+					io::ErrorKind::TimedOut,
+					format!(
+						"the shell did not settle: its threads (tid, state, voluntary and involuntary \
+						 switches) {last:?}; obash's work {now:?}"
+					),
+				));
+			}
+			std::thread::sleep(Duration::from_millis(5));
+		}
+	}
+
+	/// The error for a shell that ended before the test was done with it.
+	fn ended(status: ExitStatus) -> io::Error {
+		if status.signal() == Some(libc::SIGSYS) {
+			return io::Error::other(
+				"the shell was killed by SIGSYS: it, or a process it started, made a sleep or \
+				 timed-wait call, which this session's seccomp filter does not let run",
+			);
+		}
+		io::Error::other(format!("the shell ended ({status}) before the test was done with it"))
+	}
+
+	/// `e`, or the end of the shell if it has ended: a session that fails
+	/// because its shell died says why.
+	fn or_ended(pty: &mut Pty, e: io::Error) -> io::Error {
+		match pty.wait(Duration::ZERO) {
+			Ok(status) => ended(status),
+			Err(_) => e,
+		}
+	}
+
+	/// Let the hook that waits on `~/gate` go on. The open does not wait:
+	/// with no shell holding the FIFO open it fails (`ENXIO`).
+	fn release(home: &Path) -> io::Result<()> {
+		fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(home.join("gate"))?
+			.write_all(b"\n")
+	}
+
+	/// The file obash counts its engine's work in ([`work::ENV`]), in its
+	/// home directory.
+	const WORK_FILE: &str = ".work";
+
+	/// The variable in which a runner that builds obash twice names the
+	/// test-support build ([`obash_test_support`]): Bazel's `zle_pty_test`
+	/// names `:obash_test_support` there, as `CARGO_BIN_EXE_obash` names the
+	/// product `:obash` that the file's other tests run.
+	const OBASH_TEST_SUPPORT: &str = "CARGO_BIN_EXE_obash_test_support";
+
+	/// The obash this test runs, as an absolute path: a build with
+	/// omp-shell's `test-support` feature, the only one that publishes its
+	/// engine's work ([`work::ENV`]). Bazel builds it apart from the product
+	/// obash and names it in [`OBASH_TEST_SUPPORT`]. Cargo builds one obash
+	/// per package, in the same build as this crate and with its features,
+	/// which hold `test-support` wherever this module compiles; without the
+	/// variable, a test that Cargo built runs that obash, as the file's
+	/// other tests do.
+	///
+	/// # Panics
+	///
+	/// When the variable is unset and Cargo did not build this test (`CARGO`
+	/// was not in its build's environment): the obash the runner gives the
+	/// file's other tests may then be the product build, which publishes
+	/// nothing.
+	fn obash_test_support() -> PathBuf {
+		match std::env::var_os(OBASH_TEST_SUPPORT) {
+			// Bazel's path is relative to the runfiles directory, the test's
+			// working directory, and the shell starts in its home.
+			Some(path) => std::path::absolute(path).expect("the test-support obash's absolute path"),
+			None if option_env!("CARGO").is_some() => PathBuf::from(crate::pty_support::obash()),
+			None => panic!(
+				"{OBASH_TEST_SUPPORT} is unset: this test runs obash built with omp-shell's \
+				 `test-support` feature, and only a test that Cargo built, whose one obash has the \
+				 test's features, may leave it unset"
+			),
+		}
+	}
+
+	/// [`super::interactive`] of the real zsh, or of the test-support obash
+	/// ([`obash_test_support`]) as `zsh`, with [`HOLD_RC`]. Its shell, and
+	/// every process it starts, runs under the crate's timed-wait filter in
+	/// `mode`: the spawn, and the channel that yields the observer once the
+	/// shell has started. obash also counts its engine's work into
+	/// [`WORK_FILE`].
+	fn observed(real: bool, mode: timed_waits::Mode) -> io::Result<(Spawn, timed_waits::Channel)> {
+		let (setup, channel) = timed_waits::Setup::new(mode)?;
+		let setup = Arc::new(setup);
+		// SAFETY: `install_in_child` is async-signal-safe and is the child's
+		// last step before exec.
+		let step = Arc::new(move || unsafe { setup.install_in_child() });
+		let shell = if real {
+			Spawn::real_zsh()
+		} else {
+			Spawn::obash_at(obash_test_support(), "zsh")
+		};
+		let spawn = super::interactive(shell, HOLD_RC).child_step(step);
+		if real {
+			return Ok((spawn, channel));
+		}
+		let file = spawn.home().join(WORK_FILE);
+		Ok((spawn.env(work::ENV, file), channel))
+	}
+
+	/// What [`session`] reads of one shell: the modes in `precmd` and in
+	/// `zle-line-init`, what the observer saw in between, and obash's work
+	/// there.
+	type Seen = ([(bool, bool); 2], Observation, Option<Work>);
+
+	/// One session after `start()`: arm the holds, type `^C` once the shell
+	/// sleeps in its key wait, read the modes at each hold and what
+	/// `observer` saw in between, then finish the line. With `work`, the
+	/// file obash counts its engine's work in, also the work of that span.
+	fn session(
+		pty: &mut Pty,
+		home: &Path,
+		observer: &timed_waits::Observer,
+		work: Option<&Path>,
+	) -> io::Result<Seen> {
+		start(pty)?;
+		let term = terminal_of(pty.pid())?;
+		let reader = work.map(work::Reader::open).transpose()?;
+		fs::write(home.join("arm"), "")?;
+		asleep(pty, reader.as_ref())?;
+		let before = observer.settled(TIMEOUT)?;
+		let work_before = reader.as_ref().map(work::Reader::read);
+		pty.write("\x03")?;
+		let in_precmd = held(pty, home, "in-precmd", &term, reader.as_ref())?;
+		fs::remove_file(home.join("arm"))?;
+		release(home)?;
+		let in_line_init = held(pty, home, "in-line-init", &term, reader.as_ref())?;
+		let after = observer.settled(TIMEOUT)?;
+		let work_after = reader.as_ref().map(work::Reader::read);
+		release(home)?;
+		pty.zle_sync(TIMEOUT)?;
+		pty.write("echo $?\r")?;
+		pty.zle_sync(TIMEOUT)?;
+		let work = work_after
+			.zip(work_before)
+			.map(|(last, first)| last.since(first));
+		Ok(([in_precmd, in_line_init], after.since(before), work))
+	}
+
 	/// After `^C` at the prompt each shell gives the terminal its own modes,
-	/// which echo, until its next line editor takes it back. That window may be
-	/// at most a typist's pause ([`KEY`]) longer in obash than in zsh: a key
-	/// typed in the window is echoed by the kernel, so a typist who types on
-	/// [`KEY`] after `^C` sees it echoed by obash and not by zsh. Measured from
-	/// the `^C` until the terminal has echo off again after it was seen on, or
-	/// until the next prompt is drawn with echo off (a window shorter than one
-	/// look). Each shell runs [`TRIALS`] sessions and its shortest window
-	/// counts: a loaded machine lengthens some windows by chance, a shell that
-	/// holds the terminal lengthens every one.
+	/// which echo, until its next line editor takes it back: a key typed in
+	/// between is echoed by the kernel. obash does both where zsh does: the
+	/// shell's modes are in effect while `precmd` runs, the editor's once the
+	/// editor has queued the next line's display and runs `zle-line-init`.
+	/// Neither shell waits on time there ([`timed_waits`] names the calls).
+	/// Where the kernel offers seccomp user notification, obash and the
+	/// processes it starts make no more such calls from the `^C` to
+	/// `zle-line-init` than zsh's, which make none. Elsewhere (gVisor) such a
+	/// call ends the process that makes it, anywhere in the session, and a
+	/// child process ended so goes unseen. obash's engine does in that span
+	/// the work of a healthy one ([`work`]): no wake lost to its park's
+	/// timeout, no pass that spins, no wait for its readiness thread, and
+	/// only the display's writes handed to its writer thread. No clock is
+	/// compared: the harness's bound on each wait ([`TIMEOUT`]) is the one
+	/// exposure to time.
 	#[test]
 	fn ctrl_c_gives_the_terminal_back_to_the_editor_within_zshs_time() {
-		/// Sessions per shell.
-		const TRIALS: usize = 3;
+		/// `(echo, canonical input)` of the shell's modes.
+		const SHELL: (bool, bool) = (true, true);
+		/// `(echo, canonical input)` of the line editor's modes.
+		const EDITOR: (bool, bool) = (false, false);
+		/// The display writes obash's engine hands its writer thread between
+		/// `^C` and `zle-line-init`: the end of the abandoned line
+		/// (`trashzle`), the `PROMPT_SP` mark and the next prompt.
+		const WRITES: u64 = 3;
 		assert!(have_real_zsh(), "no real zsh to compare with");
-		let mut windows: Vec<Duration> = Vec::new();
-		let mut run = |pty: &mut Pty| -> io::Result<()> {
-			start(pty)?;
-			let term = terminal_of(pty.pid())?;
-			let t0 = Instant::now();
-			pty.write("\x03")?;
-			let mut seen_echo = false;
-			loop {
-				let echo = tty::attrs(term.as_raw_fd())?.get(TermFlag::Echo);
-				seen_echo |= echo;
-				if !echo && (seen_echo || pty.screen().contents().matches("~ %").count() >= 2) {
-					break;
-				}
-				if t0.elapsed() > TIMEOUT {
-					return Err(io::Error::new(
-						io::ErrorKind::TimedOut,
-						"the editor did not take the terminal back",
-					));
-				}
-				std::thread::sleep(Duration::from_micros(200));
-			}
-			windows.push(t0.elapsed());
-			pty.read_some(TIMEOUT)?;
-			pty.zle_sync(TIMEOUT)?;
-			pty.write("echo $?\r")?;
-			pty.zle_sync(TIMEOUT)
+		let mode = timed_waits::Mode::for_this_kernel();
+		let (obash, obash_channel) = observed(false, mode).expect("the obash spawn");
+		let (zsh, zsh_channel) = observed(true, mode).expect("the zsh spawn");
+		let homes = [obash.home().to_owned(), zsh.home().to_owned()];
+		let work_file = homes[0].join(WORK_FILE);
+		let mut channels = [Some(obash_channel), Some(zsh_channel)];
+		// Per shell, obash's first.
+		let mut seen: Vec<Seen> = Vec::new();
+		let run = |pty: &mut Pty| -> io::Result<()> {
+			let i = seen.len();
+			let channel = channels[i].take().expect("one channel per session");
+			let observer = channel.start().map_err(|e| or_ended(pty, e))?;
+			let work = (i == 0).then_some(work_file.as_path());
+			let got = session(pty, &homes[i], &observer, work).map_err(|e| or_ended(pty, e))?;
+			seen.push(got);
+			Ok(())
 		};
-		for _ in 0..TRIALS {
-			let (ours, real) = match differential(spawn(false), spawn(true), &mut run) {
-				Ok(s) => s,
-				Err(e) => panic!("pty session failed: {e}"),
-			};
-			assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
-		}
-		assert_eq!(windows.len(), 2 * TRIALS, "one window per session: {windows:?}");
-		// `differential` runs obash first, then zsh.
-		let shortest = |shell: usize| windows.iter().skip(shell).step_by(2).min().copied();
-		let (ours_w, zsh_w) = (shortest(0).unwrap(), shortest(1).unwrap());
-		eprintln!("windows after ^C (obash, zsh alternating): {windows:?}");
-		assert!(
-			ours_w <= zsh_w + KEY,
-			"obash gave the terminal back to its editor {ours_w:?} after ^C at the soonest, zsh \
-			 {zsh_w:?}; every window: {windows:?}"
+		let (ours, real) = match differential(obash, zsh, run) {
+			Ok(s) => s,
+			Err(e) => panic!("pty session failed: {}", mode.explain(e)),
+		};
+		let [(obash_modes, obash_seen, obash_work), (zsh_modes, zsh_seen, _)] = [seen[0], seen[1]];
+		assert_eq!(
+			zsh_modes,
+			[SHELL, EDITOR],
+			"zsh's modes (echo, canonical input) in precmd and in zle-line-init after ^C"
 		);
+		assert_eq!(
+			obash_modes, zsh_modes,
+			"obash's modes (echo, canonical input) in precmd and in zle-line-init after ^C, then \
+			 zsh's"
+		);
+		match (obash_seen, zsh_seen) {
+			(Observation::Counted(obash_calls), Observation::Counted(zsh_calls)) => {
+				assert_eq!(
+					zsh_calls, 0,
+					"zsh's sleep and timed-wait calls between ^C and zle-line-init"
+				);
+				assert!(
+					obash_calls <= zsh_calls,
+					"obash made {obash_calls} sleep or timed-wait calls between ^C and zle-line-init, \
+					 zsh {zsh_calls}"
+				);
+			},
+			// The filter ends a process at its first such call: both sessions
+			// ran to the end, so neither shell made one.
+			(Observation::Killing, Observation::Killing) => {},
+			other => panic!("the two sessions were observed in different modes: {other:?}"),
+		}
+		let work = obash_work.expect("obash's work counts");
+		assert_eq!(
+			(work.lost, work.spins, work.writes, work.spawns, work.timers, work.waits),
+			(0, 0, WRITES, 0, 0, 0),
+			"obash's engine between ^C and zle-line-init: (wakes lost to its park's timeout, passes \
+			 that spun, display writes handed to its writer thread, externals started, host timers \
+			 and timed wakes armed or fired, waits for its readiness thread)"
+		);
+		assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
 	}
 
 	/// Keys that come in the same write as `^C`, after it, are kept for the

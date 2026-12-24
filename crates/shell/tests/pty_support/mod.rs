@@ -134,17 +134,19 @@ pub fn have_real_zsh() -> bool {
 
 /// A shell process to start on a pty.
 pub struct Spawn {
-	program:  PathBuf,
-	argv0:    Option<OsString>,
-	args:     Vec<OsString>,
-	env:      Vec<(OsString, OsString)>,
-	rows:     u16,
-	cols:     u16,
-	cwd:      Option<PathBuf>,
-	home:     PathBuf,
-	home_dir: tempfile::TempDir,
-	rc:       Vec<(String, Vec<u8>)>,
-	sync:     bool,
+	program:    PathBuf,
+	argv0:      Option<OsString>,
+	args:       Vec<OsString>,
+	env:        Vec<(OsString, OsString)>,
+	rows:       u16,
+	cols:       u16,
+	cwd:        Option<PathBuf>,
+	home:       PathBuf,
+	home_dir:   tempfile::TempDir,
+	rc:         Vec<(String, Vec<u8>)>,
+	sync:       bool,
+	/// The child's last step before exec ([`Self::child_step`]).
+	child_step: Option<Arc<dyn Fn() -> io::Result<()> + Send + Sync>>,
 }
 
 /// The UTF-8 locale the shells run in (`LANG`): `C.UTF-8`, which glibc
@@ -214,6 +216,7 @@ impl Spawn {
 			home_dir,
 			rc: Vec::new(),
 			sync: false,
+			child_step: None,
 		}
 	}
 
@@ -221,7 +224,14 @@ impl Spawn {
 	/// its commands come from `PATH`, as the real shell's do.
 	#[must_use]
 	pub fn obash_as(name: &str) -> Self {
-		Self::new(obash()).argv0(name).arg("--no-extras")
+		Self::obash_at(obash(), name)
+	}
+
+	/// [`Self::obash_as`] with the obash at `program`, for a test that runs
+	/// another build of it.
+	#[must_use]
+	pub fn obash_at(program: impl Into<PathBuf>, name: &str) -> Self {
+		Self::new(program).argv0(name).arg("--no-extras")
 	}
 
 	/// obash invoked as `zsh`.
@@ -304,6 +314,16 @@ impl Spawn {
 		self
 	}
 
+	/// A last step for the child between fork and exec, after it has taken
+	/// the terminal; an error from it fails the spawn. It runs in the forked
+	/// child of a threaded process, so it must make async-signal-safe calls
+	/// only: no allocation, no lock.
+	#[must_use]
+	pub fn child_step(mut self, step: Arc<dyn Fn() -> io::Result<()> + Send + Sync>) -> Self {
+		self.child_step = Some(step);
+		self
+	}
+
 	/// The home directory, by its canonical path: on macOS `$TMPDIR` is
 	/// under `/var`, a link to `/private/var`. A shell started there (no
 	/// `PWD` in its environment) takes the physical directory as its own,
@@ -358,10 +378,12 @@ impl Spawn {
 		cmd.stdin(Stdio::from(slave.try_clone()?))
 			.stdout(Stdio::from(slave.try_clone()?))
 			.stderr(Stdio::from(slave));
+		let step = self.child_step;
 		// SAFETY: the hook only makes async-signal-safe calls (the signal
-		// reset, setsid, ioctl) between fork and exec.
+		// reset, setsid, ioctl, and the step, which its contract keeps so)
+		// between fork and exec.
 		unsafe {
-			cmd.pre_exec(|| {
+			cmd.pre_exec(move || {
 				every_signal_at_its_default();
 				if libc::setsid() == -1 {
 					return Err(io::Error::last_os_error());
@@ -371,10 +393,12 @@ impl Spawn {
 				if libc::ioctl(0, tiocsctty, 0) == -1 {
 					return Err(io::Error::last_os_error());
 				}
-				Ok(())
+				step.as_ref().map_or(Ok(()), |step| step())
 			});
 		}
-		let child = cmd.spawn()?;
+		// Until it is handed over, a failure must not leave the shell running
+		// on a pty that nobody reads.
+		let started = Started(Some(cmd.spawn()?));
 		drop(cmd);
 		let shared = Arc::new(Shared::default());
 		let reader = fs::File::from(master.try_clone()?);
@@ -385,7 +409,6 @@ impl Spawn {
 		Ok(Pty {
 			master: fs::File::from(master),
 			tty: PathBuf::from(OsStr::from_bytes(&tty_name)),
-			child,
 			shared,
 			fed: 0,
 			mark: 0,
@@ -394,7 +417,34 @@ impl Spawn {
 			sync,
 			syncs: 0,
 			_home: self.home_dir,
+			// Last: a panic in any field before it still kills and reaps the
+			// child.
+			child: started.keep(),
 		})
+	}
+}
+
+/// A child that [`Spawn::spawn`] started and has not handed over yet:
+/// dropped before [`Self::keep`], it kills the child's session group and
+/// reaps the child.
+struct Started(Option<Child>);
+
+impl Started {
+	fn keep(mut self) -> Child {
+		self.0.take().expect("a started child is handed over once")
+	}
+}
+
+impl Drop for Started {
+	fn drop(&mut self) {
+		if let Some(child) = &mut self.0 {
+			if let Ok(pid) = i32::try_from(child.id()) {
+				// SAFETY: kill takes integer ids; the group is the session the
+				// child leads.
+				unsafe { libc::kill(-pid, libc::SIGKILL) };
+			}
+			let _ = child.wait();
+		}
 	}
 }
 
