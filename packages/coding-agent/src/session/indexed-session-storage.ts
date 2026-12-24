@@ -14,6 +14,7 @@ import {
 	type SessionStorageStat,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
+	type TranscriptIndexSnapshot,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
@@ -212,8 +213,8 @@ export class SessionAppendBatchRolledBackError extends Error {
  * takes the title from the backend read it makes, with the bytes.
  */
 interface IndexEntry {
-	size: number;
-	mtimeMs: number;
+	readonly size: number;
+	readonly mtimeMs: number;
 	/**
 	 * Set on an entry restored after a failed removal: the backend may have
 	 * removed the path before the removal reported its failure (a reply lost
@@ -798,6 +799,35 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	listDirsSync(dir: string): string[] {
 		return childDirNames(path.resolve(dir), this.#index.keys());
+	}
+
+	trackTranscriptIndex(dir: string): TranscriptIndexSnapshot | undefined {
+		if (this.#deferredOpen) return undefined;
+		const prefix = `${path.resolve(dir)}${path.sep}`;
+		const belongs = (key: string) =>
+			key.endsWith(".jsonl") && (key.startsWith(prefix) || path.resolve(key).startsWith(prefix));
+		const before = new Map<string, IndexEntry>();
+		for (const [key, entry] of this.#index) {
+			if (!belongs(key)) continue;
+			if (entry.unconfirmed) return undefined;
+			before.set(key, entry);
+		}
+		return registeredPaths => {
+			let count = 0;
+			for (const [key, current] of this.#index) {
+				if (!belongs(key)) continue;
+				const old = before.get(key);
+				if (
+					!old ||
+					current.unconfirmed ||
+					(!registeredPaths.has(key) && (current.size !== old.size || current.mtimeMs !== old.mtimeMs))
+				) {
+					return false;
+				}
+				count++;
+			}
+			return count === before.size;
+		};
 	}
 
 	listAllSync(): string[] {

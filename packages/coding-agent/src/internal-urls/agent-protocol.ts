@@ -26,7 +26,14 @@ import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/mode
 import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import {
+	ensurePersistedRoster,
+	indexedRosterCurrent,
+	type RosterReuse,
+	resolveRosterRoot,
+	sessionFileBelongsToRoot,
+	settledRosterRevision,
+} from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
@@ -165,7 +172,7 @@ interface ProgressOptions {
 interface OutputTarget {
 	outputId: string;
 	segments: string[];
-	dirs: string[];
+	scan: OutputScan | undefined;
 	registry?: AgentRegistryApi;
 	storage?: SessionStorage;
 	/** Last status published by the peer that owns this subagent. */
@@ -385,9 +392,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
 		if (isSuperseded(context?.agentRegistry ?? AgentRegistry.global(), outputId)) return null;
-		const dirs = await this.#outputDirs(context);
-		if (dirs.length === 0) return null;
-		const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
+		const foundPath = (await this.#scanFor(context, outputId))?.foundPath;
 		return foundPath && !(await isBlankFile(foundPath)) ? foundPath : null;
 	}
 
@@ -497,10 +502,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const pid = crossInstance ? pidTarget(url) : undefined;
 		if (pid && !pid.local) return this.#resolvePeer(url, pid);
+		const localId = pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId;
 		return this.#resolveOutput(url, {
-			outputId: pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId,
+			outputId: localId,
 			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
-			dirs: await this.#outputDirs(context),
+			scan: await this.#scanFor(context, localId),
 			registry,
 			storage: context?.storage,
 		});
@@ -568,7 +574,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		return this.#resolveOutput(url, {
 			outputId: id,
 			segments: target.segments,
-			dirs: [dir],
+			scan: await this.#findOutput([dir], id),
 			remoteStatus: agent?.status,
 			remoteProgress: async () => {
 				const exists = await Bun.file(transcript).exists();
@@ -584,9 +590,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	}
 
 	async #resolveOutput(url: InternalUrl, target: OutputTarget): Promise<InternalResource> {
-		const { outputId, dirs, registry } = target;
+		const { outputId, scan, registry } = target;
 		const extraction = target.segments.length > 0;
-		const scan = dirs.length > 0 ? await this.#findOutput(dirs, outputId) : undefined;
 		if (!scan?.foundPath) {
 			// No published output yet. A registered agent (running, idle after a
 			// non-terminal yield, or parked before publishing) is the same
@@ -742,22 +747,72 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	}
 
 	/**
-	 * Artifact dirs to scan for the caller's outputs, in priority order.
-	 *
-	 * The caller root's canonical artifact directory (its session file minus
-	 * the `.jsonl` suffix) is scanned FIRST, ahead of every process-global
-	 * registry dir. The roster ref the refresh installs for the caller's
-	 * parked id contributes only its nested child dir, not the root dir that
-	 * actually holds `<id>.md` — and with two coexisting roots the global
-	 * `Main` ref can belong to the other root, whose dir would otherwise win
-	 * the first-hit id map for a shared id. No caller session file: keep the
-	 * pre-existing global scan untouched.
+	 * Prefer output in the caller's tree. A foreign ref can skip discovery
+	 * only if directory stamps or a fresh index still agree with the caller's
+	 * settled roster. When no local output is found, try other dirs.
+	 * A main ref's transcript sits in the sessions dir, not an output dir.
 	 */
-	async #outputDirs(context: ResolveContext | undefined): Promise<string[]> {
-		const rootSessionFile = context?.sessionFile
-			? await ensurePersistedRoster(AgentRegistry.global(), context.sessionFile, context.storage)
-			: undefined;
-		return artifactsDirsFromRegistry(rootSessionFile ? { preferredDir: rootSessionFile.slice(0, -6) } : undefined);
+	async #scanFor(context: ResolveContext | undefined, id: string): Promise<OutputScan | undefined> {
+		const globalRegistry = AgentRegistry.global();
+		const registry = context?.agentRegistry ?? globalRegistry;
+		const sessionFile = context?.sessionFile;
+		const storage = context?.storage ?? defaultSessionStorage();
+		const rootSessionFile = sessionFile ? resolveRosterRoot(globalRegistry, sessionFile, storage) : undefined;
+		const preferredDir = rootSessionFile?.slice(0, -".jsonl".length);
+		const prefix = preferredDir ? `${preferredDir}${path.sep}` : undefined;
+		let scan: OutputScan | undefined;
+		let fallbackDirs: string[] | undefined;
+		for (let refreshed = false; ; refreshed = true) {
+			const dirs = artifactsDirsFromRegistry({ preferredDir });
+			const ref = registry.get(id);
+			if (ref?.kind === "sub" && ref.sessionFile) {
+				const ownDir = path.dirname(ref.sessionFile);
+				if (!dirs.includes(ownDir)) dirs.push(ownDir);
+			}
+
+			let searchDirs = dirs;
+			fallbackDirs = undefined;
+			if (prefix) {
+				searchDirs = [];
+				for (const dir of dirs) {
+					const absoluteDir = path.resolve(dir);
+					if (absoluteDir === preferredDir || absoluteDir.startsWith(prefix)) {
+						searchDirs.push(dir);
+					} else {
+						(fallbackDirs ??= []).push(dir);
+					}
+				}
+			}
+			scan = searchDirs.length > 0 ? await this.#findOutput(searchDirs, id) : undefined;
+			if (scan?.foundPath) return scan;
+			if (
+				refreshed ||
+				(ref &&
+					(!rootSessionFile || (ref.sessionFile && sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile))))
+			) {
+				break;
+			}
+			// A lookup that cannot skip discovery needs a roster with no writer change since it settled.
+			let reuse: RosterReuse = "settled";
+			if (rootSessionFile && ref?.sessionFile && ref.kind !== "advisor") {
+				if (
+					settledRosterRevision(globalRegistry, rootSessionFile, storage) !== undefined ||
+					(storage.trackTranscriptIndex &&
+						(await indexedRosterCurrent(globalRegistry, rootSessionFile, storage)) !== undefined)
+				) {
+					break;
+				}
+				reuse = "verified";
+			}
+			if (!sessionFile || !(await ensurePersistedRoster(globalRegistry, sessionFile, storage, reuse))) break;
+		}
+
+		if (!fallbackDirs) return scan;
+		const fallback = await this.#findOutput(fallbackDirs, id);
+		if (fallback.foundPath || !scan) return fallback;
+		for (const availableId of fallback.availableIds) scan.availableIds.add(availableId);
+		scan.anyDirExists ||= fallback.anyDirExists;
+		return scan;
 	}
 
 	/**
@@ -793,9 +848,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const foundPath = byId.get(id);
 		if (!foundPath) return { anyDirExists, availableIds };
 		// Pair the sidecar with the SAME dir as the matched `<id>.md`: two
-		// coexisting roots can both hold `Worker`, and a first-hit sidecar
-		// from the other root would answer with a foreign agent's payload
-		// (see the `preferredDir` comment above and caller-root-ab.test.ts).
+		// coexisting roots can both hold `Worker`, and a sidecar from another
+		// root would answer with a foreign agent's payload.
 		const sidecar = jsonById.get(id);
 		const jsonPath = sidecar && path.dirname(sidecar) === path.dirname(foundPath) ? sidecar : undefined;
 		return { foundPath, jsonPath, anyDirExists, availableIds };

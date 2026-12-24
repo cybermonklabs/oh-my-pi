@@ -351,7 +351,7 @@ export interface SubagentBuildInput {
 	spec: RuntimeSubagentSpawnSpec;
 	live: SubagentLiveInputs;
 	sessionManager: SessionManager;
-	/** The store the subagent's transcripts live in, whose persisted roster its prompt's peer rows scope to. */
+	/** The transcript store used to resolve the root for the parked count. Live peer rows use registry visibility. */
 	storage: SessionStorage | undefined;
 	model: SubagentBuildModel;
 	/** The model `spec.prewalk.target` names; without it the build arms no prewalk. */

@@ -1,21 +1,28 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { SQL } from "bun";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import * as nodeFs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { type InternalResource, InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import {
 	formatCurrentBranchFullHistory,
 	HistoryProtocolHandler,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/history-protocol";
 import {
+	hasResolvableTranscript,
 	registerArtifactsDir,
 	resetRegisteredArtifactDirsForTests,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { ensurePersistedRoster, settledRosterRevision } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -75,6 +82,58 @@ function sessionFixtureJsonl(userText = "parked hello", id = "fixture-session"):
 	]);
 }
 
+interface SqliteForeignLookup {
+	dir: string;
+	database: string;
+	rootFile: string;
+	callerDir: string;
+	localWorker: string;
+	storage: SqlSessionStorage;
+	registry: AgentRegistryApi;
+	read(): Promise<InternalResource<string | Buffer>>;
+}
+
+async function withSqliteForeignLookup(run: (fixture: SqliteForeignLookup) => Promise<void>): Promise<void> {
+	using tmp = TempDir.createSync("@sqlite-foreign-lookup-");
+	const database = `sqlite://${tmp.join("sessions.db")}`;
+	const client = new SQL(database);
+	try {
+		const storage = await SqlSessionStorage.create({ client });
+		const rootFile = tmp.join("a", "main.jsonl");
+		const callerDir = tmp.join("a", "main");
+		const foreign = tmp.join("b", "main", "Worker.jsonl");
+		await storage.writeText(rootFile, sessionJsonl("root-a"));
+		await storage.writeText(
+			foreign,
+			sessionFixtureJsonl("foreign", "worker-b").replace("parked reply", "foreign worker progress"),
+		);
+		registerRoot(rootFile, "running");
+		const registry = AgentRegistry.global();
+		registry.register({
+			id: "Worker",
+			displayName: "foreign worker",
+			kind: "sub",
+			session: null,
+			sessionFile: foreign,
+			status: "parked",
+			storage,
+		});
+		const router = InternalUrlRouter.instance();
+		await run({
+			dir: tmp.path(),
+			database,
+			rootFile,
+			callerDir,
+			localWorker: path.join(callerDir, "Worker.jsonl"),
+			storage,
+			registry,
+			read: () => router.resolve("agent://Worker", { sessionFile: rootFile, storage }),
+		});
+	} finally {
+		await client.end();
+	}
+}
+
 function assistant(content: unknown[]) {
 	return {
 		role: "assistant",
@@ -117,6 +176,52 @@ async function diskRoot(dir: TempDir, ...entries: string[]) {
 	for (const entry of entries) await Bun.write(path.join(artifacts, `${entry}.jsonl`), sessionFixtureJsonl());
 	registerRoot(sessionFile, "idle", artifacts);
 	return artifacts;
+}
+
+/**
+ * A session id no concurrent test process claims: leases are shared across
+ * processes, and a claim must name the journal's header id.
+ */
+function uniqueSessionId(label: string): string {
+	return `${label}-${process.pid}-${Bun.nanoseconds()}`;
+}
+
+/** Write `body` to `file` from another process: through its own storage for `database`, else to disk. */
+function writeInChild(dir: string, file: string, body: string, database = ""): void {
+	const sqlModule = new URL("../../src/session/sql-session-storage.ts", import.meta.url).href;
+	const script = path.join(dir, `write-${Bun.nanoseconds()}.ts`);
+	nodeFs.writeFileSync(
+		script,
+		`import { SqlSessionStorage } from ${JSON.stringify(sqlModule)};
+const [file, body, database] = process.argv.slice(2);
+if (database) {
+	const client = new Bun.SQL(database);
+	try {
+		const storage = await SqlSessionStorage.create({ client });
+		await storage.writeText(file, body);
+		await storage.drain();
+	} finally {
+		await client.end();
+	}
+} else {
+	await Bun.write(file, body);
+}
+`,
+	);
+	const child = Bun.spawnSync([process.execPath, script, file, body, database]);
+	expect({ status: child.exitCode, error: child.stderr.toString() }).toEqual({ status: 0, error: "" });
+}
+
+/** Remove `file` through another process's view of the SQLite `database`. */
+async function unlinkInOtherStore(database: string, file: string): Promise<void> {
+	const client = new SQL(database);
+	try {
+		const other = await SqlSessionStorage.create({ client });
+		await other.unlink(file);
+		await other.drain();
+	} finally {
+		await client.end();
+	}
 }
 
 describe("history:// protocol", () => {
@@ -468,6 +573,884 @@ describe("history:// protocol", () => {
 		expect(resource.sourcePath).toBe(sessionFile);
 		expect(resource.notes?.join("\n")).toContain("read-only");
 	});
+
+	it("keeps a listed parked transcript readable after Main switches roots", async () => {
+		using tmp = TempDir.createSync("@history-protocol-");
+		const rootA = tmp.join("a", "main.jsonl");
+		const foreign = tmp.join("b", "main", "OnlyForeign.jsonl");
+		await Bun.write(rootA, sessionJsonl("root-a"));
+		await Bun.write(tmp.join("b", "main.jsonl"), sessionJsonl("root-b"));
+		await Bun.write(foreign, sessionFixtureJsonl("retained text from B", "foreign"));
+		registerRoot(rootA, "running");
+		AgentRegistry.global().register({
+			id: "OnlyForeign",
+			displayName: "foreign parked child",
+			kind: "sub",
+			session: null,
+			sessionFile: foreign,
+			status: "parked",
+		});
+
+		const router = InternalUrlRouter.instance();
+		const context = { sessionFile: rootA };
+		expect(resourceText(await router.resolve("history://", context))).toContain("| OnlyForeign | parked |");
+		expect(await hasResolvableTranscript("OnlyForeign")).toBe(true);
+		for (const id of ["OnlyForeign", "onlyforeign"]) {
+			expect(await router.locate(`history://${id}`, context)).toBe(foreign);
+			expect(await router.resolve(`history://${id}`, context)).toMatchObject({
+				sourcePath: foreign,
+				content: expect.stringContaining("retained text from B"),
+			});
+		}
+	});
+
+	it("prefers a caller transcript that the roster cannot register to a foreign parked ref", async () => {
+		using tmp = TempDir.createSync("@history-protocol-");
+		const rootFile = tmp.join("a", "main.jsonl");
+		const localFile = tmp.join("a", "main", "Worker.jsonl");
+		const foreignFile = tmp.join("b", "main", "Worker.jsonl");
+		await Bun.write(rootFile, sessionJsonl("root-a"));
+		// A header-only transcript is readable but is not offered as a parked agent.
+		await Bun.write(localFile, sessionJsonl("local-worker"));
+		await Bun.write(foreignFile, sessionFixtureJsonl("foreign worker", "foreign-worker"));
+		registerRoot(rootFile, "running");
+		const registry = AgentRegistry.global();
+		registry.register({
+			id: "Worker",
+			displayName: "foreign worker",
+			kind: "sub",
+			session: null,
+			sessionFile: foreignFile,
+			status: "parked",
+		});
+
+		const context = { sessionFile: rootFile };
+		const router = InternalUrlRouter.instance();
+		expect(await router.locate("history://Worker", context)).toBe(localFile);
+		expect(await router.resolve("history://Worker", context)).toMatchObject({
+			sourcePath: localFile,
+			content: expect.not.stringContaining("foreign worker"),
+		});
+		expect(registry.get("Worker")?.sessionFile).toBe(foreignFile);
+	});
+
+	it("serves an exact foreign id before a caller transcript that matches it only case-insensitively", async () => {
+		using tmp = TempDir.createSync("@history-protocol-");
+		const rootFile = tmp.join("a", "main.jsonl");
+		const localFile = tmp.join("a", "main", "worker.jsonl");
+		const foreignFile = tmp.join("b", "main", "Worker.jsonl");
+		await Bun.write(rootFile, sessionJsonl("root-a"));
+		// A header-only transcript is readable but is not offered as a parked agent.
+		await Bun.write(localFile, sessionJsonl("local-worker"));
+		await Bun.write(foreignFile, sessionFixtureJsonl("foreign worker", "foreign-worker"));
+		registerRoot(rootFile, "running");
+		AgentRegistry.global().register({
+			id: "Worker",
+			displayName: "foreign worker",
+			kind: "sub",
+			session: null,
+			sessionFile: foreignFile,
+			status: "parked",
+		});
+
+		const context = { sessionFile: rootFile };
+		const router = InternalUrlRouter.instance();
+		expect(await router.locate("history://Worker", context)).toBe(foreignFile);
+		expect((await router.resolve("history://Worker", context)).sourcePath).toBe(foreignFile);
+		// The caller's transcript is the exact match for its own spelling.
+		expect(await router.locate("history://worker", context)).toBe(localFile);
+	});
+
+	it("serves an exact caller transcript written by another process before a case-insensitive caller ref", async () => {
+		using tmp = TempDir.createSync("@history-protocol-");
+		const rootFile = tmp.join("a", "main.jsonl");
+		const lowerLocal = tmp.join("a", "main", "worker.jsonl");
+		const exactLocal = tmp.join("a", "main", "Worker.jsonl");
+		await Bun.write(rootFile, sessionJsonl("root-a"));
+		await Bun.write(lowerLocal, sessionFixtureJsonl("lower worker", "lower"));
+		registerRoot(rootFile, "running");
+		const registry = AgentRegistry.global();
+		const context = { sessionFile: rootFile, storage: new FileSessionStorage() };
+		const router = InternalUrlRouter.instance();
+		expect(await router.locate("history://Worker", context)).toBe(lowerLocal);
+		expect(registry.get("worker")?.sessionFile).toBe(lowerLocal);
+		expect(settledRosterRevision(registry, rootFile)).toBeDefined();
+
+		writeInChild(tmp.path(), exactLocal, sessionFixtureJsonl("exact worker", "exact"));
+		expect(await router.locate("history://Worker", context)).toBe(exactLocal);
+		expect((await router.resolve("history://Worker", context)).sourcePath).toBe(exactLocal);
+		expect(await router.locate("history://worker", context)).toBe(lowerLocal);
+	});
+
+	it("does not reuse a caller-tree listing read from another store", async () => {
+		using tmp = TempDir.createSync("@history-protocol-");
+		const rootFile = tmp.join("a", "main.jsonl");
+		const localFile = tmp.join("a", "main", "Worker.jsonl");
+		const foreignFile = tmp.join("b", "main", "Worker.jsonl");
+		await Bun.write(rootFile, sessionJsonl("root-a"));
+		// A header-only transcript is readable but is not offered as a parked agent.
+		await Bun.write(localFile, sessionJsonl("local-worker"));
+		await Bun.write(foreignFile, sessionFixtureJsonl("foreign worker", "foreign-worker"));
+		registerRoot(rootFile, "running");
+		AgentRegistry.global().register({
+			id: "Worker",
+			displayName: "foreign worker",
+			kind: "sub",
+			session: null,
+			sessionFile: foreignFile,
+			status: "parked",
+		});
+		const router = InternalUrlRouter.instance();
+		const fileContext = { sessionFile: rootFile, storage: new FileSessionStorage() };
+		expect(await router.locate("history://Worker", fileContext)).toBe(localFile);
+
+		// This store holds the caller root but no caller worker.
+		const memory = new MemorySessionStorage();
+		memory.writeTextSync(rootFile, sessionJsonl("root-a"));
+		expect(await router.locate("history://Worker", { sessionFile: rootFile, storage: memory })).toBe(foreignFile);
+	});
+
+	it("rediscovers the caller roster for a history:// miss after a writer change in the caller tree", async () => {
+		using tmp = TempDir.createSync("@history-protocol-writer-");
+		const rootFile = tmp.join("a", "main.jsonl");
+		const helper = tmp.join("a", "main", "Helper.jsonl");
+		await Bun.write(rootFile, sessionJsonl("root-a"));
+		registerRoot(rootFile, "running");
+		const registry = AgentRegistry.global();
+		const storage = new FileSessionStorage();
+		await ensurePersistedRoster(registry, rootFile, storage);
+		expect(settledRosterRevision(registry, rootFile)).toBeDefined();
+		// An agent of this process writes its journal in the caller tree and stops.
+		const helperId = uniqueSessionId("helper");
+		const release = storage.claimSession(helperId, helper, { writer: true });
+		if (!release) throw new Error("Expected to claim the helper journal");
+		await Bun.write(helper, sessionFixtureJsonl("helper work", helperId));
+		release();
+
+		const resource = await InternalUrlRouter.instance().resolve("history://Helper", {
+			sessionFile: rootFile,
+			storage,
+		});
+		expect(resourceText(resource)).toContain("# Helper (parked)");
+		expect(registry.get("Helper")?.sessionFile).toBe(helper);
+	});
+
+	it("rediscovers the caller roster for an agent:// miss after a writer change in the caller tree", async () => {
+		using tmp = TempDir.createSync("@agent-protocol-writer-");
+		const rootFile = tmp.join("a", "main.jsonl");
+		const lead = tmp.join("a", "main", "Lead.jsonl");
+		await Bun.write(rootFile, sessionJsonl("root-a"));
+		registerRoot(rootFile, "running");
+		const registry = AgentRegistry.global();
+		const storage = new FileSessionStorage();
+		await ensurePersistedRoster(registry, rootFile, storage);
+		expect(settledRosterRevision(registry, rootFile)).toBeDefined();
+		// Lead runs in this process, its child publishes output, and Lead stops.
+		const leadId = uniqueSessionId("lead");
+		const release = storage.claimSession(leadId, lead, { writer: true });
+		if (!release) throw new Error("Expected to claim the lead journal");
+		await Bun.write(lead, sessionFixtureJsonl("lead work", leadId));
+		// Lead's output directory is searched only once Lead is registered.
+		await Bun.write(tmp.join("a", "main", "Lead", "Worker.md"), "caller output");
+		release();
+
+		const resource = await InternalUrlRouter.instance().resolve("agent://Worker", { sessionFile: rootFile, storage });
+		expect(resourceText(resource)).toContain("caller output");
+		expect(registry.get("Lead")?.sessionFile).toBe(lead);
+	});
+
+	it.each([
+		["history", "root", "file"],
+		["history", "nested", "file"],
+		["history", "new root directory", "file"],
+		["agent", "nested", "file"],
+		["agent", "nested", "sqlite"],
+		["history", "root", "sqlite"],
+		["agent", "root", "sqlite"],
+	] as const)(
+		"finds a caller transcript added by another process after a foreign %s:// read (%s, %s)",
+		async (scheme, layout, backend) => {
+			using tmp = TempDir.createSync("@history-protocol-external-");
+			const rootFile = tmp.join("a", "main.jsonl");
+			const id = layout === "nested" ? "Lead.Worker" : "Worker";
+			const localDir = layout === "nested" ? tmp.join("a", "main", "Lead") : tmp.join("a", "main");
+			const localFile = path.join(localDir, `${id}.jsonl`);
+			const foreignFile = tmp.join("b", "main", `${id}.jsonl`);
+			const database = backend === "sqlite" ? `sqlite://${tmp.join("sessions.db")}` : "";
+			const client = database ? new SQL(database) : undefined;
+			try {
+				const storage = client ? await SqlSessionStorage.create({ client }) : new FileSessionStorage();
+				await storage.writeText(rootFile, sessionFixtureJsonl("root A", "a"));
+				if (!client && layout !== "new root directory") await fs.mkdir(localDir, { recursive: true });
+				if (layout === "nested") {
+					await storage.writeText(tmp.join("a", "main", "Lead.jsonl"), sessionFixtureJsonl("lead A", "lead-a"));
+				}
+				await storage.writeText(
+					foreignFile,
+					sessionFixtureJsonl("foreign worker", "foreign-worker").replace(
+						"parked reply",
+						"foreign worker progress",
+					),
+				);
+				if (storage instanceof SqlSessionStorage) await storage.drain();
+				registerRoot(rootFile, "running");
+				const registry = AgentRegistry.global();
+				registry.register({
+					id,
+					displayName: "foreign worker",
+					kind: "sub",
+					session: null,
+					sessionFile: foreignFile,
+					status: "parked",
+				});
+
+				const listFiles = spyOn(storage, "listFilesSync");
+				try {
+					const context = { sessionFile: rootFile, storage };
+					const router = InternalUrlRouter.instance();
+					const url = `${scheme}://${id}`;
+					const before = await router.resolve(url, context);
+					if (scheme === "history") expect(before.sourcePath).toBe(foreignFile);
+					expect(resourceText(before)).toContain("foreign worker");
+					expect(listFiles.mock.calls.length).toBeGreaterThan(0);
+					listFiles.mockClear();
+
+					const sqlModule = new URL("../../src/session/sql-session-storage.ts", import.meta.url).href;
+					const script = tmp.join("write-session.ts");
+					await Bun.write(
+						script,
+						`import { SqlSessionStorage } from ${JSON.stringify(sqlModule)};
+const [file, body, database] = process.argv.slice(2);
+if (database) {
+	const client = new Bun.SQL(database);
+	try {
+		const storage = await SqlSessionStorage.create({ client });
+		await storage.writeText(file, body);
+		await storage.drain();
+	} finally {
+		await client.end();
+	}
+} else {
+	await Bun.write(file, body);
+}
+`,
+					);
+					const journal = sessionFixtureJsonl("new caller transcript", "external-worker").replace(
+						"parked reply",
+						"new caller transcript",
+					);
+					const child = Bun.spawnSync([process.execPath, script, localFile, journal, database]);
+					expect({ status: child.exitCode, error: child.stderr.toString() }).toEqual({ status: 0, error: "" });
+					if (database) {
+						expect(await Bun.file(localFile).exists()).toBe(false);
+						expect(storage.existsSync(localFile)).toBe(false);
+					} else {
+						expect(await Bun.file(localFile).text()).toBe(journal);
+					}
+
+					const after = await router.resolve(url, context);
+					expect(resourceText(after)).toContain("new caller transcript");
+					if (scheme === "history") {
+						expect(after.sourcePath).toBe(localFile);
+						expect(await router.locate(url, context)).toBe(localFile);
+					} else {
+						expect(registry.get(id)?.sessionFile).toBe(localFile);
+					}
+					expect(listFiles.mock.calls.length).toBeGreaterThan(0);
+				} finally {
+					listFiles.mockRestore();
+				}
+			} finally {
+				await client?.end();
+			}
+		},
+	);
+
+	describe("indexed lookup reuse", () => {
+		it("does not rescan when a registered caller journal grows", async () => {
+			await withSqliteForeignLookup(async ({ callerDir, storage, registry, rootFile, read }) => {
+				const busy = path.join(callerDir, "Busy.jsonl");
+				await storage.writeText(busy, sessionFixtureJsonl("busy", "busy-a"));
+				registry.register({
+					id: "Busy",
+					displayName: "busy caller agent",
+					kind: "sub",
+					session: { messages: [] } as unknown as AgentSession,
+					sessionFile: busy,
+					status: "running",
+					storage,
+				});
+				expect(resourceText(await read())).toContain("foreign worker progress");
+				const revision = settledRosterRevision(registry, rootFile);
+				expect(revision).toBeDefined();
+				const size = storage.statSync(busy).size;
+				const writer = storage.openWriter(busy);
+				try {
+					await writer.append(
+						`${JSON.stringify({
+							type: "message",
+							id: "m3",
+							parentId: "m2",
+							timestamp: new Date().toISOString(),
+							message: userMessage("another turn", 3),
+						})}\n`,
+					);
+				} finally {
+					await writer.close();
+				}
+				await storage.drain();
+				expect(storage.statSync(busy).size).toBeGreaterThan(size);
+
+				const listings = spyOn(storage, "listFilesSync");
+				try {
+					expect(resourceText(await read())).toContain("foreign worker progress");
+					expect(listings.mock.calls).toHaveLength(0);
+					expect(settledRosterRevision(registry, rootFile)).toBe(revision);
+				} finally {
+					listings.mockRestore();
+				}
+			});
+		});
+
+		it("discovers an unregistered journal after another process appends its first message", async () => {
+			await withSqliteForeignLookup(async ({ dir, database, rootFile, localWorker, storage, registry, read }) => {
+				await storage.writeText(localWorker, sessionJsonl("worker-a"));
+				expect(resourceText(await read())).toContain("foreign worker progress");
+				expect(registry.get("Worker")?.sessionFile).not.toBe(localWorker);
+				const revision = settledRosterRevision(registry, rootFile);
+				expect(revision).toBeDefined();
+				const before = storage.statSync(localWorker);
+
+				const script = path.join(dir, "first-indexed-turn.ts");
+				const sqlModule = new URL("../../src/session/sql-session-storage.ts", import.meta.url).href;
+				const [message] = journalEntries([
+					{ type: "message", id: "first", message: assistant([{ type: "text", text: "new caller progress" }]) },
+				]);
+				await Bun.write(
+					script,
+					`import { SqlSessionStorage } from ${JSON.stringify(sqlModule)};
+const [database, file, entry] = process.argv.slice(2);
+const client = new Bun.SQL(database);
+try {
+	const storage = await SqlSessionStorage.create({ client });
+	const writer = storage.openWriter(file);
+	try { await writer.append(entry); } finally { await writer.close(); }
+	await storage.drain();
+} finally { await client.end(); }
+`,
+				);
+				const child = Bun.spawnSync([
+					process.execPath,
+					script,
+					database,
+					localWorker,
+					`${JSON.stringify(message)}\n`,
+				]);
+				expect({ status: child.exitCode, error: child.stderr.toString() }).toEqual({ status: 0, error: "" });
+				expect(storage.statSync(localWorker).size).toBe(before.size);
+
+				const listings = spyOn(storage, "listFilesSync");
+				try {
+					expect(resourceText(await read())).toContain("new caller progress");
+					expect(registry.get("Worker")?.sessionFile).toBe(localWorker);
+					expect(listings.mock.calls).toHaveLength(1);
+					expect(settledRosterRevision(registry, rootFile)).not.toBe(revision);
+				} finally {
+					listings.mockRestore();
+				}
+			});
+		});
+
+		it("rescans after a previously registered indexed key is deleted", async () => {
+			await withSqliteForeignLookup(async ({ callerDir, database, storage, registry, rootFile, read }) => {
+				const old = path.join(callerDir, "Old.jsonl");
+				await storage.writeText(old, sessionFixtureJsonl("old", "old-a"));
+				expect(resourceText(await read())).toContain("foreign worker progress");
+				expect(registry.get("Old")?.sessionFile).toBe(old);
+				const revision = settledRosterRevision(registry, rootFile);
+				expect(revision).toBeDefined();
+
+				const client = new SQL(database);
+				try {
+					const other = await SqlSessionStorage.create({ client });
+					await other.unlink(old);
+					await other.drain();
+				} finally {
+					await client.end();
+				}
+				expect(storage.existsSync(old)).toBe(true);
+
+				const listings = spyOn(storage, "listFilesSync");
+				try {
+					expect(resourceText(await read())).toContain("foreign worker progress");
+					expect(storage.existsSync(old)).toBe(false);
+					expect(listings.mock.calls).toHaveLength(1);
+					expect(settledRosterRevision(registry, rootFile)).not.toBe(revision);
+				} finally {
+					listings.mockRestore();
+				}
+			});
+		});
+
+		it("rechecks the roster revision after an unchanged indexed refresh", async () => {
+			await withSqliteForeignLookup(async ({ callerDir, storage, registry, rootFile, read }) => {
+				const parentFile = path.join(callerDir, "Lead.jsonl");
+				const output = path.join(callerDir, "Lead", "Worker.md");
+				await storage.writeText(parentFile, sessionFixtureJsonl("caller lead", "lead-a"));
+				expect(resourceText(await read())).toContain("foreign worker progress");
+				expect(registry.get("Lead")?.sessionFile).toBe(parentFile);
+				expect(settledRosterRevision(registry, rootFile)).toBeDefined();
+
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const refreshOriginal = storage.refresh.bind(storage);
+				const refresh = spyOn(storage, "refresh").mockImplementation(async () => {
+					entered.resolve();
+					await release.promise;
+					await refreshOriginal();
+				});
+				const lookup = read();
+				try {
+					await Promise.race([
+						entered.promise,
+						lookup.then(() => {
+							throw new Error("The lookup completed without checking the index");
+						}),
+					]);
+					expect(registry.unregister("Lead")).toBe(true);
+					await Bun.write(output, "new caller output");
+					expect(settledRosterRevision(registry, rootFile)).toBeUndefined();
+					release.resolve();
+					expect(await lookup).toMatchObject({ content: "new caller output", sourcePath: output });
+					expect(registry.get("Lead")?.sessionFile).toBe(parentFile);
+				} finally {
+					release.resolve();
+					await lookup.catch(() => {});
+					refresh.mockRestore();
+				}
+			});
+		});
+
+		it("checks a refreshed index, without a roster scan or caller listing, on repeated foreign history:// reads", async () => {
+			await withSqliteForeignLookup(async ({ dir, callerDir, storage, registry, rootFile }) => {
+				await storage.writeText(path.join(callerDir, "Present.jsonl"), sessionFixtureJsonl("present", "present-a"));
+				const foreign = path.join(dir, "b", "main", "Worker.jsonl");
+				const router = InternalUrlRouter.instance();
+				const context = { sessionFile: rootFile, storage };
+				expect((await router.resolve("history://Worker", context)).sourcePath).toBe(foreign);
+				expect(registry.get("Present")?.status).toBe("parked");
+				const revision = settledRosterRevision(registry, rootFile);
+				expect(revision).toBeDefined();
+
+				const listings = spyOn(storage, "listFilesSync");
+				const refresh = spyOn(storage, "refresh");
+				try {
+					expect(await router.locate("history://Worker", context)).toBe(foreign);
+					expect((await router.resolve("history://worker", context)).sourcePath).toBe(foreign);
+					expect(resourceText(await router.resolve("history://Worker", context))).toContain(
+						"foreign worker progress",
+					);
+					expect({
+						listings: listings.mock.calls.length,
+						refreshes: refresh.mock.calls.length,
+						revision: settledRosterRevision(registry, rootFile),
+					}).toEqual({ listings: 0, refreshes: 3, revision });
+				} finally {
+					listings.mockRestore();
+					refresh.mockRestore();
+				}
+			});
+		});
+
+		it("finds a header-only caller transcript another process writes after a reused foreign history:// listing", async () => {
+			await withSqliteForeignLookup(async ({ dir, database, localWorker, storage, rootFile }) => {
+				const router = InternalUrlRouter.instance();
+				const context = { sessionFile: rootFile, storage };
+				const foreign = path.join(dir, "b", "main", "Worker.jsonl");
+				expect((await router.resolve("history://Worker", context)).sourcePath).toBe(foreign);
+				// The second read reuses the caller listing under the verified revision.
+				expect((await router.resolve("history://Worker", context)).sourcePath).toBe(foreign);
+				writeInChild(dir, localWorker, sessionJsonl("worker-a-local"), database);
+				expect((await router.resolve("history://Worker", context)).sourcePath).toBe(localWorker);
+				expect(await router.locate("history://Worker", context)).toBe(localWorker);
+			});
+		});
+
+		it("finds a nested header-only caller transcript another process writes after a reused foreign history:// listing", async () => {
+			await withSqliteForeignLookup(async ({ dir, database, callerDir, storage, rootFile }) => {
+				const router = InternalUrlRouter.instance();
+				const context = { sessionFile: rootFile, storage };
+				const foreign = path.join(dir, "b", "main", "Worker.jsonl");
+				const nested = path.join(callerDir, "Lead", "Worker.jsonl");
+				await storage.writeText(path.join(callerDir, "Lead.jsonl"), sessionFixtureJsonl("lead", "lead-a"));
+				await storage.drain();
+				expect((await router.resolve("history://Worker", context)).sourcePath).toBe(foreign);
+				expect((await router.resolve("history://Worker", context)).sourcePath).toBe(foreign);
+				writeInChild(dir, nested, sessionJsonl("nested-local"), database);
+				expect((await router.resolve("history://Worker", context)).sourcePath).toBe(nested);
+			});
+		});
+
+		it("falls back to the foreign transcript after another process deletes the caller transcript", async () => {
+			await withSqliteForeignLookup(async ({ dir, database, localWorker, storage, rootFile }) => {
+				const router = InternalUrlRouter.instance();
+				const context = { sessionFile: rootFile, storage };
+				const foreign = path.join(dir, "b", "main", "Worker.jsonl");
+				await storage.writeText(localWorker, sessionJsonl("worker-a-local"));
+				await storage.drain();
+				expect((await router.resolve("history://Worker", context)).sourcePath).toBe(localWorker);
+				expect((await router.resolve("history://Worker", context)).sourcePath).toBe(localWorker);
+				await unlinkInOtherStore(database, localWorker);
+				expect((await router.resolve("history://Worker", context)).sourcePath).toBe(foreign);
+			});
+		});
+
+		it("does not keep a caller listing read after the index moved past the roster", async () => {
+			await withSqliteForeignLookup(async ({ dir, database, localWorker, storage, registry, rootFile }) => {
+				const router = InternalUrlRouter.instance();
+				const context = { sessionFile: rootFile, storage };
+				const foreign = path.join(dir, "b", "main", "Worker.jsonl");
+				// Settle the roster without a history read, so the next read lists the caller tree.
+				await ensurePersistedRoster(registry, rootFile, storage);
+				const revision = settledRosterRevision(registry, rootFile);
+				expect(revision).toBeDefined();
+				// Another process writes a caller transcript after the index check, before the listing.
+				const refreshOriginal = storage.refresh.bind(storage);
+				let refreshes = 0;
+				const refresh = spyOn(storage, "refresh").mockImplementation(async () => {
+					if (++refreshes === 2) writeInChild(dir, localWorker, sessionJsonl("worker-a-local"), database);
+					await refreshOriginal();
+				});
+				try {
+					expect((await router.resolve("history://Worker", context)).sourcePath).toBe(localWorker);
+				} finally {
+					refresh.mockRestore();
+				}
+				expect(settledRosterRevision(registry, rootFile)).toBe(revision);
+
+				// The index matches the roster again; the listing that saw the transcript must not answer.
+				await unlinkInOtherStore(database, localWorker);
+				expect((await router.resolve("history://Worker", context)).sourcePath).toBe(foreign);
+			});
+		});
+
+		/**
+		 * Read history://Worker, hold its `hold`th index refresh, and meanwhile
+		 * register the caller's live Worker in place of any other Worker ref. Its
+		 * journal key does not change, so the index check still passes.
+		 */
+		async function readWhileCallerWorkerGoesLive(
+			{ localWorker, storage, registry, rootFile }: SqliteForeignLookup,
+			hold: number,
+		): Promise<InternalResource<string | Buffer>> {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const refreshOriginal = storage.refresh.bind(storage);
+			let refreshes = 0;
+			const refresh = spyOn(storage, "refresh").mockImplementation(async () => {
+				if (++refreshes === hold) {
+					entered.resolve();
+					await release.promise;
+				}
+				await refreshOriginal();
+			});
+			const lookup = InternalUrlRouter.instance().resolve("history://Worker", { sessionFile: rootFile, storage });
+			try {
+				await Promise.race([
+					entered.promise,
+					lookup.then(() => {
+						throw new Error("The read finished without the held refresh");
+					}),
+				]);
+				registry.unregister("Worker");
+				registry.register({
+					id: "Worker",
+					displayName: "caller worker",
+					kind: "sub",
+					session: { messages: [userMessage("live caller progress")] } as unknown as AgentSession,
+					sessionFile: localWorker,
+					status: "running",
+					storage,
+				});
+				release.resolve();
+				return await lookup;
+			} finally {
+				release.resolve();
+				await lookup.catch(() => {});
+				refresh.mockRestore();
+			}
+		}
+
+		it("serves a caller ref that replaces the foreign ref while the index check waits", async () => {
+			await withSqliteForeignLookup(async fixture => {
+				const { localWorker, storage, registry, rootFile } = fixture;
+				// The caller's Worker journal has only its header, so the roster does not offer it.
+				await storage.writeText(localWorker, sessionJsonl("worker-a"));
+				await storage.drain();
+				expect(
+					await InternalUrlRouter.instance().locate("history://Worker", { sessionFile: rootFile, storage }),
+				).toBe(localWorker);
+				const revision = settledRosterRevision(registry, rootFile);
+				expect(revision).toBeDefined();
+
+				const resource = await readWhileCallerWorkerGoesLive(fixture, 1);
+				expect(resourceText(resource)).toContain("live caller progress");
+				expect(resource.notes).toContain("Source: live session");
+				expect(settledRosterRevision(registry, rootFile)).toBe(revision);
+			});
+		});
+
+		it("serves a caller ref that replaces the foreign ref while the caller listing waits", async () => {
+			await withSqliteForeignLookup(async fixture => {
+				const { localWorker, storage, registry, rootFile } = fixture;
+				await storage.writeText(localWorker, sessionJsonl("worker-a"));
+				await storage.drain();
+				// Settle the roster without a history read, so the next read lists the caller tree.
+				await ensurePersistedRoster(registry, rootFile, storage);
+
+				const resource = await readWhileCallerWorkerGoesLive(fixture, 2);
+				expect(resourceText(resource)).toContain("live caller progress");
+				expect(resource.notes).toContain("Source: live session");
+			});
+		});
+
+		it("serves an exact caller ref registered while the listing for a case-insensitive caller ref waits", async () => {
+			await withSqliteForeignLookup(async fixture => {
+				const { callerDir, storage, registry, rootFile } = fixture;
+				expect(registry.unregister("Worker")).toBe(true);
+				await storage.writeText(path.join(callerDir, "worker.jsonl"), sessionFixtureJsonl("lower worker", "lower"));
+				await storage.drain();
+				await ensurePersistedRoster(registry, rootFile, storage);
+				expect(registry.get("worker")?.sessionFile).toBe(path.join(callerDir, "worker.jsonl"));
+
+				const resource = await readWhileCallerWorkerGoesLive(fixture, 2);
+				expect(resourceText(resource)).toContain("live caller progress");
+				expect(resource.notes).toContain("Source: live session");
+			});
+		});
+	});
+
+	it("checks a fresh index for an unchanged caller tree without restoring its agents", async () => {
+		using tmp = TempDir.createSync("@history-protocol-index-view-");
+		const client = new SQL("sqlite::memory:");
+		try {
+			const storage = await SqlSessionStorage.create({ client });
+			const root = tmp.join("a", "main.jsonl");
+			const local = tmp.join("a", "main", "Local.jsonl");
+			const foreign = tmp.join("b", "main", "Foreign.jsonl");
+			await storage.writeText(root, sessionJsonl("main"));
+			await storage.writeText(local, sessionFixtureJsonl("local agent", "local"));
+			await storage.writeText(foreign, sessionFixtureJsonl("foreign agent", "foreign"));
+			registerRoot(root, "running");
+			const registry = AgentRegistry.global();
+			registry.register({
+				id: "Foreign",
+				displayName: "foreign",
+				kind: "sub",
+				session: null,
+				sessionFile: foreign,
+				status: "parked",
+			});
+			const probes = spyOn(nodeFs.promises, "access");
+			const refresh = spyOn(storage, "refresh");
+			const listFiles = spyOn(storage, "listFilesSync");
+			const outputDirs = spyOn(fs, "readdir");
+			try {
+				const router = InternalUrlRouter.instance();
+				const context = { sessionFile: root, storage };
+				expect(resourceText(await router.resolve("agent://Foreign", context))).toContain("Foreign (parked)");
+				expect(registry.get("Local")?.sessionFile).toBe(local);
+				expect(probes.mock.calls.some(([file]) => file === `${local}.tombstone`)).toBe(true);
+				expect(listFiles).toHaveBeenCalled();
+				const revision = settledRosterRevision(registry, root);
+				expect(revision).toBeDefined();
+				probes.mockClear();
+				refresh.mockClear();
+				listFiles.mockClear();
+				outputDirs.mockClear();
+
+				expect(resourceText(await router.resolve("agent://Foreign", context))).toContain("Foreign (parked)");
+				expect(refresh).toHaveBeenCalledTimes(1);
+				expect(listFiles).not.toHaveBeenCalled();
+				expect(probes.mock.calls.filter(([file]) => file === `${local}.tombstone`)).toHaveLength(0);
+				expect(settledRosterRevision(registry, root)).toBe(revision);
+				expect(outputDirs.mock.calls.filter(([dir]) => dir === tmp.join("a", "main"))).toHaveLength(1);
+			} finally {
+				probes.mockRestore();
+				refresh.mockRestore();
+				listFiles.mockRestore();
+				outputDirs.mockRestore();
+			}
+		} finally {
+			await client.end();
+		}
+	});
+
+	it.skipIf(process.platform === "win32")("finds a transcript when an existing symlink's target appears", async () => {
+		using tmp = TempDir.createSync("@history-protocol-symlink-");
+		const root = tmp.join("a.jsonl");
+		const dir = tmp.join("a");
+		const local = tmp.join("a", "Worker.jsonl");
+		const foreign = tmp.join("b", "Worker.jsonl");
+		const target = tmp.join("target.jsonl");
+		await Bun.write(root, sessionJsonl("main"));
+		await Bun.write(foreign, sessionFixtureJsonl("foreign worker", "foreign"));
+		await fs.mkdir(dir);
+		await fs.symlink(target, local);
+		registerRoot(root, "running");
+		AgentRegistry.global().register({
+			id: "Worker",
+			displayName: "worker",
+			kind: "sub",
+			session: null,
+			sessionFile: foreign,
+			status: "parked",
+		});
+		const router = InternalUrlRouter.instance();
+		const context = { sessionFile: root };
+		expect(await router.locate("history://Worker", context)).toBe(foreign);
+		const before = await fs.stat(dir, { bigint: true });
+		await Bun.write(target, sessionJsonl("local"));
+		const after = await fs.stat(dir, { bigint: true });
+		expect([after.mtimeNs, after.ctimeNs]).toEqual([before.mtimeNs, before.ctimeNs]);
+		expect(await router.locate("history://Worker", context)).toBe(local);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"rescans for agent:// when a transcript symlink in a directory without transcripts gains its target",
+		async () => {
+			using tmp = TempDir.createSync("@agent-protocol-symlink-");
+			const rootFile = tmp.join("a", "main.jsonl");
+			const callerDir = tmp.join("a", "main");
+			const target = tmp.join("target.jsonl");
+			const foreignFile = tmp.join("b", "main", "Worker.jsonl");
+			await Bun.write(rootFile, sessionJsonl("main"));
+			// Lead's output directory is searched only once Lead is registered from its transcript.
+			await Bun.write(path.join(callerDir, "Lead", "Worker.md"), "caller output");
+			await fs.symlink(target, path.join(callerDir, "Lead.jsonl"));
+			await Bun.write(foreignFile, sessionFixtureJsonl("foreign worker", "foreign"));
+			await Bun.write(tmp.join("b", "main", "Worker.md"), "foreign output");
+			registerRoot(rootFile, "running");
+			AgentRegistry.global().register({
+				id: "Worker",
+				displayName: "worker",
+				kind: "sub",
+				session: null,
+				sessionFile: foreignFile,
+				status: "parked",
+			});
+			const router = InternalUrlRouter.instance();
+			const context = { sessionFile: rootFile, storage: new FileSessionStorage() };
+			expect(resourceText(await router.resolve("agent://Worker", context))).toContain("foreign output");
+			expect(AgentRegistry.global().get("Lead")).toBeUndefined();
+
+			const before = await fs.stat(callerDir, { bigint: true });
+			await Bun.write(target, sessionFixtureJsonl("caller lead", "lead-a"));
+			const after = await fs.stat(callerDir, { bigint: true });
+			expect([after.mtimeNs, after.ctimeNs]).toEqual([before.mtimeNs, before.ctimeNs]);
+			expect(resourceText(await router.resolve("agent://Worker", context))).toContain("caller output");
+			expect(AgentRegistry.global().get("Lead")?.sessionFile).toBe(path.join(callerDir, "Lead.jsonl"));
+		},
+	);
+
+	it.each(["agent", "history"] as const)(
+		"reports a pending SQLite refresh instead of serving the foreign agent (%s://)",
+		async scheme => {
+			using tmp = TempDir.createSync("@history-protocol-refresh-pending-");
+			const database = `sqlite://${tmp.join("sessions.db")}`;
+			const client = new SQL(database);
+			try {
+				const storage = await SqlSessionStorage.create({ client });
+				const root = tmp.join("a", "main.jsonl");
+				const local = tmp.join("a", "main", "Worker.jsonl");
+				const foreign = tmp.join("b", "main", "Worker.jsonl");
+				await storage.writeText(root, sessionJsonl("main"));
+				await storage.writeText(
+					foreign,
+					sessionFixtureJsonl("foreign worker", "foreign-worker").replace("parked reply", "foreign progress"),
+				);
+				registerRoot(root, "running");
+				const registry = AgentRegistry.global();
+				registry.register({
+					id: "Worker",
+					displayName: "foreign worker",
+					kind: "sub",
+					session: null,
+					sessionFile: foreign,
+					status: "parked",
+				});
+				const router = InternalUrlRouter.instance();
+				const context = { sessionFile: root, storage };
+				const url = `${scheme}://Worker`;
+				expect(resourceText(await router.resolve(url, context))).toContain("foreign progress");
+
+				const writer = new SQL(database);
+				try {
+					const other = await SqlSessionStorage.create({ client: writer });
+					await other.writeText(
+						local,
+						sessionFixtureJsonl("caller worker", "caller-worker").replace(
+							"parked reply",
+							"new caller transcript",
+						),
+					);
+					await other.drain();
+				} finally {
+					await writer.end();
+				}
+				expect(storage.existsSync(local)).toBe(false);
+
+				const release = Promise.withResolvers<void>();
+				const refreshStarted = Promise.withResolvers<void>();
+				const refreshFinished = Promise.withResolvers<void>();
+				const refreshOriginal = storage.refresh.bind(storage);
+				const refresh = spyOn(storage, "refresh").mockImplementation(async () => {
+					refreshStarted.resolve();
+					await release.promise;
+					try {
+						await refreshOriginal();
+					} finally {
+						refreshFinished.resolve();
+					}
+				});
+				let outcome: { content: string } | { error: string } | undefined;
+				const nextTick = setImmediate;
+				vi.useFakeTimers();
+				const lookup = router.resolve(url, context).then(
+					result => {
+						outcome = { content: resourceText(result) };
+					},
+					(error: unknown) => {
+						outcome = { error: error instanceof Error ? error.message : String(error) };
+					},
+				);
+				try {
+					expect(await Promise.race([refreshStarted.promise.then(() => true), lookup.then(() => false)])).toBe(
+						true,
+					);
+					vi.advanceTimersByTime(30_000);
+					const turn = Promise.withResolvers<void>();
+					nextTick(turn.resolve);
+					await turn.promise;
+					expect(outcome).toEqual({ error: expect.stringContaining("session index refresh is pending") });
+					expect(refresh).toHaveBeenCalledTimes(1);
+					expect(storage.existsSync(local)).toBe(false);
+				} finally {
+					vi.useRealTimers();
+					release.resolve();
+					await lookup;
+					if (refresh.mock.calls.length > 0) await refreshFinished.promise;
+					refresh.mockRestore();
+				}
+
+				expect(storage.existsSync(local)).toBe(true);
+				expect(resourceText(await router.resolve(url, context))).toContain("new caller transcript");
+				expect(registry.get("Worker")?.sessionFile).toBe(local);
+			} finally {
+				await client.end();
+			}
+		},
+	);
 
 	it("rejects an unknown id with the list of known agents", async () => {
 		registerLive();

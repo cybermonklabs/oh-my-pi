@@ -5,11 +5,21 @@
 
 import * as path from "node:path";
 import { AgentRegistry } from "../registry/agent-registry";
-import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import {
+	defaultSessionStorage,
+	type SessionStorage,
+	type TranscriptDirectorySnapshot,
+} from "../session/session-storage";
 
 const extraArtifactsDirs = new Set<string>();
 /** Deepest nesting `sessionFilesFromDisk` descends below an artifacts dir. */
 const MAX_SCAN_DEPTH = 8;
+
+interface SessionFilesScanOptions {
+	onlyPreferred?: boolean;
+	storage?: SessionStorage;
+	directorySnapshot?: TranscriptDirectorySnapshot;
+}
 
 export function registerArtifactsDir(dir: string): () => void {
 	extraArtifactsDirs.add(dir);
@@ -80,20 +90,21 @@ export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): 
  */
 export function sessionFilesFromDisk(
 	preferredDir: string | undefined,
-	options: { preserveDuplicates: true; onlyPreferred?: boolean; storage?: SessionStorage },
+	options: SessionFilesScanOptions & { preserveDuplicates: true },
 ): Promise<Map<string, string[]>>;
 export function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { preserveDuplicates?: false; onlyPreferred?: boolean; storage?: SessionStorage },
+	options?: SessionFilesScanOptions & { preserveDuplicates?: false },
 ): Promise<Map<string, string>>;
 export async function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { preserveDuplicates?: boolean; onlyPreferred?: boolean; storage?: SessionStorage },
+	options?: SessionFilesScanOptions & { preserveDuplicates?: boolean },
 ): Promise<Map<string, string> | Map<string, string[]>> {
 	const storage = options?.storage ?? defaultSessionStorage();
 	const dirs = options?.onlyPreferred ? [] : artifactsDirsFromRegistry();
 	await storage.refresh?.();
 	if (preferredDir) dirs.unshift(preferredDir);
+	const snapshot = options?.directorySnapshot;
 
 	const found = options?.preserveDuplicates ? new Map<string, string[]>() : new Map<string, string>();
 	const seenDirs = new Set<string>();
@@ -114,8 +125,9 @@ export async function sessionFilesFromDisk(
 	const scan = (dir: string, depth: number): void => {
 		if (depth > MAX_SCAN_DEPTH || seenDirs.has(dir)) return;
 		seenDirs.add(dir);
+		snapshot?.observe(dir);
 		for (const file of storage.listFilesSync(dir, "*.jsonl")) recordFile(file);
-		for (const name of storage.listDirsSync(dir)) scan(path.join(dir, name), depth + 1);
+		for (const name of storage.listDirsSync(dir, snapshot)) scan(path.join(dir, name), depth + 1);
 	};
 	for (const dir of dirs) scan(dir, 0);
 	return found;
