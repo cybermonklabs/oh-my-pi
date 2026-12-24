@@ -216,13 +216,18 @@ function activeInLastRun(sub: RestoreSubject, lastRun: LastRun | undefined): boo
  * process that only opens a subagent (to show it, say) runs exit recovery on a turn an earlier process cut off: it
  * writes interrupted results for the pending calls ({@link isInterruptedToolResult}), which are passed over, then the
  * interrupted-turn record ({@link isInterruptedTurnAbort}), which counts at the time it gives for the cut, not when it
- * was written. Either can be the last that process wrote.
+ * was written. Either can be the last that process wrote. A process that shuts down while the turn runs writes that
+ * record itself, with `completedAt` as every live assistant message has, and a timestamp that can be its request's
+ * start: it counts when it was written, as any other message does.
  */
 function lastMessageTime(branch: readonly SessionEntry[]): number | undefined {
 	for (let index = branch.length - 1; index >= 0; index--) {
 		const entry = branch[index]!;
 		if (entry.type !== "message" || isInterruptedToolResult(entry.message)) continue;
-		const at = isInterruptedTurnAbort(entry.message) ? entry.message.timestamp : Date.parse(entry.timestamp);
+		const { message } = entry;
+		const recovered =
+			message.role === "assistant" && message.completedAt === undefined && isInterruptedTurnAbort(message);
+		const at = recovered ? message.timestamp : Date.parse(entry.timestamp);
 		return Number.isFinite(at) ? at : undefined;
 	}
 	return undefined;

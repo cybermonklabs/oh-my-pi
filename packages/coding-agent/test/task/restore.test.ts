@@ -665,6 +665,47 @@ describe("restoreSession (omp --restore)", () => {
 		},
 	);
 
+	it("goes on with a subagent whose last record is the last run's live shutdown of a request begun before that run's activation", async () => {
+		// A process that shuts down while a subagent's request runs closes that turn with the interrupted-turn record
+		// itself (`agent-session.ts`): unlike exit recovery's, the record carries `completedAt`, and its timestamp is the
+		// partial's, which can be the request's start (`agent-loop.ts`). Here the request began before the run's activation
+		// was recorded, as one a `session_switch` hook starts does: a switch records the activation after its hooks run. If
+		// this regresses, that record reads as older than the run, and the subagent the last run left mid-turn is not
+		// relaunched.
+		const tick = clockFrom(Date.parse("2026-12-24T14:59:00.000Z"));
+		const { main, mainFile, cwd } = openParent();
+		recordSessionActivation(main);
+		tick();
+		const liveFile = await writeSubagent(mainFile, cwd, "Live", cutOff);
+		tick();
+		const requestStartedAt = Date.now();
+		const next = clockFrom(Date.parse("2026-12-24T15:00:00.000Z"));
+		recordSessionActivation(main); // the switch's activation, recorded after its hook started Live's request
+		next();
+		const shutdown = clockFrom(Date.parse("2026-12-24T15:05:00.000Z"));
+		const live = await SessionManager.open(liveFile, undefined, undefined, { suppressBreadcrumb: true });
+		live.appendMessage(
+			assistant({
+				stopReason: "aborted",
+				errorMessage: INTERRUPTED_TURN_ERROR,
+				timestamp: requestStartedAt,
+				completedAt: Date.now(),
+			}),
+		);
+		await live.close();
+		main.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+			reason: "sighup",
+			kind: "signal",
+			recordedAt: new Date().toISOString(),
+		});
+		shutdown();
+
+		const { outcome, followUp } = await restoreParent(main, mainFile);
+
+		expect(outcome.subagents).toEqual(["Live"]);
+		expect(followUp).toHaveBeenCalledTimes(1);
+	});
+
 	it("restores no subagent of a session an older omp last ran, which records no activation", async () => {
 		// Nothing tells that session's runs apart, so a subagent cut off days ago reads as one its last process cut off.
 		const { main, mainFile, cwd } = openParent();
