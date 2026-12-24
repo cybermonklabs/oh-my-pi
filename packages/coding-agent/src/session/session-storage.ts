@@ -272,12 +272,14 @@ export function storeUnavailable(message: string, cause?: unknown): Error {
 }
 /**
  * PostgreSQL SQLSTATEs of a server that refuses writes for now (see {@link pgSqlStateRefusal}): a
- * read-only transaction (25006, a pooled backend left read-only), a full disk (53100), too many
- * connections (53300), and a server that ends or refuses connections (57P01-57P03). PgBouncer forwards a
- * server's login error to its clients with the server's SQLSTATE, except 57P03, for which they wait.
+ * read-only transaction (25006, a pooled backend left read-only), a transaction ended for idleness
+ * (25P03), a full disk (53100), too many connections (53300), and a server that ends or refuses
+ * connections (57P01-57P03). PgBouncer forwards a server's login error to its clients with the
+ * server's SQLSTATE, except 57P03, for which they wait.
  */
 const STORE_REFUSED_SQLSTATES: Record<string, true> = {
 	"25006": true,
+	"25P03": true,
 	"53100": true,
 	"53300": true,
 	"57P01": true,
@@ -380,6 +382,27 @@ function pgSqlStateRefusal(error: Error): boolean {
 	if (typeof errno !== "string") return false;
 	if (errno === "08P01") return isPgBouncerRefusal(error.message);
 	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno);
+}
+
+/**
+ * Whether `error`, or an error it wraps as {@link refusalOf} reads them (an `AggregateError`'s errors, a `cause`),
+ * is PostgreSQL's SQLSTATE 25P03: the server ended a transaction this process left idle past
+ * `idle_in_transaction_session_timeout`. Nothing of that transaction committed, and the stall was this process's
+ * own, not the store refusing writes, so the write can be sent again at once.
+ */
+export function isIdleTransactionTimeout(error: unknown): boolean {
+	return idleTimeoutIn(error, 0);
+}
+
+/** Whether `error` is SQLSTATE 25P03, `depth` wrappers in; deeper than four is not. */
+function idleTimeoutIn(error: unknown, depth: number): boolean {
+	if (!(error instanceof Error) || depth > 4) return false;
+	if (error instanceof AggregateError) {
+		const errors: unknown[] = error.errors;
+		return errors.some(inner => idleTimeoutIn(inner, depth + 1));
+	}
+	if ("errno" in error && error.errno === "25P03") return true;
+	return idleTimeoutIn(error.cause, depth + 1);
 }
 
 /** The process that holds a session's claim, as a waiting claimant is told. */

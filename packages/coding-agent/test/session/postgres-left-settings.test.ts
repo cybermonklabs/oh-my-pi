@@ -1042,7 +1042,10 @@ async function runCase(spec: CaseSpec): Promise<void> {
 	});
 }
 
-/** The repairless warnings among `calls` (a spy's on `logger.warn`), with the fields the store gives them. */
+/**
+ * The repairless warnings among `calls` (a spy's on `logger.warn`), with the fields the store gives them. `message`
+ * is read too: the store leaves the driver's text out (it can quote a connection string), so it is undefined.
+ */
 function repairWarnings(
 	calls: ReadonlyArray<readonly [string, Record<string, unknown>?]>,
 ): Array<Record<string, unknown>> {
@@ -1411,10 +1414,10 @@ describe("SQL session store under a session setting another client left on Postg
 								})),
 							).toEqual(Array(PG_REPAIR_RETRIES).fill({ closes: 1, errno: "42501" }));
 							expect(warnings).toEqual(
-								closed.map((reservation, index) => ({
+								closed.map((_, index) => ({
 									operation: "updateSessionTitle",
 									sqlstate: "42501",
-									message: reservation.closeError?.message,
+									message: undefined,
 									attempt: index + 1,
 								})),
 							);
@@ -1439,10 +1442,10 @@ describe("SQL session store under a session setting another client left on Postg
 								})),
 							).toEqual(Array(PG_REPAIR_RETRIES + 1).fill({ closes: 1, errno: "42501" }));
 							expect(warnings).toEqual(
-								closed.map((reservation, index) => ({
+								closed.map((_, index) => ({
 									operation: "updateSessionTitle",
 									sqlstate: "42501",
-									message: reservation.closeError?.message,
+									message: undefined,
 									attempt: index + 1,
 								})),
 							);
@@ -1564,7 +1567,7 @@ describe("SQL session store under a session setting another client left on Postg
 							{
 								operation: "updateSessionTitle",
 								sqlstate: "42501",
-								message: closed[0]?.closeError?.message,
+								message: undefined,
 								attempt: 1,
 							},
 						]);

@@ -672,7 +672,7 @@ const READ_BEGIN = `${READ_COMMITTED_BEGIN} READ ONLY`;
  * parameter is not in `present`, and with `READ ONLY` for a read. With
  * `capMs`, a write applies the least of that bound, the backend's own
  * positive idle-in-transaction timeout default, and the setting's maximum.
- * A read ignores the cap.
+ * A read ignores the cap. The last statement reads the server's PID for this transaction.
  */
 export function pgOpening(mode: "write" | "read", present: ReadonlySet<string>, capMs?: number): string {
 	const statements = PG_OPENING.filter(({ needs }) => needs === undefined || present.has(needs)).map(({ sql }) => sql);
@@ -693,5 +693,6 @@ export function pgOpening(mode: "write" | "read", present: ReadonlySet<string>, 
 				"FROM pg_catalog.pg_settings s WHERE s.name OPERATOR(pg_catalog.=) 'idle_in_transaction_session_timeout') d",
 		);
 	}
+	statements.push("SELECT pg_catalog.pg_backend_pid() AS backend_pid");
 	return statements.join("; ");
 }

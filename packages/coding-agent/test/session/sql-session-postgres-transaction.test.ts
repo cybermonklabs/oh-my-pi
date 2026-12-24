@@ -362,6 +362,7 @@ function answer(
 		);
 	}
 	if (sql === READ_ONLY_SETTINGS) return reply([{ ...server.readOnly }]);
+	if (sql === "SELECT pg_catalog.pg_backend_pid() AS backend_pid") return reply([{ backend_pid: connection }]);
 	// This fake has PostgreSQL's zero idle timeout default and its signed 32-bit millisecond maximum.
 	const cap = sql.startsWith("SELECT pg_catalog.set_config('idle_in_transaction_session_timeout',")
 		? /ELSE (\d+) END AS cap FROM /.exec(sql)?.[1]
@@ -941,8 +942,9 @@ async function openOnFake(server: Partial<FakeServer> = {}, options: Partial<Sql
 /**
  * A title update whose first connection fails as `script` says: that
  * connection received `sent` and was closed, with no ROLLBACK; one warning
- * names the failure as `sqlstate` and `message`; a second connection ran the
- * update.
+ * names the failure as `sqlstate`, and holds nowhere the driver's `message`
+ * (a driver's or a pooler's text can quote a connection string); a second
+ * connection ran the update.
  */
 async function expectOneRepair(
 	script: ConnectionScript,
@@ -958,9 +960,8 @@ async function expectOneRepair(
 	expect(more).toEqual([]);
 	expect(sqls(repairless)).toEqual(sent);
 	expect(ends(repairless)).toEqual({ releases: 0, closes: 1 });
-	expect(repairs()).toEqual([
-		{ operation: "updateSessionTitle", sqlstate, message: message(repairless?.number ?? 0), attempt: 1 },
-	]);
+	expect(repairs()).toEqual([{ operation: "updateSessionTitle", sqlstate, attempt: 1 }]);
+	expect(mentions([repairs()], message(repairless?.number ?? 0))).toBe(false);
 	expect(sqls(next)).toEqual(TITLE_TRANSACTION);
 	expect(ends(next)).toEqual({ releases: 1, closes: 0 });
 }
@@ -1140,10 +1141,9 @@ describe("the transaction runner's state table", () => {
 		expect(tried).toHaveLength(attempts);
 		expect(tried.map(ends)).toEqual(tried.map(() => ({ releases: 0, closes: 1 })));
 		expect(repairs()).toEqual(
-			tried.map((connection, index) => ({
+			tried.map((_, index) => ({
 				operation: "updateSessionTitle",
 				sqlstate: "42501",
-				message: serverMessage("42501", connection.number),
 				attempt: index + 1,
 			})),
 		);
@@ -1166,10 +1166,9 @@ describe("the transaction runner's state table", () => {
 		expect(tried.map(ends)).toEqual(tried.map(() => ({ releases: 0, closes: 1 })));
 		expect(tried.map(sqls)).toEqual(tried.map(() => [WRITE_OPENING]));
 		expect(repairs()).toEqual(
-			tried.map((connection, index) => ({
+			tried.map((_, index) => ({
 				operation: "blob.insert",
 				sqlstate: "25006",
-				message: serverMessage("25006", connection.number),
 				attempt: (index % attempts) + 1,
 			})),
 		);
@@ -1204,10 +1203,9 @@ describe("the transaction runner's state table", () => {
 		expect({ reserved: tried().length, closes: closes() }).toEqual({ reserved: 3 * attempts, closes: 3 * attempts });
 		expect(tried().map(ends)).toEqual(tried().map(() => ({ releases: 0, closes: 1 })));
 		expect(repairs()).toEqual(
-			tried().map((connection, index) => ({
+			tried().map((_, index) => ({
 				operation: "blob.insert",
 				sqlstate: "25006",
-				message: serverMessage("25006", connection.number),
 				attempt: (index % attempts) + 1,
 			})),
 		);
@@ -1272,10 +1270,9 @@ describe("the transaction runner's state table", () => {
 		expect({ reserved: lands.length, closes }).toEqual({ reserved: 3 * attempts, closes: 3 * attempts });
 		expect(lands.map(ends)).toEqual(lands.map(() => ({ releases: 0, closes: 1 })));
 		expect(repairs()).toEqual(
-			lands.map((connection, index) => ({
+			lands.map((_, index) => ({
 				operation: "blob.insert",
 				sqlstate: "25006",
-				message: serverMessage("25006", connection.number),
 				attempt: (index % attempts) + 1,
 			})),
 		);
@@ -1326,7 +1323,8 @@ describe("the transaction runner's state table", () => {
 			expect(sqls(probe)).toEqual([PROBE_OPENING]);
 			expect(ends(probe)).toEqual({ releases: 0, closes: 1 });
 			expect(sqls(again)).toEqual([PROBE_OPENING, expect.stringMatching(PROBE), "COMMIT"]);
-			expect(repairs().at(-1)).toEqual({ operation: "open", sqlstate, message, attempt: 1 });
+			expect(repairs().at(-1)).toEqual({ operation: "open", sqlstate, attempt: 1 });
+			expect(mentions([repairs()], message)).toBe(false);
 		}
 		expect(repairs()).toHaveLength(2);
 		const ended = fakePostgres();

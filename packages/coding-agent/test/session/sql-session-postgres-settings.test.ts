@@ -311,6 +311,7 @@ describe("pgOpening", () => {
 	const BEGIN_WRITE = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
 	const BEGIN_READ = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY";
 	const MARK = "SET LOCAL application_name = 'omp-session-store'";
+	const OPENING_TAIL = `${WORK_SAVEPOINT}; SELECT pg_catalog.pg_backend_pid() AS backend_pid`;
 	/** The write opening's statements before the work savepoint on a server that has no conditional parameter. */
 	const NONE = [BEGIN_WRITE, ...OPENING_HEAD, ...UNCONDITIONAL_REST].join("; ");
 	/** A label, the parameters a server has, and the write opening's statements before its work savepoint there. */
@@ -339,17 +340,17 @@ describe("pgOpening", () => {
 		expect(pgOpening("write", new Set())).toStartWith(`${BEGIN_WRITE}; ${MARK}; `);
 	});
 
-	it("with no conditional parameter, holds no conditional statement and ends with work_mem, role and the work savepoint", () => {
+	it("with no conditional parameter, resets work_mem and role, then sets the savepoint and reads the backend PID", () => {
 		const opening = pgOpening("write", new Set());
 		expect(CONDITIONAL_ORDER.filter(name => opening.includes(`SET LOCAL ${name} `))).toEqual([]);
-		expect(opening).toEndWith(`; SET LOCAL work_mem TO DEFAULT; SET LOCAL role TO DEFAULT; ${WORK_SAVEPOINT}`);
+		expect(opening).toEndWith(`; SET LOCAL work_mem TO DEFAULT; SET LOCAL role TO DEFAULT; ${OPENING_TAIL}`);
 	});
 
 	it("caps only writes, after the resets and before the work savepoint, and rejects invalid write caps", () => {
 		const present = new Set(CONDITIONAL_ORDER);
-		const resets = pgOpening("write", present).slice(0, -WORK_SAVEPOINT.length);
+		const resets = pgOpening("write", present).slice(0, -OPENING_TAIL.length);
 		expect(pgOpening("write", present, 2000)).toBe(
-			`${resets}SELECT pg_catalog.set_config('idle_in_transaction_session_timeout', CAST(CASE WHEN d.ms OPERATOR(pg_catalog.>) 0 AND d.ms OPERATOR(pg_catalog.<) d.cap THEN d.ms ELSE d.cap END AS pg_catalog.text), true) FROM (SELECT CAST(s.reset_val AS pg_catalog.int8) AS ms, CASE WHEN CAST(s.max_val AS pg_catalog.int8) OPERATOR(pg_catalog.<) 2000 THEN CAST(s.max_val AS pg_catalog.int8) ELSE 2000 END AS cap FROM pg_catalog.pg_settings s WHERE s.name OPERATOR(pg_catalog.=) 'idle_in_transaction_session_timeout') d; ${WORK_SAVEPOINT}`,
+			`${resets}SELECT pg_catalog.set_config('idle_in_transaction_session_timeout', CAST(CASE WHEN d.ms OPERATOR(pg_catalog.>) 0 AND d.ms OPERATOR(pg_catalog.<) d.cap THEN d.ms ELSE d.cap END AS pg_catalog.text), true) FROM (SELECT CAST(s.reset_val AS pg_catalog.int8) AS ms, CASE WHEN CAST(s.max_val AS pg_catalog.int8) OPERATOR(pg_catalog.<) 2000 THEN CAST(s.max_val AS pg_catalog.int8) ELSE 2000 END AS cap FROM pg_catalog.pg_settings s WHERE s.name OPERATOR(pg_catalog.=) 'idle_in_transaction_session_timeout') d; ${OPENING_TAIL}`,
 		);
 		expect(pgOpening("read", present, 2000)).toBe(pgOpening("read", present));
 		for (const cap of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
@@ -359,7 +360,7 @@ describe("pgOpening", () => {
 
 	for (const [label, present, resets] of cases) {
 		it(`the server having ${label}: the write opening, and the read opening with READ ONLY`, () => {
-			const write = `${resets}; ${WORK_SAVEPOINT}`;
+			const write = `${resets}; ${OPENING_TAIL}`;
 			expect(pgOpening("write", present)).toBe(write);
 			expect(pgOpening("read", present)).toBe(`${BEGIN_READ}${write.slice(BEGIN_WRITE.length)}`);
 		});
