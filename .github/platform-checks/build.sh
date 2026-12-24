@@ -10,6 +10,14 @@ args=()
 IFS=, read -ra crates <<< "$PC_CRATES"
 for c in "${crates[@]}"; do args+=(-p "$c"); done
 
+# On Linux a crate's own tests may need its `test-support` feature, which `-p` alone does not
+# turn on (pc.py test-features).
+if [ "${RUNNER_OS:-}" = Linux ]; then
+	while read -r f; do
+		args+=(--features "$f")
+	done < <(cargo metadata --no-deps --format-version 1 | "$PY" "$GITHUB_WORKSPACE/.github/platform-checks/pc.py" test-features "${crates[@]}")
+fi
+
 # Dependency files rust-cache put back: 0 is a cold build.
 restored=$(find "$CARGO_TARGET_DIR/debug/deps" -maxdepth 1 -type f 2> /dev/null | wc -l | tr -d ' ')
 {

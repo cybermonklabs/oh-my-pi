@@ -16,6 +16,10 @@
   pc.py report RESULTS BUILDS OUT
                            the verdicts as markdown on stdout, plus OUT/summary.md,
                            OUT/verdicts.tsv and OUT/tests.tsv; exit 1 unless the run passed
+  pc.py test-features CRATE...
+                           `CRATE/test-support` a line for each CRATE that declares that
+                           feature, from `cargo metadata --no-deps` on stdin: the features its
+                           own tests need, which `-p` alone does not turn on
 
 Verdicts follow the PP109 classifier (scratch-pp109-run.sh), read from nextest's test list
 and JUnit report instead of libtest's text. Per tree, platform and user, over every repeat:
@@ -775,6 +779,14 @@ def selftest():
     return 1 if bad or problems else 0
 
 
+def test_features(crates):
+    """`CRATE/test-support` for each of `crates` whose package declares that feature."""
+    meta = json.load(sys.stdin)
+    for p in meta["packages"]:
+        if p["name"] in crates and "test-support" in p["features"]:
+            print(f"{p['name']}/test-support")
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
     if cmd == "plan":
@@ -792,6 +804,9 @@ def main(argv):
         return 0
     if cmd == "report" and len(argv) == 5:
         return report(argv[2], argv[3], argv[4])
+    if cmd == "test-features" and len(argv) > 2:
+        test_features(argv[2:])
+        return 0
     print(__doc__, file=sys.stderr)
     return 2
 
