@@ -113,7 +113,8 @@
 
 ### Fixed
 
-- The first subagent started after a restart no longer waits for a scan of its session tree before its session exists. Its prompt lists live peers and counts the known parked peers in its tree. History lookups and restore still discover parked agents on demand. A first message can now discover a parked recipient by a unique case-insensitive name.
+- `omp --restore` checks bounded transcript windows before loading conversations and registers only the matching subagents it needs, without scanning the full roster.
+- The first subagent after a restart no longer waits for a scan of earlier transcripts in its session tree before its session is created. When peer messaging is enabled, its prompt lists visible live peers up to the display limit, without filtering them by session root; the root limits only the count of parked peers already in the registry. Reads through `history://` and `agent://`, messages to parked agents, and session restore can still discover retained transcripts on demand; a first message can now discover a parked recipient by a unique case-insensitive name.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.

@@ -32,6 +32,7 @@ import {
 	collectAgentFamily,
 	MAIN_AGENT_ID,
 	qualifyPersistedAgentId,
+	type RegisterInput,
 } from "./agent-registry";
 import {
 	findAttachedJournalRef,
@@ -643,6 +644,125 @@ export async function scanPersistedSubagents(
 	await Promise.all(workers);
 }
 
+function replaceableParkedRef(ref: AgentRef | undefined, rootSessionFile: string): boolean {
+	return (
+		ref?.kind === "sub" &&
+		ref.status === "parked" &&
+		ref.session === null &&
+		typeof ref.sessionFile === "string" &&
+		!sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile)
+	);
+}
+
+async function transcriptTombstoned(sessionFile: string): Promise<boolean> {
+	try {
+		await fs.promises.access(getAgentTombstonePath(sessionFile));
+		return true;
+	} catch (error) {
+		// A missing tombstone is normal; do not revive a transcript on permission or I/O failure.
+		if (isFilesystemError(error)) throw error;
+		return false;
+	}
+}
+
+function registerPersistedGeneration(
+	registry: AgentRegistryApi,
+	input: RegisterInput,
+	expected: AgentRef | null,
+): AgentRef | undefined {
+	const current = registry.get(input.id);
+	if (expected === null) return current ? undefined : registry.registerIfAvailable(input, null);
+	if (current !== expected || current.status !== "parked" || current.session !== null) return undefined;
+	if (!registry.unregister(input.id, expected)) return undefined;
+	return registry.registerIfAvailable(input, null);
+}
+
+/** The journals expected for a restore target's logical parent chain, including ancestors without refs. */
+export interface RestoreTranscriptOwner {
+	id: string;
+	sessionFile: string;
+	parent?: RestoreTranscriptOwner;
+}
+
+/**
+ * Offer a selected journal without refreshing a roster latch. Return null when the
+ * journal is not offered but its name has no conflicting owner, or undefined on refusal.
+ */
+export async function registerRestoreTranscript(
+	registry: AgentRegistryApi,
+	target: { id: string; parentId: string; sessionFile: string },
+	rootSessionFile: string,
+	storage: SessionStorage,
+	rootSessionId: () => Promise<string | undefined>,
+	expectedParent?: RestoreTranscriptOwner,
+): Promise<AgentRef | null | undefined> {
+	const { id, sessionFile, parentId } = target;
+	if (!sessionFileBelongsToRoot(sessionFile, rootSessionFile)) return undefined;
+	const tombstoned = await transcriptTombstoned(sessionFile);
+	// Any await can let a foreign owner take an ancestor's name, so every ancestor is checked, not only the parent.
+	const parentsMatch = () => {
+		for (let owner = expectedParent; owner; owner = owner.parent) {
+			const ref = registry.get(owner.id);
+			if (ref && ref.sessionFile !== owner.sessionFile) return false;
+		}
+		return true;
+	};
+	if (!parentsMatch()) return undefined;
+	const matching = (ref: AgentRef | undefined) =>
+		ref?.kind === "sub" && ref.sessionFile === sessionFile && ref.parentId === parentId && ref.status !== "aborted"
+			? ref
+			: undefined;
+	const unoffered = (ref: AgentRef | undefined) => (ref && !matching(ref) ? undefined : null);
+	const existing = registry.get(id);
+	if (tombstoned) return unoffered(existing);
+	const holder = sessionJournalLiveness(sessionFile);
+	if (holder !== "free") {
+		return existing?.session && findAttachedJournalRef(registry, sessionFile, holder) === existing
+			? matching(existing)
+			: unoffered(existing);
+	}
+	if (existing) {
+		const known = matching(existing);
+		if (known) return known;
+		if (!replaceableParkedRef(existing, rootSessionFile)) return undefined;
+	}
+	const dir = path.dirname(sessionFile);
+	const localEntries = await localDirEntries(dir);
+	const [metadata, rootId] = await Promise.all([
+		readPersistedAgentMetadata(
+			sessionFile,
+			nestedPatchFilesFor(dir, path.basename(sessionFile), localEntries),
+			storage,
+		),
+		rootSessionId(),
+	]);
+	const killed = await transcriptTombstoned(sessionFile);
+	if (!parentsMatch()) return undefined;
+	const current = registry.get(id);
+	if (killed || metadata.incomplete || sessionJournalLiveness(sessionFile) !== "free") {
+		return unoffered(current);
+	}
+	return (
+		matching(current) ??
+		registerPersistedGeneration(
+			registry,
+			{
+				...target,
+				displayName: id,
+				kind: "sub",
+				status: "parked",
+				session: null,
+				activity: metadata.activity,
+				createdAt: metadata.createdAt,
+				lastActivity: metadata.lastActivity,
+				history: { ...metadata.history, rootSessionId: rootId },
+				storage,
+			},
+			existing ?? null,
+		)
+	);
+}
+
 /** Keep a transcript's existing scoped key, or choose a free key without replacing another generation. */
 function scopedPersistedAgentId(
 	registry: AgentRegistryApi,
@@ -855,16 +975,7 @@ async function registerPersistedSubagentsFromDir(
 		noteSuppressedTranscript(fsId, sessionFile, "free");
 		const existingBare = registry.get(fsId);
 		if (existingBare?.sessionFile !== sessionFile && (await vibeOwned()).has(fsId)) continue;
-		let tombstoned = false;
-		try {
-			await fs.promises.access(getAgentTombstonePath(sessionFile));
-			tombstoned = true;
-		} catch (error) {
-			// A missing tombstone is the normal case. Any other fault (EACCES/
-			// EMFILE/EIO) is transient: surface it so the roster latch drops and
-			// the next call retries instead of silently skipping this transcript.
-			if (isFilesystemError(error)) throw error;
-		}
+		const tombstoned = await transcriptTombstoned(sessionFile);
 		if (!shouldContinue()) return;
 		const ownerId = parentId ?? MAIN_AGENT_ID;
 		let id = scoped ? scopedPersistedAgentId(registry, ownerId, fsId, sessionFile) : fsId;
@@ -872,13 +983,7 @@ async function registerPersistedSubagentsFromDir(
 		// Both probes yield: re-check before latching an existing ref or
 		// deriving a parked ref from an answer that may have become stale.
 		if (await takeLiveJournal(name, sessionFile)) continue;
-		const replaceable =
-			existing !== undefined &&
-			existing.kind === "sub" &&
-			existing.status === "parked" &&
-			existing.session === null &&
-			typeof existing.sessionFile === "string" &&
-			!sessionFileBelongsToRoot(existing.sessionFile, rootSessionFile);
+		const replaceable = replaceableParkedRef(existing, rootSessionFile);
 		if (existing && !replaceable) {
 			// A fork or rewind can copy a running, idle or killed transcript without
 			// detaching its source ref (a killed one revived after the copy runs again
@@ -913,20 +1018,16 @@ async function registerPersistedSubagentsFromDir(
 			// A resume can claim the journal before its session is registered.
 			if (await takeLiveJournal(name, sessionFile)) continue;
 			// A spawn may claim the id while metadata is read: never replace it.
-			let current = registry.get(id);
+			const current = registry.get(id);
 			// A scan or spawn can claim any candidate while metadata is read.
 			// Resolve again before attributing descendants to that candidate.
 			if (scoped && expected === null && current !== undefined && current.sessionFile !== sessionFile) {
 				id = scopedPersistedAgentId(registry, ownerId, fsId, sessionFile);
-				current = registry.get(id);
 			}
-			const stillUnclaimed = expected === null && !current;
-			const stillReplaceable =
-				expected !== null && current === expected && current.status === "parked" && current.session === null;
 			// SessionManager.open writes title+session before createAgentSession
 			// claims the id. Parking that stub makes the spawn's expectedAgentRef:null
 			// CAS fail with "already owned by another session generation".
-			if ((stillUnclaimed || stillReplaceable) && !(metadata.incomplete && !tombstoned)) {
+			if (!metadata.incomplete || tombstoned) {
 				const input = {
 					id,
 					displayName: fsId,
@@ -942,15 +1043,14 @@ async function registerPersistedSubagentsFromDir(
 					// Record before the registered event so a listener's kill finds the transcript's storage.
 					storage,
 				};
-				const vacated = stillUnclaimed || (expected !== null && registry.unregister(id, expected));
-				if (vacated && registry.registerIfAvailable(input, null)) {
-					const ref = registry.get(id);
+				const ref = registerPersistedGeneration(registry, input, expected);
+				if (ref) {
 					owned?.set(id, sessionFile);
 					transcripts.push({
 						id,
 						sessionFile,
-						createdAt: ref?.createdAt,
-						lastActivity: ref?.lastActivity,
+						createdAt: ref.createdAt,
+						lastActivity: ref.lastActivity,
 					});
 				}
 			}
