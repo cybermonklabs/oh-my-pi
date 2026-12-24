@@ -31,7 +31,7 @@ export interface EvalRunnerHost {
 
 export interface PythonExecuteOptions {
 	excludeFromContext?: boolean;
-	/** Receives the `pythonExecution` message the cell is recorded as, once it is persisted or queued for a mid-turn flush. */
+	/** Receives the `pythonExecution` message the cell is recorded as, once it is persisted, queued for a mid-turn flush or held by a reset window. */
 	onRecorded?: (message: PythonExecutionMessage) => void;
 }
 

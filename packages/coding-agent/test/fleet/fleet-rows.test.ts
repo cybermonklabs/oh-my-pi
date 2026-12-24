@@ -1,10 +1,12 @@
 /**
  * Fleet rows (receipts, sent rows) a native host draws the moment they happen: the session saves
- * each at once, kept out of context, even while a run is live.
+ * each at once, kept out of context, even while a run is live, and after the boundary of a `/clear`
+ * that is clearing the conversation.
  */
 import { describe, expect, it, vi } from "bun:test";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
+import { SessionMemory } from "../../src/session/session-memory";
 import { FLEET_SENT_MESSAGE_TYPE } from "../../src/ui/fleet/types";
 import { useInteractiveMode } from "../helpers/tcodingagen17";
 
@@ -23,5 +25,40 @@ describe("fleet rows", () => {
 			{ display: true, excludeFromContext: true, details: { ref: "UxDialogs", text: "tighten the radius" } },
 		]);
 		expect(prompt).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("fleet rows across /clear", () => {
+	const fixture = useInteractiveMode();
+
+	it("are saved after the boundary of a /clear that clears the conversation while they are written", async () => {
+		const live = {
+			activeToolExecutionUpdates: () => [],
+			prompt: vi.fn(async () => {}),
+		} as unknown as AgentSessionHandle;
+		vi.spyOn(AgentLifecycleManager.global(), "ensureLive").mockResolvedValue(live);
+		// `/clear` parks in its memory reset: after its reset point and before its boundary write.
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementationOnce(async () => {
+			reached.resolve();
+			await release.promise;
+		});
+		const clearing = fixture.session.resetSessionContext();
+		await reached.promise;
+		try {
+			await fixture.mode.sendToAgent("UxDialogs", "tighten the radius");
+		} finally {
+			release.resolve();
+		}
+		expect(await clearing).toBeDefined();
+		await fixture.session.waitForIdle();
+		const entries = fixture.session.sessionManager.getEntries();
+		const boundary = entries.findIndex(entry => entry.type === "reset_boundary");
+		const row = entries.findIndex(
+			entry => entry.type === "custom_message" && entry.customType === FLEET_SENT_MESSAGE_TYPE,
+		);
+		expect(boundary).toBeGreaterThan(-1);
+		expect(row).toBeGreaterThan(boundary);
 	});
 });

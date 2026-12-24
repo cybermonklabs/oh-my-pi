@@ -116,6 +116,15 @@ export interface HandedOffJob {
 	label: string;
 }
 
+/**
+ * A record that starts no turn (see `AgentSession.recordIdle`). `make` adds it to the live conversation, or emits the
+ * agent events that add and save it; `save` writes it to the session file, for a record that writes the file itself.
+ */
+export interface IdleRecord {
+	readonly make?: () => void;
+	readonly save?: () => void;
+}
+
 /** One async job as a job inspector (the jobs sheet) shows it beyond its snapshot row. */
 export interface AsyncJobInspection {
 	/** Full command line of a job that runs a process. */
